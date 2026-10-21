@@ -7,6 +7,8 @@ const state = vi.hoisted(() => {
     accessToken: '',
     sessionGeneration: 0,
     setAccessToken: vi.fn(),
+    setUser: vi.fn(),
+    clearSession: vi.fn(),
     logout: vi.fn(),
   }
   const client = Object.assign(vi.fn(), {
@@ -54,6 +56,7 @@ describe('认证 401 拦截', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     state.auth.isAuthenticated = false
+    state.auth.accessToken = ''
     state.auth.sessionGeneration = 0
   })
 
@@ -138,6 +141,52 @@ describe('认证 401 拦截', () => {
     await expect(retry).rejects.toThrow('会话已改变')
     expect(state.auth.setAccessToken).not.toHaveBeenCalled()
     expect(state.axiosPost).toHaveBeenCalledTimes(1)
+  })
+
+  it('并发 401 只刷新一次，两个请求都使用刷新后的 token', async () => {
+    let resolveRefresh
+    state.auth.isAuthenticated = true
+    state.axiosPost.mockImplementationOnce(
+      () => new Promise((resolve) => {
+        resolveRefresh = resolve
+      }),
+    )
+    const first = {
+      config: { url: '/courses', headers: {} },
+      response: { status: 401 },
+    }
+    const second = {
+      config: { url: '/exams', headers: {} },
+      response: { status: 401 },
+    }
+
+    const retries = [state.responseRejected(first), state.responseRejected(second)]
+    await Promise.resolve()
+    resolveRefresh({ data: { access_token: 'single-flight-token' } })
+    await Promise.all(retries)
+
+    expect(state.axiosPost).toHaveBeenCalledTimes(1)
+    expect(state.auth.setAccessToken).toHaveBeenCalledWith('single-flight-token')
+    expect(state.client).toHaveBeenCalledTimes(2)
+    for (const call of state.client.mock.calls) {
+      expect(call[0].headers.Authorization).toBe('Bearer single-flight-token')
+    }
+  })
+
+  it('刷新失败时只清理本地会话，不调用后端 logout 撤销其他标签页的新会话', async () => {
+    state.auth.isAuthenticated = true
+    state.axiosPost.mockRejectedValueOnce({ response: { status: 401 } })
+    const error = {
+      config: { url: '/courses', headers: {} },
+      response: { status: 401 },
+    }
+
+    await expect(state.responseRejected(error)).rejects.toBe(error)
+
+    expect(state.axiosPost).toHaveBeenCalledTimes(1)
+    expect(state.auth.clearSession).toHaveBeenCalledTimes(1)
+    expect(state.auth.logout).not.toHaveBeenCalled()
+    expect(state.routerPush).toHaveBeenCalledWith('/login')
   })
 })
 

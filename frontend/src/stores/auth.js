@@ -1,7 +1,11 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { authAPI } from '../api/auth.js'
-import { beginAuthRefresh } from '../api/authRefreshCoordinator.js'
+import {
+  beginAuthRefresh,
+  coordinatedRefresh,
+  waitForPeerToken,
+} from '../api/authRefreshCoordinator.js'
 
 function safeGetJSON(key, fallback = null) {
   try {
@@ -68,18 +72,36 @@ export const useAuthStore = defineStore('auth', () => {
     isRefreshing.value = true
     const restoreGeneration = sessionGeneration.value
     const finishSessionRestore = beginAuthRefresh()
+    const applySession = (data) => {
+      const token = data?.access_token || data?.accessToken
+      if (token) setAccessToken(token)
+      if (data?.user) setUser(data.user)
+    }
     try {
-      const res = await authAPI.refresh()
-      if (sessionGeneration.value !== restoreGeneration) {
+      const data = await coordinatedRefresh({
+        refresh: () => authAPI.refresh().then((res) => res.data),
+        apply: applySession,
+        isCurrent: () => sessionGeneration.value === restoreGeneration,
+      })
+      if (data.user) setUser(data.user)
+      else await fetchMe()
+      return !!accessToken.value
+    } catch (error) {
+      if (error.sessionChanged) {
         // 退出期间服务端可能刚轮换 Cookie；使用迟到响应中的 token 再清理一次。
-        await authAPI.logout(res.data.access_token).catch(() => {})
+        if (error.data?.access_token) {
+          await authAPI.logout(error.data.access_token).catch(() => {})
+        }
         return false
       }
-      setAccessToken(res.data.access_token)
-      if (res.data.user) setUser(res.data.user)
-      else await fetchMe()
-      return true
-    } catch {
+      // 另一个标签页可能刚好完成刷新；短暂等待广播，避免重复消费一次性
+      // refresh cookie 后被判定为未登录。
+      const peer = await waitForPeerToken()
+      if (peer && sessionGeneration.value === restoreGeneration) {
+        applySession(peer)
+        if (!peer.user) await fetchMe()
+        return !!accessToken.value
+      }
       // Cookie 中没有有效 refresh token
       return false
     } finally {
@@ -101,9 +123,8 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  function logout() {
-    const token = accessToken.value
-    const request = authAPI.logout(token).catch(() => {})
+  /** 只清本地会话，不调用后端 logout（避免撤销其他标签页刚轮换的会话）。 */
+  function clearSession() {
     sessionGeneration.value += 1
     accessToken.value = ''
     user.value = null
@@ -120,12 +141,18 @@ export const useAuthStore = defineStore('auth', () => {
         localStorage.removeItem(key)
       }
     }
+  }
+
+  function logout() {
+    const token = accessToken.value
+    const request = authAPI.logout(token).catch(() => {})
+    clearSession()
     return request
   }
 
   return {
     accessToken, user, isRefreshing, sessionGeneration,
     isAuthenticated, role, isAdmin, isTeacher, isStudent,
-    setAccessToken, setUser, login, tryRestoreSession, fetchMe, logout,
+    setAccessToken, setUser, login, tryRestoreSession, fetchMe, logout, clearSession,
   }
 })

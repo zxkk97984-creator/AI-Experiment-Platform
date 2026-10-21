@@ -6,7 +6,7 @@ async function getRouter() {
   if (!routerPromise) routerPromise = import('../router/index.js').then((m) => m.default)
   return routerPromise
 }
-import { beginAuthRefresh } from './authRefreshCoordinator.js'
+import { beginAuthRefresh, coordinatedRefresh } from './authRefreshCoordinator.js'
 
 const client = axios.create({
   baseURL: '/api/v1',
@@ -25,19 +25,6 @@ client.interceptors.request.use((config) => {
 })
 
 // Response interceptor: handle 401 → cookie refresh → retry
-let isRefreshing = false
-let refreshQueue = []
-
-function resolveQueue(token) {
-  refreshQueue.forEach(({ resolve }) => resolve(token))
-  refreshQueue = []
-}
-
-function rejectQueue(error) {
-  refreshQueue.forEach(({ reject }) => reject(error))
-  refreshQueue = []
-}
-
 client.interceptors.response.use(
   (res) => res,
   async (error) => {
@@ -73,37 +60,44 @@ client.interceptors.response.use(
       return Promise.reject(error)
     }
 
-    if (isRefreshing) {
-      return new Promise((resolve, reject) => {
-        refreshQueue.push({ resolve, reject, config })
-      }).then((token) => {
-        config.headers.Authorization = `Bearer ${token}`
-        config._retry = true
-        return client(config)
-      })
+    // 另一个标签页可能已经完成刷新并广播了新 token：当前内存 token 与
+    // 失败请求携带的 token 不同时直接重试，避免重复消费一次性 refresh cookie。
+    const usedToken = String(config?.headers?.Authorization || '').replace(/^Bearer\s+/i, '')
+    if (auth.accessToken && usedToken && auth.accessToken !== usedToken) {
+      config._retry = true
+      config.headers = { ...(config.headers || {}), Authorization: `Bearer ${auth.accessToken}` }
+      return client(config)
     }
 
-    isRefreshing = true
     config._retry = true
     const refreshGeneration = auth.sessionGeneration
     const finishAuthRefresh = beginAuthRefresh()
 
     try {
-      // Refresh via cookie（不需要手动传 refresh_token）
-      const res = await axios.post('/api/v1/auth/refresh', {},
-        { timeout: 10000, withCredentials: true },
-      )
+      const data = await coordinatedRefresh({
+        refresh: () => axios.post('/api/v1/auth/refresh', {},
+          { timeout: 10000, withCredentials: true },
+        ).then((res) => res.data),
+        apply: (payload) => {
+          const token = payload.access_token || payload.accessToken
+          if (token) auth.setAccessToken(token)
+          if (payload.user) auth.setUser(payload.user)
+        },
+        isCurrent: () => (
+          auth.sessionGeneration === refreshGeneration && auth.isAuthenticated
+        ),
+      })
 
-      const newToken = res.data.access_token
-      if (
-        auth.sessionGeneration !== refreshGeneration ||
-        !auth.isAuthenticated
-      ) {
+      const newToken = data.access_token || data.accessToken
+      config.headers = { ...(config.headers || {}), Authorization: `Bearer ${newToken}` }
+      return client(config)
+    } catch (refreshError) {
+      if (refreshError.sessionChanged) {
+        const newToken = refreshError.data?.access_token
         const newSessionIsActive = (
-          auth.sessionGeneration !== refreshGeneration &&
-          auth.isAuthenticated
+          auth.isAuthenticated && auth.sessionGeneration !== refreshGeneration
         )
-        if (!newSessionIsActive) {
+        if (!newSessionIsActive && newToken) {
           // 手动退出与 refresh 并发时，响应 Cookie 可能已被轮换。
           // 没有新会话时，用迟到 token 幂等清理旋转后的旧 Cookie。
           await axios.post('/api/v1/auth/logout', {}, {
@@ -112,35 +106,22 @@ client.interceptors.response.use(
             headers: { Authorization: `Bearer ${newToken}` },
           }).catch(() => {})
         }
-        const sessionChangedError = new Error('会话已改变，已丢弃迟到的刷新结果')
-        rejectQueue(sessionChangedError)
-        return Promise.reject(sessionChangedError)
+        return Promise.reject(refreshError)
       }
-      // 更新 Pinia 内存中的 token
-      auth.setAccessToken(newToken)
-      if (res.data.user) auth.setUser(res.data.user)
-
-      resolveQueue(newToken)
-      config.headers.Authorization = `Bearer ${newToken}`
-      return client(config)
-    } catch (refreshError) {
       if (refreshError.response?.status === 401 || refreshError.response?.data?.detail?.code === 'TEMPORARY_PASSWORD_EXPIRED') {
-        rejectQueue(refreshError)
         if (
           auth.sessionGeneration === refreshGeneration &&
           auth.isAuthenticated
         ) {
-          auth.logout()
+          // 只清本标签页，绝不能调用后端 logout：轮换后的 Cookie 可能
+          // 属于另一个标签页刚建立的会话。
+          auth.clearSession()
         }
         const router = await getRouter()
         router.push('/login')
-      } else {
-        rejectQueue(refreshError)
-        isRefreshing = false
       }
       return Promise.reject(error)
     } finally {
-      isRefreshing = false
       finishAuthRefresh()
     }
   }
