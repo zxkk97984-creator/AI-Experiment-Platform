@@ -129,7 +129,7 @@ def get_course_progress(
         raise api_error(403, "FORBIDDEN", "没有权限查看该课程进度")
 
     from app.services.offering_service import resolve_student_offering
-    offering = resolve_student_offering(db, course_id, current_user)
+    offering = resolve_student_offering(db, course_id, current_user, write=False)
     lessons = db.scalars(
         select(Lesson)
         .join(Chapter, Chapter.id == Lesson.chapter_id)

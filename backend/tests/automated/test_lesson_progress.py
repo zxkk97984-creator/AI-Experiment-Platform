@@ -8,12 +8,14 @@ from conftest import auth_header, create_user, grant_teaching_fixture, login
 from sqlalchemy import select
 
 from app.models import (
+    AcademicTerm,
     Chapter,
     Course,
     CourseEnrollment,
     Lesson,
     LessonProgress,
 )
+from app.models.teaching import CourseOffering
 
 API = "/api/v1"
 
@@ -212,3 +214,31 @@ def test_last_accessed_updates_on_open(client, db_session_factory):
     time.sleep(0.02)
     r2 = client.post(f"{API}/lessons/{lesson_ids[0]}/progress/start", headers=auth_header(token)).json()
     assert r2["last_accessed_at"] >= r1["last_accessed_at"]
+
+
+def test_closed_term_progress_is_readable_but_writes_remain_read_only(client, db_session_factory):
+    course_id, lesson_ids = _setup_course(
+        db_session_factory, teacher_name="lp-closed-teacher", course_title="关闭学期进度课")
+    _enroll(db_session_factory, course_id, "lp-closed-term")
+    token, _ = login(client, "lp-closed-term")
+
+    completed = client.post(
+        f"{API}/lessons/{lesson_ids[1]}/progress/complete", headers=auth_header(token))
+    assert completed.status_code == 200
+
+    with db_session_factory() as db:
+        offering = db.scalar(select(CourseOffering).where(CourseOffering.course_id == course_id))
+        db.get(AcademicTerm, offering.academic_term_id).status = "closed"
+        db.commit()
+
+    progress = client.get(f"{API}/courses/{course_id}/progress", headers=auth_header(token))
+    assert progress.status_code == 200, progress.text
+    body = progress.json()
+    assert body["completed"] == 1
+    assert body["percent"] == 33
+    assert body["next_lesson_id"] == lesson_ids[0]
+
+    blocked = client.post(
+        f"{API}/lessons/{lesson_ids[0]}/progress/start", headers=auth_header(token))
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "OFFERING_READ_ONLY"

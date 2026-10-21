@@ -273,15 +273,15 @@ def enroll_student(db, offering, student_id, origin="class"):
     return row
 
 
-def resolve_student_offering(db, course_id, user, offering_id=None):
+def resolve_student_offering(db, course_id, user, offering_id=None, *, write=True):
     ids = student_offering_ids(db, user.id, course_id)
     if offering_id is not None:
         if offering_id not in ids:
             raise api_error(403, 'FORBIDDEN', '未加入该授课班级')
-        return require_offering(db, offering_id, user, write=True)
+        return require_offering(db, offering_id, user, write=write)
     if len(ids) != 1:
         raise api_error(409, 'OFFERING_REQUIRED', '请选择已获授权的授课实例')
-    return require_offering(db, ids[0], user, write=True)
+    return require_offering(db, ids[0], user, write=write)
 
 
 def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False):
