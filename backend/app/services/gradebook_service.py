@@ -19,7 +19,7 @@ from app.models.gradebook import (Gradebook, GradebookAdjustment, GradebookCateg
                                  GradebookColumn, GradebookEntry, GradebookSnapshot)
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.schemas.gradebook import ConfigUpdate
-from app.services.account_service import audit, lock_policy
+from app.services.account_service import audit
 from app.services.offering_service import require_offering
 from app.services.time_utils import utc_now
 from app.services.gradebook_sources import preload_sources
@@ -100,9 +100,9 @@ def book_for(db, offering_id, *, lock=False):
 
 
 def lock_authority(db, offering_id, actor, *, write=True):
-    # Shared with roster/account changes and short lab score commits. Acquire
-    # this before any actor/offering/source row: never hold it during execution.
-    lock_policy(db)
+    # The actor row is the authority fence; account mutations update it before
+    # committing. Do not take the global policy row here: publishing must not
+    # serialize unrelated teaching writes or wait behind account maintenance.
     authenticated_version = actor.session_version
     current = db.scalar(select(User).where(User.id == actor.id).with_for_update()
                         .execution_options(populate_existing=True))

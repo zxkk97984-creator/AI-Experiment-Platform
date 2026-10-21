@@ -86,12 +86,14 @@ def lock_current_actor(db, user):
 
     Ordinary GETs keep their unlocked query path. Callers commit/rollback before
     copying files, contacting providers or running Docker, then call this again
-    before committing completion metadata. The policy row is acquired first so
-    account, roster and teaching mutations have one transaction order.
+    before committing completion metadata. The actor row is the authority fence:
+    account mutations update that row before committing, so waiting on it and
+    rechecking status/role/session/credential versions is sufficient. The global
+    policy row must not be taken here; it serialized every teaching write.
     """
     from app.errors import api_error
     from app.models import User
-    from app.services.account_service import ensure_full_account, lock_policy
+    from app.services.account_service import ensure_full_account
 
     expected = dict(db.info.get('teaching_actor') or {
         'id': user.id, 'role': user.role, 'status': user.status,
@@ -100,7 +102,6 @@ def lock_current_actor(db, user):
     })
     if expected['id'] != user.id:
         raise api_error(403, 'FORBIDDEN', '账号身份与当前请求不一致')
-    lock_policy(db)
     current = db.scalar(select(User).where(User.id == expected['id'])
                         .with_for_update().execution_options(populate_existing=True))
     if (not current or current.status != 'active'
