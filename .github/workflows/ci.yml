@@ -74,6 +74,7 @@ jobs:
       DAI_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_SECRET_KEY: ci-test-key
       DAI_TEST_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_test_account_review
+      DAI_TEST_ADMIN_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_test_admin_review
       DAI_TEST_JUDGE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_judge_claim_verify
       DAI_TEST_GRADEBOOK_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_gradebook_verify
       DAI_TEST_SCOPE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_scope_verify
@@ -99,11 +100,13 @@ jobs:
         run: |
           mysql -h 127.0.0.1 -u root -ptest_root <<'SQL'
           CREATE DATABASE dai_test_account_review;
+          CREATE DATABASE dai_test_admin_review;
           CREATE DATABASE dai_judge_claim_verify;
           CREATE DATABASE dai_school_gradebook_verify;
           CREATE DATABASE dai_school_scope_verify;
           CREATE DATABASE dai_school_readonly_verify;
           GRANT ALL ON dai_test_account_review.* TO 'dai'@'%';
+          GRANT ALL ON dai_test_admin_review.* TO 'dai'@'%';
           GRANT ALL ON dai_judge_claim_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_school_gradebook_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_school_scope_verify.* TO 'dai'@'%';
@@ -118,6 +121,7 @@ jobs:
         run: |
           python -m pytest -q --junitxml=mysql-concurrency-junit.xml \
             tests/automated/test_account_mysql_concurrency.py \
+            tests/automated/test_administrative_mysql_concurrency.py \
             tests/automated/test_judge_claim_mysql.py \
             tests/automated/test_gradebook_mysql_concurrency.py \
             tests/automated/test_school_write_scope_mysql.py \
@@ -131,7 +135,7 @@ jobs:
       - name: 模型/迁移收敛检查（TASK-010：ORM 与实库零漂移）
         run: alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py
+        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py
 
   backend-test-native-http:
     name: 后端原生 HTTP 集成（真实 Uvicorn 子进程）

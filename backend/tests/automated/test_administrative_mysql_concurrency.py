@@ -1,7 +1,8 @@
 """Real MySQL race: one student cannot acquire two active administrative classes.
 
-Opt in only with ``DAI_TEST_MYSQL_URL`` naming an EMPTY disposable database
-whose name starts with ``dai_test_admin_``. Never uses the application URL.
+Opt in only with ``DAI_TEST_ADMIN_MYSQL_URL`` naming an EMPTY disposable
+database whose name starts with ``dai_test_admin_``. Never uses the application
+or the shared account-review database.
 """
 from concurrent.futures import ThreadPoolExecutor
 import os
@@ -21,9 +22,9 @@ from conftest import create_user
 
 @pytest.fixture()
 def db_session_factory():
-    raw = os.environ.get('DAI_TEST_MYSQL_URL')
+    raw = os.environ.get('DAI_TEST_ADMIN_MYSQL_URL')
     if not raw:
-        pytest.skip('Requires DAI_TEST_MYSQL_URL pointing to a dedicated empty dai_test_admin_* MySQL database')
+        pytest.skip('Requires DAI_TEST_ADMIN_MYSQL_URL pointing to a dedicated empty dai_test_admin_* MySQL database')
     url = make_url(raw)
     if url.get_backend_name() != 'mysql' or not (url.database or '').startswith('dai_test_admin_'):
         pytest.fail('Refusing MySQL tests outside a dedicated dai_test_admin_* database')
