@@ -494,6 +494,7 @@ def test_p1_6_production_cors_rejects_localhost():
             secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://safe:pass@localhost/db",
             cors_origins="https://real.example.com,http://localhost",
+            trusted_proxy_cidrs="172.16.0.0/12",
         )
 
 
@@ -506,6 +507,7 @@ def test_p1_6_production_cors_accepts_real_domains():
         secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
         database_url="mysql+pymysql://safe:pass@localhost/db",
         cors_origins="https://myapp.example.com",
+        trusted_proxy_cidrs="172.16.0.0/12",
         # Phase 6：生产校验要求环境基础镜像带 digest
         env_base_image="python:3.12-slim@sha256:" + "0" * 64,
         judge_image="dai-judge-python@sha256:" + "a" * 64,
@@ -525,6 +527,7 @@ def test_p1_6_production_cors_rejects_empty():
             secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://safe:pass@localhost/db",
             cors_origins="",
+            trusted_proxy_cidrs="172.16.0.0/12",
         )
 
 
@@ -540,6 +543,7 @@ def test_production_requires_docker_host_judge_work_dir():
             database_url="mysql+pymysql://dai:password@mysql/dai_platform",
             redis_url="redis://redis:6379/0",
             cors_origins="https://myapp.example.com",
+            trusted_proxy_cidrs="172.16.0.0/12",
             judge_work_dir="/judge-work",
             judge_host_work_dir="",
         )

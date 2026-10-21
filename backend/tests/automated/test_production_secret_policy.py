@@ -15,6 +15,7 @@ def production_settings(**overrides):
         env_base_image="python:3.12-slim@sha256:" + "a" * 64,
         judge_image="dai-judge-python@sha256:" + "b" * 64,
         kernel_image="dai-kernel-python@sha256:" + "c" * 64,
+        trusted_proxy_cidrs="172.16.0.0/12",
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)

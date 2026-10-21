@@ -1,6 +1,7 @@
 import re
 import os
 from functools import lru_cache
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from typing import Literal
 
@@ -19,6 +20,10 @@ _WEAK_SECRET_MARKERS = (
     "change-me", "changeme", "replace-me", "replace-with", "example",
     "your-secret", "placeholder", "default-secret", "dev-only",
 )
+
+# ASGI test clients use a hostname peer; development may keep literal host
+# tokens. Production must use real IP/CIDR values only.
+_TRUSTED_PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253})$")
 
 
 class Settings(BaseSettings):
@@ -248,6 +253,46 @@ class Settings(BaseSettings):
 
         if errors:
             raise ValueError("生产环境配置校验失败:\n  - " + "\n  - ".join(errors))
+        return self
+
+    @model_validator(mode="after")
+    def _validate_trusted_proxies(self):
+        """代理白名单必须是可解析的 IP/CIDR，且生产环境不能留空。"""
+        entries = [
+            item.strip()
+            for item in self.trusted_proxy_cidrs.split(",")
+            if item.strip()
+        ]
+        errors = []
+        for entry in entries:
+            try:
+                address = ip_address(entry)
+            except ValueError:
+                try:
+                    network = ip_network(entry, strict=False)
+                except ValueError:
+                    # 开发/测试允许 ASGI TestClient 的字面 host peer。
+                    if (
+                        self.environment != "production"
+                        and _TRUSTED_PROXY_HOST_RE.fullmatch(entry)
+                    ):
+                        continue
+                    errors.append(f"DAI_TRUSTED_PROXY_CIDRS 包含非法 IP/CIDR: {entry}")
+                    continue
+            else:
+                network = ip_network(
+                    f"{address}/{address.max_prefixlen}", strict=False
+                )
+            if network.prefixlen == 0:
+                errors.append(
+                    "DAI_TRUSTED_PROXY_CIDRS 禁止信任全部地址（0.0.0.0/0 或 ::/0）"
+                )
+        if self.environment == "production" and not entries:
+            errors.append(
+                "DAI_TRUSTED_PROXY_CIDRS 未设置，生产环境必须配置可信代理 CIDR"
+            )
+        if errors:
+            raise ValueError("代理信任配置校验失败:\n  - " + "\n  - ".join(errors))
         return self
 
     @property

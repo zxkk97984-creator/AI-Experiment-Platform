@@ -431,10 +431,11 @@ Windows PowerShell 用户将上述命令中的 `.venv/bin/python` 替换为 `.ve
 
 登录限流默认 fail-closed：API 只有在 `DAI_TRUSTED_PROXY_CIDRS` 显式包含直接反向代理
 peer（以及 X-Forwarded-For 中除最左客户端地址外的可信中间跳）时才解析 XFF；未配置时使用
-直连 peer。生产 Compose 中直连 peer 是 Nginx 容器，留空会让全部浏览器共享该容器的
-IP 限流桶（默认 15 分钟 30 次尝试），因此留空只适合首次配置检查，**正式多人使用前必须填写**。
-边界代理必须先清洗客户端提交的 XFF，再按真实代理链追加地址，不能把任意客户端可控的
-header 直接转发给 API。
+直连 peer。生产启动校验要求该值非空、可解析为 IP/CIDR，并拒绝 `0.0.0.0/0` 与 `::/0`。
+生产 Compose 中直连 peer 是 Nginx 容器，默认值 `172.16.0.0/12` 覆盖 Docker bridge 网段；
+自定义网络 subnet 时必须改成实际子网，否则要么启动失败，要么退化为共享 IP 限流桶。
+仓库内 Nginx 用 `$remote_addr` **覆盖**客户端提交的 XFF，不做追加；外层 TLS 代理拓扑
+必须通过 `real_ip` 模块还原真实客户端，详见 `docs/security/tls-topology.md`。
 
 ## Docker Compose 生产部署
 

@@ -120,6 +120,7 @@ def test_production_rejects_mutable_legacy_judge_and_kernel_image_tags():
             database_url="mysql+pymysql://dai:unique-password@mysql/dai_platform",
             secret_key="production-test-secret-key-1234",
             cors_origins="https://school.example",
+            trusted_proxy_cidrs="172.16.0.0/12",
             judge_work_dir="/app/judge-work",
             judge_host_work_dir="/srv/dai/judge-work",
             env_base_image="python:3.12-slim@sha256:" + "a" * 64,

@@ -22,6 +22,18 @@
 | `X-Frame-Options: SAMEORIGIN` | 内层 nginx | ✅ 已实施 |
 | `Content-Security-Policy-Report-Only`（基线见 §2） | 内层 nginx | ✅ 已实施（仅报告，不阻断） |
 | `Strict-Transport-Security` | **仅真实 HTTPS 终止层** | ⛔ 内层禁止（回归脚本断言其不存在）；待 §3 确认后由部署方在边界配置 |
+| `X-Forwarded-For` / `X-Real-IP` | 内层 nginx（覆盖为 `$remote_addr`） | ✅ 已实施；拒绝客户端提交的伪造 XFF |
+
+### 1.1 客户端 IP 与代理链
+
+内层 nginx 对所有 API location 使用 `proxy_set_header X-Forwarded-For $remote_addr`，
+**覆盖**而不是追加客户端提交的 XFF。API 只在直接 peer 命中 `DAI_TRUSTED_PROXY_CIDRS`
+时解析该头；生产启动校验要求白名单非空、可解析为 IP/CIDR，并拒绝 `0.0.0.0/0`、`::/0`。
+
+当部署拓扑存在外层 TLS 终止代理（§3）时，`$remote_addr` 会变成外层代理地址。
+此时必须在内层 nginx 的 `http` 块配置 `real_ip`（`set_real_ip_from` 外层代理 CIDR +
+`real_ip_header X-Forwarded-For` 或 `X-Real-IP`），并同步把外层代理 CIDR 加入
+`DAI_TRUSTED_PROXY_CIDRS`；否则登录限流会将全体用户归并到外层代理的单一 IP 桶。
 
 ## 2. CSP 收紧路径
 

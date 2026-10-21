@@ -178,6 +178,7 @@ def test_v2_production_requires_digest_for_every_python_base_image():
             secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://safe:pass@localhost/db",
             cors_origins="https://myapp.example.com",
+            trusted_proxy_cidrs="172.16.0.0/12",
             environment_editor_v2_enabled=True,
             env_base_image="python:3.12-slim@sha256:" + "0" * 64,
             env_python_base_images={

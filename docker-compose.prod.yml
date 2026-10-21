@@ -144,8 +144,9 @@ services:
       DAI_JUDGE_IMAGE: ${DAI_JUDGE_IMAGE:?DAI_JUDGE_IMAGE 必须是已 smoke 的 digest 镜像引用}
       DAI_KERNEL_IMAGE: ${DAI_KERNEL_IMAGE:?DAI_KERNEL_IMAGE 必须是已 smoke 的 digest 镜像引用}
       # 登录限流：仅信任显式配置的直接代理 peer 与已清洗的代理链。
-      # 留空时 fail-closed 使用直连 peer；生产需按真实网络填写 CIDR。
-      DAI_TRUSTED_PROXY_CIDRS: ${DAI_TRUSTED_PROXY_CIDRS:-}
+      # 默认覆盖 Docker bridge 网段；生产校验拒绝留空和 0.0.0.0/0。
+      # 自定义网络 subnet 时必须通过 .env 覆盖为实际子网。
+      DAI_TRUSTED_PROXY_CIDRS: ${DAI_TRUSTED_PROXY_CIDRS:-172.16.0.0/12}
       # 环境档位基础镜像——生产校验强制带 @sha256: digest（config.py 拒绝可变标签）
       DAI_ENV_BASE_IMAGE: "${DAI_ENV_BASE_IMAGE:?DAI_ENV_BASE_IMAGE 必须是带 @sha256: digest 的 python:3.12-slim 引用}"
       DAI_ENVIRONMENT_EDITOR_V2_ENABLED: ${DAI_ENVIRONMENT_EDITOR_V2_ENABLED:-false}
