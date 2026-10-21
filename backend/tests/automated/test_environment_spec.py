@@ -175,7 +175,7 @@ def test_v2_production_requires_digest_for_every_python_base_image():
         Settings(
             _env_file=None,
             environment="production",
-            secret_key="a-very-secure-key-32chars!",
+            secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://safe:pass@localhost/db",
             cors_origins="https://myapp.example.com",
             environment_editor_v2_enabled=True,

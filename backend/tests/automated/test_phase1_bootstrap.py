@@ -135,7 +135,7 @@ def _bootstrap_env(db_path: Path, *, environment: str = "development") -> dict[s
             "DAI_DATABASE_URL": f"sqlite:///{db_path}",
             "DAI_ENVIRONMENT": environment,
             "DAI_MIGRATION_MODE": "production" if environment == "production" else "disposable",
-            "DAI_SECRET_KEY": "phase1-bootstrap-test-secret",
+            "DAI_SECRET_KEY": "phase1-bootstrap-test-secret-0123456789",
             "PYTHONPATH": str(BACKEND_ROOT),
         }
     )

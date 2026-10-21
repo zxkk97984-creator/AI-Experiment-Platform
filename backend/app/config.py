@@ -13,6 +13,13 @@ _REGISTRY_REPOSITORY_RE = re.compile(
     r"(?:/[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?)*$"
 )
 
+# Known documentation/CI placeholders. Production must never accept these even
+# when they happen to be long enough to pass a length-only check.
+_WEAK_SECRET_MARKERS = (
+    "change-me", "changeme", "replace-me", "replace-with", "example",
+    "your-secret", "placeholder", "default-secret", "dev-only",
+)
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -43,7 +50,8 @@ class Settings(BaseSettings):
     log_backup_count: int = 10
     database_url: str = "mysql+pymysql://dai:dai_password@localhost:3306/dai_platform"
     redis_url: str = "redis://localhost:6379/0"
-    secret_key: str = Field(default="change-me-in-production", min_length=1)
+    # repr=False keeps the signing key out of Settings dumps and crash reports.
+    secret_key: str = Field(default="change-me-in-production", min_length=1, repr=False)
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
@@ -157,11 +165,17 @@ class Settings(BaseSettings):
             return self
 
         errors = []
-        # 密钥校验
-        if not self.secret_key or self.secret_key == "change-me-in-production":
-            errors.append("DAI_SECRET_KEY 未设置或使用了默认值，生产环境必须设置唯一密钥")
-        elif len(self.secret_key) < 16:
-            errors.append("DAI_SECRET_KEY 长度不足（至少 16 字符）")
+        # 密钥校验：拒绝文档占位值，并要求足够长度与字符多样性。
+        lowered_secret = self.secret_key.strip().casefold()
+        if (not lowered_secret
+                or any(marker in lowered_secret for marker in _WEAK_SECRET_MARKERS)):
+            errors.append(
+                "DAI_SECRET_KEY 未设置或使用了占位值，生产环境必须设置唯一随机密钥"
+            )
+        elif len(self.secret_key) < 32:
+            errors.append("DAI_SECRET_KEY 长度不足（至少 32 字符，建议 openssl rand -hex 32）")
+        elif len(set(self.secret_key)) < 8:
+            errors.append("DAI_SECRET_KEY 字符多样性不足，疑似弱密钥")
 
         # 数据库密码校验
         if "dai_password" in self.database_url or "change_me" in self.database_url:

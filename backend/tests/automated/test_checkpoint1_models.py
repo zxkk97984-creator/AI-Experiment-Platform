@@ -491,7 +491,7 @@ def test_p1_6_production_cors_rejects_localhost():
     with _pytest.raises(ValueError, match="本地开发地址"):
         Settings(
             environment="production",
-            secret_key="a-very-secure-key-32chars!",
+            secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://safe:pass@localhost/db",
             cors_origins="https://real.example.com,http://localhost",
         )
@@ -503,7 +503,7 @@ def test_p1_6_production_cors_accepts_real_domains():
 
     s = Settings(
         environment="production",
-        secret_key="a-very-secure-key-32chars!",
+        secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
         database_url="mysql+pymysql://safe:pass@localhost/db",
         cors_origins="https://myapp.example.com",
         # Phase 6：生产校验要求环境基础镜像带 digest
@@ -522,7 +522,7 @@ def test_p1_6_production_cors_rejects_empty():
     with _pytest.raises(ValueError, match="未设置"):
         Settings(
             environment="production",
-            secret_key="a-very-secure-key-32chars!",
+            secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://safe:pass@localhost/db",
             cors_origins="",
         )
@@ -536,7 +536,7 @@ def test_production_requires_docker_host_judge_work_dir():
     with _pytest.raises(ValueError, match="DAI_JUDGE_HOST_WORK_DIR"):
         Settings(
             environment="production",
-            secret_key="production-secret",
+            secret_key="a-very-secure-key-32chars!-ok-0123456789abcd",
             database_url="mysql+pymysql://dai:password@mysql/dai_platform",
             redis_url="redis://redis:6379/0",
             cors_origins="https://myapp.example.com",
