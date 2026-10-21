@@ -194,3 +194,56 @@ class TestSubmitExamIdempotent:
 
             returned = submit_exam(exam, student, db, expected_write_generation=1)
             assert returned.status == "review_required", "review_required 应幂等返回，不自动重试"
+
+
+class TestBoundedScan:
+    """扫描按 id 键集分页：单轮有界、truncated 标记、下一轮继续"""
+
+    def test_scan_batches_and_continues_next_round(self, monkeypatch, db_session_factory):
+        from app.models import Course, Exam, User
+        from app.services import exam_service
+
+        monkeypatch.setattr(exam_service, "EXPIRY_SCAN_BATCH", 2)
+        monkeypatch.setattr(exam_service, "EXPIRY_SCAN_MAX_BATCHES", 2)
+
+        now = datetime.now(timezone.utc)
+        with db_session_factory() as db:
+            teacher = User(username="bounded_t", real_name="BT", role="teacher",
+                           status="active", password_hash="x")
+            db.add(teacher); db.flush()
+            course = Course(title="Bounded", status="published", teacher_id=teacher.id)
+            db.add(course); db.flush()
+            exam = Exam(course_id=course.id, title="Bounded", status="published",
+                        duration_minutes=60)
+            db.add(exam); db.flush()
+            question = ExamQuestion(
+                exam_id=exam.id, question_type="single_choice", prompt="Q",
+                correct_answer={"correct": ["A"]}, options={"A": "x", "B": "y"},
+                points=10, grading_mode="legacy")
+            db.add(question); db.flush()
+            for index in range(5):
+                student = User(username=f"bounded_s{index}", real_name="BS", role="student",
+                               status="active", password_hash="x")
+                db.add(student); db.flush()
+                db.add(ExamSubmission(
+                    exam_id=exam.id, student_id=student.id, status="started",
+                    started_at=now, expires_at=now - timedelta(minutes=5),
+                    grading_version_map={
+                        str(question.id): {"version_id": None, "points": 10.0}}))
+            db.commit()
+
+        with db_session_factory() as db:
+            first = scan_expired_exams(db, now)
+            assert first["expired_claimed"] == 4, f"单轮应只认领 2 批: {first}"
+            assert first["truncated"] is True, f"仍有剩余应标记 truncated: {first}"
+            remaining = db.query(ExamSubmission).filter(
+                ExamSubmission.status == "started").count()
+            assert remaining == 1
+
+        with db_session_factory() as db:
+            second = scan_expired_exams(db, datetime.now(timezone.utc))
+            assert second["expired_claimed"] == 1, f"下一轮应继续认领: {second}"
+            assert second["truncated"] is False
+            assert db.query(ExamSubmission).filter(
+                ExamSubmission.status == "started").count() == 0
+

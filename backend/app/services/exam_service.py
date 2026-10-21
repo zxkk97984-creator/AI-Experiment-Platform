@@ -1242,53 +1242,75 @@ def build_proctor_overview(exam: Exam, db: Session, *, limit: int = 200,
     }
 
 
+EXPIRY_SCAN_BATCH = 200
+EXPIRY_SCAN_MAX_BATCHES = 10
+
+
 def scan_expired_exams(db, now) -> dict:
     """扫描：过期自动交卷 + submitted 崩溃恢复 + grading finalize（多实例 CAS 安全）。
 
     职责边界：只做 exam expiry/finalization 扫描，不做 judge recovery
     （judge/AI stale recovery 由 Judge Worker 在 grading-recovery 租约下执行）。
 
+    有界性：三段扫描都按 id 键集分页，每段最多 ``EXPIRY_SCAN_MAX_BATCHES`` 批、
+    每批 ``EXPIRY_SCAN_BATCH`` 行，避免一次性把全部提交载入内存；超出上限时
+    ``truncated=True``，下一轮扫描从更小的 id 继续补齐。每批之间结束事务，
+    不把读快照或行锁带过批次边界。
+
     返回真实转换计数（不含候选数）：
     {"expired_claimed": N, "auto_submitted": N, "submitted_resumed": N,
-     "graded": N, "review_required": N, "waiting": N, "noop": N}
+     "graded": N, "review_required": N, "waiting": N, "noop": N, "truncated": bool}
     """
     from datetime import timedelta as _td
     from app.services.time_utils import as_utc
     from app.services.exam_grading import finalize_if_ready
 
     metrics = {"expired_claimed": 0, "auto_submitted": 0, "submitted_resumed": 0,
-               "graded": 0, "review_required": 0, "waiting": 0, "noop": 0}
+               "graded": 0, "review_required": 0, "waiting": 0, "noop": 0,
+               "truncated": False}
+
+    def _finish_read_txn():
+        if db.in_transaction():
+            db.rollback()
 
     # 1. 过期认领：started + 已过期 → 条件 UPDATE 转 submitted（带过期阈值，双实例只一个成功）
-    expired = db.scalars(select(ExamSubmission).where(
-        ExamSubmission.status == "started",
-        ExamSubmission.expires_at <= now)).all()
     claimed_ids = set()
-    for sub in expired:
-        result = db.execute(
-            update(ExamSubmission).execution_options(synchronize_session=False)
-            .where(
-                ExamSubmission.id == sub.id,
-                ExamSubmission.status == "started",
-                ExamSubmission.expires_at <= now,
+    expired_last_id = 0
+    more_expired = False
+    for _batch_index in range(EXPIRY_SCAN_MAX_BATCHES):
+        expired_ids = db.scalars(select(ExamSubmission.id).where(
+            ExamSubmission.status == "started",
+            ExamSubmission.expires_at <= now,
+            ExamSubmission.id > expired_last_id,
+        ).order_by(ExamSubmission.id).limit(EXPIRY_SCAN_BATCH)).all()
+        if not expired_ids:
+            break
+        for sub_id in expired_ids:
+            result = db.execute(
+                update(ExamSubmission).execution_options(synchronize_session=False)
+                .where(
+                    ExamSubmission.id == sub_id,
+                    ExamSubmission.status == "started",
+                    ExamSubmission.expires_at <= now,
+                )
+                .values(status="submitted", submitted_at=now, submission_reason="time_expired")
             )
-            .values(status="submitted", submitted_at=now, submission_reason="time_expired")
-        )
-        if result.rowcount == 0:
-            db.rollback()
-            continue  # 已被并发实例认领
-        db.commit()
-        metrics["expired_claimed"] += 1
-        claimed_ids.add(sub.id)
+            if result.rowcount == 0:
+                db.rollback()
+                continue  # 已被并发实例认领
+            db.commit()
+            metrics["expired_claimed"] += 1
+            claimed_ids.add(sub_id)
+        expired_last_id = expired_ids[-1]
+        if len(expired_ids) < EXPIRY_SCAN_BATCH:
+            break
+    else:
+        more_expired = True
 
     # 2. submitted 处理：本轮认领的 + 崩溃恢复（submitted_at 超时）→ 评分准备 + CAS grading
     resumed_deadline = now - _td(minutes=5)
-    submitted_rows = db.scalars(select(ExamSubmission).where(
-        ExamSubmission.status == "submitted")).all()
-    for sub in submitted_rows:
-        is_new = sub.id in claimed_ids
-        if not is_new and (sub.submitted_at is None or as_utc(sub.submitted_at) >= resumed_deadline):
-            continue  # 非本轮认领且未超时：仍在处理中，不打扰
+
+    def _resume_submitted(sub, *, is_new: bool):
         code_answers = _prepare_answers(sub, db)
         result = db.execute(
             update(ExamSubmission).execution_options(synchronize_session=False)
@@ -1297,22 +1319,66 @@ def scan_expired_exams(db, now) -> dict:
         )
         if result.rowcount == 0:
             db.rollback()
-            continue  # 已被并发实例处理
+            return  # 已被并发实例处理
         db.commit()
         metrics["auto_submitted" if is_new else "submitted_resumed"] += 1
         _enqueue_and_finalize(sub.id, code_answers, db, metrics)
+        _finish_read_txn()
+
+    if claimed_ids:
+        claimed_rows = db.scalars(select(ExamSubmission).where(
+            ExamSubmission.id.in_(claimed_ids),
+            ExamSubmission.status == "submitted",
+        ).order_by(ExamSubmission.id)).all()
+        for sub in claimed_rows:
+            _resume_submitted(sub, is_new=True)
+
+    resumed_last_id = 0
+    more_resumed = False
+    for _batch_index in range(EXPIRY_SCAN_MAX_BATCHES):
+        # 只查已超时的 submitted；仍在处理中的行不占用扫描窗口
+        resumed_rows = db.scalars(select(ExamSubmission).where(
+            ExamSubmission.status == "submitted",
+            ExamSubmission.submitted_at < resumed_deadline,
+            ExamSubmission.id > resumed_last_id,
+        ).order_by(ExamSubmission.id).limit(EXPIRY_SCAN_BATCH)).all()
+        if not resumed_rows:
+            break
+        for sub in resumed_rows:
+            _resume_submitted(sub, is_new=False)
+        resumed_last_id = resumed_rows[-1].id
+        if len(resumed_rows) < EXPIRY_SCAN_BATCH:
+            break
+    else:
+        more_resumed = True
 
     # 3. grading 超时 → 结构化汇总（真实转换计数，waiting 只 debug/限频）
     stuck_deadline = now - _td(minutes=5)
-    stuck = db.scalars(select(ExamSubmission).where(
-        ExamSubmission.status == "grading",
-        ExamSubmission.submitted_at < stuck_deadline,
-    )).all()
-    for sub in stuck:
-        r = finalize_if_ready(sub.id, db)
-        metrics[r.outcome.value] += 1
+    stuck_last_id = 0
+    more_stuck = False
+    for _batch_index in range(EXPIRY_SCAN_MAX_BATCHES):
+        stuck_ids = db.scalars(select(ExamSubmission.id).where(
+            ExamSubmission.status == "grading",
+            ExamSubmission.submitted_at < stuck_deadline,
+            ExamSubmission.id > stuck_last_id,
+        ).order_by(ExamSubmission.id).limit(EXPIRY_SCAN_BATCH)).all()
+        if not stuck_ids:
+            break
+        for sub_id in stuck_ids:
+            r = finalize_if_ready(sub_id, db)
+            metrics[r.outcome.value] += 1
+            _finish_read_txn()
+        stuck_last_id = stuck_ids[-1]
+        if len(stuck_ids) < EXPIRY_SCAN_BATCH:
+            break
+    else:
+        more_stuck = True
+
+    if more_expired or more_resumed or more_stuck:
+        metrics["truncated"] = True
 
     return metrics
+
 def create_question(db, exam_id, payload, user):
     exam = db.get(Exam, exam_id)
     if not exam:
