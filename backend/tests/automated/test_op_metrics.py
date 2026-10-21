@@ -10,9 +10,10 @@ make_submission / make_rubric 建真实父行。
 """
 import json
 import logging
+from datetime import datetime, timedelta, timezone
 
 import pytest
-from conftest import auth_header, create_user, login
+from conftest import auth_header, create_user, login, make_code_grade
 
 from app.services import op_metrics
 
@@ -129,6 +130,38 @@ def test_metrics_reports_assignment_exam_and_ai_queue_depths_separately(
     assert metrics["judge_queue_depth"] == 1
     assert metrics["exam_queue_depth"] == 2
     assert metrics["ai_queue_depth"] == 3
+
+
+def test_oldest_queue_age_normalizes_naive_and_aware():
+    """MySQL DATETIME 返回 naive；不能因时区相减抛 TypeError 而静默丢指标。"""
+    from app.main import _oldest_age_seconds
+
+    now = datetime.now(timezone.utc)
+    aware = now - timedelta(seconds=90)
+    naive = aware.replace(tzinfo=None)
+    expected = int((now - aware).total_seconds())
+    assert _oldest_age_seconds(aware, now) == expected
+    assert _oldest_age_seconds(naive, now) == expected
+    assert _oldest_age_seconds(None, now) is None
+
+
+def test_metrics_reports_oldest_queue_age_from_naive_datetime(
+    client, db_session_factory, redis_client
+):
+    """真实 SQLite 路径：queued_at 读回为 naive，指标仍应正常计算而非 db_error。"""
+    # MySQL DATETIME 存的是 naive UTC；用 naive UTC 模拟读回值
+    make_code_grade(db_session_factory, status="queued",
+                    queued_at=datetime.now(timezone.utc).replace(tzinfo=None)
+                    - timedelta(seconds=120))
+    create_user(db_session_factory, "ops-age-admin", "admin")
+    token, _ = login(client, "ops-age-admin")
+
+    response = client.get(f"{API}/metrics", headers=auth_header(token))
+
+    assert response.status_code == 200, response.text
+    metrics = response.json()["metrics"]
+    assert "db_error" not in metrics, metrics
+    assert 110 <= metrics["judge_queue_oldest_age_seconds"] <= 180, metrics
 
 
 # ── 中间件：状态类别计数 + 低基数路径 ──

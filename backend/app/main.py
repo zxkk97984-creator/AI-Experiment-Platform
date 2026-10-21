@@ -20,8 +20,17 @@ from app.database import SessionLocal
 from app.dependencies import get_db, get_redis_client, require_roles
 from app.services.exam_service import scan_expired_exams
 from app.services.op_metrics import http_metrics_recorder
+from app.services.time_utils import as_utc
 
 logger = logging.getLogger("dai.main")
+
+
+def _oldest_age_seconds(oldest, now):
+    """MySQL DATETIME 返回 naive，统一按 UTC 归一化后再计算排队年龄。"""
+    oldest = as_utc(oldest)
+    if oldest is None:
+        return None
+    return max(0, int((now - oldest).total_seconds()))
 
 # TASK-029：HTTP 状态类别/延迟指标记录器（Redis 故障时内部 no-op，不阻断请求）
 _http_metrics = http_metrics_recorder()
@@ -387,10 +396,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # 判题队列：DB 事实源（最老 queued 年龄）+ Redis 实际深度
             oldest = db.query(func.min(CodeGrade.queued_at)).filter(
                 CodeGrade.status == "queued").scalar()
-            if oldest is not None:
-                stats["judge_queue_oldest_age_seconds"] = int(
-                    (datetime.now(timezone.utc) - oldest).total_seconds()
-                )
+            age = _oldest_age_seconds(oldest, datetime.now(timezone.utc))
+            if age is not None:
+                stats["judge_queue_oldest_age_seconds"] = age
         except Exception as e:
             stats["db_error"] = str(e)[:100]
             return {"metrics": stats}
