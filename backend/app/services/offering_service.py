@@ -100,20 +100,23 @@ def require_offering(db, ident, user, write=False):
     if write:
         from app.services.teaching_query_policy import lock_current_actor
         user = lock_current_actor(db, user)
+        # 学生之间只读校验用共享锁：多个学生可同时提交，管理员/教师的
+        # 课程、学期变更仍会被阻塞。X 锁会让他们在同一门课上串行。
+        share = user.role == 'student'
         offering = db.scalar(select(CourseOffering).where(CourseOffering.id == ident)
-                             .with_for_update().execution_options(populate_existing=True))
+                             .with_for_update(read=share).execution_options(populate_existing=True))
     else:
         offering = db.get(CourseOffering, ident)
     if not offering:
         raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
     term = course = None
     if write:
-        # FOR UPDATE is an InnoDB current read, even when authentication or a
-        # previous page preview has already established a RR snapshot.
+        # FOR UPDATE/FOR SHARE is an InnoDB current read, even when authentication
+        # or a previous page preview has already established a RR snapshot.
         term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
-                         .with_for_update().execution_options(populate_existing=True))
+                         .with_for_update(read=share).execution_options(populate_existing=True))
         course = db.scalar(select(Course).where(Course.id == offering.course_id)
-                           .with_for_update().execution_options(populate_existing=True))
+                           .with_for_update(read=share).execution_options(populate_existing=True))
     allowed = user.role == 'admin'
     if user.role == 'teacher':
         allowed = offering.teacher_id == user.id and offering.status in ('active', 'archived')
@@ -290,7 +293,9 @@ def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False)
     query = select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id,
         OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == ident)
     if lock or write:
-        query = query.with_for_update().execution_options(populate_existing=True)
+        # 学生提交共享同一行的只读校验锁，避免同班学生互相串行；
+        # 教师/管理员的发布与切换仍取排他锁。
+        query = query.with_for_update(read=user.role == 'student').execution_options(populate_existing=True)
     row = db.scalar(query)
     if not row or row.status != 'published':
         raise api_error(403, 'EXPERIMENT_NOT_RELEASED', '该实验尚未向本班发布')

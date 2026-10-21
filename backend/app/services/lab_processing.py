@@ -261,8 +261,6 @@ def _program_time(result):
 
 
 def _commit_completion(db, run, status, result=None, **kwargs):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
     if run.submission_id:
         from app.services.lab_grading import lock_evaluation_records
         lock_evaluation_records(db, run)
@@ -309,8 +307,6 @@ def _process_owned(session_factory, run_id, token, settings, guard):
             trained = _training(session_factory, run, config, cells, work, settings, guard, on_log, gpu)
             guard.assert_owned()
             with session_factory() as db:
-                from app.services.account_service import lock_policy
-                lock_policy(db)
                 artifact = _archive_training(db, run, cells, trained.output_dir, settings,
                     require_predict=task_type != "notebook")
                 result = {"artifact_id": artifact.id, "curves": read_curves(trained.output_dir),
@@ -392,8 +388,6 @@ def _process_owned(session_factory, run_id, token, settings, guard):
                 cell_checks=cell_marks, program_seconds=program_seconds)
         guard.assert_owned()
         with session_factory() as db:
-            from app.services.account_service import lock_policy
-            lock_policy(db)
             result = {**grade, "score": grade["total"], "checks": checks,
                 "cell_checks": cell_marks, 'program_elapsed_seconds': program_seconds,
                 'efficiency_samples_seconds': samples, "elapsed_seconds": execution.elapsed_seconds}

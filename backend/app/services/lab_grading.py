@@ -271,9 +271,9 @@ def lock_lab_records(db, record_ids):
 
     UPDATE is a current write and also serializes SQLite, where FOR UPDATE is
     ignored. Multiple-record operations always acquire these locks in ID order.
+    The global policy row is intentionally not taken: it serialized every
+    student's lab write on a single row.
     """
-    from app.services.account_service import lock_policy
-    lock_policy(db)
     for record_id in sorted(set(record_ids)):
         db.execute(update(LabRecord).where(LabRecord.record_id == record_id)
                    .values(generation=LabRecord.generation + 1))

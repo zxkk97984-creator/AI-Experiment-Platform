@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.errors import api_error
 from app.models import (ExperimentModule, ExperimentRecord, ExperimentSubmission, LabArtifact,
@@ -58,8 +59,8 @@ def ensure_revision(record, expected):
 
 
 def enqueue_cell_check(db, record, cell_id, user, payload):
-    from app.services.lab_resources import lock_resources
-    lock_resources(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, user)
     assessment = assessments.record_assessment(db, record.id)
     if not assessment:
         raise api_error(409, 'LAB_CELL_CHECK_UNAVAILABLE', '此实验尚未配置单元格检查')
@@ -85,18 +86,28 @@ def enqueue_cell_check(db, record, cell_id, user, payload):
     if index is None:
         raise api_error(404, 'CELL_NOT_FOUND', '评分单元格不存在')
     snapshot.update(cells=cells if payload.all_cells else cells[:index + 1], cell_id=cell_id, check_all=payload.all_cells)
-    run = assessments.create_run(db, owner_id=user.id, kind='cell_check', assessment=assessment,
-        record=record, snapshot=snapshot, request_key=request_key)
-    run.active_student_id = user.id
-    db.flush()
-    return run
+    user_id = user.id
+    try:
+        run = assessments.create_run(db, owner_id=user_id, kind='cell_check', assessment=assessment,
+            record=record, snapshot=snapshot, request_key=request_key)
+        run.active_student_id = user_id
+        db.flush()
+        return run
+    except IntegrityError:
+        # SQLite 不执行 FOR UPDATE：唯一约束兜底后，幂等请求返回已有 run。
+        db.rollback()
+        existing = db.scalar(select(LabRun).where(LabRun.owner_id == user_id,
+            LabRun.request_key == request_key))
+        if existing:
+            return existing
+        if db.scalar(select(LabRun.id).where(LabRun.active_student_id == user_id)):
+            raise api_error(409, 'LAB_CHECK_ACTIVE', '已有后台训练或单元格检查，请等待完成') from None
+        raise
 
 
 def enqueue_training(db, record, user, payload, settings):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    from app.services.lab_resources import lock_resources
-    lock_resources(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, user)
     assessment = assessments.record_assessment(db, record.id)
     if not assessment:
         raise api_error(409, 'LAB_NOT_ENABLED', '此实验尚未启用训练功能')
@@ -113,8 +124,20 @@ def enqueue_training(db, record, user, payload, settings):
     if payload.device == 'gpu' and not settings.lab_gpu_enabled:
         raise api_error(422, 'LAB_GPU_UNAVAILABLE', '当前未启用 GPU 训练')
     snapshot = assessments.record_snapshot(db, record)
-    return assessments.create_run(db, owner_id=user.id, kind='train', assessment=assessment,
-        record=record, snapshot=snapshot, request_key=request_key, device=payload.device)
+    user_id = user.id
+    try:
+        return assessments.create_run(db, owner_id=user_id, kind='train', assessment=assessment,
+            record=record, snapshot=snapshot, request_key=request_key, device=payload.device)
+    except IntegrityError:
+        # SQLite 不执行 FOR UPDATE：唯一约束兜底后，幂等请求返回已有 run。
+        db.rollback()
+        existing = db.scalar(select(LabRun).where(LabRun.owner_id == user_id,
+            LabRun.request_key == request_key))
+        if existing:
+            return existing
+        if db.scalar(select(LabRun.id).where(LabRun.active_student_id == user_id)):
+            raise api_error(409, 'LAB_TRAINING_ACTIVE', '已有训练任务，请等待完成或先取消') from None
+        raise
 
 
 def require_artifact(db, ident, record, assessment, user):
@@ -130,14 +153,16 @@ def require_artifact(db, ident, record, assessment, user):
 
 
 def submit_lab(db, record, user, payload, settings):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, user)
     # An UPDATE locks SQLite as well as MySQL before quota and attempt allocation.
     db.execute(update(LabRecord).where(LabRecord.record_id == record.id)
                .values(generation=LabRecord.generation + 1))
+    # LabRecord 行已在上面以 UPDATE 串行化同一记录的并发提交；这里再对
+    # 可能不存在的提交行加 FOR UPDATE 会产生间隙锁，反而阻塞其他学生的记录。
     existing = db.scalar(select(ExperimentSubmission).where(
         ExperimentSubmission.record_id == record.id,
-        ExperimentSubmission.client_request_id == str(payload.client_request_id)).with_for_update())
+        ExperimentSubmission.client_request_id == str(payload.client_request_id)))
     if existing:
         return existing
     record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id).with_for_update().execution_options(populate_existing=True))
@@ -164,10 +189,12 @@ def submit_lab(db, record, user, payload, settings):
     if db.scalar(select(LabRun.id).where(LabRun.record_id == record.id,
         LabRun.kind == 'evaluate', LabRun.status.in_(['queued','running','recovering']))):
         raise api_error(409, 'LAB_EVALUATION_ACTIVE', '上一份提交正在评测，请等待完成后再提交')
+    # LabRecord 行锁已串行化同一记录的尝试分配；这里的计数不能再取
+    # FOR UPDATE——空结果会锁住索引间隙，跨记录阻塞其他学生。
     attempts = len(db.scalars(select(LabSubmission.submission_id)
         .join(ExperimentSubmission, ExperimentSubmission.id == LabSubmission.submission_id)
         .where(ExperimentSubmission.record_id == record.id, LabSubmission.quota_charged.is_(True))
-        .with_for_update()).all())
+        ).all())
     if attempts >= cfg['max_submissions']:
         raise api_error(409, 'LAB_ATTEMPTS_EXHAUSTED', '已达到正式提交次数上限')
     current_snapshot = assessments.record_snapshot(db, record)
@@ -187,7 +214,7 @@ def submit_lab(db, record, user, payload, settings):
     if prior:
         raise api_error(409, 'LAB_IDENTICAL_SUBMISSION', '相同成果已提交，可查看原结果或请求教师复核')
     attempt = (db.scalar(select(ExperimentSubmission.attempt_number).where(
-        ExperimentSubmission.record_id == record.id).order_by(ExperimentSubmission.attempt_number.desc()).limit(1).with_for_update()) or 0) + 1
+        ExperimentSubmission.record_id == record.id).order_by(ExperimentSubmission.attempt_number.desc()).limit(1)) or 0) + 1
     submission = ExperimentSubmission(record_id=record.id, attempt_number=attempt,
         client_request_id=str(payload.client_request_id),
         cells_snapshot={c['id']: c.get('source','') for c in snapshot.get('cells', []) if not c.get('source_hidden')},

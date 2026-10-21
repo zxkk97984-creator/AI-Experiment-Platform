@@ -446,8 +446,8 @@ def ensure_record_for_lesson(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student")),
 ):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, current_user)
     lesson = _check_lesson_access(lesson_id, current_user.id, db)
     offering = offering_scope.resolve_student_offering(db, lesson.chapter.course_id, current_user, offering_id)
     _, delivery = offering_scope.require_delivery(db, offering.id, "lesson", lesson_id, current_user)
@@ -497,8 +497,8 @@ def ensure_record_for_module(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student")),
 ):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, current_user)
     _check_module_access(module_id, db)
     candidates = list(db.scalars(select(OfferingExperiment.offering_id).where(OfferingExperiment.entry_kind == "module", OfferingExperiment.entry_id == module_id, OfferingExperiment.status == "published", OfferingExperiment.offering_id.in_(offering_scope.student_offering_ids(db, current_user.id)))))
     if offering_id is None and len(candidates) == 1:
@@ -1038,8 +1038,8 @@ def submit_record(
 
     幂等：同一 client_request_id 多次请求返回已有提交。
     """
-    from app.services.account_service import lock_policy
-    lock_policy(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, current_user)
     client_request_id = str(payload.client_request_id)  # UUID → str（兼容 SQLite）
 
     # 1. 加载 record 并验证所有权（幂等检查之前），防止越权
