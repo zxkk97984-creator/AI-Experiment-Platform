@@ -49,15 +49,15 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
     """原子化汇总父级考试提交。
 
     并发安全（SQLite/MySQL 通用）：状态转换一律用带旧状态守卫的条件 UPDATE，
-    rowcount=1 才算真实转换，0 则视为已被并发实例转换（NOOP）。
-    父行 FOR UPDATE 仅作为 MySQL 下的第一道防线（SQLite 忽略之，靠条件 UPDATE 兜底）。
+    rowcount=1 才算真实转换，0 则视为已被并发实例转换（NOOP）。这里刻意不加
+    父行 FOR UPDATE：等待类分支会提前返回，行锁会随调用方事务一直持有到外层
+    commit，阻塞其他评分完成；读快照无需加锁，写路径由条件 UPDATE 作为栅栏。
+    ``exam_id``/``student_id`` 为不可变字段，不依赖父行锁保护。
 
     返回 FinalizeResult，调用方按 outcome 统计真实状态转换。
     """
     submission = db.scalar(
-        select(ExamSubmission)
-        .where(ExamSubmission.id == submission_id)
-        .with_for_update()
+        select(ExamSubmission).where(ExamSubmission.id == submission_id)
     )
     if not submission:
         logger.warning("ExamSubmission %s 不存在", submission_id)

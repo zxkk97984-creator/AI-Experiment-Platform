@@ -79,6 +79,7 @@ jobs:
       DAI_TEST_GRADEBOOK_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_gradebook_verify
       DAI_TEST_SCOPE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_scope_verify
       DAI_TEST_READONLY_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_readonly_verify
+      DAI_TEST_EXAM_FINALIZE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_exam_finalize_verify
     steps:
       - uses: actions/checkout@v4
       - name: 安装 Python
@@ -105,12 +106,14 @@ jobs:
           CREATE DATABASE dai_school_gradebook_verify;
           CREATE DATABASE dai_school_scope_verify;
           CREATE DATABASE dai_school_readonly_verify;
+          CREATE DATABASE dai_exam_finalize_verify;
           GRANT ALL ON dai_test_account_review.* TO 'dai'@'%';
           GRANT ALL ON dai_test_admin_review.* TO 'dai'@'%';
           GRANT ALL ON dai_judge_claim_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_school_gradebook_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_school_scope_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_school_readonly_verify.* TO 'dai'@'%';
+          GRANT ALL ON dai_exam_finalize_verify.* TO 'dai'@'%';
           SQL
       # 说明：不单独 ping Redis——ubuntu-24.04 runner 没有 redis-cli（2026-08 两次
       # 因此 exit 127 挂掉）。redis 服务容器已配置 --health-cmd "redis-cli ping"，
@@ -125,7 +128,8 @@ jobs:
             tests/automated/test_judge_claim_mysql.py \
             tests/automated/test_gradebook_mysql_concurrency.py \
             tests/automated/test_school_write_scope_mysql.py \
-            tests/automated/test_teaching_readonly_mysql.py
+            tests/automated/test_teaching_readonly_mysql.py \
+            tests/automated/test_exam_finalize_mysql.py
           python ../scripts/check_runtime_junit.py mysql-concurrency-junit.xml
       - uses: actions/upload-artifact@v4
         if: always()
@@ -135,7 +139,7 @@ jobs:
       - name: 模型/迁移收敛检查（TASK-010：ORM 与实库零漂移）
         run: alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py
+        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py
 
   backend-test-native-http:
     name: 后端原生 HTTP 集成（真实 Uvicorn 子进程）

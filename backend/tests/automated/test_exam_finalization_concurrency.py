@@ -144,6 +144,34 @@ def test_finalize_waiting_when_active_codegrade_incomplete(db_session_factory):
         assert sub.status == "grading"
 
 
+def test_finalize_waiting_does_not_lock_parent_row(db_session_factory):
+    """WAITING 提前返回不执行 FOR UPDATE：行锁会随调用方事务一直持有到外层 commit。"""
+    from sqlalchemy import event
+
+    ctx = _setup_two_code_questions(db_session_factory)
+
+    with db_session_factory() as db:
+        ans = db.get(ExamAnswer, ctx["ans1_id"])
+        ans.grading_status = "pending"
+        db.commit()
+
+        statements: list[str] = []
+        engine = db.get_bind()
+
+        def _capture(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", _capture)
+        try:
+            r = finalize_if_ready(ctx["submission_id"], db)
+        finally:
+            event.remove(engine, "before_cursor_execute", _capture)
+
+    assert r.outcome == FinalizeOutcome.WAITING
+    assert any("exam_submissions" in s.lower() for s in statements), statements
+    assert not any("for update" in s.lower() for s in statements), statements
+
+
 # ═══════════════════════════════════════════════════════════════
 # 3. 系统错误 / 不完整终态 → 父级 review_required（公平性：不按 0 分结算）
 # ═══════════════════════════════════════════════════════════════
