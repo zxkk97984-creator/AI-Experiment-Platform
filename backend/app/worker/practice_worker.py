@@ -193,9 +193,14 @@ def _grade_claimed(db, submission: PracticeSubmission, settings: Settings,
 def _start_ai_phase(db, submission: PracticeSubmission, version: JudgeGradingVersion,
                     problem: PracticeProblem, base_values: dict, passed: int,
                     total: int) -> None:
-    """AI 模式：先把确定性分落库（保留认领），再建 CodeGrade 并入队 AI 队列。"""
+    """AI 模式：先把确定性分落库（保留认领），再复用/创建唯一 CodeGrade 并入队。
+
+    恢复扫描会把 running 超时的提交重置为 queued；重跑必须复用该提交已有的
+    CodeGrade——``code_grades.practice_submission_id`` 唯一约束会拒绝第二次插入。
+    """
     from app.models import CodeGrade
 
+    submission_id = submission.id
     f_score = float(base_values.get("functional_score") or 0.0)
     r_score = float(base_values.get("robustness_score") or 0.0)
     deterministic_score = round(f_score + r_score, 4)
@@ -203,31 +208,83 @@ def _start_ai_phase(db, submission: PracticeSubmission, version: JudgeGradingVer
               "deterministic_score": deterministic_score,
               # 判题仍在进行（AI 未完成）：分数先留空，绝不展示未完成的 AI 成绩
               "grading_status": "running",
-              "score": None}
-    if not practice_queue.apply_guarded_update(db, submission.id, values,
+              "score": None,
+              # 重试已重新进入运行态：清除恢复扫描写入的超时错误
+              "last_error": None}
+    if not practice_queue.apply_guarded_update(db, submission_id, values,
                                               release_claim=False,
                                               stamp_finished=False):
         return
-    revision = db.get(PracticeSubmission, submission.id).result_revision
+    revision = db.get(PracticeSubmission, submission_id).result_revision
+    deterministic_details = {
+        "groups": base_values["result_details"]["groups"],
+        "grading_version_id": version.id,
+        # retry/regrade 的来源校验读这两个字段（与作业/考试同一契约）
+        "source": {"result_revision": revision, "grading_version_id": version.id},
+    }
 
-    grade = CodeGrade(
-        practice_submission_id=submission.id,
-        rubric_id=version.rubric_id,
-        mode="active",
-        status="pending",
-        functional_score=f_score,
-        robustness_score=r_score,
-        deterministic_details={
-            "groups": base_values["result_details"]["groups"],
-            "grading_version_id": version.id,
-            # retry/regrade 的来源校验读这两个字段（与作业/考试同一契约）
-            "source": {"result_revision": revision, "grading_version_id": version.id},
-        },
-    )
-    db.add(grade)
-    db.flush()
+    grade = db.scalar(select(CodeGrade).where(
+        CodeGrade.practice_submission_id == submission_id))
+    if grade is None:
+        grade = CodeGrade(
+            practice_submission_id=submission_id,
+            rubric_id=version.rubric_id,
+            mode="active",
+            status="pending",
+            functional_score=f_score,
+            robustness_score=r_score,
+            deterministic_details=deterministic_details,
+        )
+        db.add(grade)
+        db.flush()
+    elif grade.status == "review_required":
+        logger.warning("练习提交 %s 的 AI 评分已转人工，不再重跑", submission_id)
+        from app.services.practice_service import mark_practice_ai_incomplete
+
+        mark_practice_ai_incomplete(db, submission_id)
+        return
+    elif grade.status == "completed":
+        logger.warning("练习提交 %s 的 AI 评分已完成，复用结果修复提交行", submission_id)
+        if grade.final_score_100 is None:
+            from app.services.practice_service import mark_practice_ai_incomplete
+
+            mark_practice_ai_incomplete(db, submission_id)
+            return
+        practice_queue.apply_guarded_update(db, submission_id, {
+            "score": grade.final_score_100,
+            "grading_status": "completed",
+            "last_error": None,
+            "code_grade_id": grade.id,
+        })
+        return
+    else:
+        # pending/queued/running：重置同一行（保留 id），避免唯一约束冲突
+        grade.rubric_id = version.rubric_id
+        grade.mode = "active"
+        grade.status = "pending"
+        grade.functional_score = f_score
+        grade.robustness_score = r_score
+        grade.algorithm_score = None
+        grade.quality_score = None
+        grade.raw_total = None
+        grade.score_cap = None
+        grade.final_score_100 = None
+        grade.scaled_score = None
+        grade.deterministic_details = deterministic_details
+        grade.static_analysis = {}
+        grade.ai_result = None
+        grade.raw_response = None
+        grade.needs_teacher_review = False
+        grade.review_reason = None
+        grade.queued_at = None
+        grade.started_at = None
+        grade.finished_at = None
+        grade.last_error = None
+        grade.claim_token = None
+        db.flush()
+
     if not practice_queue.apply_guarded_update(
-            db, submission.id, {"code_grade_id": grade.id},
+            db, submission_id, {"code_grade_id": grade.id},
             release_claim=True, stamp_finished=False, bump_revision=False):
         return
     _update_problem_counters(db, problem.id, solved=False)
