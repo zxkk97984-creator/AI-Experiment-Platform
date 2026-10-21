@@ -62,16 +62,16 @@ function returnToDraft() {
   error.value = ''
 }
 async function load() {
-  if (!pageActive) return
+  if (!pageActive) return false
   const current = ++requestVersion
   const selectedOffering = offeringId.value
   returnToDraft()
   data.value = null; history.value = []; config.value = []
   busy.value = false; message.value = ''; loading.value = Boolean(selectedOffering)
-  if (!selectedOffering) { configOfferingId = null; configOpen.value = false; return }
+  if (!selectedOffering) { configOfferingId = null; configOpen.value = false; return true }
   try {
     const [result, snapshots] = await Promise.all([gradebookAPI.read(selectedOffering), gradebookAPI.snapshots(selectedOffering)])
-    if (!isCurrentBook(current, selectedOffering)) return
+    if (!isCurrentBook(current, selectedOffering)) return false
     data.value = result.data
     config.value = JSON.parse(JSON.stringify(result.data.config || []))
     history.value = snapshots.data.items || []
@@ -80,8 +80,11 @@ async function load() {
       configOpen.value = result.data.revision === 0
       configOfferingId = String(selectedOffering)
     }
-  } catch (e) { if (isCurrentBook(current, selectedOffering)) error.value = errorMessage(e) }
-  finally { if (isCurrentBook(current, selectedOffering)) loading.value = false }
+    return true
+  } catch (e) {
+    if (isCurrentBook(current, selectedOffering)) error.value = errorMessage(e)
+    return false
+  } finally { if (isCurrentBook(current, selectedOffering)) loading.value = false }
 }
 onMounted(async () => {
   try {
@@ -108,8 +111,8 @@ async function mutate(action, success, allowReadOnly = false) {
     await action()
     if (!isCurrent()) return false
     current = requestVersion + 1 // load below owns the next book request.
-    await load()
-    if (!isCurrent()) return false
+    const refreshed = await load()
+    if (!refreshed || !isCurrent()) return false
     message.value = success
     return true
   } catch (e) { if (isCurrent()) error.value = errorMessage(e); return false }

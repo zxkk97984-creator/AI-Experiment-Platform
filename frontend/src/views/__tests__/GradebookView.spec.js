@@ -91,6 +91,34 @@ describe('班级课程成绩簿', () => {
     expect(wrapper.findAll('button').some(item => item.text() === '刷新成绩状态')).toBe(true)
     wrapper.unmount()
   })
+
+  it('保存栏目成功但刷新失败时只显示错误横幅', async () => {
+    const wrapper = await open()
+    mocks.read.mockRejectedValueOnce({ response: { data: { detail: { message: '刷新成绩状态失败' } } } })
+    const form = wrapper.findAll('form').find(item => item.text().includes('保存栏目与比例'))
+    await form.trigger('submit'); await flushPromises()
+    expect(mocks.configure).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[role="alert"]').text()).toContain('刷新成绩状态失败')
+    expect(wrapper.find('.gb-banner--success').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('发布成功但刷新失败时保留发布原因', async () => {
+    const wrapper = await open()
+    mocks.publish.mockResolvedValue({})
+    let form = wrapper.findAll('form').find(item => item.text().includes('发布新成绩版本'))
+    await form.get('input').setValue('Reviewed semester result')
+    mocks.read.mockRejectedValueOnce({ response: { data: { detail: { message: '刷新成绩状态失败' } } } })
+    await form.trigger('submit'); await flushPromises()
+    expect(wrapper.find('.gb-banner--success').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('刷新成绩状态失败')
+    mocks.read.mockResolvedValueOnce({ data: draft })
+    await wrapper.findAll('button').find(item => item.text() === '刷新成绩状态').trigger('click')
+    await flushPromises()
+    form = wrapper.findAll('form').find(item => item.text().includes('发布新成绩版本'))
+    expect(form.get('input').element.value).toBe('Reviewed semester result')
+    wrapper.unmount()
+  })
 })
 
 describe('成绩簿快照与导出上下文', () => {
