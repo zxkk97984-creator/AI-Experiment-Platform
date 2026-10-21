@@ -808,7 +808,7 @@ def ai_token_sink():
 
 
 def problem_read(db: Session, problem: PracticeProblem, *, student_id: int | None = None,
-                 detail: bool = False) -> dict:
+                 detail: bool = False, progress: dict | None = None) -> dict:
     """题目序列化：学生视角不含隐藏用例与参考解法。"""
     payload = {
         "id": problem.id,
@@ -830,47 +830,118 @@ def problem_read(db: Session, problem: PracticeProblem, *, student_id: int | Non
             "starter_code": problem.starter_code,
             "public_cases": list(problem.public_cases or []),
         })
-        if student_id is not None:
-            payload.update(_student_problem_progress(db, problem_id=problem.id,
-                                                     student_id=student_id))
+    if student_id is not None:
+        payload.update(progress if progress is not None
+                       else _student_problem_progress(db, problem_id=problem.id,
+                                                      student_id=student_id))
     return payload
 
 
 def _student_problem_progress(db: Session, *, problem_id: int, student_id: int) -> dict:
-    latest = db.scalars(
-        select(PracticeSubmission).where(
-            PracticeSubmission.problem_id == problem_id,
-            PracticeSubmission.student_id == student_id,
-        ).order_by(PracticeSubmission.id.desc()).limit(1)
-    ).first()
-    count = db.scalar(
-        select(func.count()).select_from(PracticeSubmission).where(
-            PracticeSubmission.problem_id == problem_id,
-            PracticeSubmission.student_id == student_id,
-        )
-    ) or 0
-    best = db.scalar(
-        select(func.max(PracticeSubmission.score)).where(
-            PracticeSubmission.problem_id == problem_id,
-            PracticeSubmission.student_id == student_id,
-            PracticeSubmission.grading_mode
-            == (latest.grading_mode if latest is not None else "deterministic"),
-        )
+    return student_problem_progress_map(
+        db, problem_ids=[problem_id], student_id=student_id)[int(problem_id)]
+
+
+def student_problem_progress_map(db: Session, *, problem_ids, student_id: int) -> dict[int, dict]:
+    """批量计算学生题目进度：列表页固定几次聚合查询，避免逐题 N+1。
+
+    口径与单题详情一致：最新提交按 id 倒序；最高分只取最新提交的判题方式。
+    """
+    ids = sorted({int(problem_id) for problem_id in problem_ids})
+    if not ids:
+        return {}
+    student_filter = (
+        PracticeSubmission.student_id == student_id,
+        PracticeSubmission.problem_id.in_(ids),
     )
-    if latest is None:
-        status = "not_started"
-    elif best is not None and float(best) >= PRACTICE_SOLVED_SCORE:
-        status = "solved"
-    else:
-        status = "attempted"
-    return {
-        "my_status": status,
-        "my_best_score": float(best) if best is not None else None,
-        "attempt_count": int(count),
-        "latest_submission_id": latest.id if latest is not None else None,
-        "grading_standard_updated": (grading_standard_updated(db, latest)
-                                     if latest is not None else False),
+    ranked = select(
+        PracticeSubmission.problem_id.label("problem_id"),
+        PracticeSubmission.id.label("submission_id"),
+        PracticeSubmission.grading_mode.label("grading_mode"),
+        PracticeSubmission.grading_version_id.label("grading_version_id"),
+        func.row_number().over(
+            partition_by=PracticeSubmission.problem_id,
+            order_by=PracticeSubmission.id.desc(),
+        ).label("rank"),
+    ).where(*student_filter).subquery()
+    latest_rows = db.execute(
+        select(ranked.c.problem_id, ranked.c.submission_id,
+               ranked.c.grading_mode, ranked.c.grading_version_id)
+        .where(ranked.c.rank == 1)
+    ).all()
+    counts = dict(db.execute(
+        select(PracticeSubmission.problem_id, func.count())
+        .where(*student_filter)
+        .group_by(PracticeSubmission.problem_id)
+    ).all())
+    best_rows = db.execute(
+        select(PracticeSubmission.problem_id,
+               PracticeSubmission.grading_mode,
+               func.max(PracticeSubmission.score))
+        .where(*student_filter)
+        .group_by(PracticeSubmission.problem_id, PracticeSubmission.grading_mode)
+    ).all()
+    best_by_mode = {
+        (int(problem_id), str(mode)): float(score)
+        for problem_id, mode, score in best_rows if score is not None
     }
+    latest_versions = _latest_version_ids(
+        db,
+        pairs={(int(problem_id), str(mode))
+               for problem_id, _submission_id, mode, _version_id in latest_rows},
+    )
+    progress: dict[int, dict] = {}
+    for problem_id, submission_id, mode, version_id in latest_rows:
+        problem_id, mode = int(problem_id), str(mode)
+        best = best_by_mode.get((problem_id, mode))
+        latest_version_id = latest_versions.get((problem_id, version_mode_for(mode)))
+        progress[problem_id] = {
+            "my_status": ("solved" if best is not None and best >= PRACTICE_SOLVED_SCORE
+                          else "attempted"),
+            "my_best_score": best,
+            "attempt_count": int(counts.get(problem_id, 0)),
+            "latest_submission_id": int(submission_id),
+            "grading_standard_updated": bool(
+                version_id is not None
+                and latest_version_id is not None
+                and latest_version_id != version_id
+            ),
+        }
+    for problem_id in ids:
+        progress.setdefault(problem_id, {
+            "my_status": "not_started",
+            "my_best_score": None,
+            "attempt_count": 0,
+            "latest_submission_id": None,
+            "grading_standard_updated": False,
+        })
+    return progress
+
+
+def _latest_version_ids(db: Session, *, pairs: set[tuple[int, str]]) -> dict[tuple[int, str], int]:
+    """批量取每题每口径的最新评分版本 id（与 latest_version_for_mode 同口径，不筛 status）。"""
+    if not pairs:
+        return {}
+    versions = db.execute(
+        select(
+            JudgeGradingVersion.practice_problem_id,
+            JudgeGradingVersion.grading_mode_snapshot,
+            JudgeGradingVersion.id,
+        )
+        .where(
+            JudgeGradingVersion.practice_problem_id.in_(
+                {problem_id for problem_id, _mode in pairs}),
+            JudgeGradingVersion.grading_mode_snapshot.in_(
+                {version_mode_for(mode) for _problem_id, mode in pairs}),
+        )
+        .order_by(JudgeGradingVersion.practice_problem_id,
+                  JudgeGradingVersion.grading_mode_snapshot,
+                  JudgeGradingVersion.version.desc())
+    ).all()
+    latest: dict[tuple[int, str], int] = {}
+    for problem_id, snapshot, version_id in versions:
+        latest.setdefault((int(problem_id), str(snapshot)), int(version_id))
+    return latest
 
 
 def submission_read(db: Session, submission: PracticeSubmission, *, settings) -> dict:

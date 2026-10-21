@@ -74,6 +74,16 @@ def _quota_meta(db: Session, *, student_id: int, settings: Settings,
     }
 
 
+def _matches_completion(status: str, completion: str | None) -> bool:
+    if not completion or completion == "all":
+        return True
+    if completion == "solved":
+        return status == "solved"
+    if completion == "unsolved":
+        return status != "solved"
+    return status == completion
+
+
 @router.get("/problems")
 def list_problems(
     difficulty: str | None = Query(default=None),
@@ -101,22 +111,32 @@ def list_problems(
                                     PracticeProblem.prompt.ilike(like)))
 
     rows = db.scalars(query.order_by(PracticeProblem.id)).all()
+    progress = practice_service.student_problem_progress_map(
+        db, problem_ids=[problem.id for problem in rows], student_id=current_user.id)
     items = []
     for problem in rows:
         if tag and tag not in (problem.tags or []):
             continue
-        payload = practice_service.problem_read(db, problem, student_id=current_user.id)
-        if completion and completion != "all" and payload["my_status"] != completion:
+        payload = practice_service.problem_read(
+            db, problem, student_id=current_user.id,
+            progress=progress.get(problem.id),
+        )
+        if not _matches_completion(payload["my_status"], completion):
             continue
         items.append(payload)
     total = len(items)
     start = (page.page - 1) * page.page_size
     items = items[start:start + page.page_size]
     settings_row = practice_service.settings_row(db)
+    # Facets describe the whole published catalogue, independent of the current
+    # filters/page. Draft and archived tags must not leak into student options.
+    tag_sets = db.scalars(select(PracticeProblem.tags).where(PracticeProblem.status == "published"))
+    available_tags = sorted({tag for tags in tag_sets for tag in (tags or []) if isinstance(tag, str) and tag})
+    meta = _quota_meta(db, student_id=current_user.id, settings=settings, settings_row=settings_row)
+    meta["available_tags"] = available_tags
     return {
         "items": items, "total": total, "page": page.page, "page_size": page.page_size,
-        "meta": _quota_meta(db, student_id=current_user.id, settings=settings,
-                            settings_row=settings_row),
+        "meta": meta,
     }
 
 
