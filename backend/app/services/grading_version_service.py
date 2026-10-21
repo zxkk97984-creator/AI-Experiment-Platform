@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
 
 from sqlalchemy import func, select, update
@@ -476,6 +477,112 @@ def active_version_for(db: Session, *, question_kind: str,
     else:
         query = query.where(JudgeGradingVersion.exam_question_id == question_id)
     return db.scalars(query.order_by(JudgeGradingVersion.version.desc()).limit(1)).first()
+
+
+def _executable_current_version(db: Session, *, question_kind: str, question):
+    """Read a locked, confirmed v2 baseline belonging to this question only."""
+    target_column = (JudgeGradingVersion.judge_question_id if question_kind == "assignment"
+                     else JudgeGradingVersion.exam_question_id)
+    version = db.scalar(select(JudgeGradingVersion).where(
+        JudgeGradingVersion.id == question.current_grading_version_id,
+        target_column == question.id,
+        JudgeGradingVersion.status == "active",
+    ).with_for_update().execution_options(populate_existing=True))
+    if version is None or version.execution_mode != "data_v1" \
+            or version.grading_mode_snapshot != (question.grading_mode or "legacy") \
+            or version.confirmed_at is None or version.activated_at is None:
+        return None
+    try:
+        validate_payload(version.payload)
+        _validate_activation_strategy(db, version)
+        if version.source_digest != compute_source_digest(version.payload, version.entry_function) \
+                or version.spec_digest != compute_spec_digest(
+                    version.payload, version.entry_function, version.compare_rules,
+                    version.context_snapshot, version.rubric_id, version.score_cap_rules):
+            return None
+        if version.grading_mode_snapshot != "legacy":
+            rubric_column = (QuestionRubric.judge_question_id if question_kind == "assignment"
+                             else QuestionRubric.exam_question_id)
+            rubric = db.scalar(select(QuestionRubric).where(
+                QuestionRubric.id == version.rubric_id,
+                rubric_column == question.id,
+            ).with_for_update().execution_options(populate_existing=True))
+            if rubric is None or rubric.status != "locked" \
+                    or rubric.rubric_json != version.context_snapshot.get("rubric_snapshot") \
+                    or rubric.version != version.context_snapshot.get("rubric_version"):
+                return None
+    except (GradingVersionError, TypeError, ValueError, KeyError):
+        return None
+    return version
+
+
+def require_task_grading_versions_for_publish(db: Session, *, question_kind: str,
+                                              questions) -> None:
+    """Reject newly published code tasks without an executable trusted baseline."""
+    from app.errors import api_error
+
+    model = question_model_for(question_kind)
+    missing = []
+    for question in sorted(questions, key=lambda item: item.id):
+        if question_kind == "exam" and question.question_type != "code":
+            continue
+        current = db.scalar(select(model).where(model.id == question.id)
+                            .with_for_update().execution_options(populate_existing=True))
+        if current is None or _executable_current_version(
+                db, question_kind=question_kind, question=current) is None:
+            missing.append(str(question.id))
+    if missing:
+        raise api_error(422, "GRADING_VERSION_REQUIRED",
+                        "以下编程题缺少已启用的可信逐例隔离评分版本，请先确认并启用评分配置："
+                        + "、".join(missing))
+
+
+def clone_current_version_for_question(db: Session, *, question_kind: str,
+                                      original_question, copied_question,
+                                      actor_id: int) -> JudgeGradingVersion | None:
+    """Clone an eligible current baseline and AI rubric inside the copy transaction.
+
+    The caller locks source questions before entering. Ineligible templates remain
+    editable drafts; publishing is the point at which a baseline is mandatory.
+    """
+    copied_question.current_grading_version_id = None
+    source = _executable_current_version(db, question_kind=question_kind,
+                                         question=original_question)
+    if source is None:
+        return None
+    context = deepcopy(source.context_snapshot)
+    context["copied_from"] = {"question_kind": question_kind,
+                              "question_id": original_question.id,
+                              "grading_version_id": source.id}
+    rubric_id = None
+    if source.grading_mode_snapshot != "legacy":
+        original_rubric = db.get(QuestionRubric, source.rubric_id)
+        rubric = QuestionRubric(
+            **{"judge_question_id" if question_kind == "assignment" else "exam_question_id": copied_question.id},
+            version=1, status="locked", source_hash=original_rubric.source_hash,
+            source_snapshot=deepcopy(original_rubric.source_snapshot),
+            rubric_json=deepcopy(original_rubric.rubric_json),
+            model_name=original_rubric.model_name, raw_response=original_rubric.raw_response,
+            locked_at=datetime.now(timezone.utc),
+        )
+        db.add(rubric)
+        db.flush()
+        rubric_id = rubric.id
+        context["rubric_version"] = rubric.version
+        context["rubric_snapshot"] = deepcopy(rubric.rubric_json)
+    version = create_draft(
+        db, question_kind=question_kind, question_id=copied_question.id,
+        payload=deepcopy(source.payload), entry_function=source.entry_function,
+        compare_rules=deepcopy(source.compare_rules), score_cap_rules=deepcopy(source.score_cap_rules),
+        context_snapshot=context, rubric_id=rubric_id, source_kind=source.source_kind,
+        execution_mode=source.execution_mode, grading_mode_snapshot=source.grading_mode_snapshot,
+        actor_id=actor_id,
+    )
+    confirm_version(db, version, actor_id=actor_id, confirm_isolated_case_v2=True)
+    activate_version(db, version, actor_id=actor_id)
+    copied_question.current_grading_version_id = version.id
+    db.flush()
+    return version
 
 
 def bind_submission_version(db: Session, submission: Submission) -> int | None:

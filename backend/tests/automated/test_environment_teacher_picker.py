@@ -253,7 +253,7 @@ def test_publish_gate_blocks_insufficient_memory(client, db_session_factory, tes
         assignment_id = assignment.id
         question = JudgeQuestion(
             assignment_id=assignment_id, title="Q", function_name="f",
-            hidden_tests="assert True", memory_limit_mb=128, grading_mode="legacy",
+            hidden_tests="def test_f(): assert f() is None", memory_limit_mb=128, grading_mode="legacy",
         )
         db.add(question)
         from conftest import grant_teaching_fixture
@@ -273,6 +273,8 @@ def test_publish_gate_blocks_insufficient_memory(client, db_session_factory, tes
         assert question is not None
         question.memory_limit_mb = 512
         db.commit()
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     r = client.post(f"{ASSIGN_API}/{assignment_id}/publish", headers=auth_header(tok))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "published"

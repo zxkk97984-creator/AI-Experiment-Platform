@@ -43,16 +43,18 @@ test.describe('Notebook 实验提交评分流程', () => {
 
     await page.goto('/admin/submissions')
     await expect(page.locator('table tbody tr').first()).toBeVisible({ timeout: 10000 })
-    // 进入刚提交的 E2E 提交详情（表格行内「去评分」操作）
-    await page.locator('tbody tr', { hasText: 'E2E 测试实验' }).first()
-      .getByRole('button', { name: '去评分' }).click()
+    // 列表按全站最新时间排序且包含演示历史；先按名称筛选本次种子提交。
+    await page.getByRole('searchbox').first().fill('E2E 测试实验')
+    const submissionRow = page.locator('tbody tr', { hasText: 'E2E 测试实验' }).first()
+    await expect(submissionRow).toBeVisible({ timeout: 15000 })
+    await submissionRow.getByRole('button', { name: /去评分|查看详情/ }).click()
     await expect(page).toHaveURL(/\/admin\/submissions\/\d+/)
     await expect(page.getByText('学生提交内容')).toBeVisible()
     await expect(page.getByText("print('hello e2e')")).toBeVisible()
     await expect(page.getByText('hello e2e', { exact: true })).toBeVisible()
     await page.locator('#review-score').fill('95')
     await page.locator('#review-feedback').fill('E2E 评分通过')
-    await page.getByRole('button', { name: '保存评分' }).click()
+    await page.getByRole('button', { name: '发布评分', exact: true }).click()
     await expect(page.getByText(/上次保存于/)).toBeVisible({ timeout: 10000 })
   })
 })
@@ -69,17 +71,17 @@ test.describe('实验模块管理（教师）', () => {
   test('编辑模块保存后重载仍然可见（持久化）', async ({ page }) => {
     await loginTeacher(page)
     await page.goto('/teacher/experiments')
-    await expect(page.getByText('实验模块管理')).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: '实验模块管理', exact: true })).toBeVisible({ timeout: 15000 })
 
     // 编辑教师自己的 E2E 模块（兼容已改名/未改名的状态，保证可重复执行）
     const row = page.locator('tr', { hasText: /E2E 实验模块|E2E 测试实验/ }).first()
     await expect(row).toBeVisible({ timeout: 10000 })
-    await row.getByRole('button', { name: '编辑模块' }).click()
+    await row.getByRole('button', { name: '编辑信息', exact: true }).click()
 
-    const nameInput = page.locator('input[name="module-name"]')
+    const nameInput = page.locator('#experiment-name')
     await expect(nameInput).toBeVisible()
     await nameInput.fill('E2E 实验模块')
-    await page.locator('[data-action="save-module"]').click()
+    await page.getByRole('button', { name: '保存信息', exact: true }).click()
 
     // 保存后列表刷新并显示新名称
     await expect(page.getByText('E2E 实验模块').first()).toBeVisible({ timeout: 10000 })
@@ -90,17 +92,17 @@ test.describe('实验模块管理（教师）', () => {
 
     // 恢复原模块名，避免影响其他 e2e 流程对种子数据的依赖
     const renamedRow = page.locator('tr', { hasText: 'E2E 实验模块' }).first()
-    await renamedRow.getByRole('button', { name: '编辑模块' }).click()
+    await renamedRow.getByRole('button', { name: '编辑信息', exact: true }).click()
     await expect(nameInput).toBeVisible()
     await nameInput.fill('E2E 测试实验')
-    await page.locator('[data-action="save-module"]').click()
+    await page.getByRole('button', { name: '保存信息', exact: true }).click()
     await expect(page.getByText('E2E 测试实验').first()).toBeVisible({ timeout: 10000 })
   })
 
   test('管理分页控件真实翻页', async ({ page }) => {
     await loginTeacher(page)
     await page.goto('/teacher/experiments')
-    await expect(page.getByText('实验模块管理')).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: '实验模块管理', exact: true })).toBeVisible({ timeout: 15000 })
 
     // 数据量不足两页时跳过，避免 flaky
     const totalText = await page.locator('.pagination-bar > span').first().textContent()

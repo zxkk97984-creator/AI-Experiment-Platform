@@ -13,7 +13,6 @@ from app.models import (
     AcademicTerm,
     Chapter,
     Course,
-    CourseEnrollment,
     ExperimentModule,
     ExperimentRecord,
     ExperimentSubmission,
@@ -137,13 +136,6 @@ def _check_lesson_access(lesson_id: int, student_id: int, db: Session) -> Lesson
     course = chapter.course
     if not course or course.status != "published":
         raise api_error(403, "COURSE_NOT_AVAILABLE", "课程未发布")
-    enrollment = db.scalar(
-        select(CourseEnrollment).where(
-            CourseEnrollment.course_id == course.id,
-            CourseEnrollment.student_id == student_id,
-            CourseEnrollment.status == "enrolled",
-        )
-    )
     from app.api.courses import can_access_course_content
     if lesson.status != "published" or not can_access_course_content(course, db.get(User, student_id), db):
         raise api_error(403, "LESSON_NOT_AVAILABLE", "课时未发布或无授课授权")
@@ -229,7 +221,7 @@ def list_student_module_catalog(
             OfferingExperiment.offering_id,
             Course.title.label("course_title"),
             AcademicTerm.name.label("term_name"),
-            TeachingClass.name.label("class_name"),
+            func.coalesce(CourseOffering.name, TeachingClass.name).label("class_name"),
             learning_status,
             ExperimentRecord.updated_at.label("last_learning_at"),
         )
@@ -239,7 +231,7 @@ def list_student_module_catalog(
         .join(CourseOffering, CourseOffering.id == OfferingExperiment.offering_id)
         .join(Course, Course.id == CourseOffering.course_id)
         .join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
-        .join(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
         .outerjoin(ExperimentRecord, join_condition)
         .where(ExperimentModule.status == "published",
                OfferingExperiment.status == "published",

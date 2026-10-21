@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { useAppStore } from '../../stores/app.js'
 import { isPermissionError, isQuotaError, practiceErrorMessage } from './practiceHelpers.js'
 
@@ -10,19 +10,30 @@ export function usePracticeLoad(loader, { fallbackMessage = '数据加载失败�
   const app = useAppStore()
   const loading = ref(true)
   const error = ref('')
+  const notFound = ref(false)
   const forbidden = ref(false)
   const quotaExhausted = ref(false)
 
+  let generation = 0, active = true
+  const invalidate = () => { ++generation }
+  onBeforeUnmount(() => { active = false; invalidate() })
+
   async function load({ silent = false } = {}) {
+    if (!active) return null
+    const request = ++generation
+    const isCurrent = () => active && request === generation
     if (!silent) loading.value = true
-    error.value = ''
+    error.value = ''; notFound.value = false; quotaExhausted.value = false
     forbidden.value = false
     try {
-      const res = await loader()
+      const res = await loader({ isCurrent })
+      if (!isCurrent()) return null
       const payload = res?.data ?? res ?? null
-      if (payload?.meta?.quota_exhausted === true) quotaExhausted.value = true
+      quotaExhausted.value = payload?.meta?.quota_exhausted === true
       return payload
     } catch (e) {
+      if (!isCurrent()) return null
+      notFound.value = e.response?.status === 404
       if (isPermissionError(e)) {
         forbidden.value = true
         error.value = '当前账号没有自主练习的访问权限'
@@ -35,11 +46,11 @@ export function usePracticeLoad(loader, { fallbackMessage = '数据加载失败�
       app.showToast(error.value, 'error')
       return null
     } finally {
-      if (!silent) loading.value = false
+      if (isCurrent()) loading.value = false
     }
   }
 
-  return { loading, error, forbidden, quotaExhausted, load }
+  return { loading, error, notFound, forbidden, quotaExhausted, load, invalidate }
 }
 
 /** 权限不足时列表页应展示权限提示而不是「加载失败」重试块 */

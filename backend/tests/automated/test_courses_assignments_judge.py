@@ -93,7 +93,7 @@ def test_course_assignment_submission_and_worker_result(
             "signature": "def add(a: int, b: int) -> int",
             "starter_code": "def add(a, b):\n    return 0\n",
             "public_cases": [{"args": [1, 2], "expected": 3}],
-            "hidden_tests": "def test_add():\n    assert user_code.add(1, 2) == 3\n    assert user_code.add(-1, 1) == 0\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n    assert add(-1, 1) == 0\n",
             "grading_mode": "legacy",
             "time_limit_ms": 5000,
             "memory_limit_mb": 256,
@@ -102,6 +102,8 @@ def test_course_assignment_submission_and_worker_result(
     assert question_response.status_code == 201
     question_id = question_response.json()["id"]
 
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     publish_response = client.post(
         f"/api/v1/assignments/{assignment_id}/publish",
         headers=auth_header(teacher_token),
@@ -128,6 +130,10 @@ def test_course_assignment_submission_and_worker_result(
         assert sub.grading_status == "queued", f"应为 queued: {sub.grading_status}"
 
     with db_session_factory() as db:
+        # Simulate a historical accepted submission predating trusted baselines.
+        from app.models import Submission
+        db.get(Submission, submission_id).grading_version_id = None
+        db.commit()
         settings = test_settings
         settings.judge_use_docker = True
         # 未绑定可信评分版本时不得调用历史 pytest 正式评分器。
@@ -174,10 +180,12 @@ def test_worker_marks_wrong_answer(client, db_session_factory, redis_client, tes
             "signature": "def add(a, b)",
             "starter_code": "def add(a, b):\n    return 0\n",
             "public_cases": [],
-            "hidden_tests": "def test_add():\n    assert user_code.add(1, 2) == 3\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
             "grading_mode": "legacy",
         },
     ).json()["id"]
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     publish_resp = client.post(
         f"/api/v1/assignments/{assignment_id}/publish", headers=auth_header(teacher_token)
     )
@@ -189,6 +197,10 @@ def test_worker_marks_wrong_answer(client, db_session_factory, redis_client, tes
     ).json()["id"]
 
     with db_session_factory() as db:
+        # Simulate a historical accepted submission predating trusted baselines.
+        from app.models import Submission
+        db.get(Submission, submission_id).grading_version_id = None
+        db.commit()
         settings = test_settings
         settings.judge_use_docker = True
         with patch('app.worker.judge_worker._run_docker_pytest',
@@ -235,12 +247,14 @@ def test_assignment_list_returns_is_submitted_for_student(client, db_session_fac
             json={
                 "title": f"题目{i + 1}",
                 "function_name": "add",
-                "hidden_tests": "def test_add():\n    assert user_code.add(1, 2) == 3\n",
+                "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
                 "grading_mode": "legacy",
             },
         )
         assert resp.status_code == 201, resp.text
         question_ids.append(resp.json()["id"])
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     publish_resp = client.post(
         f"/api/v1/assignments/{assignment_id}/publish", headers=auth_header(teacher_token)
     )

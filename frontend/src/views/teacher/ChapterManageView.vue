@@ -8,8 +8,6 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import CourseCoverUploader from '../../components/teacher/CourseCoverUploader.vue'
 import CourseFormModal from '../../components/teacher/CourseFormModal.vue'
 import CourseWhitelistManager from '../../components/teacher/CourseWhitelistManager.vue'
-import CourseRosterManager from '../../components/teacher/CourseRosterManager.vue'
-import TeachingClassMultiSelect from '../../components/teacher/TeachingClassMultiSelect.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { academicsAPI } from '../../api/academics.js'
 import { studioAPI } from '../../api/studio.js'
@@ -82,7 +80,6 @@ const settingsOpen = ref(false)
 const savingSettings = ref(false)
 const settings = ref({})
 const academicTerms = ref([])
-const teachingClasses = ref([])
 const publishMissingFields = ref([])
 // 封面上传/移除期间禁用保存按钮，避免与普通设置提交互相覆盖
 const coverBusy = ref(false)
@@ -91,7 +88,6 @@ const publishingCourse = ref(false)
 const courseId = computed(() => route.params.courseId || route.params.id)
 const rolePrefix = computed(() => route.path?.startsWith('/admin') ? '/admin' : '/teacher')
 const lessons = computed(() => chapters.value.flatMap((chapter) => chapter.lessons || []))
-const availableClasses = computed(() => teachingClasses.value.filter((item) => Number(item.academic_term_id) === Number(settings.value.academic_term_id)))
 
 const courseStatusLabel = computed(
   () => ({ published: '已发布', draft: '草稿', archived: '已归档' })[course.value?.status] || '待发布',
@@ -114,7 +110,6 @@ function settingsFromCourse(value) {
     visibility: value?.visibility || 'class',
     default_score: value?.default_score ?? 100,
     academic_term_id: value?.academic_term_id ?? null,
-    teaching_class_ids: (value?.teaching_classes || []).map((item) => item.id),
   }
 }
 
@@ -608,7 +603,6 @@ async function saveSettings() {
         ...course.value,
         ...payload,
         cover: course.value?.cover,
-        teaching_classes: (payload.teaching_class_ids || []).map((id) => ({ id })),
       })
       if (publishMissingFields.value.length) {
         app.showToast(`发布前请完善：${publishMissingFields.value.join('、')}`, 'error')
@@ -679,12 +673,8 @@ function handleCoverUpdated(updatedCourse) {
 onMounted(() => {
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onKeydown)
-  Promise.all([
-    academicsAPI.listTerms({ page_size: 100 }),
-    academicsAPI.listClasses({ page_size: 100 }),
-  ]).then(([termsRes, classesRes]) => {
+  academicsAPI.listTerms({ page_size: 100 }).then((termsRes) => {
     academicTerms.value = termsRes.data.items || []
-    teachingClasses.value = classesRes.data.items || []
   }).catch(() => {})
   loadPage()
 })
@@ -927,7 +917,7 @@ onBeforeUnmount(() => {
           <div class="settings-grid">
             <label>
               所属学期
-              <DsSelect v-model="settings.academic_term_id" @change="settings.teaching_class_ids = []">
+              <DsSelect v-model="settings.academic_term_id">
                 <option :value="null">未设置学期</option>
                 <option v-for="term in academicTerms" :key="term.id" :value="term.id" :disabled="term.status === 'closed'">{{ term.name }}</option>
               </DsSelect>
@@ -937,19 +927,10 @@ onBeforeUnmount(() => {
               <input v-model="settings.start_time" type="datetime-local" />
             </label>
           </div>
-          <label class="settings-field-full">
-            教学班（可多选）
-            <TeachingClassMultiSelect
-              v-model="settings.teaching_class_ids"
-              :options="availableClasses"
-              :disabled="savingSettings || coverBusy || !settings.academic_term_id"
-              placeholder="请选择教学班"
-              empty-text="该学期暂无教学班"
-              loading-text="正在加载教学班…"
-              test-id="course-settings-teaching-classes"
-            />
-            <small class="settings-field-hint">点击下拉栏后可搜索并勾选多个教学班</small>
-          </label>
+          <div class="settings-field-full">
+            <strong>课程教学班</strong>
+            <p class="settings-field-hint">课程内容不直接绑定学期教学班。管理员在「授课安排」中建立独立教学班和名单，教师据此开展任务与成绩管理。</p>
+          </div>
           <CourseCoverUploader
             v-if="course"
             :course-id="courseId"
@@ -990,8 +971,7 @@ onBeforeUnmount(() => {
             v-if="settings.visibility === 'whitelist'"
             :course-id="courseId"
           />
-          <CourseRosterManager :course-id="courseId" @changed="loadPage" />
-        </div>
+          </div>
         <template #actions>
           <button class="button button-secondary" type="button" @click="closeCourseSettings">取消</button>
           <button class="button button-primary" type="submit" :disabled="savingSettings || coverBusy">

@@ -1,0 +1,130 @@
+"""Versioned administrative import preflight; no term or course synchronization."""
+from collections import Counter
+import hashlib
+import json
+
+from sqlalchemy import select
+
+from app.errors import api_error
+from app.models import AdministrativeClass, AdministrativeClassMembership, Major, User
+
+IMPORT_KINDS = {'administrative_classes', 'administrative_students', 'administrative_class_students'}
+SCHEMA_VERSION = 2
+
+
+def require_schema(kind, scope):
+    if kind not in IMPORT_KINDS or scope.get('schema_version') != SCHEMA_VERSION:
+        raise api_error(409, 'ROSTER_SCHEMA_CHANGED', '旧名单格式已停用，请下载新版行政名单模板并重新预览')
+    if scope.get('term_id') or scope.get('class_id'):
+        raise api_error(422, 'LEGACY_ROSTER_SCOPE', '行政名单不使用学期或旧班级ID')
+
+
+def preflight(db, kind, scope, inputs, *, locking=False):
+    require_schema(kind, scope)
+    def query(statement):
+        return statement.with_for_update().execution_options(populate_existing=True) if locking else statement
+    target_id = scope.get('administrative_class_id')
+    target = db.scalar(query(select(AdministrativeClass).where(AdministrativeClass.id == target_id))) if target_id else None
+    if kind == 'administrative_class_students' and target is None:
+        raise api_error(422, 'ADMINISTRATIVE_CLASS_REQUIRED', '请选择目标行政班')
+    if target_id and (target is None or target.status != 'active'):
+        raise api_error(409, 'ADMINISTRATIVE_CLASS_UNAVAILABLE', '行政班不存在或已归档')
+    classes = {c.code: c for c in db.scalars(query(select(AdministrativeClass)))}
+    majors = {m.code: m for m in db.scalars(query(select(Major)))}
+    users, usernames = {}, {}
+    numbers = sorted({d.get('student_no') for _, d in inputs if d.get('student_no')})
+    for start in range(0, len(numbers), 500):
+        part = numbers[start:start + 500]
+        users.update({u.student_no: u for u in db.scalars(query(select(User).where(User.student_no.in_(part))))})
+        usernames.update({u.username: u for u in db.scalars(query(select(User).where(User.username.in_(part))))})
+    current = {}
+    ids = [u.id for u in users.values()]
+    for start in range(0, len(ids), 500):
+        current.update({m.student_id: m for m in db.scalars(query(select(AdministrativeClassMembership).where(
+            AdministrativeClassMembership.active_student_id.in_(ids[start:start + 500]))))})
+    totals, results, seen, identities, assignments, unique_users = Counter(), [], set(), {}, {}, set()
+    for number, data in inputs:
+        errors = list(data.get('_parse_errors', []))
+        code = target.code if target else data.get('class_code', '')
+        klass = classes.get(code)
+        result = {'row': number, 'class_id': klass.id if klass else None, 'class_code': code}
+        if kind == 'administrative_classes':
+            major = majors.get(data.get('major_code'))
+            year_text, name = str(data.get('entry_year', '')), data.get('class_name', '')
+            year = int(year_text) if len(year_text) == 4 and year_text.isdecimal() else None
+            if not code or not name:
+                errors.append('行政班编码和名称必填')
+            if year is None or not 1900 <= year <= 9999:
+                errors.append('入学年级必须为四位年份')
+            if not major or major.status != 'active':
+                errors.append('专业不存在或已归档，请先建立专业档案')
+            identity = (name, year, major.id if major else None)
+            if klass and (identity != (klass.name, klass.entry_year, klass.major_id) or klass.status != 'active'):
+                errors.append('行政班档案不一致或已归档，请在教务管理中核对')
+            if code in identities and identities[code] != identity:
+                errors.append('同一行政班编码对应不同档案')
+            identities[code] = identity
+            result.update(action='unchanged' if klass else 'create_class', major_id=identity[2], entry_year=year,
+                          observed=[klass.id, klass.name, klass.major_id, klass.entry_year, klass.status] if klass else None)
+            duplicate = code in seen
+            seen.add(code)
+        else:
+            no, name, department = data.get('student_no', ''), data.get('real_name', ''), data.get('department', '')
+            user = users.get(no)
+            if not no or not name:
+                errors.append('学号和姓名必填')
+            identity = identities.get(no)
+            if identity and (identity[0] != name or (identity[1] and department and identity[1] != department)):
+                errors.append('同学号基础资料不一致')
+            identities[no] = (name, department or (identity[1] if identity else ''))
+            if user:
+                if user.role != 'student' or user.status != 'active':
+                    errors.append('账号不是有效学生')
+                if user.real_name != name or (user.department and department and user.department != department):
+                    errors.append('已有学生姓名或院系冲突')
+            elif no in usernames:
+                errors.append('学号对应的登录名已被占用')
+            if code and (not klass or klass.status != 'active'):
+                errors.append('行政班不存在或已归档，请先建立行政班')
+            if code and no in assignments and assignments[no] != code:
+                errors.append('同一学生不能同时导入两个行政班')
+            if code:
+                assignments[no] = code
+            if target and data.get('class_code') and data['class_code'] != target.code:
+                errors.append('文件行政班与当前选择不一致')
+            member = current.get(user.id) if user else None
+            if klass and member and member.administrative_class_id != klass.id:
+                errors.append('学生已有其他行政归属，请使用行政转班流程')
+            result.update(user_id=user.id if user else None, action='reuse_user' if user else 'create_user',
+                          membership=('unchanged' if member and member.administrative_class_id == klass.id else 'add') if klass else None,
+                          fill_department=bool(user and not user.department and department),
+                          observed=[user.id, user.real_name, user.department, user.role, user.status,
+                                    [member.id, member.administrative_class_id] if member else None] if user else None)
+            duplicate = (no, code) in seen
+            seen.add((no, code))
+            if not errors and no not in unique_users:
+                totals['reused_accounts' if user else 'new_accounts'] += 1
+                unique_users.add(no)
+        result['errors'] = errors
+        if duplicate:
+            result['duplicate'] = True
+        if errors:
+            totals['errors'] += 1
+        elif duplicate:
+            totals['unchanged'] += 1
+        else:
+            totals[result['action']] += 1
+            if result.get('membership') == 'add':
+                totals['memberships'] += 1
+            if result.get('fill_department'):
+                totals['filled_departments'] += 1
+        results.append(result)
+    used_codes = {r['class_code'] for r in results}
+    referenced_classes = [[c.id, c.code, c.status, c.major_id, c.entry_year, c.name]
+                          for c in classes.values() if c.code in used_codes]
+    digest = hashlib.sha256(json.dumps({'schema_version': SCHEMA_VERSION, 'results': results,
+        'target': target_id, 'classes': sorted(referenced_classes),
+        'majors': sorted([m.id, m.code, m.status] for m in majors.values()
+                         if m.code in {d.get('major_code') for _, d in inputs})},
+        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return results, dict(totals), digest

@@ -1,0 +1,102 @@
+"""Percentage statistics use only each attempt's complete frozen point snapshot."""
+
+import pytest
+from sqlalchemy import event, select
+
+from conftest import auth_header, create_course_db, create_user, grant_teaching_fixture, login
+from app.models import Course, Exam, ExamQuestion, ExamSubmission
+
+
+def _snapshot(points):
+    return {str(index): {"points": point} for index, point in enumerate(points, 1)}
+
+
+def _seed(client, factory):
+    teacher = create_user(factory, "pct_teacher", "teacher")
+    students = [create_user(factory, f"pct_{i:02}", "student") for i in range(16)]
+    cid = create_course_db(factory, teacher_username=teacher.username, title="Percentages", status="published")
+    # 40/100/200 point papers have the same 60%, 80%, 90%, 100% boundaries.
+    attempts = [(24, _snapshot([10, 30])), (80, _snapshot([100])), (180, _snapshot([50, 150])),
+                (200, _snapshot([200])), (23.9, _snapshot([40])), (89.9, _snapshot([100])),
+                (50, None), (50, {}), (50, []), (50, {"1": {"points": 100}, "2": {}}),
+                (50, _snapshot([0])), (50, _snapshot([-1])), (50, _snapshot(["100"])),
+                (50, _snapshot([True])), (50, {"1": 100}), (50, _snapshot([None]))]
+    with factory() as db:
+        offering = grant_teaching_fixture(db, db.get(Course, cid), [s.id for s in students])
+        exam = Exam(course_id=cid, offering_id=offering.id, title="Frozen paper", status="published")
+        db.add(exam)
+        db.flush()
+        # Must never be used as a substitute for missing/invalid snapshots.
+        db.add(ExamQuestion(exam_id=exam.id, question_type="single_choice", prompt="Current paper", correct_answer={}, points=100))
+        db.add_all([ExamSubmission(exam_id=exam.id, student_id=student.id, status="graded", score=score,
+                                   grading_version_map=snapshot)
+                    for student, (score, snapshot) in zip(students, attempts)])
+        db.commit()
+        eid = exam.id
+    token, _ = login(client, teacher.username)
+    return eid, auth_header(token)
+
+
+def test_percentage_summary_filters_and_pagination_share_frozen_totals(client, db_session_factory):
+    eid, headers = _seed(client, db_session_factory)
+    statements = []
+    engine = db_session_factory.kw["bind"]
+    def capture(_conn, _cursor, statement, _params, _context, _many):
+        statements.append(statement.lower())
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        response = client.get(f"/api/v1/exams/{eid}/grades", headers=headers, params={"page_size": 1})
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    summary = body["summary"]
+    assert summary["graded_count"] == 16
+    assert summary["classified_count"] == 6
+    assert summary["unclassified_count"] == 10
+    assert summary["pass_count"] == 5
+    assert summary["pass_rate"] == 83.3
+    assert summary["excellent_rate"] == 33.3
+    assert summary["average_percentage"] == 79.9
+    assert summary["average_score"] == 68.6  # Original score unit remains intact.
+    assert [bucket["count"] for bucket in body["distribution"]] == [2, 2, 0, 1, 1, 10]
+    assert body["distribution"][-1]["label"] == "满分未知"
+    assert body["total"] == 16 and len(body["items"]) == 1
+    assert all(" limit " in sql for sql in statements if sql.lstrip().startswith("select users.") and "exam_submissions" in sql)
+    expected = {"excellent": [180, 200], "good": [80, 89.9], "pass": [24], "fail": [23.9]}
+    for score_filter, scores in expected.items():
+        pages = [client.get(f"/api/v1/exams/{eid}/grades", headers=headers,
+                            params={"score": score_filter, "page_size": 1, "page": page}).json()
+                 for page in range(1, len(scores) + 1)]
+        assert all(page["total"] == len(scores) for page in pages)
+        assert sorted(page["items"][0]["score"] for page in pages) == scores
+
+
+def test_cross_exam_statistics_weight_attempt_percentages_not_raw_points(client, db_session_factory):
+    _eid, headers = _seed(client, db_session_factory)
+    response = client.get("/api/v1/teacher/grade-statistics", headers=headers)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    for summary in (data, data["exams"][0]):
+        assert summary["classified_count"] == 6
+        assert summary["unclassified_count"] == 10
+        assert summary["pass_count"] == 5
+        assert summary["pass_rate"] == 83.3
+        assert summary["average_percentage"] == 79.9
+        assert summary["average_score"] == 68.6
+
+
+@pytest.mark.parametrize("bad_points", [float("inf"), float("nan"), 1e308])
+def test_nonfinite_snapshot_or_total_is_unclassified(client, db_session_factory, bad_points):
+    eid, headers = _seed(client, db_session_factory)
+    with db_session_factory() as db:
+        if db.get_bind().dialect.name == "mysql" and bad_points != 1e308:
+            # MySQL rejects non-JSON Infinity/NaN at storage; exercise the same
+            # untrusted snapshot using the JSON string those tokens represent.
+            bad_points = str(bad_points)
+        submission = db.scalar(select(ExamSubmission).where(ExamSubmission.exam_id == eid).order_by(ExamSubmission.id))
+        submission.grading_version_map = _snapshot([bad_points, bad_points])
+        db.commit()
+    body = client.get(f"/api/v1/exams/{eid}/grades", headers=headers).json()
+    assert body["summary"]["classified_count"] == 5
+    assert body["summary"]["unclassified_count"] == 11

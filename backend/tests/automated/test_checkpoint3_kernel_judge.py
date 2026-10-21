@@ -350,9 +350,11 @@ def test_teacher_a_cannot_see_teacher_b_submissions(client, db_session_factory):
     aid = create_assignment_db(db_session_factory, course_id=caid, teacher_username='ta1', title='A1', status='draft')
     grant_course_students(db_session_factory, caid, ['stu1'])
     q = client.post(f'/api/v1/assignments/{aid}/questions', headers=auth_header(ta_tok), json={
-        'title': 'Q1', 'function_name': 'f', 'hidden_tests': 'def test(): pass', 'grading_mode': 'legacy',
+        'title': 'Q1', 'function_name': 'f', 'hidden_tests': 'def test_f(): assert f() is None', 'grading_mode': 'legacy',
     })
     qid = q.json()['id']
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
     pub = client.post(f'/api/v1/assignments/{aid}/publish', headers=auth_header(ta_tok))
     assert pub.status_code == 200, pub.text
 

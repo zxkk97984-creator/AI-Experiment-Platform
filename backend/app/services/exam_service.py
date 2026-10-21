@@ -8,13 +8,13 @@ import secrets
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import HTTPException
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.errors import api_error
 from app.models import (AuditEvent, Exam, ExamAnswer, ExamEvent, ExamGrade, ExamQuestion,
-                        ExamSubmission, JudgeGradingVersion, User)
+                        ExamSubmission, JudgeGradingVersion, QuestionRubric, User)
 from app.services.student_ai_results import build_student_grading_breakdown
 from app.services.offering_service import require_student_task_write
 
@@ -1380,6 +1380,8 @@ def delete_question(db, exam_id, question_id, user):
     exam = db.get(Exam, exam_id)
     require_exam_editable(exam, user)
     q = get_question(db, exam_id, question_id)
+    db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.exam_question_id == question_id))
+    db.execute(delete(QuestionRubric).where(QuestionRubric.exam_question_id == question_id))
     db.delete(q)
     db.flush()
     # 重新收拢 order_index（0 起始连续），避免删除后题号与展示序号错位

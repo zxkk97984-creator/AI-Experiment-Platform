@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
-from app.models import User
+from app.models import AdministrativeClassMembership, User
 from app.models.practice import (
     PracticeBoardPreference, PracticeStudentStat,
 )
@@ -78,6 +78,16 @@ def _snapshot_rows(db: Session, *, board: str, scope_kind: str,
         )
         return [dict(row) for row in db.execute(query).mappings().all()]
     users = User.__table__
+    if scope_kind == "administrative_class":
+        membership = AdministrativeClassMembership.__table__
+        query = (select(*base_columns, users.c.real_name.label("real_name"))
+                 .select_from(stat.join(membership, membership.c.active_student_id == stat.c.student_id)
+                              .join(users, users.c.id == stat.c.student_id))
+                 .where(stat.c.scope_kind == "platform", stat.c.scope_id == 0,
+                        stat.c.board_kind == board, has_activity,
+                        membership.c.administrative_class_id == scope_id,
+                        membership.c.status == "active", users.c.role == "student", users.c.status == "active"))
+        return [dict(row) for row in db.execute(query).mappings().all()]
     enroll = OfferingEnrollment.__table__
     query = (
         select(*base_columns, users.c.real_name.label("real_name"))
@@ -189,6 +199,7 @@ def board(db: Session, *, board_kind: str, scope_kind: str, scope_id: int,
         "anonymized": scope_kind == "platform",
         "opt_in": opt_in,
         "items": [_public(item) for item in items[:LEADERBOARD_LIMIT]],
+        "podium": [_public(item) for item in items[:3]],
         "me": _public(me) if me is not None else None,
         "window": [_public(item) for item in window] if window is not None else None,
         "generated_at": datetime.now(timezone.utc).isoformat(),

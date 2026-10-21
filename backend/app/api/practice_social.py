@@ -21,6 +21,8 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.practice import _offering_scope
+from app.services import administrative_practice_scope
+from app.services.administrative_service import class_read
 from app.config import Settings, get_settings
 from app.dependencies import get_db, require_roles
 from app.models import User
@@ -75,9 +77,17 @@ def _board_meta(db: Session, *, viewer: User) -> dict:
     }
 
 
+@router.get("/scopes")
+def leaderboard_scopes(db: Session = Depends(get_db),
+                       current_user: User = Depends(require_roles("student", "teacher", "admin"))):
+    rows = list(db.scalars(administrative_practice_scope.accessible_classes(db, current_user)))
+    return {"items": [class_read(db, row) for row in rows],
+            "current_class_id": rows[0].id if current_user.role == "student" and rows else None}
+
+
 @router.get("/leaderboard")
 def leaderboard(
-    scope: str = Query(default="platform", pattern="^(platform|offering)$"),
+    scope: str = Query(default="platform", pattern="^(platform|offering|administrative_class)$"),
     scope_id: int | None = Query(default=None),
     board: str = Query(default="deterministic", pattern="^(deterministic|ai)$"),
     view: str = Query(default="top", pattern="^(top|me)$"),
@@ -86,12 +96,19 @@ def leaderboard(
     settings: Settings = Depends(get_settings),
 ):
     """只读榜单。班内榜的授权（任课教师 / 在读学生）与批次 5 同一实现。"""
-    _student_ids, resolved_scope = _offering_scope(
-        db, scope_kind=scope, scope_id=scope_id, viewer=current_user)
+    scope_summary = None
+    if scope == "administrative_class":
+        klass = administrative_practice_scope.require_scope(db, viewer=current_user, scope_id=scope_id)
+        resolved_scope = klass.id
+        scope_summary = class_read(db, klass)
+    else:
+        _student_ids, resolved_scope = _offering_scope(
+            db, scope_kind=scope, scope_id=scope_id, viewer=current_user)
     payload = practice_leaderboard.board(
         db, board_kind=board, scope_kind=scope, scope_id=resolved_scope,
         viewer=current_user, settings=settings, view=view,
     )
+    payload["scope_summary"] = scope_summary
     payload["meta"] = _board_meta(db, viewer=current_user)
     return payload
 

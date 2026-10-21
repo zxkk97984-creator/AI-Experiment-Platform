@@ -1,80 +1,51 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
-const showToastMock = vi.hoisted(() => vi.fn())
+const toast = vi.hoisted(() => vi.fn())
+const api = vi.hoisted(() => ({ list: vi.fn(), students: vi.fn() }))
+vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: api }))
+vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast: toast }) }))
 
-vi.mock('../../../api/academics.js', () => ({
-  academicsAPI: {
-    listClasses: vi.fn(),
-    listClassStudents: vi.fn(),
-  },
-}))
-vi.mock('../../../stores/app.js', () => ({
-  useAppStore: () => ({ showToast: showToastMock }),
-}))
-
-import { academicsAPI } from '../../../api/academics.js'
 import ClassRosterView from '../ClassRosterView.vue'
 
-const teachingClass = { id: 7, code: 'CS-01', name: '一班', student_count: 101 }
-const student = { id: 9, username: 'student-9', student_no: '20260009', real_name: '学生九' }
+const offerings = [
+  { id: 11, course_title: 'Python 程序设计', class_name: 'Python A班', code: 'PY-A', term_name: '2026 秋季', student_count: 2, status: 'active' },
+  { id: 12, course_title: '数据库原理', class_name: '数据库 B班', code: 'DB-B', term_name: '2026 秋季', student_count: 1, status: 'active' },
+]
+const students = [
+  { id: 1, real_name: '甲同学', student_no: '20240001', status: 'active' },
+  { id: 2, real_name: '乙同学', student_no: '20240002', status: 'active' },
+]
 
 function mountPage() {
-  return mount(ClassRosterView, {
-    global: {
-      stubs: {
-        AppLayout: { template: '<div><slot /></div>' },
-        AppIcon: { template: '<span />' },
-      },
-    },
-  })
+  return mount(ClassRosterView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, AppIcon: true } } })
 }
 
-describe('教师班级名单页', () => {
+describe('教师课程教学班名单', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    academicsAPI.listClasses.mockResolvedValue({ data: { items: [teachingClass], total: 101 } })
-    academicsAPI.listClassStudents.mockResolvedValue({ data: { items: [student], total: 101 } })
+    api.list.mockResolvedValue({ data: { items: offerings } })
+    api.students.mockImplementation(id => Promise.resolve({ data: { items: Number(id) === 11 ? students : [students[0]] } }))
   })
 
-  it('使用后端分页加载教学班和名单', async () => {
-    const wrapper = mountPage()
-    await flushPromises()
-
-    expect(academicsAPI.listClasses).toHaveBeenCalledWith({
-      page: 1,
-      page_size: 20,
-      scope: 'linked',
-    })
-    expect(academicsAPI.listClassStudents).toHaveBeenCalledWith(7, {
-      page: 1,
-      page_size: 20,
-    })
-
-    const next = wrapper.find('[aria-label="班级名单分页"] button[aria-label="下一页"]')
-    expect(next.exists()).toBe(true)
-    await next.trigger('click')
-    await flushPromises()
-
-    expect(academicsAPI.listClassStudents).toHaveBeenLastCalledWith(7, {
-      page: 2,
-      page_size: 20,
-    })
+  it('只读取教师自己的课程教学班与独立授课名单', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    expect(api.list).toHaveBeenCalledWith()
+    expect(api.students).toHaveBeenCalledWith(11)
+    expect(wrapper.text()).toContain('Python 程序设计 · Python A班')
+    expect(wrapper.text()).toContain('2026 秋季 · PY-A · 2 人')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    await wrapper.findAll('.class-row')[1].trigger('click'); await flushPromises()
+    expect(api.students).toHaveBeenLastCalledWith(12)
+    expect(wrapper.text()).toContain('数据库原理 · 数据库 B班')
   })
 
-  it('学生搜索请求服务端而不是只过滤当前页', async () => {
-    const wrapper = mountPage()
-    await flushPromises()
-
-    const input = wrapper.find('input[placeholder="搜索姓名、学号或账号"]')
-    await input.setValue('20260009')
-    await input.trigger('keyup.enter')
-    await flushPromises()
-
-    expect(academicsAPI.listClassStudents).toHaveBeenLastCalledWith(7, {
-      page: 1,
-      page_size: 20,
-      q: '20260009',
-    })
+  it('搜索在当前授课名单内完成，不请求其他班级或旧教学班', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    await wrapper.get('input[placeholder="搜索姓名、学号或账号"]').setValue('20240002')
+    await wrapper.get('input[placeholder="搜索姓名、学号或账号"]').trigger('keyup.enter')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.text()).toContain('乙同学')
+    expect(api.students).toHaveBeenCalledTimes(1)
   })
 })

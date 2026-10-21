@@ -16,22 +16,21 @@ vi.mock('vue-router', async (importOriginal) => {
   }
 })
 
-const coursesMock = vi.hoisted(() => ({ list: vi.fn(), getChapters: vi.fn(), enroll: vi.fn() }))
+const gradebookMock = vi.hoisted(() => ({ offerings: vi.fn() }))
+vi.mock('../../../api/gradebook.js', () => ({ gradebookAPI: gradebookMock }))
+const coursesMock = vi.hoisted(() => ({ list: vi.fn(), getChapters: vi.fn() }))
 const progressMock = vi.hoisted(() => ({ getCourse: vi.fn() }))
-const toastMock = vi.hoisted(() => ({ showToast: vi.fn() }))
 
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
 vi.mock('../../../api/progress.js', () => ({ progressAPI: progressMock }))
-vi.mock('../../../stores/app.js', () => ({
-  useAppStore: () => toastMock,
-}))
 
 import CourseListView from '../CourseListView.vue'
 
 const coursesData = () => ({
   items: [
-    { id: 1, title: 'Python 编程基础', description: '从零开始的 Python 入门课', status: 'published', teacher_id: 4, is_enrolled: true, can_enroll: false },
-    { id: 2, title: '机器学习导论', description: '监督学习与模型评估', status: 'published', teacher_id: 5, is_enrolled: false, can_enroll: true },
+    { id: 1, title: 'Python 编程基础', description: '从零开始的 Python 入门课', status: 'published', teacher_id: 4, is_enrolled: true, can_enroll: false,
+      course_offerings: [{ id: 11, class_name: 'Python A班', term_name: '2026 秋季', teacher_name: '张老师', status: 'active' }] },
+    { id: 2, title: '机器学习导论', description: '监督学习与模型评估', status: 'published', teacher_id: 5, is_enrolled: false, can_enroll: false },
   ],
   total: 2,
 })
@@ -77,9 +76,9 @@ function mountView() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  gradebookMock.offerings.mockResolvedValue({ data: { items: [] } })
   coursesMock.list.mockReset()
   coursesMock.getChapters.mockReset()
-  coursesMock.enroll.mockReset()
   progressMock.getCourse.mockReset()
 })
 
@@ -104,6 +103,20 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     expect(tabs).toContain('进行中')
     expect(tabs).toContain('已完成')
     expect(tabs).toContain('全部课程')
+  })
+
+  it('往期成绩入口按课程 ID 去重，不需要重新选课或加载章节', async () => {
+    coursesMock.list.mockResolvedValue({ data: { items: [], total: 0 } })
+    gradebookMock.offerings.mockResolvedValue({ data: { items: [
+      { id: 41, course_id: 7, course_title: '往期机器学习', read_only: true, class_name: '一班', term_name: '秋季' },
+      { id: 42, course_id: 7, course_title: '往期机器学习', read_only: true, class_name: '二班', term_name: '春季' },
+    ] } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.findAll('.historical-course')).toHaveLength(1)
+    expect(coursesMock.getChapters).not.toHaveBeenCalled()
+    await wrapper.get('.historical-course button').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/7', query: { tab: 'grades' } })
   })
 
   it('搜索按课程标题过滤', async () => {
@@ -143,68 +156,30 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     expect(wrapper.text()).toContain('Python 编程基础')
   })
 
-  it('未选课程（is_enrolled=false）不发章节与进度请求：显示选课按钮且进度为 0', async () => {
+  it('课程目录只展示教学班授权课程，不再提供自行选退课', async () => {
     coursesMock.list.mockResolvedValue({ data: coursesData() })
     mockChaptersPerCourse()
     mockProgress()
-    coursesMock.enroll.mockResolvedValue({})
     const wrapper = mountView()
     await flushPromises()
-    // 只对已选课程（id=1）请求章节与进度
     expect(coursesMock.getChapters).toHaveBeenCalledTimes(1)
     expect(coursesMock.getChapters).toHaveBeenCalledWith(1)
     expect(progressMock.getCourse).toHaveBeenCalledTimes(1)
     expect(progressMock.getCourse).toHaveBeenCalledWith(1)
     const rows = wrapper.findAll('.course-row')
     expect(rows.length).toBe(2)
-    const unenrolled = rows[1]
-    expect(unenrolled.text()).toContain('选课')
-    expect(unenrolled.text()).toContain('尚未加入')
+    expect(rows[1].text()).toContain('等待管理员安排教学班')
+    expect(rows[1].find('.enroll-btn').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('退选')
   })
 
-  it('选课成功后重新拉取课程列表（以服务端 is_enrolled 为准）', async () => {
-    coursesMock.list
-      .mockResolvedValueOnce({ data: coursesData() })
-      .mockResolvedValueOnce({
-        data: {
-          items: [
-            { id: 1, title: 'Python 编程基础', is_enrolled: true, can_enroll: false },
-            { id: 2, title: '机器学习导论', is_enrolled: true, can_enroll: false },
-          ],
-          total: 2,
-        },
-      })
-    coursesMock.getChapters.mockResolvedValue({ data: chaptersFor(1) })
-    mockProgress()
-    coursesMock.enroll.mockResolvedValue({})
-    const wrapper = mountView()
-    await flushPromises()
-    const rows = wrapper.findAll('.course-row')
-    expect(rows[1].text()).toContain('选课')
-    await rows[1].get('.enroll-btn').trigger('click')
-    await flushPromises()
-    expect(coursesMock.enroll).toHaveBeenCalledWith(2)
-    // 重新拉取列表后再抓取章节与进度
-    expect(coursesMock.list).toHaveBeenCalledTimes(2)
-    expect(coursesMock.getChapters).toHaveBeenCalledWith(2)
-    expect(progressMock.getCourse).toHaveBeenCalledWith(2)
-    expect(wrapper.findAll('.course-row')[1].text()).not.toContain('选课')
-  })
-
-  it('选课被拒绝显示服务端错误且保留当前列表', async () => {
+  it('课程卡显示课程教学班、学期和任课教师，而不是旧教学班数组', async () => {
     coursesMock.list.mockResolvedValue({ data: coursesData() })
     mockChaptersPerCourse()
     mockProgress()
-    coursesMock.enroll.mockRejectedValue(
-      Object.assign(new Error('forbidden'), { response: { status: 403, data: { detail: { message: '你已被移出白名单' } } } }),
-    )
     const wrapper = mountView()
     await flushPromises()
-    const rows = wrapper.findAll('.course-row')
-    await rows[1].get('.enroll-btn').trigger('click')
-    await flushPromises()
-    expect(toastMock.showToast).toHaveBeenCalledWith('你已被移出白名单', 'error')
-    expect(wrapper.findAll('.course-row').length).toBe(2)
+    expect(wrapper.findAll('.course-row')[0].text()).toContain('2026 秋季 · Python A班 · 张老师')
   })
 
   it('“进行中”标签页只显示有真实进度的课程', async () => {
@@ -295,11 +270,11 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     expect(wrapper.findAll('.course-identity__icon').length).toBe(1)
   })
 
-  it('未选课课程也能显示公开封面', async () => {
+  it('等待教学班安排的异常行仍显示公开封面且不伪造可加入状态', async () => {
     coursesMock.list.mockResolvedValue({
       data: {
         items: [
-          { id: 2, title: '机器学习导论', description: 'y', status: 'published', teacher_id: 5, is_enrolled: false, can_enroll: true, cover: 'covers/2/def.png' },
+          { id: 2, title: '机器学习导论', description: 'y', status: 'published', teacher_id: 5, is_enrolled: false, can_enroll: false, cover: 'covers/2/def.png' },
         ],
         total: 1,
       },
@@ -310,7 +285,8 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     await flushPromises()
 
     const row = wrapper.get('.course-row')
-    expect(row.text()).toContain('选课')
+    expect(row.text()).toContain('等待管理员安排教学班')
+    expect(row.find('.enroll-btn').exists()).toBe(false)
     const img = row.find('.course-identity__cover')
     expect(img.exists()).toBe(true)
     expect(img.attributes('src')).toBe('/api/v1/media/course-covers/2?v=covers%2F2%2Fdef.png')

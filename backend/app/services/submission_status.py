@@ -25,11 +25,19 @@ def experiment_display(sub: ExperimentSubmission) -> tuple[str, str]:
     return PENDING, TONES[PENDING]
 
 
+def has_manual_final(sub: Submission) -> bool:
+    manual = (sub.result_details or {}).get("manual_review")
+    return isinstance(manual, dict) and manual.get("score") is not None
+
+
 def assignment_display(sub: Submission, code_grade: CodeGrade | None = None) -> tuple[str, str]:
     if sub.status == "system_error" or sub.grading_status == "system_error":
         return FAILED, TONES[FAILED]
     if sub.grading_status in ("pending", "queued", "running"):
         return PENDING, TONES[PENDING]
+    if has_manual_final(sub) and sub.grading_status == "completed" and sub.score is not None \
+            and not (code_grade is not None and code_grade.status in ("pending", "queued", "running")):
+        return GRADED, TONES[GRADED]
     if code_grade is not None and code_grade.needs_teacher_review:
         return REVIEW, TONES[REVIEW]
     if sub.score is not None:
@@ -46,3 +54,11 @@ def exam_display(sub: ExamSubmission) -> tuple[str, str]:
         "graded": (GRADED, TONES[GRADED]),
     }
     return mapping.get(sub.status, (sub.status, "neutral"))
+
+
+def manual_final_condition():
+    """SQL counterpart used before filtering/pagination of teacher work queues."""
+    from sqlalchemy import and_, or_
+    return and_(Submission.grading_status == "completed", Submission.score.is_not(None),
+                Submission.result_details["manual_review"]["score"].as_float().is_not(None),
+                or_(CodeGrade.id.is_(None), CodeGrade.status.notin_(("pending", "queued", "running"))))

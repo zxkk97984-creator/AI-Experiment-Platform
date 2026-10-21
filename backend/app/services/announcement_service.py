@@ -5,7 +5,7 @@ from datetime import datetime
 from sqlalchemy import and_, case, false as sa_false, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Announcement, AnnouncementRead, Course, CourseEnrollment, User
+from app.models import Announcement, AnnouncementRead, Course, User
 from app.schemas.announcements import AnnouncementRead as AnnouncementReadSchema
 
 

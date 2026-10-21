@@ -120,7 +120,7 @@ COURSE_CLASSES = {
     "机器学习基础": [2, 3, 4],
     "统计学习基础": [0, 4, 5],
     "Web API 开发入门": [0],
-    # 白名单课程不绑定教学班，仅通过 course_whitelist_students 控制可见性
+    # 白名单课程的授课名单由下方独立 offering 创建；旧白名单字段不授予访问权
 }
 
 # 课程补充元数据：code / visibility / cover / start_time 用于贴近真实可发布课程。
@@ -177,7 +177,7 @@ COURSE_META = {
     },
 }
 
-# 白名单课程可见学生：elite/average/new 可见；struggling 不在白名单，用于权限负例。
+# 旧白名单演示行：仅 elite 会进入真实课程教学班；其余行用于证明白名单不替代授课授权。
 WHITELIST_COURSE_STUDENTS = [
     "demo_student_elite",
     "demo_student_average",

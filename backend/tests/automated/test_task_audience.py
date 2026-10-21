@@ -45,7 +45,7 @@ def _seed(db_session_factory):
         assignment = Assignment(course_id=course.id, title="范围作业", status="draft")
         db.add(assignment)
         db.flush()
-        db.add(JudgeQuestion(assignment_id=assignment.id, title="题", function_name="f", hidden_tests="def test():\n    pass\n", grading_mode="legacy"))
+        db.add(JudgeQuestion(assignment_id=assignment.id, title="题", function_name="f", hidden_tests="def test_f():\n    assert f() is None\n", grading_mode="legacy"))
         exam = Exam(course_id=course.id, title="范围考试", status="draft", start_at=NOW, end_at=NOW + timedelta(days=1))
         db.add(exam)
         # 管理员分配授课实例；额外白名单成员也必须先属于该实例。
@@ -74,6 +74,8 @@ def test_assignment_audience_visibility(client, db_session_factory):
     assert res.status_code == 200, res.text
     assert g["extra"].id in res.json()["whitelist_student_ids"]
 
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, g["assignment"].id)
     pub = client.post(f"/api/v1/assignments/{g['assignment'].id}/publish", headers=auth_header(token))
     assert pub.status_code == 200, pub.text
 

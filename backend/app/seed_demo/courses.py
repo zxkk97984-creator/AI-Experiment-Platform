@@ -287,13 +287,12 @@ def create_courses(
 
 def create_course_whitelists(
     db: Session, users: dict, courses: dict,
-) -> None:
-    """为白名单课程创建可见学生白名单，并为其中一名学生建立 manual 选课。
+):
+    """Create a real offering for the one whitelisted course fixture.
 
-    白名单课程不绑定教学班：白名单决定“能否发现”，选课决定“能否访问内容”。
-    - elite：白名单 + manual 选课（可完整访问课程内容）
-    - average / new：仅白名单（可发现、可申请选课，但尚未选课）
-    - struggling：不在白名单（权限负例，不应在课程列表看到该课程）
+    Visibility metadata grants no access. Elite is the only student explicitly
+    enrolled in the offering; the other whitelist rows demonstrate that the old
+    whitelist setting cannot replace administrator teaching authorization.
     """
     course = courses.get(WHITELIST_COURSE_TITLE)
     if course is None:
@@ -315,27 +314,40 @@ def create_course_whitelists(
             logger.info("[创建] 课程白名单 %s -> %s", course.title, username)
         mark(db, "course_whitelist_students", existing.id)
 
-    # elite 已选课，能访问白名单课程内容；其余仅可发现
+    from app.models.teaching import CourseOffering
+    from app.services.offering_service import enroll_student
+
+    term = course.academic_term or users["_term"]
+    code = f"DEMO-{course.id}-WHITELIST"
+    offering = db.scalar(select(CourseOffering).where(
+        CourseOffering.course_id == course.id,
+        CourseOffering.academic_term_id == term.id,
+        CourseOffering.code == code,
+    ))
+    if offering is None:
+        offering = CourseOffering(
+            course_id=course.id, academic_term_id=term.id,
+            teacher_id=course.teacher_id, code=code,
+            name=f"{course.title} · 课程教学班", status="active",
+        )
+        db.add(offering)
+        db.flush()
+    else:
+        offering.teacher_id, offering.status = course.teacher_id, "active"
+        db.flush()
+    mark(db, "course_offerings", offering.id)
     elite = users.get("demo_student_elite")
     if elite is not None:
-        enrollment = db.scalar(
-            select(CourseEnrollment).where(
-                CourseEnrollment.course_id == course.id,
-                CourseEnrollment.student_id == elite.id,
-            )
-        )
-        if enrollment is None:
-            enrollment = CourseEnrollment(
-                course_id=course.id,
-                student_id=elite.id,
-                status="enrolled",
-                origin="manual",
-            )
-            db.add(enrollment)
-            db.flush()
-            logger.info("[创建] 白名单课程选课 %s -> %s", course.title, elite.username)
+        member = enroll_student(db, offering, elite.id, origin="manual")
+        db.flush()
+        mark(db, "offering_enrollments", member.id)
+        enrollment = db.scalar(select(CourseEnrollment).where(
+            CourseEnrollment.course_id == course.id,
+            CourseEnrollment.student_id == elite.id))
         mark(db, "course_enrollments", enrollment.id)
+        logger.info("[创建] 白名单课程教学班成员 %s -> %s", course.title, elite.username)
     db.flush()
+    return offering
 
 
 def create_lesson_progress(

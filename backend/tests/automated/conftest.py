@@ -807,6 +807,34 @@ def make_template_version(db_session_factory, *, template_id=None,
         return version.id
 
 
+def activate_legacy_test_version(factory, kind, question_id, *, entry_function=None):
+    """Give publication fixtures a real confirmed baseline from their own tests."""
+    from app.models import ExamQuestion, JudgeQuestion
+    from app.services import grading_conversion, grading_version_service as versions
+
+    with factory() as db:
+        question = db.get(JudgeQuestion if kind == "assignment" else ExamQuestion, question_id)
+        entry = entry_function or getattr(question, "function_name", None) or "solve"
+        report = grading_conversion.analyze_pytest_source(question.hidden_tests, entry_function=entry)
+        payload = grading_conversion.build_conversion_payload(report, entry_function=entry)
+        version = versions.create_draft(db, question_kind=kind, question_id=question_id,
+                                        payload=payload, entry_function=entry, grading_mode_snapshot="legacy")
+        versions.confirm_version(db, version, confirm_isolated_case_v2=True)
+        versions.activate_version(db, version)
+        versions.set_question_current_version(db, question_kind=kind, question_id=question_id, version_id=version.id)
+        db.commit()
+        return version.id
+
+
+def activate_legacy_assignment_versions(factory, assignment_id):
+    from app.models import JudgeQuestion
+    with factory() as db:
+        questions = [(q.id, q.current_grading_version_id) for q in db.query(JudgeQuestion).filter_by(assignment_id=assignment_id)]
+    for question_id, current in questions:
+        if current is None:
+            activate_legacy_test_version(factory, "assignment", question_id)
+
+
 def grant_judge_claim(db, model, object_id, job_type="assignment"):
     """测试前置：让当前会话看起来已经认领该判题任务。
 

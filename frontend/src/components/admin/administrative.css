@@ -1,0 +1,33 @@
+.administrative-page { display: grid; gap: 20px; min-width: 0; }
+.administrative-page h1, .administrative-page h2, .administrative-page h3 { font-family: var(--font-body); margin: 0; }
+.administrative-page h1 { font-size: var(--text-2xl); }
+.administrative-page h2 { font-size: var(--text-lg); }
+.administrative-page .admin-muted { color: var(--muted); font-size: var(--text-sm); line-height: 1.6; }
+.administrative-page .admin-panel { padding: 20px; border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-lg); min-width: 0; }
+.administrative-page .admin-section-head, .administrative-page .admin-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.administrative-page .admin-section-head { margin-bottom: 16px; }
+.administrative-page .admin-two-columns { display: grid; grid-template-columns: 270px minmax(0,1fr); gap: 20px; align-items: start; }
+.administrative-page .admin-toolbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-block: 16px; }
+.administrative-page .admin-toolbar label { display: grid; gap: 6px; flex: 1 1 150px; min-width: 0; font-size: var(--text-sm); }
+.administrative-page .admin-toolbar input { width: 100%; min-width: 0; }
+.administrative-page .admin-options, .administrative-page .admin-class-list, .administrative-page .admin-candidates { list-style: none; padding: 0; margin: 0; }
+.administrative-page .admin-options li, .administrative-page .admin-class-list li, .administrative-page .admin-candidates li { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.administrative-page .admin-options small, .administrative-page .admin-block { display: block; }
+.administrative-page .admin-row-title { border: 0; background: none; text-align: left; cursor: pointer; padding: 0; min-width: 0; flex: 1 1 220px; }
+.administrative-page .admin-row-title span { display: block; color: var(--muted); margin-top: 6px; }
+.administrative-page .admin-check { display: inline-flex; gap: 8px; margin-block: 12px; }
+.administrative-page .admin-summary { display: flex; gap: 24px; flex-wrap: wrap; padding: 16px; background: var(--accent-soft); border-radius: var(--radius-md); }
+.administrative-page .admin-preview { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
+.administrative-page .admin-table-wrap { width: 100%; min-width: 0; }
+.administrative-page .ds-table { width: 100%; table-layout: fixed; }
+.administrative-page .ds-table td, .administrative-page .ds-table th { white-space: normal; overflow-wrap: anywhere; }
+.administrative-page .ds-table th:first-child { width: 60px; }
+@media (max-width: 900px) { .administrative-page .admin-two-columns { grid-template-columns: minmax(0,1fr); } }
+@media (max-width: 640px) {
+  .administrative-page .admin-panel { padding: 12px; }
+  .administrative-page .admin-table-wrap table, .administrative-page .admin-table-wrap tbody { display: block; }
+  .administrative-page .admin-table-wrap thead { display: none; }
+  .administrative-page .admin-table-wrap tr { display: grid; grid-template-columns: 34px minmax(0,1fr); gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--border); }
+  .administrative-page .admin-table-wrap td { display: block; padding: 4px; border: 0; min-width: 0; }
+  .administrative-page .admin-table-wrap td:not(:first-child) { grid-column: 2; }
+}

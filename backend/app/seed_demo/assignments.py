@@ -61,7 +61,7 @@ def course_teacher_key(course_title: str) -> str:
 
 def create_assignments_and_questions(
     db: Session, clock: DemoClock, users: dict, courses: dict,
-    env_by_slug: dict, ai_enabled_questions: list,
+    env_by_slug: dict, ai_enabled_questions: list, offerings: dict | None = None,
 ):
     """创建作业与判题题目。
 
@@ -70,6 +70,7 @@ def create_assignments_and_questions(
     - questions_by_key: {(course_title, key): JudgeQuestion}（每题取第一个题目）
     """
     env = env_by_slug["basic"]
+    offerings = offerings or {}
     assignments_by_course: dict[str, dict[str, Assignment]] = {}
     questions_by_key: dict = {}
 
@@ -96,6 +97,7 @@ def create_assignments_and_questions(
                 published_at=clock.assignment_published(key),
                 created_by_id=users[course_teacher_key(course_title)].id,
                 environment_version_id=env.id,
+                offering_id=offerings.get(course_title).id if offerings.get(course_title) else None,
                 import_policy_mode="restricted",
                 allowed_imports=["pytest"],
             )
@@ -107,6 +109,8 @@ def create_assignments_and_questions(
             assignment.due_at = clock.assignment_due(key)
             assignment.published_at = clock.assignment_published(key)
             assignment.environment_version_id = env.id
+            if offerings.get(course_title):
+                assignment.offering_id = offerings[course_title].id
             db.flush()
             logger.info("[更新] 作业 %s", title)
         mark(db, "assignments", assignment.id)

@@ -45,6 +45,7 @@ from app.models import (
     User,
 )
 from app.services.offering_service import teacher_course_condition
+from app.services.grading_mutation import lock_result_for_write
 
 logger = logging.getLogger("dai.appeal")
 
@@ -369,6 +370,14 @@ def handle_appeal(
 ) -> dict:
     """处理异议：维持 / 改分（走既有 override 通道）/ 重评（走既有 retry）/ 拒绝。"""
     require_appeal_permission(db, appeal, actor)
+    lock_result_for_write(db, actor, appeal.target_kind, appeal.target_id)
+    if appeal.code_grade_id is not None:
+        db.scalar(select(CodeGrade).where(CodeGrade.id == appeal.code_grade_id).with_for_update()
+                  .execution_options(populate_existing=True))
+    appeal = db.scalar(select(GradeAppeal).where(GradeAppeal.id == appeal.id).with_for_update()
+                       .execution_options(populate_existing=True))
+    if appeal is None:
+        raise api_error(404, "NOT_FOUND", "异议记录不存在")
     if appeal.status not in APPEAL_OPEN_STATUSES:
         raise api_error(409, "APPEAL_CLOSED", "该异议已处理完成")
     comment = (comment or "").strip()
@@ -456,7 +465,7 @@ def _adjust_appeal(
         appeal.status = "adjusted"
         final_after = (result.get("replacement") or {}).get("final_score_100")
         appeal.score_after = (
-            round(float(final_after) * float(appeal.score_max) / 100.0, 2)
+            db.get(ExamAnswer, appeal.target_id).score
             if appeal.target_kind == "exam_answer" and final_after is not None
             else final_after
         )
@@ -522,7 +531,7 @@ def _regrade_appeal(
             raise api_error(409, "APPEAL_TARGET_MISSING", "评分记录不存在，无法发起重评")
         # allow_completed：异议本身就是「对已完成结果的合法重评理由」；
         # 其余保护（来源版本校验、三类 409、清认领、代次递增）与普通 retry 完全一致
-        result = _requeue_grade(db, redis_client, grade, allow_completed=True, commit=False)
+        result = _requeue_grade(db, redis_client, grade, allow_completed=True, commit=False, actor=actor)
         if not result.get("ok"):
             raise api_error(409, "APPEAL_REGRADE_REJECTED", result.get("message") or "重评入队失败")
     elif appeal.target_kind == "lab_submission":
@@ -542,6 +551,9 @@ def _regrade_appeal(
 
     sync_appeal_notification(db, appeal.student_id)
     db.commit()
+    if appeal.target_kind in ("submission", "exam_answer", "practice_submission"):
+        from app.services.ai_grading_queue import wake_ai_grade
+        wake_ai_grade(db, redis_client, appeal.code_grade_id)
     db.refresh(appeal)
     return _handle_result(appeal)
 
@@ -563,7 +575,7 @@ def resolve_regrading_appeals(db: Session, code_grade_id: int) -> list[int]:
         target_kind, target_id = "practice_submission", grade.practice_submission_id
     else:
         return []
-    after_value = (grade.scaled_score if target_kind == "exam_answer"
+    after_value = (db.get(ExamAnswer, target_id).score if target_kind == "exam_answer"
                    else grade.final_score_100)
     if after_value is None or not math.isfinite(float(after_value)):
         return []

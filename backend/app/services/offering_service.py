@@ -1,5 +1,5 @@
 """Common authorization predicates for content and immutable teaching context."""
-from sqlalchemy import exists, select
+from sqlalchemy import exists, or_, select
 
 from app.errors import api_error
 from app.models import AcademicTerm, Course, CourseEnrollment, TeachingClass, User
@@ -13,6 +13,54 @@ def teacher_offering_ids(db, user_id, course_id=None):
     if course_id is not None:
         query = query.where(CourseOffering.course_id == course_id)
     return list(db.scalars(query))
+
+
+def course_offering_summaries(db, course_ids, user, *, student_current_only=True):
+    """Return only the course teaching instances the caller may navigate to."""
+    course_ids = sorted({int(ident) for ident in course_ids if ident is not None})
+    if not course_ids:
+        return {}
+    query = (select(CourseOffering, AcademicTerm, TeachingClass)
+             .join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+             .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+             .where(CourseOffering.course_id.in_(course_ids)))
+    if user.role == 'student':
+        query = query.join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id).where(
+            OfferingEnrollment.student_id == user.id,
+            OfferingEnrollment.status == 'active',
+            CourseOffering.status == 'active')
+        if student_current_only:
+            query = query.where(AcademicTerm.status != 'closed')
+    elif user.role == 'teacher':
+        query = (query.join(Course, Course.id == CourseOffering.course_id)
+                 .where(or_(CourseOffering.teacher_id == user.id, Course.teacher_id == user.id),
+                        CourseOffering.status.in_(['active', 'archived'])))
+    elif user.role != 'admin':
+        return {}
+    rows = db.execute(query.order_by(CourseOffering.id)).all()
+    if user.role == 'student':
+        rows = list({row[0].id: row for row in rows}.values())
+    teacher_ids = {row[0].teacher_id for row in rows if row[0].teacher_id}
+    teachers = ({teacher.id: teacher.real_name for teacher in db.scalars(
+        select(User).where(User.id.in_(teacher_ids)))} if teacher_ids else {})
+    result = {ident: [] for ident in course_ids}
+    for offering, term, legacy_class in rows:
+        class_name = offering.name or (legacy_class.name if legacy_class else '课程教学班')
+        result[offering.course_id].append({
+            'id': offering.id,
+            'course_id': offering.course_id,
+            'code': offering.code,
+            'name': class_name,
+            'class_name': class_name,
+            'academic_term_id': offering.academic_term_id,
+            'term_name': term.name,
+            'term_status': term.status,
+            'teacher_id': offering.teacher_id,
+            'teacher_name': teachers.get(offering.teacher_id),
+            'status': offering.status,
+            'read_only': offering.status != 'active' or term.status == 'closed',
+        })
+    return result
 
 
 def student_offering_ids(db, user_id, course_id=None):
@@ -58,14 +106,12 @@ def require_offering(db, ident, user, write=False):
         offering = db.get(CourseOffering, ident)
     if not offering:
         raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
-    term = klass = course = None
+    term = course = None
     if write:
         # FOR UPDATE is an InnoDB current read, even when authentication or a
         # previous page preview has already established a RR snapshot.
         term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
                          .with_for_update().execution_options(populate_existing=True))
-        klass = db.scalar(select(TeachingClass).where(TeachingClass.id == offering.teaching_class_id)
-                          .with_for_update().execution_options(populate_existing=True))
         course = db.scalar(select(Course).where(Course.id == offering.course_id)
                            .with_for_update().execution_options(populate_existing=True))
     allowed = user.role == 'admin'
@@ -78,7 +124,7 @@ def require_offering(db, ident, user, write=False):
     if not allowed:
         raise api_error(403, 'FORBIDDEN', '无权访问该班级的教学数据')
     if write:
-        if offering.status != 'active' or not term or term.status == 'closed' or not klass or klass.status == 'archived':
+        if offering.status != 'active' or not term or term.status == 'closed':
             raise api_error(409, 'OFFERING_READ_ONLY', '授课实例、班级或学期已归档，当前只读')
     return offering
 
@@ -279,3 +325,12 @@ def require_submission_context(db, task, user, write=False):
     if task.offering_id is None and user.role != 'admin':
         raise api_error(403, 'TASK_SCOPE_REQUIRED', '历史任务尚未确认授课归属')
     return require_task_manager(db, task, user, write=write)
+
+
+def require_no_started_student_exams(db, offering_id, student_id):
+    from app.models import Exam, ExamSubmission
+    pending = db.scalar(select(ExamSubmission.id).join(Exam).where(
+        Exam.offering_id == offering_id, ExamSubmission.student_id == student_id,
+        ExamSubmission.status == 'started').limit(1).with_for_update())
+    if pending is not None:
+        raise api_error(409, 'EXAMS_IN_PROGRESS', '学生在原课程教学班仍有考试未收卷，请先完成收卷')

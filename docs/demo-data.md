@@ -105,7 +105,7 @@ cd backend
 ## 四、故事线（Demo 数据如何互相解释）
 
 **链路 A：Python 全链路（旗舰课程「Python 与 AI 实验全流程」）**
-学期第 1 周（ref-91d）→ 教师建课发布（ref-93d）→ 学生选课 → 逐章学习（lesson_progress）
+学期第 1 周（ref-91d）→ 教师建课发布（ref-93d）→ 管理员按 6 个行政班生成合班课程教学班并确认名单 → 逐章学习（lesson_progress）
 → 作业一/二/三（普通判题，accepted/wrong_answer 混合）→ 期中考试（ref-35d 考试、
 ref-28d 复核发布；单选/多选/填空/编程，AI 评分 + 教师复核）→ AI 评分作业一（due ref-10d）、
 AI 评分作业二（due ref+4d，教师首页 7 天截止窗口可见）→ 期末（ref+35d 考试，已发布未开始）。
@@ -119,9 +119,10 @@ Notebook 模板（published）→ 挂课时 + 独立模块 → 学生打开（st
 与已关闭历史学期。
 
 **链路 D：白名单课程与权限边界**
-教师赵清禾发布「AI 创新实践（白名单）」课程（不绑定教学班）→ 仅 elite / average / new
-三名学生进入白名单 → elite 已手动选课可访问内容，average / new 仅可发现未选课，
-struggling 不在白名单（课程列表不可见），用于验证课程可见性、白名单管理和选课权限。
+教师赵清禾发布「AI 创新实践（白名单）」课程 → 管理员为该课程建立独立课程教学班并只将 elite
+加入授课名单 → elite 可发现并访问课程；average / new 即使仍在旧 `course_whitelist_students`
+演示行中，也因没有有效 `OfferingEnrollment` 而不可见或不可访问；struggling 同时不在白名单，
+用于证明旧可见性白名单不能替代管理员授课安排。
 
 ---
 
@@ -129,17 +130,19 @@ struggling 不在白名单（课程列表不可见），用于验证课程可见
 
 | 表 | 数量 | 表 | 数量 |
 |---|---|---|---|
-| users | 64 | lesson_progress | ~1065 |
+| users | 69 | lesson_progress | ~1065 |
 | academic_terms | 2 | assignments | 10 |
-| teaching_classes | 6 | judge_questions | 15 |
+| majors / administrative_classes | 1 / 6 | judge_questions | 15 |
+| teaching_classes（旧追溯） | 6 | administrative_class_memberships | 60 |
 | teaching_class_students | 60 | submissions | ~636 |
 | courses | 8 | exams / exam_questions | 3 / 15 |
+| course_offerings | 8 | offering_enrollments | 211 |
 | chapters | 21 | exam_submissions / exam_answers / exam_grades | 72 / 360 / 55 |
 | lessons | 69 | notebook_templates / versions | 25 / 25 |
 | course_enrollments | 211 | experiment_modules / records / submissions | 4 / ~157 / ~156 |
 | question_rubrics | 5 | code_grades | 180（completed 147 / review_required 33） |
 | course_whitelist_students | 3 | announcements | 5 |
-| storage_objects / storage_quarantines | 0 / 0 | demo_seed_marks | 3276 |
+| storage_objects / storage_quarantines | 0 / 0 | demo_seed_marks | 3604 |
 
 （数量由固定随机种子决定，同一代码版本 + 同一参考日期下完全一致。）
 
@@ -167,7 +170,8 @@ struggling 不在白名单（课程列表不可见），用于验证课程可见
   `/judge/submissions`、`/ai-grading/grades`、`/exams/{id}/questions`、
   `/exams/{id}/grades`、`/experiments/records` 均返回 200 与真实数据。MySQL 的成绩排序
   与导出回归需要按仓库测试命令在 MySQL 服务上单独执行，不把 SQLite 结果冒充 MySQL 证据。
-  白名单课程权限：elite/average/new 可见，struggling 不可见；elite 已选课可访问内容。
+  白名单课程权限：只有 elite 有有效课程教学班成员关系并可访问内容；average、new 和
+  struggling 均不能凭旧白名单发现或访问课程。作业与考试均绑定有效 `CourseOffering`。
 - **前端**：学生首页 / 学生作业列表 / 教师首页 / AI 评分复核 / 管理端用户 均渲染真实数据，
   零 console 错误。
 - **测试**：`pytest tests/automated/test_seed_demo.py` 应通过；全量后端测试使用 `pytest -q`，结果以当前 CI 或本地执行输出为准。
@@ -191,3 +195,11 @@ struggling 不在白名单（课程列表不可见），用于验证课程可见
    `archetype in ("elite","average")` 会真实判题全部 56 名背景学生。
    修复：限定 `username in FIXED_STUDENT_DEFS`（仅 4 名固定学生中的 elite/average）。
 5. **校验器补防**：`verify_demo_data` 新增 system_error 计数检查，回归即失败。
+
+## 行政班与合班演示（2026-10-20）
+
+`seed-demo` 现在显式创建 1 个“大数据专业”、6 个 2024 级长期行政班（`DATA-2024-01` 至 `DATA-2024-06`）以及 60 条有效行政成员关系。行政班与同号旧课程教学班初始成员相同，但表和数据关系独立；旧教学班仍保留用于历史课程和迁移核对。
+
+固定学生使用稳定学号 `2462160101`、`2462160201` 等；例如 `demo_student_elite` 属于“大数据专业 · 2024级 · 大数据1班”。行政归属不会因为课程教学班变化而自动改变。重复执行 seed 不会静默把已有其他行政归属的 Demo 学生改班。
+
+`--reset-demo` 只按 `demo_seed_marks` 删除 Demo 自有的专业、行政班和成员记录；管理员手工修改的真实用户、真实授课和成绩不会被标记或清理。2026-10-20 本机播种实测为 6 个行政班、60 条行政成员关系、69 名 Demo 用户；数量会随演示题库和活动配置变化，交付截图以同一轮实际输出为准。

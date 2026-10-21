@@ -1,6 +1,6 @@
 """作业发布门禁测试：POST 仅 draft、PATCH 不可改 status、发布需至少一题、零题不视为已提交。"""
 
-from conftest import auth_header, create_course_db, create_user, login
+from conftest import activate_legacy_assignment_versions, auth_header, create_course_db, create_user, login
 from teaching_test_support import grant_course_students
 
 API = "/api/v1"
@@ -59,6 +59,7 @@ def test_patch_cannot_change_status(client, db_session_factory):
 def test_publish_requires_at_least_one_question(client, db_session_factory):
     token, course_id = _setup_teacher(client, db_session_factory)
     assignment = _create_draft_assignment(client, db_session_factory, token, course_id)
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     response = client.post(
         f"{API}/assignments/{assignment['id']}/publish",
         headers=auth_header(token),
@@ -80,10 +81,11 @@ def test_publish_succeeds_with_question(client, db_session_factory):
             "signature": "def add(a: int, b: int) -> int",
             "starter_code": "def add(a, b):\n    return 0\n",
             "public_cases": [{"args": [1, 2], "expected": 3}],
-            "hidden_tests": "def test_add():\n    assert user_code.add(1, 2) == 3\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
         },
     )
     assert question.status_code == 201, question.text
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     response = client.post(
         f"{API}/assignments/{assignment['id']}/publish",
         headers=auth_header(token),
@@ -102,9 +104,10 @@ def test_unpublish_returns_to_draft(client, db_session_factory):
             "title": "题",
             "grading_mode": "legacy",
             "function_name": "f",
-            "hidden_tests": "def test():\n    pass\n",
+            "hidden_tests": "def test_identity():\n    assert f(1) == 1\n",
         },
     )
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     assert (
         client.post(
             f"{API}/assignments/{assignment['id']}/publish",
@@ -130,14 +133,16 @@ def test_republish_is_idempotent(client, db_session_factory):
             "title": "题",
             "grading_mode": "legacy",
             "function_name": "f",
-            "hidden_tests": "def test():\n    pass\n",
+            "hidden_tests": "def test_identity():\n    assert f(1) == 1\n",
         },
     )
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     first = client.post(
         f"{API}/assignments/{assignment['id']}/publish",
         headers=auth_header(token),
     )
     assert first.status_code == 200
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     second = client.post(
         f"{API}/assignments/{assignment['id']}/publish",
         headers=auth_header(token),

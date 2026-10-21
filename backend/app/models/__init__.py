@@ -1890,3 +1890,6 @@ from .exam_event import ExamEvent  # noqa: E402,F401
 
 from .practice import (PracticeProblem, PracticeSettings, PracticeStudentStat,  # noqa: E402,F401
                        PracticeSubmission, PracticeUsageLog)
+
+from .administrative import (Major, AdministrativeClass, AdministrativeClassMembership,  # noqa: E402,F401
+                             LegacyAdministrativeClassMapping, AdministrativeMigrationPreview)

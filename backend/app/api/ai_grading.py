@@ -38,6 +38,8 @@ from app.services.test_group_generator import (
 logger = logging.getLogger("dai.ai_grading")
 from app.services.ai_grading_queue import enqueue_ai_grade
 from app.services.score_merger import merge_scores
+from app.services.ai_grading_source import source_revision, accept_legacy_publication
+from app.services.grading_mutation import lock_grade_for_write, lock_result_for_write, lock_exam_parent
 
 router = APIRouter(prefix="/ai-grading", tags=["AI 评分"])
 
@@ -60,6 +62,9 @@ def _lock_retry_target_and_validate_source(db: Session, cg: CodeGrade):
         if isinstance(manual, dict) and manual.get("score") is not None:
             raise api_error(409, "MANUAL_SCORE_FINAL", "人工最终分已生效，不能重试或重评 AI 分")
     elif cg.exam_answer_id:
+        reference = db.get(ExamAnswer, cg.exam_answer_id)
+        if reference is not None:
+            lock_exam_parent(db, reference)
         target = db.scalar(select(ExamAnswer).where(ExamAnswer.id == cg.exam_answer_id)
                            .with_for_update().execution_options(populate_existing=True))
         target_kind = "exam_answer"
@@ -84,19 +89,27 @@ def _lock_retry_target_and_validate_source(db: Session, cg: CodeGrade):
         raise api_error(409, "GRADING_TARGET_MISSING", "评分记录没有绑定提交")
     if target is None or version_id is None:
         raise api_error(409, "GRADING_VERSION_REQUIRED", "没有可验证的评分版本基线，请转人工处理")
+    cg = db.scalar(select(CodeGrade).where(CodeGrade.id == cg.id).with_for_update()
+                   .execution_options(populate_existing=True))
     version = db.get(JudgeGradingVersion, version_id)
     source = ((cg.deterministic_details or {}).get("source")
               if isinstance(cg.deterministic_details, dict) else None) or {}
-    expected_revision = source.get("result_revision")
+    if not isinstance(source, dict):
+        source = {}
+    expected_revision = source_revision(cg.deterministic_details)
     expected_version = source.get("grading_version_id")
     if (version is None or version.id != expected_version
+            or version.status not in ("active", "retired")
             or version.rubric_id != cg.rubric_id
             or version.grading_mode_snapshot not in ("active", "shadow")
             or (version.payload or {}).get("schema_version") != 2
             or (version.payload or {}).get("execution_model") != "isolated_case_v2"
             or not isinstance(expected_revision, int)
             or isinstance(expected_revision, bool)
-            or (target.result_revision or 0) != expected_revision):
+            or expected_revision < 0
+            or getattr(version, {"submission": "judge_question_id", "exam_answer": "exam_question_id", "practice_submission": "practice_problem_id"}[target_kind]) != (target.problem_id if target_kind == "practice_submission" else target.question_id)):
+        raise api_error(409, "STALE_GRADING_SOURCE", "评分记录与当前可信版本/结果修订号不匹配，请人工复核")
+    if (target.result_revision or 0) != expected_revision and not accept_legacy_publication(db, cg, target, version, target_kind):
         raise api_error(409, "STALE_GRADING_SOURCE", "评分记录与当前可信版本/结果修订号不匹配，请人工复核")
     return target_kind, target_id, target, version
 
@@ -116,6 +129,9 @@ def _lock_override_target(db: Session, cg: CodeGrade):
         manual = (target.result_details or {}).get("manual_review") if target is not None else None
         manual_final = isinstance(manual, dict) and manual.get("score") is not None
     elif cg.exam_answer_id:
+        reference = db.get(ExamAnswer, cg.exam_answer_id)
+        if reference is not None:
+            lock_exam_parent(db, reference)
         target = db.scalar(select(ExamAnswer).where(ExamAnswer.id == cg.exam_answer_id)
                            .with_for_update().execution_options(populate_existing=True))
         manual_final = target is not None and (target.manual_score_at is not None
@@ -891,7 +907,7 @@ def get_grade_detail(
 
 def _requeue_grade(
     db: Session, redis_client, cg_ref: CodeGrade, *,
-    allow_completed: bool = False, commit: bool = True,
+    allow_completed: bool = False, commit: bool = True, actor: User | None = None,
 ) -> dict:
     """retry 的事务内核心：锁 target → 校验来源版本 → 重置为 pending 并重新入队。
 
@@ -899,6 +915,8 @@ def _requeue_grade(
     合法重评理由；其余保护（来源版本校验、三类 409、清认领、代次递增）完全一致。
     ``commit=False`` 时由调用方（异议处理）把 reset 与 appeal 状态收在同一事务里。
     """
+    if actor is not None:
+        lock_grade_for_write(db, actor, cg_ref)
     if cg_ref.status in ("running", "queued", "pending"):
         return {"ok": True, "grade_id": cg_ref.id, "status": cg_ref.status,
                 "message": "评分进行中，不重复入队"}
@@ -929,7 +947,7 @@ def _requeue_grade(
     else:
         db.flush()
 
-    ok = enqueue_ai_grade(db, redis_client, grade_id)
+    ok = enqueue_ai_grade(db, redis_client, grade_id, commit=commit)
     if commit:
         db.commit()
     return {"ok": ok, "grade_id": grade_id, "status": "queued" if ok else "pending"}
@@ -951,7 +969,7 @@ def retry_grade(
     if current_user.role != "admin":
         _check_grade_permission(db, cg_ref, current_user)
 
-    return _requeue_grade(db, redis_client, cg_ref)
+    return _requeue_grade(db, redis_client, cg_ref, actor=current_user)
 
 
 def _apply_grade_override(
@@ -973,6 +991,7 @@ def _apply_grade_override(
         _check_grade_permission(db, cg_ref, current_user)
 
     # 先锁 target 再锁 CodeGrade：AI 终态写入遵循同一顺序，本次覆盖不会被抢插
+    lock_grade_for_write(db, current_user, cg_ref)
     target = _lock_override_target(db, cg_ref)
     cg = db.scalar(select(CodeGrade).where(CodeGrade.id == grade_id).with_for_update()
                    .execution_options(populate_existing=True))
@@ -1062,20 +1081,19 @@ def _apply_grade_override(
             target.score = cg.final_score_100
             target.status = "graded"
         elif cg.exam_answer_id and cg.scaled_score is not None:
-            target.score = cg.scaled_score
+            from app.services.exam_service import round_score
+            from app.services.exam_grading import refresh_exam_totals
+            target.score = round_score(cg.scaled_score)
             target.grading_status = "completed"
-            from app.services.exam_grading import finalize_if_ready, promote_review_required_if_complete
-            db.flush()  # 确保 target 更新对 finalize 可见
-            finalize_if_ready(target.submission_id, db)
-            # 教师覆盖确认是显式受控动作：失败原因已消除则收口
-            promote_review_required_if_complete(target.submission_id, db)
+            db.flush()
+            refresh_exam_totals(target.submission_id, db)
         elif cg.practice_submission_id:
             # 自主练习：管理员改分与 CodeGrade 同一事务落到练习提交上
             target.score = cg.final_score_100
             target.grading_status = "completed"
             target.finished_at = datetime.now(timezone.utc)
             target.last_error = None
-            target.result_revision = (target.result_revision or 0) + 1
+        target.result_revision = (target.result_revision or 0) + 1
 
     # 使任何滞留认领失效：ai_claim_guard 要求 status=='running' 且 claim_token 匹配，
     # 清空后晚到的 AI 终态写入必然被栅栏拒绝，不会静默回退本次覆盖。
@@ -1115,6 +1133,11 @@ def regrade_question(
     if question is None:
         raise api_error(404, "NOT_FOUND", "题目不存在")
 
+    from app.services.offering_service import require_task_manager
+    task = db.get(Assignment if kind == "assignment" else Exam,
+                  question.assignment_id if kind == "assignment" else question.exam_id)
+    require_task_manager(db, task, current_user, write=True)
+
     from app.services.grading_version_service import (
         rubric_binding_ok,
         version_id_from_map_entry,
@@ -1128,6 +1151,7 @@ def regrade_question(
     ).all()
     count = queued = skipped_manual = skipped_unbound = 0
     for target_id in target_ids:
+        lock_result_for_write(db, current_user, "submission" if kind == "assignment" else "exam_answer", target_id)
         # Keep the target -> CodeGrade lock order used by manual scoring and AI writes.
         target = db.scalar(
             select(target_model).where(target_model.id == target_id).with_for_update()

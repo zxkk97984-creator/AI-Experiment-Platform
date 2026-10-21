@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, UploadFile
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
@@ -51,24 +51,48 @@ def teaching_templates(course_id: int, db=Depends(get_db), user=Depends(require_
 
 
 class OfferingCreate(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    code: str = Field(min_length=1, max_length=80)
+    name: str = Field(min_length=1, max_length=160)
     course_id: int = Field(gt=0)
-    teaching_class_id: int = Field(gt=0)
     academic_term_id: int = Field(gt=0)
     teacher_id: int = Field(gt=0)
     status: Literal['active', 'pending_assignment'] = 'active'
 
 
 class OfferingUpdate(BaseModel):
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    code: str | None = Field(default=None, min_length=1, max_length=80)
+    name: str | None = Field(default=None, min_length=1, max_length=160)
     teacher_id: int | None = Field(default=None, gt=0)
     status: Literal['active', 'archived', 'pending_assignment'] | None = None
     reason: str = Field(min_length=1, max_length=500)
 
 
 class Members(BaseModel):
-    student_ids: list[int] = Field(min_length=1, max_length=5000)
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    student_ids: list[int] = Field(default_factory=list, max_length=5000)
+    preview_id: str | None = Field(default=None, min_length=1, max_length=36)
     reason: str = Field(min_length=1, max_length=500)
+
+    @model_validator(mode='after')
+    def valid_selection(self):
+        if bool(self.student_ids) == bool(self.preview_id) or any(i <= 0 for i in self.student_ids):
+            raise ValueError('请选择学生ID列表或确认一个名单预览，不能同时指定')
+        return self
+
+
+class RosterSelection(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    administrative_class_ids: list[int] = Field(default_factory=list, max_length=5000)
+    student_ids: list[int] = Field(default_factory=list, max_length=5000)
+
+    @model_validator(mode='after')
+    def valid_selection(self):
+        ids = self.administrative_class_ids + self.student_ids
+        if not ids or any(i <= 0 for i in ids):
+            raise ValueError('请选择行政班或学生')
+        return self
 
 
 class Transfer(BaseModel):
@@ -122,10 +146,12 @@ class ExperimentRelease(BaseModel):
 
 
 def offering_read(db, row):
-    course, term, klass, teacher = db.get(Course, row.course_id), db.get(AcademicTerm, row.academic_term_id), db.get(TeachingClass, row.teaching_class_id), db.get(User, row.teacher_id) if row.teacher_id else None
-    return {**{key: getattr(row, key) for key in ('id', 'course_id', 'academic_term_id', 'teaching_class_id', 'teacher_id', 'status', 'leaderboard_named')},
-            'course_title': course.title, 'term_name': term.name, 'class_name': klass.name,
-            'teacher_name': teacher.real_name if teacher else None}
+    course, term, klass, teacher = db.get(Course, row.course_id), db.get(AcademicTerm, row.academic_term_id), db.get(TeachingClass, row.teaching_class_id) if row.teaching_class_id else None, db.get(User, row.teacher_id) if row.teacher_id else None
+    return {**{key: getattr(row, key) for key in ('id', 'course_id', 'academic_term_id', 'teaching_class_id', 'teacher_id', 'status', 'leaderboard_named', 'code', 'name')},
+            'course_title': course.title, 'term_name': term.name, 'class_name': row.name or (klass.name if klass else '课程教学班'),
+            'teacher_name': teacher.real_name if teacher else None,
+            'read_only': row.status != 'active' or term.status == 'closed',
+            'term_status': term.status}
 
 
 def _teacher(db, ident):
@@ -150,27 +176,28 @@ def list_offerings(course_id: int | None = None, db=Depends(get_db), user=Depend
     if course_id:
         query = query.where(CourseOffering.course_id == course_id)
     rows = db.scalars(query.order_by(CourseOffering.id.desc())).all()
-    return {'items': [offering_read(db, row) for row in rows], 'total': len(rows)}
+    items = []
+    for row in rows:
+        item = offering_read(db, row)
+        item['student_count'] = db.scalar(select(func.count()).select_from(OfferingEnrollment).where(
+            OfferingEnrollment.offering_id == row.id, OfferingEnrollment.status == 'active')) or 0
+        items.append(item)
+    return {'items': items, 'total': len(items)}
 
 
 @router.post('/offerings', status_code=201)
 def create_offering(payload: OfferingCreate, db=Depends(get_db), user=Depends(require_roles('admin'))):
     user = lock_current_actor(db, user)
-    course, klass, term = _current(db, Course, payload.course_id), _current(db, TeachingClass, payload.teaching_class_id), _current(db, AcademicTerm, payload.academic_term_id)
-    if not course or not klass or not term or klass.academic_term_id != term.id:
-        raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程、班级或学期无效')
-    if klass.status != 'active' or term.status == 'closed':
-        raise api_error(409, 'OFFERING_READ_ONLY', '班级或学期已归档')
+    course, term = _current(db, Course, payload.course_id), _current(db, AcademicTerm, payload.academic_term_id)
+    if not course or not term:
+        raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程或学期无效')
+    if term.status == 'closed':
+        raise api_error(409, 'OFFERING_READ_ONLY', '学期已关闭')
     _teacher(db, payload.teacher_id)
     row = CourseOffering(**payload.model_dump())
     db.add(row)
     try:
         db.flush()
-        if not db.scalar(select(CourseTeachingClass.id).where(CourseTeachingClass.course_id == course.id, CourseTeachingClass.teaching_class_id == klass.id)):
-            db.add(CourseTeachingClass(course_id=course.id, teaching_class_id=klass.id))
-        if row.status == 'active':
-            for ident in db.scalars(select(TeachingClassStudent.student_id).where(TeachingClassStudent.teaching_class_id == klass.id, TeachingClassStudent.status == 'active')):
-                scope.enroll_student(db, row, ident)
         audit(db, user.id, 'offering.create', 'course_offering', row.id, changes=payload.model_dump())
         db.commit()
     except IntegrityError:
@@ -200,18 +227,30 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
             if not row.teacher_id:
                 raise api_error(422, 'TEACHER_REQUIRED', '激活前需指定教师')
             _teacher(db, row.teacher_id)
-            term, klass = _current(db, AcademicTerm, row.academic_term_id), _current(db, TeachingClass, row.teaching_class_id)
-            if not term or term.status == 'closed' or not klass or klass.status == 'archived':
-                raise api_error(409, 'OFFERING_READ_ONLY', '班级或学期已归档，不能激活')
+            term = _current(db, AcademicTerm, row.academic_term_id)
+            if not term or term.status == 'closed':
+                raise api_error(409, 'OFFERING_READ_ONLY', '学期已关闭，不能激活')
             row.status = 'active'
-            for ident in db.scalars(select(TeachingClassStudent.student_id).where(TeachingClassStudent.teaching_class_id == row.teaching_class_id, TeachingClassStudent.status == 'active')):
-                scope.enroll_student(db, row, ident)
+            # Restore the independently maintained roster, not the legacy class membership.
+            for member in db.scalars(select(OfferingEnrollment).where(
+                    OfferingEnrollment.offering_id == row.id, OfferingEnrollment.status == 'active')):
+                scope.enroll_student(db, row, member.student_id, origin='manual')
         else:
             row.status = payload.status
             for member in db.scalars(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == row.id)):
                 member.active_scope_key = None
-    audit(db, user.id, 'offering.update', 'course_offering', row.id, reason=payload.reason, changes=payload.model_dump(exclude_unset=True))
-    db.commit()
+    for field in ('code', 'name'):
+        value = getattr(payload, field)
+        if value is not None:
+            setattr(row, field, value)
+    try:
+        from app.services.roster_service import sync_course_enrollment_projection
+        sync_course_enrollment_projection(db, row.course_id)
+        audit(db, user.id, 'offering.update', 'course_offering', row.id, reason=payload.reason, changes=payload.model_dump(exclude_unset=True))
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise api_error(409, 'OFFERING_CONFLICT', '教学班编码或学生归属发生冲突，请重新核对')
     return offering_read(db, row)
 
 
@@ -240,15 +279,52 @@ def students(offering_id: int, db=Depends(get_db), user=Depends(get_current_user
     return {'items': [{'id': s.id, 'student_no': s.student_no, 'real_name': s.real_name, 'status': state} for s, state in rows]}
 
 
+@router.post('/offerings/{offering_id}/students/preview')
+def preview_students(offering_id: int, payload: RosterSelection, db=Depends(get_db), user=Depends(require_roles('admin'))):
+    from app.services.offering_roster_service import create_preview
+    row = scope.require_offering(db, offering_id, user, write=True)
+    result = create_preview(db, offering=row, actor=user,
+                            class_ids=payload.administrative_class_ids, student_ids=payload.student_ids)
+    db.commit()
+    return result
+
+
 @router.post('/offerings/{offering_id}/students')
 def add_students(offering_id: int, payload: Members, db=Depends(get_db), user=Depends(require_roles('admin'))):
-    lock_policy(db)
+    from app.services.offering_roster_service import confirm_preview, selection
     row = scope.require_offering(db, offering_id, user, write=True)
-    for ident in set(payload.student_ids):
-        scope.enroll_student(db, row, ident, origin="manual")
-    audit(db, user.id, 'offering.students.add', 'course_offering', row.id, reason=payload.reason, changes={'student_ids': payload.student_ids})
+    if payload.preview_id:
+        result = confirm_preview(db, offering=row, actor=user, preview_id=payload.preview_id, reason=payload.reason)
+    else:
+        checked = selection(db, row, [], payload.student_ids)
+        if checked['conflicts']:
+            raise api_error(409, 'STUDENT_OFFERING_CONFLICT', '名单存在冲突，请办理课程转班')
+        for ident in checked['student_ids']:
+            scope.enroll_student(db, row, ident, origin='manual')
+        audit(db, user.id, 'offering.students.add', 'course_offering', row.id, reason=payload.reason,
+              changes={'student_ids': checked['student_ids']})
+        result = {'already_applied': False}
     db.commit()
-    return students(offering_id, db, user)
+    return {**students(offering_id, db, user), **result}
+
+
+@router.delete('/offerings/{offering_id}/students/{student_id}')
+def remove_student(offering_id: int, student_id: int, payload: Reason,
+                   db=Depends(get_db), user=Depends(require_roles('admin'))):
+    from app.services.roster_service import sync_course_enrollment_projection
+    row = scope.require_offering(db, offering_id, user, write=True)
+    scope.require_no_started_student_exams(db, offering_id, student_id)
+    member = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == offering_id,
+        OfferingEnrollment.student_id == student_id).with_for_update().execution_options(populate_existing=True))
+    if not member:
+        raise api_error(404, 'MEMBER_NOT_FOUND', '学生不在该课程教学班中')
+    member.status, member.active_scope_key = 'removed', None
+    db.flush()
+    sync_course_enrollment_projection(db, row.course_id)
+    audit(db, user.id, 'offering.student.remove', 'course_offering', row.id,
+          reason=payload.reason, changes={'student_id': student_id})
+    db.commit()
+    return {'ok': True}
 
 
 @router.post('/offerings/{offering_id}/students/{student_id}/transfer')
@@ -262,6 +338,7 @@ def transfer(offering_id: int, student_id: int, payload: Transfer, db=Depends(ge
                        .with_for_update().execution_options(populate_existing=True))
     if not member:
         raise api_error(404, 'MEMBER_NOT_FOUND', '学生不在原班名单中')
+    scope.require_no_started_student_exams(db, source.id, student_id)
     member.status, member.active_scope_key = 'transferred', None
     db.flush()
     scope.enroll_student(db, target, student_id, origin="manual")
@@ -274,7 +351,8 @@ def transfer(offering_id: int, student_id: int, payload: Transfer, db=Depends(ge
 def copy_task(offering_id: int, payload: TaskCopy, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
     offering = scope.require_offering(db, offering_id, user, write=True)
     model = Assignment if payload.kind == 'assignment' else Exam
-    original = db.get(model, payload.source_id)
+    original = db.scalar(select(model).where(model.id == payload.source_id)
+                         .with_for_update().execution_options(populate_existing=True))
     if not original or original.course_id != offering.course_id or original.offering_id is not None:
         raise api_error(422, 'TASK_TEMPLATE_INVALID', '请选择同课程的共享任务模板')
     values = {c.name: deepcopy(getattr(original, c.name)) for c in model.__table__.columns if c.name not in {'id', 'created_at', 'updated_at'}}
@@ -285,11 +363,23 @@ def copy_task(offering_id: int, payload: TaskCopy, db=Depends(get_db), user=Depe
     copied = model(**values)
     db.add(copied)
     db.flush()
-    for original_question in original.questions:
-        question_model = type(original_question)
+    from app.services import grading_version_service as versions
+    question_model = versions.question_model_for(payload.kind)
+    task_column = question_model.assignment_id if payload.kind == 'assignment' else question_model.exam_id
+    original_questions = db.scalars(select(question_model).where(task_column == original.id)
+        .order_by(question_model.id).with_for_update().execution_options(populate_existing=True)).all()
+    for original_question in original_questions:
         qvalues = {c.name: deepcopy(getattr(original_question, c.name)) for c in question_model.__table__.columns if c.name not in {'id', 'created_at', 'updated_at'}}
         qvalues['assignment_id' if payload.kind == 'assignment' else 'exam_id'] = copied.id
-        db.add(question_model(**qvalues))
+        qvalues['current_grading_version_id'] = None
+        copied_question = question_model(**qvalues)
+        db.add(copied_question)
+        db.flush()
+        if payload.kind == 'assignment' or original_question.question_type == 'code':
+            versions.clone_current_version_for_question(
+                db, question_kind=payload.kind, original_question=original_question,
+                copied_question=copied_question, actor_id=user.id,
+            )
     audit(db, user.id, 'offering.task.copy', payload.kind, copied.id, changes={'source_id': original.id, 'offering_id': offering.id})
     db.commit()
     return {'id': copied.id, 'kind': payload.kind, 'offering_id': offering.id}

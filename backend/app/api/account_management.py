@@ -36,14 +36,15 @@ class BatchConfirm(BaseModel):
 class ResetSelection(BaseModel):
     model_config = ConfigDict(extra='forbid')
     student_ids: list[int] = Field(default_factory=list, max_length=5000)
-    class_id: int | None = None
+    class_id: int | None = None  # Legacy reset scope retains its old meaning.
+    administrative_class_id: int | None = Field(default=None, gt=0)
     all_matching: bool = False
     q: str | None = Field(default=None, max_length=120)
     status_filter: Literal['active', 'disabled'] | None = None
 
     @model_validator(mode='after')
     def selection(self):
-        if sum([bool(self.student_ids), bool(self.class_id), self.all_matching]) != 1:
+        if sum([bool(self.student_ids), bool(self.class_id), bool(self.administrative_class_id), self.all_matching]) != 1:
             raise ValueError('请选择一种目标范围')
         return self
 
@@ -126,22 +127,29 @@ def update_policy(payload: PolicyUpdate, request: Request, db: Session = Depends
 
 
 @router.get('/roster-imports/template')
-def import_template(kind: Literal['classes', 'students', 'class_students'] = 'students',
+def import_template(kind: Literal['administrative_classes', 'administrative_students', 'administrative_class_students', 'classes', 'students', 'class_students'] = 'administrative_students',
                     actor: User = Depends(require_roles('admin'))):
+    if not kind.startswith('administrative_'):
+        raise api_error(409, 'ROSTER_SCHEMA_CHANGED', '请下载新版行政名单模板')
     return Response(spreadsheet(kind), media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     headers={'Content-Disposition': f'attachment; filename="{kind}.xlsx"'})
 
 
 @router.post('/roster-imports/preview')
-def preview_import(file: UploadFile = File(...), kind: Literal['classes', 'students', 'class_students'] = Form(...),
+def preview_import(file: UploadFile = File(...), kind: Literal['administrative_classes', 'administrative_students', 'administrative_class_students', 'classes', 'students', 'class_students'] = Form(...),
                    term_id: int | None = Form(None), class_id: int | None = Form(None),
+                   administrative_class_id: int | None = Form(None),
                    db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
                    actor: User = Depends(require_roles('admin'))):
-    if kind == 'class_students' and class_id is None:
-        raise api_error(422, 'CLASS_REQUIRED', '请选择目标教学班')
+    from app.services.administrative_import_service import require_schema
+    import_scope = {'schema_version': 2, 'administrative_class_id': administrative_class_id,
+                    'term_id': term_id, 'class_id': class_id}
+    require_schema(kind, import_scope)
+    if kind == 'administrative_class_students' and administrative_class_id is None:
+        raise api_error(422, 'ADMINISTRATIVE_CLASS_REQUIRED', '请选择目标行政班')
     content = file.file.read(5 * 1024 * 1024 + 1)
     inputs = parse_xlsx(content, file.filename, kind)
-    batch = batches.create_import_preview(db, actor, kind, {'term_id': term_id, 'class_id': class_id}, inputs, settings)
+    batch = batches.create_import_preview(db, actor, kind, import_scope, inputs, settings)
     return batch_read(batch)
 
 

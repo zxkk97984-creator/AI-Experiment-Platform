@@ -4,7 +4,6 @@
 
 import { ref, computed, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import ClassSummary from '../../components/common/ClassSummary.vue'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import CourseCreateModal from '../../components/teacher/CourseCreateModal.vue'
@@ -28,6 +27,14 @@ const loading = ref(true)
 const loadError = ref('')
 const showCreate = ref(false)
 const templateCourse = ref(null)
+function courseOfferingText(course) {
+  const term = course.academic_term?.name || ''
+  const names = (course.course_offerings || [])
+    .map(item => item.class_name || item.name || '')
+    .map(name => (term && name.startsWith(term)) ? name.slice(term.length).trim() : name)
+    .filter(Boolean)
+  return names.length ? names.join('、') : '待管理员安排'
+}
 const query = ref('')
 const statusFilter = ref('all')
 const termFilter = ref('all')
@@ -195,7 +202,7 @@ onMounted(async () => {
                     <div class="cell-sub" :title="course.description">{{ course.description || '课程教学内容与安排' }}</div>
                   </td>
                   <td class="term-cell">{{ course.academic_term?.name || '未设置学期' }}</td>
-                  <td><ClassSummary :classes="course.teaching_classes || []" /></td>
+                  <td class="offering-cell" :title="courseOfferingText(course)"><span>{{ courseOfferingText(course) }}</span></td>
                   <td class="cell-num">{{ course.chapter_count }} / {{ course.lesson_count }}</td>
                   <td class="cell-num">{{ course.student_count }}</td>
                   <td><span class="badge" :class="`badge-${badgeTone(courseStatus(course))}`"><span class="dot"></span>{{ courseLabel(courseStatus(course)) }}</span></td>
@@ -251,6 +258,7 @@ onMounted(async () => {
 .course-table .cell-sub { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; }
 .course-table .course-link { max-width: 100%; width: 100%; white-space: normal; text-align: left; }
 .course-table .term-cell { font-size: var(--text-sm); }
+.course-table .offering-cell span { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .course-table .course-actions { white-space: normal; }
 .course-table .course-actions button { padding-inline: 8px; }
 

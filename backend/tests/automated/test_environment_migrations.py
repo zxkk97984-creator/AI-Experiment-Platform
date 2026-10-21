@@ -353,6 +353,7 @@ def _run_alembic_command(db_path: Path, *args: str) -> subprocess.CompletedProce
     env.pop("PYTHONPATH", None)  # 清 PYTHONPATH，避免加载 Hermes 包崩溃
     env["DAI_DATABASE_URL"] = f"sqlite:///{db_path}"
     env["DAI_ENVIRONMENT"] = "development"
+    env["DAI_MIGRATION_MODE"] = "disposable"
     env["DAI_ALLOW_ENVIRONMENT_V2_DOWNGRADE"] = "true"
     env["DAI_ALLOW_ACCOUNT_MANAGEMENT_DOWNGRADE"] = "true"
     env["DAI_ALLOW_LAB_DOWNGRADE"] = "true"

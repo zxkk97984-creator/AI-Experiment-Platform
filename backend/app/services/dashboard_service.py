@@ -5,8 +5,10 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, distinct, exists, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.services.submission_status import manual_final_condition
+
 from app.models import (
-    Assignment, Chapter, CodeGrade, Course, CourseEnrollment, CourseTeachingClass, Exam, ExamAnswer,
+    Assignment, Chapter, CodeGrade, Course, CourseTeachingClass, Exam, ExamAnswer,
     ExamQuestion, ExamSubmission, ExperimentModule, ExperimentRecord,
     ExperimentSubmission, JudgeQuestion, Lesson, Submission, TeachingClass,
     TeachingClassStudent, User, LabSubmission, LabGradeRevision, LabRun,
@@ -24,7 +26,8 @@ from app.schemas.dashboard import (
 from app.services.submission_status import (
     assignment_display, exam_display, experiment_display,
 )
-from app.services.offering_service import teacher_course_condition
+from app.services.offering_service import course_offering_summaries, teacher_course_condition
+from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.services.audience_service import (
     assignment_visible_condition, effective_student_ids, exam_visible_condition,
 )
@@ -86,17 +89,8 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
     feedback: list[RecentFeedback] = []
     continue_learning: ContinueLearning | None = None
 
-    enrolled_ids = list(
-        db.scalars(
-            select(Course.id)
-            .join(CourseEnrollment, CourseEnrollment.course_id == Course.id)
-            .where(
-                CourseEnrollment.student_id == user.id,
-                CourseEnrollment.status == "enrolled",
-                student_visible_course_predicate(user.id),
-            )
-        ).all()
-    )
+    enrolled_ids = list(db.scalars(select(Course.id).where(
+        student_visible_course_predicate(user.id))).all())
     summary.course_count = len(enrolled_ids)
 
     # ── 待交作业：任务发布范围优先于选课关系（白名单学生无需选课）──
@@ -281,17 +275,17 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             ).all()
         )
         course_rows = db.execute(
-            select(Course).options(
-                selectinload(Course.academic_term),
-                selectinload(Course.teaching_class_links).selectinload(CourseTeachingClass.teaching_class),
-            ).where(Course.id.in_(enrolled_ids)).order_by(Course.title)
+            select(Course).options(selectinload(Course.academic_term))
+            .where(Course.id.in_(enrolled_ids)).order_by(Course.title)
         ).scalars().all()
+        offering_map = course_offering_summaries(db, enrolled_ids, user)
         for course in course_rows:
             courses.append(
                 CourseSnapshot(
                     id=course.id, title=course.title,
                     academic_term=course.academic_term.name if course.academic_term else None,
                     teaching_classes=[link.teaching_class.name for link in course.teaching_class_links],
+                    course_offerings=offering_map.get(course.id, []),
                     pending_assignment_count=pending_by_course.get(course.id, 0),
                     upcoming_exam_count=exams_by_course.get(course.id, 0),
                     last_activity_at=activity_by_course.get(course.id),
@@ -440,7 +434,7 @@ def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
         .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
         .join(Course, Course.id == Assignment.course_id)
         .join(User, User.id == Submission.student_id)
-        .where(CodeGrade.needs_teacher_review.is_(True), Course.id.in_(owned_ids))
+        .where(CodeGrade.needs_teacher_review.is_(True), ~manual_final_condition(), Course.id.in_(owned_ids))
     ).all()
     exam_ai_rows = db.execute(
         select(
@@ -713,10 +707,10 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
     if owned_ids:
         summary.student_count = (
             db.scalar(
-                select(func.count(distinct(CourseEnrollment.student_id))).where(
-                    CourseEnrollment.course_id.in_(owned_ids),
-                    CourseEnrollment.status == "enrolled",
-                )
+                select(func.count(distinct(OfferingEnrollment.student_id)))
+                .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
+                .where(CourseOffering.course_id.in_(owned_ids), CourseOffering.status == "active",
+                       OfferingEnrollment.status == "active")
             )
             or 0
         )
@@ -900,12 +894,14 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         # 批量统计所有课程的选课学生数（一次查询）
         enrolled_counts = dict(
             db.execute(
-                select(CourseEnrollment.course_id, func.count(distinct(CourseEnrollment.student_id)))
+                select(CourseOffering.course_id, func.count(distinct(OfferingEnrollment.student_id)))
+                .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
                 .where(
-                    CourseEnrollment.course_id.in_(owned_ids),
-                    CourseEnrollment.status == "enrolled",
+                    CourseOffering.course_id.in_(owned_ids),
+                    CourseOffering.status == "active",
+                    OfferingEnrollment.status == "active",
                 )
-                .group_by(CourseEnrollment.course_id)
+                .group_by(CourseOffering.course_id)
             ).all()
         )
 

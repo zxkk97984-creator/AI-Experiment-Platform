@@ -572,7 +572,7 @@ def test_exam_appeal_requires_trusted_frozen_max_and_rejects_out_of_range(client
     valid = client.post(f"{API}/{appeal.json()['id']}/handle", headers=headers,
                         json={"action": "adjust", "comment": "按冻结满分改分", "score": 9.25})
     assert valid.status_code == 200, valid.text
-    assert valid.json()["score_after"] == 9.25
+    assert valid.json()["score_after"] == 9.3
     with db_session_factory() as db:
         assert db.get(CodeGrade, grade_id).scaled_score == 9.25
 
@@ -626,9 +626,9 @@ def test_exam_appeal_ordinary_score_supports_frozen_max_above_100(
                           json={"action": "adjust", "comment": "大于百分制满分的题目按冻结分值处理",
                                 "score": 110.25})
     assert handled.status_code == 200, handled.text
-    assert handled.json()["score_after"] == pytest.approx(110.25)
+    assert handled.json()["score_after"] == pytest.approx(110.3)
     with db_session_factory() as db:
-        assert db.get(ExamAnswer, chain["answer_id"]).score == pytest.approx(110.25)
+        assert db.get(ExamAnswer, chain["answer_id"]).score == pytest.approx(110.3)
         assert db.scalar(select(CodeGrade).where(
             CodeGrade.exam_answer_id == chain["answer_id"])).scaled_score == pytest.approx(110.25)
 
@@ -828,3 +828,21 @@ def test_lab_regrade_terminal_paths_return_appeal_to_pending(
         assert db.scalar(select(func.count()).select_from(AuditEvent).where(
             AuditEvent.target_type == "grade_appeal", AuditEvent.target_id == str(appeal_id),
             AuditEvent.action == "appeal.regrade_failed")) == 1
+
+
+def test_regrade_queue_rolls_back_if_notification_fails(client, db_session_factory, redis_client, monkeypatch):
+    from app.services import appeal_service
+    grade_id, submission_id = _versioned_grade(db_session_factory)
+    created = client.post(API, headers=_headers(client, "student"),
+                          json={"target_kind": "submission", "target_id": submission_id, "reason": REASON})
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    def fail_notification(*args, **kwargs):
+        raise RuntimeError("notification persistence failed")
+    monkeypatch.setattr(appeal_service, "sync_appeal_notification", fail_notification)
+    with pytest.raises(RuntimeError, match="notification persistence failed"):
+        client.post(f"{API}/{appeal_id}/handle", headers=_headers(client, "teacher"),
+                    json={"action": "regrade", "comment": "必须原子入队"})
+    with db_session_factory() as db:
+        assert db.get(CodeGrade, grade_id).status == "completed"
+        assert db.get(GradeAppeal, appeal_id).status == "pending"

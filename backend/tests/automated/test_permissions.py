@@ -60,9 +60,11 @@ def _setup_full(client, db_session_factory, course_status="published"):
     aid = a.json()["id"]
     _grant(db_session_factory, cid, ["s_yes"])
     q = client.post(f"{API}/assignments/{aid}/questions", headers=auth_header(t_tok), json={
-        "title": "Q", "function_name": "f", "hidden_tests": "SECRET", "grading_mode": "legacy",
+        "title": "Q", "function_name": "f", "hidden_tests": "def test_f():\n    assert f() is None", "grading_mode": "legacy",
     })
     qid = q.json()["id"]
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
     pub = client.post(f"{API}/assignments/{aid}/publish", headers=auth_header(t_tok))
     assert pub.status_code == 200, pub.text
     now = datetime.now(UTC)
@@ -160,8 +162,9 @@ def test_dropped_student_rejected_all(client, db_session_factory):
     r = client.get(f"{API}/courses/{d['cid']}", headers=auth_header(tok))
     assert r.status_code == 200
     # 退课
-    revoked = client.delete(f"{API}/courses/{d['cid']}/students/{d['s_yes_id']}", headers=auth_header(d["admin_tok"]))
-    assert revoked.status_code == 204
+    revoked = client.request('DELETE', f"{API}/offerings/{d['offering_id']}/students/{d['s_yes_id']}",
+                             headers=auth_header(d["admin_tok"]), json={'reason': '权限回归移出'})
+    assert revoked.status_code == 200
     # 授课授权撤销后元数据与内容权限立即回收。
     r = client.get(f"{API}/courses/{d['cid']}", headers=auth_header(tok))
     assert r.status_code == 403, f"dropped meta: {r.status_code}"
@@ -237,8 +240,10 @@ def test_teacher_b_cannot_manage_teacher_a_resources(client, db_session_factory)
     aid = a.json()["id"]
     _grant(db_session_factory, cid, ["stu_r"])
     q = client.post(f"{API}/assignments/{aid}/questions", headers=auth_header(ta_tok), json={
-        "title": "Q", "function_name": "f", "hidden_tests": "def test(): pass", "grading_mode": "legacy",
+        "title": "Q", "function_name": "f", "hidden_tests": "def test_f(): assert f() is None", "grading_mode": "legacy",
     })
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
     pub = client.post(f"{API}/assignments/{aid}/publish", headers=auth_header(ta_tok))
     assert pub.status_code == 200, pub.text
     e = client.post(f"{API}/exams", headers=auth_header(ta_tok), json={
@@ -348,8 +353,10 @@ def test_error_unsupported_role_cannot_enter_business_apis(client, db_session_fa
     aid = a.json()["id"]
     _grant(db_session_factory, cid, ["s_x2"])
     q = client.post(f"{API}/assignments/{aid}/questions", headers=auth_header(t_tok), json={
-        "title": "Q1", "function_name": "f", "hidden_tests": "def test(): pass", "grading_mode": "legacy",
+        "title": "Q1", "function_name": "f", "hidden_tests": "def test_f(): assert f() is None", "grading_mode": "legacy",
     })
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
     pub = client.post(f"{API}/assignments/{aid}/publish", headers=auth_header(t_tok))
     assert pub.status_code == 200, pub.text
     now = datetime.now(UTC)
@@ -420,8 +427,9 @@ def test_dropped_submit_rejected_no_db_side_effect(client, db_session_factory):
     """授课授权撤销后 submit → 404 且无 DB 副作用。"""
     d = _setup_full(client, db_session_factory)
     tok = d["s_yes_tok"]
-    revoked = client.delete(f"{API}/courses/{d['cid']}/students/{d['s_yes_id']}", headers=auth_header(d["admin_tok"]))
-    assert revoked.status_code == 204
+    revoked = client.request('DELETE', f"{API}/offerings/{d['offering_id']}/students/{d['s_yes_id']}",
+                             headers=auth_header(d["admin_tok"]), json={'reason': '权限回归移出'})
+    assert revoked.status_code == 200
     with db_session_factory() as db:
         before_sub = db.query(models.ExamSubmission).count()
     r = client.post(f"{API}/exams/{d['eid']}/submit", headers=auth_header(tok), json={"expected_write_generation": 1, "score": 100})
@@ -461,7 +469,7 @@ def test_teacher_b_full_mutation_rejection(client, db_session_factory):
 
     # tb 不能 create question
     r = client.post(f"{API}/assignments/{aid}/questions", headers=auth_header(tb_tok), json={
-        "title": "Q", "function_name": "f", "hidden_tests": "def test(): pass",
+        "title": "Q", "function_name": "f", "hidden_tests": "def test_f(): assert f() is None",
     })
     assert r.status_code == 404, f"create question: {r.status_code}"
 

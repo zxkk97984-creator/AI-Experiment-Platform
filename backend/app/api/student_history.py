@@ -73,16 +73,23 @@ def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission
     result = {**row, 'score_visible': row['score'] is not None}
     if kind == 'assignment':
         submission = db.get(Submission, submission_id)
+        question = db.get(JudgeQuestion, submission.question_id)
+        result['task_route'] = f'/student/assignments/{question.assignment_id}'
         result.update(code=submission.code, tests_passed=submission.tests_passed if row['score'] is not None else None,
                       tests_total=submission.tests_total if row['score'] is not None else None)
         # Do not expose raw judge stdout, stderr or hidden-test details.
     elif kind == 'exam':
+        exam_submission = db.get(ExamSubmission, submission_id)
+        result['task_route'] = f'/student/exams/{exam_submission.exam_id}'
         answers = db.scalars(select(ExamAnswer).where(ExamAnswer.submission_id == submission_id).order_by(ExamAnswer.id)).all()
         result['answers'] = [{'question_id': a.question_id, 'code': a.code_answer, 'selected_options': a.selected_options,
                               'text_answers': a.text_answers, 'score': a.score if row['score'] is not None else None} for a in answers]
     else:
         submission = db.get(ExperimentSubmission, submission_id)
         record = submission.record
+        context = f'?offering_id={record.offering_id}' if record.offering_id else ''
+        result['task_route'] = (f'/student/courses/{row["course_id"]}/notebook/{record.lesson_id}{context}'
+                                if record.lesson_id else f'/student/experiments/{record.module_id}{context}')
         snapshot = submission.cells_snapshot or {}
         if isinstance(snapshot.get('cells'), dict):
             snapshot = snapshot['cells']

@@ -4,6 +4,9 @@ Only DAI_TEST_READONLY_MYSQL_URL pointing at the reserved, empty local schema
 is accepted. Application URLs are never used to select the test database.
 """
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from starlette.requests import Request
+from app.config import Settings
 from contextlib import contextmanager
 from datetime import timedelta
 import os
@@ -74,7 +77,9 @@ def _make_exam_case(factory, *, started=False):
         if started:
             now = utc_now()
             submission = ExamSubmission(exam_id=exam.id, student_id=case.student, status="started",
-                                        started_at=now, expires_at=now + timedelta(hours=1))
+                                        started_at=now, expires_at=now + timedelta(hours=1),
+                                        active_device_token_hash=sha256(b"readonly-device").hexdigest(),
+                                        grading_version_map={str(q.id): {"version_id": None, "points": q.points} for q in questions})
             db.add(submission)
             db.flush()
             answers = [ExamAnswer(submission_id=submission.id, question_id=question.id,
@@ -218,7 +223,7 @@ def test_mysql_save_and_auto_submit_preserve_answer_and_grade(mysql_readonly_fac
             try:
                 answer = save_answer(db, case.exam, case.questions[0], actor,
                                      {"selected_options": ["A"], "expected_version": 1},
-                                     expected_write_generation=1)
+                                     expected_write_generation=1, device_token="readonly-device")
                 return "saved", answer.version
             except HTTPException as exc:
                 db.rollback()
@@ -269,7 +274,11 @@ def test_mysql_batch_relocks_after_each_answer_commit(mysql_readonly_factory, cl
                 payload = ExamAnswerBatchRequest(expected_write_generation=1, answers=[
                     {"question_id": ident, "selected_options": ["A"], "expected_version": 1}
                     for ident in case.questions])
-                return put_answers_batch(case.exam, payload, db, actor)
+                from app.api.exams import _exam_device_cookie_name
+                request = Request({"type": "http", "headers": [
+                    (b"cookie", f"{_exam_device_cookie_name(case.exam)}=readonly-device".encode())],
+                    "client": ("127.0.0.1", 1234)})
+                return put_answers_batch(case.exam, payload, request, db, Settings(_env_file=None), actor)
             finally:
                 event.remove(db, "after_commit", after_commit)
 

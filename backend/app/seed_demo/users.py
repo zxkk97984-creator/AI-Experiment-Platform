@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (
+    AdministrativeClass, AdministrativeClassMembership, Major,
     AcademicTerm,
     Course,
     CourseTeachingClass,
@@ -23,6 +24,7 @@ from app.models import (
 )
 from app.security import hash_password
 from app.services.roster_service import sync_course_class_enrollments
+from app.services.time_utils import utc_now
 
 from .constants import (
     ADMIN_REAL_NAME,
@@ -118,10 +120,10 @@ def create_users(db: Session, clock: DemoClock) -> dict:
 
     # 固定画像学生
     students: list[User] = []
-    for username, real_name, _archetype in FIXED_STUDENT_DEFS:
+    for class_index, (username, real_name, _archetype) in enumerate(FIXED_STUDENT_DEFS):
         user = db.scalar(select(User).where(User.username == username))
         if user is None:
-            student_no = username.replace("demo_student_", "")
+            student_no = f"{CLASS_PREFIXES[class_index]}01"
             user = User(
                 username=username, real_name=real_name, role="student",
                 status="active", password_hash=student_hash, student_no=student_no,
@@ -133,6 +135,7 @@ def create_users(db: Session, clock: DemoClock) -> dict:
             user.real_name = real_name
             user.role = "student"
             user.status = "active"
+            user.student_no = f"{CLASS_PREFIXES[class_index]}01"
             db.flush()
             logger.info("[更新] 画像学生 %s", username)
         mark(db, "users", user.id)
@@ -203,8 +206,21 @@ def create_academics(db: Session, clock: DemoClock, users: dict) -> dict:
         logger.info("[创建] 历史学期 %s", CLOSED_TERM["code"])
         mark(db, "academic_terms", closed.id)
 
-    # 教学班 + 成员
+    major = db.scalar(select(Major).where(Major.code == 'DATA'))
+    if major is None:
+        major = Major(code='DATA', name='大数据专业', status='active')
+        db.add(major)
+        db.flush()
+        logger.info("[创建] 专业 %s", major.code)
+    else:
+        major.name, major.status = '大数据专业', 'active'
+        db.flush()
+        logger.info("[更新] 专业 %s", major.code)
+    mark(db, 'majors', major.id)
+
+    # 课程教学班 + 长期行政班；两者成员初始一致，但事实关系彼此独立。
     classes: list[TeachingClass] = []
+    administrative_classes: list[AdministrativeClass] = []
     fixed_by_class: dict[int, User] = {
         i: users[username]
         for i, (username, _name, _archetype) in enumerate(FIXED_STUDENT_DEFS)
@@ -263,23 +279,61 @@ def create_academics(db: Session, clock: DemoClock, users: dict) -> dict:
                 db.flush()
             mark(db, "teaching_class_students", member.id)
 
+        admin_code = f"DATA-2024-{class_index + 1:02d}"
+        admin_class = db.scalar(select(AdministrativeClass).where(AdministrativeClass.code == admin_code))
+        if admin_class is None:
+            admin_class = AdministrativeClass(
+                major_id=major.id, code=admin_code, name=f"大数据{class_index + 1}班",
+                entry_year=2024, status="active",
+            )
+            db.add(admin_class)
+            db.flush()
+            logger.info("[创建] 行政班 %s", admin_code)
+        else:
+            admin_class.major_id, admin_class.entry_year = major.id, 2024
+            admin_class.name, admin_class.status = f"大数据{class_index + 1}班", "active"
+            db.flush()
+            logger.info("[更新] 行政班 %s", admin_code)
+        mark(db, "administrative_classes", admin_class.id)
+        administrative_classes.append(admin_class)
+
+        for student in members:
+            current = db.scalar(select(AdministrativeClassMembership).where(
+                AdministrativeClassMembership.active_student_id == student.id))
+            if current is None:
+                membership = AdministrativeClassMembership(
+                    administrative_class_id=admin_class.id, student_id=student.id,
+                    active_student_id=student.id, status="active", joined_at=utc_now(),
+                )
+                db.add(membership)
+                db.flush()
+                logger.info("[创建] 行政班成员 %s -> %s", admin_code, student.username)
+                mark(db, "administrative_class_memberships", membership.id)
+            elif current.administrative_class_id != admin_class.id:
+                # 不静默重置管理员已经完成的真实分班；只修复缺失的 Demo 归属。
+                logger.warning("[保留] 行政班成员 %s 已有其他当前归属", student.username)
+
     db.flush()
-    return {"term": term, "classes": classes}
+    return {"term": term, "classes": classes, "administrative_classes": administrative_classes}
 
 
 def link_courses_to_classes(
     db: Session, courses: dict[str, Course], classes: list[TeachingClass],
-) -> None:
-    """课程 x 教学班绑定（course_teaching_classes），随后调用真实 roster sync 物化选课。
-
-    幂等：唯一键 (course_id, teaching_class_id) 存在则跳过。
-    """
+) -> dict[str, object]:
+    """Keep legacy links for migration history and create real merged offerings."""
     from .constants import COURSE_CLASSES
 
+    from app.models import CourseEnrollment
+    from app.models.teaching import CourseOffering, OfferingEnrollment
+    from app.services.offering_service import enroll_student
+
+    offerings: dict[str, CourseOffering] = {}
     for title, course in courses.items():
         class_indices = COURSE_CLASSES.get(title, [])
+        linked_classes = []
         for index in class_indices:
             tc = classes[index]
+            linked_classes.append(tc)
             link = db.scalar(
                 select(CourseTeachingClass).where(
                     CourseTeachingClass.course_id == course.id,
@@ -290,21 +344,59 @@ def link_courses_to_classes(
                 link = CourseTeachingClass(course_id=course.id, teaching_class_id=tc.id)
                 db.add(link)
                 db.flush()
-                logger.info("[创建] 课程教学班 %s -> %s", title, tc.code)
+                logger.info("[创建] 历史课程班关联 %s -> %s", title, tc.code)
             mark(db, "course_teaching_classes", link.id)
-        # 真实业务规则物化选课（class 来源；不覆盖 manual）
-        sync_course_class_enrollments(db, course)
-        # 会话 autoflush=False：必须先 flush 才能查询到刚物化的选课行
-        db.flush()
-        # 登记物化出的选课行（仅 class 来源且当前 enrolled 的）
-        from app.models import CourseEnrollment
-
-        for row in db.scalars(
-            select(CourseEnrollment).where(
-                CourseEnrollment.course_id == course.id,
-                CourseEnrollment.origin == "class",
-                CourseEnrollment.status == "enrolled",
+        if not linked_classes:
+            continue
+        term = linked_classes[0].academic_term
+        code = f"DEMO-{course.id}"
+        offering = db.scalar(select(CourseOffering).where(
+            CourseOffering.course_id == course.id,
+            CourseOffering.academic_term_id == term.id,
+            CourseOffering.code == code,
+        ))
+        if offering is None:
+            # Do not reactivate or merge around an existing administrator-owned
+            # offering when seeding over a legacy Demo database.
+            offering = db.scalar(select(CourseOffering).where(
+                CourseOffering.course_id == course.id,
+                CourseOffering.academic_term_id == term.id,
+                CourseOffering.status == "active",
+            ).order_by(CourseOffering.id))
+        name = f"{title} · 2024级大数据合班"
+        if offering is None:
+            offering = CourseOffering(
+                course_id=course.id, academic_term_id=term.id, teaching_class_id=None,
+                teacher_id=course.teacher_id, code=code, name=name, status="active",
             )
-        ).all():
-            mark(db, "course_enrollments", row.id)
+            db.add(offering)
+            db.flush()
+            logger.info("[创建] 独立课程教学班 %s", name)
+        elif offering.code == code:
+            offering.teacher_id, offering.name, offering.status = course.teacher_id, name, "active"
+            db.flush()
+        mark(db, "course_offerings", offering.id)
+        offerings[title] = offering
+
+        student_ids = list(db.scalars(select(TeachingClassStudent.student_id).where(
+            TeachingClassStudent.teaching_class_id.in_([tc.id for tc in linked_classes]),
+            TeachingClassStudent.status == "active").distinct()))
+        for student_id in student_ids:
+            scope_key = f"{course.id}:{term.id}:{student_id}"
+            occupied = db.scalar(select(OfferingEnrollment.id).where(
+                OfferingEnrollment.active_scope_key == scope_key,
+                OfferingEnrollment.offering_id != offering.id))
+            if occupied:
+                continue
+            member = enroll_student(db, offering, student_id, origin="class")
+            db.flush()
+            mark(db, "offering_enrollments", member.id)
+            projection = db.scalar(select(CourseEnrollment).where(
+                CourseEnrollment.course_id == course.id,
+                CourseEnrollment.student_id == student_id))
+            if projection is not None:
+                mark(db, "course_enrollments", projection.id)
+        # The compatibility projection is rebuilt from OfferingEnrollment only.
+        sync_course_class_enrollments(db, course)
     db.flush()
+    return offerings

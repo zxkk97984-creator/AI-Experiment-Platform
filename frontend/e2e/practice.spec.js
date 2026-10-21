@@ -35,11 +35,11 @@ test.describe('学生：练习中心', () => {
     const state = await practiceFixture(page, 'student')
     await page.goto('/student/practice')
 
-    await expect(page.getByRole('heading', { name: '自主练习' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '练习题库' })).toBeVisible()
     await expect(page.getByRole('button', { name: '自主练习' })).toHaveAttribute('aria-current', 'page')
-    await expect(page.locator('.crumb .current')).toHaveText('自主练习')
+    await expect(page.locator('.crumb .current')).toHaveText('练习题库')
     await expect(page.getByText(longTitle)).toBeVisible()
-    await expect(page.locator('.problem-card').first().getByText('做过未通过')).toBeVisible()
+    await expect(page.locator('.problem-row').first().getByText('做过未通过')).toBeVisible()
     await shot(page, 'student-practice-center-desktop-1542')
 
     // 难度筛选会带上 difficulty 参数重新查询
@@ -65,7 +65,7 @@ test.describe('学生：练习中心', () => {
     await practiceFixture(page, 'student', { forbidden: true })
     await page.goto('/student/practice')
     await expect(page.getByText('权限不足')).toBeVisible()
-    await expect(page.locator('.problem-grid')).toHaveCount(0)
+    await expect(page.locator('.problem-table')).toHaveCount(0)
     await shot(page, 'student-practice-center-forbidden')
 
     await practiceFixture(page, 'student', {
@@ -83,14 +83,14 @@ test.describe('学生：练习中心', () => {
 
     // 在途提交可跳到反馈页
     await page.getByRole('link', { name: '查看进度' }).first().click()
-    await expect(page).toHaveURL(/\/student\/practice\/submissions\/21$/)
+    await expect(page).toHaveURL(/\/student\/practice\/submissions\/21(?:\?|$)/)
   })
 
   test('窄屏 390 下练习中心无水平溢出', async ({ page }) => {
     await page.setViewportSize(NARROW)
     await practiceFixture(page, 'student')
     await page.goto('/student/practice')
-    await expect(page.getByRole('heading', { name: '自主练习' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '练习题库' })).toBeVisible()
     await assertNoHorizontalOverflow(page)
     await shot(page, 'student-practice-center-narrow-390')
   })
@@ -164,6 +164,7 @@ test.describe('学生：作答与反馈', () => {
       }),
     })
     await page.goto('/student/practice/submissions/11')
+    await page.getByRole('button', { name: 'AI 反馈', exact: true }).click()
     await expect(page.getByText('功能正确性 F')).toBeVisible()
     await expect(page.getByText('AI 四维评分')).toBeVisible()
     await shot(page, 'student-practice-feedback-ai-completed')
@@ -178,7 +179,7 @@ test.describe('学生：作答与反馈', () => {
   test('我的练习：统计、历史与窄屏无溢出', async ({ page }) => {
     await practiceFixture(page, 'student')
     await page.goto('/student/practice/mine')
-    await expect(page.getByRole('heading', { name: '我的练习' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '练习记录' })).toBeVisible()
     await expect(page.getByText('已通过题目')).toBeVisible()
     await expect(page.getByText('今日已提交 4 / 20 次')).toBeVisible()
     await expect(page.getByText('100 / 100')).toBeVisible()
@@ -186,7 +187,7 @@ test.describe('学生：作答与反馈', () => {
 
     await page.setViewportSize(NARROW)
     await page.goto('/student/practice/mine')
-    await expect(page.getByRole('heading', { name: '我的练习' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: '练习记录' })).toBeVisible()
     await assertNoHorizontalOverflow(page)
     await shot(page, 'student-practice-mine-narrow-390')
   })
@@ -313,21 +314,21 @@ test.describe('教师：只读排行榜', () => {
     await page.setViewportSize(DESKTOP)
   })
 
-  test('全平台榜 / 班内榜 × 普通榜 / AI 榜切换，只读无写操作', async ({ page }) => {
+  test('全平台 / 行政班 × 普通测试 / AI 综合切换，只读无写操作', async ({ page }) => {
     const state = await practiceFixture(page, 'teacher')
     await page.goto('/teacher/practice/leaderboard')
     await expect(page.getByRole('heading', { name: '练习排行榜' })).toBeVisible()
     await expect(page.locator('.crumb .current')).toHaveText('练习排行榜')
-    await expect(page.getByText('勤勉的海豚')).toBeVisible()
-    await expect(page.getByText('全平台榜 · 普通测试榜 · 3 人')).toBeVisible()
+    await expect(page.getByText('勤勉的海豚').first()).toBeVisible()
+    await expect(page.getByText('全平台榜 · 普通测试 · 3 人')).toBeVisible()
     await shot(page, 'teacher-practice-leaderboard-desktop-1542')
 
-    await page.getByRole('button', { name: 'AI 综合榜' }).click()
+    await page.getByRole('button', { name: 'AI 综合' }).click()
     await expect.poll(() => state.leaderboardQueries.at(-1)?.board).toBe('ai')
 
-    await page.getByRole('button', { name: '班内榜' }).click()
-    await expect.poll(() => state.leaderboardQueries.at(-1)?.scope).toBe('offering')
-    await expect.poll(() => String(state.leaderboardQueries.at(-1)?.scope_id)).toBe('3')
+    await page.getByRole('button', { name: '行政班' }).click()
+    await expect.poll(() => state.leaderboardQueries.at(-1)?.scope).toBe('administrative_class')
+    await expect.poll(() => String(state.leaderboardQueries.at(-1)?.scope_id)).toBe('7')
 
     // 只读：没有任何题库写操作入口
     await expect(page.getByRole('button', { name: '发布' })).toHaveCount(0)
@@ -339,7 +340,7 @@ test.describe('教师：只读排行榜', () => {
     await practiceFixture(page, 'teacher', { quotaExhausted: true, queue: { queued: 6, running: 2, max_concurrent: 4 } })
     await page.goto('/teacher/practice/leaderboard')
     await expect(page.getByText('今日额度已用完')).toBeVisible()
-    await expect(page.getByText('练习判题队列排队 6 项')).toBeVisible()
+    await expect(page.getByText('判题队列排队 6 项')).toBeVisible()
     await shot(page, 'teacher-practice-leaderboard-quota-queued')
 
     await practiceFixture(page, 'teacher', { empty: true })

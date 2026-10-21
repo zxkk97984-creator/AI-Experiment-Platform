@@ -199,6 +199,49 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
     return FinalizeResult(FinalizeOutcome.GRADED, submission_id, f"score={total}")
 
 
+def refresh_exam_totals(submission_id: int, db: Session) -> bool:
+    """Refresh user-confirmed results without committing the caller's transaction.
+
+    Parent-first current reads serialize competing corrections, including on
+    InnoDB when authentication has already established an older RR snapshot.
+    """
+    sub = db.scalar(select(ExamSubmission).where(ExamSubmission.id == submission_id)
+                    .with_for_update().execution_options(populate_existing=True))
+    if sub is None or sub.status not in ("graded", "review_required", "grading"):
+        return False
+    answers = db.scalars(select(ExamAnswer).where(ExamAnswer.submission_id == submission_id)
+                         .order_by(ExamAnswer.id).with_for_update()
+                         .execution_options(populate_existing=True)).all()
+    expected = set(db.scalars(select(ExamQuestion.id).where(ExamQuestion.exam_id == sub.exam_id)))
+    if (not expected or not expected.issubset({answer.question_id for answer in answers})
+            or any(answer.score is None or answer.grading_status in NON_FINAL_STATUSES for answer in answers)):
+        return False
+    grades = db.scalars(select(CodeGrade).join(ExamAnswer, CodeGrade.exam_answer_id == ExamAnswer.id)
+                        .where(ExamAnswer.submission_id == submission_id, CodeGrade.mode == "active")
+                        .order_by(CodeGrade.id).with_for_update()
+                        .execution_options(populate_existing=True)).all()
+    by_id = {answer.id: answer for answer in answers}
+    for grade in grades:
+        answer = by_id[grade.exam_answer_id]
+        manual = answer.manual_score_at is not None or answer.manual_score_reason is not None
+        if grade.status in NON_FINAL_STATUSES or (not manual and (grade.status != "completed" or grade.needs_teacher_review)):
+            return False
+    total = float(Decimal(str(sum(answer.score for answer in answers))).quantize(
+        Decimal("0.1"), rounding=ROUND_HALF_UP))
+    sub.score, sub.status = total, "graded"
+    sub.review_reason, sub.review_required_at = None, None
+    sub.graded_at = datetime.now(timezone.utc)
+    grade = db.scalar(select(ExamGrade).where(ExamGrade.exam_id == sub.exam_id,
+                      ExamGrade.student_id == sub.student_id).with_for_update()
+                      .execution_options(populate_existing=True))
+    if grade is None:
+        db.add(ExamGrade(exam_id=sub.exam_id, student_id=sub.student_id, score=total))
+    else:
+        grade.score = total
+    db.flush()
+    return True
+
+
 def promote_review_required_if_complete(submission_id: int, db: Session) -> bool:
     """review_required 的受控补救通道：全部题目已有分数且无在途 AI 评分时提升为 graded。
 

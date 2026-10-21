@@ -21,8 +21,10 @@ def _setup(client, db_session_factory):
     grant_course_students(db_session_factory, cid, ["e_s"])
     q1 = client.post(f"{API}/exams/{eid}/questions", headers=_h(t_tok), json={"question_type":"single_choice","prompt":"Q1","correct_answer":{"correct":["A"]},"points":10,"order_index":0,"options":{"A":"选项A","B":"选项B"}})
     assert q1.status_code == 201, q1.text
-    q2 = client.post(f"{API}/exams/{eid}/questions", headers=_h(t_tok), json={"question_type":"code","prompt":"Q2","points":20,"order_index":1,"hidden_tests":"assert True","correct_answer":{},"grading_mode":"legacy"})
+    q2 = client.post(f"{API}/exams/{eid}/questions", headers=_h(t_tok), json={"question_type":"code","prompt":"Q2","points":20,"order_index":1,"hidden_tests":"def test_solve(): assert solve() is None","correct_answer":{},"grading_mode":"legacy"})
     assert q2.status_code == 201, q2.text
+    from conftest import activate_legacy_test_version
+    activate_legacy_test_version(db_session_factory, "exam", q2.json()["id"])
     return {"t_tok":t_tok,"s_tok":s_tok,"cid":cid,"offering_id":offering_id,"eid":eid,"q1_id":q1.json()["id"],"q2_id":q2.json()["id"]}
 
 def test_question_crud(client, db_session_factory):
@@ -33,7 +35,7 @@ def test_question_crud(client, db_session_factory):
     teacher_choice = r.json()["items"][0]
     teacher_code = r.json()["items"][1]
     assert teacher_choice["correct_answer"] == {"correct": ["A"]}
-    assert teacher_code["hidden_tests"] == "assert True"
+    assert teacher_code["hidden_tests"] == "def test_solve(): assert solve() is None"
 
 
 def test_student_question_response_never_leaks_private_fields(client, db_session_factory):
@@ -248,15 +250,15 @@ def test_teacher_grades_summary_aggregates_without_materializing_all_students(
         db.add_all([
             ExamSubmission(
                 exam_id=ctx["eid"], student_id=extra_student_ids[0],
-                status="graded", score=95,
+                status="graded", score=95, grading_version_map={"1": {"points": 100}},
             ),
             ExamSubmission(
                 exam_id=ctx["eid"], student_id=extra_student_ids[1],
-                status="graded", score=85,
+                status="graded", score=85, grading_version_map={"1": {"points": 100}},
             ),
             ExamSubmission(
                 exam_id=ctx["eid"], student_id=extra_student_ids[2],
-                status="submitted", score=55,
+                status="submitted", score=55, grading_version_map={"1": {"points": 100}},
             ),
         ])
         db.commit()
@@ -858,7 +860,7 @@ def test_teacher_ai_retry_releases_old_claim(client, db_session_factory):
         db.add(rubric)
         db.flush()
         version = JudgeGradingVersion(
-            exam_question_id=ctx["q2_id"], version=1, status="active",
+            exam_question_id=ctx["q2_id"], version=2, status="active",
             execution_mode="data_v1", grading_mode_snapshot="active", entry_function="answer",
             payload={"schema_version": 2, "execution_model": "isolated_case_v2",
                      "entry_function": "answer", "groups": [

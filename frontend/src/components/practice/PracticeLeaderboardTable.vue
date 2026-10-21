@@ -23,7 +23,7 @@ defineProps({
           </tr>
         </thead>
         <tbody>
-          <tr v-for="row in items" :key="`${row.rank}-${row.display_name}`">
+          <tr v-for="row in items" :key="`${row.rank}-${row.display_name}`" :class="{ 'is-me': row.is_me }">
             <td class="rank mono">{{ row.rank }}</td>
             <td>
               <strong>{{ row.display_name }}</strong>
@@ -46,4 +46,6 @@ defineProps({
 .score { color: var(--accent); font-weight: 600; }
 .time { color: var(--muted); }
 .me-tag { margin-left: var(--space-2); padding: 1px var(--space-2); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); font-size: var(--text-xs); }
+.is-me td { background: var(--accent-soft); }
+.is-me td:first-child { box-shadow: inset 3px 0 var(--accent); }
 </style>

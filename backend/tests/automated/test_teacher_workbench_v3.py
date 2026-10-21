@@ -86,7 +86,7 @@ def _seed(db_session_factory):
         db.flush()
         db.add(ExamSubmission(
             exam_id=exam.id, student_id=student.id, status="graded",
-            score=76.0, submitted_at=NOW - timedelta(hours=2),
+            score=76.0, grading_version_map={"1": {"points": 100}}, submitted_at=NOW - timedelta(hours=2),
             graded_at=NOW - timedelta(minutes=30),
         ))
 
@@ -355,7 +355,7 @@ def test_user_preferences_persist(client, db_session_factory):
     }
 
 
-def test_course_student_csv_import(client, db_session_factory):
+def test_course_student_csv_import_is_retired_without_mutating_access(client, db_session_factory):
     g = _seed(db_session_factory)
     token, _ = login(client, "wb-teacher")
     headers = auth_header(token)
@@ -365,7 +365,8 @@ def test_course_student_csv_import(client, db_session_factory):
         files={"file": ("roster.csv", csv_content.encode("utf-8-sig"), "text/csv")},
         headers=headers,
     )
-    assert response.status_code == 403
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'COURSE_ROSTER_MOVED'
     admin = create_user(db_session_factory, "wb-csv-admin", "admin")
     admin_token, _ = login(client, admin.username)
     response = client.post(
@@ -373,12 +374,8 @@ def test_course_student_csv_import(client, db_session_factory):
         files={"file": ("roster.csv", csv_content.encode("utf-8-sig"), "text/csv")},
         headers=auth_header(admin_token),
     )
-    assert response.status_code == 200
-    body = response.json()
-    # Existing enrolled students are unchanged, not reported as updates.
-    assert body["created"] + body["updated"] == 0
-    assert body["skipped"] == 2
-    assert body["errors"][0]["row"] == 2
+    assert response.status_code == 409
+    assert response.json()['detail']['code'] == 'COURSE_ROSTER_MOVED'
 
     roster = client.get(
         f"/api/v1/courses/{g['course_a'].id}/students", headers=headers,

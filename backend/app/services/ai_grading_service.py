@@ -17,6 +17,7 @@ from app.services.ai_score_validation import detect_cross_dimension_duplicates, 
 from app.services.grading_errors import LostClaimError
 from app.services.score_merger import merge_scores
 from app.services.static_analysis import analyze_python
+from app.services.ai_grading_source import source_revision
 
 logger = logging.getLogger("dai.ai_grader")
 
@@ -110,16 +111,16 @@ def grade_code_submission(
         raise ValueError("题目不存在")
 
     source = (grade.deterministic_details or {}).get("source") or {}
-    source_revision = source.get("result_revision")
+    accepted_revision = source_revision(grade.deterministic_details)
     target_model = {
         "submission": Submission,
         "exam_answer": ExamAnswer,
         "practice_submission": PracticeSubmission,
     }[target_type]
-    revision_guard = (target_model, target_id, source_revision)
+    revision_guard = (target_model, target_id, accepted_revision)
     if grade.mode == "active" and (
-        not isinstance(source_revision, int) or isinstance(source_revision, bool)
-        or source_revision < 0
+        not isinstance(accepted_revision, int) or isinstance(accepted_revision, bool)
+        or accepted_revision < 0
     ):
         from app.services.ai_grading_queue import finish_ai_grade
 
@@ -337,6 +338,11 @@ def grade_code_submission(
                              "last_error": None,
                              "finished_at": datetime.now(timezone.utc),
                              "result_revision": PracticeSubmission.result_revision + 1}))
+
+    if related:
+        values["deterministic_details"]["source"] = {
+            **source, "accepted_result_revision": accepted_revision + 1,
+        }
 
     if not finish_ai_grade(
         db, code_grade_id, values, related_updates=related,

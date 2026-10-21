@@ -24,7 +24,9 @@ export const practiceAPI = {
  * 个人统计/打卡日历/徽章墙/成长曲线、全平台榜加入退出、管理员重算。
  */
 export const practiceSocialAPI = {
-  /** 榜单快照：scope=platform|offering、board=deterministic|ai、view=top|me */
+  /** 可查看的行政班范围；不暴露其他班级 */
+  scopes() { return client.get('/practice/social/scopes') },
+  /** 榜单快照：scope=platform|administrative_class、board=deterministic|ai、view=top|me */
   leaderboard(params) { return client.get('/practice/social/leaderboard', { params }) },
   /** 学生个人面板（统计卡 + 打卡 + 徽章 + 近 30 天成长曲线） */
   getOverview() { return client.get('/practice/social/me/overview') },

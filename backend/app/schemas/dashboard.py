@@ -39,7 +39,9 @@ class CourseSnapshot(BaseModel):
     id: int
     title: str
     academic_term: str | None = None
+    # Legacy names remain for compatibility; current navigation uses course_offerings.
     teaching_classes: list[str] = Field(default_factory=list)
+    course_offerings: list[dict] = Field(default_factory=list)
     pending_assignment_count: int = 0
     upcoming_exam_count: int = 0
     last_activity_at: datetime | None = None

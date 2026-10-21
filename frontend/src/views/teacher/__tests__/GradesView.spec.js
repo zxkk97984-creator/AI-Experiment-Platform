@@ -41,6 +41,21 @@ describe('考试成绩总览', () => {
     expect(pushMock).toHaveBeenCalledWith('/teacher/exams/5/grades/7')
   })
 
+  it('明确使用百分制均分和服务端分类人数，未知满分不算不及格', async () => {
+    getGradesMock.mockResolvedValue({ data: {
+      exam: { title: '混合满分考试' },
+      summary: { graded_count: 8, average_score: 120, average_percentage: 80, pass_rate: 66.7, excellent_rate: 0, classified_count: 3, unclassified_count: 5, pass_count: 2 },
+      distribution: [{ label: '满分未知', count: 5 }], items: [],
+    } })
+    const wrapper = mount(GradesView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    await flushPromises()
+    const metric = wrapper.findAll('.summary-card').find(card => card.text().includes('百分制均分'))
+    expect(metric?.text()).toContain('80')
+    expect(wrapper.find('.performance-stats').text()).toContain('及格 2 人')
+    expect(wrapper.find('.performance-stats').text()).toContain('未及格 1 人')
+    expect(wrapper.find('.performance-stats').text()).toContain('满分未知 5 人')
+  })
+
   it('使用服务端分页和成绩筛选，不在当前页数组上伪造总数', async () => {
     getGradesMock.mockResolvedValue({ data: {
       exam: { title: '大班考试', course_title: '课程' },

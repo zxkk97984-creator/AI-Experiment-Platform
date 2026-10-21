@@ -225,8 +225,14 @@ export async function practiceFixture(page, role, options = {}) {
         meta: meta(),
       })
     }
-    // 批次 6 起榜单快照端点为 /practice/social/leaderboard（旧路径同时保留，便于回归对比）：
-    // 响应形状多了 opt_in / truncated / me / window，并保留 meta（排队与额度提示）
+    if (path === '/practice/social/scopes' && req.method() === 'GET') {
+      const items = options.noOfferings ? [] : [{
+        id: 7, code: 'DATA-2024-02', name: '大数据2班', entry_year: 2024,
+        major: { name: '大数据专业' }, status: 'active', student_count: 10,
+      }]
+      return reply(route, { items, current_class_id: role === 'student' && items.length ? 7 : null })
+    }
+    // 批次 6 榜单：全平台 / 行政班，响应含前三名、本人摘要和窗口。
     if ((path === '/practice/leaderboard' || path === '/practice/social/leaderboard')
         && req.method() === 'GET') {
       state.leaderboardQueries.push(Object.fromEntries(url.searchParams.entries()))
@@ -236,14 +242,15 @@ export async function practiceFixture(page, role, options = {}) {
         items,
         total: items.length,
         scope,
-        scope_id: scope === 'offering' ? Number(url.searchParams.get('scope_id') || 0) : 0,
+        scope_id: scope === 'administrative_class' ? Number(url.searchParams.get('scope_id') || 7) : 0,
         board: url.searchParams.get('board') || 'deterministic',
         truncated: false,
-        anonymized: scope !== 'offering',
+        anonymized: scope === 'platform',
         // 学生视角返回布尔 opt-in；教师视角为 null（不暴露任何学生偏好）
         opt_in: role === 'student' ? (options.optIn ?? true) : null,
+        podium: items.slice(0, 3),
         me: null,
-        window: null,
+        window: url.searchParams.get('view') === 'me' ? items.slice(0, 3) : null,
         generated_at: '2026-10-13T03:00:00Z',
         recalculated_at: '2026-10-13T03:00:00Z',
         meta: meta(),
@@ -386,12 +393,6 @@ export async function practiceFixture(page, role, options = {}) {
       return reply(route, { id: 9, status: 'pending' }, 201)
     }
     return reply(route, { items: [], total: 0 })
-  })
-
-  // 教师班内榜的班级下拉
-  await page.route(/\/api\/v1\/offerings(\/|$|\?)/, async (route) => {
-    const items = options.noOfferings ? [] : [{ id: 3, course_title: 'Python 程序设计（24621601班）' }]
-    return reply(route, { items, total: items.length })
   })
 
   // 「从作业复制题目」对话框依赖作业与题目列表

@@ -25,19 +25,26 @@ def school(client, db_session_factory):
         ids = {'course': course.id, 'term': term.id, 'classes': [c.id for c in classes], 'lessons': [l.id for l in lessons], 'chapter': chapter.id}
     headers = {name: auth_header(login(client, user.username)[0]) for name, user in users.items()}
     offerings = []
-    for klass, teacher in zip(ids['classes'], ['owner', 'other']):
-        response = client.post('/api/v1/offerings', json={'course_id': ids['course'], 'academic_term_id': ids['term'], 'teaching_class_id': klass, 'teacher_id': users[teacher].id}, headers=headers['admin'])
+    for index, (klass, teacher, student_key) in enumerate(zip(ids['classes'], ['owner', 'other'], ['a', 'b']), 1):
+        response = client.post('/api/v1/offerings', json={
+            'course_id': ids['course'], 'academic_term_id': ids['term'], 'teacher_id': users[teacher].id,
+            'code': f'FIX-{index}', 'name': f'{teacher}教学班',
+        }, headers=headers['admin'])
         assert response.status_code == 201, response.text
-        offerings.append(response.json()['id'])
+        offering_id = response.json()['id']
+        roster = client.post(f'/api/v1/offerings/{offering_id}/students', json={
+            'student_ids': [users[student_key].id], 'reason': '测试授课名单',
+        }, headers=headers['admin'])
+        assert roster.status_code == 200, roster.text
+        offerings.append(offering_id)
     return {**ids, 'users': users, 'headers': headers, 'offerings': offerings}
 
 
 def test_teacher_cannot_create_authority_by_binding_course(client, school):
     result = client.patch(f"/api/v1/courses/{school['course']}", json={'teaching_class_ids': school['classes']}, headers=school['headers']['owner'])
     assert result.status_code == 403
-    for scope in ['selectable', 'linked']:
-        body = client.get('/api/v1/teaching-classes', params={'scope': scope}, headers=school['headers']['owner']).json()
-        assert [c['id'] for c in body['items']] == [school['classes'][0]]
+    offerings = client.get('/api/v1/offerings', headers=school['headers']['owner']).json()['items']
+    assert [row['id'] for row in offerings] == [school['offerings'][0]]
 
 
 def test_same_course_content_owner_cannot_read_other_class(client, school):
@@ -46,7 +53,7 @@ def test_same_course_content_owner_cannot_read_other_class(client, school):
     assert client.get(f"/api/v1/offerings/{school['offerings'][1]}/students", headers=headers).status_code == 403
     students = client.get('/api/v1/users/students', headers=headers).json()['items']
     assert [s['id'] for s in students] == [school['users']['a'].id]
-    assert client.get(f"/api/v1/teaching-classes/{school['classes'][1]}/students", headers=headers).status_code == 403
+    assert client.get(f"/api/v1/offerings/{school['offerings'][1]}/students", headers=headers).status_code == 403
 
 
 def test_student_chapter_response_does_not_contain_drafts(client, school):

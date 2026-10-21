@@ -1,11 +1,12 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '../stores/auth.js'
 import { homeForRole } from './roleHome.js'
+import { legacyCourseRedirect } from './studentCourseNavigation.js'
 
 const routes = [
   { path: '/account/password', name: 'ChangePassword', component: () => import('../views/ChangePasswordView.vue') },
   { path: '/account/profile', name: 'Profile', component: () => import('../views/ProfileView.vue') },
-  { path: '/student/history', name: 'StudentHistory', component: () => import('../views/student/HistoryView.vue'), meta: { role: 'student' } },
+  { path: '/student/history', name: 'StudentHistory', redirect: '/student/courses', meta: { role: 'student' } },
   { path: '/student/history/:kind/:id', name: 'StudentHistoryDetail', component: () => import('../views/student/HistoryView.vue'), meta: { role: 'student' } },
   { path: '/admin/accounts', name: 'AdminAccounts', component: () => import('../views/admin/AccountOperationsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/batches/:id', name: 'AdminBatch', component: () => import('../views/admin/BatchDetailView.vue'), meta: { role: 'admin' } },
@@ -13,14 +14,14 @@ const routes = [
   { path: '/welcome', name: 'Welcome', component: () => import('../views/WelcomeView.vue'), meta: { guest: true } },
   { path: '/login', name: 'Login', component: () => import('../views/LoginView.vue'), meta: { guest: true } },
 
-  { path: '/student/materials', name: 'StudentCourseMaterialsView', component: () => import('../views/shared/CourseMaterialsView.vue'), meta: { role: 'student' } },
-  { path: '/student/offerings', name: 'StudentOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'student' } },
+  { path: '/student/materials', name: 'StudentCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials'), component: () => import('../views/student/CourseListView.vue'), meta: { role: 'student' } },
+  { path: '/student/offerings', name: 'StudentOfferingsView', redirect: '/student/courses', meta: { role: 'student' } },
   { path: '/teacher/materials', name: 'TeacherCourseMaterialsView', component: () => import('../views/shared/CourseMaterialsView.vue'), meta: { role: 'teacher' } },
   { path: '/teacher/offerings', name: 'TeacherOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'teacher' } },
   { path: '/admin/materials', name: 'AdminCourseMaterialsView', component: () => import('../views/shared/CourseMaterialsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/offerings', name: 'AdminOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'admin' } },
 
-  { path: '/student/gradebook', name: 'StudentGradebook', component: () => import('../views/GradebookView.vue'), meta: { role: 'student' } },
+  { path: '/student/gradebook', name: 'StudentGradebook', beforeEnter: legacyCourseRedirect('grades'), component: () => import('../views/student/CourseListView.vue'), meta: { role: 'student' } },
   { path: '/teacher/gradebook', name: 'TeacherGradebook', component: () => import('../views/GradebookView.vue'), meta: { role: 'teacher' } },
   { path: '/admin/gradebook', name: 'AdminGradebook', component: () => import('../views/GradebookView.vue'), meta: { role: 'admin' } },
   // Student

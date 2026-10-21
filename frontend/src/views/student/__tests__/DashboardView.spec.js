@@ -23,12 +23,14 @@ const markReadMock = vi.hoisted(() => ({ markRead: vi.fn() }))
 const coursesMock = vi.hoisted(() => ({ getChapters: vi.fn() }))
 const progressMock = vi.hoisted(() => ({ getCourse: vi.fn() }))
 const academicsMock = vi.hoisted(() => ({ listTerms: vi.fn() }))
+const accountMock = vi.hoisted(() => ({ profile: vi.fn() }))
 
 vi.mock('../../../api/dashboard.js', () => ({ dashboardAPI: studentMock }))
 vi.mock('../../../api/announcements.js', () => ({ announcementsAPI: markReadMock }))
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
 vi.mock('../../../api/progress.js', () => ({ progressAPI: progressMock }))
 vi.mock('../../../api/academics.js', () => ({ academicsAPI: academicsMock }))
+vi.mock('../../../api/accountManagement.js', () => ({ accountAPI: accountMock }))
 
 import DashboardView from '../DashboardView.vue'
 
@@ -98,6 +100,7 @@ const dashboardData = () => ({
       title: '机器学习导论',
       academic_term: '2026—2027 学年第一学期（秋季）',
       teaching_classes: ['智科一班'],
+      course_offerings: [{ id: 21, class_name: 'Python A班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '张老师', status: 'active' }],
       pending_assignment_count: 1,
       upcoming_exam_count: 1,
       last_activity_at: '2026-08-01T05:10:00Z',
@@ -108,6 +111,7 @@ const dashboardData = () => ({
       title: '程序设计基础',
       academic_term: '2026—2027 学年第一学期（秋季）',
       teaching_classes: ['智科一班'],
+      course_offerings: [{ id: 22, class_name: '程序设计 B班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '李老师', status: 'active' }],
       pending_assignment_count: 0,
       upcoming_exam_count: 1,
       last_activity_at: null,
@@ -118,6 +122,7 @@ const dashboardData = () => ({
       title: '数据科学实践',
       academic_term: '2026—2027 学年第一学期（秋季）',
       teaching_classes: [],
+      course_offerings: [{ id: 23, class_name: '数据实践 C班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '王老师', status: 'active' }],
       pending_assignment_count: 0,
       upcoming_exam_count: 0,
       last_activity_at: null,
@@ -210,6 +215,7 @@ beforeEach(() => {
   coursesMock.getChapters.mockResolvedValue({ data: chaptersData })
   progressMock.getCourse.mockResolvedValue({ data: progressData })
   academicsMock.listTerms.mockResolvedValue({ data: academicTermsData })
+  accountMock.profile.mockResolvedValue({ data: { administrative_class: { id: 1, name: '大数据1班', entry_year: 2024 } } })
 })
 
 describe('学生工作台（student workspace redesign）', () => {
@@ -219,7 +225,7 @@ describe('学生工作台（student workspace redesign）', () => {
     expect(studentMock.student).toHaveBeenCalledTimes(1)
     expect(academicsMock.listTerms).toHaveBeenCalledWith({ page: 1, page_size: 100 })
     expect(wrapper.get('main').attributes('data-variant')).toBeUndefined()
-    expect(wrapper.get('main').attributes('data-student-class')).toBe('智科一班')
+    expect(wrapper.get('main').attributes('data-student-class')).toBe('大数据1班')
     expect(wrapper.get('main').attributes('data-student-term')).toBe('2026—2027 学年第一学期（秋季）')
   })
 
@@ -292,18 +298,16 @@ describe('学生工作台（student workspace redesign）', () => {
     expect(wrapper.text()).toContain('特征工程')
   })
 
-  it('复合教学班名称在侧栏上下文和课程卡中只展示清晰班号', async () => {
+  it('侧栏使用行政班，课程卡显示当前课程教学班和教师', async () => {
     const data = dashboardData()
-    const compositeClass = '2026—2027 学年第一学期（秋季） 24621601班'
-    data.teaching_classes = [compositeClass]
-    data.courses[0].teaching_classes = [compositeClass]
+    data.courses[0].course_offerings = [{ id: 21, class_name: 'Python A班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '张老师', status: 'active' }]
     studentMock.student.mockResolvedValue({ data })
     const wrapper = mountView()
     await flushPromises()
 
-    expect(wrapper.get('main').attributes('data-student-class')).toBe('24621601班')
+    expect(wrapper.get('main').attributes('data-student-class')).toBe('大数据1班')
     expect(wrapper.findAll('.course-card')[0].get('.course-meta').text()).toBe(
-      '24621601班 · 2026—2027 学年第一学期（秋季）',
+      '2026—2027 学年第一学期（秋季） · Python A班 · 张老师',
     )
   })
 
@@ -436,7 +440,7 @@ describe('学生工作台（student workspace redesign）', () => {
     const cards = wrapper.findAll('.course-card')
     expect(cards).toHaveLength(3)
     expect(cards[0].text()).toContain('机器学习导论')
-    expect(cards[0].text()).toContain('智科一班')
+    expect(cards[0].text()).toContain('Python A班')
     expect(cards[0].text()).toContain('1 份待交')
     expect(wrapper.get('.course-section').text()).not.toContain('往期课程')
     await cards[0].trigger('click')

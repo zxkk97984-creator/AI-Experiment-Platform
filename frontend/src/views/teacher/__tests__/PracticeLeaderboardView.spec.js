@@ -4,12 +4,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createWebHistory } from 'vue-router'
 import { createPinia } from 'pinia'
 
-const api = vi.hoisted(() => ({ leaderboard: vi.fn(), setOptIn: vi.fn(), getOverview: vi.fn(), getOptIn: vi.fn(), recalculate: vi.fn() }))
-const offerings = vi.hoisted(() => ({ list: vi.fn() }))
+const api = vi.hoisted(() => ({ leaderboard: vi.fn(), setOptIn: vi.fn(), getOverview: vi.fn(), getOptIn: vi.fn(), recalculate: vi.fn(), scopes: vi.fn() }))
 
 // 批次 6 起教师页复用学生的榜单组件，走 practiceSocialAPI（快照口径 + opt-in 状态）
 vi.mock('../../../api/practice.js', () => ({ practiceAPI: {}, practiceSocialAPI: api, adminPracticeAPI: {} }))
-vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: offerings }))
 
 import PracticeLeaderboardView from '../PracticeLeaderboardView.vue'
 
@@ -41,7 +39,7 @@ describe('PracticeLeaderboardView', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     api.leaderboard.mockResolvedValue({ data: { items: rows, total: 2, scope: 'platform', board: 'deterministic' } })
-    offerings.list.mockResolvedValue({ data: { items: [{ id: 3, course_title: 'Python 程序设计' }], total: 1 } })
+    api.scopes.mockResolvedValue({ data: { items: [{ id: 7, code: 'BD24-2', name: '大数据二班', entry_year: 2024, major: { name: '大数据专业' } }] } })
   })
 
   it('默认展示全平台普通测试榜且无写操作入口', async () => {
@@ -49,7 +47,7 @@ describe('PracticeLeaderboardView', () => {
     await flushPromises()
     expect(api.leaderboard).toHaveBeenCalledWith({ scope: 'platform', scope_id: undefined, board: 'deterministic', view: 'top' })
     expect(wrapper.text()).toContain('勤勉的海豚')
-    expect(wrapper.text()).toContain('普通测试榜')
+    expect(wrapper.text()).toContain('普通测试')
     expect(wrapper.text()).not.toContain('发布')
     expect(wrapper.text()).not.toContain('删除')
   })
@@ -58,20 +56,20 @@ describe('PracticeLeaderboardView', () => {
     api.leaderboard.mockResolvedValue({ data: { items: rows, total: 2, scope: 'platform', board: 'ai' } })
     const wrapper = await mountView()
     await flushPromises()
-    const aiBtn = wrapper.findAll('button').find((btn) => btn.text() === 'AI 综合榜')
+    const aiBtn = wrapper.findAll('button').find((btn) => btn.text() === 'AI 综合')
     await aiBtn.trigger('click')
     await flushPromises()
     expect(api.leaderboard).toHaveBeenLastCalledWith({ scope: 'platform', scope_id: undefined, board: 'ai', view: 'top' })
   })
 
-  it('切到班内榜会带上班级 id', async () => {
+  it('切到行政班榜会带上行政班 id', async () => {
     const wrapper = await mountView()
     await flushPromises()
-    const offeringBtn = wrapper.findAll('button').find((btn) => btn.text() === '班内榜')
+    const offeringBtn = wrapper.findAll('button').find((btn) => btn.text() === '行政班')
     await offeringBtn.trigger('click')
     await flushPromises()
     // 只有一个教学班时自动选中并请求
-    expect(api.leaderboard).toHaveBeenLastCalledWith({ scope: 'offering', scope_id: 3, board: 'deterministic', view: 'top' })
+    expect(api.leaderboard).toHaveBeenLastCalledWith({ scope: 'administrative_class', scope_id: 7, board: 'deterministic', view: 'top' })
   })
 
   it('还没有人完成时展示空态', async () => {
@@ -96,6 +94,6 @@ describe('PracticeLeaderboardView', () => {
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('今日额度已用完')
-    expect(wrapper.text()).toContain('练习判题队列排队 6 项')
+    expect(wrapper.text()).toContain('判题队列排队 6 项')
   })
 })

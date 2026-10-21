@@ -1,0 +1,28 @@
+/* Student practice owns these styles; shared teacher/admin views keep their layout. */
+.student-practice { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
+.student-practice h1, .student-practice h2, .student-practice h3 { font-family: var(--font-body); letter-spacing: 0; }
+.student-practice h1 { font-size: var(--text-2xl); line-height: 1.35; }
+.student-practice h2 { font-size: var(--text-lg); }
+.student-practice h3 { font-size: var(--text-base); }
+.practice-page-header { display: flex; flex-direction: column; gap: var(--space-4); }
+.practice-heading-row { display: flex; justify-content: space-between; gap: var(--space-4); align-items: center; flex-wrap: wrap; }
+.practice-heading-row > div { min-width: 0; }
+.practice-eyebrow { margin: 0 0 var(--space-2); color: var(--accent); font-size: var(--text-xs); font-weight: 600; letter-spacing: .08em; }
+.practice-description { color: var(--muted); font-size: var(--text-sm); margin: var(--space-2) 0 0; line-height: 1.7; }
+.practice-heading-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.student-practice .practice-navigation { min-height: 44px; border-bottom: 1px solid var(--border); }
+.student-practice .practice-navigation .tab { color: var(--muted); padding-inline: var(--space-4); }
+.student-practice .practice-navigation .tab.active { color: var(--accent); }
+.student-practice .practice-surface { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); min-width: 0; }
+.student-practice .practice-muted { color: var(--muted); font-size: var(--text-sm); }
+.student-practice .practice-tag { display: inline-flex; max-width: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: var(--text-xs); padding: 2px 7px; background: var(--surface-sunken); border-radius: var(--radius-sm); }
+.student-practice .practice-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.student-practice .practice-section-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-3); }
+.student-practice .practice-section-heading h2 { margin: 0; }
+.student-practice button:focus-visible, .student-practice a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 640px) {
+  .student-practice { gap: var(--space-4); }
+  .student-practice h1 { font-size: var(--text-xl); }
+  .practice-heading-row { align-items: flex-start; }
+  .practice-heading-actions:empty { display: none; }
+}

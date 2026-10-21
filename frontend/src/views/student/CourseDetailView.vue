@@ -1,13 +1,15 @@
 <script setup>
-// 课程概览（参考图 03）：hero + 七个标签页。
+// 课程概览（参考图 03）：hero + 八个标签页。
 // 概览双栏：左章节路径 + 最近作业考试；右待办任务 + 课程反馈 + 考试与公告。
 // 数据全部来自既有 API 与本地真实学习记录；403/404/通用失败保留恢复动作。
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import AppLayout from '../../components/layout/AppLayout.vue'
 import StudentCourseHero from '../../components/student/StudentCourseHero.vue'
+import CourseMaterialsView from '../shared/CourseMaterialsView.vue'
+import StudentCourseGrades from '../../components/student/StudentCourseGrades.vue'
 import StudentCourseTabs from '../../components/student/StudentCourseTabs.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import UiPanel from '../../components/ui/UiPanel.vue'
@@ -33,7 +35,19 @@ const enrolled = ref(false)
 const fetchError = ref(false)
 const notFound = ref(false)
 const forbidden = ref(false)
-const tab = ref('overview')
+const tabKeys = ['overview', 'chapters', 'assignments', 'experiments', 'exams', 'announcements', 'materials', 'grades']
+const selectedTab = () => tabKeys.includes(route.query.tab) ? route.query.tab : 'overview'
+const tab = ref(selectedTab())
+const gradeCourseTitle = ref('')
+let fetchGeneration = 0
+function changeTab(value) {
+  tab.value = value
+  const query = { ...route.query }
+  if (value === 'overview') delete query.tab
+  else query.tab = value
+  router.push({ path: route.path, query })
+}
+watch(() => route.query.tab, () => { tab.value = selectedTab() })
 
 const courseId = computed(() => route.params.id)
 
@@ -139,6 +153,9 @@ function lessonIcon(lesson) {
 }
 
 async function fetchAll() {
+  const generation = ++fetchGeneration
+  const id = courseId.value
+  course.value = null; chapters.value = []; assignments.value = []; exams.value = []; dashboard.value = null; courseProgress.value = null; enrolled.value = false
   loading.value = true
   fetchError.value = false
   notFound.value = false
@@ -146,8 +163,10 @@ async function fetchAll() {
   // 先取课程元数据：403 = 无权访问或课程不可见；404 = 不存在
   let courseRes
   try {
-    courseRes = await coursesAPI.get(courseId.value)
+    courseRes = await coursesAPI.get(id)
+    if (generation !== fetchGeneration) return
   } catch (e) {
+    if (generation !== fetchGeneration) return
     const status = e.response?.status
     if (status === 403) forbidden.value = true
     else if (status === 404) notFound.value = true
@@ -163,12 +182,13 @@ async function fetchAll() {
   if (enrolled.value) {
     // 已选课：并发加载章节、作业、考试与 dashboard
     const results = await Promise.allSettled([
-      coursesAPI.getChapters(courseId.value),
-      assignmentsAPI.list({ course_id: courseId.value }),
-      examsAPI.list({ course_id: courseId.value }),
+      coursesAPI.getChapters(id),
+      assignmentsAPI.list({ course_id: id }),
+      examsAPI.list({ course_id: id }),
       dashboardAPI.student(),
-      progressAPI.getCourse(courseId.value),
+      progressAPI.getCourse(id),
     ])
+    if (generation !== fetchGeneration) return
     if (results[0].status === 'fulfilled') {
       chapters.value = results[0].value.data?.items || results[0].value.data || []
     }
@@ -217,11 +237,15 @@ function goExam(id) {
   router.push(`/student/exams/${id}`)
 }
 function goExperiment(lessonId) {
-  router.push(`/student/experiments/${lessonId}`)
+  router.push({
+    name: 'StudentNotebook',
+    params: { id: courseId.value, lid: lessonId },
+    query: route.query.offering_id ? { offering_id: route.query.offering_id } : {},
+  })
 }
 function goNext() {
   if (nextLesson.value) goLesson(nextLesson.value)
-  else tab.value = 'chapters'
+  else changeTab('chapters')
 }
 function goBack() {
   router.push('/student/courses')
@@ -242,13 +266,26 @@ function scoreTone(score) {
   return s < 60 ? 'is-needs-revision' : 'is-passed'
 }
 
-onMounted(fetchAll)
+watch(courseId, fetchAll, { immediate: true })
+onBeforeUnmount(() => { ++fetchGeneration })
 </script>
 
 <template>
   <AppLayout content-mode="list">
+    <section v-if="tab === 'grades'" class="course-detail">
+      <StudentCourseHero v-if="course && enrolled"
+        :course="course" :progress="progressPercent" :total-lessons="totalLessons"
+        :completed-lessons="completedLessonIds.length" :total-chapters="chapters.length" :enrolled="true"
+        @continue="goNext" @back="goBack" />
+      <template v-else>
+        <button type="button" class="btn-ghost course-back" @click="goBack">← 返回课程列表</button>
+        <h1>{{ gradeCourseTitle || '课程成绩' }}</h1>
+      </template>
+      <StudentCourseTabs :active="tab" :grade-only="!enrolled" @change="changeTab" />
+      <StudentCourseGrades :key="courseId" :course-id="courseId" :offering-id="route.query.offering_id || ''" @course-title="gradeCourseTitle = $event" />
+    </section>
     <!-- Loading -->
-    <div v-if="loading" class="detail-loading">
+    <div v-else-if="loading" class="detail-loading">
       <div class="skeleton" style="height:166px;width:100%;margin-bottom:16px"></div>
       <div class="skeleton" style="height:52px;width:100%;margin-bottom:20px"></div>
       <div class="skeleton" style="height:120px;width:100%"></div>
@@ -319,7 +356,7 @@ onMounted(fetchAll)
           @back="goBack"
         />
 
-        <StudentCourseTabs :active="tab" @change="tab = $event" />
+        <StudentCourseTabs :active="tab" @change="changeTab" />
 
         <!-- ── 概览 ─────────────────────────────────────────────── -->
         <div v-if="tab === 'overview'" class="overview-grid">
@@ -528,20 +565,7 @@ onMounted(fetchAll)
           <p v-else class="empty-inline">暂无公告</p>
         </UiPanel>
 
-        <!-- ── 成绩 ─────────────────────────────────────────────── -->
-        <UiPanel v-else-if="tab === 'grades'" compact>
-          <template #header><h2 class="panel-title">成绩</h2></template>
-          <div v-if="courseFeedback.length" class="recent-list">
-            <div v-for="item in courseFeedback" :key="item.kind + '-' + item.id" class="recent-row static">
-              <span class="recent-row-icon" aria-hidden="true"><AppIcon name="chart" :size="16" /></span>
-              <span class="recent-row-text">
-                <span class="recent-row-title">{{ item.title }} · <span class="score-text" :class="scoreTone(item.score)">{{ item.score ?? '待评分' }}</span></span>
-                <span class="recent-row-meta">{{ item.feedback || '暂无文字反馈' }} · {{ formatTime(item.graded_at) }}</span>
-              </span>
-            </div>
-          </div>
-          <p v-else class="empty-inline">暂无成绩</p>
-        </UiPanel>
+        <CourseMaterialsView v-else-if="tab === 'materials'" :key="courseId" embedded :course-id="courseId" :offering-id="route.query.offering_id || ''" />
       </div>
     </template>
   </AppLayout>
@@ -553,6 +577,7 @@ onMounted(fetchAll)
   flex-direction: column;
   gap: 20px;
 }
+.course-back { align-self: flex-start; }
 
 /* 课程详情页修复：教学班 chip 拼接长串会撑出卡片覆盖「继续学习」按钮。
    组件保持原样，仅在此页 scoped 内用 :deep() 约束其 hero-meta 行换行且不溢出。
@@ -564,9 +589,9 @@ onMounted(fetchAll)
 .course-detail :deep(.hero-chip) {
   min-width: 0;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
   flex: 0 1 auto;
 }
 

@@ -3,7 +3,7 @@
 
 defineProps({
   loading: { type: Boolean, default: false },
-  error: { type: Boolean, default: false },
+  error: { type: [String, Boolean], default: false },
   empty: { type: Boolean, default: false },
   emptyTitle: { type: String, default: '暂无数据' },
   emptyBody: { type: String, default: '' },
@@ -18,7 +18,7 @@ defineEmits(['retry'])
     <div class="skeleton skeleton-line short"></div>
   </div>
   <div v-else-if="error" class="async-state" role="alert">
-    <p class="state-title">加载失败</p>
+    <p class="state-title">{{ typeof error === 'string' && error ? error : '加载失败' }}</p>
     <button type="button" class="retry-btn" @click="$emit('retry')">重试</button>
   </div>
   <div v-else-if="empty" class="async-state">

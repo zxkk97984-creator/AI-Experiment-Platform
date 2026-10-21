@@ -2,7 +2,7 @@
 // 练习作答反馈：排队 → 判题 → 确定性测试结果 → AI 四维反馈 → 异议入口。
 // 硬约束：AI 未完成时只展示已完成的确定性分 + 「AI 评分未完成」，
 // 不显示 0 分、不显示完整 AI 成绩；判题失败同样不折算成分数。
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
 import UiStatusPill from '../ui/UiStatusPill.vue'
 import StudentAIGradingResult from '../ai/StudentAIGradingResult.vue'
@@ -18,8 +18,11 @@ import { formatDateTime } from '../../utils/format.js'
 
 const props = defineProps({
   submission: { type: Object, required: true },
+  headingTag: { type: String, default: 'h2', validator: value => ['h1', 'h2'].includes(value) },
 })
 
+const selectedPanel = ref('tests')
+watch(() => props.submission.id, () => { selectedPanel.value = 'tests' })
 const emit = defineEmits(['changed'])
 
 const status = computed(() => gradingStatusMeta(props.submission.grading_status))
@@ -34,7 +37,7 @@ const aiResult = computed(() => props.submission.ai_result || null)
 const deterministic = computed(() => props.submission.deterministic || null)
 const versionStale = computed(() => props.submission.grading_version_stale === true)
 const scoreVisible = computed(() => {
-  if (failed.value || quota.value) return false
+  if (active.value || failed.value || quota.value) return false
   return props.submission.score !== null && props.submission.score !== undefined
 })
 const tests = computed(() => testSummary(props.submission))
@@ -49,7 +52,7 @@ function onAppealChanged() {
   <section class="feedback" aria-label="练习作答反馈">
     <header class="feedback-head">
       <div class="head-main">
-        <h2>{{ submission.problem?.title || '练习提交' }}</h2>
+        <component :is="headingTag">{{ submission.problem?.title || '练习提交' }}</component>
         <p class="meta">
           <span v-if="submission.created_at">提交于 {{ formatDateTime(submission.created_at) }}</span>
           <span>{{ mode.label }}</span>
@@ -124,24 +127,28 @@ function onAppealChanged() {
         </div>
         <div v-if="submission.grading_status === 'completed'" class="score-note">
           <AppIcon name="check" :size="14" />
-          已计入我的练习统计（每题取当前评分版本下的历史最高分）
+          已计入练习记录统计（每题取当前评分版本下的历史最高分）
         </div>
       </template>
       <p v-else-if="active" class="score-pending">判题完成后才会给出分数，排队期间不计分。</p>
       <p v-else class="score-pending">本次没有可展示的分数。</p>
     </div>
 
-    <PracticeTestResults v-if="deterministic" :deterministic="deterministic" />
-
-    <StudentAIGradingResult v-if="aiResult" :breakdown="aiResult" heading="AI 四维评分" />
-
-    <PracticeCodeEditor :model-value="code" readonly label="本次提交的代码" />
-
-    <PracticeAppealPanel
-      v-if="submission.grading_mode === 'ai' && !active && !failed"
-      :submission="submission"
-      @changed="onAppealChanged"
-    />
+    <div class="feedback-tabs" role="group" aria-label="反馈内容">
+      <button type="button" :aria-pressed="selectedPanel === 'tests'" @click="selectedPanel = 'tests'">测试结果</button>
+      <button v-if="submission.grading_mode === 'ai'" type="button" :aria-pressed="selectedPanel === 'ai'" @click="selectedPanel = 'ai'">AI 反馈</button>
+      <button type="button" :aria-pressed="selectedPanel === 'code'" @click="selectedPanel = 'code'">提交代码</button>
+    </div>
+    <section v-if="selectedPanel === 'tests'">
+      <PracticeTestResults v-if="deterministic" :deterministic="deterministic" />
+      <p v-else class="score-pending">测试结果尚未生成。</p>
+    </section>
+    <section v-if="selectedPanel === 'ai'" class="ai-panel" aria-label="AI 反馈">
+      <StudentAIGradingResult v-if="aiResult && !aiPending && !active && !failed" :breakdown="aiResult" heading="AI 四维评分" />
+      <p v-else class="score-pending">AI 反馈尚未完成，请查看上方评分状态。</p>
+      <PracticeAppealPanel v-if="!active && !failed && !quota" :submission="submission" @changed="onAppealChanged" />
+    </section>
+    <PracticeCodeEditor v-if="selectedPanel === 'code'" :model-value="code" readonly label="本次提交的代码" />
   </section>
 </template>
 
@@ -149,7 +156,7 @@ function onAppealChanged() {
 .feedback { display: flex; flex-direction: column; gap: var(--space-4); }
 .feedback-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
 .head-main { min-width: 0; }
-.head-main h2 { margin: 0; font-family: var(--font-display); font-size: var(--text-2xl); overflow-wrap: anywhere; }
+.head-main :is(h1, h2) { margin: 0; font-family: var(--font-body); font-size: var(--text-lg); overflow-wrap: anywhere; }
 .head-main .meta { display: flex; flex-wrap: wrap; gap: var(--space-3); margin: var(--space-2) 0 0; color: var(--muted); font-size: var(--text-sm); font-family: var(--font-mono); }
 .score-row { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .score-block { display: flex; align-items: baseline; gap: var(--space-3); }
@@ -157,4 +164,8 @@ function onAppealChanged() {
 .score-value { font-size: var(--text-3xl); color: var(--accent); }
 .score-note { display: inline-flex; align-items: center; gap: var(--space-2); color: var(--muted); font-size: var(--text-sm); }
 .score-pending { margin: 0; color: var(--muted); font-size: var(--text-md); }
+.feedback-tabs { display: flex; border-bottom: 1px solid var(--border); gap: 16px; }
+.feedback-tabs button { padding: 10px 2px; border: 0; border-bottom: 2px solid transparent; background: none; color: var(--muted); cursor: pointer; }
+.feedback-tabs button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); font-weight: 600; }
+.ai-panel { display: grid; gap: 16px; }
 </style>

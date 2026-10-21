@@ -5,7 +5,7 @@
 - 标题/描述/截止时间等非评分元数据始终可调。
 """
 
-from conftest import auth_header, create_course_db, create_user, login
+from conftest import activate_legacy_assignment_versions, auth_header, create_course_db, create_user, login
 
 from teaching_test_support import grant_course_students
 API = "/api/v1"
@@ -36,11 +36,12 @@ def _setup(client, db_session_factory, *, with_submission=False, tag=""):
         json={
             "title": "两数相加",
             "function_name": "add",
-            "hidden_tests": "def test():\n    pass\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
             "grading_mode": "legacy",
         },
     ).json()
     qid = question["id"]
+    activate_legacy_assignment_versions(db_session_factory, aid)
     assert (
         client.post(
             f"{API}/assignments/{aid}/publish", headers=auth_header(t_tok)

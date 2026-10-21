@@ -6,6 +6,8 @@
 
 本轮新增单校教学功能：管理员分配授课实例、共享课程资料与章节活动、独立班级任务、逐 Cell 检查与同班排行榜、两级课程成绩簿，以及独立16位随机临时密码和限时凭据交付。旧课程绑定需管理员核对，闭学期和归档实例只读，历史成绩不自动重算。操作、迁移与试点步骤见 [`docs/school-teaching-upgrade.md`](docs/school-teaching-upgrade.md)。
 
+当前学生、教师和管理员流程已按“行政班与课程教学班分别维护”重构：学生长期行政归属跨学期存在，课程教学班有独立编码、名单和学期；教师可查看任课学生所在行政班的聚合练习榜，学生个人中心承载资料、成长、偏好和安全。详细规则、接口、迁移、分阶段验收和文档清单见 [实施规格](docs/administrative-class-course-decoupling-spec.md)、[验收记录](docs/administrative-class-course-decoupling-acceptance.md)及[架构决策](docs/decisions/0001-administrative-class-course-separation.md)。生产部署与真实业务库迁移仍需另按发布证据执行。
+
 ## 项目定位
 
 平台解决教学过程中“课程内容、在线实验、自动判题、考试评分和教师复核”分散的问题：
@@ -22,14 +24,16 @@
 
 ## 当前核心功能
 
-- 课程、章节、Markdown/视频课时、课程封面、学习进度和名单 CSV 导入；
+- 课程、章节、Markdown/视频课时、课程封面、学习进度和行政/授课名单批次导入；
 - Python 函数题、公开样例自测、隐藏测试、异步 Redis 队列和 Docker 沙箱；
 - 限时考试、选择题/代码题、自动交卷、重判、成绩汇总和教师逐题改分；
 - 实验模块、不可变 Notebook 模板版本、内置 Notebook Player、Studio 编辑器、导入/导出和资源清单；
 - AI 代码评分的测试组、Rubric、`legacy`/`shadow`/`active` 模式、输出校验和教师终审；
 - 结构化日志与可观测性：JSON 行文件日志（按大小轮转）、request_id 贯穿、敏感字段脱敏和管理员系统日志页（见 [系统日志与可观测性](#系统日志与可观测性)）；
 - 环境 Profile/Draft/immutable Version、Python/pip/apt 包校验、异步构建、Registry digest 校验、发布和回滚；
-- 教师 Dashboard、统一提交中心、全局搜索、通知、成绩统计、班级/学员、设置和环境选择；
+- 教师 Dashboard、统一提交中心、全局搜索、通知、成绩统计、课程教学班学员、设置和环境选择；
+- 学生长期行政班与课程教学班解耦、课程内资料/成绩、自主练习行政班榜和个人中心成长记录；
+- 学生课程目录只显示有效 `OfferingEnrollment` 授权，卡片展示课程教学班、学期和教师；旧课程级名单写入返回 `409 COURSE_ROSTER_MOVED`。
 - JWT Access Token + HttpOnly Refresh Token、Redis 限流/黑名单、角色和资源级权限。
 
 AI 生产开关默认关闭。开启前必须完成 [`docs/ai-data-governance.md`](docs/ai-data-governance.md) 中的审批门；关闭时不产生外部 AI 调用，人工评分路径仍可用。
@@ -596,7 +600,10 @@ npm run build
 # 首次运行 E2E 前安装 Playwright 浏览器（一次即可）
 npx playwright install
 
-# 等 API、前端和数据库由外部提供后运行
+# 仅对本地可丢弃数据库执行；脚本幂等准备课程、可信评分版本和实验发布关系
+../backend/.venv/bin/python ../scripts/seed_e2e.py
+
+# API、前端、MySQL/Redis 和所需 Worker 就绪后运行
 npm run e2e
 ```
 

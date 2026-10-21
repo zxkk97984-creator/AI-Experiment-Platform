@@ -197,6 +197,12 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
             (case_workdir / "dai_cases.json").write_bytes(_json.dumps({
                 "entry_function": entry_function, "cases": [case],
             }, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            # The worker can run as root with a restrictive umask, whereas the
+            # read-only sandbox always runs as UID 1000. Set exact permissions
+            # after writing, independent of ownership and the worker's umask.
+            for input_file in case_workdir.iterdir():
+                input_file.chmod(0o644)
+            case_workdir.chmod(0o755)
             cmd = [
                 "docker", "run", "--rm", "--name", container_name,
                 "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",

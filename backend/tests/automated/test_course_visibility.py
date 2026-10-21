@@ -56,9 +56,17 @@ def _grant_candidates(db_session_factory, teacher_name):
 
 
 def _revoke_student(client, db_session_factory, course_id, student_token):
+    from app.models.teaching import OfferingEnrollment
     admin_token = _token(client, db_session_factory, "visibility-revoke-admin", "admin")
-    result = client.delete(f"{API}/courses/{course_id}/students/{_student_id(client, student_token)}", headers=auth_header(admin_token))
-    assert result.status_code == 204, result.text
+    student_id = _student_id(client, student_token)
+    with db_session_factory() as db:
+        offering_id = db.scalar(select(OfferingEnrollment.offering_id).where(
+            OfferingEnrollment.student_id == student_id,
+            OfferingEnrollment.status == 'active'))
+    assert offering_id
+    result = client.request('DELETE', f"{API}/offerings/{offering_id}/students/{student_id}",
+                            headers=auth_header(admin_token), json={'reason': '权限回归移出'})
+    assert result.status_code == 200, result.text
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -179,32 +187,20 @@ def test_class_visibility_allows_class_members_and_teacher_added_students(client
     outsider_enroll = client.post(f"{API}/courses/{course_id}/enroll", headers=auth_header(outsider_token))
     assert outsider_enroll.status_code == 403, outsider_enroll.text
 
-    # 教师可把非本班学生作为例外手动加入；加入后应能发现课程、查看详情和访问课程内容。
-    outsider_id = _student_id(client, outsider_token)
-    manual_add = client.post(
-        f"{API}/courses/{course_id}/students",
-        headers=auth_header(_token(client, db_session_factory, "class-scope-admin", "admin")),
-        json={"student_id": outsider_id},
-    )
-    assert manual_add.status_code == 201, manual_add.text
+    # 管理员可把非本班学生作为例外加入课程教学班；加入后即可发现课程和访问内容。
     _grant_students(db_session_factory, course_id, "stu-class-outsider")
-    assert manual_add.json()["enrollment_origin"] == "manual"
-
     outsider_list = client.get(f"{API}/courses", headers=auth_header(outsider_token))
     assert any(item["id"] == course_id for item in outsider_list.json()["items"])
 
     outsider_detail = client.get(f"{API}/courses/{course_id}", headers=auth_header(outsider_token))
     assert outsider_detail.status_code == 200, outsider_detail.text
     assert outsider_detail.json()["is_enrolled"] is True
-    assert outsider_detail.json()["enrollment_origin"] == "manual"
+    assert outsider_detail.json()["enrollment_origin"] == "offering"
+    assert outsider_detail.json()["course_offerings"]
     assert _chapters(client, outsider_token, course_id).status_code == 200
 
-    # 教师移除例外学生后立即撤销访问权限。
-    manual_remove = client.delete(
-        f"{API}/courses/{course_id}/students/{outsider_id}",
-        headers=auth_header(login(client, "class-scope-admin")[0]),
-    )
-    assert manual_remove.status_code == 204, manual_remove.text
+    # 管理员从课程教学班移出后立即撤销访问权限。
+    _revoke_student(client, db_session_factory, course_id, outsider_token)
     assert client.get(f"{API}/courses/{course_id}", headers=auth_header(outsider_token)).status_code == 403
 
 
@@ -777,9 +773,11 @@ def _setup_activity_course(client, db_session_factory, visibility):
     _grant_students(db_session_factory, cid, "s_act_member")
     resp = client.post(
         f"{API}/assignments/{aid}/questions", headers=auth_header(t_tok),
-        json={"title": "题", "function_name": "f", "hidden_tests": "SECRET", "grading_mode": "legacy"},
+        json={"title": "题", "function_name": "f", "hidden_tests": "def test_f():\n    assert f() is None", "grading_mode": "legacy"},
     )
     qid = resp.json()["id"]
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
     pub = client.post(f"{API}/assignments/{aid}/publish", headers=auth_header(t_tok))
     assert pub.status_code == 200, pub.text
 

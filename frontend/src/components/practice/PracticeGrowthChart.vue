@@ -57,15 +57,15 @@ const avgLine = computed(() => polyline(
   <section class="growth" aria-label="近 30 天成长曲线">
     <header class="section-head">
       <h2 class="section-title">成长曲线</h2>
-      <p class="section-sub">近 30 天：新增通过题数（<span class="swatch passed" aria-hidden="true"></span>）
+      <p class="section-sub">{{ isNarrow ? '最近 7 天' : '近 30 天' }}：新增通过题数（<span class="swatch passed" aria-hidden="true"></span>）
         与当天平均分（<span class="swatch avg" aria-hidden="true"></span>）</p>
     </header>
 
     <p v-if="!points.length" class="empty">近 30 天还没有练习记录。</p>
 
-    <!-- 窄屏降级：逐日列表，不做横向滚动 -->
+    <!-- 手机仅显示最近七天，完整月份在桌面图中呈现 -->
     <ul v-else-if="isNarrow" class="growth-list">
-      <li v-for="point in points" :key="point.date" class="growth-row">
+      <li v-for="point in points.slice(-7)" :key="point.date" class="growth-row">
         <span class="date">{{ point.date }}</span>
         <span>通过 {{ point.passed_count ?? 0 }} 题</span>
         <span>平均分 {{ point.avg_score === null || point.avg_score === undefined ? '—' : point.avg_score }}</span>

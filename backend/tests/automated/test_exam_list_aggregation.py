@@ -13,12 +13,12 @@ from sqlalchemy import select
 
 from app.models import (
     Course,
-    CourseEnrollment,
     Exam,
     ExamQuestion,
     ExamSubmission,
     User,
 )
+from app.models.teaching import OfferingEnrollment
 from app.services.time_utils import utc_now
 
 API = "/api/v1"
@@ -41,12 +41,12 @@ def exam_seed(db_session_factory):
         )
         db.add(course)
         db.flush()
-        for sid in students:
-            db.add(CourseEnrollment(course_id=course.id, student_id=sid.id, status="enrolled"))
+        offering = grant_teaching_fixture(db, course, student_ids=[student.id for student in students])
         db.flush()
         for i in range(20):
             exam = Exam(
-                course_id=course.id, title=f"考试{i}", status="published",
+                course_id=course.id, offering_id=offering.id,
+                title=f"考试{i}", status="published",
                 duration_minutes=60, start_at=now - timedelta(hours=2),
                 end_at=now + timedelta(hours=2),
             )
@@ -89,10 +89,11 @@ def _expected_payload(db_session_factory, exam_id, course_id):
                 ExamSubmission.status.in_(PARTICIPANT_STATUSES),
             )
         ) or 0
+        offering_id = db.scalar(select(Exam.offering_id).where(Exam.id == exam_id))
         expected_count = db.scalar(
-            select(sa.func.count()).select_from(CourseEnrollment).where(
-                CourseEnrollment.course_id == course_id,
-                CourseEnrollment.status == "enrolled",
+            select(sa.func.count()).select_from(OfferingEnrollment).where(
+                OfferingEnrollment.offering_id == offering_id,
+                OfferingEnrollment.status == "active",
             )
         ) or 0
         max_score = float(db.scalar(

@@ -122,6 +122,55 @@ def stale_publication(factory, case, mutation, *, expected_revision=2):
     return result
 
 
+def test_mysql_concurrent_exam_overrides_keep_parent_and_grade_consistent(mysql_factory, case):
+    from app.api.ai_grading import _apply_grade_override
+    from app.models import CodeGrade, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission, QuestionRubric
+    from app.models.teaching import CourseOffering
+    from app.schemas.ai_grading import GradeOverrideCreate
+    from app.services.teaching_query_policy import install_request_scope
+
+    with mysql_factory() as db:
+        offering = db.get(CourseOffering, case.offering)
+        exam = Exam(course_id=offering.course_id, offering_id=offering.id, title="Concurrent corrections", status="published")
+        db.add(exam); db.flush()
+        questions = [ExamQuestion(exam_id=exam.id, question_type="code", prompt=f"Question {i}",
+                                  correct_answer={}, points=20, grading_mode="active") for i in range(2)]
+        db.add_all(questions); db.flush()
+        parent = ExamSubmission(exam_id=exam.id, student_id=case.one, status="graded", score=20,
+                                grading_version_map={str(q.id): {"version_id": None, "points": 20} for q in questions})
+        db.add(parent); db.flush()
+        ids = []
+        for question in questions:
+            answer = ExamAnswer(submission_id=parent.id, question_id=question.id, grading_status="completed", score=10)
+            rubric = QuestionRubric(exam_question_id=question.id, version=1, status="locked",
+                                    source_hash="a" * 64, source_snapshot={}, rubric_json={}, model_name="fixture")
+            db.add_all([answer, rubric]); db.flush()
+            grade = CodeGrade(exam_answer_id=answer.id, rubric_id=rubric.id, mode="active", status="completed", final_score_100=50, scaled_score=10)
+            db.add(grade); db.flush(); ids.append(grade.id)
+        db.add(ExamGrade(exam_id=exam.id, student_id=case.one, score=20))
+        parent_id, exam_id = parent.id, exam.id
+        db.commit()
+    barrier = Barrier(2)
+    def correct(grade_id, score):
+        with mysql_factory() as db:
+            db.execute(text("SET SESSION innodb_lock_wait_timeout=10"))
+            actor = db.get(User, case.teacher)
+            install_request_scope(db, actor)
+            # Establish an old consistent-read snapshot before either correction.
+            db.get(ExamSubmission, parent_id)
+            barrier.wait(timeout=10)
+            _apply_grade_override(db, grade_id, GradeOverrideCreate(final_score_100=score, reason="Concurrent correction"), actor)
+            db.commit()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(correct, ident, score) for ident, score in zip(ids, (90, 80))]
+        for future in futures:
+            future.result(timeout=25)
+    with mysql_factory() as db:
+        assert db.get(ExamSubmission, parent_id).score == 34
+        assert db.scalar(select(ExamGrade.score).where(ExamGrade.exam_id == exam_id)) == 34
+        assert sorted(db.scalars(select(ExamAnswer.score).where(ExamAnswer.submission_id == parent_id))) == [16, 18]
+
+
 def test_mysql_publish_detects_transfer_committed_after_preview(mysql_factory, case):
     def move(db):
         transfer(case.offering, case.two, Transfer(destination_offering_id=case.destination, reason='Explicit test transfer'),

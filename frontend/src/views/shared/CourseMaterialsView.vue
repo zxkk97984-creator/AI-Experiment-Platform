@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
@@ -10,8 +10,9 @@ import { courseMaterialsAPI as api } from '../../api/courseMaterials.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
 
+const props = defineProps({ embedded: Boolean, courseId: { type: [String, Number], default: '' }, offeringId: { type: [String, Number], default: '' } })
 const route = useRoute(), router = useRouter(), auth = useAuthStore()
-const courses = ref([]), courseId = ref(''), offerings = ref([]), offeringId = ref('')
+const courses = ref([]), selectedCourseId = ref(''), offerings = ref([]), selectedOfferingId = ref('')
 const chapters = ref([]), materials = ref([]), activities = ref([]), canEdit = ref(false)
 const ordinaryMaxBytes = ref(null), largeMaxBytes = ref(null)
 const loading = ref(true), error = ref(''), editorError = ref(''), actionError = ref('')
@@ -21,7 +22,7 @@ const activityOptions = ref([])
 const linkForm = ref({ chapter_id: '', target_type: 'assignment', target_id: '' })
 let controller = null, requestSerial = 0
 const categories = { lecture: '课件与讲义', notebook: 'Notebook', tool: '软件与工具', video: '视频' }
-const selectedOffering = computed(() => offerings.value.find(row => String(row.id) === String(offeringId.value)))
+const selectedOffering = computed(() => offerings.value.find(row => String(row.id) === String(selectedOfferingId.value)))
 const canLink = computed(() => auth.role !== 'student' && selectedOffering.value?.status === 'active')
 const filteredOptions = computed(() => activityOptions.value.filter(row => row.target_type === linkForm.value.target_type))
 const groups = computed(() => {
@@ -32,11 +33,11 @@ const groups = computed(() => {
 const message = err => err.response?.data?.detail?.message || '操作失败，请稍后重试'
 const size = value => value == null ? '' : `${(value / 1048576).toFixed(1)} MiB`
 
-async function allChapters() {
-  const first = (await api.chapters(courseId.value, { page: 1, page_size: 100 })).data
+async function allChapters(id) {
+  const first = (await api.chapters(id, { page: 1, page_size: 100 })).data
   if (Array.isArray(first)) return first
   const rest = []
-  for (let index = 2; index <= Math.ceil((first.total || 0) / 100); index++) rest.push(api.chapters(courseId.value, { page: index, page_size: 100 }))
+  for (let index = 2; index <= Math.ceil((first.total || 0) / 100); index++) rest.push(api.chapters(id, { page: index, page_size: 100 }))
   const pages = await Promise.all(rest)
   return [...(first.items || []), ...pages.flatMap(result => result.data.items || [])]
 }
@@ -46,17 +47,24 @@ async function load() {
   loading.value = true; error.value = ''; actionError.value = ''; preview.value = null
   ordinaryMaxBytes.value = null; largeMaxBytes.value = null; canEdit.value = false
   try {
+    const id = selectedCourseId.value
+    const { data } = await api.offerings(id)
+    if (serial !== requestSerial) return
+    offerings.value = data.items || []
+    if (selectedOfferingId.value && !offerings.value.some(row => String(row.id) === String(selectedOfferingId.value))) {
+      throw { response: { data: { detail: { message: '指定班级不属于当前课程或无权访问。' } } } }
+    }
+    if (!selectedOfferingId.value) selectedOfferingId.value = String(offerings.value[0]?.id || '')
     const params = { page: page.value, page_size: 50, q: search.value || undefined,
-      chapter_id: chapterFilter.value || undefined, offering_id: offeringId.value || undefined }
-    const results = await Promise.all([api.list(courseId.value, params), allChapters(), api.offerings(courseId.value)])
+      chapter_id: chapterFilter.value || undefined, offering_id: selectedOfferingId.value || undefined }
+    const results = await Promise.all([api.list(id, params), allChapters(id)])
     if (serial !== requestSerial) return
     materials.value = results[0].data.items; canEdit.value = results[0].data.can_edit; total.value = results[0].data.total
     ordinaryMaxBytes.value = results[0].data.ordinary_max_bytes; largeMaxBytes.value = results[0].data.large_max_bytes
-    chapters.value = results[1]; offerings.value = results[2].data.items || []
-    if (!offerings.value.some(row => String(row.id) === String(offeringId.value))) offeringId.value = String(offerings.value[0]?.id || '')
+    chapters.value = results[1]
     const activityResults = await Promise.all([
-      offeringId.value ? api.activities(offeringId.value) : Promise.resolve({ data: [] }),
-      canLink.value ? api.activityOptions(offeringId.value) : Promise.resolve({ data: [] }),
+      selectedOfferingId.value ? api.activities(selectedOfferingId.value) : Promise.resolve({ data: [] }),
+      canLink.value ? api.activityOptions(selectedOfferingId.value) : Promise.resolve({ data: [] }),
     ])
     if (serial !== requestSerial) return
     activities.value = activityResults[0].data; activityOptions.value = activityResults[1].data
@@ -64,7 +72,17 @@ async function load() {
   finally { if (serial === requestSerial) loading.value = false }
 }
 async function init() {
-  loading.value = true; error.value = ''; courseId.value = ''
+  ++requestSerial
+  loading.value = true; error.value = ''; selectedCourseId.value = ''
+  materials.value = []; activities.value = []; offerings.value = []; chapters.value = []; page.value = 1; chapterFilter.value = ''; preview.value = null
+  if (props.embedded) {
+    const id = positiveRouteId(props.courseId)
+    if (!id) { error.value = '课程参数无效。'; loading.value = false; return }
+    selectedCourseId.value = id; courses.value = [{ id }]
+    selectedOfferingId.value = String(props.offeringId || '')
+    await load()
+    return
+  }
   try {
     const { data } = await coursesAPI.list({ page_size: 100 })
     courses.value = data.items || []
@@ -78,14 +96,19 @@ async function init() {
       const { data: course } = await coursesAPI.get(requested)
       courses.value = [...courses.value, course]
     }
-    courseId.value = requested || String(courses.value[0]?.id || '')
-    offeringId.value = String(route.query.offering_id || '')
-    if (courseId.value) await load()
+    selectedCourseId.value = requested || String(courses.value[0]?.id || '')
+    selectedOfferingId.value = String(route.query.offering_id || '')
+    if (selectedCourseId.value) await load()
   } catch (err) { error.value = message(err) }
   finally { loading.value = false }
 }
 function filterChanged() { page.value = 1; load() }
-function courseChanged() { offeringId.value = ''; chapterFilter.value = ''; filterChanged() }
+function offeringChanged() {
+  if (props.embedded) {
+    router.push({ path: route.path, query: { ...route.query, tab: 'materials', offering_id: selectedOfferingId.value } })
+  } else filterChanged()
+}
+function courseChanged() { selectedOfferingId.value = ''; chapterFilter.value = ''; filterChanged() }
 function edit(row = null) { editorMaterial.value = row; editorError.value = ''; editing.value = true }
 async function save(form) {
   busy.value = true; editorError.value = ''; progress.value = null
@@ -93,7 +116,7 @@ async function save(form) {
     let row = editorMaterial.value
     const metadata = { title: form.title, description: form.description || null, chapter_id: form.chapter_id,
       category: form.category, order_index: form.order_index }
-    if (!row) row = (await api.create(courseId.value, { ...metadata, source: form.source,
+    if (!row) row = (await api.create(selectedCourseId.value, { ...metadata, source: form.source,
       external_url: form.source === 'external' ? form.external_url : null })).data
     else row = (await api.update(row.id, { ...metadata, version: row.version,
       ...(row.source === 'external' ? { external_url: form.external_url } : {}) })).data
@@ -110,13 +133,15 @@ async function save(form) {
   finally { busy.value = false; progress.value = null; controller = null }
 }
 async function access(row, inline = false) {
+  const serial = requestSerial
   actionError.value = ''
   try {
-    const { data } = await api.access(row.id, { offering_id: offeringId.value || undefined, preview: inline })
+    const { data } = await api.access(row.id, { offering_id: selectedOfferingId.value || undefined, preview: inline })
+    if (serial !== requestSerial) return
     if (!data.url.startsWith('/api/v1/media/course-materials/')) throw new Error('invalid media URL')
     if (inline && data.previewable) preview.value = { ...row, url: data.url }
     else { const anchor = document.createElement('a'); anchor.href = data.url; anchor.download = row.filename || row.title; anchor.click() }
-  } catch (err) { actionError.value = message(err) }
+  } catch (err) { if (serial === requestSerial) actionError.value = message(err) }
 }
 async function archive() {
   busy.value = true
@@ -126,7 +151,7 @@ async function archive() {
 }
 async function addLink() {
   busy.value = true; actionError.value = ''
-  try { await api.link(offeringId.value, { ...linkForm.value, chapter_id: Number(linkForm.value.chapter_id), target_id: Number(linkForm.value.target_id) }); await load() }
+  try { await api.link(selectedOfferingId.value, { ...linkForm.value, chapter_id: Number(linkForm.value.chapter_id), target_id: Number(linkForm.value.target_id) }); await load() }
   catch (err) { actionError.value = message(err) }
   finally { busy.value = false }
 }
@@ -136,24 +161,25 @@ async function unlink(row) {
 function goActivity(row) {
   if (row.route.startsWith(`/${auth.role}/`)) router.push(row.route)
 }
-onMounted(init)
+onMounted(() => { if (!props.embedded) init() })
+watch(() => [props.courseId, props.offeringId], () => { if (props.embedded) init() }, { immediate: true })
 onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
 </script>
 
 <template>
-  <AppLayout content-mode="list">
+  <component :is="embedded ? 'section' : AppLayout" v-bind="embedded ? {} : { contentMode: 'list' }">
     <div class="materials-page">
-      <header class="page-heading"><div><h1>课程资料</h1><p>按章节查看课件、Notebook、软件与视频，以及本班的学习活动。</p></div><button v-if="canEdit" type="button" class="btn-primary" @click="edit()">添加资料</button></header>
+      <header class="page-heading"><div><component :is="embedded ? 'h2' : 'h1'">课程资料</component><p>按章节查看课件、Notebook、软件与视频，以及本班的学习活动。</p></div><button v-if="canEdit" type="button" class="btn-primary" @click="edit()">添加资料</button></header>
       <div class="filters">
-        <label>课程<select v-model="courseId" :disabled="loading" @change="courseChanged"><option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ course.title }}</option></select></label>
-        <label>授课班级<select v-model="offeringId" :disabled="loading || !offerings.length" @change="filterChanged"><option v-if="!offerings.length" value="">共享课程内容</option><option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.class_name }} · {{ offering.term_name }}</option></select></label>
+        <label v-if="!embedded">课程<select v-model="selectedCourseId" :disabled="loading" @change="courseChanged"><option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ course.title }}</option></select></label>
+        <label>授课班级<select v-model="selectedOfferingId" :disabled="loading || !offerings.length" @change="offeringChanged"><option v-if="!offerings.length" value="">共享课程内容</option><option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.class_name }} · {{ offering.term_name }}</option></select></label>
         <label>章节<select v-model="chapterFilter" :disabled="loading" @change="filterChanged"><option value="">全部章节</option><option v-for="chapter in chapters" :key="chapter.id" :value="String(chapter.id)">{{ chapter.title }}</option></select></label>
-        <form class="search" @submit.prevent="filterChanged"><label>搜索资料<input v-model="search" type="search" maxlength="200" placeholder="资料标题" /></label><button type="submit" class="btn-outline" :disabled="loading || !courseId">搜索</button></form>
+        <form class="search" @submit.prevent="filterChanged"><label>搜索资料<input v-model="search" type="search" maxlength="200" placeholder="资料标题" /></label><button type="submit" class="btn-outline" :disabled="loading || !selectedCourseId">搜索</button></form>
       </div>
-      <p v-if="!canEdit && auth.role !== 'student' && courseId" class="notice">共享资料由课程负责人维护；你可以管理自己授课班级的活动关联。</p>
+      <p v-if="!canEdit && auth.role !== 'student' && selectedCourseId" class="notice">共享资料由课程负责人维护；你可以管理自己授课班级的活动关联。</p>
       <p v-if="actionError" role="alert" class="error">{{ actionError }}</p>
       <div v-if="loading" class="state" role="status" aria-busy="true">正在加载课程资料…</div>
-      <div v-else-if="error" class="state" role="alert"><p>{{ error }}</p><button type="button" class="btn-outline" @click="courseId ? load() : init()">重试</button></div>
+      <div v-else-if="error" class="state" role="alert"><p>{{ error }}</p><button type="button" class="btn-outline" @click="selectedCourseId ? load() : init()">重试</button></div>
       <div v-else-if="!courses.length" class="state">暂无可访问的课程，请联系授课教师。</div>
       <template v-else>
         <section v-for="group in groups" :key="group.id ?? 'common'" class="chapter-section">
@@ -174,7 +200,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
     <MaterialEditor v-if="editing" :material="editorMaterial" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" @save="save" @cancel="editing = false" @abort="controller?.abort()" />
     <ConfirmDialog v-if="removing" title="移除课程资料" message="资料将对所有授课班级不可见，文件不再提供下载。保留版本信息。" confirm-text="移除" danger :busy="busy" @confirm="archive" @cancel="removing = null" />
     <div v-if="preview" class="modal-backdrop" @click.self="preview = null" @keydown.esc="preview = null"><section v-dialog-focus class="modal preview-modal" role="dialog" aria-modal="true" :aria-label="preview.title"><header class="modal-head"><h2>{{ preview.title }}</h2><button type="button" class="btn-ghost" @click="preview = null">关闭预览</button></header><video v-if="preview.content_type?.startsWith('video/')" :src="preview.url" controls preload="metadata"></video><iframe v-else :src="preview.url" :title="`${preview.title} PDF 预览`"></iframe><p class="notice">预览地址有效期 15 分钟；失效后请关闭并重新打开。</p></section></div>
-  </AppLayout>
+  </component>
 </template>
 
 <style scoped>

@@ -62,7 +62,7 @@ def change_scope(db, case, kind, actor_id):
         elif kind == 'credential': actor.credential_version += 1
 
 
-@pytest.mark.parametrize('kind', ['teacher', 'member', 'course', 'term', 'class', 'disabled', 'role', 'session', 'credential'])
+@pytest.mark.parametrize('kind', ['teacher', 'member', 'course', 'term', 'disabled', 'role', 'session', 'credential'])
 def test_write_rechecks_authority_cached_before_admin_commit(db_session_factory, kind):
     case = make_scope_case(db_session_factory)
     actor_id = case.student if kind in ('member', 'course') else case.teacher
@@ -72,7 +72,7 @@ def test_write_rechecks_authority_cached_before_admin_commit(db_session_factory,
             change_scope(writer, case, kind, actor_id); writer.commit()
         with pytest.raises(HTTPException) as denied:
             require_offering(reader, case.offering, actor, write=True)
-        assert denied.value.status_code == (409 if kind in ('term', 'class') else 403)
+        assert denied.value.status_code == (409 if kind == 'term' else 403)
         assert len(cached) == 5
         reader.rollback()
 

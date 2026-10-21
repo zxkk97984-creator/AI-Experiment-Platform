@@ -13,13 +13,13 @@ from __future__ import annotations
 import csv
 import io
 
-from sqlalchemy import and_, exists, literal, or_, select, union_all
+from sqlalchemy import and_, exists, literal, or_, select, true, union_all
 from sqlalchemy.orm import Session
 
 from app.errors import api_error
 from app.models import (
     Assignment, AssignmentAudienceClass, AssignmentAudienceStudent,
-    Course, CourseEnrollment, CourseTeachingClass, Exam, ExamAudienceClass,
+    Course, CourseTeachingClass, Exam, ExamAudienceClass,
     ExamAudienceStudent, TeachingClass, TeachingClassStudent, User,
 )
 
@@ -72,7 +72,7 @@ def _validate_offering_audience(db: Session, task, class_ids, include_ids, exclu
     if not offering or offering.course_id != task.course_id:
         raise api_error(422, "AUDIENCE_SCOPE_INVALID", "任务授课范围无效")
     if any(ident != offering.teaching_class_id for ident in _dedupe(class_ids)):
-        raise api_error(422, "AUDIENCE_SCOPE_INVALID", "只能选择本任务所属教学班")
+        raise api_error(422, "AUDIENCE_SCOPE_INVALID", "独立课程教学班不能使用旧教学班范围，请按本班在册学生设置")
     selected = set(_dedupe(include_ids)) | set(_dedupe(exclude_ids))
     if selected:
         allowed = set(db.scalars(select(OfferingEnrollment.student_id).where(
@@ -196,38 +196,6 @@ def effective_student_ids(db: Session, *, task_type: str, task_id: int, course: 
 
     task = _task_model(db, task_type, task_id, current=current)
     mode = task.audience_mode or ALL_ENROLLED
-    base: set[int] = set()
-    if mode == ALL_ENROLLED:
-        base = set(rows(
-            select(CourseEnrollment.student_id).where(
-                CourseEnrollment.course_id == course.id,
-                CourseEnrollment.status == "enrolled",
-            )
-        ))
-    elif mode == SELECTED_CLASSES:
-        if task_type == "assignment":
-            class_ids = rows(
-                select(AssignmentAudienceClass.teaching_class_id).where(AssignmentAudienceClass.assignment_id == task.id)
-            )
-        else:
-            class_ids = rows(
-                select(ExamAudienceClass.teaching_class_id).where(ExamAudienceClass.exam_id == task.id)
-            )
-        if class_ids:
-            base = set(rows(
-                select(TeachingClassStudent.student_id).where(
-                    TeachingClassStudent.teaching_class_id.in_(class_ids),
-                    TeachingClassStudent.status == "active",
-                )
-            ))
-
-    if task_type == "assignment":
-        students = rows(select(AssignmentAudienceStudent).where(AssignmentAudienceStudent.assignment_id == task.id))
-    else:
-        students = rows(select(ExamAudienceStudent).where(ExamAudienceStudent.exam_id == task.id))
-    include_ids = {row.student_id for row in students if row.kind == "include"}
-    exclude_ids = {row.student_id for row in students if row.kind == "exclude"}
-    result = (base - exclude_ids) | include_ids
     from app.models.teaching import CourseOffering, OfferingEnrollment
     if task.offering_id is None:
         return set()
@@ -236,7 +204,39 @@ def effective_student_ids(db: Session, *, task_type: str, task_id: int, course: 
                 if current else db.get(CourseOffering, task.offering_id))
     if not offering or offering.status != "active":
         return set()
-    members = set(rows(select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == task.offering_id, OfferingEnrollment.status == "active")))
+    members = set(rows(select(OfferingEnrollment.student_id).where(
+        OfferingEnrollment.offering_id == task.offering_id,
+        OfferingEnrollment.status == "active")))
+    base: set[int] = set(members)
+    if mode == SELECTED_CLASSES:
+        if task_type == "assignment":
+            class_ids = rows(
+                select(AssignmentAudienceClass.teaching_class_id).where(AssignmentAudienceClass.assignment_id == task.id)
+            )
+        else:
+            class_ids = rows(
+                select(ExamAudienceClass.teaching_class_id).where(ExamAudienceClass.exam_id == task.id)
+            )
+        # A task narrowed to explicit classes must never fall back to every
+        # offering member when the configuration is incomplete.
+        base = set(rows(
+            select(TeachingClassStudent.student_id).where(
+                TeachingClassStudent.teaching_class_id.in_(class_ids),
+                TeachingClassStudent.status == "active",
+            )
+        )) if class_ids else set()
+    elif mode == WHITELIST_ONLY:
+        # Offering membership is an outer authorization boundary, not the
+        # whitelist itself. Start empty and add only task-level includes below.
+        base = set()
+
+    if task_type == "assignment":
+        students = rows(select(AssignmentAudienceStudent).where(AssignmentAudienceStudent.assignment_id == task.id))
+    else:
+        students = rows(select(ExamAudienceStudent).where(ExamAudienceStudent.exam_id == task.id))
+    include_ids = {row.student_id for row in students if row.kind == "include"}
+    exclude_ids = {row.student_id for row in students if row.kind == "exclude"}
+    result = (base - exclude_ids) | include_ids
     return result & members
 
 
@@ -272,11 +272,6 @@ def require_effective_audience(db: Session, *, task_type: str, task_id: int, cou
 
 def assignment_visible_condition(student_id: int):
     """学生端 SQL 可见条件——与 Assignment 关联使用。"""
-    enrolled = exists().where(
-        CourseEnrollment.course_id == Assignment.course_id,
-        CourseEnrollment.student_id == student_id,
-        CourseEnrollment.status == "enrolled",
-    )
     class_member = exists(
         select(AssignmentAudienceClass.id)
         .join(TeachingClassStudent, TeachingClassStudent.teaching_class_id == AssignmentAudienceClass.teaching_class_id)
@@ -299,7 +294,7 @@ def assignment_visible_condition(student_id: int):
     base = and_(
         Assignment.status == "published",
         or_(
-            and_(Assignment.audience_mode == ALL_ENROLLED, enrolled),
+            and_(Assignment.audience_mode == ALL_ENROLLED, true()),
             and_(Assignment.audience_mode == SELECTED_CLASSES, class_member),
             and_(Assignment.audience_mode == WHITELIST_ONLY, False),
         ),
@@ -310,11 +305,6 @@ def assignment_visible_condition(student_id: int):
 
 def exam_visible_condition(student_id: int):
     """学生端 SQL 可见条件——与 Exam 关联使用。"""
-    enrolled = exists().where(
-        CourseEnrollment.course_id == Exam.course_id,
-        CourseEnrollment.student_id == student_id,
-        CourseEnrollment.status == "enrolled",
-    )
     class_member = exists(
         select(ExamAudienceClass.id)
         .join(TeachingClassStudent, TeachingClassStudent.teaching_class_id == ExamAudienceClass.teaching_class_id)
@@ -337,7 +327,7 @@ def exam_visible_condition(student_id: int):
     base = and_(
         Exam.status == "published",
         or_(
-            and_(Exam.audience_mode == ALL_ENROLLED, enrolled),
+            and_(Exam.audience_mode == ALL_ENROLLED, true()),
             and_(Exam.audience_mode == SELECTED_CLASSES, class_member),
             and_(Exam.audience_mode == WHITELIST_ONLY, False),
         ),

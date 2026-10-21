@@ -1,6 +1,6 @@
 // 学生练习中心：加载 / 空 / 失败 / 权限不足 / 额度耗尽 / 排队六态 + 筛选参数
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createWebHistory } from 'vue-router'
 import { createPinia } from 'pinia'
 
@@ -46,7 +46,7 @@ function problem(overrides = {}) {
 }
 
 async function mountView(path = '/student/practice') {
-  router.push(path)
+  await router.push(path)
   await router.isReady()
   return mount(PracticeCenterView, {
     global: {
@@ -55,6 +55,8 @@ async function mountView(path = '/student/practice') {
     },
   })
 }
+
+enableAutoUnmount(afterEach)
 
 describe('PracticeCenterView', () => {
   beforeEach(() => vi.resetAllMocks())
@@ -65,7 +67,7 @@ describe('PracticeCenterView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('共 1 道题')
     expect(wrapper.text()).toContain('统计列表中所有正数的和')
-    expect(api.listProblems).toHaveBeenCalledWith(expect.objectContaining({ page: 1, page_size: 12 }))
+    expect(api.listProblems).toHaveBeenCalledWith(expect.objectContaining({ page: 1, page_size: 20 }))
   })
 
   it('空数据显示题库空态而不是错误态', async () => {
@@ -107,15 +109,40 @@ describe('PracticeCenterView', () => {
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('排队中（第 2 位）')
-    expect(wrapper.find('a[href="/student/practice/submissions/21"]').exists()).toBe(true)
+    expect(wrapper.find('a[href^="/student/practice/submissions/21"]').exists()).toBe(true)
   })
 
   it('点击卡片进入作答页', async () => {
     api.listProblems.mockResolvedValue({ data: { items: [problem()], total: 1 } })
     const wrapper = await mountView()
     await flushPromises()
-    await wrapper.find('.problem-card button').trigger('click')
+    await wrapper.find('.problem-action button').trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/student/practice/problems/3')
   })
+  it('恢复 URL 组合筛选，进入题目时携带原条件', async () => {
+    api.listProblems.mockResolvedValue({ data: { items: [problem()], total: 45, meta: { available_tags: ['列表', '递归'] } } })
+    const wrapper = await mountView('/student/practice?search=求和&tag=列表&difficulty=easy&completion=unsolved&page=2')
+    await flushPromises()
+    expect(api.listProblems).toHaveBeenLastCalledWith({ search: '求和', tag: '列表', difficulty: 'easy', completion: 'unsolved', page: 2, page_size: 20 })
+    expect(wrapper.text()).toContain('递归')
+    await wrapper.find('.problem-action button').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({ search: '求和', tag: '列表', page: '2' })
+  })
+
+  it('迟到的筛选响应不会覆盖当前结果', async () => {
+    let resolveOld
+    api.listProblems.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const wrapper = await mountView()
+    await flushPromises()
+    api.listProblems.mockResolvedValue({ data: { items: [problem({ title: '新结果' })], total: 1 } })
+    await router.push('/student/practice?search=new')
+    await flushPromises()
+    resolveOld({ data: { items: [problem({ title: '旧结果' })], total: 1 } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('新结果')
+    expect(wrapper.text()).not.toContain('旧结果')
+  })
+
 })

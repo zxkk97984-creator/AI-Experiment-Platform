@@ -52,9 +52,9 @@ def list_offerings(db=Depends(get_db), user=Depends(get_current_user)):
     elif user.role == 'student': query = query.join(OfferingEnrollment).where(OfferingEnrollment.student_id == user.id).distinct()
     items = []
     for row in db.scalars(query):
-        course, klass, term = db.get(Course, row.course_id), db.get(TeachingClass, row.teaching_class_id), db.get(AcademicTerm, row.academic_term_id)
-        items.append({'id': row.id, 'course_title': course.title, 'class_name': klass.name, 'term_name': term.name,
-                      'status': row.status, 'read_only': row.status != 'active' or term.status == 'closed' or klass.status == 'archived'})
+        course, klass, term = db.get(Course, row.course_id), db.get(TeachingClass, row.teaching_class_id) if row.teaching_class_id else None, db.get(AcademicTerm, row.academic_term_id)
+        items.append({'id': row.id, 'course_id': row.course_id, 'course_title': course.title, 'class_name': row.name or (klass.name if klass else '课程教学班'), 'term_name': term.name,
+                      'status': row.status, 'read_only': row.status != 'active' or term.status == 'closed'})
     return {'items': items}
 
 

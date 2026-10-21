@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import OfferingsView from '../OfferingsView.vue'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), students: vi.fn(), templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), addStudents: vi.fn(), role: 'admin' }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), students: vi.fn(), templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(), removeStudent: vi.fn(), addStudents: vi.fn(), role: 'admin' }))
 vi.mock('../../../api/client.js', () => ({ default: { get: mocks.get } }))
 vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: mocks }))
 vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ get role() { return mocks.role }, get isAdmin() { return mocks.role === 'admin' }, get isStudent() { return mocks.role === 'student' } }) }))
@@ -43,16 +43,17 @@ beforeEach(() => {
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() })
 
 describe('授课安排完整候选', () => {
-  it('101条学期完整加载，课程、班级、教师第101条可提交，列表按需读取', async () => {
+  it('101条学期完整加载，课程、教师第101条可提交并创建独立教学班，列表按需读取', async () => {
     const wrapper = await open()
     expect(mocks.get.mock.calls.map(([path]) => path)).toEqual(['/academic-terms', '/academic-terms'])
     expect(wrapper.get('form select').findAll('option')).toHaveLength(102)
     await wrapper.get('form select').setValue('1')
     await pick(wrapper, '选择课程', 6, '课程101')
-    await pick(wrapper, '选择教学班', 6, '班级101')
+    await wrapper.get('[aria-label="教学班编码"]').setValue(' PYTHON-A ')
+    await wrapper.get('[aria-label="教学班名称"]').setValue(' Python A班 ')
     await pick(wrapper, '选择授课教师', 6, '教师101 · teacher101')
     await wrapper.get('form').trigger('submit'); await flushPromises()
-    expect(mocks.create).toHaveBeenCalledWith({ course_id: 101, academic_term_id: 1, teaching_class_id: 101, teacher_id: 101 })
+    expect(mocks.create).toHaveBeenCalledWith({ course_id: 101, academic_term_id: 1, teacher_id: 101, code: 'PYTHON-A', name: 'Python A班' })
     const courseCalls = mocks.get.mock.calls.filter(([path]) => path === '/courses')
     expect(courseCalls.every(([, { params }]) => params.page_size === 20 && params.sort_by === 'title' && !('academic_term_id' in params))).toBe(true)
     expect(mocks.get.mock.calls.filter(([path]) => path === '/users').every(([, { params }]) => params.role === 'teacher' && params.status_filter === 'active')).toBe(true)
@@ -76,21 +77,16 @@ describe('授课安排完整候选', () => {
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
-  it('学期切换清除所选班级，迟到旧学期候选不显示', async () => {
+  it('学期切换保留独立教学班名称，不读取旧班级候选', async () => {
     const wrapper = await open()
-    await wrapper.get('form select').setValue('1'); await pick(wrapper, '选择教学班', 1, '班级2')
+    await wrapper.get('[aria-label="教学班编码"]').setValue('PYTHON-A')
+    await wrapper.get('[aria-label="教学班名称"]').setValue('Python A班')
     await wrapper.get('form select').setValue('2')
-    expect(wrapper.get('[aria-label="选择教学班"]').text()).toBe('请选择')
-    let resolveOld
-    await wrapper.get('form select').setValue('1')
-    mocks.get.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
-    await wrapper.get('[aria-label="选择教学班"]').trigger('click'); await flushPromises()
-    await wrapper.get('form select').setValue('2')
-    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    await wrapper.get('[aria-label="选择教学班"]').trigger('click'); await flushPromises()
-    resolveOld({ data: { items: [{ id: 9, name: '旧学期班级' }], total: 1 } }); await flushPromises()
-    expect(wrapper.get('[role="dialog"]').text()).not.toContain('旧学期班级')
-    expect(mocks.get).toHaveBeenLastCalledWith('/teaching-classes', { params: { page: 1, page_size: 20, q: undefined, academic_term_id: 2 } })
+    expect(wrapper.get('[aria-label="教学班名称"]').element.value).toBe('Python A班')
+    expect(wrapper.find('[aria-label="选择教学班"]').exists()).toBe(false)
+    expect(mocks.get.mock.calls.some(([path]) => path === '/teaching-classes')).toBe(false)
+    await wrapper.get('form').trigger('submit')
+    expect(mocks.create).not.toHaveBeenCalled()
   })
 
   it('205名学生跨页选择，本班禁选，取消保留确认值，切换实例清空待添加名单', async () => {
@@ -110,8 +106,54 @@ describe('授课安排完整候选', () => {
     expect(wrapper.get('.chosen-students').text()).toContain('学生205')
     await wrapper.findAll('.class-card')[1].trigger('click'); await flushPromises()
     expect(wrapper.find('.chosen-students').exists()).toBe(false)
-    expect(button(wrapper, '补充名单').element.disabled).toBe(true)
+    expect(button(wrapper, '预览课程名单').element.disabled).toBe(true)
     expect(mocks.get.mock.calls.filter(([path]) => path === '/users/students').every(([, { params }]) => params.page_size === 20 && !('exclude_class_id' in params))).toBe(true)
+  })
+
+  it('行政班选人先预览，确认只传预览ID且更换选择使旧预览失效', async () => {
+    datasets['/administrative-classes'] = [{ id: 9, name: '二班', code: 'BD24-2', entry_year: 2024, major: { name: '大数据' } }]
+    mocks.previewStudents.mockResolvedValue({ data: { preview_id: 'fixed-roster', summary: { selected: 1, add: 1, already_present: 0, conflicts: 0 }, items: [{ student_id: 5, student_no: 'S5', real_name: '学生5', action: 'add' }] } })
+    const wrapper = await open()
+    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+    await pick(wrapper, '从行政班选择学生', 1, '大数据 · 2024级 · 二班 · BD24-2')
+    await button(wrapper, '预览课程名单').trigger('click'); await flushPromises()
+    expect(mocks.previewStudents).toHaveBeenCalledWith(1, { administrative_class_ids: [9], student_ids: [] })
+    expect(mocks.addStudents).not.toHaveBeenCalled()
+    expect(wrapper.get('.roster-preview').text()).toContain('学生5')
+    await wrapper.get('input[placeholder="授权、转班或负责人变更原因"]').setValue('本学期授课安排')
+    await pick(wrapper, '从行政班选择学生', 1, '大数据 · 2024级 · 二班 · BD24-2')
+    expect(wrapper.find('.roster-preview').exists()).toBe(false)
+    await button(wrapper, '预览课程名单').trigger('click'); await flushPromises()
+    await button(wrapper, '确认加入课程名单').trigger('click'); await flushPromises()
+    expect(mocks.addStudents).toHaveBeenCalledWith(1, { preview_id: 'fixed-roster', reason: '本学期授课安排' })
+    expect(wrapper.find('.roster-preview').exists()).toBe(false)
+  })
+
+  it('移出课程必须填写原因并确认，取消不改变名单', async () => {
+    const wrapper = await open()
+    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+    await button(wrapper, '移出课程').trigger('click')
+    expect(button(wrapper, '确认移出').element.disabled).toBe(true)
+    await button(wrapper, '取消').trigger('click')
+    expect(mocks.removeStudent).not.toHaveBeenCalled()
+    await button(wrapper, '移出课程').trigger('click')
+    await wrapper.get('.roster-dialog input').setValue('学生退课')
+    mocks.removeStudent.mockResolvedValue({})
+    await wrapper.get('.roster-dialog form').trigger('submit'); await flushPromises()
+    expect(mocks.removeStudent).toHaveBeenCalledWith(1, 1, '学生退课')
+    expect(wrapper.find('.roster-dialog').exists()).toBe(false)
+    expect(wrapper.text()).toContain('行政班归属不变')
+  })
+
+  it('关闭学期的教学班只读，不开放选人、预览、移出或任务发布', async () => {
+    mocks.list.mockResolvedValue({ data: { items: [{ ...offerings[0], read_only: true, term_status: 'closed' }] } })
+    const wrapper = await open()
+    await wrapper.find('.class-card').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('本教学班当前只读')
+    expect(wrapper.get('[aria-label="选择补充学生"]').element.disabled).toBe(true)
+    expect(wrapper.get('[aria-label="从行政班选择学生"]').element.disabled).toBe(true)
+    expect(button(wrapper, '移出课程').element.disabled).toBe(true)
+    expect(button(wrapper, '发布本班实验')).toBeUndefined()
   })
 
   it('教师搜索提示精确匹配且保留所选教师，局部失败可重试', async () => {

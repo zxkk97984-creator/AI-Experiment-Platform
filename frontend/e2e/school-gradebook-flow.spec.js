@@ -72,7 +72,7 @@ async function fixture(page, role) {
     const reply = (json, status = 200) => route.fulfill({ status, json })
     if (request.method() === 'GET') state.reads.push(path)
     else state.writes.push({ path, body: request.postDataJSON() })
-    if (path === '/gradebooks/offerings') return reply({ items: [{ id: 31, course_title: '人工智能通识实践', class_name: '一班', term_name: '2026 秋季学期', status: 'active', read_only: false }] })
+    if (path === '/gradebooks/offerings') return reply({ items: [{ id: 31, course_id: 1, course_title: '人工智能通识实践', class_name: '一班', term_name: '2026 秋季学期', status: 'active', read_only: false }] })
     if (path === '/gradebooks/offerings/31' && request.method() === 'GET') return reply(readBook())
     if (path === '/gradebooks/offerings/31/snapshots') return reply({ items: state.snapshots.map(({ id, revision, kind, created_at, reason }) => ({ id, revision, kind, created_at, reason })) })
     if (path.startsWith('/gradebooks/snapshots/')) {
@@ -120,9 +120,14 @@ function diagnostics(page) {
   return errors
 }
 async function checkPage(page, role, width) {
-  await expect(page).toHaveURL(new RegExp(`/${role}/gradebook`))
   expect(await page.title()).toBeTruthy()
-  await expect(page.getByRole('heading', { name: '课程成绩管理', exact: true })).toBeVisible()
+  if (role === 'student') {
+    await expect(page).toHaveURL(/\/student\/courses\/1\?tab=grades&offering_id=31/)
+    await expect(page.locator('.course-grades').getByRole('heading', { name: '课程成绩', exact: true })).toBeVisible()
+  } else {
+    await expect(page).toHaveURL(new RegExp(`/${role}/gradebook`))
+    await expect(page.getByRole('heading', { name: '课程成绩管理', exact: true })).toBeVisible()
+  }
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
   const layout = await page.evaluate(() => ({ width: innerWidth, document: document.documentElement.scrollWidth, body: document.body.scrollWidth }))
   expect(layout.width).toBe(width)
@@ -198,10 +203,10 @@ for (const width of [390, 1440]) {
   test(`学生仅本人官方成绩及CSV导出 ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 })
     const errors = diagnostics(page), state = await fixture(page, 'student')
-    await page.goto('/student/gradebook')
-    await expect(page.getByRole('heading', { name: '我的已发布成绩', exact: true })).toBeVisible()
-    await expect(page.locator('.student-total')).toContainText('最终成绩81.00')
-    await expect(page.locator('.grade-table-scroll tbody tr')).toHaveCount(1)
+    await page.goto('/student/courses/1?tab=grades&offering_id=31')
+    await expect(page.locator('.course-grades').getByRole('heading', { name: '课程成绩', exact: true })).toBeVisible()
+    await expect(page.locator('.grade-summary')).toContainText('课程总评81.00')
+    await expect(page.locator('.course-grades .grade-table-wrap tbody tr')).toHaveCount(3)
     await expect(page.getByText('李同学（班内私有成绩）')).toHaveCount(0)
     await expect(page.getByRole('button', { name: '保存栏目与比例' })).toHaveCount(0)
     await expect(page.getByRole('button', { name: '保存调分' })).toHaveCount(0)

@@ -158,17 +158,22 @@ def test_student_catalog_search_filter_sort_and_pagination(client, db_session_fa
 def _new_catalog_offering(db, student, module, course, code):
     """Explicit fixture grant for a second term using the shared module."""
     from datetime import date
-    from app.models import AcademicTerm, TeachingClass
+    from app.models import AcademicTerm
     from app.models.teaching import CourseOffering, OfferingExperiment
     from app.services.offering_service import enroll_student
 
     term = AcademicTerm(code=code, name=f"学期 {code}", start_date=date(2027, 9, 1),
                         end_date=date(2028, 1, 1), status="active")
     db.add(term); db.flush()
-    klass = TeachingClass(academic_term_id=term.id, code=code, name=f"教学班 {code}", status="active")
-    db.add(klass); db.flush()
-    offering = CourseOffering(course_id=course.id, academic_term_id=term.id,
-                              teaching_class_id=klass.id, teacher_id=course.teacher_id, status="active")
+    offering = CourseOffering(
+        course_id=course.id,
+        academic_term_id=term.id,
+        teaching_class_id=None,
+        code=f"independent-{code}",
+        name=f"教学班 {code}",
+        teacher_id=course.teacher_id,
+        status="active",
+    )
     db.add(offering); db.flush()
     enroll_student(db, offering, student.id)
     version_id = db.get(NotebookTemplate, module.template_id).current_version_id

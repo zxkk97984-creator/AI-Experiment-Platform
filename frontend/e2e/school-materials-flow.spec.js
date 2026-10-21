@@ -67,7 +67,7 @@ for (const width of [320, 768, 1440]) {
     const errors = []; page.on('pageerror', error => errors.push(error.message))
     await page.setViewportSize({width,height:1000})
     const state = await scopedFixture(page,'student')
-    await page.goto('/student/materials')
+    await page.goto('/student/courses/1?tab=materials&offering_id=9')
     await expect(page.getByRole('heading',{name:'课程资料',exact:true})).toBeVisible()
     await expect(page.getByText('人工智能章节讲义', {exact:true})).toBeVisible()
     await expect(page.getByText('教师未发布资料')).toHaveCount(0)
@@ -141,7 +141,7 @@ test('课程负责人保存文件后发布，键盘关闭编辑弹窗', async ({
 
 test('资料加载失败呈现重试并恢复', async ({page}) => {
   const state = await scopedFixture(page,'student'); state.unavailable = true
-  await page.goto('/student/materials')
+  await page.goto('/student/courses/1?tab=materials&offering_id=9')
   await expect(page.getByRole('alert')).toContainText('资料服务暂时不可用')
   state.unavailable = false
   await page.getByRole('button',{name:'重试'}).click()

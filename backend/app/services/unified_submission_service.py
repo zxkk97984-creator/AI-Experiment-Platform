@@ -6,6 +6,8 @@ from __future__ import annotations
 from sqlalchemy import and_, case, func, literal, literal_column, or_, select, union_all
 from sqlalchemy.orm import Session
 
+from app.services.submission_status import manual_final_condition
+
 from app.models import (
     Assignment, Chapter, CodeGrade, Course, Exam, ExamSubmission,
     ExperimentModule, ExperimentRecord, ExperimentSubmission, JudgeQuestion,
@@ -107,6 +109,7 @@ def _assignment_status_expr():
             Submission.grading_status.in_(("pending", "queued", "running")),
             "pending_grading",
         ),
+        (manual_final_condition(), "graded"),
         (
             and_(CodeGrade.needs_teacher_review.is_(True)),
             "review_required",
@@ -129,6 +132,7 @@ def _assignment_tone_expr():
             Submission.grading_status.in_(("pending", "queued", "running")),
             "warning",
         ),
+        (manual_final_condition(), "success"),
         (CodeGrade.needs_teacher_review.is_(True), "info"),
         (Submission.score.is_not(None), "success"),
         else_="warning",

@@ -31,28 +31,32 @@ logger = logging.getLogger("dai.seed_demo.exams")
 
 
 def create_exams(
-    db: Session, clock: DemoClock, users: dict, courses: dict,
+    db: Session, clock: DemoClock, users: dict, courses: dict, offerings: dict | None = None,
 ) -> dict:
     """创建 3 场考试及题目；返回 {'midterm': Exam, 'final': Exam, 'quiz': Exam}。"""
     flagship = courses[FLAGSHIP_COURSE_TITLE]
     ml_course = courses.get("机器学习基础", flagship)
     teacher_zhang = users["teacher_zhang"]
     teacher_chen = users["teacher_chen"]
+    offerings = offerings or {}
 
     exams = {
         "midterm": _ensure_exam(
             db, flagship, "期中测验：Python 函数与数据结构",
             clock.midterm_start(), clock.midterm_end(), teacher_zhang.id,
+            offering_id=offerings.get(FLAGSHIP_COURSE_TITLE).id if offerings.get(FLAGSHIP_COURSE_TITLE) else None,
             show_score=True, show_questions=True, show_answers=True,
             review_released_at=clock.midterm_review_released(),
         ),
         "final": _ensure_exam(
             db, flagship, "期末上机考试：Python 与 AI 综合",
             clock.final_start(), clock.final_end(), teacher_zhang.id,
+            offering_id=offerings.get(FLAGSHIP_COURSE_TITLE).id if offerings.get(FLAGSHIP_COURSE_TITLE) else None,
         ),
         "quiz": _ensure_exam(
             db, ml_course, "章节测验：线性模型",
             clock.quiz_start(), clock.quiz_end(), teacher_chen.id,
+            offering_id=offerings.get("机器学习基础").id if offerings.get("机器学习基础") else None,
         ),
     }
 
@@ -66,11 +70,12 @@ def create_exams(
 
 def _ensure_exam(db, course, title, start_at, end_at, teacher_id, *,
                  show_score=False, show_questions=False, show_answers=False,
-                 review_released_at=None) -> Exam:
+                 review_released_at=None, offering_id=None) -> Exam:
     exam = db.scalar(select(Exam).where(Exam.course_id == course.id, Exam.title == title))
     if exam is None:
         exam = Exam(
             course_id=course.id,
+            offering_id=offering_id,
             title=title,
             status="published",
             duration_minutes=60,
@@ -94,6 +99,8 @@ def _ensure_exam(db, course, title, start_at, end_at, teacher_id, *,
         exam.show_questions_after_review = show_questions
         exam.show_answers_after_review = show_answers
         exam.review_released_at = review_released_at
+        if offering_id is not None:
+            exam.offering_id = offering_id
         db.flush()
         logger.info("[更新] 考试 %s", title)
     mark(db, "exams", exam.id)

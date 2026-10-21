@@ -6,6 +6,8 @@
 作业/考试列表与受众解析都以授课实例为范围，缺少 offering 的种子数据在真实全栈
 E2E 里看不到任何考试（历史上该脚本缺少这一步）。
 """
+# The script bootstraps backend imports after resolving the repository root.
+# ruff: noqa: E402
 import sys
 from pathlib import Path
 
@@ -15,13 +17,15 @@ sys.path.insert(0, str(ROOT))
 from app.database import SessionLocal
 from app.models import (
     User, Course, CourseEnrollment, Chapter, Lesson,
-    Assignment, JudgeQuestion, Exam, ExamQuestion, ExamSubmission, ExamAnswer,
-    ExperimentModule, ExperimentRecord, ExperimentSubmission,
-    NotebookTemplate, NotebookTemplateVersion, AcademicTerm, CourseOffering,
+    Assignment, JudgeQuestion, Exam, ExamQuestion,
+    ExperimentModule, ExperimentRecord,
+    NotebookTemplate, NotebookTemplateVersion, AcademicTerm, CourseOffering, OfferingExperiment,
     CourseTeachingClass, TeachingClass,
 )
 from app.security import hash_password
 from app.services.offering_service import enroll_student
+from app.services import grading_version_service as grading_versions
+from app.services.grading_values import encode_value
 from datetime import date, datetime, timedelta, timezone
 
 db = SessionLocal()
@@ -95,11 +99,15 @@ try:
                                                   status="active").first()
     if not offering:
         offering = CourseOffering(course_id=cid, academic_term_id=term.id,
-                                  teaching_class_id=klass.id, teacher_id=teacher.id,
+                                  teaching_class_id=klass.id, code="e2e-offering",
+                                  name="E2E 教学班", teacher_id=teacher.id,
                                   status="active")
         db.add(offering)
         db.flush()
         print(f"  [创建] 授课实例 id={offering.id}")
+    else:
+        offering.code = offering.code or "e2e-offering"
+        offering.name = offering.name or "E2E 教学班"
     enroll_student(db, offering, student.id, origin="class")
     print(f"  [就绪] 学生已加入授课实例 offering={offering.id}")
 
@@ -114,10 +122,12 @@ try:
     lesson = db.query(Lesson).filter_by(chapter_id=chapter.id, title="第一课").first()
     if not lesson:
         lesson = Lesson(chapter_id=chapter.id, title="第一课", content_type="markdown",
-                        content="# 测试课时", order_index=1)
+                        content="# 测试课时", status="published", order_index=1)
         db.add(lesson)
         db.flush()
         print(f"  [创建] 课时 id={lesson.id}")
+    elif lesson.status != "published":
+        lesson.status = "published"
 
     # ── 5. 作业 + 判题题目 ──
     print("5. 作业和判题题目")
@@ -139,6 +149,45 @@ try:
         db.add(question)
         db.flush()
         print(f"  [创建] 题目 id={question.id}")
+
+    # 可信评分版本是自动判题的前置条件；缺失时 Worker 会按设计转人工复核。
+    grading_version = grading_versions.active_version_for(
+        db, question_kind="assignment", question_id=question.id,
+    )
+    if grading_version is None:
+        payload = {
+            "schema_version": 1,
+            "entry_function": "add",
+            "execution_model": "data_v1",
+            "binary_cases": [{
+                "id": "E2E-1",
+                "input": encode_value((1, 2)),
+                "expected": encode_value(3),
+                "compare": {"kind": "literal"},
+            }],
+            "groups": [],
+        }
+        grading_version = grading_versions.create_draft(
+            db,
+            question_kind="assignment",
+            question_id=question.id,
+            payload=payload,
+            entry_function="add",
+            context_snapshot={"prompt": question.title},
+            source_kind="manual",
+            actor_id=teacher.id,
+        )
+        grading_versions.confirm_version(
+            db, grading_version, actor_id=teacher.id, confirm_isolated_case_v2=True,
+        )
+        grading_versions.activate_version(db, grading_version, actor_id=teacher.id)
+        print(f"  [创建] 可信评分版本 id={grading_version.id}")
+    grading_versions.set_question_current_version(
+        db,
+        question_kind="assignment",
+        question_id=question.id,
+        version_id=grading_version.id,
+    )
 
     # ── 6. 考试 ──
     print("6. 考试")
@@ -194,8 +243,30 @@ try:
         db.add(module)
         db.flush()
         print(f"  [创建] 模块 id={module.id}")
+    else:
+        module.template_id = tpl.id
+        module.owner_id = teacher.id
+        module.status = "published"
 
-    # ── 8. 学生实验记录（同一学生+模块已存在则跳过） ──
+    delivery = db.query(OfferingExperiment).filter_by(
+        offering_id=offering.id, entry_kind="module", entry_id=module.id,
+    ).first()
+    if not delivery:
+        delivery = OfferingExperiment(
+            offering_id=offering.id,
+            entry_kind="module",
+            entry_id=module.id,
+            template_version_id=tpl.current_version_id,
+            status="published",
+        )
+        db.add(delivery)
+        db.flush()
+        print(f"  [创建] 实验发布记录 id={delivery.id}")
+    else:
+        delivery.template_version_id = tpl.current_version_id
+        delivery.status = "published"
+
+    # ── 8. 学生实验记录（统一记录绑定当前授课实例） ──
     print("8. 学生实验记录")
     record = db.query(ExperimentRecord).filter_by(
         module_id=module.id, student_id=student.id,
@@ -204,6 +275,8 @@ try:
         version_id = tpl.current_version_id
         record = ExperimentRecord(
             module_id=module.id,
+            offering_id=offering.id,
+            scope_key=f"offering:{offering.id}",
             template_version_id=version_id,
             student_id=student.id,
             status="started",
@@ -214,7 +287,10 @@ try:
         db.flush()
         print(f"  [创建] 实验记录 id={record.id}")
     else:
-        print("  [跳过] 实验记录")
+        record.offering_id = offering.id
+        record.scope_key = f"offering:{offering.id}"
+        record.template_version_id = tpl.current_version_id
+        print("  [就绪] 实验记录已绑定当前授课实例")
 
     # ── 9. 任务挂到授课实例（受众/列表范围） ──
     print("9. 任务归属授课实例")

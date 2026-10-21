@@ -8,7 +8,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.models import (
-    AcademicTerm,
+    AcademicTerm, AdministrativeClass, AdministrativeClassMembership, Major,
     Announcement,
     Assignment,
     Chapter,
@@ -39,6 +39,7 @@ from app.models import (
     TeachingClassStudent,
     User,
 )
+from app.models.teaching import CourseOffering, OfferingEnrollment
 from .marks import all_marks
 
 logger = logging.getLogger("dai.seed_demo.verify")
@@ -47,9 +48,14 @@ logger = logging.getLogger("dai.seed_demo.verify")
 MARKED_MODELS = {
     "users": User,
     "academic_terms": AcademicTerm,
+    "majors": Major,
+    "administrative_classes": AdministrativeClass,
+    "administrative_class_memberships": AdministrativeClassMembership,
     "teaching_classes": TeachingClass,
     "teaching_class_students": TeachingClassStudent,
     "course_teaching_classes": CourseTeachingClass,
+    "course_offerings": CourseOffering,
+    "offering_enrollments": OfferingEnrollment,
     "courses": Course,
     "chapters": Chapter,
     "lessons": Lesson,
@@ -85,8 +91,13 @@ def verify_demo_data(db: Session) -> dict:
     counts = {
         "users": count(db, User),
         "academic_terms": count(db, AcademicTerm),
+        "majors": count(db, Major),
+        "administrative_classes": count(db, AdministrativeClass),
+        "administrative_class_memberships": count(db, AdministrativeClassMembership),
         "teaching_classes": count(db, TeachingClass),
         "teaching_class_students": count(db, TeachingClassStudent),
+        "course_offerings": count(db, CourseOffering),
+        "offering_enrollments": count(db, OfferingEnrollment),
         "courses": count(db, Course),
         "chapters": count(db, Chapter),
         "lessons": count(db, Lesson),
@@ -118,8 +129,14 @@ def verify_demo_data(db: Session) -> dict:
     # 基础断言：核心实体必须存在
     if counts["users"] < 64:
         errors.append(f"用户数不足 64：{counts['users']}")
+    if counts["administrative_classes"] < 6:
+        errors.append(f"行政班数不足 6：{counts['administrative_classes']}")
+    if counts["administrative_class_memberships"] < 60:
+        errors.append(f"行政班成员数不足 60：{counts['administrative_class_memberships']}")
     if counts["courses"] < 8:
         errors.append(f"课程数不足 8：{counts['courses']}")
+    if counts["course_offerings"] < 8:
+        errors.append(f"课程教学班数不足 8：{counts['course_offerings']}")
     if counts["course_whitelist_students"] < 3:
         errors.append(f"课程白名单数不足 3：{counts['course_whitelist_students']}")
     if counts["assignments"] < 9:
@@ -276,6 +293,17 @@ def verify_demo_data(db: Session) -> dict:
             errors.append("白名单课程 visibility 不是 whitelist")
         if whitelist_course.status != "published":
             errors.append("白名单课程未发布")
+
+    demo_assignment_ids, demo_exam_ids = marks.get("assignments", []), marks.get("exams", [])
+    unbound_tasks = 0
+    if demo_assignment_ids:
+        unbound_tasks += db.scalar(select(func.count()).select_from(Assignment).where(
+            Assignment.id.in_(demo_assignment_ids), Assignment.offering_id.is_(None))) or 0
+    if demo_exam_ids:
+        unbound_tasks += db.scalar(select(func.count()).select_from(Exam).where(
+            Exam.id.in_(demo_exam_ids), Exam.offering_id.is_(None))) or 0
+    if unbound_tasks:
+        errors.append(f"存在 {unbound_tasks} 个未绑定课程教学班的作业或考试")
 
     # 外键抽查：随机查询存在性
     orphan = db.execute(

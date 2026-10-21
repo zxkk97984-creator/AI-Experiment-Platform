@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from fastapi import HTTPException
 
-from conftest import auth_header, create_course_db, create_user, login
+from conftest import activate_legacy_assignment_versions, auth_header, create_course_db, create_user, login
 from app.api import judge as judge_api
 from app.models import Assignment
 from teaching_test_support import grant_course_students
@@ -51,7 +51,7 @@ def _question(client, teacher_token, assignment_id):
             "function_name": "answer",
             "signature": "def answer():",
             "public_cases": [],
-            "hidden_tests": "",
+            "hidden_tests": "def test_answer():\n    assert answer() == 42\n",
             "grading_mode": "legacy",
         },
     )
@@ -62,6 +62,7 @@ def _question(client, teacher_token, assignment_id):
 def _published_assignment_with_question(client, db_sf, teacher_token, course_id, *, due_at=None):
     assignment = _assignment(client, db_sf, teacher_token, course_id, due_at=due_at)
     question_id = _question(client, teacher_token, assignment["id"])
+    activate_legacy_assignment_versions(db_sf, assignment['id'])
     response = client.post(
         f"/api/v1/assignments/{assignment['id']}/publish",
         headers=auth_header(teacher_token),
@@ -79,6 +80,7 @@ def test_first_published_at_survives_unpublish_and_republish(client, db_session_
     assignment = _assignment(client, db_session_factory, teacher, course_id)
     _question(client, teacher, assignment["id"])
 
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     first = client.post(
         f"/api/v1/assignments/{assignment['id']}/publish",
         headers=auth_header(teacher),
@@ -91,6 +93,7 @@ def test_first_published_at_survives_unpublish_and_republish(client, db_session_
         f"/api/v1/assignments/{assignment['id']}/unpublish",
         headers=auth_header(teacher),
     )
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     second = client.post(
         f"/api/v1/assignments/{assignment['id']}/publish",
         headers=auth_header(teacher),
@@ -105,6 +108,7 @@ def test_direct_published_create_gets_first_published_at(client, db_session_fact
     assignment = _assignment(client, db_session_factory, teacher, course_id)
     assert assignment["published_at"] is None
     _question(client, teacher, assignment["id"])
+    activate_legacy_assignment_versions(db_session_factory, assignment['id'])
     published = client.post(
         f"/api/v1/assignments/{assignment['id']}/publish",
         headers=auth_header(teacher),

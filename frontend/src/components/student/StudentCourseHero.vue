@@ -3,10 +3,10 @@
 // 面包屑 + 课程封面（或占位）+ 课程身份 + 低对比元数据 chips + 进度 + CTA。
 
 import { computed, ref, watch } from 'vue'
-import ClassSummary from '../common/ClassSummary.vue'
 import AppIcon from '../ui/AppIcon.vue'
 import UiProgress from '../ui/UiProgress.vue'
 import { getCourseCoverUrl } from '../../utils/courseCover.js'
+import { courseOfferingLabel } from '../../utils/courseOffering.js'
 import { clampProgress } from '../../utils/studentUi.js'
 
 const props = defineProps({
@@ -24,6 +24,8 @@ defineEmits(['continue', 'enroll', 'back'])
 const safeProgress = computed(() => clampProgress(props.progress))
 
 const coverUrl = computed(() => getCourseCoverUrl(props.course))
+const courseOfferings = computed(() => props.course.course_offerings || [])
+const offeringLabels = computed(() => courseOfferings.value.map(item => courseOfferingLabel(item)))
 const coverFailed = ref(false)
 // 封面变化（替换/移除）时重置加载失败状态，新 URL 重新尝试
 watch(() => props.course?.cover, () => { coverFailed.value = false })
@@ -56,8 +58,10 @@ watch(() => props.course?.cover, () => { coverFailed.value = false })
       </div>
 
       <div class="hero-meta">
-        <span class="hero-chip">{{ course.academic_term?.name || '未设置学期' }}</span>
-        <ClassSummary :classes="course.teaching_classes || []" />
+        <span v-for="(label, index) in offeringLabels" :key="courseOfferings[index].id" class="hero-chip">
+          {{ label }}
+        </span>
+        <span v-if="!courseOfferings.length" class="hero-chip">课程教学班待管理员安排</span>
         <span class="hero-chip">{{ totalChapters }} 章节</span>
         <span class="hero-chip">{{ totalLessons }} 课时</span>
         <div class="hero-progress">

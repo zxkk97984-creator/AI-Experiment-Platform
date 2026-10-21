@@ -50,10 +50,11 @@ def _setup(client, db_session_factory, visibility="public", enroll="s_yes"):
         status="published",
         visibility=visibility,
     )
+    offering_id = None
     if enroll == "s_yes":
         with db_session_factory() as db:
             student = db.query(models.User).filter_by(username="s_yes").one()
-            grant_teaching_fixture(db, db.get(models.Course, cid), student_ids=[student.id])
+            offering_id = grant_teaching_fixture(db, db.get(models.Course, cid), student_ids=[student.id]).id
             db.commit()
         response = client.post(f"{API}/courses/{cid}/enroll", headers=auth_header(tok["s_yes"]))
         assert response.status_code == 201, response.text
@@ -69,7 +70,8 @@ def _setup(client, db_session_factory, visibility="public", enroll="s_yes"):
     md = client.post(f"{API}/chapters/{chid}/lessons", headers=auth_header(tok["t_own"]), json={
         "title": "讲义课", "content_type": "markdown", "content": "x",
     })
-    return {"tok": tok, "cid": cid, "chid": chid, "lid": lid, "md_lid": md.json()["id"]}
+    return {"tok": tok, "cid": cid, "chid": chid, "lid": lid, "md_lid": md.json()["id"],
+            "offering_id": offering_id}
 
 
 def _upload(client, tok, lid, filename, content, mime):
@@ -536,8 +538,9 @@ def test_media_denied_after_drop_enrollment(client, db_session_factory):
     # 管理员撤销授课名单，已经签发的学生媒体 URL 也立即失效。
     with db_session_factory() as db:
         student = db.query(models.User).filter_by(username="s_yes").one()
-    r = client.delete(f"{API}/courses/{d['cid']}/students/{student.id}", headers=auth_header(d["tok"]["admin"]))
-    assert r.status_code == 204
+    r = client.request('DELETE', f"{API}/offerings/{d['offering_id']}/students/{student.id}",
+                       headers=auth_header(d["tok"]["admin"]), json={'reason': '视频权限回归移出'})
+    assert r.status_code == 200
     resp = client.get(url)
     assert resp.status_code == 403, "退课后媒体端点必须拒绝"
 
@@ -558,8 +561,9 @@ def test_media_authority_comes_from_offering_roster_not_whitelist(client, db_ses
     client.delete(f"{API}/courses/{d['cid']}/whitelist/{student.id}", headers=auth_header(d["tok"]["t_own"]))
     resp = client.get(url)
     assert resp.status_code == 200, "内容白名单变更不撤销管理员授课授权"
-    revoked = client.delete(f"{API}/courses/{d['cid']}/students/{student.id}", headers=auth_header(d["tok"]["admin"]))
-    assert revoked.status_code == 204
+    revoked = client.request('DELETE', f"{API}/offerings/{d['offering_id']}/students/{student.id}",
+                             headers=auth_header(d["tok"]["admin"]), json={'reason': '视频权限回归移出'})
+    assert revoked.status_code == 200
     resp = client.get(url)
     assert resp.status_code == 403
 

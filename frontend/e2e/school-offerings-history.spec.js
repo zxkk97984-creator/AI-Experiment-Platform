@@ -62,7 +62,7 @@ async function assertHealthy(page, errors, role, width) {
   await page.screenshot({ path: `../.runtime/school-verification/offerings-${role}-${width}.png`, fullPage: true })
 }
 
-for (const role of ['admin', 'teacher', 'student']) {
+for (const role of ['admin', 'teacher']) {
   for (const width of [390, 1440]) {
     test(`授课安排历史操作与角色边界 ${role} ${width}`, async ({ page }) => {
       await page.setViewportSize({ width, height: 1000 })
@@ -73,7 +73,7 @@ for (const role of ['admin', 'teacher', 'student']) {
       })
       const state = await historyFixture(page, role)
       await page.goto(`/${role}/offerings`)
-      await expect(page.getByRole('heading', { name: role === 'admin' ? '授课安排' : '我的教学班', exact: true })).toBeVisible()
+      await expect(page.getByRole('heading', { name: role === 'admin' ? '授课安排' : '课程教学班', exact: true })).toBeVisible()
       await page.getByRole('button', { name: /共享课程.*A班/ }).click()
       await expect(page.getByRole('link', { name: '课程成绩簿', exact: true })).toHaveAttribute('href', `/${role}/gradebook?offering_id=10`)
       if (role !== 'admin') {

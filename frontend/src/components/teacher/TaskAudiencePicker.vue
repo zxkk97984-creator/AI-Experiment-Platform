@@ -33,11 +33,13 @@ const candidates = ref([])
 const studentMap = ref(new Map())
 const importing = ref('')
 const offeringStudents = ref([])
+const offeringLegacyClassId = ref(null)
 const scopeError = ref('')
 const scopeReady = ref(false)
 const scopeGuard = createLatestRequestGuard()
 const searchGuard = createLatestRequestGuard()
 const isScoped = computed(() => Boolean(props.offeringId))
+const canUseLegacyClasses = computed(() => !isScoped.value || Boolean(offeringLegacyClassId.value))
 const controlsDisabled = computed(() => props.disabled || (isScoped.value && !scopeReady.value))
 
 const mode = computed({
@@ -141,6 +143,7 @@ async function loadOptions() {
   courseClasses.value = []
   candidates.value = []
   offeringStudents.value = []
+  offeringLegacyClassId.value = null
   studentMap.value = new Map()
   scopeError.value = ''
   scopeReady.value = false
@@ -158,7 +161,9 @@ async function loadOptions() {
     if (!scopeGuard.isLatest(ticket)) return
     const offering = (offeringResponse.data.items || []).find(row => Number(row.id) === Number(props.offeringId))
     if (!offering || Number(offering.course_id) !== Number(props.courseId)) throw new Error('scope unavailable')
-    courseClasses.value = [{ id: offering.teaching_class_id, name: offering.class_name, status: 'active' }]
+    offeringLegacyClassId.value = offering.teaching_class_id || null
+    courseClasses.value = offeringLegacyClassId.value ? [{ id: offeringLegacyClassId.value, name: offering.class_name, status: 'active' }] : []
+    if (!offeringLegacyClassId.value && props.audienceMode === 'selected_classes') emit('update:audienceMode', 'all_enrolled')
     offeringStudents.value = (studentResponse.data.items || []).filter(student => student.status === 'active')
     studentMap.value = new Map(offeringStudents.value.map(student => [Number(student.id), student]))
     scopeReady.value = true
@@ -205,12 +210,12 @@ watch(() => [props.courseId, props.offeringId, props.taskId, props.taskKind], lo
       <span>发布范围</span>
       <DsSelect v-model="mode" :disabled="controlsDisabled">
         <option value="all_enrolled">{{ isScoped ? '本授课班全部学生' : '课程内全部学生' }}</option>
-        <option value="selected_classes">指定教学班</option>
+        <option v-if="canUseLegacyClasses" value="selected_classes">指定历史教学班</option>
         <option value="whitelist_only">仅白名单学生</option>
       </DsSelect>
     </label>
 
-    <div v-if="mode === 'selected_classes'" class="audience-block">
+    <div v-if="mode === 'selected_classes' && canUseLegacyClasses" class="audience-block">
       <strong>教学班</strong>
       <TeachingClassMultiSelect
         v-model="classIds"

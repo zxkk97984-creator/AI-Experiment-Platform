@@ -45,6 +45,19 @@ describe('AppSidebar 角色首页导航', () => {
     expect(routerState.push).toHaveBeenCalledWith('/student')
   })
 
+  it.each(['/student/practice', '/student/practice/mine', '/student/practice/leaderboard', '/student/practice/problems/3', '/student/practice/submissions/4'])('学生练习子页面只有一个侧栏激活项 %s', path => {
+    const { wrapper } = mountAs('student', path)
+    expect(wrapper.findAll('.nav-item').map(item => item.text())).toEqual(['首页', '课程', '作业', '考试', '实验', '通知中心', '自主练习', '个人中心'])
+    expect(wrapper.findAll('.nav-item.active').map(item => item.text())).toEqual(['自主练习'])
+  })
+
+  it('学生个人中心只有一个侧栏激活项且入口位于侧栏底部', () => {
+    const { wrapper } = mountAs('student', '/account/profile')
+    expect(wrapper.findAll('.nav-item.active').map(item => item.text())).toEqual(['个人中心'])
+    const groups = wrapper.findAll('.nav-group')
+    expect(groups.at(-1).findAll('.nav-item').map(item => item.text())).toEqual(['个人中心'])
+  })
+
   it('学生工作台变体使用专属品牌、工作台导航与学期信息，且不可折叠', async () => {
     const { wrapper, app } = mountAs('student', '/student', {
       variant: 'student-workspace',
@@ -88,6 +101,14 @@ describe('AppSidebar 角色首页导航', () => {
   it('学生首页项在子路由不高亮', () => {
     const { wrapper } = mountAs('student', '/student/courses')
     expect(wrapper.findAll('.nav-item')[0].classes()).not.toContain('active')
+  })
+
+  it('学生手机菜单选择导航后自动收起', async () => {
+    const { wrapper, app } = mountAs('student', '/student/practice')
+    app.openMobileNav()
+    await wrapper.findAll('.nav-item').find(item => item.text() === '课程').trigger('click')
+    expect(app.mobileNavOpen).toBe(false)
+    expect(routerState.push).toHaveBeenCalledWith('/student/courses')
   })
 
   it('教师侧栏首个导航项为首页并指向 /teacher', async () => {

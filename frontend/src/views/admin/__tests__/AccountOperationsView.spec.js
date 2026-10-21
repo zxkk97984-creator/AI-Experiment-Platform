@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AccountOperationsView from '../AccountOperationsView.vue'
 
-const mocks = vi.hoisted(() => ({ push: vi.fn(), listTerms: vi.fn(), listClasses: vi.fn(), batches: vi.fn(), previewReset: vi.fn(), previewResetFile: vi.fn(), resetTemplate: vi.fn(), downloadBlob: vi.fn() }))
+const mocks = vi.hoisted(() => ({ push: vi.fn(), listTerms: vi.fn(), listClasses: vi.fn(), batches: vi.fn(), preview: vi.fn(), previewReset: vi.fn(), previewResetFile: vi.fn(), resetTemplate: vi.fn(), downloadBlob: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), useRouter: () => ({ push: mocks.push }) }))
-vi.mock('../../../api/academics.js', () => ({ academicsAPI: mocks }))
+vi.mock('../../../api/administrative.js', () => ({ administrativeAPI: mocks }))
 vi.mock('../../../api/accountManagement.js', async (original) => ({ ...await original(), accountAPI: mocks, downloadBlob: mocks.downloadBlob }))
 let wrapper
 async function open() {
@@ -57,7 +57,7 @@ describe('按 Excel 名单批量重置', () => {
     await panel.get('select').setValue('class')
     await panel.findAll('select')[1].setValue('1')
     await panel.get('form').trigger('submit'); await flushPromises()
-    expect(mocks.previewReset).toHaveBeenLastCalledWith({ class_id: 1 })
+    expect(mocks.previewReset).toHaveBeenLastCalledWith({ administrative_class_id: 1 })
   })
   it('提供模板下载并解释代理超限，不跳到确认页', async () => {
     const panel = await open(); await panel.get('select').setValue('filter')
@@ -71,4 +71,22 @@ describe('按 Excel 名单批量重置', () => {
     expect(wrapper.get('[role=alert]').text()).toContain('最大 5 MiB')
     expect(mocks.push).not.toHaveBeenCalled()
   })
+  it('行政名单导入使用新版类型，不附带学期或旧班级ID', async () => {
+    await open()
+    const panel = wrapper.findAll('.account-panel--operation')[0]
+    expect(panel.text()).not.toContain('目标学期')
+    await panel.get('select').setValue('administrative_class_students')
+    await panel.findAll('select')[1].setValue('1')
+    const { input } = chooseFile(panel)
+    await input.trigger('change')
+    mocks.preview.mockResolvedValue({ data: { id: 'new-administrative-batch' } })
+    await panel.get('form').trigger('submit'); await flushPromises()
+    const form = mocks.preview.mock.calls[0][0]
+    expect(form.get('kind')).toBe('administrative_class_students')
+    expect(form.get('administrative_class_id')).toBe('1')
+    expect(form.has('class_id')).toBe(false)
+    expect(form.has('term_id')).toBe(false)
+    expect(mocks.push).toHaveBeenCalledWith('/admin/batches/new-administrative-batch')
+  })
+
 })

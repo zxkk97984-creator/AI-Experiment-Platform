@@ -36,11 +36,13 @@ def _setup(client, db_session_factory, *, with_submission=False, tag=""):
         json={
             "title": "两数相加",
             "function_name": "add",
-            "hidden_tests": "def test():\n    pass\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
             "grading_mode": "legacy",
         },
     ).json()
     qid = question["id"]
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
 
     from teaching_test_support import grant_course_students
     grant_course_students(db_session_factory, cid, [s_name])

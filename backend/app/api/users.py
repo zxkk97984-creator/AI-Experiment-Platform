@@ -185,6 +185,9 @@ class ResetRequest(BaseModel):
 def my_profile(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     from app.models import TeachingClass, TeachingClassStudent
     result = UserRead.model_validate(user).model_dump()
+    from app.services.administrative_service import current_class, class_read
+    administrative_class = current_class(db, user.id) if user.role == 'student' else None
+    result['administrative_class'] = class_read(db, administrative_class) if administrative_class else None
     result['classes'] = [{'id': c.id, 'name': c.name, 'code': c.code} for c in db.scalars(
         select(TeachingClass).join(TeachingClassStudent).where(
             TeachingClassStudent.student_id == user.id, TeachingClassStudent.status == 'active')).all()]

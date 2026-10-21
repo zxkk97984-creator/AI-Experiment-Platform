@@ -58,8 +58,7 @@ def transition(client, case, kind):
     return client.patch(url, headers=headers, json={'status': state, 'reason': '学期结束'})
 
 
-@pytest.mark.parametrize('kind', ['term-delete', 'term-patch', 'class-delete', 'class-patch',
-                                 'offering-archive', 'offering-pending'])
+@pytest.mark.parametrize('kind', ['term-delete', 'term-patch', 'offering-archive', 'offering-pending'])
 @pytest.mark.parametrize('expired', [False, True])
 def test_started_attempt_blocks_every_closure_entry(client, db_session_factory, teaching_case, kind, expired):
     case = teaching_case
@@ -83,7 +82,7 @@ def test_started_attempt_blocks_every_closure_entry(client, db_session_factory, 
         assert db.get(ExamSubmission, sid).status == 'started'
 
 
-@pytest.mark.parametrize('kind', ['term-delete', 'class-delete', 'offering-archive'])
+@pytest.mark.parametrize('kind', ['term-delete', 'offering-archive'])
 def test_system_collection_allows_closure_without_waiting_for_grading(client, db_session_factory, teaching_case, kind):
     case = teaching_case
     sid = add_attempt(db_session_factory, case, expired=True)
@@ -95,7 +94,7 @@ def test_system_collection_allows_closure_without_waiting_for_grading(client, db
     assert transition(client, case, kind).status_code == 200
 
 
-@pytest.mark.parametrize('kind', ['term-delete', 'class-delete'])
+@pytest.mark.parametrize('kind', ['term-delete'])
 def test_closed_context_rejects_student_writes_and_get_does_not_collect(client, db_session_factory, teaching_case, kind):
     case = teaching_case
     assert transition(client, case, kind).status_code == 200
@@ -136,7 +135,7 @@ def test_closed_context_rejects_student_writes_and_get_does_not_collect(client, 
 
 
 @pytest.mark.parametrize('status', ['submitted', 'grading', 'graded', 'review_required'])
-@pytest.mark.parametrize('kind', ['term-delete', 'class-delete', 'offering-archive', 'offering-pending'])
+@pytest.mark.parametrize('kind', ['term-delete', 'offering-archive', 'offering-pending'])
 def test_completed_submission_retry_remains_read_only_after_closure(client, db_session_factory, teaching_case, status, kind):
     case = teaching_case
     sid = add_attempt(db_session_factory, case, status=status)
@@ -194,3 +193,9 @@ def test_sample_execution_releases_teaching_locks(client, db_session_factory, te
     response = client.post(path, headers=case['headers']['a'], json=payload)
     assert response.status_code == 200, response.text
     assert executions == [True]
+
+@pytest.mark.parametrize('kind', ['class-delete', 'class-patch'])
+def test_legacy_teaching_class_writes_are_permanently_read_only(client, teaching_case, kind):
+    response = transition(client, teaching_case, kind)
+    assert response.status_code == 409, response.text
+    assert response.json()['detail']['code'] == 'LEGACY_CLASS_READ_ONLY'

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app import models
 from app.database import Base
@@ -158,10 +159,14 @@ def test_dropped_enrollment_blocks_record_access(client, db_session_factory):
     assert dropped.status_code == 409
     create_user(db_session_factory, "roster_admin", "admin")
     admin_token, _ = login(client, "roster_admin")
+    from app.models.teaching import OfferingEnrollment
     with db_session_factory() as db:
         student_id = db.query(models.User).filter_by(username="s1").one().id
-    removed = client.delete(f"/api/v1/courses/{cid}/students/{student_id}", headers=auth_header(admin_token))
-    assert removed.status_code == 204, removed.text
+        offering_id = db.scalar(select(OfferingEnrollment.offering_id).where(
+            OfferingEnrollment.student_id == student_id, OfferingEnrollment.status == 'active'))
+    removed = client.request('DELETE', f'/api/v1/offerings/{offering_id}/students/{student_id}',
+                             headers=auth_header(admin_token), json={'reason': '退课权限回归'})
+    assert removed.status_code == 200, removed.text
 
     # GET detail 应拒绝
     r = client.get(f"/api/v1/experiments/records/{rid}", headers=auth_header(s_tok))
@@ -511,6 +516,7 @@ def _upgrade_head_seeded(env):
 def test_migration_downgrade_one_step_then_upgrade_head(tmp_path):
     """downgrade -1 再 upgrade head"""
     env = _alembic_env(tmp_path, "step.db")
+    env["DAI_MIGRATION_MODE"] = "disposable"
     # V2 migrations are forward-only by default.  This test deliberately
     # exercises the reversible path on a disposable SQLite database.
     env["DAI_ALLOW_ENVIRONMENT_V2_DOWNGRADE"] = "true"

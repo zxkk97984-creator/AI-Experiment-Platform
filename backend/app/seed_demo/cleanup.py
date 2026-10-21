@@ -55,11 +55,16 @@ DELETE_ORDER = [
     "exams",                        # -> courses, users
     "chapters",                     # -> courses
     "course_enrollments",           # -> courses, users
+    "offering_enrollments",         # -> course_offerings, users
+    "course_offerings",             # -> courses, academic_terms, teaching_classes
     "course_teaching_classes",      # -> courses, teaching_classes
     "courses",                      # -> users, academic_terms
     "teaching_class_students",      # -> teaching_classes, users
     "teaching_classes",             # -> academic_terms
     "academic_terms",               # -> (none)
+    "administrative_class_memberships", # -> administrative_classes, users
+    "administrative_classes",       # -> majors
+    "majors",                       # -> (none)
     "notebook_template_versions",   # -> notebook_templates, users
     "notebook_templates",           # -> users
     "users",                        # -> (none)

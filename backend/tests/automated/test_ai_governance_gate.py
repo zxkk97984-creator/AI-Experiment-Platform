@@ -135,6 +135,8 @@ def test_legacy_grading_still_works_when_ai_disabled(client, db_session_factory,
               "grading_mode": "legacy"},
     )
     assert resp.status_code == 201, resp.text
+    from conftest import activate_legacy_test_version
+    activate_legacy_test_version(db_session_factory, "assignment", resp.json()["id"])
     resp = client.post(
         f"{API}/assignments/{assignment_id}/publish",
         headers=auth_header(ttoken),

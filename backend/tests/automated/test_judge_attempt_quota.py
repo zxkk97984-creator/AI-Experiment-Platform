@@ -50,7 +50,7 @@ def _setup_question(client, db_session_factory, *, max_attempts=1):
             "signature": "def add(a: int, b: int) -> int",
             "starter_code": "def add(a, b):\n    return 0\n",
             "public_cases": [{"args": [1, 2], "expected": 3}],
-            "hidden_tests": "def test_add():\n    assert user_code.add(1, 2) == 3\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
             "grading_mode": "legacy",
             "time_limit_ms": 5000,
             "memory_limit_mb": 256,
@@ -65,6 +65,8 @@ def _setup_question(client, db_session_factory, *, max_attempts=1):
         db.get(JudgeQuestion, question_id).max_attempts = max_attempts
         db.commit()
 
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     publish_response = client.post(
         f"/api/v1/assignments/{assignment_id}/publish",
         headers=auth_header(teacher_token),

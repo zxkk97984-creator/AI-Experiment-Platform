@@ -212,6 +212,23 @@ class TeachingClassSummary(BaseModel):
     student_count: int = 0
 
 
+class CourseOfferingSummary(BaseModel):
+    """Administrator-assigned teaching instance exposed in course navigation."""
+
+    id: int
+    course_id: int
+    code: str | None = None
+    name: str
+    class_name: str
+    academic_term_id: int
+    term_name: str
+    term_status: str
+    teacher_id: int | None = None
+    teacher_name: str | None = None
+    status: str
+    read_only: bool = False
+
+
 class TeachingClassStudentBatch(BaseModel):
     student_ids: list[int]
 
@@ -270,7 +287,9 @@ class CourseRead(BaseModel):
     default_score: float = 100.0
     academic_term_id: int | None = None
     academic_term: AcademicTermRead | None = None
+    # Legacy links remain readable; current navigation uses course_offerings.
     teaching_classes: list[TeachingClassSummary] = Field(default_factory=list)
+    course_offerings: list[CourseOfferingSummary] = Field(default_factory=list)
     chapter_count: int = 0
     lesson_count: int = 0
     student_count: int = 0

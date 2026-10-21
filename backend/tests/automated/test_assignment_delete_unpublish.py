@@ -4,7 +4,7 @@
 - 删除：教师权限 204；非教师 403；published 409；有提交草稿 409；级联清理；删除后列表不含
 - unpublish：published → draft 状态流转；draft 409；学生端列表不可见；再 publish 正常（legacy 无 rubric）
 """
-from conftest import auth_header, create_course_db, create_user, login
+from conftest import activate_legacy_assignment_versions, auth_header, create_course_db, create_user, login
 from teaching_test_support import grant_course_students
 from app.models import Assignment, CodeGrade, JudgeQuestion, QuestionRubric, Submission
 
@@ -38,6 +38,7 @@ def _create_assignment(client, db_sf, teacher_token, course_id, title="草稿作
     grant_course_students(db_sf, course_id, ["student"])
     if status == "published":
         _create_question(client, teacher_token, assignment_id)
+        activate_legacy_assignment_versions(db_sf, assignment_id)
         pub = client.post(
             f"/api/v1/assignments/{assignment_id}/publish",
             headers=auth_header(teacher_token),
@@ -55,7 +56,7 @@ def _create_question(client, teacher_token, assignment_id, title="两数相加")
             "function_name": "add",
             "signature": "def add(a: int, b: int) -> int",
             "public_cases": [{"args": [1, 2], "expected": 3}],
-            "hidden_tests": "def test_add():\n    assert user_code.add(1, 2) == 3\n",
+            "hidden_tests": "def test_add():\n    assert add(1, 2) == 3\n",
             "grading_mode": "legacy",
         },
     )
@@ -124,6 +125,7 @@ def test_delete_draft_with_submissions_conflict(client, db_session_factory):
     # 评分事实不可变：题必须在发布前建好（发布后不再能新增题）
     assignment_id = _create_assignment(client, db_session_factory, teacher_token, course_id, status="draft")
     question_id = _create_question(client, teacher_token, assignment_id)
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     publish = client.post(
         f"/api/v1/assignments/{assignment_id}/publish", headers=auth_header(teacher_token)
     )
@@ -284,6 +286,7 @@ def test_unpublish_then_republish_legacy(client, db_session_factory):
     assignment_id = _create_assignment(client, db_session_factory, teacher_token, course_id, status="published")
 
     client.post(f"/api/v1/assignments/{assignment_id}/unpublish", headers=auth_header(teacher_token))
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     resp = client.post(
         f"/api/v1/assignments/{assignment_id}/publish", headers=auth_header(teacher_token)
     )

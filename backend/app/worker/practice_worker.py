@@ -104,8 +104,18 @@ def _grade_claimed(db, submission: PracticeSubmission, settings: Settings,
             db, redis_client, submission.id, f"评分版本配置错误: {exc}", retryable=False)
         return
 
-    with TemporaryDirectory(prefix="practice-") as tmp:
+    work_root = _work_root(settings)
+    work_root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="practice-", dir=work_root) as tmp:
         workdir = Path(tmp)
+        # The Docker daemon resolves bind sources on its host, not in the
+        # worker's private filesystem. Preserve the same relative path under
+        # the shared volume when Compose mounts it at /judge-work.
+        host_workdir = (
+            Path(settings.judge_host_work_dir).resolve()
+            / workdir.relative_to(work_root.parent)
+            if settings.judge_host_work_dir else workdir
+        )
         write_runner_files(workdir, entry_function=version.entry_function,
                            container_payload=container_payload,
                            student_code=submission.code)
@@ -115,7 +125,7 @@ def _grade_claimed(db, submission: PracticeSubmission, settings: Settings,
             stdout, stderr, returncode, elapsed = _docker_runner()(
                 workdir, settings, _case_timeout_seconds(problem),
                 _memory_limit_mb(problem),
-                host_workdir=None, image_ref=settings.judge_image,
+                host_workdir=host_workdir, image_ref=settings.judge_image,
                 cases=build_case_stream(container_payload),
                 heartbeat_callback=lambda: practice_queue.heartbeat_submission(
                     db, submission.id),
@@ -249,7 +259,7 @@ def _update_problem_counters(db, problem_id: int, *, solved: bool) -> None:
 
 
 def _get_redis():
-    return redis.Redis.from_url(get_settings().redis_url, decode_responses=False,
+    return redis.Redis.from_url(get_settings().redis_url, decode_responses=True,
                                 socket_connect_timeout=2, socket_timeout=3)
 
 

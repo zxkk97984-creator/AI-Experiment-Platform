@@ -15,13 +15,15 @@ from app.config import Settings, get_settings
 from app.dependencies import get_current_user, get_db, get_redis_client, require_roles, PaginationParams, pagination
 from app.errors import api_error
 from app.models import (
-    CodeGrade, Course, CourseEnrollment, Exam, ExamAnswer, ExamAudienceClass,
+    CodeGrade, Course, Exam, ExamAnswer, ExamAudienceClass,
     ExamAudienceStudent, ExamGrade, ExamQuestion, ExamSubmission,
     ManualScoreAudit, QuestionRubric, TeachingClassStudent, User,
 )
+from app.models.teaching import OfferingEnrollment
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
 from app.schemas.gradebook import ExamUpdateWithGradebook
 from app.services.exam_service import build_proctor_overview, build_student_exam_session, build_student_exam_summary, create_question, delete_question, exam_max_score, extend_exam_submission, force_submit_exam_submission, get_my_grade, get_question, hash_client_identity, list_questions, record_exam_events, release_exam_review, require_exam_editable, retry_exam_submission as retry_exam_submission_service, save_answer, start_exam as svc_start_exam, student_exam_status, submit_exam as svc_submit_exam, takeover_exam_session, update_question, validate_publish
+from app.services.exam_statistics_query import exam_score_percentage, frozen_exam_totals
 from app.services.time_utils import as_utc, utc_now
 from app.services.audience_service import (
     effective_student_ids, exam_visible_condition, import_audience_students,
@@ -325,29 +327,19 @@ def list_exams(
             .group_by(ExamSubmission.exam_id)
         ).all()
         agg_maps["participant"] = dict(participant_rows)
-        course_ids = [exam.course_id for exam in exams]
-        expected_rows = db.execute(
-            select(CourseEnrollment.course_id, func.count())
-            .where(
-                CourseEnrollment.course_id.in_(course_ids),
-                CourseEnrollment.status == "enrolled",
-            )
-            .group_by(CourseEnrollment.course_id)
-        ).all()
-        course_expected = dict(expected_rows)
+        offering_ids = [exam.offering_id for exam in exams if exam.offering_id]
+        offering_counts = dict(db.execute(
+            select(OfferingEnrollment.offering_id, func.count(func.distinct(OfferingEnrollment.student_id)))
+            .where(OfferingEnrollment.offering_id.in_(offering_ids), OfferingEnrollment.status == "active")
+            .group_by(OfferingEnrollment.offering_id)
+        ).all()) if offering_ids else {}
         agg_maps["expected_by_exam"] = {}
         for exam in exams:
-            has_custom_audience = (
-                exam.audience_mode != "all_enrolled"
-                or bool(exam.whitelist_student_ids)
-                or bool(exam.excluded_student_ids)
-            )
-            if not has_custom_audience:
-                agg_maps["expected_by_exam"][exam.id] = course_expected.get(exam.course_id, 0)
-            else:
-                agg_maps["expected_by_exam"][exam.id] = len(effective_student_ids(
-                    db, task_type="exam", task_id=exam.id, course=exam.course,
-                ))
+            custom = (exam.audience_mode != "all_enrolled" or bool(exam.whitelist_student_ids)
+                      or bool(exam.excluded_student_ids))
+            agg_maps["expected_by_exam"][exam.id] = (
+                len(effective_student_ids(db, task_type="exam", task_id=exam.id, course=exam.course))
+                if custom else offering_counts.get(exam.offering_id, 0))
 
     items = []
     for exam in exams:
@@ -510,6 +502,9 @@ def update_exam(
     if exam.status == "published":
         validate_publish(exam, db)
         require_effective_audience(db, task_type="exam", task_id=exam.id, course=exam.course)
+        if previous_status != "published":
+            from app.services.grading_version_service import require_task_grading_versions_for_publish
+            require_task_grading_versions_for_publish(db, question_kind="exam", questions=exam.questions)
         # AI 评分门禁只在草稿首次发布时执行；之后调整公开策略或延后
         # 最晚进入时间不应因为运行期配置变化而被无关门禁阻塞。
         code_questions = db.scalars(
@@ -926,11 +921,11 @@ def exam_grades(
         ExamSubmission.student_id == User.id,
     )
 
-    enrolled = exists(
-        select(CourseEnrollment.id).where(
-            CourseEnrollment.course_id == Exam.course_id,
-            CourseEnrollment.student_id == User.id,
-            CourseEnrollment.status == "enrolled",
+    offering_member = exists(
+        select(OfferingEnrollment.id).where(
+            OfferingEnrollment.offering_id == Exam.offering_id,
+            OfferingEnrollment.student_id == User.id,
+            OfferingEnrollment.status == "active",
         )
     )
     selected_class_member = exists(
@@ -961,7 +956,7 @@ def exam_grades(
     )
     audience_condition = and_(
         or_(
-            and_(Exam.audience_mode == "all_enrolled", enrolled),
+            and_(Exam.audience_mode == "all_enrolled", offering_member),
             and_(Exam.audience_mode == "selected_classes", selected_class_member),
             include_student,
         ),
@@ -975,6 +970,8 @@ def exam_grades(
     )
     student_scope = or_(audience_condition, has_submission)
 
+    frozen_totals = frozen_exam_totals(db, exam_ids=[exam_id])
+    percentage = exam_score_percentage(frozen_totals)
     filters = []
     if q and q.strip():
         like = f"%{q.strip()}%"
@@ -993,9 +990,9 @@ def exam_grades(
             "fail": (0, 60),
         }
         low, high = score_ranges[score_filter]
-        score_filter_clause = [ExamSubmission.score.is_not(None), ExamSubmission.score >= low]
+        score_filter_clause = [percentage.is_not(None), percentage >= low]
         if high is not None:
-            score_filter_clause.append(ExamSubmission.score < high)
+            score_filter_clause.append(percentage < high)
         filters.extend(score_filter_clause)
     if status_filter:
         normalized_status = status_filter.strip().lower()
@@ -1036,6 +1033,7 @@ def exam_grades(
         .select_from(User)
         .join(Exam, Exam.id == exam_id)
         .outerjoin(ExamSubmission, submission_join)
+        .outerjoin(frozen_totals, frozen_totals.c.submission_id == ExamSubmission.id)
         .where(student_scope)
     )
     filtered_query = base_query.where(*filters)
@@ -1106,7 +1104,7 @@ def exam_grades(
     )
     submitted_statuses = ("submitted", "grading", "graded", "review_required")
     distribution_ranges = (
-        ("90–100", 90, 101, "90_100"),
+        ("90–100", 90, None, "90_100"),
         ("80–89", 80, 90, "80_89"),
         ("70–79", 70, 80, "70_79"),
         ("60–69", 60, 70, "60_69"),
@@ -1119,13 +1117,15 @@ def exam_grades(
         ).label("submitted_count"),
         func.count(ExamSubmission.score).label("graded_count"),
         func.avg(ExamSubmission.score).label("average_score"),
+        func.avg(percentage).label("average_percentage"),
+        func.count(percentage).label("classified_count"),
         func.max(ExamSubmission.score).label("highest_score"),
         func.sum(
             case(
                 (
                     and_(
                         ExamSubmission.score.is_not(None),
-                        ExamSubmission.score >= 60,
+                        percentage >= 60,
                     ),
                     1,
                 ),
@@ -1137,7 +1137,7 @@ def exam_grades(
                 (
                     and_(
                         ExamSubmission.score.is_not(None),
-                        ExamSubmission.score >= 90,
+                        percentage >= 90,
                     ),
                     1,
                 ),
@@ -1152,8 +1152,8 @@ def exam_grades(
                     (
                         and_(
                             ExamSubmission.score.is_not(None),
-                            ExamSubmission.score >= low,
-                            ExamSubmission.score < high,
+                            percentage >= low,
+                            percentage < high if high is not None else percentage.is_not(None),
                         ),
                         1,
                     ),
@@ -1172,6 +1172,7 @@ def exam_grades(
         .select_from(User)
         .join(Exam, Exam.id == exam_id)
         .outerjoin(ExamSubmission, submission_join)
+        .outerjoin(frozen_totals, frozen_totals.c.submission_id == ExamSubmission.id)
         .where(student_scope)
     ).one()._mapping
 
@@ -1179,12 +1180,17 @@ def exam_grades(
         return int(summary_row[key] or 0)
 
     scored_count = _summary_int("graded_count")
+    classified_count = _summary_int("classified_count")
+    unclassified_count = scored_count - classified_count
+    average_percentage = summary_row["average_percentage"]
     average_score = summary_row["average_score"]
     highest_score = summary_row["highest_score"]
     distribution = [
         {"label": label, "count": _summary_int(f"distribution_{key}")}
         for label, _low, _high, key in distribution_ranges
     ]
+    if unclassified_count:
+        distribution.append({"label": "满分未知", "count": unclassified_count})
     status_counts = {
         key: _summary_int(f"status_{key}") for key in status_keys
     }
@@ -1225,8 +1231,12 @@ def exam_grades(
             "graded_count": scored_count,
             "average_score": round(float(average_score), 1) if average_score is not None else None,
             "highest_score": float(highest_score) if highest_score is not None else None,
-            "pass_rate": round(_summary_int("pass_count") * 100 / scored_count, 1) if scored_count else 0,
-            "excellent_rate": round(_summary_int("excellent_count") * 100 / scored_count, 1) if scored_count else 0,
+            "average_percentage": round(float(average_percentage), 1) if average_percentage is not None else None,
+            "classified_count": classified_count,
+            "unclassified_count": unclassified_count,
+            "pass_count": _summary_int("pass_count"),
+            "pass_rate": round(_summary_int("pass_count") * 100 / classified_count, 1) if classified_count else 0,
+            "excellent_rate": round(_summary_int("excellent_count") * 100 / classified_count, 1) if classified_count else 0,
             "status_counts": status_counts,
         },
         "distribution": distribution,
@@ -1562,27 +1572,8 @@ def _set_manual_answer_score(exam: Exam, submission: ExamSubmission, answer: Exa
             db.refresh(submission)
             return _exam_grade_detail_payload(exam, submission, db)
 
-    total = db.scalar(
-        select(func.sum(ExamAnswer.score)).where(ExamAnswer.submission_id == submission.id)
-    )
-    total = _round_manual_score(float(total or 0))
-    submission.score = total
-    if submission.status == "review_required":
-        submission.status = "graded"
-        submission.review_reason = None
-        submission.review_required_at = None
-    submission.graded_at = utc_now()
-
-    grade = db.scalar(
-        select(ExamGrade).where(
-            ExamGrade.exam_id == submission.exam_id,
-            ExamGrade.student_id == submission.student_id,
-        )
-    )
-    if grade is None:
-        db.add(ExamGrade(exam_id=submission.exam_id, student_id=submission.student_id, score=total))
-    else:
-        grade.score = total
+    from app.services.exam_grading import refresh_exam_totals
+    refresh_exam_totals(submission.id, db)
 
     db.commit()
     db.refresh(submission)
@@ -1612,6 +1603,8 @@ def update_exam_answer_score(
     """教师手动修改某道题的得分，并同步重算总分。"""
     exam = require_exam(exam_id, db)
     _require_grade_detail_access(exam, current_user)
+    from app.services.offering_service import require_task_manager
+    require_task_manager(db, exam, current_user, write=True)
     submission = _require_editable_submission(exam, submission_id, db)
 
     answer = db.scalar(
@@ -1641,6 +1634,8 @@ def update_exam_question_score(
     """对尚未生成答题记录的题目手动给分（例如学生整题未作答）。"""
     exam = require_exam(exam_id, db)
     _require_grade_detail_access(exam, current_user)
+    from app.services.offering_service import require_task_manager
+    require_task_manager(db, exam, current_user, write=True)
     submission = _require_editable_submission(exam, submission_id, db)
 
     question = db.scalar(

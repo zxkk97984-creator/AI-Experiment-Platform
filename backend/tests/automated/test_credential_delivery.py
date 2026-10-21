@@ -57,11 +57,11 @@ def export(client, headers, ident, password='Passw0rd!'):
 
 
 def import_batch(client, headers, rows):
-    book = Workbook(); book.active.append(['学号', '姓名'])
+    book = Workbook(); book.active.append(['学号', '姓名', '院系', '行政班编码'])
     for row in rows: book.active.append(row)
     out = BytesIO(); book.save(out)
     response = client.post(f'{API}/admin/roster-imports/preview', headers=headers,
-                           data={'kind': 'students'}, files={'file': ('students.xlsx', out.getvalue())})
+                           data={'kind': 'administrative_students'}, files={'file': ('students.xlsx', out.getvalue())})
     assert response.status_code == 200, response.text
     batch = response.json()
     confirmed = client.post(f"{API}/admin/batches/{batch['id']}/confirm", headers=headers,

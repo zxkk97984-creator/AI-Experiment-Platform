@@ -41,18 +41,12 @@ const menuItems = computed(() => {
     key: 'home',
   })
   const base = [
-    { path: '/student/history', label: '学习记录', sub: 'History', icon: 'clipboard', key: 'history' },
-    { path: '/student/materials', label: '课程资料', sub: 'Materials', icon: 'course', key: 'materials' },
-    { path: '/student/offerings', label: '我的教学班', sub: 'Classes', icon: 'user', key: 'offerings' },
-    { path: '/student/gradebook', label: '课程成绩', sub: 'Grades', icon: 'chart', key: 'gradebook' },
     { path: '/student/courses',     label: '课程',     sub: 'Courses',     icon: 'course',     key: 'courses' },
     { path: '/student/assignments', label: '作业',     sub: 'Assignments', icon: 'assignment', key: 'assignments' },
     { path: '/student/exams',       label: '考试',     sub: 'Exams',       icon: 'exam',       key: 'exams' },
     { path: '/student/experiments', label: '实验',     sub: 'Lab',         icon: 'experiment', key: 'experiments' },
     { path: '/student/notifications', label: '通知中心', sub: 'Notifications', icon: 'notification', key: 'notifications' },
     { path: '/student/practice',      label: '自主练习', sub: 'Practice',      icon: 'code',         key: 'practice' },
-    { path: '/student/practice/mine', label: '我的练习', sub: 'My Practice',   icon: 'clipboard',    key: 'practice-mine' },
-    { path: '/student/practice/leaderboard', label: '练习排行榜', sub: 'Practice Board', icon: 'trophy', key: 'practice-board-student' },
   ]
   if (auth.isTeacher) return [
     { path: '/teacher',                label: '工作台',     sub: 'Workbench',     icon: 'home',        key: 'home' },
@@ -89,7 +83,7 @@ const menuItems = computed(() => {
     { path: '/admin/practice/usage',    label: '练习用量', sub: 'Practice Usage',    icon: 'chart',    key: 'practice-usage' },
     { path: '/admin/logs',          label: '系统日志',     sub: 'System Logs', icon: 'clipboard',  key: 'logs' },
   ]
-  return [home('/student'), ...base]
+  return [home('/student'), ...base, { path: '/account/profile', label: '个人中心', icon: 'settings', key: 'profile' }]
 })
 
 // 侧栏分组：视觉按 V2「分组标签 + 组间距」；菜单数据与权限仍来自 menuItems
@@ -110,7 +104,7 @@ const navGroups = computed(() => {
       { label: '系统', items: pick(['environments', 'logs', 'accounts', 'security', 'practice-settings', 'practice-usage']) },
     ]
   }
-  return [{ label: '学习', items }]
+  return [{ label: '学习', items: items.filter(item => item.key !== 'profile') }, { label: '个人', items: pick(['profile']) }]
 })
 
 const displayName = computed(() => auth.user?.nickname || auth.user?.real_name || auth.user?.username || '同学')
@@ -157,10 +151,11 @@ function isActive(path) {
   if (path === '/admin/submissions' && route.path.startsWith('/admin/submissions')) return true
   if (path === '/student') return route.path === path || route.path === '/student/feedback'
   if (path === '/teacher') return route.path === path
-  return route.path.startsWith(path)
+  return route.path === path || route.path.startsWith(`${path}/`)
 }
 
 function navigate(path) {
+  if (auth.isStudent) app.closeMobileNav()
   router.push(path)
 }
 </script>

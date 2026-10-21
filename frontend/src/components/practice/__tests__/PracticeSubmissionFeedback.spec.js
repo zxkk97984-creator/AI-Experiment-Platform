@@ -63,7 +63,7 @@ describe('PracticeSubmissionFeedback', () => {
     expect(wrapper.find('.score-value').text()).toBe('60 / 100')
   })
 
-  it('AI 评分完成后渲染四维分与异议入口', () => {
+  it('AI 评分完成后渲染四维分与异议入口', async () => {
     const wrapper = mountFeedback({
       ...baseSubmission,
       grading_mode: 'ai',
@@ -76,6 +76,7 @@ describe('PracticeSubmissionFeedback', () => {
         test_groups: [], algorithm_items: [], quality_items: [],
       },
     })
+    await wrapper.findAll('.feedback-tabs button').find(button => button.text() === 'AI 反馈').trigger('click')
     expect(wrapper.text()).toContain('功能正确性 F')
     expect(wrapper.text()).toContain('算法关键步骤 A')
     expect(wrapper.find('button').exists()).toBe(true)

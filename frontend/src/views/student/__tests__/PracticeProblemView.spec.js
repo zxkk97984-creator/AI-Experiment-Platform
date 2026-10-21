@@ -1,6 +1,6 @@
 // 学生练习作答页：幂等提交、排队反馈、额度耗尽与权限不足
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createWebHistory } from 'vue-router'
 import { createPinia } from 'pinia'
 
@@ -48,10 +48,12 @@ async function mountView() {
   return mount(PracticeProblemView, {
     global: {
       plugins: [router, createPinia()],
-      stubs: { AppLayout: { template: '<div class="layout"><slot /></div>' } },
+      stubs: { Teleport: true, PracticeCodeEditor: { props: ['modelValue'], emits: ['update:modelValue', 'reset', 'submit'], template: `<div><textarea :value="modelValue" @input="$emit('update:modelValue', $event.target.value)" /><button type="button" @click="$emit('reset')">重置</button></div>` }, AppLayout: { template: '<div class="layout"><slot /></div>' } },
     },
   })
 }
+
+enableAutoUnmount(afterEach)
 
 describe('PracticeProblemView', () => {
   beforeEach(() => {
@@ -124,4 +126,25 @@ describe('PracticeProblemView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('题目不存在或已下架')
   })
+  it('重置取消保留代码，确认后恢复模板', async () => {
+    const wrapper = await mountView()
+    await flushPromises()
+    await wrapper.find('textarea').setValue('print(42)')
+    await wrapper.findAll('button').find(button => button.text() === '重置').trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '继续编辑').trigger('click')
+    expect(wrapper.find('textarea').element.value).toBe('print(42)')
+    await wrapper.findAll('button').find(button => button.text() === '重置').trigger('click')
+    await wrapper.findAll('button').find(button => button.text() === '确认重置').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('textarea').element.value).toBe(problemDetail.starter_code)
+  })
+
+  it('网络失败不会误报题目不存在', async () => {
+    api.getProblem.mockRejectedValue({ response: { status: 500 } })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('加载失败')
+    expect(wrapper.text()).not.toContain('题目不存在或已下架')
+  })
+
 })

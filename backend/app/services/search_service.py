@@ -6,7 +6,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models import (
-    Assignment, Chapter, Course, CourseEnrollment, Exam, ExperimentModule,
+    Assignment, Chapter, Course, Exam, ExperimentModule,
     ExperimentRecord, ExperimentSubmission, JudgeQuestion, Lesson, Submission, User,
 )
 from app.schemas.search import SearchResultItem, SearchResponse
@@ -89,10 +89,6 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             ))
 
     if user.role == "student":
-        enrolled = select(CourseEnrollment.course_id).where(
-            CourseEnrollment.student_id == user.id,
-            CourseEnrollment.status == "enrolled",
-        )
         assignment_stmt = (
             select(Assignment, Course.title)
             .join(Course, Course.id == Assignment.course_id)
@@ -130,10 +126,12 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
     if user.role in ("teacher", "admin"):
         student_stmt = (
             select(User, Course.title)
-            .join(CourseEnrollment, CourseEnrollment.student_id == User.id)
-            .join(Course, Course.id == CourseEnrollment.course_id)
+            .join(OfferingEnrollment, OfferingEnrollment.student_id == User.id)
+            .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
+            .join(Course, Course.id == CourseOffering.course_id)
             .where(
-                CourseEnrollment.status == "enrolled",
+                OfferingEnrollment.status == "active",
+                CourseOffering.status.in_(["active", "archived"]),
                 or_(User.real_name.ilike(like), User.username.ilike(like), User.student_no.ilike(like)),
             )
             .distinct()
@@ -141,7 +139,7 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             .limit(SEARCH_LIMIT)
         )
         if user.role == "teacher":
-            student_stmt = student_stmt.where(teacher_course_condition(user.id))
+            student_stmt = student_stmt.where(CourseOffering.teacher_id == user.id)
         for student, course_title in db.execute(student_stmt).all():
             response.students.append(SearchResultItem(
                 id=student.id, title=student.real_name or student.username,
@@ -223,4 +221,4 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
 
     return response
 
-from app.models.teaching import CourseOffering
+from app.models.teaching import CourseOffering, OfferingEnrollment

@@ -2,7 +2,7 @@ const REQUIRED_LABELS = {
   title: '课程名称',
   description: '课程简介',
   academic_term_id: '所属学期',
-  teaching_class_ids: '教学班',
+  course_offering: '管理员授课安排',
   cover: '课程封面',
   start_time: '开课时间',
   visibility: '课程可见范围',
@@ -17,10 +17,9 @@ export function getCoursePublishMissingFields(course = {}) {
   if (course.academic_term_id == null || course.academic_term_id === '') {
     missing.push(REQUIRED_LABELS.academic_term_id)
   }
-  if (!Array.isArray(course.teaching_classes) || course.teaching_classes.length === 0) {
-    if (!Array.isArray(course.teaching_class_ids) || course.teaching_class_ids.length === 0) {
-      missing.push(REQUIRED_LABELS.teaching_class_ids)
-    }
+  if (!Array.isArray(course.course_offerings)
+      || !course.course_offerings.some(offering => offering.status === 'active')) {
+    missing.push(REQUIRED_LABELS.course_offering)
   }
   if (!String(course.cover || '').trim()) missing.push(REQUIRED_LABELS.cover)
   if (!String(course.start_time || '').trim()) missing.push(REQUIRED_LABELS.start_time)

@@ -1,22 +1,35 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createRouter, createMemoryHistory } from 'vue-router'
+import { createPinia } from 'pinia'
 import ProfileView from '../ProfileView.vue'
 
-const mocks = vi.hoisted(() => ({ profile: vi.fn(), updateProfile: vi.fn(), setUser: vi.fn() }))
+const mocks = vi.hoisted(() => ({ profile: vi.fn(), updateProfile: vi.fn(), setUser: vi.fn(), role: 'student', overview: vi.fn() }))
 vi.mock('../../api/accountManagement.js', async (original) => ({ ...await original(), accountAPI: mocks }))
 vi.mock('../../api/users.js', () => ({ usersAPI: { getMyPreferences: vi.fn().mockResolvedValue({ data: { preferences: {} } }), updateMyPreferences: vi.fn().mockResolvedValue({ data: {} }) } }))
-vi.mock('../../stores/auth.js', () => ({ useAuthStore: () => ({ setUser: mocks.setUser }) }))
+vi.mock('../../stores/auth.js', () => ({ useAuthStore: () => ({ setUser: mocks.setUser, get role() { return mocks.role } }) }))
+vi.mock('../../api/practice.js', () => ({ practiceSocialAPI: { getOverview: mocks.overview } }))
 
-const profile = { id: 9, real_name: '陈同学', username: '20260001', student_no: '20260001', department: '计算机学院', role: 'student', status: 'active', nickname: '小陈', classes: [{ id: 2, name: '计算机一班' }] }
+const profile = { id: 9, real_name: '陈同学', username: '20260001', student_no: '20260001', department: '计算机学院', role: 'student', status: 'active', nickname: '小陈', administrative_class: { id: 2, name: '计算机一班', entry_year: 2024, major: { name: '计算机专业' } } }
+
+async function open(query = '') {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/account/profile', component: ProfileView }] })
+  await router.push('/account/profile' + query); await router.isReady()
+  const wrapper = mount(ProfileView, { global: { plugins: [router, createPinia()], stubs: { AppLayout: { template: '<div><slot /></div>' }, PasswordForm: true, PracticeCheckinCalendar: true, PracticeGrowthChart: true, PracticeBadgeWall: true } } })
+  await flushPromises()
+  return { wrapper, router }
+}
 
 describe('个人中心资料权限', () => {
   beforeEach(() => {
-    vi.resetAllMocks()
+    vi.clearAllMocks()
+    mocks.role = 'student'
+    mocks.overview.mockResolvedValue({ data: {} })
     mocks.profile.mockResolvedValue({ data: profile })
     mocks.updateProfile.mockResolvedValue({ data: { ...profile, nickname: '新昵称' } })
   })
   it('教务信息只读，提交仅包含昵称并同步当前用户', async () => {
-    const wrapper = mount(ProfileView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, PasswordForm: true } } })
+    const { wrapper } = await open()
     await flushPromises()
     for (const identity of ['陈同学', '20260001', '计算机学院', '计算机一班']) expect(wrapper.text()).toContain(identity)
     const identitySection = wrapper.findAll('section').find(section => section.get('h2').text() === '账号资料')
@@ -29,4 +42,25 @@ describe('个人中心资料权限', () => {
     expect(mocks.setUser).toHaveBeenCalledWith({ ...profile, nickname: '新昵称' })
     expect(wrapper.get('[role="status"]').text()).toBe('昵称已保存')
   })
+  it('成长栏目按需加载并由URL恢复，练习外的栏目不请求成长数据', async () => {
+    const { wrapper, router } = await open()
+    expect(mocks.overview).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.profile-tabs button')).toHaveLength(4)
+    await router.push('/account/profile?tab=growth'); await flushPromises()
+    expect(mocks.overview).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('成长记录')
+    await router.push('/account/profile?tab=security'); await flushPromises()
+    expect(wrapper.text()).toContain('修改密码')
+    expect(wrapper.find('.growth-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
+  it.each(['teacher', 'admin'])('%s不显示或请求学生成长数据，非法栏目回到资料', async role => {
+    mocks.role = role
+    const { wrapper, router } = await open('?tab=growth')
+    expect(router.currentRoute.value.query.tab).toBe('profile')
+    expect(wrapper.findAll('.profile-tabs button')).toHaveLength(3)
+    expect(mocks.overview).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
 })

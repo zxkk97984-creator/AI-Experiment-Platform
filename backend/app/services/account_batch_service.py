@@ -15,6 +15,9 @@ from app.services import account_service as accounts
 from app.services import credential_delivery_service as credentials
 from app.models.credential_delivery import CredentialDelivery
 from app.services.roster_import_service import preflight
+from app.services.administrative_import_service import require_schema
+from app.models import AdministrativeClass, AdministrativeClassMembership
+from app.services import administrative_service
 from app.services.time_utils import as_utc, utc_now
 
 TERMINAL = {'succeeded', 'partially_succeeded', 'failed', 'conflict', 'expired'}
@@ -48,6 +51,12 @@ def create_reset_preview(db, actor, payload, settings):
     query = select(User).where(User.role == 'student')
     if payload.student_ids:
         query = query.where(User.id.in_(set(payload.student_ids)))
+    elif getattr(payload, 'administrative_class_id', None):
+        klass = db.get(AdministrativeClass, payload.administrative_class_id)
+        if klass is None:
+            raise api_error(422, 'ADMINISTRATIVE_CLASS_NOT_FOUND', '行政班不存在')
+        query = query.join(AdministrativeClassMembership, AdministrativeClassMembership.active_student_id == User.id).where(
+            AdministrativeClassMembership.administrative_class_id == klass.id)
     elif payload.class_id:
         query = query.join(TeachingClassStudent).where(
             TeachingClassStudent.teaching_class_id == payload.class_id, TeachingClassStudent.status == 'active')
@@ -92,12 +101,21 @@ def confirm_batch(db, batch_id, actor, payload, settings):
         raise api_error(404, 'BATCH_NOT_FOUND', '批次不存在或不属于当前管理员')
     if batch.preview_digest != payload.preview_digest:
         raise api_error(409, 'PREVIEW_CHANGED', '预览已变化，请重新预检')
+    if batch.kind != 'password_reset':
+        require_schema(batch.kind, batch.scope)
     if batch.status != 'preview':
         return batch  # Batch ID is the confirmation idempotency key.
     if as_utc(batch.expires_at) <= utc_now():
         raise api_error(409, 'PREVIEW_EXPIRED', '预检已过期，请重新上传')
     if batch.summary.get('errors'):
         raise api_error(409, 'PREVIEW_ERRORS', '请修复所有错误后重新上传')
+    if batch.kind != 'password_reset':
+        items = list(db.scalars(select(AdminBatchItem).where(AdminBatchItem.batch_id == batch.id)
+                                .order_by(AdminBatchItem.row_number)))
+        _results, summary, digest = preflight(db, batch.kind, batch.scope,
+                                              [(item.row_number, item.data) for item in items], locking=True)
+        if digest != batch.preview_digest or summary.get('errors'):
+            raise api_error(409, 'PREVIEW_CHANGED', '名单或行政归属已变化，请重新预检')
     _legacy_password, days, version = accounts.temporary_policy(db, settings)
     if version != batch.policy_version:
         raise api_error(409, 'POLICY_CHANGED', '临时凭据策略已变化，请重新预检')
@@ -118,7 +136,7 @@ def confirm_batch(db, batch_id, actor, payload, settings):
                 user.credential_version += 1
                 credentials.invalidate(db, user.id)
                 item.expected_version = user.credential_version
-    if batch.kind != 'classes':
+    if batch.kind != 'administrative_classes':
         accounts.cipher(settings)  # Fail closed before queueing credential preparation.
     batch.password_ciphertext = None
     batch.scope = {**batch.scope, 'temporary_days': days}
@@ -173,7 +191,9 @@ def finish(db, batch, status, error=None):
 def prepare_hashes(factory, batch_id, token, settings):
     with factory() as db:
         batch = owned_batch(db, batch_id, token)
-        if batch.kind == 'classes':
+        if batch.kind != 'password_reset':
+            require_schema(batch.kind, batch.scope)
+        if batch.kind == 'administrative_classes':
             return
         rows = db.scalars(select(AdminBatchItem).where(AdminBatchItem.batch_id == batch_id).order_by(AdminBatchItem.row_number)).all()
         used = {accounts.decrypt_secret(settings, d.ciphertext, f'credential:{d.id}')
@@ -230,18 +250,18 @@ def apply_import(factory, batch_id, token, settings):
         batch.status = 'applying'
         cache = {}
         hashes = {i.data.get('student_no'): i.prepared_hash for i in items if i.prepared_hash}
-        affected = set()
         for item, result in zip(items, results):
             if result.get('duplicate'):
                 item.status = 'skipped'
                 continue
             data = item.data
-            if batch.kind == 'classes':
+            if batch.kind == 'administrative_classes':
                 if result['action'] == 'create_class':
-                    cls = TeachingClass(academic_term_id=batch.scope['term_id'], code=data['class_code'], name=data['class_name'])
+                    cls = AdministrativeClass(major_id=result['major_id'], entry_year=result['entry_year'],
+                                              code=data['class_code'], name=data['class_name'])
                     db.add(cls)
                     db.flush()
-                    accounts.audit(db, actor.id, 'class.create', 'teaching_class', cls.id, batch_id=batch.id)
+                    accounts.audit(db, actor.id, 'administrative_class.create', 'administrative_class', cls.id, batch_id=batch.id)
                 item.status = 'succeeded'
                 continue
             no = data['student_no']
@@ -265,25 +285,10 @@ def apply_import(factory, batch_id, token, settings):
                                changes={'department': data['department']})
             class_id = result.get('class_id')
             if class_id:
-                member = db.scalar(select(TeachingClassStudent).where(TeachingClassStudent.teaching_class_id == class_id,
-                                                                      TeachingClassStudent.student_id == user.id))
-                if member is None:
-                    member = TeachingClassStudent(teaching_class_id=class_id, student_id=user.id)
-                    db.add(member)
-                if member.status != 'active':
-                    member.status, member.joined_at, member.removed_at = 'active', utc_now(), None
-                    accounts.audit(db, actor.id, 'class.member_add', 'user', user.id,
-                                   batch_id=batch.id, changes={'class_id': class_id})
-                affected.add(class_id)
+                klass = administrative_service.require_class(db, class_id, active=True)
+                administrative_service.add_members(db, klass=klass, student_ids=[user.id], actor=actor,
+                                                   reason=batch.reason or '行政名单导入', batch_id=batch.id)
             item.user_id, item.status = user.id, 'succeeded'
-            db.flush()
-        # Sync once per course even when several imported classes link to it.
-        from app.models import Course, CourseTeachingClass
-        from app.services.roster_service import sync_course_class_enrollments
-        course_ids = db.scalars(select(CourseTeachingClass.course_id).where(
-            CourseTeachingClass.teaching_class_id.in_(affected)).distinct()).all() if affected else []
-        for course_id in sorted(course_ids):
-            sync_course_class_enrollments(db, db.get(Course, course_id))
             db.flush()
         batch.summary = summary
         accounts.audit(db, actor.id, 'batch.complete', 'batch', batch.id, batch_id=batch.id, changes=summary)

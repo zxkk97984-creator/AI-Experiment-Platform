@@ -13,6 +13,10 @@ class ExamStatisticsRead(BaseModel):
     expected_count: int = 0
     graded_count: int = 0
     average_score: float | None = None
+    average_percentage: float | None = None
+    classified_count: int = 0
+    unclassified_count: int = 0
+    pass_count: int = 0
     pass_rate: float = 0
     route: str
 
@@ -24,5 +28,9 @@ class TeacherGradeStatisticsRead(BaseModel):
     exam_count: int = 0
     graded_count: int = 0
     average_score: float | None = None
+    average_percentage: float | None = None
+    classified_count: int = 0
+    unclassified_count: int = 0
+    pass_count: int = 0
     pass_rate: float = 0
     exams: list[ExamStatisticsRead] = Field(default_factory=list)

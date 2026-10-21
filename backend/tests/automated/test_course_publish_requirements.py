@@ -39,7 +39,7 @@ def _complete_course(client, db_session_factory, token, term_id, class_id, title
         teacher_id = db.get(Course, course_id).teacher_id
     allocated = client.post(f"{API}/offerings", headers=auth_header(admin_token), json={
         "course_id": course_id, "academic_term_id": term_id,
-        "teaching_class_id": class_id, "teacher_id": teacher_id,
+        "code": f"PUBLISH-{course_id}", "name": f"发布验收班-{course_id}", "teacher_id": teacher_id,
     })
     assert allocated.status_code == 201, allocated.text
     return course_id

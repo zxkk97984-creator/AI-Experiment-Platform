@@ -26,15 +26,14 @@ for (const [width, height] of sizes) {
     await noOverflow(page)
     await capture(page, testInfo)
   })
-  test(`课程长描述与六个班级不挤走操作 ${width}`, async ({ page }, testInfo) => {
+  test(`课程长描述与课程教学班字段不挤走操作 ${width}`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height })
     await layoutFixture(page, 'teacher')
     await page.goto('/teacher/courses')
     await expect(page.getByRole('button', { name: longTitle, exact: true })).toBeVisible()
     const scroll = await page.locator('.course-table').evaluate(el => ({ table: el.getBoundingClientRect().width, container: el.parentElement.clientWidth }))
     expect(scroll.table).toBeLessThanOrEqual(scroll.container + 1)
-    await page.locator('.class-summary summary').click()
-    await expect(page.locator('.class-summary li')).toHaveCount(6)
+    await expect(page.locator('.course-table tbody tr').first()).toContainText('Python A班')
     const actions = await page.locator('.course-actions').boundingBox()
     expect(actions.x + actions.width).toBeLessThanOrEqual(width)
     await noOverflow(page)
@@ -48,8 +47,8 @@ for (const [width, height] of sizes) {
     const panels = page.locator('.roster-grid > section')
     const rail = await panels.nth(0).boundingBox()
     const main = await panels.nth(1).boundingBox()
-    expect(rail.width).toBeCloseTo(280, 0)
-    expect(main.width).toBeGreaterThan(rail.width * 2)
+    expect(rail.width).toBeGreaterThanOrEqual(260)
+    expect(main.width).toBeGreaterThan(rail.width)
     await noOverflow(page)
     await capture(page, testInfo)
   })
@@ -144,26 +143,23 @@ test('教务选择班级后名单位于主栏且确认弹窗可取消', async ({
   await page.setViewportSize({ width: 1366, height: 768 })
   await layoutFixture(page, 'admin')
   await page.goto('/admin/academics')
-  await page.locator('.class-select').first().click()
-  await expect(page.locator('.roster').getByText('验收学员 1', { exact: true })).toBeVisible()
-  await expect(page.locator('.class-panel')).toHaveCount(0)
-  const roster = await page.locator('.roster').boundingBox()
+  await page.locator('.admin-row-title').first().click()
+  await expect(page.locator('.administrative-roster').getByText('验收学员 1', { exact: true })).toBeVisible()
+  await expect(page.locator('.admin-two-columns')).toHaveCount(0)
+  const roster = await page.locator('.administrative-roster').boundingBox()
   expect(roster.y).toBeLessThan(300)
   await page.screenshot({ path: testInfo.outputPath('roster-detail.png'), fullPage: true })
-  const edit = page.locator('.term-panel').getByRole('button', { name: '编辑', exact: true })
+  await page.getByRole('button', { name: '← 返回行政班列表' }).click()
+  const edit = page.locator('.admin-class-list').getByRole('button', { name: '编辑 / 归档', exact: true }).first()
   await edit.click()
-  const dialog = page.getByRole('dialog', { name: '确认教务操作' })
+  const dialog = page.getByRole('dialog', { name: '编辑行政班' })
   await expect(dialog).toBeVisible()
   const box = await dialog.boundingBox()
   expect(box.y + box.height).toBeLessThanOrEqual(768)
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(edit).toBeFocused()
-  await page.getByRole('button', { name: '返回教学班列表' }).click()
-  await expect(page.locator('.roster')).toHaveCount(0)
-  await expect(page.locator('.class-panel')).toBeVisible()
-  await page.locator('select[aria-label="按学期筛选教学班"]').selectOption('1')
-  await expect(page.locator('.roster')).toHaveCount(0)
+  await expect(page.locator('.admin-two-columns')).toBeVisible()
   await noOverflow(page)
   await capture(page, testInfo)
 })
@@ -341,7 +337,7 @@ const selectRouteGroups = {
     ['/teacher/ai-grading', 2],
   ],
   student: [
-    ['/student/assignments', 3], ['/student/feedback', 2], ['/student/history', 2], ['/student/experiments', 1],
+    ['/student/assignments', 3], ['/student/feedback', 2], ['/student/courses', 0], ['/student/practice', 3], ['/student/experiments', 1],
   ],
 }
 

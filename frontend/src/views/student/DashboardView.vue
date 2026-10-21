@@ -10,6 +10,8 @@ import { announcementsAPI } from '../../api/announcements.js'
 import { coursesAPI } from '../../api/courses.js'
 import { dashboardAPI } from '../../api/dashboard.js'
 import { progressAPI } from '../../api/progress.js'
+import { accountAPI } from '../../api/accountManagement.js'
+import { courseOfferingLabel } from '../../utils/courseOffering.js'
 import { useAuthStore } from '../../stores/auth.js'
 
 const auth = useAuthStore()
@@ -22,6 +24,7 @@ const activeTaskFilter = ref('all')
 const currentTerm = ref('')
 const focusLessons = ref([])
 const focusProgress = ref(null)
+const administrativeClass = ref(null)
 
 const taskFilters = [
   { value: 'all', label: '全部' },
@@ -47,7 +50,7 @@ const firstName = computed(() => (
 ).slice(0, 8))
 
 const studentContext = computed(() => ({
-  className: compactClassName(dashboard.value?.teaching_classes?.[0] || ''),
+  className: compactClassName(administrativeClass.value?.name || ''),
   currentTerm: currentTerm.value,
 }))
 
@@ -212,16 +215,9 @@ function compactClassName(value) {
 }
 
 function courseMeta(course) {
-  const currentClasses = (dashboard.value?.teaching_classes || []).map(compactClassName)
-  const matchingClasses = currentClasses.filter((className) => (
-    (course.teaching_classes || []).some((name) => name?.includes(className))
-  ))
-  const fallbackClasses = (course.teaching_classes || [])
-    .filter((name) => name && name !== course.academic_term)
-    .map(compactClassName)
-    .slice(0, 1)
-  const classes = matchingClasses.length ? matchingClasses.slice(0, 1) : fallbackClasses
-  return [...classes, course.academic_term || '未设置学期'].join(' · ')
+  const offerings = course.course_offerings || []
+  if (!offerings.length) return '课程教学班待管理员安排'
+  return courseOfferingLabel(offerings[0])
 }
 
 function courseStatus(course) {
@@ -282,10 +278,12 @@ async function loadDashboard() {
   error.value = false
   currentTerm.value = ''
   try {
-    const [dashboardResult, termsResult] = await Promise.allSettled([
+    const [dashboardResult, termsResult, profileResult] = await Promise.allSettled([
       dashboardAPI.student(),
       academicsAPI.listTerms({ page: 1, page_size: 100 }),
+      accountAPI.profile(),
     ])
+    if (profileResult.status === 'fulfilled') administrativeClass.value = profileResult.value.data?.administrative_class || null
     if (termsResult.status === 'fulfilled') {
       const payload = termsResult.value.data
       const terms = Array.isArray(payload) ? payload : payload?.items || []
@@ -569,7 +567,7 @@ onMounted(loadDashboard)
                 <p class="lead">全平台公共题库，提交后可查看测试结果与 AI 反馈；练习成绩独立于课程总评。</p>
                 <div class="row-wrap">
                   <button type="button" class="btn btn-primary btn-sm" @click="router.push('/student/practice')">开始练习</button>
-                  <button type="button" class="btn btn-secondary btn-sm" @click="router.push('/student/practice/mine')">我的练习</button>
+                  <button type="button" class="btn btn-secondary btn-sm" @click="router.push('/student/practice/mine')">练习记录</button>
                   <button type="button" class="btn btn-secondary btn-sm" @click="router.push('/student/practice/leaderboard')">练习排行榜</button>
                 </div>
               </div>

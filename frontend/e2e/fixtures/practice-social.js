@@ -1,7 +1,7 @@
 // 批次 6 练习榜单/激励 E2E fixture。
 //
 // 先调 layoutFixture 的通用桩（认证 / 侧栏 / 课程等），再叠加本批新增的
-// /practice/social/** 与 /practice/me、/offerings 路由：Playwright 后注册的路由优先，
+// /practice/social/**、/users/me/profile 与 /practice/me 路由：Playwright 后注册的路由优先，
 // 因此无需修改共享的 e2e/fixtures/layout.js。
 import { layoutFixture } from './layout.js'
 
@@ -66,23 +66,39 @@ export async function practiceSocialFixture(page, role, options = {}) {
     state.boardQueries.push(query)
     if (options.failed) return reply(route, { detail: { message: '榜单服务暂不可用' } }, 503)
     if (options.forbidden) return reply(route, { detail: { message: '无权限' } }, 403)
-    const optIn = query.scope === 'offering' ? null : (options.optIn ?? true)
+    const isPlatform = (query.scope || 'platform') === 'platform'
+    const optIn = isPlatform ? (options.optIn ?? true) : null
     const items = options.empty ? [] : boardRows
     return reply(route, {
       board: query.board || 'deterministic',
       scope: query.scope || 'platform',
-      scope_id: query.scope === 'offering' ? Number(query.scope_id || 1) : 0,
+      scope_id: query.scope === 'administrative_class' ? Number(query.scope_id || 7) : 0,
       total: items.length,
       truncated: false,
-      anonymized: query.scope !== 'offering',
+      anonymized: query.scope === 'platform',
       opt_in: optIn,
       items,
+      podium: items.slice(0, 3),
       me: options.notOptedIn ? null : (items.find((row) => row.is_me) || null),
       window: query.view === 'me' ? items.slice(0, 3) : null,
       generated_at: '2026-10-13T03:00:00Z',
       recalculated_at: '2026-10-13T03:00:00Z',
     })
   })
+
+  await page.route(/\/api\/v1\/practice\/social\/scopes/, async (route) => reply(route, {
+    items: [{ id: 7, code: 'DATA-2024-02', name: '大数据2班', entry_year: 2024,
+      major: { id: 1, code: 'DATA', name: '大数据专业' }, status: 'active', student_count: 10 }],
+    current_class_id: role === 'student' ? 7 : null,
+  }))
+
+  await page.route(/\/api\/v1\/users\/me\/profile/, async (route) => reply(route, {
+    id: 7, username: 'student', real_name: '学生甲', role: 'student', status: 'active',
+    student_no: '2462160201', department: '计算机学院',
+    administrative_class: { id: 7, code: 'DATA-2024-02', name: '大数据2班', entry_year: 2024,
+      major: { id: 1, code: 'DATA', name: '大数据专业' } },
+    classes: [{ id: 99, name: '历史课程班' }],
+  }))
 
   await page.route(/\/api\/v1\/practice\/social\/me\/opt-in/, async (route) => {
     if (route.request().method() === 'PUT') {
@@ -117,13 +133,6 @@ export async function practiceSocialFixture(page, role, options = {}) {
     page: 1,
     page_size: 10,
     meta: { quota_exhausted: false, queue: { queued: 0, running: 0, max_concurrent: 4 } },
-  }))
-
-  await page.route(/\/api\/v1\/offerings(\?|$)/, async (route) => reply(route, {
-    items: [
-      { id: 1, course_title: 'Python 与人工智能综合实验', title: '24621601班' },
-    ],
-    total: 1,
   }))
 
   return state

@@ -3,7 +3,7 @@
 // 选课状态以后端 is_enrolled 为准，只对已选课程抓取章节；
 // 进度与下一步全部来自本地真实学习记录，失败降级为 0 而不是隐藏课程。
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import AppLayout from '../../components/layout/AppLayout.vue'
@@ -11,20 +11,43 @@ import CourseIdentity from '../../components/student/CourseIdentity.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import UiProgress from '../../components/ui/UiProgress.vue'
+import { gradebookAPI } from '../../api/gradebook.js'
 import { coursesAPI } from '../../api/courses.js'
 import { progressAPI } from '../../api/progress.js'
-import { useAppStore } from '../../stores/app.js'
 import { getCourseCoverUrl } from '../../utils/courseCover.js'
+import { courseOfferingLabel } from '../../utils/courseOffering.js'
 
 const route = useRoute()
 const router = useRouter()
-const app = useAppStore()
-
 const courses = ref([])
 const rows = ref([])
 const loading = ref(true)
 const error = ref(false)
 const activeTab = ref('all')
+const gradeOfferings = ref([]), gradesError = ref(false), gradesLoading = ref(false)
+let gradeGeneration = 0
+const historicalCourses = computed(() => {
+  const grouped = new Map()
+  for (const offering of gradeOfferings.value) {
+    if (!offering.course_id) continue
+    const current = courses.value.find(course => String(course.id) === String(offering.course_id))
+    if (!offering.read_only && current?.is_enrolled) continue
+    if (!grouped.has(offering.course_id)) grouped.set(offering.course_id, { id: offering.course_id, title: offering.course_title, offerings: [] })
+    grouped.get(offering.course_id).offerings.push(offering)
+  }
+  const search = query.value.trim().toLowerCase()
+  return [...grouped.values()].filter(course => !search || course.title.toLowerCase().includes(search))
+})
+async function fetchGradeOfferings() {
+  const request = ++gradeGeneration
+  gradesLoading.value = true; gradesError.value = false
+  try {
+    const { data } = await gradebookAPI.offerings()
+    if (request === gradeGeneration) gradeOfferings.value = data.items || []
+  } catch { if (request === gradeGeneration) gradesError.value = true }
+  finally { if (request === gradeGeneration) gradesLoading.value = false }
+}
+function goGrades(id) { router.push({ path: `/student/courses/${id}`, query: { tab: 'grades' } }) }
 const query = ref(typeof route.query?.q === 'string' ? route.query.q : '')
 
 async function fetchCourses() {
@@ -87,31 +110,14 @@ const filteredRows = computed(() => {
   return list
 })
 
-async function handleEnroll(course) {
-  try {
-    await coursesAPI.enroll(course.id)
-    app.showToast('选课成功', 'success')
-    // 重新拉取列表，以服务端最新 is_enrolled 为准
-    await fetchCourses()
-  } catch (e) {
-    const msg = e.response?.data?.detail?.message || '选课失败'
-    app.showToast(msg, 'error')
-  }
-}
-
-async function handleUnenroll(course) {
-  try { await coursesAPI.unenroll(course.id); app.showToast('已退选', 'success'); await fetchCourses() }
-  catch (e) { app.showToast(e.response?.data?.detail?.message || '退选失败', 'error') }
-}
-
 function goDetail(id) { router.push(`/student/courses/${id}`) }
 function goLesson(id, lesson) { router.push(`/student/courses/${id}/lessons/${lesson.id}`) }
 
 function metaText(row) {
-  const term = row.course.academic_term?.name || '未设置学期'
-  const list = row.course.teaching_classes || []
-  const classes = list.length ? `${list[0].code || list[0].name}${list.length > 1 ? ` 等 ${list.length} 个班` : ''}` : '未设置教学班'
-  return `${term} · ${classes}`
+  const list = row.course.course_offerings || []
+  if (!list.length) return '课程教学班待管理员安排'
+  const label = courseOfferingLabel(list[0])
+  return list.length > 1 ? `${label} 等 ${list.length} 个教学班` : label
 }
 
 function nextText(row) {
@@ -120,7 +126,8 @@ function nextText(row) {
   return '本课程已全部完成'
 }
 
-onMounted(fetchCourses)
+onMounted(() => { fetchCourses(); fetchGradeOfferings() })
+onBeforeUnmount(() => { ++gradeGeneration })
 </script>
 
 <template>
@@ -136,6 +143,7 @@ onMounted(fetchCourses)
         <div class="ph-actions"><span class="page-count">{{ rows.length }} 门课程</span></div>
       </section>
 
+      <p v-if="route.query?.notice === 'invalid-course-context'" role="alert" class="account-error">旧链接指定的课程或班级不可访问，请从课程列表重新选择。</p>
       <!-- 标签页 + 搜索 -->
       <div class="course-toolbar">
         <div class="tabs course-tabs" role="tablist" aria-label="课程状态">
@@ -203,23 +211,14 @@ onMounted(fetchCourses)
               <span class="action-next">{{ nextText(row) }}</span>
               <div class="action-buttons">
                 <button
-                  v-if="!row.enrolled"
-                  type="button"
-                  class="btn-primary enroll-btn"
-                  @click="handleEnroll(row.course)"
-                >
-                  选课
-                </button>
-                <button
-                  v-else
+                  v-if="row.enrolled"
                   type="button"
                   class="btn-primary continue-btn"
                   @click="row.nextLesson ? goLesson(row.course.id, row.nextLesson) : goDetail(row.course.id)"
                 >
                   {{ row.nextLesson ? '继续学习' : '查看课程' }}
                 </button>
-                <button v-if="row.enrolled && row.course.enrollment_origin !== 'class'" type="button" class="btn-outline" @click="handleUnenroll(row.course)">退选</button>
-                <span v-else-if="row.course.enrollment_origin === 'class'" class="class-enrolled">班级统一加入</span>
+                <span v-else class="class-enrolled">等待管理员安排教学班</span>
                 <button type="button" class="btn-outline detail-btn" @click="goDetail(row.course.id)">
                   课程详情
                 </button>
@@ -228,11 +227,25 @@ onMounted(fetchCourses)
           </article>
         </div>
       </DashboardAsyncState>
+      <section v-if="historicalCourses.length || gradesLoading || gradesError" class="historical-courses">
+        <h2>往期课程成绩</h2>
+        <p v-if="gradesLoading" role="status">正在查找往期课程成绩…</p>
+        <div v-else-if="gradesError" role="alert"><p>往期成绩入口加载失败。</p><button type="button" class="btn-outline" @click="fetchGradeOfferings">重试</button></div>
+        <div v-else class="course-list">
+          <article v-for="course in historicalCourses" :key="course.id" class="course-row historical-course">
+            <div class="grow"><h3>{{ course.title }}</h3><p class="account-muted">{{ course.offerings.map(item => `${item.class_name} · ${item.term_name}`).join('；') }}</p></div>
+            <button type="button" class="btn-outline" @click="goGrades(course.id)">查看课程成绩</button>
+          </article>
+        </div>
+      </section>
     </div>
   </AppLayout>
 </template>
 
 <style scoped>
+.historical-course { flex-wrap: wrap; overflow-wrap: anywhere; }
+.historical-course .grow { min-width: 0; }
+.historical-courses h2 { margin-bottom: var(--space-3); }
 .page { display: flex; flex-direction: column; gap: var(--space-5); }
 .page-title { margin: 0; font-size: var(--text-3xl); font-weight: 600; color: var(--fg); letter-spacing: -0.01em; line-height: var(--lh-tight); font-family: var(--font-display); }
 .page-sub { margin-top: 6px; }

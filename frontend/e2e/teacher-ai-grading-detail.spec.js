@@ -66,7 +66,7 @@ test.describe('教师 AI 评分列表与详情', () => {
 
     await page.goto('/teacher/ai-grading')
     // 列表页本身可用（有数据 .grade-table，或空态 .state-panel，或加载骨架均可）
-    await expect(page.locator('.grade-table, .table-skeleton, .state-panel').first()).toBeVisible({ timeout: 15000 })
+    await expect(page.locator('.grade-table, .table-scroll, .empty, .error-panel').first()).toBeVisible({ timeout: 15000 })
 
     expect(errors).toEqual([])
   })
@@ -104,22 +104,24 @@ test.describe('教师 AI 评分列表与详情', () => {
     await page.locator('.grade-table a').first().click()
     await expect(page).toHaveURL(/\/teacher\/ai-grading\/\d+$/)
 
-    // 上下文与标题
-    await expect(page.locator('.grading-title')).toContainText('有效括号')
+    // 需复核记录默认打开复核弹窗；先取消本地编辑，再检查页面证据区域。
+    await expect(page.locator('.page-head h1')).toContainText('评分详情')
+    await page.locator('.review-dialog').getByRole('button', { name: '取消', exact: true }).click()
+    const questionContext = page.locator('details.question-context')
+    await questionContext.locator('summary').click()
+    await expect(questionContext).toContainText('有效括号')
     await expect(page.locator('.grading-context')).toContainText('李同学')
     await expect(page.locator('.grading-context')).toContainText('student_24621600_01')
     await expect(page.locator('.grading-context')).toContainText('Python 编程与算法实践')
 
-    // 最终得分与 F/A/R/Q
-    await expect(page.locator('.score-overview__value')).toHaveText('79')
-    await expect(page.locator('.score-overview')).toContainText('功能正确性')
-    await expect(page.locator('.score-overview')).toContainText('算法关键步骤')
-    await expect(page.locator('.score-overview')).toContainText('鲁棒性与性能')
-    await expect(page.locator('.score-overview')).toContainText('代码质量')
-
-    // 测试摘要
-    await expect(page.locator('.grading-summary-line')).toContainText('11 / 12')
-    await expect(page.locator('.grading-summary-line')).toContainText('42')
+    // 当前评分工作台的总览与 F/A/R/Q 证据分区
+    const scoreStrip = page.locator('.score-strip')
+    await expect(scoreStrip).toContainText('教师最终得分')
+    await expect(scoreStrip).toContainText('79 / 100')
+    await expect(scoreStrip).toContainText('11 / 12')
+    await expect(scoreStrip).toContainText('42 ms')
+    await expect(page.locator('.wb-col--right')).toContainText('算法关键步骤')
+    await expect(page.locator('.wb-col--right')).toContainText('代码质量')
 
     // 高级信息默认折叠：summary 可见、body 隐藏
     const advanced = page.locator('.advanced-info')
@@ -129,7 +131,8 @@ test.describe('教师 AI 评分列表与详情', () => {
     await expect(advanced.locator('.advanced-info__body')).toBeVisible()
     await expect(advanced).toContainText('AI 原始响应')
 
-    // 确认弹窗：修改 A + 理由 → 弹窗出现 → 取消
+    // 确认弹窗：先打开“立即复核”，修改 A + 理由 → 弹窗出现 → 取消
+    await page.getByRole('button', { name: '立即复核', exact: true }).click()
     await page.fill('#ov-a', '10')
     await page.fill('#ov-reason', '教师复核调整说明')
     await page.locator('.review-submit').click()

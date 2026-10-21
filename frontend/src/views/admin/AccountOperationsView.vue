@@ -3,14 +3,12 @@ import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
-import { academicsAPI } from '../../api/academics.js'
+import { administrativeAPI } from '../../api/administrative.js'
 import { accountAPI, batchKinds, batchStatuses, downloadBlob, errorMessage } from '../../api/accountManagement.js'
 const route = useRoute()
 const router = useRouter()
-const kind = ref(route.query.class_id ? 'class_students' : 'students')
-const term = ref('')
-const classId = ref(route.query.class_id || '')
-const terms = ref([])
+const kind = ref(route.query.administrative_class_id ? 'administrative_class_students' : 'administrative_students')
+const classId = ref(route.query.administrative_class_id || '')
 const classes = ref([])
 const file = ref(null)
 const batches = ref([])
@@ -22,7 +20,7 @@ const resetScope = ref('class')
 const resetQuery = ref('')
 const resetMode = ref('file')
 const resetFile = ref(null)
-const resetClassId = ref(route.query.class_id || '')
+const resetClassId = ref(route.query.administrative_class_id || '')
 const resetReady = computed(() => resetScope.value === 'class' ? !!resetClassId.value : resetMode.value === 'file' ? !!resetFile.value : true)
 async function allPages(fetcher) {
   const rows = []; let current = 1
@@ -33,7 +31,7 @@ async function loadBatches() {
   catch (e) { error.value = errorMessage(e) }
 }
 onMounted(async () => {
-  try { [terms.value, classes.value] = await Promise.all([allPages(academicsAPI.listTerms), allPages(academicsAPI.listClasses)]); await loadBatches() }
+  try { classes.value = await allPages(administrativeAPI.listClasses); await loadBatches() }
   catch (e) { error.value = errorMessage(e) }
 })
 async function template() {
@@ -45,8 +43,7 @@ async function preview() {
   busy.value = true; error.value = ''
   try {
     const data = new FormData(); data.append('kind', kind.value); data.append('file', file.value)
-    if (term.value) data.append('term_id', term.value)
-    if (kind.value === 'class_students' && classId.value) data.append('class_id', classId.value)
+    if (kind.value === 'administrative_class_students' && classId.value) data.append('administrative_class_id', classId.value)
     const result = await accountAPI.preview(data)
     await router.push(`/admin/batches/${result.data.id}`)
   } catch (e) { error.value = e.response?.status === 413 ? '名单文件最大 5 MiB，请检查文件大小或代理限制' : errorMessage(e) }
@@ -57,7 +54,7 @@ async function resetTemplate() {
   catch (e) { error.value = errorMessage(e) }
 }
 async function previewReset() {
-  if (!resetReady.value) { error.value = resetScope.value === 'class' ? '请选择教学班' : '请选择重置名单文件'; return }
+  if (!resetReady.value) { error.value = resetScope.value === 'class' ? '请选择行政班' : '请选择重置名单文件'; return }
   busy.value = true; error.value = ''
   try {
     let result
@@ -65,7 +62,7 @@ async function previewReset() {
       const form = new FormData(); form.append('file', resetFile.value)
       result = await accountAPI.previewResetFile(form)
     } else {
-      const selection = resetScope.value === 'class' ? { class_id: Number(resetClassId.value) } : { all_matching: true, q: resetQuery.value.trim() || null }
+      const selection = resetScope.value === 'class' ? { administrative_class_id: Number(resetClassId.value) } : { all_matching: true, q: resetQuery.value.trim() || null }
       result = await accountAPI.previewReset(selection)
     }
     const { data } = result
@@ -77,25 +74,26 @@ async function previewReset() {
 <template>
   <AppLayout content-mode="list"><div class="account-page">
     <header><h1>名单与批次</h1><p class="account-muted">先预检，再确认。导入只追加名单，不移除未出现在文件中的学生。</p></header>
+    <p v-if="route.query.class_id" class="account-notice">旧班级链接不能直接作为行政班使用，请重新选择目标行政班。</p>
     <p v-if="error" role="alert" class="account-error">{{ error }}</p>
     <div class="account-grid account-grid--operations">
       <section class="account-panel account-panel--operation">
-        <header class="operation-heading"><h2>Excel 名单导入</h2><p class="account-muted">批量创建学生账号或追加班级名单。已有账号的密码不会被覆盖。</p></header>
+        <header class="operation-heading"><h2>Excel 名单导入</h2><p class="account-muted">批量创建学生账号或追加行政名单。已有账号的密码不会被覆盖。</p></header>
         <form class="account-form" @submit.prevent="preview">
-          <label>导入类型<DsSelect v-model="kind"><option value="students">学生账号及多班名单</option><option value="class_students">某班学生名单</option><option value="classes">教学班名单</option></DsSelect></label>
-          <label v-if="kind !== 'class_students'">目标学期<DsSelect v-model="term" :required="kind === 'classes'"><option value="">{{ kind === 'classes' ? '请选择目标学期' : '仅学生账号，不关联班级' }}</option><option v-for="t in terms.filter(t => t.status !== 'closed')" :key="t.id" :value="t.id">{{ t.name }}</option></DsSelect></label>
-          <label v-else>目标教学班<DsSelect v-model="classId" required><option value="">请选择</option><option v-for="c in classes.filter(c => c.status === 'active')" :key="c.id" :value="c.id">{{ c.name }} · {{ c.code }}</option></DsSelect></label>
+          <label>导入类型<DsSelect v-model="kind"><option value="administrative_students">学生账号及行政归属</option><option value="administrative_class_students">某行政班学生名单</option><option value="administrative_classes">行政班档案</option></DsSelect></label>
+          <label v-if="kind === 'administrative_class_students'">目标行政班<DsSelect v-model="classId" required><option value="">请选择</option><option v-for="c in classes.filter(c => c.status === 'active')" :key="c.id" :value="c.id">{{ c.major?.name }} · {{ c.entry_year }}级 · {{ c.name }}（{{ c.code }}）</option></DsSelect></label>
+          <p class="account-muted">行政班跨学期延续，不关联课程。专业和行政班须先建档；学生已有其他行政归属时请办理转班。</p>
           <button type="button" class="btn-ghost" @click="template">下载 Excel 模板</button>
           <label>名单文件<input type="file" accept=".xlsx" required @change="file = $event.target.files[0]" /></label>
-          <small class="account-muted">单表，最多 5000 行 / 5 MiB。学号与班级编码请使用文本格式。</small>
+          <small class="account-muted">单表，最多 5000 行 / 5 MiB。学号、专业和行政班编码请使用文本格式。</small>
           <button class="btn-primary operation-submit" :disabled="busy">{{ busy ? '正在预检…' : '上传并预检' }}</button>
         </form>
       </section>
       <section class="account-panel account-panel--operation">
         <header class="operation-heading"><h2>批量重置学生密码</h2><p class="account-muted">每人生成独立随机临时密码。禁用或正在考试的学生会跳过；执行后旧登录失效，请下载凭据发放。</p></header>
         <form class="account-form" @submit.prevent="previewReset">
-          <label>选择范围<DsSelect v-model="resetScope" :disabled="busy"><option value="class">整个教学班</option><option value="filter">全部匹配学生</option></DsSelect></label>
-          <label v-if="resetScope === 'class'">教学班<DsSelect v-model="resetClassId" required :disabled="busy"><option value="">请选择</option><option v-for="c in classes" :key="c.id" :value="c.id">{{ c.name }} · {{ c.code }}</option></DsSelect></label>
+          <label>选择范围<DsSelect v-model="resetScope" :disabled="busy"><option value="class">整个行政班</option><option value="filter">全部匹配学生</option></DsSelect></label>
+          <label v-if="resetScope === 'class'">行政班<DsSelect v-model="resetClassId" required :disabled="busy"><option value="">请选择</option><option v-for="c in classes" :key="c.id" :value="c.id">{{ c.major?.name }} · {{ c.entry_year }}级 · {{ c.name }}（{{ c.code }}）</option></DsSelect></label>
           <template v-else>
             <fieldset class="reset-method"><legend>匹配方式</legend><div class="reset-method-options">
               <label><input v-model="resetMode" type="radio" value="file" :disabled="busy" /> Excel 名单匹配</label>

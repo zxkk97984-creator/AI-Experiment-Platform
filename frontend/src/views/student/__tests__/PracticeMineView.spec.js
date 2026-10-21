@@ -59,6 +59,8 @@ describe('PracticeMineView', () => {
     expect(wrapper.text()).toContain('统计列表中所有正数的和')
     expect(wrapper.text()).toContain('100 / 100')
     expect(wrapper.text()).toContain('今日已提交 4 / 20 次')
+    expect(wrapper.text()).not.toContain('成长记录')
+    expect(Object.keys(api)).toEqual(['getMine'])
   })
 
   it('没有记录时展示空态引导', async () => {

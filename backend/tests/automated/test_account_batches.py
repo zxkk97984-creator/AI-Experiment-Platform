@@ -25,7 +25,7 @@ def admin_headers(client, db_session_factory, test_settings):
 
 def workbook(rows):
     book = Workbook()
-    book.active.append(['学号', '姓名', '院系', '班级编码'])
+    book.active.append(['学号', '姓名', '院系', '行政班编码'])
     for row in rows:
         book.active.append(row)
     output = BytesIO()
@@ -35,7 +35,7 @@ def workbook(rows):
 
 def preview(client, headers, rows):
     response = client.post(f'{API}/admin/roster-imports/preview', headers=headers,
-                           data={'kind': 'students'},
+                           data={'kind': 'administrative_students'},
                            files={'file': ('students.xlsx', workbook(rows),
                                           'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')})
     assert response.status_code == 200, response.text
@@ -188,7 +188,7 @@ def test_5000_row_preview_counts_distinct_students_and_rejects_5001(client, db_s
         assert db.scalar(select(func.count()).select_from(AdminBatchItem).where(AdminBatchItem.batch_id == batch['id'])) == 5000
         assert db.scalar(select(func.count()).select_from(User).where(User.role == 'student')) == 0
     response = client.post(f'{API}/admin/roster-imports/preview', headers=admin_headers,
-                           data={'kind': 'students'}, files={'file': ('students.xlsx', workbook(rows + [['99999999', 'Over limit']]))})
+                           data={'kind': 'administrative_students'}, files={'file': ('students.xlsx', workbook(rows + [['99999999', 'Over limit']]))})
     assert response.status_code == 422, response.text
 
 

@@ -243,9 +243,11 @@ def test_publishing_three_task_kinds_binds_one_column_each_and_repeat_is_idempot
                                 status='draft')
         db.add(assignment); db.flush()
         db.add(JudgeQuestion(assignment_id=assignment.id, title='作业题', function_name='f',
-                             grading_mode='legacy', hidden_tests='def test(): pass'))
+                             grading_mode='legacy', hidden_tests='def test_f(): assert f() is None'))
         assignment_id = assignment.id
         db.commit()
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     first = client.post(f'/api/v1/assignments/{assignment_id}/publish', headers=book.headers,
                         json={'gradebook_binding': {'enabled': True, 'category_key': 'regular'}})
     assert first.status_code == 200, first.text
@@ -313,7 +315,7 @@ def test_custom_weights_keep_old_ratios_and_gate_publish_until_allocated(client,
                                 status='draft')
         db.add(assignment); db.flush()
         question = JudgeQuestion(assignment_id=assignment.id, title='作业题', function_name='f',
-                                 grading_mode='legacy', hidden_tests='def test(): pass')
+                                 grading_mode='legacy', hidden_tests='def test_f(): assert f() is None')
         db.add(question); db.flush()
         db.add_all([Submission(question_id=question.id, student_id=student.id, code='', status='accepted',
                                grading_status='completed', score=80) for student in book.students])
@@ -332,6 +334,8 @@ def test_custom_weights_keep_old_ratios_and_gate_publish_until_allocated(client,
     assert publish(client, book, edited['revision']).status_code == 201
     first_snapshot = read(client, book)['snapshot']
 
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
     bound = client.post(f'/api/v1/assignments/{assignment_id}/publish', headers=book.headers,
                         json={'gradebook_binding': {'enabled': True, 'category_key': 'regular'}})
     assert bound.status_code == 200, bound.text

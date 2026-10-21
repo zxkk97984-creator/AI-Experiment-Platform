@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 from app.services.account_service import audit, lock_policy
 from app.services.time_utils import utc_now
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,7 +20,14 @@ from app.services.roster_service import sync_courses_for_class
 from app.services.offering_service import require_no_started_exams
 from app.services.teaching_query_policy import lock_current_actor
 
-router = APIRouter(tags=["academics"])
+def _legacy_class_write_guard(request: Request, actor: User = Depends(get_current_user)):
+    if request.method not in {'GET', 'HEAD', 'OPTIONS'} and '/teaching-classes' in request.url.path:
+        if actor.role != 'admin':
+            raise api_error(403, 'FORBIDDEN', '仅管理员可以维护教务名单')
+        raise api_error(409, 'LEGACY_CLASS_READ_ONLY', '旧学期班级仅供历史核对，请使用行政班和课程教学班管理')
+
+
+router = APIRouter(tags=["academics"], dependencies=[Depends(_legacy_class_write_guard)])
 
 
 def _term_writable(term: AcademicTerm) -> None:

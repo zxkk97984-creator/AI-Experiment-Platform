@@ -1,103 +1,53 @@
 <script setup>
-// 练习作答编辑器：等宽 textarea + 行号栏。
-// 不劫持 Tab（保持键盘可逃出），Ctrl/Cmd + Enter 触发提交。
-import { computed, ref } from 'vue'
-import AppIcon from '../ui/AppIcon.vue'
-
-const props = defineProps({
-  modelValue: { type: String, default: '' },
-  starterCode: { type: String, default: '' },
-  readonly: { type: Boolean, default: false },
-  disabled: { type: Boolean, default: false },
-  label: { type: String, default: '作答代码' },
-  placeholder: { type: String, default: '在此编写 Python 代码' },
-})
-
+import { onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { basicSetup } from 'codemirror'
+import { EditorState, Compartment } from '@codemirror/state'
+import { EditorView, keymap, placeholder as editorPlaceholder } from '@codemirror/view'
+import { python } from '@codemirror/lang-python'
+const props = defineProps({ modelValue: { type: String, default: '' }, starterCode: { type: String, default: '' }, readonly: Boolean, disabled: Boolean, label: { type: String, default: '作答代码' }, placeholder: { type: String, default: '在此编写 Python 代码' } })
 const emit = defineEmits(['update:modelValue', 'submit', 'reset'])
-
-const textarea = ref(null)
-const lines = computed(() => Math.max(1, (props.modelValue || '').split('\n').length))
-const lineNumbers = computed(() => Array.from({ length: lines.value }, (_, i) => i + 1))
-
-function onInput(event) {
-  emit('update:modelValue', event.target.value)
-}
-
-/** 行号栏跟随滚动，避免长代码时行号错位 */
-function onScroll(event) {
-  const gutter = event.currentTarget.previousElementSibling
-  if (gutter) gutter.scrollTop = event.currentTarget.scrollTop
-}
-
-function onKeydown(event) {
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-    event.preventDefault()
-    emit('submit')
-  }
-}
-
-function focusEditor() {
-  textarea.value?.focus()
-}
-
+const host = ref(null), fullscreen = ref(false)
+const editable = new Compartment()
+let editor
+const editing = () => [EditorState.readOnly.of(props.readonly || props.disabled), EditorView.editable.of(!props.readonly && !props.disabled)]
+onMounted(() => {
+  editor = new EditorView({ parent: host.value, state: EditorState.create({ doc: props.modelValue, extensions: [
+    basicSetup, python(), editable.of(editing()), editorPlaceholder(props.placeholder),
+    EditorView.contentAttributes.of({ 'aria-label': props.label }),
+    keymap.of([{ key: 'Mod-Enter', run: () => { if (!props.readonly && !props.disabled) emit('submit'); return true } }]),
+    EditorView.updateListener.of(update => { if (update.docChanged && update.state.doc.toString() !== props.modelValue) emit('update:modelValue', update.state.doc.toString()) }),
+    EditorView.theme({ '&': { height: '100%', fontSize: '14px' }, '.cm-scroller': { overflow: 'auto', fontFamily: 'var(--font-mono)' }, '.cm-content': { padding: '12px 0' }, '.cm-gutters': { backgroundColor: 'var(--surface-subtle)', color: 'var(--muted)', borderColor: 'var(--border)' } }),
+  ] }) })
+})
+watch(() => props.modelValue, value => { if (editor && value !== editor.state.doc.toString()) editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } }) })
+watch(() => [props.readonly, props.disabled], () => editor?.dispatch({ effects: editable.reconfigure(editing()) }))
+watch(fullscreen, () => requestAnimationFrame(() => editor?.requestMeasure()))
+onBeforeUnmount(() => editor?.destroy())
+function focusEditor() { editor?.focus() }
 defineExpose({ focusEditor })
 </script>
-
 <template>
-  <div class="practice-editor">
+  <div class="practice-editor" :class="{ fullscreen }" @keydown.esc="fullscreen = false">
     <div class="editor-toolbar">
-      <label class="editor-label" :for="`practice-code-${label}`">{{ label }}</label>
+      <strong>{{ label }} <small>Python</small></strong>
       <div class="editor-actions">
-        <span class="editor-hint">Ctrl/⌘ + Enter 提交</span>
-        <button
-          v-if="!readonly"
-          type="button"
-          class="btn btn-ghost btn-sm"
-          :disabled="disabled"
-          @click="emit('reset')"
-        >
-          <AppIcon name="refresh" :size="14" />重置为初始代码
-        </button>
-        <button v-if="readonly" type="button" class="btn btn-ghost btn-sm" @click="focusEditor">
-          <AppIcon name="eye" :size="14" />查看代码
-        </button>
+        <button v-if="!readonly" type="button" class="btn btn-ghost btn-sm" :disabled="disabled" @click="emit('reset')">重置</button>
+        <button type="button" class="btn btn-ghost btn-sm" :aria-pressed="fullscreen" @click="fullscreen = !fullscreen">{{ fullscreen ? '退出全屏' : '全屏' }}</button>
       </div>
     </div>
-    <div class="editor-body" :class="{ 'is-readonly': readonly }">
-      <div class="editor-gutter" aria-hidden="true">
-        <span v-for="n in lineNumbers" :key="n">{{ n }}</span>
-      </div>
-      <textarea
-        :id="`practice-code-${label}`"
-        ref="textarea"
-        class="editor-textarea"
-        :value="modelValue"
-        :readonly="readonly"
-        :disabled="disabled"
-        :placeholder="placeholder"
-        spellcheck="false"
-        autocapitalize="off"
-        autocomplete="off"
-        :aria-label="label"
-        @input="onInput"
-        @scroll="onScroll"
-        @keydown="onKeydown"
-      ></textarea>
-    </div>
+    <div ref="host" class="editor-body" :class="{ readonly }"></div>
+    <div v-if="!readonly" class="editor-hint">Ctrl/⌘ + Enter 提交 · Ctrl/⌘ + Z 撤销 · Tab 切换焦点</div>
   </div>
 </template>
-
 <style scoped>
-.practice-editor { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--surface); }
-.practice-editor:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.editor-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); background: var(--surface-subtle); flex-wrap: wrap; }
-.editor-label { font-size: var(--text-md); font-weight: 600; color: var(--fg); }
-.editor-actions { display: flex; align-items: center; gap: var(--space-2); }
-.editor-hint { font-family: var(--font-mono); font-size: var(--text-sm); color: var(--faint); }
-.editor-body { display: flex; height: 320px; background: var(--surface-sunken); }
-.editor-body.is-readonly { height: 240px; }
-.editor-gutter { flex: none; width: 44px; overflow: hidden; padding: var(--space-2) 0; border-right: 1px solid var(--border); background: var(--surface-subtle); text-align: right; }
-.editor-gutter span { display: block; padding-right: var(--space-2); font-family: var(--font-mono); font-size: var(--text-sm); line-height: 20px; color: var(--faint); }
-.editor-textarea { flex: 1; min-width: 0; padding: var(--space-2) var(--space-3); border: 0; outline: none; resize: none; background: transparent; color: var(--fg); font-family: var(--font-mono); font-size: var(--text-md); line-height: 20px; tab-size: 4; }
-.editor-textarea::placeholder { color: var(--faint); }
+.practice-editor { min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+.practice-editor.fullscreen { position: fixed; inset: 12px; z-index: 50; display: flex; flex-direction: column; box-shadow: 0 0 0 100vmax #0008; }
+.editor-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface-subtle); }
+.editor-toolbar small { color: var(--muted); font-weight: 400; margin-left: 8px; }
+.editor-actions { display: flex; gap: 4px; }
+.editor-body { height: 360px; min-width: 0; }
+.editor-body.readonly { height: 240px; }
+.fullscreen .editor-body { flex: 1; min-height: 0; }
+.editor-hint { padding: 8px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--border); }
+@media (max-width: 640px) { .editor-body { height: 260px; } .editor-toolbar { padding: 6px 8px; } .editor-hint { font-size: 11px; } }
 </style>

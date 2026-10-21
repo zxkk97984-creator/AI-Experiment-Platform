@@ -14,8 +14,8 @@ test.describe('课程学习主流程', () => {
     await page.goto('/student/courses')
     await expect(page).toHaveURL(/\/student\/courses$/)
 
-    // 点击第一门课程——必须存在（列表项为 .course-row，入口为 .course-row-link）
-    const courseCard = page.locator('.course-row').first()
+    // 选择带已发布章节的 E2E 课程，避免“第一门课程”受排序或其他测试数据影响。
+    const courseCard = page.locator('.course-row', { hasText: 'E2E 测试课程' }).first()
     await expect(courseCard).toBeVisible({ timeout: 10000 })
     await courseCard.locator('.course-row-link').click()
 

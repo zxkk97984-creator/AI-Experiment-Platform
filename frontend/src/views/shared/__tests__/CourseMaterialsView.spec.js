@@ -14,8 +14,8 @@ import { coursesAPI } from '../../../api/courses.js'
 import { courseMaterialsAPI as api } from '../../../api/courseMaterials.js'
 const pdf = { id: 4, title: '第一章讲义', description: '课程参考资料', chapter_id: 2, category: 'lecture', status: 'published',
   filename: '讲义.pdf', content_type: 'application/pdf', size_bytes: 1024, previewable: true, source: 'file', version: 3 }
-async function render() {
-  const wrapper = mount(CourseMaterialsView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+async function render(props = {}) {
+  const wrapper = mount(CourseMaterialsView, { props, global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
   await flushPromises(); return wrapper
 }
 
@@ -35,6 +35,32 @@ describe('course material page', () => {
     expect(wrapper.text()).not.toContain('添加资料'); expect(wrapper.text()).not.toContain('关联本班学习活动')
     await wrapper.find('.activities button').trigger('click')
     expect(state.push).toHaveBeenCalledWith('/student/assignments/5?offering_id=9')
+  })
+  it('嵌入课程时固定课程，不渲染跨课程选择器或整页外壳', async () => {
+    const wrapper = await render({ embedded: true, courseId: '1', offeringId: '9' })
+    expect(coursesAPI.list).not.toHaveBeenCalled()
+    expect(wrapper.findComponent({ name: 'AppLayout' }).exists()).toBe(false)
+    expect(wrapper.findAll('.filters select')).toHaveLength(2)
+    expect(wrapper.get('h2').text()).toBe('课程资料')
+    expect(api.list).toHaveBeenCalledWith('1', expect.objectContaining({ offering_id: '9' }))
+    expect(wrapper.text()).toContain('第一章讲义')
+  })
+  it('错误班级上下文不回退到其他班级读取资料', async () => {
+    const wrapper = await render({ embedded: true, courseId: '1', offeringId: '999' })
+    expect(wrapper.get('[role="alert"]').text()).toContain('指定班级不属于当前课程')
+    expect(api.list).not.toHaveBeenCalled()
+    expect(api.activities).not.toHaveBeenCalled()
+  })
+  it('切换课程后旧资料请求的迟到响应被忽略', async () => {
+    let resolveOld
+    api.list.mockReturnValueOnce(new Promise(resolve => { resolveOld = resolve }))
+    const wrapper = await render({ embedded: true, courseId: '1' })
+    api.offerings.mockResolvedValue({ data: { items: [] } })
+    api.list.mockResolvedValue({ data: { items: [{ ...pdf, title: '新课程资料' }], total: 1, can_edit: false } })
+    await wrapper.setProps({ courseId: '2' }); await flushPromises()
+    resolveOld({ data: { items: [{ ...pdf, title: '旧课程迟到资料' }], total: 1, can_edit: false } }); await flushPromises()
+    expect(wrapper.text()).toContain('新课程资料')
+    expect(wrapper.text()).not.toContain('旧课程迟到资料')
   })
   it('restores an explicitly requested course beyond the first 100 courses', async () => {
     state.role = 'admin'; state.route.query = { course_id: '101', offering_id: '109' }
@@ -58,6 +84,7 @@ describe('course material page', () => {
   })
   it('retries the requested course lookup instead of silently loading the first course', async () => {
     state.route.query = { course_id: '101', offering_id: '109' }
+    api.offerings.mockResolvedValue({ data: { items: [{ id: 109, course_id: 101, class_name: '返回班级', term_name: '秋季', status: 'active' }] } })
     coursesAPI.get.mockRejectedValueOnce({ response: { data: { detail: { message: '课程服务暂不可用' } } } })
     const wrapper = await render()
     coursesAPI.get.mockResolvedValue({ data: { id: 101, title: '恢复的课程' } })
@@ -80,6 +107,28 @@ describe('course material page', () => {
     expect(api.access).toHaveBeenCalledWith(4, { offering_id: '9', preview: true })
     expect(wrapper.find('iframe').attributes('title')).toBe('第一章讲义 PDF 预览')
     await wrapper.find('.preview-modal button').trigger('click')
+    expect(wrapper.find('iframe').exists()).toBe(false)
+  })
+  it('downloads a file using the selected course offering', async () => {
+    api.access.mockResolvedValue({ data: { url: '/api/v1/media/course-materials/4?sig=test', previewable: false } })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      const wrapper = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      await wrapper.findAll('.actions button').find(button => button.text() === '下载').trigger('click')
+      await flushPromises()
+      expect(api.access).toHaveBeenCalledWith(4, { offering_id: '9', preview: false })
+      expect(click).toHaveBeenCalledTimes(1)
+    } finally { click.mockRestore() }
+  })
+  it('ignores a delayed preview after changing course', async () => {
+    let resolveAccess
+    api.access.mockReturnValueOnce(new Promise(resolve => { resolveAccess = resolve }))
+    const wrapper = await render({ embedded: true, courseId: '1', offeringId: '9' })
+    await wrapper.findAll('.actions button').find(button => button.text() === '预览').trigger('click')
+    api.offerings.mockResolvedValue({ data: { items: [] } })
+    await wrapper.setProps({ courseId: '2', offeringId: '' }); await flushPromises()
+    resolveAccess({ data: { url: '/api/v1/media/course-materials/4?sig=test', previewable: true } })
+    await flushPromises()
     expect(wrapper.find('iframe').exists()).toBe(false)
   })
   it('opens official URL in browser with noopener without fetching access URL', async () => {

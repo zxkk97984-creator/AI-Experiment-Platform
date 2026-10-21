@@ -11,6 +11,7 @@ from app.models import (
     CodeGrade,
     Course,
     JudgeQuestion,
+    JudgeGradingVersion,
     QuestionRubric,
     Submission,
     User,
@@ -400,6 +401,11 @@ def publish_assignment(
         course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
     )
 
+    if assignment.status != "published" and assignment.published_at is None:
+        from app.services.grading_version_service import require_task_grading_versions_for_publish
+
+        require_task_grading_versions_for_publish(db, question_kind="assignment", questions=all_questions)
+
     # AI 评分门禁：非 legacy 题目需要锁定 Rubric
     questions = [q for q in all_questions if q.grading_mode != "legacy"]
 
@@ -465,6 +471,7 @@ def delete_assignment(
     if submission_ids:
         db.execute(delete(CodeGrade).where(CodeGrade.submission_id.in_(submission_ids)))
     if question_ids:
+        db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.judge_question_id.in_(question_ids)))
         db.execute(delete(QuestionRubric).where(QuestionRubric.judge_question_id.in_(question_ids)))
         db.execute(delete(Submission).where(Submission.question_id.in_(question_ids)))
         db.execute(delete(JudgeQuestion).where(JudgeQuestion.id.in_(question_ids)))
@@ -595,6 +602,7 @@ def delete_question(
     question = db.get(JudgeQuestion, question_id)
     if not question or question.assignment_id != assignment_id:
         raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在或不属于该作业")
+    db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.judge_question_id == question_id))
     db.execute(
         delete(QuestionRubric).where(QuestionRubric.judge_question_id == question_id)
     )

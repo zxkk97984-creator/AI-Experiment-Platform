@@ -4,10 +4,10 @@ import { mount } from '@vue/test-utils'
 import StudentCourseTabs from '../StudentCourseTabs.vue'
 
 describe('StudentCourseTabs', () => {
-  it('渲染全部七个标签', () => {
+  it('渲染全部八个标签', () => {
     const wrapper = mount(StudentCourseTabs, { props: { active: 'overview' } })
     const labels = wrapper.findAll('.course-tab').map((t) => t.text())
-    expect(labels).toEqual(['概览', '章节内容', '作业', '实验', '考试', '公告', '成绩'])
+    expect(labels).toEqual(['概览', '章节内容', '作业', '实验', '考试', '公告', '课程资料', '课程成绩'])
   })
 
   it('默认概览激活且无 pill 背景', () => {

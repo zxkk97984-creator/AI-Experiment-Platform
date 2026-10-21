@@ -1,7 +1,7 @@
 <script setup>
 // 学生作答反馈页：按提交 id 展示排队/判题状态、测试结果、AI 四维反馈与异议入口。
 // 六态：加载 / 空数据（提交不存在）/ 失败 / 排队 / 额度耗尽 / 权限不足。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
@@ -12,17 +12,19 @@ import { usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
 import { isActiveStatus } from '../../components/practice/practiceHelpers.js'
 import { practiceAPI } from '../../api/practice.js'
 
+import { practiceReturnLocation } from '../../components/practice/practiceNavigation.js'
 const route = useRoute()
 const router = useRouter()
 const submission = ref(null)
-const missing = ref(false)
 let pollTimer = null
 let pollCount = 0
 const POLL_MS = 3000
 const MAX_POLLS = 200
 
-const { loading, error, forbidden, quotaExhausted, load } = usePracticeLoad(async () => {
+const { loading, error, notFound: missing, forbidden, quotaExhausted, load } = usePracticeLoad(async ({ isCurrent }) => {
   const res = await practiceAPI.getSubmission(route.params.id)
+  if (!isCurrent()) return res
+  stopPolling()
   submission.value = res.data
   if (isActiveStatus(res.data?.grading_status) && pollCount < MAX_POLLS) {
     pollCount += 1
@@ -47,26 +49,26 @@ function refresh() {
   load()
 }
 
-onMounted(async () => {
-  await load()
-  if (!submission.value && !forbidden.value && error.value) missing.value = true
-})
+watch(() => route.params.id, () => {
+  stopPolling(); pollCount = 0; submission.value = null
+  load()
+}, { immediate: true })
 
 onBeforeUnmount(stopPolling)
 </script>
 
 <template>
-  <AppLayout content-mode="detail">
+  <AppLayout content-mode="reading">
     <section class="practice-submission">
       <nav class="crumb-row" aria-label="面包屑">
-        <button type="button" class="btn btn-ghost btn-sm" @click="router.push('/student/practice/mine')">
-          <AppIcon name="back" :size="14" />我的练习
+        <button type="button" class="btn btn-ghost btn-sm" @click="router.push(practiceReturnLocation(route.query, 'records'))">
+          <AppIcon name="back" :size="14" />返回练习列表
         </button>
         <button
           v-if="problemId"
           type="button"
           class="btn btn-secondary btn-sm"
-          @click="router.push(`/student/practice/problems/${problemId}`)"
+          @click="router.push({ path: `/student/practice/problems/${problemId}`, query: { ...route.query, from: route.query.from || 'records' } })"
         >
           再做一次
         </button>
@@ -85,10 +87,10 @@ onBeforeUnmount(stopPolling)
         :error="Boolean(error) && !forbidden && !missing"
         :empty="missing"
         empty-title="提交记录不存在"
-        empty-body="该提交可能已被删除，返回「我的练习」查看其它记录。"
+        empty-body="该提交可能已被删除，返回「练习记录」查看其它记录。"
         @retry="refresh"
       >
-        <PracticeSubmissionFeedback v-if="submission" :submission="submission" @changed="refresh" />
+        <PracticeSubmissionFeedback v-if="submission" heading-tag="h1" :submission="submission" @changed="refresh" />
       </DashboardAsyncState>
     </section>
   </AppLayout>

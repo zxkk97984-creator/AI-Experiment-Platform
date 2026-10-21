@@ -4,6 +4,7 @@
 
 defineProps({
   active: { type: String, default: 'overview' },
+  gradeOnly: Boolean,
 })
 
 defineEmits(['change'])
@@ -15,14 +16,15 @@ const TABS = [
   { key: 'experiments', label: '实验' },
   { key: 'exams', label: '考试' },
   { key: 'announcements', label: '公告' },
-  { key: 'grades', label: '成绩' },
+  { key: 'materials', label: '课程资料' },
+  { key: 'grades', label: '课程成绩' },
 ]
 </script>
 
 <template>
   <nav class="tabs course-tabs" role="tablist" aria-label="课程栏目">
     <button
-      v-for="t in TABS"
+      v-for="t in gradeOnly ? TABS.filter(item => item.key === 'grades') : TABS"
       :key="t.key"
       type="button"
       class="tab course-tab"
@@ -46,4 +48,8 @@ const TABS = [
   overflow-x: auto;
 }
 .course-tab { flex-shrink: 0; }
+.course-tab.active::after { bottom: 0; }
+@media (max-width: 640px) {
+  .course-tabs { height: auto; flex-wrap: wrap; }
+}
 </style>

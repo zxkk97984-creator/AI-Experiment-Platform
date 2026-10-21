@@ -84,8 +84,9 @@ def run_demo_seed(
     # 2. 课程 / 章节 / 课时 / 进度
     from . import courses as courses_mod
     courses = courses_mod.create_courses(db, clock, user_map, academics["term"], env_by_slug)
-    users_mod.link_courses_to_classes(db, courses, academics["classes"])
-    courses_mod.create_course_whitelists(db, user_map, courses)
+    offerings = users_mod.link_courses_to_classes(db, courses, academics["classes"])
+    from .constants import WHITELIST_COURSE_TITLE
+    offerings[WHITELIST_COURSE_TITLE] = courses_mod.create_course_whitelists(db, user_map, courses)
     courses_mod.create_lesson_progress(db, clock, user_map, courses)
 
     # 3. 实验模板 / 模块 / 记录 / 提交
@@ -98,7 +99,7 @@ def run_demo_seed(
     from .judge_real import real_judge_available
     ai_questions: list = []
     assignments_map, questions_by_key = assignments_mod.create_assignments_and_questions(
-        db, clock, user_map, courses, env_by_slug, ai_questions,
+        db, clock, user_map, courses, env_by_slug, ai_questions, offerings,
     )
     use_real = False
     if not force_fixture:
@@ -119,7 +120,7 @@ def run_demo_seed(
 
     # 6. 考试（考试 + 题目 + 提交 + 答案 + 成绩）
     from . import exams as exams_mod
-    exams = exams_mod.create_exams(db, clock, user_map, courses)
+    exams = exams_mod.create_exams(db, clock, user_map, courses, offerings)
     exams_mod.create_exam_submissions(db, clock, user_map, exams)
     cg_count += ai_mod.create_exam_ai_grades(db, clock, user_map, exams)
     exam_grade_count = exams_mod.sync_exam_grades(db, exams)

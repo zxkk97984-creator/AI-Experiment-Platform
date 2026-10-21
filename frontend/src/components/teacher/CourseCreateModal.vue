@@ -1,13 +1,10 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
 import CourseFormModal from './CourseFormModal.vue'
 import CourseWhitelistManager from './CourseWhitelistManager.vue'
-import TeachingClassMultiSelect from './TeachingClassMultiSelect.vue'
 import { coursesAPI } from '../../api/courses.js'
-import { academicsAPI } from '../../api/academics.js'
 import { useAppStore } from '../../stores/app.js'
-import { useAuthStore } from '../../stores/auth.js'
 
 const props = defineProps({
   terms: { type: Array, default: () => [] },
@@ -15,7 +12,6 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'created'])
 const app = useAppStore()
-const auth = useAuthStore()
 
 const titleInput = ref(null)
 const form = reactive({
@@ -23,15 +19,11 @@ const form = reactive({
   code: '',
   description: '',
   academic_term_id: null,
-  teaching_class_ids: [],
   start_time: '',
   visibility: 'class',
   default_score: 100,
   whitelist_students: [],
 })
-const availableClasses = ref([])
-const classesLoading = ref(false)
-const classesError = ref('')
 const titleError = ref('')
 const createError = ref('')
 const coverError = ref('')
@@ -43,9 +35,6 @@ const createdCourseId = ref(null)
 const createdCourse = ref(null)
 const coverUploadController = ref(null)
 const syncedWhitelistStudentIds = new Set()
-let classesRequestId = 0
-const classPageSize = 50
-
 const MAX_COVER_BYTES = 5 * 1024 * 1024
 const ALLOWED_COVER_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.gif']
 const ALLOWED_COVER_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
@@ -77,15 +66,11 @@ function resetForm() {
   form.code = ''
   form.description = ''
   form.academic_term_id = null
-  form.teaching_class_ids = []
   form.start_time = ''
   form.visibility = 'class'
   form.default_score = 100
   form.whitelist_students = []
   syncedWhitelistStudentIds.clear()
-  availableClasses.value = []
-  classesLoading.value = false
-  classesError.value = ''
   titleError.value = ''
   createError.value = ''
   coverError.value = ''
@@ -144,39 +129,7 @@ function courseErrorMessage(error, fallback) {
   return detail?.message || fallback
 }
 
-async function loadClasses(termId) {
-  const requestId = ++classesRequestId
-  availableClasses.value = []
-  form.teaching_class_ids = []
-  classesError.value = ''
-  if (!termId) return
 
-  classesLoading.value = true
-  try {
-    const rows = []
-    let page = 1
-    while (true) {
-      if (requestId !== classesRequestId) return
-      const res = await academicsAPI.listClasses({
-        academic_term_id: Number(termId),
-        page,
-        page_size: classPageSize,
-      })
-      const items = res.data.items || []
-      rows.push(...items)
-      const total = res.data.total
-      if (total == null || page >= Math.max(1, Math.ceil(Number(total) / classPageSize))) break
-      page += 1
-    }
-    if (requestId === classesRequestId) availableClasses.value = rows
-  } catch {
-    if (requestId === classesRequestId) classesError.value = '教学班加载失败，可稍后到课程设置中选择'
-  } finally {
-    if (requestId === classesRequestId) classesLoading.value = false
-  }
-}
-
-watch(() => form.academic_term_id, loadClasses)
 
 function buildPayload() {
   return {
@@ -184,7 +137,6 @@ function buildPayload() {
     code: form.code.trim() || null,
     description: form.description.trim() || null,
     academic_term_id: form.academic_term_id || null,
-    teaching_class_ids: auth.isAdmin ? form.teaching_class_ids.map((id) => Number(id)) : [],
     start_time: form.start_time ? form.start_time.slice(0, 16) : null,
     visibility: form.visibility,
     default_score: Number(form.default_score || 100),
@@ -342,22 +294,10 @@ onBeforeUnmount(() => {
               <input v-model="form.start_time" type="datetime-local" :disabled="isBusy" />
             </label>
 
-            <label class="course-create-field course-create-field-full">
-              <span>教学班 <small>{{ auth.isAdmin ? "可多选，可稍后安排授课" : "由管理员在授课安排中分配" }}</small></span>
-              <TeachingClassMultiSelect
-                v-model="form.teaching_class_ids"
-                :options="availableClasses"
-                :disabled="!auth.isAdmin || isBusy || !form.academic_term_id || classesLoading"
-                :loading="classesLoading"
-                placeholder="请先选择所属学期"
-                empty-text="该学期暂无教学班"
-                loading-text="正在加载教学班…"
-                test-id="course-create-teaching-classes"
-              />
-              <small v-if="classesLoading" class="course-create-hint">正在加载教学班…</small>
-              <small v-else-if="classesError" class="course-create-error">{{ classesError }}</small>
-              <small v-else class="course-create-hint">点击下拉栏后可搜索并勾选多个教学班</small>
-            </label>
+            <div class="course-create-field course-create-field-full">
+              <span>课程教学班</span>
+              <p class="course-create-hint">课程内容不再绑定学期教学班。创建课程后，由管理员在「授课安排」中建立独立教学班并安排学生名单。</p>
+            </div>
 
             <label class="course-create-field">
               <span>课程可见范围</span>

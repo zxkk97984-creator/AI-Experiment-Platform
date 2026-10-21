@@ -1,6 +1,3 @@
-import csv
-import io
-
 from fastapi import APIRouter, Depends, File, UploadFile, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -12,7 +9,7 @@ from app.errors import api_error
 from app.services.course_access_service import student_visible_course_predicate
 from app.models import (
     AcademicTerm, Chapter, Course, CourseEnrollment, CourseTeachingClass,
-    CourseWhitelistStudent, Lesson, NotebookTemplate, TeachingClass,
+    CourseWhitelistStudent, Lesson, NotebookTemplate,
     TeachingClassStudent, User,
 )
 from app.schemas import (
@@ -25,7 +22,6 @@ from app.schemas import (
     CourseRead,
     CourseStudentCreate,
     CourseStudentImportResult,
-    CourseStudentImportRow,
     CourseStudentRead,
     CourseUpdate,
     CourseWhitelistCreate,
@@ -38,11 +34,11 @@ from app.schemas import (
     PaginatedResponse,
     TeachingClassSummary,
 )
-from app.services.roster_service import sync_course_class_enrollments
+from app.services.offering_service import course_offering_summaries
 from app.services.storage_object_binding_service import retire_bound_object
 from app.storage import StorageArea, StorageService
 
-from app.models.teaching import CourseOffering
+from app.models.teaching import CourseOffering, OfferingEnrollment
 
 router = APIRouter(tags=["courses"])
 
@@ -69,45 +65,6 @@ def ensure_course_manager(course: Course, user: User):
     raise api_error(403, "FORBIDDEN", "没有权限管理该课程")
 
 
-def is_student_enrolled(course_id: int, student_id: int, db: Session) -> bool:
-    """学生是否已选课且 enrollment 状态为 enrolled"""
-    return bool(
-        db.scalar(
-            select(CourseEnrollment).where(
-                CourseEnrollment.course_id == course_id,
-                CourseEnrollment.student_id == student_id,
-                CourseEnrollment.status == "enrolled",
-            )
-        )
-    )
-
-
-def is_student_manually_enrolled(course_id: int, student_id: int, db: Session) -> bool:
-    """学生是否由教师手动加入课程且当前仍为有效选课状态。"""
-    return bool(
-        db.scalar(
-            select(CourseEnrollment.id).where(
-                CourseEnrollment.course_id == course_id,
-                CourseEnrollment.student_id == student_id,
-                CourseEnrollment.status == "enrolled",
-                CourseEnrollment.origin == "manual",
-            )
-        )
-    )
-
-
-def has_enrollment_record(course_id: int, student_id: int, db: Session) -> bool:
-    """是否存在任意状态的 enrollment 记录（含 dropped）"""
-    return bool(
-        db.scalar(
-            select(CourseEnrollment.id).where(
-                CourseEnrollment.course_id == course_id,
-                CourseEnrollment.student_id == student_id,
-            )
-        )
-    )
-
-
 def is_student_whitelisted(course_id: int, student_id: int, db: Session) -> bool:
     """学生是否在课程白名单中"""
     return bool(
@@ -115,24 +72,6 @@ def is_student_whitelisted(course_id: int, student_id: int, db: Session) -> bool
             select(CourseWhitelistStudent.id).where(
                 CourseWhitelistStudent.course_id == course_id,
                 CourseWhitelistStudent.student_id == student_id,
-            )
-        )
-    )
-
-
-def is_student_in_course_class(course_id: int, student_id: int, db: Session) -> bool:
-    """学生是否属于课程绑定的任一有效教学班"""
-    return bool(
-        db.scalar(
-            select(TeachingClassStudent.id)
-            .join(
-                CourseTeachingClass,
-                CourseTeachingClass.teaching_class_id == TeachingClassStudent.teaching_class_id,
-            )
-            .where(
-                CourseTeachingClass.course_id == course_id,
-                TeachingClassStudent.student_id == student_id,
-                TeachingClassStudent.status == "active",
             )
         )
     )
@@ -161,13 +100,15 @@ def _class_summaries(course: Course, class_counts: dict[int, int] | None = None)
 
 def serialize_course(course: Course, is_enrolled: bool = False, can_enroll: bool = False,
                      enrollment_origin: str | None = None, counts: dict | None = None,
-                     class_counts: dict[int, int] | None = None) -> CourseRead:
+                     class_counts: dict[int, int] | None = None,
+                     course_offerings: list[dict] | None = None) -> CourseRead:
     """构造带学生选课状态的 CourseRead 响应"""
     data = CourseRead.model_validate(course).model_dump()
     data["is_enrolled"] = is_enrolled
     data["can_enroll"] = can_enroll
     data["enrollment_origin"] = enrollment_origin
     data["teaching_classes"] = _class_summaries(course, class_counts)
+    data["course_offerings"] = course_offerings or []
     if counts:
         data.update(counts)
     return CourseRead.model_validate(data)
@@ -213,13 +154,17 @@ def list_courses(
     order = Course.title.asc() if sort_by == "title" else Course.updated_at.desc()
     courses = db.scalars(query.order_by(order, Course.id).offset((page - 1) * page_size).limit(page_size)).all()
     course_ids = [course.id for course in courses]
+    offering_map = course_offering_summaries(db, course_ids, current_user)
     chapter_counts, lesson_counts, student_counts = {}, {}, {}
     if course_ids:
         chapter_counts = dict(db.execute(select(Chapter.course_id, func.count(Chapter.id)).where(Chapter.course_id.in_(course_ids)).group_by(Chapter.course_id)).all())
         lesson_counts = dict(db.execute(select(Chapter.course_id, func.count(Lesson.id)).join(Lesson, Lesson.chapter_id == Chapter.id).where(Chapter.course_id.in_(course_ids)).group_by(Chapter.course_id)).all())
-        student_counts = dict(db.execute(select(CourseEnrollment.course_id, func.count(func.distinct(CourseEnrollment.student_id))).where(
-            CourseEnrollment.course_id.in_(course_ids), CourseEnrollment.status == "enrolled"
-        ).group_by(CourseEnrollment.course_id)).all())
+        student_counts = dict(db.execute(
+            select(CourseOffering.course_id, func.count(func.distinct(OfferingEnrollment.student_id)))
+            .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
+            .where(CourseOffering.course_id.in_(course_ids), CourseOffering.status == "active",
+                   OfferingEnrollment.status == "active")
+            .group_by(CourseOffering.course_id)).all())
     class_ids = [link.teaching_class_id for course in courses for link in course.teaching_class_links]
     class_counts = dict(db.execute(select(TeachingClassStudent.teaching_class_id, func.count(func.distinct(TeachingClassStudent.student_id))).where(
         TeachingClassStudent.teaching_class_id.in_(class_ids), TeachingClassStudent.status == "active"
@@ -229,7 +174,7 @@ def list_courses(
             "chapter_count": chapter_counts.get(course.id, 0),
             "lesson_count": lesson_counts.get(course.id, 0),
             "student_count": student_counts.get(course.id, 0),
-        }, class_counts)
+        }, class_counts, offering_map.get(course.id, []))
         for course, is_enrolled, can_enroll, origin in _course_student_flags(courses, current_user, db)
     ]
     status_rows = db.execute(select(Course.status, func.count(Course.id)).where(*access_filters).group_by(Course.status)).all()
@@ -241,59 +186,22 @@ def list_courses(
 
 
 def _course_student_flags(courses, current_user: User, db: Session):
-    """批量计算本页课程的 is_enrolled / can_enroll（学生视角）"""
+    """Return navigation state; authorization remains with OfferingEnrollment."""
     if current_user.role != "student" or not courses:
         return [(course, False, False, None) for course in courses]
-    enrollment_rows = db.scalars(
-            select(CourseEnrollment).where(
-                CourseEnrollment.student_id == current_user.id,
-                CourseEnrollment.course_id.in_([c.id for c in courses]),
-            )
-        ).all()
-    enrollments = {row.course_id: row for row in enrollment_rows}
-    flags = []
-    for course in courses:
-        enrollment = enrollments.get(course.id)
-        is_enrolled = enrollment is not None and enrollment.status == "enrolled"
-        if enrollment and enrollment.origin == "manual" and enrollment.status == "dropped":
-            can_enroll = False
-        elif is_enrolled:
-            can_enroll = False
-        elif course.visibility in ("class", "public"):
-            can_enroll = True
-        elif course.visibility == "whitelist":
-            # 能出现在学生结果中的 whitelist 课程即白名单成员
-            can_enroll = True
-        else:
-            can_enroll = False
-        flags.append((course, is_enrolled, can_enroll, enrollment.origin if enrollment else None))
-    return flags
+    active = set(db.scalars(select(CourseOffering.course_id).join(OfferingEnrollment).where(
+        OfferingEnrollment.student_id == current_user.id,
+        OfferingEnrollment.status == 'active',
+        CourseOffering.status == 'active',
+        CourseOffering.course_id.in_([course.id for course in courses]))))
+    return [(course, course.id in active, False, 'offering' if course.id in active else None)
+            for course in courses]
 
 
 def _set_course_classes(db: Session, course: Course, class_ids: list[int]) -> None:
-    class_ids = list(dict.fromkeys(class_ids))
-    if class_ids and course.academic_term_id is None:
-        raise api_error(422, "COURSE_TERM_REQUIRED", "绑定教学班前必须选择课程学期")
-    classes = db.scalars(select(TeachingClass).where(TeachingClass.id.in_(class_ids))).all() if class_ids else []
-    if len(classes) != len(class_ids):
-        raise api_error(422, "INVALID_TEACHING_CLASSES", "包含不存在的教学班")
-    if any(row.academic_term_id != course.academic_term_id for row in classes):
-        raise api_error(422, "TEACHING_CLASS_TERM_MISMATCH", "教学班必须与课程属于同一学期")
     existing_ids = {link.teaching_class_id for link in course.teaching_class_links}
-    if any(row.status != "active" and row.id not in existing_ids for row in classes):
-        raise api_error(409, "TEACHING_CLASS_ARCHIVED", "已归档教学班不能新增绑定")
-    removed = existing_ids - set(class_ids)
-    if removed and db.scalar(select(TeachingClass.id).where(TeachingClass.id.in_(removed), TeachingClass.status == 'archived').limit(1)):
-        raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '已归档教学班关系已冻结')
-    if existing_ids == set(class_ids):
-        return
-    for link in list(course.teaching_class_links):
-        db.delete(link)
-    db.flush()
-    for class_id in class_ids:
-        db.add(CourseTeachingClass(course_id=course.id, teaching_class_id=class_id))
-    db.flush()
-    sync_course_class_enrollments(db, course)
+    if existing_ids != set(class_ids):
+        raise api_error(409, 'LEGACY_CLASS_READ_ONLY', '课程不再绑定旧学期班级，请在授课安排中维护独立教学名单')
 
 
 def _ensure_course_term_writable(course: Course) -> None:
@@ -381,29 +289,22 @@ def get_course(course_id: int, db: Session = Depends(get_db), current_user: User
     course = require_course(course_id, db)
     if not can_view_course(course, current_user, db):
         raise api_error(403, "FORBIDDEN", "没有权限查看该课程")
-    is_enrolled = False
+    offerings = course_offering_summaries(
+        db, [course.id], current_user, student_current_only=False).get(course.id, [])
+    is_enrolled = current_user.role == 'student' and bool(offerings)
     can_enroll = False
-    if current_user.role == "student":
-        is_enrolled = is_student_enrolled(course.id, current_user.id, db)
-        can_enroll = not is_enrolled and (
-            course.visibility in ("public", "whitelist")
-            or (course.visibility == "class" and is_student_in_course_class(course.id, current_user.id, db))
-        )
-    denied = db.scalar(select(CourseEnrollment.id).where(CourseEnrollment.course_id == course.id,
-                       CourseEnrollment.student_id == current_user.id, CourseEnrollment.origin == 'manual',
-                       CourseEnrollment.status == 'dropped'))
-    if denied:
-        can_enroll = False
-    origin = None
-    if current_user.role == "student" and is_enrolled:
-        enrollment = db.scalar(select(CourseEnrollment).where(CourseEnrollment.course_id == course.id, CourseEnrollment.student_id == current_user.id))
-        origin = enrollment.origin if enrollment else None
+    origin = 'offering' if is_enrolled else None
     counts = {
         "chapter_count": db.scalar(select(func.count()).select_from(Chapter).where(Chapter.course_id == course.id)) or 0,
         "lesson_count": db.scalar(select(func.count()).select_from(Lesson).join(Chapter).where(Chapter.course_id == course.id)) or 0,
-        "student_count": db.scalar(select(func.count(func.distinct(CourseEnrollment.student_id))).where(CourseEnrollment.course_id == course.id, CourseEnrollment.status == "enrolled")) or 0,
+        "student_count": db.scalar(
+            select(func.count(func.distinct(OfferingEnrollment.student_id)))
+            .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
+            .where(CourseOffering.course_id == course.id, CourseOffering.status == "active",
+                   OfferingEnrollment.status == "active")) or 0,
     }
-    return serialize_course(course, is_enrolled, can_enroll, origin, counts)
+    return serialize_course(course, is_enrolled, can_enroll, origin, counts,
+                            course_offerings=offerings)
 
 
 @router.patch("/courses/{course_id}", response_model=CourseRead)
@@ -485,38 +386,14 @@ def enroll_course(
     if course.status != "published":
         raise api_error(400, "COURSE_NOT_PUBLISHED", "课程尚未发布")
     from app.services.offering_service import student_offering_ids
+    from app.services.roster_service import sync_course_enrollment_projection
     if not student_offering_ids(db, current_user.id, course_id):
         raise api_error(403, "OFFERING_REQUIRED", "课程名单由管理员授课安排授权，请联系管理员")
-    enrollment = db.scalar(
-        select(CourseEnrollment).where(
-            CourseEnrollment.course_id == course_id,
-            CourseEnrollment.student_id == current_user.id,
-        )
-    )
-    if enrollment and enrollment.origin == 'manual' and enrollment.status == 'dropped':
-        raise api_error(403, 'COURSE_NOT_VISIBLE', '已被移出课程，请联系教师')
-    if enrollment and enrollment.status == 'enrolled':
-        return enrollment
-    if course.visibility == "public":
-        pass  # 所有学生可选
-    elif course.visibility == "class":
-        if not is_student_in_course_class(course.id, current_user.id, db):
-            raise api_error(403, "COURSE_NOT_VISIBLE", "只有课程教学班学生可以选修该课程")
-    elif course.visibility == "whitelist":
-        if not is_student_whitelisted(course.id, current_user.id, db):
-            raise api_error(403, "COURSE_NOT_VISIBLE", "没有权限选修该课程")
-    elif course.visibility == "private":
-        # A historical dropped row never authorizes re-entry into a private course.
-        raise api_error(403, "COURSE_NOT_VISIBLE", "请联系教师重新授权该课程")
-    else:
-        raise api_error(403, "COURSE_NOT_VISIBLE", "没有权限选修该课程")
-    if enrollment:
-        enrollment.status = "enrolled"
-        enrollment.origin = "self"
-    else:
-        enrollment = CourseEnrollment(course_id=course_id, student_id=current_user.id, status="enrolled", origin="self")
-        db.add(enrollment)
+    # Compatibility projection only. OfferingEnrollment remains the sole authority.
+    sync_course_enrollment_projection(db, course_id)
     db.commit()
+    enrollment = db.scalar(select(CourseEnrollment).where(
+        CourseEnrollment.course_id == course_id, CourseEnrollment.student_id == current_user.id))
     db.refresh(enrollment)
     return enrollment
 
@@ -537,9 +414,10 @@ def drop_course(
             CourseEnrollment.student_id == current_user.id,
         )
     )
+    from app.services.offering_service import student_offering_ids
+    if student_offering_ids(db, current_user.id, course_id):
+        raise api_error(409, "OFFERING_ROSTER_REQUIRED", "课程教学班成员由管理员名单管理，不能自行退选")
     if enrollment:
-        if enrollment.origin in {"class", "manual"} or is_student_in_course_class(course_id, current_user.id, db):
-            raise api_error(409, "CLASS_ENROLLMENT_REQUIRED", "班级统一加入的课程不能自行退选")
         enrollment.status = "dropped"
         db.commit()
     return None
@@ -549,61 +427,41 @@ def drop_course(
 def list_course_students(course_id: int,
                          pagination: PaginationParams = Depends(pagination),
                          db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Compatibility read view built from offering membership, never course projection."""
     page, page_size = pagination.page, pagination.page_size
-    from app.services.offering_service import teacher_offering_ids, scoped_student_ids
-    course = require_course(course_id, db)
-    if current_user.role != "admin" and not teacher_offering_ids(db, current_user.id, course_id):
-        raise api_error(403, "FORBIDDEN", "没有权限查看该课程班级名单")
-    filters = (CourseEnrollment.course_id == course_id, CourseEnrollment.status == "enrolled", User.id.in_(scoped_student_ids(db, current_user)))
-    total = db.scalar(select(func.count()).select_from(User)
-        .join(CourseEnrollment, CourseEnrollment.student_id == User.id).where(*filters)) or 0
-    rows = db.execute(select(User, CourseEnrollment.origin).join(CourseEnrollment, CourseEnrollment.student_id == User.id)
-        .where(*filters).order_by(User.student_no, User.id).offset((page - 1) * page_size).limit(page_size)).all()
-    items = []
-    class_links = course.teaching_class_links
-    for student, origin in rows:
-        memberships = {m.teaching_class_id for m in student.teaching_class_memberships if m.status == "active"}
-        classes = [TeachingClassSummary.model_validate(link.teaching_class) for link in class_links if link.teaching_class_id in memberships]
-        items.append(CourseStudentRead(id=student.id, username=student.username, student_no=student.student_no,
-            real_name=student.real_name, status=student.status, enrollment_origin=origin, teaching_classes=classes))
+    from app.services.offering_service import teacher_offering_ids
+    require_course(course_id, db)
+    if current_user.role not in ('admin', 'teacher'):
+        raise api_error(403, "FORBIDDEN", "没有权限查看课程教学班名单")
+    query = (select(User, OfferingEnrollment.origin, CourseOffering)
+             .join(OfferingEnrollment, OfferingEnrollment.student_id == User.id)
+             .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
+             .where(CourseOffering.course_id == course_id, OfferingEnrollment.status == 'active'))
+    if current_user.role == 'teacher':
+        ids = teacher_offering_ids(db, current_user.id, course_id)
+        if not ids:
+            raise api_error(403, "FORBIDDEN", "没有权限查看该课程教学班名单")
+        query = query.where(CourseOffering.id.in_(ids))
+    rows = db.execute(query.order_by(User.student_no, User.id, CourseOffering.id)).all()
+    students = {}
+    for student, origin, offering in rows:
+        item = students.setdefault(student.id, {
+            'id': student.id, 'username': student.username, 'student_no': student.student_no,
+            'real_name': student.real_name, 'status': student.status,
+            'enrollment_origin': origin or 'offering', 'teaching_classes': [],
+            'course_offerings': [],
+        })
+        item['course_offerings'].append({'id': offering.id, 'course_id': offering.course_id,
+            'name': offering.name or '课程教学班', 'code': offering.code, 'status': offering.status})
+    ordered = sorted(students.values(), key=lambda row: (row['student_no'] or '', row['id']))
+    total = len(ordered)
+    items = ordered[(page - 1) * page_size:page * page_size]
     return PaginatedResponse(items=items, page=page, page_size=page_size, total=total)
 
 
-def _parse_student_csv(content: bytes) -> tuple[list[dict], str | None]:
-    """解析 UTF-8（含 BOM）或 GB18030 CSV；返回行列表或错误信息。"""
-    for encoding in ("utf-8-sig", "gb18030"):
-        try:
-            text = content.decode(encoding)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        return [], "仅支持 UTF-8 或 GB18030 编码的 CSV 文件"
-
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        return [], "CSV 缺少表头"
-    normalized = {name.strip().lower(): name for name in reader.fieldnames}
-    rows = []
-    for row in reader:
-        cleaned = {key.strip(): value.strip() for key, value in row.items() if key}
-        if not any(cleaned.values()):
-            continue
-        rows.append(cleaned)
-    return rows, None
-
-
-def _student_identifier(row: dict, normalized: dict) -> tuple[str | None, str | None, str | None]:
-    def pick(*keys):
-        for key in keys:
-            for alias in key:
-                if alias in normalized and row.get(normalized[alias]):
-                    return row[normalized[alias]]
-        return None
-    student_no = pick(("学号", "student_no", "studentno", "student number"))
-    username = pick(("账号", "用户名", "username", "user"))
-    real_name = pick(("姓名", "name", "real_name"))
-    return student_no, username, real_name
+def _course_roster_moved():
+    return api_error(409, 'COURSE_ROSTER_MOVED',
+                     '课程名单已改为按课程教学班管理，请前往授课安排使用固定名单预览和确认')
 
 
 @router.post("/courses/{course_id}/students/import", response_model=CourseStudentImportResult)
@@ -613,117 +471,23 @@ async def import_course_students(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """CSV 导入课程名单：按学号优先、账号兜底匹配 active 学生；不存在的行跳过并报告。"""
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    course = require_course(course_id, db)
-    if current_user.role != "admin":
-        raise api_error(403, "ADMIN_ROSTER_REQUIRED", "名单变更由管理员办理")
-    ensure_course_manager(course, current_user)
-    _ensure_course_term_writable(course)
-
-    content = await file.read(2 * 1024 * 1024 + 1)
-    if len(content) > 2 * 1024 * 1024:
-        raise api_error(422, "CSV_TOO_LARGE", "CSV 文件不能超过 2 MiB")
-    rows, error = _parse_student_csv(content)
-    if error:
-        raise api_error(422, "CSV_INVALID", error)
-
-    result = CourseStudentImportResult()
-    seen_students: set[int] = set()
-    for index, raw in enumerate(rows, start=1):
-        student_no, username, real_name = _student_identifier(raw, {k.lower(): k for k in raw})
-        student_no = student_no or None
-        username = username or None
-        if not student_no and not username:
-            result.errors.append(CourseStudentImportRow(
-                row=index, student_no=student_no, username=username,
-                status="skipped", message="缺少学号或账号列",
-            ))
-            result.skipped += 1
-            continue
-        from app.services.roster_service import resolve_student_identity
-        student = resolve_student_identity(db, student_no, username, real_name)
-        if student is None:
-            result.errors.append(CourseStudentImportRow(
-                row=index, student_no=student_no, username=username,
-                status="skipped", message=f"学生不存在或不可用（{real_name or student_no or username}）",
-            ))
-            result.skipped += 1
-            continue
-        if student.id in seen_students:
-            result.skipped += 1
-            continue
-        seen_students.add(student.id)
-        enrollment = db.scalar(
-            select(CourseEnrollment).where(
-                CourseEnrollment.course_id == course.id,
-                CourseEnrollment.student_id == student.id,
-            )
-        )
-        if enrollment is None:
-            db.add(CourseEnrollment(
-                course_id=course.id, student_id=student.id,
-                status="enrolled", origin="manual",
-            ))
-            result.created += 1
-        elif enrollment.status == "enrolled":
-            result.skipped += 1
-        elif enrollment.origin == "manual":
-            result.skipped += 1
-            result.errors.append(CourseStudentImportRow(
-                row=index, student_no=student_no, username=username,
-                status="skipped", message="学生已被人工移出，请通过单独添加操作重新授权",
-            ))
-        else:
-            enrollment.status = "enrolled"
-            enrollment.origin = "manual"
-            result.updated += 1
-    from app.services.account_service import audit
-    audit(db, current_user.id, 'course.csv_import', 'course', course.id,
-          changes={'created': result.created, 'updated': result.updated, 'skipped': result.skipped})
-    db.commit()
-    return result
+    """Retired course-level write endpoint; retained to return a clear migration error."""
+    require_course(course_id, db)
+    raise _course_roster_moved()
 
 
 @router.post("/courses/{course_id}/students", response_model=CourseStudentRead, status_code=status.HTTP_201_CREATED)
-def add_course_student(course_id: int, payload: CourseStudentCreate, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    if current_user.role != "admin":
-        raise api_error(403, "ADMIN_ROSTER_REQUIRED", "名单变更由管理员办理")
-    course = require_course(course_id, db); ensure_course_manager(course, current_user)
-    _ensure_course_term_writable(course)
-    student = db.get(User, payload.student_id)
-    if not student or student.role != "student" or student.status != "active":
-        raise api_error(422, "INVALID_STUDENT", "学生不存在或状态不可用")
-    enrollment = db.scalar(select(CourseEnrollment).where(CourseEnrollment.course_id == course_id, CourseEnrollment.student_id == student.id))
-    if enrollment:
-        enrollment.status = "enrolled"; enrollment.origin = "manual"
-    else:
-        db.add(CourseEnrollment(course_id=course_id, student_id=student.id, status="enrolled", origin="manual"))
-    db.commit()
-    return CourseStudentRead(id=student.id, username=student.username, student_no=student.student_no,
-        real_name=student.real_name, status=student.status, enrollment_origin="manual", teaching_classes=[])
+def add_course_student(course_id: int, payload: CourseStudentCreate,
+                       db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    require_course(course_id, db)
+    raise _course_roster_moved()
 
 
 @router.delete("/courses/{course_id}/students/{student_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_course_student(course_id: int, student_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    if current_user.role != "admin":
-        raise api_error(403, "ADMIN_ROSTER_REQUIRED", "名单变更由管理员办理")
-    course = require_course(course_id, db); ensure_course_manager(course, current_user)
-    _ensure_course_term_writable(course)
-    enrollment = db.scalar(select(CourseEnrollment).where(CourseEnrollment.course_id == course_id, CourseEnrollment.student_id == student_id))
-    if not enrollment:
-        raise api_error(404, "COURSE_STUDENT_NOT_FOUND", "学生不在课程名单中")
-    enrollment.status = "dropped"; enrollment.origin = "manual"
-    from app.models.teaching import OfferingEnrollment
-    for member in db.scalars(select(OfferingEnrollment).join(CourseOffering).where(CourseOffering.course_id == course_id, OfferingEnrollment.student_id == student_id)):
-        member.status, member.active_scope_key, member.origin = "removed", None, "manual"
-    db.commit()
-    return None
+def remove_course_student(course_id: int, student_id: int,
+                          db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    require_course(course_id, db)
+    raise _course_roster_moved()
 
 
 @router.get("/courses/{course_id}/chapters", response_model=PaginatedResponse)
@@ -1005,8 +769,7 @@ def _course_teacher_student_ids(db, course_id, current_user, *, write=False):
         OfferingEnrollment.status == "active")
     if write:
         query = query.join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
-        query = query.join(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
-        query = query.where(AcademicTerm.status != "closed", TeachingClass.status == "active")
+        query = query.where(AcademicTerm.status != "closed")
     return query
 
 

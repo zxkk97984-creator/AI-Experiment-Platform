@@ -21,6 +21,10 @@ const totalCount = computed(() => Number(props.deterministic?.total_count ?? gro
 const summary = computed(() => `${passedCount.value} / ${totalCount.value} 组测试通过`)
 const allPassed = computed(() => totalCount.value > 0 && passedCount.value === totalCount.value)
 
+function groupName(group, index) {
+  return group.name === '@binary' ? '基础测试' : group.name || `测试组 ${index + 1}`
+}
+
 function groupMeta(status) {
   return GROUP_STATUS[status] || GROUP_STATUS.skipped
 }
@@ -34,7 +38,7 @@ function groupMeta(status) {
     </header>
     <ul v-if="groups.length" class="group-list">
       <li v-for="(group, index) in groups" :key="group.name || index" class="group-row">
-        <span class="group-name" :title="group.name">{{ group.name || `测试组 ${index + 1}` }}</span>
+        <span class="group-name" :title="groupName(group, index)">{{ groupName(group, index) }}</span>
         <span class="group-count mono">{{ group.passed ?? 0 }} / {{ group.total ?? 0 }}</span>
         <UiStatusPill :tone="groupMeta(group.status).tone" :label="groupMeta(group.status).label" />
       </li>

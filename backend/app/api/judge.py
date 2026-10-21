@@ -30,6 +30,8 @@ from app.services.import_policy import classify_imports
 from app.services.time_utils import as_utc, utc_now
 from app.worker.judge_worker import _get_timeout, _run_docker_pytest, _status_from_pytest
 from app.services.student_ai_results import build_student_grading_breakdown
+from app.services.submission_status import has_manual_final
+from app.services.grading_mutation import lock_result_for_write
 from app.services.audience_service import require_student_assignment_access
 from app.services.offering_service import require_student_task_write
 
@@ -364,11 +366,12 @@ def student_projection(submission: Submission, db: Session | None = None, *,
         ai_grade is not None and ai_grade.mode == "active"
         and (ai_grade.status == "review_required" or ai_grade.needs_teacher_review)
     )
+    manual_final = has_manual_final(submission)
     if active_ai_pending:
         processing_terminal = False
     score_finalized = (
         processing_terminal and submission.score is not None
-        and not active_ai_pending and not active_ai_review
+        and not active_ai_pending and (manual_final or not active_ai_review)
     )
     if isinstance(manual, dict) and manual.get("score") is not None:
         grading_source = "manual"
@@ -434,10 +437,7 @@ def manual_score_submission(
         raise api_error(403, "FORBIDDEN", "仅教师和管理员可以人工评分")
     # Lock the result row before touching associated AI records. AI terminal writers
     # follow this same target-then-CodeGrade order, so stale AI work cannot win later.
-    submission = db.scalar(
-        select(Submission).where(Submission.id == submission_id)
-        .with_for_update().execution_options(populate_existing=True)
-    )
+    submission = lock_result_for_write(db, current_user, "submission", submission_id)
     if submission is None:
         raise api_error(404, "SUBMISSION_NOT_FOUND", "提交不存在")
     if not can_view_submission(submission, current_user, db):

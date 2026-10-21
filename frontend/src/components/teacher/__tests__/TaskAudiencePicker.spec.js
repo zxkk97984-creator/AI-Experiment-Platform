@@ -53,6 +53,17 @@ describe('TaskAudiencePicker class authority', () => {
     wrapper.unmount()
   })
 
+  it('独立课程教学班不再提供旧教学班范围，旧选择归一为全部在册学生', async () => {
+    offeringsAPI.list.mockResolvedValue({ data: { items: [{ id: 30, course_id: 1, teaching_class_id: null, class_name: '独立合班' }] } })
+    const wrapper = mountPicker({ offeringId: 30, audienceMode: 'selected_classes' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('指定历史教学班')
+    expect(wrapper.findComponent(TeachingClassMultiSelect).exists()).toBe(false)
+    expect(wrapper.emitted('update:audienceMode')).toEqual([['all_enrolled']])
+    expect(wrapper.text()).toContain('仅可选择本授课班在册学生')
+    wrapper.unmount()
+  })
+
   it('仅在本班搜索姓名和学号', async () => {
     const wrapper = mountPicker()
     await flushPromises()

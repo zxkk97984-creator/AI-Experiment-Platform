@@ -33,7 +33,7 @@ def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=Fals
     group('questions', questions, lambda row: row.assignment_id)
     submissions = read(Submission, Submission.question_id.in_([q.id for q in questions])
                        & Submission.student_id.in_(student_ids),
-                       'id question_id student_id grading_status score updated_at') if questions else []
+                       'id question_id student_id grading_status score updated_at result_revision result_details') if questions else []
     group('submissions', submissions, lambda row: (row.question_id, row.student_id))
     grades = read(CodeGrade, CodeGrade.submission_id.in_([s.id for s in submissions]),
                   'id submission_id mode status needs_teacher_review rubric_id') if submissions else []

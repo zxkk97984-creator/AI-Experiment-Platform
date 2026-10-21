@@ -34,10 +34,12 @@ def _setup_course(client, db_session_factory, course_status="published", assignm
     q = client.post(f'/api/v1/assignments/{aid}/questions', headers=auth_header(t_tok), json={
         'title': 'Q1', 'function_name': 'add', 'grading_mode': 'legacy',
         'public_cases': [{'args': [1, 2], 'expected': 3}],
-        'hidden_tests': 'HIDDEN_SENTINEL_XYZ\ndef test_hidden(): assert add(1,2)==3',
+        'hidden_tests': '# HIDDEN_SENTINEL_XYZ\ndef test_hidden(): assert add(1,2)==3',
     })
     grant_course_students(db_session_factory, cid, ['s_j'])
     if assignment_status == 'published':
+        from conftest import activate_legacy_assignment_versions
+        activate_legacy_assignment_versions(db_session_factory, aid)
         pub = client.post(f'/api/v1/assignments/{aid}/publish', headers=auth_header(t_tok))
         assert pub.status_code == 200, pub.text
     qid = q.json()['id']
@@ -91,9 +93,11 @@ def test_sample_run_permission_denied_all_cases(client, db_session_factory):
     })
     assert r.status_code == 200, r.text
     q = client.post(f'/api/v1/assignments/{aid}/questions', headers=auth_header(t_tok), json={
-        'title': 'Q', 'function_name': 'f', 'hidden_tests': 'def test(): pass', 'grading_mode': 'legacy',
+        'title': 'Q', 'function_name': 'f', 'hidden_tests': 'def test_f(): assert f() is None', 'grading_mode': 'legacy',
     })
     qid = q.json()['id']
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, aid)
     pub = client.post(f'/api/v1/assignments/{aid}/publish', headers=auth_header(t_tok))
     assert pub.status_code == 200, pub.text
 
@@ -115,7 +119,7 @@ def test_sample_run_permission_denied_all_cases(client, db_session_factory):
     client.post(f'/api/v1/courses/{c2id}/enroll', headers=auth_header(s_da))
     a2 = client.post('/api/v1/assignments', headers=auth_header(t_da), json={'course_id':c2id,'title':'A2','status':'draft'})
     q2 = client.post(f'/api/v1/assignments/{a2.json()["id"]}/questions', headers=auth_header(t_da), json={
-        'title':'Q2','function_name':'f','hidden_tests':'def test(): pass',
+        'title':'Q2','function_name':'f','hidden_tests':'def test_f(): assert f() is None',
     })
     grant_course_students(db_session_factory, c2id, ['s_da2'])
     r = client.post(f'/api/v1/judge/questions/{q2.json()["id"]}/sample-run',
@@ -131,7 +135,7 @@ def test_sample_run_permission_denied_all_cases(client, db_session_factory):
     c3id = c3.json()['id']
     a3id = create_assignment_db(db_session_factory, course_id=c3id, teacher_username='t_dc2', title='A3', status='draft')
     q3 = client.post(f'/api/v1/assignments/{a3id}/questions', headers=auth_header(t_dc), json={
-        'title':'Q3','function_name':'f','hidden_tests':'def test(): pass', 'grading_mode': 'legacy',
+        'title':'Q3','function_name':'f','hidden_tests':'def test_f(): assert f() is None', 'grading_mode': 'legacy',
     })
     with db_session_factory() as db:
         dc_student = db.query(models.User).filter(models.User.username == "s_dc2").first()
@@ -143,6 +147,8 @@ def test_sample_run_permission_denied_all_cases(client, db_session_factory):
         "whitelist_student_ids": [dc_student_id],
     })
     assert r.status_code == 200, r.text
+    from conftest import activate_legacy_assignment_versions
+    activate_legacy_assignment_versions(db_session_factory, a3id)
     pub3 = client.post(f'/api/v1/assignments/{a3id}/publish', headers=auth_header(t_dc))
     assert pub3.status_code == 200, pub3.text
     r = client.post(f'/api/v1/judge/questions/{q3.json()["id"]}/sample-run',

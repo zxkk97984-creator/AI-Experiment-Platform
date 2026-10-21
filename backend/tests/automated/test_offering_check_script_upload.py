@@ -3,7 +3,7 @@ from copy import deepcopy
 
 import pytest
 
-from app.models import AcademicTerm, Chapter, LabAssessment, LabRun, Lesson, TeachingClass, User
+from app.models import AcademicTerm, Chapter, LabAssessment, LabRun, Lesson, User
 from app.models.teaching import CourseOffering, OfferingExperiment
 from lab_test_support import headers, make_case
 
@@ -81,7 +81,7 @@ def test_class_upload_denies_other_class_shared_owner_and_students(client, test_
     assert upload(client, upload_case, test_settings, actor=getattr(upload_case, actor)).status_code == 403
 
 
-@pytest.mark.parametrize('withdrawal', ['offering', 'class', 'term', 'reassigned', 'disabled', 'unreleased', 'removed'])
+@pytest.mark.parametrize('withdrawal', ['offering', 'term', 'reassigned', 'disabled', 'unreleased', 'removed'])
 def test_class_upload_checks_current_assignment_readonly_account_and_binding(
         client, db_session_factory, test_settings, upload_case, withdrawal):
     case = upload_case
@@ -89,7 +89,6 @@ def test_class_upload_checks_current_assignment_readonly_account_and_binding(
         offering = db.get(CourseOffering, case.offering_id)
         delivery = db.query(OfferingExperiment).filter_by(offering_id=offering.id).one()
         if withdrawal == 'offering': offering.status = 'archived'
-        if withdrawal == 'class': db.get(TeachingClass, offering.teaching_class_id).status = 'archived'
         if withdrawal == 'term': db.get(AcademicTerm, offering.academic_term_id).status = 'closed'
         if withdrawal == 'reassigned': offering.teacher_id = case.teacher.id
         if withdrawal == 'disabled': db.get(User, case.other_teacher.id).status = 'disabled'

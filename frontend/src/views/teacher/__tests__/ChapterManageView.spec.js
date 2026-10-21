@@ -139,7 +139,7 @@ describe('课程管理页 ChapterManageView', () => {
       visibility: 'class',
       default_score: 100,
       academic_term_id: 1,
-      teaching_classes: [{ id: 10, name: 'Python 程序设计 1 班' }],
+      course_offerings: [{ id: 10, name: 'Python 程序设计 1 班', class_name: 'Python 程序设计 1 班', status: 'active' }],
     }
     coursesAPI.get.mockResolvedValue({ data: draftCourse })
     coursesAPI.getChapters.mockResolvedValue({ data: [] })

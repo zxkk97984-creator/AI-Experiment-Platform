@@ -23,6 +23,8 @@ test('进行中考试倒计时、题号布局、编程题自测和未完成确�
   await page.route('**/api/v1/exams/4/session', route => route.fulfill({
     json: {
       server_now: serverNow,
+      can_write: true,
+      takeover_required: false,
       expires_at: '2026-08-14T10:30:00Z',
       exam: { id: 4, title: '验收考试', duration_minutes: 30, max_score: 35, student_status: 'in_progress' },
       submission: { id: 19, status: 'started', expires_at: null, score: null, score_visible: false },

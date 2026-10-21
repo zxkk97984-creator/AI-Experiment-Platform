@@ -23,6 +23,7 @@ from app.services.account_service import audit, lock_policy
 from app.services.offering_service import require_offering
 from app.services.time_utils import utc_now
 from app.services.gradebook_sources import preload_sources
+from app.services.submission_status import has_manual_final
 
 HUNDRED = Decimal(100)
 
@@ -113,9 +114,7 @@ def lock_authority(db, offering_id, actor, *, write=True):
     if not offering: raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
     term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
                      .with_for_update().execution_options(populate_existing=True))
-    klass = db.scalar(select(TeachingClass).where(TeachingClass.id == offering.teaching_class_id)
-                      .with_for_update().execution_options(populate_existing=True))
-    if write and (not term or not klass):
+    if write and not term:
         raise api_error(409, 'OFFERING_READ_ONLY', '授课实例、班级或学期已归档，当前只读')
     # require_offering now reads the objects refreshed by current locking reads.
     # expire + a normal SELECT would still read an old REPEATABLE READ snapshot.
@@ -395,7 +394,8 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
             for row in rows:
                 grade_rows = fetch('code_grades', row.id, select(CodeGrade).where(CodeGrade.submission_id == row.id).order_by(CodeGrade.id))
                 grade = grade_rows[0] if grade_rows else None
-                if grade and grade.mode == 'active' and (grade.status != 'completed' or grade.needs_teacher_review):
+                if grade and grade.mode == 'active' and (grade.status in ('pending', 'queued', 'running')
+                        or (not has_manual_final(row) and (grade.status != 'completed' or grade.needs_teacher_review))):
                     return pending('作业AI评分尚未公开完成')
                 grades[row.id] = grade
                 valid.append(row)
@@ -407,7 +407,9 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
             evidence.append({'question_id': question.id, 'submission_id': chosen.id, 'score': str(chosen.score),
                              'max_score': str(maximum), 'updated_at': str(chosen.updated_at),
                              'code_grade_id': chosen_grade.id if chosen_grade else None,
-                             'rubric_id': chosen_grade.rubric_id if chosen_grade else None})
+                             'rubric_id': chosen_grade.rubric_id if chosen_grade else None,
+                             'result_revision': chosen.result_revision,
+                             'manual_review': (chosen.result_details or {}).get('manual_review')})
         return source_result(earned / full * HUNDRED, {'kind': 'assignment', 'id': target.id, 'selection': column.selection,
                              'task_updated_at': str(target.updated_at), 'questions': evidence})
     if column.source_kind == 'exam':
@@ -650,9 +652,9 @@ def read_book(db, offering_id, actor):
         if not latest: require_offering(db, offering_id, actor)
         return {'offering_id': offering_id, 'snapshot': snapshot_read(db, latest, actor) if latest else None}
     offering = require_offering(db, offering_id, actor)
-    term, klass = db.get(AcademicTerm, offering.academic_term_id), db.get(TeachingClass, offering.teaching_class_id)
+    term = db.get(AcademicTerm, offering.academic_term_id)
     return {'offering_id': offering_id, 'revision': book.revision if book else 0,
-            'read_only': offering.status != 'active' or not term or term.status == 'closed' or not klass or klass.status == 'archived',
+            'read_only': offering.status != 'active' or not term or term.status == 'closed',
             'config': config_read(db, book) if book else book_config_for(db, offering_id),
             'draft': calculate(db, book) if book else None,
             'snapshot': snapshot_read(db, latest, actor) if latest else None,

@@ -45,6 +45,10 @@ def _seed(client, db_sf, *, question=None, duration=60, start_delta=-10, end_del
         f"{API}/exams/{exam_id}/questions", headers=auth_header(teacher), json=question,
     )
     assert created_question.status_code == 201, created_question.text
+    if question["question_type"] == "code":
+        from conftest import activate_legacy_test_version
+        entry = "add" if "add(" in question["hidden_tests"] else "solve"
+        activate_legacy_test_version(db_sf, "exam", created_question.json()["id"], entry_function=entry)
     return {
         "teacher": teacher, "student": student, "exam_id": exam_id,
         "question_id": created_question.json()["id"], "course_id": course_id,
@@ -251,7 +255,7 @@ def test_review_session_exposes_code_reference_solution_after_answers_are_releas
         "correct_answer": {"test_file": "secret evaluator code"},
         "points": 10,
         "starter_code": "def add(a, b):\n    pass",
-        "hidden_tests": "from user_code import add\n\ndef test_hidden():\n    assert add(2, 3) == 5",
+        "hidden_tests": "def test_hidden():\n    assert add(2, 3) == 5",
         "grading_mode": "legacy",
     }
     ctx = _seed(client, db_session_factory, question=code)
@@ -349,7 +353,7 @@ def test_active_student_sample_run_executes_only_public_cases(
         "points": 10,
         "starter_code": "def add(a, b):\n    pass",
         "public_cases": [{"args": [1, 2], "expected": 3}],
-        "hidden_tests": "from user_code import add\n\ndef test_hidden():\n    assert add(2, 3) == 5",
+        "hidden_tests": "def test_hidden():\n    assert add(2, 3) == 5",
         "grading_mode": "legacy",
     }
     ctx = _seed(client, db_session_factory, question=code_question)
@@ -383,7 +387,7 @@ def test_active_student_sample_run_executes_only_public_cases(
 def test_exam_sample_run_requires_an_active_owned_attempt(client, db_session_factory):
     code_question = {
         "question_type": "code", "prompt": "实现 add(a, b)", "correct_answer": {},
-        "points": 10, "public_cases": [], "hidden_tests": "assert True", "grading_mode": "legacy",
+        "points": 10, "public_cases": [], "hidden_tests": "def test_solve(): assert solve() is None", "grading_mode": "legacy",
     }
     ctx = _seed(client, db_session_factory, question=code_question)
     teacher_headers = auth_header(ctx["teacher"])

@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.models import CodeGrade
+from app.models import CodeGrade, ExamAnswer
 
 logger = logging.getLogger("dai.ai_queue")
 
@@ -32,10 +32,11 @@ def queue_name_for_code_grade(grade: CodeGrade | None) -> str:
     return settings.ai_queue_name
 
 
-def enqueue_ai_grade(db: Session, redis_client: Redis, code_grade_id: int) -> bool:
+def enqueue_ai_grade(db: Session, redis_client: Redis, code_grade_id: int, *, commit: bool = True) -> bool:
     """将 pending CodeGrade 条件更新为 queued 并推送 Redis。幂等：非 pending 返回 False。
 
     先 commit 再 rpush——若 Redis 推送失败，stale recovery 会定期把孤立 queued 记录重新推送。
+    commit=False 仅 flush：调用方提交完整业务事务后调用 wake_ai_grade 唤醒。
     """
     now = datetime.now(timezone.utc)
     result = db.execute(
@@ -45,14 +46,22 @@ def enqueue_ai_grade(db: Session, redis_client: Redis, code_grade_id: int) -> bo
     )
     if result.rowcount == 0:
         return False
+    if commit:
+        db.commit()
+        wake_ai_grade(db, redis_client, code_grade_id)
+    else:
+        db.flush()
+    return True
+
+
+def wake_ai_grade(db: Session, redis_client: Redis, code_grade_id: int) -> None:
+    """Best-effort wake-up after the durable business transaction commits."""
     queue_name = queue_name_for_code_grade(db.get(CodeGrade, code_grade_id))
     msg = json.dumps({"type": "ai_grade", "id": code_grade_id, "attempt": 0})
-    db.commit()
     try:
         redis_client.rpush(queue_name, msg)
     except Exception:
         logger.warning("Redis 推送失败，queued 记录等待 stale recovery: grade=%s", code_grade_id)
-    return True
 
 
 def claim_ai_grade(db: Session, code_grade_id: int) -> str | None:
@@ -107,6 +116,12 @@ def finish_ai_grade(db: Session, code_grade_id: int, values: dict,
     派生结果（如 active 模式下 Submission.score / ExamAnswer.score）——
     它们与 CodeGrade 的栅栏写入同生共死，避免"CodeGrade 被拒但正式分已改"。
     """
+    exam_parent = None
+    if target_revision_guard is not None and target_revision_guard[0] is ExamAnswer:
+        from app.services.grading_mutation import lock_exam_parent
+        reference = db.get(ExamAnswer, target_revision_guard[1])
+        if reference is not None:
+            exam_parent = lock_exam_parent(db, reference)
     if target_revision_guard is not None:
         model, target_id, expected_revision = target_revision_guard
         target = db.scalar(
@@ -165,6 +180,9 @@ def finish_ai_grade(db: Session, code_grade_id: int, values: dict,
 
     practice_badge_service.settle_related_updates(db, related_updates)
     db.expire_all()
+    if exam_parent is not None and exam_parent.status == "graded" and related_updates:
+        from app.services.exam_grading import refresh_exam_totals
+        refresh_exam_totals(exam_parent.id, db)
     # 重评异议结转、审计与通知和新评分结果必须原子提交。
     if payload.get("status") == "completed":
         from app.services.appeal_service import resolve_regrading_appeals

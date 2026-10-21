@@ -117,6 +117,30 @@ describe('课程管理页 CourseManageView', () => {
     expect(wrapper.text()).toContain('暂无符合条件的课程')
   })
 
+  it('班级列去掉重复学期，完整名单放在 title 供悬停查看', async () => {
+    const term = '2026-2027 学年第一学期（秋季）'
+    coursesAPI.list.mockResolvedValue({
+      data: {
+        items: [{
+          ...makeCourses(1)[0],
+          academic_term: { id: 27, name: term },
+          course_offerings: [
+            { id: 1, class_name: `${term} 24621601班` },
+            { id: 2, class_name: `${term} 24621602班` },
+          ],
+        }],
+        total: 1,
+        summary: {},
+      },
+    })
+    const wrapper = await mountPage()
+    await flushPromises()
+
+    const cell = wrapper.get('tbody tr td.offering-cell')
+    expect(cell.text()).toBe('24621601班、24621602班')
+    expect(cell.attributes('title')).toBe('24621601班、24621602班')
+  })
+
   it('课程搜索框复用标准输入样式并显示清空态', async () => {
     const wrapper = await mountPage()
     await flushPromises()

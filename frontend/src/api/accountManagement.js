@@ -36,5 +36,5 @@ export const batchStatuses = {
   preview: '待确认', queued: '等待执行', preparing: '正在准备凭据', applying: '正在应用名单',
   succeeded: '已完成', partially_succeeded: '部分完成', failed: '执行失败', conflict: '预检已变化', expired: '已过期',
 }
-export const batchKinds = { classes: '教学班导入', students: '学生名单导入', class_students: '班内学生导入', password_reset: '学生密码重置' }
+export const batchKinds = { administrative_classes: '行政班档案导入', administrative_students: '学生及行政归属导入', administrative_class_students: '行政班学生导入', classes: '教学班导入', students: '学生名单导入', class_students: '班内学生导入', password_reset: '学生密码重置' }
 export const errorMessage = (e) => e.response?.data?.detail?.message || '操作失败，请稍后重试'

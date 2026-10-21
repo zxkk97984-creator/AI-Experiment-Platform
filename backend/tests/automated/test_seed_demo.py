@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import func, select
+from app.models import Assignment, Exam
 
 
 def _seed_basic_env(db_session_factory):
@@ -65,6 +66,7 @@ def _counts(db_session_factory):
         QuestionRubric, Submission, TeachingClass, TeachingClassStudent, User,
         StorageObject, StorageQuarantine,
     )
+    from app.models.teaching import CourseOffering, OfferingEnrollment
 
     models = [
         User, AcademicTerm, TeachingClass, TeachingClassStudent, Course, Chapter,
@@ -74,6 +76,7 @@ def _counts(db_session_factory):
         NotebookTemplate, NotebookTemplateVersion, ExperimentModule,
         ExperimentRecord, ExperimentSubmission, QuestionRubric, CodeGrade,
         Announcement, StorageObject, StorageQuarantine,
+        CourseOffering, OfferingEnrollment,
     ]
     with db_session_factory() as db:
         return {
@@ -130,6 +133,8 @@ def test_seed_demo_runs_and_is_idempotent(db_session_factory):
     # 核心数量断言
     assert c1["users"] >= 64
     assert c1["courses"] >= 8
+    assert c1["course_offerings"] >= 8
+    assert c1["offering_enrollments"] >= 200
     assert c1["course_whitelist_students"] >= 3
     assert c1["assignments"] >= 9
     assert c1["submissions"] >= 200
@@ -138,7 +143,11 @@ def test_seed_demo_runs_and_is_idempotent(db_session_factory):
     assert c1["storage_objects"] == 0
     assert c1["storage_quarantines"] == 0
 
-    from app.models import Exam, ExamQuestion
+    with db_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Assignment).where(Assignment.offering_id.is_(None))) == 0
+        assert db.scalar(select(func.count()).select_from(Exam).where(Exam.offering_id.is_(None))) == 0
+
+    from app.models import ExamQuestion
     with db_session_factory() as db:
         midterm = db.scalar(select(Exam).where(Exam.title == "期中测验：Python 函数与数据结构"))
         code_question = db.scalar(select(ExamQuestion).where(
@@ -148,7 +157,7 @@ def test_seed_demo_runs_and_is_idempotent(db_session_factory):
         assert code_question.reference_solution.startswith("def sum_positive")
 
     from sqlalchemy import text
-    from app.models import Assignment, CodeGrade, JudgeQuestion, Submission, User
+    from app.models import CodeGrade, JudgeQuestion, Submission, User
     from app.models import EnvironmentBuildJob, EnvironmentVersion
     with db_session_factory() as db:
         roles = dict(db.execute(
@@ -271,7 +280,7 @@ def test_seed_demo_runs_and_is_idempotent(db_session_factory):
         )) is not None
 
     # 回归：期末已发布未开始，不得出现未来 started 提交（曾导致倒计时显示 817 小时）
-    from app.models import Exam, ExamSubmission
+    from app.models import ExamSubmission
 
     with db_session_factory() as db:
         final = db.scalar(select(Exam).where(Exam.title == "期末上机考试：Python 与 AI 综合"))

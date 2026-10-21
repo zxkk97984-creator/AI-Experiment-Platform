@@ -28,7 +28,7 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     await expect(page).toHaveURL(/\/student$/, { timeout: 15000 })
 
     // ── 首页：摘要卡与续学面板就绪 ────────────────────────────
-    await expect(page.locator('.summary-cards')).toBeVisible({ timeout: 15000 })
+    await expect(page.locator('[aria-label="本学期学习概览"]')).toBeVisible({ timeout: 15000 })
 
     // 用户菜单：打开 → Escape 关闭
     await page.click('.user-trigger')
@@ -72,19 +72,25 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     // ── 任务中心 ──────────────────────────────────────────────
     await page.click('button.nav-item[aria-label="作业"]')
     await expect(page).toHaveURL(/\/student\/assignments$/)
-    await expect(page.locator('.status-tabs')).toBeVisible()
-    await page.locator('.status-tab', { hasText: '逾期' }).click()
-    await page.locator('.status-tab', { hasText: '全部' }).click()
-    await page.selectOption('.filter-sort', 'due')
-    await page.click('.reset-btn')
+    await expect(page.getByRole('tablist', { name: '作业状态' })).toBeVisible()
+    await page.getByRole('tab', { name: /逾期/ }).click()
+    await page.getByRole('tab', { name: /全部作业/ }).click()
+    await page.getByRole('button', { name: '排序方式' }).click()
+    await page.getByRole('option', { name: '按标题', exact: true }).click()
+    await page.getByRole('button', { name: '重置', exact: true }).click()
 
     // ── 反馈页 ────────────────────────────────────────────────
     await page.goto('/student/feedback')
     await expect(page).toHaveURL(/\/student\/feedback$/)
     await expect(page.locator('.page-title')).toContainText('提交与反馈')
     await expect(page.locator('.status-tabs')).toBeVisible()
-    // 反馈页整页渲染完再断言页脚（全量并行跑时首帧较慢，5s 会假失败）
-    await expect(page.locator('.page-footer')).toBeVisible({ timeout: 15000 })
+    // 等待反馈接口完成；有数据时检查分页页脚，无数据时验证明确的空态。
+    await expect(page.locator('.result-count')).toHaveText(/共 \d+ 条反馈/, { timeout: 15000 })
+    if (await page.locator('.feedback-row').count()) {
+      await expect(page.locator('.page-footer')).toBeVisible()
+    } else {
+      await expect(page.getByText('暂无反馈', { exact: true })).toBeVisible()
+    }
 
     // 侧栏 /student/feedback 高亮首页（镜像参考图 01）
     await expect(page.locator('button.nav-item[aria-label="首页"]')).toHaveClass(/active/)
@@ -106,7 +112,7 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     await page.goto('/student/experiments')
     await expect(page.getByRole('heading', { name: '实验模块', exact: true })).toBeVisible({ timeout: 15000 })
 
-    const searchBox = page.locator('.search-box input')
+    const searchBox = page.getByRole('searchbox', { name: '搜索实验模块名称' })
     await expect(searchBox).toBeVisible()
 
     // 快速连续输入：中间词会触发请求，但最终结果必须对应最后输入

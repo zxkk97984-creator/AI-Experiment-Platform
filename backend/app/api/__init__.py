@@ -79,3 +79,6 @@ api_router.include_router(admin_practice_router)
 
 from .practice_social import router as practice_social_router  # noqa: E402
 api_router.include_router(practice_social_router)
+
+from .administrative import router as administrative_router  # noqa: E402
+api_router.include_router(administrative_router)

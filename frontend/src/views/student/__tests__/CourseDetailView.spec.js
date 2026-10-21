@@ -1,18 +1,18 @@
-// 课程概览（参考图 03）：hero + 七个标签页；概览双栏（章节路径 | 任务/反馈/考试/公告）
+// 课程概览（参考图 03）：hero + 八个标签页；概览双栏（章节路径 | 任务/反馈/考试/公告）
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAuthStore } from '../../../stores/auth.js'
 
-const routerState = vi.hoisted(() => ({ push: vi.fn() }))
+const routerState = vi.hoisted(() => ({ push: vi.fn(), query: {} }))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
   return {
     ...actual,
     useRouter: () => ({ push: routerState.push }),
-    useRoute: () => ({ params: { id: '7' }, path: '/student/courses/7' }),
+    useRoute: () => ({ params: { id: '7' }, path: '/student/courses/7', query: routerState.query }),
   }
 })
 
@@ -21,6 +21,8 @@ const assignmentsMock = vi.hoisted(() => ({ list: vi.fn() }))
 const examsMock = vi.hoisted(() => ({ list: vi.fn() }))
 const dashboardMock = vi.hoisted(() => ({ student: vi.fn() }))
 const progressMock = vi.hoisted(() => ({ getCourse: vi.fn() }))
+const gradebookMock = vi.hoisted(() => ({ offerings: vi.fn(), read: vi.fn(), snapshots: vi.fn() }))
+vi.mock('../../../api/gradebook.js', () => ({ gradebookAPI: gradebookMock }))
 const toastMock = vi.hoisted(() => ({ showToast: vi.fn() }))
 
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
@@ -110,6 +112,8 @@ function mockOk({ withDashboard = true } = {}) {
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
+  routerState.query = {}
+  gradebookMock.offerings.mockResolvedValue({ data: { items: [] } })
   coursesMock.get.mockReset()
   coursesMock.getChapters.mockReset()
   coursesMock.enroll.mockReset()
@@ -131,16 +135,39 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
     expect(wrapper.get('.hero-continue-btn').text()).toContain('继续学习')
   })
 
-  it('提供全部七个标签且可切换内容', async () => {
+  it('提供全部八个标签且可切换内容', async () => {
     mockOk()
     const wrapper = mountView()
     await flushPromises()
     const labels = wrapper.findAll('.course-tab').map((t) => t.text())
-    expect(labels).toEqual(['概览', '章节内容', '作业', '实验', '考试', '公告', '成绩'])
+    expect(labels).toEqual(['概览', '章节内容', '作业', '实验', '考试', '公告', '课程资料', '课程成绩'])
     // 切到作业标签：渲染作业列表，英雄身份不变
     await wrapper.findAll('.course-tab').find((t) => t.text() === '作业').trigger('click')
     expect(wrapper.text()).toContain('线性回归作业')
     expect(wrapper.text()).toContain('机器学习导论')
+  })
+
+  it('栏目切换写入 URL，并保留班级上下文', async () => {
+    routerState.query = { offering_id: '42' }
+    mockOk()
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('.course-tab').find(item => item.text() === '作业').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/7', query: { tab: 'assignments', offering_id: '42' } })
+  })
+
+  it('内容权限已失效时仍能进入独立授权的往期课程成绩', async () => {
+    routerState.query = { tab: 'grades' }
+    coursesMock.get.mockRejectedValue({ response: { status: 403 } })
+    gradebookMock.offerings.mockResolvedValue({ data: { items: [{ id: 42, course_id: 7, course_title: '往期课程', read_only: true }] } })
+    gradebookMock.read.mockResolvedValue({ data: { snapshot: null } })
+    gradebookMock.snapshots.mockResolvedValue({ data: { items: [] } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('往期课程')
+    expect(wrapper.text()).toContain('教师尚未发布本班成绩')
+    expect(wrapper.text()).not.toContain('无权访问或课程不可见')
+    expect(wrapper.findAll('.course-tab').map(item => item.text())).toEqual(['课程成绩'])
   })
 
   it('概览左侧展示章节路径', async () => {
@@ -169,6 +196,18 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
     await flushPromises()
     await wrapper.findAll('.chapter-row')[0].trigger('click')
     expect(routerState.push).toHaveBeenCalledWith('/student/courses/7/lessons/701')
+  })
+
+  it.each([{}, { offering_id: '42' }])('实验课时进入 Notebook 并保留授课实例 %o', async (query) => {
+    routerState.query = query
+    mockOk()
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('.course-tab').find((t) => t.text() === '实验').trigger('click')
+    await wrapper.get('.recent-row').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({
+      name: 'StudentNotebook', params: { id: '7', lid: 712 }, query,
+    })
   })
 
   it('概览右侧展示待办、反馈、考试与公告摘要', async () => {

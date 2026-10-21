@@ -73,6 +73,11 @@ jobs:
       DAI_DATABASE_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_platform
       DAI_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_SECRET_KEY: ci-test-key
+      DAI_TEST_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_test_account_review
+      DAI_TEST_JUDGE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_judge_claim_verify
+      DAI_TEST_GRADEBOOK_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_gradebook_verify
+      DAI_TEST_SCOPE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_scope_verify
+      DAI_TEST_READONLY_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_readonly_verify
     steps:
       - uses: actions/checkout@v4
       - name: 安装 Python
@@ -90,15 +95,43 @@ jobs:
             sleep 2
           done
           mysql -h 127.0.0.1 -u root -ptest_root -e "CREATE DATABASE IF NOT EXISTS dai_platform"
+      - name: 创建各并发组专用空库
+        run: |
+          mysql -h 127.0.0.1 -u root -ptest_root <<'SQL'
+          CREATE DATABASE dai_test_account_review;
+          CREATE DATABASE dai_judge_claim_verify;
+          CREATE DATABASE dai_school_gradebook_verify;
+          CREATE DATABASE dai_school_scope_verify;
+          CREATE DATABASE dai_school_readonly_verify;
+          GRANT ALL ON dai_test_account_review.* TO 'dai'@'%';
+          GRANT ALL ON dai_judge_claim_verify.* TO 'dai'@'%';
+          GRANT ALL ON dai_school_gradebook_verify.* TO 'dai'@'%';
+          GRANT ALL ON dai_school_scope_verify.* TO 'dai'@'%';
+          GRANT ALL ON dai_school_readonly_verify.* TO 'dai'@'%';
+          SQL
       # 说明：不单独 ping Redis——ubuntu-24.04 runner 没有 redis-cli（2026-08 两次
       # 因此 exit 127 挂掉）。redis 服务容器已配置 --health-cmd "redis-cli ping"，
       # GitHub Actions 会等服务 healthy 后才开始执行步骤，无需重复探测。
       - name: 统一数据库 bootstrap（disposable）
         run: python ../scripts/bootstrap_database.py
+      - name: 关键 MySQL 并发组（零跳过）
+        run: |
+          python -m pytest -q --junitxml=mysql-concurrency-junit.xml \
+            tests/automated/test_account_mysql_concurrency.py \
+            tests/automated/test_judge_claim_mysql.py \
+            tests/automated/test_gradebook_mysql_concurrency.py \
+            tests/automated/test_school_write_scope_mysql.py \
+            tests/automated/test_teaching_readonly_mysql.py
+          python ../scripts/check_runtime_junit.py mysql-concurrency-junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mysql-concurrency-results
+          path: backend/mysql-concurrency-junit.xml
       - name: 模型/迁移收敛检查（TASK-010：ORM 与实库零漂移）
         run: alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py
+        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py
 
   backend-test-native-http:
     name: 后端原生 HTTP 集成（真实 Uvicorn 子进程）
@@ -308,6 +341,7 @@ jobs:
       DAI_RUN_DOCKER_SMOKE: "1"
       DAI_JUDGE_IMAGE: dai-judge-python:ci-runtime
       DAI_LAB_TEST_IMAGE: dai-kernel-python:ci-runtime
+      DAI_DOCKER_WORKER_IMAGE: dai-backend:ci-runtime
       DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
     steps:
       - uses: actions/checkout@v4
@@ -321,6 +355,7 @@ jobs:
         run: |
           docker build --build-arg DAI_JUDGE_BASE_IMAGE="$DAI_BACKEND_BASE_IMAGE" -t "$DAI_JUDGE_IMAGE" backend/docker/judge
           docker build --build-arg DAI_KERNEL_BASE_IMAGE="$DAI_BACKEND_BASE_IMAGE" -t "$DAI_LAB_TEST_IMAGE" backend/docker/kernel
+          docker build --build-arg DAI_BACKEND_BASE_IMAGE="$DAI_BACKEND_BASE_IMAGE" -t "$DAI_DOCKER_WORKER_IMAGE" backend
       - name: Record existing sandbox resources
         run: |
           docker ps -aq --no-trunc | sort > /tmp/runtime-containers.before
@@ -330,6 +365,7 @@ jobs:
         run: |
           timeout --signal=TERM --kill-after=30s 8m python -m pytest -q \
             backend/tests/automated/test_judge_docker_smoke.py backend/tests/automated/test_lab_runtime.py \
+            backend/tests/automated/test_data_grading.py backend/tests/automated/test_runtime_worker_regressions.py \
             -k 'real and not pytorch' --junitxml=runtime-junit.xml
           python scripts/check_runtime_junit.py runtime-junit.xml
       - uses: actions/upload-artifact@v4

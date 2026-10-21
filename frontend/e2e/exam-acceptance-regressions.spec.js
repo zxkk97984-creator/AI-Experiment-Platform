@@ -19,6 +19,8 @@ function questionsOf(count) {
 function sessionPayload({ questions, expiresAt, status = 'started', saved = [] }) {
   return {
     server_now: serverNow,
+    can_write: status === 'started',
+    takeover_required: status !== 'started',
     exam: { id: 41, title: '验收考试', duration_minutes: 60, max_score: 80, student_status: 'in_progress' },
     submission: { id: 77, status, score: null, score_visible: false, expires_at: expiresAt },
     questions,

@@ -26,7 +26,7 @@ function stateText(badge) {
       <li
         v-for="badge in badges"
         :key="badge.key"
-        class="badge"
+        class="practice-achievement"
         :class="{ earned: badge.earned }"
       >
         <span class="badge-icon" aria-hidden="true">
@@ -49,10 +49,10 @@ function stateText(badge) {
 .section-title { margin: 0; font-size: var(--text-lg); }
 .section-sub { margin: 0; color: var(--muted); font-size: var(--text-sm); }
 .badges { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
-.badge { display: flex; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
-.badge.earned { border-color: var(--accent); background: var(--accent-soft); }
+.practice-achievement { display: flex; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+.practice-achievement.earned { border-color: var(--accent); background: var(--accent-soft); }
 .badge-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--radius-md); background: var(--surface-2, var(--surface)); color: var(--muted); }
-.badge.earned .badge-icon { color: var(--accent); }
+.practice-achievement.earned .badge-icon { color: var(--accent); }
 .badge-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .badge-label { margin: 0; font-weight: 600; }
 .badge-desc { margin: 0; color: var(--muted); font-size: var(--text-sm); }

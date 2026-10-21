@@ -61,6 +61,50 @@ def seed_environments(enqueue: bool):
         print(f"Skipped: {result.skipped}")
 
 
+def import_practice_bank(path: str, *, admin_username: str, publish: bool,
+                         dry_run: bool):
+    """导入外部 Python 题库（solve(data: str) -> str），按题库 id 幂等。"""
+    import json
+    from pathlib import Path
+
+    from app.services.practice_bank_import import import_bank
+
+    file_path = Path(path).expanduser()
+    try:
+        records = json.loads(file_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"读取题库失败：{file_path}: {exc}") from exc
+    if not isinstance(records, list):
+        raise SystemExit("题库顶层必须是数组")
+    with SessionLocal() as db:
+        actor = db.scalar(select(User).where(
+            User.username == admin_username, User.role == "admin"))
+        if actor is None:
+            raise SystemExit(f"管理员账号不存在：{admin_username}")
+        summary = import_bank(db, records, actor=actor, publish=publish,
+                              dry_run=dry_run, source=file_path.name)
+    print(f"题库：{file_path}（{summary['total']} 题）")
+    if dry_run:
+        print(f"dry-run：将新建 {summary['created']}，将更新 {summary['updated']}，"
+              f"未变化 {summary['unchanged']}")
+    else:
+        print(f"新建 {summary['created']}，更新 {summary['updated']}，"
+              f"未变化 {summary['unchanged']}，发布 {summary['published']}")
+    if summary["warnings"]:
+        print(f"跳过 {len(summary['warnings'])} 个超限用例：")
+        for item in summary["warnings"][:20]:
+            print(f"  - {item['id']} {item['case']}: {item['error']}")
+        if len(summary["warnings"]) > 20:
+            print(f"  ... 其余 {len(summary['warnings']) - 20} 条省略")
+    if summary["errors"]:
+        print(f"失败 {len(summary['errors'])} 题：")
+        for item in summary["errors"][:20]:
+            print(f"  - {item['id']}: {item['error']}")
+        if len(summary["errors"]) > 20:
+            print(f"  ... 其余 {len(summary['errors']) - 20} 条省略")
+        raise SystemExit(1)
+
+
 def seed_demo(reset: bool, reference_date: str | None, skip_env_check: bool, force_fixture: bool):
     """播种 Demo 演示数据（评审 3.3）：幂等、固定参考日期、仅清理 Demo 自有数据。"""
     from app.seed_demo import run_demo_seed
@@ -105,6 +149,14 @@ def main():
                              help="跳过 basic 环境版本前置校验（仅供测试）")
     demo_parser.add_argument("--force-fixture", action="store_true",
                              help="强制全部提交使用 seed_fixture（不做真实 Docker 判题）")
+    bank_parser = subparsers.add_parser(
+        "import-practice-bank",
+        help="导入外部 Python 题库 JSON（solve(data: str) -> str）")
+    bank_parser.add_argument("--file", required=True, help="题库 JSON 文件")
+    bank_parser.add_argument("--admin", default="admin", help="导入操作人（管理员用户名）")
+    bank_parser.add_argument("--draft", action="store_true",
+                             help="新建题目只保存为草稿（已发布题目的更新仍会重新发布）")
+    bank_parser.add_argument("--dry-run", action="store_true", help="只校验，不写数据库")
     args = parser.parse_args()
     if args.command == 'audit-student-identities':
         import json
@@ -120,6 +172,9 @@ def main():
         seed_environments(args.enqueue)
     elif args.command == "seed-demo":
         seed_demo(args.reset_demo, args.reference_date, args.skip_env_check, args.force_fixture)
+    elif args.command == "import-practice-bank":
+        import_practice_bank(args.file, admin_username=args.admin,
+                             publish=not args.draft, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":
