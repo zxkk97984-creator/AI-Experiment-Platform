@@ -147,6 +147,11 @@ services:
       # 默认覆盖 Docker bridge 网段；生产校验拒绝留空和 0.0.0.0/0。
       # 自定义网络 subnet 时必须通过 .env 覆盖为实际子网。
       DAI_TRUSTED_PROXY_CIDRS: ${DAI_TRUSTED_PROXY_CIDRS:-172.16.0.0/12}
+      # 判题资源与回收参数必须由部署方透传；默认值与生产 .env 模板一致（30s）。
+      DAI_JUDGE_TIMEOUT_SECONDS: ${DAI_JUDGE_TIMEOUT_SECONDS:-30}
+      DAI_JUDGE_MEMORY_LIMIT_MB: ${DAI_JUDGE_MEMORY_LIMIT_MB:-256}
+      DAI_JUDGE_CPU_LIMIT: ${DAI_JUDGE_CPU_LIMIT:-1.0}
+      DAI_JUDGE_STALE_RUNNING_SECONDS: ${DAI_JUDGE_STALE_RUNNING_SECONDS:-1800}
       # /docs、/redoc、/openapi.json 默认关闭；仅在需要时显式开启。
       DAI_API_DOCS_ENABLED: ${DAI_API_DOCS_ENABLED:-false}
       # 环境档位基础镜像——生产校验强制带 @sha256: digest（config.py 拒绝可变标签）
@@ -407,6 +412,10 @@ services:
       DAI_STUDIO_STORAGE_DIR: /app/storage/studio
       DAI_JUDGE_WORK_DIR: /judge-work
       DAI_JUDGE_HOST_WORK_DIR: ${DAI_JUDGE_HOST_WORK_DIR:?DAI_JUDGE_HOST_WORK_DIR 必须是宿主机判题目录的绝对路径}
+      DAI_JUDGE_TIMEOUT_SECONDS: ${DAI_JUDGE_TIMEOUT_SECONDS:-30}
+      DAI_JUDGE_MEMORY_LIMIT_MB: ${DAI_JUDGE_MEMORY_LIMIT_MB:-256}
+      DAI_JUDGE_CPU_LIMIT: ${DAI_JUDGE_CPU_LIMIT:-1.0}
+      DAI_JUDGE_STALE_RUNNING_SECONDS: ${DAI_JUDGE_STALE_RUNNING_SECONDS:-1800}
       DAI_WORKER_ROLE: judge
       # ── AI 智能代码评分（TASK-020：默认关闭） ──
       DAI_AI_ENABLED: ${DAI_AI_ENABLED:-false}
@@ -459,6 +468,11 @@ services:
       # Settings 的生产启动校验仍要求固定基础镜像；AI worker 本身不会使用 Docker。
       DAI_ENV_BASE_IMAGE: "${DAI_ENV_BASE_IMAGE:?DAI_ENV_BASE_IMAGE 必须是带 @sha256: digest 的 python:3.12-slim 引用}"
       DAI_WORKER_ROLE: ai
+      # AI 评分调试/测试组生成复用判题资源上限。
+      DAI_JUDGE_TIMEOUT_SECONDS: ${DAI_JUDGE_TIMEOUT_SECONDS:-30}
+      DAI_JUDGE_MEMORY_LIMIT_MB: ${DAI_JUDGE_MEMORY_LIMIT_MB:-256}
+      DAI_JUDGE_CPU_LIMIT: ${DAI_JUDGE_CPU_LIMIT:-1.0}
+      DAI_JUDGE_STALE_RUNNING_SECONDS: ${DAI_JUDGE_STALE_RUNNING_SECONDS:-1800}
       DAI_AI_ENABLED: ${DAI_AI_ENABLED:-false}
       DAI_AI_BASE_URL: ${DAI_AI_BASE_URL:-https://aihub.codingpython.cn}
       DAI_AI_API_KEY: ${DAI_AI_API_KEY:-}

@@ -50,3 +50,28 @@ def test_production_compose_declares_optional_ai_worker():
     assert "/var/run/docker.sock" not in ai_text
     assert "/judge-work" not in ai_text
     assert "DAI_JUDGE_HOST_WORK_DIR" not in ai_text
+
+
+def test_production_compose_passes_judge_resource_settings():
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    expected = {
+        "DAI_JUDGE_TIMEOUT_SECONDS": "${DAI_JUDGE_TIMEOUT_SECONDS:-30}",
+        "DAI_JUDGE_MEMORY_LIMIT_MB": "${DAI_JUDGE_MEMORY_LIMIT_MB:-256}",
+        "DAI_JUDGE_CPU_LIMIT": "${DAI_JUDGE_CPU_LIMIT:-1.0}",
+        "DAI_JUDGE_STALE_RUNNING_SECONDS": "${DAI_JUDGE_STALE_RUNNING_SECONDS:-1800}",
+    }
+
+    # 判题资源上限必须真正传到 API 与所有可能触发判题的 worker；
+    # 缺任一项都会退回代码默认值（10s），与生产模板声称的 30s 不一致。
+    for name in (
+        "api",
+        "worker",
+        "ai-worker",
+        "lab-worker",
+        "kernel-worker",
+        "practice-worker",
+        "account-worker",
+    ):
+        environment = services[name]["environment"]
+        assert {key: environment.get(key) for key in expected} == expected, name
