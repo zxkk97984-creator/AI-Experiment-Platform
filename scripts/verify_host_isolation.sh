@@ -17,7 +17,7 @@ holders=$(awk '
   /^  [a-z][a-z0-9-]*:$/ { svc=$1 }
   /\/var\/run\/docker\.sock/ { gsub(":", "", svc); print svc }
 ' docker-compose.prod.yml | sort -u | tr '\n' ' ' | sed 's/ *$//')
-expected="api environment-builder worker"
+expected="api environment-builder kernel-worker lab-worker practice-worker worker"
 if [ "$holders" = "$expected" ]; then
   echo "OK ($holders)"
 else
