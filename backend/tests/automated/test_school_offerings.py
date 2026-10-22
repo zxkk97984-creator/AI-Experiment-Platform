@@ -40,6 +40,39 @@ def school(client, db_session_factory):
     return {**ids, 'users': users, 'headers': headers, 'offerings': offerings}
 
 
+def test_offerings_list_prefetches_related_rows(client, school, db_session_factory):
+    """列表不得逐行 db.get 课程/学期/班级/教师，也不得逐行统计学生数。"""
+    from sqlalchemy import event
+
+    engine = db_session_factory.kw['bind']
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lower())
+
+    event.listen(engine, 'before_cursor_execute', capture)
+    try:
+        response = client.get('/api/v1/offerings', headers=school['headers']['admin'])
+    finally:
+        event.remove(engine, 'before_cursor_execute', capture)
+
+    assert response.status_code == 200, response.text
+    items = response.json()['items']
+    assert {row['id'] for row in items} == set(school['offerings'])
+    assert all(row['student_count'] == 1 for row in items)
+    assert all(row['course_title'] == '共享课程' and row['term_name'] == '秋季' for row in items)
+
+    assert sum('from courses' in statement for statement in statements) == 1
+    assert sum('from academic_terms' in statement for statement in statements) == 1
+    # 本 fixture 的授课实例未绑定教学班，不应为空集合发查询。
+    assert sum('from teaching_classes' in statement for statement in statements) == 0
+    count_queries = [
+        statement for statement in statements
+        if 'count(' in statement and 'group by' in statement and 'offering_enrollments' in statement
+    ]
+    assert len(count_queries) == 1, count_queries
+
+
 def test_teacher_cannot_create_authority_by_binding_course(client, school):
     result = client.patch(f"/api/v1/courses/{school['course']}", json={'teaching_class_ids': school['classes']}, headers=school['headers']['owner'])
     assert result.status_code == 403

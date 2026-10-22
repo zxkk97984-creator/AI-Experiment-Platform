@@ -145,8 +145,15 @@ class ExperimentRelease(BaseModel):
         return value
 
 
-def offering_read(db, row):
-    course, term, klass, teacher = db.get(Course, row.course_id), db.get(AcademicTerm, row.academic_term_id), db.get(TeachingClass, row.teaching_class_id) if row.teaching_class_id else None, db.get(User, row.teacher_id) if row.teacher_id else None
+def _prefetched(db, model, ident, cache):
+    return cache.get(ident) if cache is not None else db.get(model, ident)
+
+
+def offering_read(db, row, *, courses=None, terms=None, classes=None, teachers=None):
+    course = _prefetched(db, Course, row.course_id, courses)
+    term = _prefetched(db, AcademicTerm, row.academic_term_id, terms)
+    klass = _prefetched(db, TeachingClass, row.teaching_class_id, classes) if row.teaching_class_id else None
+    teacher = _prefetched(db, User, row.teacher_id, teachers) if row.teacher_id else None
     return {**{key: getattr(row, key) for key in ('id', 'course_id', 'academic_term_id', 'teaching_class_id', 'teacher_id', 'status', 'leaderboard_named', 'code', 'name')},
             'course_title': course.title, 'term_name': term.name, 'class_name': row.name or (klass.name if klass else '课程教学班'),
             'teacher_name': teacher.real_name if teacher else None,
@@ -176,11 +183,30 @@ def list_offerings(course_id: int | None = None, db=Depends(get_db), user=Depend
     if course_id:
         query = query.where(CourseOffering.course_id == course_id)
     rows = db.scalars(query.order_by(CourseOffering.id.desc())).all()
+    if not rows:
+        return {'items': [], 'total': 0}
+    course_ids = {row.course_id for row in rows}
+    term_ids = {row.academic_term_id for row in rows}
+    class_ids = {row.teaching_class_id for row in rows if row.teaching_class_id}
+    teacher_ids = {row.teacher_id for row in rows if row.teacher_id}
+    courses = {r.id: r for r in db.scalars(select(Course).where(Course.id.in_(course_ids)))}
+    terms = {r.id: r for r in db.scalars(select(AcademicTerm).where(AcademicTerm.id.in_(term_ids)))}
+    classes = ({r.id: r for r in db.scalars(select(TeachingClass).where(TeachingClass.id.in_(class_ids)))}
+               if class_ids else {})
+    teachers = ({r.id: r for r in db.scalars(select(User).where(User.id.in_(teacher_ids)))}
+                if teacher_ids else {})
+    counts = dict(db.execute(
+        select(OfferingEnrollment.offering_id, func.count())
+        .where(OfferingEnrollment.offering_id.in_([row.id for row in rows]),
+               OfferingEnrollment.status == 'active')
+        .group_by(OfferingEnrollment.offering_id)
+    ).all())
     items = []
     for row in rows:
-        item = offering_read(db, row)
-        item['student_count'] = db.scalar(select(func.count()).select_from(OfferingEnrollment).where(
-            OfferingEnrollment.offering_id == row.id, OfferingEnrollment.status == 'active')) or 0
+        item = offering_read(
+            db, row, courses=courses, terms=terms, classes=classes, teachers=teachers,
+        )
+        item['student_count'] = counts.get(row.id, 0)
         items.append(item)
     return {'items': items, 'total': len(items)}
 
