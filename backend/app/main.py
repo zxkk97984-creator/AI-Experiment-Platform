@@ -182,7 +182,14 @@ async def lifespan(app):
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
-    app = FastAPI(title=settings.app_name, lifespan=lifespan)
+    docs_url = "/docs" if settings.api_docs_enabled else None
+    app = FastAPI(
+        title=settings.app_name,
+        lifespan=lifespan,
+        docs_url=docs_url,
+        redoc_url="/redoc" if settings.api_docs_enabled else None,
+        openapi_url="/openapi.json" if settings.api_docs_enabled else None,
+    )
     app.state.settings = settings
     app.state.redis_client = None
 

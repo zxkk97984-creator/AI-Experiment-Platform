@@ -147,6 +147,8 @@ services:
       # 默认覆盖 Docker bridge 网段；生产校验拒绝留空和 0.0.0.0/0。
       # 自定义网络 subnet 时必须通过 .env 覆盖为实际子网。
       DAI_TRUSTED_PROXY_CIDRS: ${DAI_TRUSTED_PROXY_CIDRS:-172.16.0.0/12}
+      # /docs、/redoc、/openapi.json 默认关闭；仅在需要时显式开启。
+      DAI_API_DOCS_ENABLED: ${DAI_API_DOCS_ENABLED:-false}
       # 环境档位基础镜像——生产校验强制带 @sha256: digest（config.py 拒绝可变标签）
       DAI_ENV_BASE_IMAGE: "${DAI_ENV_BASE_IMAGE:?DAI_ENV_BASE_IMAGE 必须是带 @sha256: digest 的 python:3.12-slim 引用}"
       DAI_ENVIRONMENT_EDITOR_V2_ENABLED: ${DAI_ENVIRONMENT_EDITOR_V2_ENABLED:-false}

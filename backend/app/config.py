@@ -48,6 +48,8 @@ class Settings(BaseSettings):
 
     app_name: str = "DAI Experiment Platform API"
     environment: str = "development"
+    # 默认不暴露 /docs、/redoc、/openapi.json；需要时显式开启。
+    api_docs_enabled: bool = False
     # ── 文件日志（结构化 JSON，按大小轮转；管理员日志页直读此文件）──────
     # 置空字符串可禁用。API 与 worker 默认同目录不同文件，避免多进程写同一文件。
     log_dir: str = "logs"
