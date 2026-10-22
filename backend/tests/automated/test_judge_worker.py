@@ -69,7 +69,7 @@ def test_sample_run_no_submission_no_queue(client, db_session_factory):
 
 
 # ═══════════════════════════════════════════════════════════════
-# 2. 权限拒绝：未选课、draft assignment、draft course、teacher
+# 2. 权限拒绝：未选课、draft assignment、draft course、无关教师
 # ═══════════════════════════════════════════════════════════════
 
 def test_sample_run_permission_denied_all_cases(client, db_session_factory):
@@ -105,10 +105,18 @@ def test_sample_run_permission_denied_all_cases(client, db_session_factory):
                     headers=auth_header(s_tok), json={'question_id': qid, 'code': 'pass'})
     assert r.status_code == 404, f"未授课授权的任务不泄露存在: {r.status_code}"
 
-    # teacher
+    # 授课教师本人可验证公开样例；本题无公开样例，直接返回 no_public_cases
     r = client.post(f'/api/v1/judge/questions/{qid}/sample-run',
                     headers=auth_header(t_tok), json={'question_id': qid, 'code': 'pass'})
-    assert r.status_code == 403, f"teacher: {r.status_code}"
+    assert r.status_code == 200, f"teacher: {r.status_code}"
+    assert r.json()['status'] == 'no_public_cases'
+
+    # 无关教师受行级过滤保护，按「题目不存在」拒绝，不泄露存在性
+    create_user(db_session_factory, "t_perm2_other", "teacher")
+    other_tok, _ = login(client, "t_perm2_other")
+    r = client.post(f'/api/v1/judge/questions/{qid}/sample-run',
+                    headers=auth_header(other_tok), json={'question_id': qid, 'code': 'pass'})
+    assert r.status_code == 404, f"outsider teacher: {r.status_code}"
 
     # draft assignment（用不同用户名）
     create_user(db_session_factory, "t_da2", "teacher")
