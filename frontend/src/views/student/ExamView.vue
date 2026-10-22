@@ -664,8 +664,29 @@ async function startExam() {
   }
 }
 
-async function submitExam({ forced = false, confirmed = false } = {}) {
+let forcedRetryTimer = null
+let forcedRetryAttempt = 0
+const FORCED_RETRY_DELAYS = [1000, 2000, 4000]
+
+function resetForcedRetry() {
+  if (forcedRetryTimer) { window.clearTimeout(forcedRetryTimer); forcedRetryTimer = null }
+  forcedRetryAttempt = 0
+}
+
+function scheduleForcedRetry() {
+  if (forcedRetryTimer || forcedRetryAttempt >= FORCED_RETRY_DELAYS.length) return
+  const delay = FORCED_RETRY_DELAYS[forcedRetryAttempt]
+  forcedRetryAttempt += 1
+  forcedRetryTimer = window.setTimeout(() => {
+    forcedRetryTimer = null
+    submitExam({ forced: true, retry: true })
+  }, delay)
+}
+
+async function submitExam({ forced = false, confirmed = false, retry = false } = {}) {
   if (autoSubmitting.value || completed.value) return
+  // 用户主动交卷或首次到时自动交卷都重置重试预算；自动重试不重置。
+  if (!retry) resetForcedRetry()
   if (active.value && !canWrite.value) {
     app.showToast('本设备没有当前考试写入凭证，请先验证密码接管', 'error')
     return
@@ -689,10 +710,12 @@ async function submitExam({ forced = false, confirmed = false } = {}) {
     sessionGeneration += 1
     hydrate(response.data, { mergeQueue: false })
     clearLocalQueue()
+    resetForcedRetry()
     app.showToast(secondsLeft.value === 0 ? '考试时间已到，系统已自动交卷' : '交卷成功', 'success')
   } catch (error) {
     if (isDeviceSuperseded(error)) {
       markDeviceSuperseded()
+      resetForcedRetry()
       autoSubmitting.value = false
       return
     }
@@ -701,11 +724,13 @@ async function submitExam({ forced = false, confirmed = false } = {}) {
     const terminal = isTerminalStatus(confirmedState?.submission?.status) || completed.value
     if (terminal) {
       clearLocalQueue()
+      resetForcedRetry()
     } else {
       app.showToast(error.response?.data?.detail?.message || '交卷请求失败，请检查网络后重试', 'error')
       locked.value = false
-      if (forced && secondsLeft.value === 0 && navigator.onLine) {
-        window.setTimeout(() => submitExam({ forced: true }), 1500)
+      // 到时自动交卷：最多重试 3 次（1s/2s/4s），离线或设备被顶替时立即停止。
+      if (forced && secondsLeft.value === 0 && navigator.onLine && !deviceSuperseded.value) {
+        scheduleForcedRetry()
       }
     }
   } finally {
@@ -888,6 +913,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(debounceTimer)
   window.clearTimeout(warningTimer)
   window.clearInterval(fallbackTimer)
+  resetForcedRetry()
   window.removeEventListener('beforeunload', onBeforeUnload)
   window.removeEventListener('online', onOnline)
   window.removeEventListener('blur', onPageHidden)

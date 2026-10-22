@@ -711,3 +711,96 @@ describe('ExamView 批量响应校验与冲突排队', () => {
     expect(wrapper.vm.locked).toBe(true)
   })
 })
+
+// ─────────────────────────────────────────────────────────────
+// 到时自动交卷：失败重试有上限，离线或成功后立即停止
+// ─────────────────────────────────────────────────────────────
+
+describe('ExamView 到时自动交卷重试', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    sessionStorage.clear()
+    class IsolatedBroadcastChannel { postMessage() {} close() {} }
+    vi.stubGlobal('BroadcastChannel', IsolatedBroadcastChannel)
+    examsAPI.saveAnswers.mockImplementation((_examId, items) => Promise.resolve({
+      data: { server_now: SERVER_NOW, results: items.map(item => ({ question_id: item.question_id, ok: true, version: 1 })) },
+    }))
+  })
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+
+  function mountExpired() {
+    examsAPI.getSession.mockImplementation(() => Promise.resolve({
+      data: sessionFor('started', { submission: { expires_at: SERVER_NOW } }),
+    }))
+    return mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+  }
+
+  async function settle() {
+    for (let i = 0; i < 6; i += 1) await flushPromises()
+  }
+
+  it('到时自动交卷失败后按 1s/2s/4s 最多重试三次', async () => {
+    vi.useFakeTimers()
+    examsAPI.submit.mockRejectedValue(new Error('network down'))
+    const wrapper = mountExpired()
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(999)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(2000)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(3)
+
+    await vi.advanceTimersByTimeAsync(4000)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(4)
+
+    // 重试预算耗尽：继续推进时间也不再提交
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(4)
+    wrapper.unmount()
+  })
+
+  it('自动重试成功即取消剩余重试', async () => {
+    vi.useFakeTimers()
+    examsAPI.submit
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValue({ data: sessionFor('submitted') })
+    const wrapper = mountExpired()
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('已交卷')
+    wrapper.unmount()
+  })
+
+  it('离线时不安排自动重试', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('navigator', { onLine: false })
+    examsAPI.submit.mockRejectedValue(new Error('network down'))
+    const wrapper = mountExpired()
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(60_000)
+    await settle()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+})
