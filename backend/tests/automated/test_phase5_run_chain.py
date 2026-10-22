@@ -23,7 +23,7 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.models import (
     Assignment,
@@ -586,6 +586,56 @@ def test_sample_run_import_not_allowed_returns_diagnostic(client, db_session_fac
     assert data["diagnostic"]["code"] == "IMPORT_NOT_ALLOWED"
     assert data["diagnostic"]["module"] == "numpy"
     assert docker_called == [], "IMPORT_NOT_ALLOWED 不应进入 Docker"
+
+
+def test_teacher_and_admin_can_run_public_samples(client, db_session_factory, test_settings):
+    """教师/管理员可用 sample-run 验证公开样例；无关教师仍被拒绝。"""
+    teacher = create_user(db_session_factory, "teacher_sample", "teacher")
+    create_user(db_session_factory, "teacher_outsider", "teacher")
+    create_user(db_session_factory, "admin_sample", "admin")
+    with db_session_factory() as db:
+        env_id = _seed_version_available(db, test_settings, digest_letter="d")
+        course = Course(title="C-sample", status="published", teacher_id=teacher.id)
+        db.add(course)
+        db.commit()
+        db.refresh(course)
+        assignment = Assignment(
+            course_id=course.id, title="A-sample", status="published",
+            environment_version_id=env_id,
+        )
+        db.add(assignment)
+        db.commit()
+        db.refresh(assignment)
+        question = JudgeQuestion(
+            assignment_id=assignment.id, title="Q-sample",
+            function_name="add", hidden_tests="HIDDEN",
+            public_cases=[{"args": [1, 2], "expected": 3}],
+        )
+        db.add(question)
+        db.commit()
+        db.refresh(question)
+        question_id = question.id
+
+    payload = {"question_id": question_id, "code": "def add(a, b): return a + b"}
+    with patch("app.api.judge._run_docker_pytest", return_value=("1 passed", "", 0, 12)):
+        for username in ("teacher_sample", "admin_sample"):
+            token, _ = login(client, username)
+            response = client.post(
+                f"/api/v1/judge/questions/{question_id}/sample-run",
+                headers=auth_header(token), json=payload,
+            )
+            assert response.status_code == 200, response.text
+            assert "1 passed" in response.json()["output"]
+
+        outsider_token, _ = login(client, "teacher_outsider")
+        denied = client.post(
+            f"/api/v1/judge/questions/{question_id}/sample-run",
+            headers=auth_header(outsider_token), json=payload,
+        )
+    # 无关教师看不到该作业（行级过滤），端点按“题目不存在”拒绝，不泄露存在性。
+    assert denied.status_code == 404, denied.text
+    with db_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(Submission)) == 0
 
 
 def test_sample_run_uses_environment_digest(client, db_session_factory, test_settings):

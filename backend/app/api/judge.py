@@ -33,7 +33,7 @@ from app.services.student_ai_results import build_student_grading_breakdown
 from app.services.submission_status import has_manual_final
 from app.services.grading_mutation import lock_result_for_write
 from app.services.audience_service import require_student_assignment_access
-from app.services.offering_service import require_student_task_write
+from app.services.offering_service import require_student_task_write, task_content_manager
 
 router = APIRouter(prefix="/judge", tags=["judge"])
 
@@ -531,10 +531,7 @@ def sample_run(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ):
-    """仅运行公开样例——不创建 Submission、不计提交次数、不访问隐藏测试"""
-    if current_user.role != "student":
-        raise api_error(403, "FORBIDDEN", "只有学生可以使用 sample-run")
-
+    """运行公开样例——不创建 Submission、不计提交次数、不访问隐藏测试"""
     if question_id != payload.question_id:
         raise api_error(400, "QUESTION_MISMATCH", "题目 ID 不一致")
     question = db.get(JudgeQuestion, question_id)
@@ -544,13 +541,19 @@ def sample_run(
     assignment = db.get(Assignment, question.assignment_id)
     if not assignment:
         raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在")
-    assignment = require_student_task_write(db, assignment, current_user)
-    require_student_assignment_access(db, assignment, current_user, current=True)
+
+    is_student = current_user.role == "student"
+    if is_student:
+        assignment = require_student_task_write(db, assignment, current_user)
+        require_student_assignment_access(db, assignment, current_user, current=True)
+    else:
+        # 教师/管理员用同一端点验证公开样例；仍受课程/学期只读状态约束。
+        task_content_manager(db, assignment, current_user)
 
     # 幂等查询**先于**次数与截止限制：重放一个已接收的请求不应因"之后到点/用完次数"而失败。
     request_key = str(payload.client_request_id) if payload.client_request_id else None
     digest = submission_request_digest(payload.question_id, payload.code) if request_key else None
-    if request_key:
+    if is_student and request_key:
         existing, conflict = _existing_idempotent_submission(
             db, current_user.id, request_key, digest
         )
@@ -561,7 +564,8 @@ def sample_run(
             # A02：同键重放同样返回学生白名单投影，绝不回传 stdout/stderr/result_details
             return student_projection(existing, db)
 
-    require_assignment_before_deadline(assignment)
+    if is_student:
+        require_assignment_before_deadline(assignment)
 
     public_cases = question.public_cases or []
     if not public_cases:

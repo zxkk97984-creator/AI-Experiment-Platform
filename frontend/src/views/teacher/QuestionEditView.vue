@@ -513,8 +513,8 @@ async function confirmDeleteQuestion() {
   }
 }
 
-// 运行测试：调用后端 sample-run（该接口仅对学生开放，教师调用会返回 403，
-// 错误如实展示，不做假成功）
+// 运行测试：调用后端 sample-run 验证公开样例（教师/管理员同端点，
+// 仍受课程与学期只读状态约束）
 async function runSample() {
  const qid = Number(editingId.value)
  if (!qid) { app.showToast('请先保存题目后再运行测试', 'error'); return }

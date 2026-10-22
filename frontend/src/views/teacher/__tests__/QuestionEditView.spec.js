@@ -6,7 +6,7 @@
  * - restricted 白名单随 payload 提交；内存低于环境最低值显示警告卡 + 「使用推荐值」按钮
  * - 表格化公开样例：添加/行内编辑/批量导入/分页，保存后序列化为原 JSON 数组格式
  * - 私有测试可视化表格保存为 pytest 代码（hidden_tests 契约不变）
- * - 运行测试调用 sample-run（后端仅学生可用，教师端 403 如实展示）
+ * - 运行测试调用 sample-run（教师/管理员可验证公开样例）
  * - 编辑已有题目回填并调用 updateQuestion
  * - 学生代码模板为深色 CodeMirror（固定高度，不随代码行数增长）
  */
@@ -487,10 +487,10 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     expect(wrapper.text()).not.toContain('2)')
   })
 
-  it('运行测试调用 sample-run；教师端 403 时如实展示后端错误', async () => {
+  it('运行测试调用 sample-run；教师端可直接看到公开样例结果', async () => {
     assignmentsAPI.createQuestion.mockResolvedValue({ data: { id: 99 } })
-    judgeAPI.sampleRun.mockRejectedValue({
-      response: { data: { detail: { message: '只有学生可以使用 sample-run' } } },
+    judgeAPI.sampleRun.mockResolvedValue({
+      data: { status: 'passed', output: '1 passed', execution_time_ms: 12 },
     })
     const wrapper = await mountPage()
     await flushPromises()
@@ -516,7 +516,7 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     await clickBtn(wrapper, '▶ 运行测试')
     await flushPromises()
     expect(judgeAPI.sampleRun).toHaveBeenCalledWith(99, { question_id: 99, code: '' })
-    expect(wrapper.text()).toContain('只有学生可以使用 sample-run')
+    expect(wrapper.text()).toContain('全部通过')
   })
 
   it('学生代码模板：深色 CodeMirror 编辑器，固定高度不随代码增长', async () => {
