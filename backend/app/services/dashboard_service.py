@@ -450,6 +450,82 @@ def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
     return exp_rows, ai_rows, exam_ai_rows
 
 
+def _teacher_pending_review_counts(
+    db: Session, owned_ids: list[int]
+) -> tuple[int, int, int]:
+    """侧栏徽标只需要数量：与工作队列相同的 join/where，但不加载实体。"""
+    exp_count = db.scalar(
+        select(func.count(ExperimentSubmission.id))
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
+        .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
+        .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
+        .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
+        .outerjoin(Course, Course.id == Chapter.course_id)
+        .where(
+            or_(
+                LabSubmission.review_requested.is_(True),
+                LabRun.status == "needs_review",
+                and_(
+                    LabSubmission.submission_id.is_(None),
+                    ExperimentSubmission.reviewed_at.is_(None),
+                ),
+            ),
+            Course.id.in_(owned_ids),
+        )
+    ) or 0
+    ai_count = db.scalar(
+        select(func.count(CodeGrade.id))
+        .join(Submission, Submission.id == CodeGrade.submission_id)
+        .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+        .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+        .join(Course, Course.id == Assignment.course_id)
+        .where(
+            CodeGrade.needs_teacher_review.is_(True),
+            ~manual_final_condition(),
+            Course.id.in_(owned_ids),
+        )
+    ) or 0
+    exam_ai_count = db.scalar(
+        select(func.count(CodeGrade.id))
+        .join(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
+        .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
+        .join(Exam, Exam.id == ExamSubmission.exam_id)
+        .join(Course, Course.id == Exam.course_id)
+        .where(
+            CodeGrade.needs_teacher_review.is_(True),
+            Course.id.in_(owned_ids),
+        )
+    ) or 0
+    return exp_count, ai_count, exam_ai_count
+
+
+def _teacher_pending_exam_release_count(
+    db: Session, owned_ids: list[int], now: datetime
+) -> int:
+    return db.scalar(
+        select(func.count(Exam.id))
+        .join(Course, Course.id == Exam.course_id)
+        .where(
+            Exam.course_id.in_(owned_ids),
+            Exam.status == "published",
+            Exam.review_released_at.is_(None),
+            Exam.end_at.is_not(None),
+            Exam.end_at <= now,
+            ~exists().where(
+                ExamSubmission.exam_id == Exam.id,
+                ExamSubmission.status == "in_progress",
+            ),
+            exists().where(
+                ExamSubmission.exam_id == Exam.id,
+                ExamSubmission.status.in_(
+                    ("submitted", "grading", "graded", "review_required")
+                ),
+            ),
+        )
+    ) or 0
+
+
 def _deadline_stats_batch(db: Session, assignments: list[Assignment]) -> dict[int, tuple[int, int]]:
     """批量统计一组作业的 (完成全部题目的当前选课学生数, 选课学生数)，避免逐作业 N+1
 
@@ -650,8 +726,8 @@ def build_teacher_dashboard_counts(db: Session, user: User, now: datetime | None
 
     from app.schemas.dashboard import TeacherDashboardCounts
 
-    exp_rows, ai_rows, exam_ai_rows = _teacher_pending_review_rows(db, owned_ids)
-    pending_review = len(exp_rows) + len(ai_rows) + len(exam_ai_rows)
+    exp_count, ai_count, exam_ai_count = _teacher_pending_review_counts(db, owned_ids)
+    pending_review = exp_count + ai_count + exam_ai_count
     assignment_pending = db.scalar(
         select(func.count(Submission.id))
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
@@ -663,7 +739,7 @@ def build_teacher_dashboard_counts(db: Session, user: User, now: datetime | None
             Submission.grading_status.in_(("pending", "queued", "running")),
         )
     ) or 0
-    pending_grading = len(exp_rows) + assignment_pending
+    pending_grading = exp_count + assignment_pending
     upcoming_deadlines = db.scalar(
         select(func.count(Assignment.id))
         .where(
@@ -673,7 +749,7 @@ def build_teacher_dashboard_counts(db: Session, user: User, now: datetime | None
             Assignment.due_at <= now + timedelta(hours=DEADLINE_WINDOW_HOURS),
         )
     ) or 0
-    pending_release = len(_teacher_pending_exam_release_rows(db, owned_ids, now))
+    pending_release = _teacher_pending_exam_release_count(db, owned_ids, now)
     return TeacherDashboardCounts(
         pending_grading_count=pending_grading,
         pending_review_count=pending_review,

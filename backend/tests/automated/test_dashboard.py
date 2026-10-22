@@ -311,6 +311,43 @@ def test_teacher_dashboard_real_data(client, db_session_factory):
 # ── 排序健壮性 ─────────────────────────────────────────────────
 
 
+def test_teacher_dashboard_counts_use_aggregate_queries(client, db_session_factory):
+    """侧栏计数端点不得加载待复核实体，只发 COUNT 查询。"""
+    from sqlalchemy import event
+
+    _build_graph(db_session_factory)
+    token, _ = login(client, "dash-teacher-a")
+    engine = db_session_factory.kw["bind"]
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        counts = client.get(
+            "/api/v1/dashboard/teacher/counts", headers=auth_header(token)
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert counts.status_code == 200, counts.text
+    body = counts.json()
+
+    full = client.get("/api/v1/dashboard/teacher", headers=auth_header(token)).json()
+    assert body["pending_review_count"] == full["summary"]["pending_review_count"]
+    assert body["pending_grading_count"] == full["summary"]["pending_grading_count"]
+    assert body["pending_release_count"] == full["summary"]["pending_release_count"]
+    assert body["upcoming_deadline_count"] == full["summary"]["upcoming_deadline_count"]
+
+    entity_loads = [
+        statement for statement in statements
+        if ("from experiment_submissions" in statement.lower()
+            or "from code_grades" in statement.lower())
+        and "count(" not in statement.lower()
+    ]
+    assert entity_loads == [], entity_loads
+
+
 def test_dashboard_tolerates_null_grading_timestamps(client, db_session_factory):
     """finished_at/graded_at 为 None 时排序不抛 TypeError，端点正常返回"""
     from sqlalchemy import select
