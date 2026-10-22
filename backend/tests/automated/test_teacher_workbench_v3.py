@@ -182,6 +182,49 @@ def test_unified_submissions_filters_and_scopes(client, db_session_factory):
     assert other_body["total"] == 0
 
 
+def test_unified_submissions_batches_summary_and_entry_options(client, db_session_factory):
+    """summary 复用 GROUP BY 计数；筛选项不再逐类全表查询。"""
+    from sqlalchemy import event, select
+
+    from app.models import User
+    from app.services.unified_submission_service import _entry_options
+
+    _seed(db_session_factory)
+    token, _ = login(client, "wb-teacher")
+    engine = db_session_factory.kw["bind"]
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement.lower())
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        body = client.get(
+            "/api/v1/submissions/unified",
+            params={"status": "graded"},
+            headers=auth_header(token),
+        ).json()
+        with db_session_factory() as db:
+            teacher = db.scalar(select(User).where(User.username == "wb-teacher"))
+            start = len(statements)
+            _entry_options(db, teacher)
+            option_statements = statements[start:]
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    # 旧实现先按状态 GROUP BY，再对无条件 UNION 发一次 COUNT(*)；现全部复用分组计数。
+    full_union_counts = [
+        statement for statement in statements
+        if "count(*)" in statement and "union all" in statement and "group by" not in statement
+    ]
+    assert full_union_counts == [], full_union_counts
+    assert body["total"] == body["summary"]["graded"] == 2
+
+    # 旧实现 lesson/module/assignment/exam 各一条查询；现为课程范围 + 一条 UNION ALL。
+    assert len(option_statements) == 2, option_statements
+    assert sum("union all" in statement for statement in option_statements) == 1
+
+
 def test_unified_submissions_includes_module_experiments(client, db_session_factory):
     """回归：统一提交中心的「实验」板块必须包含模块实验（module 链路）提交。
 

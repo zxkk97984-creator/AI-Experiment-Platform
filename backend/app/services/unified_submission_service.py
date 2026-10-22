@@ -219,13 +219,15 @@ def _build_union(db: Session, user: User):
     return union_all(_experiment_stmt(db, user), _assignment_stmt(db, user), _exam_stmt(db, user))
 
 
-def _summary_from_union(db: Session, sub) -> UnifiedSubmissionSummary:
-    status_rows = dict(
-        db.execute(
-            select(sub.c.status, func.count()).group_by(sub.c.status)
-        ).all()
-    )
+def _summary_from_union(
+    db: Session, sub, filters: list | None = None
+) -> UnifiedSubmissionSummary:
+    status_stmt = select(sub.c.status, func.count()).group_by(sub.c.status)
+    if filters:
+        status_stmt = status_stmt.where(*filters)
+    status_rows = dict(db.execute(status_stmt).all())
     return UnifiedSubmissionSummary(
+        # 分组计数之和等于同 filters 下的 COUNT(*)，无需再发一次全表 COUNT。
         total=sum(status_rows.values()),
         pending=status_rows.get("pending_grading", 0),
         graded=status_rows.get("graded", 0),
@@ -247,49 +249,55 @@ def _course_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOpti
 
 def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOption]:
     course_ids = _course_scope(db, user)
-    options: list[UnifiedSubmissionFilterOption] = []
 
     lesson_stmt = (
-        select(Lesson.id, Lesson.title)
+        select(
+            Lesson.id.label("id"),
+            Lesson.title.label("name"),
+            literal("experiment").label("kind"),
+        )
         .join(Chapter, Chapter.id == Lesson.chapter_id)
         .join(Course, Course.id == Chapter.course_id)
-        .order_by(Lesson.title)
     )
-    module_stmt = select(ExperimentModule.id, ExperimentModule.name).order_by(ExperimentModule.name)
+    module_stmt = select(
+        ExperimentModule.id.label("id"),
+        ExperimentModule.name.label("name"),
+        literal("experiment").label("kind"),
+    )
     assignment_stmt = (
-        select(Assignment.id, Assignment.title)
+        select(
+            Assignment.id.label("id"),
+            Assignment.title.label("name"),
+            literal("assignment").label("kind"),
+        )
         .join(Course, Course.id == Assignment.course_id)
-        .order_by(Assignment.title)
     )
     exam_stmt = (
-        select(Exam.id, Exam.title)
+        select(
+            Exam.id.label("id"),
+            Exam.title.label("name"),
+            literal("exam").label("kind"),
+        )
         .join(Course, Course.id == Exam.course_id)
-        .order_by(Exam.title)
     )
     if course_ids is not None:
         lesson_stmt = lesson_stmt.where(Course.id.in_(course_ids))
         assignment_stmt = assignment_stmt.where(Course.id.in_(course_ids))
         exam_stmt = exam_stmt.where(Course.id.in_(course_ids))
-        module_stmt = module_stmt.where(
-            ExperimentModule.owner_id == user.id
-        ) if user.role == "teacher" else module_stmt
-    options.extend(
-        UnifiedSubmissionFilterOption(id=row_id, name=name, kind="experiment")
-        for row_id, name in db.execute(lesson_stmt).all()
-    )
-    options.extend(
-        UnifiedSubmissionFilterOption(id=row_id, name=name, kind="experiment")
-        for row_id, name in db.execute(module_stmt).all()
-    )
-    options.extend(
-        UnifiedSubmissionFilterOption(id=row_id, name=name, kind="assignment")
-        for row_id, name in db.execute(assignment_stmt).all()
-    )
-    options.extend(
-        UnifiedSubmissionFilterOption(id=row_id, name=name, kind="exam")
-        for row_id, name in db.execute(exam_stmt).all()
-    )
-    return options
+        if user.role == "teacher":
+            module_stmt = module_stmt.where(ExperimentModule.owner_id == user.id)
+
+    entries = union_all(
+        lesson_stmt, module_stmt, assignment_stmt, exam_stmt
+    ).subquery()
+    rows = db.execute(
+        select(entries.c.id, entries.c.name, entries.c.kind)
+        .order_by(entries.c.name)
+    ).all()
+    return [
+        UnifiedSubmissionFilterOption(id=row_id, name=name, kind=kind)
+        for row_id, name, kind in rows
+    ]
 
 
 def list_unified_submissions(
@@ -331,7 +339,8 @@ def list_unified_submissions(
     if entry_id is not None:
         filters.append(sub.c.entry_id == entry_id)
 
-    total = db.scalar(select(func.count()).select_from(sub).where(*filters)) or 0
+    summary = _summary_from_union(db, sub, filters)
+    total = summary.total
     order_col = sub.c.submitted_at.desc() if sort == "submitted_desc" else sub.c.submitted_at.asc()
     rows = db.execute(
         select(sub)
@@ -371,7 +380,7 @@ def list_unified_submissions(
             )
         )
 
-    return items, total, page, page_size, _summary_from_union(db, sub), UnifiedSubmissionFilterOptions(
+    return items, total, page, page_size, summary, UnifiedSubmissionFilterOptions(
         courses=_course_options(db, user),
         entries=_entry_options(db, user),
     )
