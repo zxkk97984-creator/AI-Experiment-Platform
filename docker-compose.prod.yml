@@ -19,10 +19,18 @@ x-frontend-build: &frontend-build
     DAI_FRONTEND_NODE_BASE_IMAGE: ${DAI_FRONTEND_NODE_BASE_IMAGE:?DAI_FRONTEND_NODE_BASE_IMAGE 必须是已审核的 digest 镜像引用}
     DAI_FRONTEND_NGINX_BASE_IMAGE: ${DAI_FRONTEND_NGINX_BASE_IMAGE:?DAI_FRONTEND_NGINX_BASE_IMAGE 必须是已审核的 digest 镜像引用}
 
+# 所有服务共用 stdout 日志轮转，防止 docker logs 无限增长。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   mysql:
     image: ${DAI_MYSQL_IMAGE:?DAI_MYSQL_IMAGE 必须是已审核的 digest 镜像引用}
     restart: unless-stopped
+    logging: *default-logging
     environment:
       MYSQL_ROOT_PASSWORD: ${DAI_DB_ROOT_PASSWORD:?DAI_DB_ROOT_PASSWORD 未设置，生产环境必须提供}
       MYSQL_DATABASE: dai_platform
@@ -41,6 +49,7 @@ services:
   redis:
     image: ${DAI_REDIS_IMAGE:?DAI_REDIS_IMAGE 必须是已审核的 digest 镜像引用}
     restart: unless-stopped
+    logging: *default-logging
     # AOF everysec + 命名卷：容器重建后 Refresh Token、黑名单与短期唤醒状态不丢失。
     # 故障语义：Redis 丢失时全部 Refresh 失效（需重新登录）、黑名单最多影响
     # Access Token 剩余有效期（≤30 分钟）、判题任务事实源在 MySQL 可恢复。
@@ -63,6 +72,7 @@ services:
   migrate:
     build: *backend-build
     restart: "no"
+    logging: *default-logging
     command: ["python", "/scripts/bootstrap_database.py"]
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
@@ -108,12 +118,8 @@ services:
     restart: unless-stopped
     # 迁移由一次性 migrate 服务执行；API 启动只跑 Uvicorn
     command: ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
-    # stdout 日志轮转（docker logs 不无限膨胀）；文件日志见下方 DAI_LOG_DIR 卷
-    logging: &api_logging
-      driver: json-file
-      options:
-        max-size: "50m"
-        max-file: "5"
+    # 文件日志见 DAI_LOG_DIR 卷；stdout 由顶层 x-logging 轮转。
+    logging: *default-logging
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/health/ready', timeout=3).status==200 else 1)\""]
       interval: 15s
@@ -245,7 +251,7 @@ services:
     build: *backend-build
     restart: unless-stopped
     command: ["python", "-m", "app.worker.lab_worker"]
-    logging: *api_logging
+    logging: *default-logging
     environment:
       <<: *api_environment
       DAI_ENVIRONMENT_EDITOR_V2_ENABLED: "false"
@@ -280,7 +286,7 @@ services:
     build: *backend-build
     restart: unless-stopped
     command: ["python", "-m", "app.worker.kernel_worker"]
-    logging: *api_logging
+    logging: *default-logging
     environment:
       <<: *api_environment
       DAI_WORKER_ROLE: kernel
@@ -319,7 +325,7 @@ services:
     build: *backend-build
     restart: unless-stopped
     command: ["python", "-m", "app.worker.practice_worker"]
-    logging: *api_logging
+    logging: *default-logging
     environment:
       <<: *api_environment
       DAI_WORKER_ROLE: practice
@@ -353,6 +359,7 @@ services:
     build: *backend-build
     restart: unless-stopped
     command: ["python", "-m", "app.worker.account_worker"]
+    logging: *default-logging
     environment:
       <<: *api_environment
       # This process does not build environments or call AI; no Registry secret/socket needed.
@@ -379,7 +386,7 @@ services:
     build: *backend-build
     restart: unless-stopped
     command: python -m app.worker.judge_worker
-    logging: *api_logging
+    logging: *default-logging
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
@@ -455,7 +462,7 @@ services:
     profiles:
       - ai
     command: python -m app.worker.judge_worker
-    logging: *api_logging
+    logging: *default-logging
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
@@ -500,6 +507,7 @@ services:
     build: *backend-build
     restart: unless-stopped
     command: python -m app.worker.environment_builder_worker
+    logging: *default-logging
     # 构建 Worker 必须连接 Docker socket，但自身不需要额外 Linux capability。
     # Docker daemon 侧仍需配合 rootless/隔离 BuildKit 做更强的宿主机边界控制。
     cap_drop:
@@ -562,6 +570,7 @@ services:
   frontend:
     build: *frontend-build
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "${FRONTEND_PORT:-8080}:80"
     healthcheck:
