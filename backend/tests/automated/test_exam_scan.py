@@ -246,4 +246,3 @@ class TestBoundedScan:
             assert second["truncated"] is False
             assert db.query(ExamSubmission).filter(
                 ExamSubmission.status == "started").count() == 0
-
