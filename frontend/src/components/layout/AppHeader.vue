@@ -147,23 +147,49 @@ const flatResults = computed(() => {
   )
 })
 
+let searchTimer = null
+let searchController = null
+
+function resetSearch() {
+  searchController?.abort()
+  searchController = null
+  searchOpen.value = false
+  searchResults.value = null
+  searchLoading.value = false
+}
+
+function scheduleSearch() {
+  if (searchTimer) window.clearTimeout(searchTimer)
+  if (searchText.value.trim().length < 2) {
+    searchTimer = null
+    resetSearch()
+    return
+  }
+  searchTimer = window.setTimeout(() => {
+    searchTimer = null
+    submitSearch()
+  }, 300)
+}
+
 async function submitSearch() {
   const q = searchText.value.trim()
   app.closeMobileNav()
-  if (!q) {
-    searchOpen.value = false
-    searchResults.value = null
+  if (q.length < 2) {
+    resetSearch()
     return
   }
+  searchController?.abort()
+  const controller = new AbortController()
+  searchController = controller
   searchLoading.value = true
   searchOpen.value = true
   try {
-    const { data } = await searchAPI.global(q)
-    searchResults.value = data
+    const { data } = await searchAPI.global(q, { signal: controller.signal })
+    if (searchController === controller) searchResults.value = data
   } catch {
-    searchResults.value = null
+    if (searchController === controller) searchResults.value = null
   } finally {
-    searchLoading.value = false
+    if (searchController === controller) searchLoading.value = false
   }
 }
 
@@ -239,6 +265,8 @@ onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocPointerDown)
   document.removeEventListener('keydown', onGlobalKeydown)
   if (notificationsTimer) window.clearInterval(notificationsTimer)
+  if (searchTimer) window.clearTimeout(searchTimer)
+  searchController?.abort()
 })
 </script>
 
@@ -276,6 +304,7 @@ onBeforeUnmount(() => {
           v-model="searchText"
           :placeholder="isStudentWorkspace ? '搜索课程、作业、考试' : isTeacherWorkspace ? '搜索课程、作业、学生、提交' : '全局搜索：课程 / 作业 / 学生 / 提交'"
           aria-label="全局搜索"
+          @input="scheduleSearch"
           @keydown.enter.prevent="submitSearch"
           @focus="onSearchFocus"
           @blur="onSearchBlur"

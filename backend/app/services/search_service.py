@@ -27,7 +27,8 @@ def _teacher_prefix(user: User) -> str:
 
 def search_all(db: Session, user: User, q: str) -> SearchResponse:
     q = (q or "").strip()
-    if not q:
+    # 与接口 min_length=2 对齐，同时拦住仅由空白组成的输入。
+    if len(q) < 2:
         return SearchResponse()
     like = _like(q)
     response = SearchResponse()

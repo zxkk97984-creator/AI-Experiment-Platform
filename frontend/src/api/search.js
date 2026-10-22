@@ -1,7 +1,7 @@
 import client from './client.js'
 
 export const searchAPI = {
-  global(q) {
-    return client.get('/search', { params: { q } })
+  global(q, config = {}) {
+    return client.get('/search', { params: { q }, ...config })
   },
 }

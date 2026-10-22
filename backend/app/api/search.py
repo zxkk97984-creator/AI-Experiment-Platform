@@ -13,7 +13,7 @@ router = APIRouter(prefix="/search", tags=["搜索"])
 
 @router.get("", response_model=SearchResponse)
 def global_search(
-    q: str = Query(..., min_length=1, max_length=80),
+    q: str = Query(..., min_length=2, max_length=80),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):

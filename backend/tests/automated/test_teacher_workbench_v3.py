@@ -323,6 +323,19 @@ def test_global_search_is_role_scoped(client, db_session_factory):
     assert other_body["submissions"] == []
 
 
+def test_global_search_enforces_query_bounds(client, db_session_factory):
+    _seed(db_session_factory)
+    token, _ = login(client, "wb-teacher")
+    headers = auth_header(token)
+
+    assert client.get("/api/v1/search", params={"q": "机"}, headers=headers).status_code == 422
+    assert client.get("/api/v1/search", params={"q": "x" * 81}, headers=headers).status_code == 422
+    # 纯空白通过长度校验但在服务层被拦下，不产生全表 LIKE。
+    blank = client.get("/api/v1/search", params={"q": "   "}, headers=headers)
+    assert blank.status_code == 200
+    assert all(value == [] for value in blank.json().values())
+
+
 def test_teacher_class_list_and_roster_are_scoped(client, db_session_factory):
     g = _seed(db_session_factory)
     token, _ = login(client, "wb-teacher")

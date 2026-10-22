@@ -6,6 +6,7 @@ import AppHeader from '../AppHeader.vue'
 import { useAuthStore } from '../../../stores/auth.js'
 
 const routerState = vi.hoisted(() => ({ push: vi.fn() }))
+const searchState = vi.hoisted(() => ({ global: vi.fn() }))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
@@ -14,6 +15,8 @@ vi.mock('vue-router', async (importOriginal) => {
     useRouter: () => ({ push: routerState.push }),
   }
 })
+
+vi.mock('../../../api/search.js', () => ({ searchAPI: searchState }))
 
 describe('AppHeader 用户菜单', () => {
   function mountAs(role = 'student', realName = '测试学生', props = {}) {
@@ -136,6 +139,49 @@ describe('AppHeader 用户菜单', () => {
     expect(trigger.attributes('aria-expanded')).toBe('false')
     await trigger.trigger('click')
     expect(trigger.attributes('aria-expanded')).toBe('true')
+  })
+
+  it('搜索输入 300ms 防抖，过短关键词不发请求', async () => {
+    vi.useFakeTimers()
+    searchState.global.mockResolvedValue({ data: { courses: [] } })
+    const { wrapper } = mountAs()
+    const input = wrapper.get('.header-search input')
+
+    await input.setValue('机')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(searchState.global).not.toHaveBeenCalled()
+
+    await input.setValue('机器')
+    await input.setValue('机器学习')
+    expect(searchState.global).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(300)
+    expect(searchState.global).toHaveBeenCalledTimes(1)
+    expect(searchState.global).toHaveBeenCalledWith('机器学习', expect.any(Object))
+    vi.useRealTimers()
+  })
+
+  it('新搜索中止尚未返回的旧请求', async () => {
+    vi.useFakeTimers()
+    let firstSignal
+    searchState.global
+      .mockImplementationOnce((q, config) => {
+        firstSignal = config.signal
+        return new Promise(() => {})
+      })
+      .mockResolvedValueOnce({ data: { courses: [] } })
+    const { wrapper } = mountAs()
+    const input = wrapper.get('.header-search input')
+
+    await input.setValue('第一次查询')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(searchState.global).toHaveBeenCalledTimes(1)
+    expect(firstSignal.aborted).toBe(false)
+
+    await input.setValue('第二次查询')
+    await vi.advanceTimersByTimeAsync(300)
+    expect(searchState.global).toHaveBeenCalledTimes(2)
+    expect(firstSignal.aborted).toBe(true)
+    vi.useRealTimers()
   })
 
   it('退出是唯一状态改变动作并路由到 /login', async () => {
