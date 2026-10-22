@@ -4,6 +4,16 @@
  */
 import DOMPurify from 'dompurify'
 
+// 新窗口链接必须带 rel，防止被打开的页面通过 window.opener 反向控制当前页。
+DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+  if (node.tagName === 'A' && node.getAttribute('target') === '_blank') {
+    const tokens = new Set((node.getAttribute('rel') || '').split(/\s+/).filter(Boolean))
+    tokens.add('noopener')
+    tokens.add('noreferrer')
+    node.setAttribute('rel', [...tokens].join(' '))
+  }
+})
+
 export function sanitizeHtml(html) {
   if (!html || typeof html !== 'string') return ''
   return DOMPurify.sanitize(html, {
@@ -11,6 +21,6 @@ export function sanitizeHtml(html) {
       'code', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
       'table', 'thead', 'tbody', 'tr', 'td', 'th',
       'span', 'div', 'img', 'blockquote', 'hr', 'sup', 'sub', 'del'],
-    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'class', 'id', 'target'],
+    ALLOWED_ATTR: ['href', 'src', 'alt', 'title', 'class', 'id', 'target', 'rel'],
   })
 }
