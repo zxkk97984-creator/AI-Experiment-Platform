@@ -268,13 +268,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # request while exposing structured V2 field details above.
                 code = "VALIDATION_ERROR"
             field_errors.append({"path": path, "code": code, "message": message})
+        # 仅回传位置与消息；Pydantic 原始 error 含 input/ctx，可能把密码等敏感值
+        # 原样写回响应体。
+        safe_errors = [
+            f"{'.'.join(str(part) for part in error.get('loc', ())) or 'request'}: "
+            f"{str(error.get('msg', '请求字段无效')).removeprefix('Value error, ')}"
+            for error in exc.errors()
+        ]
         return JSONResponse(
             status_code=422,
             content={
                 "detail": {
                     "code": field_errors[0]["code"] if len(field_errors) == 1 else "VALIDATION_ERROR",
                     "message": "请求参数校验失败",
-                    "fields": {"errors": [str(e) for e in exc.errors()]},
+                    "fields": {"errors": safe_errors},
                     "field_errors": field_errors,
                     "retryable": False,
                 }

@@ -299,6 +299,22 @@ def test_error_string_http_exception_has_detail_structure(client, db_session_fac
     assert isinstance(d["fields"], dict)
 
 
+def test_validation_error_does_not_echo_raw_input(client, db_session_factory):
+    """422 响应不得回显 Pydantic 原始 input/ctx（可能包含密码等敏感值）。"""
+    create_user(db_session_factory, "v_err", "admin")
+    token, _ = login(client, "v_err")
+    marker = "LEAK-MARKER-" + "x" * 100
+    response = client.post(
+        f"{API}/users",
+        headers=auth_header(token),
+        json={"username": marker, "password": "Abc123!@", "real_name": "泄漏检查", "role": "student"},
+    )
+    assert response.status_code == 422
+    assert marker not in response.text
+    errors = response.json()["detail"]["fields"]["errors"]
+    assert errors and all(isinstance(item, str) for item in errors)
+
+
 def test_error_internal_exception_500(client):
     """普通 Exception → 500 INTERNAL_ERROR 三字段 + raise_server_exceptions=False"""
     from fastapi import FastAPI
