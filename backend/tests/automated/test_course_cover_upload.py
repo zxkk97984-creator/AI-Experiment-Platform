@@ -444,26 +444,26 @@ def test_media_readable_without_auth_for_all_visibilities(client, db_session_fac
         ("public", True),
     ]):
         d = _uploaded_setup(client, db_session_factory, visibility=visibility, archived=archived, tag=f"v{i}")
-        r = client.get(f"{API}/media/course-covers/{d['cid']}")
+        r = client.get(f"{API}/media/course-covers/{d['cid']}", params={"v": d["cover"]})
         assert r.status_code == 200, f"{visibility} archived={archived}: {r.status_code}"
 
 
 def test_media_404_cases(client, db_session_factory, test_settings):
     d = _uploaded_setup(client, db_session_factory)
     # 无课程
-    r = client.get(f"{API}/media/course-covers/99999")
+    r = client.get(f"{API}/media/course-covers/99999", params={"v": "x"})
     assert r.status_code == 404
     assert r.json()["detail"]["code"] == "COVER_NOT_FOUND"
     # 有课程无封面
     d2 = _setup(client, db_session_factory, tag="d2")
-    r = client.get(f"{API}/media/course-covers/{d2['cid']}")
+    r = client.get(f"{API}/media/course-covers/{d2['cid']}", params={"v": "x"})
     assert r.status_code == 404
     # 非受管 key（历史外链）不当作磁盘 key
     with db_session_factory() as db:
         course = db.get(models.Course, d["cid"])
         course.cover = "https://legacy.example.com/old.jpg"
         db.commit()
-    r = client.get(f"{API}/media/course-covers/{d['cid']}")
+    r = client.get(f"{API}/media/course-covers/{d['cid']}", params={"v": "https://legacy.example.com/old.jpg"})
     assert r.status_code == 404
     assert r.json()["detail"]["code"] == "COVER_NOT_FOUND"
     # 磁盘文件丢失
@@ -471,7 +471,7 @@ def test_media_404_cases(client, db_session_factory, test_settings):
         course = db.get(models.Course, d2["cid"])
         course.cover = "covers/99999/missing.png"
         db.commit()
-    r = client.get(f"{API}/media/course-covers/{d2['cid']}")
+    r = client.get(f"{API}/media/course-covers/{d2['cid']}", params={"v": "covers/99999/missing.png"})
     assert r.status_code == 404
 
 
@@ -491,11 +491,15 @@ def test_media_v_matching_returns_immutable_cache(client, db_session_factory):
     assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
 
 
-def test_media_no_v_returns_short_cache(client, db_session_factory):
+def test_media_requires_matching_v(client, db_session_factory):
     d = _uploaded_setup(client, db_session_factory)
-    r = client.get(f"{API}/media/course-covers/{d['cid']}")
-    assert r.status_code == 200
-    assert r.headers["cache-control"] == "public, max-age=300"
+    missing = client.get(f"{API}/media/course-covers/{d['cid']}")
+    assert missing.status_code == 422
+    stale = client.get(
+        f"{API}/media/course-covers/{d['cid']}",
+        params={"v": f"covers/{d['cid']}/00000000000000000000000000000000.png"},
+    )
+    assert stale.status_code == 404
 
 
 def test_media_v_mismatch_returns_404(client, db_session_factory):

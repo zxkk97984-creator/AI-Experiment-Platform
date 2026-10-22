@@ -3,8 +3,8 @@
 - PUT/DELETE /courses/{id}/cover：仅管理员或课程 owner 教师可写，复用
   `require_course` / `ensure_course_manager`；
 - GET /media/course-covers/{id}：公开读取，无登录、Cookie、Token 或签名；
-  带匹配的版本参数 v 时返回一年 immutable 缓存，替换封面后 v 变化使旧
-  缓存失效。
+  版本参数 v 必填且须等于当前封面 key，返回一年 immutable 缓存；替换封面
+  后 v 变化使旧缓存失效。
 """
 from typing import Annotated
 
@@ -122,7 +122,7 @@ def delete_course_cover(
 def get_course_cover_media(
     course_id: int,
     request: Request,
-    v: Annotated[str | None, Query()] = None,
+    v: Annotated[str, Query(min_length=1)],
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Response:
@@ -130,8 +130,9 @@ def get_course_cover_media(
     # 统一 404，隐藏“课程不存在”和“课程存在但没有可读取封面”的差异
     if not course or not course.cover or not course.cover.startswith(COVER_KEY_PREFIX):
         raise api_error(404, "COVER_NOT_FOUND", "封面不存在")
-    # 版本参数与当前 key 不同：旧 URL 在未命中缓存时不得读取到新图
-    if v is not None and v != course.cover:
+    # 版本参数必须匹配当前 key：缺失或旧版本的 URL 不得读取到新图，
+    # 否则一年期 immutable 缓存会把旧图固定下来。
+    if v != course.cover:
         raise api_error(404, "COVER_NOT_FOUND", "封面不存在")
     try:
         response = storage_response(
@@ -142,11 +143,7 @@ def get_course_cover_media(
             media_type=content_type_for_storage_key(course.cover),
             headers={
                 "X-Content-Type-Options": "nosniff",
-                "Cache-Control": (
-                    "public, max-age=31536000, immutable"
-                    if v is not None
-                    else "public, max-age=300"
-                ),
+                "Cache-Control": "public, max-age=31536000, immutable",
             },
         )
     except StorageError:
