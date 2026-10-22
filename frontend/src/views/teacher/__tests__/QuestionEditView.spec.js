@@ -14,11 +14,12 @@ import { describe, it, expect, vi, beforeEach, beforeAll, afterAll, afterEach } 
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
-const navigation = vi.hoisted(() => ({ route: { params: { id: '7' }, query: {}, meta: { role: 'teacher' } }, push: vi.fn() }))
+const navigation = vi.hoisted(() => ({ route: { params: { id: '7' }, query: {}, meta: { role: 'teacher' } }, push: vi.fn(), leaveGuards: [] }))
 
 vi.mock('vue-router', () => ({
   useRoute: () => navigation.route,
   useRouter: () => ({ push: navigation.push }),
+  onBeforeRouteLeave: (guard) => { navigation.leaveGuards.push(guard) },
   createRouter: vi.fn(() => ({
     beforeEach: vi.fn(),
     afterEach: vi.fn(),
@@ -155,6 +156,7 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     navigation.route = { params: { id: '7' }, query: {}, meta: { role: 'teacher' } }
+    navigation.leaveGuards.length = 0
     appStore.showToast.mockClear()
     assignmentsAPI.get.mockResolvedValue({ data: assignmentDraft })
     assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [] } })
@@ -193,6 +195,40 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     const teacher = await mountPage(); await flushPromises()
     await clickBtn(teacher, '取消')
     expect(navigation.push).toHaveBeenLastCalledWith('/teacher/assignments')
+  })
+
+  it('首次加载失败显示错误态与重试，不自动进入空题目表单', async () => {
+    assignmentsAPI.get.mockRejectedValueOnce(new Error('unavailable'))
+    const wrapper = await mountPage()
+    await flushPromises()
+
+    expect(wrapper.find('.qe-load-error').exists()).toBe(true)
+    expect(wrapper.find('.qe-list-card').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('添加题目')
+
+    assignmentsAPI.get.mockResolvedValue({ data: assignmentDraft })
+    await clickBtn(wrapper, '重新加载')
+    await flushPromises()
+
+    expect(wrapper.find('.qe-load-error').exists()).toBe(false)
+    expect(wrapper.find('.qe-list-card').exists()).toBe(true)
+  })
+
+  it('题目有未保存修改时拦截路由离开，确认后才放行', async () => {
+    const wrapper = await mountPage()
+    await flushPromises()
+    await startNewQuestion(wrapper, '未保存题')
+
+    const guard = navigation.leaveGuards.at(-1)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const blocked = vi.fn()
+    guard({}, {}, blocked)
+    expect(blocked).toHaveBeenCalledWith(false)
+
+    confirm.mockReturnValue(true)
+    const allowed = vi.fn()
+    guard({}, {}, allowed)
+    expect(allowed).toHaveBeenCalledWith()
   })
 
   it('作业环境配置紧跟题目列表，选择题目后仍保持在该位置', async () => {

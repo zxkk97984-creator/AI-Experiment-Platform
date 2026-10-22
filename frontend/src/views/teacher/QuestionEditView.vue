@@ -5,8 +5,8 @@
 //       + 下方题目编辑主区（基础信息 → 运行参数 → 代码模板 → 测试用例 → AI 评分配置）
 // 题目统一继承作业环境与导入规则，不再提供题目级覆盖。
 // 数据契约不变：public_cases 仍为 JSON 数组、hidden_tests 仍为 pytest 代码字符串提交。
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import AIQuestionConfig from '../../components/ai/AIQuestionConfig.vue'
@@ -38,6 +38,7 @@ const questions = ref([])
 // 一键 AI 判题对话框的默认值来源：当前编辑中的题目（列表已带 grading_mode 等字段）
 const editingSetupQuestion = computed(() => questions.value.find((q) => q.id === editingId.value) || {})
 const loading = ref(true)
+const loadError = ref(false)
 
 // ── 编辑状态：null = 未选择题目；'new' = 新建；数字 = 编辑已有题目 ──
 const activeId = ref(null)
@@ -105,6 +106,30 @@ const form = ref({
  starter_code: '', public_cases: '[]', hidden_tests: '',
  time_limit_ms: 10000, memory_limit_mb: 256,
 })
+
+// 未保存修改检测：打开/新建时记录快照，离开路由或关闭页面时拦截。
+// 新建题的 AI 草稿不属于 form，单独纳入快照。
+const cleanSnapshot = ref('')
+function formSnapshot() {
+  return JSON.stringify({
+    form: form.value,
+    aiDraft: activeId.value === 'new' ? aiDraft.value : null,
+  })
+}
+function markFormClean() { cleanSnapshot.value = formSnapshot() }
+const isDirty = computed(() => activeId.value !== null && formSnapshot() !== cleanSnapshot.value)
+
+onBeforeRouteLeave((_to, _from, next) => {
+  if (!isDirty.value) { next(); return }
+  if (window.confirm('当前题目有未保存的修改，确定离开吗？')) next()
+  else next(false)
+})
+
+function handleBeforeUnload(event) {
+  if (!isDirty.value) return
+  event.preventDefault()
+  event.returnValue = ''
+}
 
 // ── 作业默认环境与白名单（draft 可编辑；发布后绑定不可变） ──────────
 const envOptions = ref([])
@@ -221,6 +246,7 @@ watch(
 
 async function fetch() {
  loading.value = true
+ loadError.value = false
  try {
    const [aRes, qRes] = await Promise.all([
      assignmentsAPI.get(route.params.id),
@@ -240,11 +266,16 @@ async function fetch() {
    if (!assignmentEnvId.value && envOptions.value.length) {
      assignmentEnvId.value = envOptions.value[0].environment_version_id
    }
- } catch { app.showToast('加载失败', 'error') }
+ } catch {
+   // 首次加载失败停在错误态并提供重试；已有数据时的刷新失败保留当前页面。
+   if (!assignment.value) loadError.value = true
+   app.showToast('加载失败', 'error')
+ }
  finally {
    loading.value = false
-   // 默认进入「新建第一道题目」编辑态：作业尚无题目时自动开始新题（避免停在空状态）
-   if (!activeId.value && questions.value.length === 0) startNew()
+   // 默认进入「新建第一道题目」编辑态：作业尚无题目时自动开始新题（避免停在空状态）。
+   // 加载失败时不得进入空表单，否则用户会误以为作业没有题目。
+   if (!loadError.value && !activeId.value && questions.value.length === 0) startNew()
  }
 }
 
@@ -352,6 +383,7 @@ function startNew() {
  activeId.value = 'new'
  formKey.value++
  runResult.value = null
+ markFormClean()
  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
@@ -369,6 +401,7 @@ function openEdit(q) {
  }
  formKey.value++
  runResult.value = null
+ markFormClean()
  window.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
@@ -426,6 +459,7 @@ async function submitQuestion() {
    await fetch()
    // 新题保存成功即视为「配置完一道题」：列表刷新后清空下方编辑区，准备录入下一题。
    if (!editingId.value) startNew()
+   else markFormClean()
    return true
  } catch (e) {
    app.showToast(e.response?.data?.detail?.message || '保存失败', 'error')
@@ -557,7 +591,16 @@ async function fetchAiStatus() {
   } catch { /* 忽略——AI 调用由服务端兜底门禁 */ }
 }
 
-onMounted(() => { fetch(); fetchEnv(); fetchAiStatus() })
+onMounted(() => {
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  fetch()
+  fetchEnv()
+  fetchAiStatus()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+})
 </script>
 
 <template>
@@ -591,7 +634,15 @@ onMounted(() => { fetch(); fetchEnv(); fetchAiStatus() })
         </div>
       </header>
 
-      <section v-if="assignment" class="card qe-schedule-card" aria-labelledby="assignment-schedule-title">
+      <section v-if="loadError" class="card qe-load-error" role="alert">
+        <div>
+          <h2 class="qe-card-title">加载失败</h2>
+          <p>未能读取作业或题目，请检查网络后重试。</p>
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" @click="fetch">重新加载</button>
+      </section>
+
+      <section v-if="!loadError && assignment" class="card qe-schedule-card" aria-labelledby="assignment-schedule-title">
         <div class="qe-schedule-copy">
           <div class="qe-side-sec-head">
             <h2 id="assignment-schedule-title" class="qe-card-title">发布与截止</h2>
@@ -614,7 +665,7 @@ onMounted(() => { fetch(); fetchEnv(); fetchAiStatus() })
       </section>
 
       <!-- ── 题目列表（保留「添加题目」入口，选中后进入编辑） ─────── -->
-      <section class="card qe-list-card">
+      <section v-if="!loadError" class="card qe-list-card">
         <div class="qe-list-head">
           <h2 class="qe-card-title">题目 <span class="qe-count-badge">{{ questions.length }}</span></h2>
           <div v-if="!loading && questions.length === 0" class="qe-empty">
@@ -663,7 +714,7 @@ onMounted(() => { fetch(); fetchEnv(); fetchAiStatus() })
       </section>
 
       <!-- ── 作业运行设置：固定在题目列表下方，切换题目时保持原位 ─────── -->
-      <aside class="qe-side">
+      <aside v-if="!loadError" class="qe-side">
         <div class="qe-side-card">
           <div class="qe-side-head">
             <h2 class="qe-card-title">运行设置</h2>
@@ -739,7 +790,7 @@ onMounted(() => { fetch(); fetchEnv(); fetchAiStatus() })
       </aside>
 
       <!-- ── 主编辑区：选择题目后显示在作业运行设置下方 ─────────────── -->
-      <div v-if="activeId !== null" class="qe-body">
+      <div v-if="!loadError && activeId !== null" class="qe-body">
         <!-- 中间主编辑区：基础信息 → 运行参数 → 代码模板 → 测试用例 → AI 评分配置 -->
         <div class="qe-main">
           <!-- ① 基础信息 -->
@@ -1531,6 +1582,20 @@ onMounted(() => { fetch(); fetchEnv(); fetchAiStatus() })
 .qe-topbar-publish:disabled,
 .btn-outline:disabled {
   opacity: 0.55;
+}
+
+.qe-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 18px 20px;
+}
+
+.qe-load-error p {
+  margin: 4px 0 0;
+  color: var(--faint);
+  font-size: 13px;
 }
 
 .qe-saved {
