@@ -1,6 +1,8 @@
 """E2E 种子数据——直接通过模型插入，绕过 API 认证。
 
 幂等：按唯一标识（用户名/标题）检查，已存在则复用并跳过创建，可安全重复执行。
+每次执行都会清理 E2E 学生在 E2E 考试下的历史提交，保证 Playwright 始终能重新
+走完「开始 → 作答 → 交卷」；清理范围严格限定为本脚本创建的学生与考试。
 
 自 2026-10-12 起同时建立**授课安排（CourseOffering）**并把课程内任务挂到该 offering：
 作业/考试列表与受众解析都以授课实例为范围，缺少 offering 的种子数据在真实全栈
@@ -18,10 +20,12 @@ from app.database import SessionLocal
 from app.models import (
     User, Course, CourseEnrollment, Chapter, Lesson,
     Assignment, JudgeQuestion, Exam, ExamQuestion,
+    ExamSubmission, ExamAnswer, ExamGrade, CodeGrade,
     ExperimentModule, ExperimentRecord,
     NotebookTemplate, NotebookTemplateVersion, AcademicTerm, CourseOffering, OfferingExperiment,
     CourseTeachingClass, TeachingClass,
 )
+from app.models.exam_event import ExamEvent
 from app.security import hash_password
 from app.services.offering_service import enroll_student
 from app.services import grading_version_service as grading_versions
@@ -210,6 +214,41 @@ try:
         db.add(eq)
         db.flush()
         print(f"  [创建] 考试题目 id={eq.id}")
+
+    # ── 6b. 清理 E2E 学生的历史考试提交 ──
+    # (exam_id, student_id) 唯一约束意味着旧提交会让考试页直接进入只读结果态；
+    # 只删除本脚本考试下该学生的数据，不触碰其他账号或其他考试的记录。
+    print("6b. 清理历史考试提交")
+    stale_ids = [
+        row.id for row in db.query(ExamSubmission.id).filter_by(
+            exam_id=exam.id, student_id=student.id,
+        ).all()
+    ]
+    if stale_ids:
+        answer_ids = [
+            row.id for row in db.query(ExamAnswer.id).filter(
+                ExamAnswer.submission_id.in_(stale_ids),
+            ).all()
+        ]
+        if answer_ids:
+            db.query(CodeGrade).filter(
+                CodeGrade.exam_answer_id.in_(answer_ids),
+            ).delete(synchronize_session=False)
+        db.query(ExamEvent).filter(
+            ExamEvent.submission_id.in_(stale_ids),
+        ).delete(synchronize_session=False)
+        db.query(ExamAnswer).filter(
+            ExamAnswer.submission_id.in_(stale_ids),
+        ).delete(synchronize_session=False)
+        db.query(ExamGrade).filter_by(
+            exam_id=exam.id, student_id=student.id,
+        ).delete(synchronize_session=False)
+        db.query(ExamSubmission).filter(
+            ExamSubmission.id.in_(stale_ids),
+        ).delete(synchronize_session=False)
+        print(f"  [清理] 考试提交 {len(stale_ids)} 条（含答案/事件/评分）")
+    else:
+        print("  [跳过] 无历史考试提交")
 
     # ── 7. Notebook Template + 实验模块 ──
     print("7. Notebook Template 和实验模块")

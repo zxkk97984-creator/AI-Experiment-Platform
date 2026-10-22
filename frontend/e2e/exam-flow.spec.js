@@ -20,15 +20,11 @@ test.describe('考试开始答题交卷流程', () => {
     // 考试页面至少显示标题
     await expect(page.getByText('E2E 测试考试')).toBeVisible({ timeout: 10000 })
 
-    // 新库先走一次开始/作答/交卷。若本机种子账号已交卷，则验证既有完成结果；
-    // 这样回归可重复执行，也不会为了重置状态删除历史提交。
+    // 种子脚本每次都会清理 E2E 学生的历史提交，因此这里必须完整走一遍
+    // 开始 → 作答 → 交卷，不能因为已有结果面板而提前通过。
     const startBtn = page.getByRole('button', { name: '确认并开始考试' })
     const resultPanel = page.locator('.result-panel')
-    await expect(startBtn.or(resultPanel).first()).toBeVisible({ timeout: 10000 })
-    if (await resultPanel.isVisible()) {
-      await expect(resultPanel).toContainText(/已交卷|已评分|已完成/)
-      return
-    }
+    await expect(startBtn).toBeVisible({ timeout: 10000 })
 
     await startBtn.click()
     await page.getByRole('button', { name: '开始计时' }).click()
