@@ -417,11 +417,14 @@ def populate_audience_cache(db: Session, *, task_type: str, tasks: list) -> None
 MAX_AUDIENCE_CSV_BYTES = 2 * 1024 * 1024
 
 
-async def read_bounded_audience_csv(upload) -> bytes:
-    """有界读取上传文件：最多读 2 MiB + 1 字节即可判定超限，绝不无界读入内存。"""
+def read_bounded_audience_csv(upload) -> bytes:
+    """有界读取上传文件：最多读 2 MiB + 1 字节即可判定超限，绝不无界读入内存。
+
+    同步读取配合同步端点（线程池执行），避免在事件循环里做阻塞 I/O。
+    """
     from app.errors import api_error
 
-    content = await upload.read(MAX_AUDIENCE_CSV_BYTES + 1)
+    content = upload.file.read(MAX_AUDIENCE_CSV_BYTES + 1)
     if len(content) > MAX_AUDIENCE_CSV_BYTES:
         raise api_error(422, "CSV_TOO_LARGE", "CSV 文件不能超过 2 MB")
     return content

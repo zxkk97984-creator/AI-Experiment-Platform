@@ -106,14 +106,14 @@ def post_template(
     response_model=StudioTemplateRead,
     status_code=status.HTTP_201_CREATED,
 )
-async def import_new_template(
+def import_new_template(
     file: Annotated[UploadFile, File()],
     payload: StudioImportCreate = Depends(_import_create_form),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(studio_user),
 ):
-    data = await file.read(studio_service.MAX_IMPORT_BYTES + 1)
+    data = file.file.read(studio_service.MAX_IMPORT_BYTES + 1)
     imported = studio_service.parse_import(file.filename or "", data)
     template = studio_service.create_imported_template(
         db,
@@ -189,7 +189,7 @@ def put_draft(
     "/templates/{template_id}/import",
     response_model=StudioTemplateRead,
 )
-async def import_existing_template(
+def import_existing_template(
     template_id: int,
     file: Annotated[UploadFile, File()],
     payload: StudioImportExisting = Depends(_import_existing_form),
@@ -198,7 +198,7 @@ async def import_existing_template(
     current_user: User = Depends(studio_user),
 ):
     template = studio_service.get_managed_template(db, template_id, current_user)
-    data = await file.read(studio_service.MAX_IMPORT_BYTES + 1)
+    data = file.file.read(studio_service.MAX_IMPORT_BYTES + 1)
     imported = studio_service.parse_import(file.filename or "", data)
     template = studio_service.import_into_template(
         db,

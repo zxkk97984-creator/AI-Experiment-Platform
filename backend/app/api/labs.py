@@ -68,10 +68,10 @@ def save_assessment(kind: EntryType, ident: int, payload: LabAssessmentConfig, d
 
 
 @router.post('/entries/{kind}/{ident}/assessment/check-script')
-async def check_script_upload(kind: EntryType, ident: int, file: UploadFile=File(),
+def check_script_upload(kind: EntryType, ident: int, file: UploadFile=File(),
     db: Session=Depends(get_db), user: User=Depends(require_roles('teacher', 'admin'))):
     authoring.managed_entry(db, kind, ident, user)
-    content = await file.read(MAX_CHECK_SCRIPT_BYTES + 1)
+    content = file.file.read(MAX_CHECK_SCRIPT_BYTES + 1)
     return {'script': validate_check_script(file.filename, content)}
 
 

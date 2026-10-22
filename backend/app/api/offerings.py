@@ -648,13 +648,13 @@ from app.schemas.lab import LabAssessmentConfig
 
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/check-script')
-async def upload_offering_check_script(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int,
+def upload_offering_check_script(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int,
         file: UploadFile = File(), db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')),
         settings=Depends(get_settings)):
     from app.services.lab_check_script import MAX_CHECK_SCRIPT_BYTES, validate_check_script
     if not settings.lab_enabled:
         raise api_error(503, 'LAB_DISABLED', '实验训练与自动评测尚未启用')
-    content = await file.read(MAX_CHECK_SCRIPT_BYTES + 1)
+    content = file.file.read(MAX_CHECK_SCRIPT_BYTES + 1)
     # Check current authorization after the bounded read, before returning text.
     # This class route grants no right to mutate the shared content owner's rule.
     scope.require_offering(db, offering_id, user, write=True)

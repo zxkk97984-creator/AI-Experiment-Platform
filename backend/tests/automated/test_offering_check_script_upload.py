@@ -131,11 +131,11 @@ def test_published_lesson_binding_accepts_class_upload(client, db_session_factor
 @pytest.mark.parametrize('change', ['reassigned', 'closed', 'revoked_session'])
 def test_class_upload_rechecks_permission_after_reading_the_file(
         client, db_session_factory, test_settings, upload_case, monkeypatch, change):
-    from starlette.datastructures import UploadFile
-    original_read = UploadFile.read
+    from tempfile import SpooledTemporaryFile
+    original_read = SpooledTemporaryFile.read
 
-    async def read_after_change(file, size=-1):
-        result = await original_read(file, size)
+    def read_after_change(file, *args, **kwargs):
+        result = original_read(file, *args, **kwargs)
         with db_session_factory() as db:
             offering = db.get(CourseOffering, upload_case.offering_id)
             if change == 'reassigned': offering.teacher_id = upload_case.teacher.id
@@ -144,6 +144,25 @@ def test_class_upload_rechecks_permission_after_reading_the_file(
             db.commit()
         return result
 
-    monkeypatch.setattr(UploadFile, 'read', read_after_change)
+    monkeypatch.setattr(SpooledTemporaryFile, 'read', read_after_change)
     response = upload(client, upload_case, test_settings)
     assert response.status_code == (409 if change == 'closed' else 403), response.text
+
+
+def test_upload_endpoints_read_within_worker_thread():
+    """上传端点须为同步 def 并走 file.file.read，避免阻塞事件循环。"""
+    import inspect
+
+    from app.api import assignments, exams, labs, offerings, studio
+    from app.services.audience_service import read_bounded_audience_csv
+
+    endpoints = [
+        assignments.import_assignment_audience,
+        exams.import_exam_audience,
+        studio.import_new_template,
+        studio.import_existing_template,
+        labs.check_script_upload,
+        offerings.upload_offering_check_script,
+    ]
+    assert [fn.__name__ for fn in endpoints if inspect.iscoroutinefunction(fn)] == []
+    assert not inspect.iscoroutinefunction(read_bounded_audience_csv)

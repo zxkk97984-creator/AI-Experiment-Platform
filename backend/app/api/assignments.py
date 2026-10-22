@@ -345,7 +345,7 @@ def update_assignment(
 
 
 @router.post("/{assignment_id}/audience/import", response_model=CourseStudentImportResult)
-async def import_assignment_audience(
+def import_assignment_audience(
     assignment_id: int,
     kind: str = "include",
     file: UploadFile = File(...),
@@ -359,7 +359,7 @@ async def import_assignment_audience(
     ensure_assignment_manager(assignment, current_user, db)
     from app.services.audience_service import read_bounded_audience_csv
 
-    content = await read_bounded_audience_csv(file)
+    content = read_bounded_audience_csv(file)
     rows, error = parse_student_csv(content)
     if error:
         raise api_error(422, "CSV_INVALID", error)

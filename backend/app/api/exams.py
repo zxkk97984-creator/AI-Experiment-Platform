@@ -544,7 +544,7 @@ def update_exam(
 
 
 @router.post("/{exam_id}/audience/import", response_model=CourseStudentImportResult)
-async def import_exam_audience(
+def import_exam_audience(
     exam_id: int,
     kind: str = "include",
     file: UploadFile = File(...),
@@ -558,7 +558,7 @@ async def import_exam_audience(
     ensure_exam_manager(exam, current_user)
     from app.services.audience_service import read_bounded_audience_csv
 
-    content = await read_bounded_audience_csv(file)
+    content = read_bounded_audience_csv(file)
     rows, error = parse_student_csv(content)
     if error:
         raise api_error(422, "CSV_INVALID", error)
