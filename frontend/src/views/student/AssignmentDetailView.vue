@@ -17,6 +17,7 @@ const app = useAppStore()
 
 const assignment = ref(null)
 const questions = ref([])
+const loadError = ref(false)
 const activeQ = ref(0)
 // Drafts belong to this mounted page and each question, never to a shared browser account.
 const drafts = reactive(new Map())
@@ -175,11 +176,8 @@ async function confirmLeave() {
   finally { allowLeave.value = false }
 }
 
-onMounted(async () => {
-  window.addEventListener('beforeunload', onBeforeUnload)
-  window.addEventListener('focus', handleFocus)
-  document.addEventListener('visibilitychange', handleVisibilityChange)
-  deadlineTimer = window.setInterval(refreshDeadlineClock, 30000)
+async function loadPage() {
+  loadError.value = false
   const assignmentRequest = assignmentRequests.begin()
   const results = await Promise.allSettled([
     assignmentsAPI.get(route.params.id),
@@ -190,7 +188,7 @@ onMounted(async () => {
   if (results[0].status === 'fulfilled') {
     // A failed or still-pending focus refresh must not discard our only usable response.
     if (!assignment.value || assignmentRequests.isLatest(assignmentRequest)) assignment.value = results[0].value.data
-  } else if (assignmentRequests.isLatest(assignmentRequest)) app.showToast('加载作业失败', 'error')
+  }
   if (results[1].status === 'fulfilled') {
     const qData = results[1].value.data
     questions.value = qData.items || qData || []
@@ -208,12 +206,21 @@ onMounted(async () => {
       if (s.completed) completedQuestions.value.add(s.question_id)
     }
   }
-  if (!assignment.value && questions.value.length === 0) {
+  if (!assignment.value) {
+    loadError.value = true
     app.showToast('加载作业失败', 'error')
   }
   if (questions.value.length > 0) {
     await restoreLatestSubmission(questions.value[0])
   }
+}
+
+onMounted(async () => {
+  window.addEventListener('beforeunload', onBeforeUnload)
+  window.addEventListener('focus', handleFocus)
+  document.addEventListener('visibilitychange', handleVisibilityChange)
+  deadlineTimer = window.setInterval(refreshDeadlineClock, 30000)
+  await loadPage()
 })
 
 const currentCompleted = computed(() => {
@@ -459,7 +466,12 @@ function stopSubmitPolling() {
 
 <template>
   <AppLayout content-mode="workspace">
-    <div v-if="!assignment" class="empty-state">
+    <div v-if="loadError && !assignment" class="empty-state">
+      <p>作业加载失败，请检查网络后重试。</p>
+      <button type="button" class="btn-primary btn-sm" @click="loadPage">重新加载</button>
+    </div>
+
+    <div v-else-if="!assignment" class="empty-state">
       <p class="skeleton" style="width:240px;height:28px;margin:0 auto 12px"></p>
       <p class="skeleton" style="width:360px;height:14px;margin:0 auto"></p>
     </div>

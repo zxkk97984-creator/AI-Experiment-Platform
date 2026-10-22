@@ -249,6 +249,19 @@ describe('作业请求上下文与串行轮询', () => {
     expect(count).toBe(120)
   })
 
+  it('首次加载失败显示错误态，点击重试后恢复页面', async () => {
+    mocks.get.mockRejectedValueOnce(new Error('unavailable'))
+    await open()
+    expect(wrapper.get('.empty-state').text()).toContain('作业加载失败')
+    expect(wrapper.get('.empty-state button').text()).toContain('重新加载')
+
+    mocks.get.mockResolvedValue({ data: assignment })
+    await wrapper.get('.empty-state button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('请求隔离作业')
+    expect(wrapper.find('.empty-state').exists()).toBe(false)
+  })
+
   it('聚焦刷新和初次加载倒序返回时保留最新作业状态', async () => {
     const initial = deferred(), first = deferred(), second = deferred()
     mocks.get.mockReturnValueOnce(initial.promise).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
