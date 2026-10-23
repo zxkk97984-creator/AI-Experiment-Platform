@@ -5,7 +5,7 @@ import TeachingClassMultiSelect from '../TeachingClassMultiSelect.vue'
 
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: { get: vi.fn() } }))
 vi.mock('../../../api/users.js', () => ({ usersAPI: { listStudents: vi.fn() } }))
-vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: { list: vi.fn(), students: vi.fn() } }))
+vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: { options: vi.fn(), students: vi.fn() } }))
 vi.mock('../../../api/assignments.js', () => ({ assignmentsAPI: { importAudienceStudents: vi.fn() } }))
 vi.mock('../../../api/exams.js', () => ({ examsAPI: { importAudienceStudents: vi.fn() } }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast: vi.fn() }) }))
@@ -31,7 +31,7 @@ function mountPicker(props = {}) {
 describe('TaskAudiencePicker class authority', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    offeringsAPI.list.mockResolvedValue({ data: { items: offerings } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: offerings } })
     offeringsAPI.students.mockImplementation(id => Promise.resolve({ data: { items: Number(id) === 10 ? [studentA, { id: 9, real_name: '已转班学生', status: 'transferred' }] : [studentB] } }))
     coursesAPI.get.mockResolvedValue({ data: { teaching_classes: [{ id: 101, name: 'A班' }, { id: 202, name: 'B班' }] } })
     usersAPI.listStudents.mockResolvedValue({ data: { items: [studentA, studentB] } })
@@ -54,7 +54,7 @@ describe('TaskAudiencePicker class authority', () => {
   })
 
   it('独立课程教学班不再提供旧教学班范围，旧选择归一为全部在册学生', async () => {
-    offeringsAPI.list.mockResolvedValue({ data: { items: [{ id: 30, course_id: 1, teaching_class_id: null, class_name: '独立合班' }] } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: [{ id: 30, course_id: 1, teaching_class_id: null, class_name: '独立合班' }] } })
     const wrapper = mountPicker({ offeringId: 30, audienceMode: 'selected_classes' })
     await flushPromises()
     expect(wrapper.text()).not.toContain('指定历史教学班')

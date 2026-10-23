@@ -58,8 +58,16 @@ async function selectClass(item) {
 async function load() {
   loading.value = true
   try {
-    const response = await offeringsAPI.list()
-    classes.value = response.data.items || []
+    const first = await offeringsAPI.list({ page: 1, page_size: 100 })
+    const items = [...(first.data.items || [])]
+    const total = first.data.total ?? items.length
+    for (let page = 2; items.length < total; page++) {
+      const next = await offeringsAPI.list({ page, page_size: 100 })
+      const batch = next.data.items || []
+      if (!batch.length) break
+      items.push(...batch)
+    }
+    classes.value = items
     if (!selectedClassId.value && visibleClasses.value.length) selectedClassId.value = String(visibleClasses.value[0].id)
     if (selectedClassId.value) await loadRoster(selectedClassId.value)
   } catch {

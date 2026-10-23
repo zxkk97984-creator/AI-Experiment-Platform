@@ -15,7 +15,7 @@ for (const kind of ['assignments', 'exams']) {
       reads.push(path)
       if (path === `/${kind}/1`) return route.fulfill({ json: task })
       if (path === `/${kind}/1/questions`) return route.fulfill({ json: { items: [] } })
-      if (path === '/offerings') return route.fulfill({ json: { items: [
+      if (path === '/offerings/options') return route.fulfill({ json: { items: [
         { id: 10, course_id: 1, teaching_class_id: 101, class_name: '本班A' },
         { id: 20, course_id: 1, teaching_class_id: 202, class_name: '其他班B' },
       ] } })

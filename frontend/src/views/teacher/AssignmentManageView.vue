@@ -33,7 +33,7 @@ const offerings = ref([]), offeringId = ref('')
 const courseOfferings = computed(() => offerings.value.filter(o => o.course_id === Number(form.value.course_id) && o.status === 'active'))
 watch(() => form.value.course_id, () => { offeringId.value = '' })
 async function fetchOfferings() {
-  try { offerings.value = (await offeringsAPI.list()).data.items || [] }
+  try { offerings.value = (await offeringsAPI.options()).data.items || [] }
   catch { app.showToast('授课班级加载失败，请刷新后选择班级', 'error') }
 }
 const query = ref('')

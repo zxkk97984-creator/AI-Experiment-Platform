@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import OfferingsView from '../OfferingsView.vue'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), students: vi.fn(), templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(), removeStudent: vi.fn(), addStudents: vi.fn(), role: 'admin' }))
+const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), options: vi.fn(), students: vi.fn(), templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(), removeStudent: vi.fn(), addStudents: vi.fn(), role: 'admin' }))
 vi.mock('../../../api/client.js', () => ({ default: { get: mocks.get } }))
 vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: mocks }))
 vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ get role() { return mocks.role }, get isAdmin() { return mocks.role === 'admin' }, get isStudent() { return mocks.role === 'student' } }) }))
@@ -34,7 +34,8 @@ async function pick(wrapper, opener, page, option) {
 }
 beforeEach(() => {
   vi.resetAllMocks(); mocks.role = 'admin'; mocks.get.mockImplementation(getList)
-  mocks.list.mockResolvedValue({ data: { items: offerings } })
+  mocks.list.mockResolvedValue({ data: { items: offerings, page: 1, page_size: 20, total: offerings.length } })
+  mocks.options.mockResolvedValue({ data: { items: offerings } })
   mocks.students.mockResolvedValue({ data: { items: [{ id: 1, real_name: '学生1', student_no: 'S1', status: 'active' }] } })
   mocks.templates.mockResolvedValue({ data: { tasks: [], experiments: [] } })
   mocks.reviewHistory.mockResolvedValue({ data: { items: [], tasks: [], total: 0 } })
@@ -58,6 +59,24 @@ describe('授课安排完整候选', () => {
     expect(courseCalls.every(([, { params }]) => params.page_size === 20 && params.sort_by === 'title' && !('academic_term_id' in params))).toBe(true)
     expect(mocks.get.mock.calls.filter(([path]) => path === '/users').every(([, { params }]) => params.role === 'teacher' && params.status_filter === 'active')).toBe(true)
     expect(mocks.get.mock.calls.filter(([path]) => path === '/academic-terms')).toHaveLength(2)
+  })
+
+  it('列表只取当前页，分页切换重新请求，转班候选来自轻量options全集', async () => {
+    const all = Array.from({ length: 25 }, (_, index) => ({ ...offerings[0], id: index + 1, class_name: `${index + 1}班` }))
+    mocks.list.mockImplementation(({ page, page_size }) => ({ data: {
+      items: all.slice((page - 1) * page_size, page * page_size), page, page_size, total: all.length,
+    } }))
+    mocks.options.mockResolvedValue({ data: { items: all } })
+    const wrapper = await open()
+    expect(mocks.list).toHaveBeenCalledWith({ page: 1, page_size: 20 })
+    expect(mocks.options).toHaveBeenCalledWith()
+    expect(wrapper.findAll('.class-card')).toHaveLength(20)
+    await wrapper.get('[aria-label="教学班列表分页"] button[aria-label="下一页"]').trigger('click'); await flushPromises()
+    expect(mocks.list).toHaveBeenLastCalledWith({ page: 2, page_size: 20 })
+    expect(wrapper.findAll('.class-card')).toHaveLength(5)
+    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+    const transfer = wrapper.findAll('label').find(label => label.text().includes('转入教学班')).get('select')
+    expect(transfer.findAll('option')).toHaveLength(25)
   })
 
   it('学期第二页失败不发布半份选项，仍可选择课程；重试后去重并完整替换', async () => {

@@ -10,11 +10,14 @@ import client from '../../api/client.js'
 import { vDialogFocus } from '../../directives/dialogFocus.js'
 import { administrativeAPI } from '../../api/administrative.js'
 import PagedCandidateDialog from '../../components/common/PagedCandidateDialog.vue'
+import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const auth = useAuthStore()
 const router = useRouter()
-const rows = ref([]), terms = ref([])
+const rows = ref([]), terms = ref([]), offeringOptions = ref([])
+const page = ref(1), pageSize = ref(20), total = ref(0)
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const termsLoading = ref(false), termsError = ref(''), membersReady = ref(false)
 const choices = ref({}), chosenStudents = ref([]), picker = ref(null)
 const chosenClasses = ref([]), rosterPreview = ref(null)
@@ -34,7 +37,7 @@ const ownerId = ref(''), taskKey = ref(''), experimentKey = ref(''), opensAt = r
 // 向本班发布实验默认计入课程总评（分类预选「实验」），教师可取消或改分类。
 const experimentBinding = ref({ enabled: true, category_key: 'labs' })
 const prefix = computed(() => `/${auth.role}`)
-const otherClasses = computed(() => rows.value.filter(r => selected.value && r.id !== selected.value.id && r.course_id === selected.value.course_id && r.academic_term_id === selected.value.academic_term_id && r.status === 'active' && !r.read_only))
+const otherClasses = computed(() => offeringOptions.value.filter(r => selected.value && r.id !== selected.value.id && r.course_id === selected.value.course_id && r.academic_term_id === selected.value.academic_term_id && r.status === 'active' && !r.read_only))
 
 async function run(action) {
   busy.value = true; error.value = ''; notice.value = ''
@@ -42,7 +45,22 @@ async function run(action) {
   finally { busy.value = false }
 }
 async function load() {
-  rows.value = (await offeringsAPI.list()).data.items
+  const [{ data }, options] = await Promise.all([
+    offeringsAPI.list({ page: page.value, page_size: pageSize.value }),
+    auth.isAdmin ? offeringsAPI.options() : Promise.resolve(null),
+  ])
+  rows.value = data.items || []
+  total.value = data.total || 0
+  if (options) offeringOptions.value = options.data.items || []
+  if (!rows.value.length && page.value > 1 && total.value) {
+    page.value = pageCount.value
+    return load()
+  }
+}
+async function changePage(next) {
+  page.value = next
+  selected.value = null
+  await run(load)
 }
 async function loadTerms() {
   const ticket = termGuard.begin()
@@ -149,13 +167,15 @@ async function create() {
       teacher_id: Number(form.teacher_id), code: form.code.trim(), name: form.name.trim(),
     })
     notice.value = '课程教学班已创建，请在名单管理中选择学生并确认加入'
+    page.value = 1
     await load()
   })
 }
 async function update(status) {
   await run(async () => {
     const payload = { reason: reason.value, ...(status ? { status } : { teacher_id: Number(assignmentTeacher.value) }) }
-    await offeringsAPI.update(selected.value.id, payload); await load(); selected.value = rows.value.find(r => r.id === selected.value.id); notice.value = '授课安排已更新'
+    const id = selected.value.id
+    await offeringsAPI.update(id, payload); await load(); selected.value = rows.value.find(r => r.id === id) || selected.value; notice.value = '授课安排已更新'
   })
 }
 async function changeOwner() {
@@ -232,6 +252,7 @@ onBeforeUnmount(() => { termGuard.invalidate(); selectionGuard.invalidate(); ros
         <button v-for="row in rows" :key="row.id" class="class-card" :class="{ selected: selected?.id === row.id }" :disabled="busy" @click="select(row)"><strong>{{ row.course_title }}</strong><span>{{ row.term_name }} · {{ row.class_name }}</span><span>{{ row.teacher_name || '待分配教师' }} · {{ row.status === 'active' ? '教学中' : row.status === 'archived' ? '已归档' : '待确认' }}</span></button>
         <p v-if="!busy && !rows.length">暂无授课安排，请联系管理员分配。</p>
       </section>
+      <TeacherPagination v-if="total > pageSize" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="教学班列表分页" @change="changePage" />
       <section v-if="selected" class="panel">
         <h2>{{ selected.class_name }} · {{ selected.course_title }}</h2><p v-if="!rosterWritable" role="status">本教学班当前只读：学期已关闭或教学班未处于教学中。</p>
         <div class="actions"><RouterLink :to="`${prefix}/materials?course_id=${selected.course_id}`">课程资料</RouterLink><RouterLink :to="`${prefix}/gradebook?offering_id=${selected.id}`">课程成绩簿</RouterLink><RouterLink v-if="auth.isStudent" :to="`/student/courses/${selected.course_id}?offering_id=${selected.id}`">进入课程</RouterLink></div>

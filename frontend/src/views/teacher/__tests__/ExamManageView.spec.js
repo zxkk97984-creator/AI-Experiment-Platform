@@ -26,7 +26,7 @@ vi.mock('../../../api/exams', () => ({
   examsAPI: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
 }))
 
-vi.mock('../../../api/offerings', () => ({ offeringsAPI: { list: vi.fn() } }))
+vi.mock('../../../api/offerings', () => ({ offeringsAPI: { list: vi.fn(), options: vi.fn() } }))
 
 vi.mock('../../../api/courses', () => ({
   coursesAPI: { list: vi.fn() },
@@ -93,7 +93,7 @@ describe('考试管理页 ExamManageView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
-    offeringsAPI.list.mockResolvedValue({ data: { items: [] } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: [] } })
     pushMock.mockClear()
     examsAPI.list.mockResolvedValue({ data: { items: [] } })
   })

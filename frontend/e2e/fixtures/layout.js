@@ -30,7 +30,8 @@ export async function layoutFixture(page, role, options = {}) {
     if (path === '/majors') return reply({ items: [{ id: 1, code: 'DATA', name: '大数据专业', status: 'active' }], total: 1 })
     if (path === '/administrative-classes') return reply({ items: administrativeClasses, total: administrativeClasses.length })
     if (/^\/administrative-classes\/\d+\/students$/.test(path)) return reply({ items: Array.from({ length: 10 }, (_, i) => ({ id: i + 40, membership_id: i + 80, username: `admin_student_${i}`, student_no: `2026${String(i).padStart(6, '0')}`, real_name: `验收学员 ${i + 1}`, status: 'active' })), total: 10 })
-    if (path === '/offerings') return reply({ items: [{ id: 1, course_id: 1, course_title: longTitle, class_name: 'Python A班', code: 'PY-A', name: 'Python A班', term_name: '2026 秋季', teacher_name: '布局验收用户', status: 'active', term_status: 'active', read_only: false, student_count: 20 }], total: 1 })
+    if (path === '/offerings') return reply({ items: [{ id: 1, course_id: 1, course_title: longTitle, class_name: 'Python A班', code: 'PY-A', name: 'Python A班', term_name: '2026 秋季', teacher_name: '布局验收用户', status: 'active', term_status: 'active', read_only: false, student_count: 20 }], page: 1, page_size: 20, total: 1 })
+    if (path === '/offerings/options') return reply({ items: [{ id: 1, course_id: 1, course_title: longTitle, class_name: 'Python A班', code: 'PY-A', name: 'Python A班', term_name: '2026 秋季', status: 'active', read_only: false }] })
     if (/^\/offerings\/\d+\/students$/.test(path)) return reply({ items: Array.from({ length: 20 }, (_, i) => ({ id: i + 10, username: `student_with_long_account_${i}`, student_no: `202600000${i}`, real_name: `验收学员 ${i + 1}`, status: 'active' })), total: 20 })
     if (path === '/users/me/profile') return reply({ ...user, administrative_class: administrativeClasses[0], student_no: '2462160101' })
     if (path === '/courses') {

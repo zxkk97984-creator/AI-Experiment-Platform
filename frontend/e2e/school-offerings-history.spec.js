@@ -21,7 +21,8 @@ async function historyFixture(page, role) {
     const request = route.request(), url = new URL(request.url()), path = url.pathname.replace('/api/v1', '')
     const reply = json => route.fulfill({ json })
     state.reads.push(path)
-    if (path === '/offerings') return reply({ items: role === 'admin' ? rows : rows.slice(0, 1) })
+    if (path === '/offerings') return reply({ items: role === 'admin' ? rows : rows.slice(0, 1), page: 1, page_size: 20, total: role === 'admin' ? rows.length : 1 })
+    if (path === '/offerings/options') return reply({ items: role === 'admin' ? rows : rows.slice(0, 1) })
     if (/^\/offerings\/(10|20)\/students$/.test(path)) {
       if (path.includes('/20/') && state.failMembers) return route.fulfill({ status: 503, json: { detail: { message: '名单暂不可用' } } })
       return reply({ items: [{ id: 3, student_no: '000001', real_name: '本班学生', status: 'active' }] })

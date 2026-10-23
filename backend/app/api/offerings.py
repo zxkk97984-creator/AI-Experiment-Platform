@@ -174,18 +174,37 @@ def _current(db, model, ident):
                      .execution_options(populate_existing=True))
 
 
-@router.get('/offerings')
-def list_offerings(course_id: int | None = None, db=Depends(get_db), user=Depends(get_current_user)):
+def _offering_scope_query(db, user):
     query = select(CourseOffering)
     if user.role == 'teacher':
         query = query.where(CourseOffering.id.in_(scope.teacher_offering_ids(db, user.id)))
     elif user.role == 'student':
         query = query.where(CourseOffering.id.in_(scope.student_offering_ids(db, user.id)))
+    return query
+
+
+def _offering_filters(query, course_id, status, q):
     if course_id:
         query = query.where(CourseOffering.course_id == course_id)
-    rows = db.scalars(query.order_by(CourseOffering.id.desc())).all()
+    if status:
+        query = query.where(CourseOffering.status == status)
+    if q:
+        like = f'%{q.strip()}%'
+        query = query.where(or_(CourseOffering.code.ilike(like), CourseOffering.name.ilike(like)))
+    return query
+
+
+@router.get('/offerings')
+def list_offerings(course_id: int | None = None, status: str | None = None, q: str | None = None,
+                   pagination: PaginationParams = Depends(pagination),
+                   db=Depends(get_db), user=Depends(get_current_user)):
+    page, page_size = pagination.page, pagination.page_size
+    query = _offering_filters(_offering_scope_query(db, user), course_id, status, q)
+    total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
+    rows = db.scalars(query.order_by(CourseOffering.id.desc())
+                      .offset((page - 1) * page_size).limit(page_size)).all()
     if not rows:
-        return {'items': [], 'total': 0}
+        return {'items': [], 'page': page, 'page_size': page_size, 'total': total}
     course_ids = {row.course_id for row in rows}
     term_ids = {row.academic_term_id for row in rows}
     class_ids = {row.teaching_class_id for row in rows if row.teaching_class_id}
@@ -209,17 +228,52 @@ def list_offerings(course_id: int | None = None, db=Depends(get_db), user=Depend
         )
         item['student_count'] = counts.get(row.id, 0)
         items.append(item)
-    return {'items': items, 'total': len(items)}
+    return {'items': items, 'page': page, 'page_size': page_size, 'total': total}
+
+
+@router.get('/offerings/options')
+def offering_options(course_id: int | None = None, status: str | None = None, q: str | None = None,
+                     db=Depends(get_db), user=Depends(get_current_user)):
+    """Lightweight selector feed: no enrollment counts or teacher/template reads."""
+    rows = db.scalars(_offering_filters(_offering_scope_query(db, user), course_id, status, q)
+                      .order_by(CourseOffering.id.desc())).all()
+    if not rows:
+        return {'items': []}
+    course_ids = {row.course_id for row in rows}
+    term_ids = {row.academic_term_id for row in rows}
+    class_ids = {row.teaching_class_id for row in rows if row.teaching_class_id}
+    courses = {r.id: r for r in db.scalars(select(Course).where(Course.id.in_(course_ids)))}
+    terms = {r.id: r for r in db.scalars(select(AcademicTerm).where(AcademicTerm.id.in_(term_ids)))}
+    classes = ({r.id: r for r in db.scalars(select(TeachingClass).where(TeachingClass.id.in_(class_ids)))}
+               if class_ids else {})
+    items = []
+    for row in rows:
+        course, term = courses.get(row.course_id), terms.get(row.academic_term_id)
+        klass = classes.get(row.teaching_class_id) if row.teaching_class_id else None
+        items.append({'id': row.id, 'code': row.code, 'name': row.name, 'course_id': row.course_id,
+                      'course_title': course.title if course else '',
+                      'academic_term_id': row.academic_term_id, 'term_name': term.name if term else '',
+                      'teaching_class_id': row.teaching_class_id,
+                      'class_name': row.name or (klass.name if klass else '课程教学班'),
+                      'status': row.status, 'read_only': scope.offering_read_only(row, term, klass)})
+    return {'items': items}
 
 
 @router.post('/offerings', status_code=201)
 def create_offering(payload: OfferingCreate, db=Depends(get_db), user=Depends(require_roles('admin'))):
     user = lock_current_actor(db, user)
-    course, term = _current(db, Course, payload.course_id), _current(db, AcademicTerm, payload.academic_term_id)
-    if not course or not term:
+    term = _current(db, AcademicTerm, payload.academic_term_id)
+    if not term:
         raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程或学期无效')
     if term.status == 'closed':
         raise api_error(409, 'OFFERING_READ_ONLY', '学期已关闭')
+    if payload.teaching_class_id is not None:
+        klass = _current(db, TeachingClass, payload.teaching_class_id)
+        if not klass or klass.status != 'active' or klass.academic_term_id != payload.academic_term_id:
+            raise api_error(422, 'OFFERING_CONTEXT_INVALID', '教学班无效或不属于该学期')
+    course = _current(db, Course, payload.course_id)
+    if not course:
+        raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程或学期无效')
     _teacher(db, payload.teacher_id)
     row = CourseOffering(**payload.model_dump())
     db.add(row)

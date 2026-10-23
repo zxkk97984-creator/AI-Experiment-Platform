@@ -41,7 +41,8 @@ async function fixture(page) {
     if (request.method() === 'POST' && /^\/offerings\/\d+\/students$/.test(path)) {
       state.writes.push({ path, body: request.postDataJSON() }); return reply({ preview_id: 'preview-1', already_applied: false })
     }
-    if (path === '/offerings') return reply({ items: offerings, total: offerings.length })
+    if (path === '/offerings/options') return reply({ items: offerings })
+    if (path === '/offerings') return reply({ items: offerings, page: 1, page_size: 20, total: offerings.length })
     if (/^\/offerings\/\d+\/students$/.test(path)) return reply({ items: [{ id: 1, real_name: '学生1', student_no: 'S1', status: 'active' }] })
     if (path.endsWith('/legacy-review')) return reply({ items: [], tasks: [], total: 0 })
     if (path.endsWith('/teaching-templates')) return reply({ tasks: [], experiments: [] })

@@ -15,7 +15,7 @@ export const courseMaterialsAPI = {
     })
   },
   access(id, params) { return client.get(`/materials/${id}/access-url`, { params }) },
-  offerings(courseId) { return client.get('/offerings', { params: { course_id: courseId } }) },
+  offerings(courseId) { return client.get('/offerings/options', { params: { course_id: courseId } }) },
   activities(offeringId) { return client.get(`/offerings/${offeringId}/chapter-activities`) },
   activityOptions(offeringId) { return client.get(`/offerings/${offeringId}/chapter-activity-options`) },
   link(offeringId, data) { return client.post(`/offerings/${offeringId}/chapter-activities`, data) },

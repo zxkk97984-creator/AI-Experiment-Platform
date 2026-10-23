@@ -57,7 +57,9 @@ def test_offerings_list_prefetches_related_rows(client, school, db_session_facto
         event.remove(engine, 'before_cursor_execute', capture)
 
     assert response.status_code == 200, response.text
-    items = response.json()['items']
+    body = response.json()
+    assert (body['page'], body['page_size'], body['total']) == (1, 20, len(school['offerings']))
+    items = body['items']
     assert {row['id'] for row in items} == set(school['offerings'])
     assert all(row['student_count'] == 1 for row in items)
     assert all(row['course_title'] == '共享课程' and row['term_name'] == '秋季' for row in items)
@@ -71,6 +73,42 @@ def test_offerings_list_prefetches_related_rows(client, school, db_session_facto
         if 'count(' in statement and 'group by' in statement and 'offering_enrollments' in statement
     ]
     assert len(count_queries) == 1, count_queries
+
+
+def test_offerings_list_paginates_and_filters(client, school):
+    headers = school['headers']['admin']
+    first = client.get('/api/v1/offerings', params={'page': 1, 'page_size': 1}, headers=headers)
+    assert first.status_code == 200, first.text
+    first = first.json()
+    assert (first['page'], first['page_size'], first['total']) == (1, 1, 2)
+    second = client.get('/api/v1/offerings', params={'page': 2, 'page_size': 1}, headers=headers).json()
+    assert (second['page'], second['page_size'], second['total']) == (2, 1, 2)
+    assert {first['items'][0]['id'], second['items'][0]['id']} == set(school['offerings'])
+    beyond = client.get('/api/v1/offerings', params={'page': 3, 'page_size': 1}, headers=headers).json()
+    assert beyond == {'items': [], 'page': 3, 'page_size': 1, 'total': 2}
+    archived = client.get('/api/v1/offerings', params={'status': 'archived'}, headers=headers).json()
+    assert archived['items'] == [] and archived['total'] == 0
+    searched = client.get('/api/v1/offerings', params={'q': 'FIX-2'}, headers=headers).json()
+    assert [row['id'] for row in searched['items']] == [school['offerings'][1]]
+
+
+def test_offering_options_are_scoped_and_lightweight(client, school):
+    fields = {'id', 'code', 'name', 'course_id', 'course_title', 'academic_term_id', 'term_name',
+              'teaching_class_id', 'class_name', 'status', 'read_only'}
+    owner = client.get('/api/v1/offerings/options', headers=school['headers']['owner']).json()
+    assert [row['id'] for row in owner['items']] == [school['offerings'][0]]
+    assert fields <= set(owner['items'][0])
+    assert 'student_count' not in owner['items'][0]
+    student = client.get('/api/v1/offerings/options', headers=school['headers']['a']).json()
+    assert [row['id'] for row in student['items']] == [school['offerings'][0]]
+    admin = client.get('/api/v1/offerings/options', params={'course_id': school['course']},
+                       headers=school['headers']['admin']).json()
+    assert {row['id'] for row in admin['items']} == set(school['offerings'])
+    assert all(row['course_title'] == '共享课程' and row['term_name'] == '秋季'
+               for row in admin['items'])
+    filtered = client.get('/api/v1/offerings/options', params={'q': 'FIX-2'},
+                          headers=school['headers']['admin']).json()
+    assert [row['id'] for row in filtered['items']] == [school['offerings'][1]]
 
 
 def test_teacher_cannot_create_authority_by_binding_course(client, school):

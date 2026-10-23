@@ -34,7 +34,7 @@ const exams = ref([])
 const courses = ref([])
 const offerings = ref([])
 async function fetchOfferings() {
-  try { offerings.value = (await offeringsAPI.list()).data.items || [] }
+  try { offerings.value = (await offeringsAPI.options()).data.items || [] }
   catch { app.showToast('授课班级加载失败，请刷新后选择班级', 'error') }
 }
 const loading = ref(true)

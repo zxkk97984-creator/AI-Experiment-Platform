@@ -155,7 +155,7 @@ async function loadOptions() {
   classesLoading.value = true
   try {
     const [offeringResponse, studentResponse] = await Promise.all([
-      offeringsAPI.list({ course_id: props.courseId }),
+      offeringsAPI.options({ course_id: props.courseId }),
       offeringsAPI.students(props.offeringId),
     ])
     if (!scopeGuard.isLatest(ticket)) return

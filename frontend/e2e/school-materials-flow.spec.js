@@ -19,7 +19,7 @@ async function scopedFixture(page, role, owner = false) {
     const request = route.request(), url = new URL(request.url()), path = url.pathname.replace('/api/v1', '')
     const reply = json => route.fulfill({ json })
     if (path === '/courses/1/chapters') return reply({ items: [{id:2,title:'第一章 人工智能基础',lessons:[]}] })
-    if (path === '/offerings') return reply({items:[{id:9,course_id:1,class_name:'一班',term_name:'秋季学期',status:'active'}]})
+    if (path === '/offerings/options') return reply({items:[{id:9,course_id:1,class_name:'一班',term_name:'秋季学期',status:'active'}]})
     if (path === '/offerings/9/chapter-activities') return reply([{id:8,chapter_id:2,target_type:'assignment',target_id:10,
       title:'本班课后练习',status:'published',route:`/${role}/assignments${role === 'student' ? '/10' : ''}?offering_id=9`}])
     if (path === '/offerings/9/chapter-activity-options') return reply([{target_type:'assignment',target_id:10,title:'本班课后练习',status:'published'}])

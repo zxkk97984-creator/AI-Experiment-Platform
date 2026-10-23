@@ -30,7 +30,7 @@ describe('教师课程教学班名单', () => {
 
   it('只读取教师自己的课程教学班与独立授课名单', async () => {
     const wrapper = mountPage(); await flushPromises()
-    expect(api.list).toHaveBeenCalledWith()
+    expect(api.list).toHaveBeenCalledWith({ page: 1, page_size: 100 })
     expect(api.students).toHaveBeenCalledWith(11)
     expect(wrapper.text()).toContain('Python 程序设计 · Python A班')
     expect(wrapper.text()).toContain('2026 秋季 · PY-A · 2 人')

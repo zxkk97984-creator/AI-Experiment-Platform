@@ -25,7 +25,7 @@ vi.mock('../../../api/assignments', () => ({
   assignmentsAPI: { list: vi.fn(), create: vi.fn(), update: vi.fn(), publish: vi.fn(), deleteAssignment: vi.fn(), unpublishAssignment: vi.fn() },
 }))
 
-vi.mock('../../../api/offerings', () => ({ offeringsAPI: { list: vi.fn() } }))
+vi.mock('../../../api/offerings', () => ({ offeringsAPI: { list: vi.fn(), options: vi.fn() } }))
 
 vi.mock('../../../api/courses', () => ({
   coursesAPI: { list: vi.fn() },
@@ -107,7 +107,7 @@ describe('作业管理页 AssignmentManageView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
-    offeringsAPI.list.mockResolvedValue({ data: { items: [] } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: [] } })
     pushMock.mockClear()
     environmentsAPI.listAvailable.mockResolvedValue({ data: envOptions })
   })
@@ -639,7 +639,7 @@ it('binds a new assignment to the selected class offering', async () => {
   assignmentsAPI.create.mockResolvedValue({ data: { id: 9 } })
   coursesAPI.list.mockResolvedValue({ data: { items: courses } })
   environmentsAPI.listAvailable.mockResolvedValue({ data: envOptions })
-  offeringsAPI.list.mockResolvedValue({ data: { items: [
+  offeringsAPI.options.mockResolvedValue({ data: { items: [
     { id: 5, course_id: 10001, status: 'active', term_name: '秋季', class_name: '一班' },
     { id: 6, course_id: 10002, status: 'active', term_name: '秋季', class_name: '另一个课程' },
   ] } })
