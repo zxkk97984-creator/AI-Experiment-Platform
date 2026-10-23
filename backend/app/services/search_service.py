@@ -9,6 +9,7 @@ from app.models import (
     Assignment, Chapter, Course, Exam, ExperimentModule,
     ExperimentRecord, ExperimentSubmission, JudgeQuestion, Lesson, Submission, User,
 )
+from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.schemas.search import SearchResultItem, SearchResponse
 from app.services.course_access_service import student_visible_course_predicate
 from app.services.offering_service import teacher_course_condition
@@ -21,6 +22,19 @@ def _like(q: str) -> str:
     return f"%{q}%"
 
 
+def _text_search(column, q: str, like: str, mysql: bool):
+    """MySQL 走 ngram 全文索引；SQLite 测试库保持 LIKE 语义。"""
+    if not mysql:
+        return column.ilike(like)
+    # 自然语言模式避免用户输入被当作布尔运算符解析。
+    return column.match(q, mysql_boolean_mode=False, mysql_natural_language=True)
+
+
+def _prefix_search(column, q: str, mysql: bool):
+    pattern = f"{q}%"
+    return column.like(pattern) if mysql else column.ilike(pattern)
+
+
 def _teacher_prefix(user: User) -> str:
     return "/admin" if user.role == "admin" else "/teacher"
 
@@ -31,6 +45,7 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
     if len(q) < 2:
         return SearchResponse()
     like = _like(q)
+    mysql = db.get_bind().dialect.name == "mysql"
     response = SearchResponse()
 
     # ── 课程 ──
@@ -46,7 +61,10 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
         )
     elif user.role != "admin":
         course_stmt = select(Course).where(Course.id == -1).limit(1)
-    course_stmt = course_stmt.where(or_(Course.title.ilike(like), Course.code.ilike(like)))
+    course_stmt = course_stmt.where(or_(
+        _text_search(Course.title, q, like, mysql),
+        _prefix_search(Course.code, q, mysql),
+    ))
     for course in db.scalars(course_stmt).all():
         route = (
             f"{_teacher_prefix(user)}/courses/{course.id}/manage"
@@ -63,7 +81,7 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
         assignment_stmt = (
             select(Assignment, Course.title)
             .join(Course, Course.id == Assignment.course_id)
-            .where(Assignment.title.ilike(like))
+            .where(_text_search(Assignment.title, q, like, mysql))
             .order_by(Assignment.updated_at.desc())
             .limit(SEARCH_LIMIT)
         )
@@ -77,7 +95,7 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
         exam_stmt = (
             select(Exam, Course.title)
             .join(Course, Course.id == Exam.course_id)
-            .where(Exam.title.ilike(like))
+            .where(_text_search(Exam.title, q, like, mysql))
             .order_by(Exam.updated_at.desc())
             .limit(SEARCH_LIMIT)
         )
@@ -96,7 +114,7 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             .where(
                 Course.status == "published",
                 assignment_visible_condition(user.id),
-                Assignment.title.ilike(like),
+                _text_search(Assignment.title, q, like, mysql),
             )
             .order_by(Assignment.published_at.desc())
             .limit(SEARCH_LIMIT)
@@ -112,7 +130,7 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             .where(
                 Course.status == "published",
                 exam_visible_condition(user.id),
-                Exam.title.ilike(like),
+                _text_search(Exam.title, q, like, mysql),
             )
             .order_by(Exam.start_at.desc())
             .limit(SEARCH_LIMIT)
@@ -133,7 +151,11 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             .where(
                 OfferingEnrollment.status == "active",
                 CourseOffering.status.in_(["active", "archived"]),
-                or_(User.real_name.ilike(like), User.username.ilike(like), User.student_no.ilike(like)),
+                or_(
+                    _text_search(User.real_name, q, like, mysql),
+                    _prefix_search(User.username, q, mysql),
+                    _prefix_search(User.student_no, q, mysql),
+                ),
             )
             .distinct()
             .order_by(User.real_name)
@@ -163,7 +185,10 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             .outerjoin(Course, Course.id == func.coalesce(Chapter.course_id, select(CourseOffering.course_id).where(CourseOffering.id == ExperimentRecord.offering_id).correlate(ExperimentRecord).scalar_subquery()))
             .join(User, User.id == ExperimentRecord.student_id)
             .where(
-                or_(User.real_name.ilike(like), User.student_no.ilike(like))
+                or_(
+                    _text_search(User.real_name, q, like, mysql),
+                    _prefix_search(User.student_no, q, mysql),
+                )
             )
             .order_by(ExperimentSubmission.submitted_at.desc())
             .limit(SEARCH_LIMIT)
@@ -174,7 +199,10 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
             .join(Course, Course.id == Assignment.course_id)
             .join(User, User.id == Submission.student_id)
-            .where(or_(User.real_name.ilike(like), User.student_no.ilike(like)))
+            .where(or_(
+                _text_search(User.real_name, q, like, mysql),
+                _prefix_search(User.student_no, q, mysql),
+            ))
             .order_by(Submission.created_at.desc())
             .limit(SEARCH_LIMIT)
         )
@@ -221,5 +249,3 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             ))
 
     return response
-
-from app.models.teaching import CourseOffering, OfferingEnrollment

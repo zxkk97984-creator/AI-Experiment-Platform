@@ -50,6 +50,9 @@ class TimestampMixin:
 
 class User(TimestampMixin, Base):
     __tablename__ = "users"
+    __table_args__ = (
+        Index("ft_users_real_name", "real_name", mysql_prefix="FULLTEXT", mysql_with_parser="ngram"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     username: Mapped[str] = mapped_column(String(80), unique=True, index=True)
@@ -288,6 +291,9 @@ class CourseTeachingClass(TimestampMixin, Base):
 
 class Course(TimestampMixin, Base):
     __tablename__ = "courses"
+    __table_args__ = (
+        Index("ft_courses_title", "title", mysql_prefix="FULLTEXT", mysql_with_parser="ngram"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     code: Mapped[str | None] = mapped_column(String(50), nullable=True, index=True)
@@ -448,6 +454,9 @@ class CourseWhitelistStudent(TimestampMixin, Base):
 
 class Assignment(TimestampMixin, Base):
     __tablename__ = "assignments"
+    __table_args__ = (
+        Index("ft_assignments_title", "title", mysql_prefix="FULLTEXT", mysql_with_parser="ngram"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     course_id: Mapped[int] = mapped_column(ForeignKey("courses.id"), index=True)
@@ -652,6 +661,7 @@ class Exam(TimestampMixin, Base):
     __table_args__ = (
         CheckConstraint("exam_kind IN ('quiz', 'midterm', 'final', 'other')", name="ck_exam_kind"),
         CheckConstraint("timing_mode IN ('unified', 'per_student')", name="ck_exam_timing_mode"),
+        Index("ft_exams_title", "title", mysql_prefix="FULLTEXT", mysql_with_parser="ngram"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

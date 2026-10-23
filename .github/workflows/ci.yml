@@ -81,6 +81,7 @@ jobs:
       DAI_TEST_READONLY_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_school_readonly_verify
       DAI_TEST_EXAM_FINALIZE_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_exam_finalize_verify
       DAI_TEST_LAB_LOCK_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_lab_lock_verify
+      DAI_TEST_SEARCH_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_search_verify
     steps:
       - uses: actions/checkout@v4
       - name: 安装 Python
@@ -109,6 +110,7 @@ jobs:
           CREATE DATABASE dai_school_readonly_verify;
           CREATE DATABASE dai_exam_finalize_verify;
           CREATE DATABASE dai_lab_lock_verify;
+          CREATE DATABASE dai_search_verify;
           GRANT ALL ON dai_test_account_review.* TO 'dai'@'%';
           GRANT ALL ON dai_test_admin_review.* TO 'dai'@'%';
           GRANT ALL ON dai_judge_claim_verify.* TO 'dai'@'%';
@@ -117,6 +119,7 @@ jobs:
           GRANT ALL ON dai_school_readonly_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_exam_finalize_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_lab_lock_verify.* TO 'dai'@'%';
+          GRANT ALL ON dai_search_verify.* TO 'dai'@'%';
           SQL
       # 说明：不单独 ping Redis——ubuntu-24.04 runner 没有 redis-cli（2026-08 两次
       # 因此 exit 127 挂掉）。redis 服务容器已配置 --health-cmd "redis-cli ping"，
