@@ -1,14 +1,14 @@
 """Assignment execution rechecks audience after an InnoDB policy-lock wait."""
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, local
+from threading import Barrier, Event, local
 
 from fastapi import HTTPException
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.api import judge
 from app.models import (Assignment, AssignmentAudienceStudent, Course, CourseEnrollment,
-                        JudgeQuestion, Submission, User)
+                        JudgeQuestion, Submission, TeachingClass, User)
 from app.schemas import SubmissionCreate
 from app.services.audience_service import effective_student_ids, save_audience
 from app.services.offering_service import require_task_manager
@@ -72,8 +72,9 @@ def test_mysql_assignment_write_rejects_audience_revocation_after_wait(
     monkeypatch.setattr("app.services.judge_queue.enqueue_job", enqueue)
 
     def before(_conn, _cursor, statement, _parameters, _context, _many):
-        if (getattr(thread, "role", None) == "student"
-                and statement.lower().startswith("update account_security_policies")):
+        sql = statement.lower()
+        if (getattr(thread, "role", None) == "student" and "from course_offerings" in sql
+                and any(token in sql for token in ("for update", "for share", "lock in share mode"))):
             waiting.set()
 
     def student():
@@ -88,7 +89,7 @@ def test_mysql_assignment_write_rejects_audience_revocation_after_wait(
             assert case.student in effective_student_ids(
                 db, task_type="assignment", task_id=assignment.id, course=course)
             cached.set()
-            _wait(held, "teacher did not acquire the teaching policy lock")
+            _wait(held, "teacher did not lock the offering context")
             payload = SubmissionCreate(question_id=case.question, code="def f(): return 1")
             try:
                 if entrypoint == "sample":
@@ -111,7 +112,7 @@ def test_mysql_assignment_write_rejects_audience_revocation_after_wait(
             assignment = db.get(Assignment, case.assignment)
             require_task_manager(db, assignment, actor, write=True)
             held.set()
-            _wait(waiting, "student did not wait for the teacher's policy transaction")
+            _wait(waiting, "student did not wait for the teacher's offering lock")
             save_audience(db, task_type="assignment", task_id=assignment.id,
                           course=db.get(Course, case.course), audience_mode=assignment.audience_mode,
                           audience_class_ids=[], whitelist_student_ids=[],
@@ -129,3 +130,47 @@ def test_mysql_assignment_write_rejects_audience_revocation_after_wait(
         assert db.scalar(select(func.count()).select_from(Submission)) == 0
         assert case.student not in effective_student_ids(
             db, task_type="assignment", task_id=case.assignment, course=db.get(Course, case.course))
+
+
+def test_mysql_class_archive_and_student_submit_serialize_without_deadlock(
+    mysql_readonly_factory, test_settings, redis_client, monkeypatch,  # noqa: F811
+):
+    from app.api.academics import archive_class
+
+    factory = mysql_readonly_factory
+    case = _make_assignment_case(factory, "exclude")
+    monkeypatch.setattr(judge, "_run_docker_pytest", lambda *_a, **_k: ("1 passed", "", 0, 1))
+    monkeypatch.setattr(judge, "resolve_run_image_ref", lambda *_a: "sha256:" + "1" * 64)
+    monkeypatch.setattr("app.services.judge_queue.enqueue_job", lambda *_a, **_k: True)
+    barrier = Barrier(2)
+
+    def submit():
+        with factory() as db:
+            db.execute(text("SET SESSION innodb_lock_wait_timeout=10"))
+            actor = db.get(User, case.student)
+            barrier.wait(timeout=10)
+            try:
+                judge.create_submission(SubmissionCreate(question_id=case.question,
+                                                         code="def f(): return 1"),
+                                        db, test_settings, actor, redis_client)
+                db.commit()
+                return "submitted"
+            except HTTPException as exc:
+                db.rollback()
+                return "http", exc.status_code
+
+    def archive():
+        with factory() as db:
+            db.execute(text("SET SESSION innodb_lock_wait_timeout=10"))
+            admin = db.get(User, case.admin)
+            barrier.wait(timeout=10)
+            archive_class(case.klass, db=db, _=admin)
+            return "archived"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitted, archived = pool.submit(submit), pool.submit(archive)
+        assert archived.result(timeout=20) == "archived"
+        assert submitted.result(timeout=20) in ("submitted", ("http", 409))
+    with factory() as db:
+        assert db.get(TeachingClass, case.klass).status == "archived"
+        assert db.scalar(select(func.count()).select_from(Submission)) in (0, 1)

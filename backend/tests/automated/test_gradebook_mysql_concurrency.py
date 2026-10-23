@@ -19,8 +19,8 @@ from sqlalchemy.engine import make_url
 from app.api.offerings import OfferingUpdate, Transfer, transfer, update_offering
 from app.database import Base, create_engine_from_url, sessionmaker_for_engine
 from app.models import (AcademicTerm, Course, EnvironmentProfile, EnvironmentVersion, ExperimentModule,
-    ExperimentRecord, ExperimentSubmission, LabAssessment, LabGradeRevision, LabRecord, LabRun, LabSubmission,
-    NotebookTemplate, NotebookTemplateVersion, TeachingClass, User)
+    ExperimentRecord, ExperimentSubmission, LabAssessment, LabGradeRevision, LabRecord, LabRegradeBatch,
+    LabRun, LabSubmission, NotebookTemplate, NotebookTemplateVersion, TeachingClass, User)
 from app.models.gradebook import GradebookSnapshot
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.schemas import ExperimentSubmitRequest
@@ -191,7 +191,6 @@ def test_mysql_publish_rechecks_current_authority_after_another_commit(mysql_fac
         elif mutation == 'disable':
             accounts.update_identity(db, case.teacher, {'status': 'disabled', 'reason': 'Teacher disabled'}, admin)
         else:
-            accounts.lock_policy(db)
             db.get(AcademicTerm if mutation == 'close_term' else TeachingClass,
                    case.term if mutation == 'close_term' else case.klass).status = 'closed' if mutation == 'close_term' else 'archived'
     result, _ = stale_publication(mysql_factory, case, change)
@@ -308,7 +307,11 @@ def test_mysql_formal_submission_and_gradebook_publish_share_short_transaction_o
             record = db.get(ExperimentRecord, record_id)
             barrier.wait(timeout=10)
             if kind == first:
-                accounts.lock_policy(db)
+                # Both paths start with actor -> offering -> term -> class ->
+                # course. Holding that context makes the competitor wait on the
+                # same row the production code locks, without a global policy.
+                from app.services.offering_service import require_offering
+                require_offering(db, case.offering, actor, write=True)
                 held.set()
                 assert contender.wait(timeout=10)
             else:
@@ -342,7 +345,6 @@ def test_mysql_formal_submission_and_gradebook_publish_share_short_transaction_o
             ExperimentSubmission.id == LabSubmission.submission_id)
             .where(ExperimentSubmission.record_id == record_id).order_by(ExperimentSubmission.attempt_number.desc()))
         run = db.get(LabRun, state.current_run_id)
-        accounts.lock_policy(db)
         run.status = 'succeeded'
         publish_evaluation(db, run, {'total': 90, 'items': [], 'metrics': {}, 'feedback': 'Completed controlled fixture'})
         db.commit()
@@ -358,3 +360,63 @@ def test_mysql_formal_submission_and_gradebook_publish_share_short_transaction_o
         assert len(snapshots) == (1 if first == 'submit' else 2)
         if first == 'publish':
             assert snapshots[0].payload['rows'][0]['final_score'] == '80.00'
+
+
+def test_mysql_regrade_batch_and_submit_share_record_delivery_labrecord_order(
+        mysql_factory, case, test_settings):
+    from app.services.lab_grading import refresh_regrade_batch
+
+    record_id = attach_published_notebook(mysql_factory, case)
+    with mysql_factory() as db:
+        old = db.scalar(select(ExperimentSubmission).where(ExperimentSubmission.record_id == record_id))
+        state = db.get(LabSubmission, old.id)
+        delivery = db.scalar(select(OfferingExperiment).where(
+            OfferingExperiment.offering_id == case.offering,
+            OfferingExperiment.entry_kind == 'module'))
+        batch = LabRegradeBatch(offering_id=case.offering, assessment_id=delivery.assessment_id,
+            owner_id=case.teacher, reason='Concurrent regrade', submission_ids=[old.id])
+        db.add(batch); db.flush()
+        run = LabRun(kind='evaluate', owner_id=case.teacher, record_id=record_id,
+            assessment_id=delivery.assessment_id, submission_id=old.id,
+            request_key=f'regrade-{uuid4()}', status='succeeded',
+            snapshot={'batch_id': batch.id}, result={})
+        db.add(run); db.flush()
+        db.add(LabGradeRevision(submission_id=old.id, assessment_id=delivery.assessment_id,
+            run_id=run.id, source='automatic', total=90, items=[], metrics={}, published_at=utc_now()))
+        state.current_run_id = run.id
+        delivery.pending_assessment_id = delivery.assessment_id
+        db.commit()
+        batch_id = batch.id
+    barrier = Barrier(2)
+
+    def submit():
+        with mysql_factory() as db:
+            db.execute(text('SET SESSION innodb_lock_wait_timeout=10'))
+            actor = db.get(User, case.one)
+            record = db.get(ExperimentRecord, record_id)
+            barrier.wait(timeout=10)
+            try:
+                submit_lab(db, record, actor, ExperimentSubmitRequest(
+                    client_request_id=uuid4(), expected_record_revision=2), test_settings)
+                db.commit()
+                return 'submitted'
+            except HTTPException as exc:
+                db.rollback()
+                return 'http', exc.status_code, exc.detail.get('code')
+
+    def regrade():
+        with mysql_factory() as db:
+            db.execute(text('SET SESSION innodb_lock_wait_timeout=10'))
+            barrier.wait(timeout=10)
+            refresh_regrade_batch(db, batch_id)
+            db.commit()
+            return db.get(LabRegradeBatch, batch_id).status
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitted, regraded = pool.submit(submit), pool.submit(regrade)
+        outcome = submitted.result(timeout=20)
+        assert outcome in ('submitted', ('http', 409, 'ASSESSMENT_SWITCH_PENDING'))
+        assert regraded.result(timeout=20) in ('succeeded', 'needs_review')
+    with mysql_factory() as db:
+        assert db.scalar(select(func.count()).select_from(ExperimentSubmission).where(
+            ExperimentSubmission.record_id == record_id)) == (2 if outcome == 'submitted' else 1)

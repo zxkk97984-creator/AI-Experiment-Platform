@@ -22,9 +22,9 @@ from app.api.exams import put_answers_batch
 from app.database import Base, create_engine_from_url, sessionmaker_for_engine
 from app.models import AcademicTerm, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission, User
 from app.schemas import ExamAnswerBatchRequest
-from app.services.account_service import lock_policy
 from app.services.exam_service import _auto_submit, save_answer, start_exam
-from app.services.teaching_query_policy import install_request_scope
+from app.services.offering_service import require_offering
+from app.services.teaching_query_policy import install_request_scope, lock_current_actor
 from app.services.time_utils import utc_now
 from test_school_write_scope import cache_scope, make_scope_case
 
@@ -125,8 +125,9 @@ def test_mysql_close_and_start_serialize_after_old_snapshot(mysql_readonly_facto
     connections = []
 
     def before(_conn, _cursor, statement, _parameters, _context, _many):
-        if (getattr(thread, "role", None) == "follower"
-                and statement.lower().startswith("update account_security_policies")):
+        sql = statement.lower()
+        if (getattr(thread, "role", None) == "follower" and "from academic_terms" in sql
+                and any(token in sql for token in ("for update", "for share", "lock in share mode"))):
             waiting.set()
 
     def follower():
@@ -138,7 +139,7 @@ def test_mysql_close_and_start_serialize_after_old_snapshot(mysql_readonly_facto
             exam = db.get(Exam, case.exam)
             assert db.scalar(select(ExamSubmission.id).where(ExamSubmission.exam_id == case.exam)) is None
             primed.set()
-            _wait(held, "first transaction did not acquire policy lock")
+            _wait(held, "first transaction did not lock the teaching context")
             try:
                 if first == "close":
                     start_exam(exam, actor, db)
@@ -157,9 +158,19 @@ def test_mysql_close_and_start_serialize_after_old_snapshot(mysql_readonly_facto
             connections.append(_connection_id(db))
             actor = db.get(User, case.admin if first == "close" else case.student)
             install_request_scope(db, actor)
-            lock_policy(db)
+            if first == "close":
+                # close_term takes actor -> term; the student's start_exam holds
+                # the offering and then waits on the same term row.
+                lock_current_actor(db, actor)
+                db.scalar(select(AcademicTerm).where(AcademicTerm.id == case.term)
+                          .with_for_update().execution_options(populate_existing=True))
+            else:
+                # start_exam takes actor -> offering -> term -> class -> course
+                # with shared locks for students; close_term then waits for the
+                # term X lock before rechecking started submissions.
+                require_offering(db, case.offering, actor, write=True)
             held.set()
-            _wait(waiting, "follower did not wait for the teaching policy lock")
+            _wait(waiting, "follower did not wait for the teaching context lock")
             if first == "close":
                 close_term(case.term, db, actor)
             else:
