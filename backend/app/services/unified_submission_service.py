@@ -334,17 +334,20 @@ def list_unified_submissions(
         filters.append(sub.c.course_id == course_id)
     if kind and kind != "all":
         filters.append(sub.c.kind == kind)
-    if status and status != "all":
-        filters.append(sub.c.status == status)
     if entry_id is not None:
         filters.append(sub.c.entry_id == entry_id)
+    row_filters = list(filters)
+    if status and status != "all":
+        row_filters.append(sub.c.status == status)
 
+    # Status tabs are a view over the same query: the summary must keep
+    # describing every matching row so switching tabs never rewrites totals.
     summary = _summary_from_union(db, sub, filters)
-    total = summary.total
+    total = db.scalar(select(func.count()).select_from(sub).where(*row_filters)) or 0
     order_col = sub.c.submitted_at.desc() if sort == "submitted_desc" else sub.c.submitted_at.asc()
     rows = db.execute(
         select(sub)
-        .where(*filters)
+        .where(*row_filters)
         .order_by(order_col, sub.c.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)

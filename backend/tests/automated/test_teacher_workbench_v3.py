@@ -157,6 +157,13 @@ def test_unified_submissions_filters_and_scopes(client, db_session_factory):
     assert body["summary"]["graded"] == 2
     assert body["summary"]["failed"] == 0
 
+    graded_only = client.get(
+        "/api/v1/submissions/unified", params={"status": "graded"}, headers=headers
+    ).json()
+    assert graded_only["total"] == 2
+    assert graded_only["summary"] == body["summary"]
+    assert {row["status"] for row in graded_only["items"]} == {"graded"}
+
     assignment_pending = client.get(
         "/api/v1/submissions/unified",
         params={"kind": "assignment", "status": "pending_grading", "entry_id": g["assignment"].id},
@@ -212,13 +219,18 @@ def test_unified_submissions_batches_summary_and_entry_options(client, db_sessio
     finally:
         event.remove(engine, "before_cursor_execute", capture)
 
-    # 旧实现先按状态 GROUP BY，再对无条件 UNION 发一次 COUNT(*)；现全部复用分组计数。
+    # Row pagination still needs its own counted total; the summary must stay
+    # status-independent so tabs cannot rewrite the totals above it.
     full_union_counts = [
         statement for statement in statements
         if "count(*)" in statement and "union all" in statement and "group by" not in statement
     ]
-    assert full_union_counts == [], full_union_counts
-    assert body["total"] == body["summary"]["graded"] == 2
+    assert len(full_union_counts) == 1, full_union_counts
+    assert body["total"] == 2
+    assert body["summary"]["total"] == 4
+    assert body["summary"]["pending"] == 2
+    assert body["summary"]["graded"] == 2
+    assert {row["status"] for row in body["items"]} == {"graded"}
 
     # 旧实现 lesson/module/assignment/exam 各一条查询；现为课程范围 + 一条 UNION ALL。
     assert len(option_statements) == 2, option_statements
