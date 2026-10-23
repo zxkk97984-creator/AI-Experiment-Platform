@@ -262,6 +262,20 @@ describe('作业请求上下文与串行轮询', () => {
     expect(wrapper.find('.empty-state').exists()).toBe(false)
   })
 
+  it('题目接口失败显示重试而不是暂无题目，重试成功后渲染题目', async () => {
+    mocks.getQuestions.mockRejectedValueOnce(new Error('questions unavailable'))
+    await open()
+    expect(wrapper.get('.empty-state').text()).toContain('题目加载失败')
+    expect(wrapper.get('.empty-state button').text()).toContain('重新加载题目')
+    expect(wrapper.text()).not.toContain('暂无题目')
+
+    mocks.getQuestions.mockResolvedValue({ data: questions })
+    await wrapper.get('.empty-state button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.empty-state').exists()).toBe(false)
+    expect(wrapper.get('#code-editor').element.value).toBe('starter_10')
+  })
+
   it('聚焦刷新和初次加载倒序返回时保留最新作业状态', async () => {
     const initial = deferred(), first = deferred(), second = deferred()
     mocks.get.mockReturnValueOnce(initial.promise).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)

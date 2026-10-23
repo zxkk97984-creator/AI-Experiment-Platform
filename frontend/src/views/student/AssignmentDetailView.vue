@@ -18,6 +18,7 @@ const app = useAppStore()
 const assignment = ref(null)
 const questions = ref([])
 const loadError = ref(false)
+const questionsError = ref(false)
 const activeQ = ref(0)
 // Drafts belong to this mounted page and each question, never to a shared browser account.
 const drafts = reactive(new Map())
@@ -190,12 +191,19 @@ async function loadPage() {
     if (!assignment.value || assignmentRequests.isLatest(assignmentRequest)) assignment.value = results[0].value.data
   }
   if (results[1].status === 'fulfilled') {
+    questionsError.value = false
     const qData = results[1].value.data
     questions.value = qData.items || qData || []
     for (const question of questions.value) {
       const initial = question.starter_code || ''
       drafts.set(question.id, { code: initial, baseline: initial, edited: false })
     }
+  } else if (questions.value.length === 0) {
+    // Distinguish a transport failure from an assignment that genuinely has no
+    // questions, otherwise the student is told to stop trying.
+    questionsError.value = true
+  } else {
+    app.showToast('题目刷新失败，继续显示已加载的题目', 'error')
   }
   if (results[2].status === 'fulfilled') {
     const subs = results[2].value.data.items || results[2].value.data || []
@@ -557,7 +565,12 @@ function stopSubmitPolling() {
         </transition>
       </div>
 
-      <div v-if="questions.length === 0" class="empty-state">
+      <div v-if="questions.length === 0 && questionsError" class="empty-state">
+        <p>题目加载失败</p>
+        <button type="button" class="btn btn-secondary" @click="loadPage">重新加载题目</button>
+      </div>
+
+      <div v-else-if="questions.length === 0" class="empty-state">
         <svg width="48" height="48" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1" opacity="0.3">
           <rect x="8" y="8" width="32" height="32" rx="4"/>
           <path d="M18 20h12M18 26h8"/>
