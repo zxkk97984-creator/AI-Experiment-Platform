@@ -102,8 +102,13 @@ def lock_current_actor(db, user):
     })
     if expected['id'] != user.id:
         raise api_error(403, 'FORBIDDEN', '账号身份与当前请求不一致')
+    # Students take a shared lock on their own row. Administrative revocations
+    # still use X and wait for it, but foreign-key checks from a teacher's
+    # audience/roster inserts only need S and must not form an ABBA cycle with
+    # the student's later offering lock.
+    share = expected.get('role') == 'student'
     current = db.scalar(select(User).where(User.id == expected['id'])
-                        .with_for_update().execution_options(populate_existing=True))
+                        .with_for_update(read=share).execution_options(populate_existing=True))
     if (not current or current.status != 'active'
             or any(getattr(current, key) != expected[key] for key in
                    ('role', 'status', 'session_version', 'credential_version'))):

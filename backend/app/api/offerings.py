@@ -56,6 +56,7 @@ class OfferingCreate(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     course_id: int = Field(gt=0)
     academic_term_id: int = Field(gt=0)
+    teaching_class_id: int | None = Field(default=None, gt=0)
     teacher_id: int = Field(gt=0)
     status: Literal['active', 'pending_assignment'] = 'active'
 
@@ -157,12 +158,12 @@ def offering_read(db, row, *, courses=None, terms=None, classes=None, teachers=N
     return {**{key: getattr(row, key) for key in ('id', 'course_id', 'academic_term_id', 'teaching_class_id', 'teacher_id', 'status', 'leaderboard_named', 'code', 'name')},
             'course_title': course.title, 'term_name': term.name, 'class_name': row.name or (klass.name if klass else '课程教学班'),
             'teacher_name': teacher.real_name if teacher else None,
-            'read_only': row.status != 'active' or term.status == 'closed',
+            'read_only': scope.offering_read_only(row, term, klass),
             'term_status': term.status}
 
 
 def _teacher(db, ident):
-    teacher = _current(db, User, ident)
+    teacher = db.get(User, ident)
     if not teacher or teacher.role != 'teacher' or teacher.status != 'active':
         raise api_error(422, 'INVALID_TEACHER', '授课教师不存在或不可用')
     return teacher
@@ -243,7 +244,11 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
     row = _current(db, CourseOffering, offering_id)
     if not row:
         raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
+    term, klass, _course = scope.lock_offering_context(db, row, share=False)
     if row.status == 'active' and payload.status and payload.status != 'active':
+        # Re-run the shared write gate with term/class already locked: a closed
+        # term or archived class makes the delivery read-only.
+        scope.require_offering(db, offering_id, user, write=True)
         scope.require_no_started_exams(db, offering_id=offering_id)
     if payload.teacher_id:
         _teacher(db, payload.teacher_id)
@@ -253,17 +258,20 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
             if not row.teacher_id:
                 raise api_error(422, 'TEACHER_REQUIRED', '激活前需指定教师')
             _teacher(db, row.teacher_id)
-            term = _current(db, AcademicTerm, row.academic_term_id)
             if not term or term.status == 'closed':
                 raise api_error(409, 'OFFERING_READ_ONLY', '学期已关闭，不能激活')
+            if row.teaching_class_id and (not klass or klass.status != 'active'
+                                          or klass.academic_term_id != row.academic_term_id):
+                raise api_error(409, 'OFFERING_READ_ONLY', '教学班已归档或不属于该学期，不能激活')
             row.status = 'active'
             # Restore the independently maintained roster, not the legacy class membership.
             for member in db.scalars(select(OfferingEnrollment).where(
-                    OfferingEnrollment.offering_id == row.id, OfferingEnrollment.status == 'active')):
+                    OfferingEnrollment.offering_id == row.id, OfferingEnrollment.status == 'active').order_by(OfferingEnrollment.student_id)):
                 scope.enroll_student(db, row, member.student_id, origin='manual')
         else:
             row.status = payload.status
-            for member in db.scalars(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == row.id)):
+            for member in db.scalars(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == row.id)
+                                     .order_by(OfferingEnrollment.student_id)):
                 member.active_scope_key = None
     for field in ('code', 'name'):
         value = getattr(payload, field)
@@ -355,9 +363,12 @@ def remove_student(offering_id: int, student_id: int, payload: Reason,
 
 @router.post('/offerings/{offering_id}/students/{student_id}/transfer')
 def transfer(offering_id: int, student_id: int, payload: Transfer, db=Depends(get_db), user=Depends(require_roles('admin'))):
-    lock_policy(db)
-    source = scope.require_offering(db, offering_id, user, write=True)
-    target = scope.require_offering(db, payload.destination_offering_id, user, write=True)
+    if offering_id == payload.destination_offering_id:
+        raise api_error(422, 'TRANSFER_CONTEXT_MISMATCH', '不能转入原授课实例')
+    locked = scope.lock_offerings_sorted(
+        db, [offering_id, payload.destination_offering_id], user, write=True)
+    source = locked[offering_id]
+    target = locked[payload.destination_offering_id]
     if (source.course_id, source.academic_term_id) != (target.course_id, target.academic_term_id):
         raise api_error(422, 'TRANSFER_CONTEXT_MISMATCH', '转班须在同课程同学期内')
     member = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == source.id, OfferingEnrollment.student_id == student_id, OfferingEnrollment.status == 'active')
@@ -590,9 +601,10 @@ def assign_legacy_task(offering_id: int, kind: Literal['assignment', 'exam'], ta
 def transfer_record_grade(offering_id: int, record_id: int, payload: RecordTransfer,
                           db=Depends(get_db), user=Depends(require_roles('admin'))):
     from app.models import LabRecord, LabRun
-    lock_policy(db)
-    target = scope.require_offering(db, offering_id, user, write=True)
-    source = scope.require_offering(db, payload.source_offering_id, user, write=True)
+    locked = scope.lock_offerings_sorted(
+        db, [offering_id, payload.source_offering_id], user, write=True)
+    target = locked[offering_id]
+    source = locked[payload.source_offering_id]
     if target.id == source.id or (target.course_id, target.academic_term_id) != (source.course_id, source.academic_term_id):
         raise api_error(422, 'TRANSFER_CONTEXT_MISMATCH', '成绩转入须在同课程同学期不同班级内')
     record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record_id).with_for_update().execution_options(populate_existing=True))
@@ -763,14 +775,18 @@ def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_
     if not target or target.status != 'published':
         raise api_error(409, 'LAB_TARGET_REQUIRED', '请先发布新的本班评分版本')
     records = list(db.scalars(select(ExperimentRecord).join(LabRecord, LabRecord.record_id == ExperimentRecord.id).where(ExperimentRecord.offering_id == offering_id,
-        (ExperimentRecord.lesson_id == entry_id) if kind == 'lesson' else (ExperimentRecord.module_id == entry_id))))
-    lock_lab_records(db, [r.id for r in records])
+        (ExperimentRecord.lesson_id == entry_id) if kind == 'lesson' else (ExperimentRecord.module_id == entry_id)).order_by(ExperimentRecord.id)))
+    # Global order: ExperimentRecord -> delivery -> LabRecord -> submissions.
+    for record_id in sorted({r.id for r in records}):
+        db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record_id)
+                  .with_for_update().execution_options(populate_existing=True))
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.id == delivery.id).with_for_update().execution_options(populate_existing=True))
     if delivery.pending_assessment_id != target.id:
         raise api_error(409, 'LAB_TARGET_CHANGED', '目标评分版本已变化，请刷新后重试')
     if any(r.template_version_id != target.template_version_id for r in records):
         raise api_error(422, 'LAB_TEMPLATE_INCOMPATIBLE', '历史提交必须使用相同模板版本')
-    attempts = list(db.scalars(select(ExperimentSubmission).join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id).where(ExperimentSubmission.record_id.in_([r.id for r in records])).with_for_update()))
+    lock_lab_records(db, [r.id for r in records])
+    attempts = list(db.scalars(select(ExperimentSubmission).join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id).where(ExperimentSubmission.record_id.in_([r.id for r in records])).order_by(ExperimentSubmission.id).with_for_update()))
     if not attempts or set(payload.submission_ids) != {s.id for s in attempts}:
         raise api_error(422, 'LAB_FULL_HISTORY_REQUIRED', '必须包含本班该实验的全部正式提交')
     active = db.scalar(select(LabRegradeBatch.id).where(LabRegradeBatch.offering_id == offering_id, LabRegradeBatch.status == 'running'))

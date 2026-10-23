@@ -7,6 +7,43 @@ from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.services.time_utils import utc_now, as_utc
 
 
+def offering_read_only(offering, term, klass=None):
+    """Single read-only contract for offerings, terms and (optional) classes."""
+    if offering is None or offering.status != 'active':
+        return True
+    if term is None or term.status == 'closed':
+        return True
+    if klass is not None and (klass.status == 'archived'
+                              or klass.academic_term_id != offering.academic_term_id):
+        return True
+    return False
+
+
+def lock_offering_context(db, offering, *, share):
+    """Lock term -> class -> course after the actor/offering rows.
+
+    ``share`` is used by student writes so concurrent submissions in one class
+    do not serialize on the administrative context rows.
+    """
+    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
+                     .with_for_update(read=share).execution_options(populate_existing=True))
+    klass = None
+    if offering.teaching_class_id:
+        klass = db.scalar(select(TeachingClass).where(TeachingClass.id == offering.teaching_class_id)
+                          .with_for_update(read=share).execution_options(populate_existing=True))
+    course = db.scalar(select(Course).where(Course.id == offering.course_id)
+                       .with_for_update(read=share).execution_options(populate_existing=True))
+    return term, klass, course
+
+
+def lock_offerings_sorted(db, ids, user, *, write=True):
+    """Lock multiple offerings in ascending ID order to avoid ABBA deadlocks."""
+    locked = {}
+    for ident in sorted({int(item) for item in ids if item is not None}):
+        locked[ident] = require_offering(db, ident, user, write=write)
+    return locked
+
+
 def teacher_offering_ids(db, user_id, course_id=None):
     query = select(CourseOffering.id).where(CourseOffering.teacher_id == user_id,
                                            CourseOffering.status.in_(['active', 'archived']))
@@ -58,7 +95,7 @@ def course_offering_summaries(db, course_ids, user, *, student_current_only=True
             'teacher_id': offering.teacher_id,
             'teacher_name': teachers.get(offering.teacher_id),
             'status': offering.status,
-            'read_only': offering.status != 'active' or term.status == 'closed',
+            'read_only': offering_read_only(offering, term, legacy_class),
         })
     return result
 
@@ -109,14 +146,11 @@ def require_offering(db, ident, user, write=False):
         offering = db.get(CourseOffering, ident)
     if not offering:
         raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
-    term = course = None
+    term = klass = course = None
     if write:
         # FOR UPDATE/FOR SHARE is an InnoDB current read, even when authentication
         # or a previous page preview has already established a RR snapshot.
-        term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
-                         .with_for_update(read=share).execution_options(populate_existing=True))
-        course = db.scalar(select(Course).where(Course.id == offering.course_id)
-                           .with_for_update(read=share).execution_options(populate_existing=True))
+        term, klass, course = lock_offering_context(db, offering, share=share)
     allowed = user.role == 'admin'
     if user.role == 'teacher':
         allowed = offering.teacher_id == user.id and offering.status in ('active', 'archived')
@@ -126,50 +160,66 @@ def require_offering(db, ident, user, write=False):
         allowed = bool(membership and offering.status in ('active', 'archived') and (not write or (membership.status == 'active' and course and course.status == 'published')))
     if not allowed:
         raise api_error(403, 'FORBIDDEN', '无权访问该班级的教学数据')
-    if write:
-        if offering.status != 'active' or not term or term.status == 'closed':
-            raise api_error(409, 'OFFERING_READ_ONLY', '授课实例、班级或学期已归档，当前只读')
+    if write and offering_read_only(offering, term, klass):
+        raise api_error(409, 'OFFERING_READ_ONLY', '授课实例、班级或学期已归档，当前只读')
     return offering
 
 
 def require_no_started_exams(db, *, term_id=None, class_id=None, offering_id=None):
-    """Check closure under the caller's policy lock using an InnoDB current read.
+    """Check closure using a current read of started submissions only.
 
-    Expired attempts still need collection; publication and roster changes do
-    not make an outstanding attempt safe to abandon. This never runs a job.
+    Joining ``course_offerings`` with ``FOR UPDATE`` would lock rows in a
+    different order from the teaching write path (offering -> term). The
+    close/archive operations are low-frequency, so they lock every started
+    submission in ID order and then map exam -> offering with ordinary reads.
     """
     from app.models import Exam, ExamSubmission
 
     if sum(value is not None for value in (term_id, class_id, offering_id)) != 1:
         raise ValueError('Exactly one teaching context is required')
-    query = (select(ExamSubmission.id).join(Exam, Exam.id == ExamSubmission.exam_id)
-             .join(CourseOffering, CourseOffering.id == Exam.offering_id)
-             .where(ExamSubmission.status == 'started'))
+    pending = db.execute(select(ExamSubmission.id, ExamSubmission.exam_id)
+                         .where(ExamSubmission.status == 'started')
+                         .order_by(ExamSubmission.id)
+                         .with_for_update()).all()
+    if not pending:
+        return
+    exam_ids = {exam_id for _, exam_id in pending}
+    contexts = db.execute(select(Exam.id, CourseOffering.academic_term_id,
+                                 CourseOffering.teaching_class_id, CourseOffering.id)
+                          .select_from(Exam)
+                          .join(CourseOffering, CourseOffering.id == Exam.offering_id)
+                          .where(Exam.id.in_(exam_ids))).all()
     if term_id is not None:
-        query = query.where(CourseOffering.academic_term_id == term_id)
+        blocked = any(row.academic_term_id == term_id for row in contexts)
     elif class_id is not None:
-        query = query.where(CourseOffering.teaching_class_id == class_id)
+        blocked = any(row.teaching_class_id == class_id for row in contexts)
     else:
-        query = query.where(CourseOffering.id == offering_id)
-    if db.scalar(query.order_by(ExamSubmission.id).limit(1).with_for_update()) is not None:
+        blocked = any(row.id == offering_id for row in contexts)
+    if blocked:
         raise api_error(409, 'EXAMS_IN_PROGRESS', '仍有考试未收卷，请先完成收卷后再关闭或归档')
 
 
 def require_student_task_write(db, task, student):
-    """Refresh task and teaching authority before each short student write."""
+    """Refresh teaching authority before the task row on student writes."""
     from app.services.teaching_query_policy import lock_current_actor
 
     student = lock_current_actor(db, student)
     if student.role != 'student':
         raise api_error(403, 'FORBIDDEN', '仅学生可以提交教学任务')
     model = type(task)
+    offering_id = db.scalar(select(model.offering_id).where(model.id == task.id))
+    exists_query = select(model.id).where(model.id == task.id)
+    if db.scalar(exists_query) is None:
+        raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+    if offering_id is None:
+        raise api_error(403, 'TASK_SCOPE_REQUIRED', '历史任务尚未确认授课归属')
+    require_offering(db, offering_id, student, write=True)
     current = db.scalar(select(model).where(model.id == task.id).with_for_update()
                         .execution_options(populate_existing=True))
     if not current:
         raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
-    if current.offering_id is None:
-        raise api_error(403, 'TASK_SCOPE_REQUIRED', '历史任务尚未确认授课归属')
-    require_offering(db, current.offering_id, student, write=True)
+    if current.offering_id != offering_id:
+        raise api_error(409, 'TASK_SCOPE_CHANGED', '教学任务归属已变化，请刷新后重试')
     if current.status != 'published':
         raise api_error(403, f'{model.__name__.upper()}_NOT_AVAILABLE', '教学任务未发布')
     return current
@@ -182,10 +232,18 @@ def record_teaching_access(db, record, user, write=False):
         user = lock_current_actor(db, user)
         # Context can be explicitly reassigned by an administrator. Refresh
         # the record under the same policy lock before checking that context.
+        offering_id = db.scalar(select(ExperimentRecord.offering_id).where(ExperimentRecord.id == record.id))
+        exists_query = select(ExperimentRecord.id).where(ExperimentRecord.id == record.id)
+        if db.scalar(exists_query) is None:
+            raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
+        if offering_id is not None:
+            require_offering(db, offering_id, user, write=True)
         current = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id)
                             .with_for_update().execution_options(populate_existing=True))
         if not current:
             raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
+        if current.offering_id != offering_id:
+            raise api_error(409, 'RECORD_SCOPE_CHANGED', '实验记录归属已变化，请刷新后重试')
         record = current
     if record.offering_id:
         require_offering(db, record.offering_id, user, write=write)
@@ -224,17 +282,39 @@ def require_task_manager(db, task, user, write=False):
     if write:
         from app.services.teaching_query_policy import lock_current_actor
         user = lock_current_actor(db, user)
+        if user.role not in ("teacher", "admin"):
+            raise api_error(403, "FORBIDDEN", "仅授课教师或管理员可管理教学任务")
         model = type(task)
+        offering_id = db.scalar(select(model.offering_id).where(model.id == task.id))
+        course_id = db.scalar(select(model.course_id).where(model.id == task.id))
+        if course_id is None:
+            raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+        if offering_id is not None:
+            offering = require_offering(db, offering_id, user, write=True)
+            task = db.scalar(select(model).where(model.id == task.id).with_for_update()
+                             .execution_options(populate_existing=True))
+            if not task:
+                raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+            if task.offering_id != offering_id:
+                raise api_error(409, 'TASK_SCOPE_CHANGED', '教学任务归属已变化，请刷新后重试')
+            return offering
+        course = db.scalar(select(Course).where(Course.id == course_id).with_for_update()
+                           .execution_options(populate_existing=True))
         task = db.scalar(select(model).where(model.id == task.id).with_for_update()
                          .execution_options(populate_existing=True))
         if not task:
             raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+        if task.offering_id is not None:
+            raise api_error(409, 'TASK_SCOPE_CHANGED', '教学任务归属已变化，请刷新后重试')
+        if user.role == 'admin' or (course and user.role == 'teacher' and course.teacher_id == user.id):
+            return None
+        raise api_error(403, 'TASK_SCOPE_REQUIRED', '教学任务需绑定管理员分配的授课实例')
     if user.role not in ("teacher", "admin"):
         raise api_error(403, "FORBIDDEN", "仅授课教师或管理员可管理教学任务")
     if task.offering_id:
-        return require_offering(db, task.offering_id, user, write=write)
+        return require_offering(db, task.offering_id, user, write=False)
     course = db.get(Course, task.course_id)
-    if user.role == 'admin' or (not write and user.role == 'teacher' and course and course.teacher_id == user.id):
+    if user.role == 'admin' or (user.role == 'teacher' and course and course.teacher_id == user.id):
         return None
     raise api_error(403, 'TASK_SCOPE_REQUIRED', '教学任务需绑定管理员分配的授课实例')
 
@@ -245,8 +325,9 @@ def offering_student_predicate(offering_id, student_id):
 
 
 def enroll_student(db, offering, student_id, origin="class"):
-    student = db.scalar(select(User).where(User.id == student_id).with_for_update()
-                        .execution_options(populate_existing=True))
+    # Never lock the subject's User row: membership rows are per offering and
+    # already serialize concurrent roster writes for the same student.
+    student = db.get(User, student_id)
     if not student or student.role != 'student' or student.status != 'active':
         raise api_error(422, 'INVALID_STUDENT', '学生不存在或不可用')
     projection = db.scalar(select(CourseEnrollment).where(CourseEnrollment.course_id == offering.course_id,
@@ -310,18 +391,39 @@ def task_content_manager(db, task, user):
     if writing:
         from app.services.teaching_query_policy import lock_current_actor
         user = lock_current_actor(db, user)
+        if user.role not in ("teacher", "admin"):
+            raise api_error(403, "FORBIDDEN", "仅授课教师或管理员可管理教学任务")
         model = type(task)
+        offering_id = db.scalar(select(model.offering_id).where(model.id == task.id))
+        course_id = db.scalar(select(model.course_id).where(model.id == task.id))
+        if course_id is None:
+            raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+        if offering_id is not None:
+            require_offering(db, offering_id, user, write=True)
+            task = db.scalar(select(model).where(model.id == task.id).with_for_update()
+                             .execution_options(populate_existing=True))
+            if not task:
+                raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+            if task.offering_id != offering_id:
+                raise api_error(409, 'TASK_SCOPE_CHANGED', '教学任务归属已变化，请刷新后重试')
+            return
+        course = db.scalar(select(Course).where(Course.id == course_id).with_for_update()
+                           .execution_options(populate_existing=True))
         task = db.scalar(select(model).where(model.id == task.id).with_for_update()
                          .execution_options(populate_existing=True))
         if not task:
             raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+        if task.offering_id is not None:
+            raise api_error(409, 'TASK_SCOPE_CHANGED', '教学任务归属已变化，请刷新后重试')
+        if not course or not can_edit_course_content(db, course, user):
+            raise api_error(403, 'FORBIDDEN', '无权修改共享任务模板')
+        return
     if user.role not in ("teacher", "admin"):
         raise api_error(403, "FORBIDDEN", "仅授课教师或管理员可管理教学任务")
     if task.offering_id:
-        require_offering(db, task.offering_id, user, write=writing)
+        require_offering(db, task.offering_id, user, write=False)
     else:
-        course = (db.scalar(select(Course).where(Course.id == task.course_id).with_for_update()
-                            .execution_options(populate_existing=True)) if writing else db.get(Course, task.course_id))
+        course = db.get(Course, task.course_id)
         if not course or not can_edit_course_content(db, course, user):
             raise api_error(403, 'FORBIDDEN', '无权修改共享任务模板')
 

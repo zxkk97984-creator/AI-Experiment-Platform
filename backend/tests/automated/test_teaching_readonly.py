@@ -199,3 +199,32 @@ def test_legacy_teaching_class_writes_are_permanently_read_only(client, teaching
     response = transition(client, teaching_case, kind)
     assert response.status_code == 409, response.text
     assert response.json()['detail']['code'] == 'LEGACY_CLASS_READ_ONLY'
+
+
+def test_archived_class_makes_lists_gradebook_and_writes_read_only(client, db_session_factory, teaching_case):
+    case = teaching_case
+    # Legacy class maintenance is closed; simulate the archived row an
+    # administrative class archive leaves behind.
+    with db_session_factory() as db:
+        db.get(CourseOffering, case['offerings'][0]).teaching_class_id = case['classes'][0]
+        db.get(TeachingClass, case['classes'][0]).status = 'archived'
+        db.commit()
+    listed = client.get('/api/v1/offerings', headers=case['headers']['owner']).json()['items']
+    assert next(item for item in listed if item['id'] == case['offerings'][0])['read_only'] is True
+    book = client.get(f"/api/v1/gradebooks/offerings/{case['offerings'][0]}", headers=case['headers']['owner'])
+    assert book.status_code == 200 and book.json()['read_only'] is True
+    for method, path, payload in [
+        ('post', '/api/v1/judge/submissions', {'question_id': case['question'], 'code': 'pass'}),
+        ('post', f"/api/v1/exams/{case['exam']}/start", None),
+    ]:
+        response = getattr(client, method)(path, headers=case['headers']['a'],
+                                           **({'json': payload} if payload is not None else {}))
+        assert response.status_code == 409, response.text
+        assert response.json()['detail']['code'] == 'OFFERING_READ_ONLY'
+    edited = client.patch(f"/api/v1/gradebooks/offerings/{case['offerings'][0]}/entries",
+                          headers=case['headers']['owner'],
+                          json={'expected_revision': 1, 'entries': [
+                              {'student_id': case['users']['a'].id, 'column_key': 'main',
+                               'state': 'scored', 'score': '90'}]})
+    assert edited.status_code == 409, edited.text
+    assert edited.json()['detail']['code'] == 'OFFERING_READ_ONLY'

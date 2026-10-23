@@ -18,9 +18,10 @@ pytestmark = pytest.mark.no_auto_env_seed
 def make_scope_case(factory):
     with factory() as db:
         users = [User(username=name, real_name=name, role=role, status='active', password_hash='not-login')
-                 for name, role in [('scope-teacher', 'teacher'), ('scope-other', 'teacher'), ('scope-student', 'student')]]
+                 for name, role in [('scope-teacher', 'teacher'), ('scope-other', 'teacher'),
+                                    ('scope-admin', 'admin'), ('scope-student', 'student')]]
         db.add_all(users); db.flush()
-        teacher, other, student = users
+        teacher, other, admin, student = users
         term = AcademicTerm(code='scope-term', name='Scope', start_date=date(2026, 9, 1), end_date=date(2027, 1, 1), status='active')
         db.add(term); db.flush()
         klass = TeachingClass(code='scope-class', name='Scope class', academic_term_id=term.id, status='active')
@@ -32,8 +33,9 @@ def make_scope_case(factory):
         member = OfferingEnrollment(offering_id=offering.id, student_id=student.id, status='active',
                                     active_scope_key=f'{course.id}:{term.id}:{student.id}')
         db.add(member); lock_policy(db); db.commit()
-        return SimpleNamespace(teacher=teacher.id, other=other.id, student=student.id, term=term.id,
-                               klass=klass.id, course=course.id, offering=offering.id, member=member.id)
+        return SimpleNamespace(teacher=teacher.id, other=other.id, admin=admin.id, student=student.id,
+                               term=term.id, klass=klass.id, course=course.id, offering=offering.id,
+                               member=member.id)
 
 
 def cache_scope(db, case, actor_id):

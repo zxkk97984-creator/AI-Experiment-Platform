@@ -284,49 +284,109 @@ def _locked_state(db, submission_id):
         .with_for_update().execution_options(populate_existing=True))
 
 
-def _publication_scope_current(db, run, record):
-    """A completed worker must not write scores into a now read-only class.
+def _lock_publication_scope(db, run, records):
+    """Lock actor -> offering -> term -> class -> course before experiment rows.
 
-    Lock and refresh the administrative scope rather than trusting the scope
-    from queue admission. The actor can lose authority while a sandbox runs.
-    Historical unassigned work keeps its existing publication behavior; class
-    batches have their own complete-history and authority checks below.
+    Queue admission is not authority: the actor can lose the role, the class can
+    be archived and the term can close while a sandbox runs. Every caller of
+    ``lock_evaluation_records`` takes these parent rows first so publication and
+    administrative writes share the global lock order. Students keep a shared
+    lock, matching ``require_offering`` and ``require_delivery``.
     """
+    from app.models import AcademicTerm, Course, TeachingClass, User
+    from app.models.teaching import CourseOffering
+
+    actor = None
+    if run.owner_id is not None:
+        # Shared for every role: an administrative revocation still takes X and
+        # waits, but foreign-key S checks from staff roster/audience writes must
+        # not form an ABBA cycle against this transaction's offering lock.
+        actor = db.scalar(select(User).where(User.id == run.owner_id)
+            .with_for_update(read=True).execution_options(populate_existing=True))
+    share = actor is not None and actor.role == 'student'
+    scope = {}
+    for offering_id in sorted({r.offering_id for r in records if r.offering_id}):
+        offering = db.scalar(select(CourseOffering).where(CourseOffering.id == offering_id)
+            .with_for_update(read=share).execution_options(populate_existing=True))
+        term = klass = course = None
+        if offering is not None:
+            term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
+                .with_for_update(read=share).execution_options(populate_existing=True))
+            if offering.teaching_class_id:
+                klass = db.scalar(select(TeachingClass).where(TeachingClass.id == offering.teaching_class_id)
+                    .with_for_update(read=share).execution_options(populate_existing=True))
+            course = db.scalar(select(Course).where(Course.id == offering.course_id)
+                .with_for_update(read=share).execution_options(populate_existing=True))
+        scope[offering_id] = (offering, term, klass, course)
+    return actor, scope
+
+
+def _publication_scope_current(record, scope):
     if not record.offering_id:
         return True
-    from app.models import AcademicTerm, TeachingClass, User
-    from app.models.teaching import CourseOffering
-    actor = db.scalar(select(User).where(User.id == run.owner_id)
-        .with_for_update().execution_options(populate_existing=True))
-    offering = db.scalar(select(CourseOffering).where(CourseOffering.id == record.offering_id)
-        .with_for_update().execution_options(populate_existing=True))
-    if not offering or offering.status != 'active':
+    actor, contexts = scope
+    offering, term, klass, course = contexts.get(record.offering_id, (None, None, None, None))
+    if offering is None or offering.status != 'active':
         return False
-    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
-        .with_for_update().execution_options(populate_existing=True))
-    klass = db.scalar(select(TeachingClass).where(TeachingClass.id == offering.teaching_class_id)
-        .with_for_update().execution_options(populate_existing=True))
-    if not term or term.status == 'closed' or not klass or klass.status == 'archived' or not actor or actor.status != 'active':
+    if term is None or term.status == 'closed':
+        return False
+    if offering.teaching_class_id and klass is None:
+        return False
+    if klass is not None and (klass.status == 'archived'
+                              or klass.academic_term_id != offering.academic_term_id):
+        return False
+    if actor is None or actor.status != 'active':
         return False
     return (actor.role == 'admin' or (actor.role == 'teacher' and offering.teacher_id == actor.id)
         or (actor.role == 'student' and record.student_id == actor.id))
 
 
+def _lock_record_deliveries(db, records):
+    from app.models.teaching import OfferingExperiment
+
+    keys = sorted({(r.offering_id, 'lesson' if r.lesson_id else 'module',
+                    r.lesson_id or r.module_id)
+                   for r in records if r.offering_id and (r.lesson_id or r.module_id)})
+    for offering_id, kind, ident in keys:
+        db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id,
+            OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == ident)
+            .with_for_update().execution_options(populate_existing=True))
+
+
 def lock_evaluation_records(db, run):
+    """Serialize publication with submission/regrade on stable parent rows.
+
+    Order: actor -> offering -> term -> class -> course -> experiment records ->
+    deliveries -> lab records. UPDATE also serializes SQLite, where FOR UPDATE
+    is ignored; multi-record operations always lock in ID order. The global
+    policy row is intentionally not taken.
+    """
     submission = db.get(ExperimentSubmission, run.submission_id)
     if submission is None:
-        return
-    record_ids = [submission.record_id]
+        return None
+    record_ids = {submission.record_id}
     if run.snapshot.get('batch_id'):
         batch = db.get(LabRegradeBatch, run.snapshot['batch_id'])
         if batch:
-            record_ids = list(db.scalars(select(ExperimentSubmission.record_id)
+            record_ids = set(db.scalars(select(ExperimentSubmission.record_id)
                 .where(ExperimentSubmission.id.in_(batch.submission_ids))))
+    plain = list(db.scalars(select(ExperimentRecord)
+        .where(ExperimentRecord.id.in_(sorted(record_ids)))))
+    scope = _lock_publication_scope(db, run, plain)
+    # A record can be reassigned while the sandbox runs. Lock the row, then
+    # check the offering against the scope above instead of locking a second
+    # offering after experiment rows.
+    records = list(db.scalars(select(ExperimentRecord)
+        .where(ExperimentRecord.id.in_(sorted(record_ids)))
+        .order_by(ExperimentRecord.id)
+        .with_for_update().execution_options(populate_existing=True)))
+    _lock_record_deliveries(db, records)
     lock_lab_records(db, record_ids)
+    return submission.record_id, {r.id: r for r in records}, scope
 
 
 def publish_evaluation(db, run, result):
-    lock_evaluation_records(db, run)
+    locked = lock_evaluation_records(db, run)
     state = _locked_state(db, run.submission_id)
     if not state or state.current_run_id != run.id or run.cancel_requested:
         from app.services.appeal_service import fail_lab_regrade_appeals
@@ -346,8 +406,9 @@ def publish_evaluation(db, run, result):
     db.add(grade)
     db.flush()
     if not run.snapshot.get('batch_id'):
-        record = db.get(ExperimentRecord, db.get(ExperimentSubmission, run.submission_id).record_id)
-        if not record or not _publication_scope_current(db, run, record):
+        record_id, records, scope = locked if locked else (None, {}, (None, {}))
+        record = records.get(record_id)
+        if not record or not _publication_scope_current(record, scope):
             # Keep automatic evidence for review without replacing any already
             # published/manual score after archiving or staff reassignment.
             run.status = 'needs_review'
@@ -373,6 +434,8 @@ def publish_evaluation(db, run, result):
 
 
 def manual_review(db, submission, user, payload):
+    # Callers already hold actor -> offering -> record via
+    # require_record(write=True) or lock_result_for_write.
     lock_lab_records(db, [submission.record_id])
     state = _locked_state(db, submission.id)
     db.execute(update(LabSubmission).where(LabSubmission.submission_id == submission.id)
@@ -392,35 +455,49 @@ def refresh_regrade_batch(db, batch_id):
     batch = db.get(LabRegradeBatch, batch_id)
     if not batch or batch.status != 'running':
         return
+    offering_id, owner_id = batch.offering_id, batch.owner_id
     record_ids = list(db.scalars(select(ExperimentSubmission.record_id)
         .where(ExperimentSubmission.id.in_(batch.submission_ids))))
-    lock_lab_records(db, record_ids)
+    from fastapi import HTTPException
+    from app.models import User
+    from app.models.teaching import OfferingExperiment
+    from app.services.offering_service import require_offering
+
+    # Same parent order as every teaching write: actor -> offering -> term ->
+    # class -> course, before the batch/record/child rows below. Otherwise an
+    # administrator awaiting a record while we await the offering deadlocks.
+    actor = db.get(User, owner_id)
+    if offering_id:
+        if actor is None:
+            batch.status = 'needs_review'
+            return
+        try:
+            offering = require_offering(db, offering_id, actor, write=True)
+        except HTTPException:
+            batch.status = 'needs_review'
+            return
+    else:
+        actor = db.scalar(select(User).where(User.id == owner_id)
+            .with_for_update().execution_options(populate_existing=True))
+        if not actor or actor.role != 'admin' or actor.status != 'active':
+            batch.status = 'needs_review'
+            return
+        offering = None
     # Refresh from a locking/current read after acquiring the parents. A manual
     # review that committed while this worker waited cannot be overwritten.
     batch = db.scalar(select(LabRegradeBatch).where(LabRegradeBatch.id == batch_id)
         .with_for_update().execution_options(populate_existing=True))
     if not batch or batch.status != 'running':
         return
-    rows = list(db.scalars(select(ExperimentRecord).where(ExperimentRecord.id.in_(record_ids))
+    if batch.offering_id != offering_id or batch.owner_id != owner_id:
+        batch.status = 'needs_review'
+        return
+    rows = list(db.scalars(select(ExperimentRecord)
+        .where(ExperimentRecord.id.in_(sorted(record_ids)))
+        .order_by(ExperimentRecord.id)
         .with_for_update().execution_options(populate_existing=True)))
     delivery = None
-    if batch.offering_id:
-        from fastapi import HTTPException
-        from app.models import AcademicTerm, TeachingClass, User
-        from app.models.teaching import CourseOffering, OfferingExperiment
-        from app.services.offering_service import require_offering
-        actor = db.scalar(select(User).where(User.id == batch.owner_id).with_for_update().execution_options(populate_existing=True))
-        offering = db.scalar(select(CourseOffering).where(CourseOffering.id == batch.offering_id).with_for_update().execution_options(populate_existing=True))
-        if not actor or actor.status != 'active' or actor.role not in ('teacher', 'admin') or not offering:
-            batch.status = 'needs_review'
-            return
-        for model, ident in ((AcademicTerm, offering.academic_term_id), (TeachingClass, offering.teaching_class_id)):
-            db.scalar(select(model).where(model.id == ident).with_for_update().execution_options(populate_existing=True))
-        try:
-            require_offering(db, offering.id, actor, write=True)
-        except HTTPException:
-            batch.status = 'needs_review'
-            return
+    if offering is not None:
         if not rows or {r.id for r in rows} != set(record_ids) or any(r.offering_id != offering.id for r in rows):
             batch.status = 'needs_review'
             return
@@ -434,6 +511,7 @@ def refresh_regrade_batch(db, batch_id):
         if not delivery or delivery.pending_assessment_id != batch.assessment_id:
             batch.status = 'needs_review'
             return
+        lock_lab_records(db, record_ids)
         # Recheck the entire current class history at publication, not only
         # the IDs frozen when the batch was created. An administrative import
         # or an unexpected concurrent write must never produce mixed versions.
@@ -448,14 +526,11 @@ def refresh_regrade_batch(db, batch_id):
             batch.status = 'needs_review'
             return
     else:
-        from app.models import User
-        actor = db.scalar(select(User).where(User.id == batch.owner_id)
-            .with_for_update().execution_options(populate_existing=True))
-        if (not actor or actor.role != 'admin' or actor.status != 'active'
-                or not rows or {r.id for r in rows} != set(record_ids)
+        if (not rows or {r.id for r in rows} != set(record_ids)
                 or any(r.offering_id for r in rows)):
             batch.status = 'needs_review'
             return
+        lock_lab_records(db, record_ids)
     states = [_locked_state(db, ident) for ident in sorted(batch.submission_ids)]
     grades = []
     for state in states:

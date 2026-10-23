@@ -402,16 +402,15 @@ def regrade(ident:int,payload:LabReason,db:Session=Depends(get_db),user:User=Dep
 
 @router.post('/entries/{kind}/{ident}/assessment/regrade',status_code=202)
 def batch_regrade(kind:EntryType,ident:int,payload:LabRegradeRequest,db:Session=Depends(get_db),user:User=Depends(require_roles('teacher','admin'))):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
     authoring.managed_entry(db,kind,ident,user)
     _,target=authoring.get_assessments(db,kind,ident)
     if not target: raise api_error(409,'LAB_NOT_PUBLISHED','请先发布目标评分标准')
     selected=[_submission(db,x,user) for x in set(payload.submission_ids)]
     record_ids={s.record_id for s in selected}
-    lock_lab_records(db, record_ids)
+    # Global order: ExperimentRecord -> LabRecord -> submissions.
     records = list(db.scalars(select(ExperimentRecord).where(ExperimentRecord.id.in_(record_ids))
-        .with_for_update().execution_options(populate_existing=True)))
+        .order_by(ExperimentRecord.id).with_for_update().execution_options(populate_existing=True)))
+    lock_lab_records(db, record_ids)
     if any(record.offering_id for record in records):
         raise api_error(409, 'LAB_CLASS_REGRADING_REQUIRED', '班级记录请使用本班整批重评接口，统一更新全部历史成绩')
     if user.role != 'admin':
@@ -423,7 +422,8 @@ def batch_regrade(kind:EntryType,ident:int,payload:LabRegradeRequest,db:Session=
         if record.template_version_id!=target.template_version_id:
             raise api_error(422,'LAB_TEMPLATE_INCOMPATIBLE','历史作答仅能按同一模板版本纠错重评')
     all_ids=set(db.scalars(select(ExperimentSubmission.id).join(LabSubmission,
-        LabSubmission.submission_id==ExperimentSubmission.id).where(ExperimentSubmission.record_id.in_(record_ids)).with_for_update()))
+        LabSubmission.submission_id==ExperimentSubmission.id).where(ExperimentSubmission.record_id.in_(record_ids))
+        .order_by(ExperimentSubmission.id).with_for_update()))
     if set(payload.submission_ids)!=all_ids:
         raise api_error(422,'LAB_FULL_HISTORY_REQUIRED','必须包含所选学生的全部提交，避免不同评分标准混算')
     batch=LabRegradeBatch(assessment_id=target.id,owner_id=user.id,reason=payload.reason,submission_ids=sorted(all_ids))

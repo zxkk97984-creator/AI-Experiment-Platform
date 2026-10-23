@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from openpyxl import Workbook
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 
 from app.errors import api_error
 from app.models import (AcademicTerm, Assignment, CodeGrade, Course, Exam, ExamQuestion, ExamSubmission,
@@ -20,7 +20,7 @@ from app.models.gradebook import (Gradebook, GradebookAdjustment, GradebookCateg
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.schemas.gradebook import ConfigUpdate
 from app.services.account_service import audit
-from app.services.offering_service import require_offering
+from app.services.offering_service import offering_read_only, require_offering
 from app.services.time_utils import utc_now
 from app.services.gradebook_sources import preload_sources
 from app.services.submission_status import has_manual_final
@@ -109,15 +109,6 @@ def lock_authority(db, offering_id, actor, *, write=True):
     if (not current or current.status != 'active' or current.role not in ('teacher', 'admin')
             or current.session_version != authenticated_version):
         raise api_error(403, 'FORBIDDEN', '当前账号已失去成绩管理权限，请重新登录')
-    offering = db.scalar(select(CourseOffering).where(CourseOffering.id == offering_id).with_for_update()
-                         .execution_options(populate_existing=True))
-    if not offering: raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
-    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id)
-                     .with_for_update().execution_options(populate_existing=True))
-    if write and not term:
-        raise api_error(409, 'OFFERING_READ_ONLY', '授课实例、班级或学期已归档，当前只读')
-    # require_offering now reads the objects refreshed by current locking reads.
-    # expire + a normal SELECT would still read an old REPEATABLE READ snapshot.
     return require_offering(db, offering_id, current, write=write)
 
 
@@ -285,18 +276,22 @@ def restore_course_default(db, offering_id, actor, payload):
 
 
 def roster(db, offering_id, *, lock=False):
-    # Lock membership and users explicitly. A normal joined SELECT could reuse
-    # both an old InnoDB snapshot and already cached ORM identities.
+    # Membership rows serialize roster changes; student identity rows stay
+    # unlocked so administrative account writes never wait on grade reads.
     members = query_rows(db, select(OfferingEnrollment).where(OfferingEnrollment.offering_id == offering_id,
         OfferingEnrollment.status == 'active').order_by(OfferingEnrollment.student_id), lock)
-    return query_rows(db, select(User).where(User.id.in_([m.student_id for m in members]), User.role == 'student')
-                      .order_by(User.student_no, User.id), lock)
+    if not members:
+        return []
+    return list(db.scalars(select(User).where(User.id.in_([m.student_id for m in members]), User.role == 'student')
+                           .order_by(User.student_no, User.id)))
 
 
 def require_student(db, offering_id, student_id, *, lock=False):
-    query = select(OfferingEnrollment.id).join(User, User.id == OfferingEnrollment.student_id).where(
+    if db.scalar(select(User.role).where(User.id == student_id)) != 'student':
+        raise api_error(422, 'GRADEBOOK_STUDENT_SCOPE', '学生不在当前授课实例')
+    query = select(OfferingEnrollment.id).where(
         OfferingEnrollment.offering_id == offering_id, OfferingEnrollment.student_id == student_id,
-        OfferingEnrollment.status == 'active', User.role == 'student')
+        OfferingEnrollment.status == 'active')
     found = db.scalar(query.with_for_update().execution_options(populate_existing=True) if lock else query)
     if found is None: raise api_error(422, 'GRADEBOOK_STUDENT_SCOPE', '学生不在当前授课实例')
 
@@ -486,13 +481,42 @@ def effective_units(included):
 
 def calculate(db, book, *, lock=False):
     groups, columns = categories(db, book, lock=lock)
+    # Global lock order: membership first, then source tasks, experiment
+    # records, deliveries and finally their child rows. Locking a delivery
+    # before the record would deadlock with a student's formal submission.
+    students = roster(db, book.offering_id, lock=lock)
     targets = {}
     for col in columns:
         if col.source_kind == 'manual': continue
-        try: targets[col.id] = source_target(db, col.source_kind, col.source_id, book.offering_id, lock=lock)
+        try: targets[col.id] = source_target(db, col.source_kind, col.source_id, book.offering_id, lock=False)
         except HTTPException as exc:
             if exc.detail['code'] not in ('GRADE_SOURCE_SCOPE', 'GRADE_SOURCE_UNPUBLISHED'): raise
             targets[col.id] = None
+    if lock:
+        for kind in ('assignment', 'exam'):
+            refreshed = {}
+            for col in columns:
+                if col.source_kind != kind or targets.get(col.id) is None: continue
+                if col.source_id not in refreshed:
+                    refreshed[col.source_id] = source_target(db, kind, col.source_id, book.offering_id, lock=True)
+                targets[col.id] = refreshed[col.source_id]
+        experiment_targets = {col.source_id: targets[col.id] for col in columns
+                              if col.source_kind == 'experiment' and targets.get(col.id) is not None}
+        if experiment_targets and students:
+            lessons = [target.entry_id for target in experiment_targets.values() if target.entry_kind == 'lesson']
+            modules = [target.entry_id for target in experiment_targets.values() if target.entry_kind == 'module']
+            if lessons or modules:
+                record_stmt = select(ExperimentRecord.id).where(
+                    ExperimentRecord.offering_id == book.offering_id,
+                    ExperimentRecord.student_id.in_([student.id for student in students]),
+                    or_(ExperimentRecord.lesson_id.in_(lessons), ExperimentRecord.module_id.in_(modules)))
+                # Lock records in ID order before any delivery row.
+                list(db.scalars(record_stmt.order_by(ExperimentRecord.id).with_for_update()))
+            refreshed = {target_id: source_target(db, 'experiment', target_id, book.offering_id, lock=True)
+                         for target_id in sorted(experiment_targets)}
+            for col in columns:
+                if col.source_kind == 'experiment' and col.source_id in refreshed:
+                    targets[col.id] = refreshed[col.source_id]
     entries = {(e.column_id, e.student_id): e for e in query_rows(db, select(GradebookEntry).where(
         GradebookEntry.column_id.in_([c.id for c in columns])), lock)}
     adjustments = {a.student_id: a for a in query_rows(db, select(GradebookAdjustment).where(GradebookAdjustment.gradebook_id == book.id), lock)}
@@ -502,7 +526,6 @@ def calculate(db, book, *, lock=False):
         if col.allocation_status == 'pending':
             blockers.append({'column': col.key, 'code': 'UNALLOCATED_WEIGHTS',
                              'message': f'自动关联分项「{col.title}」尚未分配栏目内比例，确认分配后才能发布正式总评'})
-    students = roster(db, book.offering_id, lock=lock)
     source_rows = preload_sources(db, columns, targets, book.offering_id, [s.id for s in students], lock=lock)
     for student in students:
         cells, results, total, valid = {}, [], Decimal(0), True
@@ -653,8 +676,9 @@ def read_book(db, offering_id, actor):
         return {'offering_id': offering_id, 'snapshot': snapshot_read(db, latest, actor) if latest else None}
     offering = require_offering(db, offering_id, actor)
     term = db.get(AcademicTerm, offering.academic_term_id)
+    klass = db.get(TeachingClass, offering.teaching_class_id) if offering.teaching_class_id else None
     return {'offering_id': offering_id, 'revision': book.revision if book else 0,
-            'read_only': offering.status != 'active' or not term or term.status == 'closed',
+            'read_only': offering_read_only(offering, term, klass),
             'config': config_read(db, book) if book else book_config_for(db, offering_id),
             'draft': calculate(db, book) if book else None,
             'snapshot': snapshot_read(db, latest, actor) if latest else None,

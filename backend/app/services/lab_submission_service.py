@@ -79,6 +79,14 @@ def enqueue_cell_check(db, record, cell_id, user, payload):
         .with_for_update().execution_options(populate_existing=True))
     ensure_revision(record, payload.expected_record_revision)
     if db.scalar(select(LabRun.id).where(LabRun.active_student_id == user.id).with_for_update()):
+        existing = db.scalar(select(LabRun).where(LabRun.owner_id == user.id,
+                                                  LabRun.request_key == request_key))
+        if existing:
+            if (existing.record_id != record.id or existing.snapshot.get('cell_id') != cell_id
+                    or existing.snapshot.get('record_revision') != payload.expected_record_revision
+                    or bool(existing.snapshot.get('check_all')) != payload.all_cells):
+                raise api_error(409, 'LAB_REQUEST_CONFLICT', '请求标识已用于其他检查')
+            return existing
         raise api_error(409, 'LAB_CHECK_ACTIVE', '已有后台训练或单元格检查，请等待完成')
     snapshot = assessments.record_snapshot(db, record)
     cells = sorted(snapshot['cells'], key=lambda c: c.get('order', 0))
@@ -120,6 +128,15 @@ def enqueue_training(db, record, user, payload, settings):
     record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id).with_for_update().execution_options(populate_existing=True))
     ensure_revision(record, payload.expected_record_revision)
     if db.scalar(select(LabRun.id).where(LabRun.active_student_id == user.id).with_for_update()):
+        # A retry can pass the first lookup just before the winning request
+        # commits, then see its active run here. Re-check the request key so
+        # the retry stays idempotent instead of reporting an active task.
+        existing = db.scalar(select(LabRun).where(LabRun.owner_id == user.id,
+                                                  LabRun.request_key == request_key))
+        if existing:
+            if existing.record_id != record.id:
+                raise api_error(409, 'LAB_REQUEST_CONFLICT', '请求标识已用于其他实验')
+            return existing
         raise api_error(409, 'LAB_TRAINING_ACTIVE', '已有训练任务，请等待完成或先取消')
     if payload.device == 'gpu' and not settings.lab_gpu_enabled:
         raise api_error(422, 'LAB_GPU_UNAVAILABLE', '当前未启用 GPU 训练')
@@ -153,21 +170,22 @@ def require_artifact(db, ident, record, assessment, user):
 
 
 def submit_lab(db, record, user, payload, settings):
+    from app.services.offering_service import require_delivery, require_offering
     from app.services.teaching_query_policy import lock_current_actor
     lock_current_actor(db, user)
-    # An UPDATE locks SQLite as well as MySQL before quota and attempt allocation.
-    db.execute(update(LabRecord).where(LabRecord.record_id == record.id)
-               .values(generation=LabRecord.generation + 1))
-    # LabRecord 行已在上面以 UPDATE 串行化同一记录的并发提交；这里再对
-    # 可能不存在的提交行加 FOR UPDATE 会产生间隙锁，反而阻塞其他学生的记录。
-    existing = db.scalar(select(ExperimentSubmission).where(
-        ExperimentSubmission.record_id == record.id,
-        ExperimentSubmission.client_request_id == str(payload.client_request_id)))
-    if existing:
-        return existing
+    # Resolve the teaching context before locking the record, matching the
+    # global order actor -> offering -> term -> class -> course -> record.
+    offering_id = db.scalar(select(ExperimentRecord.offering_id).where(ExperimentRecord.id == record.id))
+    if offering_id is None and db.scalar(select(ExperimentRecord.id).where(ExperimentRecord.id == record.id)) is None:
+        raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
+    if offering_id is not None:
+        require_offering(db, offering_id, user, write=True)
     record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id).with_for_update().execution_options(populate_existing=True))
+    if not record:
+        raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
+    if record.offering_id != offering_id:
+        raise api_error(409, 'RECORD_SCOPE_CHANGED', '实验记录归属已变化，请刷新后重试')
     if record.offering_id:
-        from app.services.offering_service import require_delivery
         # Keep the same record -> delivery lock order as class regrading. Once
         # a replacement is pending no new old-version formal score may appear,
         # including after this student's staged regrade run has finished.
@@ -176,7 +194,17 @@ def submit_lab(db, record, user, payload, settings):
             user, lock=True)
         if delivery.pending_assessment_id:
             raise api_error(409, 'ASSESSMENT_SWITCH_PENDING', '本班评测版本正在整批核对，请稍后正式提交')
+    existing = db.scalar(select(ExperimentSubmission).where(
+        ExperimentSubmission.record_id == record.id,
+        ExperimentSubmission.client_request_id == str(payload.client_request_id)))
+    if existing:
+        return existing
+    # An UPDATE locks SQLite as well as MySQL before quota and attempt allocation.
+    db.execute(update(LabRecord).where(LabRecord.record_id == record.id)
+               .values(generation=LabRecord.generation + 1))
     ensure_revision(record, payload.expected_record_revision)
+    # LabRecord 行已在上面以 UPDATE 串行化同一记录的并发提交；这里再对
+    # 可能不存在的提交行加 FOR UPDATE 会产生间隙锁，反而阻塞其他学生的记录。
     binding = db.scalar(select(LabRecord).where(LabRecord.record_id == record.id).with_for_update().execution_options(populate_existing=True))
     assessment = db.get(LabAssessment, binding.assessment_id)
     cfg = assessment.config

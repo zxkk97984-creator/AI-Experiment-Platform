@@ -1,6 +1,6 @@
 from typing import Literal
 from pydantic import BaseModel, Field
-from app.services.account_service import audit, lock_policy
+from app.services.account_service import audit
 from app.services.time_utils import utc_now
 
 from fastapi import APIRouter, Depends, Request, status
@@ -56,7 +56,7 @@ def list_terms(pagination: PaginationParams = Depends(pagination), db: Session =
 
 @router.post("/academic-terms", response_model=AcademicTermRead, status_code=status.HTTP_201_CREATED)
 def create_term(payload: AcademicTermCreate, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
-    lock_policy(db)
+    _ = lock_current_actor(db, _)
     term = AcademicTerm(**payload.model_dump())
     db.add(term)
     try:
@@ -142,8 +142,9 @@ def list_classes(academic_term_id: int | None = None, q: str | None = None,
 
 @router.post("/teaching-classes", response_model=TeachingClassSummary, status_code=status.HTTP_201_CREATED)
 def create_class(payload: TeachingClassCreate, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
-    lock_policy(db)
-    term = db.get(AcademicTerm, payload.academic_term_id)
+    _ = lock_current_actor(db, _)
+    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == payload.academic_term_id)
+                     .with_for_update().execution_options(populate_existing=True))
     if not term:
         raise api_error(404, "ACADEMIC_TERM_NOT_FOUND", "学期不存在")
     _term_writable(term)
@@ -158,16 +159,27 @@ def create_class(payload: TeachingClassCreate, db: Session = Depends(get_db), _:
     return _class_summary(db, row)
 
 
-@router.patch("/teaching-classes/{class_id}", response_model=TeachingClassSummary)
-def update_class(class_id: int, payload: TeachingClassUpdate, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
-    _ = lock_current_actor(db, _)
+def _lock_class_context(db: Session, class_id: int) -> tuple[TeachingClass, AcademicTerm]:
+    """Read the class to learn its term, then lock term -> class in global order."""
+    term_id = db.scalar(select(TeachingClass.academic_term_id).where(TeachingClass.id == class_id))
+    if term_id is None:
+        raise api_error(404, "TEACHING_CLASS_NOT_FOUND", "教学班不存在")
+    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == term_id)
+                     .with_for_update().execution_options(populate_existing=True))
     row = db.scalar(select(TeachingClass).where(TeachingClass.id == class_id)
                     .with_for_update().execution_options(populate_existing=True))
     if not row:
         raise api_error(404, "TEACHING_CLASS_NOT_FOUND", "教学班不存在")
-    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == row.academic_term_id)
-                     .with_for_update().execution_options(populate_existing=True))
+    if row.academic_term_id != term_id:
+        raise api_error(409, "TEACHING_CLASS_SCOPE_CHANGED", "教学班学期归属已变化，请刷新后重试")
     _term_writable(term)
+    return row, term
+
+
+@router.patch("/teaching-classes/{class_id}", response_model=TeachingClassSummary)
+def update_class(class_id: int, payload: TeachingClassUpdate, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
+    _ = lock_current_actor(db, _)
+    row = _lock_class_context(db, class_id)[0]
     if row.status == 'archived':
         raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '已归档教学班不可修改')
     if payload.status == 'archived':
@@ -187,13 +199,7 @@ def update_class(class_id: int, payload: TeachingClassUpdate, db: Session = Depe
 @router.delete("/teaching-classes/{class_id}", response_model=TeachingClassSummary)
 def archive_class(class_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
     _ = lock_current_actor(db, _)
-    row = db.scalar(select(TeachingClass).where(TeachingClass.id == class_id)
-                    .with_for_update().execution_options(populate_existing=True))
-    if not row:
-        raise api_error(404, "TEACHING_CLASS_NOT_FOUND", "教学班不存在")
-    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == row.academic_term_id)
-                     .with_for_update().execution_options(populate_existing=True))
-    _term_writable(term)
+    row = _lock_class_context(db, class_id)[0]
     require_no_started_exams(db, class_id=class_id)
     audit(db, _.id, "class.archive", "teaching_class", class_id)
     row.status = "archived"
@@ -250,11 +256,8 @@ def list_class_students(
 
 @router.post("/teaching-classes/{class_id}/students", response_model=PaginatedResponse)
 def add_class_students(class_id: int, payload: TeachingClassStudentBatch, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
-    lock_policy(db)
-    row = db.scalar(select(TeachingClass).where(TeachingClass.id == class_id).execution_options(populate_existing=True))
-    if not row:
-        raise api_error(404, "TEACHING_CLASS_NOT_FOUND", "教学班不存在")
-    _term_writable(row.academic_term)
+    _ = lock_current_actor(db, _)
+    row = _lock_class_context(db, class_id)[0]
     if row.status == 'archived':
         raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '已归档教学班不可修改')
     students = db.scalars(select(User).where(User.id.in_(payload.student_ids), User.role == "student", User.status == "active")).all()
@@ -263,8 +266,8 @@ def add_class_students(class_id: int, payload: TeachingClassStudentBatch, db: Se
     existing = {x.student_id: x for x in db.scalars(select(TeachingClassStudent).where(
         TeachingClassStudent.teaching_class_id == class_id,
         TeachingClassStudent.student_id.in_(payload.student_ids),
-    )).all()}
-    for student_id in set(payload.student_ids):
+    ).order_by(TeachingClassStudent.student_id).with_for_update().execution_options(populate_existing=True)).all()}
+    for student_id in sorted(set(payload.student_ids)):
         if student_id in existing:
             if existing[student_id].status != "active":
                 existing[student_id].status = "active"
@@ -279,17 +282,14 @@ def add_class_students(class_id: int, payload: TeachingClassStudentBatch, db: Se
 
 @router.delete("/teaching-classes/{class_id}/students/{student_id}", status_code=status.HTTP_204_NO_CONTENT)
 def remove_class_student(class_id: int, student_id: int, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
-    lock_policy(db)
-    row = db.scalar(select(TeachingClass).where(TeachingClass.id == class_id).execution_options(populate_existing=True))
-    if not row:
-        raise api_error(404, "TEACHING_CLASS_NOT_FOUND", "教学班不存在")
-    _term_writable(row.academic_term)
+    _ = lock_current_actor(db, _)
+    row = _lock_class_context(db, class_id)[0]
     if row.status == 'archived':
         raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '已归档教学班不可修改')
     membership = db.scalar(select(TeachingClassStudent).where(
         TeachingClassStudent.teaching_class_id == class_id,
         TeachingClassStudent.student_id == student_id,
-    ))
+    ).with_for_update().execution_options(populate_existing=True))
     if not membership:
         raise api_error(404, "CLASS_STUDENT_NOT_FOUND", "学生不在该教学班")
     membership.status = "removed"
@@ -311,8 +311,9 @@ class TransferRequest(AcademicAction):
 @router.post('/academic-terms/{term_id}/reopen', response_model=AcademicTermRead)
 def reopen_term(term_id: int, payload: AcademicAction, db: Session = Depends(get_db),
                 actor: User = Depends(require_roles('admin'))):
-    lock_policy(db)
-    term = db.get(AcademicTerm, term_id)
+    actor = lock_current_actor(db, actor)
+    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == term_id)
+                     .with_for_update().execution_options(populate_existing=True))
     if not term:
         raise api_error(404, 'ACADEMIC_TERM_NOT_FOUND', '学期不存在')
     term.status = 'active'
@@ -324,11 +325,8 @@ def reopen_term(term_id: int, payload: AcademicAction, db: Session = Depends(get
 @router.post('/teaching-classes/{class_id}/restore', response_model=TeachingClassSummary)
 def restore_class(class_id: int, payload: AcademicAction, db: Session = Depends(get_db),
                   actor: User = Depends(require_roles('admin'))):
-    lock_policy(db)
-    row = db.scalar(select(TeachingClass).where(TeachingClass.id == class_id).execution_options(populate_existing=True))
-    if not row:
-        raise api_error(404, 'TEACHING_CLASS_NOT_FOUND', '教学班不存在')
-    _term_writable(row.academic_term)
+    actor = lock_current_actor(db, actor)
+    row = _lock_class_context(db, class_id)[0]
     row.status = 'active'
     audit(db, actor.id, 'class.restore', 'teaching_class', class_id, reason=payload.reason)
     db.commit()
@@ -338,26 +336,48 @@ def restore_class(class_id: int, payload: AcademicAction, db: Session = Depends(
 @router.post('/teaching-classes/{class_id}/transfer')
 def transfer_students(class_id: int, payload: TransferRequest, db: Session = Depends(get_db),
                       actor: User = Depends(require_roles('admin'))):
-    lock_policy(db)
-    source, target = db.get(TeachingClass, class_id), db.get(TeachingClass, payload.target_class_id)
+    actor = lock_current_actor(db, actor)
+    source = db.get(TeachingClass, class_id)
+    target = db.get(TeachingClass, payload.target_class_id)
     if not source or not target or source.id == target.id:
         raise api_error(422, 'INVALID_TRANSFER', '请选择不同的有效教学班')
-    for row in (source, target):
-        _term_writable(row.academic_term)
-        if row.status != 'active':
-            raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '归档班级不可转班')
     if source.academic_term_id != target.academic_term_id:
         raise api_error(422, 'CROSS_TERM_TRANSFER', '转班必须在同一学期内')
+    term_id = source.academic_term_id
+    term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == term_id)
+                     .with_for_update().execution_options(populate_existing=True))
+    if not term:
+        raise api_error(404, 'ACADEMIC_TERM_NOT_FOUND', '学期不存在')
+    _term_writable(term)
+    classes = {}
+    for ident in sorted({source.id, target.id}):
+        row = db.scalar(select(TeachingClass).where(TeachingClass.id == ident)
+                        .with_for_update().execution_options(populate_existing=True))
+        if not row:
+            raise api_error(404, 'TEACHING_CLASS_NOT_FOUND', '教学班不存在')
+        classes[ident] = row
+    source, target = classes[class_id], classes[payload.target_class_id]
+    if source.academic_term_id != term_id or target.academic_term_id != term_id:
+        raise api_error(409, 'TEACHING_CLASS_SCOPE_CHANGED', '教学班学期归属已变化，请刷新后重试')
+    for row in (source, target):
+        if row.status != 'active':
+            raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '归档班级不可转班')
     ids = set(payload.student_ids)
     members = db.scalars(select(TeachingClassStudent).where(
         TeachingClassStudent.teaching_class_id == class_id,
-        TeachingClassStudent.student_id.in_(ids), TeachingClassStudent.status == 'active')).all()
+        TeachingClassStudent.student_id.in_(ids), TeachingClassStudent.status == 'active')
+        .order_by(TeachingClassStudent.student_id).with_for_update()
+        .execution_options(populate_existing=True)).all()
     if len(members) != len(ids):
         raise api_error(409, 'ROSTER_CHANGED', '源班级名单已变化')
+    links = {row.student_id: row for row in db.scalars(select(TeachingClassStudent).where(
+        TeachingClassStudent.teaching_class_id == target.id,
+        TeachingClassStudent.student_id.in_(ids))
+        .order_by(TeachingClassStudent.student_id).with_for_update()
+        .execution_options(populate_existing=True)).all()}
     for member in members:
         member.status, member.removed_at = 'removed', utc_now()
-        link = db.scalar(select(TeachingClassStudent).where(
-            TeachingClassStudent.teaching_class_id == target.id, TeachingClassStudent.student_id == member.student_id))
+        link = links.get(member.student_id)
         if link is None:
             link = TeachingClassStudent(teaching_class_id=target.id, student_id=member.student_id)
             db.add(link)
