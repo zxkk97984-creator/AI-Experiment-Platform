@@ -5,6 +5,7 @@ import { computed, onMounted, ref } from 'vue'
 import { marked } from 'marked'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import { useLessonEditor } from '../../composables/useLessonEditor.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 
@@ -173,7 +174,7 @@ async function handlePublish() {
           aria-label="提交要求"
         ></textarea>
       </template>
-      <div v-else class="preview-body lesson-content" v-html="previewHtml"></div>
+      <SafeHtml v-else class="preview-body lesson-content" :html="previewHtml" />
       <p class="char-count">{{ totalChars }} 字</p>
     </div>
 

@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { marked } from 'marked'
 import { sanitizeHtml } from '../../utils/sanitize.js'
+import SafeHtml from '../common/SafeHtml.vue'
 
 const props = defineProps({
   cell: { type: Object, required: true },
@@ -31,7 +32,7 @@ const rendered = computed(() => {
       </svg>
       <span class="cell-label">讲解</span>
     </div>
-    <div class="cell-body" v-html="rendered"></div>
+    <SafeHtml class="cell-body" :html="rendered" />
   </div>
 </template>
 

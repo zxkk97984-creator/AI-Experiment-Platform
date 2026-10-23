@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { marked } from 'marked'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import { useLessonEditor } from '../../composables/useLessonEditor.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 
@@ -115,7 +116,7 @@ async function handlePublish() {
         placeholder="支持 Markdown 语法…"
         aria-label="讲义正文"
       ></textarea>
-      <div v-else class="preview-body lesson-content" v-html="previewHtml"></div>
+      <SafeHtml v-else class="preview-body lesson-content" :html="previewHtml" />
       <p class="char-count">{{ charCount }} 字</p>
     </div>
 

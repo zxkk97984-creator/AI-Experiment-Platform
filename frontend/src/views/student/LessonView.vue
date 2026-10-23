@@ -8,6 +8,7 @@ import { useAppStore } from '../../stores/app.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import { marked } from 'marked'
 import CodeBlock from '../../components/common/CodeBlock.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -463,7 +464,7 @@ watch([lessonId, courseId], async ([, newCid], [, oldCid]) => {
           <!-- Content blocks -->
           <template v-if="lesson.content_type === 'markdown'">
             <template v-for="(block, bi) in contentBlocks" :key="bi">
-              <div v-if="block.type === 'markdown'" class="lesson-content" v-html="block.html"></div>
+              <SafeHtml v-if="block.type === 'markdown'" class="lesson-content" :html="block.html" />
               <CodeBlock v-else :code="block.code" :language="block.language" :filename="'example.' + (block.language === 'python' ? 'py' : block.language)" />
             </template>
           </template>

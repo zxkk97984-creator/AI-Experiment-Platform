@@ -4,6 +4,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import StudentAIGradingResult from '../../components/ai/StudentAIGradingResult.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { judgeAPI } from '../../api/judge.js'
 import { useAppStore } from '../../stores/app.js'
@@ -534,8 +535,7 @@ function stopSubmitPolling() {
         </button>
         <transition name="problem-collapse">
           <div v-if="showProblem" class="problem-body">
-            <div class="problem-desc" v-if="descriptionHtml"
-              v-html="descriptionHtml"></div>
+            <SafeHtml class="problem-desc" v-if="descriptionHtml" :html="descriptionHtml" />
             <!-- Phase 5：环境提示（学生无需选择/切换/确认，只读展示） -->
             <div class="env-banner" v-if="currentEnvSummary">
               <div class="env-line">

@@ -12,6 +12,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { academicsAPI } from '../../api/academics.js'
 import { studioAPI } from '../../api/studio.js'
 import EnvironmentProfilePicker from '../../components/common/EnvironmentProfilePicker.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import { useAppStore } from '../../stores/app.js'
 import { getCoursePublishMissingFields } from '../../utils/coursePublish.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
@@ -1119,7 +1120,7 @@ onBeforeUnmount(() => {
           </p>
           <p v-else>该课时尚未设置视频地址。</p>
         </div>
-        <div v-else class="preview-body lesson-content" v-html="previewHtml"></div>
+        <SafeHtml v-else class="preview-body lesson-content" :html="previewHtml" />
         <footer v-if="previewLesson.content_type === 'notebook' && previewLesson.template_id" class="preview-footer">
           <button class="button button-secondary" type="button" @click="openStudioForPreview(previewLesson)">
             在 Studio 中打开

@@ -25,8 +25,8 @@ export default [
       'vue/attributes-order': 'off',
       'vue/first-attribute-linebreak': 'off',
       'vue/one-component-per-file': 'off',
-      // 全库 v-html 均搭配 sanitize 清洗，内容安全治理另行立项
-      'vue/no-v-html': 'off',
+      // 全库 HTML 一律经 SafeHtml 清洗渲染，禁止直接 v-html
+      'vue/no-v-html': 'error',
     },
   },
 ]

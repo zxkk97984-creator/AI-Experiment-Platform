@@ -6,6 +6,7 @@
 import { computed, ref } from 'vue'
 import { marked } from 'marked'
 import { sanitizeHtml } from '../../../utils/sanitize.js'
+import SafeHtml from '../../common/SafeHtml.vue'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -130,7 +131,7 @@ const tools = [
         placeholder="支持 Markdown 语法描述题目，如公式、示例说明、数据范围…"
         @input="emit('update:modelValue', $event.target.value)"
       ></textarea>
-      <div v-show="mode === 'preview'" class="qe-md__preview markdown-body" v-html="previewHtml"></div>
+      <SafeHtml v-show="mode === 'preview'" class="qe-md__preview markdown-body" :html="previewHtml" />
     </div>
   </div>
 </template>

@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { marked } from 'marked'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import AppIcon from '../ui/AppIcon.vue'
+import SafeHtml from '../common/SafeHtml.vue'
 
 const props = defineProps({
   cell: { type: Object, required: true },
@@ -69,7 +70,7 @@ async function copySource() {
       </button>
     </header>
 
-    <div v-if="isMarkdown" class="markdown-body" v-html="renderedMarkdown"></div>
+    <SafeHtml v-if="isMarkdown" class="markdown-body" :html="renderedMarkdown" />
     <div v-else class="code-body">
       <div class="line-numbers" aria-hidden="true">
         <span v-for="(_, index) in lines" :key="index">{{ index + 1 }}</span>
