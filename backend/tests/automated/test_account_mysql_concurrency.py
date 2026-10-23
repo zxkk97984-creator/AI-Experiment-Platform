@@ -15,7 +15,7 @@ from sqlalchemy.engine import make_url
 
 from app.api.account_management import BatchConfirm
 from app.database import Base, create_engine_from_url, sessionmaker_for_engine
-from app.models import AdminBatch, AuditEvent, TeachingClass, User, AcademicTerm
+from app.models import AdminBatch, AdministrativeClass, AuditEvent, Major, User
 from app.services import account_batch_service as batches, account_service as accounts
 from conftest import create_user
 
@@ -71,17 +71,16 @@ def test_mysql_simultaneous_admin_disables_preserve_one_active_admin(db_session_
 
 
 def test_mysql_two_workers_claim_and_apply_batch_once(db_session_factory, test_settings):
-    from datetime import date
     test_settings.account_security_keys = Fernet.generate_key().decode()
     admin = create_user(db_session_factory, 'parallel-batch-admin', 'admin')
     with db_session_factory() as db:
-        term = AcademicTerm(code='PARALLEL', name='Parallel', start_date=date(2026, 9, 1),
-                            end_date=date(2027, 1, 1), status='active')
-        db.add(term)
+        db.add(Major(code='DATA', name='大数据专业', status='active'))
         db.commit()
         actor = db.get(User, admin.id)
-        preview = batches.create_import_preview(db, actor, 'classes', {'term_id': term.id},
-                  [(2, {'class_code': 'ONCE', 'class_name': 'Only once'})], test_settings)
+        preview = batches.create_import_preview(db, actor, 'administrative_classes',
+                  {'schema_version': 2},
+                  [(2, {'class_code': 'ONCE', 'class_name': 'Only once',
+                        'major_code': 'DATA', 'entry_year': 2024})], test_settings)
         batch_id = preview.id
         batches.confirm_batch(db, preview.id, actor, BatchConfirm(preview_digest=preview.preview_digest), test_settings)
     barrier = Barrier(2)
@@ -98,9 +97,10 @@ def test_mysql_two_workers_claim_and_apply_batch_once(db_session_factory, test_s
     assert sum(claim is not None for claim in claims) == 1
     with db_session_factory() as db:
         assert db.get(AdminBatch, batch_id).status == 'succeeded'
-        assert db.scalar(select(func.count()).select_from(TeachingClass).where(TeachingClass.code == 'ONCE')) == 1
+        assert db.scalar(select(func.count()).select_from(AdministrativeClass).where(
+            AdministrativeClass.code == 'ONCE')) == 1
         assert db.scalar(select(func.count()).select_from(AuditEvent).where(
-            AuditEvent.batch_id == batch_id, AuditEvent.action == 'class.create')) == 1
+            AuditEvent.batch_id == batch_id, AuditEvent.action == 'administrative_class.create')) == 1
 
 
 def test_mysql_import_detects_identity_change_committed_by_another_session(db_session_factory, test_settings):
@@ -111,7 +111,8 @@ def test_mysql_import_detects_identity_change_committed_by_another_session(db_se
         db.get(User, student.id).student_no = '00009000'
         db.commit()
         actor = db.get(User, admin.id)
-        preview = batches.create_import_preview(db, actor, 'students', {}, [
+        preview = batches.create_import_preview(db, actor, 'administrative_students',
+                  {'schema_version': 2}, [
             (2, {'student_no': '00009000', 'real_name': 'Original name'}),
             (3, {'student_no': '00009001', 'real_name': 'Must not be created'}),
         ], test_settings)
