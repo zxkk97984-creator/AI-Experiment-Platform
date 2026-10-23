@@ -2,7 +2,7 @@
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 from app.models import (AcademicTerm, Assignment, Exam, ExamAnswer, ExamQuestion,
                         ExamSubmission, JudgeQuestion, Submission, TeachingClass)
@@ -228,3 +228,45 @@ def test_archived_class_makes_lists_gradebook_and_writes_read_only(client, db_se
                                'state': 'scored', 'score': '90'}]})
     assert edited.status_code == 409, edited.text
     assert edited.json()['detail']['code'] == 'OFFERING_READ_ONLY'
+
+
+def test_gradebook_offerings_prefetch_does_not_grow_with_rows(client, db_session_factory, teaching_case):
+    case = teaching_case
+    engine = db_session_factory.kw['bind']
+    owner_id = case['users']['owner'].id
+    with db_session_factory() as db:
+        db.get(CourseOffering, case['offerings'][0]).teaching_class_id = case['classes'][0]
+        db.commit()
+
+    def load():
+        statements = []
+
+        def capture(_conn, _cursor, statement, _parameters, _context, _executemany):
+            statements.append(statement.lower())
+
+        event.listen(engine, 'before_cursor_execute', capture)
+        try:
+            response = client.get('/api/v1/gradebooks/offerings', headers=case['headers']['owner'])
+        finally:
+            event.remove(engine, 'before_cursor_execute', capture)
+        assert response.status_code == 200, response.text
+        return response, statements
+
+    _, baseline = load()
+    with db_session_factory() as db:
+        for index in range(3):
+            klass = TeachingClass(academic_term_id=case['term'], code=f'GB-X{index}',
+                                  name=f'GB-X{index}', status='active')
+            db.add(klass)
+            db.flush()
+            db.add(CourseOffering(course_id=case['course'], academic_term_id=case['term'],
+                                  teaching_class_id=klass.id, teacher_id=owner_id, status='active'))
+        db.commit()
+    response, expanded = load()
+    items = response.json()['items']
+    assert len(items) == 4
+    assert all(item['read_only'] is False for item in items)
+    assert len(expanded) == len(baseline)
+    assert sum('from courses' in statement for statement in expanded) == 1
+    assert sum('from academic_terms' in statement for statement in expanded) == 1
+    assert sum('from teaching_classes' in statement for statement in expanded) == 1

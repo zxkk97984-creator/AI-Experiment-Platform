@@ -66,7 +66,8 @@ def edit(client, case, entries, revision):
 
 
 def publish(client, case, revision):
-    preview = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()['draft']['preview_hash']
+    preview = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                         params={'include_draft': True}).json()['draft']['preview_hash']
     return client.post(f'{API}/offerings/{case.offering}/publish', headers=case.headers,
                        json={'expected_revision': revision, 'expected_preview_hash': preview, 'reason': 'Confirmed end of semester'})
 
@@ -101,6 +102,29 @@ def test_default_weights_pending_gate_and_exact_weight_validation(client, case):
     assert client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()['revision'] == 1
 
 
+def test_default_read_skips_draft_until_explicitly_requested(client, case, monkeypatch):
+    from app.services import gradebook_service as grades
+
+    save(client, case, single_config([column()]))
+    calls = []
+    original = grades.calculate
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(grades, 'calculate', counted)
+    plain = client.get(f'{API}/offerings/{case.offering}', headers=case.headers)
+    assert plain.status_code == 200 and plain.json()['draft'] is None and calls == []
+    loaded = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                        params={'include_draft': True})
+    assert loaded.status_code == 200 and loaded.json()['draft']['rows'] and calls
+    # Student projections are snapshot-only; an explicit flag cannot expose a draft.
+    student = client.get(f'{API}/offerings/{case.offering}', headers=case.student_headers,
+                         params={'include_draft': True})
+    assert student.status_code == 200 and 'draft' not in student.json()
+
+
 def test_decimal_exemption_reweights_with_explicit_missing_and_complete_category_gate(client, case):
     save(client, case, single_config([column('a', '30'), column('b', '70')]))
     entries = scored(case, {'a': '33.33', 'b': '66.67'})
@@ -124,7 +148,8 @@ def test_concurrent_revision_rejects_stale_edits_without_changing_scores(client,
     response = client.patch(f'{API}/offerings/{case.offering}/entries', headers=case.headers,
         json={'expected_revision': 1, 'entries': [{'student_id': case.student.id, 'column_key': 'main', 'state': 'scored', 'score': '99'}]})
     assert response.status_code == 409
-    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()
+    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                         params={'include_draft': True}).json()
     assert current['revision'] == 2 and current['draft']['rows'][0]['final_score'] == '80.00'
 
 
@@ -186,7 +211,8 @@ def test_exam_percentage_publication_and_source_changes_leave_published_grade_fi
     data = first.json(); assert data['payload']['rows'][0]['final_score'] == '70.00'
     with db_session_factory() as db:
         db.get(ExamSubmission, submission_id).score = 200; db.commit()
-    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()
+    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                         params={'include_draft': True}).json()
     assert current['draft']['rows'][0]['final_score'] == '100.00'
     assert current['snapshot']['payload']['rows'][0]['final_score'] == '70.00'
     with db_session_factory() as db:
@@ -301,7 +327,8 @@ def test_lab_platform_selected_published_revision_wins_over_column_highest(clien
         with db_session_factory() as db:
             db.get(LabRun, run_id).status = status
             db.commit()
-        draft = client.get(f'{API}/offerings/{special.offering}', headers=special.headers).json()['draft']
+        draft = client.get(f'{API}/offerings/{special.offering}', headers=special.headers,
+                           params={'include_draft': True}).json()['draft']
         assert draft['rows'][0]['cells']['main']['state'] == 'pending'
         assert draft['rows'][0]['final_score'] is None and draft['blockers']
         rejected = publish(client, special, 2)

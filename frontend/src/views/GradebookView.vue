@@ -40,6 +40,7 @@ const currentSnapshot = computed(() => viewing.value || data.value?.snapshot)
 const shownConfig = computed(() => viewing.value ? viewing.value.payload.config : isStudent.value ? currentSnapshot.value?.payload.config || [] : data.value?.config || [])
 const columns = computed(() => shownConfig.value.flatMap(group => group.columns))
 const rows = computed(() => viewing.value || isStudent.value ? currentSnapshot.value?.payload.rows || [] : data.value?.draft?.rows || [])
+const draftReady = computed(() => isStudent.value || Boolean(viewing.value) || readOnly.value || Boolean(data.value?.draft))
 const weightTotal = computed(() => config.value.reduce((sum, item) => sum + Number(item.weight || 0), 0))
 const blockers = computed(() => data.value?.draft?.blockers || [])
 // 自定义比例栏目里新自动关联的分项：未分配比例，暂不参与总评，也不能发布。
@@ -70,7 +71,10 @@ async function load() {
   busy.value = false; message.value = ''; loading.value = Boolean(selectedOffering)
   if (!selectedOffering) { configOfferingId = null; configOpen.value = false; return true }
   try {
-    const [result, snapshots] = await Promise.all([gradebookAPI.read(selectedOffering), gradebookAPI.snapshots(selectedOffering)])
+    const [result, snapshots] = await Promise.all([
+      gradebookAPI.read(selectedOffering, { include_draft: true }),
+      gradebookAPI.snapshots(selectedOffering),
+    ])
     if (!isCurrentBook(current, selectedOffering)) return false
     data.value = result.data
     config.value = JSON.parse(JSON.stringify(result.data.config || []))
@@ -403,6 +407,18 @@ function cellHint(cell) {
           </div>
         </details>
 
+        <section v-if="!isStudent && !viewing && !draftReady" class="panel gb-card gb-sheet" aria-busy="true" aria-label="成绩草稿加载中">
+          <header class="gb-card-head">
+            <div class="gb-card-title">
+              <p class="eyebrow">草稿预览</p>
+              <h2>正在加载当前成绩草稿</h2>
+            </div>
+          </header>
+          <div class="gb-card-body">
+            <div v-for="line in 4" :key="line" class="gb-skeleton-row" aria-hidden="true"></div>
+          </div>
+        </section>
+
         <section v-if="rows.length || (!isStudent && data.draft)" class="panel gb-card gb-sheet" aria-labelledby="gb-sheet-title">
           <header class="gb-card-head">
             <div class="gb-card-title">
@@ -539,12 +555,12 @@ function cellHint(cell) {
             </header>
             <div class="gb-card-body">
               <p class="gb-hint gb-body-lead">官方版本 {{ data.snapshot?.revision || '尚未发布' }}。来源后来重新评分会出现在草稿中，已有官方分数保持不变。归档保存最近已发布的完整版本。</p>
-              <form class="gb-form" @submit.prevent="!readOnly && publish()">
+              <form class="gb-form" @submit.prevent="!readOnly && draftReady && publish()">
                 <div class="gb-form-grid">
                   <label class="is-wide">发布 / 归档原因<input v-model="reason" class="input" required maxlength="500" /></label>
                 </div>
                 <div class="gb-form-actions">
-                  <button v-if="!readOnly" class="btn btn-primary" :disabled="busy || blockers.length > 0"><AppIcon name="send" :size="14" /><span>发布新成绩版本</span></button>
+                  <button v-if="!readOnly" class="btn btn-primary" :disabled="busy || !draftReady || blockers.length > 0"><AppIcon name="send" :size="14" /><span>发布新成绩版本</span></button>
                   <button type="button" class="btn btn-secondary" :disabled="busy || !data.snapshot || !reason.trim()" @click="publish(true)"><AppIcon name="download" :size="14" /><span>归档官方版本</span></button>
                 </div>
               </form>
@@ -723,6 +739,8 @@ function cellHint(cell) {
 .gb-score.is-missing { color: var(--danger); background: var(--danger-bg); }
 .gb-score.is-exempt { color: var(--info); background: var(--info-bg); }
 .gb-score.is-empty { color: var(--faint); }
+.gb-skeleton-row { height: 42px; margin: 10px 0; border-radius: var(--radius-sm); background: linear-gradient(90deg, var(--surface-sunken), var(--surface-subtle), var(--surface-sunken)); background-size: 200% 100%; animation: gb-skeleton 1.2s ease-in-out infinite; }
+@keyframes gb-skeleton { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 .gb-cell-hint { display: block; max-width: 150px; margin: 3px 0 0 auto; overflow: hidden; text-overflow: ellipsis; color: var(--faint); font-size: var(--text-xs); }
 .gb-total-cell { font-family: var(--font-mono); font-variant-numeric: tabular-nums; color: var(--muted); }
 .gb-total-cell.is-final { color: var(--accent); font-weight: 700; }

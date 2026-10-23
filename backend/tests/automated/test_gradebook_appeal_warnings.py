@@ -111,9 +111,15 @@ def _save_config(client, case):
     return response.json()
 
 
+def _draft(client, case):
+    response = client.get(f"{API}/offerings/{case['offering']}",
+                          headers=case["teacher_headers"], params={"include_draft": True})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 def _publish(client, case):
-    draft = client.get(f"{API}/offerings/{case['offering']}",
-                       headers=case["teacher_headers"]).json()
+    draft = _draft(client, case)
     return client.post(f"{API}/offerings/{case['offering']}/publish",
                        headers=case["teacher_headers"],
                        json={"expected_revision": draft["revision"],
@@ -142,8 +148,7 @@ def test_pending_appeal_only_warns_and_publish_still_succeeds(client, db_session
     assert created.status_code == 201, created.text
     appeal_id = created.json()["id"]
 
-    draft = client.get(f"{API}/offerings/{book_case['offering']}",
-                       headers=book_case["teacher_headers"]).json()["draft"]
+    draft = _draft(client, book_case)["draft"]
     assert draft["blockers"] == [], "未决异议不得进入 blockers"
     assert [item["kind"] for item in draft["warnings"]] == ["PENDING_APPEALS"]
     assert draft["warnings"][0]["count"] == 1
@@ -163,8 +168,7 @@ def test_pending_appeal_only_warns_and_publish_still_succeeds(client, db_session
         assert db.get(Submission, book_case["submission_id"]).score == 90.0
         assert db.get(GradeAppeal, appeal_id).status == "adjusted"
 
-    after = client.get(f"{API}/offerings/{book_case['offering']}",
-                       headers=book_case["teacher_headers"]).json()["draft"]
+    after = _draft(client, book_case)["draft"]
     assert after["warnings"] == [], "异议处理完成后不得继续提示"
     assert after["blockers"] == []
 
@@ -200,6 +204,5 @@ def test_no_pending_appeal_means_no_warning(client, db_session_factory, book_cas
               "entries": [{"student_id": book_case["student"].id, "column_key": "main",
                            "state": "scored", "score": "75"}]},
     ).status_code == 200
-    draft = client.get(f"{API}/offerings/{book_case['offering']}",
-                       headers=book_case["teacher_headers"]).json()["draft"]
+    draft = _draft(client, book_case)["draft"]
     assert draft["warnings"] == []

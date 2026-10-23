@@ -663,7 +663,7 @@ def source_options(db, offering_id):
     return options
 
 
-def read_book(db, offering_id, actor):
+def read_book(db, offering_id, actor, *, include_draft=False):
     book = book_for(db, offering_id)
     latest = db.get(GradebookSnapshot, book.published_snapshot_id) if book and book.published_snapshot_id else None
     if actor.role == 'student':
@@ -680,7 +680,7 @@ def read_book(db, offering_id, actor):
     return {'offering_id': offering_id, 'revision': book.revision if book else 0,
             'read_only': offering_read_only(offering, term, klass),
             'config': config_read(db, book) if book else book_config_for(db, offering_id),
-            'draft': calculate(db, book) if book else None,
+            'draft': (calculate(db, book) if include_draft else None) if book else None,
             'snapshot': snapshot_read(db, latest, actor) if latest else None,
             'sources': source_options(db, offering_id)}
 

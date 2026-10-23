@@ -41,6 +41,16 @@ describe('班级课程成绩簿', () => {
     wrapper.unmount()
   })
 
+  it('首次加载显式请求草稿，草稿未到达时保留骨架并禁用发布', async () => {
+    const wrapper = await open()
+    expect(mocks.read).toHaveBeenCalledWith('10', { include_draft: true })
+    const pending = await open({ ...draft, draft: null })
+    expect(pending.find('.gb-skeleton-row').exists()).toBe(true)
+    const button = pending.findAll('button').find(item => item.text() === '发布新成绩版本')
+    expect(button.element.disabled).toBe(true)
+    wrapper.unmount(); pending.unmount()
+  })
+
   it('分项录入使用当前班学生和栏目，携带修订后保存草稿', async () => {
     const wrapper = await open()
     await wrapper.get('button[aria-label="编辑陈同学的分项成绩"]').trigger('click')

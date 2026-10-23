@@ -50,24 +50,37 @@ def list_offerings(db=Depends(get_db), user=Depends(get_current_user)):
     query = select(CourseOffering).order_by(CourseOffering.id.desc())
     if user.role == 'teacher': query = query.where(CourseOffering.teacher_id == user.id, CourseOffering.status.in_(['active', 'archived']))
     elif user.role == 'student': query = query.join(OfferingEnrollment).where(OfferingEnrollment.student_id == user.id).distinct()
+    rows = db.scalars(query).all()
+    if not rows:
+        return {'items': []}
+    course_ids = {row.course_id for row in rows}
+    term_ids = {row.academic_term_id for row in rows}
+    class_ids = {row.teaching_class_id for row in rows if row.teaching_class_id}
+    courses = {row.id: row for row in db.scalars(select(Course).where(Course.id.in_(course_ids)))}
+    terms = {row.id: row for row in db.scalars(select(AcademicTerm).where(AcademicTerm.id.in_(term_ids)))}
+    classes = ({row.id: row for row in db.scalars(select(TeachingClass).where(TeachingClass.id.in_(class_ids)))}
+               if class_ids else {})
     items = []
-    for row in db.scalars(query):
-        course, klass, term = db.get(Course, row.course_id), db.get(TeachingClass, row.teaching_class_id) if row.teaching_class_id else None, db.get(AcademicTerm, row.academic_term_id)
-        items.append({'id': row.id, 'course_id': row.course_id, 'course_title': course.title, 'class_name': row.name or (klass.name if klass else '课程教学班'), 'term_name': term.name,
-                      'status': row.status, 'read_only': row.status != 'active' or term.status == 'closed'})
+    for row in rows:
+        course, term = courses.get(row.course_id), terms.get(row.academic_term_id)
+        klass = classes.get(row.teaching_class_id) if row.teaching_class_id else None
+        items.append({'id': row.id, 'course_id': row.course_id, 'course_title': course.title if course else '',
+                      'class_name': row.name or (klass.name if klass else '课程教学班'),
+                      'term_name': term.name if term else '', 'status': row.status,
+                      'read_only': grades.offering_read_only(row, term, klass)})
     return {'items': items}
 
 
 @router.get('/offerings/{offering_id}')
-def read(offering_id: int, db=Depends(get_db), user=Depends(get_current_user)):
-    return grades.read_book(db, offering_id, user)
+def read(offering_id: int, include_draft: bool = False, db=Depends(get_db), user=Depends(get_current_user)):
+    return grades.read_book(db, offering_id, user, include_draft=include_draft)
 
 
 @router.put('/offerings/{offering_id}/config')
 def configure(offering_id: int, payload: ConfigUpdate, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
     grades.save_config(db, offering_id, user, payload)
     db.commit()
-    return grades.read_book(db, offering_id, user)
+    return grades.read_book(db, offering_id, user, include_draft=True)
 
 
 @router.post('/offerings/{offering_id}/config/restore-default')
@@ -75,7 +88,7 @@ def restore_default(offering_id: int, payload: RevisionAction, db=Depends(get_db
                     user=Depends(require_roles('teacher', 'admin'))):
     grades.restore_course_default(db, offering_id, user, payload)
     db.commit()
-    return grades.read_book(db, offering_id, user)
+    return grades.read_book(db, offering_id, user, include_draft=True)
 
 
 @router.get('/offerings/{offering_id}/binding-options')
@@ -93,14 +106,14 @@ def binding_options(offering_id: int, db=Depends(get_db), user=Depends(require_r
 def entries(offering_id: int, payload: EntriesUpdate, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
     grades.update_entries(db, offering_id, user, payload)
     db.commit()
-    return grades.read_book(db, offering_id, user)
+    return grades.read_book(db, offering_id, user, include_draft=True)
 
 
 @router.post('/offerings/{offering_id}/adjustment')
 def adjustment(offering_id: int, payload: AdjustmentUpdate, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
     grades.adjust(db, offering_id, user, payload)
     db.commit()
-    return grades.read_book(db, offering_id, user)
+    return grades.read_book(db, offering_id, user, include_draft=True)
 
 
 @router.post('/offerings/{offering_id}/publish', status_code=201)

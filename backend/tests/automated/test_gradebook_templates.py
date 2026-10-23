@@ -78,7 +78,8 @@ def book(app, client, db_session_factory):
 
 
 def read(client, book):
-    response = client.get(f'{API}/offerings/{book.offering}', headers=book.headers)
+    response = client.get(f'{API}/offerings/{book.offering}', headers=book.headers,
+                          params={'include_draft': True})
     assert response.status_code == 200, response.text
     return response.json()
 

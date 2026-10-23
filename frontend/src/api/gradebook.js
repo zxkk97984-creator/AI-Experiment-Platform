@@ -2,7 +2,7 @@ import client from './client.js'
 
 export const gradebookAPI = {
   offerings: () => client.get('/gradebooks/offerings'),
-  read: (id) => client.get(`/gradebooks/offerings/${id}`),
+  read: (id, params) => client.get(`/gradebooks/offerings/${id}`, { params }),
   bindingOptions: (id) => client.get(`/gradebooks/offerings/${id}/binding-options`),
   configure: (id, data) => client.put(`/gradebooks/offerings/${id}/config`, data),
   restoreDefault: (id, data) => client.post(`/gradebooks/offerings/${id}/config/restore-default`, data),
