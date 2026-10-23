@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -122,13 +123,29 @@ def _isolated_op_metrics_aggregator():
     op_metrics.reset_pending()
 
 
+@pytest.fixture(scope="session")
+def sqlite_template(tmp_path_factory):
+    path = tmp_path_factory.mktemp("sqlite-schema") / "template.db"
+    engine = create_engine_from_url(f"sqlite:///{path}")
+    Base.metadata.create_all(bind=engine)
+    engine.dispose()
+    return path
+
+
 @pytest.fixture()
-def test_settings(tmp_path):
+def sqlite_db_path(tmp_path, sqlite_template):
+    path = tmp_path / "test.db"
+    shutil.copyfile(sqlite_template, path)
+    return path
+
+
+@pytest.fixture()
+def test_settings(tmp_path, request):
     # 可通过 DAI_DATABASE_URL 环境变量切换到 MySQL（CI job 设置此变量）
-    # 仅在未设置环境变量时创建临时 SQLite 数据库
+    # 仅在未设置环境变量时复制 session 级 schema 模板，避免每个用例重建全部表。
     db_url = os.environ.get("DAI_DATABASE_URL", "")
     if not db_url:
-        db_path = tmp_path / "test.db"
+        db_path = request.getfixturevalue("sqlite_db_path")
         db_url = f"sqlite:///{db_path}"
     return Settings(
         # Do not let a developer's backend/.env (for example V2=true) change
@@ -165,25 +182,31 @@ def test_settings(tmp_path):
 @pytest.fixture()
 def db_session_factory(test_settings):
     engine = create_engine_from_url(test_settings.database_url)
-    Base.metadata.create_all(bind=engine)
+    # Without DAI_DATABASE_URL the database is a per-test copy of the schema
+    # template, so there is nothing to create or drop.  External URLs keep the
+    # original create/drop path (notably the MySQL CI suites).
+    template_copy = not os.environ.get("DAI_DATABASE_URL", "")
+    if not template_copy:
+        Base.metadata.create_all(bind=engine)
     SessionLocal = sessionmaker_for_engine(engine)
     try:
         yield SessionLocal
     finally:
-        # notebook_templates.current_version_id ↔ notebook_template_versions 是
-        # use_alter 循环外键：外键开启后 drop_all 按依赖序先删 versions，会被
-        # templates 的引用卡死（SQLite/MySQL 同病）。先清空引用再删表（方言无关）。
-        with engine.begin() as conn:
-            conn.execute(
-                text("UPDATE notebook_templates SET current_version_id = NULL")
-            )
-            # environment_profiles.current_version_id ↔ environment_versions
-            # is the V2 publication pointer cycle; clear it before dropping
-            # versions so SQLite/MySQL enforce the FK consistently.
-            conn.execute(
-                text("UPDATE environment_profiles SET current_version_id = NULL")
-            )
-        Base.metadata.drop_all(bind=engine)
+        if not template_copy:
+            # notebook_templates.current_version_id ↔ notebook_template_versions 是
+            # use_alter 循环外键：外键开启后 drop_all 按依赖序先删 versions，会被
+            # templates 的引用卡死（SQLite/MySQL 同病）。先清空引用再删表（方言无关）。
+            with engine.begin() as conn:
+                conn.execute(
+                    text("UPDATE notebook_templates SET current_version_id = NULL")
+                )
+                # environment_profiles.current_version_id ↔ environment_versions
+                # is the V2 publication pointer cycle; clear it before dropping
+                # versions so SQLite/MySQL enforce the FK consistently.
+                conn.execute(
+                    text("UPDATE environment_profiles SET current_version_id = NULL")
+                )
+            Base.metadata.drop_all(bind=engine)
         engine.dispose()
 
 
