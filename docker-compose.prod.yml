@@ -53,13 +53,15 @@ services:
     # AOF everysec + 命名卷：容器重建后 Refresh Token、黑名单与短期唤醒状态不丢失。
     # 故障语义：Redis 丢失时全部 Refresh 失效（需重新登录）、黑名单最多影响
     # Access Token 剩余有效期（≤30 分钟）、判题任务事实源在 MySQL 可恢复。
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--requirepass", "${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}"]
+    environment:
+      DAI_REDIS_PASSWORD: ${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}
     volumes:
       - redis_data:/data
     networks:
       - internal
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$${DAI_REDIS_PASSWORD}\" redis-cli ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -131,7 +133,7 @@ services:
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_ACCOUNT_SECURITY_KEYS: ${DAI_ACCOUNT_SECURITY_KEYS:-}
       DAI_ACCOUNT_WORKER_HASH_CONCURRENCY: ${DAI_ACCOUNT_WORKER_HASH_CONCURRENCY:-2}
-      DAI_REDIS_URL: redis://redis:6379/0
+      DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
       # 文件日志（管理员系统日志页直读；20MB×10 轮转）
       DAI_LOG_DIR: /app/logs
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
@@ -391,7 +393,7 @@ services:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_LOG_DIR: /app/logs
-      DAI_REDIS_URL: redis://redis:6379/0
+      DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
       DAI_CORS_ORIGINS: ${DAI_CORS_ORIGINS:?DAI_CORS_ORIGINS 未设置，生产环境必须指定前端域名}
       DAI_JUDGE_IMAGE: ${DAI_JUDGE_IMAGE:?DAI_JUDGE_IMAGE 必须是已 smoke 的 digest 镜像引用}
@@ -467,7 +469,7 @@ services:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_LOG_DIR: /app/logs
-      DAI_REDIS_URL: redis://redis:6379/0
+      DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
       DAI_CORS_ORIGINS: ${DAI_CORS_ORIGINS:?DAI_CORS_ORIGINS 未设置，生产环境必须指定前端域名}
       DAI_JUDGE_IMAGE: ${DAI_JUDGE_IMAGE:?DAI_JUDGE_IMAGE 必须是已 smoke 的 digest 镜像引用}
@@ -522,7 +524,7 @@ services:
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
-      DAI_REDIS_URL: redis://redis:6379/0
+      DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
       DAI_CORS_ORIGINS: ${DAI_CORS_ORIGINS:?DAI_CORS_ORIGINS 未设置，生产环境必须指定前端域名}
       DAI_JUDGE_IMAGE: ${DAI_JUDGE_IMAGE:?DAI_JUDGE_IMAGE 必须是已 smoke 的 digest 镜像引用}

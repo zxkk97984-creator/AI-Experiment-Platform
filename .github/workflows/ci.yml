@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [master, main]
+    tags: ["v*"]
   pull_request:
     branches: [master, main]
+  workflow_dispatch:
 
 jobs:
   backend-test-sqlite:
@@ -241,6 +243,7 @@ jobs:
       DAI_DB_ROOT_PASSWORD: ci-e2e-root-password
       DAI_DB_USER: dai
       DAI_DB_PASSWORD: ci-e2e-db-password
+      DAI_REDIS_PASSWORD: ci-redis-password
       DAI_MYSQL_IMAGE: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
       DAI_REDIS_IMAGE: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
       DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
@@ -313,6 +316,7 @@ jobs:
       DAI_DB_ROOT_PASSWORD: ci-smoke-root-password
       DAI_DB_USER: dai
       DAI_DB_PASSWORD: ci-smoke-db-password
+      DAI_REDIS_PASSWORD: ci-redis-password
       DAI_MYSQL_IMAGE: mysql:8.0@sha256:7dcddc01f13bab2f15cde676d44d01f61fc9f99fe7785e86196dfc07d358ae2b
       DAI_REDIS_IMAGE: redis:7-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
       DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
@@ -402,3 +406,128 @@ jobs:
             docker volume ls -q --filter label=dai.lab=true | sort > /tmp/runtime-volumes.after
             comm -13 /tmp/runtime-volumes.before /tmp/runtime-volumes.after | xargs -r docker volume rm
           fi
+
+  publish-images:
+    name: 发布镜像到 GHCR（master / v* tag / 手动）
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: [backend-test-sqlite, backend-test-mysql, backend-lint, frontend-test]
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # 与 e2e/docker-smoke 使用同一组基线镜像；发布产物以 job summary 中的真实 digest 为准。
+      DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
+      DAI_FRONTEND_NODE_BASE_IMAGE: node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
+      DAI_FRONTEND_NGINX_BASE_IMAGE: nginx:alpine@sha256:4a73073bd557c65b759505da037898b61f1be6cbcc3c2c3aeac22d2a470c1752
+      DAI_JUDGE_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
+      DAI_KERNEL_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
+    steps:
+      - uses: actions/checkout@v4
+      - name: 计算 GHCR 镜像前缀（仓库名必须小写）
+        id: repo
+        run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 生成 backend 标签
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.prefix }}/dai-backend
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: 生成 frontend 标签
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.prefix }}/dai-frontend
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: 生成 judge 标签
+        id: meta-judge
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.prefix }}/dai-judge
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: 生成 kernel 标签
+        id: meta-kernel
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.repo.outputs.prefix }}/dai-kernel
+          tags: |
+            type=sha
+            type=ref,event=branch
+            type=ref,event=tag
+            type=raw,value=latest,enable={{is_default_branch}}
+      - name: 构建并推送 backend
+        id: backend
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: true
+          build-args: |
+            DAI_BACKEND_BASE_IMAGE=${{ env.DAI_BACKEND_BASE_IMAGE }}
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+      - name: 构建并推送 frontend
+        id: frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          push: true
+          build-args: |
+            DAI_FRONTEND_NODE_BASE_IMAGE=${{ env.DAI_FRONTEND_NODE_BASE_IMAGE }}
+            DAI_FRONTEND_NGINX_BASE_IMAGE=${{ env.DAI_FRONTEND_NGINX_BASE_IMAGE }}
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+      - name: 构建并推送 judge
+        id: judge
+        uses: docker/build-push-action@v6
+        with:
+          context: backend/docker/judge
+          push: true
+          build-args: |
+            DAI_JUDGE_BASE_IMAGE=${{ env.DAI_JUDGE_BASE_IMAGE }}
+          tags: ${{ steps.meta-judge.outputs.tags }}
+          labels: ${{ steps.meta-judge.outputs.labels }}
+      - name: 构建并推送 kernel
+        id: kernel
+        uses: docker/build-push-action@v6
+        with:
+          context: backend/docker/kernel
+          push: true
+          build-args: |
+            DAI_KERNEL_BASE_IMAGE=${{ env.DAI_KERNEL_BASE_IMAGE }}
+          tags: ${{ steps.meta-kernel.outputs.tags }}
+          labels: ${{ steps.meta-kernel.outputs.labels }}
+      - name: 写入真实 digest 汇总
+        if: always() && steps.backend.outcome == 'success'
+        run: |
+          {
+            echo "## GHCR 镜像 digest"
+            echo ""
+            echo "| 镜像 | digest |"
+            echo "| --- | --- |"
+            echo "| backend | \`${{ steps.backend.outputs.digest }}\` |"
+            echo "| frontend | \`${{ steps.frontend.outputs.digest }}\` |"
+            echo "| judge | \`${{ steps.judge.outputs.digest }}\` |"
+            echo "| kernel | \`${{ steps.kernel.outputs.digest }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

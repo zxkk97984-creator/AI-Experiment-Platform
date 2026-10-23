@@ -194,6 +194,18 @@ DAI_ENV_BUILD_LOG_MAX_BYTES=61440                      # 构建日志 60 KiB 尾
 
 **生产校验（`backend/app/config.py`）**：V2 关闭时 `DAI_ENV_BASE_IMAGE` 必须匹配 `<ref>@sha256:[0-9a-f]{64}`；V2 开启时改为强制 `DAI_ENV_PYTHON_BASE_IMAGES` 恰好包含 3.10、3.11、3.12 且每项固定 digest。
 
+#### Redis 密码（生产强制）
+
+`docker-compose.prod.yml` 为 Redis 启用 `--requirepass`，并用 `${DAI_REDIS_PASSWORD:?...}` 强制该变量非空；`api`/`worker`/`environment-builder` 与 bootstrap 迁移的 `DAI_REDIS_URL` 均内嵌同一密码。**密码和所有服务的 Redis URL 必须在同一次发布中一起更新**：只改密码会让连接被拒绝，只改 URL 会让密码校验失败。
+
+升级步骤：
+
+1. 在批准的 env 文件中设置新的 `DAI_REDIS_PASSWORD`，并把所有 `DAI_REDIS_URL` 同步改为 `redis://:<新密码>@redis:6379/0`。
+2. `docker compose -f docker-compose.prod.yml up -d redis` 让新密码生效，随后重建 `api`、`worker`、`environment-builder`（`up -d` 会按 env 变化重建相关服务）。
+3. 用 `REDISCLI_AUTH=<新密码> redis-cli -h redis ping` 或 Compose healthcheck 确认返回 `PONG`，再恢复流量。
+
+回滚：恢复旧密码，并把全部服务 URL 一起改回。若回滚到无密码的旧版 Compose，必须同时移除 `--requirepass` 覆盖和 URL 中的 `:<密码>@` 段；只回滚其中一半会导致服务无法连接 Redis。
+
 ### 1.3 构建链路
 
 ```text
