@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.errors import api_error
 from app.models import (AuditEvent, Exam, ExamAnswer, ExamEvent, ExamGrade, ExamQuestion,
-                        ExamSubmission, JudgeGradingVersion, QuestionRubric, User)
+                        ExamSubmission, JudgeGradingVersion, QuestionRubric, SchedulerCursor,
+                        User)
 from app.services.student_ai_results import build_student_grading_breakdown
 from app.services.offering_service import require_student_task_write
 
@@ -1245,6 +1246,31 @@ def build_proctor_overview(exam: Exam, db: Session, *, limit: int = 200,
 EXPIRY_SCAN_BATCH = 200
 EXPIRY_SCAN_MAX_BATCHES = 10
 
+_EXPIRY_CURSOR = "exam_expiry"
+_SUBMITTED_CURSOR = "exam_submitted"
+_GRADING_CURSOR = "exam_grading"
+
+
+def _load_scan_cursor(db, name: str) -> int:
+    value = db.scalar(select(SchedulerCursor.last_id).where(SchedulerCursor.name == name))
+    return int(value or 0)
+
+
+def _save_scan_cursor(db, name: str, last_id: int, previous: int) -> None:
+    """Persist the keyset position only when it moved.
+
+    Wrapping to 0 after the last ID makes the next round revisit rows that
+    stayed in their state (e.g. grading waiting on AI) instead of starving them.
+    """
+    if last_id == previous:
+        return
+    row = db.get(SchedulerCursor, name)
+    if row is None:
+        db.add(SchedulerCursor(name=name, last_id=last_id))
+    else:
+        row.last_id = last_id
+    db.commit()
+
 
 def scan_expired_exams(db, now) -> dict:
     """扫描：过期自动交卷 + submitted 崩溃恢复 + grading finalize（多实例 CAS 安全）。
@@ -1254,8 +1280,9 @@ def scan_expired_exams(db, now) -> dict:
 
     有界性：三段扫描都按 id 键集分页，每段最多 ``EXPIRY_SCAN_MAX_BATCHES`` 批、
     每批 ``EXPIRY_SCAN_BATCH`` 行，避免一次性把全部提交载入内存；超出上限时
-    ``truncated=True``，下一轮扫描从更小的 id 继续补齐。每批之间结束事务，
-    不把读快照或行锁带过批次边界。
+    ``truncated=True``。游标持久化在 ``scheduler_cursors``，下一轮从上一批末尾
+    继续，扫到末尾后回到 0——状态无法推进的行（如等待 AI 的 grading）不会永久
+    占住扫描窗口。每批之间结束事务，不把读快照或行锁带过批次边界。
 
     返回真实转换计数（不含候选数）：
     {"expired_claimed": N, "auto_submitted": N, "submitted_resumed": N,
@@ -1275,7 +1302,8 @@ def scan_expired_exams(db, now) -> dict:
 
     # 1. 过期认领：started + 已过期 → 条件 UPDATE 转 submitted（带过期阈值，双实例只一个成功）
     claimed_ids = set()
-    expired_last_id = 0
+    expired_previous = _load_scan_cursor(db, _EXPIRY_CURSOR)
+    expired_last_id = expired_previous
     more_expired = False
     for _batch_index in range(EXPIRY_SCAN_MAX_BATCHES):
         expired_ids = db.scalars(select(ExamSubmission.id).where(
@@ -1284,6 +1312,7 @@ def scan_expired_exams(db, now) -> dict:
             ExamSubmission.id > expired_last_id,
         ).order_by(ExamSubmission.id).limit(EXPIRY_SCAN_BATCH)).all()
         if not expired_ids:
+            expired_last_id = 0
             break
         for sub_id in expired_ids:
             result = db.execute(
@@ -1303,9 +1332,11 @@ def scan_expired_exams(db, now) -> dict:
             claimed_ids.add(sub_id)
         expired_last_id = expired_ids[-1]
         if len(expired_ids) < EXPIRY_SCAN_BATCH:
+            expired_last_id = 0
             break
     else:
         more_expired = True
+    _save_scan_cursor(db, _EXPIRY_CURSOR, expired_last_id, expired_previous)
 
     # 2. submitted 处理：本轮认领的 + 崩溃恢复（submitted_at 超时）→ 评分准备 + CAS grading
     resumed_deadline = now - _td(minutes=5)
@@ -1333,7 +1364,8 @@ def scan_expired_exams(db, now) -> dict:
         for sub in claimed_rows:
             _resume_submitted(sub, is_new=True)
 
-    resumed_last_id = 0
+    resumed_previous = _load_scan_cursor(db, _SUBMITTED_CURSOR)
+    resumed_last_id = resumed_previous
     more_resumed = False
     for _batch_index in range(EXPIRY_SCAN_MAX_BATCHES):
         # 只查已超时的 submitted；仍在处理中的行不占用扫描窗口
@@ -1343,18 +1375,23 @@ def scan_expired_exams(db, now) -> dict:
             ExamSubmission.id > resumed_last_id,
         ).order_by(ExamSubmission.id).limit(EXPIRY_SCAN_BATCH)).all()
         if not resumed_rows:
+            resumed_last_id = 0
             break
+        batch_ids = [sub.id for sub in resumed_rows]
         for sub in resumed_rows:
             _resume_submitted(sub, is_new=False)
-        resumed_last_id = resumed_rows[-1].id
+        resumed_last_id = batch_ids[-1]
         if len(resumed_rows) < EXPIRY_SCAN_BATCH:
+            resumed_last_id = 0
             break
     else:
         more_resumed = True
+    _save_scan_cursor(db, _SUBMITTED_CURSOR, resumed_last_id, resumed_previous)
 
     # 3. grading 超时 → 结构化汇总（真实转换计数，waiting 只 debug/限频）
     stuck_deadline = now - _td(minutes=5)
-    stuck_last_id = 0
+    stuck_previous = _load_scan_cursor(db, _GRADING_CURSOR)
+    stuck_last_id = stuck_previous
     more_stuck = False
     for _batch_index in range(EXPIRY_SCAN_MAX_BATCHES):
         stuck_ids = db.scalars(select(ExamSubmission.id).where(
@@ -1363,6 +1400,7 @@ def scan_expired_exams(db, now) -> dict:
             ExamSubmission.id > stuck_last_id,
         ).order_by(ExamSubmission.id).limit(EXPIRY_SCAN_BATCH)).all()
         if not stuck_ids:
+            stuck_last_id = 0
             break
         for sub_id in stuck_ids:
             r = finalize_if_ready(sub_id, db)
@@ -1370,9 +1408,11 @@ def scan_expired_exams(db, now) -> dict:
             _finish_read_txn()
         stuck_last_id = stuck_ids[-1]
         if len(stuck_ids) < EXPIRY_SCAN_BATCH:
+            stuck_last_id = 0
             break
     else:
         more_stuck = True
+    _save_scan_cursor(db, _GRADING_CURSOR, stuck_last_id, stuck_previous)
 
     if more_expired or more_resumed or more_stuck:
         metrics["truncated"] = True

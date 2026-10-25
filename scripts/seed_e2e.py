@@ -1,8 +1,10 @@
 """E2E 种子数据——直接通过模型插入，绕过 API 认证。
 
 幂等：按唯一标识（用户名/标题）检查，已存在则复用并跳过创建，可安全重复执行。
-每次执行都会清理 E2E 学生在 E2E 考试下的历史提交，保证 Playwright 始终能重新
-走完「开始 → 作答 → 交卷」；清理范围严格限定为本脚本创建的学生与考试。
+每次执行都会重置 E2E 学生的可变状态：考试提交、作业提交及其评分/异议、
+实验记录（含执行与提交）、课时学习进度，保证 Playwright 每次都能重新走完
+「开始 → 作答 → 交卷」「提交 → 判题」「运行 → 提交 → 评分」；
+清理范围严格限定为本脚本创建的学生、课程与任务。
 
 自 2026-10-12 起同时建立**授课安排（CourseOffering）**并把课程内任务挂到该 offering：
 作业/考试列表与受众解析都以授课实例为范围，缺少 offering 的种子数据在真实全栈
@@ -18,10 +20,11 @@ sys.path.insert(0, str(ROOT))
 
 from app.database import SessionLocal
 from app.models import (
-    User, Course, CourseEnrollment, Chapter, Lesson,
-    Assignment, JudgeQuestion, Exam, ExamQuestion,
+    User, Course, CourseEnrollment, Chapter, Lesson, LessonProgress,
+    Assignment, JudgeQuestion, Submission, Exam, ExamQuestion,
     ExamSubmission, ExamAnswer, ExamGrade, CodeGrade,
-    ExperimentModule, ExperimentRecord,
+    GradeAppeal, GradeOverride, Notification, NotificationRead,
+    ExperimentModule, ExperimentRecord, ExperimentSubmission, KernelExecution,
     NotebookTemplate, NotebookTemplateVersion, AcademicTerm, CourseOffering, OfferingExperiment,
     CourseTeachingClass, TeachingClass,
 )
@@ -48,6 +51,52 @@ def get_or_create(model, created_msg, **fields):
     db.flush()
     print(f"  [创建] {created_msg} id={obj.id}")
     return obj
+
+
+def purge_notifications(student_id, entity_kind, entity_ids):
+    """删除派生通知及其已读回执，避免旧评分/异议在重跑后仍显示。"""
+    if not entity_ids:
+        return 0
+    ids = [row.id for row in db.query(Notification.id).filter(
+        Notification.recipient_id == student_id,
+        Notification.entity_kind == entity_kind,
+        Notification.entity_id.in_(entity_ids),
+    ).all()]
+    if not ids:
+        return 0
+    db.query(NotificationRead).filter(
+        NotificationRead.notification_id.in_(ids),
+    ).delete(synchronize_session=False)
+    db.query(Notification).filter(Notification.id.in_(ids)).delete(synchronize_session=False)
+    return len(ids)
+
+
+def purge_code_grades(grade_ids, student_id, target_kind, target_ids):
+    """按 异议/改分审计 → 通知 → AI 评分 的顺序清理，避免外键阻塞。"""
+    if not grade_ids:
+        return
+    appeal_ids = {
+        row.id for row in db.query(GradeAppeal.id).filter(
+            GradeAppeal.code_grade_id.in_(grade_ids),
+        ).all()
+    }
+    if target_ids:
+        appeal_ids |= {
+            row.id for row in db.query(GradeAppeal.id).filter(
+                GradeAppeal.target_kind == target_kind,
+                GradeAppeal.target_id.in_(target_ids),
+            ).all()
+        }
+    purge_notifications(student_id, "grade_appeal", appeal_ids)
+    purge_notifications(student_id, "code_grade", grade_ids)
+    if appeal_ids:
+        db.query(GradeAppeal).filter(GradeAppeal.id.in_(appeal_ids)).delete(
+            synchronize_session=False,
+        )
+    db.query(GradeOverride).filter(
+        GradeOverride.code_grade_id.in_(grade_ids),
+    ).delete(synchronize_session=False)
+    db.query(CodeGrade).filter(CodeGrade.id.in_(grade_ids)).delete(synchronize_session=False)
 
 
 try:
@@ -132,6 +181,11 @@ try:
         print(f"  [创建] 课时 id={lesson.id}")
     elif lesson.status != "published":
         lesson.status = "published"
+    reset_progress = db.query(LessonProgress).filter_by(
+        lesson_id=lesson.id, student_id=student.id,
+    ).delete(synchronize_session=False)
+    if reset_progress:
+        print(f"  [清理] 课时学习进度 {reset_progress} 条")
 
     # ── 5. 作业 + 判题题目 ──
     print("5. 作业和判题题目")
@@ -193,6 +247,37 @@ try:
         version_id=grading_version.id,
     )
 
+    # ── 5b. 清理 E2E 学生的历史作业提交 ──
+    # 提交结果会进入只读态，且教师/AI 评分与异议累积后会污染后续验收；
+    # 只删除本脚本作业题目下该学生的数据。
+    print("5b. 清理历史作业提交")
+    question_ids = [
+        row.id for row in db.query(JudgeQuestion.id).filter_by(
+            assignment_id=assignment.id,
+        ).all()
+    ]
+    stale_submission_ids = [
+        row.id for row in db.query(Submission.id).filter(
+            Submission.question_id.in_(question_ids),
+            Submission.student_id == student.id,
+        ).all()
+    ] if question_ids else []
+    if stale_submission_ids:
+        stale_grade_ids = [
+            row.id for row in db.query(CodeGrade.id).filter(
+                CodeGrade.submission_id.in_(stale_submission_ids),
+            ).all()
+        ]
+        purge_code_grades(
+            stale_grade_ids, student.id, "submission", stale_submission_ids,
+        )
+        db.query(Submission).filter(
+            Submission.id.in_(stale_submission_ids),
+        ).delete(synchronize_session=False)
+        print(f"  [清理] 作业提交 {len(stale_submission_ids)} 条（含评分/异议）")
+    else:
+        print("  [跳过] 无历史作业提交")
+
     # ── 6. 考试 ──
     print("6. 考试")
     exam = db.query(Exam).filter_by(course_id=cid, title="E2E 测试考试").first()
@@ -231,9 +316,14 @@ try:
             ).all()
         ]
         if answer_ids:
-            db.query(CodeGrade).filter(
-                CodeGrade.exam_answer_id.in_(answer_ids),
-            ).delete(synchronize_session=False)
+            stale_grade_ids = [
+                row.id for row in db.query(CodeGrade.id).filter(
+                    CodeGrade.exam_answer_id.in_(answer_ids),
+                ).all()
+            ]
+            purge_code_grades(
+                stale_grade_ids, student.id, "exam_answer", answer_ids,
+            )
         db.query(ExamEvent).filter(
             ExamEvent.submission_id.in_(stale_ids),
         ).delete(synchronize_session=False)
@@ -305,31 +395,42 @@ try:
         delivery.template_version_id = tpl.current_version_id
         delivery.status = "published"
 
-    # ── 8. 学生实验记录（统一记录绑定当前授课实例） ──
+    # ── 8. 学生实验记录（每次重建，保证从 started 态重新走提交流程） ──
+    # 上轮验收会发布评分并把记录推进到 graded，复用旧记录会让学生提交被拒。
     print("8. 学生实验记录")
-    record = db.query(ExperimentRecord).filter_by(
-        module_id=module.id, student_id=student.id,
-    ).first()
-    if not record:
-        version_id = tpl.current_version_id
-        record = ExperimentRecord(
-            module_id=module.id,
-            offering_id=offering.id,
-            scope_key=f"offering:{offering.id}",
-            template_version_id=version_id,
-            student_id=student.id,
-            status="started",
-            started_at=now,
-            cells_sources={"c1": "print('hello e2e')"},
+    stale_record_ids = [
+        row.id for row in db.query(ExperimentRecord.id).filter_by(
+            module_id=module.id, student_id=student.id,
+        ).all()
+    ]
+    if stale_record_ids:
+        stale_runs = db.query(KernelExecution).filter(
+            KernelExecution.record_id.in_(stale_record_ids),
+        ).delete(synchronize_session=False)
+        stale_submissions = db.query(ExperimentSubmission).filter(
+            ExperimentSubmission.record_id.in_(stale_record_ids),
+        ).delete(synchronize_session=False)
+        db.query(ExperimentRecord).filter(
+            ExperimentRecord.id.in_(stale_record_ids),
+        ).delete(synchronize_session=False)
+        print(
+            f"  [清理] 实验记录 {len(stale_record_ids)} 条"
+            f"（执行 {stale_runs} / 提交 {stale_submissions}）"
         )
-        db.add(record)
-        db.flush()
-        print(f"  [创建] 实验记录 id={record.id}")
-    else:
-        record.offering_id = offering.id
-        record.scope_key = f"offering:{offering.id}"
-        record.template_version_id = tpl.current_version_id
-        print("  [就绪] 实验记录已绑定当前授课实例")
+
+    record = ExperimentRecord(
+        module_id=module.id,
+        offering_id=offering.id,
+        scope_key=f"offering:{offering.id}",
+        template_version_id=tpl.current_version_id,
+        student_id=student.id,
+        status="started",
+        started_at=now,
+        cells_sources={"c1": "print('hello e2e')"},
+    )
+    db.add(record)
+    db.flush()
+    print(f"  [创建] 实验记录 id={record.id}")
 
     # ── 9. 任务挂到授课实例（受众/列表范围） ──
     print("9. 任务归属授课实例")

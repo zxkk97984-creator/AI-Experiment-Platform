@@ -3,7 +3,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import select
 
-from app.api.courses import ensure_course_manager, require_course
+from app.api.courses import ensure_course_manager, lock_course_for_write
 from app.dependencies import get_current_user, get_db, require_roles
 from app.errors import api_error
 from app.models import AcademicTerm, Course, TeachingClass
@@ -11,7 +11,7 @@ from app.models.gradebook import GradebookSnapshot
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.schemas.gradebook import AdjustmentUpdate, ConfigUpdate, CourseTemplateUpdate, EntriesUpdate, RevisionAction
 from app.services import gradebook_service as grades
-from app.services.account_service import audit, lock_policy
+from app.services.account_service import audit
 from app.services.offering_service import require_offering
 
 router = APIRouter(prefix='/gradebooks', tags=['gradebooks'])
@@ -24,6 +24,7 @@ def template_payload(course):
 
 @router.get('/courses/{course_id}/default-config')
 def read_course_template(course_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
+    from app.api.courses import require_course
     course = require_course(course_id, db)
     ensure_course_manager(course, user)
     return template_payload(course)
@@ -33,8 +34,7 @@ def read_course_template(course_id: int, db=Depends(get_db), user=Depends(requir
 def save_course_template(course_id: int, payload: CourseTemplateUpdate, db=Depends(get_db),
                          user=Depends(require_roles('teacher', 'admin'))):
     # 课程模板只影响之后新开的班：已开班成绩册在首次建册时已复制，不在本请求里回溯。
-    lock_policy(db)
-    course = require_course(course_id, db)
+    course = lock_course_for_write(course_id, db, user)
     ensure_course_manager(course, user)
     course.default_gradebook_config = [
         {'key': item.key, 'title': item.title, 'weight': str(item.weight), 'weight_mode': item.weight_mode}

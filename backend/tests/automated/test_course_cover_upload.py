@@ -313,6 +313,8 @@ def test_put_cover_returns_courseread(client, db_session_factory):
     assert data["title"] == "封面课程"
     assert data["status"] == "published"
     assert data["cover"].startswith(f"covers/{d['cid']}/")
+    assert "/api/v1/media/course-covers/" in data["cover_url"]
+    assert "expires=" in data["cover_url"] and "sig=" in data["cover_url"]
     # 数据库值就是逻辑 key
     course = _get_course(client, d["tok"]["t_own"], d["cid"])
     assert course["cover"] == data["cover"]
@@ -424,7 +426,7 @@ def test_concurrent_replace_uses_locked_latest_old_key(client, db_session_factor
 
 
 # ══════════════════════════════════════════════════════════════════
-# 公开读取（Task 4）
+# 受限读取：公开课程匿名可读，其余状态必须使用短时签名
 # ══════════════════════════════════════════════════════════════════
 
 def _uploaded_setup(client, db_session_factory, visibility="public", archived=False, tag=""):
@@ -435,17 +437,93 @@ def _uploaded_setup(client, db_session_factory, visibility="public", archived=Fa
     return d
 
 
-def test_media_readable_without_auth_for_all_visibilities(client, db_session_factory):
-    # public / private / whitelist / archived 课程的封面均可匿名读取
+def _cover_query(cover_url: str) -> dict:
+    from urllib.parse import parse_qs, urlsplit
+
+    return {key: values[0] for key, values in parse_qs(urlsplit(cover_url).query).items()}
+
+
+def test_public_cover_readable_without_auth_and_immutable(client, db_session_factory):
+    d = _uploaded_setup(client, db_session_factory, visibility="public")
+    r = client.get(f"{API}/media/course-covers/{d['cid']}", params={"v": d["cover"]})
+    assert r.status_code == 200
+    assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+    # 课程读取接口同时返回可直接使用的签名地址
+    course = _get_course(client, d["tok"]["t_own"], d["cid"])
+    assert course["cover_url"].startswith(f"{API}/media/course-covers/{d['cid']}?")
+    assert client.get(course["cover_url"]).status_code == 200
+
+
+def test_non_public_covers_require_signature(client, db_session_factory):
+    # private / whitelist / archived 均不得匿名直读
     for i, (visibility, archived) in enumerate([
-        ("public", False),
         ("private", False),
         ("whitelist", False),
         ("public", True),
     ]):
-        d = _uploaded_setup(client, db_session_factory, visibility=visibility, archived=archived, tag=f"v{i}")
-        r = client.get(f"{API}/media/course-covers/{d['cid']}", params={"v": d["cover"]})
-        assert r.status_code == 200, f"{visibility} archived={archived}: {r.status_code}"
+        d = _uploaded_setup(client, db_session_factory,
+                            visibility=visibility, archived=archived, tag=f"v{i}")
+        unsigned = client.get(
+            f"{API}/media/course-covers/{d['cid']}", params={"v": d["cover"]})
+        assert unsigned.status_code == 404, f"{visibility} archived={archived}"
+        assert unsigned.json()["detail"]["code"] == COVER_NOT_FOUND
+
+        course = _get_course(client, d["tok"]["t_own"], d["cid"])
+        signed = client.get(course["cover_url"])
+        assert signed.status_code == 200, f"{visibility} archived={archived}"
+        assert signed.headers["cache-control"] == "private, max-age=300"
+
+
+def test_cover_signature_rejects_tampering_and_expiry(
+    client, db_session_factory, test_settings
+):
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.course_cover_service import create_cover_signature
+
+    d = _uploaded_setup(client, db_session_factory, visibility="private")
+    course = _get_course(client, d["tok"]["t_own"], d["cid"])
+    query = _cover_query(course["cover_url"])
+    assert set(query) == {"v", "expires", "sig"}
+
+    def media(**overrides):
+        params = {"v": query["v"], "expires": query["expires"], "sig": query["sig"]}
+        params.update(overrides)
+        return client.get(f"{API}/media/course-covers/{d['cid']}", params=params)
+
+    assert media().status_code == 200
+    # 篡改任一签名要素 → 统一 404
+    tampered_sig = ("0" if query["sig"][0] != "0" else "1") + query["sig"][1:]
+    assert media(sig=tampered_sig).status_code == 404
+    assert media(expires=str(int(query["expires"]) + 1)).status_code == 404
+    assert media(v=f"covers/{d['cid']}/{'0' * 32}.png").status_code == 404
+    assert media(sig="0" * 64).status_code == 404
+
+    # 过期签名（即使 HMAC 正确）→ 404
+    past = datetime.now(timezone.utc) - timedelta(seconds=test_settings.cover_url_ttl_seconds + 60)
+    sig, expires = create_cover_signature(d["cid"], d["cover"], test_settings, now=past)
+    expired = client.get(
+        f"{API}/media/course-covers/{d['cid']}",
+        params={"v": d["cover"], "expires": expires, "sig": sig},
+    )
+    assert expired.status_code == 404
+
+    # 另一课程的签名不能用于本课程
+    other_sig, other_expires = create_cover_signature(
+        d["cid"] + 1, d["cover"], test_settings)
+    assert media(sig=other_sig, expires=str(other_expires)).status_code == 404
+
+
+def test_cover_signature_invalid_after_replacement(client, db_session_factory):
+    d = _uploaded_setup(client, db_session_factory, visibility="private")
+    old_url = _get_course(client, d["tok"]["t_own"], d["cid"])["cover_url"]
+    assert client.get(old_url).status_code == 200
+
+    r = _put_cover(client, d["tok"]["t_own"], d["cid"], "b.jpg", jpeg_bytes(250), "image/jpeg")
+    assert r.status_code == 200
+    assert client.get(old_url).status_code == 404, "旧 key 的签名地址必须立即失效"
+    new_url = r.json()["cover_url"]
+    assert client.get(new_url).status_code == 200
 
 
 def test_media_404_cases(client, db_session_factory, test_settings):
@@ -512,8 +590,8 @@ def test_media_v_mismatch_returns_404(client, db_session_factory):
     assert r.json()["detail"]["code"] == "COVER_NOT_FOUND"
 
 
-def test_media_ignores_signature_params_and_enrollment(client, db_session_factory):
-    """公开媒体端点不依赖签名参数，也不依赖用户或选课状态"""
+def test_public_media_ignores_extra_signature_params(client, db_session_factory):
+    """公开封面不要求签名，多余参数不影响读取"""
     d = _uploaded_setup(client, db_session_factory)
     r = client.get(
         f"{API}/media/course-covers/{d['cid']}",

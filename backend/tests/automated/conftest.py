@@ -139,6 +139,50 @@ def sqlite_db_path(tmp_path, sqlite_template):
     return path
 
 
+def _clear_version_pointers(engine):
+    # notebook_templates.current_version_id ↔ notebook_template_versions 与
+    # environment_profiles.current_version_id ↔ environment_versions 是
+    # use_alter 循环外键；drop_all 前先断开引用，否则依赖排序无法完成。
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE notebook_templates SET current_version_id = NULL"))
+        conn.execute(text("UPDATE environment_profiles SET current_version_id = NULL"))
+
+
+def _reset_external_schema(engine, tables):
+    """Delete all rows in one transaction; the session-scoped schema stays.
+
+    Avoids 94 CREATE/DROP or TRUNCATE DDL round trips per test (the previous
+    create_all/drop_all path cost ~1.3s per test on MySQL). AUTO_INCREMENT
+    stays monotonic across tests — tests capture generated IDs instead of
+    assuming a per-test starting value.
+    """
+    with engine.begin() as conn:
+        conn.execute(text("SET FOREIGN_KEY_CHECKS=0"))
+        try:
+            for table in tables:
+                conn.execute(text(f"DELETE FROM `{table}`"))
+        finally:
+            conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
+
+
+@pytest.fixture(scope="session")
+def external_schema():
+    """Build the external (MySQL) schema once; each test truncates it."""
+    url = os.environ.get("DAI_DATABASE_URL", "")
+    if not url:
+        yield None
+        return
+    engine = create_engine_from_url(url)
+    Base.metadata.create_all(bind=engine)
+    tables = [table.name for table in Base.metadata.sorted_tables]
+    try:
+        yield engine, tables
+    finally:
+        _clear_version_pointers(engine)
+        Base.metadata.drop_all(bind=engine)
+        engine.dispose()
+
+
 @pytest.fixture()
 def test_settings(tmp_path, request):
     # 可通过 DAI_DATABASE_URL 环境变量切换到 MySQL（CI job 设置此变量）
@@ -180,33 +224,24 @@ def test_settings(tmp_path, request):
 
 
 @pytest.fixture()
-def db_session_factory(test_settings):
+def db_session_factory(test_settings, external_schema):
     engine = create_engine_from_url(test_settings.database_url)
-    # Without DAI_DATABASE_URL the database is a per-test copy of the schema
-    # template, so there is nothing to create or drop.  External URLs keep the
-    # original create/drop path (notably the MySQL CI suites).
-    template_copy = not os.environ.get("DAI_DATABASE_URL", "")
-    if not template_copy:
-        Base.metadata.create_all(bind=engine)
+    if external_schema is None:
+        # Per-test copy of the SQLite schema template: nothing to create or drop.
+        SessionLocal = sessionmaker_for_engine(engine)
+        try:
+            yield SessionLocal
+        finally:
+            engine.dispose()
+        return
+
+    # External (MySQL) URL: schema is session-scoped, rows are reset per test.
+    _, tables = external_schema
+    _reset_external_schema(engine, tables)
     SessionLocal = sessionmaker_for_engine(engine)
     try:
         yield SessionLocal
     finally:
-        if not template_copy:
-            # notebook_templates.current_version_id ↔ notebook_template_versions 是
-            # use_alter 循环外键：外键开启后 drop_all 按依赖序先删 versions，会被
-            # templates 的引用卡死（SQLite/MySQL 同病）。先清空引用再删表（方言无关）。
-            with engine.begin() as conn:
-                conn.execute(
-                    text("UPDATE notebook_templates SET current_version_id = NULL")
-                )
-                # environment_profiles.current_version_id ↔ environment_versions
-                # is the V2 publication pointer cycle; clear it before dropping
-                # versions so SQLite/MySQL enforce the FK consistently.
-                conn.execute(
-                    text("UPDATE environment_profiles SET current_version_id = NULL")
-                )
-            Base.metadata.drop_all(bind=engine)
         engine.dispose()
 
 

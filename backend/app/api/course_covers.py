@@ -1,10 +1,11 @@
-"""课程封面接口：教师上传/移除 + 公开读取媒体。
+"""课程封面接口：教师上传/移除 + 受限媒体读取。
 
 - PUT/DELETE /courses/{id}/cover：仅管理员或课程 owner 教师可写，复用
   `require_course` / `ensure_course_manager`；
-- GET /media/course-covers/{id}：公开读取，无登录、Cookie、Token 或签名；
-  版本参数 v 必填且须等于当前封面 key，返回一年 immutable 缓存；替换封面
-  后 v 变化使旧缓存失效。
+- GET /media/course-covers/{id}：公开已发布（visibility=public）课程的封面可
+  匿名读取，返回一年 immutable 缓存；草稿、归档、班级/白名单可见课程必须携带
+  课程读取接口下发的短时签名（expires+sig），否则统一 404，避免按课程 id
+  枚举未发布素材。签名绑定课程与当前封面 key，替换封面后旧地址立即失效。
 """
 from typing import Annotated
 
@@ -23,8 +24,10 @@ from app.storage import StorageArea, StorageError, StorageService
 from app.services.course_cover_service import (
     COVER_KEY_PREFIX,
     content_type_for_storage_key,
+    cover_media_url,
     remove_storage_key,
     store_upload,
+    verify_cover_signature,
 )
 from app.services.storage_object_binding_service import (
     register_active_object,
@@ -86,7 +89,9 @@ async def put_course_cover(
         legacy_key=old_key,
         logger_name="course_cover",
     )
-    return locked
+    response = CourseRead.model_validate(locked)
+    response.cover_url = cover_media_url(locked, settings)
+    return response
 
 
 @router.delete("/courses/{course_id}/cover", status_code=status.HTTP_204_NO_CONTENT)
@@ -123,6 +128,8 @@ def get_course_cover_media(
     course_id: int,
     request: Request,
     v: Annotated[str, Query(min_length=1)],
+    expires: Annotated[int | None, Query(ge=0)] = None,
+    sig: Annotated[str | None, Query(min_length=64, max_length=64)] = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ) -> Response:
@@ -134,6 +141,11 @@ def get_course_cover_media(
     # 否则一年期 immutable 缓存会把旧图固定下来。
     if v != course.cover:
         raise api_error(404, "COVER_NOT_FOUND", "封面不存在")
+    public_read = course.status == "published" and course.visibility == "public"
+    if not public_read and not verify_cover_signature(
+        course.id, course.cover, expires, sig, settings
+    ):
+        raise api_error(404, "COVER_NOT_FOUND", "封面不存在")
     try:
         response = storage_response(
             request,
@@ -143,7 +155,11 @@ def get_course_cover_media(
             media_type=content_type_for_storage_key(course.cover),
             headers={
                 "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "public, max-age=31536000, immutable",
+                # 签名地址只在签名有效期内可读，不沿用一年的公共缓存。
+                "Cache-Control": (
+                    "public, max-age=31536000, immutable" if public_read
+                    else "private, max-age=300"
+                ),
             },
         )
     except StorageError:

@@ -50,9 +50,13 @@ test('统一提交状态筛选只改变列表，统计保持不变', async ({ pa
     submitted_at: '2026-10-03T12:00:00Z',
   })
   await page.route('**/api/v1/submissions/unified**', route => {
-    const status = new URL(route.request().url()).searchParams.get('status')
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/unified/options')) {
+      return route.fulfill({ json: { courses: [], entries: [] } })
+    }
+    const status = url.searchParams.get('status')
     const items = status === 'graded' ? [row('graded')] : status === 'pending_grading' ? [row('pending_grading')] : [row('pending_grading'), row('graded')]
-    return route.fulfill({ json: { items, total: items.length, summary, filter_options: { courses: [], entries: [] } } })
+    return route.fulfill({ json: { items, total: items.length, summary } })
   })
   await page.goto('/teacher/submissions/unified')
   const metric = label => page.locator('.metric', { hasText: label }).locator('.m-value')

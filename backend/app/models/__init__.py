@@ -835,6 +835,19 @@ class SchedulerLease(TimestampMixin, Base):
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
+class SchedulerCursor(TimestampMixin, Base):
+    """Persistent keyset cursor for bounded periodic scans.
+
+    A row whose scan cannot transition it (for example grading waiting on AI)
+    would otherwise occupy the first window forever and starve later IDs.
+    """
+
+    __tablename__ = "scheduler_cursors"
+
+    name: Mapped[str] = mapped_column(String(80), primary_key=True)
+    last_id: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+
+
 class ExamGrade(TimestampMixin, Base):
     __tablename__ = "exam_grades"
     __table_args__ = (UniqueConstraint("exam_id", "student_id", name="uq_exam_grade"),)

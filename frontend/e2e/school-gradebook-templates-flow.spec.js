@@ -86,18 +86,19 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
     cells: { 'manual-a': { state: 'scored', score: '80.00', source: { kind: 'manual' }, message: '' },
              'assignment-5': { state: 'pending', score: null, source: null, message: '待分配' } },
     calculated_score: null, final_score: null, adjustment: null }
-  const book = () => ({ offering_id: 31, revision: 3, read_only: false, config: BOOK_CONFIG, sources: [],
-    draft: { rows: [student], config: BOOK_CONFIG, book_revision: 3,
+  const book = (includeDraft = true) => ({ offering_id: 31, revision: 3, read_only: false, roster_count: 1, config: BOOK_CONFIG, sources: [],
+    draft: includeDraft ? { rows: [student], config: BOOK_CONFIG, book_revision: 3,
       blockers: [{ student_id: 9, column: 'assignment-5', code: 'UNALLOCATED_WEIGHTS', message: '自动关联分项「第一次作业」尚未分配栏目内比例' }],
-      warnings: [], preview_hash: 'a'.repeat(64) },
+      warnings: [], preview_hash: 'a'.repeat(64) } : null,
     snapshot: null })
   await page.route('**/api/v1/**', async route => {
     const request = route.request()
-    const path = new URL(request.url()).pathname.replace('/api/v1', '')
+    const url = new URL(request.url())
+    const path = url.pathname.replace('/api/v1', '')
     if (!path.startsWith('/gradebooks')) return route.fallback()
     if (request.method() === 'GET') {
       if (path === '/gradebooks/offerings') return route.fulfill({ json: { items: [{ id: 31, course_title: '人工智能通识实践', class_name: '一班', term_name: '2026 秋季学期', status: 'active', read_only: false }] } })
-      if (path === '/gradebooks/offerings/31') return route.fulfill({ json: book() })
+      if (path === '/gradebooks/offerings/31') return route.fulfill({ json: book(url.searchParams.get('include_draft') === 'true') })
       if (path === '/gradebooks/offerings/31/snapshots') return route.fulfill({ json: { items: [] } })
       return route.fulfill({ json: { detail: { message: '未知 fixture 请求' } } })
     }
@@ -109,7 +110,9 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
     return route.fulfill({ json: { detail: { message: '未知 fixture 请求' } } })
   })
   await page.goto('/teacher/gradebook')
-  // 草稿已在修订 3：栏目面板默认折叠，先展开再核对。
+  // 草稿按需加载；加载后才能看到待分配门禁。
+  await page.getByRole('button', { name: '加载当前成绩草稿', exact: true }).click()
+  await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
   await page.locator('details.account-panel summary').first().click()
   await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
   await expect(page.getByText(/有 1 个自动关联分项尚未分配栏目内比例/)).toBeVisible()

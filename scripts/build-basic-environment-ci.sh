@@ -9,10 +9,11 @@
 #
 # 前置：compose 栈（mysql 已起）+ 空库两步迁移（迁移 A → seed → head）已完成。
 # 用法：在仓库根执行  bash scripts/build-basic-environment-ci.sh
-#       （栈的 compose 文件可用 COMPOSE_FILES 覆盖，默认 -f docker-compose.prod.yml）
+#       （栈的 compose 文件可用 COMPOSE_FILES 覆盖，默认同时加载生产编排与
+#        源码构建 override：生产编排只运行已发布 digest 镜像）
 set -euo pipefail
 
-COMPOSE_FILES="${COMPOSE_FILES:--f docker-compose.prod.yml}"
+COMPOSE_FILES="${COMPOSE_FILES:--f docker-compose.prod.yml -f docker-compose.build.yml}"
 : "${DAI_DB_ROOT_PASSWORD:?DAI_DB_ROOT_PASSWORD 未设置；请通过环境变量或批准的 .env 注入}"
 ROOT_PW="$DAI_DB_ROOT_PASSWORD"
 IMAGE_TAG="${DAI_BASIC_IMAGE_TAG:-dai-env-basic:ci}"

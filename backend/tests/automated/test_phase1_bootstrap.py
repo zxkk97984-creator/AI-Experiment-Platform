@@ -18,6 +18,7 @@ SEED_PATH = REPO_ROOT / "scripts" / "seed-basic-environment-mysql.py"
 BOOTSTRAP_PATH = REPO_ROOT / "scripts" / "bootstrap_database.py"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 COMPOSE_PATH = REPO_ROOT / "docker-compose.prod.yml"
+BUILD_COMPOSE_PATH = REPO_ROOT / "docker-compose.build.yml"
 DEV_UP_PATH = REPO_ROOT / "scripts" / "dev-up.sh"
 README_PATH = REPO_ROOT / "README.md"
 
@@ -104,13 +105,28 @@ def test_production_compose_requires_immutable_service_and_legacy_runner_images(
     for variable in (
         "DAI_MYSQL_IMAGE:?",
         "DAI_REDIS_IMAGE:?",
-        "DAI_BACKEND_BASE_IMAGE:?",
-        "DAI_FRONTEND_NODE_BASE_IMAGE:?",
-        "DAI_FRONTEND_NGINX_BASE_IMAGE:?",
+        "DAI_BACKEND_IMAGE:?",
+        "DAI_FRONTEND_IMAGE:?",
         "DAI_JUDGE_IMAGE:?",
         "DAI_KERNEL_IMAGE:?",
     ):
         assert variable in compose
+
+
+def test_production_compose_does_not_build_application_images():
+    compose = COMPOSE_PATH.read_text(encoding="utf-8")
+    build_compose = BUILD_COMPOSE_PATH.read_text(encoding="utf-8")
+
+    assert "context: ./backend" not in compose
+    assert "context: ./frontend" not in compose
+    assert "\n    build:" not in compose
+    for base_image in (
+        "DAI_BACKEND_BASE_IMAGE:?",
+        "DAI_FRONTEND_NODE_BASE_IMAGE:?",
+        "DAI_FRONTEND_NGINX_BASE_IMAGE:?",
+    ):
+        assert base_image in build_compose
+        assert base_image not in compose
 
 
 def test_production_rejects_mutable_legacy_judge_and_kernel_image_tags():

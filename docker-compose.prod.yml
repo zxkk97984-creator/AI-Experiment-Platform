@@ -5,19 +5,12 @@ secrets:
   dai_env_registry_docker_config:
     file: ${DAI_ENV_REGISTRY_DOCKER_CONFIG_FILE:-./deploy/registry-docker-config.example.json}
 
-# Production builds accept digest-pinned base image references through the
-# approved .env.  The tag defaults keep disposable CI/dev config usable; the
-# deployment checklist requires real digests before a production build.
-x-backend-build: &backend-build
-  context: ./backend
-  args:
-    DAI_BACKEND_BASE_IMAGE: ${DAI_BACKEND_BASE_IMAGE:?DAI_BACKEND_BASE_IMAGE 必须是已审核的 digest 镜像引用}
+# 生产只运行 GHCR（或等效 Registry）发布并验证过的应用镜像。
+# 镜像引用必须固定到 digest（ghcr.io/<owner>/dai-backend@sha256:...）；
+# 源码构建放在 docker-compose.build.yml，生产部署不得加载该 override。
+x-backend-image: &backend-image ${DAI_BACKEND_IMAGE:?DAI_BACKEND_IMAGE 必须是已发布并验证的 digest 镜像引用}
 
-x-frontend-build: &frontend-build
-  context: ./frontend
-  args:
-    DAI_FRONTEND_NODE_BASE_IMAGE: ${DAI_FRONTEND_NODE_BASE_IMAGE:?DAI_FRONTEND_NODE_BASE_IMAGE 必须是已审核的 digest 镜像引用}
-    DAI_FRONTEND_NGINX_BASE_IMAGE: ${DAI_FRONTEND_NGINX_BASE_IMAGE:?DAI_FRONTEND_NGINX_BASE_IMAGE 必须是已审核的 digest 镜像引用}
+x-frontend-image: &frontend-image ${DAI_FRONTEND_IMAGE:?DAI_FRONTEND_IMAGE 必须是已发布并验证的 digest 镜像引用}
 
 # 所有服务共用 stdout 日志轮转，防止 docker logs 无限增长。
 x-logging: &default-logging
@@ -72,7 +65,7 @@ services:
   # 注意：迁移链在 b4c5d6e7f890 后要求 basic 环境已有 available 版本
   # （seed-environments + 构建完成），全新部署需按部署文档执行中间步骤后重跑本服务。
   migrate:
-    build: *backend-build
+    image: *backend-image
     restart: "no"
     logging: *default-logging
     command: ["python", "/scripts/bootstrap_database.py"]
@@ -116,7 +109,7 @@ services:
       - ./scripts/seed-basic-environment-mysql.py:/scripts/seed-basic-environment-mysql.py:ro
 
   api:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     # 迁移由一次性 migrate 服务执行；API 启动只跑 Uvicorn
     command: ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
@@ -250,7 +243,7 @@ services:
       - app_logs:/app/logs
 
   lab-worker:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     command: ["python", "-m", "app.worker.lab_worker"]
     logging: *default-logging
@@ -285,7 +278,7 @@ services:
   # Notebook kernel 执行与 API 分离，但连接同一 Docker daemon 和工作目录。
   # 共享节点配置、存储卷及内核镜像必须与 API 一致，才能接管已有 session。
   kernel-worker:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     command: ["python", "-m", "app.worker.kernel_worker"]
     logging: *default-logging
@@ -324,7 +317,7 @@ services:
 
   # 自主练习有独立队列和并发上限；它不消费正式 judge 队列。
   practice-worker:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     command: ["python", "-m", "app.worker.practice_worker"]
     logging: *default-logging
@@ -358,7 +351,7 @@ services:
         target: config.json
 
   account-worker:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     command: ["python", "-m", "app.worker.account_worker"]
     logging: *default-logging
@@ -385,7 +378,7 @@ services:
     mem_limit: 512m
 
   worker:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     command: python -m app.worker.judge_worker
     logging: *default-logging
@@ -459,7 +452,7 @@ services:
   # 该进程只处理 AI 队列，不执行 Docker 判题，因此不得继承 worker 的
   # Docker socket、judge-work 宿主目录或 Registry Secret。
   ai-worker:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     profiles:
       - ai
@@ -506,7 +499,7 @@ services:
   # 环境档位构建 Worker（Phase 6）——单副本、单并发、低频管理任务
   # DB 是构建任务事实源，Redis list 只负责唤醒；构建由宿主机 Docker daemon 执行
   environment-builder:
-    build: *backend-build
+    image: *backend-image
     restart: unless-stopped
     command: python -m app.worker.environment_builder_worker
     logging: *default-logging
@@ -570,7 +563,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
 
   frontend:
-    build: *frontend-build
+    image: *frontend-image
     restart: unless-stopped
     logging: *default-logging
     ports:

@@ -8,7 +8,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: routerState.push }),
 }))
 
-const unifiedMock = vi.hoisted(() => ({ unified: vi.fn() }))
+const unifiedMock = vi.hoisted(() => ({ unified: vi.fn(), options: vi.fn() }))
 vi.mock('../../../api/submissions.js', () => ({ submissionsAPI: unifiedMock }))
 
 import UnifiedSubmissionsView from '../UnifiedSubmissionsView.vue'
@@ -27,7 +27,11 @@ const response = {
   page_size: 10,
   total: 1,
   summary: { total: 1, pending: 1, graded: 0, review: 0, failed: 0 },
-  filter_options: { courses: [], entries: [] },
+}
+
+const optionsResponse = {
+  courses: [{ id: 7, name: '机器学习基础', kind: 'course' }],
+  entries: [{ id: 11, name: '特征工程 · 题一', kind: 'assignment' }],
 }
 
 function mountView() {
@@ -44,6 +48,7 @@ function mountView() {
 beforeEach(() => {
   vi.clearAllMocks()
   unifiedMock.unified.mockResolvedValue({ data: response })
+  unifiedMock.options.mockResolvedValue({ data: optionsResponse })
 })
 
 describe('统一提交中心 UnifiedSubmissionsView', () => {
@@ -68,5 +73,17 @@ describe('统一提交中心 UnifiedSubmissionsView', () => {
     await flushPromises()
     await wrapper.get('tbody tr').trigger('click')
     expect(routerState.push).toHaveBeenCalledWith('/teacher/judge-submissions/11')
+  })
+
+  it('筛选选项独立加载一次，翻页不重复请求', async () => {
+    unifiedMock.unified.mockResolvedValue({ data: { ...response, total: 11 } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(unifiedMock.options).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('button[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    expect(unifiedMock.unified).toHaveBeenCalledTimes(2)
+    expect(unifiedMock.options).toHaveBeenCalledTimes(1)
   })
 })

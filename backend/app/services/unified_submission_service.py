@@ -336,22 +336,49 @@ def list_unified_submissions(
         filters.append(sub.c.kind == kind)
     if entry_id is not None:
         filters.append(sub.c.entry_id == entry_id)
-    row_filters = list(filters)
-    if status and status != "all":
-        row_filters.append(sub.c.status == status)
+    status_filter = sub.c.status == status if status and status != "all" else None
 
-    # Status tabs are a view over the same query: the summary must keep
-    # describing every matching row so switching tabs never rewrites totals.
-    summary = _summary_from_union(db, sub, filters)
-    total = db.scalar(select(func.count()).select_from(sub).where(*row_filters)) or 0
-    order_col = sub.c.submitted_at.desc() if sort == "submitted_desc" else sub.c.submitted_at.asc()
+    # Status tabs are a view over the same query: summary windows are computed
+    # before the tab filter, while the pagination total is counted after it.
+    # Both ride along with the page query so a normal load scans the union once.
+    summary_columns = [
+        func.count().over().label("all_total"),
+        func.sum(case((sub.c.status == "pending_grading", 1), else_=0)).over().label("pending_count"),
+        func.sum(case((sub.c.status == "graded", 1), else_=0)).over().label("graded_count"),
+        func.sum(case((sub.c.status == "review_required", 1), else_=0)).over().label("review_count"),
+        func.sum(case((sub.c.status == "failed", 1), else_=0)).over().label("failed_count"),
+    ]
+    scoped = select(*sub.c, *summary_columns)
+    if filters:
+        scoped = scoped.where(*filters)
+    scoped = scoped.subquery()
+
+    order_col = scoped.c.submitted_at.desc() if sort == "submitted_desc" else scoped.c.submitted_at.asc()
+    statement = select(*scoped.c, func.count().over().label("filtered_total"))
+    if status_filter is not None:
+        statement = statement.where(scoped.c.status == status)
     rows = db.execute(
-        select(sub)
-        .where(*row_filters)
-        .order_by(order_col, sub.c.id.desc())
+        statement.order_by(order_col, scoped.c.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
+
+    if rows:
+        first = rows[0]
+        summary = UnifiedSubmissionSummary(
+            total=int(first.all_total or 0),
+            pending=int(first.pending_count or 0),
+            graded=int(first.graded_count or 0),
+            review=int(first.review_count or 0),
+            failed=int(first.failed_count or 0),
+        )
+        total = int(first.filtered_total or 0)
+    else:
+        # Empty page (tab with no rows or an out-of-range page): windows have no
+        # row to ride on, so fall back to the aggregate queries.
+        summary = _summary_from_union(db, sub, filters)
+        row_filters = list(filters) + ([status_filter] if status_filter is not None else [])
+        total = db.scalar(select(func.count()).select_from(sub).where(*row_filters)) or 0
 
     prefix = "/admin" if user.role == "admin" else "/teacher"
     items = []
@@ -383,7 +410,11 @@ def list_unified_submissions(
             )
         )
 
-    return items, total, page, page_size, summary, UnifiedSubmissionFilterOptions(
+    return items, total, page, page_size, summary
+
+
+def filter_options(db: Session, user: User) -> UnifiedSubmissionFilterOptions:
+    return UnifiedSubmissionFilterOptions(
         courses=_course_options(db, user),
         entries=_entry_options(db, user),
     )

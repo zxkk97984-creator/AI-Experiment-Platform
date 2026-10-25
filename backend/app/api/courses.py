@@ -7,6 +7,7 @@ from app.config import Settings, get_settings
 from app.dependencies import PaginationParams, get_current_user, get_db, pagination, require_roles
 from app.errors import api_error
 from app.services.course_access_service import student_visible_course_predicate
+from app.services.course_cover_service import cover_media_url
 from app.models import (
     AcademicTerm, Chapter, Course, CourseEnrollment, CourseTeachingClass,
     CourseWhitelistStudent, Lesson, NotebookTemplate,
@@ -57,6 +58,18 @@ def require_chapter(chapter_id: int, db: Session) -> Chapter:
     return chapter
 
 
+def lock_course_for_write(course_id: int, db: Session, user: User) -> Course:
+    """Refresh actor authority, then lock the course row before mutating it."""
+    from app.services.teaching_query_policy import lock_current_actor
+
+    lock_current_actor(db, user)
+    course = db.scalar(select(Course).where(Course.id == course_id)
+                       .with_for_update().execution_options(populate_existing=True))
+    if not course:
+        raise api_error(404, "COURSE_NOT_FOUND", "课程不存在")
+    return course
+
+
 def ensure_course_manager(course: Course, user: User):
     if user.role == "admin":
         return
@@ -101,7 +114,8 @@ def _class_summaries(course: Course, class_counts: dict[int, int] | None = None)
 def serialize_course(course: Course, is_enrolled: bool = False, can_enroll: bool = False,
                      enrollment_origin: str | None = None, counts: dict | None = None,
                      class_counts: dict[int, int] | None = None,
-                     course_offerings: list[dict] | None = None) -> CourseRead:
+                     course_offerings: list[dict] | None = None,
+                     settings: Settings | None = None) -> CourseRead:
     """构造带学生选课状态的 CourseRead 响应"""
     data = CourseRead.model_validate(course).model_dump()
     data["is_enrolled"] = is_enrolled
@@ -109,6 +123,7 @@ def serialize_course(course: Course, is_enrolled: bool = False, can_enroll: bool
     data["enrollment_origin"] = enrollment_origin
     data["teaching_classes"] = _class_summaries(course, class_counts)
     data["course_offerings"] = course_offerings or []
+    data["cover_url"] = cover_media_url(course, settings or get_settings())
     if counts:
         data.update(counts)
     return CourseRead.model_validate(data)
@@ -122,6 +137,7 @@ def list_courses(
     academic_term_id: int | None = None,
     sort_by: str = "updated",
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ):
     page, page_size = pagination.page, pagination.page_size
@@ -174,7 +190,7 @@ def list_courses(
             "chapter_count": chapter_counts.get(course.id, 0),
             "lesson_count": lesson_counts.get(course.id, 0),
             "student_count": student_counts.get(course.id, 0),
-        }, class_counts, offering_map.get(course.id, []))
+        }, class_counts, offering_map.get(course.id, []), settings=settings)
         for course, is_enrolled, can_enroll, origin in _course_student_flags(courses, current_user, db)
     ]
     status_rows = db.execute(select(Course.status, func.count(Course.id)).where(*access_filters).group_by(Course.status)).all()
@@ -253,10 +269,18 @@ def _ensure_course_publishable(db: Session, course: Course) -> None:
 def create_course(
     payload: CourseCreate,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, current_user)
+    if payload.academic_term_id:
+        term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == payload.academic_term_id)
+                         .with_for_update(read=True).execution_options(populate_existing=True))
+        if not term:
+            raise api_error(422, "ACADEMIC_TERM_NOT_FOUND", "学期不存在")
+        if term.status == "closed":
+            raise api_error(409, "ACADEMIC_TERM_CLOSED", "已关闭学期不能新建或调整课程")
     course = Course(
         title=payload.title,
         description=payload.description,
@@ -270,22 +294,22 @@ def create_course(
     )
     db.add(course)
     db.flush()
-    if payload.academic_term_id:
-        term = db.get(AcademicTerm, payload.academic_term_id)
-        if not term:
-            raise api_error(422, "ACADEMIC_TERM_NOT_FOUND", "学期不存在")
-        if term.status == "closed":
-            raise api_error(409, "ACADEMIC_TERM_CLOSED", "已关闭学期不能新建或调整课程")
     if payload.teaching_class_ids and current_user.role != "admin":
         raise api_error(403, "ADMIN_TEACHING_ALLOCATION_REQUIRED", "教学班授权由管理员分配")
     _set_course_classes(db, course, payload.teaching_class_ids)
     db.commit()
     db.refresh(course)
-    return get_course(course.id, db, current_user)
+    return _course_detail(course.id, db, current_user, settings)
 
 
 @router.get("/courses/{course_id}", response_model=CourseRead)
-def get_course(course_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def get_course(course_id: int, db: Session = Depends(get_db),
+               settings: Settings = Depends(get_settings),
+               current_user: User = Depends(get_current_user)):
+    return _course_detail(course_id, db, current_user, settings)
+
+
+def _course_detail(course_id: int, db: Session, current_user: User, settings: Settings) -> CourseRead:
     course = require_course(course_id, db)
     if not can_view_course(course, current_user, db):
         raise api_error(403, "FORBIDDEN", "没有权限查看该课程")
@@ -304,7 +328,7 @@ def get_course(course_id: int, db: Session = Depends(get_db), current_user: User
                    OfferingEnrollment.status == "active")) or 0,
     }
     return serialize_course(course, is_enrolled, can_enroll, origin, counts,
-                            course_offerings=offerings)
+                            course_offerings=offerings, settings=settings)
 
 
 @router.patch("/courses/{course_id}", response_model=CourseRead)
@@ -315,9 +339,7 @@ def update_course(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    course = require_course(course_id, db)
+    course = lock_course_for_write(course_id, db, current_user)
     ensure_course_manager(course, current_user)
     _ensure_course_term_writable(course)
     updates = payload.model_dump(exclude_unset=True)
@@ -358,14 +380,12 @@ def update_course(
             legacy_key=old_cover_key,
             logger_name="course_cover",
         )
-    return get_course(course.id, db, current_user)
+    return _course_detail(course.id, db, current_user, settings)
 
 
 @router.delete("/courses/{course_id}", status_code=status.HTTP_204_NO_CONTENT)
 def archive_course(course_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    course = require_course(course_id, db)
+    course = lock_course_for_write(course_id, db, current_user)
     ensure_course_manager(course, current_user)
     _ensure_course_term_writable(course)
     course.status = "archived"
@@ -379,9 +399,12 @@ def enroll_course(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student")),
 ):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    course = require_course(course_id, db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, current_user)
+    course = db.scalar(select(Course).where(Course.id == course_id)
+                       .with_for_update(read=True).execution_options(populate_existing=True))
+    if not course:
+        raise api_error(404, "COURSE_NOT_FOUND", "课程不存在")
     _ensure_course_term_writable(course)
     if course.status != "published":
         raise api_error(400, "COURSE_NOT_PUBLISHED", "课程尚未发布")
@@ -404,9 +427,12 @@ def drop_course(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student")),
 ):
-    from app.services.account_service import lock_policy
-    lock_policy(db)
-    course = require_course(course_id, db)
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, current_user)
+    course = db.scalar(select(Course).where(Course.id == course_id)
+                       .with_for_update(read=True).execution_options(populate_existing=True))
+    if not course:
+        raise api_error(404, "COURSE_NOT_FOUND", "课程不存在")
     _ensure_course_term_writable(course)
     enrollment = db.scalar(
         select(CourseEnrollment).where(

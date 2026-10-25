@@ -20,6 +20,7 @@ const history = ref([])
 const viewing = ref(null)
 const busy = ref(false)
 const loading = ref(false)
+const draftLoading = ref(false)
 const error = ref('')
 const message = ref('')
 const reason = ref('')
@@ -40,6 +41,7 @@ const currentSnapshot = computed(() => viewing.value || data.value?.snapshot)
 const shownConfig = computed(() => viewing.value ? viewing.value.payload.config : isStudent.value ? currentSnapshot.value?.payload.config || [] : data.value?.config || [])
 const columns = computed(() => shownConfig.value.flatMap(group => group.columns))
 const rows = computed(() => viewing.value || isStudent.value ? currentSnapshot.value?.payload.rows || [] : data.value?.draft?.rows || [])
+const rosterCount = computed(() => data.value?.roster_count ?? (data.value?.draft ? rows.value.length : null))
 const draftReady = computed(() => isStudent.value || Boolean(viewing.value) || readOnly.value || Boolean(data.value?.draft))
 const weightTotal = computed(() => config.value.reduce((sum, item) => sum + Number(item.weight || 0), 0))
 const blockers = computed(() => data.value?.draft?.blockers || [])
@@ -62,17 +64,17 @@ function returnToDraft() {
   selectedStudent.value = null
   error.value = ''
 }
-async function load() {
+async function load({ includeDraft = false } = {}) {
   if (!pageActive) return false
   const current = ++requestVersion
   const selectedOffering = offeringId.value
   returnToDraft()
   data.value = null; history.value = []; config.value = []
-  busy.value = false; message.value = ''; loading.value = Boolean(selectedOffering)
+  busy.value = false; message.value = ''; loading.value = Boolean(selectedOffering); draftLoading.value = false
   if (!selectedOffering) { configOfferingId = null; configOpen.value = false; return true }
   try {
     const [result, snapshots] = await Promise.all([
-      gradebookAPI.read(selectedOffering, { include_draft: true }),
+      gradebookAPI.read(selectedOffering, { include_draft: includeDraft }),
       gradebookAPI.snapshots(selectedOffering),
     ])
     if (!isCurrentBook(current, selectedOffering)) return false
@@ -90,6 +92,30 @@ async function load() {
     return false
   } finally { if (isCurrentBook(current, selectedOffering)) loading.value = false }
 }
+async function loadDraft() {
+  if (!pageActive || isStudent.value || viewing.value || readOnly.value) return false
+  if (!data.value || data.value.draft) return Boolean(data.value?.draft)
+  if (draftLoading.value) return false
+  const current = requestVersion
+  const selectedOffering = offeringId.value
+  draftLoading.value = true
+  error.value = ''
+  try {
+    const result = await gradebookAPI.read(selectedOffering, { include_draft: true })
+    if (!isCurrentBook(current, selectedOffering)) return false
+    data.value = result.data
+    config.value = JSON.parse(JSON.stringify(result.data.config || []))
+    return true
+  } catch (e) {
+    if (isCurrentBook(current, selectedOffering)) error.value = errorMessage(e)
+    return false
+  } finally {
+    if (isCurrentBook(current, selectedOffering)) draftLoading.value = false
+  }
+}
+function refresh() {
+  return load({ includeDraft: Boolean(data.value?.draft) })
+}
 onMounted(async () => {
   try {
     const result = await gradebookAPI.offerings()
@@ -105,9 +131,10 @@ onUnmounted(() => {
   requestVersion++
   snapshotRequestVersion++
 })
-async function mutate(action, success, allowReadOnly = false) {
+async function mutate(action, success, allowReadOnly = false, { refreshDraft = false } = {}) {
   if (busy.value || (readOnly.value && !allowReadOnly)) return false
   const selectedOffering = offeringId.value
+  const keepDraft = Boolean(data.value?.draft) || refreshDraft
   let current = requestVersion
   const isCurrent = () => isCurrentBook(current, selectedOffering)
   busy.value = true; error.value = ''; message.value = ''
@@ -115,7 +142,7 @@ async function mutate(action, success, allowReadOnly = false) {
     await action()
     if (!isCurrent()) return false
     current = requestVersion + 1 // load below owns the next book request.
-    const refreshed = await load()
+    const refreshed = await load({ includeDraft: keepDraft })
     if (!refreshed || !isCurrent()) return false
     message.value = success
     return true
@@ -139,12 +166,12 @@ function saveConfig() {
     ...category,
     columns: category.columns.map(column => column.weight === '' ? { ...column, weight: null } : column),
   }))
-  return mutate(() => gradebookAPI.configure(offeringId.value, { expected_revision: data.value.revision, categories }), '栏目与比例已保存。成绩仍需审核后发布。')
+  return mutate(() => gradebookAPI.configure(offeringId.value, { expected_revision: data.value.revision, categories }), '栏目与比例已保存。成绩仍需审核后发布。', false, { refreshDraft: true })
 }
 function restoreDefault() {
   return mutate(() => gradebookAPI.restoreDefault(offeringId.value,
     { expected_revision: data.value.revision, reason: restoreReason.value }),
-  '已按课程默认模板重建本班栏目与比例，请重新核对分项。').then(saved => {
+  '已按课程默认模板重建本班栏目与比例，请重新核对分项。', false, { refreshDraft: true }).then(saved => {
     restoreConfirm.value = false
     if (saved) restoreReason.value = ''
     return saved
@@ -253,14 +280,14 @@ function cellHint(cell) {
           <span class="gb-context-mark" aria-hidden="true"><AppIcon name="course" :size="18" /></span>
           <label class="offering-picker">
             <span class="gb-field-label">课程 / 班级 / 学期</span>
-            <DsSelect v-model="offeringId" aria-label="选择成绩所属授课班级" @change="load">
+            <DsSelect v-model="offeringId" aria-label="选择成绩所属授课班级" @change="load()">
               <option value="">请选择授课班级</option>
               <option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.course_title }} · {{ offering.class_name }} · {{ offering.term_name }}</option>
             </DsSelect>
           </label>
         </div>
         <div class="gb-context-side">
-          <button type="button" class="btn btn-secondary" :disabled="busy || loading || !offeringId" @click="load">
+          <button type="button" class="btn btn-secondary" :disabled="busy || loading || !offeringId" @click="refresh">
             <AppIcon name="refresh" :size="15" /><span>刷新成绩状态</span>
           </button>
         </div>
@@ -306,7 +333,7 @@ function cellHint(cell) {
 
         <section v-if="!isStudent" class="metric-strip" aria-label="成绩簿概览">
           <div class="metric">
-            <span class="m-value">{{ rows.length }}</span>
+            <span class="m-value">{{ rosterCount ?? '—' }}</span>
             <span class="m-label">学生</span>
             <span class="m-sub">当前班级名单</span>
           </div>
@@ -407,15 +434,25 @@ function cellHint(cell) {
           </div>
         </details>
 
-        <section v-if="!isStudent && !viewing && !draftReady" class="panel gb-card gb-sheet" aria-busy="true" aria-label="成绩草稿加载中">
+        <section v-if="!isStudent && !viewing && !draftReady" class="panel gb-card gb-sheet" :aria-busy="draftLoading ? 'true' : 'false'" aria-label="成绩草稿">
           <header class="gb-card-head">
             <div class="gb-card-title">
               <p class="eyebrow">草稿预览</p>
-              <h2>正在加载当前成绩草稿</h2>
+              <h2>{{ draftLoading ? '正在加载当前成绩草稿' : '成绩草稿按需加载' }}</h2>
             </div>
           </header>
           <div class="gb-card-body">
-            <div v-for="line in 4" :key="line" class="gb-skeleton-row" aria-hidden="true"></div>
+            <template v-if="draftLoading">
+              <div v-for="line in 4" :key="line" class="gb-skeleton-row" aria-hidden="true"></div>
+            </template>
+            <template v-else>
+              <p class="gb-hint">加载后会汇总最新来源成绩、计算总分并检查发布门禁；不加载不会触发整册重算，也不影响栏目设置和官方版本查看。</p>
+              <div class="gb-form-actions">
+                <button type="button" class="btn btn-primary" :disabled="busy" @click="loadDraft">
+                  <AppIcon name="refresh" :size="14" /><span>加载当前成绩草稿</span>
+                </button>
+              </div>
+            </template>
           </div>
         </section>
 
@@ -521,7 +558,7 @@ function cellHint(cell) {
         </section>
 
         <div v-if="!isStudent && !viewing && data.revision > 0 && (!readOnly || data.snapshot)" class="gb-workbench">
-          <section v-if="!readOnly" class="panel gb-card">
+          <section v-if="!readOnly && draftReady" class="panel gb-card">
             <header class="gb-card-head">
               <div class="gb-card-title">
                 <p class="eyebrow">手动调整</p>
@@ -551,10 +588,16 @@ function cellHint(cell) {
                 <h2>审核、发布与归档</h2>
               </div>
               <span v-if="readOnly" class="badge badge-neutral">只读</span>
+              <span v-else-if="!draftReady" class="badge badge-neutral">草稿未加载</span>
               <span v-else class="badge" :class="blockers.length ? 'badge-warning' : 'badge-success'">{{ blockers.length ? `${blockers.length} 项待处理` : '可以发布' }}</span>
             </header>
             <div class="gb-card-body">
               <p class="gb-hint gb-body-lead">官方版本 {{ data.snapshot?.revision || '尚未发布' }}。来源后来重新评分会出现在草稿中，已有官方分数保持不变。归档保存最近已发布的完整版本。</p>
+              <div v-if="!draftReady" class="gb-form-actions">
+                <button type="button" class="btn btn-secondary" :disabled="busy || draftLoading" @click="loadDraft">
+                  <AppIcon name="refresh" :size="14" /><span>{{ draftLoading ? '正在加载草稿…' : '加载草稿并检查门禁' }}</span>
+                </button>
+              </div>
               <form class="gb-form" @submit.prevent="!readOnly && draftReady && publish()">
                 <div class="gb-form-grid">
                   <label class="is-wide">发布 / 归档原因<input v-model="reason" class="input" required maxlength="500" /></label>

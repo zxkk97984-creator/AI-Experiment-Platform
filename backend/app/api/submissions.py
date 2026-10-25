@@ -6,8 +6,10 @@ from fastapi import APIRouter, Depends, Query
 
 from app.dependencies import PaginationParams, get_current_user, get_db, pagination, require_roles
 from app.models import User
-from app.schemas.unified_submissions import UnifiedSubmissionListRead
-from app.services.unified_submission_service import list_unified_submissions
+from app.schemas.unified_submissions import (
+    UnifiedSubmissionFilterOptions, UnifiedSubmissionListRead,
+)
+from app.services.unified_submission_service import filter_options, list_unified_submissions
 
 from sqlalchemy.orm import Session
 
@@ -26,7 +28,7 @@ def unified_submissions(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
-    items, total, page, page_size, summary, filter_options = list_unified_submissions(
+    items, total, page, page_size, summary = list_unified_submissions(
         db,
         current_user,
         q=q,
@@ -44,5 +46,12 @@ def unified_submissions(
         page_size=page_size,
         total=total,
         summary=summary,
-        filter_options=filter_options,
     )
+
+
+@router.get("/unified/options", response_model=UnifiedSubmissionFilterOptions)
+def unified_submission_options(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("teacher", "admin")),
+):
+    return filter_options(db, current_user)

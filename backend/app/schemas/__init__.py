@@ -282,6 +282,8 @@ class CourseRead(BaseModel):
     status: str
     teacher_id: int | None = None
     cover: str | None = None
+    # 短时签名读取地址；公开已发布课程的封面也可用无签名的 cover 直接拼接
+    cover_url: str | None = None
     start_time: datetime | None = None
     visibility: CourseVisibility = "class"
     default_score: float = 100.0

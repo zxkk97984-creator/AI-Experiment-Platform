@@ -282,7 +282,7 @@ def recover_stale_ai_grades(db: Session, redis_client: Redis) -> dict[str, int]:
 
     关键：先 commit 状态变更，再 rpush Redis。避免消费者先收到消息却发现 DB 状态未更新导致 claim 失败。
 
-    - running 超过 10 分钟→重置为 queued（保留原 attempt，不重复计数）
+    - running 超过 STALE_RUNNING_SECONDS（30 分钟）→重置为 queued（保留原 attempt，不重复计数）
     - queued 超过 5 分钟→重新推送 Redis（DB 已 queued 但消息丢失）
     - pending 超过 2 分钟→直接转为 queued 并入队
     """

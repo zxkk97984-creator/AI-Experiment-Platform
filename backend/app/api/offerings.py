@@ -15,7 +15,7 @@ from app.models import (AcademicTerm, Assignment, Chapter, Course, CourseTeachin
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.schemas.gradebook import GradebookBinding
 from app.services import offering_service as scope
-from app.services.account_service import audit, lock_policy
+from app.services.account_service import audit
 from app.services.teaching_query_policy import lock_current_actor
 
 router = APIRouter(tags=['offerings'])
@@ -551,7 +551,6 @@ def release_experiment(offering_id: int, payload: ExperimentRelease, db=Depends(
 @router.post('/offerings/{offering_id}/legacy-records/{record_id}/assign')
 def assign_legacy(offering_id: int, record_id: int, payload: Reason, db=Depends(get_db), user=Depends(require_roles('admin'))):
     from app.models import LabRun
-    lock_policy(db)
     offering = scope.require_offering(db, offering_id, user, write=True)
     record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record_id).with_for_update().execution_options(populate_existing=True))
     if not record or record.offering_id is not None:
@@ -632,7 +631,6 @@ def legacy_review(offering_id: int, paging: PaginationParams = Depends(paginatio
 def assign_legacy_task(offering_id: int, kind: Literal['assignment', 'exam'], task_id: int,
                        payload: Reason, db=Depends(get_db), user=Depends(require_roles('admin'))):
     from app.models import ExamSubmission, JudgeQuestion, Submission
-    lock_policy(db)
     offering = scope.require_offering(db, offering_id, user, write=True)
     model = Assignment if kind == 'assignment' else Exam
     task = db.scalar(select(model).where(model.id == task_id).with_for_update().execution_options(populate_existing=True))
@@ -734,7 +732,6 @@ def upload_offering_check_script(offering_id: int, kind: Literal['lesson', 'modu
 
 @router.put('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment')
 def save_offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabAssessmentConfig, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    lock_policy(db)
     from app.models import LabAssessment, LabArtifact, LabDatasetVersion
     from app.services import lab_assessment_service as authoring
     scope.require_offering(db, offering_id, user, write=True)
@@ -769,7 +766,6 @@ def save_offering_assessment(offering_id: int, kind: Literal['lesson', 'module']
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/baseline', status_code=202)
 def offering_baseline(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    lock_policy(db)
     from app.models import LabAssessment, LabRun
     from app.services import lab_assessment_service as authoring
     scope.require_offering(db, offering_id, user, write=True)
@@ -791,7 +787,6 @@ def offering_baseline(offering_id: int, kind: Literal['lesson', 'module'], entry
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/publish')
 def publish_offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    lock_policy(db)
     from app.models import LabAssessment, LabRecord
     from app.services import lab_assessment_service as authoring
     scope.require_offering(db, offering_id, user, write=True)
@@ -819,7 +814,6 @@ from app.schemas.lab import LabRegradeRequest
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/regrade', status_code=202)
 def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabRegradeRequest, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
-    lock_policy(db)
     from app.models import LabAssessment, LabRecord, LabSubmission, LabRegradeBatch, ExperimentSubmission
     from app.services import lab_submission_service as submissions
     from app.services.lab_grading import lock_lab_records

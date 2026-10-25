@@ -1,5 +1,8 @@
 # E2E 本地覆盖：仅重映射宿主机端口，避开本机已占用的 3306（dai-mysql 开发库）与 6379（dai-dev-redis）。
-# 用法：docker compose -p dai-e2e-local -f docker-compose.prod.yml -f docker-compose.e2e-local.yml ...
+# 源码构建场景需同时加载 build override，并给应用镜像一个本地 tag：
+#   DAI_BACKEND_IMAGE=dai-backend:e2e-local DAI_FRONTEND_IMAGE=dai-frontend:e2e-local \
+#   docker compose -p dai-e2e-local \
+#     -f docker-compose.prod.yml -f docker-compose.build.yml -f docker-compose.e2e-local.yml ...
 services:
   mysql:
     ports:

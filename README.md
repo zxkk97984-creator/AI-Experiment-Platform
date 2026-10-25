@@ -101,7 +101,8 @@ AI 生产开关默认关闭。开启前必须完成 [`docs/ai-data-governance.md
 ├── docs/                     # 当前架构、运维、安全和设计规范
 ├── scripts/                  # 启动、关闭、seed、检查和回填脚本
 ├── docker-compose.yml        # 本地 MySQL/Redis，含 legacy Jupyter profile
-├── docker-compose.prod.yml   # 生产全栈编排
+├── docker-compose.prod.yml   # 生产全栈编排（只运行已发布 digest 镜像）
+├── docker-compose.build.yml  # 仅 CI/E2E/本地验收的源码构建 override
 ├── docker-compose.e2e-local.yml # E2E 本地端口覆盖
 └── README.md
 ```
@@ -411,7 +412,7 @@ Windows PowerShell 用户将上述命令中的 `.venv/bin/python` 替换为 `.ve
 | 判题 | `DAI_JUDGE_IMAGE`、`DAI_KERNEL_IMAGE`、`DAI_JUDGE_TIMEOUT_SECONDS`、`DAI_JUDGE_MEMORY_LIMIT_MB`、`DAI_JUDGE_CPU_LIMIT`、`DAI_JUDGE_HOST_WORK_DIR` |
 | Storage | `DAI_STORAGE_BACKEND`、`DAI_STORAGE_S3_*`、`DAI_VIDEO_*`、`DAI_COVER_*` |
 | 数据库 bootstrap | `DAI_MIGRATION_MODE`、生产真实 `DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST`、`DAI_BASIC_ENVIRONMENT_BASE_IMAGE` |
-| 可复现镜像 | `DAI_MYSQL_IMAGE`、`DAI_REDIS_IMAGE`、`DAI_BACKEND_BASE_IMAGE`、`DAI_FRONTEND_NODE_BASE_IMAGE`、`DAI_FRONTEND_NGINX_BASE_IMAGE`；Judge/Kernel 构建参数 `DAI_JUDGE_BASE_IMAGE`、`DAI_KERNEL_BASE_IMAGE` |
+| 可复现镜像 | 生产运行 `DAI_BACKEND_IMAGE`、`DAI_FRONTEND_IMAGE`（均为 digest 引用）、`DAI_MYSQL_IMAGE`、`DAI_REDIS_IMAGE`；仅源码构建时使用 `DAI_BACKEND_BASE_IMAGE`、`DAI_FRONTEND_NODE_BASE_IMAGE`、`DAI_FRONTEND_NGINX_BASE_IMAGE` 以及 Judge/Kernel 构建参数 `DAI_JUDGE_BASE_IMAGE`、`DAI_KERNEL_BASE_IMAGE` |
 | 环境 V2 | `DAI_ENVIRONMENT_EDITOR_V2_ENABLED`、`DAI_ENV_BASE_IMAGE`、`DAI_ENV_PYTHON_BASE_IMAGES`、`DAI_ENV_REGISTRY_REPOSITORY`、`DAI_ENV_REGISTRY_DOCKER_CONFIG_FILE` 及构建资源限制变量 |
 | Worker/AI | `DAI_WORKER_ROLE`、`DAI_AI_ENABLED`、`DAI_AI_BASE_URL`、`DAI_AI_API_KEY`、`DAI_AI_MODEL`、超时/重试/队列变量 |
 
@@ -446,6 +447,16 @@ cp .env.example .env
 mkdir -p /opt/dai/judge-work
 # 编辑 .env：密钥、CORS、数据库密码、判题目录、digest 和 Registry 配置
 docker compose -f docker-compose.prod.yml config -q
+docker compose -f docker-compose.prod.yml pull
+```
+
+`pull` 会按 `.env` 中的 digest 拉取后端/前端应用镜像以及 MySQL、Redis；部署机不执行源码
+构建，避免出现未经扫描的镜像。仅 CI、E2E 与本地验收需要源码构建时，额外加载
+`docker-compose.build.yml` 并给应用镜像一个本地 tag：
+
+```bash
+DAI_BACKEND_IMAGE=dai-backend:local DAI_FRONTEND_IMAGE=dai-frontend:local \
+  docker compose -f docker-compose.prod.yml -f docker-compose.build.yml up -d --build
 ```
 
 至少需要确认：
@@ -457,7 +468,9 @@ docker compose -f docker-compose.prod.yml config -q
   LB/代理 CIDR；不确定时先停止多人发布，不要长期留空，也禁止使用 `0.0.0.0/0`；
 - `DAI_JUDGE_HOST_WORK_DIR` 是部署机绝对路径；
 - `DAI_ENV_BASE_IMAGE` 带真实 `@sha256:` digest；
-- `DAI_BACKEND_BASE_IMAGE`、前端 Node/Nginx 及 Judge/Kernel 的基础镜像在构建时使用已审核的真实 digest；
+- `DAI_BACKEND_IMAGE`、`DAI_FRONTEND_IMAGE` 是 CI 发布 job 产出的完整
+  `repository@sha256:...` 引用（job summary 会直接给出可复制的 `.env` 行）；生产 Compose
+  不再从源码构建应用镜像，缺少这两个变量会直接校验失败；
 - `DAI_JUDGE_IMAGE`、`DAI_KERNEL_IMAGE` 已替换为本次 smoke 产物的完整不可变
   `repository@sha256:...` Registry 引用；生产校验不接受 `latest` 或裸本机 image ID；
 - 全新库 bootstrap 提供真实的 `DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST`，不能用 `000...`、`111...` 或 disposable digest；
@@ -659,17 +672,20 @@ cp .env.example .env.basic-build
 # DAI_MIGRATION_MODE=disposable
 # DAI_DB_ROOT_PASSWORD=staging-root-password（必须与下方脚本参数相同）
 # DAI_ENV_BASE_IMAGE=python:3.12-slim@sha256:<真实多架构digest>
+# 隔离项目从源码构建应用镜像，使用本地 tag：
+# DAI_BACKEND_IMAGE=dai-backend:basic-build
+# DAI_FRONTEND_IMAGE=dai-frontend:basic-build
 docker compose -p dai-basic-build --env-file .env.basic-build \
-  -f docker-compose.prod.yml up -d --wait mysql redis
+  -f docker-compose.prod.yml -f docker-compose.build.yml up -d --wait mysql redis
 docker compose -p dai-basic-build --env-file .env.basic-build \
-  -f docker-compose.prod.yml run --rm migrate python /scripts/bootstrap_database.py
+  -f docker-compose.prod.yml -f docker-compose.build.yml run --rm migrate python /scripts/bootstrap_database.py
 
 # DAI_ENV_BASE_IMAGE 必须与隔离库 basic v1 的 base_image_ref 相同且为真实 digest
 DAI_BASIC_BUILD_RELEASE=true \
 DAI_BASIC_IMAGE_ARCHIVE="$PWD/artifacts/dai-env-basic.tar" \
 DAI_DB_ROOT_PASSWORD='staging-root-password' \
 DAI_ENV_BASE_IMAGE='python:3.12-slim@sha256:<真实多架构digest>' \
-COMPOSE_FILES='-p dai-basic-build --env-file .env.basic-build -f docker-compose.prod.yml' \
+COMPOSE_FILES='-p dai-basic-build --env-file .env.basic-build -f docker-compose.prod.yml -f docker-compose.build.yml' \
 bash scripts/build-basic-environment-ci.sh
 ```
 
@@ -699,7 +715,11 @@ npm run check  # lint + unit test + production build
 ```bash
 # 根目录执行
 python3 scripts/check_sca.py
+# 需要 .env 中已填写 DAI_BACKEND_IMAGE / DAI_FRONTEND_IMAGE 等所有必填变量
 docker compose -f docker-compose.prod.yml config -q
+# 源码构建组合（CI/E2E/本地验收）也要保持可用
+DAI_BACKEND_IMAGE=dai-backend:local DAI_FRONTEND_IMAGE=dai-frontend:local \
+  docker compose -f docker-compose.prod.yml -f docker-compose.build.yml config -q
 ./scripts/verify_host_isolation.sh
 
 # 生产 Compose 启动后

@@ -116,6 +116,7 @@ def test_default_read_skips_draft_until_explicitly_requested(client, case, monke
     monkeypatch.setattr(grades, 'calculate', counted)
     plain = client.get(f'{API}/offerings/{case.offering}', headers=case.headers)
     assert plain.status_code == 200 and plain.json()['draft'] is None and calls == []
+    assert plain.json()['roster_count'] == 2
     loaded = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
                         params={'include_draft': True})
     assert loaded.status_code == 200 and loaded.json()['draft']['rows'] and calls

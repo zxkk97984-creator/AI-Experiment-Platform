@@ -53,10 +53,10 @@ async function fixture(page, role) {
     if (role === 'student') { result.payload.rows = result.payload.rows.filter(item => item.student_id === 7); delete result.payload.blockers }
     return result
   }
-  function readBook() {
+  function readBook(includeDraft) {
     if (role === 'student') return { offering_id: 31, snapshot: filteredSnapshot(state.latest) }
-    return { offering_id: 31, revision: state.revision, read_only: false, config: state.config,
-      sources: [], draft: state.revision ? draft() : null, snapshot: filteredSnapshot(state.latest) }
+    return { offering_id: 31, revision: state.revision, read_only: false, roster_count: students.length, config: state.config,
+      sources: [], draft: includeDraft && state.revision ? draft() : null, snapshot: filteredSnapshot(state.latest) }
   }
   if (role === 'student') {
     for (const student of students) for (const col of columns()) state.entries[`${student.student_id}:${col.key}`] = {
@@ -73,7 +73,7 @@ async function fixture(page, role) {
     if (request.method() === 'GET') state.reads.push(path)
     else state.writes.push({ path, body: request.postDataJSON() })
     if (path === '/gradebooks/offerings') return reply({ items: [{ id: 31, course_id: 1, course_title: '人工智能通识实践', class_name: '一班', term_name: '2026 秋季学期', status: 'active', read_only: false }] })
-    if (path === '/gradebooks/offerings/31' && request.method() === 'GET') return reply(readBook())
+    if (path === '/gradebooks/offerings/31' && request.method() === 'GET') return reply(readBook(url.searchParams.get('include_draft') === 'true'))
     if (path === '/gradebooks/offerings/31/snapshots') return reply({ items: state.snapshots.map(({ id, revision, kind, created_at, reason }) => ({ id, revision, kind, created_at, reason })) })
     if (path.startsWith('/gradebooks/snapshots/')) {
       const id = path.split('/')[3]

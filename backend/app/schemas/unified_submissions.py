@@ -47,7 +47,6 @@ class UnifiedSubmissionFilterOptions(BaseModel):
 class UnifiedSubmissionListRead(PaginatedResponse):
     items: list[UnifiedSubmissionRead] = Field(default_factory=list)
     summary: UnifiedSubmissionSummary = Field(default_factory=UnifiedSubmissionSummary)
-    filter_options: UnifiedSubmissionFilterOptions = Field(default_factory=UnifiedSubmissionFilterOptions)
 
 
 class TeacherJudgeSubmissionRead(BaseModel):

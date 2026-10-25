@@ -40,7 +40,14 @@ Compose 配置检查必须使用部署方批准的真实环境文件；不要把
 ```bash
 docker compose --env-file <approved-production-env-file> \
   -f docker-compose.prod.yml config --quiet
+# 生产只拉取 CI 发布并验证过的应用镜像，不在部署机源码构建
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml pull
 ```
+
+`<approved-production-env-file>` 必须包含 `DAI_BACKEND_IMAGE`、`DAI_FRONTEND_IMAGE` 的完整
+`repository@sha256:...` 引用（CI 发布 job summary 会给出可复制行）；生产编排不允许 `build:`，
+源码构建只能通过 `docker-compose.build.yml` override 在 CI/E2E/本地验收中使用。
 
 ## 外部生产门禁（部署方填写）
 

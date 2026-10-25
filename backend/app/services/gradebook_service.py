@@ -679,6 +679,9 @@ def read_book(db, offering_id, actor, *, include_draft=False):
     klass = db.get(TeachingClass, offering.teaching_class_id) if offering.teaching_class_id else None
     return {'offering_id': offering_id, 'revision': book.revision if book else 0,
             'read_only': offering_read_only(offering, term, klass),
+            'roster_count': db.scalar(select(func.count()).select_from(OfferingEnrollment).where(
+                OfferingEnrollment.offering_id == offering_id,
+                OfferingEnrollment.status == 'active')) or 0,
             'config': config_read(db, book) if book else book_config_for(db, offering_id),
             'draft': (calculate(db, book) if include_draft else None) if book else None,
             'snapshot': snapshot_read(db, latest, actor) if latest else None,

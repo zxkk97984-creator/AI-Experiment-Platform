@@ -83,15 +83,21 @@ V2 管理端点均位于现有 `/environments` Router：`GET /editor-options`、
 
 ```bash
 # 0. 只启动数据库和 Redis，不启动 API/Worker
-docker compose -f docker-compose.prod.yml up -d mysql redis
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml up -d mysql redis
 
 # 1. 使用批准的真实环境文件（不得使用占位 digest）执行统一两阶段入口
+#    DAI_BACKEND_IMAGE / DAI_FRONTEND_IMAGE 必须是 CI 发布的完整 digest 引用
 docker compose --env-file <approved-production-env-file> \
   -f docker-compose.prod.yml run --rm migrate
 
-# 2. 迁移后检查，确认旧 digest/外键不变，再启动完整栈
-docker compose -f docker-compose.prod.yml config --quiet
-docker compose -f docker-compose.prod.yml up -d
+# 2. 迁移后检查，确认旧 digest/外键不变，再拉取应用镜像并启动完整栈
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml config --quiet
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml pull
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml up -d
 ```
 
 `bootstrap_database.py` 会先执行迁移 A，再调用 fail-closed 的 basic seed，最后执行 head；当前 revision 已在 head 时幂等跳过。`seed-basic-environment-mysql.py` 在非生产环境可用于一次性空库烟测；生产必须提供 `DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST`，脚本会拒绝占位值。若没有可信的 basic 预构建产物，应停止 bootstrap，不能为了通过迁移检查伪造 digest。
@@ -126,7 +132,9 @@ export DAI_ALLOW_ENVIRONMENT_V2_DOWNGRADE=true
 docker info
 
 # Compose、必填变量和 Registry Secret 文件可解析
-docker compose -f docker-compose.prod.yml config --quiet
+# 环境文件必须提供 DAI_BACKEND_IMAGE / DAI_FRONTEND_IMAGE 的 digest 引用
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml config --quiet
 test -r "$DAI_ENV_REGISTRY_DOCKER_CONFIG_FILE"
 
 # 确认 daemon 没有对外暴露未经保护的 Docker TCP API（Linux）
@@ -143,14 +151,20 @@ rootful Docker 通常通过受控的 `docker` 用户组访问 socket；rootless 
 
 ```bash
 # 启动数据库和 Redis；迁移命令统一调用本手册 0.3 的 bootstrap 入口
-docker compose -f docker-compose.prod.yml up -d mysql redis
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml up -d mysql redis
 docker compose --env-file <approved-production-env-file> \
   -f docker-compose.prod.yml run --rm migrate
 
-# 启动完整栈并观察构建 Worker
-docker compose -f docker-compose.prod.yml up -d
-docker compose -f docker-compose.prod.yml ps
-docker compose -f docker-compose.prod.yml logs -f environment-builder
+# 按 digest 拉取应用镜像，启动完整栈并观察构建 Worker
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml pull
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml up -d
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml ps
+docker compose --env-file <approved-production-env-file> \
+  -f docker-compose.prod.yml logs -f environment-builder
 ```
 
 随后用管理员账号创建测试 Profile，加入一个轻量 Python 包和 Debian 包，保存草稿并点击构建。验收必须同时满足：

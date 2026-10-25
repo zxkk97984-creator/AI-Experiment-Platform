@@ -1,0 +1,42 @@
+# 源码构建 override——仅用于 CI、E2E 与本地验收。
+#
+# 生产部署**不得**加载本文件：生产只使用 docker-compose.prod.yml 中
+# ${DAI_BACKEND_IMAGE} / ${DAI_FRONTEND_IMAGE} 指向的已发布 digest，
+# 通过 `docker compose pull` 获取，避免部署时隐式重建出未经扫描的镜像。
+#
+# 用法（必须同时提供本地镜像名）：
+#   DAI_BACKEND_IMAGE=dai-backend:local \
+#   DAI_FRONTEND_IMAGE=dai-frontend:local \
+#   docker compose -f docker-compose.prod.yml -f docker-compose.build.yml up -d --build
+x-backend-build: &backend-build
+  context: ./backend
+  args:
+    DAI_BACKEND_BASE_IMAGE: ${DAI_BACKEND_BASE_IMAGE:?DAI_BACKEND_BASE_IMAGE 必须是已审核的 digest 镜像引用}
+
+x-frontend-build: &frontend-build
+  context: ./frontend
+  args:
+    DAI_FRONTEND_NODE_BASE_IMAGE: ${DAI_FRONTEND_NODE_BASE_IMAGE:?DAI_FRONTEND_NODE_BASE_IMAGE 必须是已审核的 digest 镜像引用}
+    DAI_FRONTEND_NGINX_BASE_IMAGE: ${DAI_FRONTEND_NGINX_BASE_IMAGE:?DAI_FRONTEND_NGINX_BASE_IMAGE 必须是已审核的 digest 镜像引用}
+
+services:
+  migrate:
+    build: *backend-build
+  api:
+    build: *backend-build
+  lab-worker:
+    build: *backend-build
+  kernel-worker:
+    build: *backend-build
+  practice-worker:
+    build: *backend-build
+  account-worker:
+    build: *backend-build
+  worker:
+    build: *backend-build
+  ai-worker:
+    build: *backend-build
+  environment-builder:
+    build: *backend-build
+  frontend:
+    build: *frontend-build

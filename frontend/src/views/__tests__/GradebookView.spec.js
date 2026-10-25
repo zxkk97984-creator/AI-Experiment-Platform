@@ -41,14 +41,25 @@ describe('班级课程成绩簿', () => {
     wrapper.unmount()
   })
 
-  it('首次加载显式请求草稿，草稿未到达时保留骨架并禁用发布', async () => {
-    const wrapper = await open()
-    expect(mocks.read).toHaveBeenCalledWith('10', { include_draft: true })
-    const pending = await open({ ...draft, draft: null })
-    expect(pending.find('.gb-skeleton-row').exists()).toBe(true)
-    const button = pending.findAll('button').find(item => item.text() === '发布新成绩版本')
-    expect(button.element.disabled).toBe(true)
-    wrapper.unmount(); pending.unmount()
+  it('首次加载不请求草稿，按需加载后才显示表格并允许发布', async () => {
+    const light = { ...draft, draft: null }
+    mocks.read.mockResolvedValueOnce({ data: light }).mockResolvedValueOnce({ data: draft })
+    const wrapper = mount(GradebookView, { global: { stubs } })
+    await flushPromises()
+    expect(mocks.read).toHaveBeenNthCalledWith(1, '10', { include_draft: false })
+    expect(wrapper.find('.gb-skeleton-row').exists()).toBe(false)
+    const loadDraft = wrapper.findAll('button').find(item => item.text() === '加载当前成绩草稿')
+    expect(loadDraft).toBeTruthy()
+    const disabled = wrapper.findAll('button').find(item => item.text() === '发布新成绩版本')
+    expect(disabled.element.disabled).toBe(true)
+    expect(wrapper.text()).toContain('草稿未加载')
+
+    await loadDraft.trigger('click'); await flushPromises()
+    expect(mocks.read).toHaveBeenNthCalledWith(2, '10', { include_draft: true })
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('陈同学')
+    const enabled = wrapper.findAll('button').find(item => item.text() === '发布新成绩版本')
+    expect(enabled.element.disabled).toBe(false)
+    wrapper.unmount()
   })
 
   it('分项录入使用当前班学生和栏目，携带修订后保存草稿', async () => {

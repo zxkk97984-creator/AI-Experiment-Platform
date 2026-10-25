@@ -1,6 +1,7 @@
 """过期自动交卷并发、submitted 崩溃恢复、grading 扫描真实 metrics"""
 import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from app.models import ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission
 from app.services.exam_service import scan_expired_exams, submit_exam
@@ -246,3 +247,61 @@ class TestBoundedScan:
             assert second["truncated"] is False
             assert db.query(ExamSubmission).filter(
                 ExamSubmission.status == "started").count() == 0
+
+
+class TestScanCursorRotation:
+    """游标持久化：卡在 grading 的行超过单轮窗口时轮转扫描，不会被永久饿死"""
+
+    def test_stuck_grading_rows_rotate_across_rounds(self, monkeypatch, db_session_factory):
+        from app.models import Course, Exam, User
+        from app.services import exam_grading, exam_service
+
+        monkeypatch.setattr(exam_service, "EXPIRY_SCAN_BATCH", 2)
+        monkeypatch.setattr(exam_service, "EXPIRY_SCAN_MAX_BATCHES", 1)
+
+        now = datetime.now(timezone.utc)
+        with db_session_factory() as db:
+            teacher = User(username="cursor_t", real_name="CT", role="teacher",
+                           status="active", password_hash="x")
+            db.add(teacher); db.flush()
+            course = Course(title="Cursor", status="published", teacher_id=teacher.id)
+            db.add(course); db.flush()
+            exam = Exam(course_id=course.id, title="Cursor", status="published",
+                        duration_minutes=60)
+            db.add(exam); db.flush()
+            submission_ids = []
+            for index in range(5):
+                student = User(username=f"cursor_s{index}", real_name="CS", role="student",
+                               status="active", password_hash="x")
+                db.add(student); db.flush()
+                submission = ExamSubmission(
+                    exam_id=exam.id, student_id=student.id, status="grading",
+                    started_at=now - timedelta(minutes=30),
+                    submitted_at=now - timedelta(minutes=10),
+                    expires_at=now - timedelta(minutes=20),
+                    grading_version_map={},
+                )
+                db.add(submission); db.flush()
+                submission_ids.append(submission.id)
+            db.commit()
+
+        seen = []
+
+        def fake_finalize(submission_id, db):
+            seen.append(submission_id)
+            return SimpleNamespace(outcome=SimpleNamespace(value="waiting"))
+
+        monkeypatch.setattr(exam_grading, "finalize_if_ready", fake_finalize)
+
+        rounds = []
+        for _ in range(4):
+            with db_session_factory() as db:
+                rounds.append(scan_expired_exams(db, now))
+
+        first_id, second_id, third_id, fourth_id, fifth_id = submission_ids
+        # 每轮只扫 2 行；最后一轮不足一批时游标归零，下一轮从头轮转
+        assert seen == [first_id, second_id, third_id, fourth_id,
+                        fifth_id, first_id, second_id], f"扫描应轮转而非重复首批: {seen}"
+        assert [m["waiting"] for m in rounds] == [2, 2, 1, 2], f"每轮计数错误: {rounds}"
+        assert [m["truncated"] for m in rounds] == [True, True, False, True], \
+            f"truncated 应反映游标是否绕回: {rounds}"

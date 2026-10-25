@@ -107,6 +107,7 @@ class Settings(BaseSettings):
         Path(__file__).resolve().parents[1] / "storage" / "covers"
     )
     cover_max_upload_bytes: int = Field(default=5 * 1024 * 1024, gt=0)
+    cover_url_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     material_storage_dir: str = ""
     material_max_upload_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     material_large_max_upload_bytes: int = Field(default=500 * 1024 * 1024, gt=0)

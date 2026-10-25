@@ -5,13 +5,18 @@
 - 扩展名、声明 MIME 与文件魔数三者同时校验；
 - 磁盘文件名使用 uuid4().hex，原文件名不进入磁盘路径；
 - 文件先写入 .staging 目录，校验通过后由统一 Storage 层原子移动到最终位置；
-- 封面为公开展示资产，无签名播放逻辑（与视频不同）。
+- 公开已发布课程的封面可匿名读取；其余状态由课程读取接口下发短时签名 URL，
+  签名绑定课程、当前封面 key 与过期时间，换图后旧地址立即失效。
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import UploadFile
 
@@ -116,6 +121,57 @@ def content_type_for_storage_key(storage_key: str) -> str:
     """根据存储 key 的扩展名推断标准 MIME（公开读取端点使用）。"""
     return ALLOWED_COVER_TYPES.get(
         Path(storage_key).suffix.lower(), "application/octet-stream"
+    )
+
+
+def _cover_signature(course_id: int, storage_key: str, expires: int, settings: Settings) -> str:
+    message = f"{course_id}:{storage_key}:{expires}"
+    return hmac.new(
+        settings.secret_key.encode("utf-8"), message.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+
+
+def create_cover_signature(
+    course_id: int,
+    storage_key: str,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+) -> tuple[str, int]:
+    """签发短时封面读取签名 (sig, expires)；绑定当前 key，换图即失效。"""
+    now = now or datetime.now(timezone.utc)
+    expires = int((now + timedelta(seconds=settings.cover_url_ttl_seconds)).timestamp())
+    return _cover_signature(course_id, storage_key, expires, settings), expires
+
+
+def verify_cover_signature(
+    course_id: int,
+    storage_key: str,
+    expires: int | None,
+    sig: str | None,
+    settings: Settings,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """校验签名与过期时间；任何不匹配都返回 False，由调用方统一映射为 404。"""
+    if expires is None or not sig:
+        return False
+    now_ts = int((now or datetime.now(timezone.utc)).timestamp())
+    if expires <= now_ts:
+        return False
+    return hmac.compare_digest(_cover_signature(course_id, storage_key, expires, settings), sig)
+
+
+def cover_media_url(course, settings: Settings) -> str | None:
+    """为受管封面生成同源相对签名 URL；历史外链与无封面返回 None。"""
+    key = course.cover
+    if not key or not key.startswith(COVER_KEY_PREFIX):
+        return None
+    sig, expires = create_cover_signature(course.id, key, settings)
+    encoded_key = quote(key, safe="")
+    return (
+        f"/api/v1/media/course-covers/{course.id}"
+        f"?v={encoded_key}&expires={expires}&sig={sig}"
     )
 
 

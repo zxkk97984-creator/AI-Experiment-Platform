@@ -82,14 +82,22 @@ async function load() {
     items.value = res.data?.items || []
     total.value = res.data?.total || 0
     Object.assign(summary, res.data?.summary || {})
-    filterOptions.courses = res.data?.filter_options?.courses || []
-    filterOptions.entries = res.data?.filter_options?.entries || []
   } catch {
     if (!requestGuard.isLatest(token)) return
     loadError.value = true
     app.showToast('加载统一提交列表失败', 'error')
   } finally {
     if (requestGuard.isLatest(token)) loading.value = false
+  }
+}
+
+async function loadOptions() {
+  try {
+    const res = await submissionsAPI.options()
+    filterOptions.courses = res.data?.courses || []
+    filterOptions.entries = res.data?.entries || []
+  } catch {
+    app.showToast('加载筛选选项失败', 'error')
   }
 }
 
@@ -125,7 +133,10 @@ function clearFilters() {
 
 watch(() => filters.q, scheduleSearch)
 watch(() => [filters.courseId, filters.entryId, filters.kind, filters.status, filters.sort], reloadFromFirstPage)
-onMounted(load)
+onMounted(() => {
+  loadOptions()
+  load()
+})
 onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidate() })
 </script>
 

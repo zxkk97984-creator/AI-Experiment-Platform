@@ -1,151 +1,182 @@
-"""第五轮——AI 队列恢复：先 commit 再 rpush 防止竞态"""
+"""AI 队列恢复：真实数据库会话下的提交顺序与幂等恢复。
+
+这些用例不再使用 MagicMock 会话：恢复函数必须先把状态写入数据库，再推送
+Redis。RecordingRedis 在 rpush 发生的瞬间用独立会话读取 CodeGrade，因此
+如果提交顺序被改反，测试会直接看到旧状态而失败。
+"""
 import json
-import pytest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch
+
+from app.models import CodeGrade
+from app.services.ai_grading_queue import (
+    STALE_RUNNING_SECONDS, enqueue_ai_grade, recover_stale_ai_grades,
+)
+from conftest import make_code_grade
+
+NOW = datetime.now(timezone.utc)
 
 
-def make_grade(**kw):
-    """构造 mock CodeGrade"""
-    g = MagicMock()
-    g.id = kw.get("id", 1)
-    g.status = kw.get("status", "running")
-    g.started_at = kw.get("started_at", datetime.now(timezone.utc) - timedelta(minutes=20))
-    g.created_at = kw.get("created_at", datetime.now(timezone.utc) - timedelta(minutes=5))
-    g.queued_at = kw.get("queued_at", datetime.now(timezone.utc) - timedelta(minutes=10))
-    g.attempt_count = kw.get("attempt_count", 1)
-    return g
+class RecordingRedis:
+    def __init__(self, inner, db_session_factory):
+        self.inner = inner
+        self.db_session_factory = db_session_factory
+        self.pushed = []
+
+    def rpush(self, key, value):
+        message = json.loads(value)
+        with self.db_session_factory() as db:
+            grade = db.get(CodeGrade, message["id"])
+            self.pushed.append({
+                "key": key,
+                "message": message,
+                "status_at_push": grade.status,
+                "claim_token_at_push": grade.claim_token,
+            })
+        return self.inner.rpush(key, value)
 
 
-class TestStaleRecoveryCommitOrder:
-    """验证 recover_stale_ai_grades 先 commit 再 rpush，消费者不会先收到消息却 claim 失败"""
+class FailingRedis:
+    def __init__(self):
+        self.calls = 0
 
-    def test_running_recovery_commits_before_rpush(self):
-        """running→queued：commit 必须在 rpush 之前"""
-        from app.services.ai_grading_queue import recover_stale_ai_grades
-
-        db = MagicMock()
-        redis_client = MagicMock()
-
-        stale = make_grade(id=1, status="running",
-                          started_at=datetime.now(timezone.utc) - timedelta(minutes=20))
-        db.scalars.return_value.all.return_value = [stale]
-
-        call_order = []
-
-        def track_execute(*args, **kwargs):
-            call_order.append("db_execute")
-            return MagicMock(rowcount=1)
-
-        def track_commit():
-            call_order.append("db_commit")
-
-        def track_rpush(*args, **kwargs):
-            call_order.append("redis_rpush")
-
-        db.execute = track_execute
-        db.commit = track_commit
-        redis_client.rpush = track_rpush
-
-        recover_stale_ai_grades(db, redis_client)
-
-        # 验证顺序：execute → commit → rpush
-        assert "db_execute" in call_order
-        assert "db_commit" in call_order
-        assert "redis_rpush" in call_order
-        db_exec_idx = call_order.index("db_execute")
-        db_commit_idx = call_order.index("db_commit")
-        redis_idx = call_order.index("redis_rpush")
-        assert db_commit_idx < redis_idx, f"commit({db_commit_idx}) 必须在 rpush({redis_idx}) 之前，顺序: {call_order}"
-
-    def test_pending_recovery_commits_before_rpush(self):
-        """pending→queued：commit 必须在 rpush 之前"""
-        from app.services.ai_grading_queue import recover_stale_ai_grades
-
-        db = MagicMock()
-        redis_client = MagicMock()
-
-        stale = make_grade(id=2, status="pending",
-                          created_at=datetime.now(timezone.utc) - timedelta(minutes=5))
-        db.scalars.return_value.all.return_value = [stale]
-
-        call_order = []
-
-        def track_execute(*args, **kwargs):
-            call_order.append("db_execute")
-            return MagicMock(rowcount=1)
-
-        def track_commit():
-            call_order.append("db_commit")
-
-        def track_rpush(*args, **kwargs):
-            call_order.append("redis_rpush")
-
-        db.execute = track_execute
-        db.commit = track_commit
-        redis_client.rpush = track_rpush
-
-        recover_stale_ai_grades(db, redis_client)
-
-        db_exec_idx = call_order.index("db_execute")
-        db_commit_idx = call_order.index("db_commit")
-        redis_idx = call_order.index("redis_rpush")
-        assert db_commit_idx < redis_idx, f"pending: commit({db_commit_idx}) 必须在 rpush({redis_idx}) 之前"
+    def rpush(self, key, value):
+        self.calls += 1
+        raise ConnectionError("Redis 不可用")
 
 
-class TestRedisFailure:
-    """Redis 推送失败后任务不丢失（DB 已 queued，等下次恢复）"""
-
-    def test_enqueue_redis_failure_leaves_queued(self):
-        """Redis 推送失败→DB 保持 queued，恢复重推"""
-        from app.services.ai_grading_queue import enqueue_ai_grade
-
-        db = MagicMock()
-        db.execute.return_value.rowcount = 1
-        redis_client = MagicMock()
-        redis_client.rpush.side_effect = ConnectionError("Redis 不可用")
-
-        result = enqueue_ai_grade(db, redis_client, 1)
-        # 即使 Redis 推送失败，入队仍然返回 True（DB 已正确更新为 queued）
-        assert result is True
-        # commit 被调用（DB 状态已持久化）
-        db.commit.assert_called()
-
-    def test_recovery_repushed_after_redis_failure(self):
-        """queued 超时→恢复重推（Redis 消息丢失场景）"""
-        from app.services.ai_grading_queue import recover_stale_ai_grades
-
-        db = MagicMock()
-        redis_client = MagicMock()
-
-        stale = make_grade(id=3, status="queued",
-                          queued_at=datetime.now(timezone.utc) - timedelta(minutes=10))
-        db.scalars.return_value.all.return_value = [stale]
-
-        db.execute.return_value.rowcount = 1
-        recover_stale_ai_grades(db, redis_client)
-
-        # 应该重新推送 Redis
-        redis_client.rpush.assert_called()
+def make_grade(db_session_factory, **kwargs):
+    return make_code_grade(
+        db_session_factory,
+        mode="active",
+        status=kwargs.pop("status", "pending"),
+        **kwargs,
+    )
 
 
-class TestEnqueueMessageFormat:
-    """入队消息格式验证"""
+def read_grade(db_session_factory, grade_id):
+    with db_session_factory() as db:
+        return db.get(CodeGrade, grade_id)
 
-    def test_message_contains_type_and_id(self):
-        """消息含 type=ai_grade 和 id"""
-        from app.services.ai_grading_queue import enqueue_ai_grade
 
-        db = MagicMock()
-        db.execute.return_value.rowcount = 1
-        redis_client = MagicMock()
+def messages(redis_client):
+    keys = redis_client.keys("*")
+    if not keys:
+        return []
+    assert len(keys) == 1, keys
+    return [json.loads(item) for item in redis_client.lrange(keys[0], 0, -1)]
 
-        enqueue_ai_grade(db, redis_client, 42)
 
-        # 验证 rpush 参数
-        call_args = redis_client.rpush.call_args
-        assert call_args is not None
-        msg = json.loads(call_args[0][1])
-        assert msg["type"] == "ai_grade"
-        assert msg["id"] == 42
-        assert "attempt" in msg
+def test_running_recovery_commits_before_rpush(db_session_factory, redis_client):
+    grade_id = make_grade(
+        db_session_factory,
+        status="running",
+        started_at=NOW - timedelta(seconds=STALE_RUNNING_SECONDS + 60),
+        attempt_count=2,
+    )
+    recorder = RecordingRedis(redis_client, db_session_factory)
+
+    with db_session_factory() as db:
+        recovered = recover_stale_ai_grades(db, recorder)
+
+    assert recovered == {"running": 1, "queued": 0, "pending": 0}
+    assert len(recorder.pushed) == 1
+    pushed = recorder.pushed[0]
+    assert pushed["message"] == {"type": "ai_grade", "id": grade_id, "attempt": 2}
+    # 推送瞬间另一个连接必须已经能读到 queued，且认领代次已释放。
+    assert pushed["status_at_push"] == "queued"
+    assert pushed["claim_token_at_push"] is None
+
+    grade = read_grade(db_session_factory, grade_id)
+    assert grade.status == "queued"
+    assert grade.last_error == "Worker 超时未响应"
+    assert grade.attempt_count == 2
+
+
+def test_pending_recovery_commits_before_rpush(db_session_factory, redis_client):
+    grade_id = make_grade(
+        db_session_factory,
+        status="pending",
+        created_at=NOW - timedelta(minutes=5),
+        attempt_count=1,
+    )
+    recorder = RecordingRedis(redis_client, db_session_factory)
+
+    with db_session_factory() as db:
+        recovered = recover_stale_ai_grades(db, recorder)
+
+    assert recovered == {"running": 0, "queued": 0, "pending": 1}
+    assert len(recorder.pushed) == 1
+    assert recorder.pushed[0]["status_at_push"] == "queued"
+    assert recorder.pushed[0]["message"] == {"type": "ai_grade", "id": grade_id, "attempt": 1}
+
+    grade = read_grade(db_session_factory, grade_id)
+    assert grade.status == "queued"
+    assert grade.queued_at is not None
+
+
+def test_queued_recovery_repushes_after_redis_failure(db_session_factory, redis_client):
+    grade_id = make_grade(
+        db_session_factory,
+        status="queued",
+        queued_at=NOW - timedelta(minutes=10),
+        attempt_count=1,
+    )
+    failing = FailingRedis()
+    with db_session_factory() as db:
+        recovered = recover_stale_ai_grades(db, failing)
+    assert recovered == {"running": 0, "queued": 1, "pending": 0}
+    assert failing.calls == 1
+    # Redis 失败不影响数据库状态：记录仍为 queued，等待下一轮恢复。
+    grade = read_grade(db_session_factory, grade_id)
+    assert grade.status == "queued"
+    assert messages(redis_client) == []
+
+    # 模拟下一次扫描：queued_at 再次超时后成功重推，消息只出现一次。
+    with db_session_factory() as db:
+        grade = db.get(CodeGrade, grade_id)
+        grade.queued_at = NOW - timedelta(minutes=10)
+        db.commit()
+    recorder = RecordingRedis(redis_client, db_session_factory)
+    with db_session_factory() as db:
+        recovered = recover_stale_ai_grades(db, recorder)
+    assert recovered["queued"] == 1
+    assert messages(redis_client) == [
+        {"type": "ai_grade", "id": grade_id, "attempt": 1}
+    ]
+
+
+def test_enqueue_redis_failure_leaves_queued(db_session_factory, redis_client):
+    grade_id = make_grade(db_session_factory, status="pending", created_at=NOW)
+    failing = FailingRedis()
+
+    with db_session_factory() as db:
+        assert enqueue_ai_grade(db, failing, grade_id) is True
+
+    assert failing.calls == 1
+    grade = read_grade(db_session_factory, grade_id)
+    assert grade.status == "queued"
+    assert grade.queued_at is not None
+    assert messages(redis_client) == []
+
+
+def test_enqueue_message_contains_type_and_id(db_session_factory, redis_client):
+    grade_id = make_grade(db_session_factory, status="pending", created_at=NOW)
+    recorder = RecordingRedis(redis_client, db_session_factory)
+
+    with db_session_factory() as db:
+        assert enqueue_ai_grade(db, recorder, grade_id) is True
+
+    assert messages(redis_client) == [
+        {"type": "ai_grade", "id": grade_id, "attempt": 0}
+    ]
+
+
+def test_enqueue_is_idempotent_for_non_pending_grade(db_session_factory, redis_client):
+    grade_id = make_grade(db_session_factory, status="running", started_at=NOW)
+    recorder = RecordingRedis(redis_client, db_session_factory)
+
+    with db_session_factory() as db:
+        assert enqueue_ai_grade(db, recorder, grade_id) is False
+
+    assert recorder.pushed == []
+    assert read_grade(db_session_factory, grade_id).status == "running"

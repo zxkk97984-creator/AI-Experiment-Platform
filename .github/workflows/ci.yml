@@ -231,7 +231,9 @@ jobs:
   e2e-test:
     name: E2E Playwright（需 Docker）
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 用例共享同一份种子数据，已在 playwright.config.js 强制串行；约 147 个用例
+    # 加镜像构建与栈启动，20 分钟容易误伤，留足余量。
+    timeout-minutes: 35
     needs: [backend-test-sqlite, frontend-test]
     env:
       DAI_ENVIRONMENT: development
@@ -253,6 +255,10 @@ jobs:
       DAI_KERNEL_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
       DAI_JUDGE_IMAGE: dai-judge-python:latest
       DAI_KERNEL_IMAGE: dai-kernel-python:latest
+      # E2E 从源码构建应用镜像；生产 Compose 只接受已发布 digest。
+      DAI_BACKEND_IMAGE: dai-backend:ci-e2e
+      DAI_FRONTEND_IMAGE: dai-frontend:ci-e2e
+      COMPOSE_FILES: "-f docker-compose.prod.yml -f docker-compose.build.yml"
     defaults:
       run:
         working-directory: frontend
@@ -277,11 +283,11 @@ jobs:
       - name: 启动数据库与缓存
         run: |
           cd ..
-          docker compose -f docker-compose.prod.yml up -d --wait mysql redis
+          docker compose $COMPOSE_FILES up -d --wait mysql redis
       - name: 统一数据库 bootstrap（disposable）
         run: |
           cd ..
-          docker compose -f docker-compose.prod.yml run --rm migrate python /scripts/bootstrap_database.py
+          docker compose $COMPOSE_FILES run --rm migrate python /scripts/bootstrap_database.py
       - name: 构建 basic 环境镜像并回写 digest（判题/Kernel 依赖）
         run: |
           cd ..
@@ -289,15 +295,15 @@ jobs:
       - name: 启动全栈服务
         run: |
           cd ..
-          docker compose -f docker-compose.prod.yml up -d --wait
-          docker compose -f docker-compose.prod.yml exec -T api python - < scripts/seed_e2e.py
+          docker compose $COMPOSE_FILES up -d --wait
+          docker compose $COMPOSE_FILES exec -T api python - < scripts/seed_e2e.py
       - name: 运行 E2E 测试
         run: npm run e2e
       - name: 停止服务
         if: always()
         run: |
           cd ..
-          docker compose -f docker-compose.prod.yml down -v
+          docker compose $COMPOSE_FILES down -v
 
   docker-smoke:
     name: Docker Compose disposable 冒烟测试（非生产）
@@ -324,19 +330,24 @@ jobs:
       DAI_FRONTEND_NGINX_BASE_IMAGE: nginx:alpine@sha256:4a73073bd557c65b759505da037898b61f1be6cbcc3c2c3aeac22d2a470c1752
       DAI_JUDGE_IMAGE: dai-judge-python:latest
       DAI_KERNEL_IMAGE: dai-kernel-python:latest
+      DAI_BACKEND_IMAGE: dai-backend:ci-smoke
+      DAI_FRONTEND_IMAGE: dai-frontend:ci-smoke
+      COMPOSE_FILES: "-f docker-compose.prod.yml -f docker-compose.build.yml"
     steps:
       - uses: actions/checkout@v4
       - name: 验证 Compose 配置
-        run: docker compose -f docker-compose.prod.yml config -q
+        run: |
+          docker compose -f docker-compose.prod.yml config -q
+          docker compose $COMPOSE_FILES config -q
       - name: 启动数据库与缓存
-        run: docker compose -f docker-compose.prod.yml up -d --wait mysql redis
+        run: docker compose $COMPOSE_FILES up -d --wait mysql redis
       - name: 统一数据库 bootstrap（disposable；不代表生产验收）
         run: |
-          docker compose -f docker-compose.prod.yml run --rm migrate python /scripts/bootstrap_database.py
+          docker compose $COMPOSE_FILES run --rm migrate python /scripts/bootstrap_database.py
       - name: 启动服务
         run: |
           mkdir -p judge-work
-          docker compose -f docker-compose.prod.yml up -d --wait
+          docker compose $COMPOSE_FILES up -d --wait
       - name: 等待健康检查
         run: |
           for i in $(seq 1 30); do
@@ -351,7 +362,7 @@ jobs:
         run: BASE_URL=http://localhost:8080 bash scripts/check_security_headers.sh
       - name: 停止服务
         if: always()
-        run: docker compose -f docker-compose.prod.yml down -v
+        run: docker compose $COMPOSE_FILES down -v
 
   lab-runtime:
     name: Real CPU Judge and Lab runtime (no skips)
@@ -519,7 +530,9 @@ jobs:
           tags: ${{ steps.meta-kernel.outputs.tags }}
           labels: ${{ steps.meta-kernel.outputs.labels }}
       - name: 写入真实 digest 汇总
-        if: always() && steps.backend.outcome == 'success'
+        if: >-
+          always() && steps.backend.outcome == 'success'
+          && steps.frontend.outcome == 'success'
         run: |
           {
             echo "## GHCR 镜像 digest"
@@ -530,4 +543,11 @@ jobs:
             echo "| frontend | \`${{ steps.frontend.outputs.digest }}\` |"
             echo "| judge | \`${{ steps.judge.outputs.digest }}\` |"
             echo "| kernel | \`${{ steps.kernel.outputs.digest }}\` |"
+            echo ""
+            echo "生产 .env 直接使用以下固定引用（不要再用 tag）："
+            echo ""
+            echo '```'
+            echo "DAI_BACKEND_IMAGE=${{ steps.repo.outputs.prefix }}/dai-backend@${{ steps.backend.outputs.digest }}"
+            echo "DAI_FRONTEND_IMAGE=${{ steps.repo.outputs.prefix }}/dai-frontend@${{ steps.frontend.outputs.digest }}"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

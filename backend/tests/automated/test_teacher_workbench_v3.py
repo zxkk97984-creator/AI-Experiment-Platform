@@ -189,8 +189,8 @@ def test_unified_submissions_filters_and_scopes(client, db_session_factory):
     assert other_body["total"] == 0
 
 
-def test_unified_submissions_batches_summary_and_entry_options(client, db_session_factory):
-    """summary 复用 GROUP BY 计数；筛选项不再逐类全表查询。"""
+def test_unified_submissions_single_union_scan_and_entry_options(client, db_session_factory):
+    """列表用窗口计数一次扫完 union；筛选项走独立端点，不随列表重复查询。"""
     from sqlalchemy import event, select
 
     from app.models import User
@@ -198,6 +198,7 @@ def test_unified_submissions_batches_summary_and_entry_options(client, db_sessio
 
     _seed(db_session_factory)
     token, _ = login(client, "wb-teacher")
+    headers = auth_header(token)
     engine = db_session_factory.kw["bind"]
     statements = []
 
@@ -206,26 +207,30 @@ def test_unified_submissions_batches_summary_and_entry_options(client, db_sessio
 
     event.listen(engine, "before_cursor_execute", capture)
     try:
+        start = len(statements)
         body = client.get(
             "/api/v1/submissions/unified",
             params={"status": "graded"},
-            headers=auth_header(token),
+            headers=headers,
         ).json()
+        list_statements = statements[start:]
         with db_session_factory() as db:
             teacher = db.scalar(select(User).where(User.username == "wb-teacher"))
             start = len(statements)
             _entry_options(db, teacher)
             option_statements = statements[start:]
+        options_body = client.get(
+            "/api/v1/submissions/unified/options", headers=headers
+        ).json()
     finally:
         event.remove(engine, "before_cursor_execute", capture)
 
-    # Row pagination still needs its own counted total; the summary must stay
-    # status-independent so tabs cannot rewrite the totals above it.
-    full_union_counts = [
-        statement for statement in statements
-        if "count(*)" in statement and "union all" in statement and "group by" not in statement
-    ]
-    assert len(full_union_counts) == 1, full_union_counts
+    # 摘要窗口在状态标签过滤之前计算，分页总数在过滤之后计算；同一条 union 语句返回。
+    union_scans = [statement for statement in list_statements if "union all" in statement]
+    assert len(union_scans) == 1, union_scans
+    assert "count(*) over" in union_scans[0], union_scans[0]
+    assert not any("group by" in statement for statement in list_statements)
+    assert "filter_options" not in body
     assert body["total"] == 2
     assert body["summary"]["total"] == 4
     assert body["summary"]["pending"] == 2
@@ -235,6 +240,10 @@ def test_unified_submissions_batches_summary_and_entry_options(client, db_sessio
     # 旧实现 lesson/module/assignment/exam 各一条查询；现为课程范围 + 一条 UNION ALL。
     assert len(option_statements) == 2, option_statements
     assert sum("union all" in statement for statement in option_statements) == 1
+    assert {course["name"] for course in options_body["courses"]} == {"机器学习基础"}
+    assert {entry["name"] for entry in options_body["entries"]} == {
+        "卷积神经网络 · 图像分类", "特征工程", "期中考试",
+    }
 
 
 def test_unified_submissions_includes_module_experiments(client, db_session_factory):
@@ -305,18 +314,23 @@ def test_unified_submissions_includes_module_experiments(client, db_session_fact
     assert module_row["route"] == f"/teacher/submissions/{module_row['id']}"
 
     # 筛选项包含模块实验入口
-    full = client.get("/api/v1/submissions/unified", headers=headers).json()
-    entries = full["filter_options"]["entries"]
+    options = client.get("/api/v1/submissions/unified/options", headers=headers).json()
+    entries = options["entries"]
     assert any(e["id"] == module_id and e["kind"] == "experiment" for e in entries)
 
     # 教师 B 不可见教师 A 的模块实验提交
     other_token, _ = login(client, "wb-other")
+    other_headers = auth_header(other_token)
     other_body = client.get(
         "/api/v1/submissions/unified", params={"kind": "experiment"},
-        headers=auth_header(other_token),
+        headers=other_headers,
     ).json()
     assert all(row["entry_title"] != "CNN 模块实验" for row in other_body["items"])
     assert other_body["total"] == 0
+    other_options = client.get(
+        "/api/v1/submissions/unified/options", headers=other_headers
+    ).json()
+    assert all(entry["name"] != "CNN 模块实验" for entry in other_options["entries"])
 
 
 def test_global_search_is_role_scoped(client, db_session_factory):
