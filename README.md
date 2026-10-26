@@ -185,6 +185,7 @@ start.sh       Linux / WSL2 开发栈统一入口
 ## 文档与维护
 
 - [完整文档导航](docs/README.md)
+- [逐篇维护核查清单](docs/documentation-audit.md)：覆盖范围、事实来源与本次未执行的验证边界。
 - [本地开发与测试](docs/development.md) · [生产部署](docs/deployment.md) · [日志与排障](docs/observability.md)
 - [架构](docs/架构设计总览.md) · [设计系统](docs/dai-design-system-v2.md) · [生产证据](docs/production-evidence-checklist.md)
 

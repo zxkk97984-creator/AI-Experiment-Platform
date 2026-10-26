@@ -579,7 +579,7 @@ def test_result_order_ascending():
     assert two_sum([7, 3], 10) == [0, 1]
 
 
-def test_repeated_calls_stateless():
+def test_literal_pairs():
     assert two_sum([1, 2], 3) == [0, 1]
     assert two_sum([4, 5], 9) == [0, 1]
 ```
