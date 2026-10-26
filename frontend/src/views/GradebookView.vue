@@ -1,7 +1,6 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import AppLayout from '../components/layout/AppLayout.vue'
 import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import AppIcon from '../components/ui/AppIcon.vue'
 import { useAuthStore } from '../stores/auth.js'
@@ -10,6 +9,7 @@ import { downloadBlob, errorMessage } from '../api/accountManagement.js'
 import { formatDateTime } from '../utils/format.js'
 
 const route = useRoute()
+const props = defineProps({ courseId: { type: [String, Number], default: null } })
 const auth = useAuthStore()
 const isStudent = computed(() => auth.user?.role === 'student')
 const offerings = ref([])
@@ -120,9 +120,14 @@ onMounted(async () => {
   try {
     const result = await gradebookAPI.offerings()
     if (!pageActive) return
-    offerings.value = result.data.items || []
+    offerings.value = (result.data.items || []).filter(item => props.courseId == null || String(item.course_id) === String(props.courseId))
     const requested = route.params.offeringId || route.query.offering_id
-    offeringId.value = String(offerings.value.find(item => String(item.id) === String(requested))?.id || offerings.value[0]?.id || '')
+    const selected = offerings.value.find(item => String(item.id) === String(requested))
+    if (requested && !selected) {
+      error.value = '该授课班级不属于当前课程或无权访问，请选择当前课程的班级。'
+      return
+    }
+    offeringId.value = String(selected?.id || offerings.value[0]?.id || '')
     await load()
   } catch (e) { if (pageActive) error.value = errorMessage(e) }
 })
@@ -255,38 +260,31 @@ function cellHint(cell) {
 </script>
 
 <template>
-  <AppLayout content-mode="list">
     <div class="gradebook-page">
-      <header class="page-head gb-head">
-        <div class="ph-title">
-          <p class="eyebrow">教学 / 成绩</p>
-          <h1>课程成绩管理</h1>
-          <p class="lead">按授课班级设置栏目、核对分项并发布成绩。已发布和归档的版本保留当时的分数与来源。</p>
-        </div>
-        <div v-if="!isStudent && data" class="ph-actions gb-head-status">
-          <span class="badge" :class="data.snapshot ? 'badge-success' : 'badge-neutral'">
-            <span class="dot" aria-hidden="true"></span>
-            {{ data.snapshot ? `官方版本 ${data.snapshot.revision}` : '尚未发布' }}
-          </span>
-          <span v-if="readOnly" class="badge badge-neutral"><AppIcon name="lock" :size="12" />只读</span>
-        </div>
-        <div v-else-if="isStudent && currentSnapshot" class="ph-actions gb-head-status">
-          <span class="badge badge-success"><span class="dot" aria-hidden="true"></span>已发布 · 版本 {{ currentSnapshot.revision }}</span>
-        </div>
-      </header>
-
       <section v-if="offerings.length" class="panel gb-context" aria-label="成绩簿上下文">
         <div class="gb-context-main">
           <span class="gb-context-mark" aria-hidden="true"><AppIcon name="course" :size="18" /></span>
           <label class="offering-picker">
-            <span class="gb-field-label">课程 / 班级 / 学期</span>
+            <span class="gb-field-label">当前课程的班级 / 学期</span>
             <DsSelect v-model="offeringId" aria-label="选择成绩所属授课班级" @change="load()">
               <option value="">请选择授课班级</option>
-              <option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.course_title }} · {{ offering.class_name }} · {{ offering.term_name }}</option>
+              <option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.class_name }} · {{ offering.term_name }}</option>
             </DsSelect>
           </label>
         </div>
         <div class="gb-context-side">
+          <div class="gb-context-status">
+            <template v-if="!isStudent && data">
+              <span class="badge" :class="data.snapshot ? 'badge-success' : 'badge-neutral'">
+                <span class="dot" aria-hidden="true"></span>
+                {{ data.snapshot ? `官方版本 ${data.snapshot.revision}` : '尚未发布' }}
+              </span>
+              <span v-if="readOnly" class="badge badge-neutral"><AppIcon name="lock" :size="12" />只读</span>
+            </template>
+            <span v-else-if="isStudent && currentSnapshot" class="badge badge-success">
+              <span class="dot" aria-hidden="true"></span>已发布 · 版本 {{ currentSnapshot.revision }}
+            </span>
+          </div>
           <button type="button" class="btn btn-secondary" :disabled="busy || loading || !offeringId" @click="refresh">
             <AppIcon name="refresh" :size="15" /><span>刷新成绩状态</span>
           </button>
@@ -312,7 +310,7 @@ function cellHint(cell) {
       <section v-else-if="!offerings.length" class="panel gb-state">
         <AppIcon name="info" :size="18" />
         <div>
-          <strong>暂无可访问的授课班级。</strong>
+          <strong>当前课程暂无可访问的授课班级。</strong>
           <p class="gb-hint">请联系管理员确认你的授课安排或班级归属。</p>
         </div>
       </section>
@@ -644,22 +642,19 @@ function cellHint(cell) {
         confirm-text="确认恢复" cancel-text="取消" :danger="true" :busy="busy"
         @confirm="restoreDefault()" @cancel="restoreConfirm = false" />
     </div>
-  </AppLayout>
 </template>
 
 <style scoped>
-.gradebook-page { display: grid; gap: var(--space-5); min-width: 0; }
-.gb-head { margin-bottom: 0; }
-.gb-head .ph-title { max-width: 880px; }
-.gb-head-status { flex-wrap: wrap; }
+.gradebook-page { display: grid; gap: var(--space-4); min-width: 0; }
 
 /* ── 班级上下文 ─────────────────────────────────────────────────────── */
-.gb-context { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; flex-wrap: wrap; }
-.gb-context-main { display: flex; align-items: center; gap: 12px; flex: 1 1 460px; min-width: 0; }
-.gb-context-mark { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent); }
-.offering-picker { display: grid; gap: 4px; flex: 1; min-width: 0; max-width: 760px; }
+.gb-context { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--space-4); padding: var(--space-4); flex-wrap: wrap; }
+.gb-context-main { display: flex; align-items: center; gap: var(--space-3); flex: 1 1 460px; min-width: 0; }
+.gb-context-mark { width: 36px; height: 36px; flex: none; display: grid; place-items: center; border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent); }
+.offering-picker { display: grid; gap: 4px; flex: 1; min-width: 0; max-width: 720px; }
 .gb-field-label { font-size: var(--text-sm); font-weight: 500; color: var(--muted); }
-.gb-context-side { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.gb-context-side { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-3); flex-wrap: wrap; margin-left: auto; }
+.gb-context-status { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); flex-wrap: wrap; }
 
 /* ── 提示 / 状态 ────────────────────────────────────────────────────── */
 .gb-banner { display: flex; align-items: flex-start; gap: 10px; padding: 11px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); font-size: var(--text-md); line-height: var(--lh-body); }
@@ -827,7 +822,8 @@ function cellHint(cell) {
   .gb-workbench { grid-template-columns: 1fr; }
 }
 @media (max-width: 900px) {
-  .gb-context-side { width: 100%; }
+  .gb-context-side { width: 100%; justify-content: space-between; margin-left: 0; }
+  .gb-context-status { justify-content: flex-start; }
   .gb-card-head { padding: 12px 14px; }
   .gb-card-body, .gb-entry-form { padding: 14px; }
   .gb-sheet-notes { padding: 10px 14px; }

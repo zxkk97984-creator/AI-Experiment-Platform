@@ -125,8 +125,9 @@ async function checkPage(page, role, width) {
     await expect(page).toHaveURL(/\/student\/courses\/1\?tab=grades&offering_id=31/)
     await expect(page.locator('.course-grades').getByRole('heading', { name: '课程成绩', exact: true })).toBeVisible()
   } else {
-    await expect(page).toHaveURL(new RegExp(`/${role}/gradebook`))
-    await expect(page.getByRole('heading', { name: '课程成绩管理', exact: true })).toBeVisible()
+    await expect(page).toHaveURL(new RegExp(`/${role}/courses/1/manage\\?tab=grades`))
+    await expect(page.locator('.course-overview h1')).toBeVisible()
+    await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
   }
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
   const layout = await page.evaluate(() => ({ width: innerWidth, document: document.documentElement.scrollWidth, body: document.body.scrollWidth }))
@@ -160,7 +161,10 @@ for (const role of ['teacher', 'admin']) for (const width of [390, 1440]) {
   test(`${role} 配置录分发布、归档与有原因调分 ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 })
     const errors = diagnostics(page), state = await fixture(page, role)
-    await page.goto(`/${role}/gradebook`)
+    await page.goto(`/${role}/courses`)
+    await expect(page.getByRole('link', { name: '课程成绩簿', exact: true })).toHaveCount(0)
+    await page.locator('.course-table').getByRole('button', { name: '设置', exact: true }).first().click()
+    await page.getByRole('link', { name: '成绩管理', exact: true }).click()
     await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: '保存栏目与比例', exact: true }).click()
     await expect(page.getByRole('button', { name: '发布新成绩版本' })).toBeDisabled()
@@ -225,7 +229,7 @@ for (const width of [390, 1440]) {
 
 test('来源变化409保留发布原因，刷新重审后发布', async ({ page }) => {
   const state = await fixture(page, 'teacher')
-  await page.goto('/teacher/gradebook')
+  await page.goto('/teacher/courses/1/manage?tab=grades')
   await page.getByRole('button', { name: '保存栏目与比例', exact: true }).click()
   await editFirstStudent(page)
   state.conflictNext = true

@@ -56,8 +56,6 @@ const PAGE_TITLES = {
   TeacherOfferingsView: '班级授课',
   AdminOfferingsView: '授课安排',
   StudentGradebook: '课程成绩',
-  TeacherGradebook: '课程成绩簿',
-  AdminGradebook: '课程成绩簿',
   StudentCourses: '课程',
   StudentCourseDetail: '课程详情',
   StudentLesson: '课时学习',

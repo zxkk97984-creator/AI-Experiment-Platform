@@ -4,9 +4,10 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
 const push = vi.fn()
+const routeState = { params: { id: '1' }, query: {}, path: '/teacher/courses/1/manage' }
 
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { id: '1' } }),
+  useRoute: () => routeState,
   useRouter: () => ({ push }),
   createRouter: vi.fn(() => ({
     beforeEach: vi.fn(),
@@ -62,6 +63,7 @@ vi.mock('../../../stores/app', () => ({
 }))
 
 import CourseCoverUploader from '../../../components/teacher/CourseCoverUploader.vue'
+import CourseMaterials from '../../shared/CourseMaterialsView.vue'
 import { coursesAPI } from '../../../api/courses.js'
 import { studioAPI } from '../../../api/studio.js'
 import { usersAPI } from '../../../api/users.js'
@@ -87,13 +89,20 @@ const lessonData = (id, title, status = 'published') => ({
   status,
 })
 
-async function mountPage() {
+async function mountPage({ path = '/teacher/courses/1/manage', query = {} } = {}) {
+  routeState.params = { id: '1' }
+  routeState.path = path
+  routeState.query = query
   const mod = await import('../ChapterManageView.vue')
   return mount(mod.default, {
     global: {
       stubs: {
-        'router-link': { template: '<a><slot /></a>' },
+        RouterLink: { props: ['to'], template: '<a :data-target="JSON.stringify(to)"><slot /></a>' },
         AppLayout: { template: '<div><slot /></div>' },
+        CourseMaterialsView: {
+          props: { embedded: Boolean, courseId: [String, Number], offeringId: [String, Number] },
+          template: '<section class="course-materials-stub">课程资料内容</section>',
+        },
       },
     },
   })
@@ -127,9 +136,35 @@ describe('课程管理页 ChapterManageView', () => {
     expect(text).toContain('第一课')
     expect(coursesAPI.get).toHaveBeenCalledWith('1')
     expect(coursesAPI.getChapters).toHaveBeenCalledWith('1')
+    expect(wrapper.findAll('.course-sections .tab').map(tab => tab.text())).toEqual(['课程内容', '成绩管理'])
   })
 
-  it('课程管理页提供保存和发布操作，发布成功后更新课程状态', async () => {
+  it('管理员在课程管理中嵌入课程资料并保留授课班级上下文', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData()] })
+
+    const wrapper = await mountPage({
+      path: '/admin/courses/1/manage',
+      query: { tab: 'materials', offering_id: '9' },
+    })
+    await flushPromises()
+    await flushPromises()
+
+    const tabs = wrapper.findAll('.course-sections .tab')
+    expect(tabs.map(tab => tab.text())).toEqual(['课程内容', '成绩管理', '课程资料'])
+    expect(tabs.map(tab => tab.attributes('data-target'))).toEqual([
+      JSON.stringify({ path: '/admin/courses/1/manage', query: { offering_id: '9' } }),
+      JSON.stringify({ path: '/admin/courses/1/manage', query: { tab: 'grades', offering_id: '9' } }),
+      JSON.stringify({ path: '/admin/courses/1/manage', query: { tab: 'materials', offering_id: '9' } }),
+    ])
+    const materials = wrapper.findComponent(CourseMaterials)
+    expect(materials.exists()).toBe(true)
+    expect(materials.props()).toMatchObject({ embedded: true, courseId: '1', offeringId: '9' })
+    expect(wrapper.find('.course-stats').exists()).toBe(false)
+    expect(wrapper.findAll('.overview-actions button').map(button => button.text())).toEqual(['课程设置'])
+  })
+
+  it('课程管理页提供章节、设置和发布操作，发布成功后更新课程状态', async () => {
     const draftCourse = {
       ...courseData,
       status: 'draft',
@@ -149,7 +184,7 @@ describe('课程管理页 ChapterManageView', () => {
     await flushPromises()
 
     expect(wrapper.findAll('.overview-actions button').map((button) => button.text())).toEqual([
-      '保存草稿', '课程设置', '新增章节', '发布课程',
+      '课程设置', '新增章节', '发布课程',
     ])
     await wrapper.findAll('.overview-actions button').find((button) => button.text() === '发布课程').trigger('click')
     await flushPromises()

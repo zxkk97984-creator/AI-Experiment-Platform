@@ -18,7 +18,7 @@ async function prepare(page) {
     const path = url.pathname.replace('/api/v1/gradebooks', '')
     const includeDraft = url.searchParams.get('include_draft') === 'true'
     if (path === '/offerings') return route.fulfill({ json: { items: [1, 2].map(id => ({
-      id, course_title: '测试课', class_name: `班级${id}`, term_name: '秋季', read_only: false,
+      id, course_id: 1, course_title: '测试课', class_name: `班级${id}`, term_name: '秋季', read_only: false,
     })) } })
     for (const id of [1, 2]) {
       if (path === `/offerings/${id}`) return route.fulfill({ json: {
@@ -40,7 +40,7 @@ async function loadDraft(page) {
 
 async function selectSecondClass(page) {
   await page.getByRole('button', { name: '选择成绩所属授课班级', exact: true }).click()
-  await page.getByRole('option', { name: '测试课 · 班级2 · 秋季', exact: true }).click()
+  await page.getByRole('option', { name: '班级2 · 秋季', exact: true }).click()
   await loadDraft(page)
   await expect(page.locator('.grade-table-scroll')).toContainText('班级2学生')
 }
@@ -54,7 +54,7 @@ for (const width of [1440, 390]) {
     let release
     const held = new Promise(resolve => { release = resolve })
     await page.route('**/api/v1/gradebooks/snapshots/snapshot-1', route => { release(route) })
-    await page.goto('/teacher/gradebook')
+    await page.goto('/teacher/courses/1/manage?tab=grades')
     await loadDraft(page)
     await expect(page.locator('.grade-table-scroll')).toContainText('班级1学生')
     await page.locator('.snapshot-list button').click()
@@ -81,7 +81,7 @@ for (const width of [1440, 390]) {
     const downloads = []
     page.on('download', download => downloads.push(download.suggestedFilename()))
     await page.route('**/api/v1/gradebooks/snapshots/snapshot-1/export?*', route => { release(route) })
-    await page.goto('/teacher/gradebook')
+    await page.goto('/teacher/courses/1/manage?tab=grades')
     await loadDraft(page)
     await expect(page.locator('.grade-table-scroll')).toContainText('班级1学生')
     await page.getByRole('button', { name: '下载 CSV', exact: true }).click()

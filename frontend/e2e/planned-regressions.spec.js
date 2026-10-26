@@ -15,7 +15,7 @@ test('教师归档班级的成绩册显示只读提示', async ({ page }) => {
     if (path === '/gradebooks/offerings/31/snapshots') return route.fulfill({ json: { items: [] } })
     return route.fulfill({ status: 404, json: { detail: { message: '测试资源不存在' } } })
   })
-  await page.goto('/teacher/gradebook')
+  await page.goto('/teacher/courses/1/manage?tab=grades')
   await expect(page.getByText('该授课班级或学期已归档，成绩只读。')).toBeVisible()
   await expect(page.getByRole('button', { name: '发布新成绩版本' })).toHaveCount(0)
   await expect(page.getByRole('region', { name: '成绩草稿加载中' })).toHaveCount(0)

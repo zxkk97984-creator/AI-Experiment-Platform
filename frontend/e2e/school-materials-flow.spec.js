@@ -19,6 +19,7 @@ async function scopedFixture(page, role, owner = false) {
     const request = route.request(), url = new URL(request.url()), path = url.pathname.replace('/api/v1', '')
     const reply = json => route.fulfill({ json })
     if (path === '/courses/1/chapters') return reply({ items: [{id:2,title:'第一章 人工智能基础',lessons:[]}] })
+    if (path === '/gradebooks/offerings') return reply({items:[{id:9,course_id:1,class_name:'一班',term_name:'秋季学期',status:'active'}]})
     if (path === '/offerings/options') return reply({items:[{id:9,course_id:1,class_name:'一班',term_name:'秋季学期',status:'active'}]})
     if (path === '/offerings/9/chapter-activities') return reply([{id:8,chapter_id:2,target_type:'assignment',target_id:10,
       title:'本班课后练习',status:'published',route:`/${role}/assignments${role === 'student' ? '/10' : ''}?offering_id=9`}])
@@ -146,4 +147,40 @@ test('资料加载失败呈现重试并恢复', async ({page}) => {
   state.unavailable = false
   await page.getByRole('button',{name:'重试'}).click()
   await expect(page.getByText('人工智能章节讲义',{exact:true})).toBeVisible()
+})
+
+test('管理员在课程管理中上传资料，旧入口与班级上下文保持可用', async ({page}) => {
+  const errors = []; page.on('pageerror', error => errors.push(error.message))
+  await page.setViewportSize({width:1440,height:1000})
+  const state = await scopedFixture(page,'admin',true)
+  await page.goto('/admin/materials?course_id=1&offering_id=9')
+  await expect(page).toHaveURL('/admin/courses/1/manage?tab=materials&offering_id=9')
+  await expect(page.locator('.course-sections .tab')).toHaveText(['课程内容','成绩管理','课程资料'])
+  await expect(page.getByRole('heading',{name:'课程资料',exact:true})).toBeVisible()
+  await expect(page.getByLabel('课程',{exact:true})).toHaveCount(0)
+  await expect(page.locator('.sidebar').getByRole('button',{name:'课程资料',exact:true})).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'新增章节'})).toHaveCount(0)
+
+  await page.getByRole('button',{name:'添加资料'}).click()
+  const dialog = page.getByRole('dialog',{name:'添加资料'})
+  await dialog.getByLabel('资料标题').fill('管理员新讲义')
+  await dialog.getByLabel('所属章节').selectOption('2')
+  await dialog.getByLabel('资料文件').setInputFiles({name:'新讲义.pdf',mimeType:'application/pdf',buffer:Buffer.from('%PDF-1.7\nfixture')})
+  await dialog.getByLabel('发布状态').selectOption('published')
+  await dialog.getByRole('button',{name:'保存资料'}).click()
+  await expect(page.getByRole('heading',{name:'管理员新讲义',exact:true})).toBeVisible()
+  expect(state.writes.map(row => row.path)).toEqual(['/courses/1/materials','/materials/12/file','/materials/12'])
+
+  await page.getByRole('link',{name:'课程内容',exact:true}).click()
+  await expect(page).toHaveURL('/admin/courses/1/manage?offering_id=9')
+  await expect(page.locator('.course-stats')).toBeVisible()
+  await page.getByRole('link',{name:'课程资料',exact:true}).click()
+  await expect(page).toHaveURL('/admin/courses/1/manage?tab=materials&offering_id=9')
+  await expect(page.getByRole('heading',{name:'管理员新讲义',exact:true})).toBeVisible()
+  for (const width of [320,768,1024,1440]) {
+    await page.setViewportSize({width,height:1000})
+    await checkLayout(page)
+    await page.screenshot({path:`/tmp/school-materials-admin-${width}.png`,fullPage:true,animations:'disabled'})
+  }
+  expect(errors).toEqual([])
 })

@@ -62,6 +62,29 @@ describe('班级课程成绩簿', () => {
     wrapper.unmount()
   })
 
+  it('课程内只显示当前课程班级，同名课程不能混入或默认选中', async () => {
+    mocks.offerings.mockResolvedValue({ data: { items: [
+      { id: 20, course_id: 2, course_title: '共享课程', class_name: '其他课程班级' },
+      { id: 10, course_id: 1, course_title: '共享课程', class_name: '本课程班级' },
+    ] } })
+    mocks.read.mockResolvedValue({ data: draft })
+    const wrapper = mount(GradebookView, { props: { courseId: '1' }, global: { stubs } })
+    await flushPromises()
+    expect(mocks.read).toHaveBeenCalledWith('10', { include_draft: false })
+    expect(wrapper.get('.offering-picker').text()).toContain('本课程班级')
+    expect(wrapper.text()).not.toContain('其他课程班级')
+    wrapper.unmount()
+  })
+
+  it('当前课程无班级时显示空态，不加载其他课程成绩', async () => {
+    mocks.offerings.mockResolvedValue({ data: { items: [{ id: 20, course_id: 2 }] } })
+    const wrapper = mount(GradebookView, { props: { courseId: '1' }, global: { stubs } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前课程暂无可访问的授课班级')
+    expect(mocks.read).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('分项录入使用当前班学生和栏目，携带修订后保存草稿', async () => {
     const wrapper = await open()
     await wrapper.get('button[aria-label="编辑陈同学的分项成绩"]').trigger('click')

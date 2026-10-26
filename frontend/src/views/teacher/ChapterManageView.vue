@@ -1,6 +1,6 @@
 <script setup>
 import { vDialogFocus } from '../../directives/dialogFocus.js'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { marked } from 'marked'
 import AppLayout from '../../components/layout/AppLayout.vue'
@@ -8,6 +8,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import CourseCoverUploader from '../../components/teacher/CourseCoverUploader.vue'
 import CourseFormModal from '../../components/teacher/CourseFormModal.vue'
 import CourseWhitelistManager from '../../components/teacher/CourseWhitelistManager.vue'
+import CourseGradebookTemplateModal from '../../components/teacher/CourseGradebookTemplateModal.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { academicsAPI } from '../../api/academics.js'
 import { studioAPI } from '../../api/studio.js'
@@ -20,6 +21,10 @@ import { sanitizeHtml } from '../../utils/sanitize.js'
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+const CourseGrades = defineAsyncComponent(() => import('../GradebookView.vue'))
+const CourseMaterials = defineAsyncComponent(() => import('../shared/CourseMaterialsView.vue'))
+const gradesActive = computed(() => route.query?.tab === 'grades')
+const templateOpen = ref(false)
 
 // ── 后端 API 能力边界 ─────────────────────────────────────────────────
 // 只为已接通的 API 渲染真实操作。排序接口尚未实现 → 不显示拖拽手柄。
@@ -88,17 +93,43 @@ const publishingCourse = ref(false)
 
 const courseId = computed(() => route.params.courseId || route.params.id)
 const rolePrefix = computed(() => route.path?.startsWith('/admin') ? '/admin' : '/teacher')
+const materialsActive = computed(() => rolePrefix.value === '/admin' && route.query?.tab === 'materials')
+const contentActive = computed(() => !gradesActive.value && !materialsActive.value)
 const lessons = computed(() => chapters.value.flatMap((chapter) => chapter.lessons || []))
+
+function courseTabLocation(tab) {
+  return {
+    path: `${rolePrefix.value}/courses/${courseId.value}/manage`,
+    query: {
+      ...(tab ? { tab } : {}),
+      ...(route.query?.offering_id ? { offering_id: route.query.offering_id } : {}),
+    },
+  }
+}
 
 const courseStatusLabel = computed(
   () => ({ published: '已发布', draft: '草稿', archived: '已归档' })[course.value?.status] || '待发布',
 )
 const canPublishCourse = computed(() => course.value?.status === 'draft')
+const courseStatusClass = computed(() => course.value?.status === 'published' ? 'badge-success' : 'badge-neutral')
+const pageDescription = computed(() => {
+  if (gradesActive.value) return '按授课班级核对分项、调整成绩并发布官方版本。'
+  if (materialsActive.value) return '维护当前课程的课件、Notebook、软件、视频与班级活动。'
+  return '组织章节与课时，维护讲义、实验和视频内容。'
+})
 const stats = computed(() => [
-  { value: chapters.value.length, label: '章节' },
-  { value: lessons.value.length, label: '课时' },
-  { value: lessons.value.filter((lesson) => lesson.content_type === 'notebook').length, label: '实验 Notebook' },
-  { value: courseStatusLabel.value, label: '课程状态' },
+  { value: chapters.value.length, label: '章节', hint: '课程内容单元' },
+  { value: lessons.value.length, label: '课时', hint: '全部教学内容' },
+  {
+    value: lessons.value.filter((lesson) => ['notebook', 'experiment'].includes(lesson.content_type)).length,
+    label: '实验',
+    hint: 'Notebook 与普通实验',
+  },
+  {
+    value: lessons.value.filter(isPublished).length,
+    label: '已发布课时',
+    hint: `${lessons.value.filter((lesson) => !isPublished(lesson)).length} 个尚未发布`,
+  },
 ])
 
 function settingsFromCourse(value) {
@@ -689,59 +720,125 @@ onBeforeUnmount(() => {
 <template>
   <AppLayout content-mode="list">
     <div class="catalog-page">
-      <!-- 顶部课程概览 -->
-      <section class="course-overview">
-        <div class="overview-heading">
-          <h1>{{ course?.title || '课程管理' }}</h1>
-          <p class="subtitle">管理章节、课时、讲义与实验内容</p>
+      <section class="course-overview page-head">
+        <div class="overview-heading ph-title">
+          <RouterLink class="course-back" :to="`${rolePrefix}/courses`">
+            <AppIcon name="back" :size="14" />返回课程列表
+          </RouterLink>
+          <div class="course-title-line">
+            <h1>{{ course?.title || '课程管理' }}</h1>
+            <span v-if="course" class="badge" :class="courseStatusClass">
+              <span class="dot" aria-hidden="true"></span>{{ courseStatusLabel }}
+            </span>
+          </div>
+          <p class="lead">{{ pageDescription }}</p>
         </div>
-        <div class="overview-actions">
-          <button class="button button-secondary" type="button" @click="openCourseSettings">
-            <AppIcon name="save" :size="16" /> 保存草稿
+        <div class="overview-actions ph-actions">
+          <button v-if="gradesActive" class="btn btn-secondary" type="button" :disabled="loading || !course" @click="templateOpen = true">
+            <AppIcon name="book" :size="15" />新开班默认模板
           </button>
-          <button class="button button-secondary" type="button" @click="openCourseSettings">
-            <AppIcon name="settings" :size="16" /> 课程设置
-          </button>
-          <button class="button button-outline-primary" type="button" @click="chapterDialog = true">
-            <AppIcon name="plus" :size="16" /> 新增章节
+          <button class="btn btn-secondary" type="button" :disabled="!course" @click="openCourseSettings">
+            <AppIcon name="settings" :size="15" />课程设置
           </button>
           <button
-            class="button button-primary"
+            v-if="contentActive"
+            class="btn"
+            :class="canPublishCourse ? 'btn-secondary' : 'btn-primary'"
             type="button"
-            :disabled="!canPublishCourse || publishingCourse"
+            :disabled="loading || !course"
+            @click="chapterDialog = true"
+          >
+            <AppIcon name="plus" :size="15" />新增章节
+          </button>
+          <button
+            v-if="contentActive && canPublishCourse"
+            class="btn btn-primary"
+            type="button"
+            :disabled="publishingCourse"
             @click="publishCourse"
           >
-            <AppIcon name="send" :size="16" />
-            {{ publishingCourse ? '发布中…' : course?.status === 'published' ? '已发布' : '发布课程' }}
+            <AppIcon name="send" :size="15" />{{ publishingCourse ? '发布中…' : '发布课程' }}
           </button>
         </div>
       </section>
 
-      <!-- 课程统计 -->
-      <section class="stats-grid" aria-label="课程统计">
-        <article v-for="stat in stats" :key="stat.label" class="stat-card">
-          <strong>{{ stat.value }}</strong>
-          <span>{{ stat.label }}</span>
+      <nav class="course-sections tabs" aria-label="课程管理栏目">
+        <RouterLink :to="courseTabLocation('')" :aria-current="contentActive ? 'page' : undefined" class="tab" :class="{ active: contentActive }">
+          <AppIcon name="book" :size="15" />课程内容
+        </RouterLink>
+        <RouterLink :to="courseTabLocation('grades')" :aria-current="gradesActive ? 'page' : undefined" class="tab" :class="{ active: gradesActive }">
+          <AppIcon name="chart" :size="15" />成绩管理
+        </RouterLink>
+        <RouterLink v-if="rolePrefix === '/admin'" :to="courseTabLocation('materials')" :aria-current="materialsActive ? 'page' : undefined" class="tab" :class="{ active: materialsActive }">
+          <AppIcon name="folder" :size="15" />课程资料
+        </RouterLink>
+      </nav>
+
+      <template v-if="gradesActive">
+        <div v-if="loading" role="status" class="loading-card">正在加载课程…</div>
+        <template v-else-if="course">
+          <CourseGrades :key="`${courseId}:${route.query.offering_id || ''}`" :course-id="courseId" />
+          <CourseGradebookTemplateModal v-if="templateOpen" :course="course" @close="templateOpen = false" @saved="templateOpen = false" />
+        </template>
+        <div v-else role="alert" class="empty-card">
+          <h2>课程加载失败</h2>
+          <p>请检查网络连接后重试。</p>
+          <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
+        </div>
+      </template>
+      <template v-else-if="materialsActive">
+        <div v-if="loading" role="status" class="loading-card">正在加载课程…</div>
+        <CourseMaterials
+          v-else-if="course"
+          :key="`${courseId}:${route.query.offering_id || ''}`"
+          embedded
+          :course-id="courseId"
+          :offering-id="route.query.offering_id || ''"
+        />
+        <div v-else role="alert" class="empty-card">
+          <h2>课程加载失败</h2>
+          <p>请检查网络连接后重试。</p>
+          <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
+        </div>
+      </template>
+      <template v-else>
+      <section class="metric-strip course-stats" aria-label="课程统计">
+        <article v-for="stat in stats" :key="stat.label" class="metric">
+          <span class="m-value">{{ stat.value }}</span>
+          <span class="m-label">{{ stat.label }}</span>
+          <span class="m-sub">{{ stat.hint }}</span>
         </article>
       </section>
 
-      <!-- 章节列表（空状态/卡片见下） -->
-      <div v-if="loading" class="loading-card">正在加载课程目录…</div>
-
-      <!-- 课程空状态 -->
+      <div v-if="loading" class="loading-card" role="status">正在加载课程目录…</div>
+      <section v-else-if="!course" class="empty-card" role="alert">
+        <h2>课程加载失败</h2>
+        <p>请检查网络连接后重试。</p>
+        <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
+      </section>
       <section v-else-if="chapters.length === 0" class="empty-card">
         <h2>尚未创建课程章节</h2>
         <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
-        <button class="button button-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
+        <button class="btn btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
       </section>
 
-      <!-- 章节卡片 -->
-      <section v-else class="chapter-stack" aria-label="课程章节">
+      <template v-else>
+        <header class="content-section-head">
+          <div>
+            <h2>课程目录</h2>
+            <p>共 {{ chapters.length }} 章、{{ lessons.length }} 个课时，点击课时行可进入编辑。</p>
+          </div>
+          <span class="badge badge-neutral">{{ lessons.filter(isPublished).length }} / {{ lessons.length }} 已发布</span>
+        </header>
+        <section class="chapter-stack" aria-label="课程章节">
         <article v-for="(chapter, index) in chapters" :key="chapter.id" class="chapter-card">
           <header class="chapter-header">
             <div class="chapter-heading">
-              <span class="chapter-number">第 {{ index + 1 }} 章</span>
-              <h2 class="chapter-name">{{ chapter.title }}</h2>
+              <span class="chapter-number" :aria-label="`第 ${index + 1} 章`">{{ String(index + 1).padStart(2, '0') }}</span>
+              <div class="chapter-title-group">
+                <h2 class="chapter-name">{{ chapter.title }}</h2>
+                <p class="chapter-meta">{{ chapterSummary(chapter) }}</p>
+              </div>
             </div>
             <div class="chapter-actions">
               <button class="text-button" type="button" @click="openAddLesson(chapter.id)">
@@ -875,10 +972,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 折叠摘要 -->
-          <div v-else class="chapter-summary">{{ chapterSummary(chapter) }}</div>
         </article>
-      </section>
+        </section>
+      </template>
+      </template>
     </div>
 
     <!-- 课程设置抽屉 -->
@@ -1215,33 +1312,38 @@ onBeforeUnmount(() => {
   --hover-bg: var(--surface-subtle);
 }
 .catalog-page {
+  display: grid;
+  gap: var(--space-5);
   width: 100%;
-  max-width: 1280px;
+  max-width: 1440px;
   margin: 0 auto;
-  padding: 32px 32px 48px;
+  padding: 0 0 var(--space-10);
   color: var(--fg);
-  background: var(--page-bg);
 }
 
-/* ── 顶部课程概览 ─────────────────────────────────────────────────── */
-.course-overview {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  margin-bottom: 24px;
-}
+.course-overview { width: 100%; margin: 0; }
 .overview-heading { min-width: 0; }
-.course-overview h1 {
-  margin: 0;
-  font-size: 30px;
-  line-height: 1.25;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  overflow-wrap: anywhere;
+.course-back {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-bottom: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-sm);
 }
-.subtitle { margin: 6px 0 0; color: var(--muted); font-size: 14px; }
-.overview-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.course-back:hover { color: var(--accent); }
+.course-title-line { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
+.course-title-line h1 { margin: 0; }
+.course-title-line .badge { flex: none; }
+.overview-actions { flex-wrap: wrap; }
+.course-sections { width: 100%; }
+.course-sections .tab { text-decoration: none; }
+.course-sections .tab .app-icon { color: var(--faint); }
+.course-sections .tab.active .app-icon { color: var(--accent); }
+.course-stats { margin: 0; }
+.content-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.content-section-head h2 { font-size: var(--text-2xl); }
+.content-section-head p { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--text-sm); }
 
 .button {
   display: inline-flex;
@@ -1262,67 +1364,50 @@ onBeforeUnmount(() => {
 .button-danger { color: var(--surface); background: var(--danger); border-color: var(--danger); }
 .button-danger:hover { background: var(--danger); border-color: var(--danger); }
 
-/* ── 课程统计 ─────────────────────────────────────────────────────── */
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
-  margin-bottom: 28px;
-}
-.stat-card {
-  min-height: 82px;
-  padding: 16px 20px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 3px;
-  border: 1px solid var(--surface-subtle);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm);
-}
-.stat-card strong { font-size: 22px; line-height: 1.15; font-weight: 700; color: var(--fg); }
-.stat-card span { color: var(--muted); font-size: 13px; }
-
 /* ── 章节卡片 ─────────────────────────────────────────────────────── */
+.chapter-stack { display: grid; gap: var(--space-3); }
 .chapter-card {
-  margin-top: 16px;
   /* 不能用 overflow:hidden：会把课时行向下弹出的更多菜单裁掉 */
   overflow: visible;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
 }
 .chapter-header {
-  min-height: 64px;
-  padding: 0 20px;
+  min-height: 68px;
+  padding: var(--space-3) var(--space-4);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: var(--space-4);
   border-bottom: 1px solid var(--surface-subtle);
 }
-.chapter-heading { display: flex; align-items: center; min-width: 0; }
+.chapter-heading { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
 .chapter-number {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
   flex: none;
-  padding: 5px 10px;
   border-radius: var(--radius-md);
   background: var(--accent-soft);
   color: var(--accent);
-  font-size: 13px;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
   font-weight: 600;
-  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
+.chapter-title-group { min-width: 0; }
 .chapter-name {
-  min-width: 0;
-  margin-left: 14px;
-  font-size: 17px;
-  font-weight: 650;
+  margin: 0;
   color: var(--fg);
+  font-family: var(--font-body);
+  font-size: var(--text-lg);
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
-.chapter-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.chapter-meta { margin: 2px 0 0; color: var(--muted); font-size: var(--text-xs); }
+.chapter-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 
 .text-button {
   display: inline-flex;
@@ -1396,10 +1481,10 @@ onBeforeUnmount(() => {
 .move-select .ds-select { width: 100%; border-radius: var(--radius-md); }
 
 /* ── 课时列表 ─────────────────────────────────────────────────────── */
-.chapter-body { padding: 0 18px; }
+.chapter-body { padding: 0 var(--space-4); }
 .lesson-table { width: 100%; }
 .lesson-row {
-  min-height: 56px;
+  min-height: 48px;
   padding: 0;
   display: grid;
   align-items: center;
@@ -1411,7 +1496,7 @@ onBeforeUnmount(() => {
 }
 .lesson-row:last-child { border-bottom: 0; }
 .lesson-row:not(.lesson-head):hover { background: var(--hover-bg); }
-.lesson-head { min-height: 40px; color: var(--muted); font-size: 12px; }
+.lesson-head { min-height: 36px; color: var(--muted); font-size: var(--text-sm); background: var(--surface-subtle); }
 .lesson-head span { white-space: nowrap; }
 
 .lesson-index {
@@ -1599,18 +1684,11 @@ onBeforeUnmount(() => {
 .chapter-empty h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--fg); }
 .chapter-empty p { margin: 0; color: var(--muted); font-size: 13px; }
 
-.chapter-summary {
-  padding: 14px 20px 18px;
-  color: var(--muted);
-  font-size: 13px;
-}
-
 .loading-card,
 .empty-card {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-sm);
 }
 .loading-card,
 .empty-card { padding: 48px 24px; text-align: center; }
@@ -1752,28 +1830,26 @@ onBeforeUnmount(() => {
 /* ── 响应式 ───────────────────────────────────────────────────────── */
 /* 1024–1199px：隐藏时长列，保留标题/类型/状态/操作 */
 @media (max-width: 1199px) {
-  .catalog-page { padding-inline: 24px; }
   .lesson-row { grid-template-columns: 52px minmax(180px, 1fr) 110px 100px auto; }
   .duration-col { display: none; }
 }
 
 /* <900px：课时改为上下两层，时长合并进类型行 */
 @media (max-width: 899px) {
-  .catalog-page { padding: 24px 16px 40px; }
-  .course-overview { align-items: flex-start; flex-direction: column; }
+  .catalog-page { padding-bottom: var(--space-8); }
+  .course-overview { align-items: flex-start; }
   .overview-actions { width: 100%; flex-wrap: wrap; }
-  .overview-actions .button { flex: 1 1 auto; }
-  .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
+  .content-section-head { align-items: flex-start; }
   .chapter-header {
     flex-wrap: wrap;
     align-items: flex-start;
-    padding: 12px 16px;
-    gap: 10px;
+    padding: var(--space-3);
+    gap: var(--space-2);
   }
   .chapter-heading { flex: 1 1 auto; min-width: 0; }
   .chapter-actions { margin-left: auto; }
-  .chapter-body { padding-inline: 12px; }
+  .chapter-body { padding-inline: var(--space-3); }
 
   .lesson-row {
     min-height: 0;
@@ -1794,9 +1870,12 @@ onBeforeUnmount(() => {
 }
 
 @media (max-width: 520px) {
-  .course-overview h1 { font-size: 26px; }
-  .stats-grid { gap: 8px; }
-  .stat-card { padding: 14px; }
+  .catalog-page { gap: var(--space-4); }
+  .course-title-line { align-items: flex-start; }
+  .overview-actions .btn { flex: 1 1 auto; }
+  .content-section-head .badge { display: none; }
+  .chapter-actions .text-button { padding-inline: var(--space-1); }
+  .chapter-actions .text-button .app-icon { display: none; }
   .settings-grid { grid-template-columns: 1fr; }
   .preview-body { padding: 16px; }
 }

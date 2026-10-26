@@ -59,7 +59,9 @@ test('教师课程页打开成绩模板弹窗，比例合计校验并保存', as
   })
   await page.goto('/teacher/courses')
   await expect(page.getByRole('heading', { name: '课程管理', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '成绩模板', exact: true }).click()
+  await page.locator('.course-table').getByRole('button', { name: '设置', exact: true }).click()
+  await page.getByRole('link', { name: '成绩管理', exact: true }).click()
+  await page.getByRole('button', { name: '新开班默认模板', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '课程成绩模板' })
   await expect(dialog).toBeVisible()
   await expect(dialog.locator('.template-row')).toHaveCount(4)
@@ -97,7 +99,7 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
     const path = url.pathname.replace('/api/v1', '')
     if (!path.startsWith('/gradebooks')) return route.fallback()
     if (request.method() === 'GET') {
-      if (path === '/gradebooks/offerings') return route.fulfill({ json: { items: [{ id: 31, course_title: '人工智能通识实践', class_name: '一班', term_name: '2026 秋季学期', status: 'active', read_only: false }] } })
+      if (path === '/gradebooks/offerings') return route.fulfill({ json: { items: [{ id: 31, course_id: 1, course_title: '人工智能通识实践', class_name: '一班', term_name: '2026 秋季学期', status: 'active', read_only: false }] } })
       if (path === '/gradebooks/offerings/31') return route.fulfill({ json: book(url.searchParams.get('include_draft') === 'true') })
       if (path === '/gradebooks/offerings/31/snapshots') return route.fulfill({ json: { items: [] } })
       return route.fulfill({ json: { detail: { message: '未知 fixture 请求' } } })
@@ -109,10 +111,10 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
     }
     return route.fulfill({ json: { detail: { message: '未知 fixture 请求' } } })
   })
-  await page.goto('/teacher/gradebook')
+  await page.goto('/teacher/courses/1/manage?tab=grades')
   // 草稿按需加载；加载后才能看到待分配门禁。
   await page.getByRole('button', { name: '加载当前成绩草稿', exact: true }).click()
-  await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
+  // 已有修订的栏目默认折叠，展开后再检查比例明细。
   await page.locator('details.account-panel summary').first().click()
   await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
   await expect(page.getByText(/有 1 个自动关联分项尚未分配栏目内比例/)).toBeVisible()
