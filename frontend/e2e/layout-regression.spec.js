@@ -406,6 +406,37 @@ test('桌面侧栏右上角箭头可收起并展开', async ({ page }, testInfo)
   await expect(shell).not.toHaveClass(/is-collapsed/)
 })
 
+test('通知中心在平板宽度保持标题左对齐且卡片占满内容区', async ({ page }, testInfo) => {
+  const notification = {
+    id: 1, type: 'grading', title: 'AI 评分已完成',
+    content: '你的考试编程题已评分：85.46 分', route: null,
+    is_read: false, created_at: '2026-10-21T09:09:00Z',
+  }
+  await page.setViewportSize({ width: 900, height: 800 })
+  await layoutFixture(page, 'student')
+  await page.route('**/api/v1/notifications*', route => route.fulfill({
+    json: { items: [notification], unread_count: 1, total: 1 },
+  }))
+  await page.goto('/student/notifications')
+  await expect(page.getByRole('heading', { name: '通知中心' })).toBeVisible()
+
+  const title = await page.locator('.notice-hero .ph-title').boundingBox()
+  const actions = await page.locator('.hero-actions').boundingBox()
+  expect(title.x).toBeLessThan(40)
+  expect(title.x).toBeLessThan(actions.x)
+  expect(actions.x + actions.width).toBeLessThanOrEqual(884)
+
+  const card = await page.locator('.notice-card').boundingBox()
+  const list = await page.locator('.notice-list-panel').boundingBox()
+  expect(Math.abs(card.width - list.width)).toBeLessThanOrEqual(1)
+  await noOverflow(page)
+  await capture(page, testInfo)
+
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.screenshot({ path: testInfo.outputPath('notifications-desktop.png') })
+  await noOverflow(page)
+})
+
 test('练习作答页窄屏单列且结果区横跨整宽', async ({ page }) => {
   const practiceProblem = {
     id: 2,
