@@ -1,5 +1,7 @@
 # 上线前最终评估
 
+> **历史评估，不是当前发布许可。** 主报告保留 2026-08-22 的判断，末尾有 2026-10-20 的追加门禁。其中版本、测试数量、完成度和风险期限不代表当前状态。现行运行方式见[开发指南](development.md)、[部署指南](deployment.md)和[架构总览](架构设计总览.md)；本次发布必须重新核验[生产证据清单](production-evidence-checklist.md)，不能沿用历史 CONDITIONAL GO。
+
 评估基线：当前工作树代码（2026-08-22）。本报告以源码、迁移、运行配置、测试和
 脚本为准；README 只作为待核对的操作入口。学校部署机尚未提供，因此真实镜像、TLS、
 备份恢复、容量和宿主机隔离仍属于外部发布门禁。
@@ -61,7 +63,7 @@ Demo 数据由 `seed-demo` 生成，能复现数据库中的业务样例；本�
 ## 6. 上线前还需要完成的事项
 
 1. 在学校部署机复制 `.env.example`，填入真实密钥、数据库密码、可信代理 CIDR、基础镜像 digest 和 Judge 工作目录。
-2. 按 README 的 staging 流程运行 `build-basic-environment-ci.sh` 发布模式，完成 basic 镜像 smoke、归档或 Registry push/pull，并把真实 digest 写入生产配置。
+2. 按[部署指南](deployment.md)的隔离 basic 构建流程运行 `build-basic-environment-ci.sh` 发布模式，完成 basic 镜像 smoke、归档或 Registry push/pull，并按 Legacy / V2 的不同语义填写真实 digest。
 3. 用批准的 Compose 配置执行空库 bootstrap；保存迁移日志、镜像 digest 和健康检查结果。
 4. 完成数据库、Redis、Storage 的备份恢复和隔离恢复演练，记录 RPO/RTO、责任人和回滚步骤。
 5. 完成学校网关 TLS/HSTS/证书续期、Docker daemon/socket 隔离、目标并发压测、监控告警和回滚演练。

@@ -4,6 +4,8 @@
 > 实际结果和证据见[实施与验收记录](administrative-class-course-decoupling-acceptance.md)。生产迁移、真实业务库切换、目标容量和真实课堂试点仍按验收记录中的外部限制单独执行。
 > 后续维护以本规格为准。发现需要改变业务规则时，应说明影响并记录决定，不能静默缩减范围或用旧规则替代。
 
+2026-10-26 维护补充：业务不变量不变；阶段勾选、迁移证据与未提交声明属于原实施记录。当前命令采用[开发指南](development.md)的 `.env` 隔离方式，数据库 head 以待发布 commit 为准；Kernel / Practice Worker 与 UI 约定见[架构](架构设计总览.md)及[设计系统](dai-design-system-v2.md)。
+
 ## 0. 已确认的决定与实施边界
 
 用户确认了以下三项默认业务规则：课程名单由管理员安排；行政班变更不自动同步课程名单；班内练习榜使用累计练习成绩，转班后进入新班排名。
@@ -409,7 +411,7 @@ def transfer_administrative_members(db, *, actor, source_id, target_id, student_
 
 ## 13. 验证命令与证据要求
 
-命令从相应目录运行。以下命令是实施后的验证入口，本次写规格不代表已经执行，也不得直接复用上一轮的通过数。
+命令从相应目录运行。下列保留原专项文件列表，不代表本次已经执行，也不得复用旧通过数。重跑后端前还应设置 `DAI_ENV_FILE=`、`DAI_ENVIRONMENT=development`、`DAI_AI_ENABLED=false`，避免仅解除数据库 URL 却继续读取开发 `.env`；完整安全命令见开发指南。
 
 ```bash
 # 仓库根：检查diff；迁移命令在backend目录运行

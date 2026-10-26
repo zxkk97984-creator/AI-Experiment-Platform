@@ -1,21 +1,23 @@
 # AI 数据治理与上线门（TASK-020 / F-21）
 
-> 状态：**未审批**——生产默认 `DAI_AI_ENABLED=false`（config.py 与
-> docker-compose.prod.yml 均为 `-false`），关闭时零外呼、人工评分流程完整可用。
+> 状态：**未审批**——Settings 与生产 Compose 默认 `DAI_AI_ENABLED=false`。关闭时不应发生外部 AI 调用；含 AI 的生成、发布、试判等能力会明确拒绝或转复核，不能理解为全部 AI 功能照常运行。
 > 本文件是审批记录载体：完成下方待办并取得责任人签字后，方可显式启用。
 
-## 1. 数据流清单（代码事实，2026-08-14 核查）
+## 1. 数据流清单（2026-10-26 源码核对）
+
+核对入口包括 `ai_client.py`、`ai_prompts.py`、`ai_grading_setup_service.py`、`practice_worker.py` 和 `lab_grading.py`。开发模板目前开启 AI 开关，初次使用必须按[开发指南](development.md#配置文件与密钥)显式关闭；不要用“生产默认关闭”推断开发环境已关闭。
 
 | 数据 | 发送时机 | 目的 | 是否含身份信息 |
 | --- | --- | --- | --- |
-| 学生提交代码 | AI 评分（active 模式）、AI 生成 Rubric/测试组 | 评分/生成评分标准 | 否（仅代码文本，不带姓名/学号） |
+| 学生代码与静态分析 / 测试汇总 | shadow / active 评分、完整试判、自主练习 AI 评分 | 按锁定标准评价 | 不主动追加姓名 / 学号，代码文本本身仍可能含个人信息 |
 | 隐藏测试代码 | AI 生成测试组/Rubric 快照 | 生成评分标准 | 否 |
 | 参考答案（教师提供） | AI 生成 Rubric | 生成评分标准 | 否 |
 | Rubric 文档 | AI 评分输入 | 评分依据 | 否 |
 | 题目题干/评分约束 | AI 评分与生成 | 评分上下文 | 否 |
+| 实验代码、报告分析和平台汇总指标 | 发布参考试评 / 实验含 AI 量表项评分 | 从已发布等级中选择 | 不主动附带身份字段，但自由文本需按敏感数据管理 |
 
 发送去向：`DAI_AI_BASE_URL`（默认 `https://aihub.codingpython.cn`，模型 `DAI_AI_MODEL`）。
-**不发送**：学生姓名/学号、教师身份、课程元数据、考试答案之外的其他业务数据。
+平台不应主动将学生姓名、学号、账号凭据或实验隐藏标签加入评分上下文；但用户粘贴到源码、题干、约束和报告中的身份或秘密不会因此自动消失。学校须审批实际字段与样本，明确隐藏用例 / 参考答案外发范围，不能仅凭字段名承诺“绝无个人信息”。
 日志脱敏：`app/services/ai_client.py` 的异常清洗不会记录 API Key（`test_ai_client.py::test_api_key_not_in_repr` 守护）。
 
 ## 2. 用户告知与退出路径
@@ -44,10 +46,12 @@
 
 ## 4. 关闭时的行为（已实现并有测试守护）
 
-- API：所有 AI 端点（Rubric 生成/测试组生成/发布门禁）返回 503 `AI_NOT_READY`；
+- API：需要外部 AI 的生成 / 试判 / 发布门禁按当前接口返回未就绪错误；状态查询、既有评分和人工复核读取不因关闭而全部不可用。不得将此概括为“所有 AI 路由均返回 503”。
 - Worker：`process_ai_grade` 在 `settings.ai_ready=False` 时**不构造 HTTP 客户端、
   零外呼**，任务以不可重试终态转 `review_required`（人工评分路径）；
 - 人工评分：legacy 判题与教师覆盖评分不受影响。
+
+正式 Judge / AI、Kernel、Practice、Lab 是不同执行角色。正式评分和一键配置需要独立 AI 消费者；练习提交的 AI 阶段由 Practice Worker 消费 `practice:ai:queue`，不挤占正式 AI 队列。生产 `ai` profile 还需有效开关和 Key；专用 AI Worker 无 Socket，但 Practice Worker 持有容器执行权限，不可一概称所有外呼进程无 Socket。操作见[部署指南](deployment.md)，本次未新增审批、调用付费 AI 或重评历史成绩。
 
 ## 5. 触发条件
 

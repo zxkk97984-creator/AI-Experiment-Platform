@@ -3,6 +3,8 @@
 本清单把仓库内可复现的代码/CI 证据与部署方必须在真实环境提供的证据分开。
 仓库测试、disposable Compose smoke 或占位 digest **不能替代**生产证据；未勾选的外部门禁保持 NO-GO。
 
+准备与发布顺序见[生产部署指南](deployment.md)，开发检查见[本地开发与测试](development.md)，运行日志见[日志与排障](observability.md)。文档更新不改变下列外部门禁的签字状态。
+
 单校教学升级的功能、迁移和试点步骤见[教学升级操作](school-teaching-upgrade.md)。200名独立学生、30分钟混合负载的准备和运行方法见[容量验收](school-capacity.md)，本地只读smoke不计入该门禁。
 
 ## 仓库内可复现证据
@@ -38,14 +40,15 @@ npm audit --omit=dev --audit-level=high
 Compose 配置检查必须使用部署方批准的真实环境文件；不要把 `.env`、Registry Secret 或生产凭据写入仓库，也不要用假 digest 代替配置：
 
 ```bash
-docker compose --env-file <approved-production-env-file> \
+PRODUCTION_ENV_FILE='/secure/path/dai-production.env'
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml config --quiet
 # 生产只拉取 CI 发布并验证过的应用镜像，不在部署机源码构建
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml pull
 ```
 
-`<approved-production-env-file>` 必须包含 `DAI_BACKEND_IMAGE`、`DAI_FRONTEND_IMAGE` 的完整
+将 `PRODUCTION_ENV_FILE` 替换为已批准的真实配置文件路径；文件必须包含 `DAI_BACKEND_IMAGE`、`DAI_FRONTEND_IMAGE` 的完整
 `repository@sha256:...` 引用（CI 发布 job summary 会给出可复制行）；生产编排不允许 `build:`，
 源码构建只能通过 `docker-compose.build.yml` override 在 CI/E2E/本地验收中使用。
 
@@ -91,3 +94,10 @@ docker compose --env-file <approved-production-env-file> \
 - 记录旧格式在途批次处理结果、未确认预览、未分班学生数量及处理入口；不得以“结构迁移成功”代替归属确认。
 - 保存 MySQL 约束/并发命令、结果和专用测试库名称；仓库内 SQLite 结果只作为功能回归证据。
 - 记录真实浏览器控制台无应用错误、移动端页面无横向溢出、练习排行榜前三名/本人窗口与课程成绩隔离检查。
+
+## 2026-10-26 维护复核要求
+
+- 记录待发布 commit 的完整迁移 head，而非沿用历史评估的旧终点；新编程任务核对可信评分版本、逐例隔离确认和历史基线保留。
+- 分别检查 Judge / Kernel / Practice / Lab / Account / Environment Builder，含练习独立 AI 队列及已启用的正式 AI Worker。API ready 不替代这些检查。
+- 当前 Python 风险接受清单为空；不得复用已于 2026-10-08 移除的过期例外。最终镜像和运行依赖仍需本次审计证据。
+- 本次文档与 UI 检查不改变任何外部门禁勾选，不代替生产镜像、数据恢复、TLS、容量或审批签字。

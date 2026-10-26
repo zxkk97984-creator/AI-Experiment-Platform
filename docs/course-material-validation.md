@@ -1,8 +1,12 @@
 # 课程资料上传校验与边界
 
+> 维护核对：2026-10-26。当前实现入口为 `backend/app/api/course_materials.py`、`services/course_material_service.py`、`services/material_upload_validation.py` 与 `frontend/nginx.conf`。以下历史验证结果保留原有范围，不代表本次执行了文件上传或生产扫描。
+
 > 2026-10-20 课程上下文：资料仍属于共享课程，学生的读取资格由有效课程教学班决定；从课程内“课程资料”进入时固定当前课程，行政班身份不直接授予资料访问。教学班菜单只显示当前课程与实例活动，不再渲染跨课程选择器或第二套侧栏。
 
 普通资料与视频、ZIP 的字节限额由 `material_max_upload_bytes` 和 `material_large_max_upload_bytes` 控制，默认分别为 100 MiB 和 500 MiB。列表 API 返回这两个值，界面提示和文件选择后的大小预检使用服务端配置。改变限额需同步 Nginx 请求体限额，给 multipart 元数据留出余量；不能只改后端环境变量。
+
+对应环境变量为 `DAI_MATERIAL_MAX_UPLOAD_BYTES`、`DAI_MATERIAL_LARGE_MAX_UPLOAD_BYTES`；下载签名有效期由 `DAI_MATERIAL_URL_TTL_SECONDS` 控制。Nginx 资料入口当前为 512 MiB 请求体上限，外层代理也需协调；签名未过期不代表撤权后的请求仍可下载。私有对象与数据库绑定必须共同[备份恢复](backup-restore.md)。
 
 上传前根据扩展名确定限额，并检查实际文件大小，再执行格式校验；类型判断不信任浏览器声明的 Content-Type。文件存放在私有资料存储中，下载再次校验账号、课程权限、发布状态、版本和会话。这些措施对应 [OWASP 文件上传规范](https://cheatsheetseries.owasp.org/cheatsheets/File_Upload_Cheat_Sheet.html) 中的分层校验、权限、私有存储与大小限制要求。
 
@@ -40,3 +44,5 @@ PDF 检查有效版本头、尾部 `startxref` 与 `%%EOF`、交叉引用位置�
 自动化覆盖签名伪造、缺失 PDF 结束标记或对象、错误 Root 和 xref、ZIP 路径与重复名称、链接、加密、压缩比、展开量、目录分配前限制、截断目录、PPTX 必需成员和视频 ftyp 长度。合法微型经典 PDF 和 xref stream PDF 另经 `pdfinfo` 解析验证，均为一页。测试与日志保存在忽略的 `.runtime/school-verification` 中；这些测试不是生产内容扫描或目标服务器容量证据。
 
 另外在 SQLite 与专用 MySQL 数据库中，通过复制阶段另一事务提交负责人移交、会话撤销、凭据变更、禁用或角色变化，验证最后提交不会复用旧授权；覆盖资料并发归档、版本更新和复制失败。两类数据库均使用独立测试库，未修改学校业务数据库。
+
+维护时按 `backend/tests/automated/test_course_material*` 和相关权限 / 存储回归定位用例，并在[隔离配置](development.md#测试与质量检查)中执行；文件名、过滤参数以当前测试目录为准。格式检查不能替代 PDF / 视频在真实浏览器中的可用性验证。

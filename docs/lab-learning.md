@@ -1,5 +1,7 @@
 # 实验教学、训练与自动评测
 
+> 维护核对：2026-10-26。发布与备份顺序见[部署指南](deployment.md)，资源与真实容量见[容量验证](school-capacity.md)。交互单元格、后台实验任务和正式代码判题是不同链路，不能用一个 Worker 的存活替代全部执行验收。
+
 实验继续使用平台自己的 Notebook 界面与隔离 Python 内核。旧实验维持人工评分；只有通过参考试评并发布的实验版本启用新流程。课程内 Notebook 与独立实验模块共用该功能。
 
 ## 教师备课
@@ -84,21 +86,23 @@ python predict.py --input /input/samples.csv --model-dir /submission \
 
 ## 部署与运维
 
-1. 备份数据库及Storage，按现有bootstrap流程升级到`20260926_0001`。迁移只新增表，不改旧实验成绩。生产禁止降级删除实验依据。
-2. API与lab-worker必须使用相同数据库、对象存储及资源预算。生产Compose已添加`lab-worker`与`lab_data`持久卷；本地`start.sh`／`dev-up.sh`也管理该进程。
+1. 备份数据库及 Storage，按统一 bootstrap 升级至待发布版本的 head。`20260926_0001` 是实验领域的历史起点，不是当前迁移终点；使用 `alembic current` / `alembic heads` 核对。生产禁止降级删除实验依据。
+2. API、kernel-worker 与 lab-worker 必须使用匹配的数据库、Docker daemon、对象存储、工作目录及资源预算。Kernel Worker 消费交互单元执行，Lab Worker 执行训练、验证和评分；两者不能互相替代。生产 Compose 包含这两个服务，本地脚本按配置管理 Lab、固定管理 Kernel Worker。
 3. 按学校设备设置预算：`DAI_LAB_TOTAL_CPUS`、`DAI_LAB_TOTAL_MEMORY_MB`、`DAI_LAB_INTERACTIVE_RESERVED_MEMORY_MB`、`DAI_LAB_MAX_KERNELS`、`DAI_LAB_TRAINING_CONCURRENCY`。预算应先扣除API、数据库、现有判题／构建Worker和lab-worker本身的占用。初始后台并发1、任务30分钟。
 4. 构建并检查新的CPU镜像，使用注册工具创建新环境版本，不覆盖旧的`torch-cpu`版本：
 
 ```bash
-# 在仓库根目录执行；若构建网络使用宿主回环代理，可加 --network=host。
-docker build -f backend/docker/lab/Dockerfile -t dai-lab-cpu:20260926 .
-backend/.venv/bin/python scripts/register_lab_environment.py --image dai-lab-cpu:20260926
+# 仓库根目录；以下 tag 仅是本地候选，不是生产镜像引用
+LAB_IMAGE="dai-lab-cpu:$(git rev-parse --short=12 HEAD)"
+docker build -f backend/docker/lab/Dockerfile -t "$LAB_IMAGE" .
+backend/.venv/bin/python scripts/register_lab_environment.py --image "$LAB_IMAGE"
 # 明确选择配置中的目标数据库和有效管理员ID后才执行：
+ADMIN_ID='<有效管理员ID>'
 backend/.venv/bin/python scripts/register_lab_environment.py \
-  --image dai-lab-cpu:20260926 --apply --admin-id <管理员ID>
+  --image "$LAB_IMAGE" --apply --admin-id "$ADMIN_ID"
 ```
 
-注册脚本默认只检查镜像，不写数据库；`--apply`读取`backend/.env`及环境变量。生产先自行推送学校Registry，使用`repository@sha256:digest`注册，并保持各执行节点可用。镜像验证包括PyTorch、数据依赖、非root导入和CPU运算；旧已知受影响PyTorch版本拒绝注册。依赖版本固定在Dockerfile，仍应执行学校的镜像安全审查。
+注册脚本默认只检查镜像，不写数据库，但检查会实际启动受限容器。`--apply` 读取 `backend/.env` 及环境变量；替换管理员占位值并核对数据库后才执行。生产先推送学校 Registry 并回拉，将命令中的镜像参数换成 `repository@sha256:...`，保持各执行节点可解析。镜像验证包括 PyTorch、数据依赖、非 root 导入和 CPU 运算；旧已知受影响版本拒绝注册。依赖版本固定在 Dockerfile，仍应执行最终镜像安全审查。
 
 5. AI复用既有`DAI_AI_ENABLED`、模型地址／密钥／模型名。缺失或故障时进入明确的未就绪／人工复核流程，不生成假分。
 6. GPU默认关闭。部署方须准备NVIDIA运行环境，使用合适的PyTorch CUDA wheel索引构建独立镜像，先以注册脚本`--device gpu --gpu-device 0`实测，再配置`DAI_LAB_GPU_ENABLED=true`、`DAI_LAB_GPU_DEVICES=0`。GPU整卡独占，只供后台任务；正式评分保持CPU基准。没有显卡时不能宣称GPU已验收。
@@ -108,6 +112,8 @@ backend/.venv/bin/python scripts/register_lab_environment.py \
 训练日志默认保留末尾1MiB，`DAI_LAB_LOG_MAX_BYTES`可设为4KiB～8MiB；MySQL使用MEDIUMTEXT存放日志，UTF-8截断不会突破字节额度。资源首次准入采用原子锁记录；取消已领取的任务时，须等容器清理完成才释放CPU／内存／GPU预算。
 
 管理员环境页面展示生效额度与队列。`./start.sh logs lab`查看本地Worker日志。备份必须包括数据库、`lab_data`（或对应S3前缀）、Studio资料及现有工作区。临时教材缓存可以重建；正式模型、数据版本和评分历史不可当缓存清除。
+
+Notebook 异步排队先查看 `./start.sh logs kernel` 或生产 `kernel-worker` 日志；训练 / 评分再查看 Lab 日志。租约过期不等于资源空闲，确认旧容器已停止并清理后才能释放额度，不能手工删租约记录“腾容量”。
 
 100～200人是在线教学目标，不意味着同数量训练任务同时运行。已提供功能模拟脚本，生产MySQL、HTTP并发、磁盘和实际训练吞吐需在部署机测量。
 

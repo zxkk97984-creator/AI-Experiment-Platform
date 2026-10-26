@@ -4,11 +4,11 @@
 >
 > 架构模型：管理员维护「环境档位 → 不可变环境版本 → 受控包版本」，每个版本构建一份统一 judge/kernel 运行镜像并冻结内容 digest；作业/题目/提交/Notebook/实验记录只绑定环境版本 ID，运行时解析为 digest。**生产运行只使用绑定 digest，不使用 `latest` 标签。**
 
-## 当前状态与验收边界（2026-08-21）
+## 当前状态与验收边界（2026-10-26 维护核对）
 
 环境编辑器 V2 的控制面和业务链路已经落地：Profile/Draft/immutable Version、包与 Python 版本校验、构建队列与 Worker heartbeat、结构化构建错误、发布/回滚、历史绑定和教师选择均已实现。测试结果以当前 CI 或本地命令输出为准；本手册不固化易过期的用例数量。
 
-本地代码验收不等于生产镜像验收。本轮剩余工作属于部署方必须在**真实部署机**完成的外部条件：
+本地代码验收不等于生产镜像验收。实际启动顺序见[部署指南](deployment.md)，以下条件仍须部署方在**真实部署机**提供证据，本次文档同步不代签：
 
 1. 部署机上的 Docker daemon 正常运行，Compose 服务能受控访问 Docker socket；
 2. Registry 仓库和只读 Docker `config.json` Secret 已配置；
@@ -77,32 +77,34 @@ V2 管理端点均位于现有 `/environments` Router：`GET /editor-options`、
 
 ### 0.3 V2 迁移
 
-当前 V2 迁移链从 `20260820_0001` 到 `20260820_0003`，基于 `20260819_0003`。迁移会新增 Draft/Publication 表、回填 requested/resolved spec、固定历史 Python 3.12、设置 current pointer 和 migration baseline 审计记录，并为 Profile/Version 建立同 Profile 复合外键；不删除旧包目录、镜像、构建日志或业务外键。
+环境 V2 的历史迁移段为 `20260820_0001`—`20260820_0003`，基于 `20260819_0003`，不是整个项目的当前 head。该段新增 Draft/Publication 表、回填 requested/resolved spec、固定历史 Python 3.12、设置 current pointer 和 migration baseline 审计记录，并建立同 Profile 复合外键；不删除旧包目录、镜像、日志或业务外键。部署应使用待发布版本的完整迁移链。
 
 **全新库不能直接执行 `upgrade head`。** 旧的业务绑定迁移 `c5d6e7f8a901` 会在升级必填环境外键前检查 `basic` 是否已有真实 `available + image_digest`。生产/CI/开发入口都应调用统一 bootstrap；部署方仍须在已备份、可回滚的维护窗口执行并留存真实证据：
 
 ```bash
+# 替换为批准的实际文件；不要把带秘密的文件提交到 Git
+PRODUCTION_ENV_FILE='/secure/path/dai-production.env'
 # 0. 只启动数据库和 Redis，不启动 API/Worker
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml up -d mysql redis
 
 # 1. 使用批准的真实环境文件（不得使用占位 digest）执行统一两阶段入口
 #    DAI_BACKEND_IMAGE / DAI_FRONTEND_IMAGE 必须是 CI 发布的完整 digest 引用
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml run --rm migrate
 
 # 2. 迁移后检查，确认旧 digest/外键不变，再拉取应用镜像并启动完整栈
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml config --quiet
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml pull
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml up -d
 ```
 
 `bootstrap_database.py` 会先执行迁移 A，再调用 fail-closed 的 basic seed，最后执行 head；当前 revision 已在 head 时幂等跳过。`seed-basic-environment-mysql.py` 在非生产环境可用于一次性空库烟测；生产必须提供 `DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST`，脚本会拒绝占位值。若没有可信的 basic 预构建产物，应停止 bootstrap，不能为了通过迁移检查伪造 digest。
 
-降级默认被拒绝，因为会删除 V2 业务列和审计数据；只有一次性、已备份的测试库显式设置开关后才允许升级/降级循环：
+降级默认被拒绝，因为会删除 V2 业务列和审计数据。以下只描述环境 V2 当时的隔离迁移测试：测试库须恰好处于该迁移段，后续迁移另有降级限制，不能拿当前 head 一次退回旧版本：
 
 ```bash
 export DAI_ALLOW_ENVIRONMENT_V2_DOWNGRADE=true
@@ -119,7 +121,7 @@ export DAI_ALLOW_ENVIRONMENT_V2_DOWNGRADE=true
 这三个概念必须分开：
 
 - **Docker daemon** 是实际创建容器和构建镜像的后台引擎（通常由 `dockerd` 提供）；Docker CLI 只是客户端。
-- **Docker socket**（通常是 `/var/run/docker.sock`）是 CLI/Worker 与 daemon 通信的 Unix socket。生产 Compose 只给确需容器生命周期权限的 `api`、确定性 `worker`、`environment-builder` 挂载它；可选的 `ai-worker` 不挂载 socket、`judge-work` 或 Registry Secret。socket 权限等价于较高的主机控制权。
+- **Docker socket**（通常是 `/var/run/docker.sock`）是 CLI/Worker 与 daemon 通信的 Unix socket。当前持有者为 `api`、`worker`、`kernel-worker`、`practice-worker`、`lab-worker`、`environment-builder`；`ai-worker` 不挂载 socket、`judge-work` 或 Registry Secret。完整清单见[隔离说明](security/docker-socket-isolation.md)，不能用容器只读挂载误判 daemon 权限已隔离。
 - **部署机** 是真正运行 Docker daemon、MySQL/Redis 和 Compose 的服务器或虚拟机，不是 API 容器，也不是 Codex/CI 的受限执行沙箱。
 - **Registry** 是保存环境镜像的仓库（Harbor、云 Registry 或 Docker Hub 等）。构建成功后必须推送到仓库并按 digest 回拉，教师和学生运行时不依赖可变 `latest` 标签。
 
@@ -133,9 +135,10 @@ docker info
 
 # Compose、必填变量和 Registry Secret 文件可解析
 # 环境文件必须提供 DAI_BACKEND_IMAGE / DAI_FRONTEND_IMAGE 的 digest 引用
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml config --quiet
-test -r "$DAI_ENV_REGISTRY_DOCKER_CONFIG_FILE"
+# 下方文件须与生产配置中的 Registry Secret 路径一致
+test -r /secure/path/registry-config.json
 
 # 确认 daemon 没有对外暴露未经保护的 Docker TCP API（Linux）
 ss -lnt | grep -E ':(2375|2376)\b' && echo '拒绝：Docker TCP API 不应公网监听' || true
@@ -151,19 +154,19 @@ rootful Docker 通常通过受控的 `docker` 用户组访问 socket；rootless 
 
 ```bash
 # 启动数据库和 Redis；迁移命令统一调用本手册 0.3 的 bootstrap 入口
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml up -d mysql redis
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml run --rm migrate
 
 # 按 digest 拉取应用镜像，启动完整栈并观察构建 Worker
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml pull
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml up -d
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml ps
-docker compose --env-file <approved-production-env-file> \
+docker compose --env-file "$PRODUCTION_ENV_FILE" \
   -f docker-compose.prod.yml logs -f environment-builder
 ```
 
@@ -174,7 +177,7 @@ docker compose --env-file <approved-production-env-file> \
 | readiness | API 显示 Registry 可用、Worker heartbeat 未过期、Docker daemon 可用 |
 | build | job 从 `queued` 进入 `running`，完成依赖解析、smoke 和 `pip check` |
 | push/pull | Worker 推送到 `DAI_ENV_REGISTRY_REPOSITORY`，再按远端 digest 回拉成功 |
-| 数据落库 | 版本进入 `available`，`image_digest` 为真实 `sha256:<64 位 hex>`，旧版本未被修改 |
+| 数据落库 | V2 版本进入 `available`，`image_digest` 为完整 `repository@sha256:<64 位 hex>`；不与 Legacy basic 的裸 image ID 混填，旧版本未被修改 |
 | 教师链路 | 教师新建作业只看到当前发布版本；旧作业仍绑定原版本 |
 | 回滚链路 | 回滚只改变 Profile current pointer，不删除旧版本或镜像 |
 
@@ -186,7 +189,7 @@ docker compose --env-file <approved-production-env-file> \
 
 ### 1.1 Compose 服务
 
-`docker-compose.prod.yml` 在 `api`/`worker`/`frontend`/`mysql`/`redis` 之外新增 `environment-builder`：
+生产完整服务清单见[部署指南](deployment.md#服务职责)，本节只展开环境构建相关服务：
 
 | 服务 | 职责 | 关键点 |
 |---|---|---|
@@ -210,12 +213,12 @@ DAI_ENV_BUILD_LOG_MAX_BYTES=61440                      # 构建日志 60 KiB 尾
 
 #### Redis 密码（生产强制）
 
-`docker-compose.prod.yml` 为 Redis 启用 `--requirepass`，并用 `${DAI_REDIS_PASSWORD:?...}` 强制该变量非空；`api`/`worker`/`environment-builder` 与 bootstrap 迁移的 `DAI_REDIS_URL` 均内嵌同一密码。**密码和所有服务的 Redis URL 必须在同一次发布中一起更新**：只改密码会让连接被拒绝，只改 URL 会让密码校验失败。
+生产 Redis 使用 `--requirepass`，要求 `DAI_REDIS_PASSWORD` 非空；连接 Redis 的 API 与各类 Worker 必须使用相同密码。`migrate` 的引导以数据库为主，不应假定它继承全部 API 连接配置。**密码和所有 Redis 客户端配置必须在同一次发布中一起更新**。
 
 升级步骤：
 
 1. 在批准的 env 文件中设置新的 `DAI_REDIS_PASSWORD`，并把所有 `DAI_REDIS_URL` 同步改为 `redis://:<新密码>@redis:6379/0`。
-2. `docker compose -f docker-compose.prod.yml up -d redis` 让新密码生效，随后重建 `api`、`worker`、`environment-builder`（`up -d` 会按 env 变化重建相关服务）。
+2. 在维护窗口更新 Redis，并协调重建 API、Judge、Kernel、Practice、Lab、Environment Builder 以及已启用的 AI Worker 等所有 Redis 客户端，不能只重启旧三服务清单。
 3. 用 `REDISCLI_AUTH=<新密码> redis-cli -h redis ping` 或 Compose healthcheck 确认返回 `PONG`，再恢复流量。
 
 回滚：恢复旧密码，并把全部服务 URL 一起改回。若回滚到无密码的旧版 Compose，必须同时移除 `--requirepass` 覆盖和 URL 中的 `:<密码>@` 段；只回滚其中一半会导致服务无法连接 Redis。
@@ -277,11 +280,13 @@ digest 是内容寻址，任意节点只要拉取同一镜像即得到相同 dig
 ```bash
 # 幂等：已 available 不重建；draft/failed 且无活跃 build job 时才入队
 cd backend
-./.venv/Scripts/python.exe -m app.cli seed-environments            # 仅建目录/版本
-./.venv/Scripts/python.exe -m app.cli seed-environments --enqueue  # 同时入队构建
+.venv/bin/python -m app.cli seed-environments            # 仅建目录/版本
+.venv/bin/python -m app.cli seed-environments --enqueue  # 同时入队构建
 ```
 
 `environment-builder` 在 compose 中随 `docker compose up -d` 常驻；也可在宿主机手动验证：
+
+Windows PowerShell 使用 `.venv\Scripts\python.exe`。`--enqueue` 只处理 draft / failed 且无活动构建的版本；不会把 disposable bootstrap 已标为 available 的占位 basic v1 自动变成真实镜像。首个真实 basic 的隔离构建 / 导入使用[部署指南](deployment.md#3-准备首个-basic-环境)，已有业务记录保持原版本，禁止绕过审计随意改写 digest。
 
 ```bash
 docker compose -f docker-compose.prod.yml up -d environment-builder
@@ -293,9 +298,10 @@ docker compose -f docker-compose.prod.yml logs -f environment-builder
 课程开始前 10~15 分钟在所有运行节点：
 
 ```bash
-docker pull dai-env:basic-v1          # 或 docker load < dai-env-basic-v1.tar
+ENV_IMAGE='registry.school.example/dai-env@sha256:<真实digest>'
+docker pull "$ENV_IMAGE"             # Legacy basic 使用已验证归档 docker load
 # 每个 digest 做一次离线 import smoke，使层与常用模块进入页缓存
-docker run --rm --network none --user 1000:1000 dai-env:basic-v1 python -c "import pytest"
+docker run --rm --network none --user 1000:1000 "$ENV_IMAGE" python -c "import pytest"
 ```
 
 运行时强制 `--pull=never`，本机缺 digest 时 fail closed 并告警，**不允许学生请求触发在线拉取**。
@@ -308,7 +314,7 @@ docker run --rm --network none --user 1000:1000 dai-env:basic-v1 python -c "impo
 
 1. 停止 `environment-builder`（`docker compose stop environment-builder`），避免产生新版本。
 2. 回滚教师/学生前端——不影响控制面数据与已绑定记录。
-3. 回滚运行链路代码到 Phase 1，恢复此前已 smoke 的不可变 `DAI_JUDGE_IMAGE` / `DAI_KERNEL_IMAGE` 引用；`latest` 只允许用于本地开发，不可写入生产配置。
+3. 仅回滚到与当前数据库、评分协议、认领栅栏及业务写入兼容的已验证应用版本；不可笼统退回历史 Phase 1。恢复此前 smoke 的不可变镜像引用，API 与全部消费者协调切换。
 4. 生产不执行 `alembic downgrade`；关闭 V2 开关并回滚应用/Compose 配置即可，数据库和镜像保持可审计状态。
 5. 只有一次性、已备份的测试库才允许设置 `DAI_ALLOW_ENVIRONMENT_V2_DOWNGRADE=true`，并按 `20260820_0003 → 20260819_0003` 做验证循环；不要在现有生产库试验。
 6. **不删除已生成镜像**；待系统恢复并核对引用后人工处理。
@@ -343,9 +349,9 @@ docker push registry.example.com/dai-env:basic-v1                 # 未来运行
 
 ---
 
-## 6. 容量建议（几百人规模）
+## 6. 容量现状与历史估算
 
-> 结论：**当前「单 Worker、Kernel 无准入上限、固定 900 秒回收」的单机方案不能承诺 300~500 人**。300 人 basic-heavy 可采用 256 GiB 加强单机；500 人或 data/torch 占比较高时推荐三节点起步。第一版不必引入 Kubernetes，但必须升级为「有准入、有队列、有资源预算」的运行平台。
+> 当前已包含 Kernel / Practice 独立 Worker、数据库资源租约、内核数量与 CPU / 内存预算，不再是“Kernel 无准入上限”。这些控制不能自动证明 300～500 人容量。当前发布目标及验证流程以[容量指南](school-capacity.md)为准；下方硬件表与多节点方案是历史规划估算，不是最低配置承诺或已实施集群。
 
 ### 6.1 内存预算（按容器 `--memory` 上限求和，不可按平均 RSS 乐观超配）
 
@@ -367,7 +373,9 @@ docker push registry.example.com/dai-env:basic-v1                 # 未来运行
 - 首次上线 Docker 可用磁盘至少 250 GB（镜像+构建缓存+多历史版本可达 100~200 GB），并始终保留 20% 空闲。
 - 构建 torch 时主机最好保留 4 GB 以上可用内存；Builder 与高峰运行任务隔离。
 
-### 6.2 必须的容量控制（升级清单）
+### 6.2 当前控制与尚未验收的规划
+
+当前 `lab_resources.py` 使用数据库事务锁和租约做共享准入，过期记录不能直接当作空闲额度；`DAI_LAB_MAX_KERNELS`、总 CPU / 内存、交互保留内存和训练并发约束实际运行。以下 Redis 准入、压力分段回收、启动速率、自动延后和主动告警属于历史规划目标，未逐项由当前源码或目标机证据确认，不能当成已启用默认配置：
 
 - Kernel 数量上限 + 按 `minimum_memory_mb` 加权内存预算（Redis 原子准入，30 秒有界等待，超限返回 `KERNEL_CAPACITY_EXCEEDED` HTTP 429 + 中文提示）。
 - 压力感知回收：容量 <60% 时 900 秒；60%~75% 时 600 秒；≥75% 时 300 秒；≥90% 或可用内存 <15% 时停止准入并按 LRU 回收（不回收持有执行锁的 Kernel）。课程结束 5 分钟后按 `course_id` 批量回收。
@@ -375,9 +383,9 @@ docker push registry.example.com/dai-env:basic-v1                 # 未来运行
 - 判题 Worker：每进程 prefetch=1，300 人 8 个、500 人 16 个起步；Judge/Exam 与 AI Worker 分离，防外部 AI 延迟阻塞 Docker 判题。
 - Builder 忙时延后：活跃 Kernel 内存预算 >50%、判题队列 >100 或最老任务 >120 秒时保持 queued 不构建。
 - 监控：活跃 Kernel 数/内存额度（80% 告警）、宿主机可用内存（25% 告警 / 15% 停准入 / 10% 紧急回收）、Kernel 创建 p95 >15 秒、准入拒绝持续 5 分钟、队列最老任务 120/300 秒、Docker OOM/exit 137、digest 缺失（任意一次立即告警）、Docker 盘 <20% 告警 / <10% 阻止新构建。
-- 容量验收必须做 300/500 用户阶梯压测，不能仅用单容器 smoke 推断。
+- 若计划扩展到 300 / 500 用户，必须另行完成对应阶梯压测；当前 200 用户混合验收不能外推到该规模。
 
-### 6.3 推荐三节点方案（500 人 basic/data 混合）
+### 6.3 历史三节点规划（500 人 basic/data 混合，未实施）
 
 | 节点 | 建议配置 | 职责 |
 |---|---|---|
@@ -394,6 +402,9 @@ torch-cpu 初始全局上限 128，超过排队或提示。多节点需：构建
 ```bash
 # 查看构建队列与 job
 docker compose -f docker-compose.prod.yml logs -f environment-builder
+```
+
+```text
 # 管理 API（admin token）：
 GET  /environments/builds                    # 任务列表
 GET  /environments/builds/{job_id}/log       # 脱敏日志

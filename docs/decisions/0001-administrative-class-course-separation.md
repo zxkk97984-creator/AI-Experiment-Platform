@@ -6,6 +6,8 @@
 
 详细约束、任务、迁移和验收见 [实施规格](../administrative-class-course-decoupling-spec.md)及[验收记录](../administrative-class-course-decoupling-acceptance.md)。本文记录为什么采用此设计，不是生产上线声明。
 
+2026-10-26 维护复核：未改变或取代该决定，原决定 / 本地验收日期不变。后续迁移、Worker 拆分和 UI 微调不改变两类成员关系的事实源。现行部署和验证入口见[部署指南](../deployment.md)及[文档导航](../README.md)。
+
 ## 背景
 
 决定前，旧班级按学期建档，课程授课实例必须绑定一个旧班级，部分班级名单变更会自动同步课程名单。学生自主练习班内榜使用课程授课名单，出现按课程选“班级”的体验。

@@ -1,17 +1,19 @@
 # 班级课程成绩簿
 
+> 维护核对：2026-10-26。接口与规则以 `backend/app/api/gradebook.py`、`services/gradebook_service.py` 和 `frontend/src/views/GradebookView.vue` 为准。运行与隔离测试入口见[开发指南](development.md)，历史 MySQL 结果不代表本次重新执行。
+
 成绩簿属于管理员分配的课程教学班（课程、学期、教师和独立教学班编码/名称）。管理员查看全校，任课教师只管理负责实例，课程内容负责人没有其他班级成绩权限。学生只查看已发布的本人分项、总分和历史归档；转班后本人历史成绩保留。行政班与学生长期身份不参与成绩归属，行政转班不触发修订、重算或快照复制。
 
 ## 学生与管理员查看
 
 - 学生从「课程 → 对应课程 → 课程成绩」查看。请求按 `course_id` 过滤班级，只有一个教学班时自动选中；多个教学班或学期时在课程内选择，并写入 `offering_id` 以支持刷新和前进后退。
 - 未发布、无权访问、加载失败和往期只读分别呈现；只有教师已发布的分项、比例、总评和版本可作为正式成绩，课程概览中的最近任务反馈不等于正式总评。
-- 管理员可在授课安排或成绩簿查看授权课程教学班；行政班本身不生成第二套成绩簿。
+- 教师和管理员统一从「课程管理 → 当前课程 → 成绩管理」设置本课程各班成绩；授课安排中的「成绩管理」也进入此处。侧栏不再提供独立成绩簿入口。旧链接带班级参数时转到对应课程，无参数时返回课程列表。
 - `GET /api/v1/gradebooks/offerings` 的每项补充 `course_id`，用于前端关联真实课程，不能靠同名课程或标题推断。
 
 ## 教师使用
 
-1. 进入「课程成绩管理」，选择课程 / 班级 / 学期。首次配置提供平时30%、实验40%、考核30%；一级与各栏目内的二级比例分别必须合计100%。二级分项可添加、删除和修改比例。
+1. 进入「课程管理 → 当前课程 → 成绩管理」，选择当前课程的班级 / 学期，在「栏目与比例」设置当前班级成绩方案。「新开班默认模板」用于维护后续班级的初始方案，新班建册时复制，已有班级不会被后续模板修改覆盖。一级与各栏目内的二级比例分别必须合计100%。二级分项可添加、删除和修改比例。
 2. 分项可以人工录入，或绑定本实例已发布的作业、考试、实验。同一活动不能重复计入不同分项。所有分项归一到百分制，再用Decimal按两级比例计算，最终四舍五入到两位小数。
 3. 作业按题目实得分 / 题目满分的总和归一。当前作业题是100分制；考试按所有题的实际分值归一。实验平台已有选定提交时固定使用其公开成绩；普通实验和作业可以选择最高或最新已公开有效分。新的正式实验提交仍在排队、运行、恢复或等待复核时，即使已有旧选定分，也须等待完成或由教师明确复核分项后再发布总评。
 4. 缺交不会静默记零，需教师填写原因明确确认，未提交部分才记零，已得部分分数保留。待评分、系统错误、尚未公开成绩仍阻止发布。免修分项只在所属一级栏目内重新分配权重；整个一级栏目免修时不能发布，需要调整配置。
@@ -30,14 +32,20 @@
 ## 接口
 
 - `GET /api/v1/gradebooks/offerings`：本角色授课实例选择项。
+- `GET/PUT /api/v1/gradebooks/courses/{course_id}/default-config`：课程默认栏目模板；`POST .../offerings/{id}/config/restore-default` 是带修订与原因的显式恢复，不能视为后台自动同步。
 - `GET /api/v1/gradebooks/offerings/{id}`：教师配置/草稿/最新官方版本，学生只有本人官方版本。
 - `PUT .../{id}/config`、`PATCH .../{id}/entries`、`POST .../{id}/adjustment`：配置、分项、最终总分调整。
 - `POST .../{id}/publish`、`POST .../{id}/archive`：创建独立成绩版本，必填原因。
 - `GET .../{id}/snapshots`、`GET /api/v1/gradebooks/snapshots/{snapshot_id}`：历史版本与按角色过滤的内容。
 - `GET /api/v1/gradebooks/snapshots/{snapshot_id}/export?format=xlsx|csv`：版本导出。
 
-验证使用隔离数据库：`env -u DAI_DATABASE_URL -u DAI_REDIS_URL .runtime/verify-venv/bin/pytest -q backend/tests/automated/test_gradebook.py`。
+验证使用安装当前依赖的后端虚拟环境，不依赖某台机器的 `.runtime/verify-venv`：
+
+```bash
+# backend/；仅隔离测试配置
+env -u DAI_DATABASE_URL -u DAI_REDIS_URL DAI_ENV_FILE= DAI_ENVIRONMENT=development DAI_AI_ENABLED=false .venv/bin/python -m pytest -q tests/automated/test_gradebook.py
+```
 
 `backend/tests/automated/test_gradebook_mysql_concurrency.py` 使用两个独立MySQL会话及事件 / 屏障，验证预览后转班、撤权、学期关闭、栏目和分数变化、两次同时发布的CAS、正式提交与总评发布的两种竞争顺序。设置`DAI_TEST_GRADEBOOK_MYSQL_URL`后运行该文件；它只接受管理员专门建立的空`dai_school_gradebook_verify`数据库，结束后删除该测试库中的表，拒绝非空库及其他库名。并发验证强制使用`REPEATABLE READ`。
 
-已在隔离MySQL完成这组真实事务验证；测试中的队列完成成绩为确定性测试证据，不代表真实Docker评测或部署机容量。真实恢复与上线规模仍需在目标服务器验收。
+此前在隔离 MySQL 中记录过这组事务验证；本次文档核对未重跑 MySQL。测试中的队列完成成绩为确定性测试证据，不代表真实 Docker 评测或部署机容量。真实恢复与上线规模仍需在目标服务器验收。

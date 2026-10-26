@@ -1,11 +1,13 @@
 # Demo 演示数据体系
 
-本项目提供一套**真实、可重复生成、适合开发测试与项目演示**的 Demo 数据。
+本项目提供一套**确定性生成、适合隔离开发与项目演示**的 Demo 业务样例。业务关系通过真实模型落库，但 Fixture 分数不是实际学生、真实 AI 或 Docker 评测的证据。
 
 - 入口：`python -m app.cli seed-demo`（幂等，可重复执行）
 - 固定参考日期默认 2026-12-07（可 `--reference-date now` 取运行当日）
 - 所有权登记表 `demo_seed_marks`：`--reset-demo` 只清理 Demo 自己创建的数据
 - 与 CI / E2E / 自动化测试完全隔离（不占用 `admin/teacher/student` 用户名）
+
+2026-10-26 维护核对：源码为 `backend/app/seed_demo/` 与 `app.cli`。本次不在现有数据库重新播种或重置，下方规模与验证表保留为历史样例；实际数量应使用同一 commit、参考日期和播种参数的输出。启动见[开发指南](development.md)，生产禁止播种固定密码 Demo 账号。
 
 ---
 
@@ -22,18 +24,16 @@
    > 真实 basic 镜像 digest，不能用占位值。若仅做 SQLite fixture 演示，可使用项目
    > 的开发 `.env` 和 disposable 模式。
 
-2. 环境档位（basic 必须 available 且带**真实镜像 ID**；data/torch-cpu 可选）：
+2. 选择演示模式：纯业务演示推荐 `seed-demo --force-fixture`，仍要求 bootstrap 已建立可用 basic 记录，但不要求该占位版本已能在 Docker 执行。真实运行则必须使用目标 daemon 上实际可解析的环境镜像；data / torch-cpu 按课程需要另行准备。
 
    ```bash
    .venv/bin/python -m app.cli seed-environments --enqueue   # 创建档位 + 入队构建
    # 方式 A（推荐，真实镜像）：启动环境构建 Worker 完成 basic v1 构建
    #   .venv/bin/python -m app.worker.environment_builder_worker
-   # 方式 B（仅 disposable 烟测，占位 digest）：空库一次性初始化
-   #   DAI_DATABASE_URL='mysql+pymysql://dai:dai_password@localhost:3306/dai_platform' \
-   #     ../scripts/seed-basic-environment-mysql.py
+    # 不要对已有业务库重复插入或手工覆盖 basic 镜像记录
    ```
 
-   > 方式 B 只用于本地/CI disposable 烟测，不能作为生产 basic 产物或上线证据。
+    > disposable bootstrap 的 available basic 是演示占位，不能作为生产产物或真实执行证据。`--enqueue` 会跳过已 available 的版本，不会自动修复占位 basic；首个真实 basic 使用[隔离构建与导入流程](deployment.md#3-准备首个-basic-环境)。
    > **真实判题前置**：`seed-demo` 的真实 Docker 判题要求 basic 的 `image_digest`
    > 是本机真实存在的镜像 ID（`docker image inspect sha256:...` 能查到）。
    > 占位 digest（如 `sha256:aaa...`）会被 `real_judge_available` 判定为不可用，
@@ -43,10 +43,7 @@
 
    ```bash
    docker image inspect dai-env:basic-v1 --format '{{.Id}}'
-   # 将上一条命令的完整输出替换到 <TARGET_MACHINE_IMAGE_ID>
-   docker exec dai-mysql mysql -uroot -proot_password dai_platform \
-     -e "UPDATE environment_versions SET image_digest='<TARGET_MACHINE_IMAGE_ID>' \
-          WHERE profile_id=(SELECT id FROM environment_profiles WHERE slug='basic') AND version_number=1;"
+    # 仅检查当前 daemon；不要通过 UPDATE 改写已有绑定版本的 digest
    ```
 
 ---
@@ -58,6 +55,9 @@ cd backend
 
 # 播种（默认固定参考日期 2026-12-07，任意时刻运行产出一致）
 .venv/bin/python -m app.cli seed-demo
+
+# 推荐：跨机业务演示固定使用 Fixture，不外呼 AI 或真实判题
+.venv/bin/python -m app.cli seed-demo --force-fixture
 
 # 演示当日时效（截止临近/即将考试等按真实当前时间计算）
 .venv/bin/python -m app.cli seed-demo --reference-date now
@@ -126,7 +126,7 @@ Notebook 模板（published）→ 挂课时 + 独立模块 → 学生打开（st
 
 ---
 
-## 五、数据规模（播种后真实计数）
+## 五、历史数据规模（不是本轮重测）
 
 | 表 | 数量 | 表 | 数量 |
 |---|---|---|---|
@@ -144,14 +144,14 @@ Notebook 模板（published）→ 挂课时 + 独立模块 → 学生打开（st
 | course_whitelist_students | 3 | announcements | 5 |
 | storage_objects / storage_quarantines | 0 / 0 | demo_seed_marks | 3604 |
 
-（数量由固定随机种子决定，同一代码版本 + 同一参考日期下完全一致。）
+上述是此前固定种子的观察值，不是所有代码版本下的保证。后续用户操作、题库及播种代码变化会影响数量；核对当前结果时保存 commit、日期参数、Fixture / 真实运行模式及输出，不能复制本表作为新证据。
 
 ---
 
-## 六、验证结果
+## 六、历史验证与当前复验入口
 
 - **幂等**：连续两次 `seed-demo` 计数一致（无重复行）。
-- **重置**：`--reset-demo` 清空业务表后重播，计数与首次一致；环境控制面保留。
+- **重置**：`--reset-demo` 清理登记的 Demo 自有行后重播，不是清空整个业务表；环境控制面和未登记的业务数据保留。
   已实测在调用过通知/偏好/教师改分接口后仍可正常重置（自动清理引用 Demo 数据的运行态与审计行）。
 - **真实判题**：basic 镜像 ID 可用时，固定核心学生（elite/average）的 legacy 作业提交
   走真实 Docker 判题（`seed_fixture=false`、真实 `execution_time_ms`）；

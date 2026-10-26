@@ -254,7 +254,7 @@
 - 56px 高、sticky、`--surface` 底、下边框。
 - 左右结构：移动端菜单按钮（`.menu-btn`，桌面隐藏）→ 侧栏收起按钮（可选）→ **面包屑** → 弹性空间 → 全局搜索 → 通知 → 账户。
 - 面包屑 `.crumb`：mono 12px、`--muted`；分隔符 `.sep`；当前项 `.current` 为 `--fg`、单行省略。
-- `.header-search`：32px 高、320px 宽（最大 40vw）、`--surface-sunken` 底 + `--border`；左侧搜索图标 15px；输入无边框；右侧 `kbd` 快捷键 10px mono。
+- `.header-search`：默认顶栏 36px 高、320px 宽（最大 40vw），工作区变体为 44px 高；`--surface-sunken` 底 + 单层 `--border`，左侧搜索图标 15px。输入无独立边框、背景、内边距或阴影；不再显示右侧快捷键徽标，保留 Ctrl / Command + K 聚焦行为。
 
 ### 4.4 页面头 `.page-head`
 
@@ -277,7 +277,7 @@
 
 ### 5.2 字体系统
 
-- 页标题 `.h1`、区块标题 `.h2` 必须衬线。
+- 页标题 `.h1`、内容区块标题 `.h2` 沿用衬线层级；教务等操作表单弹窗使用 `--font-body`，避免与字段字体割裂。
 - 正文 / 表格正文 / 控件 14px；表格内容 13px；辅助文本 12px / 11px。
 - 所有数字（得分、统计、页码、编号）使用 `.num` 或 mono + tabular-nums。
 - 中英文混排不单独造字号；使用 token。
@@ -333,6 +333,7 @@
 - 统一使用全局 `DsSelect`，不要直接新增原生 `select`。组件保留原生表单值、必填、禁用和 `v-model.number` 语义，但由页面内浮层呈现选项，避免系统菜单向上覆盖标题或越出视口。
 - 矩形边框控件，非 Pill；默认 32px 高、5px 圆角。菜单优先向下展开；空间不足时才向上，并钳制在 12px 视口安全边距内。
 - 支持方向键、Home/End、输入前缀定位、Enter/Space 选择、Escape/Tab 关闭，以及选择后焦点恢复。
+- `DsSelect` 自带可见边框、箭头和聚焦状态，消费页面的普通布局容器不要再画第二层边框或添加箭头。页面级尺寸调整从父级上下文或 scoped `:deep()` 约束，不改通用组件内部结构。
 - hover 边框 `--fg`；展开/聚焦边框 `--accent` + 3px `--accent-soft` 光环。工具栏宽度通常 130–170px；多选继续使用专用的「复选 + 计数」组件。
 
 ### 5.6 搜索
@@ -347,7 +348,7 @@
 
 - 32px 高；图标 15px `--faint` 绝对定位左侧 10px；`.input` 左 padding 32px。
 - `.clear` 20px、默认隐藏；`.searchbox.has-value .clear` 才显示；hover 清空按钮 `--surface-sunken`。
-- 顶栏全局搜索使用 `.header-search` 结构，含 `<kbd>⌘K</kbd>`；列表页搜索复用 `.searchbox`。
+- 顶栏全局搜索使用 `.header-search`，不附加可见快捷键徽标；列表页搜索复用 `.searchbox`。组合搜索输入仍需 `class="input"`，再由组件重置内层视觉，避免旧版裸输入样式覆盖造成双边框。
 
 ### 5.7 Tabs
 
@@ -439,6 +440,10 @@
 - head/body/foot 用发丝线分隔；footer 主操作在右。
 - 交互：`Escape` 关闭、遮罩点击关闭、打开后焦点移入首个输入或操作控件。
 - 用于确认、创建等聚焦任务；复杂多段编辑放全屏 / 抽屉，不放 modal。
+
+教务专业 / 行政班表单使用 `.academic-dialog` 变体：最大 480px，标题采用 17px `--font-body`，附简短说明；表单标签、36px 输入框与示例统一对齐。顶部不画分隔线，底部保留细线、浅背景和右对齐的取消 / 保存按钮，右上角为有可访问名称的关闭按钮。
+
+滚动容器使用独立 `.modal-body`，`fieldset` 仅负责成组禁用，重置为 `border: 0; margin: 0; padding: 0; min-width: 0`。不要依赖 fieldset 自身滚动，否则窄屏时内部内容可能盖住底部操作。标题和 footer 不收缩；保存期间禁用表单、取消和关闭，Escape / 遮罩也不能关闭。失败后保留输入并展示错误。
 
 ### 5.13 抽屉（Drawer）
 
@@ -743,3 +748,10 @@
 列表按标题/主操作、紧凑统计、筛选、数据、分页排列。长班级信息可复用 `ClassSummary`，用原生展开交互保留完整内容。窄选择栏通常 280px，主名单/编辑区使用 `minmax(0, 1fr)`；设置高度限制的 Flex 列表必须避免条目收缩重叠。
 
 弹窗标题与操作区不收缩，正文拥有滚动区。缺少焦点管理的本地弹窗可引入 `vDialogFocus`，它负责初始焦点、Tab 循环及关闭后返回触发控件；Escape、取消和忙碌状态仍由原组件处理。已有独立焦点管理的弹窗不可重复绑定。
+
+## 当前页面约定补充（2026-10-26）
+
+- 学生实验页 `.summary-panel` 是单个概览面板，桌面五列，以细线分隔；数字使用等宽字体，只用 accent 突出“进行中”，不使用彩色粗竖条。≤560px 改为两列，总数独占末行；这是该页面的响应式约定，不套用全局 `.metric-strip` 单列规则。
+- 实验目录排序框只保留 `DsSelect` 自身的一层边框和一个箭头。
+- 顶栏搜索框、实验概览与排序的实现分别见 `AppHeader.vue`、`views/student/ExperimentView.vue` 和 `components/student/ExperimentCatalog.vue`；教务弹窗见 `components/admin/AdministrativeClassesPanel.vue`。
+- 教务弹窗浏览器回归入口为 `frontend/e2e/academic-dialog-ui.spec.js`，覆盖 320 / 768 / 1024 / 1440px、短视口操作区、关闭与保存失败重试。执行方法见[开发指南](development.md#测试与质量检查)。

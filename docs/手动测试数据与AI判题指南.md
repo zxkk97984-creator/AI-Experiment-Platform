@@ -1,6 +1,6 @@
 # 手动测试数据与 AI 判题指南
 
-> 用途：部署后不依赖 seed 命令，纯手动在教师端录入一套完整数据，验证「课程 → 作业 → 考试 → 实验 → AI 判题」全流程。所有数据可直接复制粘贴。
+> 用途：在隔离验收环境手动录入数据，验证「课程 → 作业 → 考试 → 实验 → AI 判题」流程。2026-10-26 已按当前 Worker、可信评分版本和授课边界修订；示例用于编辑草稿，不等于可跳过校验直接发布。
 >
 > 约定：以下 Bash 路径写法 `.venv/bin/python` 在 Windows PowerShell 中对应 `.venv\Scripts\python.exe`。
 
@@ -27,6 +27,10 @@
    - 已跑过 seed：用 `teacher_zhang` / `Demo1234!`；
    - 未跑过 seed：用自建管理员创建教师，或直接以 admin 操作；
 3. 学生账号：seed 的 `demo_student_elite`、`demo_student_average`、`demo_student_struggling`、`demo_student_new`（密码同上）。他们分别属于 2024 级大数据专业的 1～4 班，行政班可在“个人中心 → 账号资料”核对；课程教学班名单由管理员在“授课安排”独立维护。`seed-demo` 不会创建本机 MySQL、上传文件或 Docker 镜像；未播种时先在管理员端创建至少 2 名学生并加入课程名单，否则发布范围 `all_enrolled` 的作业/考试学生看不到。
+4. 默认保持 AI 关闭，先验证确定性路径。真实单元运行需要 Kernel Worker，作业 / 考试需要 Judge Worker，自主练习需要 Practice Worker，训练 / 实验评分需要 Lab Worker；准备匹配的真实环境镜像。
+5. 新作业 / 考试代码题还需已确认并启用的可信评分版本，`legacy` 是评分模式，不代表可以绕过数据用例门禁。pytest 示例用于静态转换草稿；检查转换完整性，确认 `isolated_case_v2` 的独立用例语义后启用，再发布任务。已有历史任务不能靠重判时读取最新题目来改变旧基线。
+
+运行、密钥、隔离与数据边界统一见[开发指南](development.md)、[AI 数据治理](ai-data-governance.md)及[部署指南](deployment.md)。在已有真实课程上做操作会创建提交和成绩，应使用专用测试班。
 
 ---
 
@@ -112,7 +116,7 @@ print(type(age))   # <class 'int'>
 | 发布范围 | `all_enrolled`（默认） |
 
 ```text
-本次作业共 2 题满分 100 分。请实现指定函数并通过全部隐藏测试。
+本次作业共 2 道百分制代码题。请实现指定函数并通过全部隐藏测试。
 每题可多次提交，取最高分。
 ```
 
@@ -392,28 +396,32 @@ def reverse_string(s):
 
 系统自动创建配套 Studio 模板。发布后进 Player 运行 `print("hello dai")` 单元格，验证 Kernel 容器正常。
 
+课程型实验还必须由管理员 / 任课教师发布到相应课程教学班；只发布模板不自动授予学生任务访问。学生“实验”页的统计、状态筛选和排序应随实际目录结果变化，不填静态数字。评分实验的参考试评与版本要求见[实验教学](lab-learning.md)。
+
 ---
 
 ## F. AI 判题测试（shadow / active）
 
 ### F0 开启 AI 配置
 
-编辑 `backend/.env`（参照 `backend/.env.example` 中 `DAI_AI_*` 组）：
+仅在完成治理审批的隔离环境编辑 `backend/.env`；真实 Key 存入秘密配置，不粘贴到文档、日志或截图：
 
 ```env
 DAI_AI_ENABLED=true
 DAI_AI_BASE_URL=https://aihub.codingpython.cn
-DAI_AI_API_KEY=sk-你的真实key
+DAI_AI_API_KEY=<由秘密管理提供的实际Key>
 DAI_AI_MODEL=deepseek-v4-flash
 ```
 
-然后重启 **API 和 Judge Worker**（两者都读取该配置）：
+然后重启使用该配置的 API 与 Worker，确保独立 **AI Worker** 已启动；只启动 Judge 不会消费 AI 队列：
 
 ```bash
-./scripts/dev-down.sh && DAI_DEV_NO_BROWSER=1 ./scripts/dev-up.sh
+./start.sh restart
+./start.sh status
+./start.sh logs ai
 ```
 
-验证就绪：<http://localhost:8000/api/v1/health/ready> 或教师端设置页的 AI 状态。
+检查教师设置页或 `GET /api/v1/ai-grading/status` 的 AI readiness，并通过专用测试题验证实际调用。`/health/ready` 只验证 API 依赖，不证明 AI 服务、Key 或 Worker 可用。生产还需显式启用 Compose `ai` profile。
 
 ### F1 三种评分模式
 
@@ -424,7 +432,7 @@ DAI_AI_MODEL=deepseek-v4-flash
 | `active` | 确定性分（F+R）+ AI 分（A+Q）按公式合成为正式分 | 必填（字段必填） | **必填** | **必填** | AI 正式参与评分 |
 
 合分公式（固定）：`F60 + A20 + R10 + Q10 = 100`
-- **F（功能 60 分）/ R（健壮性 10 分）**：来自 test_groups 的确定性 pytest 结果；
+- **F（功能 60 分）/ R（健壮性 10 分）**：来自确认版本中的可信数据用例结果；pytest 源码用于静态转换，不与学生代码共享解释器后自行申报通过数；
 - **A（算法思路 20 分）/ Q（代码质量 10 分）**：来自 AI 按 Rubric 打分；
 - 考试中再按 `final_score_100 / 100 × 题目分值` 折算。
 
@@ -480,7 +488,7 @@ def test_no_solution_returns_empty():
 
 
 def test_negative_target():
-    assert user_code.two_sum([-3, 4, 90], -3 + 90 - 87) == [0, 1] if False else True
+    assert user_code.two_sum([-3, 4, 90], 1) == [0, 1]
 ```
 
 #### 参考答案 reference_solution
@@ -506,9 +514,9 @@ def two_sum(nums, target):
 }
 ```
 
-#### 测试组 test_groups（核心！F 组合计 ≤60，R 组合计 ≤10）
+#### 测试组 test_groups（F 合计 60，R 合计 10）
 
-在题目 AI 配置面板的测试组中添加两个组（每组是一段 pytest 源码 + 元信息）：
+在题目 AI 配置草稿中添加两个组（pytest 源码 + 元信息），保存后检查转换报告。当前一键启用要求 F / R 完整权重为 60 / 10，不能只配一个 F 组或把不可转换用例当作已生效。
 
 **组 1 — 功能维度 F，满分 60**
 
@@ -541,7 +549,7 @@ def test_case_zero_and_large():
 
 
 def test_case_single_pair_long_array():
-    assert two_sum(list(range(100)) + [999, 1998], 999 + 1998) == [100, 101]
+    assert two_sum([0, 1, 2, 3, 999, 1998], 2997) == [4, 5]
 ```
 
 **组 2 — 健壮性维度 R，满分 10**
@@ -568,8 +576,7 @@ def test_minimal_inputs():
 
 
 def test_result_order_ascending():
-    result = two_sum([7, 3], 10)
-    assert result == sorted(result)
+    assert two_sum([7, 3], 10) == [0, 1]
 
 
 def test_repeated_calls_stateless():
@@ -577,13 +584,14 @@ def test_repeated_calls_stateless():
     assert two_sum([4, 5], 9) == [0, 1]
 ```
 
-> 说明：每个组的 tests 若没写 import，系统会自动前置 `from user_code import *`；组内按通过的测试比例给分（如 5 过 1 挂 ≈ 该组 50 分制折算）。
+> 示例使用字面量调用与明确期望值，避免 `range`、任意动态表达式或依赖前一调用状态的断言阻止静态转换。`isolated_case_v2` 每个用例独立执行，不能据同一测试函数里写了两次调用就宣称验证了共享状态。组分按可信结果折算，例如 60 分组的 6 个用例通过 5 个得 50 分；实际计数以转换后的用例为准。
 
 #### 操作顺序（active 关键流程）
 
-1. 填完上述所有字段，AI 模式选 **active** → **保存题目**；
-2. 保存后在 AI 配置面板点 **生成 Rubric** → 校对内容 → **锁定 Rubric**（未锁定的 Rubric 无法发布）；
-3. 发布作业 —— 此时后端校验 `ai_ready` + 锁定 Rubric，全部满足才能发布成功。
+1. 保存题目及参考解法，在一键 AI 配置中生成或编辑 Rubric / F-R 草稿；生成完成不是已启用。
+2. 核对逐项分值、入口函数、比较规则和静态转换报告；建议用参考解法及错误解法完整试判，确认没有未转换断言或伪通过。
+3. 教师显式“保存并启用”，后端在同一事务锁定 Rubric、生成可信数据版本、确认隔离用例语义并绑定版本。修改草稿后不能继续沿用旧修订的启用请求。
+4. 发布作业；发布还会验证授课范围、环境和当前可信评分版本。`GRADING_VERSION_REQUIRED` 时先补齐版本，不绕过门禁。旧提交不因本次启用自动重评。
 
 ### F3 学生提交测试 active 题
 
@@ -627,7 +635,7 @@ def two_sum(nums, target):
 
 ### F4 shadow 模式示例（可选）
 
-把 B2 的「统计元音字母」复制为新题，评分模式选 **shadow**，并补配一个测试组（hidden_tests 沿用原题）：
+把 B2 的「统计元音字母」复制为新题，评分模式选 **shadow**。下表仅展示 F 组；仍须补齐 10 分 R 组、锁定标准并确认 / 启用完整可信版本（hidden_tests 沿用原题）：
 
 | 属性 | 值 |
 | --- | --- |
@@ -645,7 +653,7 @@ def two_sum(nums, target):
 
 考试特有差异：
 - 合成分按 `final_score_100 / 100 × 50` 折算为该题得分；
-- 考试 active 题交卷后会进入 **review_required（待教师终审）** 状态，需教师在逐题改分/AI 复核中确认后生效——这本身就是要测的流程之一。
+- 考试会等待 active AI 终态。合法完成的答案可参与自动汇总；AI 失败、无效证据或标记待复核时才进入 `review_required`。不能把“每份 active 考试必定人工终审”当固定结果；应分别测试自动成功与人工补救路径。
 
 ---
 
@@ -661,12 +669,12 @@ def two_sum(nums, target):
 | 6 | 考试发布 | 校验通过（≥1 题、总分>0、起止时间合法） |
 | 7 | 学生全对交卷 | 自动出分 100 |
 | 8 | 实验 Player | Kernel 单元格能执行出 `hello dai` |
-| 9 | active 题保存→Rubric→发布 | Rubric 可生成并锁定，发布成功 |
+| 9 | active 题保存→配置草稿→可信版本启用→发布 | 标准、F/R 用例及环境合法，发布成功 |
 | 10 | active 题交哈希表解 | F=60、R=10，A/Q 由 AI 给分，总分≈100 |
 | 11 | active 题交暴力解 | F/R 满分但 A 维度可能被 AI 扣分（证明 AI 生效） |
 | 12 | active 题交缺边界解 | R 组部分失败被扣分 |
 | 13 | shadow 题提交 | 正式分走 legacy，复核处可见 AI 对比 |
-| 14 | 考试 active 题交卷 | 进入 review_required，教师终审后生效 |
+| 14 | 考试 active 题交卷 | 完成则汇总；模拟失败 / 待复核时验证人工补救，不伪造统一终态 |
 
 ---
 
@@ -674,7 +682,8 @@ def two_sum(nums, target):
 
 | 报错 | 原因 | 处理 |
 | --- | --- | --- |
-| `503 AI_NOT_READY` | 发布含非 legacy 题，但 `DAI_AI_ENABLED`/Key 未配置或服务未重启 | 检查 backend/.env 并重启 API + Judge Worker；或把题目改回 legacy |
+| `503 AI_NOT_READY` | 非 legacy 发布或生成所需 AI 未就绪 | 核对审批、配置与独立 AI Worker，检查 AI 状态；legacy 仍须有效可信评分版本 |
+| `GRADING_VERSION_REQUIRED` | 新任务缺少可发布的可信数据基线 | 检查转换、确认、启用和版本与题目 / Rubric 的绑定，不能只填写 hidden_tests |
 | `503 AI_RUBRIC_UNAVAILABLE` | Rubric 生成时 AI 调用失败（网络/Key 无效/超时） | 核对 BASE_URL 与 API_KEY，稍后重试 |
 | `shadow/active 需要测试组` | 非 legacy 题没配 test_groups 就有提交进来 | 补测试组 |
 | `缺少锁定 Rubric` / 发布被拒 | Rubric 生成了但没锁定，或保存题目前就想发布 | 先保存题目 → 生成 → 锁定 → 再发布 |

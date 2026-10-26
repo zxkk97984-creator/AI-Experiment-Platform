@@ -1,5 +1,7 @@
 # 账号、名单导入与密码管理
 
+> 2026-10-26 维护核对：独立加密密钥与 Account Worker 仍是批次执行前提；运行与日志见[开发指南](development.md)及[日志指南](observability.md)。以下历史容量样本不是本次重跑或学校吞吐保证。
+
 ## 使用流程
 
 管理员先在「教务管理 → 专业与行政班」建立专业和长期行政班（专业编码、入学年份、行政班编码、班名），再到「名单与批次」选择“行政班档案”或“学生账号及行政归属”模板。学期只用于课程教学班，不再作为行政班的建班属性。
@@ -28,9 +30,9 @@
 
 1. 备份数据库、Storage文件和独立加密密钥；先在隔离副本迁移、验证恢复。
 2. 在后端虚拟环境安装更新后的 `requirements.txt`。
-3. 生成独立Fernet密钥，设置 `DAI_ACCOUNT_SECURITY_KEYS`，不要使用JWT密钥，也不要提交到Git。
+3. 生成独立 Fernet 密钥，设置 `DAI_ACCOUNT_SECURITY_KEYS`；不要使用 JWT 密钥或提交到 Git。API 与 Account Worker 使用同一组解密密钥，恢复备份时也须保留所需历史密钥。
    本地写入自己的 `backend/.env`；生产由部署环境向API和account-worker注入相同值。
-4. 通过现有 `scripts/bootstrap_database.py` 升级至当前 head（`20261019_0003`），按[授课升级说明](school-teaching-upgrade.md)核对旧绑定候选。
+4. 通过 `scripts/bootstrap_database.py` 升级至待发布版本的 head，使用 `alembic current` / `alembic heads` 核对，不把历史行政班迁移 `20261019_0003` 当成固定终点；按[授课升级说明](school-teaching-upgrade.md)核对旧绑定候选。总体发布顺序见[部署指南](deployment.md)。
 5. 启动 `python -m app.worker.account_worker`；生产Compose已包含 `account-worker`，本地dev-up/dev-down也包含它。
 6. 部署前端，从一个测试班验证后扩大使用。缺密钥时策略修改、含凭据的批次确认返回503，不写明文。
 
@@ -53,6 +55,8 @@ Worker默认两个散列线程、120秒租约，每批准备40份摘要后续租
 ## 验证命令
 
 仅对隔离数据库运行测试，共享测试fixture会创建和删除表，绝不可设置生产 `DAI_DATABASE_URL`。
+
+执行前同样关闭 `.env` 自动读取：`DAI_ENV_FILE=`，并显式使用 development 环境、关闭 AI。不要把本机 `.runtime` 虚拟环境当项目固定依赖路径。
 
 ```bash
 cd backend

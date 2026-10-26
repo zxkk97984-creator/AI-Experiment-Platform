@@ -3,6 +3,8 @@
 > 状态：**拓扑待确认**——仓库内已完成的头部均属于 HTTP 内层职责；
 > HSTS 与证书管理属于真实 HTTPS 终止层（仓库外），待部署方确认后回填 §3。
 
+2026-10-26 对照 `frontend/nginx.conf`、`backend/app/config.py` 和安全头脚本核对了职责；当前仍是 HTTP 内层 + 外部 TLS 终止，不因文档更新确认外部拓扑。部署入口见[生产指南](../deployment.md)。
+
 ## 1. 当前拓扑与头部责任层（代码事实，2026-08-14 核查）
 
 ```
@@ -51,6 +53,8 @@ base-uri 'self'; form-action 'self'; frame-ancestors 'self'
 替换 `style-src 'unsafe-inline'`（如可行）→ 移除 Report-Only 改为强制 →
 如学校门户需要 iframe 嵌入本平台，`frame-ancestors`/`X-Frame-Options`
 须同步放宽并评审（当前按“禁止非预期 frame”处理）。
+
+API 文档默认关闭；开放 `/docs` / `/openapi.json` 时应单独评审 `DAI_API_DOCS_ENABLED`、访问范围和代理规则。CORS 不是鉴权，不能用放宽 CORS 代替授课权限或可信代理配置。
 
 ## 3. 外部待办（部署方确认后回填并签字）
 
