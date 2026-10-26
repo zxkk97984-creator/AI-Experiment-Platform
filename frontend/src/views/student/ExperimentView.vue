@@ -103,17 +103,16 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
         </div>
       </header>
 
-      <section class="metric-strip summary-panel" aria-label="实验状态汇总">
+      <section class="summary-panel" aria-label="实验状态汇总">
         <div
           v-for="stat in summaryItems"
           :key="stat.key"
-          class="metric summary-item"
+          class="summary-item"
           :class="`summary-item--${stat.key}`"
         >
-          <span class="summary-marker" aria-hidden="true"></span>
           <span class="summary-copy">
-            <span class="m-label summary-label">{{ stat.label }}</span>
-            <span class="m-value"><strong>{{ stat.value }}</strong> <small>个模块</small></span>
+            <span class="summary-label">{{ stat.label }}</span>
+            <span class="summary-value"><strong>{{ stat.value }}</strong><small>个模块</small></span>
           </span>
         </div>
       </section>
@@ -144,23 +143,25 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
 .experiment-page { display: flex; flex-direction: column; gap: var(--space-5); color: var(--fg); }
 .page-head h1 { margin: 0 0 6px; font-family: var(--font-display); font-size: var(--text-3xl); font-weight: 600; line-height: var(--lh-tight); letter-spacing: -0.01em; }
 .page-head p { margin: 0; color: var(--muted); font-size: var(--text-md); }
-.summary-panel { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.summary-item { display: flex; align-items: center; justify-content: flex-start; gap: 12px; min-width: 0; padding: 14px 16px; }
-.summary-marker { width: 10px; height: 30px; flex: 0 0 10px; border-radius: var(--radius-sm); background: var(--accent); }
-.summary-item--not_started .summary-marker { background: var(--warning); }
-.summary-item--submitted .summary-marker { background: var(--info); }
-.summary-item--graded .summary-marker { background: var(--success); }
-.summary-item--total .summary-marker { background: var(--accent); }
-.summary-copy { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
-.summary-label { color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
-.summary-copy .m-value { font-size: 22px; line-height: 1; }
-.summary-copy small { color: var(--faint); font-size: var(--text-sm); font-weight: 400; }
+.summary-panel { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: var(--space-5) 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.summary-item { min-width: 0; padding: 4px 24px; }
+.summary-item + .summary-item { border-left: 1px solid var(--border); }
+.summary-copy { display: flex; min-width: 0; flex-direction: column; gap: 12px; }
+.summary-label { color: var(--muted); font-size: var(--text-base); }
+.summary-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.summary-value strong { font-family: var(--font-mono); font-size: var(--text-3xl); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.summary-value small { color: var(--muted); font-size: var(--text-xs); font-weight: 400; }
+.summary-item--started .summary-label, .summary-item--started strong { color: var(--accent); }
 
 @media (max-width: 1024px) {
-  .summary-panel { grid-template-columns: repeat(2, 1fr); }
+  .summary-item { padding-inline: 16px; }
 }
 @media (max-width: 560px) {
   .experiment-page { gap: var(--space-4); }
-  .summary-panel { grid-template-columns: 1fr; }
+  .summary-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0; }
+  .summary-item { padding: 16px; }
+  .summary-item:nth-child(odd) { border-left: 0; }
+  .summary-item:nth-child(n + 3) { border-top: 1px solid var(--border); }
+  .summary-item:last-child { grid-column: 1 / -1; }
 }
 </style>

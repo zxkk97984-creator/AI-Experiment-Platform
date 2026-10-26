@@ -53,6 +53,11 @@ import download from '@iconify-icons/ri/download-2-line'
 import refresh from '@iconify-icons/ri/refresh-line'
 import brain from '@iconify-icons/ri/brain-line'
 import lock from '@iconify-icons/ri/lock-line'
+import building from '@iconify-icons/ri/building-4-line'
+import folder from '@iconify-icons/ri/folder-line'
+import server from '@iconify-icons/ri/server-line'
+import contractLeft from '@iconify-icons/ri/contract-left-line'
+import expandRight from '@iconify-icons/ri/expand-right-line'
 
 /** 语义键 → { data: 图标数据, set: 来源图标集 }；set 透传为 data-set 属性便于测试与排查 */
 export const ICONS = {
@@ -105,4 +110,9 @@ export const ICONS = {
   brain: { data: brain, set: 'ri' },
   // TASK-025（F-29）：课程锁定课时使用——此前缺失导致警告且锁定状态无图标
   lock: { data: lock, set: 'ri' },
+  building: { data: building, set: 'ri' },
+  folder: { data: folder, set: 'ri' },
+  server: { data: server, set: 'ri' },
+  'contract-left': { data: contractLeft, set: 'ri' },
+  'expand-right': { data: expandRight, set: 'ri' },
 }

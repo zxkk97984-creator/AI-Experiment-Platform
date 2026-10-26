@@ -68,15 +68,13 @@ function actionLabel(value) {
             <AppIcon name="close" :size="13" />
           </button>
         </label>
-        <label class="sort-select">
-          <span class="sr-only">实验排序</span>
-          <DsSelect :value="sortBy" @change="emit('update:sort-by', $event.target.value)">
+        <div class="sort-select">
+          <DsSelect :value="sortBy" aria-label="实验排序" @change="emit('update:sort-by', $event.target.value)">
             <option value="default">默认排序</option>
             <option value="recent_desc">最近学习</option>
             <option value="name_asc">名称排序</option>
           </DsSelect>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 10 4 4 4-4"></path></svg>
-        </label>
+        </div>
       </div>
     </div>
 
@@ -217,63 +215,13 @@ function actionLabel(value) {
 }
 
 .sort-select {
-  display: flex;
-  align-items: center;
-  height: 36px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  transition: border-color var(--duration-fast), box-shadow var(--duration-fast);
-}
-
-.sort-select:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.sort-select svg {
-  width: 16px;
-  height: 16px;
   flex: 0 0 auto;
-  fill: none;
-  stroke: var(--faint);
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
+  width: 120px;
 }
 
 .sort-select .ds-select {
   width: 100%;
-  height: 100%;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  outline: 0;
-  background: transparent;
-  color: var(--fg);
-  font-family: var(--font-body);
-  font-size: 13px;
-  box-shadow: none;
-}
-
-.sort-select .ds-select:focus { box-shadow: none; }
-
-.sort-select {
-  position: relative;
-  width: 120px;
-  padding: 0 10px 0 12px;
-}
-
-.sort-select .ds-select {
-  appearance: none;
-  cursor: pointer;
-  padding-right: 18px;
-}
-
-.sort-select svg {
-  position: absolute;
-  right: 9px;
-  pointer-events: none;
+  height: var(--h-input);
 }
 
 .catalog-heading {

@@ -94,8 +94,10 @@ describe('AppSidebar 角色首页导航', () => {
     const { wrapper } = mountAs('student', '/student')
     const collapse = wrapper.get('.sidebar-close')
     expect(collapse.attributes('aria-label')).toBe('收起侧栏')
+    expect(collapse.get('.app-icon').attributes('data-icon')).toBe('contract-left')
     await collapse.trigger('click')
     expect(wrapper.get('.sidebar-close').attributes('aria-label')).toBe('展开侧栏')
+    expect(wrapper.get('.sidebar-close .app-icon').attributes('data-icon')).toBe('expand-right')
   })
 
   it('学生首页项在子路由不高亮', () => {
@@ -198,6 +200,7 @@ describe('AppSidebar admin 菜单', () => {
     const wrapper = mount(AppSidebar, { global: { plugins: [pinia] } })
     const labels = wrapper.findAll('.nav-item').map((i) => i.attributes('aria-label'))
     expect(labels).toContain('环境档位')
+    expect(labels).not.toContain('课程资料')
     const envItem = wrapper.findAll('.nav-item').find(
       (i) => i.attributes('aria-label') === '环境档位',
     )
@@ -216,5 +219,24 @@ describe('AppSidebar admin 菜单', () => {
       (i) => i.attributes('aria-label') === '环境档位',
     )
     expect(envItem.classes()).toContain('active')
+  })
+
+  it('管理员教务菜单使用可区分的语义图标', () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    auth.setUser({ id: 2, username: 'admin', real_name: 'Admin', role: 'admin' })
+    const wrapper = mount(AppSidebar, { global: { plugins: [pinia] } })
+    const expectedIcons = {
+      用户管理: 'user',
+      教务管理: 'building',
+      授课安排: 'calendar',
+      课程管理: 'course',
+      实验管理: 'experiment',
+    }
+    for (const [label, icon] of Object.entries(expectedIcons)) {
+      const item = wrapper.findAll('.nav-item').find((entry) => entry.attributes('aria-label') === label)
+      expect(item.get('.app-icon').attributes('data-icon')).toBe(icon)
+    }
   })
 })

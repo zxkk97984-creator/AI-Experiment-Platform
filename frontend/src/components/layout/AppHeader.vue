@@ -300,14 +300,14 @@ onBeforeUnmount(() => {
         <AppIcon name="search" :size="15" aria-hidden="true" />
         <input
           v-model="searchText"
-          :placeholder="isStudentWorkspace ? '搜索课程、作业、考试' : isTeacherWorkspace ? '搜索课程、作业、学生、提交' : '全局搜索：课程 / 作业 / 学生 / 提交'"
+          class="input"
+          :placeholder="isStudentWorkspace ? '搜索课程、作业、考试' : '搜索课程、作业、学生、提交'"
           aria-label="全局搜索"
           @input="scheduleSearch"
           @keydown.enter.prevent="submitSearch"
           @focus="onSearchFocus"
           @blur="onSearchBlur"
         />
-        <kbd>⌘K</kbd>
       </label>
       <div v-if="searchOpen" class="search-results" role="listbox" aria-label="搜索结果">
         <p v-if="searchLoading" class="search-note">搜索中…</p>
@@ -480,6 +480,41 @@ onBeforeUnmount(() => {
 }
 
 .header-search-wrap { position: relative; }
+.header-search {
+  height: 36px;
+  gap: 10px;
+  padding: 0 12px;
+  cursor: text;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+.header-search:hover {
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.header-search:focus-within {
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.header-search input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--fg);
+  font-size: var(--text-base);
+  line-height: normal;
+}
+.header-search input::placeholder { color: var(--muted); opacity: 1; }
+@media (prefers-reduced-motion: reduce) {
+  .header-search { transition: none; }
+}
 .search-results {
   position: absolute;
   right: 0;
@@ -544,10 +579,13 @@ onBeforeUnmount(() => {
   background: var(--surface);
 }
 
-.workspace-header .header-search:hover,
+.workspace-header .header-search:hover {
+  border-color: var(--border-strong);
+}
+
 .workspace-header .header-search:focus-within {
-  border-color: var(--fg);
-  background: var(--bg);
+  border-color: var(--accent);
+  background: var(--surface);
 }
 
 .workspace-header .header-search input {
@@ -556,11 +594,6 @@ onBeforeUnmount(() => {
   background: transparent;
   box-shadow: none;
   font-size: 13px;
-}
-
-.workspace-header .header-search kbd {
-  border-radius: var(--radius-sm);
-  background: var(--bg);
 }
 
 .workspace-header .notify-btn {
@@ -629,8 +662,7 @@ onBeforeUnmount(() => {
     justify-content: center;
   }
 
-  .workspace-header .header-search input,
-  .workspace-header .header-search kbd {
+  .workspace-header .header-search input {
     display: none;
   }
 

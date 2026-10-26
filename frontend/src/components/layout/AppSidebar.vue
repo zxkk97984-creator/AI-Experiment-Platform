@@ -1,6 +1,6 @@
 <script setup>
 // AppSidebar：共享认证侧栏（Design System V2）。
-// 视觉遵循 dai-ds-v2.css：浅岩灰底、分组标签、36px 导航项、
+// 视觉遵循 dai-ds-v2.css：浅岩灰底、分组标签、44px 导航项、
 // 激活态为 2px 墨松绿左栏 + accent-faint 底；底部用户卡保留真实身份信息。
 // 路由、权限与菜单数据保持原业务逻辑不变。
 
@@ -54,7 +54,7 @@ const collapseLabel = computed(() => (
   compact.value ? '收起侧栏' : (app.sidebarCollapsed ? '展开侧栏' : '收起侧栏')
 ))
 const collapseIcon = computed(() => (
-  compact.value ? 'back' : (app.sidebarCollapsed ? 'chevron-right' : 'back')
+  compact.value ? 'back' : (app.sidebarCollapsed ? 'expand-right' : 'contract-left')
 ))
 
 const menuItems = computed(() => {
@@ -75,8 +75,8 @@ const menuItems = computed(() => {
   ]
   if (auth.isTeacher) return [
     { path: '/teacher',                label: '工作台',     sub: 'Workbench',     icon: 'home',        key: 'home' },
-    { path: '/teacher/materials', label: '课程资料', sub: 'Materials', icon: 'course', key: 'materials' },
-    { path: '/teacher/offerings', label: '班级授课', sub: 'Classes', icon: 'user', key: 'offerings' },
+    { path: '/teacher/materials', label: '课程资料', sub: 'Materials', icon: 'folder', key: 'materials' },
+    { path: '/teacher/offerings', label: '班级授课', sub: 'Classes', icon: 'calendar', key: 'offerings' },
     { path: '/teacher/courses',        label: '课程管理',   sub: 'Courses',       icon: 'course',      key: 'courses' },
     { path: '/teacher/assignments',    label: '作业管理',   sub: 'Assignments',   icon: 'assignment',  key: 'assignments' },
     { path: '/teacher/experiments',    label: '实验管理',   sub: 'Experiments',   icon: 'experiment',  key: 'experiments' },
@@ -93,17 +93,17 @@ const menuItems = computed(() => {
     { path: '/admin/accounts', label: '名单与批次', sub: 'Batches', icon: 'clipboard', key: 'accounts' },
     { path: '/admin/account-security', label: '账号安全与审计', sub: 'Security', icon: 'settings', key: 'security' },
     { path: '/admin/users',         label: '用户管理', sub: 'Users',       icon: 'user',       key: 'users' },
-    { path: '/admin/academics',     label: '教务管理', sub: 'Academics',   icon: 'course',     key: 'academics' },
-    { path: '/admin/offerings', label: '授课安排', sub: 'Offerings', icon: 'user', key: 'offerings' },
+    { path: '/admin/academics',     label: '教务管理', sub: 'Academics',   icon: 'building',   key: 'academics' },
+    { path: '/admin/offerings', label: '授课安排', sub: 'Offerings', icon: 'calendar', key: 'offerings' },
     { path: '/admin/courses',       label: '课程管理', sub: 'Courses',     icon: 'course',     key: 'courses' },
     { path: '/admin/experiments',   label: '实验管理', sub: 'Experiments', icon: 'experiment', key: 'experiments' },
-    { path: '/admin/environments',  label: '环境档位', sub: 'Environments', icon: 'experiment', key: 'environments' },
+    { path: '/admin/environments',  label: '环境档位', sub: 'Environments', icon: 'server', key: 'environments' },
     { path: '/admin/ai-grading',    label: 'AI 评分复核', sub: 'AI Grading', icon: 'brain',      key: 'ai-grading' },
     { path: '/admin/practice/problems', label: '练习题库', sub: 'Practice',          icon: 'code',     key: 'practice-problems' },
     { path: '/admin/practice/appeals',  label: '练习复核', sub: 'Practice Review',   icon: 'clipboard', key: 'practice-appeals' },
     { path: '/admin/practice/settings', label: '练习设置', sub: 'Practice Settings', icon: 'settings', key: 'practice-settings' },
     { path: '/admin/practice/usage',    label: '练习用量', sub: 'Practice Usage',    icon: 'chart',    key: 'practice-usage' },
-    { path: '/admin/logs',          label: '系统日志',     sub: 'System Logs', icon: 'clipboard',  key: 'logs' },
+    { path: '/admin/logs',          label: '系统日志',     sub: 'System Logs', icon: 'assignment',  key: 'logs' },
   ]
   return [home('/student'), ...base, { path: '/account/profile', label: '个人中心', icon: 'settings', key: 'profile' }]
 })
@@ -263,13 +263,14 @@ function navigate(path) {
   text-align: left;
 }
 .logo:hover { background: transparent; border-color: transparent; }
-.nav-item { width: auto; margin: 2px 0 0; border: 0; background: transparent; }
+.nav-item { width: 100%; margin: 2px 0 0; border: 0; }
+.nav-item:not(.active) { background: transparent; }
 .sidebar-foot { display: flex; flex-direction: column; gap: var(--space-1); }
 /* 侧栏右上角唯一的收起/展开控件；窄屏时关闭抽屉，宽屏时切换图标栏。 */
 .sidebar-close {
   display: inline-flex;
   position: absolute;
-  top: 12px;
+  top: 20px;
   right: 12px;
   z-index: 2;
   align-items: center;
@@ -282,7 +283,7 @@ function navigate(path) {
   background: transparent;
   color: var(--muted);
 }
-.sidebar-close:hover { background: var(--surface-sunken); color: var(--fg); }
+.sidebar-close:hover { background: var(--surface-sunken); color: var(--accent); }
 .sidebar-head { padding-right: 48px; }
 
 @media (min-width: 921px) {
@@ -290,7 +291,7 @@ function navigate(path) {
   /* 56px 图标栏放不下品牌文字和右上角箭头，收起后只保留箭头。 */
   .shell.is-collapsed .wordmark { display: none; }
   .shell.is-collapsed .sidebar-close {
-    top: 12px;
+    top: 20px;
     left: 50%;
     right: auto;
     width: 32px;
