@@ -57,8 +57,8 @@ student["grade"] = "大二"    # 新增键值对
 
 ### 常用方法
 ```python
-student.keys()                 # dict_keys(['name', 'age', 'score'])
-student.values()               # dict_values(['小明', 20, 95])
+student.keys()                 # dict_keys(['name', 'age', 'score', 'grade'])
+student.values()               # dict_values(['小明', 20, 98, '大二'])
 student.items()                # 所有键值对
 student.get("phone", "无")     # 安全获取，不存在返回 "无"
 ```
@@ -68,7 +68,7 @@ student.get("phone", "无")     # 安全获取，不存在返回 "无"
 | 特性 | 列表 | 字典 |
 |------|------|------|
 | 访问方式 | 索引（位置） | 键（名称） |
-| 查找速度 | O(n) | O(1) |
+| 按值查找 / 按键查询 | 按值查找 O(n)，索引访问 O(1) | 按键查询平均 O(1)，极端碰撞下可能退化 |
 | 使用场景 | 序列数据 | 键值映射 |
 
 ## 练习
