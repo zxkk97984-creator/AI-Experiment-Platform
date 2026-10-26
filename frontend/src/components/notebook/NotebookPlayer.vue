@@ -5,6 +5,7 @@ import MarkdownCell from './MarkdownCell.vue'
 import ReportCell from './ReportCell.vue'
 import LabStudentPanel from '../labs/LabStudentPanel.vue'
 import CodeCell from './CodeCell.vue'
+import AppIcon from '../ui/AppIcon.vue'
 import { useExperimentStore } from '../../stores/experiment.js'
 import { useAppStore } from '../../stores/app.js'
 
@@ -40,6 +41,48 @@ const statusText = computed(() => {
   if (store.error) return store.error.message
   if (store.dirty) return '未保存'
   return '已保存'
+})
+
+const errorView = computed(() => {
+  const code = loadError.value?.code
+  if (code === 'EXPERIMENT_NOT_RELEASED') {
+    return {
+      icon: 'lock',
+      title: '实验尚未发布',
+      hint: '请联系授课教师将本实验发布到本班后再进入。',
+      back: '返回课程',
+    }
+  }
+  if (code === 'EXPERIMENT_OUTSIDE_WINDOW') {
+    return {
+      icon: 'clock',
+      title: '不在开放时间',
+      hint: '请在教师设置的开放时间内完成实验。',
+      back: '返回课程',
+    }
+  }
+  if (code === 'NOT_FOUND' || code === 'LESSON_NOT_FOUND') {
+    return {
+      icon: 'book',
+      title: '资源不存在',
+      hint: '该内容可能已被删除或下架。',
+      back: '返回上一页',
+    }
+  }
+  if (code === 'FORBIDDEN' || code === 'LESSON_NOT_AVAILABLE' || code === 'COURSE_NOT_AVAILABLE') {
+    return {
+      icon: 'lock',
+      title: '无权访问',
+      hint: '请联系授课教师确认选课与发布状态。',
+      back: '返回课程',
+    }
+  }
+  return {
+    icon: 'warning',
+    title: '加载失败',
+    hint: '请稍后重试，或返回课程查看其他内容。',
+    back: '返回上一页',
+  }
 })
 
 onMounted(async () => {
@@ -116,12 +159,12 @@ function handleUpdateSource(cellId, source) {
   </div>
 
   <div v-else-if="loadError" class="player-error">
-    <div class="error-icon">📭</div>
-    <h2 class="error-title">{{ loadError.code === 'NOT_FOUND' ? '资源不存在' : '加载失败' }}</h2>
+    <div class="error-icon"><AppIcon :name="errorView.icon" :size="46" /></div>
+    <h2 class="error-title">{{ errorView.title }}</h2>
     <p class="error-msg">{{ loadError.message }}</p>
-    <button class="btn-ghost" @click="goBack">
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M10 3L5 8l5 5"/></svg>
-      返回上一页
+    <p class="error-hint">{{ errorView.hint }}</p>
+    <button class="btn btn-secondary btn-sm player-error-back" @click="goBack">
+      <AppIcon name="back" :size="14" />{{ errorView.back }}
     </button>
   </div>
 
@@ -242,17 +285,27 @@ function handleUpdateSource(cellId, source) {
 <style scoped>
 .player-loading { padding: var(--space-6); }
 .player-error {
-  text-align: center; padding: var(--space-16) var(--space-6);
+  max-width: 640px; margin: 0 auto; text-align: center;
+  padding: var(--space-16) var(--space-6);
 }
-.error-icon { font-size: 48px; margin-bottom: var(--space-4); }
+.error-icon {
+  display: grid; place-items: center;
+  width: 72px; height: 72px; margin: 0 auto var(--space-4);
+  border-radius: 50%; background: var(--surface-sunken); color: var(--muted);
+}
 .error-title {
   font-size: var(--text-xl); font-weight: 600; color: var(--fg);
   margin: 0 0 var(--space-2);
 }
 .error-msg {
   font-size: var(--text-sm); color: var(--muted);
+  margin: 0 0 var(--space-2);
+}
+.error-hint {
+  color: var(--faint); font-size: var(--text-sm); line-height: var(--lh-body);
   margin: 0 0 var(--space-6);
 }
+.player-error-back { margin-top: 0; }
 .skeleton-bar {
   height: 16px; margin-bottom: var(--space-3);
   background: var(--border); border-radius: var(--radius-sm);

@@ -18,6 +18,7 @@ import { progressAPI } from '../../api/progress.js'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { examsAPI } from '../../api/exams.js'
 import { dashboardAPI } from '../../api/dashboard.js'
+import { offeringsAPI } from '../../api/offerings.js'
 import { useAppStore } from '../../stores/app.js'
 
 const route = useRoute()
@@ -29,6 +30,8 @@ const chapters = ref([])
 const assignments = ref([])
 const exams = ref([])
 const dashboard = ref(null)
+const releasedExperiments = ref([])
+const experimentsLoadFailed = ref(false)
 const loading = ref(true)
 const enrolling = ref(false)
 const enrolled = ref(false)
@@ -123,9 +126,23 @@ const nextExam = computed(() => {
   return future.sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at))[0] || null
 })
 
-/** 实验入口：章节中的 notebook 课时 */
+const offeringId = computed(() => {
+  const offerings = course.value?.course_offerings || []
+  const requested = route.query.offering_id ? Number(route.query.offering_id) : null
+  if (requested && offerings.some((item) => Number(item.id) === requested)) return requested
+  return offerings.length ? Number(offerings[0].id) : null
+})
+
+/** 实验入口：只展示本班已经发布的 notebook 课时，未发布内容不暴露入口 */
+const releasedLessonIds = computed(() => new Set(
+  releasedExperiments.value
+    .filter((row) => row.entry_kind === 'lesson' && row.status === 'published')
+    .map((row) => Number(row.entry_id)),
+))
 const experimentLessons = computed(() =>
-  chapters.value.flatMap((ch) => (ch?.lessons || []).filter((l) => l.content_type === 'notebook')),
+  chapters.value
+    .flatMap((ch) => (ch?.lessons || []).filter((l) => l.content_type === 'notebook'))
+    .filter((l) => releasedLessonIds.value.has(Number(l.id))),
 )
 
 function formatTime(value) {
@@ -156,6 +173,7 @@ async function fetchAll() {
   const generation = ++fetchGeneration
   const id = courseId.value
   course.value = null; chapters.value = []; assignments.value = []; exams.value = []; dashboard.value = null; courseProgress.value = null; enrolled.value = false
+  releasedExperiments.value = []; experimentsLoadFailed.value = false
   loading.value = true
   fetchError.value = false
   notFound.value = false
@@ -180,13 +198,15 @@ async function fetchAll() {
   course.value = courseRes.data
   enrolled.value = course.value.is_enrolled === true
   if (enrolled.value) {
-    // 已选课：并发加载章节、作业、考试与 dashboard
+    // 已选课：并发加载章节、作业、考试、dashboard、进度与本班实验发布清单
+    const offering = offeringId.value
     const results = await Promise.allSettled([
       coursesAPI.getChapters(id),
       assignmentsAPI.list({ course_id: id }),
       examsAPI.list({ course_id: id }),
       dashboardAPI.student(),
       progressAPI.getCourse(id),
+      offering ? offeringsAPI.experiments(offering) : Promise.resolve({ data: { items: [] } }),
     ])
     if (generation !== fetchGeneration) return
     if (results[0].status === 'fulfilled') {
@@ -204,12 +224,18 @@ async function fetchAll() {
     if (results[4].status === 'fulfilled') {
       courseProgress.value = results[4].value.data
     }
+    if (results[5].status === 'fulfilled') {
+      releasedExperiments.value = results[5].value.data?.items || []
+    } else {
+      experimentsLoadFailed.value = true
+    }
   } else {
     // 未选课：不请求章节/作业/考试/dashboard，避免预期中的 403
     chapters.value = []
     assignments.value = []
     exams.value = []
     dashboard.value = null
+    releasedExperiments.value = []
   }
   loading.value = false
 }
@@ -521,7 +547,8 @@ onBeforeUnmount(() => { ++fetchGeneration })
         <!-- ── 实验 ─────────────────────────────────────────────── -->
         <UiPanel v-else-if="tab === 'experiments'" compact>
           <template #header><h2 class="panel-title">实验</h2></template>
-          <div v-if="experimentLessons.length" class="recent-list">
+          <p v-if="experimentsLoadFailed" class="empty-inline">实验列表加载失败，请刷新页面重试</p>
+          <div v-else-if="experimentLessons.length" class="recent-list">
             <button v-for="l in experimentLessons" :key="l.id" type="button" class="recent-row" @click="goExperiment(l.id)">
               <span class="recent-row-icon" aria-hidden="true"><AppIcon name="experiment" :size="16" /></span>
               <span class="recent-row-text">
@@ -531,7 +558,7 @@ onBeforeUnmount(() => { ++fetchGeneration })
               <AppIcon name="chevron-right" :size="14" />
             </button>
           </div>
-          <p v-else class="empty-inline">暂无实验</p>
+          <p v-else class="empty-inline">本班暂未发布实验</p>
         </UiPanel>
 
         <!-- ── 考试 ─────────────────────────────────────────────── -->

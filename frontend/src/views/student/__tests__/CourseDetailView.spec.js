@@ -20,6 +20,7 @@ const coursesMock = vi.hoisted(() => ({ get: vi.fn(), getChapters: vi.fn(), enro
 const assignmentsMock = vi.hoisted(() => ({ list: vi.fn() }))
 const examsMock = vi.hoisted(() => ({ list: vi.fn() }))
 const dashboardMock = vi.hoisted(() => ({ student: vi.fn() }))
+const offeringsMock = vi.hoisted(() => ({ experiments: vi.fn() }))
 const progressMock = vi.hoisted(() => ({ getCourse: vi.fn() }))
 const gradebookMock = vi.hoisted(() => ({ offerings: vi.fn(), read: vi.fn(), snapshots: vi.fn() }))
 vi.mock('../../../api/gradebook.js', () => ({ gradebookAPI: gradebookMock }))
@@ -29,6 +30,7 @@ vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
 vi.mock('../../../api/assignments.js', () => ({ assignmentsAPI: assignmentsMock }))
 vi.mock('../../../api/exams.js', () => ({ examsAPI: examsMock }))
 vi.mock('../../../api/dashboard.js', () => ({ dashboardAPI: dashboardMock }))
+vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: offeringsMock }))
 vi.mock('../../../api/progress.js', () => ({ progressAPI: progressMock }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => toastMock }))
 
@@ -42,6 +44,7 @@ const course = {
   teacher_id: 5,
   is_enrolled: true,
   can_enroll: false,
+  course_offerings: [{ id: 42, course_id: 7, name: '机器学习导论 · 1班', status: 'active' }],
 }
 
 const chapters = [
@@ -102,6 +105,7 @@ const serverProgress = (percent, completedIds, nextId) => ({
 function mockOk({ withDashboard = true } = {}) {
   coursesMock.get.mockResolvedValue({ data: course })
   coursesMock.getChapters.mockResolvedValue({ data: { items: chapters } })
+  offeringsMock.experiments.mockResolvedValue({ data: { items: [{ entry_kind: 'lesson', entry_id: 712, status: 'published' }] } })
   assignmentsMock.list.mockResolvedValue({ data: { items: assignments } })
   examsMock.list.mockResolvedValue({ data: { items: exams } })
   // TASK-018：进度以服务端为事实（默认 3 课时完成 1 → 33%，下一步 711）
@@ -121,6 +125,7 @@ beforeEach(() => {
   examsMock.list.mockReset()
   dashboardMock.student.mockReset()
   progressMock.getCourse.mockReset()
+  offeringsMock.experiments.mockReset()
 })
 
 describe('课程概览 CourseDetailView（参考图 03）', () => {
@@ -210,6 +215,17 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
     })
   })
 
+  it('未向本班发布的 notebook 课时不会出现在实验入口', async () => {
+    mockOk()
+    offeringsMock.experiments.mockResolvedValue({ data: { items: [] } })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('.course-tab').find((t) => t.text() === '实验').trigger('click')
+
+    expect(wrapper.text()).toContain('本班暂未发布实验')
+    expect(wrapper.find('.recent-row').exists()).toBe(false)
+  })
+
   it('概览右侧展示待办、反馈、考试与公告摘要', async () => {
     mockOk()
     const wrapper = mountView()
@@ -280,6 +296,7 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
       .mockResolvedValueOnce({ data: { ...course, is_enrolled: false, can_enroll: true } })
       .mockResolvedValue({ data: course })
     coursesMock.getChapters.mockResolvedValue({ data: { items: chapters } })
+  offeringsMock.experiments.mockResolvedValue({ data: { items: [{ entry_kind: 'lesson', entry_id: 712, status: 'published' }] } })
     assignmentsMock.list.mockResolvedValue({ data: { items: assignments } })
     examsMock.list.mockResolvedValue({ data: { items: exams } })
     dashboardMock.student.mockResolvedValue({ data: dashboardData() })
@@ -311,6 +328,7 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
       .mockRejectedValueOnce(new Error('network'))
       .mockResolvedValueOnce({ data: course })
     coursesMock.getChapters.mockResolvedValue({ data: { items: chapters } })
+  offeringsMock.experiments.mockResolvedValue({ data: { items: [{ entry_kind: 'lesson', entry_id: 712, status: 'published' }] } })
     assignmentsMock.list.mockResolvedValue({ data: { items: assignments } })
     examsMock.list.mockResolvedValue({ data: { items: exams } })
     dashboardMock.student.mockResolvedValue({ data: dashboardData() })

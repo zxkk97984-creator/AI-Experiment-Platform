@@ -98,6 +98,7 @@ async function mountPlayer(props = { mode: 'module', entryId: 7 }) {
       stubs: {
         CodeCell: CodeCellStub,
         MarkdownCell: MarkdownCellStub,
+        AppIcon: { template: '<span class="icon-stub" />', props: ['name', 'size'] },
       },
     },
   })
@@ -174,6 +175,21 @@ describe('NotebookPlayer', () => {
 
     expect(wrapper.get('.player-exec-alert.error').text()).toContain('内核状态已丢失')
     expect(wrapper.get('.player-exec-alert.error').text()).toContain('从头重新运行')
+  })
+
+  it('shows a dedicated not-released state instead of a generic load failure', async () => {
+    experimentsAPI.ensureForLesson.mockRejectedValue({
+      response: {
+        status: 403,
+        data: { detail: { code: 'EXPERIMENT_NOT_RELEASED', message: '该实验尚未向本班发布' } },
+      },
+    })
+    const wrapper = await mountPlayer({ mode: 'lesson', entryId: 875, courseId: 98 })
+
+    expect(wrapper.text()).toContain('实验尚未发布')
+    expect(wrapper.text()).toContain('该实验尚未向本班发布')
+    expect(wrapper.text()).toContain('返回课程')
+    expect(wrapper.text()).not.toContain('加载失败')
   })
 
   it('blocks route leave when the store cannot safely save', async () => {
