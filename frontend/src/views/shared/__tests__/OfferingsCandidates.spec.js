@@ -1,12 +1,20 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import OfferingsView from '../OfferingsView.vue'
+import OfferingDetailView from '../OfferingDetailView.vue'
 
-const mocks = vi.hoisted(() => ({ get: vi.fn(), list: vi.fn(), options: vi.fn(), students: vi.fn(), templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(), removeStudent: vi.fn(), addStudents: vi.fn(), role: 'admin' }))
+const mocks = vi.hoisted(() => ({
+  get: vi.fn(), getOffering: vi.fn(), list: vi.fn(), options: vi.fn(), students: vi.fn(),
+  templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(),
+  removeStudent: vi.fn(), addStudents: vi.fn(), role: 'admin', routeId: 1, routerPush: vi.fn(),
+}))
 vi.mock('../../../api/client.js', () => ({ default: { get: mocks.get } }))
-vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: mocks }))
+vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: { ...mocks, get: mocks.getOffering } }))
 vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ get role() { return mocks.role }, get isAdmin() { return mocks.role === 'admin' }, get isStudent() { return mocks.role === 'student' } }) }))
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
+vi.mock('vue-router', () => ({
+  useRouter: () => ({ push: mocks.routerPush }),
+  useRoute: () => ({ params: { id: mocks.routeId } }),
+}))
 const datasets = {
   '/courses': Array.from({ length: 101 }, (_, i) => ({ id: i + 1, title: `课程${i + 1}` })),
   '/academic-terms': Array.from({ length: 101 }, (_, i) => ({ id: i + 1, name: `学期${i + 1}`, status: 'active' })),
@@ -21,10 +29,12 @@ const getList = async (path, { params }) => {
   const filtered = rows.filter(row => !params.q || (path === '/users' ? row.real_name === params.q || row.username === params.q : JSON.stringify(row).includes(params.q)))
   return { data: { items: filtered.slice((params.page - 1) * params.page_size, params.page * params.page_size), total: filtered.length } }
 }
-async function open() {
-  const wrapper = mount(OfferingsView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, LabAssessmentPanel: true, RouterLink: true, Teleport: true } } })
+async function mountView(component) {
+  const wrapper = mount(component, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, LabAssessmentPanel: true, RouterLink: true, Teleport: true } } })
   wrappers.push(wrapper); await flushPromises(); return wrapper
 }
+const open = () => mountView(OfferingsView)
+const openDetail = () => mountView(OfferingDetailView)
 const button = (wrapper, name) => wrapper.findAll('button').find(node => node.text() === name)
 async function pick(wrapper, opener, page, option) {
   await wrapper.get(`[aria-label="${opener}"]`).trigger('click'); await flushPromises()
@@ -33,8 +43,9 @@ async function pick(wrapper, opener, page, option) {
   await button(wrapper, '确认选择').trigger('click'); await flushPromises()
 }
 beforeEach(() => {
-  vi.resetAllMocks(); mocks.role = 'admin'; mocks.get.mockImplementation(getList)
+  vi.resetAllMocks(); mocks.role = 'admin'; mocks.routeId = 1; mocks.get.mockImplementation(getList)
   mocks.list.mockResolvedValue({ data: { items: offerings, page: 1, page_size: 20, total: offerings.length } })
+  mocks.getOffering.mockImplementation(id => Promise.resolve({ data: offerings.find(row => row.id === Number(id)) }))
   mocks.options.mockResolvedValue({ data: { items: offerings } })
   mocks.students.mockResolvedValue({ data: { items: [{ id: 1, real_name: '学生1', student_no: 'S1', status: 'active' }] } })
   mocks.templates.mockResolvedValue({ data: { tasks: [], experiments: [] } })
@@ -61,7 +72,7 @@ describe('授课安排完整候选', () => {
     expect(mocks.get.mock.calls.filter(([path]) => path === '/academic-terms')).toHaveLength(2)
   })
 
-  it('列表只取当前页，分页切换重新请求，转班候选来自轻量options全集', async () => {
+  it('列表只取当前页，分页切换重新请求，管理入口进入独立详情页', async () => {
     const all = Array.from({ length: 25 }, (_, index) => ({ ...offerings[0], id: index + 1, class_name: `${index + 1}班` }))
     mocks.list.mockImplementation(({ page, page_size }) => ({ data: {
       items: all.slice((page - 1) * page_size, page * page_size), page, page_size, total: all.length,
@@ -74,7 +85,18 @@ describe('授课安排完整候选', () => {
     await wrapper.get('[aria-label="教学班列表分页"] button[aria-label="下一页"]').trigger('click'); await flushPromises()
     expect(mocks.list).toHaveBeenLastCalledWith({ page: 2, page_size: 20 })
     expect(wrapper.findAll('.class-card')).toHaveLength(5)
-    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+    await wrapper.findAll('.class-card')[0].trigger('click')
+    expect(mocks.routerPush).toHaveBeenCalledWith('/admin/offerings/21')
+    expect(wrapper.find('.workspace-panel').exists()).toBe(false)
+  })
+
+  it('详情页直接加载当前实例，转班候选来自轻量options全集', async () => {
+    const all = Array.from({ length: 25 }, (_, index) => ({ ...offerings[0], id: index + 1, class_name: `${index + 1}班` }))
+    mocks.options.mockResolvedValue({ data: { items: all } })
+    const wrapper = await openDetail()
+    expect(mocks.getOffering).toHaveBeenCalledWith(1)
+    expect(mocks.students).toHaveBeenCalledWith(1)
+    expect(wrapper.get('h1').text()).toBe('1班')
     const transfer = wrapper.findAll('label').find(label => label.text().includes('转入教学班')).get('select')
     expect(transfer.findAll('option')).toHaveLength(25)
   })
@@ -108,10 +130,11 @@ describe('授课安排完整候选', () => {
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
-  it('205名学生跨页选择，本班禁选，取消保留确认值，切换实例清空待添加名单', async () => {
-    const wrapper = await open()
-    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+  it('205名学生跨页选择，本班禁选，取消保留确认值', async () => {
+    const wrapper = await openDetail()
+    await button(wrapper, '授课设置').trigger('click')
     expect(wrapper.get('[aria-label="选择负责教师"]').text()).toBe('教师101')
+    await button(wrapper, '学生名单1').trigger('click')
     await wrapper.get('[aria-label="选择补充学生"]').trigger('click'); await flushPromises()
     expect(wrapper.findAll('.candidate-row')[0].get('input').element.disabled).toBe(true)
     await wrapper.findAll('.candidate-row')[1].get('input').setValue(true)
@@ -123,17 +146,13 @@ describe('授课安排完整候选', () => {
     await wrapper.get('[aria-label="移除S205 · 学生205"]').trigger('click')
     await button(wrapper, '取消').trigger('click')
     expect(wrapper.get('.chosen-students').text()).toContain('学生205')
-    await wrapper.findAll('.class-card')[1].trigger('click'); await flushPromises()
-    expect(wrapper.find('.chosen-students').exists()).toBe(false)
-    expect(button(wrapper, '预览课程名单').element.disabled).toBe(true)
     expect(mocks.get.mock.calls.filter(([path]) => path === '/users/students').every(([, { params }]) => params.page_size === 20 && !('exclude_class_id' in params))).toBe(true)
   })
 
   it('行政班选人先预览，确认只传预览ID且更换选择使旧预览失效', async () => {
     datasets['/administrative-classes'] = [{ id: 9, name: '二班', code: 'BD24-2', entry_year: 2024, major: { name: '大数据' } }]
     mocks.previewStudents.mockResolvedValue({ data: { preview_id: 'fixed-roster', summary: { selected: 1, add: 1, already_present: 0, conflicts: 0 }, items: [{ student_id: 5, student_no: 'S5', real_name: '学生5', action: 'add' }] } })
-    const wrapper = await open()
-    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+    const wrapper = await openDetail()
     await pick(wrapper, '从行政班选择学生', 1, '大数据 · 2024级 · 二班 · BD24-2')
     await button(wrapper, '预览课程名单').trigger('click'); await flushPromises()
     expect(mocks.previewStudents).toHaveBeenCalledWith(1, { administrative_class_ids: [9], student_ids: [] })
@@ -149,8 +168,7 @@ describe('授课安排完整候选', () => {
   })
 
   it('移出课程必须填写原因并确认，取消不改变名单', async () => {
-    const wrapper = await open()
-    await wrapper.findAll('.class-card')[0].trigger('click'); await flushPromises()
+    const wrapper = await openDetail()
     await button(wrapper, '移出课程').trigger('click')
     expect(button(wrapper, '确认移出').element.disabled).toBe(true)
     await button(wrapper, '取消').trigger('click')
@@ -165,9 +183,8 @@ describe('授课安排完整候选', () => {
   })
 
   it('关闭学期的教学班只读，不开放选人、预览、移出或任务发布', async () => {
-    mocks.list.mockResolvedValue({ data: { items: [{ ...offerings[0], read_only: true, term_status: 'closed' }] } })
-    const wrapper = await open()
-    await wrapper.find('.class-card').trigger('click'); await flushPromises()
+    mocks.getOffering.mockResolvedValue({ data: { ...offerings[0], read_only: true, term_status: 'closed' } })
+    const wrapper = await openDetail()
     expect(wrapper.text()).toContain('本教学班当前只读')
     expect(wrapper.get('[aria-label="选择补充学生"]').element.disabled).toBe(true)
     expect(wrapper.get('[aria-label="从行政班选择学生"]').element.disabled).toBe(true)

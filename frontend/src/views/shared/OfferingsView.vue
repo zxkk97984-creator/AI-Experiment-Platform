@@ -2,13 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
-import LabAssessmentPanel from '../../components/labs/LabAssessmentPanel.vue'
-import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
+import AppIcon from '../../components/ui/AppIcon.vue'
 import { useAuthStore } from '../../stores/auth.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import client from '../../api/client.js'
-import { vDialogFocus } from '../../directives/dialogFocus.js'
-import { administrativeAPI } from '../../api/administrative.js'
 import PagedCandidateDialog from '../../components/common/PagedCandidateDialog.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
@@ -18,35 +15,40 @@ const router = useRouter()
 const rows = ref([]), terms = ref([]), offeringOptions = ref([])
 const page = ref(1), pageSize = ref(20), total = ref(0)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
-const termsLoading = ref(false), termsError = ref(''), membersReady = ref(false)
-const choices = ref({}), chosenStudents = ref([]), picker = ref(null)
-const chosenClasses = ref([]), rosterPreview = ref(null)
-const termGuard = createLatestRequestGuard(), selectionGuard = createLatestRequestGuard(), rosterGuard = createLatestRequestGuard()
-const historyReview = ref({ items: [], tasks: [], total: 0 }), historyPage = ref(1)
-const selected = ref(null), members = ref([]), templates = ref({ tasks: [], experiments: [] })
+const termsLoading = ref(false), termsError = ref('')
+const choices = ref({}), picker = ref(null)
+const termGuard = createLatestRequestGuard()
 const busy = ref(false), error = ref(''), notice = ref('')
+const createOpen = ref(false)
+const filters = ref({ q: '', status: '' })
 const createForm = ref({ course_id: '', academic_term_id: '', teacher_id: '', code: '', name: '' })
 const canCreate = computed(() => Object.values(createForm.value).every(value => String(value).trim()))
-const assignmentTeacher = ref(''), reason = ref(''), memberIds = ref([]), transferTarget = ref('')
-const removal = ref(null), removalReason = ref('')
-const rosterWritable = computed(() => selected.value?.status === 'active' && !selected.value?.read_only)
-const assessmentEditor = ref('')
-const selectedExperiment = computed(() => templates.value.experiments.find(e => `${e.kind}:${e.id}` === assessmentEditor.value))
-const saveSharedTemplate = async () => true
-const ownerId = ref(''), taskKey = ref(''), experimentKey = ref(''), opensAt = ref(''), deadline = ref(''), assessmentId = ref('')
-// 向本班发布实验默认计入课程总评（分类预选「实验」），教师可取消或改分类。
-const experimentBinding = ref({ enabled: true, category_key: 'labs' })
 const prefix = computed(() => `/${auth.role}`)
-const otherClasses = computed(() => offeringOptions.value.filter(r => selected.value && r.id !== selected.value.id && r.course_id === selected.value.course_id && r.academic_term_id === selected.value.academic_term_id && r.status === 'active' && !r.read_only))
+const summarySource = computed(() => auth.isAdmin ? offeringOptions.value : rows.value)
+const summaryItems = computed(() => [
+  { key: 'total', label: '教学班总数', value: auth.isAdmin ? offeringOptions.value.length : total.value, note: '覆盖全部学期' },
+  { key: 'active', label: '教学中', value: summarySource.value.filter(row => row.status === 'active').length, note: auth.isAdmin ? '当前开放授课' : '当前页统计' },
+  { key: 'pending', label: '待确认', value: summarySource.value.filter(row => row.status !== 'active' && row.status !== 'archived').length, note: '需要确认授课安排' },
+  { key: 'archived', label: '已归档', value: summarySource.value.filter(row => row.status === 'archived').length, note: '历史数据只读保留' },
+])
 
+function statusLabel(status) {
+  return status === 'active' ? '教学中' : status === 'archived' ? '已归档' : '待确认'
+}
+function statusClass(status) {
+  return status === 'active' ? 'badge-success' : status === 'archived' ? 'badge-neutral' : 'badge-warning'
+}
 async function run(action) {
   busy.value = true; error.value = ''; notice.value = ''
   try { await action() } catch (e) { error.value = e.response?.data?.detail?.message || e.message || '操作失败，请重试' }
   finally { busy.value = false }
 }
 async function load() {
+  const params = { page: page.value, page_size: pageSize.value }
+  if (filters.value.q.trim()) params.q = filters.value.q.trim()
+  if (filters.value.status) params.status = filters.value.status
   const [{ data }, options] = await Promise.all([
-    offeringsAPI.list({ page: page.value, page_size: pageSize.value }),
+    offeringsAPI.list(params),
     auth.isAdmin ? offeringsAPI.options() : Promise.resolve(null),
   ])
   rows.value = data.items || []
@@ -59,8 +61,15 @@ async function load() {
 }
 async function changePage(next) {
   page.value = next
-  selected.value = null
   await run(load)
+}
+async function applyFilters() {
+  page.value = 1
+  await run(load)
+}
+async function resetFilters() {
+  filters.value = { q: '', status: '' }
+  await applyFilters()
 }
 async function loadTerms() {
   const ticket = termGuard.begin()
@@ -87,76 +96,25 @@ async function loadTerms() {
 }
 const courseLabel = row => row.title
 const teacherLabel = row => `${row.real_name}${row.username ? ` · ${row.username}` : ''}`
-const studentLabel = row => `${row.student_no || row.username || row.id} · ${row.real_name}`
 function choiceText(field, fallback = '请选择') {
   const row = choices.value[field]
   return row ? (field === 'course' ? courseLabel(row) : teacherLabel(row)) : fallback
 }
 function openPicker(field) {
-  if (busy.value || (field === 'students' && !membersReady.value)) return
-  const teacher = { title: '选择教师', label: teacherLabel, searchPlaceholder: '输入完整姓名或账号精确搜索',
-    fetchPage: params => client.get('/users', { params: { ...params, role: 'teacher', status_filter: 'active' } }) }
+  if (busy.value) return
   const definitions = {
     course: { title: '选择课程', label: courseLabel, searchPlaceholder: '搜索课程名称或编码', fetchPage: params => client.get('/courses', { params: { ...params, sort_by: 'title' } }) },
-    teacher, assigned: teacher, owner: teacher,
-    administrative: { title: '从行政班选择学生', multiple: true, label: row => `${row.major?.name || ''} · ${row.entry_year}级 · ${row.name} · ${row.code}`, fetchPage: params => administrativeAPI.listClasses({ ...params, status: 'active' }) },
-    students: { title: '选择补充学生', label: studentLabel, multiple: true, searchPlaceholder: '搜索姓名、学号或账号', fetchPage: params => client.get('/users/students', { params }), disabledReason: row => members.value.some(member => Number(member.id) === Number(row.id) && member.status === 'active') ? '已在本班' : '' },
+    teacher: { title: '选择教师', label: teacherLabel, searchPlaceholder: '输入完整姓名或账号精确搜索', fetchPage: params => client.get('/users', { params: { ...params, role: 'teacher', status_filter: 'active' } }) },
   }
-  picker.value = { ...definitions[field], field, selected: field === 'administrative' ? chosenClasses.value : field === 'students' ? chosenStudents.value : choices.value[field] ? [choices.value[field]] : [] }
+  picker.value = { ...definitions[field], field, selected: choices.value[field] ? [choices.value[field]] : [] }
 }
 function confirmPicker(items) {
   const field = picker.value.field
-  if (field === 'administrative') {
-    chosenClasses.value = items
-    rosterPreview.value = null
-  } else if (field === 'students') {
-    rosterPreview.value = null
-    chosenStudents.value = items
-    memberIds.value = items.map(row => Number(row.id))
-  } else {
-    choices.value[field] = items[0]
-    const id = items[0]?.id || ''
-    if (field === 'course') createForm.value.course_id = id
-    if (field === 'teacher') createForm.value.teacher_id = id
-    if (field === 'assigned') assignmentTeacher.value = id
-    if (field === 'owner') ownerId.value = id
-  }
+  choices.value[field] = items[0]
+  const id = items[0]?.id || ''
+  if (field === 'course') createForm.value.course_id = id
+  if (field === 'teacher') createForm.value.teacher_id = id
   picker.value = null
-}
-async function select(row) {
-  const ticket = selectionGuard.begin()
-  rosterGuard.invalidate()
-  removal.value = null; picker.value = null; chosenClasses.value = []; rosterPreview.value = null; memberIds.value = []; chosenStudents.value = []; membersReady.value = false
-  choices.value.assigned = row.teacher_id ? { id: row.teacher_id, real_name: row.teacher_name || `教师 #${row.teacher_id}` } : null
-  choices.value.owner = null
-  await run(async () => {
-    selected.value = row; assignmentTeacher.value = row.teacher_id || ''; reason.value = ''; ownerId.value = ''; taskKey.value = ''; experimentKey.value = ''; assessmentEditor.value = ''
-    members.value = []; templates.value = { tasks: [], experiments: [] }; historyReview.value = { items: [], tasks: [], total: 0 }
-    const result = await offeringsAPI.students(row.id)
-    if (!selectionGuard.isLatest(ticket)) return
-    members.value = result.data.items; membersReady.value = true
-    historyPage.value = 1
-    if (auth.isAdmin) await loadHistory()
-    if (!auth.isStudent) templates.value = (await offeringsAPI.templates(row.course_id)).data
-  })
-}
-async function loadHistory(page = historyPage.value) {
-  const response = await offeringsAPI.reviewHistory(selected.value.id, { page, page_size: 20 })
-  historyReview.value = response.data
-  historyPage.value = page
-}
-async function changeHistoryPage(offset) {
-  await run(() => loadHistory(historyPage.value + offset))
-}
-async function confirmHistory(item, kind = 'record') {
-  await run(async () => {
-    const payload = { reason: reason.value }
-    if (kind === 'record') {
-      if (item.source_offering_id) await offeringsAPI.transferRecord(selected.value.id, item.id, { ...payload, source_offering_id: item.source_offering_id })
-      else await offeringsAPI.confirmRecord(selected.value.id, item.id, payload)
-    } else await offeringsAPI.confirmTask(selected.value.id, item.kind, item.id, payload)
-    await loadHistory(); notice.value = '历史归属已确认，原提交和评分版本保留；已发布成绩档案保持原版本'
-  })
 }
 async function create() {
   if (busy.value || !canCreate.value) return
@@ -166,155 +124,229 @@ async function create() {
       course_id: Number(form.course_id), academic_term_id: Number(form.academic_term_id),
       teacher_id: Number(form.teacher_id), code: form.code.trim(), name: form.name.trim(),
     })
-    notice.value = '课程教学班已创建，请在名单管理中选择学生并确认加入'
+    notice.value = '课程教学班已创建，请进入教学班维护学生名单'
+    createOpen.value = false
     page.value = 1
     await load()
   })
 }
-async function update(status) {
-  await run(async () => {
-    const payload = { reason: reason.value, ...(status ? { status } : { teacher_id: Number(assignmentTeacher.value) }) }
-    const id = selected.value.id
-    await offeringsAPI.update(id, payload); await load(); selected.value = rows.value.find(r => r.id === id) || selected.value; notice.value = '授课安排已更新'
-  })
-}
-async function changeOwner() {
-  await run(async () => { await offeringsAPI.owner(selected.value.course_id, { teacher_id: Number(ownerId.value), reason: reason.value }); notice.value = '共享课程负责人已设置' })
-}
-async function previewMembers() {
-  if (busy.value || !membersReady.value || !rosterWritable.value) return
-  const id = selected.value.id
-  const ticket = rosterGuard.begin()
-  rosterPreview.value = null
-  await run(async () => {
-    const { data } = await offeringsAPI.previewStudents(id, {
-      administrative_class_ids: chosenClasses.value.map(row => Number(row.id)),
-      student_ids: memberIds.value.map(Number),
-    })
-    if (rosterGuard.isLatest(ticket) && selected.value?.id === id) rosterPreview.value = data
-  })
-}
-async function addMembers() {
-  if (busy.value || !rosterWritable.value || !rosterPreview.value || rosterPreview.value.summary.conflicts || !reason.value.trim()) return
-  await run(async () => {
-    await offeringsAPI.addStudents(selected.value.id, { preview_id: rosterPreview.value.preview_id, reason: reason.value.trim() })
-    rosterPreview.value = null
-    members.value = (await offeringsAPI.students(selected.value.id)).data.items
-    memberIds.value = []; chosenStudents.value = []; chosenClasses.value = []
-    notice.value = '课程名单已加入；后续行政班变更不会自动调整本课程名单'
-  })
-}
-function askRemove(student) {
-  if (busy.value || !rosterWritable.value) return
-  removal.value = student
-  removalReason.value = ''
-}
-async function removeMember() {
-  if (busy.value || !rosterWritable.value || !removal.value || !removalReason.value.trim()) return
-  const id = selected.value.id
-  await run(async () => {
-    await offeringsAPI.removeStudent(id, removal.value.id, removalReason.value.trim())
-    removal.value = null; rosterPreview.value = null
-    members.value = (await offeringsAPI.students(id)).data.items
-    notice.value = '已移出课程名单，历史提交和成绩保留，行政班归属不变'
-  })
-}
-async function transfer(student) {
-  if (busy.value || !rosterWritable.value) return
-  await run(async () => { await offeringsAPI.transfer(selected.value.id, student.id, { destination_offering_id: Number(transferTarget.value), reason: reason.value }); members.value = (await offeringsAPI.students(selected.value.id)).data.items; notice.value = '转班完成，历史成绩保留原归属' })
-}
-async function copyTask() {
-  await run(async () => { const [kind, id] = taskKey.value.split(':'); const result = await offeringsAPI.copyTask(selected.value.id, { kind, source_id: Number(id) }); notice.value = '班级任务已生成草稿，可继续设置并发布'; router.push(`${prefix.value}/${kind === 'exam' ? 'exams' : 'assignments'}/${result.data.id}/edit`) })
-}
-async function release() {
-  await run(async () => { const [entry_kind, id] = experimentKey.value.split(':'); await offeringsAPI.release(selected.value.id, { entry_kind, entry_id: Number(id), assessment_id: assessmentId.value ? Number(assessmentId.value) : null, opens_at: opensAt.value ? new Date(opensAt.value).toISOString() : null, deadline: deadline.value ? new Date(deadline.value).toISOString() : null, gradebook_binding: experimentBinding.value }); notice.value = '实验已按所选模板与评测版本向本班发布'; assessmentEditor.value = experimentKey.value })
+function openOffering(row) {
+  router.push(`${prefix.value}/offerings/${row.id}`)
 }
 onMounted(() => { run(load); if (auth.isAdmin) loadTerms() })
-onBeforeUnmount(() => { termGuard.invalidate(); selectionGuard.invalidate(); rosterGuard.invalidate() })
+onBeforeUnmount(() => termGuard.invalidate())
 </script>
 
 <template>
   <AppLayout content-mode="list">
-    <main class="offering-page">
-      <header><h1>{{ auth.isAdmin ? '授课安排' : '课程教学班' }}</h1><p>共享课程内容，按课程教学班管理任务、名单和成绩。</p></header>
-      <p v-if="error" role="alert" class="error">{{ error }}</p><p v-if="notice" role="status" class="notice">{{ notice }}</p>
-      <form v-if="auth.isAdmin" class="panel grid offering-create" @submit.prevent="create">
-        <header class="wide create-heading"><div class="create-mark" aria-hidden="true">+</div><div><h2>新增授课安排</h2><p>选择课程、学期和授课教师，设置独立的教学班编码与名称。创建后另行安排课程名单。</p></div></header>
-        <div class="candidate-field"><span>课程</span><button class="create-picker" type="button" aria-label="选择课程" :disabled="busy" @click="openPicker('course')"><span>{{ choiceText('course') }}</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5 3 5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></button><small>可为不同教学班安排同一门课程</small></div>
-        <label class="create-field">学期<select v-model="createForm.academic_term_id" required :disabled="busy || termsLoading"><option value="">{{ termsLoading ? '正在加载学期…' : '请选择' }}</option><option v-for="t in terms" :key="t.id" :value="t.id" :disabled="t.status === 'closed'">{{ t.name }}{{ t.status === 'closed' ? '（已关闭）' : '' }}</option></select><small>已关闭的学期不接受新增安排</small></label>
-        <p v-if="termsError" class="error wide" role="alert">{{ termsError }} <button type="button" @click="loadTerms">重试学期加载</button></p>
-        <label class="create-field">教学班编码<input v-model="createForm.code" aria-label="教学班编码" required maxlength="80" :disabled="busy" placeholder="如 PYTHON-A"><small>同一课程、同一学期内唯一</small></label>
-        <label class="create-field">教学班名称<input v-model="createForm.name" aria-label="教学班名称" required maxlength="160" :disabled="busy" placeholder="如 Python A班"><small>可接收多个行政班的学生</small></label>
-        <div class="candidate-field"><span>授课教师</span><button class="create-picker" type="button" aria-label="选择授课教师" :disabled="busy" @click="openPicker('teacher')"><span>{{ choiceText('teacher') }}</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5 3 5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" /></svg></button><small>负责本班任务、学生与成绩管理</small></div>
-        <footer class="wide create-footer"><span>{{ canCreate ? '已选齐，可创建授课安排' : '请填写完整的授课安排' }}</span><button class="create-submit" :disabled="busy || !canCreate">{{ busy ? '正在处理…' : '创建课程教学班' }}</button></footer>
-      </form>
-      <section class="cards" aria-label="教学班列表">
-        <button v-for="row in rows" :key="row.id" class="class-card" :class="{ selected: selected?.id === row.id }" :disabled="busy" @click="select(row)"><strong>{{ row.course_title }}</strong><span>{{ row.term_name }} · {{ row.class_name }}</span><span>{{ row.teacher_name || '待分配教师' }} · {{ row.status === 'active' ? '教学中' : row.status === 'archived' ? '已归档' : '待确认' }}</span></button>
-        <p v-if="!busy && !rows.length">暂无授课安排，请联系管理员分配。</p>
-      </section>
-      <TeacherPagination v-if="total > pageSize" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="教学班列表分页" @change="changePage" />
-      <section v-if="selected" class="panel">
-        <h2>{{ selected.class_name }} · {{ selected.course_title }}</h2><p v-if="!rosterWritable" role="status">本教学班当前只读：学期已关闭或教学班未处于教学中。</p>
-        <div class="actions"><RouterLink :to="`${prefix}/materials?course_id=${selected.course_id}`">课程资料</RouterLink><RouterLink :to="`${prefix}/gradebook?offering_id=${selected.id}`">课程成绩簿</RouterLink><RouterLink v-if="auth.isStudent" :to="`/student/courses/${selected.course_id}?offering_id=${selected.id}`">进入课程</RouterLink></div>
-        <div v-if="auth.isAdmin" class="grid">
-          <label>变更原因<input v-model="reason" placeholder="授权、转班或负责人变更原因" required maxlength="500"></label>
-          <div class="candidate-field"><span>负责教师</span><button type="button" aria-label="选择负责教师" :disabled="busy" @click="openPicker('assigned')">{{ choiceText('assigned') }}</button></div>
-          <div class="actions"><button :disabled="busy || !reason" @click="update()">移交授课</button><button :disabled="busy || !reason" @click="update(selected.status === 'active' ? 'archived' : 'active')">{{ selected.status === 'active' ? '归档班级授课' : '确认并激活' }}</button></div>
-          <div class="candidate-field"><span>共享内容负责人</span><button type="button" aria-label="选择共享内容负责人" :disabled="busy" @click="openPicker('owner')">{{ choiceText('owner') }}</button></div><button :disabled="busy || !ownerId || !reason" @click="changeOwner">设置课程负责人</button>
-          <div class="candidate-field"><span>补充实例学生</span><button type="button" aria-label="选择补充学生" :disabled="busy || !membersReady || !rosterWritable" @click="openPicker('students')">{{ memberIds.length ? `已选 ${memberIds.length} 位学生，点击修改` : '搜索并选择学生' }}</button><ul v-if="chosenStudents.length" class="chosen-students"><li v-for="s in chosenStudents" :key="s.id">{{ studentLabel(s) }}</li></ul></div><div class="candidate-field"><span>从行政班选人</span><button type="button" aria-label="从行政班选择学生" :disabled="busy || !membersReady || !rosterWritable" @click="openPicker('administrative')">{{ chosenClasses.length ? `已选 ${chosenClasses.length} 个行政班` : '选择行政班' }}</button><span v-for="c in chosenClasses" :key="c.id">{{ c.name }} · {{ c.code }}</span></div>
-          <p class="wide">行政班仅用于本次选人；加入后课程名单独立维护，行政转班不影响课程归属。</p>
-          <button :disabled="busy || !membersReady || (!memberIds.length && !chosenClasses.length) || !rosterWritable" @click="previewMembers">预览课程名单</button>
-          <section v-if="rosterPreview" class="wide roster-preview"><h3>确认本次课程名单</h3><p>共 {{ rosterPreview.summary.selected }} 人 · 新增 {{ rosterPreview.summary.add }} 人 · 已在班 {{ rosterPreview.summary.already_present }} 人 · 冲突 {{ rosterPreview.summary.conflicts }} 人</p><ul><li v-for="item in rosterPreview.items" :key="item.student_id">{{ item.student_no }} · {{ item.real_name }} · {{ item.message || (item.action === 'add' ? '将加入' : '已在班') }}</li></ul><button :disabled="busy || !reason.trim() || rosterPreview.summary.conflicts > 0" @click="addMembers">确认加入课程名单</button></section>
-          <label>转入教学班<select v-model="transferTarget"><option value="">请选择同课程同学期班级</option><option v-for="o in otherClasses" :key="o.id" :value="o.id">{{ o.class_name }}</option></select></label>
+    <div class="offering-page">
+      <header class="page-head offering-head">
+        <div class="ph-title">
+          <p class="eyebrow">教务管理 · 授课组织</p>
+          <h1>{{ auth.isAdmin ? '教学班管理' : '课程教学班' }}</h1>
+          <p class="lead">以教学班为中心组织授课，统一管理学生名单、教学任务与课程成绩。</p>
         </div>
-        <section v-if="auth.isAdmin" class="history-review">
-          <h3>历史归属核对</h3><p>核对名单后填写变更原因，再确认历史记录。跨班历史任务保留原记录，可在成绩簿人工核对录分并记录来源。成绩转入要求两班实验模板和评测版本一致，已归档实例只读。</p>
-          <ul><li v-for="item in historyReview.items" :key="`record-${item.id}`"><span>{{ item.title }} · {{ item.student_no }} · {{ item.student_name }} · 模板 v{{ item.template_version_id }}</span><button :disabled="busy || !reason.trim() || !item.can_confirm || !rosterWritable" @click="confirmHistory(item)">{{ item.source_offering_id ? '明确转入历史实验成绩' : '确认实验归属' }}</button><small v-if="!item.can_confirm">需先确认学生名单归属</small></li></ul>
-          <ul><li v-for="item in historyReview.tasks" :key="`${item.kind}-${item.id}`"><span>{{ item.kind === 'exam' ? '考试' : '作业' }} · {{ item.title }} · {{ item.participants }} 位历史参与者</span><button :disabled="busy || !reason.trim() || !item.can_confirm || !rosterWritable" @click="confirmHistory(item, 'task')">确认整项任务归属</button><small v-if="!item.can_confirm">{{ item.unmatched }} 位参与者未归属本班，不可整项转入</small></li></ul>
-          <p v-if="!historyReview.items.length && !historyReview.tasks.length">当前页没有待核对的历史数据。</p>
-          <div class="actions"><button :disabled="busy || historyPage <= 1" @click="changeHistoryPage(-1)">上一页</button><span>第 {{ historyPage }} 页</span><button :disabled="busy || (historyPage * 20 >= Math.max(historyReview.total || 0, ...Object.values(historyReview.task_totals || {})))" @click="changeHistoryPage(1)">下一页</button></div>
-        </section>
-        <h3>{{ auth.isStudent ? '我的归属' : '实例名单' }}</h3>
-        <div class="table-wrap"><table><thead><tr><th>学号</th><th>姓名</th><th>状态</th><th v-if="auth.isAdmin">操作</th></tr></thead><tbody><tr v-for="m in members" :key="m.id"><td>{{ m.student_no || '—' }}</td><td>{{ m.real_name }}</td><td>{{ m.status === 'active' ? '在班' : m.status === 'removed' ? '已移出' : '已转出' }}</td><td v-if="auth.isAdmin"><button :disabled="busy || !rosterWritable || !reason || !transferTarget || m.status !== 'active'" @click="transfer(m)">转班</button><button :disabled="busy || !rosterWritable || m.status !== 'active'" @click="askRemove(m)">移出课程</button></td></tr></tbody></table></div>
-        <div v-if="!auth.isStudent && rosterWritable" class="grid">
-          <h3 class="wide">安排本班教学任务</h3>
-          <label>共享任务模板<select v-model="taskKey"><option value="">请选择</option><option v-for="t in templates.tasks" :key="`${t.kind}:${t.id}`" :value="`${t.kind}:${t.id}`">{{ t.kind === 'exam' ? '考试' : '作业' }} · {{ t.title }}</option></select></label><button :disabled="busy || !taskKey" @click="copyTask">复制为本班任务</button>
-          <label>实验模板<select v-model="experimentKey" @change="assessmentId = ''"><option value="">请选择</option><option v-for="e in templates.experiments" :key="`${e.kind}:${e.id}`" :value="`${e.kind}:${e.id}`">{{ e.title }}</option></select></label>
-          <label>评测版本<select v-model="assessmentId"><option value="">人工评分</option><option v-for="a in templates.experiments.find(e => `${e.kind}:${e.id}` === experimentKey)?.assessments || []" :key="a.id" :value="a.id">评测 v{{ a.version }}</option></select></label>
-          <label>开放时间<input v-model="opensAt" type="datetime-local"></label><label>截止时间<input v-model="deadline" type="datetime-local"></label><GradebookBindingField v-model="experimentBinding" class="wide" :offering-id="selected.id" default-key="labs" :disabled="busy" /><button :disabled="busy || !experimentKey" @click="release">发布本班实验</button>
-          <label class="wide">本班实验评分配置<select v-model="assessmentEditor"><option value="">请选择已向本班发布的实验</option><option v-for="e in templates.experiments" :key="`${e.kind}:${e.id}`" :value="`${e.kind}:${e.id}`">{{ e.title }}</option></select></label>
+        <div v-if="auth.isAdmin" class="ph-actions">
+          <button type="button" class="btn btn-primary btn-lg" :aria-expanded="createOpen" aria-controls="create-offering" @click="createOpen = !createOpen">
+            <AppIcon :name="createOpen ? 'close' : 'plus'" :size="15" />
+            {{ createOpen ? '收起新建' : '新建教学班' }}
+          </button>
         </div>
-        <LabAssessmentPanel v-if="selectedExperiment && !auth.isStudent" :key="`${selected.id}:${assessmentEditor}`" :offering-id="selected.id" :kind="selectedExperiment.kind" :entry-id="selectedExperiment.id" :cells="selectedExperiment.cells" :environment-id="selectedExperiment.environment_version_id" :save-template="saveSharedTemplate" :template-signature="String(selectedExperiment.template_version_id)" />
+      </header>
+
+      <div v-if="error" role="alert" class="feedback feedback-error"><AppIcon name="warning" :size="17" /><span>{{ error }}</span></div>
+      <div v-if="notice" role="status" class="feedback feedback-notice"><AppIcon name="check" :size="17" /><span>{{ notice }}</span></div>
+
+      <section class="metric-strip offering-metrics" aria-label="教学班状态汇总">
+        <div v-for="item in summaryItems" :key="item.key" class="metric" :class="{ em: item.key === 'active', warn: item.key === 'pending' }">
+          <span class="m-label">{{ item.label }}</span>
+          <strong class="m-value">{{ item.value }}</strong>
+          <span class="m-sub">{{ item.note }}</span>
+        </div>
       </section>
-    </main>
-    <Teleport to="body"><div v-if="removal" class="roster-dialog-backdrop"><section v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="roster-remove-title" class="roster-dialog" @keydown.esc="!busy && (removal = null)"><h2 id="roster-remove-title">确认移出课程名单</h2><p>{{ removal.real_name }} · {{ removal.student_no || '无学号' }}</p><p>仅移出当前课程教学班。行政班归属、历史提交和成绩保留；进行中的考试会阻止移出。</p><form @submit.prevent="removeMember"><label>移出原因<input v-model="removalReason" required maxlength="500" :disabled="busy"></label><p v-if="error" role="alert" class="error">{{ error }}</p><div class="actions"><button type="button" :disabled="busy" @click="removal = null">取消</button><button :disabled="busy || !removalReason.trim()">确认移出</button></div></form></section></div></Teleport>
+
+      <section v-if="auth.isAdmin" v-show="createOpen" id="create-offering" class="create-panel">
+        <form class="panel grid offering-create" @submit.prevent="create">
+          <header class="wide create-heading">
+            <div class="create-mark" aria-hidden="true"><AppIcon name="plus" :size="20" /></div>
+            <div class="grow"><p class="section-kicker">创建授课安排</p><h2>新增教学班</h2><p>关联共享课程与学期，指定授课教师。创建后再导入学生名单。</p></div>
+            <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭新建教学班" @click="createOpen = false"><AppIcon name="close" :size="16" /></button>
+          </header>
+          <div class="candidate-field create-course"><span>共享课程</span><button class="create-picker" type="button" aria-label="选择课程" :disabled="busy" @click="openPicker('course')"><span :class="{ placeholder: !choices.course }">{{ choiceText('course') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>同一课程可开设多个独立教学班</small></div>
+          <label class="create-field">授课学期<select v-model="createForm.academic_term_id" required :disabled="busy || termsLoading"><option value="">{{ termsLoading ? '正在加载学期…' : '请选择学期' }}</option><option v-for="t in terms" :key="t.id" :value="t.id" :disabled="t.status === 'closed'">{{ t.name }}{{ t.status === 'closed' ? '（已关闭）' : '' }}</option></select><small>已关闭学期不可创建安排</small></label>
+          <div class="candidate-field"><span>授课教师</span><button class="create-picker" type="button" aria-label="选择授课教师" :disabled="busy" @click="openPicker('teacher')"><span :class="{ placeholder: !choices.teacher }">{{ choiceText('teacher') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>负责本班教学与成绩管理</small></div>
+          <p v-if="termsError" class="error wide" role="alert">{{ termsError }} <button type="button" @click="loadTerms">重试学期加载</button></p>
+          <label class="create-field">教学班编码<input v-model="createForm.code" class="input" aria-label="教学班编码" required maxlength="80" :disabled="busy" placeholder="如 PYTHON-A"><small>同一课程、同一学期内唯一</small></label>
+          <label class="create-field create-name">教学班名称<input v-model="createForm.name" class="input" aria-label="教学班名称" required maxlength="160" :disabled="busy" placeholder="如 2024级大数据合班"><small>用于列表展示与学生选课识别</small></label>
+          <footer class="wide create-footer"><span><AppIcon name="info" :size="14" />{{ canCreate ? '信息已填写完整，可以创建' : '请完整填写课程、学期、教师及班级信息' }}</span><button class="btn btn-primary create-submit" :disabled="busy || !canCreate">{{ busy ? '正在处理…' : '创建课程教学班' }}</button></footer>
+        </form>
+      </section>
+
+      <section class="panel directory-panel" aria-labelledby="directory-title">
+        <header class="directory-head">
+          <div><p class="section-kicker">授课安排目录</p><h2 id="directory-title">全部教学班</h2></div>
+          <span class="directory-total"><strong class="num">{{ total }}</strong> 个教学班</span>
+        </header>
+        <form class="directory-filters" @submit.prevent="applyFilters">
+          <label class="searchbox directory-search" :class="{ 'has-value': filters.q }">
+            <AppIcon name="search" :size="15" />
+            <input v-model="filters.q" class="input" type="text" maxlength="100" placeholder="搜索教学班名称或编码" aria-label="搜索教学班" />
+            <button v-if="filters.q" type="button" class="clear" aria-label="清空搜索" @click="filters.q = ''"><AppIcon name="close" :size="13" /></button>
+          </label>
+          <label class="filter-select"><span class="sr-only">教学班状态</span><select v-model="filters.status" aria-label="教学班状态" @change="applyFilters"><option value="">全部状态</option><option value="active">教学中</option><option value="pending">待确认</option><option value="archived">已归档</option></select></label>
+          <button type="submit" class="btn btn-secondary" :disabled="busy"><AppIcon name="search" :size="14" />查询</button>
+          <button v-if="filters.q || filters.status" type="button" class="btn btn-ghost" :disabled="busy" @click="resetFilters">重置</button>
+          <span class="filter-note">支持名称或编码模糊搜索，结果自动分页</span>
+        </form>
+
+        <div v-if="busy && !rows.length" class="directory-loading" aria-label="正在加载教学班"><span v-for="i in 5" :key="i"></span></div>
+        <div v-else-if="!rows.length" class="empty directory-empty">
+          <span class="empty-mark"><AppIcon name="course" :size="21" /></span>
+          <h3>{{ filters.q || filters.status ? '没有匹配的教学班' : '还没有授课安排' }}</h3>
+          <p>{{ filters.q || filters.status ? '请调整关键词或状态后重新查询。' : auth.isAdmin ? '点击右上角“新建教学班”开始安排授课。' : '暂无授课安排，请联系管理员分配。' }}</p>
+          <button v-if="filters.q || filters.status" type="button" class="btn btn-secondary" @click="resetFilters">清除筛选</button>
+        </div>
+        <div v-else class="table-scroll">
+          <table class="ds-table offering-table">
+            <thead><tr><th>课程 / 教学班</th><th>授课学期</th><th>授课教师</th><th class="cell-num">在班学生</th><th>状态</th><th class="col-actions">操作</th></tr></thead>
+            <tbody>
+              <tr v-for="row in rows" :key="row.id">
+                <td>
+                  <button type="button" class="class-card" :disabled="busy" @click="openOffering(row)">
+                    <strong>{{ row.course_title }}</strong>
+                    <span>{{ row.class_name }}</span>
+                    <small v-if="row.code" class="mono">{{ row.code }}</small>
+                  </button>
+                </td>
+                <td class="term-cell"><span>{{ row.term_name }}</span></td>
+                <td><span class="teacher-cell"><span class="teacher-avatar" aria-hidden="true">{{ (row.teacher_name || '待').slice(0, 1) }}</span>{{ row.teacher_name || '待分配教师' }}</span></td>
+                <td class="cell-num"><strong>{{ row.student_count ?? '—' }}</strong><span v-if="row.student_count != null" class="count-unit">人</span></td>
+                <td><span class="badge" :class="statusClass(row.status)"><span class="dot"></span>{{ statusLabel(row.status) }}</span><span v-if="row.read_only" class="readonly-label"><AppIcon name="lock" :size="11" />只读</span></td>
+                <td class="col-actions"><button type="button" class="btn btn-ghost btn-sm manage-button" :disabled="busy" @click="openOffering(row)">管理<AppIcon name="chevron-right" :size="13" /></button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <TeacherPagination v-if="total > pageSize" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="教学班列表分页" @change="changePage" />
+      </section>
+    </div>
+
     <PagedCandidateDialog v-if="picker" :key="picker.field" :title="picker.title" :fetch-page="picker.fetchPage" :selected="picker.selected" :multiple="picker.multiple" :label="picker.label" :disabled-reason="picker.disabledReason" :search-placeholder="picker.searchPlaceholder" @confirm="confirmPicker" @close="picker = null" />
   </AppLayout>
 </template>
 
 <style scoped>
-.roster-dialog-backdrop{position:fixed;inset:0;z-index:1000;background:#0006;display:grid;place-items:center;padding:16px}.roster-dialog{background:var(--surface,#fff);padding:24px;border-radius:12px;width:min(100%,520px);max-height:90vh;overflow:auto}.roster-dialog label{display:grid;gap:8px}.roster-preview ul{max-height:320px;overflow:auto}
-
-.candidate-field{display:grid;gap:8px;min-width:0}.candidate-field button{text-align:left;overflow-wrap:anywhere}.chosen-students{list-style:none;padding:0;margin:0;display:flex;gap:8px;flex-wrap:wrap;max-height:120px;overflow:auto}.chosen-students li{border:1px solid var(--border);padding:4px 8px;overflow-wrap:anywhere;max-width:100%}
-.offering-page{max-width:none;margin:0;padding:0;display:grid;gap:24px}header p{color:var(--text-secondary,#64748b);margin-top:8px}.panel{background:var(--surface,#fff);border:1px solid var(--border,#e2e8f0);border-radius:14px;padding:24px}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:end}.wide{grid-column:1/-1}.grid h2,.grid h3{margin:0}.grid label{display:grid;gap:8px;color:var(--text-secondary,#475569)}input,select{width:100%;min-width:0;padding:10px;border:1px solid var(--border,#cbd5e1);border-radius:8px;background:var(--surface,#fff)}button{padding:10px 16px;border:1px solid var(--border,#cbd5e1);border-radius:8px;background:var(--surface,#fff);cursor:pointer;color:var(--text-primary,#0f172a)}button:disabled{opacity:.55;cursor:default}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}.class-card{display:grid;text-align:left;gap:10px;padding:20px}.class-card span{font-size:13px;color:var(--text-secondary,#64748b)}.selected{border-color:var(--accent,#2563eb);box-shadow:0 0 0 1px var(--accent,#2563eb)}.actions{display:flex;flex-wrap:wrap;gap:16px;margin:16px 0}.history-review{margin:24px 0}.history-review p,.history-review small{color:var(--text-secondary,#64748b)}.history-review ul{padding:0;list-style:none}.history-review li{display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px 0;border-bottom:1px solid var(--border)}.history-review li span{flex:1;min-width:180px}.error{color:#b91c1c}.notice{color:#047857}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;margin-bottom:24px}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--border,#e2e8f0)}@media(max-width:640px){.offering-page{padding:0}.grid{grid-template-columns:1fr}.panel{padding:16px}}
-
-.offering-create { gap: 24px; align-items: start; border-radius: var(--radius-lg); }
-.create-heading { display: flex; align-items: flex-start; gap: 12px; }
-.create-mark { display: grid; place-items: center; flex: 0 0 40px; height: 40px; border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent); font-size: 24px; }
-.create-heading h2 { font-size: 20px; line-height: 1.4; }
-.create-heading p { margin: 6px 0 0; color: var(--muted); font-size: var(--text-sm); }
-.offering-create .candidate-field, .offering-create .create-field { gap: 8px; color: var(--fg); font-weight: 500; }
-.offering-create .create-picker, .offering-create select { min-height: 44px; padding: 10px 12px; font-family: var(--font-body); font-size: var(--text-base); line-height: 1.5; border-radius: var(--radius-md); }
-.offering-create select { height: 44px; }
-.offering-create .create-picker { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.create-picker span { min-width: 0; overflow-wrap: anywhere; }
-.create-picker svg { flex-shrink: 0; color: var(--muted); }
-.offering-create .create-picker:disabled, .offering-create select:disabled { background: var(--surface-sunken); }
-.offering-create .create-picker:focus-visible, .offering-create select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.offering-create small { color: var(--muted); font-size: var(--text-sm); font-weight: 400; line-height: 1.5; }
-.create-footer { display: flex; align-items: center; justify-content: space-between; gap: 16px; border-top: 1px solid var(--border); padding-top: 20px; }
-.create-footer > span { color: var(--muted); font-size: var(--text-sm); }
-.offering-create .create-submit { min-height: 44px; background: var(--accent); border-color: var(--accent); color: var(--surface); font-family: var(--font-body); font-size: var(--text-base); font-weight: 600; }
-.offering-create .create-submit:disabled { background: var(--surface-subtle); border-color: var(--border); color: var(--muted); opacity: 1; }
-@media (max-width: 640px) { .create-footer { align-items: stretch; flex-direction: column; } .create-submit { width: 100%; } }
+.offering-page {
+  --offering-control-height: 36px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  min-width: 0;
+  color: var(--fg);
+}
+.offering-head { margin-bottom: 0; }
+.offering-head .eyebrow { margin-bottom: var(--space-2); }
+.offering-head h1 { font-size: var(--text-4xl); }
+.offering-head .lead { margin-top: var(--space-2); }
+.section-kicker { margin: 0 0 var(--space-1); color: var(--faint); font-family: var(--font-mono); font-size: var(--text-xs); letter-spacing: .06em; }
+.feedback { display: flex; align-items: flex-start; gap: var(--space-2); padding: 11px 14px; border: 1px solid; border-radius: var(--radius-md); font-size: var(--text-base); }
+.feedback svg { flex: none; margin-top: 2px; }
+.feedback-error { color: var(--danger); border-color: var(--danger); background: var(--danger-bg); }
+.feedback-notice { color: var(--success); border-color: var(--success); background: var(--success-bg); }
+.error { color: var(--danger); }
+.offering-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.offering-metrics .metric { position: relative; gap: var(--space-2); padding: var(--space-4) var(--space-5); }
+.offering-metrics .metric::before { content: ''; position: absolute; top: var(--space-4); bottom: var(--space-4); left: 0; width: 2px; background: transparent; }
+.offering-metrics .metric.em::before { background: var(--accent); }
+.offering-metrics .metric.warn::before { background: var(--warning); }
+.offering-metrics .m-value { font-size: 26px; }
+.offering-metrics .m-sub { margin-top: -3px; }
+.create-panel { animation: offering-reveal 180ms var(--ease-out); }
+.offering-create { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-5); align-items: start; padding: var(--space-6); border-color: var(--accent); overflow: visible; }
+.wide { grid-column: 1 / -1; }
+.create-heading { display: flex; align-items: flex-start; gap: var(--space-3); padding-bottom: var(--space-1); }
+.create-heading h2 { font-size: var(--text-2xl); }
+.create-heading p:not(.section-kicker) { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--text-base); }
+.create-mark { display: grid; place-items: center; flex: 0 0 38px; height: 38px; border-radius: var(--radius-md); background: var(--accent-soft); color: var(--accent); }
+.candidate-field, .create-field { display: flex; min-width: 0; flex-direction: column; gap: 7px; color: var(--fg); font-size: var(--text-base); font-weight: 500; }
+.offering-create > .candidate-field, .offering-create > .create-field { grid-column: span 2; }
+.offering-create > .create-name { grid-column: span 4; }
+.offering-create small, .candidate-field small { color: var(--faint); font-size: var(--text-xs); font-weight: 400; }
+.offering-create input, .offering-create select, .create-picker { height: var(--offering-control-height); }
+.create-picker { display: flex; width: 100%; min-width: 0; align-items: center; justify-content: space-between; gap: var(--space-2); padding: 0 11px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg); font-size: var(--text-md); font-weight: 400; text-align: left; }
+.create-picker > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.create-picker svg { flex: none; color: var(--faint); }
+.create-picker:hover:not(:disabled) { border-color: var(--fg); }
+.create-picker .placeholder { color: var(--faint); }
+.create-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding-top: var(--space-5); border-top: 1px solid var(--border); }
+.create-footer > span { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: var(--text-sm); }
+.create-submit { min-width: 150px; }
+.directory-panel { overflow: hidden; }
+.directory-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) var(--space-5); }
+.directory-head h2 { font-size: var(--text-xl); }
+.directory-total { color: var(--muted); font-size: var(--text-sm); }
+.directory-total strong { margin-right: var(--space-1); color: var(--fg); font-size: var(--text-md); }
+.directory-filters { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: 12px var(--space-5); border-block: 1px solid var(--border); background: var(--surface-sunken); }
+.directory-search { width: min(320px, 100%); }
+.directory-search .input { width: 100%; background: var(--surface); }
+.filter-select { width: 128px; }
+.filter-select select { width: 100%; background: var(--surface); }
+.filter-note { margin-left: auto; color: var(--faint); font-size: var(--text-xs); }
+.offering-table { min-width: 920px; margin: 0; }
+.offering-table th, .offering-table td { height: 64px; padding-inline: var(--space-4); }
+.offering-table th:first-child, .offering-table td:first-child { padding-left: var(--space-5); }
+.offering-table th:last-child, .offering-table td:last-child { padding-right: var(--space-5); }
+.offering-table th { height: 38px; }
+.offering-table .cell-num { min-width: 90px; }
+.offering-table .cell-num strong { font-family: var(--font-mono); font-size: var(--text-md); font-variant-numeric: tabular-nums; }
+.count-unit { margin-left: var(--space-1); color: var(--faint); font-size: var(--text-xs); }
+.class-card { display: flex; width: 100%; min-height: 0; max-width: 360px; flex-direction: column; align-items: flex-start; gap: 3px; padding: 0; border: 0; border-radius: 0; background: transparent; text-align: left; }
+.class-card:hover:not(:disabled) { border: 0; }
+.class-card strong { max-width: 100%; overflow: hidden; color: var(--fg); font-size: var(--text-md); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.class-card span { max-width: 100%; overflow: hidden; color: var(--muted); font-size: var(--text-base); text-overflow: ellipsis; white-space: nowrap; }
+.class-card small { color: var(--faint); font-size: 10px; }
+.class-card:hover strong { color: var(--accent); }
+.term-cell { max-width: 230px; }
+.term-cell span { display: block; overflow: hidden; color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+.teacher-cell { display: inline-flex; align-items: center; gap: var(--space-2); }
+.teacher-avatar { display: grid; width: 26px; height: 26px; flex: none; place-items: center; border: 1px solid var(--border); border-radius: 50%; background: var(--surface-subtle); color: var(--muted); font-size: var(--text-xs); }
+.readonly-label { display: inline-flex; align-items: center; gap: 3px; margin-left: var(--space-2); color: var(--faint); font-size: var(--text-xs); }
+.manage-button { color: var(--accent); }
+.directory-panel :deep(.pagination-bar) { border-top: 1px solid var(--border); }
+.directory-loading { display: grid; gap: 1px; background: var(--border); }
+.directory-loading span { display: block; height: 64px; background: linear-gradient(90deg, var(--surface) 20%, var(--surface-sunken) 45%, var(--surface) 70%); background-size: 240% 100%; animation: offering-skeleton 1.4s ease infinite; }
+.directory-empty { min-height: 260px; }
+.directory-empty h3 { font-size: var(--text-lg); }
+.directory-empty p { max-width: 46ch; margin: 0; color: var(--muted); }
+@keyframes offering-reveal { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes offering-skeleton { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (max-width: 1100px) {
+  .offering-create { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .offering-create > .candidate-field, .offering-create > .create-field, .offering-create > .create-name { grid-column: span 1; }
+  .filter-note { display: none; }
+}
+@media (max-width: 720px) {
+  .offering-page { gap: var(--space-4); }
+  .offering-head h1 { font-size: var(--text-3xl); }
+  .offering-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .offering-metrics .metric:nth-child(2) { border-right: 0; }
+  .offering-metrics .metric:nth-child(n + 3) { border-top: 1px solid var(--border); }
+  .offering-create { grid-template-columns: 1fr; padding: var(--space-4); }
+  .offering-create > .candidate-field, .offering-create > .create-field, .offering-create > .create-name { grid-column: 1; }
+  .create-heading .btn { display: none; }
+  .create-footer { align-items: stretch; flex-direction: column; }
+  .create-submit { width: 100%; }
+  .directory-head, .directory-filters { padding-inline: var(--space-4); }
+  .directory-search { flex: 1; min-width: 210px; }
+}
+@media (max-width: 480px) {
+  .offering-head { align-items: stretch; }
+  .offering-head .ph-actions, .offering-head .ph-actions .btn { width: 100%; }
+  .offering-metrics .metric { padding: var(--space-4); }
+  .offering-metrics .m-value { font-size: var(--text-3xl); }
+  .directory-filters .filter-select { flex: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .create-panel, .directory-loading span { animation: none; }
+}
 </style>

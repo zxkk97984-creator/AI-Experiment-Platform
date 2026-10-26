@@ -2,6 +2,7 @@ import client from './client.js'
 
 export const offeringsAPI = {
   list: params => client.get('/offerings', { params }),
+  get: id => client.get(`/offerings/${id}`),
   options: params => client.get('/offerings/options', { params }),
   create: payload => client.post('/offerings', payload),
   update: (id, payload) => client.patch(`/offerings/${id}`, payload),

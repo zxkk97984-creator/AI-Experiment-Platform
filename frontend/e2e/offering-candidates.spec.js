@@ -43,6 +43,7 @@ async function fixture(page) {
     }
     if (path === '/offerings/options') return reply({ items: offerings })
     if (path === '/offerings') return reply({ items: offerings, page: 1, page_size: 20, total: offerings.length })
+    if (/^\/offerings\/\d+$/.test(path)) return reply(offerings.find(row => row.id === Number(path.split('/').pop())))
     if (/^\/offerings\/\d+\/students$/.test(path)) return reply({ items: [{ id: 1, real_name: '学生1', student_no: 'S1', status: 'active' }] })
     if (path.endsWith('/legacy-review')) return reply({ items: [], tasks: [], total: 0 })
     if (path.endsWith('/teaching-templates')) return reply({ tasks: [], experiments: [] })
@@ -82,6 +83,7 @@ for (const width of [390, 1440]) {
     const errors = []; page.on('pageerror', e => errors.push(e.message))
     const state = await fixture(page)
     await page.goto('/admin/offerings')
+    await page.getByRole('button', { name: '新建教学班', exact: true }).click()
     await expect(page.getByLabel('学期')).toContainText('学期101')
     await page.getByLabel('学期').selectOption('1')
     await pick(page, '选择课程', '课程101')
@@ -95,6 +97,7 @@ for (const width of [390, 1440]) {
     expect(state.reads.filter(row => row.path === '/users').every(row => row.params.role === 'teacher' && row.params.status_filter === 'active')).toBe(true)
 
     await page.locator('.class-card').first().click()
+    await expect(page).toHaveURL(/\/admin\/offerings\/1$/)
     await pick(page, '从行政班选择学生', '大数据专业 · 2024级 · 行政101班 · DATA-101', { multiple: true })
     await page.getByRole('button', { name: '选择补充学生', exact: true }).click()
     const dialog = page.getByRole('dialog')
@@ -128,6 +131,7 @@ for (const width of [390, 1440]) {
 test('学期切换保留独立编码，行政班候选局部失败可重试，切换实例清空选择', async ({ page }) => {
   const state = await fixture(page)
   await page.goto('/admin/offerings')
+  await page.getByRole('button', { name: '新建教学班', exact: true }).click()
   await page.getByLabel('学期').selectOption('1')
   await page.getByLabel('教学班编码').fill('PYTHON-A')
   await page.getByLabel('教学班名称').fill('Python A班')
@@ -144,6 +148,8 @@ test('学期切换保留独立编码，行政班候选局部失败可重试，�
   await dialog.getByRole('checkbox', { name: '大数据专业 · 2024级 · 行政2班 · DATA-02', exact: true }).check()
   await dialog.getByRole('button', { name: '确认选择', exact: true }).click()
   await expect(page.getByRole('button', { name: '预览课程名单', exact: true })).toBeEnabled()
+  await page.getByRole('button', { name: '返回教学班列表', exact: true }).click()
   await page.locator('.class-card').nth(1).click()
+  await expect(page).toHaveURL(/\/admin\/offerings\/2$/)
   await expect(page.getByRole('button', { name: '预览课程名单', exact: true })).toBeDisabled()
 })

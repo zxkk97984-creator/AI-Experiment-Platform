@@ -18,8 +18,10 @@ const routes = [
   { path: '/student/offerings', name: 'StudentOfferingsView', redirect: '/student/courses', meta: { role: 'student' } },
   { path: '/teacher/materials', name: 'TeacherCourseMaterialsView', component: () => import('../views/shared/CourseMaterialsView.vue'), meta: { role: 'teacher' } },
   { path: '/teacher/offerings', name: 'TeacherOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'teacher' } },
+  { path: '/teacher/offerings/:id', name: 'TeacherOfferingDetailView', component: () => import('../views/shared/OfferingDetailView.vue'), meta: { role: 'teacher' } },
   { path: '/admin/materials', name: 'AdminCourseMaterialsView', component: () => import('../views/shared/CourseMaterialsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/offerings', name: 'AdminOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'admin' } },
+  { path: '/admin/offerings/:id', name: 'AdminOfferingDetailView', component: () => import('../views/shared/OfferingDetailView.vue'), meta: { role: 'admin' } },
 
   { path: '/student/gradebook', name: 'StudentGradebook', beforeEnter: legacyCourseRedirect('grades'), component: () => import('../views/student/CourseListView.vue'), meta: { role: 'student' } },
   { path: '/teacher/gradebook', name: 'TeacherGradebook', component: () => import('../views/GradebookView.vue'), meta: { role: 'teacher' } },
