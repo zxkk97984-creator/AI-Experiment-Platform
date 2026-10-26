@@ -362,12 +362,14 @@ onMounted(load)
           <section class="ai-panel">
             <h2 class="panel-title">AI 评分标准</h2>
             <p class="panel-sub">复用批次 2 的一键配置：生成草稿 → 微调 / 试判 → 保存并启用。只有启用后 AI 综合判题才会使用该题。</p>
+            <!-- 练习题目口径是 deterministic|ai；一键配置的目标是 AI 评分版本，
+                 因此传入评分版本口径 active，启用成功后后端会把题目切到 ai。 -->
             <AISetupPanel
               v-if="hasId && form.reference_solution"
               kind="practice_problem"
               :question-id="problemId"
               :reference-solution="form.reference_solution"
-              :grading-mode="problem?.grading_mode || 'deterministic'"
+              grading-mode="active"
               @enabled="loadPreflight"
             />
             <PracticeNotice v-else-if="!hasId" tone="info" title="保存草稿后可配置 AI 评分标准">

@@ -5,6 +5,22 @@ import json
 from typing import Any
 
 
+def _hidden_tests_text(value: str | list[Any] | dict[str, Any] | None) -> str:
+    """把不同题型的 hidden_tests 统一成 prompt 可读文本。
+
+    作业/考试题存 Text；练习题库存 JSON 列表（dict/args/expected），
+    必须先序列化，生成服务才能按字符串处理与截断。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def build_test_group_snapshot(
     *,
     title: str,
@@ -12,7 +28,7 @@ def build_test_group_snapshot(
     function_name: str | None = None,
     signature: str | None = None,
     starter_code: str | None = None,
-    hidden_tests: str | None = None,
+    hidden_tests: str | list[Any] | dict[str, Any] | None = None,
     reference_solution: str | None = None,
     teacher_constraints: dict | None = None,
 ) -> dict[str, Any]:
@@ -27,7 +43,7 @@ def build_test_group_snapshot(
         "function_name": function_name or "",
         "signature": signature or "",
         "starter_code": starter_code or "",
-        "hidden_tests": hidden_tests or "",
+        "hidden_tests": _hidden_tests_text(hidden_tests),
         "reference_solution": reference_solution,
         "teacher_constraints": teacher_constraints or {},
     }

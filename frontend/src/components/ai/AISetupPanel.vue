@@ -46,6 +46,14 @@ const STAGES = [
 
 const POLL_MS = 2000
 const MAX_POLLS = 150
+const VERSION_GRADING_MODES = new Set(['legacy', 'shadow', 'active'])
+
+// setup-jobs 的 grading_mode 使用评分版本口径（legacy|shadow|active）。
+// 练习题库的题目口径是 deterministic|ai；一键配置会生成 AI 评分版本，
+// 因此非版本口径统一按 active 提交，启用后题目口径由后端切到 ai。
+const setupGradingMode = computed(() => (
+  VERSION_GRADING_MODES.has(props.gradingMode) ? props.gradingMode : 'active'
+))
 
 const stageIndex = computed(() => {
   const stage = job.value?.stage
@@ -159,7 +167,7 @@ async function start() {
       question_id: props.questionId,
       reference_solution: props.referenceSolution || null,
       teacher_constraints: props.teacherConstraints || {},
-      grading_mode: props.gradingMode || null,
+      grading_mode: setupGradingMode.value,
       generate_test_groups: props.generateTestGroups,
     })
     job.value = res.data

@@ -103,6 +103,19 @@ def test_build_test_group_snapshot_fields():
     assert snapshot["teacher_constraints"]["requirements_text"] == "不得使用全局变量"
 
 
+def test_build_test_group_snapshot_serializes_list_hidden_tests():
+    """练习题库的 JSON 列表 hidden_tests 必须转成字符串供生成服务处理"""
+    from app.services.ai_prompts import build_test_group_messages, build_test_group_snapshot
+
+    snapshot = build_test_group_snapshot(
+        title="练习：正数求和",
+        hidden_tests=[{"id": "c1", "args": [[1, -2, 3]], "expected": 4}],
+    )
+    assert isinstance(snapshot["hidden_tests"], str)
+    assert '"expected": 4' in snapshot["hidden_tests"]
+    assert "<hidden_tests>" in build_test_group_messages(snapshot)[1]["content"]
+
+
 def test_build_test_group_messages_with_hidden_tests():
     """有 hidden_tests 时 user 消息包含私有测试（仅服务端 prompt 使用）"""
     from app.services.ai_prompts import build_test_group_messages, build_test_group_snapshot
