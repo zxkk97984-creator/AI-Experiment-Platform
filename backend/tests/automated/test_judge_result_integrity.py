@@ -49,6 +49,20 @@ def test_duplicate_result_lines_rejected():
     assert parse_group_result(stdout, "", 0) is None
 
 
+def test_plugin_result_line_is_not_glued_to_pytest_progress(capsys):
+    """pytest -q 的进度行没有尾随换行，插件结果必须独占一行才能被解析。"""
+    from app.services.deterministic_scoring import parse_result_json
+    from app.worker.judge_worker import PLUGIN_CODE
+
+    namespace: dict = {}
+    exec(PLUGIN_CODE, namespace)  # 执行项目内固定的测试插件源码
+    namespace["pytest_sessionfinish"](None, 0)
+    output = capsys.readouterr().out
+
+    assert output.startswith("\nDAI_RESULT_JSON=")
+    assert parse_result_json(output) == {"passed": 0, "failed": 0, "errors": 0, "skipped": 0}
+
+
 # ─────────────────────────────────────────────────────────────
 # 退出码与结果的交叉一致性
 # ─────────────────────────────────────────────────────────────

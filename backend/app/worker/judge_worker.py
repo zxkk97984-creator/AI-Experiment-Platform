@@ -338,7 +338,9 @@ def pytest_runtest_logreport(report):
     elif report.when in ("setup", "teardown") and report.failed:
         COUNTS["errors"] += 1
 def pytest_sessionfinish(session, exitstatus):
-    print("DAI_RESULT_JSON=" + json.dumps(COUNTS, separators=(",", ":")))
+    # pytest -q 的进度/汇总行可能没有尾随换行；结果行必须独占一行，
+    # 否则行锚定的可信解析器会把它当成进度输出的一部分而拒绝计分。
+    print("\\nDAI_RESULT_JSON=" + json.dumps(COUNTS, separators=(",", ":")))
 """
 
 
