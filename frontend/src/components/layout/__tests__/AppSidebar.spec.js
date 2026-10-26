@@ -77,7 +77,7 @@ describe('AppSidebar 角色首页导航', () => {
     expect(wrapper.get('.workspace-brand-subtitle').text()).toBe('学生学习空间')
     expect(wrapper.find('.semester-note').exists()).toBe(false)
     expect(wrapper.get('.u-role').text()).toBe('学生 · 24621601班')
-    expect(wrapper.find('.collapse-btn').exists()).toBe(false)
+    expect(wrapper.find('.sidebar-close').exists()).toBe(false)
   })
 
   it('活动路由项声明 aria-current="page"，其余项不声明（TASK-024）', () => {
@@ -92,10 +92,10 @@ describe('AppSidebar 角色首页导航', () => {
 
   it('折叠按钮 aria-label 中文化并随状态切换（TASK-024）', async () => {
     const { wrapper } = mountAs('student', '/student')
-    const collapse = wrapper.get('.collapse-btn')
+    const collapse = wrapper.get('.sidebar-close')
     expect(collapse.attributes('aria-label')).toBe('收起侧栏')
     await collapse.trigger('click')
-    expect(wrapper.get('.collapse-btn').attributes('aria-label')).toBe('展开侧栏')
+    expect(wrapper.get('.sidebar-close').attributes('aria-label')).toBe('展开侧栏')
   })
 
   it('学生首页项在子路由不高亮', () => {
@@ -131,7 +131,7 @@ describe('AppSidebar 角色首页导航', () => {
     expect(wrapper.get('.sidebar').classes()).toContain('teacher-workspace-sidebar')
     expect(wrapper.text()).toContain('教师教学空间')
     expect(wrapper.attributes('aria-label')).toBe('教师端主导航')
-    expect(wrapper.find('.collapse-btn').exists()).toBe(false)
+    expect(wrapper.find('.sidebar-close').exists()).toBe(false)
   })
 
   it('点击 logo 返回角色首页', async () => {
@@ -175,7 +175,7 @@ describe('AppSidebar 角色首页导航', () => {
     const { wrapper } = mountAs('student', '/student')
     const sidebar = wrapper.find('.sidebar')
     expect(sidebar.classes()).not.toContain('collapsed')
-    await wrapper.get('.collapse-btn').trigger('click')
+    await wrapper.get('.sidebar-close').trigger('click')
     expect(sidebar.classes()).toContain('collapsed')
     for (const item of wrapper.findAll('.nav-item')) {
       expect(item.attributes('aria-label')).toBeTruthy()

@@ -283,6 +283,42 @@ for (const [width, height] of [[1280, 800], [1920, 1080]]) {
   })
 }
 
+test('920px 以内侧栏使用抽屉，不堆叠在主内容上方', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 900, height: 800 })
+  await layoutFixture(page, 'admin')
+  await page.route('**/api/v1/admin/logs?*', route => route.fulfill({ json: {
+    file: 'dai-api.log', file_size: 10240, total: 1,
+    items: [{ ts: '2026-09-21T01:56:11Z', level: 'INFO', logger: 'dai.main', message: 'http_request' }],
+  } }))
+  await page.goto('/admin/logs')
+  await expect(page.locator('.header .menu-btn')).toBeVisible()
+
+  const shell = page.locator('.shell')
+  const sidebar = await page.locator('.sidebar').boundingBox()
+  expect(sidebar.x + sidebar.width).toBeLessThanOrEqual(1)
+  const main = await page.locator('.main').boundingBox()
+  expect(main.x).toBe(0)
+  expect(main.width).toBeGreaterThan(880)
+  const header = await page.locator('.header').boundingBox()
+  expect(header.y).toBeLessThan(2)
+
+  await page.locator('.header .menu-btn').click()
+  await expect(shell).toHaveClass(/mobile-nav-open/)
+  await expect(page.locator('.sidebar .nav-label').first()).toBeVisible()
+  await expect(page.locator('.sidebar-close')).toBeVisible()
+  await expect.poll(async () => (await page.locator('.sidebar').boundingBox()).x).toBeGreaterThanOrEqual(-1)
+
+  await page.locator('.sidebar-close').click()
+  await expect(shell).not.toHaveClass(/mobile-nav-open/)
+  await page.locator('.header .menu-btn').click()
+  await expect(shell).toHaveClass(/mobile-nav-open/)
+
+  await page.locator('.sidebar .nav-item').first().click()
+  await expect(shell).not.toHaveClass(/mobile-nav-open/)
+  await noOverflow(page)
+  await capture(page, testInfo)
+})
+
 test('日志级别菜单向下展开并支持选择、键盘和外部关闭', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await layoutFixture(page, 'admin')
@@ -340,6 +376,73 @@ const selectRouteGroups = {
     ['/student/assignments', 3], ['/student/feedback', 2], ['/student/courses', 0], ['/student/practice', 3], ['/student/experiments', 1],
   ],
 }
+
+test('桌面侧栏右上角箭头可收起并展开', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await layoutFixture(page, 'student')
+  await page.goto('/student')
+  const shell = page.locator('.shell')
+  const close = page.locator('.sidebar-close')
+  await expect(close).toBeVisible()
+
+  const sidebar = await page.locator('.sidebar').boundingBox()
+  const closeBox = await close.boundingBox()
+  expect(closeBox.x).toBeGreaterThan(sidebar.x + sidebar.width / 2)
+  expect(closeBox.y).toBeLessThan(sidebar.y + 60)
+  await page.screenshot({ path: testInfo.outputPath('expanded-sidebar.png') })
+
+  await close.click()
+  await expect(shell).toHaveClass(/is-collapsed/)
+  const collapsed = await page.locator('.sidebar').boundingBox()
+  expect(collapsed.width).toBeLessThan(80)
+  const collapsedClose = await close.boundingBox()
+  expect(collapsedClose.x + collapsedClose.width).toBeLessThanOrEqual(collapsed.x + collapsed.width + 1)
+  expect(Math.abs(
+    (collapsedClose.x + collapsedClose.width / 2) - (collapsed.x + collapsed.width / 2),
+  )).toBeLessThanOrEqual(1)
+  await page.screenshot({ path: testInfo.outputPath('collapsed-sidebar.png') })
+
+  await close.click()
+  await expect(shell).not.toHaveClass(/is-collapsed/)
+})
+
+test('练习作答页窄屏单列且结果区横跨整宽', async ({ page }) => {
+  const practiceProblem = {
+    id: 2,
+    title: '两数之和',
+    difficulty: 'easy',
+    tags: [],
+    prompt: '读入两个整数 a 和 b，计算并输出它们的和。\n\n输入格式：一行两个整数 a、b，用空格分隔。\n输出格式：一行一个整数，表示 a + b。',
+    starter_code: 'def solve(data: str) -> str:\n    raise NotImplementedError',
+    status: 'published',
+    grading_mode: 'ai',
+    time_limit_ms: 2000,
+    distinct_solvers: 1,
+    my_best_score: 100,
+    latest_submission_id: null,
+    grading_standard_updated: false,
+  }
+  await page.setViewportSize({ width: 900, height: 800 })
+  await layoutFixture(page, 'student')
+  await page.route('**/api/v1/practice/problems/2*', route => route.fulfill({ json: practiceProblem }))
+  await page.goto('/student/practice/problems/2')
+  await expect(page.getByRole('heading', { name: '两数之和' })).toBeVisible()
+
+  const columnCount = () => page.locator('.problem-body').evaluate(
+    el => getComputedStyle(el).gridTemplateColumns.split(' ').filter(Boolean).length,
+  )
+  await expect.poll(columnCount).toBe(1)
+  const statement = await page.locator('.statement').boundingBox()
+  const feedback = await page.locator('.feedback-wrap').boundingBox()
+  expect(feedback.width).toBeGreaterThanOrEqual(statement.width - 1)
+  expect(Math.abs(feedback.x - statement.x)).toBeLessThanOrEqual(1)
+
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect.poll(columnCount).toBe(2)
+  const body = await page.locator('.problem-body').boundingBox()
+  const desktopFeedback = await page.locator('.feedback-wrap').boundingBox()
+  expect(desktopFeedback.width).toBeGreaterThanOrEqual(body.width - 1)
+})
 
 for (const [role, routes] of Object.entries(selectRouteGroups)) {
   test(`${role} 端下拉栏逐页展开位置与视口边界`, async ({ page }) => {

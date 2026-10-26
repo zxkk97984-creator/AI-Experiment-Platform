@@ -283,10 +283,14 @@ onBeforeUnmount(() => { finishConfirmation(false); generation++; stopPolling(); 
 .answer-actions { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
 .answer-hint { color: var(--faint); font-size: var(--text-sm); }
 .submit-error { margin: 0; color: var(--danger); font-size: var(--text-md); }
-.feedback-wrap { padding-top: var(--space-2); border-top: 1px solid var(--border); }
+/* 结果区横跨两列：避免结果只占右列时，左列在题目描述下方留下整块空白。 */
+.feedback-wrap { grid-column: 1 / -1; min-width: 0; padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .mobile-panes { display: none; }
-.feedback-wrap { grid-column: 2; min-width: 0; }
-.statement { grid-row: span 2; }
+/* 窄桌面/平板下改为单列，避免两列都很窄，也避免题目卡下方留出空白列。 */
+@media (max-width: 1100px) {
+  .problem-body { grid-template-columns: minmax(0, 1fr); }
+  .feedback-wrap { grid-column: 1; }
+}
 @media (max-width: 760px) {
   .mobile-panes { display: flex; gap: 8px; }
   .mobile-panes [aria-pressed="true"] { background: var(--accent); color: white; }

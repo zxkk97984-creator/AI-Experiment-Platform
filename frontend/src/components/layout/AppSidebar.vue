@@ -32,6 +32,31 @@ const isStudentWorkspace = computed(() => props.variant === 'student-workspace')
 const isTeacherWorkspace = computed(() => props.variant === 'teacher-workspace')
 const isWorkspace = computed(() => isStudentWorkspace.value || isTeacherWorkspace.value)
 
+// The sidebar header owns one collapse control at every width: it closes the
+// drawer on compact screens and toggles the desktop rail otherwise.
+const compact = ref(false)
+let compactMedia = null
+function syncCompact() { compact.value = Boolean(compactMedia?.matches) }
+onMounted(() => {
+  if (typeof window === 'undefined' || !window.matchMedia) return
+  compactMedia = window.matchMedia('(max-width: 920px)')
+  syncCompact()
+  compactMedia.addEventListener?.('change', syncCompact)
+})
+onBeforeUnmount(() => {
+  compactMedia?.removeEventListener?.('change', syncCompact)
+})
+function toggleSidebarFromHeader() {
+  if (compact.value) app.closeMobileNav()
+  else app.toggleSidebar()
+}
+const collapseLabel = computed(() => (
+  compact.value ? '收起侧栏' : (app.sidebarCollapsed ? '展开侧栏' : '收起侧栏')
+))
+const collapseIcon = computed(() => (
+  compact.value ? 'back' : (app.sidebarCollapsed ? 'chevron-right' : 'back')
+))
+
 const menuItems = computed(() => {
   const home = (root) => ({
     path: root,
@@ -155,7 +180,7 @@ function isActive(path) {
 }
 
 function navigate(path) {
-  if (auth.isStudent) app.closeMobileNav()
+  app.closeMobileNav()
   router.push(path)
 }
 </script>
@@ -185,6 +210,16 @@ function navigate(path) {
         </span>
       </template>
       <span v-else class="wordmark"><span class="mark">人工智能</span><small>基础实验平台</small></span>
+    </button>
+    <button
+      v-if="!isWorkspace"
+      type="button"
+      class="sidebar-close"
+      :aria-label="collapseLabel"
+      :title="collapseLabel"
+      @click="toggleSidebarFromHeader"
+    >
+      <AppIcon :name="collapseIcon" :size="18" aria-hidden="true" />
     </button>
 
     <nav class="sidebar-nav">
@@ -216,17 +251,6 @@ function navigate(path) {
           <div class="u-role">{{ roleText }}</div>
         </div>
       </div>
-      <button
-        v-if="!isWorkspace"
-        class="collapse-btn"
-        type="button"
-        @click="app.toggleSidebar()"
-        :title="app.sidebarCollapsed ? '展开侧栏' : '收起侧栏'"
-        :aria-label="app.sidebarCollapsed ? '展开侧栏' : '收起侧栏'"
-      >
-        <AppIcon :name="app.sidebarCollapsed ? 'chevron-right' : 'back'" :size="15" aria-hidden="true" />
-        <span class="collapse-text">收起</span>
-      </button>
     </div>
   </aside>
 </template>
@@ -244,16 +268,43 @@ function navigate(path) {
 .logo:hover { background: transparent; border-color: transparent; }
 .nav-item { width: auto; margin: 2px 0 0; border: 0; background: transparent; }
 .sidebar-foot { display: flex; flex-direction: column; gap: var(--space-1); }
-.collapse-btn {
-  width: 100%;
+/* 侧栏右上角唯一的收起/展开控件；窄屏时关闭抽屉，宽屏时切换图标栏。 */
+.sidebar-close {
+  display: inline-flex;
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  align-items: center;
   justify-content: center;
-  color: var(--faint);
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
   background: transparent;
-  border-color: transparent;
-  font-size: var(--text-sm);
+  color: var(--muted);
 }
-.collapse-btn:hover { color: var(--fg); background: var(--surface-sunken); border-color: transparent; }
-.collapse-text { font-size: var(--text-xs); letter-spacing: 0.02em; }
+.sidebar-close:hover { background: var(--surface-sunken); color: var(--fg); }
+.sidebar-head { padding-right: 48px; }
+
+@media (min-width: 921px) {
+  .shell.is-collapsed .sidebar-head { padding-right: 0; }
+  /* 56px 图标栏放不下品牌文字和右上角箭头，收起后只保留箭头。 */
+  .shell.is-collapsed .wordmark { display: none; }
+  .shell.is-collapsed .sidebar-close {
+    top: 12px;
+    left: 50%;
+    right: auto;
+    width: 32px;
+    height: 32px;
+    transform: translateX(-50%);
+  }
+}
+
+@media (max-width: 920px) {
+  .workspace-sidebar .sidebar-head { padding-right: 58px; }
+}
 
 .workspace-sidebar .sidebar-head {
   min-height: 72px;
