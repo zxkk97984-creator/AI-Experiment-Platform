@@ -75,7 +75,6 @@ const menuItems = computed(() => {
   ]
   if (auth.isTeacher) return [
     { path: '/teacher',                label: '工作台',     sub: 'Workbench',     icon: 'home',        key: 'home' },
-    { path: '/teacher/materials', label: '课程资料', sub: 'Materials', icon: 'folder', key: 'materials' },
     { path: '/teacher/offerings', label: '班级授课', sub: 'Classes', icon: 'calendar', key: 'offerings' },
     { path: '/teacher/courses',        label: '课程管理',   sub: 'Courses',       icon: 'course',      key: 'courses' },
     { path: '/teacher/assignments',    label: '作业管理',   sub: 'Assignments',   icon: 'assignment',  key: 'assignments' },
@@ -90,6 +89,7 @@ const menuItems = computed(() => {
     { path: '/teacher/settings',       label: '设置',       sub: 'Settings',      icon: 'settings',    key: 'settings' },
   ]
   if (auth.isAdmin) return [
+    { path: '/admin',               label: '管理概览', sub: 'Overview',   icon: 'home',       key: 'overview' },
     { path: '/admin/accounts', label: '名单与批次', sub: 'Batches', icon: 'clipboard', key: 'accounts' },
     { path: '/admin/account-security', label: '账号安全与审计', sub: 'Security', icon: 'settings', key: 'security' },
     { path: '/admin/users',         label: '用户管理', sub: 'Users',       icon: 'user',       key: 'users' },
@@ -114,13 +114,14 @@ const navGroups = computed(() => {
   const pick = (keys) => items.filter((item) => keys.includes(item.key))
   if (auth.isTeacher) {
     return [
-      { label: '教学', items: pick(['home', 'courses', 'materials', 'offerings', 'assignments', 'experiments', 'exams', 'classes']) },
+      { label: '教学', items: pick(['home', 'courses', 'offerings', 'assignments', 'experiments', 'exams', 'classes']) },
       { label: '评分', items: pick(['submissions', 'ai-grading', 'grades', 'practice-board']) },
       { label: '系统', items: pick(['environments', 'settings']) },
     ]
   }
   if (auth.isAdmin) {
     return [
+      { label: '概览', items: pick(['overview']) },
       { label: '教务', items: pick(['users', 'academics', 'offerings', 'courses', 'experiments']) },
       { label: '评分', items: pick(['ai-grading', 'practice-problems', 'practice-appeals']) },
       { label: '系统', items: pick(['environments', 'logs', 'accounts', 'security', 'practice-settings', 'practice-usage']) },
@@ -173,6 +174,7 @@ function isActive(path) {
   if (path === '/admin/submissions' && route.path.startsWith('/admin/submissions')) return true
   if (path === '/student') return route.path === path || route.path === '/student/feedback'
   if (path === '/teacher') return route.path === path
+  if (path === '/admin') return route.path === path
   return route.path === path || route.path.startsWith(`${path}/`)
 }
 

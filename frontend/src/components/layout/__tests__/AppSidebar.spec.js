@@ -122,9 +122,12 @@ describe('AppSidebar 角色首页导航', () => {
     expect(routerState.push).toHaveBeenCalledWith('/teacher')
   })
 
-  it('教师首页项在子路由不高亮', () => {
+  it('教师首页项在子路由不高亮，课程资料并入课程管理', () => {
     const { wrapper } = mountAs('teacher', '/teacher/courses')
+    const labels = wrapper.findAll('.nav-item').map(item => item.attributes('aria-label'))
     expect(wrapper.findAll('.nav-item')[0].classes()).not.toContain('active')
+    expect(labels).toContain('课程管理')
+    expect(labels).not.toContain('课程资料')
   })
 
   it('教师工作台变体显示教师教学空间且不提供折叠按钮', () => {
@@ -190,6 +193,33 @@ describe('AppSidebar admin 菜单', () => {
     localStorage.clear()
     vi.resetAllMocks()
     setActivePinia(createPinia())
+  })
+
+  it('管理员侧栏提供管理概览入口，且只在 /admin 精确高亮', () => {
+    routerState.path = '/admin'
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    auth.setUser({ id: 2, username: 'admin', real_name: 'Admin', role: 'admin' })
+    const wrapper = mount(AppSidebar, { global: { plugins: [pinia] } })
+    const overview = wrapper.findAll('.nav-item').find(
+      (item) => item.attributes('aria-label') === '管理概览',
+    )
+    expect(overview.classes()).toContain('active')
+    expect(overview.text()).toContain('管理概览')
+  })
+
+  it('管理概览项在管理子路由不高亮', () => {
+    routerState.path = '/admin/users'
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    auth.setUser({ id: 2, username: 'admin', real_name: 'Admin', role: 'admin' })
+    const wrapper = mount(AppSidebar, { global: { plugins: [pinia] } })
+    const overview = wrapper.findAll('.nav-item').find(
+      (item) => item.attributes('aria-label') === '管理概览',
+    )
+    expect(overview.classes()).not.toContain('active')
   })
 
   it('管理员侧栏包含环境档位入口并指向 /admin/environments', async () => {
