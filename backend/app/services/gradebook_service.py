@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, func, or_, select, update
 
 from app.errors import api_error
-from app.models import (AcademicTerm, Assignment, CodeGrade, Course, Exam, ExamQuestion, ExamSubmission,
+from app.models import (AcademicTerm, Assignment, AuditEvent, CodeGrade, Course, Exam, ExamQuestion, ExamSubmission,
                         ExperimentModule, ExperimentRecord, ExperimentSubmission, JudgeQuestion,
                         LabGradeRevision, LabRecord, LabRun, LabSubmission, Lesson, Submission, TeachingClass, User)
 from app.models.gradebook import (Gradebook, GradebookAdjustment, GradebookCategory,
@@ -21,7 +21,7 @@ from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExpe
 from app.schemas.gradebook import ConfigUpdate
 from app.services.account_service import audit
 from app.services.offering_service import offering_read_only, require_offering
-from app.services.time_utils import utc_now
+from app.services.time_utils import as_utc, utc_now
 from app.services.gradebook_sources import preload_sources
 from app.services.submission_status import has_manual_final
 
@@ -479,6 +479,69 @@ def effective_units(included):
     return {column.key: (column.weight if column.weight is not None else unit) for column in included}
 
 
+def gradebook_change_times(db, book):
+    """One class-bounded audit query covers configuration and removed adjustments."""
+    events = db.execute(select(AuditEvent.action, AuditEvent.changes, AuditEvent.created_at).where(or_(
+        (AuditEvent.target_type == 'offering') & (AuditEvent.target_id == str(book.offering_id))
+        & (AuditEvent.action == 'gradebook.configure'),
+        (AuditEvent.target_type == 'gradebook') & (AuditEvent.target_id == str(book.id))
+        & (AuditEvent.action.in_(['gradebook.bind', 'gradebook.adjust'])),
+    )))
+    whole_book, students = [], {}
+    for action, changes, created_at in events:
+        if action == 'gradebook.adjust':
+            student_id = (changes or {}).get('student_id')
+            if student_id is not None:
+                students.setdefault(str(student_id), []).append(created_at)
+        else:
+            whole_book.append(created_at)
+    return whole_book, students
+
+
+def source_change_times(db, column, target, student_id, source_rows, *, lock=False):
+    """Times of records that can affect this student's current source, including pending work."""
+    if target is None or column.source_kind == 'manual':
+        return []
+    def fetch(bucket, key, query):
+        return source_rows[bucket].get(key, []) if source_rows is not None else query_rows(db, query, lock)
+
+    times = []
+    if column.source_kind == 'assignment':
+        for question in fetch('questions', target.id, select(JudgeQuestion).where(JudgeQuestion.assignment_id == target.id)):
+            for submission in fetch('submissions', (question.id, student_id), select(Submission).where(
+                    Submission.question_id == question.id, Submission.student_id == student_id)):
+                times.append(submission.updated_at)
+                times.extend(grade.updated_at for grade in fetch('code_grades', submission.id,
+                             select(CodeGrade).where(CodeGrade.submission_id == submission.id)))
+    elif column.source_kind == 'exam':
+        for submission in fetch('exams', (target.id, student_id), select(ExamSubmission).where(
+                ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id)):
+            times.extend((submission.updated_at, submission.graded_at))
+    else:
+        key = (target.entry_kind, target.entry_id, student_id)
+        records = select(ExperimentRecord).where(ExperimentRecord.student_id == student_id,
+                                                  ExperimentRecord.offering_id == target.offering_id)
+        records = records.where(ExperimentRecord.lesson_id == target.entry_id) if target.entry_kind == 'lesson' \
+            else records.where(ExperimentRecord.module_id == target.entry_id)
+        for record in fetch('records', key, records):
+            times.extend(binding.updated_at for binding in fetch('bindings', record.id,
+                         select(LabRecord).where(LabRecord.record_id == record.id)))
+            for submission in fetch('experiment_submissions', record.id,
+                                    select(ExperimentSubmission).where(ExperimentSubmission.record_id == record.id)):
+                times.extend((submission.submitted_at, submission.reviewed_at, submission.updated_at))
+            states = select(LabSubmission).join(ExperimentSubmission, ExperimentSubmission.id == LabSubmission.submission_id) \
+                .where(ExperimentSubmission.record_id == record.id)
+            for state in fetch('states', record.id, states):
+                times.append(state.updated_at)
+                if state.published_grade_id:
+                    times.extend(grade.published_at for grade in fetch('lab_grades', state.published_grade_id,
+                                 select(LabGradeRevision).where(LabGradeRevision.id == state.published_grade_id)))
+                if state.current_run_id:
+                    times.extend(run.updated_at for run in fetch('runs', state.current_run_id,
+                                 select(LabRun).where(LabRun.id == state.current_run_id)))
+    return times
+
+
 def calculate(db, book, *, lock=False):
     groups, columns = categories(db, book, lock=lock)
     # Global lock order: membership first, then source tasks, experiment
@@ -527,12 +590,21 @@ def calculate(db, book, *, lock=False):
             blockers.append({'column': col.key, 'code': 'UNALLOCATED_WEIGHTS',
                              'message': f'自动关联分项「{col.title}」尚未分配栏目内比例，确认分配后才能发布正式总评'})
     source_rows = preload_sources(db, columns, targets, book.offering_id, [s.id for s in students], lock=lock)
+    book_times, student_times = gradebook_change_times(db, book)
     for student in students:
         cells, results, total, valid = {}, [], Decimal(0), True
+        changed_at = [*book_times, *student_times.get(str(student.id), [])]
         for group in groups:
             children = [c for c in columns if c.category_id == group.id]
             for col in children:
                 entry = entries.get((col.id, student.id))
+                if entry:
+                    changed_at.append(entry.updated_at)
+                changed_at.extend(source_change_times(db, col, targets.get(col.id), student.id, source_rows, lock=lock))
+                # 自动分项的 cell.state 是「当前有效状态」，可能来自来源尚未就绪；
+                # entry_state 才是教师真正保存的覆盖状态。前端据此判断默认值，
+                # 避免把「考试成绩尚未公开」误保存成人工待评分。
+                entry_state = entry.state if entry else None
                 if col.source_kind != 'manual' and targets.get(col.id) is None:
                     item = pending('原成绩来源不可用，请重新确认分项；官方历史版本保留')
                 elif entry and entry.state == 'missing' and col.source_kind != 'manual':
@@ -544,6 +616,9 @@ def calculate(db, book, *, lock=False):
                 elif entry and entry.state == 'pending': item = pending('教师标记为待评分')
                 elif col.source_kind == 'manual': item = pending('人工成绩待录入')
                 else: item = source_score(db, col, book.offering_id, student.id, lock=lock, target=targets[col.id], source_rows=source_rows)
+                item['entry_state'] = entry_state
+                item['entry_score'] = score_text(entry.score) if entry and entry.state == 'scored' else None
+                item['entry_reason'] = entry.reason if entry else None
                 cells[col.key] = item
             if group.weight == 0:
                 results.append({'key': group.key, 'score': None, 'weighted_points': '0.00', 'effective_weights': {}})
@@ -573,10 +648,14 @@ def calculate(db, book, *, lock=False):
             results.append({'key': group.key, 'score': score_text(category_score) if category_valid else None,
                             'weighted_points': score_text(weighted), 'effective_weights': weights})
         adjustment = adjustments.get(student.id)
+        if adjustment:
+            changed_at.append(adjustment.updated_at)
+        latest = max((as_utc(value) for value in changed_at if value is not None), default=None)
         rows.append({'student_id': student.id, 'student_no': student.student_no, 'student_name': student.real_name,
-                     'cells': cells, 'categories': results, 'calculated_score': score_text(total) if valid else None,
-                     'final_score': score_text(adjustment.score if adjustment else total) if valid else None,
-                     'adjustment': {'score': score_text(adjustment.score), 'reason': adjustment.reason} if adjustment else None})
+                      'cells': cells, 'categories': results, 'calculated_score': score_text(total) if valid else None,
+                      'final_score': score_text(adjustment.score if adjustment else total) if valid else None,
+                      'last_updated_at': latest.isoformat() if latest else None,
+                      'adjustment': {'score': score_text(adjustment.score), 'reason': adjustment.reason} if adjustment else None})
     result = {'offering_id': book.offering_id, 'book_revision': book.revision, 'config': config_read(db, book, lock=lock),
               'rows': rows, 'blockers': blockers}
     # 未决成绩异议只提示、不阻止发布（不进 blockers）：成绩册本身不提供异议入口，
@@ -656,10 +735,14 @@ def archive(db, offering_id, actor, payload):
 def source_options(db, offering_id):
     options = []
     for kind, model in [('assignment', Assignment), ('exam', Exam)]:
-        options.extend({'kind': kind, 'id': r.id, 'title': r.title} for r in db.scalars(select(model).where(model.offering_id == offering_id, model.status == 'published')))
+        options.extend({'kind': kind, 'id': r.id, 'title': r.title,
+                        'created_at': str(r.created_at) if r.created_at else None}
+                       for r in db.scalars(select(model).where(model.offering_id == offering_id, model.status == 'published')))
     for r in db.scalars(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.status == 'published')):
         entry = db.get(Lesson if r.entry_kind == 'lesson' else ExperimentModule, r.entry_id)
-        if entry: options.append({'kind': 'experiment', 'id': r.id, 'title': entry.title if r.entry_kind == 'lesson' else entry.name})
+        if entry: options.append({'kind': 'experiment', 'id': r.id,
+                                  'title': entry.title if r.entry_kind == 'lesson' else entry.name,
+                                  'created_at': str(r.created_at) if r.created_at else None})
     return options
 
 

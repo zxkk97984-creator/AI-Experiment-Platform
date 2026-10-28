@@ -36,7 +36,7 @@ def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=Fals
                        'id question_id student_id grading_status score updated_at result_revision result_details') if questions else []
     group('submissions', submissions, lambda row: (row.question_id, row.student_id))
     grades = read(CodeGrade, CodeGrade.submission_id.in_([s.id for s in submissions]),
-                  'id submission_id mode status needs_teacher_review rubric_id') if submissions else []
+                  'id submission_id mode status needs_teacher_review rubric_id updated_at') if submissions else []
     group('code_grades', grades, lambda row: row.submission_id)
 
     exam_questions = read(ExamQuestion, ExamQuestion.exam_id.in_(kinds['exam']),
@@ -60,21 +60,21 @@ def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=Fals
         row.lesson_id if row.lesson_id is not None else row.module_id, row.student_id))
     record_ids = [row.id for row in records]
     bindings = read(LabRecord, LabRecord.record_id.in_(record_ids),
-                    'record_id selected_submission_id') if record_ids else []
+                    'record_id selected_submission_id updated_at') if record_ids else []
     group('bindings', bindings, lambda row: row.record_id)
     experiment_submissions = read(ExperimentSubmission, ExperimentSubmission.record_id.in_(record_ids),
-                                  'id record_id score reviewed_at') if record_ids else []
+                                  'id record_id score reviewed_at submitted_at updated_at') if record_ids else []
     group('experiment_submissions', experiment_submissions, lambda row: row.record_id)
     group('selected', experiment_submissions, lambda row: row.id)
     by_id = {row.id: row for row in experiment_submissions}
     states = read(LabSubmission, LabSubmission.submission_id.in_(list(by_id)),
-                  'submission_id published_grade_id current_run_id review_requested') if by_id else []
+                  'submission_id published_grade_id current_run_id review_requested updated_at') if by_id else []
     group('states', states, lambda row: by_id[row.submission_id].record_id)
     grade_ids = {row.published_grade_id for row in states if row.published_grade_id}
     lab_grades = read(LabGradeRevision, LabGradeRevision.id.in_(grade_ids),
                       'id submission_id assessment_id total published_at') if grade_ids else []
     group('lab_grades', lab_grades, lambda row: row.id)
     run_ids = {row.current_run_id for row in states if row.current_run_id}
-    runs = read(LabRun, LabRun.id.in_(run_ids), 'id status') if run_ids else []
+    runs = read(LabRun, LabRun.id.in_(run_ids), 'id status updated_at') if run_ids else []
     group('runs', runs, lambda row: row.id)
     return cache

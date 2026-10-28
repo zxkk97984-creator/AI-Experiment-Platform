@@ -34,14 +34,9 @@ async function prepare(page) {
   })
 }
 
-async function loadDraft(page) {
-  await page.getByRole('button', { name: '加载当前成绩草稿', exact: true }).click()
-}
-
 async function selectSecondClass(page) {
   await page.getByRole('button', { name: '选择成绩所属授课班级', exact: true }).click()
   await page.getByRole('option', { name: '班级2 · 秋季', exact: true }).click()
-  await loadDraft(page)
   await expect(page.locator('.grade-table-scroll')).toContainText('班级2学生')
 }
 
@@ -55,9 +50,9 @@ for (const width of [1440, 390]) {
     const held = new Promise(resolve => { release = resolve })
     await page.route('**/api/v1/gradebooks/snapshots/snapshot-1', route => { release(route) })
     await page.goto('/teacher/courses/1/manage?tab=grades')
-    await loadDraft(page)
     await expect(page.locator('.grade-table-scroll')).toContainText('班级1学生')
-    await page.locator('.snapshot-list button').click()
+    await page.getByRole('tab', { name: /发布与历史/ }).click()
+    await page.locator('.snapshot-list button').first().click()
     const delayed = await held
     await selectSecondClass(page)
     const response = page.waitForResponse('**/api/v1/gradebooks/snapshots/snapshot-1')
@@ -82,7 +77,6 @@ for (const width of [1440, 390]) {
     page.on('download', download => downloads.push(download.suggestedFilename()))
     await page.route('**/api/v1/gradebooks/snapshots/snapshot-1/export?*', route => { release(route) })
     await page.goto('/teacher/courses/1/manage?tab=grades')
-    await loadDraft(page)
     await expect(page.locator('.grade-table-scroll')).toContainText('班级1学生')
     await page.getByRole('button', { name: '下载 CSV', exact: true }).click()
     const delayed = await held

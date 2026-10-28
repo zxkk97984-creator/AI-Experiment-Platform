@@ -112,13 +112,14 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
     return route.fulfill({ json: { detail: { message: '未知 fixture 请求' } } })
   })
   await page.goto('/teacher/courses/1/manage?tab=grades')
-  // 草稿按需加载；加载后才能看到待分配门禁。
-  await page.getByRole('button', { name: '加载当前成绩草稿', exact: true }).click()
-  // 已有修订的栏目默认折叠，展开后再检查比例明细。
-  await page.locator('details.account-panel summary').first().click()
+  // 成绩页自动汇总草稿，完成后显示待分配状态。
+  await expect(page.getByRole('heading', { name: '当前成绩草稿', exact: true })).toBeVisible()
+  await page.getByRole('tab', { name: '计分设置' }).click()
   await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
   await expect(page.getByText(/有 1 个自动关联分项尚未分配栏目内比例/)).toBeVisible()
+  await page.getByRole('tab', { name: /发布与历史/ }).click()
   await expect(page.getByRole('button', { name: '发布新成绩版本', exact: true })).toBeDisabled()
+  await page.getByRole('tab', { name: '计分设置' }).click()
   await capture(page, 'batch4-gradebook-pending-1440.png')
   await page.getByLabel('恢复为课程默认的原因').fill('本学期改用课程统一模板')
   await page.getByRole('button', { name: '恢复为课程默认', exact: true }).click()

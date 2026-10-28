@@ -1,6 +1,6 @@
 from copy import deepcopy
 import csv
-from datetime import date
+from datetime import date, datetime, timezone
 from io import BytesIO, StringIO
 from types import SimpleNamespace
 
@@ -9,9 +9,9 @@ import pytest
 from sqlalchemy import select
 
 from app.api import gradebook as api
-from app.models import (AcademicTerm, Assignment, Course, Exam, ExamQuestion, ExamSubmission,
+from app.models import (AcademicTerm, Assignment, AuditEvent, Course, Exam, ExamQuestion, ExamSubmission,
                         JudgeQuestion, Submission, TeachingClass, User)
-from app.models.gradebook import Gradebook, GradebookSnapshot
+from app.models.gradebook import Gradebook, GradebookCategory, GradebookColumn, GradebookEntry, GradebookSnapshot
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.services.gradebook_service import default_config
 from conftest import auth_header, create_user, login
@@ -84,6 +84,67 @@ def column(key='main', weight='100', **extra):
 def scored(case, values):
     return [{'student_id': student.id, 'column_key': key, 'state': 'scored', 'score': value}
             for student in (case.student, case.second) for key, value in values.items()]
+
+
+def test_row_update_time_uses_student_changes_and_freezes_in_snapshots(client, db_session_factory, case):
+    save(client, case, single_config([column()]))
+    edit(client, case, scored(case, {'main': '80'}), 1)
+    with db_session_factory() as db:
+        for event in db.scalars(select(AuditEvent).where(AuditEvent.action == 'gradebook.configure')):
+            event.created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        for entry in db.scalars(select(GradebookEntry)):
+            entry.updated_at = datetime(2026, 2, 1 if entry.student_id == case.student.id else 2, tzinfo=timezone.utc)
+        db.commit()
+    url = f'{API}/offerings/{case.offering}'
+    first = client.get(url, headers=case.headers, params={'include_draft': True}).json()['draft']
+    again = client.get(url, headers=case.headers, params={'include_draft': True}).json()['draft']
+    rows = {row['student_id']: row for row in first['rows']}
+    assert rows[case.student.id]['last_updated_at'] == '2026-02-01T00:00:00+00:00'
+    assert rows[case.second.id]['last_updated_at'] == '2026-02-02T00:00:00+00:00'
+    assert first['preview_hash'] == again['preview_hash']
+    snapshot = publish(client, case, 2)
+    assert snapshot.status_code == 201, snapshot.text
+    assert snapshot.json()['payload']['rows'][0]['last_updated_at'] == rows[case.student.id]['last_updated_at']
+
+    adjusted = client.post(f'{url}/adjustment', headers=case.headers,
+        json={'expected_revision': 3, 'student_id': case.student.id, 'score': '90', 'reason': 'Correction'})
+    assert adjusted.status_code == 200
+    cleared = client.post(f'{url}/adjustment', headers=case.headers,
+        json={'expected_revision': 4, 'student_id': case.student.id, 'score': None, 'reason': 'Undo correction'})
+    assert cleared.status_code == 200
+    assert cleared.json()['draft']['rows'][0]['last_updated_at'] > rows[case.student.id]['last_updated_at']
+    historic = client.get(f"{API}/snapshots/{snapshot.json()['id']}", headers=case.headers).json()
+    assert historic['payload']['rows'][0]['last_updated_at'] == rows[case.student.id]['last_updated_at']
+
+
+def test_row_update_time_tracks_pending_exam_source_and_configuration(client, db_session_factory, case):
+    exam_id, submission_id = exam_source(db_session_factory, case, public=False)
+    save(client, case, single_config([column(source_kind='exam', source_id=exam_id)]))
+    with db_session_factory() as db:
+        for event in db.scalars(select(AuditEvent).where(AuditEvent.action == 'gradebook.configure')):
+            event.created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        db.get(ExamSubmission, submission_id).updated_at = datetime(2026, 2, 1, tzinfo=timezone.utc)
+        db.commit()
+    draft = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                       params={'include_draft': True}).json()['draft']
+    rows = {row['student_id']: row for row in draft['rows']}
+    assert rows[case.student.id]['cells']['main']['state'] == 'pending'
+    assert rows[case.student.id]['last_updated_at'] == '2026-02-01T00:00:00+00:00'
+    assert rows[case.second.id]['last_updated_at'] == '2026-01-01T00:00:00+00:00'
+
+
+def test_row_update_time_is_null_without_reliable_business_records(client, db_session_factory, case):
+    with db_session_factory() as db:
+        book = Gradebook(offering_id=case.offering)
+        db.add(book); db.flush()
+        category = GradebookCategory(gradebook_id=book.id, key='regular', title='Regular', weight=100)
+        db.add(category); db.flush()
+        db.add(GradebookColumn(gradebook_id=book.id, category_id=category.id, key='manual', title='Manual',
+                               source_kind='manual', selection='highest'))
+        db.commit()
+    draft = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                       params={'include_draft': True}).json()['draft']
+    assert [row['last_updated_at'] for row in draft['rows']] == [None, None]
 
 
 def test_default_weights_pending_gate_and_exact_weight_validation(client, case):
@@ -230,6 +291,44 @@ def test_unreleased_exam_and_wrong_offering_sources_do_not_publish(client, db_se
         json={'expected_revision': 1, 'categories': single_config([column(source_kind='exam', source_id=alien_id)])})
     assert denied.status_code == 422
     assert client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()['revision'] == 1
+
+
+def test_draft_separates_automatic_source_state_from_teacher_override(client, db_session_factory, case):
+    private_id, _ = exam_source(db_session_factory, case, public=False)
+    saved = save(client, case, single_config([column(source_kind='exam', source_id=private_id)]))
+    cell = saved['draft']['rows'][0]['cells']['main']
+    assert cell['state'] == 'pending' and cell['entry_state'] is None
+    pending_override = edit(client, case, [{'student_id': case.student.id, 'column_key': 'main',
+                                            'state': 'pending'}], saved['revision'])
+    rows = {row['student_id']: row for row in pending_override['draft']['rows']}
+    assert rows[case.student.id]['cells']['main']['entry_state'] == 'pending'
+
+    scored_override = edit(client, case, [{'student_id': case.student.id, 'column_key': 'main',
+                                           'state': 'scored', 'score': '88', 'reason': 'Manual override'}],
+                           pending_override['revision'])
+    cell = scored_override['draft']['rows'][0]['cells']['main']
+    assert cell['state'] == 'scored' and cell['entry_state'] == 'scored' and cell['score'] == '88.00'
+
+    # 来源任务被撤回后仍保留教师已保存的覆盖分数和原因，表格按当前有效状态显示待处理。
+    with db_session_factory() as db:
+        db.get(Exam, private_id).status = 'draft'
+        db.commit()
+    unavailable = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                             params={'include_draft': True}).json()
+    cell = unavailable['draft']['rows'][0]['cells']['main']
+    assert cell['state'] == 'pending' and cell['entry_state'] == 'scored'
+    assert cell['entry_score'] == '88.00' and cell['entry_reason'] == 'Manual override'
+
+    cleared = edit(client, case, [{'student_id': case.student.id, 'column_key': 'main',
+                                   'state': 'auto'}], scored_override['revision'])
+    cell = cleared['draft']['rows'][0]['cells']['main']
+    assert cell['entry_state'] == 'auto' and cell['entry_score'] is None and cell['entry_reason'] is None
+
+    public_id, _ = exam_source(db_session_factory, case)
+    saved = save(client, case, single_config([column(source_kind='exam', source_id=public_id)]),
+                 revision=cleared['revision'])
+    cell = saved['draft']['rows'][0]['cells']['main']
+    assert cell['state'] == 'scored' and cell['entry_state'] is None and cell['score'] == '70.00'
 
 
 def test_duplicate_sources_cross_student_edits_and_override_without_reason_rejected(client, db_session_factory, case):

@@ -39,6 +39,8 @@
 - `GET .../{id}/snapshots`、`GET /api/v1/gradebooks/snapshots/{snapshot_id}`：历史版本与按角色过滤的内容。
 - `GET /api/v1/gradebooks/snapshots/{snapshot_id}/export?format=xlsx|csv`：版本导出。
 
+教师草稿预览的分项包含当前有效状态，以及实际保存的人工覆盖字段 `entry_state`、`entry_score` 和 `entry_reason`；来源尚未就绪的有效状态不等同于教师保存了待评分覆盖。学生行的 `last_updated_at` 汇总相关配置、人工录入与来源记录的最近变更时间，可为空，不代表官方成绩发布时间。
+
 验证使用安装当前依赖的后端虚拟环境，不依赖某台机器的 `.runtime/verify-venv`：
 
 ```bash

@@ -2,10 +2,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import GradebookView from '../GradebookView.vue'
 
-const mocks = vi.hoisted(() => ({ offerings: vi.fn(), read: vi.fn(), configure: vi.fn(), entries: vi.fn(), adjustment: vi.fn(), publish: vi.fn(), archive: vi.fn(), snapshots: vi.fn(), snapshot: vi.fn(), export: vi.fn(), downloadBlob: vi.fn(), user: { role: 'teacher' } }))
+const mocks = vi.hoisted(() => ({ offerings: vi.fn(), read: vi.fn(), configure: vi.fn(), entries: vi.fn(), adjustment: vi.fn(), publish: vi.fn(), archive: vi.fn(), snapshots: vi.fn(), snapshot: vi.fn(), export: vi.fn(), downloadBlob: vi.fn(), routerReplace: vi.fn(), user: { role: 'teacher' },
+  route: { path: '/teacher/courses/98/manage', params: {}, query: {} } }))
 vi.mock('../../api/gradebook.js', () => ({ gradebookAPI: mocks }))
 vi.mock('../../stores/auth.js', () => ({ useAuthStore: () => ({ user: mocks.user }) }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ params: {}, query: {} }) }))
+vi.mock('vue-router', () => ({ useRoute: () => mocks.route, useRouter: () => ({ replace: mocks.routerReplace }) }))
 vi.mock('../../api/accountManagement.js', async (original) => ({ ...await original(), downloadBlob: mocks.downloadBlob }))
 
 const config = [['regular', '平时成绩', '30'], ['labs', '实验成绩', '40'], ['exam', '考核成绩', '30']].map(([key, title, weight]) => ({ key, title, weight, columns: [{ key: `${key}-main`, title, weight: '100', source_kind: 'manual', source_id: null, selection: 'highest' }] }))
@@ -29,6 +30,91 @@ describe('班级课程成绩簿', () => {
     mocks.configure.mockResolvedValue({}); mocks.entries.mockResolvedValue({})
   })
 
+  it('教师成绩表按八列展示，下拉只切换一级栏目汇总', async () => {
+    const mixed = [{ key: 'regular', title: '平时成绩', weight: '50', columns: [
+      { key: 'a', title: '作业一', source_kind: 'manual' },
+      { key: 'b', title: '作业二', source_kind: 'manual' },
+    ] }, { key: 'labs', title: '实验成绩', weight: '50', columns: [
+      { key: 'labs-main', title: '实验成绩', source_kind: 'manual' },
+    ] }]
+    const learner = { ...student, final_score: '0.00', last_updated_at: '2026-10-25T14:32:00Z',
+      categories: [{ key: 'regular', score: '75.00', weighted_points: '37.50' }, { key: 'labs', score: '0.00' }],
+      cells: { a: { state: 'scored', score: '50.00' }, b: { state: 'scored', score: '100.00' },
+        'labs-main': { state: 'scored', score: '0.00' } } }
+    const wrapper = await open({ ...draft, config: mixed, draft: { rows: [learner], blockers: [], preview_hash: 'a'.repeat(64) } })
+    const table = wrapper.get('.grade-table-scroll table')
+    expect(table.findAll('thead th')).toHaveLength(8)
+    expect(table.findAll('tbody tr td')).toHaveLength(8)
+    expect(table.text()).toContain('0009')
+    expect(table.get('.gb-overall-cell').text()).toContain('0.00')
+    expect(table.get('.gb-score-cell').text()).toContain('75.00')
+    expect(table.get('tbody .gb-state-cell').text()).toContain('已就绪')
+    const picker = table.get('select[aria-label="切换显示成绩"]')
+    expect(picker.findAll('option').map(option => option.text())).toEqual(['平时成绩', '实验成绩'])
+    await picker.setValue('category:labs')
+    expect(table.get('.gb-score-cell').text()).toContain('0.00')
+    expect(table.get('.gb-overall-cell').text()).toContain('0.00')
+    expect(table.get('tbody .gb-state-cell').text()).toContain('已就绪')
+    wrapper.unmount()
+  })
+
+  it('全局阻塞或无总分时不能误显示为已就绪', async () => {
+    const wrapper = await open({ ...draft, draft: { rows: [{ ...student, final_score: null }],
+      blockers: [{ column: 'regular-main', code: 'UNALLOCATED_WEIGHTS' }], preview_hash: 'a'.repeat(64) } })
+    expect(wrapper.get('tbody .gb-state-cell').text()).toContain('需处理')
+    wrapper.unmount()
+  })
+
+  it('按当前一级栏目筛选问题，点击栏目待处理定位首个相关分项', async () => {
+    const mixed = [{ key: 'regular', title: '平时成绩', weight: '50', columns: [
+      { key: 'a', title: '作业一', source_kind: 'manual' },
+      { key: 'b', title: '作业二', source_kind: 'manual' },
+    ] }, { key: 'labs', title: '实验成绩', weight: '50', columns: [
+      { key: 'lab', title: '实验一', source_kind: 'manual' },
+    ] }]
+    const learner = { ...student, final_score: null, categories: [{ key: 'regular', score: null }, { key: 'labs', score: '90.00' }], cells: {
+      a: { state: 'scored', score: '80.00' }, b: { state: 'pending', score: null, message: '人工成绩待录入' },
+      lab: { state: 'scored', score: '90.00' },
+    } }
+    const wrapper = await open({ ...draft, config: mixed, draft: { rows: [learner], blockers: [], preview_hash: 'a'.repeat(64) } })
+    const table = wrapper.get('.grade-table-scroll table')
+    expect(table.get('tbody .gb-state-cell').text()).toContain('待处理 · 1 项')
+    const chip = wrapper.findAll('.filter-chip').find(item => item.text().includes('人工待录入'))
+    expect(chip.text()).toContain('1')
+    await chip.trigger('click')
+    await table.get('select[aria-label="切换显示成绩"]').setValue('category:labs')
+    expect(table.get('.gb-score-cell').text()).toContain('90.00')
+    expect(wrapper.findAll('.filter-chip').some(item => item.text().includes('人工待录入'))).toBe(false)
+    expect(table.get('tbody .gb-state-cell').text()).toContain('待处理 · 1 项')
+    expect(mocks.entries).not.toHaveBeenCalled()
+    await table.get('select[aria-label="切换显示成绩"]').setValue('category:regular')
+    await table.get('.gb-score-button').trigger('click')
+    expect(wrapper.findComponent({ name: 'GradebookEntryDrawer' }).props('focusKey')).toBe('b')
+    wrapper.unmount()
+  })
+
+  it('旧的只读快照缺少更新时间时显示空值而不出现写操作', async () => {
+    const wrapper = await open({ ...draft, read_only: true, draft: null })
+    const row = wrapper.get('.grade-table-scroll tbody tr')
+    expect(row.findAll('td')).toHaveLength(8)
+    expect(row.get('.gb-time-cell').text()).toBe('—')
+    expect(row.get('.gb-state-cell').text()).toBe('已发布')
+    expect(row.get('.gb-action-cell').text()).toBe('—')
+    wrapper.unmount()
+  })
+
+  it('查看历史快照时不混入当前草稿的阻塞原因', async () => {
+    mocks.snapshots.mockResolvedValue({ data: { items: [published] } })
+    mocks.snapshot.mockResolvedValue({ data: published })
+    const wrapper = await open({ ...draft, draft: { ...draft.draft,
+      blockers: [{ student_id: student.student_id, message: '仅当前草稿的阻塞原因' }] } })
+    expect(wrapper.get('tbody .gb-state-cell').attributes('title')).toContain('仅当前草稿的阻塞原因')
+    await wrapper.get('.snapshot-button').trigger('click'); await flushPromises()
+    expect(wrapper.get('tbody .gb-state-cell').text()).toBe('已发布')
+    expect(wrapper.get('tbody .gb-state-cell').attributes('title')).not.toContain('仅当前草稿的阻塞原因')
+    wrapper.unmount()
+  })
+
   it('默认两级30/40/30配置保存时携带当前修订，出现冲突不会覆盖表单', async () => {
     const wrapper = await open({ ...draft, revision: 0, draft: null, snapshot: null })
     expect(wrapper.text()).toContain('一级比例合计 100%')
@@ -41,24 +127,115 @@ describe('班级课程成绩簿', () => {
     wrapper.unmount()
   })
 
-  it('首次加载不请求草稿，按需加载后才显示表格并允许发布', async () => {
+  it.each(['teacher', 'admin'])('%s 进入成绩页后后台汇总成绩并显示表格', async role => {
+    mocks.user.role = role
     const light = { ...draft, draft: null }
-    mocks.read.mockResolvedValueOnce({ data: light }).mockResolvedValueOnce({ data: draft })
+    let resolvePreview
+    mocks.read.mockResolvedValueOnce({ data: light }).mockReturnValueOnce(new Promise(resolve => { resolvePreview = resolve }))
     const wrapper = mount(GradebookView, { global: { stubs } })
     await flushPromises()
     expect(mocks.read).toHaveBeenNthCalledWith(1, '10', { include_draft: false })
-    expect(wrapper.find('.gb-skeleton-row').exists()).toBe(false)
-    const loadDraft = wrapper.findAll('button').find(item => item.text() === '加载当前成绩草稿')
-    expect(loadDraft).toBeTruthy()
+    expect(mocks.read).toHaveBeenNthCalledWith(2, '10', { include_draft: true })
+    expect(wrapper.find('.gb-skeleton-row').exists()).toBe(true)
     const disabled = wrapper.findAll('button').find(item => item.text() === '发布新成绩版本')
     expect(disabled.element.disabled).toBe(true)
-    expect(wrapper.text()).toContain('草稿未加载')
+    expect(wrapper.text()).toContain('正在汇总成绩')
+    expect(wrapper.get('.metric-strip').text()).toContain('—待处理项')
 
-    await loadDraft.trigger('click'); await flushPromises()
-    expect(mocks.read).toHaveBeenNthCalledWith(2, '10', { include_draft: true })
+    resolvePreview({ data: draft }); await flushPromises()
     expect(wrapper.get('.grade-table-scroll').text()).toContain('陈同学')
     const enabled = wrapper.findAll('button').find(item => item.text() === '发布新成绩版本')
     expect(enabled.element.disabled).toBe(false)
+    expect(wrapper.text()).toContain('发布课程成绩')
+    expect(wrapper.text()).not.toContain('按需加载')
+    wrapper.unmount()
+  })
+
+  it('输入框把权重字符串转成数字但值未变化时不算未保存', async () => {
+    const wrapper = await open()
+    const weight = wrapper.get('.category-heading input[type="number"]')
+    expect(weight.element.value).toBe('30')
+    await weight.setValue('30')
+    expect(wrapper.text()).not.toContain('栏目与比例有未保存的修改')
+    expect(wrapper.findAll('button').find(item => item.text() === '发布新成绩版本').element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('后台汇总完成时保留尚未保存的栏目编辑', async () => {
+    let resolvePreview
+    mocks.read.mockResolvedValueOnce({ data: { ...draft, draft: null } })
+      .mockReturnValueOnce(new Promise(resolve => { resolvePreview = resolve }))
+    const wrapper = mount(GradebookView, { global: { stubs } })
+    await flushPromises()
+    const input = wrapper.get('.category-heading input')
+    await input.setValue('还未保存的栏目名称')
+    resolvePreview({ data: draft }); await flushPromises()
+    expect(input.element.value).toBe('还未保存的栏目名称')
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('陈同学')
+    expect(wrapper.text()).toContain('栏目与比例有未保存的修改')
+    expect(wrapper.findAll('button').find(item => item.text() === '发布新成绩版本').element.disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('班级没有学生时说明原因并禁止发布', async () => {
+    const wrapper = await open({ ...draft, draft: { ...draft.draft, rows: [] } })
+    expect(wrapper.text()).toContain('班级暂无学生')
+    expect(wrapper.findAll('button').find(item => item.text() === '发布新成绩版本').element.disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('已归档班级不自动计算草稿，但仍可归档已发布成绩', async () => {
+    const wrapper = await open({ ...draft, read_only: true, draft: null })
+    expect(mocks.read).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('归档已发布成绩')
+    expect(wrapper.findAll('button').some(item => item.text() === '发布新成绩版本')).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('后台汇总失败后允许重试，不把未知待处理数显示为零', async () => {
+    mocks.read.mockResolvedValueOnce({ data: { ...draft, draft: null } })
+      .mockRejectedValueOnce({ response: { data: { detail: { message: '汇总失败' } } } })
+      .mockResolvedValueOnce({ data: draft })
+    const wrapper = mount(GradebookView, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('汇总失败')
+    expect(wrapper.get('.metric-strip').text()).toContain('—待处理项')
+    await wrapper.findAll('button').find(item => item.text() === '重试成绩预览').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('陈同学')
+    wrapper.unmount()
+  })
+
+  it('自动汇总期间其他人修改了成绩册时保留本地编辑并要求刷新', async () => {
+    let resolvePreview
+    mocks.read.mockResolvedValueOnce({ data: { ...draft, draft: null } })
+      .mockReturnValueOnce(new Promise(resolve => { resolvePreview = resolve }))
+    const wrapper = mount(GradebookView, { global: { stubs } })
+    await flushPromises()
+    const input = wrapper.get('.category-heading input')
+    await input.setValue('尚未保存')
+    resolvePreview({ data: { ...draft, revision: 3 } }); await flushPromises()
+    expect(input.element.value).toBe('尚未保存')
+    expect(wrapper.get('[role="alert"]').text()).toContain('请刷新成绩状态并重新核对栏目')
+    expect(wrapper.find('.grade-table-scroll').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('二级分项可以分别折叠，展开后编辑不会因收起而丢失', async () => {
+    const wrapper = await open()
+    const first = wrapper.findAll('.column-details')[0]
+    const second = wrapper.findAll('.column-details')[1]
+    expect(first.attributes('open')).toBeUndefined()
+    expect(second.attributes('open')).toBeUndefined()
+    first.element.open = true
+    await first.trigger('toggle')
+    await first.get('.column-editor input').setValue('编辑后的分项')
+    first.element.open = false
+    await first.trigger('toggle')
+    first.element.open = true
+    await first.trigger('toggle')
+    expect(first.get('.column-editor input').element.value).toBe('编辑后的分项')
+    expect(second.attributes('open')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -147,6 +324,103 @@ describe('班级课程成绩簿', () => {
     wrapper.unmount()
   })
 
+  it('只保存实际改动的分项，不把未就绪的自动来源保存成人工待评分', async () => {
+    const mixed = [{ key: 'regular', title: '总分', weight: '100', weight_mode: 'custom', columns: [
+      { key: 'manual-a', title: '人工一', weight: '50', source_kind: 'manual', source_id: null, selection: 'highest' },
+      { key: 'exam-b', title: '考试二', weight: '50', source_kind: 'exam', source_id: 7, selection: 'highest' },
+    ] }]
+    const learner = { ...student, cells: {
+      'manual-a': { state: 'scored', score: '80.00', entry_state: 'scored', source: { kind: 'manual' } },
+      'exam-b': { state: 'pending', score: null, entry_state: null, source: null, message: '考试成绩尚未公开' },
+    } }
+    const wrapper = await open({ ...draft, config: mixed, draft: { rows: [learner], blockers: [], preview_hash: 'a'.repeat(64) } })
+    await wrapper.get('button[aria-label="编辑陈同学的分项成绩"]').trigger('click')
+    const form = wrapper.findAll('form').find(item => item.text().includes('保存分项草稿'))
+    expect(form.get('[data-entry-key="exam-b"] .ds-select-native').element.value).toBe('auto')
+    await form.find('input[type="number"]').setValue('90')
+    await form.trigger('submit'); await flushPromises()
+    expect(mocks.entries.mock.calls[0][1].entries).toEqual([
+      { student_id: 9, column_key: 'manual-a', state: 'scored', score: 90, reason: null },
+    ])
+    wrapper.unmount()
+  })
+
+  it('按问题筛选只保留存在该问题的学生', async () => {
+    const scoredStudent = { ...student, student_name: '陈同学' }
+    const pendingStudent = { ...student, student_id: 11, student_no: '0011', student_name: '李同学', cells: {
+      ...student.cells,
+      'regular-main': { state: 'pending', score: null, entry_state: null, message: '教师标记为待评分' },
+    } }
+    const wrapper = await open({ ...draft, draft: { rows: [scoredStudent, pendingStudent], blockers: [], preview_hash: 'a'.repeat(64) } })
+    const manualChip = wrapper.findAll('.filter-chip').find(item => item.text().includes('人工待录入'))
+    expect(manualChip.text()).toContain('1')
+    await manualChip.trigger('click')
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('李同学')
+    expect(wrapper.get('.grade-table-scroll').text()).not.toContain('陈同学')
+    wrapper.unmount()
+  })
+
+  it('归档班级显示已发布成绩但没有录入入口', async () => {
+    const wrapper = await open({ ...draft, read_only: true, draft: null })
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('陈同学')
+    expect(wrapper.find('button[aria-label="编辑陈同学的分项成绩"]').exists()).toBe(false)
+    expect(wrapper.find('button[aria-label="调整陈同学的总成绩"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('切换班级同步 offering_id 到地址栏', async () => {
+    mocks.offerings.mockResolvedValue({ data: { items: [10, 20].map(id => ({
+      id, course_title: '共享课程', class_name: `${id}班`, term_name: '秋季', read_only: false,
+    })) } })
+    const wrapper = await open()
+    mocks.routerReplace.mockClear()
+    await wrapper.get('.offering-picker select').setValue('20'); await flushPromises()
+    expect(mocks.routerReplace).toHaveBeenCalledWith({ path: '/teacher/courses/98/manage', query: { offering_id: '20' } })
+    wrapper.unmount()
+  })
+
+  it('计分设置有未保存修改时切换班级需要确认，取消后留在本班', async () => {
+    mocks.offerings.mockResolvedValue({ data: { items: [10, 20].map(id => ({
+      id, course_title: '共享课程', class_name: `${id}班`, term_name: '秋季', read_only: false,
+    })) } })
+    const wrapper = await open()
+    const reads = mocks.read.mock.calls.length
+    await wrapper.get('.category-heading input').setValue('尚未保存的栏目')
+    await wrapper.get('.offering-picker select').setValue('20'); await flushPromises()
+    expect(wrapper.text()).toContain('切换班级前保存计分设置？')
+    await wrapper.findAll('button').find(item => item.text() === '留在本班').trigger('click')
+    await flushPromises()
+    expect(mocks.read.mock.calls.length).toBe(reads)
+    expect(wrapper.get('.category-heading input').element.value).toBe('尚未保存的栏目')
+    wrapper.unmount()
+  })
+
+  it('保存分项后可继续处理下一位待处理学生', async () => {
+    const pendingCells = Object.fromEntries(config.map(category => [category.columns[0].key, {
+      state: 'pending', score: null, source: null, message: '人工成绩待录入',
+    }]))
+    const second = { ...student, student_id: 11, student_no: '0011', student_name: '李同学', cells: pendingCells, final_score: null, calculated_score: null }
+    const wrapper = await open({ ...draft, draft: { rows: [student, second], blockers: [], preview_hash: 'a'.repeat(64) } })
+    await wrapper.get('button[aria-label="编辑陈同学的分项成绩"]').trigger('click')
+    const form = wrapper.findAll('form').find(item => item.text().includes('保存分项草稿'))
+    await form.find('input[type="number"]').setValue('75')
+    await form.findAll('button').find(item => item.text() === '保存并下一位').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.gb-entry-drawer h2').text()).toBe('李同学')
+    wrapper.unmount()
+  })
+
+  it('录入抽屉取消时先确认是否放弃未保存修改', async () => {
+    const wrapper = await open()
+    await wrapper.get('button[aria-label="编辑陈同学的分项成绩"]').trigger('click')
+    const form = wrapper.findAll('form').find(item => item.text().includes('保存分项草稿'))
+    await form.find('input[type="number"]').setValue('90')
+    await form.findAll('button').find(item => item.text() === '取消').trigger('click')
+    expect(wrapper.text()).toContain('确定放弃并关闭')
+    expect(wrapper.text()).toContain('放弃修改')
+    wrapper.unmount()
+  })
+
   it('发布成功但刷新失败时保留发布原因', async () => {
     const wrapper = await open()
     mocks.publish.mockResolvedValue({})
@@ -210,6 +484,22 @@ describe('成绩簿快照与导出上下文', () => {
     await flushPromises()
     expect(wrapper.get('.grade-table-scroll').text()).toContain('二班学生')
     expect(wrapper.text()).not.toContain('一班旧版本学生')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it.each(['success', 'failure'])('自动汇总期间切班，旧班%s不覆盖新班成绩', async outcome => {
+    const pending = deferred()
+    mocks.read.mockImplementation((id, options) => {
+      if (String(id) === '10') return options.include_draft ? pending.promise : Promise.resolve({ data: { ...draft, draft: null } })
+      return Promise.resolve({ data: options.include_draft ? otherBook : { ...otherBook, draft: null } })
+    })
+    await openBooks()
+    await choose(20)
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('二班学生')
+    if (outcome === 'success') pending.resolve({ data: draft })
+    else pending.reject(new Error('旧班汇总失败'))
+    await flushPromises()
+    expect(wrapper.get('.grade-table-scroll').text()).toContain('二班学生')
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 

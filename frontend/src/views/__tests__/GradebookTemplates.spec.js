@@ -6,11 +6,12 @@ import GradebookView from '../GradebookView.vue'
 const mocks = vi.hoisted(() => ({
   offerings: vi.fn(), read: vi.fn(), configure: vi.fn(), restoreDefault: vi.fn(), entries: vi.fn(),
   adjustment: vi.fn(), publish: vi.fn(), archive: vi.fn(), snapshots: vi.fn(), snapshot: vi.fn(),
-  export: vi.fn(), downloadBlob: vi.fn(), user: { role: 'teacher' },
+  export: vi.fn(), downloadBlob: vi.fn(), routerReplace: vi.fn(), user: { role: 'teacher' },
+  route: { path: '/teacher/courses/98/manage', params: {}, query: {} },
 }))
 vi.mock('../../api/gradebook.js', () => ({ gradebookAPI: mocks }))
 vi.mock('../../stores/auth.js', () => ({ useAuthStore: () => ({ user: mocks.user }) }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ params: {}, query: {} }) }))
+vi.mock('vue-router', () => ({ useRoute: () => mocks.route, useRouter: () => ({ replace: mocks.routerReplace }) }))
 vi.mock('../../api/accountManagement.js', async (original) => ({ ...await original(), downloadBlob: mocks.downloadBlob }))
 
 const config = [
