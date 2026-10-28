@@ -15,10 +15,12 @@
         <div class="metric"><span class="m-value">{{ summary.completed }}</span><span class="m-label">已完成</span></div>
       </section>
 
-      <nav class="review-tabs" aria-label="复核视图切换">
-        <button type="button" class="tab" :class="{ active: viewMode === 'grades' }" @click="switchMode('grades')">评分记录</button>
-        <button type="button" class="tab" :class="{ active: viewMode === 'appeals' }" @click="switchMode('appeals')">
-          待处理异议<span v-if="appealSummary.pending" class="tab-count">{{ appealSummary.pending }}</span>
+      <nav class="tabs review-tabs" role="tablist" aria-label="复核视图切换">
+        <button type="button" class="tab" role="tab" :aria-selected="viewMode === 'grades'" :class="{ active: viewMode === 'grades' }" @click="switchMode('grades')">
+          <AppIcon name="assignment" :size="15" />评分记录
+        </button>
+        <button type="button" class="tab" role="tab" :aria-selected="viewMode === 'appeals'" :class="{ active: viewMode === 'appeals' }" @click="switchMode('appeals')">
+          <AppIcon name="clipboard" :size="15" />待处理异议<span v-if="appealSummary.pending" class="count">{{ appealSummary.pending }}</span>
         </button>
       </nav>
 
@@ -442,10 +444,8 @@ onBeforeUnmount(() => { requestGuard.invalidate(); appealGuard.invalidate() })
 .row-action { text-decoration: none; }
 
 /* ── 待处理异议（批次 2） ── */
-.review-tabs { display: flex; gap: var(--space-2); }
-.tab { display: inline-flex; align-items: center; gap: var(--space-2); height: 32px; padding: 0 var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); color: var(--muted); font-size: var(--text-base); cursor: pointer; }
-.tab.active { border-color: var(--accent); background: var(--accent-soft); color: var(--fg); font-weight: 600; }
-.tab-count { padding: 0 6px; border-radius: var(--radius-sm); background: var(--accent); color: var(--surface); font-size: var(--text-sm); }
+.review-tabs { overflow-x: auto; }
+.review-tabs .tab { flex: none; }
 .appeal-reason { max-width: 320px; color: var(--muted); font-size: var(--text-sm); }
 .handle-mask { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: var(--space-4); background: rgba(15, 23, 42, 0.45); }
 .handle-card { width: min(520px, 100%); display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-5); border-radius: var(--radius-lg); background: var(--surface); }

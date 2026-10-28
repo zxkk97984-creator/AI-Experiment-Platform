@@ -183,14 +183,14 @@ onMounted(() => { load(); loadAppeals() })
       </header>
 
       <div class="center-toolbar">
-        <nav class="primary-tabs" role="tablist" aria-label="通知视图切换">
+        <nav class="tabs primary-tabs" role="tablist" aria-label="通知视图切换">
           <button type="button" class="tab" :class="{ active: tab === 'notifications' }" role="tab" :aria-selected="tab === 'notifications'" @click="switchTab('notifications')">
             <AppIcon name="notification" :size="15" />通知列表
-            <span class="tab-count">{{ items.length }}</span>
+            <span class="count">{{ items.length }}</span>
           </button>
           <button type="button" class="tab" :class="{ active: tab === 'appeals' }" role="tab" :aria-selected="tab === 'appeals'" @click="switchTab('appeals')">
             <AppIcon name="clipboard" :size="15" />我的成绩异议
-            <span class="tab-count">{{ appeals.length }}</span>
+            <span class="count">{{ appeals.length }}</span>
           </button>
         </nav>
         <div v-if="tab === 'notifications'" class="filter-segment" role="group" aria-label="通知筛选">
@@ -366,13 +366,8 @@ onMounted(() => { load(); loadAppeals() })
 .unread-summary strong { color: var(--accent); font-family: var(--font-mono); font-size: var(--text-lg); line-height: 1; }
 .hero-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .center-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
-.primary-tabs { display: flex; gap: 6px; min-width: 0; }
-.tab { display: inline-flex; align-items: center; gap: 7px; height: 36px; padding: 0 12px; border: 1px solid transparent; border-radius: var(--radius-md); background: transparent; color: var(--muted); font-size: var(--text-base); cursor: pointer; transition: background .12s ease, border-color .12s ease, color .12s ease; }
-.tab:hover { color: var(--fg); background: var(--surface-sunken); }
-.tab.active { color: var(--fg); background: var(--accent-soft); border-color: color-mix(in oklch, var(--accent) 16%, transparent); font-weight: 600; }
-.tab.active :deep(svg) { color: var(--accent); }
-.tab-count { min-width: 20px; height: 20px; padding: 0 6px; display: inline-grid; place-items: center; border-radius: var(--radius-full); background: var(--surface-sunken); color: var(--muted); font-family: var(--font-mono); font-size: 11px; font-weight: 600; }
-.tab.active .tab-count { background: var(--surface); color: var(--accent); }
+.primary-tabs { flex: 1; min-width: 0; overflow-x: auto; }
+.primary-tabs .tab { flex: none; }
 .filter-segment { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-sunken); }
 .seg-btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: calc(var(--radius-md) - 2px); background: transparent; color: var(--muted); font-size: var(--text-sm); cursor: pointer; }
 .seg-btn:hover { color: var(--fg); }

@@ -384,9 +384,11 @@ input.check:focus-visible, input.radio:focus-visible { outline: 2px solid var(--
 
 /* ── 8. 分段控件 / 筛选 ─────────────────────────────────────────────── */
 .segmented { display: inline-flex; align-items: center; background: var(--surface-sunken); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 2px; gap: 2px; }
-.segmented button { height: 26px; padding: 0 11px; border: 0; background: transparent; border-radius: var(--radius-sm); font-size: var(--text-base); color: var(--muted); font-weight: 500; transition: background 0.12s, color 0.12s; }
+.segmented button { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 11px; border: 0; background: transparent; border-radius: var(--radius-sm); color: var(--muted); font-size: var(--text-base); font-weight: 500; cursor: pointer; transition: background 0.12s, color 0.12s; }
 .segmented button:hover { color: var(--fg); }
+.segmented button .app-icon { color: var(--faint); }
 .segmented button.active { background: var(--surface); color: var(--fg); font-weight: 600; box-shadow: var(--shadow-sm); }
+.segmented button.active .app-icon { color: var(--accent); }
 
 .filter-chip {
   display: inline-flex; align-items: center; gap: 6px; height: var(--h-input);
@@ -404,10 +406,14 @@ input.check:focus-visible, input.radio:focus-visible { outline: 2px solid var(--
   position: relative; display: inline-flex; align-items: center; gap: 7px;
   height: 42px; padding: 0 14px; border: 0; background: transparent;
   color: var(--muted); font-size: var(--text-md); font-weight: 500;
-  transition: color 0.12s;
+  cursor: pointer; transition: color 0.12s;
 }
 .tab:hover { color: var(--fg); }
+.tab .app-icon { color: var(--faint); transition: color 0.12s; }
+.tab:hover .app-icon { color: var(--muted); }
 .tab.active { color: var(--fg); font-weight: 600; }
+.tab.active .app-icon { color: var(--accent); }
+.tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-sm); }
 .tab.active::after {
   content: ''; position: absolute; left: 14px; right: 14px; bottom: -1px;
   height: 2px; border-radius: 2px; background: var(--accent);
@@ -676,6 +682,7 @@ input.check:focus-visible, input.radio:focus-visible { outline: 2px solid var(--
 .shell[data-content-mode] :where(.table-scroll, .table-wrap) { min-width: 0; max-width: 100%; }
 .shell[data-content-mode] :where(.table-scroll, .table-wrap) .col-actions { position: sticky; right: 0; z-index: 1; background: var(--surface); }
 .shell[data-content-mode] :where(.table-scroll, .table-wrap) th.col-actions { background: var(--surface-subtle); }
+.shell[data-content-mode] :where(.table-scroll, .table-wrap) .ds-table tbody tr:hover td.col-actions { background: var(--surface-sunken); }
 .shell[data-content-mode] :where(.pagination-bar, .pagination-footer) { flex-wrap: wrap; gap: var(--space-2); }
 .shell[data-content-mode] :where(.header-search, .searchbox) input { min-width: 0; }
 .shell[data-content-mode] .header-search input { height: auto; padding: 0; border: 0; background: transparent; box-shadow: none; }

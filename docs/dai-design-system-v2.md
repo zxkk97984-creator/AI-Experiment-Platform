@@ -359,6 +359,7 @@
 ```
 
 - 文字 + 2px 墨松绿下划线；激活态 = 600 字重 + `--accent` underline（left/right 14px、bottom -1px）。
+- 栏目 Tab 可带 15px `AppIcon`：默认 `--faint`，激活态 `--accent`；图标与文字间距 7px。
 - 非整排胶囊；Tab 横向滚动不换行。
 - `.count`：mono 11px、`--surface-sunken` 底；激活 count 为 `--accent` 文字 + `--accent-soft` 底。
 - Vue 实现需同步 `role=tablist/tab` 与 `aria-selected`。

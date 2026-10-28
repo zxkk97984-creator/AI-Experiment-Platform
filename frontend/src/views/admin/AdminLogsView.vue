@@ -113,15 +113,16 @@ onMounted(fetch)
       </header>
 
       <div class="filter-bar">
-        <div class="source-tabs" role="tablist" aria-label="日志来源">
+        <div class="segmented source-tabs" role="tablist" aria-label="日志来源">
           <button
             v-for="s in ['api', 'worker']"
             :key="s"
+            type="button"
             role="tab"
             :aria-selected="source === s"
             :class="{ active: source === s }"
             @click="source = s; resetAndFetch()"
-          >{{ s === 'api' ? 'API 服务' : '判题 Worker' }}</button>
+          ><AppIcon :name="s === 'api' ? 'server' : 'code'" :size="14" />{{ s === 'api' ? 'API 服务' : '判题 Worker' }}</button>
         </div>
         <DsSelect v-model="level" host-class="level-select" aria-label="日志级别" @change="resetAndFetch">
           <option v-for="opt in LEVEL_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
@@ -188,9 +189,7 @@ onMounted(fetch)
 .auto-refresh input { accent-color: var(--accent); }
 
 .filter-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.source-tabs { display: inline-flex; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
-.source-tabs button { padding: 6px 14px; border: 0; border-radius: calc(var(--radius-md) - 2px); background: transparent; color: var(--muted); font-size: 12px; font-weight: 600; cursor: pointer; }
-.source-tabs button.active { background: var(--fg); color: var(--surface); }
+.source-tabs { flex: none; }
 .level-select { flex: 0 0 176px; }
 .searchbox { flex: 1; min-width: 220px; }
 .filter-count { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
