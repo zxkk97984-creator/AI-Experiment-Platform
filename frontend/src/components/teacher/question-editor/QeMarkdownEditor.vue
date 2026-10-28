@@ -100,21 +100,19 @@ const tools = [
           @click="mode === 'edit' ? t.action() : null"
         >{{ t.icon }}</button>
       </div>
-      <div class="qe-md__tabs" role="tablist">
+      <div class="segmented qe-md__tabs" role="group" aria-label="编辑/预览切换">
         <button
           type="button"
           class="qe-md__tab"
           :class="{ active: mode === 'edit' }"
-          role="tab"
-          :aria-selected="mode === 'edit'"
+          :aria-pressed="mode === 'edit'"
           @click="mode = 'edit'"
         >编辑</button>
         <button
           type="button"
           class="qe-md__tab"
           :class="{ active: mode === 'preview' }"
-          role="tab"
-          :aria-selected="mode === 'preview'"
+          :aria-pressed="mode === 'preview'"
           @click="mode = 'preview'"
         >预览</button>
       </div>
@@ -188,30 +186,7 @@ const tools = [
 }
 
 .qe-md__tabs {
-  display: flex;
-  gap: 2px;
-}
-
-.qe-md__tab {
-  padding: 3px 12px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.qe-md__tab:hover {
-  color: var(--fg);
-}
-
-.qe-md__tab.active {
-  background: var(--surface);
-  border-color: var(--border);
-  color: var(--accent);
-  font-weight: 600;
+  flex: none;
 }
 
 /* 编辑 / 预览共用固定高度容器：内容超出内部滚动 */

@@ -534,18 +534,22 @@ const privateImportError = ref('')
     <!-- ═══ 私有测试 ═══ -->
     <div v-else class="qe-cases__body">
       <div class="qe-cases__sub-tabs">
-        <button
-          type="button"
-          class="qe-cases__sub-tab"
-          :class="{ active: privateTab === 'visual' }"
-          @click="switchPrivateTab('visual')"
-        >可视化测试</button>
-        <button
-          type="button"
-          class="qe-cases__sub-tab"
-          :class="{ active: privateTab === 'pytest' }"
-          @click="switchPrivateTab('pytest')"
-        >pytest 高级模式</button>
+        <div class="segmented" role="group" aria-label="私有测试编辑方式">
+          <button
+            type="button"
+            class="qe-cases__sub-tab"
+            :class="{ active: privateTab === 'visual' }"
+            :aria-pressed="privateTab === 'visual'"
+            @click="switchPrivateTab('visual')"
+          >可视化测试</button>
+          <button
+            type="button"
+            class="qe-cases__sub-tab"
+            :class="{ active: privateTab === 'pytest' }"
+            :aria-pressed="privateTab === 'pytest'"
+            @click="switchPrivateTab('pytest')"
+          >pytest 高级模式</button>
+        </div>
         <span class="qe-cases__sub-hint">私有测试不展示给学生，保存为 pytest 代码</span>
       </div>
 
@@ -963,28 +967,12 @@ const privateImportError = ref('')
 .qe-cases__sub-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 10px;
   margin-bottom: 12px;
 }
 
-.qe-cases__sub-tab {
-  padding: 5px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-}
-
-.qe-cases__sub-tab:hover { color: var(--fg); border-color: var(--border-strong); }
-
-.qe-cases__sub-tab.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--surface);
-}
+.qe-cases__sub-tabs .segmented button { font-size: 12px; }
+.qe-cases__sub-tabs .segmented button.active { color: var(--accent); }
 
 .qe-cases__sub-hint {
   margin-left: auto;

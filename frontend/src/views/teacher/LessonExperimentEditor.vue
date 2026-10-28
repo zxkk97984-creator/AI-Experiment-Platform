@@ -149,9 +149,9 @@ async function handlePublish() {
     </div>
 
     <div v-else class="editor-body">
-      <div class="mode-tabs" role="tablist" aria-label="编辑/预览切换">
-        <button type="button" :class="{ active: mode === 'edit' }" @click="mode = 'edit'">编辑</button>
-        <button type="button" :class="{ active: mode === 'preview' }" @click="mode = 'preview'">预览</button>
+      <div class="tabs mode-tabs" role="tablist" aria-label="编辑/预览切换">
+        <button type="button" class="tab" role="tab" :aria-selected="mode === 'edit'" :class="{ active: mode === 'edit' }" @click="mode = 'edit'"><AppIcon name="edit" :size="15" />编辑</button>
+        <button type="button" class="tab" role="tab" :aria-selected="mode === 'preview'" :class="{ active: mode === 'preview' }" @click="mode = 'preview'"><AppIcon name="eye" :size="15" />预览</button>
       </div>
 
       <template v-if="mode === 'edit'">
@@ -257,25 +257,7 @@ async function handlePublish() {
 /* ── 正文区 ───────────────────────────────────────────────────────── */
 .editor-body { min-height: 200px; }
 .skeleton-line { height: 18px; margin-bottom: 14px; }
-.mode-tabs {
-  display: inline-flex;
-  gap: 4px;
-  padding: 3px;
-  margin-bottom: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface-subtle);
-}
-.mode-tabs button {
-  padding: 5px 16px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-}
-.mode-tabs button.active { background: var(--surface); color: var(--fg); box-shadow: var(--shadow-sm); }
+.mode-tabs { margin-bottom: 12px; }
 .field-label {
   display: block;
   margin: 0 0 6px;

@@ -136,15 +136,77 @@ describe('课程管理页 ChapterManageView', () => {
     expect(text).toContain('第一课')
     expect(coursesAPI.get).toHaveBeenCalledWith('1')
     expect(coursesAPI.getChapters).toHaveBeenCalledWith('1')
-    expect(wrapper.findAll('.course-sections .tab').map(tab => tab.text())).toEqual(['课程内容', '成绩管理'])
+    expect(wrapper.findAll('.course-sections .tab').map(tab => tab.text())).toEqual(['课程内容', '成绩管理', '课程资料'])
   })
 
-  it('管理员在课程管理中嵌入课程资料并保留授课班级上下文', async () => {
+  it('目录集中展示课程统计，时长仅在已设置时显示', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({
+      data: [chapterData([
+        lessonData(111, '第一课'),
+        { ...lessonData(112, 'Notebook 实验', 'draft'), content_type: 'notebook', duration_minutes: 45 },
+      ])],
+    })
+
+    const wrapper = await mountPage()
+    await flushPromises()
+
+    expect(wrapper.find('.course-stats').exists()).toBe(false)
+    expect(wrapper.get('.catalog-summary').text()).toContain('1 章')
+    expect(wrapper.get('.catalog-summary').text()).toContain('2 课时')
+    expect(wrapper.get('.catalog-summary').text()).toContain('1 实验')
+    expect(wrapper.get('.catalog-summary').text()).toContain('1 / 2 已发布')
+    expect(wrapper.findAll('.lesson-row')[0].text()).not.toContain('未设置')
+    expect(wrapper.findAll('.lesson-row')[1].text()).toContain('约 45 分钟')
+  })
+
+  it('可展开或收起全部章节并记住选择', async () => {
+    sessionStorage.removeItem('teacher-course-1-chapters')
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({
+      data: [chapterData([lessonData(111, '第一课')]), { id: 12, title: '第二章', lessons: [] }],
+    })
+
+    const wrapper = await mountPage()
+    await flushPromises()
+    expect(wrapper.findAll('.chapter-toggle').map((button) => button.attributes('aria-expanded'))).toEqual(['true', 'true'])
+
+    await wrapper.get('.catalog-toggle-all').trigger('click')
+    expect(wrapper.findAll('.chapter-toggle').map((button) => button.attributes('aria-expanded'))).toEqual(['false', 'false'])
+    expect(wrapper.get('.catalog-toggle-all').text()).toContain('全部展开')
+    expect(JSON.parse(sessionStorage.getItem('teacher-course-1-chapters'))).toEqual({ 11: false, 12: false })
+
+    await wrapper.get('.chapter-toggle').trigger('click')
+    expect(wrapper.findAll('.chapter-toggle').map((button) => button.attributes('aria-expanded'))).toEqual(['true', 'false'])
+    await wrapper.get('.catalog-toggle-all').trigger('click')
+    expect(wrapper.findAll('.chapter-toggle').map((button) => button.attributes('aria-expanded'))).toEqual(['true', 'true'])
+    expect(wrapper.get('.catalog-toggle-all').text()).toContain('全部收起')
+    sessionStorage.removeItem('teacher-course-1-chapters')
+  })
+
+  it('空目录可通过新增章节入口创建第一个章节', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [] })
+    coursesAPI.createChapter.mockResolvedValue({ data: { id: 11 } })
+
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.get('.content-section-head .btn-primary').trigger('click')
+    const form = wrapper.get('form[aria-label="添加章节"]')
+    await form.get('input').setValue('Python 基础')
+    await form.trigger('submit')
+    await flushPromises()
+
+    expect(coursesAPI.createChapter).toHaveBeenCalledWith('1', { title: 'Python 基础', order_index: 0 })
+    expect(wrapper.find('form[aria-label="添加章节"]').exists()).toBe(false)
+  })
+
+  it.each(['teacher', 'admin'])('%s 在课程管理中嵌入课程资料并保留授课班级上下文', async role => {
     coursesAPI.get.mockResolvedValue({ data: courseData })
     coursesAPI.getChapters.mockResolvedValue({ data: [chapterData()] })
 
     const wrapper = await mountPage({
-      path: '/admin/courses/1/manage',
+      path: `/${role}/courses/1/manage`,
       query: { tab: 'materials', offering_id: '9' },
     })
     await flushPromises()
@@ -153,9 +215,9 @@ describe('课程管理页 ChapterManageView', () => {
     const tabs = wrapper.findAll('.course-sections .tab')
     expect(tabs.map(tab => tab.text())).toEqual(['课程内容', '成绩管理', '课程资料'])
     expect(tabs.map(tab => tab.attributes('data-target'))).toEqual([
-      JSON.stringify({ path: '/admin/courses/1/manage', query: { offering_id: '9' } }),
-      JSON.stringify({ path: '/admin/courses/1/manage', query: { tab: 'grades', offering_id: '9' } }),
-      JSON.stringify({ path: '/admin/courses/1/manage', query: { tab: 'materials', offering_id: '9' } }),
+      JSON.stringify({ path: `/${role}/courses/1/manage`, query: { offering_id: '9' } }),
+      JSON.stringify({ path: `/${role}/courses/1/manage`, query: { tab: 'grades', offering_id: '9' } }),
+      JSON.stringify({ path: `/${role}/courses/1/manage`, query: { tab: 'materials', offering_id: '9' } }),
     ])
     const materials = wrapper.findComponent(CourseMaterials)
     expect(materials.exists()).toBe(true)
@@ -183,9 +245,8 @@ describe('课程管理页 ChapterManageView', () => {
     const wrapper = await mountPage()
     await flushPromises()
 
-    expect(wrapper.findAll('.overview-actions button').map((button) => button.text())).toEqual([
-      '课程设置', '新增章节', '发布课程',
-    ])
+    expect(wrapper.findAll('.overview-actions button').map((button) => button.text())).toEqual(['课程设置', '发布课程'])
+    expect(wrapper.get('.content-section-head').text()).toContain('新增章节')
     await wrapper.findAll('.overview-actions button').find((button) => button.text() === '发布课程').trigger('click')
     await flushPromises()
 
@@ -331,9 +392,8 @@ describe('课程管理页 ChapterManageView', () => {
 
     const wrapper = await mountPage()
     await flushPromises()
-    const editChapterButton = wrapper.findAll('.text-button').find((b) => b.text().includes('编辑章节'))
-    expect(editChapterButton).toBeDefined()
-    await editChapterButton.trigger('click')
+    await wrapper.find('[aria-label="章节更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '编辑章节')
 
     const input = wrapper.find('.side-panel input')
     await input.setValue('第一章改名')
@@ -676,11 +736,11 @@ describe('添加课时两步弹窗', () => {
     expect(wrapper.find('.create-panel').exists()).toBe(false)
   })
 
-  it('点课时行"编辑"统一跳转编辑页（原 notebook 特判被取代）', async () => {
+  it('点击可聚焦的课时标题跳转编辑页', async () => {
     const wrapper = await mountWithLesson()
-    const editBtn = wrapper.findAll('.row-action').find((b) => b.text().includes('编辑'))
-    expect(editBtn).toBeDefined()
-    await editBtn.trigger('click')
+    const title = wrapper.get('button.lesson-title')
+    expect(title.text()).toContain('第一课')
+    await title.trigger('click')
     await flushPromises()
     expect(push).toHaveBeenCalledWith('/teacher/courses/1/lessons/111/edit')
   })

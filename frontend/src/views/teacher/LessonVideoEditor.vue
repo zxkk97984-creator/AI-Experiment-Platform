@@ -288,21 +288,25 @@ async function handlePublish() {
 
     <div v-else class="editor-body">
       <!-- 来源切换 -->
-      <div class="source-tabs" role="tablist" aria-label="视频来源">
+      <div class="tabs source-tabs" role="tablist" aria-label="视频来源">
         <button
           type="button"
-          class="source-tab"
+          class="tab source-tab"
+          role="tab"
+          :aria-selected="sourceMode === 'external'"
           :class="{ active: sourceMode === 'external' }"
           :disabled="uploading"
           @click="sourceMode = 'external'"
-        >视频链接</button>
+        ><AppIcon name="video" :size="15" />视频链接</button>
         <button
           type="button"
-          class="source-tab"
+          class="tab source-tab"
+          role="tab"
+          :aria-selected="sourceMode === 'upload'"
           :class="{ active: sourceMode === 'upload' }"
           :disabled="uploading"
           @click="sourceMode = 'upload'"
-        >上传视频文件</button>
+        ><AppIcon name="upload" :size="15" />上传视频文件</button>
       </div>
 
       <!-- 外链模式 -->
@@ -520,26 +524,7 @@ async function handlePublish() {
 .char-count { margin: 8px 0 0; color: var(--faint); font-size: 12px; text-align: right; }
 
 /* ── 来源切换 ─────────────────────────────────────────────────────── */
-.source-tabs {
-  display: inline-flex;
-  gap: 4px;
-  margin-bottom: 18px;
-  padding: 3px;
-  border-radius: var(--radius-md);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-}
-.source-tab {
-  padding: 6px 14px;
-  border: none;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-}
-.source-tab.active { background: var(--accent); color: var(--surface); }
+.source-tabs { margin-bottom: 18px; }
 .source-tab:disabled { opacity: 0.5; cursor: not-allowed; }
 
 /* ── 上传区 ───────────────────────────────────────────────────────── */

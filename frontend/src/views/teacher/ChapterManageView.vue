@@ -93,9 +93,12 @@ const publishingCourse = ref(false)
 
 const courseId = computed(() => route.params.courseId || route.params.id)
 const rolePrefix = computed(() => route.path?.startsWith('/admin') ? '/admin' : '/teacher')
-const materialsActive = computed(() => rolePrefix.value === '/admin' && route.query?.tab === 'materials')
+const materialsActive = computed(() => route.query?.tab === 'materials')
 const contentActive = computed(() => !gradesActive.value && !materialsActive.value)
 const lessons = computed(() => chapters.value.flatMap((chapter) => chapter.lessons || []))
+const publishedLessonCount = computed(() => lessons.value.filter(isPublished).length)
+const experimentCount = computed(() => lessons.value.filter((lesson) => ['notebook', 'experiment'].includes(lesson.content_type)).length)
+const allChaptersExpanded = computed(() => chapters.value.length > 0 && chapters.value.every((chapter) => expanded.value[chapter.id]))
 
 function courseTabLocation(tab) {
   return {
@@ -117,21 +120,6 @@ const pageDescription = computed(() => {
   if (materialsActive.value) return '维护当前课程的课件、Notebook、软件、视频与班级活动。'
   return '组织章节与课时，维护讲义、实验和视频内容。'
 })
-const stats = computed(() => [
-  { value: chapters.value.length, label: '章节', hint: '课程内容单元' },
-  { value: lessons.value.length, label: '课时', hint: '全部教学内容' },
-  {
-    value: lessons.value.filter((lesson) => ['notebook', 'experiment'].includes(lesson.content_type)).length,
-    label: '实验',
-    hint: 'Notebook 与普通实验',
-  },
-  {
-    value: lessons.value.filter(isPublished).length,
-    label: '已发布课时',
-    hint: `${lessons.value.filter((lesson) => !isPublished(lesson)).length} 个尚未发布`,
-  },
-])
-
 function settingsFromCourse(value) {
   return {
     title: value?.title || '',
@@ -175,6 +163,17 @@ function restoreExpandedState() {
 
 function toggleChapter(chapterId) {
   expanded.value[chapterId] = !expanded.value[chapterId]
+  persistExpandedState()
+}
+
+function toggleAllChapters() {
+  const next = !allChaptersExpanded.value
+  expanded.value = Object.fromEntries(chapters.value.map((chapter) => [chapter.id, next]))
+  closeMenus()
+  persistExpandedState()
+}
+
+function persistExpandedState() {
   sessionStorage.setItem(`teacher-course-${courseId.value}-chapters`, JSON.stringify(expanded.value))
 }
 
@@ -228,20 +227,12 @@ function typeLabel(type) {
 }
 
 function durationLabel(lesson) {
-  if (!lesson.duration && !lesson.duration_minutes) return '未设置'
+  if (!lesson.duration && !lesson.duration_minutes) return ''
   return `约 ${lesson.duration_minutes || lesson.duration} 分钟`
 }
 
 function chapterSummary(chapter) {
-  const list = chapter.lessons || []
-  const parts = [`${list.length} 个课时`]
-  const lectures = list.filter((l) => l.content_type === 'markdown').length
-  const labs = list.filter((l) => l.content_type === 'notebook' || l.content_type === 'experiment').length
-  const videos = list.filter((l) => l.content_type === 'video').length
-  if (lectures) parts.push(`${lectures} 个讲义`)
-  if (labs) parts.push(`${labs} 个实验`)
-  if (videos) parts.push(`${videos} 个视频`)
-  return parts.join(' · ')
+  return `${chapterLessons(chapter).length} 个课时`
 }
 
 function renderMarkdown(src) {
@@ -719,7 +710,7 @@ onBeforeUnmount(() => {
 
 <template>
   <AppLayout content-mode="list">
-    <div class="catalog-page">
+    <div class="catalog-page" :class="{ 'is-gradebook': gradesActive }">
       <section class="course-overview page-head">
         <div class="overview-heading ph-title">
           <RouterLink class="course-back" :to="`${rolePrefix}/courses`">
@@ -741,16 +732,6 @@ onBeforeUnmount(() => {
             <AppIcon name="settings" :size="15" />课程设置
           </button>
           <button
-            v-if="contentActive"
-            class="btn"
-            :class="canPublishCourse ? 'btn-secondary' : 'btn-primary'"
-            type="button"
-            :disabled="loading || !course"
-            @click="chapterDialog = true"
-          >
-            <AppIcon name="plus" :size="15" />新增章节
-          </button>
-          <button
             v-if="contentActive && canPublishCourse"
             class="btn btn-primary"
             type="button"
@@ -769,7 +750,7 @@ onBeforeUnmount(() => {
         <RouterLink :to="courseTabLocation('grades')" :aria-current="gradesActive ? 'page' : undefined" class="tab" :class="{ active: gradesActive }">
           <AppIcon name="chart" :size="15" />成绩管理
         </RouterLink>
-        <RouterLink v-if="rolePrefix === '/admin'" :to="courseTabLocation('materials')" :aria-current="materialsActive ? 'page' : undefined" class="tab" :class="{ active: materialsActive }">
+        <RouterLink :to="courseTabLocation('materials')" :aria-current="materialsActive ? 'page' : undefined" class="tab" :class="{ active: materialsActive }">
           <AppIcon name="folder" :size="15" />课程资料
         </RouterLink>
       </nav>
@@ -777,7 +758,8 @@ onBeforeUnmount(() => {
       <template v-if="gradesActive">
         <div v-if="loading" role="status" class="loading-card">正在加载课程…</div>
         <template v-else-if="course">
-          <CourseGrades :key="`${courseId}:${route.query.offering_id || ''}`" :course-id="courseId" />
+          <!-- 成绩页自行同步 offering_id，切换班级时不能再靠 key 重建，否则会重复请求并丢失未保存的栏目编辑。 -->
+          <CourseGrades :key="courseId" :course-id="courseId" />
           <CourseGradebookTemplateModal v-if="templateOpen" :course="course" @close="templateOpen = false" @saved="templateOpen = false" />
         </template>
         <div v-else role="alert" class="empty-card">
@@ -802,61 +784,71 @@ onBeforeUnmount(() => {
         </div>
       </template>
       <template v-else>
-      <section class="metric-strip course-stats" aria-label="课程统计">
-        <article v-for="stat in stats" :key="stat.label" class="metric">
-          <span class="m-value">{{ stat.value }}</span>
-          <span class="m-label">{{ stat.label }}</span>
-          <span class="m-sub">{{ stat.hint }}</span>
-        </article>
-      </section>
-
       <div v-if="loading" class="loading-card" role="status">正在加载课程目录…</div>
       <section v-else-if="!course" class="empty-card" role="alert">
         <h2>课程加载失败</h2>
         <p>请检查网络连接后重试。</p>
         <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
       </section>
-      <section v-else-if="chapters.length === 0" class="empty-card">
-        <h2>尚未创建课程章节</h2>
-        <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
-        <button class="btn btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
-      </section>
-
       <template v-else>
         <header class="content-section-head">
           <div>
             <h2>课程目录</h2>
-            <p>共 {{ chapters.length }} 章、{{ lessons.length }} 个课时，点击课时行可进入编辑。</p>
+            <p class="catalog-summary">
+              {{ chapters.length }} 章 · {{ lessons.length }} 课时 · {{ experimentCount }} 实验 · {{ publishedLessonCount }} / {{ lessons.length }} 已发布
+              <template v-if="lessons.length"> · 点击课时标题编辑</template>
+            </p>
           </div>
-          <span class="badge badge-neutral">{{ lessons.filter(isPublished).length }} / {{ lessons.length }} 已发布</span>
+          <div class="catalog-actions">
+            <button v-if="chapters.length" class="text-button catalog-toggle-all" type="button" @click="toggleAllChapters">
+              {{ allChaptersExpanded ? '全部收起' : '全部展开' }}
+            </button>
+            <button class="btn btn-primary" type="button" @click="chapterDialog = true">
+              <AppIcon name="plus" :size="15" />新增章节
+            </button>
+          </div>
         </header>
-        <section class="chapter-stack" aria-label="课程章节">
+        <section v-if="chapters.length === 0" class="empty-card">
+          <h3>尚未创建课程章节</h3>
+          <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
+          <button class="btn btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
+        </section>
+        <section v-else class="chapter-stack" aria-label="课程章节">
         <article v-for="(chapter, index) in chapters" :key="chapter.id" class="chapter-card">
-          <header class="chapter-header">
+          <header class="chapter-header" :class="{ 'is-expanded': expanded[chapter.id] }">
             <div class="chapter-heading">
-              <span class="chapter-number" :aria-label="`第 ${index + 1} 章`">{{ String(index + 1).padStart(2, '0') }}</span>
-              <div class="chapter-title-group">
-                <h2 class="chapter-name">{{ chapter.title }}</h2>
-                <p class="chapter-meta">{{ chapterSummary(chapter) }}</p>
-              </div>
+              <h3 class="chapter-name">
+                <button
+                  class="chapter-toggle"
+                  type="button"
+                  :aria-expanded="!!expanded[chapter.id]"
+                  :aria-controls="`chapter-lessons-${chapter.id}`"
+                  @click="toggleChapter(chapter.id)"
+                >
+                  <AppIcon :name="expanded[chapter.id] ? 'chevron-down' : 'chevron-right'" :size="18" />
+                  <span>{{ chapter.title }}</span>
+                </button>
+              </h3>
+              <span class="chapter-meta">{{ chapterSummary(chapter) }}</span>
             </div>
             <div class="chapter-actions">
               <button class="text-button" type="button" @click="openAddLesson(chapter.id)">
                 <AppIcon name="plus" :size="14" /> 添加课时
-              </button>
-              <button v-if="API_CAPS.chapterEdit" class="text-button" type="button" @click="openEditChapter(chapter)">
-                <AppIcon name="edit" :size="14" /> 编辑章节
               </button>
               <div class="menu-wrap" data-menu>
                 <button
                   class="icon-button"
                   type="button"
                   aria-label="章节更多操作"
+                  :aria-expanded="openMenu === `chapter:${chapter.id}`"
                   @click.stop="toggleMenu(`chapter:${chapter.id}`)"
                 >
                   <AppIcon name="more" :size="18" />
                 </button>
                 <div v-if="openMenu === `chapter:${chapter.id}`" class="action-menu">
+                  <button v-if="API_CAPS.chapterEdit" type="button" @click="openEditChapter(chapter)">
+                    <AppIcon name="edit" :size="15" /> 编辑章节
+                  </button>
                   <button v-if="API_CAPS.chapterCopy" type="button" @click="copyChapter(chapter)">
                     <AppIcon name="copy" :size="15" /> 复制章节
                   </button>
@@ -882,50 +874,32 @@ onBeforeUnmount(() => {
                   </template>
                 </div>
               </div>
-              <button
-                class="icon-button"
-                type="button"
-                :aria-label="expanded[chapter.id] ? '收起章节' : '展开章节'"
-                @click="toggleChapter(chapter.id)"
-              >
-                <AppIcon :name="expanded[chapter.id] ? 'chevron-down' : 'chevron-right'" :size="18" />
-              </button>
             </div>
           </header>
 
-          <div v-if="expanded[chapter.id]" class="chapter-body">
+          <div :id="`chapter-lessons-${chapter.id}`" v-show="expanded[chapter.id]" class="chapter-body">
             <!-- 课时列表 -->
-            <div v-if="chapter.lessons?.length" class="lesson-table">
-              <div class="lesson-row lesson-head">
-                <span>编号</span>
-                <span>课时标题</span>
-                <span>类型</span>
-                <span class="duration-col">时长</span>
-                <span>状态</span>
-                <span>操作</span>
-              </div>
-              <div
+            <ol v-if="chapter.lessons?.length" class="lesson-list">
+              <li
                 v-for="(lesson, lessonIndex) in chapter.lessons"
                 :key="lesson.id"
                 class="lesson-row"
                 @click="openEditLesson(lesson)"
               >
                 <span class="lesson-index">{{ index + 1 }}.{{ lessonIndex + 1 }}</span>
-                <span class="lesson-title">{{ lesson.title }}</span>
-                <span class="type-cell">
-                  <em class="lesson-type">{{ typeLabel(lesson.content_type) }}</em>
-                  <span class="duration-inline">· {{ durationLabel(lesson) }}</span>
-                </span>
-                <span class="duration-col duration">{{ durationLabel(lesson) }}</span>
-                <span class="status-cell">
+                <button class="lesson-title" type="button" :aria-label="`编辑课时：${lesson.title}`" title="点击编辑课时" @click.stop="openEditLesson(lesson)">
+                  {{ lesson.title }}
+                </button>
+                <div class="lesson-meta">
+                  <span class="type-cell">
+                    <em class="lesson-type">{{ typeLabel(lesson.content_type) }}</em>
+                    <span v-if="durationLabel(lesson)" class="duration">{{ durationLabel(lesson) }}</span>
+                  </span>
                   <em class="publish-status" :class="statusClass(lesson)">
-                    <i class="status-dot"></i>{{ statusLabel(lesson) }}
+                    <i class="status-dot" aria-hidden="true"></i>{{ statusLabel(lesson) }}
                   </em>
-                </span>
-                <span class="lesson-actions" @click.stop>
-                  <button class="row-action" type="button" @click="openEditLesson(lesson)">
-                    <AppIcon name="edit" :size="14" /> 编辑
-                  </button>
+                </div>
+                <div class="lesson-actions" @click.stop>
                   <button class="row-action" type="button" @click="openPreview(lesson)">
                     <AppIcon name="eye" :size="14" /> 预览
                   </button>
@@ -934,6 +908,7 @@ onBeforeUnmount(() => {
                       class="row-action more"
                       type="button"
                       aria-label="更多操作"
+                      :aria-expanded="openMenu === `lesson:${lesson.id}`"
                       @click="toggleMenu(`lesson:${lesson.id}`)"
                     >
                       <AppIcon name="more" :size="16" />
@@ -960,13 +935,13 @@ onBeforeUnmount(() => {
                       </template>
                     </div>
                   </div>
-                </span>
-              </div>
-            </div>
+                </div>
+              </li>
+            </ol>
 
             <!-- 章节空状态 -->
             <div v-else class="chapter-empty">
-              <h3>本章节暂无课时</h3>
+              <h4>本章节暂无课时</h4>
               <p>添加讲义、Notebook 或实验，开始构建课程内容。</p>
               <button class="button button-secondary" type="button" @click="openAddLesson(chapter.id)">添加课时</button>
             </div>
@@ -1248,7 +1223,7 @@ onBeforeUnmount(() => {
 
     <!-- 编辑章节抽屉 -->
     <div v-if="editingChapter" class="modal-backdrop" @click.self="editingChapter = null">
-      <form class="side-panel" @submit.prevent="saveEditChapter">
+      <form class="side-panel" v-dialog-focus role="dialog" aria-modal="true" aria-label="编辑章节" @submit.prevent="saveEditChapter">
         <div class="panel-header">
           <div>
             <p class="panel-eyebrow">编辑章节</p>
@@ -1305,7 +1280,6 @@ onBeforeUnmount(() => {
   --text-primary: var(--fg);
   --text-secondary: var(--muted);
   --text-muted: var(--muted);
-  --border: var(--border);
   --border-light: var(--surface-subtle);
   --page-bg: var(--surface-subtle);
   --card-bg: var(--surface);
@@ -1322,6 +1296,9 @@ onBeforeUnmount(() => {
 }
 
 .course-overview { width: 100%; margin: 0; }
+.catalog-page.is-gradebook { gap: var(--space-4); }
+.is-gradebook .course-overview { align-items: center; }
+.is-gradebook .course-back { margin-bottom: var(--space-1); }
 .overview-heading { min-width: 0; }
 .course-back {
   display: inline-flex;
@@ -1338,12 +1315,11 @@ onBeforeUnmount(() => {
 .overview-actions { flex-wrap: wrap; }
 .course-sections { width: 100%; }
 .course-sections .tab { text-decoration: none; }
-.course-sections .tab .app-icon { color: var(--faint); }
-.course-sections .tab.active .app-icon { color: var(--accent); }
-.course-stats { margin: 0; }
-.content-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); }
-.content-section-head h2 { font-size: var(--text-2xl); }
+.content-section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3) var(--space-4); }
+.content-section-head h2 { margin: 0; font-size: var(--text-2xl); }
 .content-section-head p { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--text-sm); }
+.catalog-actions { display: flex; align-items: center; gap: var(--space-3); }
+.catalog-actions .text-button { white-space: nowrap; }
 
 .button {
   display: inline-flex;
@@ -1374,39 +1350,41 @@ onBeforeUnmount(() => {
   background: var(--surface);
 }
 .chapter-header {
-  min-height: 68px;
+  min-height: 60px;
   padding: var(--space-3) var(--space-4);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  border-bottom: 1px solid var(--surface-subtle);
 }
-.chapter-heading { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
-.chapter-number {
-  display: grid;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  flex: none;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-family: var(--font-mono);
-  font-size: var(--text-sm);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.chapter-title-group { min-width: 0; }
+.chapter-header.is-expanded { border-bottom: 1px solid var(--border-light); }
+.chapter-heading { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-width: 0; }
 .chapter-name {
+  min-width: 0;
   margin: 0;
-  color: var(--fg);
   font-family: var(--font-body);
   font-size: var(--text-lg);
   font-weight: 600;
+}
+.chapter-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  padding: var(--space-1) 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+}
+.chapter-toggle .app-icon { flex: none; color: var(--muted); }
+.chapter-toggle span {
+  min-width: 0;
   overflow-wrap: anywhere;
 }
-.chapter-meta { margin: 2px 0 0; color: var(--muted); font-size: var(--text-xs); }
+.chapter-toggle:hover { color: var(--accent); background: transparent; border-color: transparent; }
+.chapter-meta { color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
 .chapter-actions { display: flex; align-items: center; gap: 2px; flex: none; }
 
 .text-button {
@@ -1482,22 +1460,22 @@ onBeforeUnmount(() => {
 
 /* ── 课时列表 ─────────────────────────────────────────────────────── */
 .chapter-body { padding: 0 var(--space-4); }
-.lesson-table { width: 100%; }
+.lesson-list { margin: 0; padding: 0; list-style: none; }
 .lesson-row {
-  min-height: 48px;
+  min-height: 52px;
   padding: 0;
   display: grid;
   align-items: center;
-  grid-template-columns: 52px minmax(240px, 1fr) 110px 110px 100px auto;
+  grid-template-columns: 48px minmax(0, 1fr) 260px 100px;
+  gap: var(--space-2);
   border-bottom: 1px solid var(--border-light);
   background: var(--surface);
   font-size: 13px;
+  cursor: pointer;
   transition: background var(--duration-fast, 120ms) ease;
 }
 .lesson-row:last-child { border-bottom: 0; }
-.lesson-row:not(.lesson-head):hover { background: var(--hover-bg); }
-.lesson-head { min-height: 36px; color: var(--muted); font-size: var(--text-sm); background: var(--surface-subtle); }
-.lesson-head span { white-space: nowrap; }
+.lesson-row:hover { background: var(--hover-bg); }
 
 .lesson-index {
   color: var(--muted);
@@ -1505,14 +1483,21 @@ onBeforeUnmount(() => {
   font-variant-numeric: tabular-nums;
 }
 .lesson-title {
+  display: block;
   min-width: 0;
+  width: 100%;
+  padding: var(--space-2) 0;
+  border: 0;
+  background: transparent;
   font-size: 15px;
   font-weight: 550;
   color: var(--fg);
+  text-align: left;
   overflow-wrap: anywhere;
 }
-.type-cell { min-width: 0; display: flex; align-items: center; gap: 4px; }
-.duration-inline { display: none; }
+.lesson-title:hover { color: var(--accent); background: transparent; border-color: transparent; }
+.lesson-meta { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 86px; align-items: center; gap: var(--space-2); }
+.type-cell { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
 .duration { color: var(--muted); font-size: 13px; white-space: nowrap; }
 
 .lesson-type {
@@ -1538,6 +1523,7 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-style: normal;
   white-space: nowrap;
+  width: fit-content;
 }
 .publish-status .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .publish-status.published { color: var(--success); background: var(--success-bg); }
@@ -1681,7 +1667,7 @@ onBeforeUnmount(() => {
   padding: 40px 20px 44px;
   text-align: center;
 }
-.chapter-empty h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--fg); }
+.chapter-empty h4 { margin: 0; font-size: 15px; font-weight: 600; color: var(--fg); }
 .chapter-empty p { margin: 0; color: var(--muted); font-size: 13px; }
 
 .loading-card,
@@ -1692,7 +1678,7 @@ onBeforeUnmount(() => {
 }
 .loading-card,
 .empty-card { padding: 48px 24px; text-align: center; }
-.empty-card h2 { margin: 0 0 8px; font-size: 18px; color: var(--fg); }
+.empty-card h2, .empty-card h3 { margin: 0 0 8px; font-size: 18px; color: var(--fg); }
 .empty-card p { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
 
 /* ── 抽屉 / 弹窗 ──────────────────────────────────────────────────── */
@@ -1828,13 +1814,7 @@ onBeforeUnmount(() => {
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* ── 响应式 ───────────────────────────────────────────────────────── */
-/* 1024–1199px：隐藏时长列，保留标题/类型/状态/操作 */
-@media (max-width: 1199px) {
-  .lesson-row { grid-template-columns: 52px minmax(180px, 1fr) 110px 100px auto; }
-  .duration-col { display: none; }
-}
-
-/* <900px：课时改为上下两层，时长合并进类型行 */
+/* <900px：课时信息与操作移到标题下方 */
 @media (max-width: 899px) {
   .catalog-page { padding-bottom: var(--space-8); }
   .course-overview { align-items: flex-start; }
@@ -1853,18 +1833,14 @@ onBeforeUnmount(() => {
 
   .lesson-row {
     min-height: 0;
-    grid-template-columns: 48px minmax(0, 1fr) auto;
-    row-gap: 4px;
-    padding: 10px 12px;
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+    gap: var(--space-1) var(--space-2);
+    padding: var(--space-2) 0;
   }
-  .lesson-head { display: none; }
-  .lesson-row > :nth-child(1) { grid-column: 1; grid-row: 1; }
-  .lesson-row > :nth-child(2) { grid-column: 2; grid-row: 1; }
-  .lesson-row > :nth-child(3) { grid-column: 2; grid-row: 2; }
-  .lesson-row > :nth-child(4) { display: none; }
-  .lesson-row > :nth-child(5) { grid-column: 3; grid-row: 1; justify-self: end; }
-  .lesson-row > :nth-child(6) { grid-column: 3; grid-row: 2; justify-self: end; }
-  .duration-inline { display: inline; }
+  .lesson-index { grid-column: 1; grid-row: 1; align-self: start; padding-top: var(--space-2); }
+  .lesson-title { grid-column: 2 / 4; grid-row: 1; }
+  .lesson-meta { grid-column: 2; grid-row: 2; display: flex; flex-wrap: wrap; }
+  .lesson-actions { grid-column: 3; grid-row: 2; }
 
   .create-types { grid-template-columns: 1fr; }
 }
@@ -1872,8 +1848,8 @@ onBeforeUnmount(() => {
 @media (max-width: 520px) {
   .catalog-page { gap: var(--space-4); }
   .course-title-line { align-items: flex-start; }
+  .course-sections .tab { flex: 1 1 0; justify-content: center; min-width: 0; padding-inline: var(--space-2); white-space: nowrap; }
   .overview-actions .btn { flex: 1 1 auto; }
-  .content-section-head .badge { display: none; }
   .chapter-actions .text-button { padding-inline: var(--space-1); }
   .chapter-actions .text-button .app-icon { display: none; }
   .settings-grid { grid-template-columns: 1fr; }
