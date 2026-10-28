@@ -290,28 +290,30 @@ onMounted(load)
                   <td>{{ gradingModeMeta(problem.grading_mode).label }}</td>
                   <td class="mono">{{ problem.distinct_solvers ?? 0 }} / {{ problem.total_attempts ?? 0 }}</td>
                   <td class="actions">
-                    <button type="button" class="btn btn-ghost btn-sm" @click="router.push(`/admin/practice/problems/${problem.id}/edit`)">编辑</button>
-                    <button
-                      v-if="problem.status !== 'published'"
-                      type="button"
-                      class="btn btn-secondary btn-sm"
-                      :disabled="busyId === problem.id"
-                      @click="askPublish(problem)"
-                    >发布</button>
-                    <button
-                      v-if="problem.status === 'published'"
-                      type="button"
-                      class="btn btn-secondary btn-sm"
-                      :disabled="busyId === problem.id"
-                      @click="askArchive(problem)"
-                    >归档</button>
-                    <button
-                      v-if="problem.status === 'draft'"
-                      type="button"
-                      class="btn btn-danger btn-sm"
-                      :disabled="busyId === problem.id"
-                      @click="askDelete(problem)"
-                    >删除</button>
+                    <div class="actions-inner">
+                      <button type="button" class="btn btn-ghost btn-sm" @click="router.push(`/admin/practice/problems/${problem.id}/edit`)">编辑</button>
+                      <button
+                        v-if="problem.status !== 'published'"
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        :disabled="busyId === problem.id"
+                        @click="askPublish(problem)"
+                      >发布</button>
+                      <button
+                        v-if="problem.status === 'published'"
+                        type="button"
+                        class="btn btn-secondary btn-sm"
+                        :disabled="busyId === problem.id"
+                        @click="askArchive(problem)"
+                      >归档</button>
+                      <button
+                        v-if="problem.status === 'draft'"
+                        type="button"
+                        class="btn btn-danger btn-sm"
+                        :disabled="busyId === problem.id"
+                        @click="askDelete(problem)"
+                      >删除</button>
+                    </div>
                   </td>
                 </tr>
               </tbody>
@@ -398,7 +400,7 @@ onMounted(load)
 .title-cell { white-space: normal; max-width: 360px; }
 .title-cell strong { display: block; overflow-wrap: anywhere; }
 .tag-line { display: block; margin-top: var(--space-1); color: var(--faint); font-size: var(--text-sm); }
-.actions { display: flex; gap: var(--space-2); }
+.actions-inner { display: inline-flex; align-items: center; gap: var(--space-2); }
 .copy-hint { margin: 0 0 var(--space-3); color: var(--muted); font-size: var(--text-md); }
 .copy-error { margin: var(--space-3) 0 0; color: var(--danger); font-size: var(--text-md); }
 .modal-body { display: flex; flex-direction: column; gap: var(--space-3); }

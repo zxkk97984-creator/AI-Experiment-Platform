@@ -7,7 +7,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import AppIcon from '../../components/ui/AppIcon.vue'
 import UiStatusPill from '../../components/ui/UiStatusPill.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
-import { gradingModeMeta, missingRequirementsText, practiceErrorMessage } from '../../components/practice/practiceHelpers.js'
+import { formatTokenCount, gradingModeMeta, missingRequirementsText, practiceErrorMessage } from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
 import { formatDateTime } from '../../utils/format.js'
 import { useAppStore } from '../../stores/app.js'
@@ -212,7 +212,7 @@ onMounted(load)
               </button>
             </div>
             <p v-if="aiBudget.tokens_budget" class="card-hint">
-              今日 AI 用量 {{ aiBudget.tokens_used ?? 0 }} / {{ aiBudget.tokens_budget }} tokens
+              今日 AI 用量 {{ formatTokenCount(aiBudget.tokens_used ?? 0) }} / {{ formatTokenCount(aiBudget.tokens_budget) }} tokens
             </p>
           </section>
 

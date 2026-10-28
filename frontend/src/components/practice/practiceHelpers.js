@@ -144,6 +144,44 @@ export function formatScore(value) {
   return Number.isInteger(num) ? String(num) : num.toFixed(1)
 }
 
+// token 用量只用来看量级，1e3 起依次换成 k / M / B，避免指标条被长数字撑破。
+const TOKEN_UNITS = [
+  { limit: 1e3, suffix: 'k', digits: 1 },
+  { limit: 1e6, suffix: 'M', digits: 2 },
+  { limit: 1e9, suffix: 'B', digits: 2 },
+]
+
+function trimZeros(text) {
+  return text.includes('.') ? text.replace(/\.?0+$/, '') : text
+}
+
+export function formatTokenCount(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '0'
+  let index = -1
+  while (index + 1 < TOKEN_UNITS.length && Math.abs(num) >= TOKEN_UNITS[index + 1].limit) index += 1
+  if (index < 0) return String(Math.round(num))
+  let unit = TOKEN_UNITS[index]
+  let text = trimZeros((num / unit.limit).toFixed(unit.digits))
+  // 999,999 保留一位小数后会变成 1000k，改走下一档单位显示成 1M。
+  if (Math.abs(Number(text)) >= 1000 && index + 1 < TOKEN_UNITS.length) {
+    unit = TOKEN_UNITS[index + 1]
+    text = trimZeros((num / unit.limit).toFixed(unit.digits))
+  }
+  return `${text}${unit.suffix}`
+}
+
+const AMOUNT_FORMATTER = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+const TINY_AMOUNT_FORMATTER = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 })
+
+// 金额不是结算凭证：常规保留 2 位小数，不足 0.01 的小额保留 4 位，避免直接显示成 0。
+export function formatAmount(value) {
+  const num = Number(value)
+  if (!Number.isFinite(num)) return '0'
+  const formatter = Math.abs(num) > 0 && Math.abs(num) < 0.01 ? TINY_AMOUNT_FORMATTER : AMOUNT_FORMATTER
+  return formatter.format(num)
+}
+
 export function testSummary(submission) {
   const deterministic = submission?.deterministic
   if (!deterministic) return ''

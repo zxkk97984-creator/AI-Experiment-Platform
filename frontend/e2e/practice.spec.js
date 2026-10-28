@@ -267,7 +267,7 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await expect(page.getByRole('heading', { name: '练习用量' })).toBeVisible()
     await expect(page.locator('.practice-notice .notice-title').filter({ hasText: '今日额度已用完' })).toBeVisible()
     await expect(page.getByText('练习队列排队 6 项')).toBeVisible()
-    await expect(page.getByText('100000 / 100000')).toBeVisible()
+    await expect(page.getByText('100k / 100k')).toBeVisible()
     await shot(page, 'admin-practice-usage-desktop-1542')
 
     await page.setViewportSize(NARROW)
@@ -385,7 +385,7 @@ test.describe('首页快捷入口（热文件注册面）', () => {
 
     await practiceFixture(page, 'admin')
     await page.goto('/admin')
-    await page.locator('.section-row').filter({ hasText: '练习题库' }).click()
+    await page.locator('.module-link').filter({ hasText: '练习题库' }).click()
     await expect(page).toHaveURL(/\/admin\/practice\/problems$/)
     await expect(page.getByRole('heading', { name: '练习题库' })).toBeVisible()
   })

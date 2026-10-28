@@ -1,8 +1,8 @@
 // 练习域展示逻辑：六态判定、额度与权限错误映射、AI 未完成判定
 import { describe, expect, it } from 'vitest'
 import {
-  aiIncomplete, aiStatusText, difficultyMeta, formatScore, gradingModeMeta, gradingStatusMeta, missingRequirementsText,
-  isActiveStatus, isPermissionError, isQuotaError, isTerminalStatus, listOf, newClientRequestId,
+  aiIncomplete, aiStatusText, difficultyMeta, formatAmount, formatScore, formatTokenCount, gradingModeMeta, gradingStatusMeta,
+  missingRequirementsText, isActiveStatus, isPermissionError, isQuotaError, isTerminalStatus, listOf, newClientRequestId,
   practiceErrorMessage, problemStatusMeta, queuePositionText, scoreText, testSummary,
 } from '../practiceHelpers.js'
 
@@ -99,5 +99,28 @@ describe('practiceHelpers AI 未完成与得分展示', () => {
     const second = newClientRequestId()
     expect(first).toBeTruthy()
     expect(first).not.toBe(second)
+  })
+})
+
+describe('practiceHelpers 用量展示', () => {
+  it('token 量大时换成 k / M / B 单位，小数字保持原样', () => {
+    expect(formatTokenCount(0)).toBe('0')
+    expect(formatTokenCount(900)).toBe('900')
+    expect(formatTokenCount(1000)).toBe('1k')
+    expect(formatTokenCount(4200)).toBe('4.2k')
+    expect(formatTokenCount(10557)).toBe('10.6k')
+    expect(formatTokenCount(1250000)).toBe('1.25M')
+    expect(formatTokenCount(999999)).toBe('1M')
+    expect(formatTokenCount(undefined)).toBe('0')
+  })
+
+  it('金额只保留有限小数，小额不抹成 0', () => {
+    expect(formatAmount(0)).toBe('0')
+    expect(formatAmount(6.5)).toBe('6.5')
+    expect(formatAmount(0.1055700033903122)).toBe('0.11')
+    expect(formatAmount(1234.567)).toBe('1,234.57')
+    expect(formatAmount(0.0043)).toBe('0.0043')
+    expect(formatAmount(0.0001)).toBe('0.0001')
+    expect(formatAmount(null)).toBe('0')
   })
 })

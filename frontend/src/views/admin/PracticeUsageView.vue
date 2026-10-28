@@ -6,7 +6,7 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
-import { practiceErrorMessage } from '../../components/practice/practiceHelpers.js'
+import { formatAmount, formatTokenCount, practiceErrorMessage } from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
 import { useAppStore } from '../../stores/app.js'
 
@@ -29,8 +29,8 @@ const quotaExhausted = computed(() =>
   || (amountBudget.value > 0 && amountUsed.value >= amountBudget.value))
 const metrics = computed(() => [
   { label: '今日提交', value: usage.value?.submissions_today ?? 0 },
-  { label: 'AI tokens', value: `${tokensUsed.value} / ${tokensBudget.value || '不限'}` },
-  { label: 'AI 金额', value: `${amountUsed.value} / ${amountBudget.value || '不限'}` },
+  { label: 'AI tokens', value: `${formatTokenCount(tokensUsed.value)} / ${tokensBudget.value ? formatTokenCount(tokensBudget.value) : '不限'}` },
+  { label: 'AI 金额', value: `${formatAmount(amountUsed.value)} / ${amountBudget.value ? formatAmount(amountBudget.value) : '不限'}` },
   { label: '队列（排队 / 运行 / 上限）', value: `${queue.value.queued ?? 0} / ${queue.value.running ?? 0} / ${queue.value.max_concurrent ?? '—'}` },
 ])
 const daily = computed(() => usage.value?.daily || [])
@@ -132,8 +132,8 @@ onMounted(load)
                     <tr v-for="row in daily" :key="row.date">
                       <td class="mono">{{ row.date }}</td>
                       <td class="mono">{{ row.submissions ?? 0 }}</td>
-                      <td class="mono">{{ row.ai_tokens ?? 0 }}</td>
-                      <td class="mono">{{ row.ai_amount ?? 0 }}</td>
+                      <td class="mono">{{ formatTokenCount(row.ai_tokens ?? 0) }}</td>
+                      <td class="mono">{{ formatAmount(row.ai_amount ?? 0) }}</td>
                     </tr>
                   </tbody>
                 </table>
@@ -152,5 +152,6 @@ onMounted(load)
 .date-field { display: flex; align-items: center; gap: var(--space-2); }
 .usage-panel { display: flex; flex-direction: column; gap: var(--space-3); }
 .panel-title { margin: 0; font-size: var(--text-md); }
+.metric .m-value { overflow-wrap: anywhere; }
 .usage-empty { margin: 0; padding: var(--space-4); border: 1px dashed var(--border-strong); border-radius: var(--radius-md); text-align: center; color: var(--muted); font-size: var(--text-md); }
 </style>
