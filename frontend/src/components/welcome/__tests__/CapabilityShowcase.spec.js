@@ -6,26 +6,22 @@ import { capabilities } from '../../../views/welcome/welcomeContent.js'
 describe('CapabilityShowcase', () => {
   it('renders section title', () => {
     const wrapper = mount(CapabilityShowcase)
-    expect(wrapper.text()).toContain('覆盖完整 AI 学习与实验流程')
+    expect(wrapper.text()).toContain('功能围绕教学任务组织')
   })
 
-  it('renders all capability cards', () => {
+  it('renders all interface tabs', () => {
     const wrapper = mount(CapabilityShowcase)
-    const cards = wrapper.findAll('.cap-card')
-    expect(cards.length).toBe(capabilities.length)
+    expect(wrapper.findAll('[role="tab"]').length).toBe(capabilities.length)
+    for (const capability of capabilities) expect(wrapper.text()).toContain(capability.title)
   })
 
-  it('each card shows its title', () => {
+  it('updates the business visual and details when a tab is selected', async () => {
     const wrapper = mount(CapabilityShowcase)
-    for (const cap of capabilities) {
-      expect(wrapper.text()).toContain(cap.title)
-    }
-  })
-
-  it('adds hover class on mouseenter', async () => {
-    const wrapper = mount(CapabilityShowcase)
-    const card = wrapper.find('.cap-card')
-    await card.trigger('mouseenter')
-    expect(card.classes()).toContain('hovered')
+    const notebookTab = wrapper.findAll('[role="tab"]').find(tab => tab.text().includes('Notebook实验'))
+    await notebookTab.trigger('click')
+    expect(notebookTab.attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('.cap-detail h3').text()).toBe('Notebook实验')
+    expect(wrapper.find('.capability-visual').attributes('data-capability')).toBe('notebook')
+    expect(wrapper.find('img').exists()).toBe(false)
   })
 })

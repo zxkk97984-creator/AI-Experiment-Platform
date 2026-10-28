@@ -10,7 +10,7 @@ describe('LearningFlow', () => {
       global: { stubs: { 'svg': true } },
     })
 
-    expect(wrapper.text()).toContain('学习闭环')
+    expect(wrapper.text()).toContain('每一次实践，都有后续')
     expect(wrapper.text()).toContain('从选课到复盘')
   })
 

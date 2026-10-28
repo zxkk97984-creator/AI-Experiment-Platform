@@ -1,420 +1,65 @@
 <script setup>
 defineProps({
-  steps: {
-    type: Array,
-    required: true,
-  },
-  isVisible: {
-    type: Boolean,
-    default: false,
-  },
+  steps: { type: Array, required: true },
+  isVisible: { type: Boolean, default: false },
 })
-
 </script>
 
 <template>
-  <section
-    id="learning-loop"
-    class="learning-loop"
-    :class="{ 'loop--visible': isVisible }"
-    aria-labelledby="loop-title"
-  >
-    <div class="loop-bg" aria-hidden="true">
-      <div class="loop-glow loop-glow--left"></div>
-      <div class="loop-glow loop-glow--right"></div>
-      <div class="loop-grid"></div>
-    </div>
-
-    <div class="loop-inner">
-      <header class="loop-header">
-        <span class="loop-eyebrow">LEARNING CYCLE</span>
-        <h2 id="loop-title" class="loop-title">
-          学习闭环
-          <span class="loop-title-dot" aria-hidden="true"></span>
-        </h2>
-        <p class="loop-sub">
-          从选课到复盘，一次完整的 Python 学习实验旅程。
-        </p>
+  <section id="learning-loop" class="learning-loop" :class="{ 'loop--visible': isVisible }" aria-labelledby="loop-title">
+    <div class="loop-frame">
+      <header class="loop-head">
+        <div><p>LEARNING LOOP / 学习路径</p><h2 id="loop-title">每一次实践，都有后续</h2></div>
+        <span>从选课到复盘，学习记录与评价结果都保留在同一流程中。</span>
       </header>
-
       <div class="loop-track" role="list">
-        <div class="loop-rail" aria-hidden="true">
-          <div class="loop-rail-fill"></div>
-        </div>
-
-        <div
-          v-for="step in steps"
-          :key="step.n"
-          class="loop-node"
-          role="listitem"
-        >
-          <div class="node-circle">
-            <span class="node-num" aria-hidden="true">{{ step.n }}</span>
-            <svg
-              class="node-check"
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              aria-hidden="true"
-            >
-              <path
-                d="M5 13l4 4L19 7"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </div>
-          <div class="node-body">
-            <strong class="node-title">{{ step.title }}</strong>
-            <p class="node-desc">{{ step.desc }}</p>
-          </div>
+        <div class="loop-rail" aria-hidden="true"><div class="loop-rail-fill"></div></div>
+        <div v-for="step in steps" :key="step.n" class="loop-node" role="listitem">
+          <span class="node-num">{{ step.n }}</span>
+          <div class="node-body"><strong class="node-title">{{ step.title }}</strong><p class="node-desc">{{ step.desc }}</p></div>
         </div>
       </div>
+      <footer class="loop-note"><span>课程不是内容的终点</span><p>真正的学习发生在实践、反馈与再次尝试之间。</p></footer>
     </div>
   </section>
 </template>
 
 <style scoped>
-.learning-loop {
-  position: relative;
-  overflow: hidden;
-  background: var(--fg);
-  padding: 80px 0 72px;
-  isolation: isolate;
+.learning-loop { padding: 0 24px 88px; background: var(--surface); scroll-margin-top: 64px; }
+.loop-frame { position: relative; overflow: hidden; max-width: 1280px; margin: 0 auto; padding: 44px 44px 30px; border-radius: 8px; color: #f4f7f5; background: var(--welcome-deep); }
+.loop-frame::after { content: '05'; position: absolute; right: -12px; bottom: -54px; color: rgb(255 255 255 / 3%); font-family: var(--font-mono); font-size: 220px; font-weight: 700; line-height: 1; pointer-events: none; }
+.loop-head { position: relative; z-index: 1; display: flex; align-items: flex-end; justify-content: space-between; gap: 32px; }
+.loop-head p { margin: 0 0 10px; color: #b9c9c2; font-family: var(--font-mono); font-size: 9px; letter-spacing: .08em; }
+.loop-head h2 { margin: 0; font-size: 30px; font-weight: 600; letter-spacing: -.03em; }
+.loop-head > span { max-width: 390px; color: #b9c9c2; font-size: 12px; line-height: 1.8; }
+.loop-track { position: relative; z-index: 1; display: grid; grid-template-columns: repeat(5, 1fr); margin-top: 40px; }
+.loop-rail { position: absolute; top: 15px; right: 0; left: 0; height: 1px; background: rgb(255 255 255 / 14%); }
+.loop-rail-fill { width: 100%; height: 100%; background: linear-gradient(90deg, #d1a367, rgb(209 163 103 / 15%)); }
+.loop-node { position: relative; padding: 44px 22px 12px 0; }
+.loop-node::before { content: ''; position: absolute; top: 11px; left: 0; width: 9px; height: 9px; border: 2px solid var(--welcome-deep); border-radius: 50%; background: #d1a367; box-shadow: 0 0 0 1px #d1a367; }
+.node-num { position: absolute; top: 0; right: 18px; color: rgb(255 255 255 / 20%); font-family: var(--font-mono); font-size: 10px; }
+.node-title { font-size: 14px; font-weight: 600; }
+.node-desc { max-width: 165px; margin: 9px 0 0; color: #b9c9c2; font-size: 11px; line-height: 1.75; }
+.loop-note { position: relative; z-index: 1; display: flex; align-items: center; gap: 14px; margin-top: 28px; padding-top: 20px; border-top: 1px solid rgb(255 255 255 / 10%); font-size: 10px; }
+.loop-note span { color: #d1a367; }
+.loop-note p { margin: 0; color: #b9c9c2; }
+@media (max-width: 900px) {
+  .loop-track { grid-template-columns: repeat(3, 1fr); gap: 24px 0; }
+  .loop-rail { display: none; }
+  .loop-node { padding-top: 34px; border-top: 1px solid rgb(255 255 255 / 14%); }
+  .loop-node::before { top: -5px; }
+  .node-num { top: 10px; }
 }
-
-.loop-bg {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
-}
-
-.loop-glow {
-  position: absolute;
-  width: 500px;
-  height: 500px;
-  border-radius: 50%;
-  filter: blur(80px);
-  opacity: 0.18;
-  animation: loopGlowDrift 16s ease-in-out infinite alternate;
-}
-.loop-glow--left {
-  top: -40%;
-  left: -10%;
-  background: radial-gradient(circle, oklch(0.52 0.095 158 / 0.5), transparent 70%);
-}
-.loop-glow--right {
-  bottom: -30%;
-  right: -8%;
-  background: radial-gradient(circle, oklch(0.52 0.09 235 / 0.4), transparent 70%);
-  animation-delay: -8s;
-}
-
-@keyframes loopGlowDrift {
-  0% { transform: translate(0, 0); }
-  100% { transform: translate(24px, -18px); }
-}
-
-.loop-grid {
-  position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(oklch(0.99 0.001 95 / 0.03) 1px, transparent 1px),
-    linear-gradient(90deg, oklch(0.99 0.001 95 / 0.03) 1px, transparent 1px);
-  background-size: 48px 48px;
-  mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, black 30%, transparent 70%);
-}
-
-.loop-inner {
-  position: relative;
-  z-index: 1;
-  max-width: 1120px;
-  margin: 0 auto;
-  padding: 0 40px;
-}
-
-.loop-header {
-  text-align: center;
-  margin-bottom: 52px;
-}
-
-.loop-eyebrow {
-  display: inline-block;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.16em;
-  color: oklch(0.99 0.001 95 / 0.45);
-  margin-bottom: 12px;
-}
-
-.loop-title {
-  margin: 0;
-  font-family: "Segoe UI Variable Display", "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-size: clamp(24px, 3.2vw, 34px);
-  font-weight: 750;
-  letter-spacing: -0.025em;
-  color: var(--surface);
-}
-
-.loop-title-dot {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--success);
-  margin-left: 6px;
-  vertical-align: middle;
-  animation: dotPulse 2s ease-in-out infinite;
-}
-
-@keyframes dotPulse {
-  0%, 100% { opacity: 0.5; transform: scale(0.8); }
-  50% { opacity: 1; transform: scale(1); }
-}
-
-.loop-sub {
-  margin: 10px 0 0;
-  font-size: 14px;
-  color: oklch(0.99 0.001 95 / 0.5);
-  line-height: 1.6;
-}
-
-.loop-track {
-  position: relative;
-  display: flex;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 32px 0;
-}
-
-.loop-rail {
-  position: absolute;
-  top: 80px;
-  left: 44px;
-  right: 44px;
-  height: 2px;
-  background: oklch(0.99 0.001 95 / 0.08);
-  border-radius: var(--radius-sm);
-}
-
-.loop-rail-fill {
-  width: 0;
-  height: 100%;
-  border-radius: inherit;
-  background: linear-gradient(
-    90deg,
-    var(--accent),
-    var(--info) 50%,
-    var(--success)
-  );
-  transition: width 1.2s cubic-bezier(0.22, 0.61, 0.36, 1);
-}
-
-.loop--visible .loop-rail-fill {
-  width: 100%;
-}
-
-.loop-node {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  flex: 1;
-  min-width: 0;
-  padding-top: 34px;
-  opacity: 0;
-  transform: translateY(18px);
-  transition: opacity 0.52s cubic-bezier(0.22, 0.61, 0.36, 1),
-              transform 0.52s cubic-bezier(0.22, 0.61, 0.36, 1);
-}
-
-.loop-node:nth-child(2) { transition-delay: 120ms; }
-.loop-node:nth-child(3) { transition-delay: 240ms; }
-.loop-node:nth-child(4) { transition-delay: 360ms; }
-.loop-node:nth-child(5) { transition-delay: 480ms; }
-.loop-node:nth-child(6) { transition-delay: 600ms; }
-
-.loop--visible .loop-node {
-  opacity: 1;
-  transform: translateY(0);
-}
-
-.node-circle {
-  position: relative;
-  width: 52px;
-  height: 52px;
-  border-radius: 50%;
-  background: oklch(0.99 0.001 95 / 0.06);
-  border: 2px solid oklch(0.99 0.001 95 / 0.12);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 18px;
-  transition: background 0.5s ease,
-              border-color 0.5s ease,
-              box-shadow 0.5s ease;
-}
-
-.loop--visible .node-circle {
-  background: oklch(0.99 0.001 95 / 0.1);
-  border-color: oklch(0.52 0.095 158 / 0.55);
-  box-shadow: 0 0 24px oklch(0.52 0.095 158 / 0.15);
-}
-
-.node-num,
-.node-check {
-  position: absolute;
-  transition: opacity 0.3s ease, transform 0.35s ease;
-}
-
-.node-num {
-  font-family: "Cascadia Code", "Fira Code", "JetBrains Mono", monospace;
-  font-size: 14px;
-  font-weight: 700;
-  color: oklch(0.99 0.001 95 / 0.5);
-}
-
-.loop--visible .node-num {
-  opacity: 0;
-  transform: scale(0.6);
-}
-
-.node-check {
-  opacity: 0;
-  transform: scale(0.6);
-  color: var(--success);
-  transition-delay: 0.5s;
-}
-
-.loop--visible .node-check {
-  opacity: 1;
-  transform: scale(1);
-}
-
-.node-body {
-  padding: 0 4px;
-}
-
-.node-title {
-  display: block;
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--surface);
-  letter-spacing: -0.005em;
-  margin-bottom: 6px;
-}
-
-.node-desc {
-  margin: 0;
-  font-size: 12px;
-  color: oklch(0.99 0.001 95 / 0.45);
-  line-height: 1.55;
-  max-width: 180px;
-  margin-left: auto;
-  margin-right: auto;
-}
-
-@media (max-width: 860px) {
-  .learning-loop {
-    padding: 56px 0 48px;
-  }
-
-  .loop-inner {
-    padding: 0 24px;
-  }
-
-  .loop-track {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0;
-    padding: 12px 0;
-  }
-
-  .loop-node {
-    flex-direction: row;
-    text-align: left;
-    padding: 20px 0 20px 52px;
-    align-items: center;
-    transition-delay: 0ms;
-  }
-
-  .node-circle {
-    position: absolute;
-    left: 0;
-    top: 50%;
-    width: 40px;
-    height: 40px;
-    margin-bottom: 0;
-  }
-
-  .node-body {
-    margin-left: 0;
-  }
-
-  .node-desc {
-    max-width: none;
-    margin-left: 0;
-    margin-right: 0;
-  }
-
-  .loop-rail {
-    top: 0;
-    bottom: 0;
-    left: 19px;
-    right: auto;
-    width: 2px;
-    height: auto;
-  }
-
-  .loop-rail-fill {
-    width: 100%;
-    height: 0;
-    transition: height 1.2s cubic-bezier(0.22, 0.61, 0.36, 1);
-  }
-
-  .loop--visible .loop-rail-fill {
-    width: 100%;
-    height: 100%;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .loop-node {
-    opacity: 1;
-    transform: none;
-    transition: none;
-  }
-
-  .node-circle {
-    transition: none;
-  }
-
-  .loop--visible .node-num {
-    opacity: 1;
-    transform: none;
-  }
-
-  .node-check {
-    display: none;
-  }
-
-  .loop-glow {
-    animation: none;
-    opacity: 0.06;
-  }
-
-  .loop-rail-fill {
-    transition: none;
-  }
-
-  .loop--visible .loop-rail-fill {
-    width: 100%;
-  }
+@media (max-width: 600px) {
+  .learning-loop { padding: 0 16px 56px; }
+  .loop-frame { padding: 30px 22px 24px; }
+  .loop-head { align-items: flex-start; flex-direction: column; gap: 14px; }
+  .loop-head h2 { font-size: 25px; }
+  .loop-track { grid-template-columns: 1fr; gap: 0; margin-top: 28px; }
+  .loop-node { display: grid; grid-template-columns: 32px 1fr; gap: 10px; padding: 18px 0; border-top: 0; border-left: 1px solid rgb(255 255 255 / 14%); }
+  .loop-node::before { top: 24px; left: -5px; }
+  .node-num { position: static; padding-left: 14px; color: #d1a367; }
+  .node-desc { max-width: none; }
+  .loop-note { align-items: flex-start; flex-direction: column; gap: 5px; }
 }
 </style>

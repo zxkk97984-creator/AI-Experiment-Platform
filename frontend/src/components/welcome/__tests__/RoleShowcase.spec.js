@@ -6,26 +6,28 @@ import { roles } from '../../../views/welcome/welcomeContent.js'
 describe('RoleShowcase', () => {
   it('renders section title', () => {
     const wrapper = mount(RoleShowcase)
-    expect(wrapper.text()).toContain('为每一位参与者设计')
+    expect(wrapper.text()).toContain('同一平台，各自专注')
   })
 
-  it('renders all supported role cards', () => {
+  it('renders all supported role tabs', () => {
     const wrapper = mount(RoleShowcase)
-    const cards = wrapper.findAll('.role-card')
-    expect(cards.length).toBe(roles.length)
+    expect(wrapper.findAll('.role-tabs [role="tab"]').length).toBe(roles.length)
+    for (const role of roles) expect(wrapper.text()).toContain(role.title)
   })
 
-  it('each role card shows its title', () => {
+  it('changes workspace content when a role is selected', async () => {
     const wrapper = mount(RoleShowcase)
-    for (const role of roles) {
-      expect(wrapper.text()).toContain(role.title)
-    }
+    const teacherTab = wrapper.findAll('.role-tabs [role="tab"]').find(tab => tab.text().includes('教师'))
+    await teacherTab.trigger('click')
+    expect(teacherTab.attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('.role-intro h3').text()).toBe('教师工作空间')
+    expect(wrapper.find('.role-desc').text()).toBe(roles[1].desc)
+    for (const task of roles[1].tasks) expect(wrapper.text()).toContain(task)
   })
 
-  it('activates card on hover', async () => {
+  it('emits login from the final action', async () => {
     const wrapper = mount(RoleShowcase)
-    const card = wrapper.find('.role-card')
-    await card.trigger('mouseenter')
-    expect(card.classes()).toContain('hovered')
+    await wrapper.find('.cta-btn').trigger('click')
+    expect(wrapper.emitted('login')).toBeTruthy()
   })
 })

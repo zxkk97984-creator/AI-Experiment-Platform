@@ -1,46 +1,43 @@
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
+import AppIcon from '../ui/AppIcon.vue'
+import CapabilityVisual from './CapabilityVisual.vue'
 import { capabilities } from '../../views/welcome/welcomeContent.js'
 
-const hoveredId = ref(null)
+const activeId = ref(capabilities[0].id)
+const activeCapability = computed(() => capabilities.find(item => item.id === activeId.value) || capabilities[0])
 </script>
 
 <template>
-  <section id="capabilities" class="cap" aria-label="平台能力展示">
+  <section id="capabilities" class="cap" aria-labelledby="cap-title">
     <div class="cap-inner">
-      <header class="cap-header">
-        <p class="cap-eyebrow">平台能力</p>
-        <h2 class="cap-title">覆盖完整 AI 学习与实验流程</h2>
-        <p class="cap-sub">从课程到编码，从提交到 AI 评分，八大核心能力在一个平台内无缝衔接。</p>
+      <header class="section-head">
+        <div><p>PLATFORM CAPABILITIES / 平台能力</p><h2 id="cap-title">功能围绕教学任务组织</h2></div>
+        <span>不是彼此割裂的工具集合。每一项能力，都在学习路径中有明确的位置。</span>
       </header>
 
-      <div class="cap-grid">
-        <div
-          v-for="(item, idx) in capabilities"
-          :key="item.id"
-          class="cap-card"
-          :class="{
-            hovered: hoveredId === item.id,
-            'cap-card--courses': item.id === 'courses',
-            'cap-card--coding': item.id === 'coding',
-            'cap-card--notebook': item.id === 'notebook',
-            'cap-card--assignments': item.id === 'assignments',
-            'cap-card--exams': item.id === 'exams',
-            'cap-card--judging': item.id === 'judging',
-            'cap-card--aiGrading': item.id === 'aiGrading',
-            'cap-card--templates': item.id === 'templates',
-          }"
-          @mouseenter="hoveredId = item.id"
-          @mouseleave="hoveredId = null"
-        >
-          <span class="cap-card-index">{{ String(idx + 1).padStart(2, "0") }} · {{ item.label }}</span>
-          <div class="cap-card-icon" aria-hidden="true">
-            <span class="cap-card-emoji">{{ item.icon === 'courses' ? '📚' : item.icon === 'coding' ? '💻' : item.icon === 'notebook' ? '📓' : item.icon === 'assignments' ? '📋' : item.icon === 'exams' ? '📝' : item.icon === 'judging' ? '⚡' : item.icon === 'aiGrading' ? '🤖' : '🧩' }}</span>
-          </div>
-          <h3 class="cap-card-title">{{ item.title }}</h3>
-          <p class="cap-card-summary">{{ item.summary }}</p>
-          <div class="cap-card-tags">
-            <span v-for="tag in item.tags" :key="tag" class="cap-card-tag">{{ tag }}</span>
+      <div class="cap-workspace">
+        <div class="cap-tabs" role="tablist" aria-label="平台能力导览">
+          <button
+            v-for="(item, index) in capabilities"
+            :key="item.id"
+            role="tab"
+            aria-controls="capability-panel"
+            :aria-selected="activeId === item.id"
+            :class="{ active: activeId === item.id }"
+            @click="activeId = item.id"
+          >
+            <span class="cap-number">0{{ index + 1 }}</span>
+            <span class="cap-tab-copy"><strong>{{ item.title }}</strong><small>{{ item.label }}</small></span>
+            <AppIcon name="arrow-right" :size="15" />
+          </button>
+        </div>
+
+        <div id="capability-panel" class="cap-panel" role="tabpanel" aria-live="polite">
+          <CapabilityVisual :id="activeCapability.id" />
+          <div class="cap-detail">
+            <div><span>{{ activeCapability.label }}</span><h3>{{ activeCapability.title }}</h3><p>{{ activeCapability.summary }}</p></div>
+            <ul><li v-for="point in activeCapability.points" :key="point"><AppIcon name="check" :size="13" />{{ point }}</li></ul>
           </div>
         </div>
       </div>
@@ -49,360 +46,52 @@ const hoveredId = ref(null)
 </template>
 
 <style scoped>
-.cap {
-  padding: 80px 56px;
-  background: var(--surface);
+.cap { padding: 80px 24px 88px; background: var(--surface); scroll-margin-top: 64px; }
+.cap-inner { max-width: 1280px; margin: 0 auto; }
+.section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 40px; margin-bottom: 38px; }
+.section-head p { margin: 0 0 10px; color: var(--accent); font-family: var(--font-mono); font-size: 9px; letter-spacing: .08em; }
+.section-head h2 { margin: 0; font-size: 30px; font-weight: 650; letter-spacing: -.035em; }
+.section-head > span { max-width: 400px; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.cap-workspace { display: grid; grid-template-columns: 310px minmax(0, 1fr); gap: 42px; align-items: start; }
+.cap-tabs { border-top: 1px solid var(--border-strong); }
+.cap-tabs button { display: grid; grid-template-columns: 28px minmax(0, 1fr) 18px; align-items: center; gap: 10px; width: 100%; min-height: 82px; padding: 14px 12px; border: 0; border-bottom: 1px solid var(--border); color: var(--fg); background: transparent; text-align: left; cursor: pointer; transition: background .18s ease, padding .18s ease; }
+.cap-tabs button:hover { background: var(--bg); }
+.cap-tabs button.active { padding-left: 18px; color: var(--accent); background: var(--accent-faint); box-shadow: inset 2px 0 var(--accent); }
+.cap-number { color: var(--faint); font-family: var(--font-mono); font-size: 9px; }
+.cap-tabs button.active .cap-number { color: var(--welcome-amber); }
+.cap-tab-copy strong, .cap-tab-copy small { display: block; }
+.cap-tab-copy strong { font-size: 14px; font-weight: 600; }
+.cap-tab-copy small { margin-top: 5px; color: var(--muted); font-size: 10px; }
+.cap-tabs button > :deep(.app-icon) { color: var(--faint); opacity: 0; transform: translateX(-4px); transition: opacity .18s ease, transform .18s ease; }
+.cap-tabs button.active > :deep(.app-icon) { color: var(--accent); opacity: 1; transform: translateX(0); }
+.cap-panel { min-width: 0; }
+.cap-detail { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; margin-top: 24px; }
+.cap-detail > div > span { color: var(--accent); font-size: 10px; }
+.cap-detail h3 { margin: 7px 0 8px; font-size: 18px; font-weight: 600; }
+.cap-detail p { max-width: 520px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.8; }
+.cap-detail ul { margin: 0; padding: 0; list-style: none; }
+.cap-detail li { display: flex; align-items: flex-start; gap: 7px; padding: 6px 0; color: var(--muted); font-size: 10px; line-height: 1.5; }
+.cap-detail li :deep(.app-icon) { flex-shrink: 0; margin-top: 1px; color: var(--accent); }
+@media (max-width: 960px) {
+  .cap-workspace { grid-template-columns: 240px minmax(0, 1fr); gap: 26px; }
+  .cap-detail { grid-template-columns: 1fr; gap: 14px; }
 }
-
-.cap-inner {
-  max-width: 1180px;
-  margin: 0 auto;
+@media (max-width: 760px) {
+  .cap { padding: 56px 20px 64px; }
+  .section-head { align-items: flex-start; flex-direction: column; gap: 14px; margin-bottom: 28px; }
+  .section-head h2 { font-size: 26px; }
+  .cap-workspace { grid-template-columns: 1fr; gap: 24px; }
+  .cap-tabs { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)); overflow-x: auto; border: 1px solid var(--border); border-radius: 5px; }
+  .cap-tabs button { grid-template-columns: 1fr; gap: 4px; min-height: 74px; padding: 10px 12px; border-bottom: 0; border-left: 1px solid var(--border); }
+  .cap-tabs button:first-child { border-left: 0; }
+  .cap-tabs button > :deep(.app-icon), .cap-tab-copy small { display: none; }
+  .cap-tabs button.active { padding-left: 12px; box-shadow: inset 0 -2px var(--accent); }
 }
-
-.cap-header {
-  text-align: center;
-  margin-bottom: 48px;
+@media (max-width: 520px) {
+  .cap { padding: 48px 16px 56px; }
+  .section-head h2 { font-size: 24px; }
+  .cap-tabs { grid-template-columns: repeat(4, minmax(112px, 1fr)); }
+  .cap-detail { margin-top: 20px; }
 }
-
-.cap-eyebrow {
-  font-size: 11px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.18em;
-  color: var(--info);
-  margin: 0 0 12px;
-}
-
-.cap-title {
-  font-size: 32px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--fg);
-  margin: 0 0 12px;
-}
-
-.cap-sub {
-  font-size: 16px;
-  color: var(--muted);
-  max-width: 560px;
-  margin: 0 auto;
-  line-height: 1.5;
-}
-
-.cap-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 16px;
-}
-
-.cap-card {
-  --accent: var(--accent);
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  min-height: 180px;
-  padding: 20px;
-  overflow: hidden;
-  border: 1px solid oklch(0.2 0.01 150 / 0.13);
-  border-radius: var(--radius-lg);
-  color: var(--fg);
-  background: oklch(0.99 0.001 95 / 0.88);
-  box-shadow: var(--shadow-sm);
-  cursor: default;
-  transform: translateY(0);
-  transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1), border-color 260ms ease, box-shadow 260ms ease, background 260ms ease;
-}
-
-.cap-card--courses   { --accent: var(--accent); }
-.cap-card--coding    { --accent: var(--info); }
-.cap-card--notebook  { --accent: var(--success); }
-.cap-card--assignments { --accent: var(--warning); }
-.cap-card--exams     { --accent: var(--danger); }
-.cap-card--judging   { --accent: var(--warning); }
-.cap-card--aiGrading { --accent: var(--info); }
-.cap-card--templates { --accent: var(--accent); }
-
-.cap-card::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  z-index: 0;
-  background: linear-gradient(115deg, transparent 24%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 68%);
-  transform: translateX(-70%);
-  transition: opacity 220ms ease;
-}
-
-.cap-card::after {
-  content: "";
-  position: absolute;
-  left: 18px;
-  right: 18px;
-  bottom: 0;
-  height: 2px;
-  border-radius: var(--radius-full);
-  z-index: 0;
-  opacity: 0;
-  background: var(--accent);
-  box-shadow: 0 0 16px color-mix(in srgb, var(--accent) 54%, transparent);
-  transform: scaleX(0.3);
-  transition: opacity 240ms ease, transform 320ms ease;
-}
-
-.cap-card:hover,
-.cap-card.hovered {
-  transform: translateY(-8px);
-  border-color: color-mix(in srgb, var(--accent) 35%, white);
-  background: var(--surface);
-  box-shadow: 0 20px 38px oklch(0.2 0.01 150 / 0.13);
-}
-
-.cap-card:hover::before,
-.cap-card.hovered::before {
-  opacity: 1;
-  animation: cardSheen 0.9s ease forwards;
-}
-
-.cap-card:hover::after,
-.cap-card.hovered::after {
-  opacity: 1;
-  transform: scaleX(1);
-}
-
-@keyframes cardSheen {
-  from { transform: translateX(-70%); }
-  to { transform: translateX(70%); }
-}
-
-.cap-card-index {
-  position: relative;
-  z-index: 1;
-  font-size: 9px;
-  font-weight: 750;
-  letter-spacing: 0.1em;
-  color: var(--faint);
-  margin-bottom: 14px;
-  text-transform: uppercase;
-}
-
-.cap-card-icon {
-  position: relative;
-  z-index: 1;
-  font-size: 26px;
-  margin-bottom: 10px;
-}
-
-.cap-card-title {
-  position: relative;
-  z-index: 1;
-  font-size: 15px;
-  font-weight: 650;
-  color: var(--fg);
-  margin: 0 0 6px;
-  letter-spacing: -0.01em;
-}
-
-.cap-card-summary {
-  position: relative;
-  z-index: 1;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--muted);
-  margin: 0 0 12px;
-}
-
-.cap-card-tags {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px;
-}
-
-.cap-card-tag {
-  font-size: 10px;
-  padding: 3px 9px;
-  border-radius: var(--radius-lg);
-  background: var(--surface-subtle);
-  color: var(--muted);
-  font-weight: 500;
-}
-
-.cap-card-visual {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  margin-top: auto;
-  padding-top: 14px;
-  min-height: 32px;
-  opacity: 0.4;
-  transition: opacity 0.28s ease 0.1s;
-}
-
-.cap-card:hover .cap-card-visual,
-.cap-card.hovered .cap-card-visual {
-  opacity: 1;
-}
-
-.vis-dot {
-  width: 4px; height: 4px;
-  border-radius: 50%;
-  background: var(--accent);
-  opacity: 0.5;
-}
-.cap-card:hover .vis-dot,
-.cap-card.hovered .vis-dot {
-  animation: visDotBounce 0.65s ease-in-out infinite alternate;
-}
-@keyframes visDotBounce {
-  0% { transform: translateY(0); opacity: 0.3; }
-  100% { transform: translateY(-6px); opacity: 1; }
-}
-
-.vis-bar {
-  width: 22px;
-  height: calc(var(--h) * 1px);
-  border-radius: var(--radius-sm);
-  background: oklch(0.2 0.01 150 / 0.1);
-  display: flex;
-  align-items: flex-end;
-  overflow: hidden;
-}
-.vis-bar i {
-  display: block;
-  width: 100%;
-  height: 0;
-  border-radius: inherit;
-  background: var(--accent);
-  transition: height 0.4s ease;
-}
-.cap-card:hover .vis-bar i,
-.cap-card.hovered .vis-bar i {
-  height: 100%;
-  transition: height 0.45s ease calc(var(--h) * 0.02s);
-}
-
-.vis-wave {
-  width: 16px; height: 2px;
-  border-radius: var(--radius-sm);
-  background: var(--accent);
-  opacity: 0.4;
-}
-.cap-card:hover .vis-wave,
-.cap-card.hovered .vis-wave {
-  animation: visWaveDrift 0.7s ease-in-out infinite alternate;
-}
-@keyframes visWaveDrift {
-  0% { transform: translateX(-3px); opacity: 0.25; }
-  100% { transform: translateX(3px); opacity: 0.8; }
-}
-
-.vis-arrow {
-  font-size: 14px;
-  color: var(--accent);
-  opacity: 0.4;
-}
-.cap-card:hover .vis-arrow,
-.cap-card.hovered .vis-arrow {
-  animation: visArrowSlide 0.55s ease-in-out infinite alternate;
-}
-@keyframes visArrowSlide {
-  0% { transform: translateX(-3px); opacity: 0.2; }
-  100% { transform: translateX(4px); opacity: 0.9; }
-}
-
-.vis-ring {
-  width: 7px; height: 7px;
-  border-radius: 50%;
-  border: 1.5px solid var(--accent);
-  opacity: 0.4;
-}
-.cap-card:hover .vis-ring,
-.cap-card.hovered .vis-ring {
-  animation: visRingExpand 0.65s ease-in-out infinite alternate;
-}
-@keyframes visRingExpand {
-  0% { transform: scale(0.6); opacity: 0.2; }
-  100% { transform: scale(1); opacity: 0.85; }
-}
-
-.vis-bolt {
-  font-size: 13px;
-  opacity: 0.35;
-}
-.cap-card:hover .vis-bolt,
-.cap-card.hovered .vis-bolt {
-  animation: visBoltFlash 0.45s ease-in-out infinite alternate;
-}
-@keyframes visBoltFlash {
-  0% { transform: scale(0.7); opacity: 0.2; filter: brightness(1); }
-  100% { transform: scale(1.25); opacity: 1; filter: brightness(1.6); }
-}
-
-.vis-pulse {
-  position: absolute;
-  width: 10px; height: 10px;
-  border-radius: 50%;
-  border: 2px solid var(--accent);
-  opacity: 0;
-}
-.cap-card:hover .vis-pulse,
-.cap-card.hovered .vis-pulse {
-  animation: visPulse 1.1s ease-out infinite;
-}
-@keyframes visPulse {
-  0% { width: 6px; height: 6px; opacity: 0.7; }
-  100% { width: 22px; height: 22px; opacity: 0; }
-}
-
-.vis-cell {
-  width: 5px; height: 5px;
-  border-radius: var(--radius-sm);
-  background: var(--accent);
-  opacity: 0;
-}
-.cap-card:hover .vis-cell,
-.cap-card.hovered .vis-cell {
-  animation: visGridFlicker 1s ease-in-out infinite;
-  animation-delay: calc(var(--x) * 0.1s + var(--y) * 0.15s);
-}
-@keyframes visGridFlicker {
-  0%, 100% { opacity: 0.1; }
-  50% { opacity: 0.7; }
-}
-
-@media (max-width: 1024px) {
-  .cap-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-@media (max-width: 768px) {
-  .cap {
-    padding: 48px 24px;
-  }
-  .cap-grid {
-    grid-template-columns: 1fr;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .cap-card:hover,
-  .cap-card.hovered {
-    transform: none;
-  }
-  .cap-card::before,
-  .cap-card::after {
-    display: none;
-  }
-  .cap-card-visual {
-    opacity: 0;
-  }
-  .vis-dot, .vis-bar i, .vis-wave, .vis-arrow, .vis-ring, .vis-bolt, .vis-pulse, .vis-cell {
-    animation: none !important;
-  }
-}
+@media (prefers-reduced-motion: reduce) { .cap-tabs button, .cap-tabs button > :deep(.app-icon) { transition: none; } }
 </style>
