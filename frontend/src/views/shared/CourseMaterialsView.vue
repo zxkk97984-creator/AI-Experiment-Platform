@@ -194,7 +194,12 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
           <ul class="activities"><li v-for="row in group.activities" :key="row.id"><button type="button" class="btn-outline" @click="goActivity(row)">{{ row.title }} <span v-if="row.status !== 'published'">（草稿）</span></button><button v-if="canLink" type="button" class="btn-ghost" :aria-label="`移除 ${row.title} 的关联`" @click="unlink(row)">移除关联</button></li></ul>
         </section>
         <div v-if="total > 50" class="pagination"><button type="button" class="btn-outline" :disabled="page === 1" @click="page--; load()">上一页</button><span>第 {{ page }} 页 · {{ total }} 份资料</span><button type="button" class="btn-outline" :disabled="page * 50 >= total" @click="page++; load()">下一页</button></div>
-        <section v-if="canLink" class="chapter-section"><h2>关联本班学习活动</h2><form class="link-form" @submit.prevent="addLink"><label>章节<select v-model="linkForm.chapter_id" required><option value="" disabled>选择章节</option><option v-for="chapter in chapters" :key="chapter.id" :value="chapter.id">{{ chapter.title }}</option></select></label><label>活动类型<select v-model="linkForm.target_type" @change="linkForm.target_id = ''"><option value="assignment">作业</option><option value="exam">考试</option><option value="lesson">课程实验</option><option value="module">独立实验</option></select></label><label>本班活动<select v-model="linkForm.target_id" required><option value="" disabled>{{ filteredOptions.length ? '选择已有活动' : '暂无可关联的活动' }}</option><option v-for="target in filteredOptions" :key="target.target_id" :value="target.target_id">{{ target.title }}{{ target.status === 'published' ? '' : '（草稿）' }}</option></select></label><button type="submit" class="btn-primary" :disabled="busy || !linkForm.target_id">关联活动</button></form><p class="notice">只能关联已有的本班活动；实验需先向本班发布。</p></section>
+        <section v-if="canLink" class="chapter-section">
+          <h2>关联本班学习活动</h2>
+          <p class="notice link-description">将已有的本班作业、考试或实验放到对应章节，方便学生在课程资料中找到。学生只能看到已发布且对自己开放的活动。</p>
+          <form class="link-form" @submit.prevent="addLink"><label>章节<select v-model="linkForm.chapter_id" required><option value="" disabled>选择章节</option><option v-for="chapter in chapters" :key="chapter.id" :value="chapter.id">{{ chapter.title }}</option></select></label><label>活动类型<select v-model="linkForm.target_type" @change="linkForm.target_id = ''"><option value="assignment">作业</option><option value="exam">考试</option><option value="lesson">课程实验</option><option value="module">独立实验</option></select></label><label>本班活动<select v-model="linkForm.target_id" required><option value="" disabled>{{ filteredOptions.length ? '选择已有活动' : '暂无可关联的活动' }}</option><option v-for="target in filteredOptions" :key="target.target_id" :value="target.target_id">{{ target.title }}{{ target.status === 'published' ? '' : '（草稿）' }}</option></select></label><button type="submit" class="btn-primary" :disabled="busy || !linkForm.target_id">关联活动</button></form>
+          <p class="notice">关联不会创建或发布活动；移除关联也不会删除原活动。实验需先安排到本班。</p>
+        </section>
       </template>
     </div>
     <MaterialEditor v-if="editing" :material="editorMaterial" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" @save="save" @cancel="editing = false" @abort="controller?.abort()" />
@@ -208,6 +213,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
 .page-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
 h1 { margin: 0; font-size: var(--text-xl); } h2 { margin: 0 0 var(--space-3); font-size: var(--text-lg); } h3 { margin: 0; font-size: var(--text-base); overflow-wrap: anywhere; }
 .page-heading p, .notice, .meta, .empty { color: var(--muted); font-size: var(--text-sm); }
+.link-description { margin: 0 0 var(--space-3); }
 .filters, .link-form { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: end; }
 label { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 160px; font-size: var(--text-sm); }
 input, select { min-width: 0; width: 100%; } .search { display: flex; flex: 1 1 220px; gap: var(--space-2); align-items: end; }

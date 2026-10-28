@@ -88,11 +88,11 @@ for (const width of [320, 768, 1440]) {
   })
 }
 
-test('授课教师只读共享资料并选择本班活动', async ({page}) => {
-  await scopedFixture(page,'teacher')
-  await page.goto('/teacher/materials')
-  await expect(page.getByText('共享资料由课程负责人维护；你可以管理自己授课班级的活动关联。')).toBeVisible()
-  await expect(page.getByRole('button',{name:'添加资料'})).toHaveCount(0)
+test('授课教师可维护共享资料并选择本班活动', async ({page}) => {
+  await scopedFixture(page,'teacher',true)
+  await page.goto('/teacher/courses/1/manage?tab=materials&offering_id=9')
+  await expect(page.getByText('共享资料由课程负责人维护；你可以管理自己授课班级的活动关联。')).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'添加资料'})).toBeVisible()
   await expect(page.locator('.link-form')).toContainText('本班课后练习')
   await expect(page.locator('.link-form input[type="number"]')).toHaveCount(0)
   await checkLayout(page)
@@ -101,7 +101,7 @@ test('授课教师只读共享资料并选择本班活动', async ({page}) => {
 test('资料上传展示服务配置并在提交前拦截超限文件', async ({page}) => {
   const state = await scopedFixture(page, 'teacher', true)
   state.ordinaryLimit = 1024; state.largeLimit = 2048
-  await page.goto('/teacher/materials')
+  await page.goto('/teacher/courses/1/manage?tab=materials&offering_id=9')
   await page.getByRole('button', { name: '添加资料', exact: true }).click()
   const editor = page.getByRole('dialog'), picker = editor.locator('input[type="file"]')
   await editor.getByLabel('资料标题').fill('配置边界讲义')
@@ -121,9 +121,13 @@ test('资料上传展示服务配置并在提交前拦截超限文件', async ({
   expect(state.writes).toEqual([])
 })
 
-test('课程负责人保存文件后发布，键盘关闭编辑弹窗', async ({page}) => {
+test('授课教师从旧入口上传并发布共享资料，键盘关闭编辑弹窗', async ({page}) => {
   const state = await scopedFixture(page,'teacher',true)
-  await page.goto('/teacher/materials')
+  await page.goto('/teacher/materials?course_id=1&offering_id=9')
+  await expect(page).toHaveURL('/teacher/courses/1/manage?tab=materials&offering_id=9')
+  await expect(page.locator('.course-sections .tab')).toHaveText(['课程内容','成绩管理','课程资料'])
+  await expect(page.locator('.sidebar').getByRole('button',{name:'课程资料',exact:true})).toHaveCount(0)
+  await expect(page.getByRole('button',{name:'新增章节'})).toHaveCount(0)
   await page.getByRole('button',{name:'添加资料'}).click()
   const dialog = page.getByRole('dialog',{name:'添加资料'})
   await dialog.getByLabel('资料标题').fill('新讲义')

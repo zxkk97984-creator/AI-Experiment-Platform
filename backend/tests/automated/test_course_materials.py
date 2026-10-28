@@ -21,7 +21,8 @@ PDF = minimal_pdf()
 def context(client, db_session_factory):
     users = {name: create_user(db_session_factory, name, role) for name, role in (
         ("material-owner", "teacher"), ("material-teacher", "teacher"),
-        ("material-other", "teacher"), ("material-student", "student"), ("material-outsider", "student"))}
+        ("material-other", "teacher"), ("material-student", "student"), ("material-outsider", "student"),
+        ("material-admin", "admin"))}
     tokens = {name: login(client, name)[0] for name in users}
     cid = create_course_db(db_session_factory, teacher_username="material-owner", status="published", visibility="class")
     with db_session_factory() as db:
@@ -62,14 +63,20 @@ def publish(client, context, row):
     return response.json()
 
 
-def test_content_owner_writes_and_assigned_teacher_only_reads(client, context):
+def test_owner_admin_and_assigned_teacher_write_while_others_cannot(client, context):
     row = create_file(client, context)
-    for who in ("material-teacher", "material-student", "material-other"):
+    for who in ("material-student", "material-other"):
         response = request(client, context, "patch", f"/materials/{row['id']}", who=who,
             json={"version": row["version"], "title": "越权修改"})
         assert response.status_code == 403
-    teacher = request(client, context, "get", f"/courses/{context['cid']}/materials", who="material-teacher")
-    assert teacher.status_code == 200 and teacher.json()["can_edit"] is False
+    for who in ("material-owner", "material-admin", "material-teacher"):
+        response = request(client, context, "get", f"/courses/{context['cid']}/materials", who=who)
+        assert response.status_code == 200 and response.json()["can_edit"] is True
+    for who, title in (("material-teacher", "授课教师修改"), ("material-admin", "管理员修改")):
+        response = request(client, context, "patch", f"/materials/{row['id']}", who=who,
+            json={"version": row["version"], "title": title})
+        assert response.status_code == 200, response.text
+        row = response.json()
     assert request(client, context, "get", f"/courses/{context['cid']}/materials", who="material-other").status_code == 403
     student = request(client, context, "get", f"/courses/{context['cid']}/materials", who="material-student")
     assert student.json()["items"] == []
@@ -79,6 +86,23 @@ def test_content_owner_writes_and_assigned_teacher_only_reads(client, context):
     assert len(student.json()["items"]) == 1
     assert student.json()["items"][0]["history"] == []
     assert "storage_object_id" not in student.json()["items"][0]
+
+
+def test_assigned_teacher_can_create_upload_publish_and_archive_material(client, context):
+    response = request(client, context, "post", f"/courses/{context['cid']}/materials", who="material-teacher",
+        json={"title": "授课教师讲义", "chapter_id": context["chapter"], "source": "file"})
+    assert response.status_code == 201, response.text
+    row = response.json()
+    response = request(client, context, "put", f"/materials/{row['id']}/file", who="material-teacher",
+        data={"version": row["version"]}, files={"file": ("授课教师.pdf", PDF, "application/pdf")})
+    assert response.status_code == 200, response.text
+    row = response.json()
+    response = request(client, context, "patch", f"/materials/{row['id']}", who="material-teacher",
+        json={"version": row["version"], "status": "published"})
+    assert response.status_code == 200, response.text
+    row = response.json()
+    assert request(client, context, "delete", f"/materials/{row['id']}", who="material-teacher",
+        params={"version": row["version"]}).status_code == 204
 
 
 def test_signed_download_range_and_revocation(client, context, db_session_factory):
@@ -198,8 +222,7 @@ def test_chapter_links_are_offering_scoped_and_hide_excluded_students(client, co
 
 @pytest.mark.parametrize('kind', ['assignment', 'exam'])
 def test_admin_chapter_task_links_open_existing_editor_with_material_return_context(client, context, db_session_factory, kind):
-    create_user(db_session_factory, 'material-admin', 'admin')
-    admin_token = login(client, 'material-admin')[0]
+    admin_token = context['tokens']['material-admin']
     with db_session_factory() as db:
         task_type = models.Assignment if kind == 'assignment' else models.Exam
         task = task_type(course_id=context['cid'], offering_id=context['offering'], title='章节活动', status='published')

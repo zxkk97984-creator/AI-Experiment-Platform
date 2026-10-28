@@ -143,6 +143,8 @@ describe('course material page', () => {
     api.activityOptions.mockResolvedValue({ data: [{ target_type: 'assignment', target_id: 20, title: '本班作业', status: 'published' }] })
     const wrapper = await render()
     expect(wrapper.text()).toContain('共享资料由课程负责人维护')
+    expect(wrapper.text()).toContain('方便学生在课程资料中找到')
+    expect(wrapper.text()).toContain('关联不会创建或发布活动；移除关联也不会删除原活动')
     expect(wrapper.text()).not.toContain('添加资料'); expect(wrapper.find('.link-form').text()).toContain('本班作业')
     api.link.mockResolvedValue({ data: {} })
     await wrapper.findAll('.link-form select')[0].setValue('2'); await wrapper.findAll('.link-form select')[2].setValue('20')

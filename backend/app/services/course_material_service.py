@@ -32,7 +32,8 @@ logger = logging.getLogger("course_material")
 
 
 def can_edit(db, course, user):
-    return offering_service.can_edit_course_content(db, course, user)
+    return (offering_service.can_edit_course_content(db, course, user)
+            or (user.role == "teacher" and bool(offering_service.teacher_offering_ids(db, user.id, course.id))))
 
 
 def require_course(db, course_id, user, *, write=False, lock=None):
@@ -45,7 +46,7 @@ def require_course(db, course_id, user, *, write=False, lock=None):
         course = db.get(Course, course_id)
     if not course:
         raise api_error(404, "COURSE_NOT_FOUND", "课程不存在")
-    allowed = offering_service.can_edit_course_content(db, course, user) if write else offering_service.can_read_course_content(db, course, user)
+    allowed = can_edit(db, course, user) if write else offering_service.can_read_course_content(db, course, user)
     if not allowed:
         raise api_error(403, "FORBIDDEN", "没有权限管理课程资料" if write else "没有权限查看课程资料")
     return course

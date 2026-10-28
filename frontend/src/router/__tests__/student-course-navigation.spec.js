@@ -37,12 +37,13 @@ describe('学生旧入口兼容', () => {
     expect(await legacyCourseRedirect('grades', role)({ query: { course_id: '8', offering_id: '42' } }))
       .toEqual({ path: `/${role}/courses`, query: { notice: 'invalid-course-context' } })
   })
-  it('管理员旧课程资料入口进入对应课程的资料页签', async () => {
-    const legacyRoute = router.getRoutes().find(item => item.name === 'AdminCourseMaterialsView')
+  it.each(['teacher', 'admin'])('%s 旧课程资料入口进入对应课程的资料页签', async role => {
+    const routeName = role === 'admin' ? 'AdminCourseMaterialsView' : 'TeacherCourseMaterialsView'
+    const legacyRoute = router.getRoutes().find(item => item.name === routeName)
     expect(await legacyRoute.beforeEnter({ query: { course_id: '7' } }))
-      .toEqual({ path: '/admin/courses/7/manage', query: { tab: 'materials' } })
+      .toEqual({ path: `/${role}/courses/7/manage`, query: { tab: 'materials' } })
     expect(await legacyRoute.beforeEnter({ query: { offering_id: '42' } }))
-      .toEqual({ path: '/admin/courses/7/manage', query: { tab: 'materials', offering_id: '42' } })
-    expect(await legacyRoute.beforeEnter({ query: {} })).toBe('/admin/courses')
+      .toEqual({ path: `/${role}/courses/7/manage`, query: { tab: 'materials', offering_id: '42' } })
+    expect(await legacyRoute.beforeEnter({ query: {} })).toBe(`/${role}/courses`)
   })
 })

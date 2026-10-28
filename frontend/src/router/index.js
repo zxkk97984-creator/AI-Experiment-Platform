@@ -16,7 +16,7 @@ const routes = [
 
   { path: '/student/materials', name: 'StudentCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials'), component: () => import('../views/student/CourseListView.vue'), meta: { role: 'student' } },
   { path: '/student/offerings', name: 'StudentOfferingsView', redirect: '/student/courses', meta: { role: 'student' } },
-  { path: '/teacher/materials', name: 'TeacherCourseMaterialsView', component: () => import('../views/shared/CourseMaterialsView.vue'), meta: { role: 'teacher' } },
+  { path: '/teacher/materials', name: 'TeacherCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials', 'teacher'), component: () => import('../views/teacher/CourseManageView.vue'), meta: { role: 'teacher' } },
   { path: '/teacher/offerings', name: 'TeacherOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'teacher' } },
   { path: '/teacher/offerings/:id', name: 'TeacherOfferingDetailView', component: () => import('../views/shared/OfferingDetailView.vue'), meta: { role: 'teacher' } },
   { path: '/admin/materials', name: 'AdminCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials', 'admin'), component: () => import('../views/teacher/CourseManageView.vue'), meta: { role: 'admin' } },
