@@ -34,7 +34,7 @@ async function save() {
     <section class="account-panel"><h2>临时密码策略</h2>
       <p v-if="policy && !policy.encryption_ready" class="account-notice">独立加密密钥尚未配置。请先按部署文档配置，再修改策略或执行批次。</p>
       <form class="account-form" @submit.prevent="save">
-        <p>当前策略版本 {{ policy?.version }} · 每人独立随机生成。凭据下载窗口 {{ policy?.credential_export_hours || 24 }} 小时，只有管理员再次验证密码后可下载。</p>
+        <p>当前策略版本 {{ policy?.version }} · 每人独立随机生成。凭据下载窗口 {{ policy?.credential_export_hours || 24 }} 小时，只有操作人再次验证密码后可下载。</p>
         <label>临时密码有效天数<input v-model.number="days" type="number" min="1" max="30" required /></label>
         <label>管理员当前密码<input v-model="current" type="password" autocomplete="current-password" required /></label>
         <button class="btn-primary" :disabled="busy || !policy?.encryption_ready">保存策略</button><p v-if="message" role="status">{{ message }}</p>

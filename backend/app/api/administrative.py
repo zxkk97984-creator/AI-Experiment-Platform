@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from app.dependencies import get_db, pagination, require_roles, PaginationParams
 from app.errors import api_error
 from app.models import AdministrativeClass, AdministrativeClassMembership, Major, User
+from app.roles import ACCOUNT_MANAGER_ROLES
 from app.services import administrative_service as service
 from app.services.account_service import audit
 from app.services.teaching_query_policy import lock_current_actor
@@ -42,6 +43,7 @@ class MajorUpdate(Reason):
 class ClassCreate(MajorCreate):
     major_id: int = Field(gt=0)
     entry_year: int = Field(ge=1900, le=9999)
+    reason: str | None = Field(default=None, max_length=500)
 
 
 class ClassUpdate(MajorUpdate):
@@ -61,6 +63,14 @@ def _actor(db, actor):
     actor = lock_current_actor(db, actor)
     if actor.role != 'admin':
         raise api_error(403, 'FORBIDDEN', '仅管理员可以维护行政班')
+    return actor
+
+
+def _class_creator(db, actor):
+    """Teachers may create long-lived administrative classes; edits stay admin."""
+    actor = lock_current_actor(db, actor)
+    if actor.role not in ACCOUNT_MANAGER_ROLES:
+        raise api_error(403, 'FORBIDDEN', '仅管理员或教师可以创建行政班')
     return actor
 
 
@@ -86,7 +96,8 @@ def _page(db, model, filters, page, render):
 
 @router.get('/majors')
 def list_majors(q: str | None = None, status: Literal['active', 'archived'] | None = None,
-                page: PaginationParams = Depends(pagination), db=Depends(get_db), actor: User = Admin):
+                page: PaginationParams = Depends(pagination), db=Depends(get_db),
+                actor: User = Depends(require_roles('admin', 'teacher'))):
     filters = []
     if q:
         filters.append(or_(Major.name.contains(q), Major.code.contains(q)))
@@ -128,7 +139,13 @@ def update_major(ident: int, data: MajorUpdate, db=Depends(get_db), actor: User 
 @router.get('/administrative-classes')
 def list_classes(q: str | None = None, major_id: int | None = None,
                  entry_year: int | None = None, status: Literal['active', 'archived'] | None = None,
-                 page: PaginationParams = Depends(pagination), db=Depends(get_db), actor: User = Admin):
+                 page: PaginationParams = Depends(pagination), db=Depends(get_db),
+                 actor: User = Depends(require_roles('admin', 'teacher'))):
+    """Read-only administrative class directory: the enrolment source for course rosters.
+
+    Teachers use it to pick students for their own offerings; every write and
+    per-class roster endpoint below stays administrator-only.
+    """
     filters = []
     if q:
         filters.append(or_(AdministrativeClass.code.contains(q), AdministrativeClass.name.contains(q)))
@@ -139,17 +156,19 @@ def list_classes(q: str | None = None, major_id: int | None = None,
 
 
 @router.post('/administrative-classes', status_code=201)
-def create_class(data: ClassCreate, db=Depends(get_db), actor: User = Admin):
-    actor = _actor(db, actor)
+def create_class(data: ClassCreate, db=Depends(get_db),
+                 actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
+    actor = _class_creator(db, actor)
     service.require_major(db, data.major_id, active=True)
-    row = AdministrativeClass(**data.model_dump())
+    row = AdministrativeClass(**data.model_dump(exclude={'reason'}))
     db.add(row)
     try:
         db.flush()
     except IntegrityError:
         db.rollback()
         raise api_error(409, 'ADMINISTRATIVE_CLASS_CODE_EXISTS', '行政班编码已存在')
-    audit(db, actor.id, 'administrative_class.create', 'administrative_class', row.id, changes=data.model_dump())
+    audit(db, actor.id, 'administrative_class.create', 'administrative_class', row.id,
+          reason=data.reason, changes=data.model_dump(exclude={'reason'}))
     _commit(db)
     return service.class_read(db, row)
 

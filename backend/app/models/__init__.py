@@ -1493,17 +1493,6 @@ class NotificationRead(Base):
     )
 
 
-class UserPreference(TimestampMixin, Base):
-    """用户偏好——JSON 保存，当前支持侧栏折叠等前端展示偏好。"""
-
-    __tablename__ = "user_preferences"
-
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
-    )
-    preferences: Mapped[dict] = mapped_column(JSON, default=dict)
-
-
 # ── 环境档位控制面（Phase 1：迁移 A） ─────────────────────────
 
 

@@ -15,12 +15,6 @@ const profile = reactive({ real_name: '', department: '', nickname: '' })
 const saving = ref(false)
 const password = reactive({ current_password: '', password: '', password_confirm: '' })
 const passwordSaving = ref(false)
-const prefsSaving = ref(false)
-const localPrefs = reactive({
-  sidebar_collapsed: localStorage.getItem('dai.sidebarCollapsed') === '1',
-  preferred_page_size: 10,
-})
-
 
 function loadProfile() {
   profile.nickname = auth.user?.nickname || ''
@@ -42,43 +36,6 @@ async function saveProfile() {
     app.showToast(error.response?.data?.detail?.message || '保存失败', 'error')
   } finally {
     saving.value = false
-  }
-}
-
-function applySidebarPreference() {
-  localStorage.setItem('dai.sidebarCollapsed', localPrefs.sidebar_collapsed ? '1' : '0')
-  app.sidebarCollapsed = localPrefs.sidebar_collapsed
-}
-
-function toggleSidebarCollapsed() {
-  localPrefs.sidebar_collapsed = !localPrefs.sidebar_collapsed
-  applySidebarPreference()
-  savePreferences()
-}
-
-async function loadPreferences() {
-  try {
-    const { data } = await usersAPI.getMyPreferences()
-    const prefs = data?.preferences || {}
-    if (typeof prefs.sidebar_collapsed === 'boolean') localPrefs.sidebar_collapsed = prefs.sidebar_collapsed
-    if (Number.isInteger(prefs.preferred_page_size)) localPrefs.preferred_page_size = prefs.preferred_page_size
-    applySidebarPreference()
-  } catch {
-    // 后端不可用时保留本地偏好
-  }
-}
-
-async function savePreferences() {
-  prefsSaving.value = true
-  try {
-    await usersAPI.updateMyPreferences({
-      sidebar_collapsed: localPrefs.sidebar_collapsed,
-      preferred_page_size: Number(localPrefs.preferred_page_size) || 10,
-    })
-  } catch {
-    app.showToast('偏好保存失败，仅保留在当前浏览器', 'error')
-  } finally {
-    prefsSaving.value = false
   }
 }
 
@@ -112,7 +69,6 @@ async function savePassword() {
 
 onMounted(() => {
   loadProfile()
-  loadPreferences()
 })
 </script>
 
@@ -123,7 +79,7 @@ onMounted(() => {
         <div class="ph-title">
           <p class="eyebrow">系统 / 设置</p>
           <h1>设置</h1>
-          <p class="lead">维护个人资料、密码与界面偏好。</p>
+          <p class="lead">维护个人资料与密码。</p>
         </div>
       </section>
 
@@ -153,18 +109,6 @@ onMounted(() => {
         </div>
       </section>
 
-      <section class="panel">
-        <div class="panel-head"><div class="ph-label"><p class="eyebrow">Preferences</p><h3>界面偏好</h3></div></div>
-        <div class="panel-body preference-row">
-          <span>
-            <strong>默认收起侧边栏</strong>
-            <small>重新进入平台时保留当前侧边栏展开状态。</small>
-          </span>
-          <button type="button" class="btn" :class="localPrefs.sidebar_collapsed ? 'btn-primary' : 'btn-ghost'" :disabled="prefsSaving" @click="toggleSidebarCollapsed">
-            {{ localPrefs.sidebar_collapsed ? '已开启' : '已关闭' }}
-          </button>
-        </div>
-      </section>
     </section>
   </AppLayout>
 </template>
@@ -173,11 +117,8 @@ onMounted(() => {
 .settings-page { display: flex; flex-direction: column; gap: var(--space-5); }
 .settings-form { display: flex; flex-direction: column; gap: 14px; max-width: 560px; }
 .field { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: var(--text-sm); }
-.preference-row { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
-.preference-row span { display: flex; flex-direction: column; gap: 4px; }
-.preference-row small { color: var(--muted); }
 
 .settings-page { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-5); align-items: start; }
-.settings-page > .page-head, .settings-page > .panel:last-child { grid-column: 1 / -1; }
+.settings-page > .page-head { grid-column: 1 / -1; }
 .settings-form { max-width: none; }
 </style>

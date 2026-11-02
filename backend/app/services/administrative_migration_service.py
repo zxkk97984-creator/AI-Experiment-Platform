@@ -50,7 +50,7 @@ def inspect_selection(db, selection):
     targets = {c.id: c for c in db.scalars(select(AdministrativeClass).where(
         AdministrativeClass.id.in_(set(all_maps.values()))).with_for_update().execution_options(populate_existing=True))}
     if any(ident not in targets or targets[ident].status != 'active' for ident in requested.values()):
-        raise api_error(409, 'ADMINISTRATIVE_CLASS_UNAVAILABLE', '请先创建有效目标行政班，不能自动推断专业或入学年级')
+        raise api_error(409, 'ADMINISTRATIVE_CLASS_UNAVAILABLE', '请先创建有效目标行政班，不能自动推断专业或入学年份')
     if any(ident in existing and existing[ident].administrative_class_id != target for ident, target in requested.items()):
         raise api_error(409, 'LEGACY_MAPPING_ALREADY_CONFIRMED', '旧班级已有确认映射，不可覆盖；学生当前归属请通过行政转班处理')
     memberships = list(db.scalars(select(TeachingClassStudent).where(

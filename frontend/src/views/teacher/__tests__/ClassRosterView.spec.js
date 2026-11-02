@@ -3,7 +3,11 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 const toast = vi.hoisted(() => vi.fn())
 const api = vi.hoisted(() => ({ list: vi.fn(), students: vi.fn() }))
+const users = vi.hoisted(() => ({ create: vi.fn(), resetPassword: vi.fn() }))
+const admin = vi.hoisted(() => ({ listClasses: vi.fn(), listMajors: vi.fn(), createClass: vi.fn() }))
 vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: api }))
+vi.mock('../../../api/users.js', () => ({ usersAPI: users }))
+vi.mock('../../../api/administrative.js', () => ({ administrativeAPI: admin }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast: toast }) }))
 
 import ClassRosterView from '../ClassRosterView.vue'
@@ -16,9 +20,16 @@ const students = [
   { id: 1, real_name: '甲同学', student_no: '20240001', status: 'active' },
   { id: 2, real_name: '乙同学', student_no: '20240002', status: 'active' },
 ]
+const RouterLinkStub = { props: ['to'], template: '<a :href="to"><slot /></a>' }
 
 function mountPage() {
-  return mount(ClassRosterView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, AppIcon: true } } })
+  return mount(ClassRosterView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, AppIcon: true, CredentialExportPanel: { template: '<div class="credential-panel-stub" />' }, RouterLink: RouterLinkStub } } })
+}
+function buttonByText(wrapper, text) {
+  return wrapper.findAll('button').find(node => node.text() === text)
+}
+function labelWith(wrapper, text) {
+  return wrapper.findAll('label').find(label => label.text().includes(text) && label.find('select').exists())
 }
 
 describe('教师课程教学班名单', () => {
@@ -26,6 +37,11 @@ describe('教师课程教学班名单', () => {
     vi.clearAllMocks()
     api.list.mockResolvedValue({ data: { items: offerings } })
     api.students.mockImplementation(id => Promise.resolve({ data: { items: Number(id) === 11 ? students : [students[0]] } }))
+    users.create.mockResolvedValue({ data: { id: 99, real_name: '丙同学', student_no: '20240003' } })
+    users.resetPassword.mockResolvedValue({ data: { id: 1 } })
+    admin.listClasses.mockResolvedValue({ data: { items: [{ id: 5, code: 'CS-01', name: '计科1班', entry_year: 2026, major: { name: '计算机科学' }, status: 'active' }] } })
+    admin.listMajors.mockResolvedValue({ data: { items: [{ id: 1, code: 'CS', name: '计算机科学', status: 'active' }] } })
+    admin.createClass.mockResolvedValue({ data: { id: 9, code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1, major: { id: 1, name: '计算机科学' }, status: 'active', student_count: 0 } })
   })
 
   it('只读取教师自己的课程教学班与独立授课名单', async () => {
@@ -47,5 +63,89 @@ describe('教师课程教学班名单', () => {
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
     expect(wrapper.text()).toContain('乙同学')
     expect(api.students).toHaveBeenCalledTimes(1)
+  })
+
+  it('提供课程名单管理与逐行重置、凭据入口', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    expect(wrapper.get('a[href="/teacher/offerings/11"]').text()).toBe('管理课程名单')
+    expect(wrapper.findAll('tbody tr')[0].text()).toContain('重置密码')
+    expect(wrapper.findAll('tbody tr')[0].text()).toContain('下载凭据')
+  })
+
+  it('新建学生并加入本班：必选行政班，提交学号姓名院系行政班与原因后刷新并展示凭据', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    await buttonByText(wrapper, '新建学生并加入本班').trigger('click'); await flushPromises()
+    expect(admin.listClasses).toHaveBeenCalledWith({ status: 'active', page: 1, page_size: 100 })
+    const dialog = wrapper.get('.roster-dialog--create')
+    expect(dialog.text()).toContain('新建学生并加入本班')
+    await dialog.get('input[placeholder="学生登录账号，须全校唯一"]').setValue(' 20240003 ')
+    await dialog.get('input[placeholder="如：本学期补录学生"]').setValue(' 本学期补录 ')
+    const inputs = dialog.findAll('.roster-form input')
+    await inputs[1].setValue(' 丙同学 ')
+    await inputs[2].setValue(' 计算机学院 ')
+    const submit = dialog.findAll('button').find(node => node.text() === '创建并加入本班')
+    expect(submit.element.disabled).toBe(true)
+    await labelWith(dialog, '行政班').get('select').setValue('5')
+    expect(submit.element.disabled).toBe(false)
+    await dialog.get('form').trigger('submit'); await flushPromises()
+    expect(users.create).toHaveBeenCalledWith({ student_no: '20240003', real_name: '丙同学', role: 'student', administrative_class_id: 5, offering_id: 11, reason: '本学期补录', department: '计算机学院' })
+    expect(api.students).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.roster-dialog--credential').text()).toContain('学生临时凭据')
+    expect(wrapper.find('.credential-panel-stub').exists()).toBe(true)
+    expect(toast).toHaveBeenCalled()
+  })
+
+  it('内嵌新建行政班：创建后加入下拉并自动选中，最终建号带新行政班', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    await buttonByText(wrapper, '新建学生并加入本班').trigger('click'); await flushPromises()
+    await buttonByText(wrapper, '新建行政班').trigger('click'); await flushPromises()
+    expect(admin.listMajors).toHaveBeenCalledWith({ status: 'active', page: 1, page_size: 100 })
+    const classDialog = wrapper.get('.roster-dialog--class')
+    await labelWith(classDialog, '专业').get('select').setValue('1')
+    await classDialog.get('input[type="number"]').setValue('2026')
+    await classDialog.get('input[placeholder="如 24621601"]').setValue(' CS-02 ')
+    await classDialog.get('input[placeholder="如 2026级1班"]').setValue(' 计科2班 ')
+    await classDialog.get('input[placeholder="如：新生分班"]').setValue('新生分班')
+    await classDialog.get('form').trigger('submit'); await flushPromises()
+    expect(admin.createClass).toHaveBeenCalledWith({ code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1 })
+    expect(wrapper.find('.roster-dialog--class').exists()).toBe(false)
+    // 创建学生对话框保留，新班已自动选中。
+    const createDialog = wrapper.get('.roster-dialog--create')
+    const classSelect = labelWith(createDialog, '行政班').get('select')
+    expect(classSelect.findAll('option').map(option => option.text())).toContain('计算机科学 · 2026级 · 计科2班（CS-02）')
+    expect(classSelect.element.value).toBe('9')
+    await createDialog.get('input[placeholder="学生登录账号，须全校唯一"]').setValue('20240004')
+    await createDialog.findAll('.roster-form input')[1].setValue('丁同学')
+    await createDialog.get('input[placeholder="如：本学期补录学生"]').setValue('新生建号')
+    await createDialog.get('form').trigger('submit'); await flushPromises()
+    expect(users.create).toHaveBeenCalledWith({ student_no: '20240004', real_name: '丁同学', role: 'student', administrative_class_id: 9, offering_id: 11, reason: '新生建号' })
+  })
+
+  it('逐行重置密码需要当前密码与原因，只读教学班禁用入口', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    await wrapper.findAll('tbody tr')[0].findAll('button').find(node => node.text() === '重置密码').trigger('click')
+    const dialog = wrapper.get('[role="dialog"]')
+    await dialog.get('input[placeholder="如：学生忘记密码"]').setValue('学生忘记密码')
+    await dialog.get('input[type="password"]').setValue('private-teacher-password')
+    await dialog.get('form').trigger('submit'); await flushPromises()
+    expect(users.resetPassword).toHaveBeenCalledWith(1, { current_password: 'private-teacher-password', reason: '学生忘记密码' })
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(toast).toHaveBeenCalled()
+  })
+
+  it('只读或已归档教学班禁用建号与重置，但保留历史查看与凭据下载', async () => {
+    api.list.mockResolvedValue({ data: { items: [{ ...offerings[0], read_only: true }] } })
+    const wrapper = mountPage(); await flushPromises()
+    expect(wrapper.text()).toContain('当前教学班只读或未处于教学中')
+    expect(wrapper.text()).toContain('只读')
+    const createButton = buttonByText(wrapper, '新建学生并加入本班')
+    expect(createButton.element.disabled).toBe(true)
+    await createButton.trigger('click')
+    expect(admin.listClasses).not.toHaveBeenCalled()
+    expect(wrapper.find('.roster-dialog--create').exists()).toBe(false)
+    const resetButton = wrapper.findAll('tbody tr')[0].findAll('button').find(node => node.text() === '重置密码')
+    expect(resetButton.element.disabled).toBe(true)
+    const credentialButton = wrapper.findAll('tbody tr')[0].findAll('button').find(node => node.text() === '下载凭据')
+    expect(credentialButton.element.disabled).toBe(false)
   })
 })

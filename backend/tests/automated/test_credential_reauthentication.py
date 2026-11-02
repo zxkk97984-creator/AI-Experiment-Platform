@@ -35,7 +35,7 @@ def test_credential_export_rechecks_account_and_access_token_before_secret_decry
         endpoint = f"/api/v1/admin/batches/{batch_id}/credentials"
     token = headers['Authorization'].split(' ', 1)[1]
     jti = decode_token(token, test_settings.secret_key, test_settings.algorithm)['jti']
-    original_reauth, original_verify = api.verify_admin, accounts.verify_current
+    original_reauth, original_verify = api.verify_reauth, accounts.verify_current
 
     def revoke():
         if change.startswith('jti_'):
@@ -65,7 +65,7 @@ def test_credential_export_rechecks_account_and_access_token_before_secret_decry
     def never_decrypt(*args, **kwargs):
         raise AssertionError('revoked administrator must never reach credential decryption')
 
-    monkeypatch.setattr(api, 'verify_admin', reauth_after_revoke)
+    monkeypatch.setattr(api, 'verify_reauth', reauth_after_revoke)
     monkeypatch.setattr(accounts, 'verify_current', password_verification_with_logout)
     monkeypatch.setattr(credentials, 'workbook', never_decrypt)
     result = client.post(endpoint, headers=headers, json={'current_password': 'Passw0rd!'})
@@ -75,3 +75,35 @@ def test_credential_export_rechecks_account_and_access_token_before_secret_decry
     with db_session_factory() as db:
         assert db.query(AuditEvent).filter_by(action='credential.export').count() == 0
         assert db.get(CredentialDelivery, meta['id']).ciphertext is not None
+
+
+def test_teacher_can_reauth_for_own_issued_credential(client, db_session_factory, test_settings):
+    from cryptography.fernet import Fernet
+    from conftest import auth_header, create_user, login
+    test_settings.account_security_keys = Fernet.generate_key().decode()
+    teacher = create_user(db_session_factory, 'reauth-teacher', 'teacher')
+    student = create_user(db_session_factory, 'reauth-student', 'student', real_name='受控学生')
+    with db_session_factory() as db:
+        row = db.get(User, student.id)
+        row.student_no = 'RAUTH001'
+        row.must_change_password = True
+        row.temporary_password_expires_at = utc_now() + timedelta(days=7)
+        delivery, _password = credentials.prepare(db, teacher.id, test_settings,
+                                                  f'user:{row.id}', identity=row.username)
+        credentials.issue(db, delivery, row, test_settings)
+        db.commit()
+        delivery_id = delivery.id
+    headers = auth_header(login(client, teacher.username)[0])
+    wrong = client.post(f'/api/v1/admin/credential-deliveries/{delivery_id}/export',
+                        headers=headers, json={'current_password': 'IncorrectPassword!'})
+    assert wrong.status_code == 422
+    assert wrong.json()['detail']['code'] == 'CURRENT_PASSWORD_INVALID'
+    allowed = client.post(f'/api/v1/admin/credential-deliveries/{delivery_id}/export',
+                          headers=headers, json={'current_password': 'Passw0rd!'})
+    assert allowed.status_code == 200, allowed.text
+    with db_session_factory() as db:
+        from sqlalchemy import select
+        audit = db.scalar(select(AuditEvent).where(AuditEvent.action == 'credential.export'))
+        assert audit.actor_id == teacher.id
+        assert (audit.changes or {}).get('actor_role') == 'teacher'
+        assert db.get(CredentialDelivery, delivery_id).ciphertext is not None

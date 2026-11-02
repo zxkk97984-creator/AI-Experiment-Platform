@@ -122,12 +122,111 @@ def test_removing_one_term_keeps_other_term_and_administrative_identity(client, 
     assert [row['id'] for row in rows] == [next_offering['id']]
 
 
-def test_teacher_cannot_create_or_confirm_roster_preview(client, school):
-    context, _, _, _, offering = school
-    _, _, teacher, _, _, classes = context
-    header = auth_header(login(client, teacher.username)[0])
-    assert client.post(f'{BASE}/offerings/{offering["id"]}/students/preview', headers=header,
+def test_teacher_manages_only_own_offering_roster(client, db_session_factory, school):
+    context, peer, cid, tid, offering = school
+    _, student, teacher, admin_header, _, classes = context
+    owner = auth_header(login(client, teacher.username)[0])
+    outsider = create_user(db_session_factory, 'roster-outsider-teacher', 'teacher')
+    outsider_header = auth_header(login(client, outsider.username)[0])
+    own_second = client.post(BASE + '/offerings', headers=admin_header,
+                             json={'course_id': cid, 'academic_term_id': tid, 'teacher_id': teacher.id,
+                                   'code': 'PY-B', 'name': 'Python B班'})
+    assert own_second.status_code == 201, own_second.text
+    foreign = client.post(BASE + '/offerings', headers=admin_header,
+                          json={'course_id': cid, 'academic_term_id': tid, 'teacher_id': outsider.id,
+                                'code': 'PY-C', 'name': 'Python C班'})
+    assert foreign.status_code == 201, foreign.text
+    # 他人的教学班：预览、加人、移出与转班全部拒绝。
+    assert client.post(f'{BASE}/offerings/{offering["id"]}/students/preview', headers=outsider_header,
                        json={'administrative_class_ids': [classes[0]['id']]}).status_code == 403
+    assert client.post(f'{BASE}/offerings/{offering["id"]}/students', headers=outsider_header,
+                       json={'student_ids': [peer.id], 'reason': '越权加入'}).status_code == 403
+    assert client.request('DELETE', f'{BASE}/offerings/{offering["id"]}/students/{student.id}',
+                          headers=outsider_header, json={'reason': '越权移出'}).status_code == 403
+    assert client.post(f'{BASE}/offerings/{offering["id"]}/students/{student.id}/transfer',
+                       headers=outsider_header,
+                       json={'destination_offering_id': own_second.json()['id'],
+                             'reason': '越权转班'}).status_code == 403
+    # 本人教学班：教师可预览并确认名单。
+    plan = preview(client, owner, offering, classes)
+    assert plan['summary'] == {'selected': 2, 'add': 2, 'already_present': 0, 'conflicts': 0}
+    assert confirm(client, owner, offering, plan).status_code == 200
+    listed = client.get(f'{BASE}/offerings/{offering["id"]}/students', headers=owner).json()['items']
+    assert {row['id'] for row in listed} == {student.id, peer.id}
+    # 本人班间可转班；转入他人教学班仍被拒绝。
+    assert client.post(f'{BASE}/offerings/{offering["id"]}/students/{student.id}/transfer',
+                       headers=owner,
+                       json={'destination_offering_id': own_second.json()['id'],
+                             'reason': '本人班间转班'}).status_code == 200
+    assert client.post(f'{BASE}/offerings/{offering["id"]}/students/{peer.id}/transfer',
+                       headers=owner,
+                       json={'destination_offering_id': foreign.json()['id'],
+                             'reason': '转入他人班'}).status_code == 403
+    with db_session_factory() as db:
+        source_member = db.scalar(select(OfferingEnrollment).where(
+            OfferingEnrollment.offering_id == offering['id'],
+            OfferingEnrollment.student_id == student.id))
+        target_member = db.scalar(select(OfferingEnrollment).where(
+            OfferingEnrollment.offering_id == own_second.json()['id'],
+            OfferingEnrollment.student_id == student.id))
+        assert (source_member.status, source_member.active_scope_key) == ('transferred', None)
+        assert (target_member.status, target_member.active_scope_key) == (
+            'active', f'{cid}:{tid}:{student.id}')
+        projections = list(db.scalars(select(CourseEnrollment).where(
+            CourseEnrollment.course_id == cid, CourseEnrollment.student_id == student.id)))
+        assert len(projections) == 1
+        assert (projections[0].status, projections[0].origin) == ('enrolled', 'manual')
+
+
+def test_teacher_remove_reconciles_course_enrollment_projection(client, db_session_factory, school):
+    context, peer, cid, tid, offering = school
+    _, student, teacher, admin_header, _, classes = context
+    owner = auth_header(login(client, teacher.username)[0])
+    assert confirm(client, owner, offering, preview(client, owner, offering, classes)).status_code == 200
+    with db_session_factory() as db:
+        next_term = AcademicTerm(code='NEXT-TERM', name='下一学期',
+                                 start_date=date(2027, 2, 1), end_date=date(2027, 7, 1), status='active')
+        db.add(next_term); db.commit(); next_tid = next_term.id
+    other = client.post(BASE + '/offerings', headers=admin_header,
+                        json={'course_id': cid, 'academic_term_id': next_tid, 'teacher_id': teacher.id,
+                              'code': 'PY-NEXT', 'name': '新学期A班'})
+    assert other.status_code == 201, other.text
+    assert client.post(f'{BASE}/offerings/{other.json()["id"]}/students', headers=admin_header,
+                       json={'student_ids': [peer.id], 'reason': '新学期仍在读'}).status_code == 200
+    # 移出本班但同课程其它 active 教学班仍有归属：投影保持 enrolled。
+    assert client.request('DELETE', f'{BASE}/offerings/{offering["id"]}/students/{peer.id}',
+                          headers=owner, json={'reason': '教师移出本班'}).status_code == 200
+    with db_session_factory() as db:
+        assert db.scalar(select(CourseEnrollment.status).where(
+            CourseEnrollment.course_id == cid, CourseEnrollment.student_id == peer.id)) == 'enrolled'
+    # 移出唯一 active 教学班：投影转为 dropped。
+    assert client.request('DELETE', f'{BASE}/offerings/{offering["id"]}/students/{student.id}',
+                          headers=owner, json={'reason': '教师移出唯一班级'}).status_code == 200
+    with db_session_factory() as db:
+        assert db.scalar(select(CourseEnrollment.status).where(
+            CourseEnrollment.course_id == cid, CourseEnrollment.student_id == student.id)) == 'dropped'
+        assert db.scalar(select(OfferingEnrollment.status).where(
+            OfferingEnrollment.offering_id == offering['id'],
+            OfferingEnrollment.student_id == student.id)) == 'removed'
+
+
+def test_teacher_readd_student_with_historical_dropped_projection(client, db_session_factory, school):
+    context, peer, cid, tid, offering = school
+    _, student, teacher, _, _, classes = context
+    owner = auth_header(login(client, teacher.username)[0])
+    with db_session_factory() as db:
+        db.add_all([
+            CourseEnrollment(course_id=cid, student_id=student.id, status='dropped', origin='manual'),
+            CourseEnrollment(course_id=cid, student_id=peer.id, status='dropped', origin='manual'),
+        ])
+        db.commit()
+    added = client.post(f'{BASE}/offerings/{offering["id"]}/students', headers=owner,
+                        json={'student_ids': [student.id], 'reason': '教师重新加入'})
+    assert added.status_code == 200, added.text
+    assert confirm(client, owner, offering, preview(client, owner, offering, classes[1:])).status_code == 200
+    with db_session_factory() as db:
+        rows = list(db.scalars(select(CourseEnrollment).where(CourseEnrollment.course_id == cid)))
+        assert {row.student_id: row.status for row in rows} == {student.id: 'enrolled', peer.id: 'enrolled'}
 
 
 def test_new_create_does_not_accept_legacy_class_binding(client, school):

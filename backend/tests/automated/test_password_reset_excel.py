@@ -109,3 +109,31 @@ def test_template_and_non_admin_boundaries(client, db_session_factory, admin_hea
     assert upload(client, headers, [['0001']]).status_code == 403
     assert client.get(API + '/template', headers=headers).status_code == 403
     assert upload(client, admin_headers, [['0001', '姓名1', 'secret']], ('学号', '姓名', '密码')).status_code == 422
+
+
+def test_teacher_excel_reset_is_platform_wide_scoped_to_own_batches(client, db_session_factory, test_settings, students):
+    from cryptography.fernet import Fernet
+    test_settings.account_security_keys = Fernet.generate_key().decode()
+    teacher = create_user(db_session_factory, 'excel-teacher', 'teacher')
+    peer = create_user(db_session_factory, 'excel-teacher-peer', 'teacher')
+    headers = auth_header(login(client, teacher.username)[0])
+    peer_headers = auth_header(login(client, peer.username)[0])
+    # Teachers reset platform-wide student accounts, including students outside
+    # their own teaching scope.
+    preview = upload(client, headers, [['0002', '姓名2']])
+    assert preview.status_code == 200, preview.text
+    batch = preview.json()
+    assert batch['summary'] == {'selected': 1, 'eligible': 1, 'skipped': 0, 'errors': 0}
+    missing_reason = confirm(client, headers, batch, current_password='Passw0rd!')
+    assert missing_reason.status_code == 422
+    assert missing_reason.json()['detail']['code'] == 'REASON_REQUIRED'
+    wrong_password = confirm(client, headers, batch, current_password='IncorrectPassword!', reason='教师重置')
+    assert wrong_password.status_code == 422
+    assert wrong_password.json()['detail']['code'] == 'CURRENT_PASSWORD_INVALID'
+    assert confirm(client, headers, batch, current_password='Passw0rd!', reason='教师重置').status_code == 202
+    assert client.get('/api/v1/admin/batches', headers=peer_headers).json()['items'] == []
+    run_worker(db_session_factory, test_settings)
+    exported = exported_passwords(client, headers, batch['id'])
+    assert set(exported) == {'0002'}
+    with db_session_factory() as db:
+        assert db.get(AdminBatch, batch['id']).status == 'succeeded'

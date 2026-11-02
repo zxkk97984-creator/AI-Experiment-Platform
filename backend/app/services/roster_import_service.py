@@ -9,7 +9,9 @@ from app.errors import api_error
 HEADERS = {'学号': 'student_no', '姓名': 'real_name', '院系': 'department',
            '班级编码': 'class_code', '班级名称': 'class_name',
            '行政班编码': 'class_code', '行政班名称': 'class_name',
-           '专业编码': 'major_code', '入学年级': 'entry_year'}
+           '专业编码': 'major_code', '入学年份': 'entry_year',
+           # Legacy template header kept readable for files downloaded earlier.
+           '入学年级': 'entry_year'}
 MAX_ROWS = 5000
 
 
@@ -20,9 +22,9 @@ def spreadsheet(kind, rows=None):
     elif kind == 'password_reset':
         headers = ['学号', '姓名']
     if kind == 'administrative_classes':
-        headers = ['专业编码', '入学年级', '行政班编码', '行政班名称']
+        headers = ['专业编码', '入学年份', '行政班编码', '行政班名称']
     elif kind == 'administrative_students':
-        headers = ['学号', '姓名', '院系', '行政班编码']
+        headers = ['学号', '姓名', '院系', '行政班编码', '行政班名称', '专业编码', '入学年份']
     elif kind == 'administrative_class_students':
         headers = ['学号', '姓名', '院系']
     if rows is not None:
@@ -79,13 +81,22 @@ def parse_xlsx(content, filename, kind):
             while headers and not headers[-1]:
                 headers.pop()
             allowed = {'学号', '姓名'} if kind == 'password_reset' else set(HEADERS)
-            if kind.startswith('administrative_'):
-                allowed = {'专业编码', '入学年级', '行政班编码', '行政班名称'} if kind == 'administrative_classes' else {'学号', '姓名', '院系', '行政班编码'}
-            if len(headers) != len(set(headers)) or any(h not in allowed for h in headers):
+            if kind == 'administrative_classes':
+                allowed = {'专业编码', '入学年份', '入学年级', '行政班编码', '行政班名称'}
+            elif kind == 'administrative_class_students':
+                allowed = {'学号', '姓名', '院系'}
+            elif kind == 'administrative_students':
+                allowed = {'学号', '姓名', '院系', '行政班编码', '行政班名称', '专业编码',
+                           '入学年份', '入学年级'}
+            if (len(headers) != len(set(headers))
+                    or any(h not in allowed for h in headers)
+                    or ('入学年份' in headers and '入学年级' in headers)):
                 raise ValueError('请使用模板表头，不允许重复列或额外列')
             required = {'学号'} if kind == 'password_reset' else {'班级编码', '班级名称'} if kind == 'classes' else {'学号', '姓名'}
             if kind == 'administrative_classes':
-                required = {'专业编码', '入学年级', '行政班编码', '行政班名称'}
+                required = {'专业编码', '行政班编码', '行政班名称'}
+                if not ({'入学年份', '入学年级'} & set(headers)):
+                    raise ValueError('缺少必填表头')
             if not required.issubset(headers):
                 raise ValueError('缺少必填表头')
             output = []

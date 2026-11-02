@@ -214,7 +214,7 @@ onBeforeUnmount(() => { disposed = true; stopWatch?.(); invalidate() })
     </div>
 
     <PracticeNotice v-if="noClass && !forbidden" tone="info" title="尚未分配行政班">
-      请联系管理员分配专业、入学年级和行政班；全平台榜仍可正常查看。
+      请联系教师或管理员分配专业、入学年份和行政班；全平台榜仍可正常查看。
     </PracticeNotice>
     <PracticeNotice v-else-if="classScope && scopes.length > 1 && !scopeId && !forbidden" tone="info" title="请选择行政班">
       只展示你有权限查看的行政班。

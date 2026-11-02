@@ -10,6 +10,8 @@ const routes = [
   { path: '/student/history/:kind/:id', name: 'StudentHistoryDetail', component: () => import('../views/student/HistoryView.vue'), meta: { role: 'student' } },
   { path: '/admin/accounts', name: 'AdminAccounts', component: () => import('../views/admin/AccountOperationsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/batches/:id', name: 'AdminBatch', component: () => import('../views/admin/BatchDetailView.vue'), meta: { role: 'admin' } },
+  { path: '/teacher/accounts', name: 'TeacherAccounts', component: () => import('../views/admin/AccountOperationsView.vue'), meta: { role: 'teacher' } },
+  { path: '/teacher/batches/:id', name: 'TeacherBatch', component: () => import('../views/admin/BatchDetailView.vue'), meta: { role: 'teacher' } },
   { path: '/admin/account-security', name: 'AdminAccountSecurity', component: () => import('../views/admin/AccountSecurityView.vue'), meta: { role: 'admin' } },
   { path: '/welcome', name: 'Welcome', component: () => import('../views/WelcomeView.vue'), meta: { guest: true } },
   { path: '/login', name: 'Login', component: () => import('../views/LoginView.vue'), meta: { guest: true } },
@@ -152,8 +154,11 @@ router.beforeEach(async (to, from, next) => {
   if (auth.user?.must_change_password && to.path !== '/account/password') return next('/account/password')
   if (!auth.user?.must_change_password && to.path === '/account/password') return next('/account/profile')
 
-  // Role check
-  if (to.meta.role && to.meta.role !== auth.role) {
+  // Role check —— meta.roles 数组与旧的字符串 meta.role 均支持
+  const allowedRoles = to.meta.roles
+    ? (Array.isArray(to.meta.roles) ? to.meta.roles : [to.meta.roles])
+    : (to.meta.role ? [to.meta.role] : null)
+  if (allowedRoles && !allowedRoles.includes(auth.role)) {
     return next(homeForRole(auth.role))
   }
 

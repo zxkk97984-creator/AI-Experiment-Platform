@@ -5,7 +5,6 @@ import PracticeGrowthPanel from '../components/practice/PracticeGrowthPanel.vue'
 import AppLayout from '../components/layout/AppLayout.vue'
 import AppIcon from '../components/ui/AppIcon.vue'
 import PasswordForm from '../components/account/PasswordForm.vue'
-import { usersAPI } from '../api/users.js'
 import { accountAPI, errorMessage } from '../api/accountManagement.js'
 import { useAuthStore } from '../stores/auth.js'
 const auth = useAuthStore()
@@ -14,7 +13,7 @@ const isStudent = computed(() => auth.role === 'student')
 const tabs = computed(() => [
   { key: 'profile', label: '账号资料', icon: 'user' },
   ...(isStudent.value ? [{ key: 'growth', label: '成长记录', icon: 'chart' }] : []),
-  { key: 'preferences', label: '界面偏好', icon: 'settings' }, { key: 'security', label: '账号安全', icon: 'lock' },
+  { key: 'security', label: '账号安全', icon: 'lock' },
 ])
 const activeTab = computed(() => tabs.value.some(tab => tab.key === route.query.tab) ? route.query.tab : 'profile')
 watch(() => [route.query.tab, isStudent.value], () => {
@@ -28,12 +27,6 @@ const nickname = ref('')
 const error = ref('')
 const message = ref('')
 const busy = ref(false)
-const prefs = ref({ preferred_page_size: 20, sidebar_collapsed: false })
-async function savePrefs() {
-  try { await usersAPI.updateMyPreferences(prefs.value); message.value = '界面偏好已保存' }
-  catch (e) { error.value = errorMessage(e) }
-}
-onMounted(async () => { try { const { data } = await usersAPI.getMyPreferences(); prefs.value = { ...prefs.value, ...data.preferences } } catch { /* retain defaults */ } })
 onMounted(async () => { try { profile.value = (await accountAPI.profile()).data; nickname.value = profile.value.nickname || '' } catch (e) { error.value = errorMessage(e) } })
 async function save() {
   busy.value = true; error.value = ''; message.value = ''
@@ -53,10 +46,10 @@ async function save() {
     </nav>
     <div class="profile-sections"><section v-if="profile && activeTab === 'profile'" class="account-panel"><h2>账号资料</h2>
       <dl><dt>正式姓名</dt><dd>{{ profile.real_name }}</dd><dt>登录账号 / 学号</dt><dd>{{ profile.username }} / {{ profile.student_no || '—' }}</dd><dt>院系</dt><dd>{{ profile.department || '—' }}</dd></dl>
-      <dl v-if="isStudent"><dt>专业</dt><dd>{{ profile.administrative_class?.major?.name || '尚未分配' }}</dd><dt>入学年级</dt><dd>{{ profile.administrative_class ? `${profile.administrative_class.entry_year}级` : '—' }}</dd><dt>行政班</dt><dd>{{ profile.administrative_class?.name || '尚未分班，请联系管理员' }}</dd></dl>
+      <dl v-if="isStudent"><dt>专业</dt><dd>{{ profile.administrative_class?.major?.name || '尚未分配' }}</dd><dt>入学年份</dt><dd>{{ profile.administrative_class ? `${profile.administrative_class.entry_year}级` : '—' }}</dd><dt>行政班</dt><dd>{{ profile.administrative_class?.name || '尚未分班' }}</dd></dl>
       <form class="account-form" @submit.prevent="save"><label>昵称<input v-model="nickname" maxlength="80" /></label><button class="btn-primary" :disabled="busy">保存昵称</button><p v-if="message" role="status">{{ message }}</p></form>
     </section>
-    <PracticeGrowthPanel v-if="isStudent && activeTab === 'growth'" /><section v-if="activeTab === 'preferences'" class="account-panel"><h2>界面偏好</h2><form class="account-form" @submit.prevent="savePrefs"><label>默认每页条数<input v-model.number="prefs.preferred_page_size" type="number" min="10" max="100" /></label><label><span><input v-model="prefs.sidebar_collapsed" type="checkbox" /> 默认收起侧栏</span></label><button class="btn-ghost">保存偏好</button></form></section>
+    <PracticeGrowthPanel v-if="isStudent && activeTab === 'growth'" />
     <section v-if="activeTab === 'security'" class="account-panel"><h2>修改密码</h2><PasswordForm /></section>
   </div></div></AppLayout>
 </template>

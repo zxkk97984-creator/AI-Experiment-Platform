@@ -38,12 +38,12 @@ async function exportCredentials() {
 <template>
   <section class="account-panel" aria-label="临时凭据交付">
     <h2>临时凭据交付</h2>
-    <p class="account-muted">每位学生拥有独立随机临时密码。凭据签发后默认 24 小时内可由管理员下载，首次改密期限默认 7 天。</p>
+    <p class="account-muted">每位学生拥有独立随机临时密码。凭据签发后默认 24 小时内可由操作人下载，首次改密期限默认 7 天。</p>
     <p v-if="error" role="alert" class="account-error">{{ error }}</p>
     <template v-if="available.length">
       <p>{{ available.length }} 份可交付凭据 · 最早下载截止 {{ formatDateTime(available.map(item => item.export_expires_at).sort()[0]) }}</p>
       <form class="account-form" @submit.prevent="exportCredentials">
-        <label>管理员当前密码<input v-model="password" type="password" autocomplete="current-password" required /></label>
+        <label>当前密码（复核身份）<input v-model="password" type="password" autocomplete="current-password" required /></label>
         <button class="btn-primary" :disabled="busy">{{ busy ? '正在下载…' : '验证并下载凭据 Excel' }}</button>
       </form>
     </template>

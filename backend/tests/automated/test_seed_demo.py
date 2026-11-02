@@ -328,8 +328,8 @@ def test_seed_demo_reset_then_reseed_matches(db_session_factory):
     c_first = _counts(db_session_factory)
     outcomes_first = _semantic_outcomes(db_session_factory)
 
-    # 模拟 API/教师操作产生的运行态与审计数据：通知、已读、偏好、改分
-    from app.models import CodeGrade, GradeOverride, Notification, NotificationRead, User, UserPreference
+    # 模拟 API/教师操作产生的运行态与审计数据：通知、已读、改分
+    from app.models import CodeGrade, GradeOverride, Notification, NotificationRead, User
 
     with db_session_factory() as db:
         demo_user = db.scalar(select(User).where(User.username == "demo_student_elite"))
@@ -346,7 +346,6 @@ def test_seed_demo_reset_then_reseed_matches(db_session_factory):
         db.add(notification)
         db.flush()
         db.add(NotificationRead(notification_id=notification.id, user_id=demo_user.id))
-        db.add(UserPreference(user_id=demo_user.id, preferences={"sidebar_collapsed": True}))
         if code_grade is not None:
             db.add(GradeOverride(
                 code_grade_id=code_grade.id,
@@ -369,7 +368,6 @@ def test_seed_demo_reset_then_reseed_matches(db_session_factory):
     with db_session_factory() as db:
         assert db.scalar(select(func.count()).select_from(Notification)) == 0
         assert db.scalar(select(func.count()).select_from(NotificationRead)) == 0
-        assert db.scalar(select(func.count()).select_from(UserPreference)) == 0
         assert db.scalar(select(func.count()).select_from(GradeOverride)) == 0
 
     # 清空后再次播种：计数与首次一致（可复现）

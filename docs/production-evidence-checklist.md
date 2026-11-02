@@ -3,9 +3,9 @@
 本清单把仓库内可复现的代码/CI 证据与部署方必须在真实环境提供的证据分开。
 仓库测试、disposable Compose smoke 或占位 digest **不能替代**生产证据；未勾选的外部门禁保持 NO-GO。
 
-准备与发布顺序见[生产部署指南](deployment.md)，开发检查见[本地开发与测试](development.md)，运行日志见[日志与排障](observability.md)。文档更新不改变下列外部门禁的签字状态。
+准备与发布顺序见[生产部署指南](deployment.md)，开发检查见[本地开发与测试](development.md)，运行日志见[排障章节](deployment.md#日志与排障)。文档更新不改变下列外部门禁的签字状态。
 
-单校教学升级的功能、迁移和试点步骤见[教学升级操作](school-teaching-upgrade.md)。200名独立学生、30分钟混合负载的准备和运行方法见[容量验收](school-capacity.md)，本地只读smoke不计入该门禁。
+教学功能、迁移和试点步骤见[教学操作](teaching-guide.md)。200名独立学生、30分钟混合负载的准备和运行方法见[容量验收](school-capacity.md)，本地只读smoke不计入该门禁。
 
 ## 仓库内可复现证据
 
@@ -13,7 +13,9 @@
 - [x] production seed 对缺失、占位或格式错误的 `DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST` fail-closed。
 - [x] 运行镜像只安装 `backend/requirements.txt`；测试/质量工具在 `requirements-dev.txt`。
 - [x] 确定性 Judge/Exam Worker 与可选 AI Worker 使用互斥队列；AI profile 默认不启动。
-- [x] CI、前端测试、Compose 配置和 disposable smoke 结果由对应 CI job/本地命令记录。
+- CI、前端测试、Compose 配置和 disposable smoke 均有执行入口；本次是否通过必须提供待发布 commit 的实际结果，不以本条标记替代运行。
+
+仓库侧规则存在不等于当前版本没有缺陷。[业务审查清单](business-logic-audit-2026-10-28.md)中的成绩保密、在考归档、分页等问题仍未由本次文档整理修复，发布方必须评估并关闭相关业务阻断项，不能只等待外部签字就放行。
 
 ## 语义边界与验证命令
 
@@ -28,13 +30,13 @@
 
 ```bash
 cd backend
-.venv/bin/python -m pytest -q
+env -u DAI_DATABASE_URL -u DAI_REDIS_URL DAI_ENV_FILE= DAI_ENVIRONMENT=development DAI_MIGRATION_MODE=disposable DAI_AI_ENABLED=false .venv/bin/python -m pytest -q
 .venv/bin/ruff check app/
 cd ../frontend
 npm run lint
 npm test
 npm run build
-npm audit --omit=dev --audit-level=high
+npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
 ```
 
 Compose 配置检查必须使用部署方批准的真实环境文件；不要把 `.env`、Registry Secret 或生产凭据写入仓库，也不要用假 digest 代替配置：
@@ -87,7 +89,7 @@ docker compose --env-file "$PRODUCTION_ENV_FILE" \
 - 在审批证据完成前必须保持 `DAI_AI_ENABLED=false`，不要启动 Compose 的 `ai` profile。
 - 参考：[`docs/ai-data-governance.md`](ai-data-governance.md)
 
-## 2026-10-20 新增证据项
+## 教学数据与界面证据
 
 - 记录迁移 head、行政班/成员/旧教学班/授课名单/正式成绩升级前后计数及校验查询。
 - 保存管理员建档与合班选人、教师行政班榜、学生个人中心与班内榜的桌面和手机截图，注明真实账号、API、数据库和时间。
@@ -95,9 +97,10 @@ docker compose --env-file "$PRODUCTION_ENV_FILE" \
 - 保存 MySQL 约束/并发命令、结果和专用测试库名称；仓库内 SQLite 结果只作为功能回归证据。
 - 记录真实浏览器控制台无应用错误、移动端页面无横向溢出、练习排行榜前三名/本人窗口与课程成绩隔离检查。
 
-## 2026-10-26 维护复核要求
+## 每次发布的复核要求
 
 - 记录待发布 commit 的完整迁移 head，而非沿用历史评估的旧终点；新编程任务核对可信评分版本、逐例隔离确认和历史基线保留。
 - 分别检查 Judge / Kernel / Practice / Lab / Account / Environment Builder，含练习独立 AI 队列及已启用的正式 AI Worker。API ready 不替代这些检查。
 - 当前 Python 风险接受清单为空；不得复用已于 2026-10-08 移除的过期例外。最终镜像和运行依赖仍需本次审计证据。
-- 本次文档与 UI 检查不改变任何外部门禁勾选，不代替生产镜像、数据恢复、TLS、容量或审批签字。
+- 文档和 UI 检查不改变任何外部门禁勾选，不代替生产镜像、数据恢复、TLS、容量或审批签字。
+- Python 接受配置与审计规则见[依赖安全审计](deployment.md#依赖安全审计)，工具失败保持未验证。不要把旧审计结果、空接受表或单元测试当成最终镜像无漏洞的证明。

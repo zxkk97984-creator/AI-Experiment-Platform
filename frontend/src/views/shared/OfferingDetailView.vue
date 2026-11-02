@@ -73,7 +73,7 @@ async function load() {
     const id = Number(route.params.id)
     const [{ data }, options] = await Promise.all([
       offeringsAPI.get(id),
-      auth.isAdmin ? offeringsAPI.options() : Promise.resolve(null),
+      auth.isStudent ? Promise.resolve(null) : offeringsAPI.options(),
     ])
     if (!selectionGuard.isLatest(ticket)) return
     selected.value = data
@@ -125,7 +125,7 @@ function openPicker(field) {
     assigned: teacher,
     owner: teacher,
     administrative: { title: '从行政班选择学生', multiple: true, label: row => `${row.major?.name || ''} · ${row.entry_year}级 · ${row.name} · ${row.code}`, fetchPage: params => administrativeAPI.listClasses({ ...params, status: 'active' }) },
-    students: { title: '选择补充学生', label: studentLabel, multiple: true, searchPlaceholder: '搜索姓名、学号或账号', fetchPage: params => client.get('/users/students', { params }), disabledReason: row => members.value.some(member => Number(member.id) === Number(row.id) && member.status === 'active') ? '已在本班' : '' },
+    students: { title: '选择补充学生', label: studentLabel, multiple: true, searchPlaceholder: '搜索姓名、学号或账号', fetchPage: params => client.get('/users/students', { params: { ...params, scope: 'directory' } }), disabledReason: row => members.value.some(member => Number(member.id) === Number(row.id) && member.status === 'active') ? '已在本班' : '' },
   }
   picker.value = { ...definitions[field], field, selected: field === 'administrative' ? chosenClasses.value : field === 'students' ? chosenStudents.value : choices.value[field] ? [choices.value[field]] : [] }
 }
@@ -242,7 +242,7 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
             <span class="workspace-teacher"><AppIcon name="user" :size="14" />{{ selected.teacher_name || '待分配教师' }}</span>
           </div>
           <div v-if="!rosterWritable" class="readonly-banner" role="status"><AppIcon name="lock" :size="16" /><div><strong>本教学班当前只读</strong><p>学期已关闭或教学班未处于教学中，历史数据仍可查看。</p></div></div>
-          <label v-if="auth.isAdmin" class="audit-reason"><span><AppIcon name="clipboard" :size="15" />操作与变更原因</span><input v-model="reason" class="input" placeholder="授权、转班或负责人变更原因" maxlength="500" /><small>涉及名单、转班、授权或历史归属的操作需要填写，作为审计依据。</small></label>
+          <label v-if="!auth.isStudent" class="audit-reason"><span><AppIcon name="clipboard" :size="15" />操作与变更原因</span><input v-model="reason" class="input" placeholder="授权、转班或负责人变更原因" maxlength="500" /><small>涉及名单、转班、授权或历史归属的操作需要填写，作为审计依据。</small></label>
 
           <nav class="tabs workspace-tabs" :aria-label="`${selected.class_name}管理分区`">
             <button type="button" class="tab" :class="{ active: activeSection === 'roster' }" @click="activeSection = 'roster'"><AppIcon name="user" :size="14" />学生名单<span class="count">{{ activeMemberCount }}</span></button>
@@ -252,7 +252,7 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
           </nav>
 
           <div v-show="activeSection === 'roster'" class="workspace-section">
-            <section v-if="auth.isAdmin" class="management-block" aria-labelledby="roster-add-title">
+            <section v-if="!auth.isStudent" class="management-block" aria-labelledby="roster-add-title">
               <header class="block-head"><div><h3 id="roster-add-title">添加学生</h3><p>可组合选择行政班与个别学生，确认预览后才会写入名单。</p></div><span class="badge badge-accent">预览后生效</span></header>
               <div class="roster-picker-grid">
                 <div class="candidate-field"><span>从行政班导入</span><button type="button" class="picker-button" aria-label="从行政班选择学生" :disabled="busy || !membersReady || !rosterWritable" @click="openPicker('administrative')"><span>{{ chosenClasses.length ? `已选 ${chosenClasses.length} 个行政班` : '选择行政班' }}</span><AppIcon name="chevron-right" :size="14" /></button><div class="selection-tags"><span v-for="c in chosenClasses" :key="c.id">{{ c.name }} · {{ c.code }}</span></div><small>适合按入学班级批量建立课程名单</small></div>
@@ -268,11 +268,11 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
             </section>
 
             <section class="members-block" aria-labelledby="members-title">
-              <header class="members-head"><div><h3 id="members-title">{{ auth.isStudent ? '我的归属' : '课程名单' }}</h3><p>共 {{ members.length }} 条记录，其中 {{ activeMemberCount }} 人在班</p></div><div class="member-tools"><label v-if="auth.isAdmin" class="transfer-field"><span>转入教学班</span><select v-model="transferTarget" :disabled="!rosterWritable"><option value="">选择同课程同学期班级</option><option v-for="o in otherClasses" :key="o.id" :value="o.id">{{ o.class_name }}</option></select></label><label class="searchbox member-search" :class="{ 'has-value': memberQuery }"><AppIcon name="search" :size="14" /><input v-model="memberQuery" class="input" type="search" placeholder="搜索学号或姓名" aria-label="搜索课程名单" /><button v-if="memberQuery" type="button" class="clear" aria-label="清空名单搜索" @click="memberQuery = ''"><AppIcon name="close" :size="12" /></button></label></div></header>
+              <header class="members-head"><div><h3 id="members-title">{{ auth.isStudent ? '我的归属' : '课程名单' }}</h3><p>共 {{ members.length }} 条记录，其中 {{ activeMemberCount }} 人在班</p></div><div class="member-tools"><label v-if="!auth.isStudent" class="transfer-field"><span>转入教学班</span><select v-model="transferTarget" :disabled="!rosterWritable"><option value="">选择同课程同学期班级</option><option v-for="o in otherClasses" :key="o.id" :value="o.id">{{ o.class_name }}</option></select></label><label class="searchbox member-search" :class="{ 'has-value': memberQuery }"><AppIcon name="search" :size="14" /><input v-model="memberQuery" class="input" type="search" placeholder="搜索学号或姓名" aria-label="搜索课程名单" /><button v-if="memberQuery" type="button" class="clear" aria-label="清空名单搜索" @click="memberQuery = ''"><AppIcon name="close" :size="12" /></button></label></div></header>
               <div class="table-scroll member-table-wrap">
-                <table class="ds-table member-table"><thead><tr><th>学号</th><th>姓名</th><th>名单状态</th><th v-if="auth.isAdmin" class="member-actions-head">操作</th></tr></thead><tbody><tr v-for="m in filteredMembers" :key="m.id"><td class="mono">{{ m.student_no || '—' }}</td><td><span class="member-name"><span class="teacher-avatar" aria-hidden="true">{{ m.real_name.slice(0, 1) }}</span><strong>{{ m.real_name }}</strong></span></td><td><span class="badge" :class="m.status === 'active' ? 'badge-success' : 'badge-neutral'">{{ memberStatusLabel(m.status) }}</span></td><td v-if="auth.isAdmin" class="member-actions"><button type="button" class="btn btn-ghost btn-sm" :disabled="busy || !rosterWritable || !reason || !transferTarget || m.status !== 'active'" @click="transfer(m)">转班</button><button type="button" class="btn btn-ghost btn-sm danger-action" :disabled="busy || !rosterWritable || m.status !== 'active'" @click="askRemove(m)">移出课程</button></td></tr><tr v-if="!filteredMembers.length"><td :colspan="auth.isAdmin ? 4 : 3" class="empty-cell">{{ memberQuery ? '没有匹配的学生' : '当前还没有课程名单记录' }}</td></tr></tbody></table>
+                <table class="ds-table member-table"><thead><tr><th>学号</th><th>姓名</th><th>名单状态</th><th v-if="!auth.isStudent" class="member-actions-head">操作</th></tr></thead><tbody><tr v-for="m in filteredMembers" :key="m.id"><td class="mono">{{ m.student_no || '—' }}</td><td><span class="member-name"><span class="teacher-avatar" aria-hidden="true">{{ m.real_name.slice(0, 1) }}</span><strong>{{ m.real_name }}</strong></span></td><td><span class="badge" :class="m.status === 'active' ? 'badge-success' : 'badge-neutral'">{{ memberStatusLabel(m.status) }}</span></td><td v-if="!auth.isStudent" class="member-actions"><button type="button" class="btn btn-ghost btn-sm" :disabled="busy || !rosterWritable || !reason || !transferTarget || m.status !== 'active'" @click="transfer(m)">转班</button><button type="button" class="btn btn-ghost btn-sm danger-action" :disabled="busy || !rosterWritable || m.status !== 'active'" @click="askRemove(m)">移出课程</button></td></tr><tr v-if="!filteredMembers.length"><td :colspan="!auth.isStudent ? 4 : 3" class="empty-cell">{{ memberQuery ? '没有匹配的学生' : '当前还没有课程名单记录' }}</td></tr></tbody></table>
               </div>
-              <p v-if="auth.isAdmin" class="member-help"><AppIcon name="info" :size="13" />转班前请选择目标教学班并填写原因；移出学生不会删除历史提交与成绩。</p>
+              <p v-if="!auth.isStudent" class="member-help"><AppIcon name="info" :size="13" />转班前请选择目标教学班并填写原因；移出学生不会删除历史提交与成绩。</p>
             </section>
           </div>
 

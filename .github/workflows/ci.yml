@@ -30,7 +30,7 @@ jobs:
       - name: Secret 扫描（高信号模式：密钥/私钥形态，误报需显式说明）
         working-directory: .
         run: python scripts/check_secrets.py
-      - name: Python SCA（接受记录门禁，见 docs/security/sca-acceptances.md）
+      - name: Python SCA（接受记录门禁，见 docs/deployment.md）
         run: |
           pip install pip-audit
           python ../scripts/check_sca.py

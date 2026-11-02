@@ -5,6 +5,7 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import { useAuthStore } from '../../stores/auth.js'
 import { offeringsAPI } from '../../api/offerings.js'
+import { coursesAPI } from '../../api/courses.js'
 import client from '../../api/client.js'
 import PagedCandidateDialog from '../../components/common/PagedCandidateDialog.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
@@ -22,7 +23,12 @@ const busy = ref(false), error = ref(''), notice = ref('')
 const createOpen = ref(false)
 const filters = ref({ q: '', status: '' })
 const createForm = ref({ course_id: '', academic_term_id: '', teacher_id: '', code: '', name: '' })
-const canCreate = computed(() => Object.values(createForm.value).every(value => String(value).trim()))
+// 教师只能为本人负责的课程开班：无需选择授课教师，提交时固定为当前用户。
+const canCreate = computed(() => {
+  const form = createForm.value
+  const base = [form.course_id, form.academic_term_id, form.code, form.name].every(value => String(value).trim())
+  return auth.isTeacher ? base && Boolean(auth.user?.id) : base && String(form.teacher_id).trim()
+})
 const prefix = computed(() => `/${auth.role}`)
 const summarySource = computed(() => auth.isAdmin ? offeringOptions.value : rows.value)
 const summaryItems = computed(() => [
@@ -103,7 +109,7 @@ function choiceText(field, fallback = '请选择') {
 function openPicker(field) {
   if (busy.value) return
   const definitions = {
-    course: { title: '选择课程', label: courseLabel, searchPlaceholder: '搜索课程名称或编码', fetchPage: params => client.get('/courses', { params: { ...params, sort_by: 'title' } }) },
+    course: { title: '选择课程', label: courseLabel, searchPlaceholder: '搜索课程名称或编码', fetchPage: params => auth.isTeacher ? coursesAPI.list({ ...params, sort_by: 'title' }) : client.get('/courses', { params: { ...params, sort_by: 'title' } }) },
     teacher: { title: '选择教师', label: teacherLabel, searchPlaceholder: '输入完整姓名或账号精确搜索', fetchPage: params => client.get('/users', { params: { ...params, role: 'teacher', status_filter: 'active' } }) },
   }
   picker.value = { ...definitions[field], field, selected: choices.value[field] ? [choices.value[field]] : [] }
@@ -120,11 +126,15 @@ async function create() {
   if (busy.value || !canCreate.value) return
   await run(async () => {
     const form = createForm.value
-    await offeringsAPI.create({
+    const payload = {
       course_id: Number(form.course_id), academic_term_id: Number(form.academic_term_id),
-      teacher_id: Number(form.teacher_id), code: form.code.trim(), name: form.name.trim(),
-    })
-    notice.value = '课程教学班已创建，请进入教学班维护学生名单'
+      teacher_id: auth.isTeacher ? Number(auth.user?.id) : Number(form.teacher_id),
+      code: form.code.trim(), name: form.name.trim(),
+    }
+    // 教师开班固定为进行中；管理员保持原有行为（可由服务端分配教师与状态）。
+    if (auth.isTeacher) payload.status = 'active'
+    await offeringsAPI.create(payload)
+    notice.value = auth.isTeacher ? '教学班已创建，可进入教学班维护学生名单' : '课程教学班已创建，请进入教学班维护学生名单'
     createOpen.value = false
     page.value = 1
     await load()
@@ -133,7 +143,7 @@ async function create() {
 function openOffering(row) {
   router.push(`${prefix.value}/offerings/${row.id}`)
 }
-onMounted(() => { run(load); if (auth.isAdmin) loadTerms() })
+onMounted(() => { run(load); if (auth.isAdmin || auth.isTeacher) loadTerms() })
 onBeforeUnmount(() => termGuard.invalidate())
 </script>
 
@@ -146,7 +156,7 @@ onBeforeUnmount(() => termGuard.invalidate())
           <h1>{{ auth.isAdmin ? '教学班管理' : '课程教学班' }}</h1>
           <p class="lead">以教学班为中心组织授课，统一管理学生名单、教学任务与课程成绩。</p>
         </div>
-        <div v-if="auth.isAdmin" class="ph-actions">
+        <div v-if="auth.isAdmin || auth.isTeacher" class="ph-actions">
           <button type="button" class="btn btn-primary btn-lg" :aria-expanded="createOpen" aria-controls="create-offering" @click="createOpen = !createOpen">
             <AppIcon :name="createOpen ? 'close' : 'plus'" :size="15" />
             {{ createOpen ? '收起新建' : '新建教学班' }}
@@ -165,20 +175,20 @@ onBeforeUnmount(() => termGuard.invalidate())
         </div>
       </section>
 
-      <section v-if="auth.isAdmin" v-show="createOpen" id="create-offering" class="create-panel">
+      <section v-if="auth.isAdmin || auth.isTeacher" v-show="createOpen" id="create-offering" class="create-panel">
         <form class="panel grid offering-create" @submit.prevent="create">
           <header class="wide create-heading">
             <div class="create-mark" aria-hidden="true"><AppIcon name="plus" :size="20" /></div>
-            <div class="grow"><p class="section-kicker">创建授课安排</p><h2>新增教学班</h2><p>关联共享课程与学期，指定授课教师。创建后再导入学生名单。</p></div>
+            <div class="grow"><p class="section-kicker">创建授课安排</p><h2>新增教学班</h2><p>{{ auth.isTeacher ? '选择本人负责的课程与未关闭学期，开班后即可维护学生名单。' : '关联共享课程与学期，指定授课教师。创建后再导入学生名单。' }}</p></div>
             <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭新建教学班" @click="createOpen = false"><AppIcon name="close" :size="16" /></button>
           </header>
-          <div class="candidate-field create-course"><span>共享课程</span><button class="create-picker" type="button" aria-label="选择课程" :disabled="busy" @click="openPicker('course')"><span :class="{ placeholder: !choices.course }">{{ choiceText('course') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>同一课程可开设多个独立教学班</small></div>
+          <div class="candidate-field create-course"><span>共享课程</span><button class="create-picker" type="button" aria-label="选择课程" :disabled="busy" @click="openPicker('course')"><span :class="{ placeholder: !choices.course }">{{ choiceText('course') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>{{ auth.isTeacher ? '仅显示本人负责的课程' : '同一课程可开设多个独立教学班' }}</small></div>
           <label class="create-field">授课学期<select v-model="createForm.academic_term_id" required :disabled="busy || termsLoading"><option value="">{{ termsLoading ? '正在加载学期…' : '请选择学期' }}</option><option v-for="t in terms" :key="t.id" :value="t.id" :disabled="t.status === 'closed'">{{ t.name }}{{ t.status === 'closed' ? '（已关闭）' : '' }}</option></select><small>已关闭学期不可创建安排</small></label>
-          <div class="candidate-field"><span>授课教师</span><button class="create-picker" type="button" aria-label="选择授课教师" :disabled="busy" @click="openPicker('teacher')"><span :class="{ placeholder: !choices.teacher }">{{ choiceText('teacher') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>负责本班教学与成绩管理</small></div>
+          <div v-if="!auth.isTeacher" class="candidate-field"><span>授课教师</span><button class="create-picker" type="button" aria-label="选择授课教师" :disabled="busy" @click="openPicker('teacher')"><span :class="{ placeholder: !choices.teacher }">{{ choiceText('teacher') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>负责本班教学与成绩管理</small></div>
           <p v-if="termsError" class="error wide" role="alert">{{ termsError }} <button type="button" @click="loadTerms">重试学期加载</button></p>
           <label class="create-field">教学班编码<input v-model="createForm.code" class="input" aria-label="教学班编码" required maxlength="80" :disabled="busy" placeholder="如 PYTHON-A"><small>同一课程、同一学期内唯一</small></label>
           <label class="create-field create-name">教学班名称<input v-model="createForm.name" class="input" aria-label="教学班名称" required maxlength="160" :disabled="busy" placeholder="如 2024级大数据合班"><small>用于列表展示与学生选课识别</small></label>
-          <footer class="wide create-footer"><span><AppIcon name="info" :size="14" />{{ canCreate ? '信息已填写完整，可以创建' : '请完整填写课程、学期、教师及班级信息' }}</span><button class="btn btn-primary create-submit" :disabled="busy || !canCreate">{{ busy ? '正在处理…' : '创建课程教学班' }}</button></footer>
+          <footer class="wide create-footer"><span><AppIcon name="info" :size="14" />{{ canCreate ? '信息已填写完整，可以创建' : auth.isTeacher ? '请完整填写课程、学期及班级信息' : '请完整填写课程、学期、教师及班级信息' }}</span><button class="btn btn-primary create-submit" :disabled="busy || !canCreate">{{ busy ? '正在处理…' : '创建课程教学班' }}</button></footer>
         </form>
       </section>
 
@@ -203,7 +213,7 @@ onBeforeUnmount(() => termGuard.invalidate())
         <div v-else-if="!rows.length" class="empty directory-empty">
           <span class="empty-mark"><AppIcon name="course" :size="21" /></span>
           <h3>{{ filters.q || filters.status ? '没有匹配的教学班' : '还没有授课安排' }}</h3>
-          <p>{{ filters.q || filters.status ? '请调整关键词或状态后重新查询。' : auth.isAdmin ? '点击右上角“新建教学班”开始安排授课。' : '暂无授课安排，请联系管理员分配。' }}</p>
+          <p>{{ filters.q || filters.status ? '请调整关键词或状态后重新查询。' : auth.isAdmin ? '点击右上角“新建教学班”开始安排授课。' : auth.isTeacher ? '点击右上角“新建教学班”为你负责的课程开班。' : '暂无授课安排，请联系管理员分配。' }}</p>
           <button v-if="filters.q || filters.status" type="button" class="btn btn-secondary" @click="resetFilters">清除筛选</button>
         </div>
         <div v-else class="table-scroll">

@@ -6,7 +6,6 @@ import ProfileView from '../ProfileView.vue'
 
 const mocks = vi.hoisted(() => ({ profile: vi.fn(), updateProfile: vi.fn(), setUser: vi.fn(), role: 'student', overview: vi.fn() }))
 vi.mock('../../api/accountManagement.js', async (original) => ({ ...await original(), accountAPI: mocks }))
-vi.mock('../../api/users.js', () => ({ usersAPI: { getMyPreferences: vi.fn().mockResolvedValue({ data: { preferences: {} } }), updateMyPreferences: vi.fn().mockResolvedValue({ data: {} }) } }))
 vi.mock('../../stores/auth.js', () => ({ useAuthStore: () => ({ setUser: mocks.setUser, get role() { return mocks.role } }) }))
 vi.mock('../../api/practice.js', () => ({ practiceSocialAPI: { getOverview: mocks.overview } }))
 
@@ -45,7 +44,8 @@ describe('个人中心资料权限', () => {
   it('成长栏目按需加载并由URL恢复，练习外的栏目不请求成长数据', async () => {
     const { wrapper, router } = await open()
     expect(mocks.overview).not.toHaveBeenCalled()
-    expect(wrapper.findAll('.profile-tabs button')).toHaveLength(4)
+    expect(wrapper.findAll('.profile-tabs button')).toHaveLength(3)
+    expect(wrapper.findAll('.profile-tabs button').map(button => button.text())).toEqual(['账号资料', '成长记录', '账号安全'])
     await router.push('/account/profile?tab=growth'); await flushPromises()
     expect(mocks.overview).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).toContain('成长记录')
@@ -58,7 +58,8 @@ describe('个人中心资料权限', () => {
     mocks.role = role
     const { wrapper, router } = await open('?tab=growth')
     expect(router.currentRoute.value.query.tab).toBe('profile')
-    expect(wrapper.findAll('.profile-tabs button')).toHaveLength(3)
+    expect(wrapper.findAll('.profile-tabs button')).toHaveLength(2)
+    expect(wrapper.findAll('.profile-tabs button').map(button => button.text())).toEqual(['账号资料', '账号安全'])
     expect(mocks.overview).not.toHaveBeenCalled()
     wrapper.unmount()
   })

@@ -330,31 +330,33 @@ def enroll_student(db, offering, student_id, origin="class"):
     student = db.get(User, student_id)
     if not student or student.role != 'student' or student.status != 'active':
         raise api_error(422, 'INVALID_STUDENT', '学生不存在或不可用')
-    projection = db.scalar(select(CourseEnrollment).where(CourseEnrollment.course_id == offering.course_id,
-        CourseEnrollment.student_id == student_id).with_for_update().execution_options(populate_existing=True))
-    existing = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == offering.id,
-        OfferingEnrollment.student_id == student_id).with_for_update().execution_options(populate_existing=True))
-    if origin == 'class' and ((existing and existing.origin == 'manual' and existing.status != 'active') or (projection and projection.origin == 'manual' and projection.status == 'dropped')):
-        return existing
-    key = f'{offering.course_id}:{offering.academic_term_id}:{student_id}'
-    other = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.active_scope_key == key)
-                      .with_for_update().execution_options(populate_existing=True))
-    if other and other.offering_id != offering.id:
-        raise api_error(409, 'STUDENT_OFFERING_CONFLICT', '该学生在同一课程学期已有成绩归属班，请先办理转班')
-    row = existing
-    if not row:
-        row = OfferingEnrollment(offering_id=offering.id, student_id=student_id)
-        db.add(row)
-    row.status, row.active_scope_key = 'active', key
-    if origin == 'manual' or not row.origin:
-        row.origin = origin
-    if not projection:
-        db.add(CourseEnrollment(course_id=offering.course_id, student_id=student_id, status='enrolled', origin=origin))
-    else:
-        projection.status = 'enrolled'
-        if origin == 'manual':
-            projection.origin = 'manual'
-    return row
+    from app.services.teaching_query_policy import roster_projection_write
+    with roster_projection_write(db):
+        projection = db.scalar(select(CourseEnrollment).where(CourseEnrollment.course_id == offering.course_id,
+            CourseEnrollment.student_id == student_id).with_for_update().execution_options(populate_existing=True))
+        existing = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == offering.id,
+            OfferingEnrollment.student_id == student_id).with_for_update().execution_options(populate_existing=True))
+        if origin == 'class' and ((existing and existing.origin == 'manual' and existing.status != 'active') or (projection and projection.origin == 'manual' and projection.status == 'dropped')):
+            return existing
+        key = f'{offering.course_id}:{offering.academic_term_id}:{student_id}'
+        other = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.active_scope_key == key)
+                          .with_for_update().execution_options(populate_existing=True))
+        if other and other.offering_id != offering.id:
+            raise api_error(409, 'STUDENT_OFFERING_CONFLICT', '该学生在同一课程学期已有成绩归属班，请先办理转班')
+        row = existing
+        if not row:
+            row = OfferingEnrollment(offering_id=offering.id, student_id=student_id)
+            db.add(row)
+        row.status, row.active_scope_key = 'active', key
+        if origin == 'manual' or not row.origin:
+            row.origin = origin
+        if not projection:
+            db.add(CourseEnrollment(course_id=offering.course_id, student_id=student_id, status='enrolled', origin=origin))
+        else:
+            projection.status = 'enrolled'
+            if origin == 'manual':
+                projection.origin = 'manual'
+        return row
 
 
 def resolve_student_offering(db, course_id, user, offering_id=None, *, write=True):

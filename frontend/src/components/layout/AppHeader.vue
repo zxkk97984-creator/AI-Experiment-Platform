@@ -47,6 +47,7 @@ const roleBadge = computed(() => statusBadge(ROLE_MAP, auth.role))
 
 const PAGE_TITLES = {
   AdminAccounts: '名单与批次', AdminBatch: '批次详情', AdminAccountSecurity: '账号安全与审计',
+  TeacherAccounts: '名单与批次', TeacherBatch: '批次详情',
   StudentHistory: '学习记录', StudentHistoryDetail: '历史提交', Profile: '个人中心',
   StudentHome: '工作台',
   StudentCourseMaterialsView: '课程资料',

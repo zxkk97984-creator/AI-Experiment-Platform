@@ -17,8 +17,8 @@
 | 角色 | 主要能力 |
 | --- | --- |
 | 学生 | 课程与课时学习、课程资料、Notebook 在线实验、作业与考试、自主练习、排行榜、成绩与反馈、个人中心 |
-| 教师 | 课程与章节编辑、实验模板 Studio、班级任务、统一提交中心、自动评分与人工复核、课程成绩簿、任课学员与练习统计 |
-| 管理员 | 用户与名单批次、专业/行政班/学期、授课安排、课程与实验管理、环境档位、练习题库与用量、评分复核、系统日志 |
+| 教师 | 课程与章节编辑、实验模板 Studio、班级任务、统一提交中心、自动评分与人工复核、课程成绩簿、任课学员与练习统计、学生账号与名单、建号入班、密码重置与凭据发放、行政班建档（专业只读）、本人课程教学班创建 |
+| 管理员 | 教师 / 管理员账号与安全策略、全部名单批次与凭据导出、专业 / 行政班 / 学期（含行政班修改归档）、授课安排与教师分配、课程与实验管理、环境档位、练习题库与用量、评分复核、系统日志、旧数据迁移 |
 
 ### 教学与权限边界
 
@@ -26,8 +26,9 @@
 - 学生课程访问以有效授课成员关系为准。按行政班加入课程时固定当次学生集合，后续行政转班不会自动改写课程名单。
 - 课程任务、提交和正式成绩按课程教学班隔离；行政班练习榜不授予跨班读取源码或成绩的权限。
 - 学期关闭或授课实例归档后，教学数据只读；已有提交和已发布成绩快照保留。
+- 教师可在已建档专业下创建行政班，为学生建号（行政班必填，可选同事务加入本人教学班）、批量导入并自动创建缺失行政班，维护本人可写教学班名单、重置密码并发放凭据，还可为本人负责的课程创建教学班。专业创建 / 修改、行政班修改 / 归档、行政成员直连、教师账号与角色、学生身份字段修改、环境档位、题库和旧数据迁移仍仅管理员。生产可在完成一次性初始化后无管理员值守。
 
-操作入口见[单校教学指南](docs/school-teaching-upgrade.md)，规则与迁移依据见[实施规格](docs/administrative-class-course-decoupling-spec.md)和[架构决策](docs/decisions/0001-administrative-class-course-separation.md)。
+操作入口见[教学指南](docs/teaching-guide.md)，规则与迁移依据见[教学身份与权限](docs/架构设计总览.md#教学身份权限与历史数据)和[架构决策](docs/decisions/0001-administrative-class-course-separation.md)、[教师账号委派决策](docs/decisions/0002-teacher-account-delegation.md)、[教师教学与账号管理包决策](docs/decisions/0003-teacher-teaching-admin-delegation.md)。当前实现偏差见[业务问题清单](docs/business-logic-audit-2026-10-28.md)。
 
 ### 评测与实验
 
@@ -107,7 +108,7 @@ cd backend
 .venv/bin/python -m app.cli seed-demo --force-fixture
 ```
 
-脚本会启动 MySQL / Redis、执行数据库 bootstrap、按需构建 Judge / Kernel 镜像并启动 API、各类 Worker 和 Vite。首次运行需要网络和镜像构建时间；Lab、AI Worker 是否启动由配置决定。
+脚本会启动 MySQL / Redis，通过统一入口 `scripts/bootstrap_database.py` 完成数据库引导，按需构建 Judge / Kernel 镜像并启动 API、各类 Worker 和 Vite。首次运行需要网络和镜像构建时间；Lab、AI Worker 是否启动由配置决定。
 
 `--force-fixture` 只生成确定性的演示结果，**不证明真实 Docker 判题或 Notebook 执行可用**。实际运行还需准备可用的 basic 环境镜像，见[开发指南](docs/development.md#demo-与真实执行环境)。
 
@@ -185,8 +186,7 @@ start.sh       Linux / WSL2 开发栈统一入口
 ## 文档与维护
 
 - [完整文档导航](docs/README.md)
-- [逐篇维护核查清单](docs/documentation-audit.md)：覆盖范围、事实来源与本次未执行的验证边界。
-- [本地开发与测试](docs/development.md) · [生产部署](docs/deployment.md) · [日志与排障](docs/observability.md)
+- [本地开发与测试](docs/development.md) · [生产部署](docs/deployment.md) · [日志与排障](docs/deployment.md#日志与排障)
 - [架构](docs/架构设计总览.md) · [设计系统](docs/dai-design-system-v2.md) · [生产证据](docs/production-evidence-checklist.md)
 
 修改时保持当前角色权限和数据归属边界，先运行受影响的检查，再按需要运行完整门禁。新增或修改配置、Worker、迁移及界面约定时，同步专题文档；不要用历史测试数量或本地 Fixture 结果代替本次验证。

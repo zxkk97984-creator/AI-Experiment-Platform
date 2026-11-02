@@ -4,10 +4,6 @@ import { createPinia, setActivePinia } from 'pinia'
 import AppLayout from '../AppLayout.vue'
 import { useAppStore } from '../../../stores/app.js'
 
-vi.mock('../../../api/users.js', () => ({
-  usersAPI: { getMyPreferences: vi.fn() },
-}))
-
 const SidebarStub = {
   props: ['variant', 'studentContext'],
   template: '<aside class="sidebar-stub" :data-variant="variant" :data-student-class="studentContext?.className" />',

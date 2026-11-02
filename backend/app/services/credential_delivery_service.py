@@ -67,9 +67,12 @@ def eligible(delivery, user, now=None):
                 and user.temporary_password_expires_at and as_utc(user.temporary_password_expires_at) > now)
 
 
-def metadata(db, *, batch_id=None, user_id=None):
+def metadata(db, *, batch_id=None, user_id=None, actor_id=None):
     query = select(CredentialDelivery, User).outerjoin(User, User.id == CredentialDelivery.user_id)
     query = query.where(CredentialDelivery.batch_id == batch_id) if batch_id else query.where(CredentialDelivery.user_id == user_id)
+    if actor_id is not None:
+        # Delegated account managers only see credentials they issued themselves.
+        query = query.where(CredentialDelivery.actor_id == actor_id)
     return [{'id': d.id, 'user_id': d.user_id, 'issued_at': as_utc(d.issued_at),
              'export_expires_at': as_utc(d.export_expires_at), 'available': eligible(d, u)}
             for d, u in db.execute(query.order_by(CredentialDelivery.issued_at.desc(), CredentialDelivery.created_at.desc(), CredentialDelivery.id)).all()
@@ -100,7 +103,7 @@ def workbook(db, rows, actor, settings, *, target_type, target_id):
     output = BytesIO()
     book.save(output)
     audit(db, actor.id, 'credential.export', target_type, target_id,
-          changes={'count': len(current)})
+          changes={'count': len(current)}, actor_role=actor.role)
     return output.getvalue()
 
 

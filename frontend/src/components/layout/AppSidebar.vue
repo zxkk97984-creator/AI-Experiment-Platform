@@ -81,6 +81,7 @@ const menuItems = computed(() => {
     { path: '/teacher/experiments',    label: '实验管理',   sub: 'Experiments',   icon: 'experiment',  key: 'experiments' },
     { path: '/teacher/exams',          label: '考试管理',   sub: 'Exams',         icon: 'exam',        key: 'exams' },
     { path: '/teacher/classes',        label: '班级与学员', sub: 'Classes',       icon: 'user',        key: 'classes' },
+    { path: '/teacher/accounts',       label: '账号与名单', sub: 'Accounts',      icon: 'user',        key: 'accounts' },
     { path: '/teacher/submissions/unified', label: '提交与评分', sub: 'Submissions', icon: 'clipboard', key: 'submissions' },
     { path: '/teacher/ai-grading',     label: 'AI 评分复核', sub: 'AI Grading',   icon: 'brain',       key: 'ai-grading' },
     { path: '/teacher/practice/leaderboard', label: '练习排行榜', sub: 'Practice Board', icon: 'trophy', key: 'practice-board' },
@@ -114,7 +115,7 @@ const navGroups = computed(() => {
   const pick = (keys) => items.filter((item) => keys.includes(item.key))
   if (auth.isTeacher) {
     return [
-      { label: '教学', items: pick(['home', 'courses', 'offerings', 'assignments', 'experiments', 'exams', 'classes']) },
+      { label: '教学', items: pick(['home', 'courses', 'offerings', 'assignments', 'experiments', 'exams', 'classes', 'accounts']) },
       { label: '评分', items: pick(['submissions', 'ai-grading', 'grades', 'practice-board']) },
       { label: '系统', items: pick(['environments', 'settings']) },
     ]

@@ -416,27 +416,6 @@ def test_notifications_persist_and_read(client, db_session_factory):
     assert third["unread_count"] == 0
 
 
-def test_user_preferences_persist(client, db_session_factory):
-    create_user(db_session_factory, "wb-pref-teacher", "teacher")
-    token, _ = login(client, "wb-pref-teacher")
-    headers = auth_header(token)
-
-    created = client.patch(
-        "/api/v1/users/me/preferences",
-        json={"sidebar_collapsed": True, "preferred_page_size": 25},
-        headers=headers,
-    )
-    assert created.status_code == 200
-    assert created.json()["preferences"]["sidebar_collapsed"] is True
-
-    fetched = client.get("/api/v1/users/me/preferences", headers=headers)
-    assert fetched.status_code == 200
-    assert fetched.json()["preferences"] == {
-        "sidebar_collapsed": True,
-        "preferred_page_size": 25,
-    }
-
-
 def test_course_student_csv_import_is_retired_without_mutating_access(client, db_session_factory):
     g = _seed(db_session_factory)
     token, _ = login(client, "wb-teacher")

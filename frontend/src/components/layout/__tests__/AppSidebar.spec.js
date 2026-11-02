@@ -139,6 +139,23 @@ describe('AppSidebar 角色首页导航', () => {
     expect(wrapper.find('.sidebar-close').exists()).toBe(false)
   })
 
+  it('教师「教学」组提供账号与名单入口并跳转 /teacher/accounts', async () => {
+    const { wrapper } = mountAs('teacher', '/teacher')
+    const item = wrapper.findAll('.nav-item').find(
+      (entry) => entry.attributes('aria-label') === '账号与名单',
+    )
+    expect(item).toBeTruthy()
+    expect(item.get('.app-icon').attributes('data-icon')).toBe('user')
+    expect(wrapper.findAll('.nav-group')[0].findAll('.nav-item').map((entry) => entry.attributes('aria-label'))).toContain('账号与名单')
+    await item.trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/teacher/accounts')
+  })
+
+  it('教师账号页只高亮账号与名单入口', () => {
+    const { wrapper } = mountAs('teacher', '/teacher/accounts')
+    expect(wrapper.findAll('.nav-item.active').map((entry) => entry.attributes('aria-label'))).toEqual(['账号与名单'])
+  })
+
   it('点击 logo 返回角色首页', async () => {
     const { wrapper } = mountAs('student', '/student/courses')
     await wrapper.get('.logo').trigger('click')

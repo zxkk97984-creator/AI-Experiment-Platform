@@ -192,9 +192,9 @@ ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单
 
 Judge 消息 `RPUSH` 入队、`BLPOP` 消费，升级不能与旧 `BRPOP` 消费者混跑，也不能清空现有消息。成绩与任务结果依赖认领栅栏和修订号，不能只升级 API 而长期保留旧 Worker。
 
-教学关闭或归档遇到 `409 EXAMS_IN_PROGRESS` 时，应先完成收卷；超时但仍 `started` 的考试也会阻止关闭。关闭后的历史读取与已受理评分不应被误当成新学生写入。
+学期关闭、旧班归档或授课实例停用遇到 `409 EXAMS_IN_PROGRESS` 时，应先完成收卷；超时但仍 `started` 的考试也会阻止关闭。共享课程下架 / 归档尚缺相同保护，见[问题 F02](business-logic-audit-2026-10-28.md#f02)，不得在有人考试时使用这些入口。关闭后的历史读取与已受理评分不应被误当成新学生写入。
 
-生产以 forward migration 为默认；不要把 `downgrade` 当业务回滚。具体依赖[备份恢复](backup-restore.md)、[环境回滚约束](environment-profiles.md)和[教学迁移指南](school-teaching-upgrade.md)。不得递归删除业务目录、执行全局镜像 prune 或删除持久卷来“重置发布”。
+生产以 forward migration 为默认；不要把 `downgrade` 当业务回滚。具体依赖[备份恢复](backup-restore.md)、[环境回滚约束](environment-profiles.md)和[教学操作与迁移](teaching-guide.md)。不得递归删除业务目录、执行全局镜像 prune 或删除持久卷来“重置发布”。
 
 历史测试计数回填在确认过的数据库上先 dry-run（`backend/`）：
 
@@ -209,5 +209,66 @@ Judge 消息 `RPUSH` 入队、`BLPOP` 消费，升级不能与旧 `BRPOP` 消费
 
 - [生产证据清单](production-evidence-checklist.md)
 - [容量验证](school-capacity.md)
-- [日志与排障](observability.md)
 - [安全文档导航](README.md#发布与安全)
+
+## 日志与排障
+
+| 场景 | 入口 | 边界 |
+| --- | --- | --- |
+| Linux 一键开发栈 | `./start.sh logs <name>` | 控制台日志默认在 `/tmp/dai-dev`，可用 `DAI_DEV_RUN_DIR` 覆盖 |
+| 后端文件日志 | `backend/logs/` | 已配置文件日志的进程，JSON 行与轮转副本 |
+| 生产控制台 | `docker compose -f docker-compose.prod.yml logs <service>` | 对应容器 stdout / stderr |
+| 生产文件日志 | `app_logs` 卷的 `/app/logs` | 仅覆盖挂载该卷并开启文件日志的进程 |
+| 管理员页面 | `/admin/logs` | 仅 API / Judge Worker 文件来源，不是任意文件浏览器 |
+
+开发日志名为 `api`、`frontend`、`judge`、`envbuilder`、`accounts`、`kernel`、`practice`、`lab`、`ai`；生产则使用 Compose 服务名，例如 `kernel-worker`。
+
+```bash
+# 根目录；选择实际启动模式，不必两组都运行
+./start.sh logs kernel
+./start.sh logs practice
+docker compose -f docker-compose.prod.yml logs --tail=200 api worker kernel-worker practice-worker
+```
+
+`backend/app/logging_config.py` 定义文件格式与轮转。基本字段为 `ts`、`level`、`logger`、`rid`、`message`；异步任务还需结合业务任务 ID，不假定所有 Worker 自动继承 HTTP 请求上下文。
+
+- `DAI_LOG_DIR` 默认 `logs`，置空禁用文件日志；`DAI_LOG_MAX_BYTES` 默认 20 MiB，`DAI_LOG_BACKUP_COUNT` 默认 10。
+- API 写 `dai-api.log`，Judge / AI 入口写 `dai-worker.log`，Practice 写独立的 `dai-practice-worker.log`；其他 Worker 先查控制台。
+- 文件不可写时降级为控制台。因此日志页为空不等于服务没有运行。
+- `GET /api/v1/admin/logs` 与 `GET /api/v1/admin/logs/files` 限管理员，来源仅 `api` / `worker`；页面支持轮转、级别、关键词、AI 事件、异常详情和可选刷新。
+- 格式器会剔除敏感名称的附加字段，但不会自动清洗任意消息。禁止记录密码、Key、令牌、Cookie 和学生源码原文。
+- Compose 控制台日志限制为 50 MiB × 5；文件日志另随卷保留。两者均不能替代业务备份。当前未提供集中式多副本日志或主动告警，需部署方另行接入。
+
+| 现象 | 检查方向 |
+| --- | --- |
+| API ready 失败 | MySQL / Redis、权限、连接与迁移；不代表全部 Worker 已验证 |
+| 登录 / 刷新 503 | 恢复 Redis；不得跳过认证与限流 |
+| Notebook / 练习长时间排队 | 各自 Kernel / Practice Worker、数据库状态、绑定镜像和预算 |
+| 账号导入不推进 | Account Worker、独立加密密钥、任务租约和批次明细 |
+| 实验训练 / 评分失败 | Lab Worker、运行状态、实际镜像、资源及人工复核路径 |
+| `finish_reason=length` | AI completion 预算；结合操作名检查，不未经回归直接调高 |
+| AI 401 / 403、超时或重试耗尽 | 供应商权限、秘密配置、网络与人工复核；不输出 Key |
+| 环境构建失败 | Builder readiness、Registry、digest、推送回拉与构建资源 |
+
+生产导出日志需最小化范围并保护个人信息，不提交日志或凭据到 Git。
+
+## 依赖安全审计
+
+Python 风险接受配置为 [security/sca-accepted.json](security/sca-accepted.json)，当前 `accepted` 为空。它是 `scripts/check_sca.py` 的机器输入，即使没有例外也不能删除。旧临时接受项已于 2026-10-08 移除，不允许沿用其放行结论。
+
+```bash
+# 根目录；执行环境需另外安装 pip-audit
+backend/.venv/bin/python -m pip_audit -r backend/requirements.txt --format json
+backend/.venv/bin/python scripts/check_sca.py
+```
+
+```bash
+# frontend/；检查锁文件中的生产依赖
+npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
+```
+
+镜像源不支持 audit 时，不能把工具错误当成零漏洞；可显式使用批准的审计源，不需要改写本机 npm 全局配置。不要自动执行强制升级。
+
+Python 门禁要求审计成功、结果完整，未接受的漏洞阻断。脚本按包名 / 版本匹配 JSON 中的例外，**不自动验证责任人或到期日**。如需新例外，必须先记录漏洞、版本、可达性论证、补救措施、责任人、批准与到期日，再同步机器配置并按期人工复核；当前没有新增批准。
+
+requirements / 锁文件中的版本和单次审计结果不能证明最终镜像安全，发布仍需对实际安装清单重新审计。网络不可用或审计失败时保持未验证，不复用旧“零漏洞”记录。

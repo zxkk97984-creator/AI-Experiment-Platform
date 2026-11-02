@@ -106,7 +106,8 @@ def test_export_requires_admin_reauthentication_and_rejects_expiry(client, db_se
     meta = delivery(client, headers, student['id'])
     assert export(client, headers, meta['id'], 'IncorrectPassword!').status_code == 422
     teacher = create_user(db_session_factory, 'credential-teacher', 'teacher')
-    assert export(client, auth_header(login(client, teacher.username)[0]), meta['id']).status_code == 403
+    # Teachers may never export credentials issued by another operator.
+    assert export(client, auth_header(login(client, teacher.username)[0]), meta['id']).status_code == 404
     with db_session_factory() as db:
         db.get(CredentialDelivery, meta['id']).export_expires_at = utc_now() - timedelta(seconds=1)
         db.commit()
@@ -199,7 +200,7 @@ def test_batch_reset_exports_only_success_and_never_replays_successful_credentia
     with db_session_factory() as db:
         assert db.get(User, one.id).password_hash == original_hash
     audit = client.get(f'{API}/admin/audit-events', headers=headers, params={'action': 'credential.export'}).json()['items']
-    assert len(audit) == 1 and audit[0]['changes'] == {'count': 1}
+    assert len(audit) == 1 and audit[0]['changes']['count'] == 1
     assert rows[0][3] not in str(audit)
 
 

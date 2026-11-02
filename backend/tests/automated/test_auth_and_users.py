@@ -170,3 +170,49 @@ def test_unsupported_database_role_cannot_login(client, db_session_factory):
 
     assert response.status_code == 403, response.text
     assert response.json()["detail"]["code"] == "ROLE_NOT_SUPPORTED"
+
+
+def test_teacher_create_requires_administrative_class(client, db_session_factory):
+    create_user(db_session_factory, "teacher-create", "teacher")
+    access_token, _ = login(client, "teacher-create")
+    headers = auth_header(access_token)
+    missing_class = client.post(
+        "/api/v1/users",
+        headers=headers,
+        json={"student_no": "2026999001", "real_name": "无班学生", "role": "student"},
+    )
+    assert missing_class.status_code == 422, missing_class.text
+    assert missing_class.json()["detail"]["code"] == "ADMINISTRATIVE_CLASS_REQUIRED"
+    non_student = client.post(
+        "/api/v1/users",
+        headers=headers,
+        json={"username": "teacher-by-teacher", "password": "Passw0rd!",
+              "real_name": "越权教师", "role": "teacher"},
+    )
+    assert non_student.status_code == 403, non_student.text
+    assert non_student.json()["detail"]["code"] == "TARGET_ROLE_FORBIDDEN"
+
+
+def test_student_directory_scope_is_platform_wide_for_account_managers(client, db_session_factory):
+    teacher = create_user(db_session_factory, "directory-teacher", "teacher")
+    insider = create_user(db_session_factory, "directory-insider", "student")
+    outsider = create_user(db_session_factory, "directory-outsider", "student")
+    with db_session_factory() as db:
+        from app.models import Course, User
+
+        course = Course(title="Directory fixture", teacher_id=teacher.id, status="published")
+        db.add(course)
+        grant_teaching_fixture(db, course, student_ids=[insider.id])
+        db.get(User, insider.id).student_no = "DIR-IN"
+        db.get(User, outsider.id).student_no = "DIR-OUT"
+        db.commit()
+    access_token, _ = login(client, "directory-teacher")
+    headers = auth_header(access_token)
+    teaching = client.get("/api/v1/users/students", headers=headers).json()
+    assert {item["id"] for item in teaching["items"]} == {insider.id}
+    directory = client.get("/api/v1/users/students", headers=headers,
+                           params={"scope": "directory"}).json()
+    assert {item["id"] for item in directory["items"]} == {insider.id, outsider.id}
+    invalid = client.get("/api/v1/users/students", headers=headers,
+                         params={"scope": "everything"})
+    assert invalid.status_code == 422

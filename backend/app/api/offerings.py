@@ -13,6 +13,7 @@ from app.errors import api_error
 from app.models import (AcademicTerm, Assignment, Chapter, Course, CourseTeachingClass, Exam,
     ExperimentModule, ExperimentRecord, Lesson, NotebookTemplate, TeachingClass, TeachingClassStudent, User)
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
+from app.roles import ACCOUNT_MANAGER_ROLES
 from app.schemas.gradebook import GradebookBinding
 from app.services import offering_service as scope
 from app.services.account_service import audit
@@ -260,8 +261,16 @@ def offering_options(course_id: int | None = None, status: str | None = None, q:
 
 
 @router.post('/offerings', status_code=201)
-def create_offering(payload: OfferingCreate, db=Depends(get_db), user=Depends(require_roles('admin'))):
+def create_offering(payload: OfferingCreate, db=Depends(get_db),
+                    user=Depends(require_roles('admin', 'teacher'))):
     user = lock_current_actor(db, user)
+    if user.role == 'teacher':
+        # Teachers may only open an offering for themselves: delegating another
+        # teacher (or an unassigned class) stays administrator-only.
+        if payload.teacher_id != user.id:
+            raise api_error(403, 'FORBIDDEN', '教师只能为自己创建教学班，不能指定其他教师')
+        if payload.status != 'active':
+            raise api_error(403, 'FORBIDDEN', '教师只能创建进行中的教学班，待分配班级请由管理员创建')
     term = _current(db, AcademicTerm, payload.academic_term_id)
     if not term:
         raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程或学期无效')
@@ -274,6 +283,8 @@ def create_offering(payload: OfferingCreate, db=Depends(get_db), user=Depends(re
     course = _current(db, Course, payload.course_id)
     if not course:
         raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程或学期无效')
+    if user.role == 'teacher' and course.teacher_id != user.id:
+        raise api_error(403, 'FORBIDDEN', '只能为本人负责的课程创建教学班')
     _teacher(db, payload.teacher_id)
     row = CourseOffering(**payload.model_dump())
     db.add(row)
@@ -368,7 +379,8 @@ def students(offering_id: int, db=Depends(get_db), user=Depends(get_current_user
 
 
 @router.post('/offerings/{offering_id}/students/preview')
-def preview_students(offering_id: int, payload: RosterSelection, db=Depends(get_db), user=Depends(require_roles('admin'))):
+def preview_students(offering_id: int, payload: RosterSelection, db=Depends(get_db),
+                     user=Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     from app.services.offering_roster_service import create_preview
     row = scope.require_offering(db, offering_id, user, write=True)
     result = create_preview(db, offering=row, actor=user,
@@ -378,7 +390,8 @@ def preview_students(offering_id: int, payload: RosterSelection, db=Depends(get_
 
 
 @router.post('/offerings/{offering_id}/students')
-def add_students(offering_id: int, payload: Members, db=Depends(get_db), user=Depends(require_roles('admin'))):
+def add_students(offering_id: int, payload: Members, db=Depends(get_db),
+                 user=Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     from app.services.offering_roster_service import confirm_preview, selection
     row = scope.require_offering(db, offering_id, user, write=True)
     if payload.preview_id:
@@ -398,7 +411,7 @@ def add_students(offering_id: int, payload: Members, db=Depends(get_db), user=De
 
 @router.delete('/offerings/{offering_id}/students/{student_id}')
 def remove_student(offering_id: int, student_id: int, payload: Reason,
-                   db=Depends(get_db), user=Depends(require_roles('admin'))):
+                   db=Depends(get_db), user=Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     from app.services.roster_service import sync_course_enrollment_projection
     row = scope.require_offering(db, offering_id, user, write=True)
     scope.require_no_started_student_exams(db, offering_id, student_id)
@@ -416,7 +429,8 @@ def remove_student(offering_id: int, student_id: int, payload: Reason,
 
 
 @router.post('/offerings/{offering_id}/students/{student_id}/transfer')
-def transfer(offering_id: int, student_id: int, payload: Transfer, db=Depends(get_db), user=Depends(require_roles('admin'))):
+def transfer(offering_id: int, student_id: int, payload: Transfer, db=Depends(get_db),
+             user=Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     if offering_id == payload.destination_offering_id:
         raise api_error(422, 'TRANSFER_CONTEXT_MISMATCH', '不能转入原授课实例')
     locked = scope.lock_offerings_sorted(

@@ -1,11 +1,11 @@
-# TLS 责任层与安全响应头（TASK-030 / F-20）
+# TLS 拓扑、代理信任与安全响应头
 
 > 状态：**拓扑待确认**——仓库内已完成的头部均属于 HTTP 内层职责；
 > HSTS 与证书管理属于真实 HTTPS 终止层（仓库外），待部署方确认后回填 §3。
 
-2026-10-26 对照 `frontend/nginx.conf`、`backend/app/config.py` 和安全头脚本核对了职责；当前仍是 HTTP 内层 + 外部 TLS 终止，不因文档更新确认外部拓扑。部署入口见[生产指南](../deployment.md)。
+实现入口为 `frontend/nginx.conf`、`backend/app/config.py` 与 `scripts/check_security_headers.sh`。当前仓库提供 HTTP 内层，真实 TLS 终止及证书责任待部署方确认。部署见[生产指南](../deployment.md)，未回填本文件待办不代表拓扑已批准。
 
-## 1. 当前拓扑与头部责任层（代码事实，2026-08-14 核查）
+## 1. 当前拓扑与头部责任层
 
 ```
 浏览器 ──HTTPS──> [真实 TLS 终止层：学校网关/云 LB/Ingress——外部事实，见 §3]
@@ -33,9 +33,10 @@
 时解析该头；生产启动校验要求白名单非空、可解析为 IP/CIDR，并拒绝 `0.0.0.0/0`、`::/0`。
 
 当部署拓扑存在外层 TLS 终止代理（§3）时，`$remote_addr` 会变成外层代理地址。
-此时必须在内层 nginx 的 `http` 块配置 `real_ip`（`set_real_ip_from` 外层代理 CIDR +
-`real_ip_header X-Forwarded-For` 或 `X-Real-IP`），并同步把外层代理 CIDR 加入
-`DAI_TRUSTED_PROXY_CIDRS`；否则登录限流会将全体用户归并到外层代理的单一 IP 桶。
+此时必须按实际拓扑在内层 nginx 的 `http` 块配置 `real_ip`（`set_real_ip_from` 仅信任外层代理 CIDR，
+`real_ip_header` 使用外层受控的客户端地址头）。外层应清洗客户端伪造头；未恢复真实客户端时，
+登录限流会将用户归并到外层代理的单一 IP 桶。API 的 `DAI_TRUSTED_PROXY_CIDRS` 只信任直连 nginx
+及实际传递链中需要信任的代理，不因某代理位于外层就无条件扩大白名单。当前内层覆盖 XFF 为恢复后的单个客户端地址，不保留外层代理链。
 
 ## 2. CSP 收紧路径
 
@@ -61,22 +62,17 @@ API 文档默认关闭；开放 `/docs` / `/openapi.json` 时应单独评审 `DA
 | # | 待确认事实 | 负责方 | 状态 |
 | --- | --- | --- | --- |
 | 1 | TLS 终止位置（学校网关/云 LB/Ingress 具体产品与配置入口） | 部署方 | 待确认 |
-| 2 | 在终止层配置 HSTS：`max-age=31536000; includeSubDomains`（preload 视需要评估） | 部署方 | 待执行 |
+| 2 | 在终止层配置 HSTS；`max-age=31536000` 须评估，`includeSubDomains` / preload 仅在所有覆盖子域可持续使用 HTTPS 且获批准后启用 | 部署方 | 待执行 |
 | 3 | 证书签发/续期与到期监控责任方 | 部署方 | 待确认 |
 | 4 | 若存在上游 CDN/缓存层，确认缓存键不受安全头影响（`Vary` 需要时补充） | 部署方 | 待确认 |
 | 5 | 学校门户是否要求 iframe 嵌入本平台（影响 frame 策略，见 §2） | 学校教务 | 待确认 |
 
-## 4. 回归护栏与演练记录
+## 4. 回归护栏与现场验收
 
 - `scripts/check_security_headers.sh`：对 `/`、`/login`、`/api/v1/health/live`、
   `/api/v1/media/x` 断言四头存在且 **HSTS 不存在**（内层越界即失败）；
-- CI `docker-smoke` job 在 compose 栈上运行该脚本（TASK-030）。
+- CI `docker-smoke` 在隔离 Compose 栈运行该脚本；不验证学校外层证书。
 
-演练记录（2026-08-14，隔离 compose 项目 `dai-t030`，`FRONTEND_PORT=18080`）：
-- 全新 MySQL 卷两步迁移（`upgrade b4c5d6e7f890` → basic 种子 → `upgrade head`）成功，
-  全栈 6 容器 healthy；
-- `check_security_headers.sh` 4 条路径全部通过，HSTS 断言通过（内层无 HSTS）；
-- 浏览器实测（Playwright）：登录页渲染正常、admin 登录成功进入 `/admin/users`、
-  控制台 0 错误 0 警告——CSP report-only 无功能阻断（截图 `t030-admin-dashboard.png`）；
-- 功能回归：登录/Notebook/媒体路径由 e2e 套件守护（CSP 为 report-only，
-  按设计不产生任何阻断）。
+现场分别记录内层 HTTP 与外层 HTTPS 的响应头，验证有效证书、续期与到期告警。使用两个真实客户端及伪造 XFF 请求检查 IP 恢复和限流桶，不通过放宽可信 CIDR 让测试“成功”。
+
+浏览器验证登录、Notebook、媒体、外部字体、blob 和门户嵌入要求，保存 CSP 违规与控制台结果。Report-Only 不阻断页面，不等于没有违规或已经具备强制 CSP。旧隔离容器数量、旧截图和本机 HTTP 成功均不能证明真实 TLS 边界通过。

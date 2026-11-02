@@ -1,6 +1,6 @@
 # 实验教学、训练与自动评测
 
-> 维护核对：2026-10-26。发布与备份顺序见[部署指南](deployment.md)，资源与真实容量见[容量验证](school-capacity.md)。交互单元格、后台实验任务和正式代码判题是不同链路，不能用一个 Worker 的存活替代全部执行验收。
+> 本文维护实验备课、数据与评分的现行流程。发布见[部署指南](deployment.md)，目标规模见[容量验证](school-capacity.md)。交互单元格、后台实验任务和正式代码判题是不同链路，不能用单个 Worker 存活替代执行验收。
 
 实验继续使用平台自己的 Notebook 界面与隔离 Python 内核。旧实验维持人工评分；只有通过参考试评并发布的实验版本启用新流程。课程内 Notebook 与独立实验模块共用该功能。
 
@@ -80,7 +80,9 @@ python predict.py --input /input/samples.csv --model-dir /submission \
 
 预测CSV必须且只能包含`sample_id,prediction`，每个样本恰好一行；类别值须合法，回归预测须有限。正式推理只有无标签输入；容器退出后，平台独立读取测试标签计分。正式评测原始日志及逐样本结果不向学生公开。
 
-公开验证不占正式提交次数，但与训练一样排队。同一学生最多一个未完成训练任务和一个未完成公开验证。默认5次正式提交、取最高分；教师可改为取最后一次。服务端以收到提交的时间判断截止，排队中的有效提交可在截止后完成。重复请求不重复计次。成绩发布后仍可修改、重训、重交；学生可在成绩详情申请复核。
+公开验证不占正式提交次数，但与训练一样排队。同一学生最多一个未完成训练任务和一个未完成公开验证。默认5次正式提交、取最高分，教师可改最后一次；有效提交可在截止后排队完成。内容与窗口允许时，已发布成绩后仍可修改、重训、重交，学生可申请复核。
+
+**当前截止与重试限制**：本班 `OfferingExperiment.deadline` 与共享课时 / 模块 `due_at` 都可能影响 Lab 正式提交；本班延期不保证突破共享截止（待定规则 B01）。提交接口也可能在查幂等回执前先拒绝截止后的重放（F10）。网络丢失时先核对已存在提交，不盲目新建请求消耗次数；不能把目标“同键不重复计次”描述为所有重试窗口均已可用。详情见[问题清单](business-logic-audit-2026-10-28.md)。
 
 外部与平台训练采用相同效果／代码／分析标准。外部日志仅标记为学生提供；要求证明实际训练过程的实验须在发布前选择「必须平台训练」。每记录默认保留20份成果，总存储额度2GiB；可主动删除未被提交、运行或发布参考引用的成果。删除后由现有reconcile/GC安全回收物理对象，共享对象不会直接删除。
 
@@ -88,7 +90,7 @@ python predict.py --input /input/samples.csv --model-dir /submission \
 
 1. 备份数据库及 Storage，按统一 bootstrap 升级至待发布版本的 head。`20260926_0001` 是实验领域的历史起点，不是当前迁移终点；使用 `alembic current` / `alembic heads` 核对。生产禁止降级删除实验依据。
 2. API、kernel-worker 与 lab-worker 必须使用匹配的数据库、Docker daemon、对象存储、工作目录及资源预算。Kernel Worker 消费交互单元执行，Lab Worker 执行训练、验证和评分；两者不能互相替代。生产 Compose 包含这两个服务，本地脚本按配置管理 Lab、固定管理 Kernel Worker。
-3. 按学校设备设置预算：`DAI_LAB_TOTAL_CPUS`、`DAI_LAB_TOTAL_MEMORY_MB`、`DAI_LAB_INTERACTIVE_RESERVED_MEMORY_MB`、`DAI_LAB_MAX_KERNELS`、`DAI_LAB_TRAINING_CONCURRENCY`。预算应先扣除API、数据库、现有判题／构建Worker和lab-worker本身的占用。初始后台并发1、任务30分钟。
+3. 按学校设备设置预算：`DAI_LAB_TOTAL_CPUS`、`DAI_LAB_TOTAL_MEMORY_MB`、`DAI_LAB_INTERACTIVE_RESERVED_MEMORY_MB`、`DAI_LAB_MAX_KERNELS`、`DAI_LAB_TRAINING_CONCURRENCY`。预算先扣除API、数据库、判题／构建和Worker占用；默认后台并发1，单任务时限按发布配置与资源规范核对，不把旧规划时长当全局保证。
 4. 构建并检查新的CPU镜像，使用注册工具创建新环境版本，不覆盖旧的`torch-cpu`版本：
 
 ```bash
@@ -117,8 +119,10 @@ Notebook 异步排队先查看 `./start.sh logs kernel` 或生产 `kernel-worker
 
 100～200人是在线教学目标，不意味着同数量训练任务同时运行。已提供功能模拟脚本，生产MySQL、HTTP并发、磁盘和实际训练吞吐需在部署机测量。
 
-## “同班”的含义（2026-10-20）
+## “同班”的含义与回归
 
 课程实验和课程实验排行榜中的“同班”指**课程教学班**：由课程、学期、教师、独立教学班编码/名称和 `OfferingEnrollment` 名单确定。行政班不授予课程实验、提交或源码权限，也不会把另一个行政班的学生并入课程实验。
 
 学生自主练习排行榜的“我的班级”才指当前行政班，使用累计练习成绩和同一套聚合快照；练习成绩独立于课程总评。教师查看任课学生所在行政班聚合练习榜的权限，不扩展到课程成绩、提交、源码、账号档案或实验数据。旧课程实验榜在兼容期保留原课程教学班边界。
+
+普通模块实验待批改和 Lab 待复核可能未进入教师首页（F09），修复前需核对实验提交详情。专项入口为 `backend/tests/automated/test_lab*` 与实验 / Kernel 回归；使用[隔离测试配置](development.md#测试与质量检查)，真实 CPU / GPU 容器、恢复和目标容量分别取证。

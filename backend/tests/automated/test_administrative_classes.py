@@ -98,14 +98,65 @@ def test_archive_guards_and_restore(client, context):
     assert add(client, header, klass, student).status_code == 200
 
 
-@pytest.mark.parametrize('role_index', [1, 2])
-def test_students_and_teachers_cannot_read_or_write_administrative_rosters(client, context, role_index):
-    _, _, _, _, _, (klass, _) = context
-    actor = context[role_index]
-    header = auth_header(login(client, actor.username)[0])
+def test_student_cannot_read_or_write_administrative_rosters(client, context):
+    _, student, _, _, _, (klass, _) = context
+    header = auth_header(login(client, student.username)[0])
     for url in ['/majors', '/administrative-classes', f'/administrative-classes/{klass["id"]}/students']:
         assert client.get(BASE + url, headers=header).status_code == 403
     assert client.post(BASE + '/majors', headers=header, json={'code': 'X', 'name': '不能创建'}).status_code == 403
+
+
+def test_teacher_reads_directories_and_creates_classes_only(client, db_session_factory, context):
+    _, _, teacher, admin_header, major, (klass, target) = context
+    header = auth_header(login(client, teacher.username)[0])
+    listing = client.get(BASE + '/administrative-classes', headers=header)
+    assert listing.status_code == 200, listing.text
+    assert {row['code'] for row in listing.json()['items']} == {'DATA-24-2', 'DATA-25-3'}
+    majors = client.get(BASE + '/majors', headers=header)
+    assert majors.status_code == 200, majors.text
+    assert {row['code'] for row in majors.json()['items']} == {'DATA'}
+    # Teachers may create long-lived administrative classes under an active major.
+    created = client.post(BASE + '/administrative-classes', headers=header,
+                          json={'code': 'DATA-26-1', 'name': '教师新建班',
+                                'entry_year': 2026, 'major_id': major['id'],
+                                'reason': '教师建班'})
+    assert created.status_code == 201, created.text
+    assert created.json()['code'] == 'DATA-26-1'
+    duplicate = client.post(BASE + '/administrative-classes', headers=header,
+                            json={'code': 'DATA-26-1', 'name': '重复班',
+                                  'entry_year': 2026, 'major_id': major['id']})
+    assert duplicate.status_code == 409, duplicate.text
+    with db_session_factory() as db:
+        event = db.scalar(select(AuditEvent).where(
+            AuditEvent.action == 'administrative_class.create').order_by(AuditEvent.id.desc()))
+        assert event.actor_id == teacher.id
+        assert event.reason == '教师建班'
+        assert (event.changes or {}).get('actor_role') == 'teacher'
+    # Archived majors can never back a new class.
+    archived_major = client.post(BASE + '/majors', headers=admin_header,
+                                 json={'code': 'OLD', 'name': '归档专业'}).json()
+    assert client.patch(BASE + f'/majors/{archived_major["id"]}', headers=admin_header,
+                        json={'status': 'archived', 'reason': '停用'}).status_code == 200
+    rejected = client.post(BASE + '/administrative-classes', headers=header,
+                           json={'code': 'OLD-1', 'name': '不能建', 'entry_year': 2026,
+                                 'major_id': archived_major['id']})
+    assert rejected.status_code == 409, rejected.text
+    # Archive/maintenance and roster/migration writes remain administrator-only.
+    for url in [f'/administrative-classes/{klass["id"]}/students',
+                '/administrative-class-migrations']:
+        assert client.get(BASE + url, headers=header).status_code == 403
+    writes = [
+        ('POST', '/majors', {'json': {'code': 'X', 'name': '不能创建'}}),
+        ('PATCH', f'/administrative-classes/{klass["id"]}',
+         {'json': {'status': 'archived', 'reason': '越权归档'}}),
+        ('POST', f'/administrative-classes/{klass["id"]}/students',
+         {'json': {'student_ids': [1], 'reason': '越权加入'}}),
+        ('DELETE', f'/administrative-classes/{klass["id"]}/students/1', {'params': {'reason': '越权移出'}}),
+        ('POST', f'/administrative-classes/{klass["id"]}/transfer',
+         {'json': {'student_ids': [1], 'target_class_id': target['id'], 'reason': '越权转班'}}),
+    ]
+    for method, url, kwargs in writes:
+        assert client.request(method, BASE + url, headers=header, **kwargs).status_code == 403
 
 
 def test_db_enforces_single_active_identity_and_consistent_key(db_session_factory, context):

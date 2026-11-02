@@ -3,7 +3,7 @@
 
 规则：
 - 依赖（含传递依赖）存在漏洞且 (name, version) 不在 docs/security/sca-accepted.json
-  的接受清单中 → 阻断，提示去 sca-acceptances.md 补接受记录（责任人+到期日）或修复。
+  的接受清单中 → 阻断，按 docs/deployment.md 的依赖安全审计规则审批例外或修复。
 - 已接受项不阻断；接受清单随到期复核更新，版本升级后若仍被审计报出须同步改清单。
 - 用法：python scripts/check_sca.py [pip-audit 额外参数...]
 """
@@ -17,7 +17,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REQUIREMENTS = REPO_ROOT / "backend" / "requirements.txt"
 ACCEPTED_FILE = REPO_ROOT / "docs" / "security" / "sca-accepted.json"
-DOC = "docs/security/sca-acceptances.md"
+DOC = "docs/deployment.md#依赖安全审计"
 
 
 def load_accepted() -> dict[str, list[str]]:

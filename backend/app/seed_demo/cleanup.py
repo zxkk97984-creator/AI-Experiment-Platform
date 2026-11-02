@@ -75,7 +75,7 @@ def _delete_derived_system_rows(db: Session, marks: dict[str, list[int]]) -> int
     """清理 API 自动产生的、引用 Demo 用户的运行态数据。
 
     这些表不由 seed 直接创建，因此不在 demo_seed_marks 中；但它们会因调用
-    /notifications、/users/me/preferences 等接口而出现，若不清理会阻塞 users 删除。
+    /notifications 等接口而出现，若不清理会阻塞 users 删除。
     """
     user_ids = marks.get("users", [])
     if not user_ids:
@@ -102,12 +102,6 @@ def _delete_derived_system_rows(db: Session, marks: dict[str, list[int]]) -> int
 
     result = db.execute(
         text(f"DELETE FROM notifications WHERE recipient_id IN ({placeholders})"),
-        params,
-    )
-    total += result.rowcount or 0
-
-    result = db.execute(
-        text(f"DELETE FROM user_preferences WHERE user_id IN ({placeholders})"),
         params,
     )
     total += result.rowcount or 0

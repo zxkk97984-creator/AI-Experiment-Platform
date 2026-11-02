@@ -7,8 +7,8 @@ from openpyxl import Workbook, load_workbook
 import pytest
 from sqlalchemy import select, func
 
-from app.models import (AdministrativeClass, AdministrativeClassMembership, AdminBatch, User,
-                        OfferingEnrollment, TeachingClassStudent)
+from app.models import (AdministrativeClass, AdministrativeClassMembership, AdminBatch, AuditEvent,
+                        User, OfferingEnrollment, TeachingClassStudent)
 from app.services import account_batch_service as worker
 from app.services.time_utils import utc_now
 from test_administrative_classes import make_context, add
@@ -119,10 +119,10 @@ def test_class_template_requires_explicit_major_year_and_worker_creates_long_liv
     _, _, _, header, _, _ = setup
     response = client.get(BASE + '/roster-imports/template', headers=header, params={'kind': 'administrative_classes'})
     book = load_workbook(BytesIO(response.content), read_only=True)
-    assert next(book.active.values) == ('专业编码', '入学年级', '行政班编码', '行政班名称')
+    assert next(book.active.values) == ('专业编码', '入学年份', '行政班编码', '行政班名称')
     book.close()
     batch = preview(client, header, [['DATA', '2024', 'DATA-24-4', '四班']], kind='administrative_classes',
-                    headers=['专业编码', '入学年级', '行政班编码', '行政班名称'])
+                    headers=['专业编码', '入学年份', '行政班编码', '行政班名称'])
     assert confirm(client, header, batch).status_code == 202
     run_worker(db_session_factory, test_settings)
     with db_session_factory() as db:
@@ -142,3 +142,43 @@ def test_legacy_preview_cannot_be_confirmed_or_reinterpreted(client, db_session_
                          preview_digest='old-digest', policy_version=1, expires_at=utc_now()+timedelta(hours=1))
         db.add(old); db.commit()
     assert confirm(client, header, {'id': 'legacy-import', 'preview_digest': 'old-digest'}).status_code == 409
+
+
+def test_seven_column_template_and_worker_auto_creates_class(client, db_session_factory, test_settings, setup):
+    _, _, _, header, major, (klass, _) = setup
+    columns = ['学号', '姓名', '院系', '行政班编码', '行政班名称', '专业编码', '入学年份']
+    response = client.get(BASE + '/roster-imports/template', headers=header,
+                          params={'kind': 'administrative_students'})
+    book = load_workbook(BytesIO(response.content), read_only=True)
+    assert next(book.active.values) == tuple(columns)
+    book.close()
+    batch = preview(client, header, [
+        ['0240010', '自动建一班学生', '计算机学院', 'DATA-26-9', '九班', 'DATA', '2026'],
+        ['0240011', '自动建二班学生', '计算机学院', 'DATA-26-9', '九班', 'DATA', '2026'],
+    ], headers=columns)
+    assert batch['summary']['new_classes'] == 1
+    assert batch['summary']['new_accounts'] == 2
+    assert batch['summary']['memberships'] == 2
+    assert confirm(client, header, batch).status_code == 202
+    run_worker(db_session_factory, test_settings)
+    with db_session_factory() as db:
+        auto = db.scalar(select(AdministrativeClass).where(AdministrativeClass.code == 'DATA-26-9'))
+        assert auto is not None
+        assert (auto.name, auto.entry_year, auto.major_id) == ('九班', 2026, major['id'])
+        memberships = list(db.scalars(select(AdministrativeClassMembership).where(
+            AdministrativeClassMembership.administrative_class_id == auto.id,
+            AdministrativeClassMembership.status == 'active')))
+        assert len(memberships) == 2
+        audit = db.scalar(select(AuditEvent).where(
+            AuditEvent.action == 'administrative_class.create').order_by(AuditEvent.id.desc()))
+        assert audit.batch_id == batch['id']
+        assert audit.reason == '确认新版行政名单'
+        assert (audit.changes or {}).get('actor_role') == 'admin'
+
+
+def test_unknown_class_without_full_metadata_is_rejected(client, setup):
+    _, _, _, header, _, _ = setup
+    batch = preview(client, header, [['0240012', '未知班学生', '', 'NO-SUCH-CLASS']])
+    assert batch['summary']['errors'] > 0
+    assert batch['summary']['new_classes'] == 0
+    assert confirm(client, header, batch).status_code == 409

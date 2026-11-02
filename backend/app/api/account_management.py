@@ -9,11 +9,13 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.dependencies import get_db, get_redis_client, pagination, PaginationParams, require_roles
 from app.errors import api_error
-from app.models import AdminBatch, AdminBatchItem, AuditEvent, User
+from app.models import AcademicTerm, AdminBatch, AdminBatchItem, AuditEvent, TeachingClass, User
+from app.roles import ACCOUNT_MANAGER_ROLES
 from app.services import account_service as accounts
 from app.services import account_batch_service as batches
 from app.services import credential_delivery_service as credentials
 from app.models.credential_delivery import CredentialDelivery
+from app.services.offering_service import offering_read_only
 from app.services.roster_import_service import parse_xlsx, spreadsheet
 
 router = APIRouter(prefix='/admin', tags=['account-management'])
@@ -54,21 +56,26 @@ def batch_read(batch):
             'preview_digest', 'policy_version', 'reason', 'expires_at', 'finished_at', 'created_at', 'error_code')}
 
 
-def require_batch(db, batch_id):
+def require_batch(db, batch_id, actor=None):
     batch = db.get(AdminBatch, batch_id)
-    if not batch:
-        raise api_error(404, 'BATCH_NOT_FOUND', '批次不存在')
+    if not batch or (actor is not None and actor.role == 'teacher' and batch.actor_id != actor.id):
+        raise api_error(404, 'BATCH_NOT_FOUND', '批次不存在或不属于当前操作人')
     return batch
 
 
-def verify_admin(request, actor, password, redis, settings, db):
+def verify_reauth(request, actor, password, redis, settings, db):
+    """Re-check the caller's own current password and token before a sensitive action.
+
+    Delegated account managers (admin/teacher) are both eligible; the lock on the
+    actor row must be taken before the global policy row or a batch row.
+    """
     from app.api.auth import _client_ip
     from app.dependencies import get_current_payload
     from app.services.auth_service import check_login_rate_limits, record_login_failure, reset_login_failures
     from app.services.teaching_query_policy import lock_current_actor
     actor = lock_current_actor(db, actor)
-    if actor.role != 'admin':
-        raise api_error(403, 'FORBIDDEN', '只有当前有效管理员可以复核本人密码')
+    if actor.role not in ACCOUNT_MANAGER_ROLES:
+        raise api_error(403, 'FORBIDDEN', '当前账号角色无权复核本人密码')
     scheme, _, token = request.headers.get('Authorization', '').partition(' ')
     if scheme.lower() != 'bearer' or not token:
         raise api_error(401, 'INVALID_TOKEN', '缺少有效访问令牌')
@@ -93,6 +100,18 @@ def verify_admin(request, actor, password, redis, settings, db):
     reset_login_failures(redis, key)
 
 
+def _offering_brief(db, offering_id):
+    from app.models.teaching import CourseOffering
+    offering = db.get(CourseOffering, offering_id)
+    if offering is None:
+        return None
+    term = db.get(AcademicTerm, offering.academic_term_id)
+    klass = db.get(TeachingClass, offering.teaching_class_id) if offering.teaching_class_id else None
+    return {'id': offering.id, 'code': offering.code,
+            'name': offering.name or (klass.name if klass else None) or offering.code or '课程教学班',
+            'status': offering.status, 'read_only': offering_read_only(offering, term, klass)}
+
+
 @router.get('/account-security')
 def read_policy(db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
                 actor: User = Depends(require_roles('admin'))):
@@ -108,7 +127,7 @@ def read_policy(db: Session = Depends(get_db), settings: Settings = Depends(get_
 def update_policy(payload: PolicyUpdate, request: Request, db: Session = Depends(get_db),
                   settings: Settings = Depends(get_settings), actor: User = Depends(require_roles('admin')),
                   redis=Depends(get_redis_client)):
-    verify_admin(request, actor, payload.current_password, redis, settings, db)
+    verify_reauth(request, actor, payload.current_password, redis, settings, db)
     if payload.default_password is not None:
         raise api_error(422, 'SHARED_PASSWORD_UNSUPPORTED', '学生临时密码由系统独立随机生成，不再设置共享默认密码')
     accounts.cipher(settings)
@@ -128,9 +147,11 @@ def update_policy(payload: PolicyUpdate, request: Request, db: Session = Depends
 
 @router.get('/roster-imports/template')
 def import_template(kind: Literal['administrative_classes', 'administrative_students', 'administrative_class_students', 'classes', 'students', 'class_students'] = 'administrative_students',
-                    actor: User = Depends(require_roles('admin'))):
+                    actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     if not kind.startswith('administrative_'):
         raise api_error(409, 'ROSTER_SCHEMA_CHANGED', '请下载新版行政名单模板')
+    if actor.role == 'teacher' and kind == 'administrative_classes':
+        raise api_error(403, 'ADMINISTRATIVE_ARCHIVE_ADMIN_ONLY', '行政班档案导入仅管理员可执行')
     return Response(spreadsheet(kind), media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     headers={'Content-Disposition': f'attachment; filename="{kind}.xlsx"'})
 
@@ -139,22 +160,33 @@ def import_template(kind: Literal['administrative_classes', 'administrative_stud
 def preview_import(file: UploadFile = File(...), kind: Literal['administrative_classes', 'administrative_students', 'administrative_class_students', 'classes', 'students', 'class_students'] = Form(...),
                    term_id: int | None = Form(None), class_id: int | None = Form(None),
                    administrative_class_id: int | None = Form(None),
+                   offering_id: int | None = Form(None),
                    db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
-                   actor: User = Depends(require_roles('admin'))):
+                   actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     from app.services.administrative_import_service import require_schema
+    if actor.role == 'teacher' and kind == 'administrative_classes':
+        raise api_error(403, 'ADMINISTRATIVE_ARCHIVE_ADMIN_ONLY', '行政班档案导入仅管理员可执行')
+    if kind == 'administrative_classes':
+        offering_id = None  # Administrative archives never bind an offering.
+    offering = None
+    if offering_id is not None:
+        from app.services.offering_service import require_offering
+        offering = require_offering(db, offering_id, actor, write=True)
     import_scope = {'schema_version': 2, 'administrative_class_id': administrative_class_id,
-                    'term_id': term_id, 'class_id': class_id}
+                    'term_id': term_id, 'class_id': class_id,
+                    'class_policy': 'required' if actor.role == 'teacher' else 'optional',
+                    'offering_id': offering.id if offering is not None else None}
     require_schema(kind, import_scope)
     if kind == 'administrative_class_students' and administrative_class_id is None:
         raise api_error(422, 'ADMINISTRATIVE_CLASS_REQUIRED', '请选择目标行政班')
     content = file.file.read(5 * 1024 * 1024 + 1)
     inputs = parse_xlsx(content, file.filename, kind)
-    batch = batches.create_import_preview(db, actor, kind, import_scope, inputs, settings)
+    batch = batches.create_import_preview(db, actor, kind, import_scope, inputs, settings, offering=offering)
     return batch_read(batch)
 
 
 @router.get('/password-resets/template')
-def reset_template(actor: User = Depends(require_roles('admin'))):
+def reset_template(actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     return Response(spreadsheet('password_reset'),
                     media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                     headers={'Content-Disposition': 'attachment; filename="password-reset-students.xlsx"'})
@@ -163,7 +195,7 @@ def reset_template(actor: User = Depends(require_roles('admin'))):
 @router.post('/password-resets/preview-file')
 def preview_reset_file(file: UploadFile = File(...), db: Session = Depends(get_db),
                        settings: Settings = Depends(get_settings),
-                       actor: User = Depends(require_roles('admin'))):
+                       actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     from app.services.password_reset_import_service import create_preview
     inputs = parse_xlsx(file.file.read(5 * 1024 * 1024 + 1), file.filename, 'password_reset')
     return batch_read(create_preview(db, actor, inputs, settings))
@@ -171,17 +203,30 @@ def preview_reset_file(file: UploadFile = File(...), db: Session = Depends(get_d
 
 @router.post('/password-resets/preview')
 def preview_reset(payload: ResetSelection, db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
-                  actor: User = Depends(require_roles('admin'))):
+                  actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     return batch_read(batches.create_reset_preview(db, actor, payload, settings))
 
 
 @router.post('/batches/{batch_id}/confirm', status_code=202)
 def confirm(batch_id: str, payload: BatchConfirm, request: Request, db: Session = Depends(get_db),
-            settings: Settings = Depends(get_settings), actor: User = Depends(require_roles('admin')),
+            settings: Settings = Depends(get_settings),
+            actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES)),
             redis=Depends(get_redis_client)):
-    batch = require_batch(db, batch_id)
-    if batch.kind == 'password_reset' and batch.status == 'preview':
-        verify_admin(request, actor, payload.current_password, redis, settings, db)
+    batch = require_batch(db, batch_id, actor)
+    if actor.role == 'teacher' and batch.kind == 'administrative_classes':
+        raise api_error(403, 'ADMINISTRATIVE_ARCHIVE_ADMIN_ONLY', '行政班档案导入仅管理员可执行')
+    # Review matrix: password resets and every teacher import always require the
+    # caller's current password plus a reason. Legacy admin imports without an
+    # offering keep the old (reason only, no reauthentication) contract.
+    bound = (batch.kind == 'password_reset'
+             or bool(batch.scope.get('offering_id'))
+             or batch.scope.get('class_policy') == 'required')
+    if bound and batch.status == 'preview':
+        if not payload.current_password:
+            raise api_error(422, 'CURRENT_PASSWORD_REQUIRED', '请填写当前密码')
+        if not payload.reason or not payload.reason.strip():
+            raise api_error(422, 'REASON_REQUIRED', '请填写操作原因')
+        verify_reauth(request, actor, payload.current_password, redis, settings, db)
     result = batches.confirm_batch(db, batch_id, actor, payload, settings)
     try:
         redis.publish('account-batches', batch_id)
@@ -192,26 +237,32 @@ def confirm(batch_id: str, payload: BatchConfirm, request: Request, db: Session 
 
 @router.get('/batches')
 def list_batches(page: PaginationParams = Depends(pagination), db: Session = Depends(get_db),
-                 actor: User = Depends(require_roles('admin'))):
-    total = db.scalar(select(func.count()).select_from(AdminBatch))
-    rows = db.scalars(select(AdminBatch).order_by(AdminBatch.created_at.desc(), AdminBatch.id)
+                 actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
+    filters = [AdminBatch.actor_id == actor.id] if actor.role == 'teacher' else []
+    total = db.scalar(select(func.count()).select_from(AdminBatch).where(*filters))
+    rows = db.scalars(select(AdminBatch).where(*filters)
+                      .order_by(AdminBatch.created_at.desc(), AdminBatch.id)
                       .offset((page.page - 1) * page.page_size).limit(page.page_size)).all()
     return {'items': [batch_read(b) for b in rows], 'total': total, 'page': page.page, 'page_size': page.page_size}
 
 
 @router.get('/batches/{batch_id}')
 def get_batch(batch_id: str, page: PaginationParams = Depends(pagination), db: Session = Depends(get_db),
-              actor: User = Depends(require_roles('admin'))):
-    batch = require_batch(db, batch_id)
+              actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
+    batch = require_batch(db, batch_id, actor)
     query = select(AdminBatchItem).where(AdminBatchItem.batch_id == batch.id)
     total = db.scalar(select(func.count()).select_from(AdminBatchItem).where(AdminBatchItem.batch_id == batch.id))
     rows = db.scalars(query.order_by(AdminBatchItem.row_number).offset((page.page - 1) * page.page_size).limit(page.page_size)).all()
     prepared = db.scalar(select(func.count()).select_from(AdminBatchItem).where(
         AdminBatchItem.batch_id == batch.id, AdminBatchItem.prepared_hash.is_not(None)))
-    return {**batch_read(batch), 'credentials': credentials.metadata(db, batch_id=batch.id),
-            'prepared': prepared, 'total': total, 'page': page.page, 'page_size': page.page_size,
-            'items': [{'row_number': i.row_number, 'status': i.status, 'data': {k:v for k,v in i.data.items() if not k.startswith('_')},
-                       'result': i.result} for i in rows]}
+    result = {**batch_read(batch), 'credentials': credentials.metadata(db, batch_id=batch.id),
+              'prepared': prepared, 'total': total, 'page': page.page, 'page_size': page.page_size,
+              'items': [{'row_number': i.row_number, 'status': i.status, 'data': {k: v for k, v in i.data.items() if not k.startswith('_')},
+                         'result': i.result} for i in rows]}
+    offering = _offering_brief(db, batch.scope.get('offering_id')) if batch.scope.get('offering_id') else None
+    if offering is not None:
+        result['offering'] = offering
+    return result
 
 
 class CredentialExport(BaseModel):
@@ -228,17 +279,19 @@ def _credential_response(content):
 
 @router.get('/credential-deliveries')
 def list_credential_deliveries(user_id: int, db: Session = Depends(get_db),
-                              actor: User = Depends(require_roles('admin'))):
-    return {'items': credentials.metadata(db, user_id=user_id)}
+                               actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
+    return {'items': credentials.metadata(db, user_id=user_id,
+                                          actor_id=actor.id if actor.role == 'teacher' else None)}
 
 
 @router.post('/credential-deliveries/{delivery_id}/export')
 def export_credential(delivery_id: str, payload: CredentialExport, request: Request,
                       db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
-                      actor: User = Depends(require_roles('admin')), redis=Depends(get_redis_client)):
-    verify_admin(request, actor, payload.current_password, redis, settings, db)
+                      actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES)),
+                      redis=Depends(get_redis_client)):
+    verify_reauth(request, actor, payload.current_password, redis, settings, db)
     delivery = db.get(CredentialDelivery, delivery_id)
-    if not delivery:
+    if not delivery or (actor.role == 'teacher' and delivery.actor_id != actor.id):
         raise api_error(404, 'CREDENTIAL_NOT_FOUND', '凭据交付不存在')
     user = db.scalar(select(User).where(User.id == delivery.user_id).with_for_update()
                      .execution_options(populate_existing=True)) if delivery.user_id else None
@@ -251,9 +304,10 @@ def export_credential(delivery_id: str, payload: CredentialExport, request: Requ
 @router.post('/batches/{batch_id}/credentials')
 def export_batch_credentials(batch_id: str, payload: CredentialExport, request: Request,
                              db: Session = Depends(get_db), settings: Settings = Depends(get_settings),
-                             actor: User = Depends(require_roles('admin')), redis=Depends(get_redis_client)):
-    verify_admin(request, actor, payload.current_password, redis, settings, db)
-    require_batch(db, batch_id)
+                             actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES)),
+                             redis=Depends(get_redis_client)):
+    verify_reauth(request, actor, payload.current_password, redis, settings, db)
+    require_batch(db, batch_id, actor)
     user_ids = list(db.scalars(select(CredentialDelivery.user_id).where(
         CredentialDelivery.batch_id == batch_id, CredentialDelivery.user_id.is_not(None))))
     # Match reset/change-password lock order: users first, delivery records second.
@@ -269,8 +323,9 @@ def export_batch_credentials(batch_id: str, payload: CredentialExport, request: 
 
 
 @router.get('/batches/{batch_id}/report')
-def report(batch_id: str, db: Session = Depends(get_db), actor: User = Depends(require_roles('admin'))):
-    require_batch(db, batch_id)
+def report(batch_id: str, db: Session = Depends(get_db),
+           actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
+    require_batch(db, batch_id, actor)
     rows = db.scalars(select(AdminBatchItem).where(AdminBatchItem.batch_id == batch_id).order_by(AdminBatchItem.row_number)).all()
     values = [[i.row_number, i.status, '; '.join(i.result.get('errors', [])) or i.result.get('message', i.result.get('action', '')),
                i.data.get('student_no'), i.data.get('real_name'), i.data.get('class_code')] for i in rows]
@@ -278,18 +333,46 @@ def report(batch_id: str, db: Session = Depends(get_db), actor: User = Depends(r
                     headers={'Content-Disposition': 'attachment; filename="result.xlsx"', 'Cache-Control': 'private, no-store'})
 
 
+def _audit_items(db, rows):
+    ids = set()
+    for row in rows:
+        if row.target_type == 'user':
+            try:
+                ids.add(int(row.target_id))
+            except (TypeError, ValueError):
+                pass
+    users = {u.id: u for u in db.scalars(select(User).where(User.id.in_(ids)))} if ids else {}
+    items = []
+    for row in rows:
+        item = {k: getattr(row, k) for k in ('id', 'actor_id', 'action', 'target_type', 'target_id',
+                                             'batch_id', 'reason', 'changes', 'created_at')}
+        changes = row.changes or {}
+        item['actor_role'] = changes.get('actor_role')
+        target = None
+        if row.target_type == 'user':
+            try:
+                target = users.get(int(row.target_id))
+            except (TypeError, ValueError):
+                target = None
+        item['target_label'] = (' '.join(part for part in (target.student_no, target.real_name) if part)
+                                if target is not None else None)
+        items.append(item)
+    return items
+
+
 @router.get('/audit-events')
 def list_audit(action: str | None = None, target_id: str | None = None,
                page: PaginationParams = Depends(pagination), db: Session = Depends(get_db),
-               actor: User = Depends(require_roles('admin'))):
+               actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     filters = []
     if action:
         filters.append(AuditEvent.action == action)
     if target_id:
         filters.append(AuditEvent.target_id == target_id)
+    if actor.role == 'teacher':
+        filters.append(AuditEvent.actor_id == actor.id)
     total = db.scalar(select(func.count()).select_from(AuditEvent).where(*filters))
     rows = db.scalars(select(AuditEvent).where(*filters).order_by(AuditEvent.id.desc())
-                     .offset((page.page - 1) * page.page_size).limit(page.page_size)).all()
-    return {'items': [{k: getattr(r, k) for k in ('id', 'actor_id', 'action', 'target_type', 'target_id',
-                     'batch_id', 'reason', 'changes', 'created_at')} for r in rows],
+                      .offset((page.page - 1) * page.page_size).limit(page.page_size)).all()
+    return {'items': _audit_items(db, rows),
             'total': total, 'page': page.page, 'page_size': page.page_size}

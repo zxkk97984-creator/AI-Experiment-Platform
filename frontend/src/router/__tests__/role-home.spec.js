@@ -74,3 +74,57 @@ describe('/student/feedback 路由守卫', () => {
     expect(path).toBe('/teacher')
   })
 })
+
+describe('教师账号与名单路由', () => {
+  beforeEach(() => {
+    authState.isAuthenticated = false
+    authState.role = null
+    authState.user = null
+    authState.tryRestoreSession.mockReset()
+    authState.fetchMe.mockReset()
+  })
+
+  it('教师账号与批次详情路由已注册且为教师专属', () => {
+    const accounts = router.getRoutes().find((r) => r.path === '/teacher/accounts')
+    expect(accounts).toBeTruthy()
+    expect(accounts.meta.role).toBe('teacher')
+    const batch = router.getRoutes().find((r) => r.path === '/teacher/batches/:id')
+    expect(batch).toBeTruthy()
+    expect(batch.meta.role).toBe('teacher')
+  })
+
+  it('非教师角色访问教师账号页被重定向到其角色首页', async () => {
+    authState.isAuthenticated = true
+    authState.role = 'admin'
+    authState.user = { role: 'admin' }
+    authState.fetchMe.mockResolvedValue({ role: 'admin' })
+    const path = await navigate('/teacher/accounts')
+    expect(path).toBe('/admin/users')
+  })
+})
+
+describe('meta.roles 数组角色守卫', () => {
+  const probeName = 'RoleArrayProbe'
+  beforeEach(() => {
+    authState.isAuthenticated = true
+    authState.user = null
+    authState.tryRestoreSession.mockReset()
+    authState.fetchMe.mockReset()
+    if (router.hasRoute(probeName)) router.removeRoute(probeName)
+    router.addRoute({ path: '/multi-role-probe', name: probeName, meta: { roles: ['teacher', 'admin'] }, component: { template: '<div />' } })
+  })
+
+  it.each(['teacher', 'admin'])('数组内角色 %s 可访问', async (role) => {
+    authState.role = role
+    authState.user = { role }
+    const path = await navigate('/multi-role-probe')
+    expect(path).toBe('/multi-role-probe')
+  })
+
+  it('数组外角色被重定向到其角色首页', async () => {
+    authState.role = 'student'
+    authState.user = { role: 'student' }
+    const path = await navigate('/multi-role-probe')
+    expect(path).toBe('/student')
+  })
+})

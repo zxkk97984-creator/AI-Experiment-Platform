@@ -1,6 +1,6 @@
 # 项目文档导航
 
-本文是当前项目的文档入口。快速了解和启动项目请先阅读[根目录 README](../README.md)。
+本文是现行文档入口。快速启动见[根目录 README](../README.md)；按用途维护单一说明，不把旧实施计划、历史测试数或未实施规划当成当前能力。
 
 ## 开发与运行
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | [本地开发与测试](development.md) | 环境配置、手动启动、Worker、Demo 与测试 |
 | [生产部署](deployment.md) | 镜像准备、数据库 bootstrap、Compose 与发布检查 |
-| [日志与排障](observability.md) | 启动日志、结构化日志、管理员日志页与常见故障 |
+| [日志与排障](deployment.md#日志与排障) | 开发 / 生产日志入口、管理员日志页和常见故障 |
 | [架构设计总览](架构设计总览.md) | 服务边界、数据关系、队列和关键业务流程 |
 | [Demo 数据](demo-data.md) | 演示账号、数据故事线、播种与重置边界 |
 
@@ -16,24 +16,25 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [单校教学操作](school-teaching-upgrade.md) | 教务建档、授课安排、任务发布与试点顺序 |
-| [账号与名单管理](account-management.md) | 批量导入、临时密码、凭据交付及账号 Worker |
-| [行政班与课程教学班实施规格](administrative-class-course-decoupling-spec.md) | 长期行政归属、课程授权、排行榜和个人中心的规则 |
-| [行政班解耦验收记录](administrative-class-course-decoupling-acceptance.md) | 已记录的实施与回归证据，不替代生产验收 |
+| [教学与教务操作](teaching-guide.md) | 建档、授课名单、建号入班、转班、任务发布、旧归属核对与试点 |
+| [账号与名单管理](account-management.md) | 批量导入、自动建班、建号入班、临时密码、凭据交付、教师授权及账号 Worker |
+| [教学身份与权限](架构设计总览.md#教学身份权限与历史数据) | 业务不变量、权限矩阵、行政榜、成长、迁移与回归边界 |
 | [行政班与课程教学班 ADR](decisions/0001-administrative-class-course-separation.md) | 数据与权限边界的决策依据 |
+| [教师账号委派 ADR](decisions/0002-teacher-account-delegation.md) | 生产无管理员时的建号入班、行政归属导入、复核与审计边界（经 ADR-003 修订） |
+| [教师教学与账号管理包 ADR](decisions/0003-teacher-teaching-admin-delegation.md) | 教师建行政班、建号解耦、批量自动建班与本人课程教学班边界 |
 | [课程成绩簿](gradebook.md) | 配置、预览、发布快照与导出 |
 | [实验教学与自动评测](lab-learning.md) | 实验数据、训练、推理、自动评测与运行预算 |
-| [课程资料验证](course-material-validation.md) | 私有资料、上传下载与访问控制验证 |
-| [手动测试与 AI 判题](手动测试数据与AI判题指南.md) | 教学主链路操作和评分示例 |
+| [课程资料上传安全](架构设计总览.md#课程资料上传与下载边界) | 文件限制、结构校验、私有下载与替换事务 |
+| [人工验收与评分样例](development.md#人工验收与评分样例) | 专用测试班、可信版本、正确 / 错误解法和跨角色验收 |
 | [AI 代码评分方案](../DAI智能代码评分方案_V1.md) | 评分公式、Rubric 与设计依据；运行行为以代码为准 |
 
 ## 界面规范
 
 - [设计系统 V2](dai-design-system-v2.md)：颜色、排版、布局、组件和交互规范。
-- [自主练习 UI 验收记录](practice-ui-20261018.md)：2026-10-18 的专项实现和验证记录。
 
 ## 发布与安全
 
+- [未关闭业务问题及原审查证据](business-logic-audit-2026-10-28.md)：11 项问题、截止待定规则及验收目标；本轮整理未修复业务代码。
 - [生产证据清单](production-evidence-checklist.md)：真实环境的发布阻断项与责任方。
 - [环境档位运维](environment-profiles.md)：环境版本、Registry、迁移、资源与回滚。
 - [备份恢复](backup-restore.md)：MySQL、Redis、Storage、密钥和恢复演练。
@@ -41,10 +42,13 @@
 - [AI 数据治理](ai-data-governance.md)：外部 AI 调用的审批、告知和关闭路径。
 - [Docker Socket 隔离](security/docker-socket-isolation.md)：宿主机风险与隔离边界。
 - [TLS 拓扑](security/tls-topology.md)：反向代理、证书和客户端地址信任链。
-- [依赖风险接受记录](security/sca-acceptances.md)：以实际有效期和审计结果为准。
+- [依赖安全审计](deployment.md#依赖安全审计)：审计命令、例外审批与最终镜像要求。
+- [Python 风险接受配置](security/sca-accepted.json)：安全脚本直接读取，当前无批准例外；不是可随意删除的文档。
 
 ## 如何理解文档状态
 
-当前运行说明以源码、配置模板、脚本和 CI 为事实来源。带日期的验收记录只证明当时执行过的检查；[上线前评估](pre-release-assessment.md)保留历史判断，不代表当前测试结果或已获生产批准。逐篇覆盖与验证边界见[文档维护核查清单](documentation-audit.md)。
+当前运行说明以源码、配置模板、脚本和 CI 为事实来源。历史检查只证明对应版本执行过的验证，不代表当前测试结果或已获生产批准；本次发布必须重新核验[生产证据清单](production-evidence-checklist.md)。
 
 更新启动脚本、Worker、配置项或 UI 时，应同步相应专题文档和本索引。不要把开发 Fixture、占位 digest、旧测试数量或未签字清单写成生产已验收的证据。
+
+日志和依赖策略已合入部署指南，行政班规格与资料校验已合入架构 / 教学指南，人工测试流程已合入开发指南。维护时修改承接章节，不恢复并行的旧版本说明。业务规则变更仍需明确决定和影响，已知缺陷不能通过删文档取消；原审查基线与证据保留不改写成新验收。

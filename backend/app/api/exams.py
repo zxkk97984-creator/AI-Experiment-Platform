@@ -69,10 +69,10 @@ def _require_write_generation(payload: dict) -> int:
 
 def verify_student_reauth(request: Request, actor: User, password: str, redis,
                           settings: Settings, db: Session) -> None:
-    """换机接管的二次验密：复用管理员复核的 `reauth:{username}` 限流与计次/清零语义。
+    """换机接管的二次验密：复用账号操作复核的 `reauth:{username}` 限流与计次/清零语义。
 
-    先例 backend/app/api/account_management.py 的 verify_admin；二者共用同一限流键，
-    因此换机尝试与管理员复核共享失败计次，不会成为绕过限流的旁路。
+    先例 backend/app/api/account_management.py 的 verify_reauth（管理员与教师共用）；
+    二者共用同一限流键，因此换机尝试与账号操作复核共享失败计次，不会成为绕过限流的旁路。
     """
     from app.api.auth import _client_ip
     from app.dependencies import get_current_payload

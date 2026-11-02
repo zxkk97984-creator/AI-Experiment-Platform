@@ -15,12 +15,19 @@ DEFAULT_TEMPORARY_PASSWORD = "tzcaicode"
 
 
 def audit(db, actor_id, action, target_type, target_id, *, reason=None, changes=None,
-          batch_id=None, request_id=None):
+          batch_id=None, request_id=None, actor_role=None):
     if request_id is None:
         from app.logging_config import get_request_id
         request_id = get_request_id()
+    payload = json.loads(json.dumps(changes or {}, default=str))
+    if actor_role is None:
+        # Request-scoped sessions already expose the authenticated role; worker
+        # and CLI sessions pass it explicitly instead of querying the actor row.
+        actor_role = (db.info.get('teaching_actor') or {}).get('role')
+    if actor_role and 'actor_role' not in payload:
+        payload['actor_role'] = actor_role
     db.add(AuditEvent(actor_id=actor_id, action=action, target_type=target_type,
-                      target_id=str(target_id), reason=reason, changes=json.loads(json.dumps(changes or {}, default=str)),
+                      target_id=str(target_id), reason=reason, changes=payload,
                       batch_id=batch_id, request_id=request_id))
 
 
@@ -75,7 +82,7 @@ def temporary_policy(db, settings):
 def ensure_password_session(user):
     if user.must_change_password and user.temporary_password_expires_at:
         if as_utc(user.temporary_password_expires_at) <= utc_now():
-            raise api_error(403, 'TEMPORARY_PASSWORD_EXPIRED', '临时密码已过期，请联系管理员重置')
+            raise api_error(403, 'TEMPORARY_PASSWORD_EXPIRED', '临时密码已过期，请联系教师或管理员重置')
 
 
 def ensure_full_account(user):
@@ -117,6 +124,57 @@ def change_own_password(db, user, password, current_password, settings):
         raise api_error(422, 'PASSWORD_REUSED', '请使用不同于当前密码、共享密码及学号的个人密码')
     change_credentials(db, user, hash_password(password))
     audit(db, user.id, 'password.change', 'user', user.id)
+    return user
+
+
+def create_student_account(db, actor, *, student_no, real_name, department, reason,
+                           administrative_class=None, offering=None, settings):
+    """Create one student account, optionally assigning a class and offering.
+
+    The administrative class is the primary enrolment unit; an offering is only
+    an optional quick enrolment into the actor's own writable course offering.
+    Callers own the transaction: any failure (uniqueness, membership conflict,
+    enrollment conflict, credential preparation) must roll back the whole
+    account creation so no half-created student is left behind.
+    """
+    from app.services import administrative_service
+    from app.services import credential_delivery_service as credentials
+    from app.services.offering_service import enroll_student
+
+    student_no = student_no.strip() if student_no else None
+    real_name = real_name.strip()
+    if not student_no or len(student_no) > 80 or not real_name or len(real_name) > 120:
+        raise api_error(422, 'INVALID_USER_FIELD', '请检查学号及姓名长度')
+    if db.scalar(select(User).where(User.username == student_no)):
+        raise api_error(409, 'USERNAME_EXISTS', '用户名已存在')
+    if db.scalar(select(User).where(User.student_no == student_no)):
+        raise api_error(409, 'STUDENT_NO_EXISTS', '学号已存在')
+    _legacy_password, days, _version = temporary_policy(db, settings)
+    delivery, password = credentials.prepare(db, actor.id, settings, f'student:{student_no}')
+    try:
+        validate_password_rules(password, student_no)
+    except ValueError as exc:
+        raise api_error(422, 'PASSWORD_POLICY', str(exc))
+    user = User(username=student_no, student_no=student_no, real_name=real_name,
+                department=department or None, role='student', status='active',
+                password_hash=hash_password(password), must_change_password=True,
+                temporary_password_expires_at=utc_now() + timedelta(days=days))
+    db.add(user)
+    db.flush()
+    credentials.issue(db, delivery, user, settings)
+    changes = {}
+    if administrative_class is not None:
+        administrative_service.add_members(db, klass=administrative_class, student_ids=[user.id],
+                                           actor=actor, reason=reason, actor_role=actor.role)
+        changes['administrative_class_id'] = administrative_class.id
+    if offering is not None:
+        enroll_student(db, offering, user.id, origin='manual')
+        changes['offering_id'] = offering.id
+    audit(db, actor.id, 'user.create', 'user', user.id, reason=reason,
+          changes=changes, actor_role=actor.role)
+    if offering is not None:
+        audit(db, actor.id, 'offering.students.add', 'course_offering', offering.id, reason=reason,
+              changes={'student_ids': [user.id], 'created': True}, actor_role=actor.role)
     return user
 
 

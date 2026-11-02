@@ -1,33 +1,124 @@
-"""TASK-027（F-38/F-39/R-03）：文档链接校验——README 与 docs 的相对链接必须落盘。
+"""Local documentation links and heading anchors must survive consolidation.
 
-命令类说明（compose up/backup.sh 等）不在此处执行，其正确性由 CI docker-smoke
-与 TASK-014/016 的演练记录守护。
+Examples inside fenced code are not links. These checks never execute runbooks.
 """
 import re
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOC_FILES = sorted(
-    [REPO_ROOT / "README.md"]
+    [REPO_ROOT / "README.md", REPO_ROOT / "DAI智能代码评分方案_V1.md"]
     + [p for p in (REPO_ROOT / "docs").rglob("*.md")]
 )
 
-LINK_RE = re.compile(r"\]\((?!https?://|mailto:|#)([^)#]+)")
+LINK_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+)\)")
+
+
+def _outside_fences(text: str) -> str:
+    lines = []
+    fence = None
+    for line in text.splitlines():
+        marker = re.match(r"^\s*(`{3,}|~{3,})(.*)$", line)
+        if marker:
+            token = marker.group(1)
+            if fence is None:
+                fence = token
+            elif token[0] == fence[0] and len(token) >= len(fence) and not marker.group(2).strip():
+                fence = None
+            continue
+        if fence is None:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _heading_anchors(text: str) -> set[str]:
+    visible = _outside_fences(text)
+    anchors = set(re.findall(r'(?:id|name)=["\']([^"\']+)["\']', visible))
+    generated = set()
+    for line in visible.splitlines():
+        heading = re.match(r"^#{1,6}\s+(.+?)\s*#*$", line)
+        if not heading:
+            continue
+        value = re.sub(r"<[^>]+>", "", heading.group(1)).lower()
+        value = re.sub(r"[^\w\-\s]", "", value)
+        value = re.sub(r"\s", "-", value)
+        anchor = value
+        suffix = 0
+        while anchor in generated:
+            suffix += 1
+            anchor = f"{value}-{suffix}"
+        generated.add(anchor)
+        anchors.add(anchor)
+    return anchors
+
+
+def _link_errors(doc: Path) -> list[str]:
+    visible = _outside_fences(doc.read_text(encoding="utf-8"))
+    targets = LINK_RE.findall(visible)
+    targets.extend(re.findall(r"^\s*\[[^\]]+\]:\s*(\S+)", visible, flags=re.MULTILINE))
+    errors = []
+    for raw in targets:
+        parsed = urlsplit(raw.strip().split(' "', 1)[0].strip("<>"))
+        if parsed.scheme or parsed.netloc or parsed.path.startswith("/"):
+            continue
+        target = (doc.parent / unquote(parsed.path)).resolve() if parsed.path else doc
+        if not target.is_file():
+            errors.append(f"missing file: {raw}")
+        elif parsed.fragment and target.suffix == ".md":
+            if unquote(parsed.fragment) not in _heading_anchors(target.read_text(encoding="utf-8")):
+                errors.append(f"missing heading: {raw}")
+    return errors
 
 
 @pytest.mark.parametrize("doc", DOC_FILES, ids=lambda p: str(p.relative_to(REPO_ROOT)))
 def test_relative_links_resolve(doc: Path):
-    """每个相对链接指向真实存在的文件（锚点是否存在由人工对照）。"""
-    text = doc.read_text(encoding="utf-8")
-    broken = []
-    for match in LINK_RE.finditer(text):
-        raw = match.group(1).strip()
-        target = (doc.parent / raw).resolve()
-        if not target.exists():
-            broken.append(raw)
-    assert not broken, f"{doc.relative_to(REPO_ROOT)} 断链: {broken}"
+    assert not (broken := _link_errors(doc)), f"{doc.relative_to(REPO_ROOT)} 断链: {broken}"
+
+
+def test_links_check_chinese_duplicate_and_explicit_anchors(tmp_path):
+    target = tmp_path / "target.md"
+    target.write_text('# 教学规则\n## 重试\n## 重试\n<a id="f01"></a>\n', encoding="utf-8")
+    source = tmp_path / "source.md"
+    source.write_text(
+        "[规则](target.md#教学规则)\n[重复](target.md#重试-1)\n"
+        "[问题](target.md#f01)\n[编码](target.md#%E9%87%8D%E8%AF%95)\n"
+        "[引用]: target.md#重试\n",
+        encoding="utf-8",
+    )
+    assert _link_errors(source) == []
+    source.write_text("[失效](target.md#不存在)\n[丢失](deleted.md)\n", encoding="utf-8")
+    assert _link_errors(source) == [
+        "missing heading: target.md#不存在", "missing file: deleted.md",
+    ]
+
+
+def test_fenced_link_examples_do_not_require_files(tmp_path):
+    source = tmp_path / "source.md"
+    source.write_text(
+        "````markdown\n```python\n[example](not-a-file.md)\n```\n````\n"
+        "~~~text\n[example](also-not-a-file.md)\n~~~\n",
+        encoding="utf-8",
+    )
+    assert _link_errors(source) == []
+
+
+def test_fence_with_trailing_text_does_not_close_code_block(tmp_path):
+    source = tmp_path / "source.md"
+    source.write_text(
+        "```markdown\n```text\n[example](not-a-file.md)\n```\n"
+        "[missing](missing.md)\n",
+        encoding="utf-8",
+    )
+    assert _link_errors(source) == ["missing file: missing.md"]
+
+
+def test_heading_suffixes_do_not_collide_with_existing_slugs():
+    assert _heading_anchors("# 重试\n## 重试\n## 重试-1\n## 重试\n") == {
+        "重试", "重试-1", "重试-1-1", "重试-2",
+    }
 
 
 @pytest.mark.parametrize("doc", DOC_FILES, ids=lambda p: str(p.relative_to(REPO_ROOT)))

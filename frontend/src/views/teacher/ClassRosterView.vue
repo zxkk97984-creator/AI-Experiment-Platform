@@ -3,7 +3,10 @@ import { computed, onMounted, ref } from 'vue'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
+import CredentialExportPanel from '../../components/admin/CredentialExportPanel.vue'
+import { administrativeAPI } from '../../api/administrative.js'
 import { offeringsAPI } from '../../api/offerings.js'
+import { usersAPI } from '../../api/users.js'
 import { useAppStore } from '../../stores/app.js'
 
 const app = useAppStore()
@@ -16,6 +19,22 @@ const loading = ref(true)
 const rosterLoading = ref(false)
 const query = ref('')
 const pageSize = 20
+const createOpen = ref(false)
+const createBusy = ref(false)
+const createError = ref('')
+const createForm = ref({ student_no: '', real_name: '', department: '', administrative_class_id: '', reason: '' })
+const administrativeClasses = ref([])
+const classDialogOpen = ref(false)
+const classDialogBusy = ref(false)
+const classDialogError = ref('')
+const classForm = ref({ major_id: '', entry_year: '', code: '', name: '', reason: '' })
+const majors = ref([])
+const majorsLoading = ref(false)
+const resetTarget = ref(null)
+const resetBusy = ref(false)
+const resetError = ref('')
+const resetForm = ref({ current_password: '', reason: '' })
+const credentialStudent = ref(null)
 
 const selectedClass = computed(() => classes.value.find(item => String(item.id) === String(selectedClassId.value)) || null)
 const classPageCount = computed(() => Math.max(1, Math.ceil(classes.value.length / pageSize)))
@@ -28,13 +47,22 @@ const filteredStudents = computed(() => {
 const studentPageCount = computed(() => Math.max(1, Math.ceil(filteredStudents.value.length / pageSize)))
 const visibleStudents = computed(() => filteredStudents.value.slice((studentPage.value - 1) * pageSize, studentPage.value * pageSize))
 const activeStudents = computed(() => roster.value.filter(student => student.status === 'active').length)
+// 只读教学班（学期关闭或档案只读）不开放建号与重置；下载既有凭据不受影响。
+const writable = computed(() => selectedClass.value?.status === 'active' && !selectedClass.value?.read_only)
+const canCreateStudent = computed(() => [createForm.value.student_no, createForm.value.real_name, createForm.value.administrative_class_id, createForm.value.reason].every(value => String(value ?? '').trim()))
+const classDialogReady = computed(() => [classForm.value.major_id, classForm.value.entry_year, classForm.value.code, classForm.value.name, classForm.value.reason].every(value => String(value ?? '').trim()))
 
 function classTitle(item) {
   return [item.course_title, item.class_name || item.name].filter(Boolean).join(' · ')
 }
 function classSubtitle(item) {
-  return [item.term_name, item.code, `${item.student_count ?? 0} 人`,
-    item.status === 'active' ? '教学中' : item.status === 'archived' ? '已归档' : '待确认'].filter(Boolean).join(' · ')
+  const state = item.read_only ? '只读' : item.status === 'active' ? '教学中' : item.status === 'archived' ? '已归档' : '待确认'
+  return [item.term_name, item.code, `${item.student_count ?? 0} 人`, state].filter(Boolean).join(' · ')
+}
+function administrativeClassLabel(item) {
+  if (!item) return ''
+  const base = [item.major?.name, item.entry_year ? `${item.entry_year}级` : '', item.name].filter(Boolean).join(' · ')
+  return item.code ? `${base}（${item.code}）` : base
 }
 async function loadRoster(id) {
   rosterLoading.value = true
@@ -53,6 +81,10 @@ async function loadRoster(id) {
 async function selectClass(item) {
   selectedClassId.value = String(item.id)
   query.value = ''
+  createOpen.value = false
+  classDialogOpen.value = false
+  resetTarget.value = null
+  credentialStudent.value = null
   await loadRoster(item.id)
 }
 async function load() {
@@ -84,6 +116,110 @@ async function changeClassPage(nextPage) {
 }
 function searchStudents() { studentPage.value = 1 }
 function clearSearch() { query.value = ''; studentPage.value = 1 }
+
+async function loadAdministrativeClasses() {
+  if (administrativeClasses.value.length) return
+  try {
+    const { data } = await administrativeAPI.listClasses({ status: 'active', page: 1, page_size: 100 })
+    administrativeClasses.value = data.items || []
+  } catch (e) {
+    createError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
+  }
+}
+async function loadMajors() {
+  if (majors.value.length || majorsLoading.value) return
+  majorsLoading.value = true; classDialogError.value = ''
+  try { const { data } = await administrativeAPI.listMajors({ status: 'active', page: 1, page_size: 100 }); majors.value = data.items || [] }
+  catch (e) { classDialogError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
+  finally { majorsLoading.value = false }
+}
+function openClassDialog() {
+  classForm.value = { major_id: '', entry_year: '', code: '', name: '', reason: '' }
+  classDialogError.value = ''
+  classDialogOpen.value = true
+  loadMajors()
+}
+async function createAdministrativeClass() {
+  if (classDialogBusy.value || !classDialogReady.value) return
+  const form = classForm.value
+  classDialogBusy.value = true; classDialogError.value = ''
+  try {
+    const { data } = await administrativeAPI.createClass({
+      code: form.code.trim(), name: form.name.trim(), entry_year: Number(form.entry_year), major_id: Number(form.major_id),
+    })
+    administrativeClasses.value = [data, ...administrativeClasses.value]
+    createForm.value.administrative_class_id = data.id
+    classDialogOpen.value = false
+    app.showToast(`行政班已创建并选中：${administrativeClassLabel(data)}`)
+  } catch (e) {
+    classDialogError.value = e.response?.data?.detail?.message || '创建行政班失败，请检查编码后重试'
+  } finally { classDialogBusy.value = false }
+}
+async function openCreate() {
+  if (!writable.value) return
+  createForm.value = { student_no: '', real_name: '', department: '', administrative_class_id: '', reason: '' }
+  createError.value = ''
+  createOpen.value = true
+  await loadAdministrativeClasses()
+}
+async function submitCreate() {
+  if (createBusy.value || !writable.value || !selectedClass.value || !canCreateStudent.value) return
+  const form = createForm.value
+  createBusy.value = true
+  createError.value = ''
+  try {
+    const payload = {
+      student_no: form.student_no.trim(),
+      real_name: form.real_name.trim(),
+      role: 'student',
+      administrative_class_id: Number(form.administrative_class_id),
+      offering_id: Number(selectedClass.value.id),
+      reason: form.reason.trim(),
+    }
+    if (form.department.trim()) payload.department = form.department.trim()
+    const { data } = await usersAPI.create(payload)
+    createOpen.value = false
+    classDialogOpen.value = false
+    await loadRoster(selectedClass.value.id)
+    credentialStudent.value = data
+    app.showToast('学生已创建并加入行政班与本班，可下载临时凭据')
+  } catch (e) {
+    createError.value = e.response?.data?.detail?.message || '创建学生失败，请检查学号后重试'
+  } finally {
+    createBusy.value = false
+  }
+}
+
+function openReset(student) {
+  if (!writable.value || student.status !== 'active') return
+  resetTarget.value = student
+  resetForm.value = { current_password: '', reason: '' }
+  resetError.value = ''
+}
+async function submitReset() {
+  if (resetBusy.value || !writable.value || !resetTarget.value) return
+  const form = resetForm.value
+  if (!form.current_password || !form.reason.trim()) {
+    resetError.value = '请填写当前密码和重置原因'
+    return
+  }
+  resetBusy.value = true
+  resetError.value = ''
+  try {
+    await usersAPI.resetPassword(resetTarget.value.id, { current_password: form.current_password, reason: form.reason.trim() })
+    resetTarget.value = null
+    app.showToast('学生密码已重置，可在「下载凭据」中导出临时凭据')
+  } catch (e) {
+    resetError.value = e.response?.data?.detail?.message || '重置密码失败，请核对当前密码后重试'
+  } finally {
+    resetBusy.value = false
+  }
+}
+
+function openCredentials(student) {
+  credentialStudent.value = student
+}
+
 onMounted(load)
 </script>
 
@@ -94,7 +230,7 @@ onMounted(load)
         <div class="ph-title">
           <p class="eyebrow">教学 / 课程教学班</p>
           <h1>班级与学员</h1>
-          <p class="lead">按课程教学班查看自己的授课名单。行政班只在练习榜和选人来源中使用。</p>
+          <p class="lead">按课程教学班查看自己的授课名单，并在此新建学生、重置密码和下载临时凭据。批量导入请前往「账号与名单」。</p>
         </div>
       </section>
 
@@ -134,9 +270,16 @@ onMounted(load)
         <section class="panel">
           <div class="panel-head">
             <div class="ph-label"><p class="eyebrow">Students</p><h3>授课名单</h3></div>
-            <p class="muted">仅当前教学班在册及历史状态</p>
+            <div v-if="selectedClass" class="roster-head-actions">
+              <RouterLink class="button button-secondary" :to="`/teacher/offerings/${selectedClass.id}`">管理课程名单</RouterLink>
+              <button type="button" class="button button-primary" :disabled="!writable" @click="openCreate">新建学生并加入本班</button>
+            </div>
           </div>
           <div class="panel-body">
+            <p v-if="selectedClass && !writable" class="roster-readonly" role="status">
+              <AppIcon name="lock" :size="14" />
+              当前教学班只读或未处于教学中，不能新建学生或重置密码；既有名单与凭据仍可查看。
+            </p>
             <label class="searchbox" style="width: 100%; margin-bottom: 12px;">
               <AppIcon name="search" :size="15" />
               <input v-model="query" type="search" class="input" placeholder="搜索姓名、学号或账号" @keyup.enter="searchStudents" />
@@ -149,16 +292,20 @@ onMounted(load)
             <div v-else-if="filteredStudents.length === 0" class="empty">
               <div class="empty-mark"><AppIcon name="user" :size="20" /></div>
               <h3>{{ roster.length ? '没有匹配学员' : '暂无学员' }}</h3>
-              <p>{{ roster.length ? '调整搜索条件后重试。' : '管理员可在授课安排中按行政班或单个学生加入名单。' }}</p>
+              <p>{{ roster.length ? '调整搜索条件后重试。' : '可点击「新建学生并加入本班」补录单个学生，或到「管理课程名单」按行政班批量加入。' }}</p>
             </div>
             <div v-else class="table-scroll">
               <table class="ds-table">
-                <thead><tr><th>姓名</th><th>学号</th><th>状态</th></tr></thead>
+                <thead><tr><th>姓名</th><th>学号</th><th>状态</th><th>操作</th></tr></thead>
                 <tbody>
                   <tr v-for="student in visibleStudents" :key="student.id">
                     <td><span class="cell-main">{{ student.real_name }}</span></td>
                     <td>{{ student.student_no || '—' }}</td>
                     <td>{{ student.status === 'active' ? '在班' : student.status === 'removed' ? '已移出' : '已转出' }}</td>
+                    <td class="roster-actions">
+                      <button type="button" class="button button-ghost roster-action" :disabled="!writable || student.status !== 'active'" @click="openReset(student)">重置密码</button>
+                      <button type="button" class="button button-ghost roster-action" @click="openCredentials(student)">下载凭据</button>
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -168,6 +315,83 @@ onMounted(load)
         </section>
       </div>
     </section>
+
+    <div v-if="createOpen" class="roster-dialog-backdrop" @click.self="createOpen = false">
+      <section role="dialog" aria-modal="true" aria-labelledby="roster-create-title" class="roster-dialog roster-dialog--create">
+        <header class="roster-dialog-head">
+          <div><h2 id="roster-create-title">新建学生并加入本班</h2><p v-if="selectedClass">{{ classTitle(selectedClass) }} · 学生账号立即生效，首次登录须修改密码。</p></div>
+          <button type="button" class="roster-dialog-close" aria-label="关闭新建学生对话框" @click="createOpen = false"><AppIcon name="close" :size="15" /></button>
+        </header>
+        <form class="roster-form" @submit.prevent="submitCreate">
+          <label>学号<input v-model="createForm.student_no" required maxlength="40" placeholder="学生登录账号，须全校唯一" /></label>
+          <label>姓名<input v-model="createForm.real_name" required maxlength="80" /></label>
+          <label>院系（可选）<input v-model="createForm.department" maxlength="120" /></label>
+          <div class="roster-class-field">
+            <label>行政班<DsSelect v-model="createForm.administrative_class_id" required :disabled="createBusy"><option value="">请选择行政班</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
+            <button type="button" class="button button-secondary" :disabled="createBusy" @click="openClassDialog">新建行政班</button>
+          </div>
+          <label>操作原因<input v-model="createForm.reason" required maxlength="500" placeholder="如：本学期补录学生" /></label>
+          <p v-if="createError" role="alert" class="error">{{ createError }}</p>
+          <footer class="roster-dialog-actions">
+            <button type="button" class="button button-secondary" :disabled="createBusy" @click="createOpen = false">取消</button>
+            <button type="submit" class="button button-primary" :disabled="createBusy || !writable || !canCreateStudent">{{ createBusy ? '正在创建…' : '创建并加入本班' }}</button>
+          </footer>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="classDialogOpen" class="roster-dialog-backdrop roster-dialog-backdrop--stacked" @click.self="classDialogOpen = false">
+      <section role="dialog" aria-modal="true" aria-labelledby="roster-class-title" class="roster-dialog roster-dialog--class">
+        <header class="roster-dialog-head">
+          <div><h2 id="roster-class-title">新建行政班</h2><p>行政班跨学期延续；专业须已建档并启用，编码全校唯一。</p></div>
+          <button type="button" class="roster-dialog-close" aria-label="关闭新建行政班对话框" @click="classDialogOpen = false"><AppIcon name="close" :size="15" /></button>
+        </header>
+        <form class="roster-form" @submit.prevent="createAdministrativeClass">
+          <label>专业<DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
+          <div class="roster-class-grid">
+            <label>入学年份<input v-model.number="classForm.entry_year" type="number" min="1900" max="9999" required placeholder="如 2026" :disabled="classDialogBusy" /></label>
+            <label>行政班编码<input v-model="classForm.code" required maxlength="80" placeholder="如 24621601" :disabled="classDialogBusy" /></label>
+          </div>
+          <label>行政班名称<input v-model="classForm.name" required maxlength="160" placeholder="如 2026级1班" :disabled="classDialogBusy" /></label>
+          <label>原因<input v-model="classForm.reason" required maxlength="500" placeholder="如：新生分班" :disabled="classDialogBusy" /></label>
+          <p v-if="classDialogError" role="alert" class="error">{{ classDialogError }}</p>
+          <footer class="roster-dialog-actions">
+            <button type="button" class="button button-secondary" :disabled="classDialogBusy" @click="classDialogOpen = false">取消</button>
+            <button type="submit" class="button button-primary" :disabled="classDialogBusy || !classDialogReady">{{ classDialogBusy ? '正在创建…' : '创建行政班' }}</button>
+          </footer>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="resetTarget" class="roster-dialog-backdrop" @click.self="resetTarget = null">
+      <section role="dialog" aria-modal="true" aria-labelledby="roster-reset-title" class="roster-dialog">
+        <header class="roster-dialog-head">
+          <div><h2 id="roster-reset-title">重置学生密码</h2><p>{{ resetTarget.real_name }} · {{ resetTarget.student_no || resetTarget.username }} · 生成独立临时密码，旧登录立即失效。</p></div>
+          <button type="button" class="roster-dialog-close" aria-label="关闭重置密码对话框" @click="resetTarget = null"><AppIcon name="close" :size="15" /></button>
+        </header>
+        <form class="roster-form" @submit.prevent="submitReset">
+          <label>重置原因<input v-model="resetForm.reason" required maxlength="500" placeholder="如：学生忘记密码" /></label>
+          <label>当前密码<input v-model="resetForm.current_password" type="password" autocomplete="current-password" required placeholder="复核本人身份" /></label>
+          <p v-if="resetError" role="alert" class="error">{{ resetError }}</p>
+          <footer class="roster-dialog-actions">
+            <button type="button" class="button button-secondary" :disabled="resetBusy" @click="resetTarget = null">取消</button>
+            <button type="submit" class="button button-primary" :disabled="resetBusy || !writable">{{ resetBusy ? '正在重置…' : '确认重置' }}</button>
+          </footer>
+        </form>
+      </section>
+    </div>
+
+    <div v-if="credentialStudent" class="roster-dialog-backdrop" @click.self="credentialStudent = null">
+      <section role="dialog" aria-modal="true" aria-labelledby="roster-credential-title" class="roster-dialog roster-dialog--credential">
+        <header class="roster-dialog-head">
+          <div><h2 id="roster-credential-title">学生临时凭据</h2><p>{{ credentialStudent.real_name }} · {{ credentialStudent.student_no || credentialStudent.username }}</p></div>
+          <button type="button" class="roster-dialog-close" aria-label="关闭凭据对话框" @click="credentialStudent = null"><AppIcon name="close" :size="15" /></button>
+        </header>
+        <div class="roster-dialog-body">
+          <CredentialExportPanel :user-id="credentialStudent.id" />
+        </div>
+      </section>
+    </div>
   </AppLayout>
 </template>
 
@@ -180,5 +404,29 @@ onMounted(load)
 .class-title { font-weight: 600; overflow-wrap: anywhere; }
 .class-meta, .muted { color: var(--muted); font-size: var(--text-sm); }
 .roster-search-button { margin-bottom: 12px; }
-@media (max-width: 760px) { .roster-grid { grid-template-columns: 1fr; } }
+.roster-head-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.roster-readonly { display: flex; align-items: flex-start; gap: 6px; margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); color: var(--muted); font-size: var(--text-sm); }
+.roster-readonly svg { flex: none; margin-top: 2px; }
+.roster-actions { display: flex; flex-wrap: wrap; gap: 6px; white-space: nowrap; }
+.roster-action { padding: 4px 8px; font-size: var(--text-sm); }
+.roster-class-field { display: flex; align-items: flex-end; gap: 8px; }
+.roster-class-field label { flex: 1; min-width: 0; }
+.roster-class-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.roster-dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: var(--space-4); background: color-mix(in oklch, var(--fg) 35%, transparent); }
+.roster-dialog-backdrop--stacked { z-index: 1200; }
+.roster-dialog { width: min(100%, 560px); max-height: 90vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
+.roster-dialog--credential { width: min(100%, 620px); }
+.roster-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: var(--space-5); border-bottom: 1px solid var(--border); }
+.roster-dialog-head h2 { font-size: var(--text-xl); }
+.roster-dialog-head p { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--text-sm); }
+.roster-dialog-close { display: inline-flex; flex: none; align-items: center; justify-content: center; width: 30px; height: 30px; padding: 0; border: 0; border-radius: var(--radius-md); background: transparent; color: var(--muted); }
+.roster-dialog-close:hover { background: var(--surface-sunken); color: var(--fg); }
+.roster-form { display: grid; gap: 14px; padding: var(--space-5); }
+.roster-form label { display: grid; gap: 7px; color: var(--fg); font-size: var(--text-base); font-weight: 500; }
+.roster-form input { width: 100%; min-width: 0; }
+.roster-form .error { margin: 0; color: var(--danger); font-size: var(--text-sm); }
+.roster-dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.roster-dialog-body { padding: var(--space-5); }
+.roster-dialog-body :deep(.account-panel) { border: 0; padding: 0; }
+@media (max-width: 760px) { .roster-grid { grid-template-columns: 1fr; } .roster-head-actions { width: 100%; justify-content: flex-start; } .roster-class-grid { grid-template-columns: 1fr; } .roster-class-field { align-items: stretch; flex-direction: column; } }
 </style>

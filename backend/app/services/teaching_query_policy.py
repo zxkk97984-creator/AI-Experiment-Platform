@@ -6,12 +6,42 @@ Route authorization remains mandatory. This ORM boundary also protects joins,
 dashboard counts and lazy loads that otherwise accidentally use course ownership.
 """
 import logging
+from contextlib import contextmanager
 
 from sqlalchemy import and_, event, exists, or_, select
 from sqlalchemy.orm import Session, with_loader_criteria
 
 
 logger = logging.getLogger(__name__)
+
+# Session flag consumed only by the roster write primitives below. It narrows
+# the teacher read scope for the duration of a projection reconcile, never for
+# an ordinary client read.
+ROSTER_PROJECTION_WRITE = 'roster_projection_write'
+
+
+@contextmanager
+def roster_projection_write(db):
+    """Let roster write primitives reconcile the CourseEnrollment projection.
+
+    ``enroll_student`` and ``sync_course_enrollment_projection`` read rows that
+    predate or outlive the active enrolment they create/remove, while the
+    teacher read scope hides every projection without an active enrolment in
+    the teacher's own offerings. Without this window the primitive would
+    duplicate-insert against ``uq_course_student`` (500) or skip a legitimate
+    ``dropped`` transition. Callers must already be authorized by
+    ``require_offering(write=True)``/``lock_offerings_sorted``; only the
+    CourseEnrollment rule is suspended and no client-facing read changes scope.
+    """
+    previous = db.info.get(ROSTER_PROJECTION_WRITE)
+    db.info[ROSTER_PROJECTION_WRITE] = True
+    try:
+        yield
+    finally:
+        if previous is None:
+            db.info.pop(ROSTER_PROJECTION_WRITE, None)
+        else:
+            db.info[ROSTER_PROJECTION_WRITE] = previous
 
 
 @event.listens_for(Session, 'do_orm_execute')
@@ -50,6 +80,12 @@ def _scope_queries(state):
         own_exam = exists(select(ExamAnswer.id).join(ExamSubmission).join(Exam).where(
             ExamAnswer.id == CodeGrade.exam_answer_id, Exam.offering_id.in_(scopes)).correlate(CodeGrade))
         rules.append((CodeGrade, or_(own_code, own_exam)))
+        if state.session.info.get(ROSTER_PROJECTION_WRITE):
+            # Roster write primitives reconcile course_enrollments across every
+            # offering of the course; hiding rows without a currently active
+            # teacher enrolment would duplicate-insert on uq_course_student or
+            # skip a dropped transition. Every other teaching rule stays in force.
+            rules = [(model, predicate) for model, predicate in rules if model is not CourseEnrollment]
     else:
         scopes = select(CourseOffering.id).join(OfferingEnrollment).where(
             OfferingEnrollment.student_id == ident, OfferingEnrollment.status == 'active', CourseOffering.status == 'active')

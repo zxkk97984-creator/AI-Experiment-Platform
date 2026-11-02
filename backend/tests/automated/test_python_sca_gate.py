@@ -29,3 +29,11 @@ def test_audit_exit_status_and_complete_result_are_both_required(monkeypatch, st
 
 def test_expired_acceptances_are_removed():
     assert gate.load_accepted() == {}
+
+
+def test_gate_policy_reference_points_to_an_existing_document():
+    document, _, anchor = gate.DOC.partition('#')
+    policy = ROOT / document
+    assert policy.is_file()
+    if anchor:
+        assert f'## {anchor}' in policy.read_text(encoding='utf-8')

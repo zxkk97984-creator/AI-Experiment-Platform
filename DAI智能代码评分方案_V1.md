@@ -14,7 +14,7 @@
 - 教师仅在当前授课范围复核；课程内容所有权不授予其他班级源码或评分权限。自主练习由管理员管理，不能套用本文的教师权限。
 - 外部 AI 受[数据治理审批](docs/ai-data-governance.md)约束。公平性、一致性与教师样本验证仍需实测，不能因实现公式就宣称通过。
 
-操作见[手动测试指南](docs/手动测试数据与AI判题指南.md)。实现入口为 `backend/app/services/score_merger.py`、`grading_version_service.py`、`ai_grading_setup_service.py` 和 `grading_runner.py`。
+操作见[人工验收与评分样例](docs/development.md#人工验收与评分样例)。实现入口为 `backend/app/services/score_merger.py`、`grading_version_service.py`、`ai_grading_setup_service.py` 和 `grading_runner.py`。
 
 ---
 

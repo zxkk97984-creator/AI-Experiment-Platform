@@ -117,6 +117,12 @@ class UserCreate(BaseModel):
     student_no: str | None = Field(default=None, max_length=80)
     role: UserRole
     status: Literal["active", "disabled"] = "active"
+    # Delegated account creation: teachers must bind the student to an
+    # administrative class and provide a reason; the course offering is optional
+    # quick enrolment. Administrators may create unassigned accounts.
+    administrative_class_id: int | None = Field(default=None, gt=0)
+    offering_id: int | None = Field(default=None, gt=0)
+    reason: str | None = Field(default=None, max_length=500)
 
     @field_validator("password")
     @classmethod

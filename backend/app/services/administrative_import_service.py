@@ -6,7 +6,8 @@ import json
 from sqlalchemy import select
 
 from app.errors import api_error
-from app.models import AdministrativeClass, AdministrativeClassMembership, Major, User
+from app.models import (AcademicTerm, AdministrativeClass, AdministrativeClassMembership,
+                        CourseOffering, Major, OfferingEnrollment, User)
 
 IMPORT_KINDS = {'administrative_classes', 'administrative_students', 'administrative_class_students'}
 SCHEMA_VERSION = 2
@@ -19,8 +20,9 @@ def require_schema(kind, scope):
         raise api_error(422, 'LEGACY_ROSTER_SCOPE', '行政名单不使用学期或旧班级ID')
 
 
-def preflight(db, kind, scope, inputs, *, locking=False):
+def preflight(db, kind, scope, inputs, *, locking=False, offering=None):
     require_schema(kind, scope)
+    class_policy = scope.get('class_policy', 'optional')
     def query(statement):
         return statement.with_for_update().execution_options(populate_existing=True) if locking else statement
     target_id = scope.get('administrative_class_id')
@@ -42,11 +44,27 @@ def preflight(db, kind, scope, inputs, *, locking=False):
     for start in range(0, len(ids), 500):
         current.update({m.student_id: m for m in db.scalars(query(select(AdministrativeClassMembership).where(
             AdministrativeClassMembership.active_student_id.in_(ids[start:start + 500]))))})
+    # A bound offering fixes the course and term for the whole import, so every
+    # imported student either joins it, is already present, or conflicts with a
+    # different offering in the same course term. This is never a silent merge.
+    enroll_offering = offering is not None and kind != 'administrative_classes'
+    term, enrollment_rows, active_enrollments = None, [], {}
+    if enroll_offering:
+        term = db.scalar(select(AcademicTerm).where(AcademicTerm.id == offering.academic_term_id))
+        sibling_offerings = select(CourseOffering.id).where(
+            CourseOffering.course_id == offering.course_id,
+            CourseOffering.academic_term_id == offering.academic_term_id)
+        if ids:
+            enrollment_rows = list(db.scalars(query(select(OfferingEnrollment).where(
+                OfferingEnrollment.offering_id.in_(sibling_offerings),
+                OfferingEnrollment.student_id.in_(ids)).order_by(OfferingEnrollment.id))))
+        active_enrollments = {e.student_id: e for e in enrollment_rows if e.active_scope_key}
     totals, results, seen, identities, assignments, unique_users = Counter(), [], set(), {}, {}, set()
+    pending_classes = {}
     for number, data in inputs:
         errors = list(data.get('_parse_errors', []))
         code = target.code if target else data.get('class_code', '')
-        klass = classes.get(code)
+        klass = classes.get(code) if code else None
         result = {'row': number, 'class_id': klass.id if klass else None, 'class_code': code}
         if kind == 'administrative_classes':
             major = majors.get(data.get('major_code'))
@@ -55,7 +73,7 @@ def preflight(db, kind, scope, inputs, *, locking=False):
             if not code or not name:
                 errors.append('行政班编码和名称必填')
             if year is None or not 1900 <= year <= 9999:
-                errors.append('入学年级必须为四位年份')
+                errors.append('入学年份必须为四位年份')
             if not major or major.status != 'active':
                 errors.append('专业不存在或已归档，请先建立专业档案')
             identity = (name, year, major.id if major else None)
@@ -69,6 +87,48 @@ def preflight(db, kind, scope, inputs, *, locking=False):
             duplicate = code in seen
             seen.add(code)
         else:
+            new_class, class_action = None, None
+            if kind == 'administrative_class_students':
+                class_action = 'existing'
+            elif code:
+                class_name = (data.get('class_name') or '').strip()
+                major_code = (data.get('major_code') or '').strip()
+                year_text = str(data.get('entry_year') or '').strip()
+                file_year = int(year_text) if len(year_text) == 4 and year_text.isdecimal() else None
+                file_major = majors.get(major_code) if major_code else None
+                if major_code and file_major is None:
+                    errors.append('专业不存在')
+                if year_text and file_year is None:
+                    errors.append('入学年份必须为四位年份')
+                if klass is not None:
+                    if klass.status != 'active':
+                        # An archived class code can never be recreated by import.
+                        errors.append('行政班不存在或已归档，请先建立行政班')
+                    else:
+                        class_action = 'existing'
+                        if class_name and class_name != klass.name:
+                            errors.append('行政班名称与档案不一致')
+                        if major_code and file_major is not None and file_major.id != klass.major_id:
+                            errors.append('专业编码与档案不一致')
+                        if file_year is not None and file_year != klass.entry_year:
+                            errors.append('入学年份与档案不一致')
+                elif class_name and file_year is not None and file_major is not None:
+                    if file_major.status != 'active':
+                        errors.append('专业不存在或已归档，请先建立专业档案')
+                    else:
+                        definition = {'code': code, 'name': class_name,
+                                      'entry_year': file_year, 'major_id': file_major.id}
+                        existing_definition = pending_classes.get(code)
+                        if existing_definition is not None and existing_definition != definition:
+                            errors.append('同一行政班编码对应不同档案')
+                        else:
+                            pending_classes.setdefault(code, definition)
+                            class_action = 'create'
+                            new_class = definition
+                else:
+                    errors.append('行政班不存在或已归档，请先建立行政班')
+            if class_policy == 'required' and not code:
+                errors.append('行政班编码必填')
             no, name, department = data.get('student_no', ''), data.get('real_name', ''), data.get('department', '')
             user = users.get(no)
             if not no or not name:
@@ -84,8 +144,6 @@ def preflight(db, kind, scope, inputs, *, locking=False):
                     errors.append('已有学生姓名或院系冲突')
             elif no in usernames:
                 errors.append('学号对应的登录名已被占用')
-            if code and (not klass or klass.status != 'active'):
-                errors.append('行政班不存在或已归档，请先建立行政班')
             if code and no in assignments and assignments[no] != code:
                 errors.append('同一学生不能同时导入两个行政班')
             if code:
@@ -93,13 +151,29 @@ def preflight(db, kind, scope, inputs, *, locking=False):
             if target and data.get('class_code') and data['class_code'] != target.code:
                 errors.append('文件行政班与当前选择不一致')
             member = current.get(user.id) if user else None
-            if klass and member and member.administrative_class_id != klass.id:
+            has_class_target = klass is not None or new_class is not None
+            if has_class_target and member is not None and (
+                    klass is None or member.administrative_class_id != klass.id):
                 errors.append('学生已有其他行政归属，请使用行政转班流程')
             result.update(user_id=user.id if user else None, action='reuse_user' if user else 'create_user',
-                          membership=('unchanged' if member and member.administrative_class_id == klass.id else 'add') if klass else None,
+                          membership=('unchanged' if member is not None and klass is not None
+                                      and member.administrative_class_id == klass.id
+                                      else 'add') if has_class_target else None,
                           fill_department=bool(user and not user.department and department),
                           observed=[user.id, user.real_name, user.department, user.role, user.status,
                                     [member.id, member.administrative_class_id] if member else None] if user else None)
+            result['class_action'] = class_action
+            if new_class is not None:
+                result['new_class'] = new_class
+            if enroll_offering:
+                enrolled = active_enrollments.get(user.id) if user else None
+                if enrolled is not None and enrolled.offering_id != offering.id:
+                    errors.append('同一课程学期已在其他教学班，请先办理转班')
+                    result['enroll'] = 'conflict'
+                elif enrolled is not None:
+                    result['enroll'] = 'already_present'
+                else:
+                    result['enroll'] = 'add'
             duplicate = (no, code) in seen
             seen.add((no, code))
             if not errors and no not in unique_users:
@@ -118,13 +192,29 @@ def preflight(db, kind, scope, inputs, *, locking=False):
                 totals['memberships'] += 1
             if result.get('fill_department'):
                 totals['filled_departments'] += 1
+            if enroll_offering:
+                if result.get('enroll') == 'add':
+                    totals['enrolled'] += 1
+                elif result.get('enroll') == 'already_present':
+                    totals['already_enrolled'] += 1
         results.append(result)
+    if kind != 'administrative_classes':
+        totals['new_classes'] = len(pending_classes)
     used_codes = {r['class_code'] for r in results}
     referenced_classes = [[c.id, c.code, c.status, c.major_id, c.entry_year, c.name]
-                          for c in classes.values() if c.code in used_codes]
-    digest = hashlib.sha256(json.dumps({'schema_version': SCHEMA_VERSION, 'results': results,
-        'target': target_id, 'classes': sorted(referenced_classes),
+                          for c in classes.values() if c.code in used_codes and c.code not in pending_classes]
+    fingerprint = {'schema_version': SCHEMA_VERSION, 'results': results,
+        'target': target_id, 'class_policy': class_policy,
+        'classes': sorted(referenced_classes),
         'majors': sorted([m.id, m.code, m.status] for m in majors.values()
-                         if m.code in {d.get('major_code') for _, d in inputs})},
-        sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+                         if m.code in {d.get('major_code') for _, d in inputs}),
+        'new_classes': sorted([d['code'], d['name'], d['entry_year'], d['major_id']]
+                              for d in pending_classes.values())}
+    if enroll_offering:
+        fingerprint['offering'] = [offering.id, offering.course_id, offering.academic_term_id,
+                                   offering.teacher_id, offering.status,
+                                   term.status if term is not None else None]
+        fingerprint['enrollments'] = sorted([e.id, e.offering_id, e.status, e.active_scope_key]
+                                            for e in enrollment_rows)
+    digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return results, dict(totals), digest

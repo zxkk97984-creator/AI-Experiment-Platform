@@ -1,10 +1,9 @@
 <script setup>
-import { computed, onMounted } from 'vue'
+import { computed } from 'vue'
 import AppSidebar from './AppSidebar.vue'
 import AppHeader from './AppHeader.vue'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
-import { usersAPI } from '../../api/users.js'
 
 const app = useAppStore()
 const auth = useAuthStore()
@@ -28,19 +27,6 @@ const props = defineProps({
 const isStudentWorkspace = computed(() => props.variant === 'student-workspace')
 const isTeacherWorkspace = computed(() => props.variant === 'teacher-workspace')
 const isWorkspace = computed(() => isStudentWorkspace.value || isTeacherWorkspace.value)
-
-onMounted(async () => {
-  if (!auth.isAuthenticated) return
-  try {
-    const { data } = await usersAPI.getMyPreferences()
-    const prefs = data?.preferences || {}
-    if (typeof prefs.sidebar_collapsed === 'boolean') {
-      app.sidebarCollapsed = prefs.sidebar_collapsed
-    }
-  } catch {
-    // 偏好加载失败时保留本地状态
-  }
-})
 </script>
 
 <template>

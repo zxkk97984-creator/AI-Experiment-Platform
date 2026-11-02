@@ -67,7 +67,10 @@ def test_current_docs_describe_retired_notebooks_and_split_workers():
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     architecture = (REPO_ROOT / "docs/架构设计总览.md").read_text(encoding="utf-8")
 
-    assert "JUPYTER_TEMPLATES_RETIRED" in readme
+    assert "docs/架构设计总览.md" in readme
+    assert "JUPYTER_TEMPLATES_RETIRED" in architecture
+    assert "410 DEPRECATED" in architecture
     assert "进程内转发" not in readme
-    assert "AI worker" in architecture
+    for worker in ("app.worker.judge_worker", "DAI_WORKER_ROLE=ai", "kernel-worker", "practice-worker"):
+        assert worker in architecture
     assert "消费作业、考试和 AI 评分队列" not in architecture

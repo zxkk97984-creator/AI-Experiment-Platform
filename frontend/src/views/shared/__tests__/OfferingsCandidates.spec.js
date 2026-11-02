@@ -6,11 +6,12 @@ import OfferingDetailView from '../OfferingDetailView.vue'
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), getOffering: vi.fn(), list: vi.fn(), options: vi.fn(), students: vi.fn(),
   templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(),
-  removeStudent: vi.fn(), addStudents: vi.fn(), role: 'admin', routeId: 1, routerPush: vi.fn(),
+  removeStudent: vi.fn(), addStudents: vi.fn(), courseList: vi.fn(), role: 'admin', routeId: 1, routerPush: vi.fn(),
 }))
 vi.mock('../../../api/client.js', () => ({ default: { get: mocks.get } }))
 vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: { ...mocks, get: mocks.getOffering } }))
-vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ get role() { return mocks.role }, get isAdmin() { return mocks.role === 'admin' }, get isStudent() { return mocks.role === 'student' } }) }))
+vi.mock('../../../api/courses.js', () => ({ coursesAPI: { list: mocks.courseList } }))
+vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ get role() { return mocks.role }, get isAdmin() { return mocks.role === 'admin' }, get isTeacher() { return mocks.role === 'teacher' }, get isStudent() { return mocks.role === 'student' }, get user() { return { id: 501, role: mocks.role } } }) }))
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
   useRoute: () => ({ params: { id: mocks.routeId } }),
@@ -51,6 +52,7 @@ beforeEach(() => {
   mocks.templates.mockResolvedValue({ data: { tasks: [], experiments: [] } })
   mocks.reviewHistory.mockResolvedValue({ data: { items: [], tasks: [], total: 0 } })
   mocks.create.mockResolvedValue({ data: { id: 3 } }); mocks.addStudents.mockResolvedValue({})
+  mocks.courseList.mockResolvedValue({ data: { items: [{ id: 101, title: '课程101' }], total: 1 } })
 })
 afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() })
 
@@ -146,7 +148,7 @@ describe('授课安排完整候选', () => {
     await wrapper.get('[aria-label="移除S205 · 学生205"]').trigger('click')
     await button(wrapper, '取消').trigger('click')
     expect(wrapper.get('.chosen-students').text()).toContain('学生205')
-    expect(mocks.get.mock.calls.filter(([path]) => path === '/users/students').every(([, { params }]) => params.page_size === 20 && !('exclude_class_id' in params))).toBe(true)
+    expect(mocks.get.mock.calls.filter(([path]) => path === '/users/students').every(([, { params }]) => params.page_size === 20 && params.scope === 'directory' && !('exclude_class_id' in params))).toBe(true)
   })
 
   it('行政班选人先预览，确认只传预览ID且更换选择使旧预览失效', async () => {
@@ -182,6 +184,22 @@ describe('授课安排完整候选', () => {
     expect(wrapper.text()).toContain('行政班归属不变')
   })
 
+  it('教师可维护本人教学班名单，补充学生只检索目录且不加载历史核对', async () => {
+    mocks.role = 'teacher'
+    const wrapper = await openDetail()
+    expect(mocks.options).toHaveBeenCalledWith()
+    expect(mocks.reviewHistory).not.toHaveBeenCalled()
+    expect(wrapper.get('input[placeholder="授权、转班或负责人变更原因"]').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="从行政班选择学生"]').exists()).toBe(true)
+    expect(button(wrapper, '移出课程')).toBeTruthy()
+    expect(button(wrapper, '授课设置')).toBeUndefined()
+    expect(button(wrapper, '历史核对')).toBeUndefined()
+    await wrapper.get('[aria-label="选择补充学生"]').trigger('click'); await flushPromises()
+    const directoryCalls = mocks.get.mock.calls.filter(([path]) => path === '/users/students')
+    expect(directoryCalls.length).toBeGreaterThan(0)
+    expect(directoryCalls.every(([, { params }]) => params.scope === 'directory')).toBe(true)
+  })
+
   it('关闭学期的教学班只读，不开放选人、预览、移出或任务发布', async () => {
     mocks.getOffering.mockResolvedValue({ data: { ...offerings[0], read_only: true, term_status: 'closed' } })
     const wrapper = await openDetail()
@@ -206,10 +224,47 @@ describe('授课安排完整候选', () => {
     expect(wrapper.get('[aria-label="选择授课教师"]').text()).toContain('教师101')
   })
 
-  it.each(['teacher', 'student'])('%s不请求管理员候选API', async role => {
-    mocks.role = role
+  it('学生角色不请求候选或学期接口，也不显示新建教学班', async () => {
+    mocks.role = 'student'
     const wrapper = await open()
     expect(mocks.get).not.toHaveBeenCalled()
     expect(wrapper.find('[aria-label="选择课程"]').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(node => node.text().includes('新建教学班'))).toBe(false)
+  })
+
+  it('教师可见新建教学班入口，仅按需加载学期，不请求管理员候选', async () => {
+    mocks.role = 'teacher'
+    const wrapper = await open()
+    expect(wrapper.findAll('button').some(node => node.text().includes('新建教学班'))).toBe(true)
+    expect(wrapper.get('[aria-label="选择课程"]').isVisible()).toBe(false)
+    expect(mocks.get.mock.calls.length).toBeGreaterThan(0)
+    expect(mocks.get.mock.calls.every(([path]) => path === '/academic-terms')).toBe(true)
+    expect(wrapper.find('[aria-label="选择授课教师"]').exists()).toBe(false)
+  })
+
+  it('教师空态提示为新负责课程开班', async () => {
+    mocks.role = 'teacher'
+    mocks.list.mockResolvedValue({ data: { items: [], total: 0 } })
+    const wrapper = await open()
+    expect(wrapper.text()).toContain('点击右上角“新建教学班”为你负责的课程开班。')
+  })
+
+  it('教师为本人课程开班：课程来自本人课程接口，提交 teacher_id 为本人且状态 active', async () => {
+    mocks.role = 'teacher'
+    mocks.list.mockResolvedValue({ data: { items: [], total: 0 } })
+    const wrapper = await open()
+    await wrapper.findAll('button').find(node => node.text().includes('新建教学班')).trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="选择授课教师"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="选择课程"]').trigger('click'); await flushPromises()
+    expect(mocks.courseList).toHaveBeenCalledWith(expect.objectContaining({ page: 1, page_size: 20, sort_by: 'title' }))
+    expect(mocks.get.mock.calls.some(([path]) => path === '/courses')).toBe(false)
+    await wrapper.findAll('.candidate-row').find(row => row.text() === '课程101').get('input').setValue(true)
+    await wrapper.findAll('button').find(node => node.text() === '确认选择').trigger('click'); await flushPromises()
+    await wrapper.get('.offering-create select').setValue('1')
+    await wrapper.get('[aria-label="教学班编码"]').setValue('PY-B')
+    await wrapper.get('[aria-label="教学班名称"]').setValue('Python B班')
+    await wrapper.get('.offering-create').trigger('submit'); await flushPromises()
+    expect(mocks.create).toHaveBeenCalledWith({ course_id: 101, academic_term_id: 1, teacher_id: 501, code: 'PY-B', name: 'Python B班', status: 'active' })
   })
 })

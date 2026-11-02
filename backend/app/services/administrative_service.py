@@ -62,7 +62,7 @@ def _students(db, student_ids):
     return ids
 
 
-def add_members(db, *, klass, student_ids, actor, reason, batch_id=None):
+def add_members(db, *, klass, student_ids, actor, reason, batch_id=None, actor_role=None):
     ids = _students(db, student_ids)
     current = {m.student_id: m for m in db.scalars(select(AdministrativeClassMembership).where(
         AdministrativeClassMembership.active_student_id.in_(ids)).with_for_update()
@@ -76,7 +76,7 @@ def add_members(db, *, klass, student_ids, actor, reason, batch_id=None):
         db.add(AdministrativeClassMembership(administrative_class_id=klass.id, student_id=ident,
                                             active_student_id=ident, joined_at=utc_now()))
         audit(db, actor.id, 'administrative_class.assign', 'user', ident, reason=reason, batch_id=batch_id,
-              changes={'from_class_id': None, 'to_class_id': klass.id})
+              changes={'from_class_id': None, 'to_class_id': klass.id}, actor_role=actor_role)
         added.append(ident)
     _flush(db)
     return {'added': len(added), 'already_present': len(ids) - len(added)}
