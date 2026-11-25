@@ -5,8 +5,10 @@ import MarkdownCell from './MarkdownCell.vue'
 import ReportCell from './ReportCell.vue'
 import LabStudentPanel from '../labs/LabStudentPanel.vue'
 import CodeCell from './CodeCell.vue'
+import StageProgressionPanel from './StageProgressionPanel.vue'
 import AppIcon from '../ui/AppIcon.vue'
 import { useExperimentStore } from '../../stores/experiment.js'
+import { useProgressionStore } from '../../stores/progression.js'
 import { useAppStore } from '../../stores/app.js'
 
 const props = defineProps({
@@ -18,6 +20,7 @@ const props = defineProps({
 const router = useRouter()
 const route = router.currentRoute?.value || { query: {} }
 const store = useExperimentStore()
+const progression = useProgressionStore()
 const app = useAppStore()
 
 const loading = ref(true)
@@ -85,6 +88,35 @@ const errorView = computed(() => {
   }
 })
 
+// 分关模式：未启用时所有判断恒为 false，原整份 Notebook 行为不变。
+const staged = computed(() => progression.enabled)
+// 自动轮询截止但服务端执行仍在进行：整份作答保持只读（规格 §5.6 / D15）。
+const executionPaused = computed(() => Boolean(store.executionPollingPaused))
+function cellLocked(cell) {
+  return executionPaused.value || (staged.value && (progression.notebookReadonly || progression.isCellLocked(cell.id)))
+}
+function cellExecuteBlocked(cell) {
+  return staged.value && progression.executeBlocked(cell.id)
+}
+const submitBlocked = computed(() => {
+  if (store.submitting) return true
+  if (staged.value) return !progression.canSubmit || progression.busy
+  return Boolean(store.labEnabled && !labPanel.value?.canSubmit)
+})
+function runAllCells() {
+  if (staged.value) progression.runAll()
+  else store.executeAllCells()
+}
+function cancelRun() {
+  if (staged.value) progression.cancelActive()
+  else store.cancelExecution()
+}
+async function submit() {
+  if (staged.value) await store.submitExperiment()
+  else if (labEnabled.value || store.labEnabled) await labPanel.value?.submit()
+  else await store.submitExperiment()
+}
+
 onMounted(async () => {
   try {
     if (props.mode === 'lesson') {
@@ -94,6 +126,10 @@ onMounted(async () => {
     }
     // 加载提交历史
     await store.loadSubmissions()
+    // 分关模式：读取公开关卡、进度与权限；非分关实验接口不可用时静默保持原流程。
+    if (store.labEnabled || store.progressionEnabled) {
+      try { await progression.open(store.recordId) } catch { /* 未启用分关时忽略 */ }
+    }
   } catch {
     loadError.value = store.error || { code: 'LOAD_FAILED', message: '加载笔记本失败' }
   } finally {
@@ -115,6 +151,7 @@ onBeforeRouteUpdate(async (to, _from) => {
   if (leaving) return
   const ok = await store.canNavigate()
   if (!ok) return false
+  progression.destroy()
   store.destroy()
   loading.value = true
   try {
@@ -122,6 +159,9 @@ onBeforeRouteUpdate(async (to, _from) => {
       await store.openLesson(to.params.lid, to.params.id, to.query.offering_id ? Number(to.query.offering_id) : null)
     } else if (to.params.id) {
       await store.openModule(to.params.id, to.query.offering_id ? Number(to.query.offering_id) : null)
+    }
+    if (store.labEnabled || store.progressionEnabled) {
+      try { await progression.open(store.recordId) } catch { /* 未启用分关时忽略 */ }
     }
   } catch { app.showToast('加载失败', 'error') }
   finally { loading.value = false }
@@ -142,10 +182,15 @@ if (typeof window !== 'undefined') {
   onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
 }
 
-onBeforeUnmount(() => { store.destroy() })
+onBeforeUnmount(() => { progression.destroy(); store.destroy() })
 
 async function handleRun(cellId) {
   await store.executeCell(cellId)
+}
+
+// 版本冲突（旧 REVISION_CONFLICT / 分关 RECORD_REVISION_CONFLICT）：统一提示并引导刷新。
+function reloadPage() {
+  try { window.location.reload() } catch { /* jsdom/嵌入式环境忽略 */ }
 }
 
 function handleUpdateSource(cellId, source) {
@@ -196,10 +241,10 @@ function handleUpdateSource(cellId, source) {
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="3" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="8" cy="13" r="1.5"/></svg>
           </button>
           <div v-if="showMenu" class="menu-dropdown" role="menu" @click.self="showMenu = false">
-            <button class="menu-item" role="menuitem" @click="store.executeAllCells(); showMenu = false" :disabled="store.executingCellId !== null">
+            <button class="menu-item" role="menuitem" @click="runAllCells(); showMenu = false" :disabled="staged ? progression.busy : store.executingCellId !== null">
               ▶ 全部运行
             </button>
-            <button class="menu-item" role="menuitem" @click="store.cancelExecution(); showMenu = false" :disabled="!store.executingCellId">
+            <button class="menu-item" role="menuitem" @click="cancelRun(); showMenu = false" :disabled="staged ? !progression.canCancelActive() : !store.executingCellId">
               ⏹ 中断运行
             </button>
             <button class="menu-item" role="menuitem" @click="store.restartKernel(); showMenu = false">
@@ -210,8 +255,8 @@ function handleUpdateSource(cellId, source) {
             </button>
             <div class="menu-divider"></div>
             <button class="menu-item menu-submit" role="menuitem"
-              @click="(labEnabled || store.labEnabled) ? labPanel?.submit() : store.submitExperiment(); showMenu = false"
-              :disabled="store.submitting || (store.labEnabled && !labPanel?.canSubmit)">
+              @click="submit(); showMenu = false"
+              :disabled="submitBlocked">
               📤 {{ store.submitting ? '提交中…' : '提交实验' }}
             </button>
           </div>
@@ -221,11 +266,20 @@ function handleUpdateSource(cellId, source) {
 
     <p v-if="store.entryDescription" class="player-desc">{{ store.entryDescription }}</p>
 
+    <div v-if="store.conflict" class="player-conflict" role="alert">
+      <span>{{ store.error?.message || '作答已在其他页面更新，请刷新页面后重试' }}</span>
+      <button class="btn btn-secondary btn-sm" type="button" @click="reloadPage">刷新页面</button>
+    </div>
+
     <!-- 异步执行状态：运行中 / 内核状态丢失必须显式提示（不把未完成当成完整结果） -->
-    <div v-if="store.kernelStateLost" class="player-exec-alert error" role="alert">
+    <div v-if="!staged && store.kernelStateLost" class="player-exec-alert error" role="alert">
       内核状态已丢失，请从头重新运行全部单元格
     </div>
-    <div v-else-if="store.executingCellId" class="player-exec-alert running" role="status">
+    <div v-else-if="!staged && store.executionPollingPaused" class="player-exec-alert warning" role="status">
+      单元格任务仍在运行，已暂停自动刷新；可点击“继续等待”或刷新页面接续。
+      <button class="paused-resume" type="button" @click="store.resumeExecutionPolling()">继续等待执行结果</button>
+    </div>
+    <div v-else-if="!staged && store.executingCellId" class="player-exec-alert running" role="status">
       正在运行单元格…可随时中断；中断不撤销代码已经产生的修改
     </div>
 
@@ -244,7 +298,8 @@ function handleUpdateSource(cellId, source) {
       </span>
     </div>
 
-    <LabStudentPanel v-if="store.recordId && store.labEnabled" :key="store.recordId" ref="labPanel" @enabled="labEnabled = $event" />
+    <StageProgressionPanel v-if="staged" />
+    <LabStudentPanel v-if="store.recordId && store.labEnabled && !staged" :key="store.recordId" ref="labPanel" @enabled="labEnabled = $event" />
 
     <!-- 提交状态栏 -->
     <div v-if="store.submitAttemptCount > 0 || store.submitting" class="submit-bar">
@@ -264,14 +319,14 @@ function handleUpdateSource(cellId, source) {
       <p>暂无内容</p>
     </div>
     <div v-for="cell in store.cells" :key="cell.id" class="cell-wrapper">
-      <ReportCell v-if="cell.type === 'markdown' && cell.student_editable" :cell="cell" @update:source="handleUpdateSource" />
+      <ReportCell v-if="cell.type === 'markdown' && cell.student_editable" :cell="cell" :readonly="cellLocked(cell)" @update:source="handleUpdateSource" />
       <MarkdownCell v-else-if="cell.type === 'markdown'" :cell="cell" />
       <CodeCell
         v-else-if="cell.type === 'code'"
         :cell="cell"
         :execution-count="cell.outputs?.execution_count ?? null"
-        :disabled="store.executingCellId !== null && store.executingCellId !== cell.id"
-        :readonly="!cell.student_editable"
+        :disabled="cellExecuteBlocked(cell) || (store.executingCellId !== null && store.executingCellId !== cell.id)"
+        :readonly="!cell.student_editable || cellLocked(cell)"
         :is-executing="store.executingCellId === cell.id || cell.isRunning === true"
         :check-result="(store.cellCheckResults || {})[cell.id]"
         :notice="(store.executionNotices || {})[cell.id]"
@@ -375,6 +430,8 @@ function handleUpdateSource(cellId, source) {
 .submit-history-hint { opacity: 0.7; }
 
 .player-desc { font-size: var(--text-sm); color: var(--muted); margin-bottom: var(--space-4); }
+.player-conflict { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); margin-bottom: var(--space-3); border-left: 3px solid var(--danger); border-radius: var(--radius-sm); background: var(--danger-bg); color: var(--danger); font-size: var(--text-sm); }
+.player-conflict button { margin-left: auto; }
 
 /* 异步执行状态条 */
 .player-exec-alert {
@@ -382,6 +439,8 @@ function handleUpdateSource(cellId, source) {
   border-radius: var(--radius-md); font-size: var(--text-sm);
 }
 .player-exec-alert.running { color: var(--accent); background: var(--accent-soft); }
+.player-exec-alert.warning { color: var(--warning, var(--accent)); background: var(--warning-bg, var(--accent-soft)); display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.paused-resume { margin-left: auto; border: 1px solid currentColor; border-radius: var(--radius-sm); background: var(--surface); color: inherit; padding: 2px 8px; font: inherit; cursor: pointer; }
 .player-exec-alert.error { color: var(--danger); background: var(--danger-bg); font-weight: 600; }
 
 /* Phase 5：学生端环境提示条 */

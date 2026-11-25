@@ -64,10 +64,18 @@ def prepare_course_workspace(db, settings, *, version=None, template=None, datas
     required_bytes = sum(item[3] for item in asset_fingerprints)
     if dataset:
         from sqlalchemy import select, func
+        from app.services.lab_data_service import NOTEBOOK_ROLE
+
+        if dataset.task_type == "notebook":
+            # Notebook 原始教学数据按文件清单挂载到只读 /course，不参与
+            # train/validation 划分；容量只按原始文件大小核算。
+            roles = [NOTEBOOK_ROLE]
+        else:
+            roles = ["train_input", "train_labels", "validation_input", "validation_labels"]
         required_bytes += db.scalar(select(func.coalesce(func.sum(StorageObject.size_bytes), 0))
             .join(LabFile, LabFile.object_id == StorageObject.id).where(
                 LabFile.dataset_version_id == dataset.id,
-                LabFile.role.in_(["train_input", "train_labels", "validation_input", "validation_labels"])))
+                LabFile.role.in_(roles)))
     if shutil.disk_usage(root).free < required_bytes + settings.lab_min_free_disk_mb * 1024 * 1024:
         raise RuntimeError("实验磁盘剩余空间不足，请联系管理员")
     staged = Path(mkdtemp(prefix=".pending-", dir=root))
@@ -88,7 +96,10 @@ def prepare_course_workspace(db, settings, *, version=None, template=None, datas
                 raise RuntimeError("教材资源哈希完整性校验失败")
             if asset.size_bytes is not None and total != asset.size_bytes:
                 raise RuntimeError("教材资源大小完整性校验失败")
-        if dataset:
+        if dataset and dataset.task_type != "notebook":
+            # 模型类数据集：把划分好的样本物化到 course cache。Notebook 数据集
+            # 保持原始文件结构，由 kernel_manager 依据 dataset_files 清单另行
+            # 挂载到只读 /course（见 lab_runtime.prepare_notebook_course）。
             for split in ("train", "validation"):
                 materialize_dataset(db, dataset.id, split, staged / split, settings, include_labels=True)
         # Sandbox UID 1000 needs read/execute permission through mkdtemp's
@@ -119,12 +130,51 @@ def ensure_record_kernel(manager, record, version, db, *, image_ref=None, enviro
         assessment = record_assessment(db, record.id)
         config = assessment.config if assessment else {}
         kwargs.update(_kernel_context(manager, db, environment_version_id, config))
+        kwargs["device"] = _runtime_device(config)
+        dataset_files = _notebook_dataset_files(db, config)
+        if dataset_files:
+            # Notebook 原始教学数据以只读 /course 挂载（学生写 /work）。
+            kwargs["dataset_files"] = dataset_files
         if version is not None:
             kwargs["lesson_storage_dir"] = str(prepare_course_workspace(db, manager.settings,
                 version=version, dataset_id=config.get("dataset_id")))
     if restart:
         return manager.restart(record.id, **kwargs) if isinstance(manager, KernelManager) else manager.restart(record.id)
     return manager.get_or_create_session(record.id, **kwargs)
+
+
+def _runtime_device(config) -> str:
+    """设备类型来自分关运行配置（progression.runtime.device），缺省 CPU。"""
+    progression = (config or {}).get("progression") or {}
+    runtime = progression.get("runtime") or {}
+    device = runtime.get("device")
+    return device if device in {"cpu", "gpu"} else "cpu"
+
+
+def _notebook_dataset_files(db, config):
+    """Read the frozen Notebook dataset manifest from the data-pipeline service.
+
+    The interface is ``dataset_files(db, dataset_id) -> [(path, object_key, sha256)]``;
+    it is imported lazily so the kernel runtime keeps working for environments
+    where the Notebook dataset feature is not deployed yet.
+    """
+    dataset_id = (config or {}).get("dataset_id")
+    if not dataset_id:
+        return None
+    dataset = db.get(LabDatasetVersion, dataset_id)
+    if dataset is None or dataset.task_type != "notebook":
+        # 模型类数据集仍走 train/validation 物化路径，不使用原始文件清单挂载。
+        return None
+    try:
+        from app.services.lab_data_service import dataset_files
+    except ImportError:
+        return None
+    from app.services.lab_archive import LabDataError
+    try:
+        files = dataset_files(db, dataset_id)
+    except LabDataError as exc:
+        raise RuntimeError(f"实验数据集暂不可用：{exc}") from exc
+    return list(files or []) or None
 
 
 def ensure_preview_kernel(manager, template, session_id, db, *, image_ref=None, environment_version_id=None):
@@ -138,17 +188,45 @@ def ensure_preview_kernel(manager, template, session_id, db, *, image_ref=None, 
     return manager.get_or_create_session(session_id, **kwargs)
 
 
-def execute_kernel_code(manager, record_id, code, *, timeout_seconds=None, interrupt_event=None):
+def execute_kernel_code(manager, record_id, code, *, timeout_seconds=None, interrupt_event=None,
+                        observations=None, cell_id=None):
     """按真实 KernelManager 的扩展签名执行；fake/duck-typed manager 保持旧签名。
 
     学生执行、隐藏初始化与教师预览共用这一个入口，避免三条路径的超时语义漂移。
+    observations 是本次执行冻结的结构化观察声明，cell_id 仅用于证据关联。
+    duck-typed 替身只接收其签名声明过的扩展参数，既有测试替身无需改写。
     """
+    import inspect
+
     from app.services.kernel_manager import KernelManager
 
+    extra = {}
+    if observations:
+        extra["observations"] = observations
+    if cell_id:
+        extra["cell_id"] = cell_id
     if isinstance(manager, KernelManager):
         return manager.execute(record_id, code, timeout_seconds=timeout_seconds,
-                               interrupt_event=interrupt_event)
-    return manager.execute(record_id, code)
+                               interrupt_event=interrupt_event, **extra)
+
+    # Fake managers in tests (and third-party workers) keep the legacy positional
+    # call unless their signature explicitly accepts the extra arguments.
+    accepted: dict = {}
+    try:
+        parameters = inspect.signature(manager.execute).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    accepts_kwargs = any(param.kind is inspect.Parameter.VAR_KEYWORD
+                         for param in parameters.values())
+    for name, value in (("timeout_seconds", timeout_seconds),
+                        ("interrupt_event", interrupt_event),
+                        ("observations", observations or None),
+                        ("cell_id", cell_id)):
+        if value is None:
+            continue
+        if name in parameters or accepts_kwargs:
+            accepted[name] = value
+    return manager.execute(record_id, code, **accepted)
 
 
 def initialize_hidden_cells(manager, record, version, db, *, image_ref=None,

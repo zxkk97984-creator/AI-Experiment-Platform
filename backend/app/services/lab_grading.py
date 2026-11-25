@@ -6,6 +6,7 @@ import json
 import math
 from collections import Counter
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -83,6 +84,183 @@ def metric_score(config, metrics, points):
     return points * max(0, min(1, (value-start)/(target-start)))
 
 
+SCORE_PRECISION = Decimal('0.01')
+MAX_FINAL_SCORE = Decimal('100')
+_BONUS_SKIPPED_STATUSES = {'skipped', 'not_submitted', 'not_selected', 'unselected'}
+
+
+def progression_config(config):
+    """Return the staged-learning config, or ``None`` for legacy assessments."""
+    if not isinstance(config, dict):
+        return None
+    progression = config.get('progression')
+    return progression if isinstance(progression, dict) else None
+
+
+def _bonus_criteria_config(assessment_or_config):
+    """Published optional-bonus criteria (empty list for legacy assessments)."""
+    config = getattr(assessment_or_config, 'config', assessment_or_config)
+    progression = progression_config(config)
+    if progression is None:
+        return []
+    criteria = progression.get('bonus_criteria') or []
+    if not isinstance(criteria, list):
+        raise LabGradingNeedsReview('选做加分配置无效')
+    return [criterion for criterion in criteria if isinstance(criterion, dict)]
+
+
+def _decimal_score(value) -> Decimal:
+    """Quantize a score with the published grade precision (never binary float)."""
+    return Decimal(str(value)).quantize(SCORE_PRECISION, rounding=ROUND_HALF_UP)
+
+
+def _bonus_levels(criterion) -> list[dict]:
+    levels = criterion.get('levels') or []
+    if not isinstance(levels, list):
+        raise LabGradingNeedsReview('选做加分等级配置无效')
+    return [level for level in levels
+            if isinstance(level, dict)
+            and isinstance(level.get('points'), (int, float)) and not isinstance(level.get('points'), bool)
+            and math.isfinite(level['points'])]
+
+
+def _bonus_max_score(criterion) -> Decimal:
+    raw = criterion.get('max_score')
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw) or raw <= 0:
+        raise LabGradingNeedsReview('选做加分项配置无效')
+    return _decimal_score(raw)
+
+
+def _bonus_choice(criterion, result, max_score):
+    """Resolve one criterion's awarded points from published levels/evidence."""
+    levels = _bonus_levels(criterion)
+    levels_by_id = {str(level.get('id')): level for level in levels}
+    level_id = result.get('level_id')
+    if level_id is not None:
+        level = levels_by_id.get(str(level_id))
+        if level is None:
+            raise LabGradingNeedsReview('选做加分使用了未发布的评分等级')
+        award = _decimal_score(level['points'])
+        if award < 0 or award > max_score:
+            raise LabGradingNeedsReview('选做加分等级分数超出发布范围')
+        reason = str(result.get('reason') or level.get('description') or '选做评分等级已发布')
+        return award, str(level.get('id')), reason[:2000]
+    if result.get('score') is not None:
+        raw = result['score']
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+            raise LabGradingNeedsReview('选做加分证据分数无效')
+        award = _decimal_score(raw)
+        if award < 0 or award > max_score:
+            raise LabGradingNeedsReview('选做加分证据分数超出发布范围')
+        reason = str(result.get('reason') or result.get('message') or '选做检查已给出分数')
+        return award, None, reason[:2000]
+    passed = result.get('passed')
+    if type(passed) is not bool:
+        raise LabGradingNeedsReview('选做加分证据不完整')
+    if levels:
+        chosen = (max(levels, key=lambda level: level['points']) if passed
+                  else min(levels, key=lambda level: level['points']))
+        award = _decimal_score(chosen['points'])
+        if award < 0 or award > max_score:
+            raise LabGradingNeedsReview('选做加分等级分数超出发布范围')
+        reason = str(result.get('message') or chosen.get('description') or
+                     ('选做检查通过' if passed else '选做检查未通过'))
+        return award, str(chosen.get('id')), reason[:2000]
+    # Criteria without levels are all-or-nothing at max_score.
+    return (max_score if passed else Decimal('0')), None, str(
+        result.get('message') or ('选做检查通过' if passed else '选做检查未通过'))[:2000]
+
+
+def evaluate_bonus_criteria(criteria, bonus_results, *, optional_stage_ids=None) -> dict:
+    """Evaluate optional bonus criteria independently of required scoring.
+
+    ``criteria`` are the published ``progression.bonus_criteria`` dicts.
+    ``bonus_results`` maps criterion ID to one of:
+
+    - ``{"passed": bool, "message": "...", "status": "ok"}`` (all-or-nothing or
+      level mapping),
+    - ``{"level_id": "...", "reason": "..."}`` (use a published level),
+    - ``{"score": number, "reason": "..."}`` (bounded by ``max_score``),
+    - ``{"status": "skipped"}`` for an optional item that was not submitted,
+    - ``{"error": true, "infrastructure": true}`` when the runtime failed.
+
+    Missing evidence, unselected optional stages and failed checks only lower the
+    bonus; they never raise and never touch required evidence.  Infrastructure
+    failures raise ``LabGradingNeedsReview`` instead of being scored as zero.
+    """
+    if bonus_results is not None and not isinstance(bonus_results, dict):
+        raise LabGradingNeedsReview('选做加分证据格式无效')
+    results = bonus_results or {}
+    submitted = None
+    if optional_stage_ids is not None:
+        if not isinstance(optional_stage_ids, (list, tuple, set, frozenset)):
+            raise LabGradingNeedsReview('选做提交清单格式无效')
+        submitted = {str(stage_id) for stage_id in optional_stage_ids}
+    items, earned, configured, awarded = [], Decimal('0'), Decimal('0'), 0
+    seen = set()
+    for criterion in criteria:
+        if not isinstance(criterion, dict):
+            raise LabGradingNeedsReview('选做加分项配置无效')
+        criterion_id = str(criterion.get('id') or '').strip()
+        if not criterion_id or criterion_id in seen:
+            raise LabGradingNeedsReview('选做加分项配置无效')
+        seen.add(criterion_id)
+        stage_id = str(criterion.get('stage_id') or '')
+        max_score = _bonus_max_score(criterion)
+        configured += max_score
+        item = {'criterion_id': criterion_id, 'name': str(criterion.get('name') or criterion_id),
+                'stage_id': stage_id, 'max_score': float(max_score)}
+        if submitted is not None and stage_id not in submitted:
+            item.update(status='not_selected', score=0.0,
+                        reason='未勾选提交该选做关，不计加分')
+            items.append(item)
+            continue
+        result = results.get(criterion_id)
+        if isinstance(result, dict) and result.get('status') in _BONUS_SKIPPED_STATUSES:
+            item.update(status='skipped', score=0.0,
+                        reason=str(result.get('message') or '选做内容未提交，不计加分')[:2000])
+            items.append(item)
+            continue
+        if result is None:
+            item.update(status='skipped', score=0.0,
+                        reason='未获得该选做项的评分证据，按发布量表不计加分')
+            items.append(item)
+            continue
+        if not isinstance(result, dict):
+            raise LabGradingNeedsReview('选做加分证据格式无效')
+        if result.get('infrastructure') or result.get('error') is True or result.get('status') == 'error':
+            raise LabGradingNeedsReview('选做评分执行异常，需教师复核')
+        award, level_id, reason = _bonus_choice(criterion, result, max_score)
+        item.update(status='awarded' if award > 0 else 'zero', score=float(award),
+                    reason=reason)
+        if level_id is not None:
+            item['level_id'] = level_id
+        earned += award
+        awarded += award > 0
+        items.append(item)
+    if configured > MAX_FINAL_SCORE:
+        raise LabGradingNeedsReview('选做加分总额不得超过 100')
+    return {'bonus_items': items, 'bonus_score': float(_decimal_score(earned)),
+            'max_bonus': float(_decimal_score(configured)),
+            'bonus_criteria_count': len(items), 'bonus_awarded_count': int(awarded)}
+
+
+def compose_grade_totals(required_total, bonus) -> dict:
+    """Compose required score + optional bonus with Decimal and the 100 cap."""
+    required = _decimal_score(required_total)
+    if required < 0 or required > MAX_FINAL_SCORE:
+        raise LabGradingNeedsReview('评分总分超出范围')
+    bonus_score = _decimal_score((bonus or {}).get('bonus_score', 0))
+    before = _decimal_score(required + bonus_score)
+    final = min(MAX_FINAL_SCORE, before)
+    return {'required_score': float(required),
+            'bonus_items': list((bonus or {}).get('bonus_items') or []),
+            'bonus_score': float(bonus_score),
+            'max_bonus': float(_decimal_score((bonus or {}).get('max_bonus', 0))),
+            'total_before_cap': float(before), 'final': float(final),
+            'cap_applied': before > MAX_FINAL_SCORE}
+
+
 class Evidence(BaseModel):
     model_config = ConfigDict(extra='forbid')
     cell_id: str
@@ -157,7 +335,8 @@ def validate_marks(raw, criteria, cells):
     return result, parsed.feedback
 
 
-def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_checks=None, program_seconds=None):
+def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_checks=None,
+                   program_seconds=None, bonus_results=None, optional_stage_ids=None):
     config = assessment.config
     if snapshot.get('evidence_too_large'):
         raise LabGradingNeedsReview('训练代码过大，需要教师完整复核')
@@ -225,7 +404,22 @@ def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_
     total = round(math.fsum(i['score'] for i in items), 2)
     if not 0 <= total <= 100:
         raise LabGradingNeedsReview('评分总分超出范围')
-    return {'total': total, 'items': items, 'feedback': feedback, 'metrics': metrics}
+    progression = progression_config(config)
+    if progression is None:
+        # Legacy assessments publish exactly the previous result shape.
+        return {'total': total, 'items': items, 'feedback': feedback, 'metrics': metrics}
+    criteria = _bonus_criteria_config(assessment)
+    if optional_stage_ids is None:
+        optional_stage_ids = snapshot.get('optional_stage_ids')
+    if bonus_results is None:
+        bonus_results = snapshot.get('bonus_results')
+    bonus = evaluate_bonus_criteria(criteria, bonus_results,
+                                    optional_stage_ids=optional_stage_ids)
+    totals = compose_grade_totals(total, bonus)
+    # Published grade total is the capped final score; the breakdown keeps the
+    # required score, each optional item, the pre-cap total and the cap flag.
+    return {'total': totals['final'], 'items': items, 'feedback': feedback,
+            'metrics': metrics, **totals}
 
 
 def grade_read(grade):

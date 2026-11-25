@@ -260,6 +260,37 @@ describe('useExperimentStore', () => {
     expect(store.dirty).toBe(true)
   })
 
+  it.each(['REVISION_CONFLICT', 'RECORD_REVISION_CONFLICT'])('recognizes the %s save conflict code and stops retrying', async (code) => {
+    vi.useFakeTimers()
+    experimentsAPI.saveCells.mockRejectedValue({
+      response: { data: { detail: { code, message: '作答已在其他页面更新，请刷新页面后重试' } } },
+    })
+    await openLesson()
+    store.updateCellSource('editable', 'x = 2')
+
+    await expect(store.flushSave()).resolves.toBe(false)
+    store.updateCellSource('editable', 'x = 3')
+    await vi.advanceTimersByTimeAsync(60000)
+    await expect(store.flushSave()).resolves.toBe(false)
+
+    expect(experimentsAPI.saveCells).toHaveBeenCalledTimes(1)
+    expect(store.conflict).toBe(true)
+    expect(store.error).toEqual({ code, message: '作答已在其他页面更新，请刷新页面后重试' })
+    expect(store.dirty).toBe(true)
+  })
+
+  it('synchronizes the progression revision returned by a save response', async () => {
+    experimentsAPI.saveCells.mockResolvedValue({
+      data: { record_revision: 4, progression_revision: 8, invalidated_stage_ids: ['stage-1'] },
+    })
+    await openLesson()
+    store.updateCellSource('editable', 'x = 2')
+
+    await expect(store.flushSave()).resolves.toBe(true)
+    expect(store.recordRevision).toBe(4)
+    expect(store.progressionRevision).toBe(8)
+  })
+
   it.each([
     [false, false],
     [true, true],

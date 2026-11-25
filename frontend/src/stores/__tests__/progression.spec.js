@@ -1,0 +1,480 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+const toast = vi.hoisted(() => vi.fn())
+vi.mock('../../stores/app.js', () => ({ useAppStore: () => ({ showToast: toast }) }))
+vi.mock('../../api/labProgression.js', () => ({
+  labProgressionAPI: {
+    getProgression: vi.fn(),
+    listAttempts: vi.fn(),
+    retryStageCheck: vi.fn(),
+    createRecovery: vi.fn(),
+    cancelRecovery: vi.fn(),
+  },
+}))
+vi.mock('../../api/experiments.js', () => ({
+  experimentsAPI: {
+    cancelExecution: vi.fn(),
+    ensureForLesson: vi.fn(),
+    ensureForModule: vi.fn(),
+    getRecordDetail: vi.fn(),
+    saveCells: vi.fn(),
+    executeCell: vi.fn(),
+    getExecution: vi.fn(),
+    getActiveExecution: vi.fn(),
+    interrupt: vi.fn(),
+    restart: vi.fn(),
+  },
+}))
+vi.mock('../../api/labs.js', () => ({ labsAPI: { checkCell: vi.fn(), getRun: vi.fn() } }))
+import { labProgressionAPI } from '../../api/labProgression.js'
+import { experimentsAPI } from '../../api/experiments.js'
+import { useExperimentStore } from '../experiment.js'
+import { useProgressionStore } from '../progression.js'
+
+function payload(overrides = {}) {
+  return {
+    enabled: true,
+    record_revision: 3,
+    progression_revision: 7,
+    can_edit: true,
+    can_execute: true,
+    can_submit: false,
+    kernel_state: 'ready',
+    active_task: null,
+    stages: [
+      {
+        id: 'stage-1', title: '数据读取与探索', required: true, cell_ids: ['c1', 'c2'], report_cell_ids: [],
+        state: 'available', attempt_count: 0, check_trigger_cell_id: 'c2',
+        checks: [{ id: 'check-1', status: 'pending', message_pass: '数据集读取正确' }],
+      },
+      {
+        id: 'stage-2', title: 'PCA 降维', required: true, cell_ids: ['c3'], report_cell_ids: [],
+        state: 'locked', attempt_count: 0, checks: [],
+      },
+    ],
+    datasets: [],
+    ...overrides,
+  }
+}
+
+function setupStores({ flush = true } = {}) {
+  const experiment = useExperimentStore()
+  experiment.recordId = 101
+  experiment.recordRevision = 3
+  experiment.dirty = false
+  experiment.cells = [
+    { id: 'c1', type: 'code', source: 'a = 1', order: 0, student_editable: true },
+    { id: 'c2', type: 'code', source: 'b = 2', order: 1, student_editable: true },
+    { id: 'c3', type: 'code', source: 'c = 3', order: 2, student_editable: true },
+  ]
+  vi.spyOn(experiment, 'flushSave').mockResolvedValue(flush)
+  vi.spyOn(experiment, 'executeCell').mockResolvedValue({ status: 'succeeded' })
+  return { experiment, progression: useProgressionStore() }
+}
+
+describe('学生端分关学习状态机', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    try { useProgressionStore().destroy() } catch { /* no active pinia */ }
+    vi.useRealTimers()
+  })
+
+  it('loads public stages, permissions and the current unfinished stage', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    expect(labProgressionAPI.getProgression).toHaveBeenCalledWith(101)
+    expect(progression.enabled).toBe(true)
+    expect(progression.stages).toHaveLength(2)
+    expect(progression.currentStage.id).toBe('stage-1')
+    expect(progression.passedRequiredCount).toBe(0)
+    expect(progression.canEdit).toBe(true)
+    expect(progression.canExecute).toBe(true)
+    expect(progression.canSubmit).toBe(false)
+    expect(progression.notebookReadonly).toBe(false)
+    expect(progression.isCellLocked('c1')).toBe(false)
+    expect(progression.isCellLocked('c3')).toBe(true)
+    expect(progression.executeBlocked('c3')).toBe(true)
+    expect(experiment.recordRevision).toBe(3)
+  })
+
+  it('stays in the legacy notebook flow when progression is unavailable', async () => {
+    labProgressionAPI.getProgression.mockRejectedValue({ response: { status: 404 } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    expect(progression.enabled).toBe(false)
+    expect(progression.stages).toEqual([])
+    expect(progression.notebookReadonly).toBe(false)
+    expect(progression.error).toBe('')
+  })
+
+  it('disables staged UI when the server reports enabled=false', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: { enabled: false, stages: [] } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    expect(progression.enabled).toBe(false)
+  })
+
+  it('locks the whole notebook while editing is forbidden or an operation is active', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({
+      data: payload({
+        can_edit: false,
+        active_task: { kind: 'stage_check', id: 21, status: 'running', stage_id: 'stage-1', progress: { index: 1, total: 2 } },
+      }),
+    })
+    const { progression } = setupStores()
+    await progression.open(101)
+    expect(progression.notebookReadonly).toBe(true)
+    expect(progression.readOnlyReason()).toContain('只读')
+    expect(progression.isCellLocked('c1')).toBe(true)
+    expect(progression.hasActiveTask).toBe(true)
+    expect(progression.canCancelActive()).toBe(true)
+    expect(progression.canRunStage(progression.stageById('stage-1'))).toBe(false)
+  })
+
+  it('runs the current stage cells in order and waits for the server-side check', async () => {
+    labProgressionAPI.getProgression
+      .mockResolvedValueOnce({ data: payload() })
+      .mockResolvedValue({
+        data: payload({
+          stages: [
+            { ...payload().stages[0], state: 'program_passed', attempt_count: 1, checks: [{ id: 'check-1', status: 'passed', message_pass: '读取正确' }] },
+            { ...payload().stages[1], state: 'available' },
+          ],
+        }),
+      })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    const running = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(experiment.flushSave).toHaveBeenCalled()
+    expect(experiment.executeCell.mock.calls.map((call) => call[0])).toEqual(['c1', 'c2'])
+    await vi.advanceTimersByTimeAsync(3000)
+    await running
+    expect(progression.stageById('stage-1').state).toBe('program_passed')
+    expect(progression.passedRequiredCount).toBe(1)
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining('检查通过'), 'success')
+    expect(progression.runningStageId).toBeNull()
+  })
+
+  it('stops at the failing cell and never pretends the stage passed', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    experiment.executeCell.mockResolvedValueOnce({ status: 'succeeded' }).mockResolvedValueOnce({ status: 'failed', error_message: 'NameError: name df is not defined' })
+    const running = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(3000)
+    const result = await running
+    expect(result).toBe(false)
+    expect(experiment.executeCell).toHaveBeenCalledTimes(2)
+    expect(progression.error).toContain('NameError')
+    expect(progression.stageById('stage-1').state).toBe('available')
+  })
+
+  it('does not run a locked stage', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    const result = await progression.runStage('stage-2')
+    expect(result).toBe(false)
+    expect(experiment.executeCell).not.toHaveBeenCalled()
+  })
+
+  it('runs unlocked stages in order for “run all” and stops after a failure', async () => {
+    let call = 0
+    labProgressionAPI.getProgression.mockImplementation(async () => {
+      call += 1
+      if (call === 1) return { data: payload() }
+      if (call === 2) {
+        return {
+          data: payload({
+            stages: [
+              { ...payload().stages[0], state: 'program_passed', attempt_count: 1 },
+              { ...payload().stages[1], state: 'available' },
+            ],
+          }),
+        }
+      }
+      return {
+        data: payload({
+          stages: [
+            { ...payload().stages[0], state: 'program_passed', attempt_count: 1 },
+            { ...payload().stages[1], state: 'not_passed', attempt_count: 1, checks: [{ id: 'check-2', status: 'failed', message_fail: '特征矩阵形状不正确' }] },
+          ],
+        }),
+      }
+    })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    const running = progression.runAll()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(12000)
+    await running
+    expect(experiment.executeCell.mock.calls.map((item) => item[0])).toEqual(['c1', 'c2', 'c3'])
+    expect(progression.runningAll).toBe(false)
+    expect(progression.stageById('stage-2').state).toBe('not_passed')
+    expect(progression.error).toContain('特征矩阵形状不正确')
+  })
+
+  it('retries a failed check with record/progression revisions and an idempotency key', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({
+      data: payload({
+        stages: [
+          { ...payload().stages[0], state: 'not_passed', attempt_count: 1, checks: [{ id: 'check-1', status: 'failed', message_fail: '行数不正确' }] },
+          payload().stages[1],
+        ],
+      }),
+    })
+    labProgressionAPI.retryStageCheck.mockResolvedValue({ data: { task_id: 5 } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    const retrying = progression.retryCheck('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    const [, , sent] = labProgressionAPI.retryStageCheck.mock.calls[0]
+    expect(labProgressionAPI.retryStageCheck.mock.calls[0][0]).toBe(101)
+    expect(labProgressionAPI.retryStageCheck.mock.calls[0][1]).toBe('stage-1')
+    expect(sent).toMatchObject({ expected_record_revision: 3, expected_progression_revision: 7 })
+    expect(sent.client_request_id).toMatch(/^[0-9a-f-]{36}$/)
+    await vi.advanceTimersByTimeAsync(40000)
+    await retrying
+  })
+
+  it('keeps the retry idempotency key after an uncertain network failure', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({
+      data: payload({
+        stages: [
+          { ...payload().stages[0], state: 'not_passed', attempt_count: 1 },
+          payload().stages[1],
+        ],
+      }),
+    })
+    labProgressionAPI.retryStageCheck.mockRejectedValueOnce(new Error('network down')).mockResolvedValue({ data: { task_id: 6 } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    const first = progression.retryCheck('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    await first
+    const firstKey = labProgressionAPI.retryStageCheck.mock.calls[0][2].client_request_id
+    const second = progression.retryCheck('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    const secondKey = labProgressionAPI.retryStageCheck.mock.calls[1][2].client_request_id
+    expect(secondKey).toBe(firstKey)
+    await vi.advanceTimersByTimeAsync(40000)
+    await second
+  })
+
+  it('creates a recovery batch and resumes once the kernel is ready', async () => {
+    let calls = 0
+    labProgressionAPI.getProgression.mockImplementation(async () => {
+      calls += 1
+      if (calls === 1) return { data: payload({ kernel_state: 'needs_recovery', recovery: { id: 5, cell_ids: ['c1', 'c2'], status: 'queued' } }) }
+      if (calls === 2) {
+        return { data: payload({ kernel_state: 'needs_recovery', active_task: { kind: 'recovery', id: 5, status: 'recovering', stage_id: 'stage-1', progress: { index: 1, total: 2 } } }) }
+      }
+      return { data: payload({ kernel_state: 'ready' }) }
+    })
+    labProgressionAPI.createRecovery.mockResolvedValue({ data: { id: 5, status: 'queued', cell_ids: ['c1', 'c2'] } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    expect(progression.recoveryRequired).toBe(true)
+    expect(progression.recoveryCellIds).toEqual(['c1', 'c2'])
+    const recovering = progression.recover()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(labProgressionAPI.createRecovery).toHaveBeenCalledWith(101, expect.objectContaining({
+      expected_record_revision: 3, expected_progression_revision: 7, target_stage_id: 'stage-1', client_request_id: expect.any(String),
+    }))
+    await vi.advanceTimersByTimeAsync(6000)
+    const result = await recovering
+    expect(result).toBe(true)
+    expect(progression.kernelState).toBe('ready')
+    expect(progression.recoveryRequired).toBe(false)
+  })
+
+  it('cancels an active execution through the experiment execution API', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({
+      data: payload({
+        active_task: { kind: 'execution', id: 31, status: 'running', stage_id: 'stage-1', cell_id: 'c2' },
+      }),
+    })
+    experimentsAPI.cancelExecution.mockResolvedValue({ data: { id: 31, status: 'cancelled' } })
+    const { experiment, progression } = setupStores()
+    experiment.activeExecutionId = null
+    await progression.open(101)
+    await progression.cancelActive()
+    expect(experimentsAPI.cancelExecution).toHaveBeenCalledWith(101, 31)
+    expect(progression.note || progression.error).toBeTruthy()
+  })
+
+  it('cancels a recovery batch by id', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({
+      data: payload({
+        kernel_state: 'needs_recovery',
+        active_task: { kind: 'recovery', id: 51, status: 'recovering', stage_id: 'stage-1' },
+      }),
+    })
+    labProgressionAPI.cancelRecovery.mockResolvedValue({ data: { id: 51, status: 'cancelled' } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    await progression.cancelActive()
+    expect(labProgressionAPI.cancelRecovery).toHaveBeenCalledWith(101, 51)
+  })
+
+  it('cancels a local check wait without inventing a server result', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { progression } = setupStores()
+    await progression.open(101)
+    const running = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    progression.cancelWaiting()
+    await vi.advanceTimersByTimeAsync(3000)
+    const result = await running
+    expect(result).toBe(false)
+    expect(progression.note).toContain('已停止等待')
+    expect(progression.stageById('stage-1').state).toBe('available')
+  })
+
+  it('loads and caches per-stage attempt history', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    labProgressionAPI.listAttempts.mockResolvedValue({ data: { items: [{ id: 1, attempt_number: 1, status: 'failed', checks: [] }], total: 1 } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    const items = await progression.loadAttempts('stage-1')
+    expect(labProgressionAPI.listAttempts).toHaveBeenCalledWith(101, 'stage-1', { page: 1, page_size: 20 })
+    expect(items).toHaveLength(1)
+    expect(progression.attemptsByStage['stage-1'].items).toHaveLength(1)
+  })
+
+  it('passes the configured stage timeout to the execution poll deadline', async () => {
+    const stageWithTimeout = { ...payload().stages[0], timeout_seconds: 7200 }
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload({ stages: [stageWithTimeout, payload().stages[1]] }) })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    const running = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(experiment.executeCell.mock.calls[0][2]).toEqual({ timeoutSeconds: 7200 })
+    // 无活动检查任务时等待 15s 宽限后落定。
+    await vi.advanceTimersByTimeAsync(20000)
+    await running
+  })
+
+  it('does not let a stale progression read overwrite newer execution revisions', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    expect(progression.recordRevision).toBe(3)
+    expect(progression.progressionRevision).toBe(7)
+
+    // 模拟 execute 响应同步了新版本。
+    experiment.syncServerRevisions({ record_revision: 5, progression_revision: 9 })
+    expect(progression.recordRevision).toBe(5)
+    expect(progression.progressionRevision).toBe(9)
+
+    // 迟到的进度轮询仍返回旧版本：不得覆盖服务器已更新的值。
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    await progression.load()
+    expect(experiment.recordRevision).toBe(5)
+    expect(experiment.progressionRevision).toBe(9)
+    expect(progression.recordRevision).toBe(5)
+    expect(progression.progressionRevision).toBe(9)
+  })
+
+  it('sends execute-synchronized revisions when retrying a stage check', async () => {
+    const failedStage = { ...payload().stages[0], state: 'not_passed', attempt_count: 1 }
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload({ stages: [failedStage, payload().stages[1]] }) })
+    labProgressionAPI.retryStageCheck.mockResolvedValue({ data: { task_id: 7 } })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    experiment.syncServerRevisions({ record_revision: 5, progression_revision: 9 })
+
+    const retrying = progression.retryCheck('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    const sent = labProgressionAPI.retryStageCheck.mock.calls[0][2]
+    expect(sent.expected_record_revision).toBe(5)
+    expect(sent.expected_progression_revision).toBe(9)
+    await vi.advanceTimersByTimeAsync(40000)
+    await retrying
+  })
+
+  it('keeps polling a long-running stage check without a fixed deadline', async () => {
+    let calls = 0
+    labProgressionAPI.getProgression.mockImplementation(async () => {
+      calls += 1
+      if (calls === 1) return { data: payload() }
+      if (calls <= 20) {
+        return { data: payload({ active_task: { kind: 'stage_check', id: 21, status: 'running', stage_id: 'stage-1', progress: { index: 1, total: 1 } } }) }
+      }
+      return {
+        data: payload({
+          stages: [
+            { ...payload().stages[0], state: 'program_passed', attempt_count: 1 },
+            { ...payload().stages[1], state: 'available' },
+          ],
+        }),
+      }
+    })
+    const { progression } = setupStores()
+    await progression.open(101)
+    const running = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    // 旧实现 180s 截止；这里 10 分钟检查仍在运行，应持续轮询直到落定。
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    await running
+    expect(calls).toBeGreaterThan(20)
+    expect(progression.stageById('stage-1').state).toBe('program_passed')
+    expect(progression.checkingStageId).toBeNull()
+  })
+
+  it('keeps polling a recovery batch without a fixed deadline', async () => {
+    let calls = 0
+    labProgressionAPI.getProgression.mockImplementation(async () => {
+      calls += 1
+      if (calls === 1) return { data: payload({ kernel_state: 'needs_recovery', recovery: { id: 5, status: 'running', total_cell_ids: 3 } }) }
+      if (calls <= 20) {
+        return { data: payload({ kernel_state: 'needs_recovery', active_task: { kind: 'recovery', id: 5, status: 'running', stage_id: 'stage-1', progress: { index: 2, total: 3 } } }) }
+      }
+      return { data: payload({ kernel_state: 'ready' }) }
+    })
+    labProgressionAPI.createRecovery.mockResolvedValue({ data: { id: 5, status: 'queued', total_cell_ids: 3 } })
+    const { progression } = setupStores()
+    await progression.open(101)
+    const recovering = progression.recover()
+    await vi.advanceTimersByTimeAsync(0)
+    // 旧实现 30 分钟截止；这里 10 分钟后仍持续轮询并在 ready 后结束。
+    await vi.advanceTimersByTimeAsync(10 * 60 * 1000)
+    const result = await recovering
+    expect(result).toBe(true)
+    expect(calls).toBeGreaterThan(20)
+    expect(progression.kernelState).toBe('ready')
+  })
+
+  it('keeps a paused long execution resumable instead of marking the stage failed', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    experiment.executeCell.mockResolvedValue({ status: 'paused', paused: true, execution_id: 41, cell_id: 'c1' })
+    const running = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    const result = await running
+    expect(result).toBe(false)
+    expect(experiment.executeCell).toHaveBeenCalledTimes(1)
+    expect(progression.note).toContain('继续等待')
+    expect(progression.note).toContain('刷新')
+    expect(progression.error).toBe('')
+    expect(progression.stageById('stage-1').state).toBe('available')
+  })
+
+  it('does not start a new run while another operation is active', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({
+      data: payload({ active_task: { kind: 'execution', id: 44, status: 'queued', stage_id: 'stage-1' } }),
+    })
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    const result = await progression.runStage('stage-1')
+    expect(result).toBe(false)
+    expect(experiment.executeCell).not.toHaveBeenCalled()
+  })
+})

@@ -1883,7 +1883,9 @@ class AuditEvent(Base):
 
 # Additive lab domain, imported after legacy model definitions to avoid cycles.
 from .lab import (LabAssessment, LabRecord, LabRun, LabSubmission, LabGradeRevision,
-                  LabRegradeBatch, LabResourceLease)  # noqa: E402,F401
+                  LabRegradeBatch, LabResourceLease,
+                  LabStageProgress, LabStageAttempt, LabRecovery,
+                  LabStageFeedback)  # noqa: E402,F401
 from .lab_data import LabDatasetVersion, LabArtifact, LabFile  # noqa: E402,F401
 
 from .teaching import CourseOffering, OfferingEnrollment, OfferingExperiment  # noqa: E402,F401

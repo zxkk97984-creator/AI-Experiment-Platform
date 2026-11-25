@@ -66,7 +66,12 @@ def reserve_resources(db, *, key, token, kind, cpus, memory_mb, settings, device
     """Return a reservation, or None when capacity is occupied; caller commits.
 
     Invalid or impossible requests raise ValueError rather than queue forever.
-    GPU IDs are administrator configured and exclusive for the entire lease.
+    GPU IDs are administrator configured by ``lab_gpu_devices`` and are exclusive
+    for the *entire* lease: an interactive kernel holds the device while it is
+    alive (the kernel manager renews the lease in the background), not merely
+    while a cell is executing.  A GPU stays unavailable until the owning lease is
+    renewed, released after a confirmed container stop, or reclaimed by the idle
+    reaper.
     """
     if kind == 'kernel' and settings.lab_worker_mode == 'benchmark':
         raise ValueError('专用基准节点不提供交互内核')
@@ -86,8 +91,10 @@ def reserve_resources(db, *, key, token, kind, cpus, memory_mb, settings, device
         raise ValueError("GPU execution is disabled or no GPU is configured")
     if any(not re.fullmatch(r"[A-Za-z0-9_-]+", x) for x in devices):
         raise ValueError("Invalid administrator GPU device identifier")
-    if device == "gpu" and kind == "kernel":
-        raise ValueError("Interactive GPU kernels are not supported")
+    # Interactive kernels may hold a GPU (`kind == "kernel"`, `device == "gpu"`):
+    # the device is exclusive for the whole kernel lifetime and the resource
+    # quota for independent checkers stays reserved below (validation jobs are
+    # accounted outside the background pool).
     now = lock_resources(db)
     key = resource_key(key, settings)
     existing = db.get(LabResourceLease, key)
@@ -115,6 +122,9 @@ def reserve_resources(db, *, key, token, kind, cpus, memory_mb, settings, device
         return None
     if kind not in {'kernel', 'validation'} and any(x.kind == 'benchmark' for x in background):
         return None
+    # Checkers (`validation`) stay outside the background pool so a finished
+    # cell can still run its independent check while several kernels hold
+    # interactive capacity (acceptance A29).
     if kind != "kernel" and sum(x.memory_mb for x in background) + memory_mb > background_memory:
         return None
     if kind == "kernel" and sum(x.kind == "kernel" for x in leases) >= settings.lab_max_kernels:
@@ -123,6 +133,8 @@ def reserve_resources(db, *, key, token, kind, cpus, memory_mb, settings, device
         return None
     gpu = None
     if device == "gpu":
+        # Exclusive device admission: any live lease (interactive kernel,
+        # training run or checker) blocks the device for everybody else.
         busy = {x.gpu for x in leases if x.gpu is not None}
         gpu = next((x for x in devices if x not in busy), None)
         if gpu is None:

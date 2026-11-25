@@ -9,14 +9,17 @@ from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
+import ast
 import csv
 import hashlib
 import hmac
+import io
 import json
 import math
 import logging
 from pathlib import Path
 import sqlite3
+import stat
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 import uuid
@@ -27,16 +30,33 @@ from sqlalchemy.orm import Session
 
 from app.models import StorageObject
 from app.models.lab_data import LabArtifact, LabDatasetVersion, LabFile
-from app.services.lab_archive import LabDataError, extract_zip, regular_files, safe_relative_path, sha256_file
+from app.services.lab_archive import (LabDataError, extract_zip, regular_files, safe_original_filename,
+                                      safe_relative_path, sha256_file)
+from app.services.lab_image_validation import inspect_image, inspect_image_stream
 from app.services.storage_object_service import StorageObjectService
-from app.storage import StorageArea, StorageLimitExceeded, StorageService
+from app.storage import StorageArea, StorageError, StorageLimitExceeded, StorageService
 
-TASK_TYPES = {"tabular_regression", "tabular_classification", "image_classification"}
+TASK_TYPES = {"notebook", "tabular_regression", "tabular_classification", "image_classification"}
 SPLITS = ("train", "validation", "test")
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+NOTEBOOK_EXTENSIONS = frozenset({".csv", ".tsv", ".txt", ".json", ".npy", ".npz", *IMAGE_EXTENSIONS})
+NOTEBOOK_ROLE = "notebook_data"
+NOTEBOOK_SCHEMA_VERSION = 1
 MAX_DATASET_SAMPLES = 200_000
 MAX_ARTIFACTS_PER_RECORD = 20
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
+MAX_NOTEBOOK_CONFIG_BYTES = 64 * 1024
+MAX_NOTEBOOK_JSON_BYTES = 16 * 1024 * 1024
+MAX_NPY_HEADER_BYTES = 64 * 1024
+MAX_NPZ_MEMBERS = 1000
+MAX_NPZ_PREVIEW_ARRAYS = 200
+PREVIEW_MAX_BYTES = 256 * 1024
+PREVIEW_MAX_ROWS = 100
+PREVIEW_MAX_COLUMNS = 256
+PREVIEW_MAX_CELL_CHARS = 200
+PREVIEW_MAX_EXAMPLES = 50
+PREVIEW_MAX_SUGGESTIONS = 100
+_NPY_MAGIC = b"\x93NUMPY"
 
 
 def _canonical(value) -> str:
@@ -107,13 +127,32 @@ def register_dataset_upload(db: Session, owner_id: int, name: str, task_type: st
     if not isinstance(config, dict):
         raise LabDataError("数据集配置必须是对象")
     suffix = Path(filename).suffix.lower()
-    if suffix not in ({".zip"} if task_type == "image_classification" else {".csv", ".zip"}):
+    if task_type == "image_classification":
+        allowed_suffixes = {".zip"}
+    elif task_type == "notebook":
+        allowed_suffixes = {".zip"} | NOTEBOOK_EXTENSIONS
+    else:
+        allowed_suffixes = {".csv", ".zip"}
+    if suffix not in allowed_suffixes:
+        if task_type == "notebook":
+            raise LabDataError("Notebook 数据仅支持 CSV、TSV、TXT、JSON、NPY、NPZ、PNG、JPEG、GIF、WebP 或 ZIP 压缩包")
         raise LabDataError("表格数据仅支持 CSV/ZIP，图像数据仅支持 ZIP")
     config = json.loads(_canonical(config))
-    # A public fixed split seed must not make image IDs guessable from known
-    # class names or the sorted class-directory order.
-    config["_sample_id_salt"] = uuid.uuid4().hex
+    if task_type == "notebook":
+        # Raw teaching data keeps original paths; no anonymization salt is
+        # needed and internal keys must never be injectable by a teacher.
+        config = {key: value for key, value in config.items() if not str(key).startswith("_")}
+        if len(_canonical(config).encode()) > MAX_NOTEBOOK_CONFIG_BYTES:
+            raise LabDataError("数据集配置过大")
+    else:
+        # A public fixed split seed must not make image IDs guessable from known
+        # class names or the sorted class-directory order.
+        config["_sample_id_salt"] = uuid.uuid4().hex
     obj = _put_object(db, settings, StorageArea.DATASETS, stream, filename, owner_id, settings.lab_upload_max_bytes)
+    if task_type == "notebook":
+        # Reject obviously malicious/incompatible archives before queueing; the
+        # worker still performs full extraction and content validation.
+        _precheck_notebook_upload(settings, obj)
     dataset = LabDatasetVersion(owner_id=owner_id, name=name.strip(), task_type=task_type,
                                 config=config, summary={}, raw_object_id=obj.id, sha256=obj.sha256, status="queued")
     db.add(dataset)
@@ -320,6 +359,319 @@ def _write_dataset(db, settings, dataset, index, work, features):
             _store_file(db, settings, bundle, f"downloads/{split}.zip", "public_bundle", dataset=dataset)
 
 
+class _StorageRangeReader:
+    """Seekable read-only view over a storage object using bounded ranges.
+
+    The API process never materializes a large teaching-data file on local disk
+    just to preview it.  ``read`` opens exactly one storage range request; the
+    interface matches the subset of the file protocol used by ``zipfile`` and
+    the image header inspector.
+    """
+
+    def __init__(self, storage, area, object_key, size):
+        self.storage, self.area, self.object_key = storage, area, object_key
+        self.size = int(size or 0)
+        self._offset = 0
+
+    def tell(self):
+        return self._offset
+
+    def seek(self, offset, whence=0):
+        if whence == 0:
+            target = offset
+        elif whence == 1:
+            target = self._offset + offset
+        elif whence == 2:
+            target = self.size + offset
+        else:
+            raise ValueError("invalid whence")
+        if target < 0:
+            raise OSError("negative seek position")
+        self._offset = int(target)
+        return self._offset
+
+    def read(self, size=-1):
+        remaining = max(0, self.size - self._offset)
+        length = remaining if size is None or size < 0 else min(int(size), remaining)
+        if length <= 0:
+            return b""
+        with closing(self.storage.open_read(self.area, self.object_key,
+                                            offset=self._offset, length=length)) as stream:
+            data = stream.read(length)
+        self._offset += len(data)
+        return data
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def writable(self):
+        return False
+
+    def close(self):
+        return None
+
+    @property
+    def closed(self):
+        return False
+
+
+def _npy_descr_has_object(descr) -> bool:
+    if isinstance(descr, str):
+        return descr.lstrip("<>=|").startswith("O")
+    if isinstance(descr, list):
+        # Structured dtype fields are (name, type) or (name, type, shape); an
+        # object field is unpicklable even when the field has a shape.
+        return any(isinstance(item, (tuple, list)) and len(item) >= 2
+                   and _npy_descr_has_object(item[1]) for item in descr)
+    return True
+
+
+def _npy_dtype_label(descr) -> str:
+    if isinstance(descr, str):
+        return descr
+    if isinstance(descr, list):
+        names = [str(item[0]) for item in descr if isinstance(item, (tuple, list)) and item]
+        return "structured(" + ",".join(names) + ")"
+    return "unknown"
+
+
+def _parse_npy_header(prefix: bytes, *, source="NumPy 文件") -> dict:
+    """Read .npy metadata from a bounded prefix; object dtypes are rejected.
+
+    The header is a Python dict literal.  ``ast.literal_eval`` parses it without
+    importing or unpickling anything, and ``allow_pickle`` semantics are
+    enforced before any array bytes are consumed.
+    """
+    if not prefix.startswith(_NPY_MAGIC):
+        raise LabDataError(f"{source} 不是有效的 NPY 数据")
+    if len(prefix) < 10:
+        raise LabDataError(f"{source} 头部不完整")
+    major = prefix[6]
+    if major == 1:
+        start, header_len = 10, int.from_bytes(prefix[8:10], "little")
+    elif major in {2, 3}:
+        if len(prefix) < 12:
+            raise LabDataError(f"{source} 头部不完整")
+        start, header_len = 12, int.from_bytes(prefix[8:12], "little")
+    else:
+        raise LabDataError(f"{source} 版本不受支持")
+    if header_len > MAX_NPY_HEADER_BYTES:
+        raise LabDataError(f"{source} 头部超出限制")
+    if len(prefix) < start + header_len:
+        raise LabDataError(f"{source} 头部不完整")
+    try:
+        header = ast.literal_eval(prefix[start:start + header_len].decode("latin1").strip())
+    except (ValueError, SyntaxError, MemoryError, RecursionError) as exc:
+        raise LabDataError(f"{source} 头部无法解析") from exc
+    if not isinstance(header, dict) or set(header) != {"descr", "fortran_order", "shape"}:
+        raise LabDataError(f"{source} 头部结构无效")
+    if _npy_descr_has_object(header["descr"]):
+        raise LabDataError(f"{source} 含对象数组，平台拒绝需要对象反序列化（pickle/allow_pickle）的 NumPy 数据")
+    if not isinstance(header["fortran_order"], bool):
+        raise LabDataError(f"{source} 头部结构无效")
+    shape = header["shape"]
+    if (not isinstance(shape, tuple) or len(shape) > 32
+            or any(isinstance(dim, bool) or not isinstance(dim, int) or dim < 0 for dim in shape)):
+        raise LabDataError(f"{source} 形状无效")
+    return {"descr": header["descr"], "dtype": _npy_dtype_label(header["descr"]),
+            "fortran_order": header["fortran_order"], "shape": list(shape)}
+
+
+def _validate_npy_file(path: Path) -> None:
+    with path.open("rb") as stream:
+        prefix = stream.read(MAX_NPY_HEADER_BYTES + 64)
+    _parse_npy_header(prefix)
+
+
+def _validate_npz_archive(archive, settings) -> None:
+    """Validate an opened .npz archive (ZIP of .npy members); never unpickle."""
+    infos = archive.infolist()
+    if len(infos) > MAX_NPZ_MEMBERS:
+        raise LabDataError("NPZ 数组成员数量超出限制")
+    if sum(info.file_size for info in infos) > settings.lab_expanded_max_bytes:
+        raise LabDataError("NPZ 展开大小超出限制")
+    seen = set()
+    for info in infos:
+        relative = safe_relative_path(info.filename)
+        if not relative.lower().endswith(".npy"):
+            raise LabDataError("NPZ 只能包含 .npy 数组成员")
+        if relative.casefold() in seen:
+            raise LabDataError("NPZ 包含重复成员路径")
+        seen.add(relative.casefold())
+        mode = info.external_attr >> 16
+        kind = stat.S_IFMT(mode)
+        if info.flag_bits & 1 or kind not in {0, stat.S_IFREG}:
+            raise LabDataError("不支持加密、链接或特殊类型的 NPZ 成员")
+        if info.file_size > settings.lab_file_max_bytes:
+            raise LabDataError("NPZ 成员大小超出限制")
+        with archive.open(info) as member:
+            prefix = member.read(MAX_NPY_HEADER_BYTES + 64)
+        _parse_npy_header(prefix, source=f"NPZ 成员 {relative}")
+
+
+def _validate_npz_file(path: Path, settings) -> None:
+    """An .npz is a ZIP of .npy members; no member is ever unpickled."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            _validate_npz_archive(archive, settings)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError) as exc:
+        raise LabDataError("NPZ 数据文件无效或已损坏") from exc
+
+
+def _validate_notebook_json_file(path: Path) -> None:
+    if path.stat().st_size > MAX_NOTEBOOK_JSON_BYTES:
+        raise LabDataError("JSON 数据文件不能超过 16 MiB")
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except UnicodeError as exc:
+        raise LabDataError("JSON 数据文件必须使用 UTF-8 编码") from exc
+    try:
+        json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise LabDataError("JSON 数据文件不是有效的 JSON 文档") from exc
+
+
+def _validate_notebook_entries(source: Path, paths: list[Path], settings) -> list[dict]:
+    entries = []
+    total = 0
+    for path in sorted(paths, key=lambda item: item.relative_to(source).as_posix()):
+        relative = safe_relative_path(path.relative_to(source).as_posix())
+        suffix = path.suffix.lower()
+        if suffix not in NOTEBOOK_EXTENSIONS:
+            raise LabDataError("Notebook 数据集仅支持 CSV、TSV、TXT、JSON、NPY、NPZ、PNG、JPEG、GIF、WebP")
+        size = path.stat().st_size
+        if size > settings.lab_file_max_bytes:
+            raise LabDataError("数据文件超过单文件大小限制（默认 500 MiB）")
+        total += size
+        if total > settings.lab_expanded_max_bytes:
+            raise LabDataError("数据文件总大小超过展开限制（默认 2 GiB）")
+        if suffix == ".npy":
+            _validate_npy_file(path)
+        elif suffix == ".npz":
+            _validate_npz_file(path, settings)
+        elif suffix == ".json":
+            _validate_notebook_json_file(path)
+        elif suffix in IMAGE_EXTENSIONS:
+            inspect_image(path)
+        entries.append({"source": path, "path": relative, "size_bytes": size})
+    if not entries:
+        raise LabDataError("Notebook 数据集至少需要一个数据文件")
+    return entries
+
+
+def _validate_notebook_dataset(db: Session, settings, dataset: LabDatasetVersion, raw: Path, source: Path) -> None:
+    """Store raw teaching data verbatim, preserving names and directories."""
+    obj = db.get(StorageObject, dataset.raw_object_id)
+    if obj is None:
+        raise LabDataError("原始上传文件不存在")
+    if Path(obj.original_filename or "").suffix.lower() == ".zip":
+        paths = extract_zip(raw, source, settings)
+    else:
+        name = safe_original_filename(obj.original_filename or "")
+        suffix = Path(name).suffix.lower()
+        if suffix not in NOTEBOOK_EXTENSIONS:
+            raise LabDataError("Notebook 数据仅支持 CSV、TSV、TXT、JSON、NPY、NPZ、PNG、JPEG、GIF、WebP 或 ZIP")
+        if raw.stat().st_size > min(settings.lab_file_max_bytes, settings.lab_expanded_max_bytes):
+            raise LabDataError("数据文件大小超出限制")
+        target = source / name
+        raw.rename(target)
+        paths = [target]
+    entries = _validate_notebook_entries(source, paths, settings)
+    manifest = [_store_file(db, settings, entry["source"], entry["path"], NOTEBOOK_ROLE, dataset=dataset)
+                for entry in entries]
+    formats: dict[str, int] = {}
+    for entry in manifest:
+        suffix = Path(entry["path"]).suffix.lower()
+        formats[suffix] = formats.get(suffix, 0) + 1
+    dataset.summary = {
+        "schema_version": NOTEBOOK_SCHEMA_VERSION,
+        "kind": "notebook_dataset",
+        "file_count": len(manifest),
+        "total_bytes": sum(entry["size_bytes"] for entry in manifest),
+        "formats": dict(sorted(formats.items())),
+        "root_entries": sorted({entry["path"].split("/")[0] for entry in manifest})[:100],
+        "manifest_hash": hashlib.sha256(_canonical(sorted(
+            (entry["path"], entry["sha256"]) for entry in manifest)).encode()).hexdigest(),
+        "read_path": "/course",
+        "workspace_path": "/work",
+    }
+    dataset.status, dataset.error = "ready", None
+    db.flush()
+
+
+def _precheck_notebook_zip(reader: "_StorageRangeReader", settings) -> None:
+    """Fail a malicious archive at upload time using central-directory metadata.
+
+    Full content validation still runs in the worker (``extract_zip``); this
+    rejects traversal, links, duplicates, unsupported formats and claimed
+    oversize before an obviously invalid upload is queued.
+    """
+    try:
+        with zipfile.ZipFile(reader) as archive:
+            infos = archive.infolist()
+            if len(infos) > settings.lab_max_files:
+                raise LabDataError("压缩包文件数量超出限制")
+            if sum(info.file_size for info in infos) > settings.lab_expanded_max_bytes:
+                raise LabDataError("压缩包展开大小超出限制")
+            seen = set()
+            files = 0
+            for info in infos:
+                relative = safe_relative_path(info.filename.rstrip("/") if info.is_dir() else info.filename)
+                if relative.casefold() in seen:
+                    raise LabDataError("压缩包含重复文件路径")
+                seen.add(relative.casefold())
+                mode = info.external_attr >> 16
+                kind = stat.S_IFMT(mode)
+                if kind not in {0, stat.S_IFREG, stat.S_IFDIR} or info.flag_bits & 1:
+                    raise LabDataError("不支持链接、特殊文件或加密压缩包")
+                if info.is_dir():
+                    if kind not in {0, stat.S_IFDIR}:
+                        raise LabDataError("压缩包目录类型不一致")
+                    continue
+                if kind == stat.S_IFDIR or info.file_size > settings.lab_file_max_bytes:
+                    raise LabDataError("压缩包单文件大小或类型无效")
+                suffix = Path(relative).suffix.lower()
+                if suffix not in NOTEBOOK_EXTENSIONS:
+                    raise LabDataError("Notebook 数据集仅支持 CSV、TSV、TXT、JSON、NPY、NPZ、PNG、JPEG、GIF、WebP")
+                files += 1
+            if not files:
+                raise LabDataError("Notebook 数据集至少需要一个数据文件")
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError,
+            FileExistsError, NotADirectoryError, IsADirectoryError) as exc:
+        raise LabDataError("无法读取有效的 ZIP 压缩包") from exc
+
+
+def _precheck_notebook_npz(reader: "_StorageRangeReader", settings) -> None:
+    try:
+        with zipfile.ZipFile(reader) as archive:
+            _validate_npz_archive(archive, settings)
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError) as exc:
+        raise LabDataError("NPZ 数据文件无效或已损坏") from exc
+
+
+def _precheck_notebook_upload(settings, obj: StorageObject) -> None:
+    """Immediate metadata/content-header check before a dataset version is queued."""
+    filename = Path(obj.original_filename or "").name
+    suffix = Path(filename).suffix.lower()
+    size = int(obj.size_bytes or 0)
+    storage = StorageService.from_settings(settings)
+    reader = _StorageRangeReader(storage, StorageArea.DATASETS, obj.object_key, size)
+    try:
+        if suffix == ".zip":
+            _precheck_notebook_zip(reader, settings)
+        elif suffix == ".npy":
+            _parse_npy_header(reader.read(min(size, MAX_NPY_HEADER_BYTES + 64)))
+        elif suffix == ".npz":
+            _precheck_notebook_npz(reader, settings)
+        elif suffix in IMAGE_EXTENSIONS:
+            inspect_image_stream(reader, size, suffix)
+    except StorageError as exc:
+        raise LabDataError("上传文件当前不可用") from exc
+
+
 def validate_dataset(db: Session, dataset_id: int, settings) -> LabDatasetVersion:
     dataset = db.scalar(select(LabDatasetVersion).where(LabDatasetVersion.id == dataset_id).with_for_update())
     if dataset is None:
@@ -336,40 +688,43 @@ def validate_dataset(db: Session, dataset_id: int, settings) -> LabDatasetVersio
             obj = db.get(StorageObject, dataset.raw_object_id)
             source = work / "source"
             source.mkdir()
-            if Path(obj.original_filename or "").suffix.lower() == ".zip":
-                paths = extract_zip(raw, source, settings)
+            if dataset.task_type == "notebook":
+                _validate_notebook_dataset(db, settings, dataset, raw, source)
             else:
-                if raw.stat().st_size > min(settings.lab_file_max_bytes, settings.lab_expanded_max_bytes):
-                    raise LabDataError("CSV 文件大小超出限制")
-                target = source / "data.csv"
-                raw.rename(target)
-                paths = [target]
-            with closing(sqlite3.connect(work / "samples.sqlite")) as index:
-                index.execute("CREATE TABLE samples (id TEXT PRIMARY KEY, label TEXT, payload TEXT, split TEXT, digest TEXT UNIQUE, file_path TEXT, rank TEXT)")
-                if dataset.task_type == "image_classification":
-                    features = _load_images(index, source, paths, dataset.config)
+                if Path(obj.original_filename or "").suffix.lower() == ".zip":
+                    paths = extract_zip(raw, source, settings)
                 else:
-                    if len(paths) > 1 and {p.relative_to(source).as_posix() for p in paths} != {f"{s}.csv" for s in SPLITS}:
-                        raise LabDataError("表格 ZIP 应包含一个 CSV 或 train.csv、validation.csv、test.csv")
-                    if not paths or any(p.suffix.lower() != ".csv" for p in paths):
-                        raise LabDataError("表格 ZIP 只能包含 CSV 文件")
-                    features = _load_tabular(index, sorted(paths), dataset.config, dataset.task_type == "tabular_regression")
-                counts = _assign_splits(index, dataset.config)
-                classes = [] if dataset.task_type == "tabular_regression" else [row[0] for row in index.execute("SELECT DISTINCT label FROM samples ORDER BY label LIMIT 10001")]
-                if dataset.task_type != "tabular_regression" and (len(classes) < 2 or len(classes) > 10000):
-                    raise LabDataError("分类数据需要 2 至 10000 个类别")
-                configured_classes = dataset.config.get("class_labels")
-                if configured_classes is not None:
-                    if not isinstance(configured_classes, list) or any(not isinstance(label, (str, int)) for label in configured_classes):
-                        raise LabDataError("class_labels 必须是类别值列表")
-                    if set(map(str, configured_classes)) != set(classes):
-                        raise LabDataError("配置的类别与数据标签不一致")
-                _write_dataset(db, settings, dataset, index, work, features)
-                dataset.summary = {"splits": counts, "sample_count": sum(counts.values()), "feature_columns": features,
-                                   "class_labels": classes, "seed": dataset.config.get("seed", 42),
-                                   "input_manifest": "samples.csv", "labels_manifest": "labels.csv"}
-                dataset.status, dataset.error = "ready", None
-                db.flush()
+                    if raw.stat().st_size > min(settings.lab_file_max_bytes, settings.lab_expanded_max_bytes):
+                        raise LabDataError("CSV 文件大小超出限制")
+                    target = source / "data.csv"
+                    raw.rename(target)
+                    paths = [target]
+                with closing(sqlite3.connect(work / "samples.sqlite")) as index:
+                    index.execute("CREATE TABLE samples (id TEXT PRIMARY KEY, label TEXT, payload TEXT, split TEXT, digest TEXT UNIQUE, file_path TEXT, rank TEXT)")
+                    if dataset.task_type == "image_classification":
+                        features = _load_images(index, source, paths, dataset.config)
+                    else:
+                        if len(paths) > 1 and {p.relative_to(source).as_posix() for p in paths} != {f"{s}.csv" for s in SPLITS}:
+                            raise LabDataError("表格 ZIP 应包含一个 CSV 或 train.csv、validation.csv、test.csv")
+                        if not paths or any(p.suffix.lower() != ".csv" for p in paths):
+                            raise LabDataError("表格 ZIP 只能包含 CSV 文件")
+                        features = _load_tabular(index, sorted(paths), dataset.config, dataset.task_type == "tabular_regression")
+                    counts = _assign_splits(index, dataset.config)
+                    classes = [] if dataset.task_type == "tabular_regression" else [row[0] for row in index.execute("SELECT DISTINCT label FROM samples ORDER BY label LIMIT 10001")]
+                    if dataset.task_type != "tabular_regression" and (len(classes) < 2 or len(classes) > 10000):
+                        raise LabDataError("分类数据需要 2 至 10000 个类别")
+                    configured_classes = dataset.config.get("class_labels")
+                    if configured_classes is not None:
+                        if not isinstance(configured_classes, list) or any(not isinstance(label, (str, int)) for label in configured_classes):
+                            raise LabDataError("class_labels 必须是类别值列表")
+                        if set(map(str, configured_classes)) != set(classes):
+                            raise LabDataError("配置的类别与数据标签不一致")
+                    _write_dataset(db, settings, dataset, index, work, features)
+                    dataset.summary = {"splits": counts, "sample_count": sum(counts.values()), "feature_columns": features,
+                                       "class_labels": classes, "seed": dataset.config.get("seed", 42),
+                                       "input_manifest": "samples.csv", "labels_manifest": "labels.csv"}
+                    dataset.status, dataset.error = "ready", None
+                    db.flush()
     except (LabDataError, UnicodeError, csv.Error, StorageLimitExceeded) as exc:
         dataset.status = "failed"
         dataset.error = str(exc)[:500] if isinstance(exc, LabDataError) else "数据格式、编码或大小校验失败"
@@ -421,6 +776,316 @@ def dataset_projection(dataset: LabDatasetVersion, *, teacher: bool = False) -> 
         result.update(config={key: value for key, value in dataset.config.items() if not key.startswith("_")},
                       error=dataset.error, owner_id=dataset.owner_id, sha256=dataset.sha256)
     return result
+
+
+def _notebook_dataset(db: Session, dataset_id: int) -> LabDatasetVersion:
+    dataset = db.get(LabDatasetVersion, dataset_id)
+    if dataset is None or dataset.task_type != "notebook":
+        raise LabDataError("Notebook 数据集不存在")
+    if dataset.status != "ready":
+        raise LabDataError("数据集尚未通过校验")
+    return dataset
+
+
+def dataset_files(db: Session, dataset_id: int) -> list[tuple[str, str, str]]:
+    """Kernel-runtime mount contract for read-only ``/course``.
+
+    Returns ``(path, object_key, sha256)`` in stable path order.  The runtime
+    streams each object through ``StorageService`` (S3 included) and verifies
+    the digest; original teaching-data paths and directory structure are kept.
+    Raises ``LabDataError`` when the dataset is missing, not a Notebook dataset
+    or not validated yet, so an unmountable course is never silently empty.
+    """
+    _notebook_dataset(db, dataset_id)
+    rows = db.execute(
+        select(LabFile.path, StorageObject.object_key, StorageObject.sha256)
+        .join(StorageObject, StorageObject.id == LabFile.object_id)
+        .where(LabFile.dataset_version_id == dataset_id, LabFile.role == NOTEBOOK_ROLE,
+               StorageObject.status == "active")
+        .order_by(LabFile.path)).all()
+    if not rows:
+        raise LabDataError("数据集文件清单为空")
+    return [(path, object_key, sha256) for path, object_key, sha256 in rows]
+
+
+def notebook_course_manifest(db: Session, dataset_id: int, *, limit: int | None = None) -> list[dict]:
+    """Public ``/course`` file listing; object keys and owner IDs stay private."""
+    _notebook_dataset(db, dataset_id)
+    query = (select(LabFile.path, StorageObject.size_bytes, StorageObject.sha256)
+             .join(StorageObject, StorageObject.id == LabFile.object_id)
+             .where(LabFile.dataset_version_id == dataset_id, LabFile.role == NOTEBOOK_ROLE)
+             .order_by(LabFile.path))
+    if limit is not None:
+        query = query.limit(max(0, int(limit)))
+    return [{"path": path, "size_bytes": int(size or 0), "sha256": sha256, "course_path": "/course/" + path}
+            for path, size, sha256 in db.execute(query).all()]
+
+
+def notebook_manifest(db: Session, dataset_id: int, *, page: int = 1, page_size: int = 200) -> dict:
+    """Teacher-visible ready-file manifest with stable identifiers."""
+    _notebook_dataset(db, dataset_id)
+    total = db.scalar(select(func.count()).select_from(LabFile).where(
+        LabFile.dataset_version_id == dataset_id, LabFile.role == NOTEBOOK_ROLE)) or 0
+    rows = db.execute(
+        select(LabFile, StorageObject).join(StorageObject, StorageObject.id == LabFile.object_id)
+        .where(LabFile.dataset_version_id == dataset_id, LabFile.role == NOTEBOOK_ROLE)
+        .order_by(LabFile.path).offset((page - 1) * page_size).limit(page_size)).all()
+    items = [{"id": file.id, "path": file.path, "size_bytes": int(obj.size_bytes or 0),
+              "sha256": obj.sha256, "role": file.role} for file, obj in rows]
+    return {"items": items, "total": total, "page": page, "page_size": page_size,
+            "has_more": (page - 1) * page_size + len(items) < total}
+
+
+def _course_quoted(path: str) -> str:
+    return json.dumps("/course/" + path, ensure_ascii=False)
+
+
+def notebook_read_examples(paths, *, limit: int = PREVIEW_MAX_EXAMPLES) -> list[dict]:
+    """Copyable read snippets for the read-only ``/course`` mount."""
+    examples = []
+    for path in list(paths)[:limit]:
+        suffix = Path(str(path)).suffix.lower()
+        quoted = _course_quoted(str(path))
+        if suffix == ".csv":
+            code = f"import pandas as pd\nframe = pd.read_csv({quoted})"
+        elif suffix == ".tsv":
+            code = f'import pandas as pd\nframe = pd.read_csv({quoted}, sep="\\t")'
+        elif suffix == ".txt":
+            code = f'from pathlib import Path\ntext = Path({quoted}).read_text(encoding="utf-8")'
+        elif suffix == ".json":
+            code = ('import json\nfrom pathlib import Path\n'
+                    f'payload = json.loads(Path({quoted}).read_text(encoding="utf-8"))')
+        elif suffix == ".npy":
+            code = f"import numpy as np\narray = np.load({quoted}, allow_pickle=False)"
+        elif suffix == ".npz":
+            code = (f"import numpy as np\nwith np.load({quoted}, allow_pickle=False) as arrays:\n"
+                    "    print(arrays.files)")
+        elif suffix in IMAGE_EXTENSIONS:
+            code = f"from PIL import Image\nimage = Image.open({quoted})\nwidth, height = image.size"
+        else:
+            continue
+        examples.append({"path": str(path), "course_path": "/course/" + str(path),
+                         "format": suffix.lstrip("."), "code": code})
+    return examples
+
+
+def notebook_path_suggestions(paths, *, limit: int = PREVIEW_MAX_SUGGESTIONS) -> list[dict]:
+    """Legacy ``./x.csv`` → read-only ``/course/x.csv`` migration hints."""
+    return [{"old": "./" + str(path), "new": "/course/" + str(path),
+             "message": f'数据文件位于只读挂载目录，将 "./{path}" 改为 "/course/{path}"'}
+            for path in list(paths)[:limit]]
+
+
+def dataset_file_for_download(db: Session, dataset_id: int, file_id: int):
+    """Load a validated notebook data file for an authorized streaming download."""
+    dataset = db.get(LabDatasetVersion, dataset_id)
+    if dataset is None or dataset.task_type != "notebook":
+        raise LabDataError("Notebook 数据集不存在")
+    if dataset.status != "ready":
+        raise LabDataError("数据集尚未通过校验")
+    file = db.get(LabFile, file_id)
+    if file is None or file.dataset_version_id != dataset.id or file.role != NOTEBOOK_ROLE:
+        raise LabDataError("数据文件不存在")
+    obj = db.get(StorageObject, file.object_id)
+    if obj is None or obj.status != "active":
+        raise LabDataError("数据文件当前不可用")
+    return dataset, file, obj
+
+
+def _preview_head(reader: _StorageRangeReader) -> tuple[bytes, bool]:
+    length = min(reader.size, PREVIEW_MAX_BYTES)
+    data = reader.read(length)
+    return data, reader.size > len(data)
+
+
+def _decode_preview_text(data: bytes) -> str:
+    return data.decode("utf-8-sig", errors="replace")
+
+
+def _preview_table(reader: _StorageRangeReader, suffix: str, rows: int) -> dict:
+    data, truncated = _preview_head(reader)
+    text = _decode_preview_text(data)
+    delimiter = "," if suffix == ".csv" else "\t"
+    lines = text.splitlines()
+    if truncated and lines:
+        lines = lines[:-1]
+    try:
+        parsed = list(csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter))
+    except csv.Error:
+        parsed = [line.split(delimiter) for line in lines]
+    columns = [str(cell)[:PREVIEW_MAX_CELL_CHARS]
+               for cell in (parsed[0][:PREVIEW_MAX_COLUMNS] if parsed else [])]
+    body = [[str(cell)[:PREVIEW_MAX_CELL_CHARS] for cell in row[:PREVIEW_MAX_COLUMNS]]
+            for row in parsed[1:rows + 1]]
+    return {"kind": "table", "delimiter": delimiter, "columns": columns, "rows": body,
+            "row_count": len(body), "total_rows": None if truncated else max(0, len(parsed) - 1),
+            "truncated": truncated}
+
+
+def _preview_text(reader: _StorageRangeReader, rows: int) -> dict:
+    data, truncated = _preview_head(reader)
+    lines = _decode_preview_text(data).splitlines()
+    shown = lines[:rows]
+    return {"kind": "text", "columns": ["行号", "内容"],
+            "rows": [[str(index + 1), line[:PREVIEW_MAX_CELL_CHARS]] for index, line in enumerate(shown)],
+            "row_count": len(shown), "total_rows": None if truncated else len(lines),
+            "lines": [line[:PREVIEW_MAX_CELL_CHARS] for line in shown], "truncated": truncated}
+
+
+def _preview_cell(value) -> str:
+    if isinstance(value, str):
+        return value[:PREVIEW_MAX_CELL_CHARS]
+    try:
+        return json.dumps(value, ensure_ascii=False)[:PREVIEW_MAX_CELL_CHARS]
+    except (TypeError, ValueError):
+        return str(value)[:PREVIEW_MAX_CELL_CHARS]
+
+
+def _json_preview_table(payload, rows: int) -> tuple[list, list, int | None]:
+    if isinstance(payload, list):
+        if payload and all(isinstance(item, dict) for item in payload):
+            columns = []
+            for item in payload[:rows]:
+                for key in item:
+                    value = str(key)[:PREVIEW_MAX_CELL_CHARS]
+                    if value not in columns:
+                        columns.append(value)
+                    if len(columns) >= PREVIEW_MAX_COLUMNS:
+                        break
+            return columns, [[_preview_cell(item.get(column)) for column in columns]
+                              for item in payload[:rows]], len(payload)
+        return ["value"], [[_preview_cell(item)] for item in payload[:rows]], len(payload)
+    if isinstance(payload, dict):
+        return (["key", "value"],
+                [[str(key)[:PREVIEW_MAX_CELL_CHARS], _preview_cell(value)]
+                 for key, value in list(payload.items())[:rows]], len(payload))
+    return ["value"], [[_preview_cell(payload)]], 1
+
+
+def _json_preview_summary(payload) -> dict:
+    summary: dict = {"type": type(payload).__name__}
+    if isinstance(payload, dict):
+        summary.update(length=len(payload), keys=[str(key)[:200] for key in list(payload)[:100]])
+    elif isinstance(payload, list):
+        summary.update(length=len(payload),
+                       item_types=sorted({type(item).__name__ for item in payload[:200]}))
+    elif isinstance(payload, (int, float, bool)) or payload is None:
+        summary.update(value=payload)
+    else:
+        summary.update(value=str(payload)[:200])
+    try:
+        summary["preview"] = json.dumps(payload, ensure_ascii=False)[:4000]
+    except (TypeError, ValueError):
+        summary["preview"] = None
+    return summary
+
+
+def _preview_json(reader: _StorageRangeReader, rows: int) -> dict:
+    data, truncated = _preview_head(reader)
+    text = _decode_preview_text(data)
+    if truncated:
+        head_lines = text.splitlines()[:rows]
+        return {"kind": "json", "columns": ["内容"],
+                "rows": [[line[:PREVIEW_MAX_CELL_CHARS]] for line in head_lines],
+                "row_count": len(head_lines), "total_rows": None, "truncated": True,
+                "head": text[:4000],
+                "note": "JSON 文件较大，仅展示开头；请在 Notebook 中通过 /course 完整读取"}
+    try:
+        payload = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise LabDataError("JSON 数据文件无法解析") from exc
+    columns, body, total = _json_preview_table(payload, rows)
+    return {"kind": "json", "truncated": False, **_json_preview_summary(payload),
+            "columns": columns, "rows": body, "row_count": len(body), "total_rows": total}
+
+
+def _preview_npy(reader: _StorageRangeReader) -> dict:
+    prefix = reader.read(min(reader.size, MAX_NPY_HEADER_BYTES + 64))
+    header = _parse_npy_header(prefix)
+    return {"kind": "ndarray", "shape": header["shape"], "dtype": header["dtype"],
+            "fortran_order": header["fortran_order"], "columns": [], "rows": [],
+            "row_count": 0, "total_rows": None, "truncated": False}
+
+
+def _preview_npz(reader: _StorageRangeReader) -> dict:
+    arrays = []
+    total = 0
+    try:
+        with zipfile.ZipFile(reader) as archive:
+            names = archive.namelist()
+            total = len(names)
+            for name in names[:MAX_NPZ_PREVIEW_ARRAYS]:
+                with archive.open(name) as member:
+                    prefix = member.read(MAX_NPY_HEADER_BYTES + 64)
+                header = _parse_npy_header(prefix, source=f"NPZ 成员 {name}")
+                arrays.append({"name": name, "shape": header["shape"], "dtype": header["dtype"]})
+    except (zipfile.BadZipFile, NotImplementedError, RuntimeError, EOFError) as exc:
+        raise LabDataError("NPZ 数据文件无法解析") from exc
+    return {"kind": "npz", "arrays": arrays, "total_arrays": total,
+            "columns": [], "rows": [], "row_count": 0, "total_rows": None,
+            "truncated": total > MAX_NPZ_PREVIEW_ARRAYS}
+
+
+def preview_dataset_file(db: Session, dataset_id: int, file_id: int, settings, *,
+                         rows: int = PREVIEW_MAX_ROWS) -> dict:
+    """Bounded, non-executing preview of one ready notebook data file.
+
+    Text/JSON previews read at most 256 KiB and always return the shared
+    ``columns/rows/total_rows/truncated`` table contract.  ``total_rows`` is
+    ``None`` when the file was truncated (the exact count is unknown without
+    scanning the whole object).  NumPy metadata is parsed with
+    ``allow_pickle=False`` semantics (object dtypes are rejected). Images are
+    header-inspected for dimensions only; pixels are never decoded.
+
+    Note: JSON preview reads only the prefix of large files, so a truncated
+    JSON document is reported as ``truncated=True`` with a text head instead of
+    an error.
+    """
+    dataset, file, obj = dataset_file_for_download(db, dataset_id, file_id)
+    size = int(obj.size_bytes or 0)
+    suffix = Path(file.path).suffix.lower()
+    storage = StorageService.from_settings(settings)
+    reader = _StorageRangeReader(storage, StorageArea.DATASETS, obj.object_key, size)
+    rows = min(max(1, int(rows)), PREVIEW_MAX_ROWS)
+    try:
+        if suffix in {".csv", ".tsv"}:
+            result = _preview_table(reader, suffix, rows)
+        elif suffix == ".txt":
+            result = _preview_text(reader, rows)
+        elif suffix == ".json":
+            result = _preview_json(reader, rows)
+        elif suffix == ".npy":
+            result = _preview_npy(reader)
+        elif suffix == ".npz":
+            result = _preview_npz(reader)
+        elif suffix in IMAGE_EXTENSIONS:
+            width, height = inspect_image_stream(reader, size, suffix)
+            result = {"kind": "image", "width": width, "height": height,
+                      "columns": [], "rows": [], "row_count": 0, "total_rows": None,
+                      "truncated": False}
+        else:
+            raise LabDataError("该格式不支持预览")
+    except StorageError as exc:
+        raise LabDataError("数据文件当前不可用") from exc
+    return {"dataset_id": dataset.id,
+            "file": {"id": file.id, "path": file.path, "size_bytes": size, "sha256": obj.sha256},
+            "format": suffix.lstrip("."), "course_path": "/course/" + file.path, **result}
+
+
+def notebook_dataset_public(db: Session, dataset_id: int, *, file_limit: int = 500) -> dict | None:
+    """Read model for learner overview pages: public files plus read hints."""
+    dataset = db.get(LabDatasetVersion, dataset_id)
+    if dataset is None or dataset.task_type != "notebook" or dataset.status != "ready":
+        return None
+    files = notebook_course_manifest(db, dataset_id, limit=file_limit)
+    paths = [item["path"] for item in files]
+    return {"id": dataset.id, "name": dataset.name, "task_type": dataset.task_type,
+            "status": dataset.status, "summary": dataset.summary, "files": files,
+            "file_count": int(dataset.summary.get("file_count", len(files))) if isinstance(dataset.summary, dict) else len(files),
+            "files_truncated": isinstance(dataset.summary, dict) and int(dataset.summary.get("file_count", 0)) > len(files),
+            "read_path": "/course", "workspace_path": "/work",
+            "read_examples": notebook_read_examples(paths),
+            "path_suggestions": notebook_path_suggestions(paths)}
 
 
 def register_artifact_upload(db: Session, owner_id: int, filename: str, stream: BinaryIO,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import codecs
+import hashlib
 import json
 import math
 import os
@@ -169,6 +170,167 @@ def _check_mount_tree(path):
             candidate = Path(root) / entry
             if candidate.is_symlink() or not (candidate.is_dir() or candidate.is_file()):
                 raise RuntimeFailure("输入目录包含不安全的链接或特殊文件。", "UNSAFE_INPUT")
+
+
+DATASET_MANIFEST_MAX_FILES = 100000
+DATASET_PATH_COMPONENT = re.compile(r"[^/\\\x00]{1,255}\Z")
+
+
+def _safe_manifest_path(path) -> tuple[str, ...]:
+    """Validate one dataset manifest path; returns its POSIX components."""
+    if not isinstance(path, str) or not path or len(path) > 1024:
+        raise RuntimeFailure("数据集文件路径无效。", "INVALID_DATASET_MANIFEST")
+    if "\\" in path or "\x00" in path or path.startswith("/"):
+        raise RuntimeFailure("数据集文件路径必须是相对路径。", "INVALID_DATASET_MANIFEST")
+    parts = tuple(part for part in path.split("/") if part not in ("", "."))
+    if not parts or any(part == ".." for part in parts):
+        raise RuntimeFailure("数据集文件路径包含不安全的上级引用。", "INVALID_DATASET_MANIFEST")
+    if len(parts) > 32 or any(not DATASET_PATH_COMPONENT.fullmatch(part) for part in parts):
+        raise RuntimeFailure("数据集文件路径不受支持。", "INVALID_DATASET_MANIFEST")
+    return parts
+
+
+def _normalise_manifest(files) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for item in files or []:
+        if isinstance(item, dict):
+            path, object_key = item.get("path"), item.get("object_key")
+            sha256 = item.get("sha256") or ""
+        else:
+            try:
+                path, object_key, sha256 = item
+            except (TypeError, ValueError) as exc:
+                raise RuntimeFailure("数据集文件清单格式无效。", "INVALID_DATASET_MANIFEST") from exc
+        parts = _safe_manifest_path(path)
+        if parts in seen:
+            raise RuntimeFailure("数据集文件清单包含重复路径。", "INVALID_DATASET_MANIFEST")
+        seen.add(parts)
+        if not isinstance(object_key, str) or not object_key or len(object_key) > 1024:
+            raise RuntimeFailure("数据集对象键无效。", "INVALID_DATASET_MANIFEST")
+        if sha256 and (not isinstance(sha256, str) or len(sha256) != 64
+                       or any(ch not in "0123456789abcdef" for ch in sha256.lower())):
+            raise RuntimeFailure("数据集文件摘要无效。", "INVALID_DATASET_MANIFEST")
+        rows.append(("/".join(parts), object_key, (sha256 or "").lower()))
+    if len(rows) > DATASET_MANIFEST_MAX_FILES:
+        raise RuntimeFailure("数据集文件数量超过上限。", "INVALID_DATASET_MANIFEST")
+    rows.sort(key=lambda row: row[0])
+    return rows
+
+
+def materialize_dataset_files(files, destination, *, settings, storage=None):
+    """Copy a Notebook dataset manifest into ``destination`` as read-only files.
+
+    ``files`` entries are ``(path, object_key, sha256)`` for objects stored in
+    the datasets area.  Every path is validated (relative POSIX, no ``..``), the
+    expanded size respects ``lab_expanded_max_bytes`` and SHA-256 digests are
+    verified when the manifest supplies them.  The tree is chmod-ed read-only so
+    the sandbox can mount it at ``/course`` while students write only ``/work``.
+    """
+    from app.storage import StorageArea, StorageService
+
+    rows = _normalise_manifest(files)
+    if not rows:
+        raise RuntimeFailure("数据集文件清单为空。", "INVALID_DATASET_MANIFEST")
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    service = storage or StorageService.from_settings(settings)
+    max_bytes = int(settings.lab_expanded_max_bytes)
+    total = 0
+    for relative, object_key, expected in rows:
+        target = destination.joinpath(*PurePosixPath(relative).parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        try:
+            with service.open_read(StorageArea.DATASETS, object_key) as source, \
+                    target.open("xb") as output:
+                while chunk := source.read(1024 * 1024):
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise RuntimeFailure("数据集展开后超过大小上限。", "DATASET_LIMIT")
+                    digest.update(chunk)
+                    output.write(chunk)
+        except FileExistsError as exc:
+            raise RuntimeFailure("数据集文件路径冲突。", "INVALID_DATASET_MANIFEST") from exc
+        if expected and digest.hexdigest() != expected:
+            raise RuntimeFailure("数据集文件哈希完整性校验失败。", "DATASET_INTEGRITY")
+    for directory, _, names in os.walk(destination):
+        os.chmod(directory, 0o755)
+        for name in names:
+            os.chmod(Path(directory) / name, 0o444)
+    return destination
+
+
+def _assets_fingerprint(assets_dir) -> list:
+    """Cheap deterministic fingerprint of a prepared asset directory."""
+    rows = []
+    root = Path(assets_dir)
+    for directory, directories, names in os.walk(root, followlinks=False):
+        for name in sorted(directories + names):
+            candidate = Path(directory) / name
+            relative = candidate.relative_to(root).as_posix()
+            if candidate.is_symlink() or not (candidate.is_dir() or candidate.is_file()):
+                raise RuntimeFailure("教材资源包含不安全的链接。", "UNSAFE_INPUT")
+            rows.append([relative, candidate.stat().st_size if candidate.is_file() else None])
+    rows.sort()
+    return rows
+
+
+def prepare_notebook_course(files, *, settings, assets_dir=None, storage=None):
+    """Materialise the Notebook dataset (+ Studio assets) as one read-only /course tree.
+
+    The result is cached by manifest digest so repeated kernel launches reuse the
+    same immutable directory (the container mounts it read-only at ``/course``).
+    A path conflict between dataset files and Studio assets is reported instead of
+    silently overwritten (acceptance A26).
+    """
+    rows = _normalise_manifest(files)
+    if not rows:
+        raise RuntimeFailure("数据集文件清单为空。", "INVALID_DATASET_MANIFEST")
+    fingerprint_payload = {"files": rows}
+    if assets_dir and Path(assets_dir).is_dir():
+        fingerprint_payload["assets"] = _assets_fingerprint(assets_dir)
+    fingerprint = hashlib.sha256(
+        json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+    root = Path(settings.lab_work_path) / "notebook-course"
+    root.mkdir(parents=True, exist_ok=True)
+    destination = root / fingerprint
+    if destination.is_symlink():
+        raise RuntimeFailure("数据集缓存目录异常。", "DATA_UNAVAILABLE", infrastructure=True)
+    if destination.is_dir():
+        return destination
+    staged = Path(tempfile.mkdtemp(prefix=".pending-", dir=root))
+    try:
+        materialize_dataset_files(rows, staged, settings=settings, storage=storage)
+        if assets_dir and Path(assets_dir).is_dir():
+            asset_root = Path(assets_dir)
+            for directory, _, names in os.walk(asset_root, followlinks=False):
+                for name in names:
+                    source = Path(directory) / name
+                    relative = source.relative_to(asset_root)
+                    target = staged / relative
+                    if source.is_symlink() or not source.is_file():
+                        raise RuntimeFailure("教材资源包含不安全的链接。", "UNSAFE_INPUT")
+                    if target.exists():
+                        raise RuntimeFailure(
+                            "原始数据文件与教学附件路径冲突，请在发布前处理。",
+                            "DATASET_PATH_CONFLICT")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+            for directory, _, names in os.walk(staged):
+                os.chmod(directory, 0o755)
+                for name in names:
+                    os.chmod(Path(directory) / name, 0o444)
+        try:
+            staged.rename(destination)
+        except OSError:
+            if not destination.is_dir() or destination.is_symlink():
+                raise
+        return destination
+    finally:
+        if staged.exists():
+            shutil.rmtree(staged, ignore_errors=True)
 
 
 def _normalise_limits(resources):
@@ -373,7 +535,7 @@ def _runner_dir(settings, run_id, token, phase):
 
 def execute_training(*, run_id, lease_token, image_ref, cells, course_dir, work_dir,
                      resources, settings, device="cpu", gpu=None, should_continue=None, on_log=None,
-                     observations=None):
+                     observations=None, dataset_files=None):
     if device not in {"cpu", "gpu"} or (device == "gpu") != (gpu is not None):
         raise RuntimeFailure("运行设备与资源租约不匹配。", "DEVICE_MISMATCH", infrastructure=True)
     directory = _runner_dir(settings, run_id, lease_token, "train")
@@ -409,8 +571,14 @@ def execute_training(*, run_id, lease_token, image_ref, cells, course_dir, work_
                     if on_log: on_log(event['text'])
                 elif event.get('kind') == 'cell' and isinstance(event.get('cell_id'), str):
                     captured[event['cell_id']] = event.get('observation')
+        if dataset_files:
+            # Notebook raw teaching data: read-only /course, writable /work below.
+            course_mount = prepare_notebook_course(dataset_files, settings=settings,
+                                                   assets_dir=course_dir or None)
+        else:
+            course_mount = course_dir
         result = _execute(run_id=run_id, lease_token=lease_token, phase="train", image_ref=image_ref,
-            mounts=[(directory, "/runner"), (course_dir, "/course")],
+            mounts=[(directory, "/runner"), (course_mount, "/course")],
             command=["python", "/runner/run.py"], output_mount="/work", output_dir=work_dir,
             resources=resources, settings=settings, gpu=gpu, should_continue=should_continue, on_log=collect,
             setup_command=['python', '-m', 'ipykernel_launcher', '-f', '/runner/connection.json'], controller_user=0)

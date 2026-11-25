@@ -374,3 +374,110 @@ def test_restart_cancels_in_flight_executions(exec_case):
         row = db.get(KernelExecution, accepted["execution_id"], populate_existing=True)
         assert row.status == "cancelled"
         assert db.get(ExperimentRecord, exec_case.record_id).cells_outputs == {}
+
+
+# ═══════════════════════════════════════════════════════════════
+# 分关执行证据：observations 入队 → worker → manager → KernelExecution.evidence
+# ═══════════════════════════════════════════════════════════════
+
+def test_execute_cell_without_stage_keeps_evidence_empty(exec_case):
+    """非分关执行保持旧路径：不冻结 observations，终态不写 evidence。"""
+    from kernel_test_support import post_execute
+
+    accepted = post_execute(exec_case.client, exec_case.record_id, "code", "print(1)",
+                            exec_case.headers, client_request_id=str(uuid.uuid4()))
+    with exec_case.session_factory() as db:
+        row = db.get(KernelExecution, accepted["execution_id"])
+        assert "observations" not in (row.context or {})
+        assert row.stage_id is None
+
+
+def test_enqueue_freezes_observations_and_stage_context(exec_case):
+    """observations 与 stage_id 在执行准入时冻结（规格 §3.3/§5.1）。"""
+    from app.services.kernel_queue import enqueue_execution
+
+    with exec_case.session_factory() as db:
+        record = db.get(ExperimentRecord, exec_case.record_id)
+        execution, created = enqueue_execution(
+            db, record_id=exec_case.record_id, cell_id="code", code="X_pca = pca.fit_transform(X)",
+            timeout_seconds=60, client_request_id=str(uuid.uuid4()),
+            context={"record_revision": record.record_revision},
+            observations=[{"id": "k2", "variable": "X_pca", "kind": "shape"}],
+            stage_id="stage-2")
+        assert created is True
+        row = db.get(KernelExecution, execution.id)
+        assert row.stage_id == "stage-2"
+        assert row.context["observations"] == [
+            {"id": "k2", "variable": "X_pca", "kind": "shape"}]
+
+        with pytest.raises(ValueError):
+            enqueue_execution(
+                db, record_id=exec_case.record_id, cell_id="code", code="print(1)",
+                timeout_seconds=60, client_request_id=str(uuid.uuid4()),
+                observations=[{"id": "k", "kind": "not-a-kind"}])
+
+
+def test_worker_passes_frozen_observations_and_persists_evidence(exec_case, monkeypatch):
+    """worker 把冻结的 observations/cell_id 传给 runner，并把 observations 落成
+    同一事务里的 KernelExecution.evidence + evidence_digest。"""
+    import hashlib
+    import json
+
+    from app.models.kernel_exec import KernelExecution
+    from app.services.kernel_manager import KernelManager
+    from app.services.kernel_queue import claim_execution, enqueue_execution
+
+    observations = [
+        {"id": "k1", "variable": "n_rows", "kind": "numeric"},
+        {"id": "k2", "variable": "X_pca", "kind": "shape"},
+    ]
+    runner_observations = [
+        {"id": "k1", "kind": "numeric", "ok": True, "value": 150.0},
+        {"id": "k2", "kind": "shape", "ok": True, "value": {"shape": [150, 2]}},
+    ]
+    calls = []
+    manager = KernelManager(exec_case.settings)
+
+    def fake_execute(record_id, code, **kwargs):
+        calls.append((record_id, code, kwargs))
+        return {"outcome": "succeeded", "outputs": [], "observations": runner_observations,
+                "execution_time_ms": 21, "kernel_generation": 4, "truncated": False,
+                "error_code": None, "error_message": None, "state_lost": False,
+                "message": None, "timeout_seconds": 60}
+
+    manager.execute = fake_execute
+    monkeypatch.setattr("app.services.kernel_manager.get_kernel_manager", lambda: manager)
+
+    with exec_case.session_factory() as db:
+        record = db.get(ExperimentRecord, exec_case.record_id)
+        context = {"record_revision": record.record_revision,
+                   "student_id": record.student_id, "offering_id": record.offering_id,
+                   "template_version_id": record.template_version_id,
+                   "environment_version_id": record.environment_version_id}
+        execution, _ = enqueue_execution(
+            db, record_id=exec_case.record_id, cell_id="code",
+            code="X_pca = pca.fit_transform(X)", timeout_seconds=60,
+            client_request_id=str(uuid.uuid4()), context=context,
+            observations=observations, stage_id="stage-2")
+        execution_id, token = claim_execution(db, exec_case.settings)
+
+    from app.worker import kernel_worker
+    kernel_worker.process_execution(exec_case.session_factory, execution_id, token,
+                                    exec_case.settings)
+
+    assert calls and calls[0][2]["observations"] == observations
+    assert calls[0][2]["cell_id"] == "code"
+    with exec_case.session_factory() as db:
+        row = db.get(KernelExecution, execution_id, populate_existing=True)
+        assert row.status == "succeeded"
+        assert row.stage_id == "stage-2"
+        assert row.evidence is not None, "分关执行必须保存结构化证据"
+        assert row.evidence["schema_version"] == 1
+        assert row.evidence["cell_id"] == "code"
+        assert row.evidence["status"] == "succeeded"
+        assert row.evidence["kernel_generation"] == 4
+        assert row.evidence["execution_time_ms"] == 21
+        assert row.evidence["observations"] == runner_observations
+        canonical = json.dumps(row.evidence, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False)
+        assert row.evidence_digest == hashlib.sha256(canonical.encode()).hexdigest()

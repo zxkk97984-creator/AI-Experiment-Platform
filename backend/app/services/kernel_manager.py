@@ -11,6 +11,7 @@ Kernel Session 管理器
 - Redis 执行锁从「nx ex=60 无续期」改为租约 + 心跳续期，长执行不会被放行第二个执行者
 - Redis 持久化 session + hidden init marker
 """
+import hashlib
 import json
 import logging
 import math
@@ -35,6 +36,12 @@ KERNEL_INTERRUPT_GRACE = 5
 # 执行锁租约：TTL 必须大于续期间隔（TTL/3），否则长执行中途锁会过期。
 EXEC_LOCK_TTL = 60
 KERNEL_SESSION_TTL_SECONDS = 7500
+# runner 在容器内运行，自己用 timeout_seconds 做统一截止；manager 的 SQL/进程
+# 硬边界多留一点收集宽限，让 runner 先把自己的 timeout 结果写回 stdout。
+RUNNER_TIMEOUT_GRACE = 2.0
+# 内核活动/代次/设备标签（恢复与接管时核对）。
+KERNEL_GENERATION_KEY = "kernel:generation:{record_id}"
+SUPPORTED_DEVICES = frozenset({"cpu", "gpu"})
 RUNNER_PATH = "/opt/dai/kernel_runner.py"
 LEGACY_RUNNER_PATH = "/.dai/kernel_runner.py"
 
@@ -46,6 +53,10 @@ TIMEOUT_PRESERVED_MESSAGE = (
 # 内核无响应、必须销毁重建时的用户可见文案（状态确实丢失）
 STATE_LOST_MESSAGE = (
     "内核无响应，已重建：内存中的变量、导入与模型状态已丢失，请从头重新运行全部单元格"
+)
+# 取消请求已发出但无法确认内核停止：不能静默当作取消完成（规格 §5.6）
+CANCEL_UNCONFIRMED_MESSAGE = (
+    "已请求取消，但无法确认内核已停止：本次执行按取消处理，内核状态与资源待恢复确认"
 )
 
 
@@ -65,7 +76,12 @@ class KernelSession:
                  memory_mb: int = 256,
                  cpus: float = 1.0,
                  resource_token: str | None = None,
-                 last_active_at: float | None = None):
+                 last_active_at: float | None = None,
+                 device: str = "cpu",
+                 gpu: str | None = None,
+                 kernel_generation: int = 0,
+                 dataset_dir: str = "",
+                 dataset_digest: str = ""):
         self.record_id = record_id
         self.container_name = container_name
         self.conn_info = conn_info
@@ -78,6 +94,11 @@ class KernelSession:
         self.cpus = cpus
         self.resource_token = resource_token
         self.last_active_at = float(last_active_at or time.time())
+        self.device = device if device in SUPPORTED_DEVICES else "cpu"
+        self.gpu = gpu
+        self.kernel_generation = int(kernel_generation or 0)
+        self.dataset_dir = dataset_dir
+        self.dataset_digest = dataset_digest
 
     @property
     def is_alive(self) -> bool:
@@ -115,6 +136,11 @@ class KernelSession:
             "cpus": self.cpus,
             "resource_token": self.resource_token,
             "last_active_at": self.last_active_at,
+            "device": self.device,
+            "gpu": self.gpu,
+            "kernel_generation": self.kernel_generation,
+            "dataset_dir": self.dataset_dir,
+            "dataset_digest": self.dataset_digest,
         }
 
     @classmethod
@@ -132,6 +158,11 @@ class KernelSession:
             cpus=data.get("cpus", 1.0),
             resource_token=data.get("resource_token"),
             last_active_at=data.get("last_active_at"),
+            device=data.get("device", "cpu"),
+            gpu=data.get("gpu"),
+            kernel_generation=data.get("kernel_generation", 0),
+            dataset_dir=data.get("dataset_dir", ""),
+            dataset_digest=data.get("dataset_digest", ""),
         )
 
 
@@ -145,18 +176,22 @@ class KernelManager:
         # silently reach the application's global DB from a test or preview.
         self._resource_factories = {}
         self._resource_tokens = {}
+        self._lease_keeper_stops: dict[int, threading.Event] = {}
+        self._lease_keeper_threads: dict[int, threading.Thread] = {}
 
-    def _reserve(self, record_id, token, memory_mb, cpus, factory):
+    def _reserve(self, record_id, token, memory_mb, cpus, factory, device="cpu"):
         from app.services.lab_resources import reserve_resources, touch_resources
         with factory() as db:
             reservation = reserve_resources(db, key=f"kernel:{record_id}", token=token,
-                kind="kernel", cpus=cpus, memory_mb=memory_mb, settings=self.settings)
+                kind="kernel", cpus=cpus, memory_mb=memory_mb, settings=self.settings,
+                device=device)
             if reservation is None:
                 raise RuntimeError("交互计算资源已占满，请稍后再试")
             touch_resources(db, f"kernel:{record_id}", token, self.settings)
             db.commit()
         self._resource_factories[record_id] = factory
         self._resource_tokens[record_id] = token
+        return reservation
 
     def _touch_resources(self, record_id, session):
         factory = self._resource_factories.get(record_id)
@@ -172,9 +207,11 @@ class KernelManager:
         factory = factory or self._resource_factories.get(session.record_id)
         if factory is not None:
             token = session.resource_token or secrets.token_hex(16)
-            self._reserve(session.record_id, token, session.memory_mb, session.cpus, factory)
+            self._reserve(session.record_id, token, session.memory_mb, session.cpus, factory,
+                          device=session.device)
             session.resource_token = token
             self._write_session_redis(session.record_id, session)
+            self._start_lease_keeper(session.record_id, session)
         # Attaching another process to an existing kernel is not student activity.
         self._merge_shared_activity(session)
 
@@ -252,6 +289,115 @@ class KernelManager:
 
     def _make_container_name(self, record_id: int) -> str:
         return f"dai-kernel-rec-{record_id}"
+
+    def _node_identity(self) -> str:
+        from app.services.kernel_queue import execution_node_id
+        try:
+            return execution_node_id(self.settings)
+        except Exception:  # noqa: BLE001 - label is best effort
+            return ""
+
+    @staticmethod
+    def _normalise_dataset_files(dataset_files) -> list[list[str]]:
+        rows: list[list[str]] = []
+        for item in dataset_files or []:
+            if isinstance(item, dict):
+                path, object_key = item.get("path"), item.get("object_key")
+                sha256 = item.get("sha256") or ""
+            else:
+                try:
+                    path, object_key, sha256 = item
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError("数据集文件清单格式无效") from exc
+            if not path or not object_key:
+                raise RuntimeError("数据集文件清单缺少路径或对象键")
+            rows.append([str(path), str(object_key), str(sha256 or "")])
+        rows.sort()
+        return rows
+
+    @classmethod
+    def _dataset_manifest_digest(cls, dataset_files) -> str:
+        rows = cls._normalise_dataset_files(dataset_files)
+        if not rows:
+            return ""
+        return hashlib.sha256(json.dumps(rows, ensure_ascii=False).encode()).hexdigest()
+
+    def _prepare_dataset_course(self, record_id: int, dataset_files, assets_dir: str,
+                                digest: str = "") -> tuple[str, str]:
+        """Materialise the Notebook dataset manifest into a read-only /course tree."""
+        from app.services import lab_runtime
+        rows = self._normalise_dataset_files(dataset_files)
+        digest = digest or self._dataset_manifest_digest(rows)
+        prepared = lab_runtime.prepare_notebook_course(
+            rows, settings=self.settings, assets_dir=assets_dir or None)
+        logger.info("Kernel %s 数据集课程目录已准备: %s", record_id, prepared)
+        return str(prepared), digest
+
+    def _next_kernel_generation(self, record_id: int) -> int:
+        """Monotonic kernel generation for this record (survives kernel rebuilds)."""
+        previous = 0
+        session = self._sessions.get(record_id)
+        if session is not None:
+            previous = max(previous, int(session.kernel_generation or 0))
+        try:
+            import redis
+            client = redis.from_url(self.settings.redis_url)
+            raw = client.get(KERNEL_GENERATION_KEY.format(record_id=record_id))
+            if raw is not None and str(raw).strip().isdigit():
+                previous = max(previous, int(raw))
+            generation = previous + 1
+            client.setex(KERNEL_GENERATION_KEY.format(record_id=record_id),
+                         KERNEL_SESSION_TTL_SECONDS, str(generation))
+            return generation
+        except Exception:  # noqa: BLE001 - Redis 抖动不阻断内核创建
+            logger.warning("Kernel %s 内核代次未能持久化", record_id, exc_info=True)
+            return previous + 1
+
+    # GPU 独占租约必须覆盖内核整个存活期，而不只是执行期间：后台线程续租。
+    def _start_lease_keeper(self, record_id: int, session: KernelSession) -> None:
+        if session.device != "gpu" or not session.resource_token:
+            return
+        existing = self._lease_keeper_stops.get(record_id)
+        if existing is not None and not existing.is_set():
+            return
+        if self._resource_factories.get(record_id) is None:
+            return
+        stop = threading.Event()
+        thread = threading.Thread(target=self._lease_keeper_loop, args=(record_id, stop),
+                                  daemon=True, name=f"kernel-lease-{record_id}")
+        self._lease_keeper_stops[record_id] = stop
+        self._lease_keeper_threads[record_id] = thread
+        thread.start()
+
+    def _stop_lease_keeper(self, record_id: int) -> None:
+        stop = self._lease_keeper_stops.pop(record_id, None)
+        thread = self._lease_keeper_threads.pop(record_id, None)
+        if stop is not None:
+            stop.set()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2)
+
+    def _lease_keeper_loop(self, record_id: int, stop: threading.Event) -> None:
+        interval = max(5.0, float(self.settings.lab_lease_seconds) / 3.0)
+        while not stop.wait(interval):
+            try:
+                if not self._renew_session_lease(record_id):
+                    logger.warning("Kernel %s 的 GPU 租约已失效，停止续租", record_id)
+                    return
+            except Exception:  # noqa: BLE001 - 续租线程不能拖垮内核
+                logger.warning("Kernel %s 的 GPU 租约续期失败", record_id, exc_info=True)
+
+    def _renew_session_lease(self, record_id: int) -> bool:
+        from app.services.lab_resources import touch_resources
+        session = self._sessions.get(record_id)
+        factory = self._resource_factories.get(record_id)
+        if session is None or factory is None or not session.resource_token:
+            return False
+        with factory() as db:
+            renewed = touch_resources(db, f"kernel:{record_id}", session.resource_token,
+                                      self.settings)
+            db.commit()
+        return bool(renewed)
 
     def _make_lock_token(self) -> str:
         return secrets.token_hex(16)
@@ -369,21 +515,46 @@ class KernelManager:
     def create_session(self, record_id: int, lesson_storage_dir: str = "", *,
                        image_ref: str | None = None, environment_version_id: int | None = None,
                        memory_mb: int | None = None, cpus: float | None = None,
-                       resource_factory=None) -> KernelSession:
+                       resource_factory=None, device: str = "cpu",
+                       dataset_files=None, dataset_dir: str = "",
+                       dataset_digest: str = "") -> KernelSession:
         from app.services.lab_node import require_interactive_node
         require_interactive_node(self.settings)
+        device = (device or "cpu").strip().lower()
+        if device not in SUPPORTED_DEVICES:
+            raise RuntimeError("不支持的计算设备")
         memory_mb = int(memory_mb if memory_mb is not None else self.settings.judge_memory_limit_mb)
         cpus = float(cpus if cpus is not None else self.settings.judge_cpu_limit)
         if memory_mb < 128 or not math.isfinite(cpus) or cpus <= 0:
             raise RuntimeError("实验运行资源配置无效")
         factory = resource_factory or self._resource_factories.get(record_id)
         token = secrets.token_hex(16) if factory is not None else None
+        reservation = None
         if factory is not None:
-            self._reserve(record_id, token, memory_mb, cpus, factory)
+            reservation = self._reserve(record_id, token, memory_mb, cpus, factory,
+                                        device=device)
+        if dataset_dir and not os.path.isdir(dataset_dir):
+            # Cache directory survived Redis but not the host work dir: never
+            # silently start a kernel without its read-only /course dataset.
+            logger.warning("Kernel %s 数据集课程目录已丢失: %s", record_id, dataset_dir)
+            dataset_dir, dataset_digest = "", ""
+        gpu = reservation.gpu if reservation is not None else None
+        if device == "gpu" and not gpu:
+            # Without an exclusive device lease we cannot prove the GPU is ours;
+            # release nothing yet (nothing was reserved) and fail closed.
+            raise RuntimeError("GPU 交互内核需要排他设备租约，当前无法确认可用 GPU")
+        if dataset_files and not dataset_dir:
+            dataset_dir, dataset_digest = self._prepare_dataset_course(
+                record_id, dataset_files, lesson_storage_dir, dataset_digest)
+        generation = self._next_kernel_generation(record_id)
         try:
-            return self._launch_session(record_id, lesson_storage_dir, image_ref=image_ref,
+            session = self._launch_session(record_id, lesson_storage_dir, image_ref=image_ref,
                 environment_version_id=environment_version_id, memory_mb=memory_mb,
-                cpus=cpus, resource_token=token)
+                cpus=cpus, resource_token=token, device=device, gpu=gpu,
+                kernel_generation=generation, dataset_dir=dataset_dir,
+                dataset_digest=dataset_digest)
+            self._start_lease_keeper(record_id, session)
+            return session
         except Exception:
             # The reservation stays occupied if Docker cannot confirm removal.
             self.destroy(record_id)
@@ -394,7 +565,10 @@ class KernelManager:
                        *,
                        image_ref: str | None = None,
                        environment_version_id: int | None = None,
-                       memory_mb: int, cpus: float, resource_token: str | None) -> KernelSession:
+                       memory_mb: int, cpus: float, resource_token: str | None,
+                       device: str = "cpu", gpu: str | None = None,
+                       kernel_generation: int = 0, dataset_dir: str = "",
+                       dataset_digest: str = "") -> KernelSession:
         """创建 Kernel 容器（Phase 5：镜像参数使用环境 digest）。
 
         - 位置参数保持旧签名兼容：create_session(record_id, lesson_storage_dir)。
@@ -440,14 +614,29 @@ class KernelManager:
         if resource_token:
             cmd.extend(["-l", f"dai.lab_resource_token={resource_token}"])
         cmd.extend(["-l", f"dai.memory_mb={memory_mb}", "-l", f"dai.cpus={cpus:g}"])
+        cmd.extend(["-l", f"dai.device={device}"])
+        cmd.extend(["-l", f"dai.kernel_generation={int(kernel_generation or 0)}"])
+        cmd.extend(["-l", f"dai.node_id={self._node_identity()}"])
+        # The runner sends SIGINT to the kernel process (PID 1 of this container)
+        # when a cell passes its deadline; only enable that inside the sandbox.
+        cmd.extend(["-e", "DAI_KERNEL_CONTAINER=1", "-e", f"DAI_LAB_DEVICE={device}"])
+        if device == "gpu":
+            if not gpu:
+                raise RuntimeError("GPU 内核缺少排他设备标识")
+            cmd.extend(["--gpus", f"device={gpu}", "-l", f"dai.gpu_device={gpu}"])
         if lesson_storage_dir:
             cmd.extend(["-l", f"dai.course_dir={lesson_storage_dir}"])
+        if dataset_dir:
+            cmd.extend(["-l", f"dai.dataset_dir={dataset_dir}"])
+        course_source = dataset_dir or lesson_storage_dir
+        if course_source:
+            cmd.extend(["-l", f"dai.course_mount={course_source}"])
         cmd.extend([
             "-v", f"{host_conn_path}:/tmp/conn.json:ro",
             "-v", f"{host_work_dir}:/work:rw",
         ])
-        if os.path.isdir(lesson_storage_dir):
-            cmd.extend(["-v", f"{self._docker_host_path(lesson_storage_dir)}:/course:ro"])
+        if course_source and os.path.isdir(course_source):
+            cmd.extend(["-v", f"{self._docker_host_path(course_source)}:/course:ro"])
         cmd.extend([image_ref or self.settings.kernel_image,
                     "python", "-m", "ipykernel_launcher", "-f", "/tmp/conn.json"])
 
@@ -514,7 +703,11 @@ class KernelManager:
                                 environment_version_id=environment_version_id,
                                 image_ref=image_ref or self.settings.kernel_image,
                                 runner_path=runner_path, memory_mb=memory_mb,
-                                cpus=cpus, resource_token=resource_token)
+                                cpus=cpus, resource_token=resource_token,
+                                device=device, gpu=gpu,
+                                kernel_generation=kernel_generation,
+                                dataset_dir=dataset_dir,
+                                dataset_digest=dataset_digest)
         self._write_session_redis(record_id, session)
         self._sessions[record_id] = session
         return session
@@ -525,7 +718,8 @@ class KernelManager:
                               image_ref: str | None = None,
                               environment_version_id: int | None = None,
                               memory_mb: int | None = None, cpus: float | None = None,
-                              resource_factory=None) -> KernelSession:
+                              resource_factory=None, device: str = "cpu",
+                              dataset_files=None) -> KernelSession:
         """获取或创建 Kernel session（计划 9.3 重建策略）。
 
         位置参数保持旧签名兼容：get_or_create_session(record_id, lesson_storage_dir)。
@@ -536,11 +730,15 @@ class KernelManager:
         """
         if resource_factory is not None:
             self._resource_factories[record_id] = resource_factory
+        device = (device or "cpu").strip().lower()
+        dataset_digest = self._dataset_manifest_digest(dataset_files) if dataset_files else ""
         def matches(session):
             return (session.matches_environment(image_ref, environment_version_id)
                 and (memory_mb is None or session.memory_mb == memory_mb)
                 and (cpus is None or session.cpus == cpus)
-                and (not lesson_storage_dir or session.lesson_storage_dir == lesson_storage_dir))
+                and session.device == device
+                and (not lesson_storage_dir or session.lesson_storage_dir == lesson_storage_dir)
+                and (not dataset_digest or session.dataset_digest == dataset_digest))
 
         session = self._sessions.get(record_id)
         if session:
@@ -573,23 +771,31 @@ class KernelManager:
         return self.create_session(record_id, image_ref=image_ref,
                                    environment_version_id=environment_version_id,
                                    lesson_storage_dir=lesson_storage_dir, memory_mb=memory_mb,
-                                   cpus=cpus, resource_factory=resource_factory)
+                                   cpus=cpus, resource_factory=resource_factory,
+                                   device=device, dataset_files=dataset_files,
+                                   dataset_digest=dataset_digest)
 
     def execute(self, record_id: int, code: str, *, timeout_seconds: int | None = None,
-                interrupt_event=None) -> dict:
+                interrupt_event=None, observations=None, cell_id: str | None = None) -> dict:
         """通过 docker exec + trusted runner 在持久 ipykernel 中执行代码。
 
-        timeout_seconds：本次执行的超时（模板版本/配置，10–1800s）。
+        timeout_seconds：本次执行的超时（模板版本/配置，10–1800s；分关运行配置
+        最高 86400s）。runner 在容器内用同一 deadline 统一收口，manager 只多留
+        一个收集宽限。observations：本次执行声明的结构化观察（由分关检查配置
+        冻结进 KernelExecution.context），经 stdin 传给 runner 的 user_expressions。
         interrupt_event：worker 的取消信号（threading.Event），置位时中断当前执行。
 
         超时语义（规格）：先只中断当前执行、保留 kernel 与变量；只有探测确认内核
         无响应才销毁重建，且返回 state_lost=True + 明确文案。
-        返回 outcome ∈ succeeded | timeout | cancelled；异常仍抛 RuntimeError。
+        返回 outcome ∈ succeeded | timeout | cancelled | failed（代码异常或内核丢失）。
         """
         def cancelled_before_start():
-            return {"outputs": [], "execution_time_ms": 0, "outcome": "cancelled",
-                    "state_lost": False,
+            generation = self._current_generation(record_id)
+            return {"outputs": [], "observations": [], "execution_time_ms": 0,
+                    "outcome": "cancelled", "state_lost": False,
                     "timeout_seconds": int(timeout_seconds or KERNEL_HARD_TIMEOUT),
+                    "kernel_generation": generation, "truncated": False,
+                    "error_code": "CELL_CANCELLED", "error_message": "已中断本次执行",
                     "message": "已中断本次执行"}
 
         if interrupt_event is not None and interrupt_event.is_set():
@@ -604,6 +810,7 @@ class KernelManager:
         timeout = int(timeout_seconds or KERNEL_HARD_TIMEOUT)
         if timeout <= 0:
             raise RuntimeError("执行超时配置无效")
+        observations = self._normalize_observations(observations)
 
         # Redis 互斥锁（fail closed）：nx + TTL 租约，运行期间由心跳线程续期
         import redis
@@ -628,12 +835,13 @@ class KernelManager:
         renew_thread.start()
         started = time.perf_counter()
         interrupted = False
+        cancel_unconfirmed = False
         try:
             # Cancellation may arrive while acquiring the execution lock.
             if interrupt_event is not None and interrupt_event.is_set():
                 return cancelled_before_start()
             self._touch_session_activity(session)
-            # docker exec 运行 trusted runner，代码通过 stdin JSON 传入
+            # docker exec 运行 trusted runner，代码与观察声明通过 stdin JSON 传入
             runner_path = session.runner_path or (
                 RUNNER_PATH if session.environment_version_id is not None
                 else LEGACY_RUNNER_PATH
@@ -650,8 +858,16 @@ class KernelManager:
             except OSError as exc:
                 raise RuntimeError(f"Kernel runner 启动失败: {exc}") from exc
 
-            deadline = started + timeout
-            payload = json.dumps({"code": code})
+            deadline = started + timeout + RUNNER_TIMEOUT_GRACE
+            payload_document = {
+                "code": code,
+                "timeout_seconds": timeout,
+                "observations": observations,
+                "kernel_generation": session.kernel_generation,
+            }
+            if cell_id:
+                payload_document["cell_id"] = cell_id
+            payload = json.dumps(payload_document)
             stdout = stderr = None
             timed_out = False
             first_call = True
@@ -664,7 +880,13 @@ class KernelManager:
                         proc.communicate(timeout=5)
                         return cancelled_before_start()
                     interrupted = True
-                    self._send_interrupt(session)
+                    if not self._send_interrupt(session):
+                        # 无法确认内核停止：不能静默当作取消成功，也不能一直等到
+                        # 执行 deadline。结束本次收集并明确上报，资源由恢复流程确认。
+                        cancel_unconfirmed = True
+                        proc.kill()
+                        stdout, stderr = self._collect_after_interrupt(proc)
+                        break
                 remaining = deadline - time.perf_counter()
                 try:
                     # 轮询式等待：既能及时响应取消，也能在超时后先中断再判断。
@@ -687,21 +909,30 @@ class KernelManager:
                     first_call = False
             elapsed_ms = int((time.perf_counter() - started) * 1000)
 
+            parsed = self._parse_runner_result(stdout, stderr)
             if timed_out:
+                if parsed["status"] == "timeout":
+                    # runner reached its own unified deadline and reported it.
+                    return self._runner_timeout_outcome(session, record_id, parsed, elapsed_ms, timeout)
                 return self._timeout_outcome(session, record_id, stdout, stderr,
-                                            elapsed_ms, timeout)
+                                             elapsed_ms, timeout)
             if interrupted:
                 # 取消：交回已产生的输出与耗时，是否落库由 worker 的终态判定决定
-                return {"outputs": self._parse_runner_output(stdout, stderr),
-                        "execution_time_ms": elapsed_ms, "outcome": "cancelled",
-                        "state_lost": False, "timeout_seconds": timeout,
-                        "message": "已中断本次执行"}
+                message = (CANCEL_UNCONFIRMED_MESSAGE if cancel_unconfirmed
+                           else "已中断本次执行")
+                payload = self._cancelled_outcome(session, parsed, elapsed_ms, timeout,
+                                                  message)
+                if cancel_unconfirmed:
+                    payload["error_code"] = "CANCEL_UNCONFIRMED"
+                return payload
             if proc.returncode != 0:
-                runner_error = (stderr or stdout or "unknown runner error").strip()
-                raise RuntimeError(f"Kernel runner 执行失败: {runner_error}")
-            return {"outputs": self._parse_runner_output(stdout, stderr),
-                    "execution_time_ms": elapsed_ms, "outcome": "succeeded",
-                    "state_lost": False, "timeout_seconds": timeout, "message": None}
+                if parsed["status"] == "kernel_lost":
+                    return self._kernel_lost_outcome(session, record_id, parsed, elapsed_ms,
+                                                     timeout)
+                detail = (parsed["error_message"] or (stderr or "").strip()
+                          or (stdout or "").strip() or "unknown runner error")
+                raise RuntimeError(f"Kernel runner 执行失败: {detail}")
+            return self._runner_outcome(session, record_id, parsed, elapsed_ms, timeout)
 
         finally:
             renew_stop.set()
@@ -715,6 +946,118 @@ class KernelManager:
             except Exception:
                 logger.debug("锁释放失败或已过期 record_id=%d", record_id, exc_info=True)
             self._touch_session_activity(session, strict=False)
+
+    @staticmethod
+    def _normalize_observations(observations) -> list[dict]:
+        """Validate the observation declarations frozen for this execution."""
+        if observations in (None, []):
+            return []
+        kinds = {"numeric", "shape", "table", "array", "plot", "stdout"}
+        if not isinstance(observations, (list, tuple)) or len(observations) > 64:
+            raise RuntimeError("观察声明无效")
+        normalized = []
+        seen = set()
+        for item in observations:
+            if not isinstance(item, dict):
+                raise RuntimeError("观察声明无效")
+            identifier = item.get("id")
+            kind = item.get("kind")
+            variable = item.get("variable")
+            if not isinstance(identifier, str) or not identifier or identifier in seen:
+                raise RuntimeError("观察声明 id 无效或重复")
+            if kind not in kinds:
+                raise RuntimeError(f"不支持的观察类型: {kind}")
+            if variable is not None and not isinstance(variable, str):
+                raise RuntimeError("观察变量无效")
+            seen.add(identifier)
+            normalized.append({"id": identifier, "variable": variable, "kind": kind})
+        return normalized
+
+    def _current_generation(self, record_id: int) -> int:
+        session = self._sessions.get(record_id)
+        if session is not None:
+            return int(session.kernel_generation or 0)
+        return 0
+
+    def _outcome_payload(self, session, parsed, elapsed_ms, timeout, *, outcome, state_lost,
+                         message, error_code=None, error_message=None) -> dict:
+        return {"outputs": parsed.get("outputs") or [],
+                "observations": parsed.get("observations") or [],
+                "execution_time_ms": elapsed_ms,
+                "outcome": outcome, "state_lost": bool(state_lost),
+                "timeout_seconds": timeout,
+                "kernel_generation": (parsed.get("kernel_generation")
+                                      if parsed.get("kernel_generation") is not None
+                                      else session.kernel_generation),
+                "truncated": bool(parsed.get("truncated")),
+                "error_code": error_code,
+                "error_message": error_message,
+                "message": message}
+
+    def _runner_timeout_outcome(self, session, record_id, parsed, elapsed_ms, timeout) -> dict:
+        """runner 报告超时后仍要探测内核：能响应才保留变量，否则按状态丢失重建。"""
+        if not self._probe_kernel(session):
+            return self._rebuild_after_timeout(session, record_id, parsed, elapsed_ms,
+                                               timeout)
+        message = (parsed.get("error_message")
+                   or TIMEOUT_PRESERVED_MESSAGE.format(seconds=timeout))
+        return self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                     outcome="timeout", state_lost=False, message=message,
+                                     error_code="CELL_TIMEOUT", error_message=message)
+
+    def _cancelled_outcome(self, session, parsed, elapsed_ms, timeout, message) -> dict:
+        return self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                     outcome="cancelled", state_lost=False,
+                                     message=message, error_code="CELL_CANCELLED",
+                                     error_message=message)
+
+    def _runner_outcome(self, session, record_id, parsed, elapsed_ms, timeout) -> dict:
+        """Map the runner terminal status onto the manager outcome vocabulary."""
+        status = parsed.get("status")
+        if status in (None, "succeeded"):
+            message = parsed.get("error_message")
+            return self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                         outcome="succeeded", state_lost=False,
+                                         message=message,
+                                         error_code=parsed.get("error_code"),
+                                         error_message=message)
+        if status == "timeout":
+            return self._runner_timeout_outcome(session, record_id, parsed, elapsed_ms, timeout)
+        if status == "cancelled":
+            return self._cancelled_outcome(session, parsed, elapsed_ms, timeout,
+                                           parsed.get("error_message") or "已中断本次执行")
+        if status == "kernel_lost":
+            return self._kernel_lost_outcome(session, record_id, parsed, elapsed_ms, timeout)
+        message = parsed.get("error_message") or parsed.get("error_code")
+        return self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                     outcome="failed", state_lost=False, message=message,
+                                     error_code=parsed.get("error_code") or "CELL_ERROR",
+                                     error_message=message)
+
+    def _kernel_lost_outcome(self, session, record_id, parsed, elapsed_ms, timeout) -> dict:
+        """Kernel died or stopped answering: rebuild it and report state loss."""
+        rebuild_error = None
+        generation = session.kernel_generation
+        old_storage = session.lesson_storage_dir
+        try:
+            self.destroy(record_id)
+            rebuilt = self.create_session(
+                record_id, old_storage, image_ref=session.image_ref,
+                environment_version_id=session.environment_version_id,
+                memory_mb=session.memory_mb, cpus=session.cpus,
+                device=session.device, dataset_dir=session.dataset_dir,
+                dataset_digest=session.dataset_digest)
+            generation = rebuilt.kernel_generation
+        except Exception as exc:  # noqa: BLE001 - 重建失败也要给出明确状态丢失结论
+            rebuild_error = exc
+            logger.warning("Kernel %d 丢失后重建失败: %s", record_id, exc, exc_info=True)
+        message = STATE_LOST_MESSAGE if rebuild_error is None else (
+            f"{STATE_LOST_MESSAGE}（重建失败：{rebuild_error}）")
+        payload = self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                        outcome="failed", state_lost=True, message=message,
+                                        error_code="KERNEL_LOST", error_message=message)
+        payload["kernel_generation"] = generation
+        return payload
 
     @staticmethod
     def _renew_exec_lock(r, lock_key, lock_token, stop_event, *, ttl=EXEC_LOCK_TTL,
@@ -732,15 +1075,35 @@ class KernelManager:
                 logger.debug("执行锁续期失败 %s", lock_key, exc_info=True)
 
     @staticmethod
-    def _send_interrupt(session):
-        """只中断容器内当前执行（SIGINT 给 ipykernel），不动容器、不丢变量。"""
-        try:
-            subprocess.run(
-                ["docker", "exec", session.container_name, "kill", "-INT", "1"],
-                capture_output=True, timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.warning("中断 kernel 当前执行失败 record=%s: %s", session.record_id, exc)
+    def _send_interrupt(session) -> bool:
+        """只中断容器内当前执行（SIGINT 给 ipykernel），不动容器、不丢变量。
+
+        ``docker exec`` 直接执行二进制、不经过 shell，内核镜像通常没有独立的
+        ``kill`` 可执行文件（返回 127）。因此优先使用镜像内 ``sh`` 的 builtin
+        kill，再回退到镜像内 python 的 ``os.kill``，并校验返回码：中断失败不能
+        被静默当成成功（规格 §5.6/A17）。返回是否确认已发出中断。
+        """
+        container_name = session.container_name
+        commands = (
+            ["docker", "exec", container_name, "sh", "-c", "kill -INT 1"],
+            ["docker", "exec", container_name, "python", "-c",
+             "import os, signal; os.kill(1, signal.SIGINT)"],
+        )
+        failures = []
+        for command in commands:
+            label = " ".join(command[3:])
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                failures.append(f"{label}: {exc}")
+                continue
+            if result.returncode == 0:
+                return True
+            detail = str(result.stderr or result.stdout or "").strip()
+            failures.append(f"{label}: rc={result.returncode} {detail}".strip())
+        logger.warning("中断 kernel 当前执行失败 record=%s: %s",
+                       session.record_id, "; ".join(failures))
+        return False
 
     @classmethod
     def _collect_after_interrupt(cls, proc, *, grace=KERNEL_INTERRUPT_GRACE):
@@ -754,21 +1117,60 @@ class KernelManager:
             except subprocess.TimeoutExpired:
                 return None, None
 
-    @staticmethod
-    def _parse_runner_output(stdout, stderr) -> list[dict]:
-        outputs = []
-        try:
-            data = json.loads((stdout or "").strip() or "{}")
+    TERMINAL_RUNNER_STATUSES = frozenset(
+        {"succeeded", "error", "timeout", "cancelled", "kernel_lost"})
+
+    @classmethod
+    def _parse_runner_result(cls, stdout, stderr) -> dict:
+        """Parse the trusted runner's stdout; support the legacy outputs-only format."""
+        parsed = {
+            "status": None, "outputs": [], "observations": [],
+            "execution_time_ms": None, "kernel_generation": None,
+            "truncated": False, "error_code": None, "error_message": None,
+        }
+        text = (stdout or "").strip()
+        data = None
+        if text:
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                parsed["outputs"].append(
+                    {"msg_type": "stream", "content": {"name": "stdout", "text": text}})
+        if isinstance(data, dict):
             if data.get("error"):
-                outputs.append({"msg_type": "error", "content": {"text": data["error"]}})
-            for o in data.get("outputs", []):
-                outputs.append(o)
-        except json.JSONDecodeError:
-            if stdout:
-                outputs.append({"msg_type": "stream", "content": {"name": "stdout", "text": stdout}})
-            if stderr:
-                outputs.append({"msg_type": "stream", "content": {"name": "stderr", "text": stderr}})
-        return outputs
+                parsed["outputs"].append(
+                    {"msg_type": "error", "content": {"text": str(data["error"])}})
+            outputs = data.get("outputs")
+            if isinstance(outputs, list):
+                parsed["outputs"].extend(item for item in outputs if isinstance(item, dict))
+            status = data.get("status")
+            if status in cls.TERMINAL_RUNNER_STATUSES:
+                parsed["status"] = status
+            observations = data.get("observations")
+            if isinstance(observations, list):
+                parsed["observations"] = [
+                    item for item in observations if isinstance(item, dict)][:64]
+            for key in ("execution_time_ms", "kernel_generation"):
+                value = data.get(key)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    parsed[key] = value
+            parsed["truncated"] = bool(data.get("truncated"))
+            if isinstance(data.get("error_code"), str):
+                parsed["error_code"] = data["error_code"]
+            if isinstance(data.get("error_message"), str):
+                parsed["error_message"] = data["error_message"]
+        elif text and data is not None:
+            parsed["outputs"].append(
+                {"msg_type": "stream", "content": {"name": "stdout", "text": text}})
+        elif stderr and not parsed["outputs"]:
+            parsed["outputs"].append(
+                {"msg_type": "stream", "content": {"name": "stderr", "text": stderr}})
+        return parsed
+
+    @classmethod
+    def _parse_runner_output(cls, stdout, stderr) -> list[dict]:
+        """Backward-compatible helper returning only the collected outputs."""
+        return cls._parse_runner_result(stdout, stderr)["outputs"]
 
     def _probe_kernel(self, session, *, timeout=KERNEL_PROBE_TIMEOUT) -> bool:
         """内核是否还能响应：跑一次最小 runner（等 ipykernel idle），失败即无响应。"""
@@ -788,27 +1190,35 @@ class KernelManager:
 
     def _timeout_outcome(self, session, record_id, stdout, stderr, elapsed_ms, timeout) -> dict:
         """超时结果：能恢复 → 保留变量；不能恢复 → 销毁重建并明确提示状态丢失。"""
-        outputs = self._parse_runner_output(stdout, stderr)
+        parsed = self._parse_runner_result(stdout, stderr)
         if self._probe_kernel(session):
-            return {"outputs": outputs, "execution_time_ms": elapsed_ms, "outcome": "timeout",
-                    "state_lost": False, "timeout_seconds": timeout,
-                    "message": TIMEOUT_PRESERVED_MESSAGE.format(seconds=timeout)}
-        # 内核无响应：销毁重建（内存状态确实丢失）
+            message = TIMEOUT_PRESERVED_MESSAGE.format(seconds=timeout)
+            return self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                         outcome="timeout", state_lost=False,
+                                         message=message, error_code="CELL_TIMEOUT",
+                                         error_message=message)
+        return self._rebuild_after_timeout(session, record_id, parsed, elapsed_ms, timeout)
+
+    def _rebuild_after_timeout(self, session, record_id, parsed, elapsed_ms, timeout) -> dict:
+        """超时且内核无响应：销毁重建（内存状态确实丢失）。"""
         rebuild_error = None
         old_storage = session.lesson_storage_dir
         try:
             self.destroy(record_id)
             self.create_session(record_id, old_storage, image_ref=session.image_ref,
                                 environment_version_id=session.environment_version_id,
-                                memory_mb=session.memory_mb, cpus=session.cpus)
+                                memory_mb=session.memory_mb, cpus=session.cpus,
+                                device=session.device, dataset_dir=session.dataset_dir,
+                                dataset_digest=session.dataset_digest)
         except Exception as exc:  # noqa: BLE001 - 重建失败也要给出明确状态丢失结论
             rebuild_error = exc
             logger.warning("Kernel %d 超时后重建失败: %s", record_id, exc, exc_info=True)
         message = STATE_LOST_MESSAGE if rebuild_error is None else (
             f"{STATE_LOST_MESSAGE}（重建失败：{rebuild_error}）"
         )
-        return {"outputs": outputs, "execution_time_ms": elapsed_ms, "outcome": "failed",
-                "state_lost": True, "timeout_seconds": timeout, "message": message}
+        return self._outcome_payload(session, parsed, elapsed_ms, timeout,
+                                     outcome="failed", state_lost=True, message=message,
+                                     error_code="CELL_TIMEOUT", error_message=message)
 
     def interrupt(self, record_id: int, *, resource_factory=None):
         session = self._sessions.get(record_id) or self._read_session_redis(record_id)
@@ -836,6 +1246,45 @@ class KernelManager:
                 "no such container" in (result.stderr or "").lower():
             return False
         return None
+
+    def _recoverable_device(self, record_id: int, device: str, gpu: str | None) -> bool:
+        """A container may only be adopted when its device claim is still provable."""
+        if device not in SUPPORTED_DEVICES:
+            logger.warning("Kernel %s 的设备标签非法，不接管", record_id)
+            return False
+        if device == "gpu":
+            if not gpu:
+                logger.warning("Kernel %s 的 GPU 设备标签缺失，不接管", record_id)
+                return False
+            if not self.settings.lab_gpu_enabled:
+                logger.warning("Kernel %s 使用 GPU 但当前节点未启用 GPU，不接管", record_id)
+                return False
+            configured = {item.strip() for item in (self.settings.lab_gpu_devices or "").split(",")
+                          if item.strip()}
+            if configured and gpu not in configured:
+                logger.warning("Kernel %s 的 GPU 设备 %s 不在节点配置中，不接管", record_id, gpu)
+                return False
+        return True
+
+    def _verify_recovered_lease(self, record_id: int, token: str | None, factory) -> bool:
+        """Check the persisted LabResourceLease matches the container's lease token."""
+        if factory is None:
+            return True
+        if not token:
+            logger.warning("Kernel %s 缺少资源租约 token，不接管", record_id)
+            return False
+        try:
+            from app.models.lab import LabResourceLease
+            from app.services.lab_resources import resource_key
+            key = resource_key(f"kernel:{record_id}", self.settings)
+            with factory() as db:
+                lease = db.get(LabResourceLease, key)
+                if lease is None or lease.token != token or lease.kind != "kernel":
+                    return False
+            return True
+        except Exception:  # noqa: BLE001 - 无法核对租约即 fail closed
+            logger.warning("Kernel %s 资源租约核对失败", record_id, exc_info=True)
+            return False
 
     def _restore_resource_token(self, record_id: int, factory) -> None:
         """Load an existing reservation token so confirmed container cleanup can release it."""
@@ -901,7 +1350,8 @@ class KernelManager:
                 image_ref: str | None = None,
                 environment_version_id: int | None = None,
                 memory_mb: int | None = None, cpus: float | None = None,
-                resource_factory=None) -> KernelSession:
+                resource_factory=None, device: str | None = None,
+                dataset_files=None) -> KernelSession:
         if resource_factory is not None:
             self._resource_factories[record_id] = resource_factory
         existing = self._sessions.get(record_id) or self._read_session_redis(record_id)
@@ -919,15 +1369,27 @@ class KernelManager:
                     image_ref = existing.image_ref
                 if environment_version_id is None:
                     environment_version_id = existing.environment_version_id
+            else:
+                existing = self._read_session_redis(record_id)
+        # 设备/数据集：调用方未传入时沿用现有 session，避免重启把 GPU 内核
+        # 或只读 /course 数据集挂载悄悄降级。
+        if device is None:
+            device = existing.device if existing else "cpu"
+        dataset_dir = existing.dataset_dir if existing and not dataset_files else ""
+        dataset_digest = existing.dataset_digest if existing and not dataset_files else ""
         self.destroy(record_id)
         return self.create_session(record_id, lesson_storage_dir,
                                    image_ref=image_ref,
                                    environment_version_id=environment_version_id,
                                    memory_mb=memory_mb if memory_mb is not None else existing.memory_mb if existing else None,
                                    cpus=cpus if cpus is not None else existing.cpus if existing else None,
-                                   resource_factory=resource_factory)
+                                   resource_factory=resource_factory,
+                                   device=device, dataset_files=dataset_files,
+                                   dataset_dir=dataset_dir,
+                                   dataset_digest=dataset_digest)
 
     def destroy(self, record_id: int):
+        self._stop_lease_keeper(record_id)
         session = self._sessions.get(record_id) or self._read_session_redis(record_id)
         container_name = session.container_name if session else self._make_container_name(record_id)
         self._remove_container(container_name)
@@ -1111,23 +1573,52 @@ class KernelManager:
 
                 if conn_info:
                     extra_labels = {}
-                    for label in ("lab_resource_token", "memory_mb", "cpus", "course_dir"):
+                    for label in ("lab_resource_token", "memory_mb", "cpus", "course_dir",
+                                  "device", "gpu_device", "kernel_generation", "node_id",
+                                  "dataset_dir"):
                         extra = subprocess.run(["docker", "inspect", "-f",
                             '{{index .Config.Labels "dai.' + label + '"}}', cid],
                             capture_output=True, text=True)
                         extra_labels[label] = extra.stdout.strip()
                     stored = self._read_session_redis(record_id)
                     last_active_at = stored.last_active_at if stored else time.time()
+                    token = extra_labels["lab_resource_token"] or None
+                    device = (extra_labels["device"] or "cpu").strip().lower()
+                    gpu = extra_labels["gpu_device"] or None
+                    if not self._recoverable_device(record_id, device, gpu):
+                        continue
+                    node_label = extra_labels["node_id"]
+                    current_node = self._node_identity()
+                    if node_label and current_node and node_label != current_node:
+                        logger.warning("Kernel 容器 %s 节点身份不匹配，不接管", cid)
+                        continue
+                    if not self._verify_recovered_lease(record_id, token, resource_factory):
+                        logger.warning("Kernel 容器 %s 资源租约无法核对，不接管", cid)
+                        continue
+                    try:
+                        generation = int(extra_labels["kernel_generation"] or 0)
+                    except ValueError:
+                        generation = 0
                     session = KernelSession(
                         record_id, container_name, conn_info,
                         environment_version_id=env_version_id,
                         image_ref=image_ref,
-                        resource_token=extra_labels["lab_resource_token"] or None,
+                        resource_token=token,
                         memory_mb=int(extra_labels["memory_mb"] or self.settings.judge_memory_limit_mb),
                         cpus=float(extra_labels["cpus"] or self.settings.judge_cpu_limit),
                         lesson_storage_dir=extra_labels["course_dir"],
                         last_active_at=last_active_at,
+                        device=device, gpu=gpu,
+                        kernel_generation=generation,
+                        dataset_dir=extra_labels["dataset_dir"],
                     )
+                    if device == "gpu" and token:
+                        # The lease was verified above; keep GPU occupancy across
+                        # API process restarts too.
+                        self._resource_tokens[record_id] = token
+                        if resource_factory is not None:
+                            self._resource_factories[record_id] = resource_factory
+                        self._start_lease_keeper(record_id, session)
                     self._sessions[record_id] = session
                     # 重建 Redis 元数据
                     try:

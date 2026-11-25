@@ -8,6 +8,9 @@ import LabDatasetPicker from './LabDatasetPicker.vue'
 import LabRubricEditor from './LabRubricEditor.vue'
 import LabCellCheckEditor from './LabCellCheckEditor.vue'
 import LabRunCard from './LabRunCard.vue'
+import NotebookDatasetPanel from './NotebookDatasetPanel.vue'
+import StageProgressionEditor from './StageProgressionEditor.vue'
+import { normalizeProgression } from './labProgressionHelpers.js'
 import LabRegradeBatch from './LabRegradeBatch.vue'
 import { builtinCriteria, clone, defaultConfig, errorMessage, isActive, rubricErrors, taskLabels } from './labHelpers.js'
 import './labs.css'
@@ -17,9 +20,10 @@ const props = defineProps({
   environmentId: { type: Number, default: null }, cells: { type: Array, default: () => [] },
   saveTemplate: { type: Function, required: true }, templateDirty: Boolean,
   templateSignature: { type: String, default: '' }, focusPublishing: { type: Number, default: 0 },
+  focusProgression: { type: Number, default: 0 },
 })
 const entryArgs = () => props.offeringId ? [props.kind, props.entryId, props.offeringId] : [props.kind, props.entryId]
-const emit = defineEmits(['dirty', 'import-starter', 'configured', 'environment'])
+const emit = defineEmits(['dirty', 'import-starter', 'configured', 'environment', 'apply-cell-source'])
 const app = useAppStore()
 const config = ref(defaultConfig())
 const assessment = ref(null)
@@ -36,14 +40,26 @@ const savedConfig = ref('')
 const savedTemplateSignature = ref('')
 const showImport = ref(false)
 const publishingSection = ref(null)
+const progressionSection = ref(null)
+const progressionIssues = ref([])
+const notebookDataOpened = ref(false)
 watch(() => [props.focusPublishing, loading.value], async ([signal, loading]) => {
   if (!signal || loading) return
   await nextTick()
   if (publishingSection.value) { publishingSection.value.open = true; publishingSection.value.scrollIntoView?.({ block: 'start', behavior: 'smooth' }) }
 })
+watch(() => [props.focusProgression, loading.value], async ([signal, loading]) => {
+  if (!signal || loading) return
+  await nextTick()
+  if (progressionSection.value) { progressionSection.value.open = true; progressionSection.value.scrollIntoView?.({ block: 'start', behavior: 'smooth' }) }
+}, { immediate: true })
 const dirty = computed(() => savedConfig.value !== JSON.stringify(config.value))
 const errors = computed(() => rubricErrors(config.value))
 const validated = computed(() => assessment.value?.validated && !dirty.value && !props.templateDirty && props.templateSignature === savedTemplateSignature.value)
+// 分关配置的映射/规则错误阻止发布（草稿仍可保存，规格 §4.1）。
+const canPublish = computed(() => validated.value && config.value.confirmed && progressionIssues.value.length === 0)
+const baselineStages = computed(() => baseline.value?.result?.stages || [])
+watch(() => config.value.task_type, () => { progressionIssues.value = [] })
 let timer
 let disposed = false
 let polls = 0
@@ -59,6 +75,7 @@ async function load() {
     assessment.value = data.draft || data.published
     emit('configured', Boolean(assessment.value))
     config.value = assessment.value ? { ...defaultConfig(), ...clone(assessment.value.config) } : { ...defaultConfig(), environment_version_id: props.environmentId }
+    if (config.value.progression) config.value.progression = normalizeProgression(config.value.progression)
     savedConfig.value = JSON.stringify(config.value)
     savedTemplateSignature.value = props.templateSignature
     loaded.value = true
@@ -100,11 +117,18 @@ async function save() {
   if (ok === false) throw new Error('请先解决 Notebook 保存冲突')
   assessment.value = (await labsAPI.saveAssessment(props.kind, props.entryId, config.value, ...(props.offeringId ? [props.offeringId] : []))).data
   config.value = clone(assessment.value.config)
+  if (config.value.progression) config.value.progression = normalizeProgression(config.value.progression)
   emit('configured', true)
   savedConfig.value = JSON.stringify(config.value)
   savedTemplateSignature.value = props.templateSignature
 }
+// 分关编辑器在导入参考 Notebook / 生成规则前先保存草稿与 Notebook 模板。
+async function saveFromStageEditor() {
+  await save()
+  return true
+}
 function changeTask() {
+  if (config.value.task_type !== 'notebook') config.value.progression = null
   config.value.criteria = builtinCriteria(config.value.task_type)
   config.value.dataset_id = null
   config.value.reference_artifact_id = null
@@ -113,6 +137,7 @@ function changeTask() {
   config.value.zero_baseline = config.value.task_type === 'tabular_regression' ? 1 : 0
   config.value.full_target = config.value.task_type === 'tabular_regression' ? 0 : 1
   config.value.confirmed = false
+  progressionIssues.value = []
 }
 async function generate() {
   await action(async () => {
@@ -133,6 +158,7 @@ async function runBaseline() {
 }
 async function publish() {
   await action(async () => {
+    if (progressionIssues.value.length) throw new Error('分关配置存在需要修复的映射或规则问题，修复前不能发布')
     if (dirty.value) await save()
     assessment.value = (await labsAPI.publish(...entryArgs())).data
     published.value = assessment.value
@@ -194,6 +220,10 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
           </div>
           <label class="lab-field">任务与预期结果<textarea v-model="config.requirements" rows="4" maxlength="12000" placeholder="例如：实现 CNN，对比两种学习率，解释训练集与验证集表现的差异。说明允许使用的算法、禁止事项及要回答的问题。" /></label>
           <LabDatasetPicker v-if="!offeringId && config.task_type !== 'notebook'" v-model="config.dataset_id" :task-type="config.task_type" />
+          <details v-if="!offeringId && config.task_type === 'notebook'" class="lab-notebook-data" @toggle="notebookDataOpened = notebookDataOpened || $event.target.open">
+            <summary>Notebook 教学数据（/course 只读，/work 可写）</summary>
+            <NotebookDatasetPanel v-if="notebookDataOpened" v-model="config.dataset_id" :cells="cells" :disabled="busy" @apply-source="emit('apply-cell-source', $event)" />
+          </details>
           <button v-if="!offeringId" class="btn btn-secondary btn-sm" type="button" @click="showImport = true">使用内置教学模板</button>
           <p class="lab-muted">在 Notebook 的 Markdown 内容块开启「学生填写」，即可作为实验报告区域。</p>
         </details>
@@ -240,11 +270,31 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
           <label v-if="!offeringId && config.task_type !== 'notebook'" class="lab-field">上传参考成果 ZIP<input type="file" accept=".zip" @change="uploadReference" /></label>
           <div v-if="config.reference_artifact_id"><p class="lab-muted">参考成果 #{{ config.reference_artifact_id }}</p><LabRunCard v-if="referenceRun" :run="referenceRun" /><div class="lab-actions"><button v-if="referenceRun" class="btn btn-ghost btn-sm" type="button" @click="referencePolls = 0; pollReference()">刷新成果校验</button><button v-if="!offeringId" class="btn btn-ghost btn-sm" type="button" @click="config.reference_artifact_id = null; referenceRun = null">取消使用上传成果</button></div></div>
           <details><summary>高级：自定义检查脚本</summary><p class="lab-muted">脚本接收 --evidence-dir 和 --output-dir；从证据目录的 evidence.json 读取 cells 与 metrics。在输出目录生成 checks.json，内容为每个检查项编号对应 {"passed": true/false, "message": "检查说明"}，所有检查项必须有结果。</p><label class="lab-field">Python 检查脚本<textarea v-model="config.check_script" rows="8" maxlength="20000" placeholder="仅用于配置检查脚本评分项的教师" /></label></details>
-          <div class="lab-actions"><button class="btn btn-secondary" type="button" :disabled="errors.length > 0 || !config.confirmed || isActive(baseline?.status) || (config.reference_artifact_id && referenceRun && referenceRun.status !== 'succeeded')" @click="runBaseline">保存并参考试跑</button><button class="btn btn-primary" type="button" :disabled="!validated || !config.confirmed" @click="publish">发布实验评测</button></div>
+          <div class="lab-actions"><button class="btn btn-secondary" type="button" :disabled="errors.length > 0 || progressionIssues.length > 0 || !config.confirmed || isActive(baseline?.status) || (config.reference_artifact_id && referenceRun && referenceRun.status !== 'succeeded')" @click="runBaseline">保存并参考试跑</button><button class="btn btn-primary" type="button" :disabled="!canPublish" @click="publish">发布实验评测</button></div>
+          <p v-if="progressionIssues.length" class="lab-error">分关配置有 {{ progressionIssues.length }} 项需要修复的问题，修复前不能参考试跑或发布；草稿仍可保存。</p>
           <p v-if="!validated && assessment?.validated" class="lab-muted">配置有修改，保存后需要重新试跑。</p>
           <p v-if="validated" class="lab-notice">参考试跑通过，可发布本版标准。</p>
           <LabRunCard v-if="baseline" :run="baseline" />
           <button v-if="baseline" class="btn btn-ghost btn-sm" type="button" @click="pollBaseline">刷新试跑结果</button>
+        </details>
+        <details ref="progressionSection" class="lab-progression-section">
+          <summary>5. 分关学习与逐关检查</summary>
+          <StageProgressionEditor
+            v-if="config.task_type === 'notebook'"
+            v-model:progression="config.progression"
+            :cells="cells"
+            :kind="kind"
+            :entry-id="entryId"
+            :offering-id="offeringId"
+            :baseline-stages="baselineStages"
+            :requirements="config.requirements"
+            :save-config="saveFromStageEditor"
+            :disabled="busy || Boolean(offeringId)"
+            @issues="progressionIssues = $event"
+            @reference-cells="config.reference_cells = $event"
+            @reload="load"
+          />
+          <p v-else class="lab-muted">分关学习用于 Notebook 代码实验；其他实验类型继续使用现有评分与提交流程。</p>
         </details>
         <div class="lab-actions"><button class="btn btn-primary" type="submit" :disabled="errors.length > 0">{{ busy ? '处理中…' : '保存实验配置' }}</button><span class="lab-muted">{{ dirty ? '有未保存的修改' : '配置已保存' }}</span></div>
       </fieldset>

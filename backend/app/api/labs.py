@@ -197,6 +197,21 @@ def train(ident:int,payload:LabTrainRequest,db:Session=Depends(get_db),user:User
 def cell_check(ident: int, cell_id: str, payload: LabCellCheckRequest, db: Session=Depends(get_db),
     user: User=Depends(require_roles('student'))):
     record = authoring.require_record(db, ident, user, write=True)
+    # 分关实验：旧单格检查入口统一受关卡权限约束（§6.5 / A02）。
+    from app.services import lab_progression_service as progression
+
+    ctx = progression.load_context(db, record)
+    if ctx is not None:
+        stage_id = ctx.stage_for_cell.get(cell_id)
+        if stage_id is None:
+            raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                            '该单元格未归属任何关卡，请教师修复关卡映射后再试')
+        states = progression.computed_states(db, record, ctx)
+        if states[stage_id].status == 'locked':
+            raise api_error(403, 'STAGE_LOCKED', '请先完成前置关卡，本关尚未解锁')
+        if payload.all_cells:
+            # 批量重放会执行锁定关卡内容：分关实验统一拒绝旧批量入口。
+            raise api_error(403, 'STAGE_LOCKED', '分关实验不支持整份单元格批量检查，请按关卡运行')
     run = submissions.enqueue_cell_check(db, record, cell_id, user, payload)
     db.commit()
     return authoring.run_read(run)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import json
+from datetime import datetime, timezone
 import math
 import statistics
 from contextlib import nullcontext
@@ -17,7 +18,8 @@ from types import SimpleNamespace
 from sqlalchemy import func, select, update
 
 from app.models import NotebookTemplateVersion
-from app.models.lab import LabAssessment, LabResourceLease, LabRun, LabSubmission
+from app.models.lab import (LAB_RUN_STAGE_CHECK, LAB_RUN_STAGE_FEEDBACK, LabAssessment,
+                            LabResourceLease, LabRun, LabSubmission, LabStageFeedback)
 from app.models.lab_data import LabArtifact, LabDatasetVersion
 from app.services.lab_archive import LabDataError
 from app.services.lab_data_service import (archive_artifact, materialize_artifact,
@@ -294,6 +296,13 @@ def _process_owned(session_factory, run_id, token, settings, guard):
         return
     if assessment is None:
         raise LabDataError("实验评分版本不存在")
+    if run.kind == LAB_RUN_STAGE_CHECK:
+        _process_stage_check(session_factory, run, settings, guard,
+                             _make_log_sink(session_factory, run, settings))
+        return
+    if run.kind == LAB_RUN_STAGE_FEEDBACK:
+        _process_stage_feedback(session_factory, run, settings, guard)
+        return
     root = Path(settings.lab_work_path)
     root.mkdir(parents=True, exist_ok=True)
     on_log = _make_log_sink(session_factory, run, settings)
@@ -385,7 +394,9 @@ def _process_owned(session_factory, run_id, token, settings, guard):
             # AI sees only code/report, trusted aggregate metrics and sandboxed
             # checks. A successful process exit by itself never earns a grade.
             grade = grade_evidence(db, assessment, grade_snapshot, metrics, checks, settings,
-                cell_checks=cell_marks, program_seconds=program_seconds)
+                cell_checks=cell_marks, program_seconds=program_seconds,
+                bonus_results=grade_snapshot.get("bonus_results"),
+                optional_stage_ids=grade_snapshot.get("optional_stage_ids"))
         guard.assert_owned()
         with session_factory() as db:
             result = {**grade, "score": grade["total"], "checks": checks,
@@ -410,6 +421,100 @@ def _process_owned(session_factory, run_id, token, settings, guard):
                 if run.snapshot.get("batch_id"):
                     refresh_regrade_batch(db, run.snapshot["batch_id"])
             db.commit()
+
+
+# ── 分关过程检查 / 学习反馈（规格 §4.3 / §4.4 / §5.1） ─────────────────────
+
+
+def _stage_check_evidence_directory(root: Path, run: LabRun, rule) -> Path:
+    directory = Path(root) / f"stage-check-{run.id}-{run.lease_token[:8]}-{rule.id}"
+    evidence = directory / "evidence"
+    evidence.mkdir(parents=True, exist_ok=True, mode=0o755)
+    return directory
+
+
+def _evidence_stdout(evidence) -> str:
+    from app.services.lab_cell_checks import evidence_stdout
+
+    return evidence_stdout(evidence)
+
+
+def _run_python_stage_rule(session_factory, run, work, rule, settings, guard, on_log):
+    """隔离检查器执行私有 Python 规则；任何失败都只产生「证据不足」。"""
+    if not work.get("image_ref"):
+        return {"error": "runtime unavailable"}
+    directory = _stage_check_evidence_directory(
+        Path(settings.lab_work_path), run, rule)
+    try:
+        evidence = directory / "evidence"
+        observations = (work.get("evidence") or {}).get("observations") or []
+        values = {item.get("id"): item.get("value") for item in observations
+                  if isinstance(item, dict) and item.get("ok")}
+        (evidence / "evidence.json").write_text(json.dumps({
+            "schema_version": 1,
+            "stage_id": work["stage_id"],
+            "cell_id": work.get("trigger_cell_id"),
+            "cells": work.get("cells") or [],
+            "observations": observations,
+            "values": values,
+            "stdout": _evidence_stdout(work.get("evidence")),
+        }, ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        resources = (work.get("config") or {}).get("evaluation_resources") or run.resources or {}
+        result = execute_check(**_identity(run), image_ref=work["image_ref"], script=rule.script,
+            evidence_dir=evidence, output_dir=directory / "output", resources=resources,
+            settings=settings, should_continue=guard.assert_owned, on_log=on_log)
+        _require_success(result)
+        value = _read_checks(directory / "output", work.get("config") or {},
+                             required={rule.id})[rule.id]
+        return {"passed": bool(value["passed"]), "message": str(value.get("message") or "")}
+    except LeaseLost:
+        raise
+    except Exception:
+        # 私有脚本异常/沙箱故障：不把检查结果判成学生未通过，只报证据不足。
+        return {"error": "checker unavailable"}
+    finally:
+        import shutil
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _process_stage_check(session_factory, run, settings, guard, on_log):
+    from app.services import lab_stage_check_service as stage_checks
+
+    with session_factory() as db:
+        work = stage_checks.load_work(db, run.id)
+    if work is None or work.get("error"):
+        with session_factory() as db:
+            stage_checks.complete_unavailable(
+                db, run.id, run.lease_token, reason=(work or {}).get("error") or "missing",
+                settings=settings)
+        return
+    python_results = {}
+    for rule in work["rules"]:
+        if rule.kind != "python":
+            continue
+        guard.assert_owned()
+        python_results[rule.id] = _run_python_stage_rule(
+            session_factory, run, work, rule, settings, guard, on_log)
+    judgement = stage_checks.judge_work(work, python_results)
+    guard.assert_owned()
+    with session_factory() as db:
+        stage_checks.complete_work(db, work, judgement, settings=settings)
+
+
+def _process_stage_feedback(session_factory, run, settings, guard):
+    """AI 学习反馈任务：首期仅记录失败，绝不阻塞程序通过（§4.4 / A13）。"""
+    from app.services.lab_queue import finish_run
+
+    with session_factory() as db:
+        feedback = db.get(LabStageFeedback, int((run.snapshot or {}).get("feedback_id") or 0))
+        if feedback is not None:
+            feedback.status = "failed"
+            feedback.error_code = "AI_NOT_AVAILABLE"
+            feedback.error_message = "AI 学习反馈暂不可用，程序通过的关卡不受影响"
+            feedback.finished_at = datetime.now(timezone.utc)
+        finish_run(db, run.id, run.lease_token, "failed", error_code="AI_NOT_AVAILABLE",
+                   error_message="AI 学习反馈暂不可用，程序通过的关卡不受影响")
+        db.commit()
 
 
 def _failure(session_factory, run_id, token, settings, exc):

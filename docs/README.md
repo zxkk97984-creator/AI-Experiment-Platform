@@ -20,10 +20,12 @@
 | [账号与名单管理](account-management.md) | 批量导入、自动建班、建号入班、临时密码、凭据交付、教师授权及账号 Worker |
 | [教学身份与权限](架构设计总览.md#教学身份权限与历史数据) | 业务不变量、权限矩阵、行政榜、成长、迁移与回归边界 |
 | [行政班与课程教学班 ADR](decisions/0001-administrative-class-course-separation.md) | 数据与权限边界的决策依据 |
+| [Notebook 分关学习 ADR](decisions/0004-notebook-staged-learning.md) | 分关配置、证据、状态机与迁移的决策依据 |
 | [教师账号委派 ADR](decisions/0002-teacher-account-delegation.md) | 生产无管理员时的建号入班、行政归属导入、复核与审计边界（经 ADR-003 修订） |
 | [教师教学与账号管理包 ADR](decisions/0003-teacher-teaching-admin-delegation.md) | 教师建行政班、建号解耦、批量自动建班与本人课程教学班边界 |
 | [课程成绩簿](gradebook.md) | 配置、预览、发布快照与导出 |
-| [实验教学与自动评测](lab-learning.md) | 实验数据、训练、推理、自动评测与运行预算 |
+| [实验教学与自动评测](lab-learning.md) | 实验数据、训练、推理、自动评测、分关学习与运行预算 |
+| [分关学习实施规格](notebook-staged-learning-spec.md) | 关卡/检查/证据/恢复/评分公式的完整实施与验收规格 |
 | [课程资料上传安全](架构设计总览.md#课程资料上传与下载边界) | 文件限制、结构校验、私有下载与替换事务 |
 | [人工验收与评分样例](development.md#人工验收与评分样例) | 专用测试班、可信版本、正确 / 错误解法和跨角色验收 |
 | [AI 代码评分方案](../DAI智能代码评分方案_V1.md) | 评分公式、Rubric 与设计依据；运行行为以代码为准 |

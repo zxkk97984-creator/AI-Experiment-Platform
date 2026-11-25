@@ -4,7 +4,6 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
 
-from app.database import Base
 import app.models  # noqa: F401
 from migration_stage_support import (
     assert_head_metadata,
@@ -13,6 +12,23 @@ from migration_stage_support import (
     load_revision,
     upgrade_to_current_head,
 )
+
+# 20260926_0001 创建的历史 Lab 表。后续迁移新增的 Lab 表（如 20261102_0002 分关学习
+# 契约的 lab_stage_* / lab_recoveries）不属于这一历史阶段，因此这里断言固定集合的
+# 存在性，而不是与「当前 ORM metadata 的 lab_ 表全集」比较——否则任何新增 Lab 表
+# 都会让历史阶段断言失效。
+HISTORICAL_LAB_TABLES = frozenset({
+    'lab_assessments',
+    'lab_records',
+    'lab_runs',
+    'lab_submissions',
+    'lab_grade_revisions',
+    'lab_regrade_batches',
+    'lab_resource_leases',
+    'lab_dataset_versions',
+    'lab_artifacts',
+    'lab_files',
+})
 
 
 def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
@@ -31,7 +47,9 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
         with Operations.context(MigrationContext.configure(conn)):
             migration.upgrade()
         assert conn.execute(text('SELECT password_hash FROM users WHERE id=999')).scalar() == 'unchanged'
-        assert set(t for t in inspect(conn).get_table_names() if t.startswith('lab_')) == set(t for t in Base.metadata.tables if t.startswith('lab_'))
+        assert HISTORICAL_LAB_TABLES <= set(
+            t for t in inspect(conn).get_table_names() if t.startswith('lab_')
+        )
         assert 'offering_id' not in {c['name'] for c in inspect(conn).get_columns('lab_regrade_batches')}
         assert 'course_offerings' not in inspect(conn).get_table_names()
         with Operations.context(MigrationContext.configure(conn)):
@@ -56,7 +74,9 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
         assert 'offering_id' not in {c['name'] for c in inspect(conn).get_columns('lab_regrade_batches')}
         with Operations.context(MigrationContext.configure(conn)):
             migration.downgrade()
-        assert not any(t.startswith('lab_') for t in inspect(conn).get_table_names())
+        # 旧 Lab 迁移 downgrade 只删除它创建的表；20261102_0002 新增的 Lab 表
+        # 由该迁移自己的 downgrade 负责，此处只断言历史表已消失。
+        assert not (HISTORICAL_LAB_TABLES & set(inspect(conn).get_table_names()))
         assert conn.execute(text('SELECT username FROM users WHERE id=999')).scalar() == 'migration-user'
     engine.dispose()
     engine.dispose()

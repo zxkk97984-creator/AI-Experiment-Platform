@@ -8,6 +8,8 @@ from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 
+from fastapi import HTTPException
+
 from app.errors import api_error
 from app.models import (EnvironmentVersion, ExperimentModule, ExperimentRecord, LabArtifact,
                         LabAssessment, LabDatasetVersion, LabRecord, LabRun, Lesson,
@@ -55,7 +57,8 @@ def assessment_read(row, *, teacher=False):
         return None
     config = copy.deepcopy(row.config)
     if not teacher:
-        for key in ('reference_cells', 'reference_artifact_id', 'check_script', 'benchmark_node_id'):
+        for key in ('reference_cells', 'reference_artifact_id', 'check_script', 'benchmark_node_id',
+                    'progression'):
             config.pop(key, None)
         config['cell_checks'] = [{'id': c['id'], 'cell_id': c['cell_id']} for c in config.get('cell_checks', [])]
     return dict(id=row.id, version=row.version, status=row.status, config=config,
@@ -134,6 +137,111 @@ def bind_benchmark_config(config, settings):
     return config
 
 
+def _ordered_visible_cells(template) -> list[dict]:
+    cells = [dict(cell) for cell in (template.cells or []) if not cell.get('source_hidden')]
+    indexed = list(enumerate(cells))
+    indexed.sort(key=lambda item: (item[1].get('order', 0), item[0]))
+    return [cell for _, cell in indexed]
+
+
+def _validate_progression_mapping(db, row, cfg, template) -> None:
+    """发布校验：关卡映射完整、连续且与 Notebook 单元格一致（§7.5 第 1/2 项）。
+
+    草稿允许保存失效映射（教师在编辑器里修复），发布时必须阻断并给出可定位错误。
+    """
+    progression = cfg.progression
+    if progression is None:
+        return
+    if cfg.task_type != 'notebook':
+        raise api_error(422, 'STAGE_CONFIGURATION_INVALID', '分关学习仅支持 Notebook 实验')
+    ordered = _ordered_visible_cells(template)
+    cell_by_id = {cell['id']: cell for cell in ordered}
+    position = {cell['id']: index for index, cell in enumerate(ordered)}
+    stage_for_cell: dict[str, str] = {}
+    for stage in progression.stages:
+        missing = [cell_id for cell_id in stage.cell_ids if cell_id not in cell_by_id]
+        if missing:
+            raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                            f'关卡「{stage.title}」引用的单元格已不存在：{", ".join(missing)}；请重新圈选关卡映射')
+        positions = [position[cell_id] for cell_id in stage.cell_ids]
+        if positions != list(range(positions[0], positions[0] + len(positions))):
+            raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                            f'关卡「{stage.title}」的单元格区间不连续，请重新圈选连续内容')
+        code_cells = [cell_by_id[cell_id] for cell_id in stage.cell_ids
+                      if cell_by_id[cell_id].get('type') == 'code']
+        if not code_cells:
+            raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                            f'关卡「{stage.title}」至少需要一个可执行代码格')
+        for cell_id in stage.cell_ids:
+            if cell_id in stage_for_cell:
+                raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                                f'单元格 {cell_id} 同时属于多个关卡')
+            stage_for_cell[cell_id] = stage.id
+        for report_cell_id in stage.report_cell_ids:
+            cell = cell_by_id.get(report_cell_id)
+            if cell is None or cell.get('type') != 'markdown':
+                raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                                f'关卡「{stage.title}」的报告格必须是本关内的 Markdown 单元格')
+        for check in progression.checks_for_stage(stage.id):
+            cell = cell_by_id.get(check.cell_id)
+            if cell is None or cell.get('type') != 'code':
+                raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                                f'检查 {check.id} 只能关联可见代码格')
+    unmapped_code = [cell['id'] for cell in ordered
+                     if cell.get('type') == 'code' and cell['id'] not in stage_for_cell]
+    if unmapped_code:
+        raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                        f'以下可见代码格未归属任何关卡，请补入关卡映射：{", ".join(unmapped_code)}')
+    # 释放前每个必做关至少一个必过检查：schema 已校验，这里复核发布版本单元格。
+    for stage in progression.stages:
+        if stage.required and not any(
+                check.required for check in progression.checks_for_stage(stage.id)):
+            raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                            f'必做关「{stage.title}」至少需要一个必的过程检查')
+    # 最终评分与选做加分量表（§7.5 第 7 项）：必做得分满分 100，选做加分封顶 100。
+    total_required = sum(criterion.max_score for criterion in cfg.criteria)
+    if cfg.criteria and abs(total_required - 100) > 1e-6:
+        raise api_error(422, 'STAGE_CONFIGURATION_INVALID', '必做评分项满分合计必须为 100 分')
+    if sum(item.max_score for item in progression.bonus_criteria) > 100 + 1e-9:
+        raise api_error(422, 'STAGE_CONFIGURATION_INVALID', '选做加分总分不得超过 100 分')
+
+
+def _validate_dataset_path_conflicts(db, row, cfg, template) -> None:
+    """发布校验：Studio 附件与 Notebook 原始教学数据路径冲突（§4.5 / A26）。"""
+    if not cfg.dataset_id:
+        return
+    dataset = db.get(LabDatasetVersion, cfg.dataset_id)
+    if dataset is None or dataset.status != 'ready':
+        raise api_error(422, 'LAB_DATASET_INVALID', '数据版本不存在或尚未通过校验')
+    if dataset.task_type != 'notebook':
+        return
+    from app.models import StudioAssetManifest, StudioAssetManifestEntry
+    from app.services import lab_data_service
+
+    try:
+        dataset_paths = [item['path'] for item in
+                         lab_data_service.notebook_course_manifest(db, dataset.id)]
+    except Exception as exc:  # noqa: BLE001
+        raise api_error(422, 'LAB_DATASET_INVALID', 'Notebook 数据集文件清单不可用') from exc
+    asset_paths = list(db.scalars(
+        select(StudioAssetManifestEntry.relative_path)
+        .join(StudioAssetManifest, StudioAssetManifest.id == StudioAssetManifestEntry.manifest_id)
+        .where(StudioAssetManifest.version_id == row.template_version_id)))
+    normalized_assets = {str(path).strip('/') for path in asset_paths if str(path or '').strip()}
+    normalized_dataset = {str(path).strip('/') for path in dataset_paths if str(path or '').strip()}
+
+    def _conflicts(asset: str, dataset_path: str) -> bool:
+        return asset == dataset_path or dataset_path.startswith(asset + '/') or asset.startswith(dataset_path + '/')
+
+    conflicts = sorted(
+        f'{asset} ↔ /course/{dataset_path}'
+        for asset in normalized_assets for dataset_path in normalized_dataset
+        if _conflicts(asset, dataset_path))
+    if conflicts:
+        raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                        '教学附件与 Notebook 数据文件路径冲突：' + '；'.join(conflicts[:10]))
+
+
 def validate_configuration(db, row, settings, *, publishing=False):
     cfg = LabAssessmentConfig.model_validate(row.config)
     if any(item.source == 'efficiency' for item in cfg.criteria):
@@ -168,6 +276,8 @@ def validate_configuration(db, row, settings, *, publishing=False):
         cell = cells.get(check.cell_id)
         if not cell or cell.get('type', cell.get('cell_type')) != 'code' or cell.get('source_hidden'):
             raise api_error(422, 'LAB_CELL_CHECK_TARGET', 'Cell 检查必须绑定当前模板中可见的代码单元格')
+    _validate_progression_mapping(db, row, cfg, template)
+    _validate_dataset_path_conflicts(db, row, cfg, template)
     if cfg.environment_version_id is not None and cfg.environment_version_id != template.environment_version_id:
         raise api_error(422, 'LAB_ENVIRONMENT_MISMATCH', '评分环境必须与当前 Notebook 模板环境一致，请先在模板中选择该环境')
     environment_id = cfg.environment_version_id or template.environment_version_id
@@ -192,10 +302,36 @@ def validate_configuration(db, row, settings, *, publishing=False):
     return cfg, environment_id, image
 
 
+def _validate_published_readiness(db, published, template) -> None:
+    """无草稿时也对外发布版本做只读可发布性复核（数据集/路径冲突等）。
+
+    正常流程发布的是草稿；这里保证「配置已被直接修改或依赖资源失效」时，
+    再次发布请求给出可定位的 422，而不是笼统的 404。
+    """
+    try:
+        cfg = LabAssessmentConfig.model_validate(published.config)
+    except Exception as exc:  # noqa: BLE001
+        raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
+                        f'实验配置结构无效：{exc}') from exc
+    try:
+        _validate_progression_mapping(db, published, cfg, template)
+        _validate_dataset_path_conflicts(db, published, cfg, template)
+    except HTTPException as exc:
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        raise api_error(422, str(detail.get('code') or 'STAGE_CONFIGURATION_INVALID'),
+                        str(detail.get('message') or '实验配置未通过发布校验')) from exc
+
+
 def publish_assessment(db, kind, ident, user, settings):
     entry = managed_entry(db, kind, ident, user)
-    draft, _ = get_assessments(db, kind, ident)
+    draft, published = get_assessments(db, kind, ident)
     if not draft:
+        if published is not None:
+            template = db.get(NotebookTemplate, entry.template_id) if entry.template_id else None
+            if template is not None and published.template_version_id:
+                version = db.get(NotebookTemplateVersion, published.template_version_id)
+                if version is not None:
+                    _validate_published_readiness(db, published, version)
         raise api_error(404, 'LAB_DRAFT_NOT_FOUND', '请先保存实验配置')
     db.execute(select(LabAssessment).where(LabAssessment.id == draft.id).with_for_update())
     template = db.get(NotebookTemplate, entry.template_id)
@@ -286,7 +422,10 @@ def run_read(run, *, teacher=False):
     # logs can echo scripts or reference values, even on public input datasets.
     result = {k: copy.deepcopy(v) for k, v in (run.result or {}).items()
               if k in ('metrics', 'curves', 'artifact_id', 'elapsed_seconds', 'program_elapsed_seconds',
-                       'efficiency_samples_seconds', 'items', 'checks', 'score', 'cell_checks', 'record_revision', 'cell_id')}
+                       'efficiency_samples_seconds', 'items', 'checks', 'score', 'cell_checks', 'record_revision', 'cell_id',
+                       # 分关最终评分：必做/选做拆分与封顶前总分（§7.2）
+                       'required_score', 'bonus_items', 'bonus_score', 'max_bonus',
+                       'total_before_cap', 'final', 'cap_applied')}
     if not teacher and run.kind in ('evaluate', 'baseline'):
         result = {}
     return dict(id=run.id, kind=run.kind, status=run.status, device=run.device,

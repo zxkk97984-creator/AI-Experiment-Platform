@@ -226,6 +226,40 @@ def submit_lab(db, record, user, payload, settings):
     if attempts >= cfg['max_submissions']:
         raise api_error(409, 'LAB_ATTEMPTS_EXHAUSTED', '已达到正式提交次数上限')
     current_snapshot = assessments.record_snapshot(db, record)
+    # ── 分关必做闸门与冻结快照（§7.1 / §7.3） ─────────────────────────────
+    from app.services import lab_progression_service as progression_service
+
+    progression_gate = progression_service.assert_submit_allowed(db, record)
+    if progression_gate.get("enabled"):
+        requested_optional = getattr(payload, "optional_stage_ids", None)
+        if requested_optional is not None:
+            unknown = set(requested_optional) - set(progression_gate["optional_stage_ids"])
+            if unknown:
+                raise api_error(422, "STAGE_CONFIGURATION_INVALID",
+                                f"提交的选做关不存在或不是选做内容：{sorted(unknown)}")
+        selected_optional = (list(requested_optional)
+                             if requested_optional is not None
+                             else progression_gate["passed_optional_stage_ids"])
+        stage_snapshot = progression_service.progression_snapshot(
+            db, record, optional_stage_ids=selected_optional)
+        status_by_stage = {item["id"]: item["status"] for item in stage_snapshot["stages"]}
+        selected_set = set(stage_snapshot["optional_stage_ids"])
+        bonus_results = {}
+        for criterion in stage_snapshot["bonus_criteria"]:
+            stage_id = criterion.get("stage_id")
+            if stage_id not in selected_set:
+                bonus_results[criterion["id"]] = {
+                    "status": "skipped", "message": "未勾选提交该选做关，不计加分"}
+            elif status_by_stage.get(stage_id) in ("passed", "teacher_confirmed"):
+                bonus_results[criterion["id"]] = {
+                    "passed": True, "message": "选做关卡已通过"}
+            else:
+                bonus_results[criterion["id"]] = {
+                    "status": "skipped", "message": "选做关未通过，不计加分"}
+        current_snapshot = {**current_snapshot,
+                            "progression": stage_snapshot,
+                            "optional_stage_ids": stage_snapshot["optional_stage_ids"],
+                            "bonus_results": bonus_results}
     snapshot, artifact = current_snapshot, None
     if cfg['task_type'] != 'notebook':
         artifact = require_artifact(db, payload.artifact_id, record, assessment, user)

@@ -50,10 +50,19 @@ export function defaultConfig(taskType = 'notebook') {
     evaluation_resources: { cpus: 1, memory_mb: 4096, timeout_seconds: 300, disk_mb: 2048 },
     reference_artifact_id: null, reference_cells: [], check_script: '', cell_checks: [],
     efficiency_full_seconds: 1, efficiency_zero_seconds: 60, confirmed: false,
+    // 分关学习配置；null 表示未启用，学生端走原整份 Notebook 流程。
+    progression: null,
   }
 }
 export function rubricErrors(config) {
   const errors = []
+  if (config.progression) {
+    // 后端 schema 约束：progression 只允许 Notebook 实验，且不能与旧单元格检查混用。
+    if (config.task_type !== 'notebook') errors.push('分关学习仅适用于 Notebook 代码实验，请切换实验类型或停用分关学习')
+    if ((config.cell_checks || []).length) errors.push('分关学习不能与旧单元格评分点同时使用，请先移除单元格检查')
+    if ((config.criteria || []).some((criterion) => criterion.source === 'cell')) errors.push('分关学习不能包含来源为“单元格”的评分项，请改用关卡程序检查')
+    if (!(config.progression.stages || []).length) errors.push('启用分关学习时至少需要创建一个必做关')
+  }
   if (!config.criteria?.length) errors.push('请至少设置一项评分标准')
   if (Math.abs(config.criteria.reduce((sum, c) => sum + Number(c.max_score), 0) - 100) > 0.000001) errors.push('评分项满分合计必须为 100 分')
   for (const c of config.criteria) {

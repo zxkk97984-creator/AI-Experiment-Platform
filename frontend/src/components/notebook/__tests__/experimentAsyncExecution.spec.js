@@ -208,4 +208,217 @@ describe('experiment store async cell execution', () => {
 
     expect(experimentsAPI.interrupt).toHaveBeenCalledWith(101)
   })
+
+  it('synchronizes record/progression revisions returned by a staged execution acceptance', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockResolvedValue({
+      data: {
+        execution_id: 61, status: 'queued', cell_id: 'c1', timeout_seconds: 120,
+        record_revision: 5, progression_revision: 9,
+      },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: {
+        status: 'succeeded', cell_id: 'c1', execution_count: 1, execution_time_ms: 10,
+        outputs: [{ msg_type: 'stream', content: { text: 'ok' } }],
+      },
+    })
+
+    const running = store.executeCell('c1', false)
+    await vi.advanceTimersByTimeAsync(0)
+    await running
+
+    expect(store.recordRevision).toBe(5)
+    expect(store.progressionRevision).toBe(9)
+    // 下一次保存必须使用 execute 响应同步后的新版本，而不是旧的 record_revision=1。
+    experimentsAPI.saveCells.mockResolvedValue({ data: { record_revision: 6, progression_revision: 10 } })
+    store.updateCellSource('c1', 'print(2)')
+    await expect(store.flushSave()).resolves.toBe(true)
+    expect(experimentsAPI.saveCells).toHaveBeenCalledWith(101, { c1: 'print(2)' }, 5)
+    expect(store.recordRevision).toBe(6)
+    expect(store.progressionRevision).toBe(10)
+  })
+
+  it('turns a RECORD_REVISION_CONFLICT from the execute endpoint into a unified refresh prompt', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockRejectedValue({
+      response: {
+        status: 409,
+        data: { detail: { code: 'RECORD_REVISION_CONFLICT', message: '作答已在其他页面更新，请刷新页面后重试' } },
+      },
+    })
+
+    await store.executeCell('c1', false)
+
+    expect(store.conflict).toBe(true)
+    expect(store.error).toEqual({ code: 'RECORD_REVISION_CONFLICT', message: '作答已在其他页面更新，请刷新页面后重试' })
+    expect(toast).toHaveBeenCalledWith('作答已在其他页面更新，请刷新页面后重试', 'error')
+    expect(toast).not.toHaveBeenCalledWith('Kernel 正忙，请等待', 'warning')
+  })
+
+  it('keeps polling a long execution until the server-reported timeout deadline', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockResolvedValue({
+      data: { execution_id: 41, status: 'queued', cell_id: 'c1', timeout_seconds: 3600 },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: { status: 'running', cell_id: 'c1', timeout_seconds: 3600 },
+    })
+
+    const running = store.executeCell('c1', false)
+    await vi.advanceTimersByTimeAsync(0)
+    const initialCalls = experimentsAPI.getExecution.mock.calls.length
+    // 原实现的 1920s 固定上限已移除：30 分钟后仍在轮询。
+    await vi.advanceTimersByTimeAsync(31 * 60 * 1000)
+    expect(store.executionPollingPaused).toBeNull()
+    expect(store.executingCellId).toBe('c1')
+    expect(experimentsAPI.getExecution.mock.calls.length).toBeGreaterThan(initialCalls)
+
+    // 服务端 timeout 3600s + 120s 宽限 → 3720s 截止；超过后暂停自动轮询。
+    await vi.advanceTimersByTimeAsync(1900 * 1000)
+    const result = await running
+    expect(result).toMatchObject({ status: 'paused', paused: true })
+    expect(store.executionPollingPaused).toMatchObject({ executionId: 41, cellId: 'c1', timeoutSeconds: 3600 })
+    expect(store.executingCellId).toBe('c1')
+    expect(store.activeExecutionId).toBe(41)
+    expect(store.executionNotices.c1.level).toBe('warning')
+    expect(store.executionNotices.c1.message).toContain('继续等待')
+    expect(store.executionNotices.c1.message).toContain('刷新')
+  })
+
+  it('uses the caller timeout hint when it is longer than the server cell timeout', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockResolvedValue({
+      data: { execution_id: 42, status: 'queued', cell_id: 'c1', timeout_seconds: 120 },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: { status: 'running', cell_id: 'c1', timeout_seconds: 120 },
+    })
+    const running = store.executeCell('c1', false, { timeoutSeconds: 7200 })
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(30 * 60 * 1000)
+    expect(store.executionPollingPaused).toBeNull()
+    expect(store.executingCellId).toBe('c1')
+    // 7200s + 120s 宽限后暂停（第 1800s 的提前量 + 6000s 已越过截止）。
+    await vi.advanceTimersByTimeAsync(6000 * 1000)
+    await running
+    expect(store.executionPollingPaused).not.toBeNull()
+    expect(store.executionPollingPaused.timeoutSeconds).toBe(7200)
+  })
+
+  it('backs off execution polling intervals from 1s to 3s to 5s', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockResolvedValue({
+      data: { execution_id: 43, status: 'queued', cell_id: 'c1', timeout_seconds: 3600 },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: { status: 'running', cell_id: 'c1', timeout_seconds: 3600 },
+    })
+
+    const running = store.executeCell('c1', false)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(experimentsAPI.getExecution).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(experimentsAPI.getExecution).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(experimentsAPI.getExecution).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(2999)
+    expect(experimentsAPI.getExecution).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(experimentsAPI.getExecution).toHaveBeenCalledTimes(3)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(experimentsAPI.getExecution).toHaveBeenCalledTimes(4)
+    // 推进到服务端 timeout 3600s + 120s 宽限之后，轮询暂停且 promise 落定。
+    await vi.advanceTimersByTimeAsync(3800 * 1000)
+    await running
+    expect(store.executionPollingPaused).not.toBeNull()
+  })
+
+  it('lets the student continue polling manually after the deadline pause', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockResolvedValue({
+      data: { execution_id: 45, status: 'queued', cell_id: 'c1', timeout_seconds: 60 },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: { status: 'running', cell_id: 'c1', timeout_seconds: 60 },
+    })
+
+    const running = store.executeCell('c1', false)
+    await vi.advanceTimersByTimeAsync(0)
+    // timeout 60s + 120s 宽限 = 180s 截止，但客户端默认最低 120s。
+    await vi.advanceTimersByTimeAsync(190 * 1000)
+    const paused = await running
+    expect(paused.status).toBe('paused')
+    expect(store.executionPollingPaused).not.toBeNull()
+    expect(store.cells[0].isRunning).toBe(true)
+
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: {
+        status: 'succeeded', cell_id: 'c1', execution_count: 2, execution_time_ms: 4050,
+        outputs: [{ msg_type: 'stream', content: { text: 'long task done' } }],
+      },
+    })
+    expect(store.resumeExecutionPolling()).toBe(true)
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(store.executionPollingPaused).toBeNull()
+    expect(store.executingCellId).toBeNull()
+    expect(store.cells[0].isRunning).toBe(false)
+    expect(store.cells[0].outputs.outputs[0].content.text).toBe('long task done')
+  })
+
+  it('resumes polling to observe the terminal state when a paused execution is cancelled', async () => {
+    const store = await openStore()
+    experimentsAPI.executeCell.mockResolvedValue({
+      data: { execution_id: 47, status: 'queued', cell_id: 'c1', timeout_seconds: 60 },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: { status: 'running', cell_id: 'c1', timeout_seconds: 60 },
+    })
+    const running = store.executeCell('c1', false)
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(190 * 1000)
+    await running
+    expect(store.executionPollingPaused).not.toBeNull()
+
+    experimentsAPI.cancelExecution.mockResolvedValue({ data: { id: 47, status: 'cancelled' } })
+    experimentsAPI.getExecution.mockResolvedValue({ data: { status: 'cancelled', cell_id: 'c1', timeout_seconds: 60 } })
+    await store.cancelExecution()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(experimentsAPI.cancelExecution).toHaveBeenCalledWith(101, 47)
+    expect(store.executionPollingPaused).toBeNull()
+    expect(store.executionNotices.c1.message).toBe('已中断本次执行')
+    expect(store.executingCellId).toBeNull()
+  })
+
+  it('resumes a long execution after a page refresh without a fixed polling cap', async () => {
+    const store = await openStore()
+    experimentsAPI.getActiveExecution.mockResolvedValue({
+      data: { execution: { id: 51, cell_id: 'c1', status: 'running', timeout_seconds: 7200 } },
+    })
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: { status: 'running', cell_id: 'c1', timeout_seconds: 7200 },
+    })
+
+    const resumed = store.resumeActiveExecution()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(31 * 60 * 1000)
+    expect(store.executionPollingPaused).toBeNull()
+    expect(store.executingCellId).toBe('c1')
+
+    experimentsAPI.getExecution.mockResolvedValue({
+      data: {
+        status: 'succeeded', cell_id: 'c1', execution_count: 4, execution_time_ms: 3000000,
+        outputs: [{ msg_type: 'stream', content: { text: 'resumed long task' } }],
+      },
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    await resumed
+    expect(store.executionPollingPaused).toBeNull()
+    expect(store.cells[0].outputs.outputs[0].content.text).toBe('resumed long task')
+    expect(store.executingCellId).toBeNull()
+  })
 })

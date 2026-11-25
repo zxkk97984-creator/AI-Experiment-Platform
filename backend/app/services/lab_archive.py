@@ -25,6 +25,19 @@ def safe_relative_path(value: str) -> str:
     return path.as_posix()
 
 
+def safe_original_filename(value: str) -> str:
+    """Keep an uploaded file's basename while rejecting traversal remnants.
+
+    Single-file teaching-data uploads preserve the teacher-visible name; the
+    client supplied path (for example ``../../etc/passwd``) is never trusted as
+    a destination.  The returned value is a safe relative path of one segment.
+    """
+    name = Path(str(value or "").replace("\\", "/")).name.strip()
+    if not name or name in {".", ".."}:
+        raise LabDataError("文件名无效")
+    return safe_relative_path(name)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:

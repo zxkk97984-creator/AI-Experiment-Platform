@@ -8,13 +8,38 @@ import { defaultConfig, rubricErrors } from '../labHelpers.js'
 let wrapper
 let saveTemplate
 const button = text => wrapper.findAll('button').find(b => b.text() === text)
-async function setup({ confirmed = true, validated = false } = {}) {
-  const config = { ...defaultConfig(), requirements: '用函数实现归一化并解释结果', confirmed }
+const stageCells = [
+  { id: 'c1', type: 'markdown', source: '# 数据读取', order: 0, student_editable: false },
+  { id: 'c2', type: 'code', source: 'df = pd.read_csv(0)', order: 1, student_editable: true },
+  { id: 'c3', type: 'code', source: 'n_rows = len(df)', order: 2, student_editable: true },
+]
+function progressionFixture(overrides = {}) {
+  const stage = { id: 'stage-1', title: '数据读取与探索', cell_ids: ['c1', 'c2', 'c3'], required: true, check_ids: ['check-1'], report_cell_ids: [], timeout_seconds: null }
+  return {
+    schema_version: 1,
+    mode: 'linear',
+    stages: [stage],
+    checks: [{
+      id: 'check-1', stage_id: 'stage-1', cell_id: 'c3', kind: 'numeric_range', required: true,
+      variable: 'n_rows', minimum: 150, maximum: 150, message_pass: '行数正确', message_fail: '请读取完整 Iris 数据',
+      student_hint: '', tolerance: 0.000001, shape: [], expected_output: '', stdout_mode: 'exact',
+      table_columns: [], minimum_rows: null, maximum_rows: null, expected_dtypes: {}, array_kind: 'values',
+      expected_length: null, expected_unique: null, plot_kind: 'image', expected_annotations: [], script: '',
+    }],
+    feedback: { enabled: false, criteria: [] },
+    bonus_criteria: [],
+    runtime: { timeout_seconds: 7200, idle_reclaim_seconds: 900, device: 'cpu', environment_version_id: null },
+    reference: { status: 'pending', cell_map: [], candidates: [] },
+    ...overrides,
+  }
+}
+async function setup({ confirmed = true, validated = false, config: configOverrides = {}, cells = [] } = {}) {
+  const config = { ...defaultConfig(), requirements: '用函数实现归一化并解释结果', confirmed, ...configOverrides }
   const assessment = { id: 4, version: 1, config, status: 'draft', validated }
   labsAPI.getAssessment.mockResolvedValue({ data: { draft: assessment, published: null } })
   labsAPI.saveAssessment.mockImplementation(async (_kind, _id, next) => ({ data: { ...assessment, config: next } }))
   saveTemplate = vi.fn().mockResolvedValue(true)
-  wrapper = mount(LabAssessmentPanel, { props: { kind: 'module', entryId: 3, saveTemplate }, global: { stubs: { EnvironmentProfilePicker: true } } })
+  wrapper = mount(LabAssessmentPanel, { props: { kind: 'module', entryId: 3, saveTemplate, cells }, global: { stubs: { EnvironmentProfilePicker: true } } })
   await flushPromises()
 }
 describe('实验备课发布门禁', () => {
@@ -67,6 +92,50 @@ describe('实验备课发布门禁', () => {
     config.criteria[0].levels[0].points = 1
     expect(rubricErrors(config)).toContain('实现与训练方法的等级须包含零分与满分')
   })
+  it('renders the staged-learning and notebook-data entries for notebook experiments', async () => {
+    await setup()
+    expect(wrapper.text()).toContain('5. 分关学习与逐关检查')
+    expect(wrapper.text()).toContain('Notebook 教学数据')
+    expect(wrapper.text()).toContain('启用分关学习')
+  })
+
+  it('saves an invalid stage mapping as a draft but blocks reference runs and publication', async () => {
+    const broken = progressionFixture({ stages: [{ ...progressionFixture().stages[0], cell_ids: ['c1', 'gone-cell'] }] })
+    await setup({ validated: true, config: { progression: broken }, cells: stageCells })
+    await flushPromises()
+    expect(wrapper.text()).toContain('映射失效')
+    expect(wrapper.text()).toContain('分关配置有')
+    expect(button('发布实验评测').element.disabled).toBe(true)
+    expect(button('保存并参考试跑').element.disabled).toBe(true)
+    // 失效映射仍允许保存草稿
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(labsAPI.saveAssessment).toHaveBeenCalled()
+  })
+
+  it('saves the progression contract through the existing assessment PUT', async () => {
+    const progression = progressionFixture()
+    await setup({ config: { progression }, cells: stageCells })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(labsAPI.saveAssessment).toHaveBeenCalledWith('module', 3, expect.objectContaining({
+      progression: expect.objectContaining({
+        schema_version: 1,
+        mode: 'linear',
+        stages: [expect.objectContaining({ id: 'stage-1', cell_ids: ['c1', 'c2', 'c3'], required: true })],
+        checks: [expect.objectContaining({ id: 'check-1', kind: 'numeric_range', cell_id: 'c3' })],
+      }),
+    }))
+  })
+
+  it('publishes only when the staged configuration has no blocking issues', async () => {
+    const progression = progressionFixture()
+    await setup({ validated: true, config: { progression }, cells: stageCells })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('分关配置有')
+    expect(button('发布实验评测').element.disabled).toBe(false)
+  })
+
   it('uses class assessment routes and keeps shared content controls unavailable', async () => {
     const config = { ...defaultConfig(), confirmed: true }
     labsAPI.getAssessment.mockResolvedValue({ data: { draft: { id: 5, version: 1, config, status: 'draft', validated: false }, published: null } })

@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
+from app.schemas.lab_progression import LabProgression
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -94,6 +96,9 @@ class LabAssessmentConfig(StrictModel):
     reference_cells: list[dict] = Field(default_factory=list, max_length=200)
     check_script: str = Field(default="", max_length=20000)
     cell_checks: list[LabCellCheck] = Field(default_factory=list, max_length=30)
+    # 分关学习配置（规格 §6.1）。缺失或 None 时走原有评测路径；
+    # 存在时启用分关：过程检查、自动解锁与独立最终评分都读它。
+    progression: LabProgression | None = None
     efficiency_full_seconds: float = Field(default=1, gt=0, allow_inf_nan=False)
     efficiency_zero_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     benchmark_node_id: str = Field(default='', pattern=r'^(?:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})?$')
@@ -127,6 +132,17 @@ class LabAssessmentConfig(StrictModel):
                 raise ValueError("指标与实验类型不匹配")
         if self.require_platform_training:
             self.allow_external = False
+        # ── 分关学习（规格 §6.1） ──────────────────────────────
+        # 1) 关卡映射依赖 Studio 的稳定 cell_id，只有 Notebook 实验有。
+        # 2) 旧的单元格检查会重跑前置代码，与「使用本次执行证据」的分关检查
+        #    互相冲突，因此禁止同一份配置同时启用两者。
+        if self.progression is not None:
+            if self.task_type != "notebook":
+                raise ValueError("分关学习配置仅支持 Notebook 实验")
+            if self.cell_checks:
+                raise ValueError("分关学习配置不可与旧 cell_checks 混用，请在 progression.checks 中定义检查")
+            if any(criterion.source == "cell" for criterion in self.criteria):
+                raise ValueError("分关学习配置不可使用 source='cell' 的评分项，请改用 progression.checks")
         return self
 
 

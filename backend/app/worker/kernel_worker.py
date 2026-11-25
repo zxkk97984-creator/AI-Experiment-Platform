@@ -132,6 +132,17 @@ def _finalize(db, execution_id, token, result, status, error_code):
     result = dict(result, outputs=outputs)
 
     execution_count = next_visible_execution_count(record, version)
+    # 分关结构化证据与执行终态同一事务落库：evidence 绑定单元格、内核代次、
+    # 成功/异常/超时/取消状态与声明的观察值；digest 供旧结果晚到时比对。
+    # 非分关执行不写证据（保持沿用旧路径的 NULL/空语义）。
+    observations = (execution.context or {}).get("observations") or []
+    staged = getattr(execution, "stage_id", None) is not None
+    evidence = evidence_digest = None
+    if staged or observations:
+        from app.services.kernel_queue import build_evidence
+
+        evidence, evidence_digest = build_evidence(
+            result, cell_id=execution.cell_id, status=status)
     changed = finish_execution(
         db, execution_id, token, status,
         outputs=result.get("outputs"),
@@ -140,6 +151,8 @@ def _finalize(db, execution_id, token, result, status, error_code):
         error_code=error_code,
         error_message=result.get("message"),
         state_lost=bool(result.get("state_lost")),
+        evidence=evidence,
+        evidence_digest=evidence_digest,
     )
     if not changed:
         db.rollback()
@@ -178,6 +191,8 @@ def process_execution(session_factory, execution_id, token, settings):
             record_id = execution.record_id
             code = execution.code
             timeout_seconds = execution.timeout_seconds
+            cell_id = execution.cell_id
+            observations = (execution.context or {}).get("observations")
 
         with KernelLeaseGuard(session_factory, execution_id, token,
                               on_cancel=lambda: _interrupt_kernel(manager, record_id)) as guard:
@@ -188,7 +203,9 @@ def process_execution(session_factory, execution_id, token, settings):
             guard.assert_owned()
             result = execute_kernel_code(manager, record_id, code,
                                          timeout_seconds=timeout_seconds,
-                                         interrupt_event=guard.cancel_event)
+                                         interrupt_event=guard.cancel_event,
+                                         observations=observations,
+                                         cell_id=cell_id)
             outcome = result.get("outcome")
             if outcome == "succeeded":
                 status, error_code = "succeeded", None
@@ -198,7 +215,10 @@ def process_execution(session_factory, execution_id, token, settings):
                 status, error_code = "cancelled", "CANCELLED"
             else:
                 status = "failed"
-                error_code = "KERNEL_UNRESPONSIVE" if result.get("state_lost") else "KERNEL_ERROR"
+                if result.get("state_lost"):
+                    error_code = "KERNEL_UNRESPONSIVE"
+                else:
+                    error_code = result.get("error_code") or "KERNEL_ERROR"
             with session_factory() as db:
                 _finalize(db, execution_id, token, result, status, error_code)
     except LeaseLost:

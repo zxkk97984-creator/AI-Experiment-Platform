@@ -1,0 +1,238 @@
+{
+  "schema_version": 1,
+  "purpose": "docs/notebook-staged-learning-spec.md §8 验收输入夹具（只读副本）",
+  "source_directory": "/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/msg/file/2026-10/",
+  "spec_source_directory": "/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/temp/RWTemp/2026-10/53e3316cef4afd5b9757d33339fa753f",
+  "copied_at": "2026-11-02",
+  "baseline_commit": "95aa3c5",
+  "read_only": true,
+  "files": [
+    {
+      "name": "实验二 数据降维与Kmeans聚类实践.ipynb",
+      "bytes": 708451,
+      "sha256": "840c96bab2ebe30264f04bc2c03a4f9420ae7b9303606fb8c635b40072473e29"
+    },
+    {
+      "name": "实验二 数据降维与Kmeans聚类实践 - 代码参考.ipynb",
+      "bytes": 824835,
+      "sha256": "750a27f88032ce00084efb9dbc0156126a383d76c55eeb92ff1f33ee83b6eaa1"
+    },
+    {
+      "name": "iris.csv",
+      "bytes": 2767,
+      "sha256": "753b2c2aedcef161282d5175430b5841e91a01539622e799c562aa4d8febad02"
+    }
+  ],
+  "iris": {
+    "file": "iris.csv",
+    "columns": [
+      "sepal_length",
+      "sepal_width",
+      "petal_length",
+      "petal_width",
+      "species"
+    ],
+    "data_rows": 150,
+    "species_values": [
+      "0",
+      "1",
+      "2"
+    ]
+  },
+  "notebooks": {
+    "student": {
+      "file": "实验二 数据降维与Kmeans聚类实践.ipynb",
+      "nbformat": "4.5",
+      "cell_count": 24,
+      "cell_ids": [
+        "068822c8",
+        "34cc55c3",
+        "ebc04e18",
+        "0b995025",
+        "46be8d2d",
+        "622424a5",
+        "d1776809",
+        "39d3dd4e",
+        "391df67e",
+        "e3943fdb",
+        "c069e1fd",
+        "4935c7f4",
+        "eff895fe",
+        "0b4c7aae",
+        "578dbbaf",
+        "8ad522a3",
+        "b0c80e97",
+        "fc578f12",
+        "a426af5f",
+        "dddcad32",
+        "1f40dadc",
+        "9bca6f23",
+        "ecfd3989",
+        "1162be0e"
+      ],
+      "code_cell_ids": [
+        "46be8d2d",
+        "d1776809",
+        "391df67e",
+        "c069e1fd",
+        "eff895fe",
+        "578dbbaf",
+        "fc578f12",
+        "dddcad32",
+        "9bca6f23",
+        "1162be0e"
+      ],
+      "fillable_answer_cell_ids": [
+        "c069e1fd"
+      ],
+      "code_uses_legacy_relative_data_path": true,
+      "role": "学生版：填空占位符与 答： 作答格"
+    },
+    "reference": {
+      "file": "实验二 数据降维与Kmeans聚类实践 - 代码参考.ipynb",
+      "nbformat": "4.5",
+      "cell_count": 28,
+      "cell_ids": [
+        "068822c8",
+        "34cc55c3",
+        "ebc04e18",
+        "0b995025",
+        "46be8d2d",
+        "622424a5",
+        "d1776809",
+        "39d3dd4e",
+        "391df67e",
+        "e3943fdb",
+        "c069e1fd",
+        "4935c7f4",
+        "eff895fe",
+        "0b4c7aae",
+        "578dbbaf",
+        "8ad522a3",
+        "b0c80e97",
+        "fc578f12",
+        "a426af5f",
+        "dddcad32",
+        "1f40dadc",
+        "9bca6f23",
+        "ecfd3989",
+        "88f87058",
+        "efa5bf8c",
+        "c8f03f1c",
+        "857df95f",
+        "39233ca6"
+      ],
+      "code_cell_ids": [
+        "46be8d2d",
+        "d1776809",
+        "391df67e",
+        "c069e1fd",
+        "eff895fe",
+        "578dbbaf",
+        "fc578f12",
+        "dddcad32",
+        "9bca6f23",
+        "efa5bf8c",
+        "857df95f",
+        "39233ca6"
+      ],
+      "fillable_answer_cell_ids": [
+        "c069e1fd"
+      ],
+      "code_uses_legacy_relative_data_path": true,
+      "role": "参考解答版：参考代码、分析回答与拓展任务实现"
+    },
+    "shared_cell_ids": [
+      "068822c8",
+      "0b4c7aae",
+      "0b995025",
+      "1f40dadc",
+      "34cc55c3",
+      "391df67e",
+      "39d3dd4e",
+      "46be8d2d",
+      "4935c7f4",
+      "578dbbaf",
+      "622424a5",
+      "8ad522a3",
+      "9bca6f23",
+      "a426af5f",
+      "b0c80e97",
+      "c069e1fd",
+      "d1776809",
+      "dddcad32",
+      "e3943fdb",
+      "ebc04e18",
+      "ecfd3989",
+      "eff895fe",
+      "fc578f12"
+    ],
+    "structure_differences": {
+      "answer_cell_converted_to_filled": "c069e1fd",
+      "extension_task_split_in_reference": [
+        "88f87058",
+        "efa5bf8c",
+        "c8f03f1c",
+        "857df95f",
+        "39233ca6"
+      ]
+    }
+  },
+  "stage_mapping": [
+    {
+      "id": "stage-1",
+      "title": "数据读取与探索",
+      "required": true,
+      "student_cell_ids": [
+        "46be8d2d",
+        "d1776809",
+        "391df67e",
+        "c069e1fd"
+      ],
+      "trigger_cell_id": "391df67e"
+    },
+    {
+      "id": "stage-2",
+      "title": "PCA 降维",
+      "required": true,
+      "student_cell_ids": [
+        "eff895fe",
+        "578dbbaf"
+      ],
+      "trigger_cell_id": "578dbbaf"
+    },
+    {
+      "id": "stage-3",
+      "title": "降维后聚类",
+      "required": true,
+      "student_cell_ids": [
+        "fc578f12",
+        "dddcad32"
+      ],
+      "trigger_cell_id": "dddcad32"
+    },
+    {
+      "id": "stage-4",
+      "title": "原始特征聚类",
+      "required": true,
+      "student_cell_ids": [
+        "9bca6f23"
+      ],
+      "trigger_cell_id": "9bca6f23"
+    },
+    {
+      "id": "stage-5",
+      "title": "K 值选择",
+      "required": false,
+      "student_cell_ids": [
+        "1162be0e"
+      ],
+      "trigger_cell_id": "1162be0e"
+    }
+  ],
+  "notes": [
+    "不得修改原始材料；需要教师确认的修改在测试运行时对副本再复制后操作。",
+    "stage_mapping 为规格 §8.2 的建议划分，供用例引用；业务判定必须走真实 API/DB。",
+    "预期数值由固定数据、发布环境与教师确认的参考试跑生成，本清单不预置结论。"
+  ]
+}

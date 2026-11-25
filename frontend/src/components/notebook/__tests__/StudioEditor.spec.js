@@ -83,10 +83,10 @@ const CellStubs = {
 
 const mountedWrappers = []
 
-async function mountEditor(props = {}) {
+async function mountEditor(props = {}, extraStubs = {}) {
   const wrapper = mount(StudioEditor, {
     props: { templateId: '5', ...props },
-    global: { stubs: CellStubs },
+    global: { stubs: { ...CellStubs, ...extraStubs } },
   })
   await flushPromises()
   mountedWrappers.push(wrapper)
@@ -102,6 +102,8 @@ describe('StudioEditor', () => {
     storeState.conflict = false
     storeState.name = '测试模板'
     storeState.environmentVersionId = null
+    storeState.lessonId = null
+    storeState.moduleId = null
     storeState.open.mockResolvedValue()
     environmentsState.listAvailable.mockResolvedValue({ data: [] })
   })
@@ -299,6 +301,38 @@ describe('StudioEditor', () => {
       await secondCell.findAll('button').find((button) => button.text() === '+讲解').trigger('click')
 
       expect(storeState.addCell).toHaveBeenCalledWith('markdown', 'c2')
+    })
+  })
+
+  describe('分关入口', () => {
+    const LabPanelStub = {
+      name: 'LabAssessmentPanel',
+      props: ['focusProgression', 'focusPublishing', 'kind', 'entryId'],
+      emits: ['apply-cell-source', 'issues', 'configured', 'dirty'],
+      template: '<div class="lab-panel-stub" />',
+    }
+
+    it('opens the assessment panel and focuses staged settings from the toolbar', async () => {
+      storeState.moduleId = 12
+      const wrapper = await mountEditor({}, { LabAssessmentPanel: LabPanelStub })
+      await wrapper.findAll('button').find((button) => button.text() === '分关').trigger('click')
+      await flushPromises()
+      const panel = wrapper.getComponent(LabPanelStub)
+      expect(panel.props('focusProgression')).toBe(1)
+      expect(wrapper.get('button[aria-expanded]').attributes('aria-expanded')).toBe('true')
+    })
+
+    it('applies a teacher-confirmed notebook data path fix to the target cell', async () => {
+      storeState.moduleId = 12
+      const wrapper = await mountEditor({}, { LabAssessmentPanel: LabPanelStub })
+      await wrapper.findAll('button').find((button) => button.text() === '分关').trigger('click')
+      await flushPromises()
+      wrapper.getComponent(LabPanelStub).vm.$emit('apply-cell-source', {
+        cell_id: 'c2', source: 'df = pd.read_csv("/course/iris.csv")', message: '建议把 ./iris.csv 改为 /course/iris.csv',
+      })
+      await flushPromises()
+      expect(storeState.updateCellSource).toHaveBeenCalledWith('c2', 'df = pd.read_csv("/course/iris.csv")')
+      expect(appState.showToast).toHaveBeenCalledWith(expect.stringContaining('/course/iris.csv'), 'success')
     })
   })
 

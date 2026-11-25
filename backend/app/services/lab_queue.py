@@ -95,6 +95,22 @@ def claim_run(db, settings, scan: ClaimScanState | None = None):
         return None
 
 
+def _stage_check_ready(db, run) -> bool:
+    """分关检查任务的准入：触发执行必须先进入终态（证据与终态同事务落库）。
+
+    ``execute_cell`` 在受理执行的同时挂一条 queued 的 stage_check 任务，
+    因此 claim 侧必须等触发执行结束；Docker/Kernel worker 与 lab worker 分开
+    部署时也不会抢跑到证据写入之前。
+    """
+    from app.models.kernel_exec import TERMINAL_EXECUTION_STATUSES, KernelExecution
+
+    execution_id = int((run.snapshot or {}).get("execution_id") or 0)
+    if not execution_id:
+        return True
+    execution = db.get(KernelExecution, execution_id)
+    return execution is not None and execution.status in TERMINAL_EXECUTION_STATUSES
+
+
 def _claim_run(db, settings, scan):
     """Claim oldest admissible work and commit its resource reservation atomically."""
     if not settings.lab_enabled:
@@ -130,6 +146,9 @@ def _claim_run(db, settings, scan):
         scan.after = (run.created_at, run.id)
         if scan.after >= scan.high_water:
             scan.reset()
+        if run.kind == "stage_check" and not _stage_check_ready(db, run):
+            # 触发执行仍在排队/运行：下一轮再认领，不消耗尝试次数也不占用资源。
+            continue
         if not matches_worker(run.kind, run.snapshot, settings):
             if settings.lab_worker_mode == 'general' and is_benchmark(run.kind, run.snapshot) and not run.snapshot.get('benchmark_node_id'):
                 run.status, run.error_code = 'needs_review', 'LAB_BENCHMARK_NODE_REQUIRED'

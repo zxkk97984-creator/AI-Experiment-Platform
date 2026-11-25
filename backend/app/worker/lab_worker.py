@@ -17,7 +17,10 @@ from app.config import get_settings
 from app.database import SessionLocal
 from app.models.lab import LabRun, LabRegradeBatch
 from app.services.lab_queue import ClaimScanState, LeaseGuard, LeaseLost, RunCancelled, claim_run, finish_run, recover_runs
+from app.services.lab_recovery_service import scan_recoveries
 from app.services.lab_runtime import stop_run_containers
+from app.services.lab_stage_check_service import (StageCheckScanState, scan_runtime_state,
+                                                  scan_stage_checks)
 
 logger = logging.getLogger("dai.lab_worker")
 
@@ -59,6 +62,9 @@ def main():
     subscription = None
     futures = set()
     scan = ClaimScanState()
+    # 分关自动检查的数据库可恢复游标：Kernel worker 只负责写证据与终态，
+    # lab worker 每轮扫描「已成功的关卡执行」补建检查任务，不依赖内联回调。
+    stage_scan = StageCheckScanState()
     pool = ThreadPoolExecutor(max_workers=settings.lab_training_concurrency + 1,
         thread_name_prefix="lab-job")
     try:
@@ -67,6 +73,15 @@ def main():
             try:
                 with SessionLocal() as db:
                     recover_runs(db, settings)
+                # 恢复批次推进：逐格重跑前置代码并核对终态。
+                with SessionLocal() as db:
+                    scan_recoveries(db, settings)
+                # 自动检查兜底扫描：成功执行 → stage_check 任务（数据库去重）。
+                with SessionLocal() as db:
+                    scan_stage_checks(db, settings, stage_scan)
+                # 内核丢失 → 运行环境标记需要恢复，学生走「一键恢复前置状态」。
+                with SessionLocal() as db:
+                    scan_runtime_state(db, settings)
                 with SessionLocal() as db:
                     batches = list(db.scalars(select(LabRegradeBatch.id).where(LabRegradeBatch.status == "running").order_by(LabRegradeBatch.id).limit(20)))
                 for batch_id in batches:

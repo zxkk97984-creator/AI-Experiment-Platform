@@ -192,8 +192,13 @@ def test_in_flight_execution_is_not_reclaimed_but_finished_one_is(
             claimed = claim_execution(db, test_settings)
             assert claimed is not None and claimed[0] == execution.id
 
-        # 早已超过空闲阈值，但在途执行必须让它活着
+        # 早已超过空闲阈值，但在途执行必须让它活着。
+        # cleanup_idle 取 max(内存活动时间, 共享 Redis 活动时间)，
+        # 因此两处都要显式归零（与 test_idle_cleanup_uses_* 一致）。
         session.last_active_at = 0
+        import redis
+        redis.from_url(test_settings.redis_url).setex(
+            manager._activity_key(record_id), 7500, "0")
         with db_session_factory() as db:
             manager.cleanup_idle(1, db=db)
         assert _container_id(container), "在途执行的容器不得被当作空闲回收"

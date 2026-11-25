@@ -1165,6 +1165,8 @@ class ExperimentCellExecuteRequest(BaseModel):
     code: str
     # 重复点击幂等：同一 (record_id, client_request_id) 只创建一个执行任务
     client_request_id: str | None = Field(default=None, max_length=64)
+    # 分关实验的乐观并发提示（不匹配时服务端以关卡权限/操作锁为准，见 §6.5）
+    expected_record_revision: int | None = Field(default=None, ge=1)
 
     @field_validator("code")
     @classmethod
@@ -1187,6 +1189,9 @@ class ExperimentCellExecutionAccepted(BaseModel):
     status: str = "queued"
     timeout_seconds: int
     queue_position: int = 1
+    # 分关实验：执行前可能隐式保存了编辑器内容，调用方可用新版本继续保存/提交。
+    record_revision: int | None = None
+    progression_revision: int | None = None
 
 
 class ExperimentCellExecutionRead(BaseModel):
@@ -1310,6 +1315,8 @@ class ExperimentSubmitRequest(BaseModel):
     client_request_id: UUID  # UUID v4，Pydantic 自动校验格式
     artifact_id: int | None = Field(default=None, gt=0)
     expected_record_revision: int | None = Field(default=None, ge=1)
+    # 分关实验：正式提交勾选的选做关（None = 默认当前有效通过的选做关；§7.3）
+    optional_stage_ids: list[str] | None = Field(default=None, max_length=30)
 
 
 class ExperimentReviewUpdate(BaseModel):
@@ -1323,6 +1330,8 @@ class ExperimentRecordDetailResponse(BaseModel):
     """GET /records/{id} 完整响应（学生不含 source_hidden cells）"""
     id: int
     lab_enabled: bool = False
+    # 前端据此决定是否拉取 GET /labs/records/{id}/progression（分关学习开关）
+    progression_enabled: bool = False
     lesson_id: int | None = None
     module_id: int | None = None
     student_id: int

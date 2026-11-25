@@ -1,4 +1,5 @@
 """统一实验 API — 模块管理 + 记录管理 + Cell 操作 + 提交（v5 统一模型）"""
+import logging
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -17,7 +18,7 @@ from app.models import (
     ExperimentRecord,
     ExperimentSubmission,
     Lesson,
-    LabRecord, LabSubmission, LabRun,
+    LabAssessment, LabRecord, LabSubmission, LabRun,
     NotebookTemplate,
     NotebookTemplateVersion,
     TeachingClass,
@@ -57,6 +58,7 @@ from app.models.teaching import CourseOffering, OfferingExperiment
 from app.services import offering_service as offering_scope
 
 router = APIRouter(prefix="/experiments", tags=["experiments"])
+logger = logging.getLogger("dai.experiments")
 
 # ── 工具函数 ──────────────────────────────────────────────────
 
@@ -609,9 +611,12 @@ def get_record_detail(
             ImportPolicy.from_mode(version.import_policy_mode, list(version.allowed_imports or [])),
         )
 
+    binding = db.get(LabRecord, record.id)
+    assessment = db.get(LabAssessment, binding.assessment_id) if binding else None
+    progression_enabled = bool(assessment and (assessment.config or {}).get("progression"))
     return ExperimentRecordDetailResponse(
         id=record.id, offering_id=record.offering_id, lesson_id=record.lesson_id, module_id=record.module_id,
-        lab_enabled=db.get(LabRecord, record.id) is not None,
+        lab_enabled=binding is not None, progression_enabled=progression_enabled,
         student_id=record.student_id, status=record.status,
         template_version_id=record.template_version_id,
         record_revision=record.record_revision,
@@ -653,13 +658,34 @@ def save_cells(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """保存学生作答（分关实验：整份只读锁 + 内容摘要失效 + 进度版本递增）。
+
+    未启用分关时保持原有行为；启用后（规格 §3.4 / §6.5）：
+
+    - 执行、检查或恢复期间整份作答只读 → 409 ``NOTEBOOK_OPERATION_ACTIVE``；
+    - 锁定关卡中的单元格不可修改 → 403 ``STAGE_LOCKED``；
+    - 只有内容真实变化的代码会按其摘要精确失效本关及下游通过结果，
+      相同内容保存保留有效结果；失效时同事务递增 ``progression_revision``。
+    """
     record = db.get(ExperimentRecord, record_id)
     if not record:
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
     _require_record_accessible(record, current_user, db)
 
-    if payload.record_revision != record.record_revision:
-        raise api_error(409, "REVISION_CONFLICT", "记录已被他人修改，请刷新后重试")
+    from app.services import lab_progression_service as progression
+
+    ctx = progression.load_context(db, record)
+    if ctx is None:
+        if payload.record_revision != record.record_revision:
+            raise api_error(409, "REVISION_CONFLICT", "记录已被他人修改，请刷新后重试")
+    else:
+        operation = progression.active_operation(db, record.id)
+        if operation is not None:
+            raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
+                            "有执行、检查或恢复任务正在进行，请稍候")
+        if payload.record_revision != record.record_revision:
+            raise api_error(409, "RECORD_REVISION_CONFLICT",
+                            "作答已在其他页面更新，请刷新页面后重试")
 
     version = db.get(NotebookTemplateVersion, record.template_version_id)
     if version:
@@ -673,17 +699,60 @@ def save_cells(
             if cell_id not in editable_ids:
                 raise api_error(403, "CELL_NOT_EDITABLE", f"Cell {cell_id} 不允许修改")
 
-    merged = dict(record.cells_sources)
+    current_sources = dict(record.cells_sources or {})
+    changed_cells = {
+        cell_id: source for cell_id, source in payload.cells.items()
+        if current_sources.get(cell_id) != source
+    }
+    if ctx is not None and changed_cells:
+        states = progression.computed_states(db, record, ctx)
+        for cell_id in changed_cells:
+            stage_id = ctx.stage_for_cell.get(cell_id)
+            if stage_id is None:
+                cell_def = next((cell for cell in (version.cells if version else [])
+                                 if cell["id"] == cell_id), None)
+                if cell_def is not None and cell_def.get("type") == "code":
+                    raise api_error(422, "STAGE_CONFIGURATION_INVALID",
+                                    "该单元格未归属任何关卡，请教师修复关卡映射")
+                continue
+            if states[stage_id].status == "locked":
+                raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
+
+    merged = dict(current_sources)
     merged.update(payload.cells)
+    bump = 0
+    invalidated: list[str] = []
+    if ctx is not None and changed_cells:
+        info = progression.invalidate_for_sources(
+            db, record, ctx, merged, set(changed_cells))
+        bump = 1 if info["needs_revision_bump"] else 0
+        invalidated = info["invalidated"]
+
+    values: dict = {"cells_sources": merged,
+                    "record_revision": payload.record_revision + 1}
+    if bump:
+        # 进度版本位于 LabRecord（与作答版本分离），同一事务内递增。
+        db.execute(update(LabRecord).where(LabRecord.record_id == record_id)
+                   .values(progression_revision=LabRecord.progression_revision + bump))
     changed = db.execute(update(ExperimentRecord).where(
         ExperimentRecord.id == record_id,
         ExperimentRecord.record_revision == payload.record_revision,
-    ).values(cells_sources=merged, record_revision=payload.record_revision + 1)).rowcount
+    ).values(**values)).rowcount
     if changed != 1:
         db.rollback()
-        raise api_error(409, "REVISION_CONFLICT", "记录已被其他操作修改，请刷新后重试")
+        code = "RECORD_REVISION_CONFLICT" if ctx is not None else "REVISION_CONFLICT"
+        raise api_error(409, code, "记录已被其他操作修改，请刷新后重试")
+    progression_revision = None
+    if ctx is not None:
+        progression_revision = db.scalar(select(LabRecord.progression_revision).where(
+            LabRecord.record_id == record_id))
     db.commit()
-    return {"record_id": record_id, "record_revision": payload.record_revision + 1}
+    response = {"record_id": record_id,
+                "record_revision": payload.record_revision + 1}
+    if ctx is not None:
+        response["progression_revision"] = int(progression_revision or 0)
+        response["invalidated_stage_ids"] = invalidated
+    return response
 
 
 def _visible_execution_count(record: ExperimentRecord, version) -> int:
@@ -740,6 +809,36 @@ def execute_cell(
     if len(payload.code) > 50000:
         raise api_error(400, "CODE_TOO_LONG", "代码过长，最多 50000 字符")
 
+    # 分关准入（规格 §3.5 / §6.5）：任何入口统一关卡权限；触发格声明观察证据。
+    from app.services import lab_progression_service as progression
+
+    ctx = progression.load_context(db, record)
+    stage_id = None
+    observations: list[dict] = []
+    execution_input_digest = None
+    if ctx is not None:
+        stage_id = progression.assert_cell_executable(db, record, ctx, cell_id)
+        # 执行的是编辑器当前内容：先按保存规则隐式落库（§3.3 第 1 步），
+        # 保证自动检查的输入摘要与当前作答一致；幂等键已存在的重试不重复保存。
+        existing_execution = None
+        if payload.client_request_id:
+            from app.models.kernel_exec import KernelExecution as _KernelExecution
+
+            existing_execution = db.scalar(select(_KernelExecution).where(
+                _KernelExecution.record_id == record_id,
+                _KernelExecution.client_request_id == payload.client_request_id))
+        if existing_execution is None:
+            progression.save_executed_cell(db, record, ctx, cell_id, payload.code)
+            ctx = progression.load_context(db, record)
+        observations = progression.validate_observations(
+            progression.observations_for_execution(ctx, cell_id))
+        executed_sources = dict(record.cells_sources or {})
+        executed_sources[cell_id] = payload.code
+        executed_ctx = progression.load_context(
+            db, record, sources=executed_sources, assessment=ctx.assessment)
+        if executed_ctx is not None:
+            execution_input_digest = executed_ctx.digests.get(stage_id)
+
     # 单格超时：发布后锁定的模板版本配置优先，未绑定版本时用平台默认（10–1800s）
     timeout_seconds = (version.cell_timeout_seconds if version
                        else settings.kernel_cell_timeout_seconds)
@@ -778,6 +877,9 @@ def execute_cell(
             if diagnostic.code == "IMPORT_NOT_INSTALLED":
                 raise api_error(500, "IMPORT_NOT_INSTALLED", diagnostic.message)
 
+    # 重新执行前置代码 → 下游通过结果失效（§3.4）；触发格由自动检查重新验证。
+    if ctx is not None:
+        progression.invalidate_before_execution(db, record, ctx, stage_id, cell_id)
     execution_revision = record.record_revision
     execution_context = (record.offering_id, record.student_id, record.template_version_id,
                          record.environment_version_id)
@@ -785,6 +887,12 @@ def execute_cell(
                "template_version_id": execution_context[2],
                "environment_version_id": execution_context[3],
                "record_revision": execution_revision}
+    if ctx is not None:
+        context["stage_id"] = stage_id
+        context["stage_input_digest"] = execution_input_digest
+        _binding = db.get(LabRecord, record.id)
+        context["progression_revision"] = int(
+            getattr(_binding, "progression_revision", 0) or 0)
     # Admission metadata was checked with current locks. Release every policy,
     # account and teaching lock before workspace copying or Docker execution.
     db.commit()
@@ -808,6 +916,10 @@ def execute_cell(
             or (record.offering_id, record.student_id, record.template_version_id,
                 record.environment_version_id) != execution_context):
         raise api_error(409, "REVISION_CONFLICT", "作答或授课归属在运行期间发生变化，请刷新后重试")
+    if ctx is not None:
+        runtime_binding = db.get(LabRecord, record.id)
+        if runtime_binding is not None and runtime_binding.runtime_state != "ready":
+            progression.set_runtime_state(runtime_binding, "ready")
 
     from app.services import kernel_queue
 
@@ -820,16 +932,35 @@ def execute_cell(
         client_request_id=payload.client_request_id,
         context=context,
         node_id=None,
+        observations=observations or None,
+        stage_id=stage_id,
     )
     if created:
         kernel_queue.publish_wakeup(settings, execution.id)
-    return ExperimentCellExecutionAccepted(
+        # 自动检查任务前移到受理事务之后：claim 侧会等触发执行终态，
+        # 因此页面立即关闭也不会丢失检查链路（§3.3 / A03）。
+        if ctx is not None and stage_id is not None and observations:
+            from app.services import lab_stage_check_service as stage_checks
+
+            try:
+                stage_checks.enqueue_for_execution(db, record, ctx, execution, settings,
+                                               at_admission=True)
+            except Exception:
+                logger.exception("分关检查任务创建失败，将由数据库扫描兜底 record=%s", record_id)
+                db.rollback()
+    accepted = ExperimentCellExecutionAccepted(
         execution_id=execution.id,
         cell_id=execution.cell_id,
         status=execution.status,
         timeout_seconds=execution.timeout_seconds,
         queue_position=kernel_queue.queue_position(db, execution),
     )
+    if ctx is not None:
+        accepted.record_revision = int(record.record_revision)
+        runtime_binding = db.get(LabRecord, record.id)
+        accepted.progression_revision = int(
+            getattr(runtime_binding, "progression_revision", 0) or 0)
+    return accepted
 
 
 @router.get("/records/{record_id}/executions/active", response_model=ExperimentActiveExecutionRead)
@@ -1019,6 +1150,10 @@ def restart_kernel(
         raise api_error(409, "KERNEL_BUSY", str(exc))
     db.rollback()
     _require_record_accessible(record, current_user, db)
+    binding = db.get(LabRecord, record.id)
+    if binding is not None:
+        # 重建内核后变量已清空：保留学习历史，运行环境标记需要恢复（§3.4）。
+        binding.runtime_state = "restore_required"
     db.commit()
     return {"status": "restarted"}
 

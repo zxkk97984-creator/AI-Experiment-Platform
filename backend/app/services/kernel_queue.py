@@ -6,18 +6,26 @@ never overwrite the result of the worker that recovered its work.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import socket
 import threading
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.models import ExperimentRecord
-from app.models.kernel_exec import KernelExecution
+from app.models.kernel_exec import (
+    KERNEL_EVIDENCE_MAX_BYTES,
+    KERNEL_EVIDENCE_SCHEMA_VERSION,
+    KERNEL_EVIDENCE_STATUSES,
+    KERNEL_EVIDENCE_TEXT_LIMIT,
+    KernelExecution,
+)
 
 logger = logging.getLogger("dai.kernel_queue")
 
@@ -30,6 +38,18 @@ KERNEL_HEARTBEAT_SECONDS = 20
 KERNEL_MAX_ATTEMPTS = 2
 KERNEL_RECOVERY_LEASE_SECONDS = 60
 KERNEL_RECOVERY_RETRY_SECONDS = 15
+
+# 分关结构化证据（规格 §5.2 实施默认）：单次上限 1 MiB，文本观察 32 KiB。
+# 结构常量以 models/kernel_exec.py 的契约注释为唯一来源（ADR-004）。
+EVIDENCE_SCHEMA_VERSION = KERNEL_EVIDENCE_SCHEMA_VERSION
+EVIDENCE_LIMIT_BYTES = KERNEL_EVIDENCE_MAX_BYTES
+MAX_EVIDENCE_OBSERVATIONS = 64
+OBSERVATION_TEXT_LIMIT = KERNEL_EVIDENCE_TEXT_LIMIT
+OBSERVATION_KINDS = frozenset({"numeric", "shape", "table", "array", "plot", "stdout"})
+TERMINAL_EVIDENCE_STATUSES = frozenset(KERNEL_EVIDENCE_STATUSES)
+# 队列终态（failed）与证据状态（error / kernel_lost）的映射：证据契约只暴露
+# runner 可区分的结果类别，基础设施失败由 error_code 进一步表达。
+_EVIDENCE_STATUS_ALIASES = {"failed": "error", "unknown": "error"}
 
 
 class LeaseLost(RuntimeError):
@@ -91,6 +111,145 @@ def has_in_flight_execution(db, record_id) -> bool:
     ) > 0
 
 
+def _model_columns(model) -> set[str]:
+    try:
+        return {column.name for column in model.__table__.columns}
+    except Exception:  # noqa: BLE001 - model metadata is process-local
+        return set()
+
+
+def evidence_columns_supported() -> bool:
+    """Whether the KernelExecution model has the staged-learning evidence columns.
+
+    The runtime workstream must not break before the model/migration task lands;
+    when the columns are absent evidence is still built and returned to callers,
+    it is simply not persisted yet.
+    """
+    return {"evidence", "evidence_digest"} <= _model_columns(KernelExecution)
+
+
+def _canonical_json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False)
+
+
+def _json_size(value) -> int:
+    try:
+        return len(_canonical_json(value).encode("utf-8"))
+    except (TypeError, ValueError):
+        return EVIDENCE_LIMIT_BYTES + 1
+
+
+def normalize_observations(observations) -> list[dict]:
+    """Validate observation declarations frozen at admission time."""
+    if observations in (None, []):
+        return []
+    if not isinstance(observations, (list, tuple)):
+        raise ValueError("观察声明必须是数组")
+    if len(observations) > MAX_EVIDENCE_OBSERVATIONS:
+        raise ValueError(f"观察声明最多 {MAX_EVIDENCE_OBSERVATIONS} 项")
+    normalized: list[dict] = []
+    seen: set[str] = set()
+    for item in observations:
+        if not isinstance(item, dict):
+            raise ValueError("观察声明必须是对象")
+        identifier = item.get("id")
+        kind = item.get("kind")
+        variable = item.get("variable")
+        if not isinstance(identifier, str) or not identifier or len(identifier) > 80:
+            raise ValueError("观察声明 id 无效")
+        if identifier in seen:
+            raise ValueError(f"观察声明 id 重复: {identifier}")
+        if kind not in OBSERVATION_KINDS:
+            raise ValueError(f"不支持的观察类型: {kind}")
+        if variable is not None and not isinstance(variable, str):
+            raise ValueError("观察变量无效")
+        if kind in {"numeric", "shape", "table", "array"} and not variable:
+            raise ValueError(f"观察 {identifier} 缺少变量名")
+        seen.add(identifier)
+        normalized.append({"id": identifier, "variable": variable, "kind": kind})
+    return normalized
+
+
+def _clip_text_observation(kind: str, observation: dict) -> dict:
+    """Enforce the 32 KiB textual-observation bound (truncation is explicit)."""
+    if kind != "stdout":
+        return observation
+    value = observation.get("value")
+    if not isinstance(value, dict):
+        return observation
+    text = value.get("text")
+    if isinstance(text, str) and len(text) > OBSERVATION_TEXT_LIMIT:
+        value = dict(value)
+        value["text"] = text[:OBSERVATION_TEXT_LIMIT]
+        value["truncated"] = True
+        observation = dict(observation, value=value)
+    return observation
+
+
+def build_evidence(result: dict, *, cell_id: str | None = None, status: str | None = None,
+                   recorded_at: datetime | None = None) -> tuple[dict, str]:
+    """Build the persisted evidence document and its digest (~<1 MiB).
+
+    Returns ``(evidence, evidence_digest)``.  Truncation drops trailing
+    observations and is always flagged so that dependent checks can report
+    "insufficient evidence" instead of judging incomplete data.
+    """
+    observations = result.get("observations") or []
+    if not isinstance(observations, list):
+        observations = []
+    clipped: list[dict] = []
+    for item in observations:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        try:
+            item = _clip_text_observation(kind, item)
+        except (TypeError, ValueError):
+            pass
+        clipped.append(item)
+    status = status or result.get("status") or result.get("outcome") or "error"
+    if status == "failed" and result.get("state_lost"):
+        status = "kernel_lost"
+    status = _EVIDENCE_STATUS_ALIASES.get(status, status)
+    if status not in TERMINAL_EVIDENCE_STATUSES:
+        status = "error"
+    truncated = bool(result.get("truncated"))
+    error_code = result.get("error_code")
+    error_message = result.get("error_message")
+    recorded = (recorded_at or datetime.now(timezone.utc)).isoformat()
+    evidence = {
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "cell_id": cell_id,
+        "status": status,
+        "kernel_generation": result.get("kernel_generation"),
+        "execution_time_ms": result.get("execution_time_ms"),
+        "truncated": truncated,
+        "error_code": error_code,
+        "error_message": error_message,
+        "observations": clipped,
+        "recorded_at": recorded,
+    }
+    while evidence["observations"] and _json_size(evidence) > EVIDENCE_LIMIT_BYTES:
+        evidence["observations"].pop()
+        evidence["truncated"] = True
+    if evidence["truncated"] and evidence["error_code"] is None:
+        evidence["error_code"] = "EVIDENCE_LIMIT"
+    try:
+        digest = hashlib.sha256(_canonical_json(evidence).encode("utf-8")).hexdigest()
+    except (TypeError, ValueError):
+        # Defensive: un-serialisable observation payloads are dropped wholesale.
+        evidence["observations"] = []
+        evidence["truncated"] = True
+        evidence["error_code"] = "EVIDENCE_LIMIT"
+        digest = hashlib.sha256(_canonical_json(evidence).encode("utf-8")).hexdigest()
+    return evidence, digest
+
+
+def build_evidence_digest(evidence: dict) -> str:
+    return hashlib.sha256(_canonical_json(evidence).encode("utf-8")).hexdigest()
+
+
 def execution_read(db, execution: KernelExecution) -> dict:
     return {
         "id": execution.id,
@@ -114,9 +273,12 @@ def execution_read(db, execution: KernelExecution) -> dict:
 
 
 def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
-                      client_request_id=None, context=None, node_id=None):
+                      client_request_id=None, context=None, node_id=None,
+                      observations=None, stage_id=None):
     """写入一条 queued 执行；同 (record_id, client_request_id) 重复点击返回原行。
 
+    ``observations`` 是本次执行声明的结构化观察（来自分关检查冻结配置），
+    随执行任务一起冻结在 ``context["observations"]``，worker 原样传给 runner。
     返回 (execution, created)；仅当 created 为 True 时调用方才需要唤醒 worker。
     """
     if client_request_id:
@@ -126,14 +288,18 @@ def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
         ))
         if existing is not None:
             return existing, False
-    execution = KernelExecution(
+    frozen_observations = normalize_observations(observations)
+    frozen_context = dict(context or {})
+    if frozen_observations:
+        frozen_context["observations"] = frozen_observations
+    values = dict(
         record_id=record_id,
         cell_id=cell_id,
         code=code,
         status="queued",
         client_request_id=client_request_id,
         timeout_seconds=int(timeout_seconds),
-        context=context or {},
+        context=frozen_context,
         outputs=[],
         attempts=0,
         cancel_requested=False,
@@ -142,6 +308,10 @@ def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
         started_at=None,
         finished_at=None,
     )
+    columns = _model_columns(KernelExecution)
+    if stage_id is not None and "stage_id" in columns:
+        values["stage_id"] = stage_id
+    execution = KernelExecution(**values)
     db.add(execution)
     try:
         db.commit()
@@ -287,18 +457,22 @@ def _claim_execution(db, settings, scan):
                 db.rollback()
             continue
         token = str(uuid.uuid4())
-        changed = db.execute(update(KernelExecution).where(
-            KernelExecution.id == row.id,
-            KernelExecution.status == "queued",
-            KernelExecution.cancel_requested.is_(False),
-        ).values(
+        claimed_values = dict(
             status="running", lease_token=token,
             lease_until=now + timedelta(seconds=KERNEL_LEASE_SECONDS),
             attempts=KernelExecution.attempts + 1,
             started_at=now, finished_at=None,
             error_code=None, error_message=None, state_lost=False,
             node_id=execution_node_id(settings),
-        ).execution_options(synchronize_session=False)).rowcount
+        )
+        if evidence_columns_supported():
+            claimed_values["evidence"] = None
+            claimed_values["evidence_digest"] = None
+        changed = db.execute(update(KernelExecution).where(
+            KernelExecution.id == row.id,
+            KernelExecution.status == "queued",
+            KernelExecution.cancel_requested.is_(False),
+        ).values(**claimed_values).execution_options(synchronize_session=False)).rowcount
         if not changed:
             db.rollback()
             continue
@@ -320,8 +494,14 @@ def heartbeat_execution(db, execution_id, token, *, lease_seconds=KERNEL_LEASE_S
 
 def finish_execution(db, execution_id, token, status, *, outputs=None,
                      execution_time_ms=None, execution_count=None,
-                     error_code=None, error_message=None, state_lost=False):
-    """带 token 的终态 CAS；调用方在同一事务里写 record.cells_outputs 后 commit。"""
+                     error_code=None, error_message=None, state_lost=False,
+                     evidence=None, evidence_digest=None):
+    """带 token 的终态 CAS；调用方在同一事务里写 record.cells_outputs 后 commit。
+
+    ``evidence`` 为结构化执行证据（见 ``build_evidence``），``evidence_digest``
+    为其规范化摘要；模型尚未包含证据列时自动跳过持久化（兼容旧模型），终态与
+    租约 fencing 语义不受影响。
+    """
     if status not in TERMINAL_STATUSES:
         raise ValueError("Invalid terminal kernel execution status")
     now = db.scalar(select(func.now()))
@@ -337,6 +517,11 @@ def finish_execution(db, execution_id, token, status, *, outputs=None,
         values["execution_time_ms"] = execution_time_ms
     if execution_count is not None:
         values["execution_count"] = execution_count
+    if evidence is not None and evidence_columns_supported():
+        if _json_size(evidence) > EVIDENCE_LIMIT_BYTES:
+            raise ValueError("结构化证据超过 1 MiB 上限")
+        values["evidence"] = evidence
+        values["evidence_digest"] = evidence_digest or build_evidence_digest(evidence)
     changed = db.execute(update(KernelExecution).where(*clauses).values(
         **values).execution_options(synchronize_session=False)).rowcount
     return changed == 1

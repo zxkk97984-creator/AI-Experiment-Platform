@@ -167,6 +167,37 @@ describe('NotebookPlayer', () => {
     expect(experimentsAPI.cancelExecution).toHaveBeenCalledWith(101, 5)
   })
 
+  it('shows a unified revision conflict banner with a page refresh action', async () => {
+    const wrapper = await mountPlayer()
+    const store = useExperimentStore()
+    store.conflict = true
+    store.error = { code: 'RECORD_REVISION_CONFLICT', message: '作答已在其他页面更新，请刷新页面后重试' }
+    await wrapper.vm.$nextTick()
+
+    const banner = wrapper.get('.player-conflict')
+    expect(banner.attributes('role')).toBe('alert')
+    expect(banner.text()).toContain('作答已在其他页面更新')
+    expect(banner.findAll('button').some((button) => button.text() === '刷新页面')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('offers a manual continue when long execution polling reaches its deadline', async () => {
+    const wrapper = await mountPlayer()
+    const store = useExperimentStore()
+    store.cells[0].isRunning = true
+    store.executingCellId = 'seed'
+    store.executionPollingPaused = { executionId: 41, cellId: 'seed', execRecordId: 101, timeoutSeconds: 3600 }
+    await wrapper.vm.$nextTick()
+
+    const alert = wrapper.get('.player-exec-alert.warning')
+    expect(alert.text()).toContain('任务仍在运行')
+    expect(alert.text()).toContain('继续等待')
+    const resume = vi.spyOn(store, 'resumeExecutionPolling').mockReturnValue(true)
+    await alert.get('button').trigger('click')
+    expect(resume).toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('surfaces state-lost as an explicit alert instead of a silent failure', async () => {
     const wrapper = await mountPlayer()
     const store = useExperimentStore()

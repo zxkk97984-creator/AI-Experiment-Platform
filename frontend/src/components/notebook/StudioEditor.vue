@@ -29,6 +29,7 @@ watch(showLabPanel, (show) => { if (show) labPanelOpened.value = true })
 const labDirty = ref(false)
 const labConfigured = ref(false)
 const focusLabPublishing = ref(0)
+const focusStageProgression = ref(0)
 const hasUnsavedChanges = computed(() => store.dirty || labDirty.value)
 const templateSignature = computed(() => JSON.stringify({
   cells: store.sortedCells.map(({ id, type, source, order, student_editable, source_hidden }) => ({ id, type, source, order, student_editable, source_hidden })),
@@ -131,6 +132,19 @@ function applyEnvSettings() {
 function showLabPublishing() {
   showLabPanel.value = true
   focusLabPublishing.value += 1
+}
+
+// 分关编辑入口：打开实验评测面板并定位到「分关学习与逐关检查」。
+function showStageProgression() {
+  showLabPanel.value = true
+  focusStageProgression.value += 1
+}
+
+// Notebook 数据面板的旧路径修改建议：教师确认后写入对应单元格源码（纳入 dirty）。
+function handleApplyCellSource(payload) {
+  if (!payload?.cell_id || typeof payload.source !== 'string') return
+  store.updateCellSource(payload.cell_id, payload.source)
+  if (payload.message) app.showToast(`${payload.message}（已修改，保存后生效）`, 'success')
 }
 
 // ── 运行配置（Q1）：发布表单里的两个数字输入，发布后锁定 ──────────
@@ -568,6 +582,7 @@ function handleMarkdownEdit(cellId) {
       </div>
       <div class="toolbar-right">
         <button v-if="store.lessonId || store.moduleId" class="tb-btn" :class="{ active: showLabPanel }" :aria-expanded="showLabPanel" @click="showLabPanel = !showLabPanel">实验评测{{ labDirty ? ' · 未保存' : '' }}</button>
+        <button v-if="store.lessonId || store.moduleId" class="tb-btn" title="分关学习设置" @click="showStageProgression">分关</button>
         <button class="tb-btn" :class="{ active: showEnvPanel }" @click="showEnvPanel ? (showEnvPanel = false) : openEnvPanel()" title="运行环境与导入规则">
           环境{{ selectedEnv ? `：${selectedEnv.display_name} v${selectedEnv.version_number}` : '' }}
         </button>
@@ -581,7 +596,7 @@ function handleMarkdownEdit(cellId) {
       </div>
     </div>
 
-    <LabAssessmentPanel v-if="labPanelOpened && (store.lessonId || store.moduleId)" v-show="showLabPanel" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :save-template="handleSave" @dirty="labDirty = $event" @configured="labConfigured = $event" @environment="store.setEnvironment($event, store.importPolicyMode, [...store.allowedImports])" @import-starter="replaceWithStarter" />
+    <LabAssessmentPanel v-if="labPanelOpened && (store.lessonId || store.moduleId)" v-show="showLabPanel" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :focus-progression="focusStageProgression" :save-template="handleSave" @dirty="labDirty = $event" @configured="labConfigured = $event" @environment="store.setEnvironment($event, store.importPolicyMode, [...store.allowedImports])" @import-starter="replaceWithStarter" @apply-cell-source="handleApplyCellSource" />
 
     <!-- ── 环境设置面板（Phase 4：教师选择，纳入 dirty 随草稿保存） ── -->
     <div v-if="showEnvPanel" class="env-panel">

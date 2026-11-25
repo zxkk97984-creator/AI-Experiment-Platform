@@ -57,6 +57,9 @@ MagicMock/
 # 临时计划文件
 .pt-tmp/
 
+# 真实 Docker 内核探针临时目录
+backend/.kernel-real-probe/
+
 # 手动工具/调试脚本（非自动化测试，不纳入 pytest 收集）
 backend/manual-tools/
 

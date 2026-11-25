@@ -82,3 +82,9 @@ api_router.include_router(practice_social_router)
 
 from .administrative import router as administrative_router  # noqa: E402
 api_router.include_router(administrative_router)
+
+from .lab_progression import router as lab_progression_router  # noqa: E402
+api_router.include_router(lab_progression_router)
+
+from .lab_notebook_datasets import router as lab_notebook_datasets_router  # noqa: E402
+api_router.include_router(lab_notebook_datasets_router)

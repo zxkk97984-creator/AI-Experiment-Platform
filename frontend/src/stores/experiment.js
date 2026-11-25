@@ -10,12 +10,35 @@ export const useExperimentStore = defineStore('experiment', () => {
   const context = ref(null)
   const recordId = ref(null)
   const recordRevision = ref(0)
+  // 分关实验的服务端隐式保存/失效会在执行、保存响应中返回进度版本；
+  // 本地同步后，后续 save/retry/提交才不会误用旧版本（规格 §6.3 / task-11）。
+  const progressionRevision = ref(0)
+  const REVISION_CONFLICT_CODES = ['REVISION_CONFLICT', 'RECORD_REVISION_CONFLICT', 'PROGRESSION_REVISION_CONFLICT']
+  function isRevisionConflict(code) {
+    return REVISION_CONFLICT_CODES.includes(code)
+  }
+  function revisionConflictMessage(code, detail) {
+    if (detail?.message) return detail.message
+    if (code === 'PROGRESSION_REVISION_CONFLICT') return '关卡进度已在其他页面更新，请刷新页面后重试'
+    if (code === 'RECORD_REVISION_CONFLICT') return '作答已在其他页面更新，请刷新页面后重试'
+    return '记录已被其他操作修改，请刷新页面后重试'
+  }
+  /** 只增不减地同步服务端版本，避免较旧的进度轮询覆盖 execute/save 刚返回的新版本。 */
+  function syncServerRevisions(payload) {
+    if (!payload || typeof payload !== 'object') return
+    const nextRecord = Number(payload.record_revision)
+    if (Number.isInteger(nextRecord) && nextRecord > recordRevision.value) recordRevision.value = nextRecord
+    const nextProgression = Number(payload.progression_revision)
+    if (Number.isInteger(nextProgression) && nextProgression > progressionRevision.value) progressionRevision.value = nextProgression
+  }
   const cells = ref([])
   const entryName = ref('')
   const entryDescription = ref('')
   // Phase 5：学生可见环境摘要（NotebookPlayer 标题下提示；不含 digest/tag）
   const environmentSummary = ref(null)
   const labEnabled = ref(false)
+  // 记录详情提示是否启用了分关学习；缺失时前端回退为 labEnabled 探测 progression 接口。
+  const progressionEnabled = ref(false)
   const cellCheckTargets = ref([])
   const cellCheckResults = ref({})
   const cellCheckTimers = new Map()
@@ -28,15 +51,21 @@ export const useExperimentStore = defineStore('experiment', () => {
   const executingCellId = ref(null)
 
   // ── 异步执行状态 ──
-  // 单格最长可配 1800 秒：轮询上限必须覆盖它（2000ms × 960 ≈ 1920s），否则长任务会被前端
-  // 提前放弃、学生看不到终态。这里沿用 pollCellCheck 的递归 setTimeout 范式。
-  const EXEC_POLL_INTERVAL_MS = 2000
-  const EXEC_POLL_MAX_ATTEMPTS = 960
+  // 长任务轮询（规格 §5.3 / §5.4、A15/A19/D13）：截止时间由服务端返回的
+  // execution.timeout_seconds（分关为关卡/运行配置）推导，而不是固定次数：
+  //   deadline = max(客户端默认 120s, timeout_seconds + 120s 宽限)
+  // 间隔 1s → 3s → 5s 退避；达到截止后暂停自动轮询并保留活动执行，
+  // 学生可点击「继续等待」或刷新页面接续（resumeActiveExecution）。
+  const EXEC_POLL_INTERVALS_MS = [1000, 3000, 5000]
+  const EXEC_POLL_MIN_DEADLINE_MS = 120000
+  const EXEC_POLL_GRACE_MS = 120000
   const executionNotices = ref({})
   const activeExecutionId = ref(null)
   const kernelStateLost = ref(false)
   const executionTimers = new Map()
   const executionResolvers = new Map()
+  // 自动轮询到达截止后暂停的执行：{ executionId, cellId, execRecordId, timeoutSeconds }
+  const executionPollingPaused = ref(null)
   // 网络失败时保留 client_request_id，重试同一份代码不会创建第二个任务（后端唯一约束兜底）
   const pendingExecutionRequests = new Map()
 
@@ -88,6 +117,7 @@ export const useExperimentStore = defineStore('experiment', () => {
 
     error.value = null
     conflict.value = false
+    progressionRevision.value = 0
     dirty.value = false
     saved.value = false
     dirtySources.value = {}
@@ -124,6 +154,7 @@ export const useExperimentStore = defineStore('experiment', () => {
       entryDescription.value = d.entry_description || ''
       environmentSummary.value = d.environment_summary || null
       labEnabled.value = Boolean(d.lab_enabled)
+      progressionEnabled.value = d.progression_enabled === true
       if (context.value) context.value.title = entryName.value
       if (d.record_revision != null) recordRevision.value = d.record_revision
       saved.value = true
@@ -184,14 +215,15 @@ export const useExperimentStore = defineStore('experiment', () => {
             sourcesToSave,
             revisionToSave,
           )
+          syncServerRevisions(res.data)
           recordRevision.value = res.data.record_revision
         } catch (e) {
           const code = e.response?.data?.detail?.code
-          if (code === 'REVISION_CONFLICT') {
+          if (isRevisionConflict(code)) {
             conflict.value = true
             error.value = {
-              code: 'REVISION_CONFLICT',
-              message: '记录已被他人修改，请刷新页面后重试',
+              code,
+              message: revisionConflictMessage(code, e.response?.data?.detail),
             }
           } else {
             error.value = {
@@ -297,6 +329,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   function _clearExecutionState() {
+    executionPollingPaused.value = null
     for (const cellId of [...executionTimers.keys()]) _clearExecutionTimer(cellId)
     for (const cellId of [...executionResolvers.keys()]) _releaseExecutionWaiters(cellId)
     for (const cell of cells.value) cell.isRunning = false
@@ -332,9 +365,30 @@ export const useExperimentStore = defineStore('experiment', () => {
     }
   }
 
-  /** 轮询一次执行直到终态；返回终态数据（被取消/失败返回 null） */
-  function pollExecution(executionId, cellId, execRecordId) {
+  /** 按服务端单格超时计算轮询截止（含宽限，且不低于客户端默认值）。 */
+  function executionDeadlineMs(timeoutSeconds) {
+    const configured = Number(timeoutSeconds)
+    const configuredMs = Number.isFinite(configured) && configured > 0
+      ? configured * 1000 + EXEC_POLL_GRACE_MS
+      : 0
+    return Math.max(EXEC_POLL_MIN_DEADLINE_MS, configuredMs)
+  }
+
+  function executionPollIntervalMs(attempt) {
+    return EXEC_POLL_INTERVALS_MS[Math.min(attempt, EXEC_POLL_INTERVALS_MS.length - 1)]
+  }
+
+  /**
+   * 轮询一次执行直到终态；返回终态数据、暂停标记或 null。
+   * 非终态时按退避间隔继续，达到 deadline 后返回 { status: 'paused' } 并保留
+   * executingCellId/activeExecutionId，避免界面把仍在运行的任务当成失败。
+   */
+  function pollExecution(executionId, cellId, execRecordId, options = {}) {
     return new Promise((resolve) => {
+      const state = {
+        timeoutSeconds: Number(options.timeoutSeconds) > 0 ? Number(options.timeoutSeconds) : null,
+        deadline: Number(options.deadline) > 0 ? Number(options.deadline) : Date.now() + executionDeadlineMs(options.timeoutSeconds),
+      }
       const tick = async (attempts) => {
         if (recordId.value !== execRecordId) { resolve(null); return }
         const cell = cells.value.find(c => c.id === cellId)
@@ -344,9 +398,10 @@ export const useExperimentStore = defineStore('experiment', () => {
           if (recordId.value !== execRecordId) { resolve(null); return }
           if (TERMINAL_EXECUTION_STATUSES.includes(data.status)) {
             _clearExecutionTimer(cellId)
+            executionPollingPaused.value = null
             _applyExecutionResult(cell, data)
             cell.isRunning = false
-            executingCellId.value = null
+            if (executingCellId.value === cellId) executingCellId.value = null
             activeExecutionId.value = null
             resolve(data)
             return
@@ -354,19 +409,32 @@ export const useExperimentStore = defineStore('experiment', () => {
           cell.isRunning = true
           executingCellId.value = cellId
           activeExecutionId.value = executionId
-          if (attempts >= EXEC_POLL_MAX_ATTEMPTS) {
-            _setExecutionNotice(cellId, { level: 'warning', message: '执行时间超出预期，请刷新页面查看最新状态' })
-            executingCellId.value = null
-            resolve(null)
+          const reportedTimeout = Number(data.timeout_seconds)
+          if (Number.isFinite(reportedTimeout) && reportedTimeout > 0) state.timeoutSeconds = Math.max(state.timeoutSeconds || 0, reportedTimeout)
+          if (Date.now() >= state.deadline) {
+            _clearExecutionTimer(cellId)
+            executionPollingPaused.value = {
+              executionId,
+              cellId,
+              execRecordId,
+              timeoutSeconds: state.timeoutSeconds,
+            }
+            _setExecutionNotice(cellId, {
+              level: 'warning',
+              resumable: true,
+              message: '任务仍在运行，已暂停自动刷新；可刷新页面接续或点击“继续等待”',
+            })
+            resolve({ status: 'paused', paused: true, execution_id: executionId, cell_id: cellId })
             return
           }
           executionResolvers.set(cellId, resolve)
           _clearExecutionTimer(cellId)
-          executionTimers.set(cellId, setTimeout(() => tick(attempts + 1), EXEC_POLL_INTERVAL_MS))
+          executionTimers.set(cellId, setTimeout(() => tick(attempts + 1), executionPollIntervalMs(attempts)))
         } catch {
           _clearExecutionTimer(cellId)
           executingCellId.value = null
           activeExecutionId.value = null
+          executionPollingPaused.value = null
           _setExecutionNotice(cellId, { level: 'error', message: '执行状态加载失败，请刷新页面重试' })
           resolve(null)
         }
@@ -375,7 +443,32 @@ export const useExperimentStore = defineStore('experiment', () => {
     })
   }
 
-  async function executeCell(cellId, checkFeedback = true) {
+  /** 截止暂停后手动继续轮询：重置新的截止窗口并接续原执行任务。 */
+  function resumeExecutionPolling() {
+    const paused = executionPollingPaused.value
+    if (!paused) return false
+    if (!recordId.value || recordId.value !== paused.execRecordId) {
+      executionPollingPaused.value = null
+      return false
+    }
+    const cell = cells.value.find(c => c.id === paused.cellId)
+    if (!cell) {
+      executionPollingPaused.value = null
+      return false
+    }
+    executionPollingPaused.value = null
+    cell.isRunning = true
+    executingCellId.value = paused.cellId
+    activeExecutionId.value = paused.executionId
+    _setExecutionNotice(paused.cellId, { level: 'info', message: '继续等待执行结果…' })
+    void pollExecution(paused.executionId, paused.cellId, paused.execRecordId, {
+      timeoutSeconds: paused.timeoutSeconds,
+      deadline: Date.now() + executionDeadlineMs(paused.timeoutSeconds),
+    })
+    return true
+  }
+
+  async function executeCell(cellId, checkFeedback = true, options = {}) {
     const cell = cells.value.find(c => c.id === cellId)
     if (!cell || cell.type !== 'code') return
     if (executingCellId.value) return
@@ -387,23 +480,39 @@ export const useExperimentStore = defineStore('experiment', () => {
     const clientRequestId = pendingExecutionRequests.get(cellId)
     try {
       const res = await experimentsAPI.executeCell(execRecordId, cellId, cell.source, clientRequestId)
+      // 分关实验服务端在执行前隐式保存作答：立即同步新版本，避免下一次保存被判旧版本。
+      syncServerRevisions(res.data)
       pendingExecutionRequests.delete(cellId)
       activeExecutionId.value = res.data.execution_id
-      const data = await pollExecution(res.data.execution_id, cellId, execRecordId)
+      // 服务端返回的是本次执行的生效超时；分关调用方可传关卡/运行配置作为上界提示。
+      const hintSeconds = Number(options?.timeoutSeconds)
+      const serverSeconds = Number(res.data?.timeout_seconds)
+      const timeoutSeconds = Math.max(
+        Number.isFinite(serverSeconds) ? serverSeconds : 0,
+        Number.isFinite(hintSeconds) ? hintSeconds : 0,
+      ) || null
+      const data = await pollExecution(res.data.execution_id, cellId, execRecordId, { timeoutSeconds })
       if (data && data.status === 'succeeded' && checkFeedback && cellCheckTargets.value.includes(cellId)) {
         await checkCell(cellId)
       }
+      return data
     } catch (e) {
       // 有响应说明请求已被处理（4xx/5xx），下次点击生成新的幂等键；网络失败保留原键重试
       if (e.response) pendingExecutionRequests.delete(cellId)
       const code = e.response?.data?.detail?.code
       const message = e.response?.data?.detail?.message
-      if (code === 'IMPORT_NOT_ALLOWED' || code === 'IMPORT_NOT_INSTALLED' || code === 'ENVIRONMENT_IMAGE_MISSING') {
+      if (isRevisionConflict(code)) {
+        conflict.value = true
+        error.value = { code, message: revisionConflictMessage(code, e.response?.data?.detail) }
+        app.showToast(error.value.message, 'error')
+      } else if (code === 'IMPORT_NOT_ALLOWED' || code === 'IMPORT_NOT_INSTALLED' || code === 'ENVIRONMENT_IMAGE_MISSING') {
         _writeImportDiagnosticOutput(cell, message || '导入受限，请检查代码')
       } else if (e.response?.status === 409) app.showToast('Kernel 正忙，请等待', 'warning')
       else app.showToast('执行失败', 'error')
+      return null
     } finally {
-      if (executingCellId.value === cellId) executingCellId.value = null
+      // 暂停自动轮询时仍保留执行锁与活动任务，由用户选择继续等待或刷新接续。
+      if (!executionPollingPaused.value && executingCellId.value === cellId) executingCellId.value = null
     }
   }
 
@@ -421,8 +530,10 @@ export const useExperimentStore = defineStore('experiment', () => {
       executingCellId.value = cell.id
       activeExecutionId.value = execution.id
       cell.isRunning = true
-      await pollExecution(execution.id, cell.id, execRecordId)
-      if (recordId.value === execRecordId) executingCellId.value = null
+      await pollExecution(execution.id, cell.id, execRecordId, {
+        timeoutSeconds: execution.timeout_seconds,
+      })
+      if (!executionPollingPaused.value && recordId.value === execRecordId) executingCellId.value = null
     } catch {
       // 刷新恢复失败不阻塞页面；下次运行或再次刷新会重试
     }
@@ -483,6 +594,8 @@ export const useExperimentStore = defineStore('experiment', () => {
     if (!executionId) { await interruptKernel(); return }
     try {
       await experimentsAPI.cancelExecution(execRecordId, executionId)
+      // 暂停自动轮询时取消：恢复一次轮询以接收取消/中断的终态并解除只读锁。
+      if (executionPollingPaused.value?.executionId === executionId) resumeExecutionPolling()
       app.showToast('已中断本次执行', 'success')
     } catch {
       app.showToast('中断失败', 'error')
@@ -549,7 +662,11 @@ export const useExperimentStore = defineStore('experiment', () => {
       return true
     } catch (e) {
       const detail = e.response?.data?.detail
-      if (detail?.code === 'ALREADY_GRADED') {
+      if (isRevisionConflict(detail?.code)) {
+        conflict.value = true
+        error.value = { code: detail.code, message: revisionConflictMessage(detail.code, detail) }
+        app.showToast(error.value.message, 'error')
+      } else if (detail?.code === 'ALREADY_GRADED') {
         app.showToast('实验已评分，无法再次提交', 'warning')
       } else {
         // 网络错误时保留 client_request_id 以便重试幂等
@@ -589,14 +706,16 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   return {
-    context, recordId, recordRevision, cells, entryName, entryDescription,
-    environmentSummary, labEnabled, cellCheckTargets, cellCheckResults,
+    context, recordId, recordRevision, progressionRevision, cells, entryName, entryDescription,
+    environmentSummary, labEnabled, progressionEnabled, cellCheckTargets, cellCheckResults,
     dirty, saving, saved, error, conflict, executingCellId,
-    executionNotices, activeExecutionId, kernelStateLost,
+    executionNotices, activeExecutionId, kernelStateLost, executionPollingPaused,
     submitting, lastSubmitTime, submitAttemptCount, submissions, currentClientRequestId,
     openLesson, openModule,
+    syncServerRevisions,
     updateCellSource, flushSave, canNavigate,
     executeCell, executeAllCells, interruptKernel, cancelExecution, restartKernel,
+    resumeExecutionPolling,
     resumeActiveExecution,
     submitExperiment, loadSubmissions,
     destroy,

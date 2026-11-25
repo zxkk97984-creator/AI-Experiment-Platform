@@ -674,3 +674,207 @@ def test_cancellation_before_payload_does_not_send_student_code(test_settings, m
     assert all(payload is None for payload in inputs)
     assert proc.killed
     assert client.values.get("kernel:lock:123") is None
+
+
+# ═══════════════════════════════════════════════════════════════
+# 分关结构化证据：构建 / 摘要 / 限额 / 与终态同事务落库
+# ═══════════════════════════════════════════════════════════════
+
+def test_build_evidence_shape_digest_and_truncation(monkeypatch):
+    import hashlib
+    import json
+
+    evidence, digest = kernel_queue.build_evidence({
+        "status": "succeeded", "kernel_generation": 3, "execution_time_ms": 42,
+        "truncated": False, "observations": [
+            {"id": "k1", "kind": "numeric", "ok": True, "value": 150.0},
+            {"id": "k2", "kind": "stdout", "ok": True,
+             "value": {"text": "x" * (kernel_queue.OBSERVATION_TEXT_LIMIT + 10),
+                       "length": kernel_queue.OBSERVATION_TEXT_LIMIT + 10, "truncated": False}},
+        ],
+    }, cell_id="c2")
+    assert evidence["schema_version"] == 1
+    assert evidence["status"] == "succeeded"
+    assert evidence["cell_id"] == "c2" and evidence["kernel_generation"] == 3
+    assert evidence["observations"][0]["value"] == 150.0
+    assert evidence["observations"][1]["value"]["truncated"] is True
+    assert len(evidence["observations"][1]["value"]["text"]) == kernel_queue.OBSERVATION_TEXT_LIMIT
+    assert evidence["recorded_at"]
+    canonical = json.dumps(evidence, ensure_ascii=False, sort_keys=True,
+                           separators=(",", ":"), allow_nan=False)
+    assert digest == hashlib.sha256(canonical.encode()).hexdigest()
+
+    # 1 MiB 上限：超限丢尾部并显式标记，不允许静默截断
+    monkeypatch.setattr(kernel_queue, "EVIDENCE_LIMIT_BYTES", 300)
+    evidence, _ = kernel_queue.build_evidence({
+        "status": "succeeded", "observations": [
+            {"id": "a", "kind": "shape", "ok": True, "value": {"shape": [1, 2, 3, 4]}},
+            {"id": "b", "kind": "shape", "ok": True, "value": {"shape": [5, 6, 7, 8]}},
+        ]}, cell_id="c1")
+    assert evidence["truncated"] is True
+    assert evidence["error_code"] == "EVIDENCE_LIMIT"
+    assert len(evidence["observations"]) == 1
+
+
+def test_finish_execution_persists_evidence_and_rejects_oversized(db_session_factory,
+                                                                 kernel_case, test_settings):
+    evidence, digest = kernel_queue.build_evidence(
+        {"status": "succeeded", "kernel_generation": 5, "execution_time_ms": 9,
+         "observations": [{"id": "k", "kind": "numeric", "ok": True, "value": 1.5}]},
+        cell_id="code")
+    with db_session_factory() as db:
+        _enqueue(db, kernel_case, client_request_id=str(uuid.uuid4()))
+        execution_id, token = claim_execution(db, test_settings)
+        assert finish_execution(db, execution_id, token, "succeeded",
+                                evidence=evidence, evidence_digest=digest) is True
+        db.commit()
+        row = db.get(KernelExecution, execution_id, populate_existing=True)
+        assert row.evidence == evidence
+        assert row.evidence_digest == digest
+
+    # 超过 1 MiB 的证据在队列层拒绝（规格 §5.2），不得落库半截
+    oversized = {"schema_version": 1, "status": "succeeded",
+                 "observations": [{"id": "k", "kind": "stdout", "ok": True,
+                                   "value": {"text": "x" * (kernel_queue.EVIDENCE_LIMIT_BYTES)}}]}
+    with db_session_factory() as db:
+        _enqueue(db, kernel_case, client_request_id=str(uuid.uuid4()))
+        execution_id, token = claim_execution(db, test_settings)
+        with pytest.raises(ValueError):
+            finish_execution(db, execution_id, token, "succeeded", evidence=oversized)
+        db.rollback()
+        row = db.get(KernelExecution, execution_id, populate_existing=True)
+        assert row.status == "running" and row.evidence is None
+
+
+def test_claim_resets_stale_evidence_from_previous_attempt(db_session_factory,
+                                                           kernel_case, test_settings):
+    evidence, digest = kernel_queue.build_evidence(
+        {"status": "timeout", "observations": []}, cell_id="code")
+    with db_session_factory() as db:
+        _enqueue(db, kernel_case, client_request_id=str(uuid.uuid4()))
+        execution_id, token = claim_execution(db, test_settings)
+        assert finish_execution(db, execution_id, token, "timeout",
+                                evidence=evidence, evidence_digest=digest) is True
+        db.commit()
+        # 模拟恢复/重排：回到 queued 后再次认领，旧证据必须清空
+        db.execute(update(KernelExecution).where(
+            KernelExecution.id == execution_id).values(status="queued", lease_token=None))
+        db.commit()
+        claimed = claim_execution(db, test_settings)
+        assert claimed is not None and claimed[0] == execution_id
+        row = db.get(KernelExecution, execution_id, populate_existing=True)
+        assert row.evidence is None and row.evidence_digest is None
+
+
+def _worker_result(**overrides):
+    result = {"outcome": "succeeded", "outputs": [], "observations": [],
+              "execution_time_ms": 10, "kernel_generation": 2, "truncated": False,
+              "error_code": None, "error_message": None, "state_lost": False, "message": None}
+    result.update(overrides)
+    return result
+
+
+def _run_worker_for_evidence(monkeypatch, session_factory, settings, case, result, *,
+                             observations=None, stage_id=None):
+    """把一条执行交给真实 worker 状态机跑完，返回终态行。"""
+    from app.worker import kernel_worker
+
+    monkeypatch.setattr("app.services.kernel_manager.get_kernel_manager", lambda: object())
+    monkeypatch.setattr(kernel_worker, "_prepare_kernel", lambda *args: None)
+    monkeypatch.setattr("app.services.lab_workspace.execute_kernel_code",
+                        lambda *args, **kwargs: result)
+    with session_factory() as db:
+        record = db.get(ExperimentRecord, case.record_id)
+        context = {"record_revision": record.record_revision,
+                   "student_id": record.student_id, "offering_id": record.offering_id,
+                   "template_version_id": record.template_version_id,
+                   "environment_version_id": record.environment_version_id}
+        execution, _ = enqueue_execution(
+            db, record_id=case.record_id, cell_id="code", code="print(1)",
+            timeout_seconds=120, client_request_id=str(uuid.uuid4()), context=context,
+            observations=observations, stage_id=stage_id)
+        execution_id, token = claim_execution(db, settings)
+    kernel_worker.process_execution(session_factory, execution_id, token, settings)
+    with session_factory() as db:
+        return db.get(KernelExecution, execution_id, populate_existing=True)
+
+
+def test_worker_persists_evidence_for_staged_success(db_session_factory, kernel_case,
+                                                     test_settings, monkeypatch):
+    row = _run_worker_for_evidence(
+        monkeypatch, db_session_factory, test_settings, kernel_case,
+        _worker_result(observations=[
+            {"id": "k1", "kind": "numeric", "ok": True, "value": 150.0}],
+            kernel_generation=6, execution_time_ms=31),
+        observations=[{"id": "k1", "variable": "n_rows", "kind": "numeric"}],
+        stage_id="stage-1")
+    assert row.status == "succeeded"
+    assert row.evidence is not None
+    assert row.evidence["status"] == "succeeded"
+    assert row.evidence["kernel_generation"] == 6
+    assert row.evidence["observations"] == [
+        {"id": "k1", "kind": "numeric", "ok": True, "value": 150.0}]
+    assert row.evidence_digest and len(row.evidence_digest) == 64
+
+
+def test_worker_persists_evidence_for_timeout_and_cancelled(db_session_factory,
+                                                            kernel_case, test_settings,
+                                                            monkeypatch):
+    timed_out = _run_worker_for_evidence(
+        monkeypatch, db_session_factory, test_settings, kernel_case,
+        _worker_result(outcome="timeout", error_code="CELL_TIMEOUT",
+                       error_message="单元格执行超过 120 秒，已中断本次执行"),
+        stage_id="stage-1")
+    assert timed_out.status == "timeout"
+    assert timed_out.evidence["status"] == "timeout"
+    assert timed_out.evidence["error_message"]
+
+    cancelled = _run_worker_for_evidence(
+        monkeypatch, db_session_factory, test_settings, kernel_case,
+        _worker_result(outcome="cancelled", error_code="CELL_CANCELLED"),
+        stage_id="stage-1")
+    assert cancelled.status == "cancelled"
+    assert cancelled.evidence["status"] == "cancelled"
+
+
+def test_worker_maps_runner_code_error_to_evidence_error(db_session_factory, kernel_case,
+                                                         test_settings, monkeypatch):
+    row = _run_worker_for_evidence(
+        monkeypatch, db_session_factory, test_settings, kernel_case,
+        _worker_result(outcome="failed", error_code="CELL_ERROR",
+                       error_message="ValueError: boom",
+                       observations=[{"id": "k1", "kind": "numeric", "ok": False,
+                                      "error_type": "NameError", "error": "not defined"}]),
+        observations=[{"id": "k1", "variable": "score", "kind": "numeric"}],
+        stage_id="stage-1")
+    assert row.status == "failed"
+    assert row.error_code == "CELL_ERROR"
+    assert row.evidence["status"] == "error"
+    assert row.evidence["observations"][0]["ok"] is False
+
+
+def test_worker_does_not_write_evidence_for_plain_execution(db_session_factory,
+                                                            kernel_case, test_settings,
+                                                            monkeypatch):
+    row = _run_worker_for_evidence(
+        monkeypatch, db_session_factory, test_settings, kernel_case,
+        _worker_result(observations=[{"id": "k1", "kind": "numeric", "ok": True,
+                                      "value": 1.0}]))
+    assert row.status == "succeeded"
+    assert row.evidence is None, "非分关执行保持旧路径：不写结构化证据"
+
+
+def test_enqueue_rejects_expression_observation_without_variable(db_session_factory,
+                                                                 kernel_case):
+    with db_session_factory() as db:
+        with pytest.raises(ValueError):
+            enqueue_execution(db, record_id=kernel_case.record_id, cell_id="code",
+                              code="X = 1", timeout_seconds=30,
+                              client_request_id=str(uuid.uuid4()),
+                              observations=[{"id": "k", "kind": "shape"}])
+        with pytest.raises(ValueError):
+            enqueue_execution(db, record_id=kernel_case.record_id, cell_id="code",
+                              code="X = 1", timeout_seconds=30,
+                              client_request_id=str(uuid.uuid4()),
+                              observations=[{"id": "k", "variable": "X",
+                                             "kind": "mystery"}])
