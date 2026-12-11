@@ -88,6 +88,7 @@ test.describe('教师调整作业截止时间完整流程', () => {
     }
 
     async function login(page, username, target) {
+      await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ contentType: 'text/css', body: '' }))
       await page.goto('/login')
       await page.locator('#login-username').fill(username)
       await page.locator('#login-password').fill('mock-password')

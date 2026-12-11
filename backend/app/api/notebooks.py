@@ -15,7 +15,11 @@ router = APIRouter(prefix="/notebooks", tags=["notebooks"])
 
 # ── catchall: 旧 notebooks 路由统一终止 ─────────────────────
 
-@router.api_route("/{rest:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
+@router.get("/{rest:path}")
+@router.post("/{rest:path}")
+@router.put("/{rest:path}")
+@router.patch("/{rest:path}")
+@router.delete("/{rest:path}")
 async def catchall_deprecated(_: User = Depends(get_current_user)):
     return Response(
         content=json.dumps({"detail": {"code": "DEPRECATED", "message": "此 API 已废弃，请使用 /api/v1/experiments", "fields": {}}}),

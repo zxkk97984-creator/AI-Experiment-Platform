@@ -1,3 +1,4 @@
+import { randomUuid } from '../utils/randomUuid.js'
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { labProgressionAPI } from '../api/labProgression.js'
@@ -195,10 +196,12 @@ export const useProgressionStore = defineStore('progression', () => {
     clearTimeout(pollTimer)
     pollTimer = null
     if (disposed || !enabled.value) return
-    if (!hasActiveTask.value) return
+    const feedbackPending = stages.value.some(({ feedback }) =>
+      !feedback?.stale && ['queued', 'running'].includes(feedback?.status),
+    )
+    if (!hasActiveTask.value && !feedbackPending) return
     pollTimer = setTimeout(async () => {
       pollTimer = null
-      // 活动任务存在时持续轮询（stage_check / recovery / execution 均无死上限）。
       await load({ silent: true })
     }, POLL_INTERVAL_MS)
   }
@@ -222,8 +225,6 @@ export const useProgressionStore = defineStore('progression', () => {
   }
   async function refresh() {
     error.value = ''
-    cancelRequested.value = false
-    waitToken.value += 1
     return load({ silent: Boolean(data.value) })
   }
 
@@ -250,7 +251,7 @@ export const useProgressionStore = defineStore('progression', () => {
     return cancelRequested.value || token !== waitToken.value || disposed
   }
   function requestIdFor(key) {
-    if (!pendingRequests.has(key)) pendingRequests.set(key, crypto.randomUUID())
+    if (!pendingRequests.has(key)) pendingRequests.set(key, randomUuid())
     return pendingRequests.get(key)
   }
   function releaseRequest(key) {

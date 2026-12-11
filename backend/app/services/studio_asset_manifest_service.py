@@ -90,6 +90,8 @@ def validate_relative_asset_path(value: str) -> str:
 
 
 def _content_type(path: str) -> str:
+    if path.lower().endswith(".csv"):
+        return "text/csv"
     return guess_type(path)[0] or "application/octet-stream"
 
 

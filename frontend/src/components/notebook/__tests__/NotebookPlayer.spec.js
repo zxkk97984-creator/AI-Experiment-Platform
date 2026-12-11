@@ -31,6 +31,7 @@ vi.mock('../../../api/experiments.js', () => ({
     executeCell: vi.fn(),
     getExecution: vi.fn(),
     getActiveExecution: vi.fn(),
+    listSubmissions: vi.fn(),
     cancelExecution: vi.fn(),
     interrupt: vi.fn(),
     restart: vi.fn(),
@@ -263,6 +264,25 @@ describe('NotebookPlayer', () => {
     vi.spyOn(store, 'canNavigate').mockResolvedValue(true)
     await routerState.updateHook({ params: { id: 8 }, query: { offering_id: '12' } }, {})
     expect(experimentsAPI.ensureForModule).toHaveBeenCalledWith(8, 12)
+    wrapper.unmount()
+  })
+  it('updates load errors and reloads history when a route reuses the player', async () => {
+    experimentsAPI.ensureForModule
+      .mockRejectedValueOnce({ response: { status: 404 } })
+      .mockResolvedValueOnce({ data: { id: 102, record_revision: 2 } })
+    experimentsAPI.listSubmissions.mockResolvedValueOnce({ data: { items: [{ attempt_number: 3 }] } })
+    const wrapper = await mountPlayer()
+    expect(wrapper.text()).toContain('资源不存在')
+
+    await routerState.updateHook({ params: { id: 8 }, query: {} }, { params: { id: 7 }, query: {} })
+    expect(experimentsAPI.listSubmissions).toHaveBeenCalledWith({ record_id: 102 })
+    expect(wrapper.text()).toContain('统一 Player')
+    expect(wrapper.text()).toContain('最近提交：第 3 次')
+
+    experimentsAPI.ensureForModule.mockRejectedValueOnce({ response: { status: 404 } })
+    await routerState.updateHook({ params: { id: 9 }, query: {} }, { params: { id: 8 }, query: {} })
+    expect(wrapper.text()).toContain('资源不存在')
+    expect(wrapper.text()).not.toContain('统一 Player')
     wrapper.unmount()
   })
   it('shows environment hint under the title (Phase 5)', async () => {

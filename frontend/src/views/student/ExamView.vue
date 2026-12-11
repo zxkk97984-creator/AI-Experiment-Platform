@@ -33,6 +33,7 @@ const conflicted = ref(new Set())
 const conflict = ref(null)
 const conflictQueue = ref([])
 const saveState = ref('saved')
+const localBackupUnavailable = ref(false)
 const locked = ref(false)
 const warningVisible = ref(false)
 const dialog = ref(null)
@@ -553,19 +554,29 @@ function resolveConflict(choice) {
   flushPending()
 }
 
+function writeLocalBackup(key, payload) {
+  try {
+    if (payload === undefined) localStorage.removeItem(key)
+    else localStorage.setItem(key, JSON.stringify(payload))
+    if (payload !== undefined) localBackupUnavailable.value = false
+  } catch {
+    localBackupUnavailable.value = true
+  }
+}
+
 function persistLocalQueue() {
   if (!submission.value?.id) return
   if (!Object.keys(pending.value).length && !monitorEvents.value.length) {
-    localStorage.removeItem(queueKey.value)
+    writeLocalBackup(queueKey.value)
     return
   }
-  localStorage.setItem(queueKey.value, JSON.stringify({
+  writeLocalBackup(queueKey.value, {
     submissionId: submission.value.id,
     answers: answers.value,
     pending: pending.value,
     // 断网期间的监考事件随答案一起缓存，联网后原样补报（client_ts 不变，服务端幂等去重）
     events: monitorEvents.value,
-  }))
+  })
 }
 
 function restoreLocalQueue() {
@@ -585,15 +596,14 @@ function restoreLocalQueue() {
 }
 
 function clearLocalQueue() {
-  localStorage.removeItem(queueKey.value)
+  writeLocalBackup(queueKey.value)
   pending.value = {}
   saveState.value = 'saved'
 }
 
 function persistCodeRuns() {
   if (!submission.value?.id) return
-  if (!Object.keys(codeRunVersions.value).length) { localStorage.removeItem(codeRunKey.value); return }
-  localStorage.setItem(codeRunKey.value, JSON.stringify(codeRunVersions.value))
+  writeLocalBackup(codeRunKey.value, Object.keys(codeRunVersions.value).length ? codeRunVersions.value : undefined)
 }
 
 function restoreCodeRuns() {
@@ -602,7 +612,7 @@ function restoreCodeRuns() {
     const parsed = raw ? JSON.parse(raw) : {}
     codeRunVersions.value = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
   } catch {
-    localStorage.removeItem(codeRunKey.value)
+    writeLocalBackup(codeRunKey.value)
     codeRunVersions.value = {}
   }
 }
@@ -872,11 +882,16 @@ function onOnline() {
   }).finally(() => { if (canEdit.value) flushPending() })
 }
 
+const warningsShown = new Set()
 watch(secondsLeft, (seconds, previous) => {
   if (!active.value) return
   const warningKey = `exam-one-minute-warning:${submission.value?.id}`
-  if (seconds > 0 && seconds <= 60 && (previous > 60 || previous === undefined || !sessionStorage.getItem(warningKey))) {
-    sessionStorage.setItem(warningKey, '1')
+  if (seconds > 0 && seconds <= 60) {
+    let shown = warningsShown.has(warningKey)
+    try { shown ||= sessionStorage.getItem(warningKey) === '1' } catch { /* may be unavailable */ }
+    if (shown && previous <= 60) return
+    warningsShown.add(warningKey)
+    try { sessionStorage.setItem(warningKey, '1') } catch { /* memory fallback */ }
     warningVisible.value = true
     window.clearTimeout(warningTimer)
     warningTimer = window.setTimeout(() => { warningVisible.value = false }, 3000)
@@ -936,6 +951,7 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <p v-if="active && localBackupUnavailable" class="minute-warning" role="status">本机无法备份未同步的答案，请联网保存后再关闭页面。</p>
       <div v-if="warningVisible" class="minute-warning" role="alert">
         <strong>考试即将结束</strong><span>剩余不足 1 分钟，请尽快完成并检查答案。</span>
       </div>

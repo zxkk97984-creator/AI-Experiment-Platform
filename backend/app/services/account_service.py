@@ -205,6 +205,20 @@ def update_identity(db, user_id, updates, actor, *, request_id=None):
         updates['student_no'] = student_no
         if user.student_no and user.username == user.student_no and student_no:
             updates['username'] = student_no
+    if user.role == 'student' and updates.get('role', user.role) != 'student':
+        from app.models.teaching import OfferingEnrollment
+        active_enrollment_id = db.scalar(
+            select(OfferingEnrollment.id).where(
+                OfferingEnrollment.student_id == user.id,
+                OfferingEnrollment.status == 'active',
+            ).limit(1)
+        )
+        if active_enrollment_id is not None:
+            raise api_error(
+                409,
+                'STUDENT_HAS_ACTIVE_ENROLLMENTS',
+                '该学生仍有有效课程教学班选课记录，请先移出相关课程名单后再变更角色',
+            )
     if user.role == 'admin' and user.status == 'active' and (
         updates.get('role', user.role) != 'admin' or updates.get('status', user.status) != 'active'
     ):

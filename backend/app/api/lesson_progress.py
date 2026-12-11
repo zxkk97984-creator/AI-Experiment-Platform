@@ -7,7 +7,7 @@
 """
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -49,7 +49,8 @@ def _get_progress(db: Session, lesson_id: int, student_id: int, offering_id: int
 
 
 def _upsert_progress(
-    db: Session, lesson_id: int, student_id: int, target_status: str, *, force: bool = False
+    db: Session, lesson: Lesson, student: User, target_status: str, *,
+    offering_id: int | None = None, force: bool = False,
 ) -> LessonProgress:
     """幂等写入。
 
@@ -59,12 +60,11 @@ def _upsert_progress(
     """
     now = datetime.now(UTC)
     from app.services.offering_service import resolve_student_offering
-    lesson = db.get(Lesson, lesson_id)
-    offering = resolve_student_offering(db, lesson.chapter.course_id, db.get(User, student_id))
-    row = _get_progress(db, lesson_id, student_id, offering.id)
+    offering = resolve_student_offering(db, lesson.chapter.course_id, student, offering_id)
+    row = _get_progress(db, lesson.id, student.id, offering.id)
     if row is None:
         row = LessonProgress(
-            lesson_id=lesson_id, student_id=student_id, status=target_status,
+            lesson_id=lesson.id, student_id=student.id, status=target_status,
             offering_id=offering.id, scope_key=f"offering:{offering.id}"
         )
         row.last_accessed_at = now
@@ -83,42 +83,46 @@ def _upsert_progress(
 @router.post("/lessons/{lesson_id}/progress/start", response_model=LessonProgressRead)
 def start_lesson_progress(
     lesson_id: int,
+    offering_id: int | None = Query(default=None, gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """打开课时：记录 in_progress 与最后访问时间；已完成的课时保持 completed。"""
     _student_only(current_user)
-    _require_lesson(lesson_id, db, current_user)
-    return _upsert_progress(db, lesson_id, current_user.id, "in_progress")
+    lesson = _require_lesson(lesson_id, db, current_user)
+    return _upsert_progress(db, lesson, current_user, "in_progress", offering_id=offering_id)
 
 
 @router.post("/lessons/{lesson_id}/progress/complete", response_model=LessonProgressRead)
 def complete_lesson_progress(
     lesson_id: int,
+    offering_id: int | None = Query(default=None, gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """显式完成课时（幂等）。"""
     _student_only(current_user)
-    _require_lesson(lesson_id, db, current_user)
-    return _upsert_progress(db, lesson_id, current_user.id, "completed")
+    lesson = _require_lesson(lesson_id, db, current_user)
+    return _upsert_progress(db, lesson, current_user, "completed", offering_id=offering_id)
 
 
 @router.post("/lessons/{lesson_id}/progress/revert", response_model=LessonProgressRead)
 def revert_lesson_progress(
     lesson_id: int,
+    offering_id: int | None = Query(default=None, gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     """撤回完成：completed → in_progress（幂等）。"""
     _student_only(current_user)
-    _require_lesson(lesson_id, db, current_user)
-    return _upsert_progress(db, lesson_id, current_user.id, "in_progress", force=True)
+    lesson = _require_lesson(lesson_id, db, current_user)
+    return _upsert_progress(db, lesson, current_user, "in_progress", offering_id=offering_id, force=True)
 
 
 @router.get("/courses/{course_id}/progress", response_model=CourseProgressRead)
 def get_course_progress(
     course_id: int,
+    offering_id: int | None = Query(default=None, gt=0),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -129,7 +133,7 @@ def get_course_progress(
         raise api_error(403, "FORBIDDEN", "没有权限查看该课程进度")
 
     from app.services.offering_service import resolve_student_offering
-    offering = resolve_student_offering(db, course_id, current_user, write=False)
+    offering = resolve_student_offering(db, course_id, current_user, offering_id, write=False)
     lessons = db.scalars(
         select(Lesson)
         .join(Chapter, Chapter.id == Lesson.chapter_id)

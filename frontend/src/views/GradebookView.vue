@@ -1,4 +1,5 @@
 <script setup>
+import { randomUuid } from '../utils/randomUuid.js'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { vDialogFocus } from '../directives/dialogFocus.js'
@@ -251,7 +252,7 @@ function isCurrentBook(version, selectedOffering) {
   return pageActive && version === requestVersion && selectedOffering === offeringId.value
 }
 function createKey(prefix) {
-  return `${prefix}-${crypto.randomUUID()}`
+  return `${prefix}-${randomUuid()}`
 }
 function normalizeLoadedConfig(categories) {
   return (categories || []).map(category => ({

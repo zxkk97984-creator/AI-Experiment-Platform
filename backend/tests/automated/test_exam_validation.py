@@ -1,11 +1,16 @@
 """Task 4: 考试题目与发布校验——PublicCase迁移、题型校验、发布门禁"""
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
-from app.schemas import ExamQuestionCreate, ExamQuestionUpdate, PublicCase
-from app.services.exam_service import score_choice_answer, validate_publish, validate_question
+from app.schemas import (
+    AssignmentUpdate, ChapterUpdate, CourseUpdate, ExamQuestionCreate,
+    ExamQuestionUpdate, ExamUpdate, JudgeQuestionUpdate, LessonUpdate, PublicCase,
+)
+from app.services.exam_service import exam_score_visible_at, score_choice_answer, validate_publish, validate_question
+from app.services.time_utils import as_utc
 from conftest import auth_header, create_course_db, create_user, login
 from teaching_test_support import grant_course_students
 
@@ -13,6 +18,78 @@ from teaching_test_support import grant_course_students
 def _enroll_student_for_publish(db_session_factory, course_id, username):
     """管理员显式分班授权，冻结 all_enrolled audience 的真实班级名单。"""
     return grant_course_students(db_session_factory, course_id, [username])
+
+
+@pytest.mark.parametrize(("schema", "field"), [
+    (CourseUpdate, "title"), (ChapterUpdate, "order_index"), (LessonUpdate, "chapter_id"),
+    (AssignmentUpdate, "environment_version_id"), (JudgeQuestionUpdate, "public_cases"),
+    (ExamUpdate, "show_score_after_grading"), (ExamQuestionUpdate, "order_index"),
+])
+def test_patch_rejects_explicit_null_for_required_storage_fields(schema, field):
+    assert schema.model_validate({}).model_dump(exclude_unset=True) == {}
+    with pytest.raises(PydanticValidationError):
+        schema.model_validate({field: None})
+
+
+def test_exam_patch_preserves_absolute_times(client, db_session_factory):
+    create_user(db_session_factory, "tz_teacher", "teacher")
+    create_user(db_session_factory, "tz_student", "student")
+    token, _ = login(client, "tz_teacher")
+    headers = auth_header(token)
+    course_id = create_course_db(db_session_factory, teacher_username="tz_teacher", status="published")
+    offering_id = _enroll_student_for_publish(db_session_factory, course_id, "tz_student")
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    local_zone = timezone(timedelta(hours=8))
+    end = start + timedelta(hours=1)
+    exam = client.post("/api/v1/exams", headers=headers, json={
+        "course_id": course_id, "offering_id": offering_id, "title": "时区验证",
+        "start_at": start.astimezone(local_zone).isoformat(),
+        "end_at": end.astimezone(local_zone).isoformat(),
+    })
+    assert exam.status_code == 201, exam.text
+    assert as_utc(datetime.fromisoformat(exam.json()["start_at"])) == start
+    url = f"/api/v1/exams/{exam.json()['id']}"
+    question = client.post(f"{url}/questions", headers=headers, json={
+        "question_type": "true_false", "prompt": "斐波那契序列可用递推定义。",
+        "correct_answer": {"correct": ["T"]}, "points": 10,
+    })
+    assert question.status_code == 201, question.text
+    published = client.patch(url, headers=headers, json={"status": "published"})
+    assert published.status_code == 200, published.text
+    extended = client.patch(url, headers=headers, json={"end_at": (end + timedelta(hours=1)).isoformat()})
+    assert extended.status_code == 200, extended.text
+
+
+def test_exam_appeal_window_starts_when_the_whole_exam_is_graded():
+    from app.models import CodeGrade, Exam, ExamAnswer, ExamSubmission
+
+    graded = datetime.now(timezone.utc)
+    earlier = graded - timedelta(days=20)
+    exam = Exam(score_published_at=earlier)
+    submission = ExamSubmission(graded_at=graded)
+    answer = ExamAnswer(finished_at=earlier)
+    grade = CodeGrade(finished_at=earlier)
+
+    assert exam_score_visible_at(exam, submission, grade, answer) == graded
+
+
+def test_exam_question_rejects_invalid_type_and_answer_shape_before_writing(client, db_session_factory):
+    create_user(db_session_factory, "question_teacher", "teacher")
+    token, _ = login(client, "question_teacher")
+    headers = auth_header(token)
+    course_id = create_course_db(db_session_factory, teacher_username="question_teacher", status="published")
+    exam = client.post("/api/v1/exams", headers=headers, json={"course_id": course_id, "title": "题型校验"})
+    assert exam.status_code == 201, exam.text
+    url = f"/api/v1/exams/{exam.json()['id']}/questions"
+    question = client.post(url, headers=headers, json={
+        "question_type": "true_false", "prompt": "斐波那契序列可用递推定义。",
+        "correct_answer": {"correct": ["T"]}, "points": 10,
+    })
+    assert question.status_code == 201, question.text
+    for payload in ({"question_type": "unknown"}, {"correct_answer": {"correct": None}}):
+        response = client.patch(f"{url}/{question.json()['id']}", headers=headers, json=payload)
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["code"] == "QUESTION_INVALID"
 
 
 # ═══════════════════════════════════════════════════════════════

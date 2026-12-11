@@ -48,7 +48,9 @@ export const useAuthStore = defineStore('auth', () => {
   function setUser(u) {
     user.value = u
     if (u) safeSetItem('user', JSON.stringify(u))
-    else localStorage.removeItem('user')
+    else {
+      try { localStorage.removeItem('user') } catch { /* storage may be unavailable */ }
+    }
   }
 
   async function login(username, password) {
@@ -128,19 +130,20 @@ export const useAuthStore = defineStore('auth', () => {
     sessionGeneration.value += 1
     accessToken.value = ''
     user.value = null
-    localStorage.removeItem('user')
-    // 未同步考试答案只属于当前登录会话，退出后必须清理，避免下一位
-    // 使用同一台教学电脑的学生看到或误同步上一位学生的本地队列。
-    for (let index = localStorage.length - 1; index >= 0; index -= 1) {
-      const key = localStorage.key(index)
-      if (
-        key?.startsWith('exam-answer-queue:') ||
-        key?.startsWith('exam-code-runs:') ||
-        key?.startsWith('exam-tab-lock:')
-      ) {
-        localStorage.removeItem(key)
+    try {
+      localStorage.removeItem('user')
+      // 答案队列、代码运行记录和标签页锁属于刚退出的会话。
+      for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+        const key = localStorage.key(index)
+        if (
+          key?.startsWith('exam-answer-queue:') ||
+          key?.startsWith('exam-code-runs:') ||
+          key?.startsWith('exam-tab-lock:')
+        ) {
+          localStorage.removeItem(key)
+        }
       }
-    }
+    } catch { /* in-memory session is already cleared */ }
   }
 
   function logout() {

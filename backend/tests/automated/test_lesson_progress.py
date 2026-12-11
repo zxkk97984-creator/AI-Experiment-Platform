@@ -4,6 +4,8 @@
 - 完成显式操作、可撤回；跨设备（新客户端）读到同一服务端事实
 - 选课鉴权；课程进度聚合（total/completed/percent/next_lesson_id）
 """
+from datetime import date, timedelta
+
 from conftest import auth_header, create_user, grant_teaching_fixture, login
 from sqlalchemy import select
 
@@ -16,6 +18,7 @@ from app.models import (
     LessonProgress,
 )
 from app.models.teaching import CourseOffering
+from app.services.offering_service import enroll_student
 
 API = "/api/v1"
 
@@ -219,7 +222,7 @@ def test_last_accessed_updates_on_open(client, db_session_factory):
 def test_closed_term_progress_is_readable_but_writes_remain_read_only(client, db_session_factory):
     course_id, lesson_ids = _setup_course(
         db_session_factory, teacher_name="lp-closed-teacher", course_title="关闭学期进度课")
-    _enroll(db_session_factory, course_id, "lp-closed-term")
+    student_id = _enroll(db_session_factory, course_id, "lp-closed-term")
     token, _ = login(client, "lp-closed-term")
 
     completed = client.post(
@@ -229,6 +232,7 @@ def test_closed_term_progress_is_readable_but_writes_remain_read_only(client, db
     with db_session_factory() as db:
         offering = db.scalar(select(CourseOffering).where(CourseOffering.course_id == course_id))
         db.get(AcademicTerm, offering.academic_term_id).status = "closed"
+        historical_id = offering.id
         db.commit()
 
     progress = client.get(f"{API}/courses/{course_id}/progress", headers=auth_header(token))
@@ -242,3 +246,33 @@ def test_closed_term_progress_is_readable_but_writes_remain_read_only(client, db
         f"{API}/lessons/{lesson_ids[0]}/progress/start", headers=auth_header(token))
     assert blocked.status_code == 409
     assert blocked.json()["detail"]["code"] == "OFFERING_READ_ONLY"
+
+    with db_session_factory() as db:
+        term = AcademicTerm(code="lp-retake", name="重修学期", start_date=date.today(),
+                            end_date=date.today() + timedelta(days=90), status="active")
+        db.add(term)
+        db.flush()
+        course = db.get(Course, course_id)
+        new_offering = CourseOffering(course_id=course_id, academic_term_id=term.id,
+                                      teacher_id=course.teacher_id, status="active")
+        db.add(new_offering)
+        db.flush()
+        enroll_student(db, new_offering, student_id, origin="manual")
+        current_id = new_offering.id
+        db.commit()
+
+    headers = auth_header(token)
+    base_url = f"{API}/courses/{course_id}/progress"
+    current = client.get(base_url, headers=headers)
+    assert current.status_code == 200 and current.json()["completed"] == 0
+    historical = client.get(base_url, headers=headers, params={"offering_id": historical_id})
+    assert historical.status_code == 200 and historical.json()["completed"] == 1
+
+    lesson_url = f"{API}/lessons/{lesson_ids[0]}/progress"
+    for action in ("start", "complete", "revert"):
+        rejected = client.post(f"{lesson_url}/{action}", headers=headers, params={"offering_id": historical_id})
+        assert rejected.status_code == 409
+        assert rejected.json()["detail"]["code"] == "OFFERING_READ_ONLY"
+    saved = client.post(f"{lesson_url}/complete", headers=headers, params={"offering_id": current_id})
+    assert saved.status_code == 200, saved.text
+    assert {row.offering_id for row in _rows(db_session_factory, lesson_ids[0], student_id)} == {current_id}

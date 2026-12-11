@@ -95,6 +95,7 @@ test.describe('学生：练习排行榜', () => {
 
 test.describe('学生：个人中心成长记录', () => {
   test('统计卡 / 打卡日历 / 徽章墙 / 成长曲线（桌面 + 窄屏）', async ({ page }) => {
+    await page.clock.setFixedTime(new Date('2026-10-13T12:00:00Z'))
     await page.setViewportSize(DESKTOP)
     await practiceSocialFixture(page, 'student', { optIn: true })
     await page.goto('/account/profile?tab=growth')

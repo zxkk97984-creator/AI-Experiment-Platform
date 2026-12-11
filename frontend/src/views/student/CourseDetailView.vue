@@ -20,6 +20,9 @@ import { examsAPI } from '../../api/exams.js'
 import { dashboardAPI } from '../../api/dashboard.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { useAppStore } from '../../stores/app.js'
+import { parseApiDateTime } from '../../utils/format.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -43,6 +46,10 @@ const selectedTab = () => tabKeys.includes(route.query.tab) ? route.query.tab : 
 const tab = ref(selectedTab())
 const gradeCourseTitle = ref('')
 let fetchGeneration = 0
+const experimentsGuard = createLatestRequestGuard()
+const progressGuard = createLatestRequestGuard()
+let lastExperimentsOfferingId = null
+const experimentsLoading = ref(false)
 function changeTab(value) {
   tab.value = value
   const query = { ...route.query }
@@ -122,8 +129,12 @@ const courseAnnouncements = computed(() =>
 /** 下一场考试：最近一场尚未开始的 */
 const nextExam = computed(() => {
   const now = Date.now()
-  const future = exams.value.filter((e) => e.starts_at && new Date(e.starts_at).getTime() > now)
-  return future.sort((a, b) => new Date(a.starts_at) - new Date(b.starts_at))[0] || null
+  const future = exams.value.filter((e) => {
+    if (!e.start_at) return false
+    const ts = parseApiDateTime(e.start_at).getTime()
+    return !Number.isNaN(ts) && ts > now
+  })
+  return future.sort((a, b) => parseApiDateTime(a.start_at) - parseApiDateTime(b.start_at))[0] || null
 })
 
 const offeringId = computed(() => {
@@ -147,7 +158,7 @@ const experimentLessons = computed(() =>
 
 function formatTime(value) {
   if (!value) return ''
-  const date = new Date(value)
+  const date = parseApiDateTime(value)
   return Number.isNaN(date.getTime()) ? '' : timeFmt.format(date)
 }
 
@@ -169,11 +180,43 @@ function lessonIcon(lesson) {
   return 'lock'
 }
 
+async function loadOfferingExperiments(offering) {
+  const token = experimentsGuard.begin()
+  releasedExperiments.value = []
+  experimentsLoadFailed.value = false
+  experimentsLoading.value = Boolean(offering)
+  if (!offering) return
+  try {
+    const res = await offeringsAPI.experiments(offering)
+    if (!experimentsGuard.isLatest(token)) return
+    releasedExperiments.value = res.data?.items || []
+  } catch {
+    if (!experimentsGuard.isLatest(token)) return
+    releasedExperiments.value = []
+    experimentsLoadFailed.value = true
+  } finally {
+    if (experimentsGuard.isLatest(token)) experimentsLoading.value = false
+  }
+}
+
+async function loadCourseProgress(id, offering) {
+  const token = progressGuard.begin()
+  courseProgress.value = null
+  try {
+    const res = await progressAPI.getCourse(id, offering)
+    if (progressGuard.isLatest(token)) courseProgress.value = res.data
+  } catch { /* progress does not block course content */ }
+}
+
 async function fetchAll() {
   const generation = ++fetchGeneration
+  experimentsGuard.invalidate()
+  progressGuard.invalidate()
+  lastExperimentsOfferingId = null
   const id = courseId.value
   course.value = null; chapters.value = []; assignments.value = []; exams.value = []; dashboard.value = null; courseProgress.value = null; enrolled.value = false
   releasedExperiments.value = []; experimentsLoadFailed.value = false
+  experimentsLoading.value = false
   loading.value = true
   fetchError.value = false
   notFound.value = false
@@ -200,34 +243,27 @@ async function fetchAll() {
   if (enrolled.value) {
     // 已选课：并发加载章节、作业、考试、dashboard、进度与本班实验发布清单
     const offering = offeringId.value
+    lastExperimentsOfferingId = offering
+    loadOfferingExperiments(offering)
     const results = await Promise.allSettled([
-      coursesAPI.getChapters(id),
-      assignmentsAPI.list({ course_id: id }),
-      examsAPI.list({ course_id: id }),
+      fetchAllPages((params) => coursesAPI.getChapters(id, params)),
+      fetchAllPages((params) => assignmentsAPI.list({ course_id: id, ...params })),
+      fetchAllPages((params) => examsAPI.list({ course_id: id, ...params })),
       dashboardAPI.student(),
-      progressAPI.getCourse(id),
-      offering ? offeringsAPI.experiments(offering) : Promise.resolve({ data: { items: [] } }),
+      loadCourseProgress(id, offering),
     ])
     if (generation !== fetchGeneration) return
     if (results[0].status === 'fulfilled') {
-      chapters.value = results[0].value.data?.items || results[0].value.data || []
+      chapters.value = results[0].value
     }
     if (results[1].status === 'fulfilled') {
-      assignments.value = results[1].value.data?.items || results[1].value.data || []
+      assignments.value = results[1].value
     }
     if (results[2].status === 'fulfilled') {
-      exams.value = results[2].value.data?.items || results[2].value.data || []
+      exams.value = results[2].value
     }
     if (results[3].status === 'fulfilled') {
       dashboard.value = results[3].value.data
-    }
-    if (results[4].status === 'fulfilled') {
-      courseProgress.value = results[4].value.data
-    }
-    if (results[5].status === 'fulfilled') {
-      releasedExperiments.value = results[5].value.data?.items || []
-    } else {
-      experimentsLoadFailed.value = true
     }
   } else {
     // 未选课：不请求章节/作业/考试/dashboard，避免预期中的 403
@@ -254,7 +290,10 @@ async function handleEnroll() {
 }
 
 function goLesson(lesson) {
-  router.push(`/student/courses/${courseId.value}/lessons/${lesson.id}`)
+  const path = `/student/courses/${courseId.value}/lessons/${lesson.id}`
+  const hasOfferingContext = route.query.offering_id || course.value?.course_offerings?.length > 1
+  const query = hasOfferingContext && offeringId.value ? { offering_id: String(offeringId.value) } : null
+  router.push(query ? { path, query } : path)
 }
 function goAssignment(id) {
   router.push(`/student/assignments/${id}`)
@@ -263,10 +302,11 @@ function goExam(id) {
   router.push(`/student/exams/${id}`)
 }
 function goExperiment(lessonId) {
+  const resolvedOfferingId = offeringId.value
   router.push({
     name: 'StudentNotebook',
     params: { id: courseId.value, lid: lessonId },
-    query: route.query.offering_id ? { offering_id: route.query.offering_id } : {},
+    query: resolvedOfferingId ? { offering_id: String(resolvedOfferingId) } : {},
   })
 }
 function goNext() {
@@ -293,7 +333,18 @@ function scoreTone(score) {
 }
 
 watch(courseId, fetchAll, { immediate: true })
-onBeforeUnmount(() => { ++fetchGeneration })
+watch(offeringId, (next) => {
+  if (!enrolled.value) return
+  if (next === lastExperimentsOfferingId) return
+  lastExperimentsOfferingId = next
+  loadOfferingExperiments(next)
+  loadCourseProgress(courseId.value, next)
+})
+onBeforeUnmount(() => {
+  ++fetchGeneration
+  experimentsGuard.invalidate()
+  progressGuard.invalidate()
+})
 </script>
 
 <template>
@@ -441,7 +492,7 @@ onBeforeUnmount(() => { ++fetchGeneration })
                   <span class="recent-row-icon" aria-hidden="true"><AppIcon name="exam" :size="16" /></span>
                   <span class="recent-row-text">
                     <span class="recent-row-title">{{ e.title }}</span>
-                    <span class="recent-row-meta">考试 · {{ formatTime(e.starts_at) }}</span>
+                    <span class="recent-row-meta">考试 · {{ formatTime(e.start_at) }}</span>
                   </span>
                   <AppIcon name="chevron-right" :size="14" />
                 </button>
@@ -486,7 +537,7 @@ onBeforeUnmount(() => { ++fetchGeneration })
                   <span class="side-row-icon" aria-hidden="true"><AppIcon name="exam" :size="16" /></span>
                   <button type="button" class="side-row-main" @click="goExam(nextExam.id)">
                     <span class="side-row-title">下一场考试：{{ nextExam.title }}</span>
-                    <span class="side-row-meta">{{ formatTime(nextExam.starts_at) }} · {{ nextExam.duration_minutes }} 分钟</span>
+                    <span class="side-row-meta">{{ formatTime(nextExam.start_at) }} · {{ nextExam.duration_minutes }} 分钟</span>
                   </button>
                 </li>
                 <li v-for="a in courseAnnouncements.slice(0, 3)" :key="a.id" class="side-row">
@@ -558,6 +609,7 @@ onBeforeUnmount(() => { ++fetchGeneration })
               <AppIcon name="chevron-right" :size="14" />
             </button>
           </div>
+          <p v-else-if="experimentsLoading" class="empty-inline" role="status">正在加载本班实验…</p>
           <p v-else class="empty-inline">本班暂未发布实验</p>
         </UiPanel>
 
@@ -569,7 +621,7 @@ onBeforeUnmount(() => { ++fetchGeneration })
               <span class="recent-row-icon" aria-hidden="true"><AppIcon name="exam" :size="16" /></span>
               <span class="recent-row-text">
                 <span class="recent-row-title">{{ e.title }}</span>
-                <span class="recent-row-meta">{{ formatTime(e.starts_at) }} · {{ e.duration_minutes }} 分钟</span>
+                <span class="recent-row-meta">{{ formatTime(e.start_at) }} · {{ e.duration_minutes }} 分钟</span>
               </span>
               <AppIcon name="chevron-right" :size="14" />
             </button>

@@ -261,7 +261,9 @@ def test_progression_contract_and_record_detail_flag(client, staged_case, test_s
     assert stage_by_id(payload, "stage-2")["state"] == "locked"
     assert stage_by_id(payload, "stage-3")["state"] == "locked"
     assert stage_by_id(payload, "stage-1")["check_trigger_cell_id"] == "c1"
-    assert stage_by_id(payload, "stage-1")["feedback"] == {"message": "", "stale": False}
+    assert stage_by_id(payload, "stage-1")["feedback"] == {
+        "status": None, "message": "", "stale": False, "result": {}, "error_code": None,
+    }
     assert payload["active_task"] is None and payload["recovery"] is None
     assert isinstance(payload["datasets"], list)
     # 学生投影不得出现私有判据或教师配置字段
@@ -580,8 +582,12 @@ def test_teacher_confirm_and_revoke_with_audit_reason(client, staged_case,
 # ═══════════════════════════════════════════════════════════════
 
 
-def test_recovery_create_and_cancel(client, staged_case, db_session_factory, test_settings):
+@pytest.mark.parametrize("versioned", [False, True])
+def test_recovery_create_and_cancel(client, staged_case, db_session_factory, test_settings, versioned):
     row = record(client, staged_case, test_settings)
+    with db_session_factory() as db:
+        db.get(LabRecord, row["id"]).progression_revision = 3
+        db.commit()
     payload = get_progression(client, row["id"], staged_case.student, test_settings)
     created = client.post(
         f"/api/v1/labs/records/{row['id']}/recoveries",
@@ -596,9 +602,18 @@ def test_recovery_create_and_cancel(client, staged_case, db_session_factory, tes
     refreshed = get_progression(client, row["id"], staged_case.student, test_settings)
     assert refreshed["recovery"]["id"] == recovery["id"]
     assert refreshed["active_task"]["kind"] == "recovery"
-    cancelled = client.post(
-        f"/api/v1/labs/records/{row['id']}/recoveries/{recovery['id']}/cancel",
-        headers=headers(staged_case.student, test_settings))
+    url = f"/api/v1/labs/records/{row['id']}/recoveries/{recovery['id']}/cancel"
+    auth = headers(staged_case.student, test_settings)
+    if versioned:
+        mismatch = client.post(url, headers=auth, json={"expected_progression_revision": 0})
+        assert mismatch.status_code == 409, mismatch.text
+        assert error_code(mismatch) == "PROGRESSION_REVISION_CONFLICT"
+        cancelled = client.post(url, headers=auth, json={
+            "expected_record_revision": refreshed["record_revision"],
+            "expected_progression_revision": refreshed["progression_revision"],
+        })
+    else:
+        cancelled = client.post(url, headers=auth)
     assert cancelled.status_code == 200, cancelled.text
     assert cancelled.json()["status"] == "cancelled"
     after = get_progression(client, row["id"], staged_case.student, test_settings)

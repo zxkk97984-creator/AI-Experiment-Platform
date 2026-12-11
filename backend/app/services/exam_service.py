@@ -1,11 +1,14 @@
 """考试系统业务逻辑"""
+from __future__ import annotations
+
 import hashlib
 import hmac
 import logging
+import math
 import random
 import re
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select, update
@@ -13,7 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.errors import api_error
-from app.models import (AuditEvent, Exam, ExamAnswer, ExamEvent, ExamGrade, ExamQuestion,
+from app.models import (AuditEvent, CodeGrade, Exam, ExamAnswer, ExamEvent, ExamGrade, ExamQuestion,
                         ExamSubmission, JudgeGradingVersion, QuestionRubric, SchedulerCursor,
                         User)
 from app.services.student_ai_results import build_student_grading_breakdown
@@ -29,6 +32,8 @@ _CLIENT_EVENT_KINDS = ("blur", "focus", "reconnect")
 _MAX_EVENT_DURATION_MS = 24 * 60 * 60 * 1000
 
 def require_exam_editable(exam, user):
+    if exam is None:
+        raise api_error(404, "EXAM_NOT_FOUND", "考试不存在")
     if user.role != "admin" and exam.created_by_id != user.id:
         raise api_error(403, "FORBIDDEN", "只能管理自己的考试")
     if exam.status != "draft":
@@ -108,7 +113,7 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
     errors = []
 
     # 所有题型通用校验
-    if not question.points or question.points <= 0:
+    if not question.points or not math.isfinite(question.points) or question.points <= 0:
         errors.append(f"题目 {label}: 分值必须大于 0，当前为 {question.points}")
 
     if question.question_type in ("single_choice", "multi_choice"):
@@ -116,6 +121,8 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
         if len(options) < 2:
             errors.append(f"题目 {label}: 选项至少需要 2 个，当前 {len(options)} 个")
         correct = (question.correct_answer or {}).get("correct", [])
+        if not isinstance(correct, list) or not all(isinstance(key, str) for key in correct):
+            return errors + [f"题目 {label}: 正确答案必须为选项标识列表"]
         if question.question_type == "single_choice":
             if len(correct) != 1:
                 errors.append(f"题目 {label}: 单选题必须有恰好 1 个正确答案，当前 {len(correct)} 个")
@@ -138,12 +145,14 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
         if question.options:
             errors.append(f"题目 {label}: 判断题不能配置选项")
         correct = (question.correct_answer or {}).get("correct", [])
-        if len(correct) != 1 or correct[0] not in ("T", "F"):
+        if not isinstance(correct, list) or len(correct) != 1 or correct[0] not in ("T", "F"):
             errors.append(f"题目 {label}: 判断题正确答案必须是 T 或 F 中的恰好一个")
 
     elif question.question_type == "fill_blank":
         markers = _BLANK_PATTERN.findall(question.prompt or "")
         configured = (question.correct_answer or {}).get("blanks", [])
+        if not isinstance(configured, list) or not all(isinstance(blank, dict) for blank in configured):
+            return errors + [f"题目 {label}: 填空题答案配置必须为空格对象列表"]
         configured_ids = [str(blank.get("id", "")) for blank in configured]
         if not markers:
             errors.append(f"题目 {label}: 填空题至少需要插入一个空格")
@@ -152,8 +161,10 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
         if markers != configured_ids:
             errors.append(f"题目 {label}: 填空题占位符与答案配置不一致")
         for blank in configured:
-            accepted = [str(value).strip() for value in blank.get("accepted_answers", [])]
-            if not accepted or any(not value for value in accepted):
+            accepted = blank.get("accepted_answers", [])
+            if not isinstance(accepted, list) or not accepted or any(
+                value is None or not str(value).strip() for value in accepted
+            ):
                 errors.append(f"题目 {label}: 每个空格至少需要一个非空可接受答案")
 
     elif question.question_type == "code":
@@ -177,13 +188,13 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
 
 
 def validate_publish(exam, db):
-    if not exam.start_at or not exam.end_at:
+    from app.services.time_utils import as_utc
+
+    start_at, end_at = as_utc(exam.start_at), as_utc(exam.end_at)
+    if start_at is None or end_at is None:
         raise api_error(422, "PUBLISH_INVALID", "发布考试前必须设置开始时间和最晚进入时间")
-    if exam.start_at and exam.end_at and exam.start_at >= exam.end_at:
+    if start_at >= end_at:
         raise api_error(422, "PUBLISH_INVALID", "开始时间必须早于结束时间")
-    if (exam.timing_mode or "unified") == "unified" and not exam.end_at:
-        # 统一时间交卷必须能收敛到考试结束时间；没有 end_at 就无法确定统一收卷时刻。
-        raise api_error(422, "PUBLISH_INVALID", "统一时间交卷模式必须设置考试结束时间")
     if exam.show_answers_after_review and not exam.show_questions_after_review:
         raise api_error(422, "PUBLISH_INVALID", "公开标准答案时必须同时公开题目")
     if not exam.duration_minutes or exam.duration_minutes <= 0:
@@ -743,7 +754,6 @@ def retry_exam_submission(submission_id: int, answer_ids: list[int], actor, db):
 
 
 def get_my_grade(exam_id, student, db):
-    from app.models import CodeGrade
     exam = db.get(Exam, exam_id)
     sub = db.scalar(select(ExamSubmission).where(
         ExamSubmission.exam_id == exam_id, ExamSubmission.student_id == student.id))
@@ -751,31 +761,29 @@ def get_my_grade(exam_id, student, db):
         raise api_error(404, "SUBMISSION_NOT_FOUND", "未找到考试记录")
     answers = db.scalars(select(ExamAnswer).where(ExamAnswer.submission_id == sub.id)).all()
 
+    score_visible = is_exam_score_visible(exam, sub)
+    grading_details_visible = bool(score_visible and exam.review_released_at and exam.show_answers_after_review)
     answer_list = []
-    answers_visible = bool(exam and exam.review_released_at and exam.show_answers_after_review)
     for a in answers:
         # 安全返回：system_error 只暴露通用状态，绝不返回内部错误原文
         # （禁止泄露 hidden tests、学生代码、密钥、堆栈）
         item = {"question_id": a.question_id, "grading_status": a.grading_status,
-                "score": a.score if answers_visible else None,
+                "score": a.score if grading_details_visible else None,
                 "system_error": "评分遇到系统问题，请联系教师" if a.system_error else None}
-        if answers_visible:
+        if grading_details_visible:
             item["manual_score_reason"] = a.manual_score_reason
             item["manual_score_at"] = a.manual_score_at
-        # active 模式：返回安全的学生反馈（F/A/R/Q、扣分依据、测试结果、代码建议）
-        # shadow 模式：不泄露 AI 数据，仅返回确定性分数
-        cg = db.scalar(
-            select(CodeGrade).where(
-                CodeGrade.exam_answer_id == a.id,
-                CodeGrade.mode == "active",
-                CodeGrade.status == "completed",
+            cg = db.scalar(
+                select(CodeGrade).where(
+                    CodeGrade.exam_answer_id == a.id,
+                    CodeGrade.mode == "active",
+                    CodeGrade.status == "completed",
+                )
             )
-        )
-        if answers_visible and cg and cg.ai_result:
-            item["grading_breakdown"] = build_student_grading_breakdown(cg)
+            if cg and cg.ai_result:
+                item["grading_breakdown"] = build_student_grading_breakdown(cg)
         answer_list.append(item)
 
-    score_visible = bool(exam and exam.show_score_after_grading and sub.status == "graded")
     max_score = _frozen_exam_max_score(sub)
     return {"submission_id": sub.id, "status": sub.status, "score": sub.score if score_visible else None,
             "score_visible": score_visible, "max_score": max_score,
@@ -920,6 +928,39 @@ def _saved_answer_payload(answer: ExamAnswer, *, include_score: bool = False) ->
     return payload
 
 
+def is_exam_score_visible(exam: Exam | None, submission: ExamSubmission | None) -> bool:
+    """统一判断考试成绩是否对学生可见（F01：会话、通知、申诉共用同一真相源）。"""
+    return bool(
+        exam is not None
+        and submission is not None
+        and submission.status == "graded"
+        and exam.show_score_after_grading
+    )
+
+
+def exam_score_visible_at(
+    exam: Exam | None,
+    submission: ExamSubmission | None,
+    grade: CodeGrade | None = None,
+    answer: ExamAnswer | None = None,
+) -> datetime | None:
+    """计算考试成绩实际对学生可见的起算时间（F04：延后公开从公开时点起算）。"""
+    from app.services.time_utils import as_utc
+
+    finished_times = (
+        grade.finished_at if grade is not None else None,
+        answer.finished_at if answer is not None else None,
+        answer.manual_score_at if answer is not None else None,
+        submission.graded_at if submission is not None else None,
+    )
+    legacy_time = (submission.submitted_at if submission is not None else None) or (
+        answer.created_at if answer is not None else None
+    ) or (submission.created_at if submission is not None else None)
+    graded_at = max((as_utc(value) for value in finished_times if value is not None), default=as_utc(legacy_time))
+    published_at = as_utc(exam.score_published_at or exam.review_released_at) if exam is not None else None
+    return max((value for value in (published_at, graded_at) if value is not None), default=None)
+
+
 def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
     """统一构建候考、作答恢复与结果页会话；任何正确答案公开都在此处集中控制。"""
     from app.services.time_utils import as_utc, utc_now
@@ -946,7 +987,7 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
                 db.refresh(submission)
 
     summary = build_student_exam_summary(exam, submission, db, now)
-    score_visible = bool(submission and submission.status == "graded" and exam.show_score_after_grading)
+    score_visible = is_exam_score_visible(exam, submission)
     questions_visible = bool(exam.review_released_at and exam.show_questions_after_review)
     answers_visible = bool(questions_visible and exam.show_answers_after_review)
     student_status, _is_completed, _can_start = student_exam_status(exam, submission, now)
@@ -1421,8 +1462,6 @@ def scan_expired_exams(db, now) -> dict:
 
 def create_question(db, exam_id, payload, user):
     exam = db.get(Exam, exam_id)
-    if not exam:
-        raise api_error(404, "EXAM_NOT_FOUND", "考试不存在")
     require_exam_editable(exam, user)
     q = ExamQuestion(exam_id=exam_id, **payload)
     requested_mode = payload.get("grading_mode")
@@ -1467,13 +1506,14 @@ def update_question(db, exam_id, question_id, payload, user):
         q.grading_mode = "legacy"
 
     # 更新后校验（按排序位置计算展示题号，删除造成的 order_index 空洞不影响编号）
-    position = db.scalar(
-        select(func.count()).where(
-            ExamQuestion.exam_id == exam_id,
-            ExamQuestion.id != question_id,
-            ExamQuestion.order_index < q.order_index,
-        )
-    ) or 0
+    with db.no_autoflush:
+        position = db.scalar(
+            select(func.count()).where(
+                ExamQuestion.exam_id == exam_id,
+                ExamQuestion.id != question_id,
+                ExamQuestion.order_index < q.order_index,
+            )
+        ) or 0
     errors = validate_question(q, number=position + 1)
     if errors:
         raise api_error(422, "QUESTION_INVALID", "题目校验失败：" + "; ".join(errors))

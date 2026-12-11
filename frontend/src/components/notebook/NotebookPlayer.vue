@@ -9,7 +9,8 @@ import StageProgressionPanel from './StageProgressionPanel.vue'
 import AppIcon from '../ui/AppIcon.vue'
 import { useExperimentStore } from '../../stores/experiment.js'
 import { useProgressionStore } from '../../stores/progression.js'
-import { useAppStore } from '../../stores/app.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
 
 const props = defineProps({
   mode: { type: String, required: true },
@@ -18,17 +19,17 @@ const props = defineProps({
 })
 
 const router = useRouter()
-const route = router.currentRoute?.value || { query: {} }
 const store = useExperimentStore()
 const progression = useProgressionStore()
-const app = useAppStore()
 
 const loading = ref(true)
 const loadError = ref(null)
 const showMenu = ref(false)
 const labEnabled = ref(false)
 const labPanel = ref(null)
+const stagePanel = ref(null)
 let leaving = false
+const notebookRequest = createLatestRequestGuard()
 
 const statusClass = computed(() => {
   if (store.saving) return 'saving'
@@ -112,30 +113,39 @@ function cancelRun() {
   else store.cancelExecution()
 }
 async function submit() {
-  if (staged.value) await store.submitExperiment()
+  if (staged.value) await stagePanel.value?.submitStages()
   else if (labEnabled.value || store.labEnabled) await labPanel.value?.submit()
   else await store.submitExperiment()
 }
 
-onMounted(async () => {
+async function loadNotebook(mode, entryId, courseId, query) {
+  const token = notebookRequest.begin()
+  const offering = positiveRouteId(query?.offering_id)
+  const offeringArgs = offering ? [Number(offering)] : []
+  loading.value = true
+  loadError.value = null
+  showMenu.value = false
+  labEnabled.value = false
   try {
-    if (props.mode === 'lesson') {
-      await (route.query.offering_id ? store.openLesson(props.entryId, props.courseId, Number(route.query.offering_id)) : store.openLesson(props.entryId, props.courseId))
+    if (mode === 'lesson') {
+      await store.openLesson(entryId, courseId, ...offeringArgs)
     } else {
-      await (route.query.offering_id ? store.openModule(props.entryId, Number(route.query.offering_id)) : store.openModule(props.entryId))
+      await store.openModule(entryId, ...offeringArgs)
     }
-    // 加载提交历史
+    if (!notebookRequest.isLatest(token)) return
     await store.loadSubmissions()
-    // 分关模式：读取公开关卡、进度与权限；非分关实验接口不可用时静默保持原流程。
+    if (!notebookRequest.isLatest(token)) return
     if (store.labEnabled || store.progressionEnabled) {
       try { await progression.open(store.recordId) } catch { /* 未启用分关时忽略 */ }
     }
   } catch {
-    loadError.value = store.error || { code: 'LOAD_FAILED', message: '加载笔记本失败' }
+    if (notebookRequest.isLatest(token)) loadError.value = store.error || { code: 'LOAD_FAILED', message: '加载笔记本失败' }
   } finally {
-    loading.value = false
+    if (notebookRequest.isLatest(token)) loading.value = false
   }
-})
+}
+
+onMounted(() => loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query))
 
 // ── 路由保护 ──
 onBeforeRouteLeave(async (_to, _from) => {
@@ -147,33 +157,29 @@ onBeforeRouteLeave(async (_to, _from) => {
 })
 
 // 同一路由切换 lesson/module 时重新 load
-onBeforeRouteUpdate(async (to, _from) => {
+onBeforeRouteUpdate(async (to, from) => {
   if (leaving) return
+  if (to.params.id === from.params?.id && to.params.lid === from.params?.lid
+      && positiveRouteId(to.query?.offering_id) === positiveRouteId(from.query?.offering_id)) return
   const ok = await store.canNavigate()
   if (!ok) return false
   progression.destroy()
   store.destroy()
-  loading.value = true
-  try {
-    if (to.params.lid) {
-      await store.openLesson(to.params.lid, to.params.id, to.query.offering_id ? Number(to.query.offering_id) : null)
-    } else if (to.params.id) {
-      await store.openModule(to.params.id, to.query.offering_id ? Number(to.query.offering_id) : null)
-    }
-    if (store.labEnabled || store.progressionEnabled) {
-      try { await progression.open(store.recordId) } catch { /* 未启用分关时忽略 */ }
-    }
-  } catch { app.showToast('加载失败', 'error') }
-  finally { loading.value = false }
+  if (to.params.lid) await loadNotebook('lesson', to.params.lid, to.params.id, to.query)
+  else if (to.params.id) await loadNotebook('module', to.params.id, null, to.query)
 })
 
 function goBack() {
-  router.push(store.context?.returnPath || '/student/courses')
+  const context = store.context
+  const path = context?.returnPath || '/student/courses'
+  router.push(context?.type === 'lesson' && context.offeringId
+    ? { path, query: { offering_id: String(context.offeringId) } }
+    : path)
 }
 
 // beforeunload
 function onBeforeUnload(e) {
-  if (store.dirty || store.saving || store.error) {
+  if (store.dirty || store.saving) {
     e.preventDefault(); e.returnValue = ''
   }
 }
@@ -182,7 +188,11 @@ if (typeof window !== 'undefined') {
   onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
 }
 
-onBeforeUnmount(() => { progression.destroy(); store.destroy() })
+onBeforeUnmount(() => {
+  notebookRequest.invalidate()
+  progression.destroy()
+  store.destroy()
+})
 
 async function handleRun(cellId) {
   await store.executeCell(cellId)
@@ -298,8 +308,8 @@ function handleUpdateSource(cellId, source) {
       </span>
     </div>
 
-    <StageProgressionPanel v-if="staged" />
-    <LabStudentPanel v-if="store.recordId && store.labEnabled && !staged" :key="store.recordId" ref="labPanel" @enabled="labEnabled = $event" />
+    <StageProgressionPanel v-if="staged" ref="stagePanel" @submitted="labPanel?.load()" />
+    <LabStudentPanel v-if="store.recordId && store.labEnabled" :staged="staged" :key="store.recordId" ref="labPanel" @enabled="labEnabled = $event" />
 
     <!-- 提交状态栏 -->
     <div v-if="store.submitAttemptCount > 0 || store.submitting" class="submit-bar">

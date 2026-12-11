@@ -45,12 +45,13 @@ for (const width of [1542, 390]) {
     expect(errors).toEqual([])
   })
 
-  test(`授课安排表单布局与选择状态 ${width}px`, async ({ page }) => {
+  test(`授课安排表单布局与选择状态 ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 })
     await layoutFixture(page, 'admin')
     await page.route('**/api/v1/offerings', route => route.fulfill({ json: { items: [] } }))
     await page.route('**/api/v1/users?*', route => route.fulfill({ json: { items: [{ id: 3, real_name: '授课教师', username: 'teacher-demo' }], total: 1 } }))
     await page.goto('/admin/offerings')
+    await page.getByRole('button', { name: '新建教学班', exact: true }).click()
     const form = page.locator('.offering-create')
     await expect(form.getByRole('button', { name: '创建课程教学班' })).toBeDisabled()
     await expect(form.getByLabel('教学班编码')).toHaveValue('')
@@ -70,7 +71,7 @@ for (const width of [1542, 390]) {
     await courseDialog.getByRole('button', { name: '确认选择' }).click()
     await expect(form.getByRole('button', { name: '创建课程教学班' })).toBeEnabled()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-    await page.screenshot({ path: `/tmp/dai-offering-create-${width}.png`, fullPage: true })
+    await page.screenshot({ path: testInfo.outputPath('offering-create.png'), fullPage: true })
     await expect(page.locator('vite-error-overlay')).toHaveCount(0)
   })
 }

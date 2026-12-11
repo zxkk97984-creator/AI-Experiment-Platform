@@ -30,9 +30,10 @@ vi.mock('../../../api/experiments.js', () => ({
     cancelExecution: vi.fn(),
     interrupt: vi.fn(),
     restart: vi.fn(),
+    submitRecord: vi.fn(),
   },
 }))
-vi.mock('../../../api/labs.js', () => ({ labsAPI: { checkCell: vi.fn(), getRun: vi.fn() } }))
+vi.mock('../../../api/labs.js', () => ({ labsAPI: { checkCell: vi.fn(), getRun: vi.fn(), getOverview: vi.fn() } }))
 vi.mock('../../../api/labProgression.js', () => ({
   labProgressionAPI: {
     getProgression: vi.fn(),
@@ -44,6 +45,8 @@ vi.mock('../../../api/labProgression.js', () => ({
   },
 }))
 import { experimentsAPI } from '../../../api/experiments.js'
+import { labsAPI } from '../../../api/labs.js'
+import LabStudentPanel from '../../labs/LabStudentPanel.vue'
 import { labProgressionAPI } from '../../../api/labProgression.js'
 
 const CodeCellStub = defineComponent({
@@ -111,6 +114,10 @@ describe('NotebookPlayer 分关模式', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     setActivePinia(createPinia())
+    labsAPI.getOverview.mockResolvedValue({ data: {
+      enabled: true, assessment: { version: 2, config: { task_type: 'notebook' } },
+      attempts_used: 0, max_submissions: 5, runs: [], submissions: [], artifacts: [],
+    } })
     routerState.leaveHook = null
     routerState.updateHook = null
     routerState.route = { query: {} }
@@ -127,11 +134,24 @@ describe('NotebookPlayer 分关模式', () => {
     expect(wrapper.text()).toContain('分关学习')
     expect(wrapper.text()).toContain('数据读取与探索')
     expect(wrapper.text()).toContain('/course/iris.csv')
-    // 非分关的 LabStudentPanel 不渲染，避免与逐关流程重复
-    expect(wrapper.find('[aria-label="实验训练与评测"]').exists()).toBe(false)
+    expect(wrapper.findComponent(LabStudentPanel).props('staged')).toBe(true)
+    expect(labsAPI.getOverview).toHaveBeenCalledWith(101)
     const codeCells = wrapper.findAll('.code-cell-stub')
     expect(codeCells[0].attributes('data-readonly')).toBe('false')
     expect(codeCells[1].attributes('data-readonly')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('passes Notebook attachments from the student record to the Markdown renderer', async () => {
+    const record = detailResponse()
+    const attachments = { 'iris.png': { 'image/png': 'iVBORw0KGgo=' } }
+    record.data.cells[0].source = '![Iris](attachment:iris.png)'
+    record.data.cells[0].attachments = attachments
+    experimentsAPI.getRecordDetail.mockResolvedValue(record)
+    const wrapper = await mountPlayer()
+    expect(wrapper.getComponent(MarkdownCellStub).props('cell')).toMatchObject({
+      source: '![Iris](attachment:iris.png)', attachments,
+    })
     wrapper.unmount()
   })
 
@@ -175,6 +195,29 @@ describe('NotebookPlayer 分关模式', () => {
     progression.data.can_submit = true
     await wrapper.vm.$nextTick()
     expect(wrapper.get('.menu-submit').element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('submits via the menu with the current revision and respects deselected optional stages', async () => {
+    const passed = { id: 'optional', title: '选做', required: false, state: 'program_passed' }
+    labProgressionAPI.getProgression.mockResolvedValue({ data: progressionPayload({
+      can_submit: true,
+      stages: [...progressionPayload().stages, passed],
+    }) })
+    experimentsAPI.submitRecord.mockResolvedValue({ data: { id: 1, attempt_number: 1, score: null } })
+    const wrapper = await mountPlayer()
+    const optional = wrapper.get('[data-stage-id="optional"] input[type="checkbox"]')
+    expect(optional.element.checked).toBe(true)
+    await optional.setValue(false)
+    await useProgressionStore().refresh()
+    expect(optional.element.checked).toBe(false)
+    await wrapper.get('[title="更多操作"]').trigger('click')
+    await wrapper.get('.menu-submit').trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.submitRecord).toHaveBeenCalledWith(101, expect.any(String), {
+      expected_record_revision: 3, optional_stage_ids: [],
+    })
+    expect(labsAPI.getOverview.mock.calls.length).toBeGreaterThan(1)
     wrapper.unmount()
   })
 

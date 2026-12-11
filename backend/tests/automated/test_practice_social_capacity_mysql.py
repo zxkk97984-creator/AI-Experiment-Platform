@@ -24,7 +24,9 @@ from sqlalchemy import func, select
 
 from app.models import Assignment, JudgeQuestion, Submission
 from app.models.practice import PracticeSubmission
-from test_school_offerings import school  # noqa: F401 - 复用官方作业/教学班夹具
+from test_school_offerings import school
+
+__all__ = ["school"]
 
 MYSQL_URL = os.environ.get("DAI_DATABASE_URL", "")
 pytestmark = pytest.mark.skipif(

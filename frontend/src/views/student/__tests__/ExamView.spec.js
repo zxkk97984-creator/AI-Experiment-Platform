@@ -80,6 +80,26 @@ describe('ExamView 安全状态与结果展示', () => {
     wrapper.unmount()
   })
 
+  it('浏览器存储写入失败时继续发送自动保存', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountExam('started')
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage full', 'QuotaExceededError')
+    })
+    try {
+      await wrapper.get('input[name="q-1"]').setValue()
+      await vi.advanceTimersByTimeAsync(801)
+      expect(examsAPI.saveAnswers).toHaveBeenCalledWith(3, expect.arrayContaining([
+        expect.objectContaining({ question_id: 1, selected_options: ['A'] }),
+      ]), expect.anything(), expect.any(Array))
+      expect(wrapper.text()).toContain('本机无法备份未同步的答案')
+      expect(wrapper.text()).toContain('已保存')
+    } finally {
+      storage.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('讲评开放后展示教师改分说明', async () => {
     const wrapper = await mountExam('graded', {
       visibility: { score: true, questions: true, answers: true, review_released: true },

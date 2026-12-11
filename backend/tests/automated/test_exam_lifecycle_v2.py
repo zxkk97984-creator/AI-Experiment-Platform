@@ -326,6 +326,13 @@ def test_review_session_hides_question_scores_until_score_is_released(client, db
     assert "score" not in saved
     assert "manual_score_reason" not in saved
 
+    result = client.get(f"{API}/exams/{ctx['exam_id']}/my-grade", headers=student_headers)
+    assert result.status_code == 200
+    grade = result.json()
+    assert grade["score"] is None
+    assert grade["answers"][0]["score"] is None
+    assert "manual_score_reason" not in grade["answers"][0]
+
 
 def test_teacher_force_submit_records_reason(client, db_session_factory):
     ctx = _seed(client, db_session_factory)

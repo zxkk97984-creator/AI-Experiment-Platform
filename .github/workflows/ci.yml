@@ -139,7 +139,8 @@ jobs:
             tests/automated/test_school_write_scope_mysql.py \
             tests/automated/test_teaching_readonly_mysql.py \
             tests/automated/test_exam_finalize_mysql.py \
-            tests/automated/test_lab_mysql_concurrency.py
+            tests/automated/test_lab_mysql_concurrency.py \
+            tests/automated/test_notebook_staged_mysql.py
           python ../scripts/check_runtime_junit.py mysql-concurrency-junit.xml
       - uses: actions/upload-artifact@v4
         if: always()
@@ -149,7 +150,7 @@ jobs:
       - name: 模型/迁移收敛检查（TASK-010：ORM 与实库零漂移）
         run: alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py
+        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
 
   backend-test-native-http:
     name: 后端原生 HTTP 集成（真实 Uvicorn 子进程）
@@ -172,7 +173,7 @@ jobs:
       DAI_ENVIRONMENT: development
       DAI_MIGRATION_MODE: disposable
       DAI_DATABASE_URL: ""
-      DAI_REDIS_URL: redis://127.0.0.1:6379/0
+      DAI_NATIVE_HTTP_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_SECRET_KEY: ci-native-http-key
     steps:
       - uses: actions/checkout@v4
@@ -367,10 +368,22 @@ jobs:
   lab-runtime:
     name: Real CPU Judge and Lab runtime (no skips)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     env:
       DAI_RUN_DOCKER_SMOKE: "1"
+      DAI_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_JUDGE_IMAGE: dai-judge-python:ci-runtime
+      DAI_KERNEL_IMAGE: dai-kernel-python:ci-runtime
       DAI_LAB_TEST_IMAGE: dai-kernel-python:ci-runtime
       DAI_DOCKER_WORKER_IMAGE: dai-backend:ci-runtime
       DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
@@ -399,11 +412,21 @@ jobs:
             backend/tests/automated/test_data_grading.py backend/tests/automated/test_runtime_worker_regressions.py \
             -k 'real and not pytorch' --junitxml=runtime-junit.xml
           python scripts/check_runtime_junit.py runtime-junit.xml
+      - name: Exercise real Docker kernel and staged observations
+        timeout-minutes: 10
+        run: |
+          timeout --signal=TERM --kill-after=30s 9m python -m pytest -q \
+            backend/tests/automated/test_kernel_runner_real_docker.py \
+            backend/tests/automated/test_kernel_async_docker_smoke.py \
+            --junitxml=kernel-runtime-junit.xml
+          python scripts/check_runtime_junit.py kernel-runtime-junit.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: cpu-runtime-results
-          path: runtime-junit.xml
+          path: |
+            runtime-junit.xml
+            kernel-runtime-junit.xml
       - name: Clean only this isolated job's sandbox resources
         if: always()
         timeout-minutes: 2

@@ -452,7 +452,7 @@ def test_migration_matches_model_constraints_and_revision_chain():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert module.revision == '20261013_0004' and module.down_revision == '20261013_0003'
-    source = path.read_text()
+    source = path.read_text(encoding="utf-8")
     named = {'uq_gradebook_column_source', 'ck_gradebook_column_allocation',
              'ck_gradebook_category_weight_mode', 'fk_gradebook_columns_bound_by_id'}
     for name in named:

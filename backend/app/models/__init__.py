@@ -690,6 +690,7 @@ class Exam(TimestampMixin, Base):
         Boolean, default=False, server_default=text("0"), nullable=False
     )
     show_score_after_grading: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
+    score_published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     show_questions_after_review: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     show_answers_after_review: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"))
     review_released_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

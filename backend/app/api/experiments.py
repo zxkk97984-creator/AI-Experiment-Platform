@@ -584,6 +584,7 @@ def get_record_detail(
             student_editable=cell.get("student_editable", cell.get("type", "code") == "code"),
             outputs=outputs,
             is_running=(cell_id == running_cell_id),
+            attachments=cell.get("attachments") if cell.get("type", "code") == "markdown" else None,
         ))
 
     entry_name = ""
@@ -1177,13 +1178,13 @@ def submit_record(
     lock_current_actor(db, current_user)
     client_request_id = str(payload.client_request_id)  # UUID → str（兼容 SQLite）
 
-    # 1. 加载 record 并验证所有权（幂等检查之前），防止越权
+    # 1. 加载 record 并验证本人归属（F10：幂等重放先核所有权，不因已过截止窗口拒绝返回原回执）
     record = db.get(ExperimentRecord, record_id)
     if not record:
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
-    _require_record_accessible(record, current_user, db)
+    _require_owner(record, current_user)
 
-    # 2. 快速幂等检查（无锁）：同一 client_request_id 已存在 → 直接返回
+    # 2. 快速幂等检查（无锁）：同一 client_request_id 已存在 → 直接返回既有回执
     existing = db.scalar(
         select(ExperimentSubmission).where(
             ExperimentSubmission.record_id == record_id,
@@ -1197,6 +1198,9 @@ def submit_record(
         run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
         response.lab_status = run.status if run else None
         return response
+
+    # 仅新提交执行当前授课可写与截止时间校验
+    _require_record_accessible(record, current_user, db)
 
     if db.get(LabRecord, record.id):
         from app.services.lab_submission_service import submit_lab

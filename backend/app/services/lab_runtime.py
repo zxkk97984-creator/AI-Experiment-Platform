@@ -13,7 +13,6 @@ import json
 import math
 import os
 import re
-import selectors
 import shutil
 import subprocess
 import tarfile
@@ -22,6 +21,8 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 
 
 class RuntimeFailure(RuntimeError):
@@ -69,15 +70,24 @@ try:
         if not code.strip(): continue
         ident = cell.get("id", str(i))
         expressions = {}
+        plot_rule_ids = []
         for rule in observations:
             if rule["cell_id"] != ident: continue
-            variable = rule["variable"]
-            if rule["kind"] == "shape":
-                expression = "list(%s.shape) if hasattr(%s, 'shape') else [len(%s)]" % (variable, variable, variable)
-                expressions[rule["id"]] = "__import__('json').dumps({'shape': %s}, allow_nan=False)" % expression
-            else:
+            rkind = rule["kind"]
+            variable = rule.get("variable", "")
+            if rkind == "plot":
+                plot_rule_ids.append(rule["id"])
+            elif rkind == "shape":
+                expressions[rule["id"]] = "(lambda v: __import__('json').dumps({'shape': [int(x) for x in v.shape] if hasattr(v, 'shape') else [int(len(v))]}, allow_nan=False))(%s)" % variable
+            elif rkind == "table":
+                expressions[rule["id"]] = "(lambda v: __import__('json').dumps({'columns': [str(c) for c in list(v.columns)[:256]], 'rows': int(len(v)), 'dtypes': [str(t) for t in list(v.dtypes)[:256]]}, allow_nan=False))(%s)" % variable
+            elif rkind == "array":
+                expressions[rule["id"]] = "(lambda v: (lambda seq: __import__('json').dumps({'length': int(len(seq)), 'unique': sorted({str(x) for x in seq})[:100], 'unique_count': len(set(seq))}, allow_nan=False))(v.tolist() if hasattr(v, 'tolist') else v))(%s)" % variable
+            elif rkind in ("numeric", "numeric_range", "numeric_close"):
                 expressions[rule["id"]] = "__import__('json').dumps({'value': float(%s)}, allow_nan=False)" % variable
         item = {"stdout": "", "values": {}, "completed": True}
+        image_formats = set()
+        plot_count = 0
         visible = not cell.get('source_hidden')
         if visible: emit('log', text="[cell %d]\n" % (i + 1))
         msg_id = kc.execute(code, stop_on_error=True, user_expressions=expressions)
@@ -96,8 +106,14 @@ try:
                 item["completed"] = False
                 if visible: emit('log', text=content.get("ename", "Error") + ": " + content.get("evalue", "") + '\n')
             elif kind in ("execute_result", "display_data"):
-                text = content.get("data", {}).get("text/plain")
-                if text and visible: emit('log', text=text + '\n')
+                data = content.get("data", {})
+                if isinstance(data, dict):
+                    imgs = [m for m in data if isinstance(m, str) and m.startswith("image/")]
+                    if imgs:
+                        plot_count += 1
+                        image_formats.update(imgs)
+                    text = data.get("text/plain")
+                    if text and visible: emit('log', text=text + '\n')
             elif kind == "status" and content.get("execution_state") == "idle": break
         while True:
             reply = kc.get_shell_msg(timeout=30)
@@ -108,6 +124,8 @@ try:
             if len(text) > 10000: continue
             try: item["values"][key] = json.loads(ast.literal_eval(text))
             except (ValueError, SyntaxError, TypeError): pass
+        for pid in plot_rule_ids:
+            item["values"][pid] = {"present": plot_count > 0, "count": plot_count, "formats": sorted(image_formats)}
         if visible: emit('cell', cell_id=ident, observation=item)
         if failed: break
 finally:
@@ -427,6 +445,22 @@ def _copy_outputs(name, mount, destination, max_bytes):
             proc.wait(timeout=10)
 
 
+def _pump_controller_output(pipe, chunks, stopped):
+    while not stopped.is_set():
+        try:
+            chunk = pipe.read(8192)
+        except OSError as exc:
+            chunk = exc
+        while not stopped.is_set():
+            try:
+                chunks.put(chunk, timeout=0.25)
+                break
+            except Full:
+                continue
+        if not chunk or isinstance(chunk, OSError):
+            return
+
+
 def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_mount,
              output_dir, resources, settings, gpu=None, should_continue=None, on_log=None,
              setup_command=None, controller_user=None):
@@ -444,7 +478,9 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
     logs = bytearray()
     proc = None
     created = False
-    selector = selectors.DefaultSelector()
+    chunks = Queue(maxsize=16)
+    reader_stopped = Event()
+    reader = None
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
     try:
         if should_continue:
@@ -475,29 +511,37 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
         if controller_user is not None:
             controller.extend(['--user', str(controller_user), '--workdir', '/tmp'])
         proc = subprocess.Popen([*controller, name, *command],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        os.set_blocking(proc.stdout.fileno(), False)
-        selector.register(proc.stdout, selectors.EVENT_READ)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+        pump = Thread(target=_pump_controller_output, args=(proc.stdout, chunks, reader_stopped), daemon=True)
+        pump.start()
+        reader = pump
         eof = False
         while not (eof and proc.poll() is not None):
             if should_continue:
                 should_continue()
             if time.monotonic() - started > timeout:
                 raise RuntimeFailure("运行超过实验时间限制。", "EXECUTION_TIMEOUT")
-            for key, _ in selector.select(timeout=0.25):
-                data = os.read(key.fd, 8192)
-                if not data:
-                    if on_log:
-                        tail = decoder.decode(b'', final=True)
-                        if tail: on_log(tail)
-                    selector.unregister(key.fileobj)
-                    eof = True
-                    continue
-                logs.extend(data)
-                if len(logs) > settings.lab_log_max_bytes:
-                    raise RuntimeFailure("输出日志超过实验上限，请减少逐批打印。", "LOG_LIMIT")
+            if eof:
+                time.sleep(0.25)
+                continue
+            try:
+                data = chunks.get(timeout=0.25)
+            except Empty:
+                continue
+            if isinstance(data, OSError):
+                raise data
+            if not data:
+                eof = True
                 if on_log:
-                    on_log(decoder.decode(data))
+                    tail = decoder.decode(b'', final=True)
+                    if tail:
+                        on_log(tail)
+                continue
+            logs.extend(data)
+            if len(logs) > settings.lab_log_max_bytes:
+                raise RuntimeFailure("输出日志超过实验上限，请减少逐批打印。", "LOG_LIMIT")
+            if on_log:
+                on_log(decoder.decode(data))
         exit_code = proc.wait(timeout=5)
         program_elapsed = time.monotonic() - program_started
         if should_continue:
@@ -513,16 +557,22 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RuntimeFailure("隔离运行服务暂时不可用。", "SANDBOX_UNAVAILABLE", infrastructure=True) from exc
     finally:
-        selector.close()
-        if proc is not None:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
-            proc.stdout.close()
-        if created and not stop_run_containers(run_id, lease_token):
-            # Do NOT release capacity on this error; durable recovery must first
-            # establish that the isolated process no longer exists.
-            raise RuntimeFailure("运行环境清理待恢复，请勿释放资源租约。", "SANDBOX_CLEANUP_FAILED", infrastructure=True)
+        reader_stopped.set()
+        try:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                finally:
+                    if reader is not None:
+                        reader.join(timeout=1)
+                    proc.stdout.close()
+        finally:
+            if created and not stop_run_containers(run_id, lease_token):
+                # Do NOT release capacity on this error; durable recovery must first
+                # establish that the isolated process no longer exists.
+                raise RuntimeFailure("运行环境清理待恢复，请勿释放资源租约。", "SANDBOX_CLEANUP_FAILED", infrastructure=True)
 
 
 def _runner_dir(settings, run_id, token, phase):

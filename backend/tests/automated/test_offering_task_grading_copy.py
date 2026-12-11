@@ -10,7 +10,9 @@ from app.models import (Assignment, Exam, ExamQuestion, JudgeGradingVersion,
 from app.services import grading_version_service as versions
 from app.services.grading_values import encode_value
 from app.services.rubric_service import build_question_snapshot, _canonical_json, _sha256
-from test_school_offerings import school  # noqa: F401
+from test_school_offerings import school
+
+__all__ = ["school"]
 
 
 def _source(db, school, kind, mode="legacy"):

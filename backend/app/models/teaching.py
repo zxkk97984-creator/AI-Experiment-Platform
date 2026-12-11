@@ -21,6 +21,7 @@ class CourseOffering(TimestampMixin, Base):
     teacher_id: Mapped[int | None] = mapped_column(ForeignKey('users.id'), index=True)
     status: Mapped[str] = mapped_column(String(32), default='pending_assignment')
     leaderboard_named: Mapped[bool] = mapped_column(Boolean, default=False)
+    initial_gradebook_config: Mapped[list | None] = mapped_column(JSON, nullable=True)
 
 
 class OfferingEnrollment(TimestampMixin, Base):

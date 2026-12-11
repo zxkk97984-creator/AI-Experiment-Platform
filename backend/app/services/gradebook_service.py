@@ -72,8 +72,10 @@ def course_template(course):
 
 
 def book_config_for(db, offering_id):
-    """教学班首次建册时优先复制课程模板；课程模板后续修改不回溯已开班。"""
+    """教学班首次建册时优先使用开班冻结的模板快照（F06）；课程模板后续修改不回溯已开班。"""
     offering = db.get(CourseOffering, offering_id)
+    if offering is not None and offering.initial_gradebook_config:
+        return expand_template(offering.initial_gradebook_config)
     course = db.get(Course, offering.course_id) if offering else None
     template = course.default_gradebook_config if course else None
     return expand_template(template) if template else default_config()
@@ -278,17 +280,16 @@ def restore_course_default(db, offering_id, actor, payload):
 def roster(db, offering_id, *, lock=False):
     # Membership rows serialize roster changes; student identity rows stay
     # unlocked so administrative account writes never wait on grade reads.
+    # F05：总评名单以本班有效 OfferingEnrollment 为事实源，不因账号角色变动静默丢失已入班学生。
     members = query_rows(db, select(OfferingEnrollment).where(OfferingEnrollment.offering_id == offering_id,
         OfferingEnrollment.status == 'active').order_by(OfferingEnrollment.student_id), lock)
     if not members:
         return []
-    return list(db.scalars(select(User).where(User.id.in_([m.student_id for m in members]), User.role == 'student')
+    return list(db.scalars(select(User).where(User.id.in_([m.student_id for m in members]))
                            .order_by(User.student_no, User.id)))
 
 
 def require_student(db, offering_id, student_id, *, lock=False):
-    if db.scalar(select(User.role).where(User.id == student_id)) != 'student':
-        raise api_error(422, 'GRADEBOOK_STUDENT_SCOPE', '学生不在当前授课实例')
     query = select(OfferingEnrollment.id).where(
         OfferingEnrollment.offering_id == offering_id, OfferingEnrollment.student_id == student_id,
         OfferingEnrollment.status == 'active')

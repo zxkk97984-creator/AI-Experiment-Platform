@@ -1,3 +1,4 @@
+import { randomUuid } from '../utils/randomUuid.js'
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import { experimentsAPI } from '../api/experiments.js'
@@ -82,6 +83,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   let debounceTimer = null
   let safetyInterval = null
   let pendingFlush = null
+  let recordGeneration = 0
 
   // ── safety ──
   function _startSafety() {
@@ -109,11 +111,14 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function _load(lessonId, moduleId) {
+    const generation = ++recordGeneration
+    const offering = context.value?.offeringId
     clearTimeout(debounceTimer)
     _stopSafety()
     if (pendingFlush) {
       await pendingFlush
     }
+    if (generation !== recordGeneration) return
 
     error.value = null
     conflict.value = false
@@ -135,18 +140,21 @@ export const useExperimentStore = defineStore('experiment', () => {
 
     try {
       const ensRes = lessonId != null
-        ? await (context.value?.offeringId ? experimentsAPI.ensureForLesson(lessonId, context.value.offeringId) : experimentsAPI.ensureForLesson(lessonId))
-        : await (context.value?.offeringId ? experimentsAPI.ensureForModule(moduleId, context.value.offeringId) : experimentsAPI.ensureForModule(moduleId))
+        ? await (offering ? experimentsAPI.ensureForLesson(lessonId, offering) : experimentsAPI.ensureForLesson(lessonId))
+        : await (offering ? experimentsAPI.ensureForModule(moduleId, offering) : experimentsAPI.ensureForModule(moduleId))
+      if (generation !== recordGeneration) return
       recordId.value = ensRes.data.id
       recordRevision.value = ensRes.data.record_revision
 
       const detail = await experimentsAPI.getRecordDetail(recordId.value)
+      if (generation !== recordGeneration) return
       const d = detail.data
       const raw = (d.cells || []).map(c => ({
         id: c.id, type: c.type || 'code', source: c.source || '',
         order: c.order || 0,
         student_editable: c.student_editable == null ? c.type !== 'markdown' : c.student_editable === true,
         outputs: c.outputs || null, isRunning: c.is_running === true,
+        ...(c.type === 'markdown' && c.attachments ? { attachments: c.attachments } : {}),
       }))
       raw.sort((a, b) => a.order - b.order)
       cells.value = raw
@@ -162,6 +170,7 @@ export const useExperimentStore = defineStore('experiment', () => {
       // 刷新恢复：页面重新打开时接上仍在跑的单元格（不阻塞首屏渲染）
       resumeActiveExecution()
     } catch (e) {
+      if (generation !== recordGeneration) return
       const code = e.response?.data?.detail?.code
       const message = e.response?.data?.detail?.message
       if (e.response?.status === 404) {
@@ -476,7 +485,7 @@ export const useExperimentStore = defineStore('experiment', () => {
     kernelStateLost.value = false
     _setExecutionNotice(cellId, null)
     const execRecordId = recordId.value
-    if (!pendingExecutionRequests.has(cellId)) pendingExecutionRequests.set(cellId, crypto.randomUUID())
+    if (!pendingExecutionRequests.has(cellId)) pendingExecutionRequests.set(cellId, randomUuid())
     const clientRequestId = pendingExecutionRequests.get(cellId)
     try {
       const res = await experimentsAPI.executeCell(execRecordId, cellId, cell.source, clientRequestId)
@@ -549,7 +558,7 @@ export const useExperimentStore = defineStore('experiment', () => {
     const targets = allCells ? cellCheckTargets.value : [cellId]
     for (const target of targets) cellCheckResults.value[target] = { state: 'checking', message: '正在从头重放并检查…' }
     try {
-      const { data } = await labsAPI.checkCell(checkedRecord, cellId, { expected_record_revision: revision, client_request_id: crypto.randomUUID(), all_cells: allCells })
+      const { data } = await labsAPI.checkCell(checkedRecord, cellId, { expected_record_revision: revision, client_request_id: randomUuid(), all_cells: allCells })
       pollCellCheck(data.id, cellId, checkedRecord, revision, 0, targets)
     } catch (e) {
       for (const target of targets) cellCheckResults.value[target] = { state: 'unavailable', message: e.response?.data?.detail?.message || '检查暂不可用，请稍后重新运行' }
@@ -617,11 +626,13 @@ export const useExperimentStore = defineStore('experiment', () => {
   // ── 提交 ──
   async function submitExperiment(options) {
     if (!recordId.value || submitting.value || conflict.value) return false
+    const generation = recordGeneration
     submitting.value = true
 
     // 先 flush 所有待保存数据
     if (dirty.value || saving.value || pendingFlush) {
       const ok = await flushSave()
+      if (generation !== recordGeneration) return false
       if (!ok) {
         app.showToast('保存失败，请检查网络后重试提交', 'error')
         submitting.value = false
@@ -634,7 +645,7 @@ export const useExperimentStore = defineStore('experiment', () => {
     if (currentSubmissionKey !== submissionKey) { currentClientRequestId.value = null; currentSubmissionKey = submissionKey }
     // 生成/复用 client_request_id
     if (!currentClientRequestId.value) {
-      currentClientRequestId.value = crypto.randomUUID()
+      currentClientRequestId.value = randomUuid()
     }
 
     submitting.value = true
@@ -644,6 +655,7 @@ export const useExperimentStore = defineStore('experiment', () => {
         currentClientRequestId.value,
         ...(payload ? [payload] : []),
       )
+      if (generation !== recordGeneration) return false
       const sub = res.data
       lastSubmitTime.value = new Date().toISOString()
       submitAttemptCount.value = sub.attempt_number
@@ -661,6 +673,7 @@ export const useExperimentStore = defineStore('experiment', () => {
       app.showToast(`提交成功（第 ${sub.attempt_number} 次提交）`, 'success')
       return true
     } catch (e) {
+      if (generation !== recordGeneration) return false
       const detail = e.response?.data?.detail
       if (isRevisionConflict(detail?.code)) {
         conflict.value = true
@@ -674,16 +687,20 @@ export const useExperimentStore = defineStore('experiment', () => {
       }
       return false
     } finally {
-      submitting.value = false
+      if (generation === recordGeneration) submitting.value = false
     }
   }
 
   /** 加载提交历史 */
   async function loadSubmissions() {
     if (!recordId.value) return
+    const generation = recordGeneration
     try {
       const res = await experimentsAPI.listSubmissions({ record_id: recordId.value })
+      if (generation !== recordGeneration) return
       submissions.value = res.data?.items || []
+      submitAttemptCount.value = 0
+      lastSubmitTime.value = null
       if (submissions.value.length > 0) {
         submitAttemptCount.value = submissions.value[0].attempt_number
         lastSubmitTime.value = submissions.value[0].submitted_at
@@ -694,6 +711,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   function destroy() {
+    recordGeneration++
     clearTimeout(debounceTimer)
     _stopSafety()
     for (const timer of cellCheckTimers.values()) clearTimeout(timer)

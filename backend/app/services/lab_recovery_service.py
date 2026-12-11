@@ -31,19 +31,6 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _check_versions(db: Session, record: ExperimentRecord, payload) -> None:
-    binding = db.get(LabRecord, record.id)
-    expected_record = getattr(payload, "expected_record_revision", None)
-    if expected_record is not None and int(expected_record) != int(record.record_revision):
-        raise api_error(409, "RECORD_REVISION_CONFLICT",
-                        "作答已在其他页面更新，请刷新页面后重试")
-    expected_progression = getattr(payload, "expected_progression_revision", None)
-    if expected_progression is not None and int(expected_progression) != int(
-            getattr(binding, "progression_revision", 0) or 0):
-        raise api_error(409, "PROGRESSION_REVISION_CONFLICT",
-                        "关卡进度已在其他页面更新，请刷新页面后重试")
-
-
 def recovery_read(recovery: LabRecovery) -> dict:
     plan = recovery.plan or []
     return {
@@ -184,7 +171,7 @@ def create_recovery(db: Session, record: ExperimentRecord, user,
     if progression.has_active_operation(db, record.id):
         raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
                         "有执行、检查或恢复任务正在进行，请稍后重试")
-    _check_versions(db, record, payload)
+    progression.check_request_versions(db, record, payload)
     states = progression.computed_states(db, record, ctx)
     target_stage_id = getattr(payload, "target_stage_id", None)
     target, plan = plan_recovery(ctx, states, target_stage_id)

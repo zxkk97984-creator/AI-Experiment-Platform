@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import json
+import os
 from pathlib import Path
 import random
 import sys
@@ -42,9 +43,10 @@ def test_manifest_preserves_zeroes_and_requires_scope_and_owner_only_permissions
     manifest = capacity.load_manifest(path, 2)
     assert manifest.students[0].username == '000001'
     assert 'NeverPrint' not in repr(manifest)
-    path.chmod(0o644)
-    with pytest.raises(capacity.ManifestError, match='0600'):
-        capacity.load_manifest(path, 2)
+    if os.name == 'posix':
+        path.chmod(0o644)
+        with pytest.raises(capacity.ManifestError, match='0600'):
+            capacity.load_manifest(path, 2)
     path = manifest_file(tmp_path, allowed_offering_ids=[20])
     with pytest.raises(capacity.ManifestError, match='allow-list'):
         capacity.load_manifest(path, 2)
@@ -237,5 +239,6 @@ def test_report_file_is_private_and_atomic(tmp_path):
     path = tmp_path / 'runtime/report.json'
     capacity.write_report(path, {'count': 2})
     assert json.loads(path.read_text()) == {'count': 2}
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name == 'posix':
+        assert path.stat().st_mode & 0o777 == 0o600
     assert not path.with_suffix('.tmp').exists()

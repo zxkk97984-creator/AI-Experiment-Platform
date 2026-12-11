@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -27,6 +29,21 @@ import sqlalchemy as sa
 
 BACKEND = Path(__file__).resolve().parents[2]
 PYTHON = sys.executable
+WINDOWS_SERVER = """
+import sys
+from threading import Thread
+from uvicorn import Config, Server
+
+server = Server(Config('app.main:create_app', factory=True, host='127.0.0.1',
+                       port=int(sys.argv[1])))
+
+def wait_for_parent():
+    sys.stdin.read()
+    server.should_exit = True
+
+Thread(target=wait_for_parent, daemon=True).start()
+server.run()
+"""
 
 
 def _free_port() -> int:
@@ -68,6 +85,7 @@ def migrated_template(tmp_path_factory):
     env = dict(os.environ)
     env.pop("DAI_DATABASE_URL", None)
     env["DAI_DATABASE_URL"] = f"sqlite:///{path}"
+    env["DAI_ENV_FILE"] = ""
     env["PYTHONPATH"] = str(BACKEND)
     env["DAI_ENVIRONMENT"] = "development"
     env["DAI_MIGRATION_MODE"] = "disposable"
@@ -79,8 +97,26 @@ def migrated_template(tmp_path_factory):
     return path
 
 
+@pytest.fixture(scope="session")
+def native_redis_url():
+    if redis_url := os.environ.get("DAI_NATIVE_HTTP_REDIS_URL"):
+        yield redis_url
+        return
+
+    from fakeredis import TcpFakeServer
+
+    with TcpFakeServer(("127.0.0.1", 0)) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"redis://127.0.0.1:{server.server_address[1]}/0"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 @pytest.fixture()
-def isolated_env(tmp_path, migrated_template):
+def isolated_env(tmp_path, migrated_template, native_redis_url):
     """每个用例一份独立的已迁移 SQLite 副本 + 隔离 Redis + 关闭 AI。"""
     database_path = tmp_path / "native.db"
     shutil.copy2(migrated_template, database_path)
@@ -88,12 +124,15 @@ def isolated_env(tmp_path, migrated_template):
     env = dict(os.environ)
     env.pop("DAI_DATABASE_URL", None)
     env["DAI_DATABASE_URL"] = database_url
+    env["DAI_ENV_FILE"] = ""
+    env["DAI_LOG_DIR"] = ""
+    env["DAI_REDIS_URL"] = native_redis_url
     env["PYTHONPATH"] = str(BACKEND)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["DAI_ENVIRONMENT"] = "development"
     env["DAI_MIGRATION_MODE"] = "disposable"
     env["DAI_AI_ENABLED"] = "false"
-    env["DAI_SECRET_KEY"] = "native-http-test-secret-key"
+    env["DAI_SECRET_KEY"] = "native-http-test-secret-key-0123456789"
     return {"database_url": database_url, "env": env, "tmp_path": tmp_path}
 
 
@@ -111,10 +150,17 @@ class NativeServer:
 
     def start(self, *, wait: bool = True) -> "NativeServer":
         self.log = self.log_path.open("w", encoding="utf-8")
+        if os.name == "nt":
+            # Closing a private pipe also works in Windows CI without a console.
+            command = [PYTHON, "-c", WINDOWS_SERVER, str(self.port)]
+            stdin = subprocess.PIPE
+        else:
+            command = [PYTHON, "-m", "uvicorn", "app.main:create_app", "--factory",
+                       "--host", "127.0.0.1", "--port", str(self.port)]
+            stdin = subprocess.DEVNULL
         self.process = subprocess.Popen(
-            [PYTHON, "-m", "uvicorn", "app.main:create_app", "--factory",
-             "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "warning"],
-            cwd=self.cwd, env=self.env, stdout=self.log, stderr=subprocess.STDOUT,
+            command, cwd=self.cwd, env=self.env, stdin=stdin, stdout=self.log,
+            stderr=subprocess.STDOUT,
         )
         if wait:
             ready = _wait_http(f"{self.base_url}/api/v1/health/live")
@@ -131,8 +177,11 @@ class NativeServer:
     def stop(self, timeout: float = 15.0) -> int | None:
         if self.process is None:
             return None
+        if self.process.stdin is not None:
+            self.process.stdin.close()
         if self.process.poll() is None:
-            self.process.terminate()
+            if os.name != "nt":
+                self.process.terminate()
         try:
             code = self.process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -192,7 +241,8 @@ def test_graceful_shutdown_is_bounded(isolated_env):
     code = server.stop(timeout=15)
     elapsed = time.monotonic() - started
     assert elapsed < 15, f"关闭耗时过长: {elapsed:.1f}s"
-    assert code in (0, -15, -9), code
+    assert code == 0 or (os.name != "nt" and code == -signal.SIGTERM), code
+    assert "Application shutdown complete." in server.log_path.read_text(encoding="utf-8")
 
 
 # ─────────────────────────────────────────────────────────────
@@ -264,7 +314,7 @@ def test_auth_fails_fast_with_unreachable_redis(isolated_env):
     from app.security import create_token
 
     token = create_token(subject=9, role="student", token_type="access",
-                         secret_key="native-http-test-secret-key",
+                         secret_key=isolated_env["env"]["DAI_SECRET_KEY"],
                          algorithm="HS256", session_version=1,
                          expires_delta=timedelta(minutes=30))
 

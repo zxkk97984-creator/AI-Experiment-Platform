@@ -13,6 +13,7 @@ import UiStatusPill from '../../components/ui/UiStatusPill.vue'
 import StudentPagination from '../../components/student/StudentPagination.vue'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { coursesAPI } from '../../api/courses.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { normalizeAssignmentTask, taskStatus } from '../../utils/studentUi.js'
 
 const router = useRouter()
@@ -34,16 +35,16 @@ async function loadAssignments() {
   loading.value = true
   error.value = false
   const [aRes, cRes] = await Promise.allSettled([
-    assignmentsAPI.list(),
-    coursesAPI.list(),
+    fetchAllPages((params) => assignmentsAPI.list(params)),
+    fetchAllPages((params) => coursesAPI.list(params)),
   ])
-  const courses = cRes.status === 'fulfilled' ? (cRes.value.data?.items || cRes.value.data || []) : []
+  const courses = cRes.status === 'fulfilled' ? cRes.value : []
   courseMap.value = Object.fromEntries(courses.map((c) => [c.id, c]))
 
   const flat = []
   const t = now()
   if (aRes.status === 'fulfilled') {
-    for (const item of aRes.value.data?.items || aRes.value.data || []) {
+    for (const item of aRes.value) {
       flat.push(normalizeAssignmentTask(item, courseMap.value, t))
     }
   }

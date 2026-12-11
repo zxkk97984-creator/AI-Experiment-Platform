@@ -10,9 +10,29 @@ import {
   taskStateLabel,
 } from '../labs/labProgressionHelpers.js'
 
+const emit = defineEmits(['submitted'])
 const progression = useProgressionStore()
 const experiment = useExperimentStore()
 const expandedAttempts = ref({})
+const selectedOptionalStageIds = ref([])
+const eligibleOptionalStageIds = computed(() => (progression.stages || [])
+  .filter(stage => stage.required === false && ['program_passed', 'teacher_confirmed'].includes(stage.state))
+  .map(stage => stage.id))
+
+watch([() => experiment.recordId, eligibleOptionalStageIds], ([recordId, eligible], [previousId, previous] = []) => {
+  if (recordId !== previousId || !previous) {
+    selectedOptionalStageIds.value = [...eligible]
+    return
+  }
+  selectedOptionalStageIds.value = eligible.filter(id => selectedOptionalStageIds.value.includes(id) || !previous.includes(id))
+}, { immediate: true })
+
+const feedbackLabels = {
+  queued: 'AI 反馈排队中',
+  running: '正在生成 AI 反馈',
+  ready: 'AI 学习反馈',
+  failed: 'AI 反馈暂不可用，不影响过关',
+}
 
 const cancelLabel = computed(() => {
   const kind = progression.activeTask?.kind
@@ -73,8 +93,14 @@ function attemptChecks(attempt) {
 }
 async function submitStages() {
   if (!progression.canSubmit || progression.busy || experiment.submitting) return
-  await experiment.submitExperiment()
+  const optionalStageIds = eligibleOptionalStageIds.value.filter(id => selectedOptionalStageIds.value.includes(id))
+  const ok = await experiment.submitExperiment({ optional_stage_ids: optionalStageIds })
+  if (!ok) return
+  try { await progression.refresh() }
+  finally { emit('submitted') }
 }
+
+defineExpose({ submitStages, selectedOptionalStageIds })
 </script>
 
 <template>
@@ -162,7 +188,22 @@ async function submitStages() {
           </label>
         </div>
 
-        <p v-if="stage.feedback?.message" class="stage-feedback" :class="{ stale: stage.feedback.stale }">{{ stage.feedback.message }}<span v-if="stage.feedback.stale">（反馈已过期）</span></p>
+        <label v-if="eligibleOptionalStageIds.includes(stage.id)">
+          <input v-model="selectedOptionalStageIds" type="checkbox" :value="stage.id" :disabled="experiment.submitting" />
+          提交时计入选做加分
+        </label>
+
+        <div v-if="feedbackLabels[stage.feedback?.status] || stage.feedback?.message" class="stage-feedback" :class="{ stale: stage.feedback.stale }" role="status">
+          <strong v-if="feedbackLabels[stage.feedback.status]">{{ feedbackLabels[stage.feedback.status] }}</strong>
+          <p v-if="stage.feedback.result?.summary || stage.feedback.message">{{ stage.feedback.result?.summary || stage.feedback.message }}</p>
+          <ul v-if="stage.feedback.result?.strengths?.length">
+            <li v-for="(item, i) in stage.feedback.result.strengths" :key="i">亮点：{{ item }}</li>
+          </ul>
+          <ul v-if="stage.feedback.result?.suggestions?.length">
+            <li v-for="(item, i) in stage.feedback.result.suggestions" :key="i">建议：{{ item }}</li>
+          </ul>
+          <span v-if="stage.feedback.stale">该反馈已过期</span>
+        </div>
 
         <ul v-if="checksOf(stage).length" class="stage-checks" aria-label="本关检查结果">
           <li v-for="check in checksOf(stage)" :key="check.id" class="stage-check" :class="checkTone(check)">

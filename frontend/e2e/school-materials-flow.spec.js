@@ -177,7 +177,7 @@ test('管理员在课程管理中上传资料，旧入口与班级上下文保�
 
   await page.getByRole('link',{name:'课程内容',exact:true}).click()
   await expect(page).toHaveURL('/admin/courses/1/manage?offering_id=9')
-  await expect(page.locator('.course-stats')).toBeVisible()
+  await expect(page.getByRole('heading',{name:'课程目录',exact:true})).toBeVisible()
   await page.getByRole('link',{name:'课程资料',exact:true}).click()
   await expect(page).toHaveURL('/admin/courses/1/manage?tab=materials&offering_id=9')
   await expect(page.getByRole('heading',{name:'管理员新讲义',exact:true})).toBeVisible()

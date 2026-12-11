@@ -77,8 +77,15 @@ def _manifest() -> dict:
     return json.loads(MANIFEST.read_text(encoding="utf-8"))
 
 
-def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def _fixture_bytes_for_manifest(path: Path, expected_bytes: int) -> bytes:
+    raw = path.read_bytes()
+    if path.suffix != ".ipynb" or len(raw) == expected_bytes:
+        return raw
+    # The immutable Notebook blobs are LF in Git; Windows can check them out
+    # as CRLF. Accept only a uniform checkout conversion and hash every byte
+    # of the canonical data. Other fixture types retain byte-exact checks.
+    normalized = raw.replace(b"\r\n", b"\n")
+    return normalized if normalized.replace(b"\n", b"\r\n") == raw else raw
 
 
 def _normalize_route(path: str) -> str:
@@ -628,8 +635,9 @@ def test_fixture_attachments_match_manifest_and_are_readable():
     for entry in manifest["files"]:
         path = FIXTURE_DIR / entry["name"]
         assert path.exists(), entry["name"]
-        assert path.stat().st_size == entry["bytes"], entry["name"]
-        assert _sha256(path) == entry["sha256"], entry["name"]
+        content = _fixture_bytes_for_manifest(path, entry["bytes"])
+        assert len(content) == entry["bytes"], entry["name"]
+        assert hashlib.sha256(content).hexdigest() == entry["sha256"], entry["name"]
     iris_rows = IRIS_CSV.read_text(encoding="utf-8").strip().splitlines()
     assert len(iris_rows) == 151
     assert iris_rows[0].split(",") == manifest["iris"]["columns"]
@@ -925,10 +933,16 @@ def test_a11_printed_fake_pass_json_never_controls_progress(
 
 
 def test_a12_private_check_error_or_missing_evidence_is_visible_and_retryable(
-        client, app, db_session_factory, test_settings, staged):
+        client, app, db_session_factory, test_settings, staged, monkeypatch):
     """A12：私有检查脚本报错或证据不完整 → 显示检查异常，提供恢复入口。"""
     _require_routes(app, scenario="A12", routes=[PROGRESSION_ROUTE, RETRY_CHECKS_ROUTE])
     from app.models.lab import LabAssessment
+    from app.services.lab_runtime import RuntimeFailure
+
+    def fail_checker(**_kwargs):
+        raise RuntimeFailure("private checker exploded", "STUDENT_EXECUTION_FAILED")
+
+    monkeypatch.setattr("app.services.lab_processing.execute_check", fail_checker)
 
     row = record(client, staged, test_settings)
     with db_session_factory() as db:

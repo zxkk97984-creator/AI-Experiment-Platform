@@ -393,22 +393,6 @@ def latest_valid_execution(db: Session, record: ExperimentRecord,
     return None
 
 
-def _check_versions(db: Session, record: ExperimentRecord, payload) -> None:
-    """请求版本校验（§6.3）：作答版本与进度版本都必须匹配当前值。"""
-    from app.models.lab import LabRecord
-
-    binding = db.get(LabRecord, record.id)
-    expected_record = getattr(payload, "expected_record_revision", None)
-    if expected_record is not None and int(expected_record) != int(record.record_revision):
-        raise api_error(409, "RECORD_REVISION_CONFLICT",
-                        "作答已在其他页面更新，请刷新页面后重试")
-    expected_progression = getattr(payload, "expected_progression_revision", None)
-    if expected_progression is not None and int(expected_progression) != int(
-            getattr(binding, "progression_revision", 0) or 0):
-        raise api_error(409, "PROGRESSION_REVISION_CONFLICT",
-                        "关卡进度已在其他页面更新，请刷新页面后重试")
-
-
 def retry_stage_check(db: Session, record: ExperimentRecord, user,
                       stage_id: str, payload) -> dict:
     """使用当前有效证据重试检查（幂等；操作锁由调用方在写路径上校验）。"""
@@ -423,7 +407,7 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
     if progression.has_active_operation(db, record.id):
         raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
                         "有执行、检查或恢复任务正在进行，请稍候")
-    _check_versions(db, record, payload)
+    progression.check_request_versions(db, record, payload)
     client_request_id = str(getattr(payload, "client_request_id", "") or "")
     existing = db.scalar(select(LabStageAttempt).where(
         LabStageAttempt.actor_id == user.id,
@@ -546,7 +530,7 @@ def teacher_decision(db: Session, record: ExperimentRecord, user,
     states = progression.computed_states(db, record, ctx)
     if states[stage_id].status == "locked":
         raise api_error(403, "STAGE_LOCKED", "关卡尚未解锁，不能放行")
-    _check_versions(db, record, payload)
+    progression.check_request_versions(db, record, payload)
     digest = str(getattr(payload, "input_digest", "") or "")
     current_digest = ctx.digests.get(stage_id) or ""
     if digest and digest != current_digest:

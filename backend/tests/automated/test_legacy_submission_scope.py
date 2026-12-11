@@ -1,5 +1,7 @@
 from app.models import Assignment, JudgeQuestion, Submission
-from test_school_offerings import school  # noqa: F401
+from test_school_offerings import school
+
+__all__ = ["school"]
 
 
 def test_legacy_list_and_count_follow_offering_teacher_not_content_owner(client, school, db_session_factory):

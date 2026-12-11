@@ -425,7 +425,7 @@ def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_
 def grade_read(grade):
     if not grade:
         return None
-    return {key: getattr(grade, key) for key in ('id','total','items','metrics','feedback','source','reason','published_at')}
+    return {key: getattr(grade, key) for key in ('id','total','items','metrics','breakdown','feedback','source','reason','published_at')}
 
 
 def refresh_selected(db, record_id):
@@ -594,9 +594,20 @@ def publish_evaluation(db, run, result):
         # immutable score revision and cannot notify/resolve its appeal twice.
         return prior_grade
     # A transaction-scoped write serializes publication with human review.
+    breakdown = None
+    if 'required_score' in result:
+        breakdown = {
+            'required_score': result['required_score'],
+            'bonus_items': list(result.get('bonus_items') or []),
+            'bonus_score': result.get('bonus_score', 0.0),
+            'max_bonus': result.get('max_bonus', 0.0),
+            'total_before_cap': result.get('total_before_cap', result['total']),
+            'cap_applied': bool(result.get('cap_applied', False)),
+            'optional_stage_ids': list(run.snapshot.get('optional_stage_ids') or []),
+        }
     grade = LabGradeRevision(submission_id=run.submission_id, assessment_id=run.assessment_id,
         run_id=run.id, source='automatic', total=result['total'], items=result['items'],
-        metrics=result['metrics'], feedback=result['feedback'])
+        metrics=result['metrics'], breakdown=breakdown, feedback=result['feedback'])
     db.add(grade)
     db.flush()
     if not run.snapshot.get('batch_id'):

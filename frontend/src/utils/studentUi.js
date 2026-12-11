@@ -58,7 +58,7 @@ export function normalizeExamTask(item, courseMap, _now) {
     title: item?.title ?? '',
     courseId: item?.course_id ?? null,
     courseTitle: courseTitleOf(courseMap, item?.course_id),
-    dueAt: parseDate(item?.ends_at ?? item?.starts_at),
+    dueAt: parseDate(item?.end_at ?? item?.start_at ?? item?.ends_at ?? item?.starts_at),
     submitted: !!item?.is_submitted,
     status: item?.status ?? null,
     route: id == null ? null : `/student/exams/${id}`,

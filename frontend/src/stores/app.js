@@ -1,11 +1,14 @@
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { onScopeDispose, ref } from 'vue'
 
 export const useAppStore = defineStore('app', () => {
-  const sidebarCollapsed = ref(localStorage.getItem('dai.sidebarCollapsed') === '1')
+  const sidebarCollapsed = ref(false)
+  try { sidebarCollapsed.value = localStorage.getItem('dai.sidebarCollapsed') === '1' } catch { /* optional preference */ }
   const mobileNavOpen = ref(false)
   const toastMessage = ref('')
   const toastType = ref('info')
+  let toastTimer
+  onScopeDispose(() => clearTimeout(toastTimer))
 
   function toggleSidebar() {
     sidebarCollapsed.value = !sidebarCollapsed.value
@@ -17,9 +20,10 @@ export const useAppStore = defineStore('app', () => {
   function toggleMobileNav() { mobileNavOpen.value = !mobileNavOpen.value }
 
   function showToast(msg, type = 'info') {
+    clearTimeout(toastTimer)
     toastMessage.value = msg
     toastType.value = type
-    setTimeout(() => { toastMessage.value = '' }, 3000)
+    toastTimer = setTimeout(() => { toastMessage.value = '' }, 3000)
   }
 
   return {

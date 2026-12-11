@@ -463,12 +463,18 @@ def computed_states(db: Session, record: ExperimentRecord,
                 "message_fail": rule.message_fail,
             })
         feedback_row = feedback_rows.get(stage.id)
-        feedback = {"message": "", "stale": False}
+        feedback = {"status": None, "message": "", "stale": False, "result": {}, "error_code": None}
         if feedback_row is not None:
             stale = (feedback_row.status == "stale"
                      or (feedback_row.input_digest
                          and feedback_row.input_digest != ctx.digests.get(stage.id)))
-            feedback = {"message": str(feedback_row.content or ""), "stale": bool(stale)}
+            feedback = {
+                "status": feedback_row.status,
+                "message": str(feedback_row.content or ""),
+                "stale": bool(stale),
+                "result": copy.deepcopy(feedback_row.result or {}),
+                "error_code": feedback_row.error_code,
+            }
         states[stage.id] = StageState(
             stage=stage,
             index=index,
@@ -775,6 +781,20 @@ def attempts_read(db: Session, record: ExperimentRecord, stage_id: str, *,
 
 
 # ── 执行 / 保存准入 ────────────────────────────────────────────────────────
+
+
+def check_request_versions(db: Session, record: ExperimentRecord, payload) -> None:
+    expected_record = payload.expected_record_revision
+    if expected_record is not None and expected_record != record.record_revision:
+        raise api_error(409, "RECORD_REVISION_CONFLICT",
+                        "作答已在其他页面更新，请刷新页面后重试")
+    expected_progression = payload.expected_progression_revision
+    if expected_progression is not None:
+        binding = db.get(LabRecord, record.id)
+        revision = binding.progression_revision if binding is not None else 0
+        if expected_progression != revision:
+            raise api_error(409, "PROGRESSION_REVISION_CONFLICT",
+                            "关卡进度已在其他页面更新，请刷新页面后重试")
 
 
 def _upstream_triggers_executed(db: Session, record: ExperimentRecord,
@@ -1319,6 +1339,240 @@ def match_reference_cells(progression: LabProgression,
     }
 
 
+def class_progression_summary(
+    db: Session,
+    *,
+    offering_id: int,
+    entry_kind: str,
+    entry_id: int,
+) -> dict:
+    """教师端班级分关进度矩阵与汇总统计（单次批量查询，无 N+1）。"""
+    from app.models import (
+        ExperimentSubmission,
+        LabGradeRevision,
+        LabSubmission,
+        OfferingEnrollment,
+        OfferingExperiment,
+        User,
+    )
+    from app.services import lab_assessment_service as authoring
+
+    delivery = db.scalar(
+        select(OfferingExperiment).where(
+            OfferingExperiment.offering_id == offering_id,
+            OfferingExperiment.entry_kind == entry_kind,
+            OfferingExperiment.entry_id == entry_id,
+        )
+    )
+    assessment = (
+        db.get(LabAssessment, delivery.assessment_id)
+        if delivery is not None and delivery.assessment_id
+        else None
+    )
+    if assessment is None:
+        _, assessment = authoring.get_assessments(db, entry_kind, entry_id)
+    raw_prog = (assessment.config or {}).get("progression") if assessment is not None else None
+    if assessment is None or not isinstance(raw_prog, dict):
+        return {
+            "enabled": False,
+            "offering_id": offering_id,
+            "entry_kind": entry_kind,
+            "entry_id": entry_id,
+            "assessment_id": assessment.id if assessment is not None else None,
+            "stages": [],
+            "stage_stats": [],
+            "students": [],
+        }
+
+    progression = LabProgression.model_validate(raw_prog)
+    required_stages = [s for s in progression.stages if s.required]
+    required_total = len(required_stages)
+
+    # 1. 班级有效花名册（不按 User.role 过滤，与 F05 保持一致）
+    roster_rows = db.execute(
+        select(User.id, User.student_no, User.real_name, User.username)
+        .join(OfferingEnrollment, OfferingEnrollment.student_id == User.id)
+        .where(
+            OfferingEnrollment.offering_id == offering_id,
+            OfferingEnrollment.status == "active",
+        )
+        .order_by(User.student_no.asc(), User.id.asc())
+    ).all()
+    student_ids = [row[0] for row in roster_rows]
+
+    # 2. 批量加载实验记录、LabRecord、分关进度、最近尝试与最近提交/分数
+    records_by_student: dict[int, ExperimentRecord] = {}
+    if student_ids:
+        entry_col = ExperimentRecord.lesson_id if entry_kind == "lesson" else ExperimentRecord.module_id
+        rec_rows = db.scalars(
+            select(ExperimentRecord).where(
+                ExperimentRecord.offering_id == offering_id,
+                entry_col == entry_id,
+                ExperimentRecord.student_id.in_(student_ids),
+            )
+        ).all()
+        for rec in rec_rows:
+            records_by_student[rec.student_id] = rec
+
+    record_ids = [rec.id for rec in records_by_student.values()]
+    lab_records: dict[int, LabRecord] = {}
+    progress_by_record: dict[int, dict[str, LabStageProgress]] = {}
+    latest_attempt_ids: set[int] = set()
+    latest_sub_by_record: dict[int, tuple[ExperimentSubmission, LabSubmission | None, LabGradeRevision | None]] = {}
+
+    if record_ids:
+        for lr in db.scalars(select(LabRecord).where(LabRecord.record_id.in_(record_ids))).all():
+            lab_records[lr.record_id] = lr
+        for row in db.scalars(
+            select(LabStageProgress).where(LabStageProgress.record_id.in_(record_ids))
+        ).all():
+            progress_by_record.setdefault(row.record_id, {})[row.stage_id] = row
+            if row.latest_attempt_id:
+                latest_attempt_ids.add(row.latest_attempt_id)
+
+        sub_rows = db.execute(
+            select(ExperimentSubmission, LabSubmission, LabGradeRevision)
+            .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+            .outerjoin(LabGradeRevision, LabGradeRevision.id == LabSubmission.published_grade_id)
+            .where(ExperimentSubmission.record_id.in_(record_ids))
+            .order_by(ExperimentSubmission.record_id.asc(), ExperimentSubmission.attempt_number.desc())
+        ).all()
+        for sub, lab_sub, grade in sub_rows:
+            latest_sub_by_record.setdefault(sub.record_id, (sub, lab_sub, grade))
+
+    attempts_by_id: dict[int, LabStageAttempt] = {}
+    if latest_attempt_ids:
+        for att in db.scalars(
+            select(LabStageAttempt).where(LabStageAttempt.id.in_(latest_attempt_ids))
+        ).all():
+            attempts_by_id[att.id] = att
+
+    # 3. 聚合每关统计与逐生矩阵
+    stats_map = {
+        stage.id: {
+            "stage_id": stage.id,
+            "title": stage.title,
+            "required": stage.required,
+            "passed_count": 0,
+            "teacher_confirmed_count": 0,
+            "failed_count": 0,
+            "in_progress_count": 0,
+            "locked_count": 0,
+            "stale_count": 0,
+            "not_started_count": 0,
+        }
+        for stage in progression.stages
+    }
+
+    students_out: list[dict] = []
+    for stu_id, student_no, real_name, username in roster_rows:
+        rec = records_by_student.get(stu_id)
+        binding = lab_records.get(rec.id) if rec is not None else None
+        rec_progress = progress_by_record.get(rec.id, {}) if rec is not None else {}
+
+        stage_cells: list[dict] = []
+        passed_required = 0
+        prior_required_ok = True
+        for stage in progression.stages:
+            stat = stats_map[stage.id]
+            if rec is None:
+                status = "not_started"
+                state = "locked" if not prior_required_ok else "available"
+                attempt_count = 0
+                failed_msg = ""
+                stat["not_started_count"] += 1
+            else:
+                row = rec_progress.get(stage.id)
+                status = row.status if row is not None else ("available" if prior_required_ok else "locked")
+                if status in ("locked", "available", "in_progress", "failed"):
+                    if not prior_required_ok:
+                        status = "locked"
+                    elif status == "locked":
+                        status = "available"
+                state = STAGE_STATE_BY_STATUS.get(status, "locked")
+                attempt_count = int(row.attempt_count or 0) if row is not None else 0
+                failed_msg = ""
+                if row is not None and row.latest_attempt_id and status in ("failed", "stale"):
+                    att = attempts_by_id.get(row.latest_attempt_id)
+                    if att is not None and isinstance(att.result, dict):
+                        for chk in att.result.get("checks") or []:
+                            if isinstance(chk, dict) and chk.get("status") in ("failed", "unavailable"):
+                                failed_msg = str(chk.get("message") or chk.get("message_fail") or "")
+                                break
+                if status == "passed":
+                    stat["passed_count"] += 1
+                elif status == "teacher_confirmed":
+                    stat["teacher_confirmed_count"] += 1
+                elif status == "failed":
+                    stat["failed_count"] += 1
+                elif status == "stale":
+                    stat["stale_count"] += 1
+                elif status == "locked":
+                    stat["locked_count"] += 1
+                else:
+                    stat["in_progress_count"] += 1
+
+            is_effective = status in STAGE_EFFECTIVE_PASSED
+            if stage.required:
+                if is_effective:
+                    passed_required += 1
+                prior_required_ok = prior_required_ok and is_effective
+
+            stage_cells.append({
+                "id": stage.id,
+                "status": status,
+                "state": state,
+                "attempt_count": attempt_count,
+                "latest_failed_message": failed_msg,
+            })
+
+        latest_sub_id = None
+        latest_sub_status = None
+        latest_score = None
+        if rec is not None and rec.id in latest_sub_by_record:
+            sub, lab_sub, grade = latest_sub_by_record[rec.id]
+            latest_sub_id = sub.id
+            if grade is not None:
+                latest_score = grade.total
+                latest_sub_status = "graded"
+            elif lab_sub is not None and lab_sub.review_requested:
+                latest_sub_status = "needs_review"
+            elif sub.score is not None:
+                latest_score = sub.score
+                latest_sub_status = "graded"
+            else:
+                latest_sub_status = "submitted"
+
+        students_out.append({
+            "student_id": stu_id,
+            "student_no": student_no or "",
+            "real_name": real_name or username,
+            "record_id": rec.id if rec is not None else None,
+            "record_revision": int(rec.record_revision or 0) if rec is not None else None,
+            "progression_revision": int(binding.progression_revision or 0) if binding is not None else 0,
+            "passed_required_count": passed_required,
+            "required_total": required_total,
+            "stages": stage_cells,
+            "latest_submission_id": latest_sub_id,
+            "latest_submission_status": latest_sub_status,
+            "latest_score": latest_score,
+        })
+
+    return {
+        "enabled": True,
+        "offering_id": offering_id,
+        "entry_kind": entry_kind,
+        "entry_id": entry_id,
+        "assessment_id": assessment.id,
+        "stages": [
+            {"id": s.id, "title": s.title, "required": s.required, "order": idx}
+            for idx, s in enumerate(progression.stages)
+        ],
+        "stage_stats": [stats_map[s.id] for s in progression.stages],
+        "students": students_out,
+    }
+
+
 __all__ = [
     "ACTIVE_LAB_RUN_STATUSES",
     "ACTIVE_RECOVERY_STATUSES",
@@ -1345,6 +1599,7 @@ __all__ = [
     "attempts_read",
     "bump_progression_revision",
     "canonical_digest",
+    "class_progression_summary",
     "computed_states",
     "ensure_progress_row",
     "has_active_operation",

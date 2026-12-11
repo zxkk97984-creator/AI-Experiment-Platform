@@ -7,5 +7,7 @@
 #   F82  未定义名称
 #   F811 重复定义
 # 低信号风格规则刻意不启用，避免与历史代码冲突、引入噪音。
+extend-exclude = ["tests/fixtures/notebook_staged/*.ipynb"]
+
 [lint]
 select = ["E9", "F63", "F7", "F82", "F811"]

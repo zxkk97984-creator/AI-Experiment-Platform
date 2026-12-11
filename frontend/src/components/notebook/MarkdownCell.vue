@@ -8,6 +8,20 @@ const props = defineProps({
   cell: { type: Object, required: true },
 })
 
+const bitmapTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
+
+function resolveAttachment(token) {
+  if (token.type !== 'image' || !token.href.startsWith('attachment:')) return
+  const rawName = token.href.slice('attachment:'.length)
+  let name = rawName
+  try { name = decodeURIComponent(rawName) }
+  catch { /* An imported attachment name may contain a literal percent sign. */ }
+  const attachments = props.cell.attachments || {}
+  const entry = Object.hasOwn(attachments, name) ? attachments[name] : null
+  const mime = bitmapTypes.find(type => typeof entry?.[type] === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(entry[type]))
+  if (mime) token.href = `data:${mime};base64,${entry[mime]}`
+}
+
 const rendered = computed(() => {
   const src = props.cell.source || props.cell.rendered_html || ''
   // 如果是 HTML（旧版 rendered_html），直接清洗
@@ -16,7 +30,7 @@ const rendered = computed(() => {
   }
   // 新版：raw markdown → marked → sanitize
   try {
-    const html = marked.parse(src, { async: false })
+    const html = marked.parse(src, { async: false, walkTokens: resolveAttachment })
     return sanitizeHtml(typeof html === 'string' ? html : '')
   } catch {
     return sanitizeHtml(src)

@@ -153,6 +153,7 @@ def _bootstrap_env(db_path: Path, *, environment: str = "development") -> dict[s
             "DAI_ENVIRONMENT": environment,
             "DAI_MIGRATION_MODE": "production" if environment == "production" else "disposable",
             "DAI_SECRET_KEY": "phase1-bootstrap-test-secret-0123456789",
+            "PYTHONIOENCODING": "utf-8",
             "PYTHONPATH": str(BACKEND_ROOT),
         }
     )
@@ -181,7 +182,7 @@ def test_dev_up_forces_disposable_environment_for_every_child_process():
 
 
 def test_empty_sqlite_bootstrap_reaches_head_and_repeats_without_work(tmp_path: Path):
-    db_path = tmp_path / "bootstrap.db"
+    db_path = tmp_path / "bootstrap%25.db"
     env = _bootstrap_env(db_path)
 
     first = subprocess.run(
@@ -189,18 +190,24 @@ def test_empty_sqlite_bootstrap_reaches_head_and_repeats_without_work(tmp_path: 
         cwd=BACKEND_ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=120,
     )
     assert first.returncode == 0, f"首次 bootstrap 失败:\n{first.stdout}\n{first.stderr}"
     assert "b4c5d6e7f890" in first.stdout
+
+    check = subprocess.run(
+        [sys.executable, "-m", "alembic", "check"], cwd=BACKEND_ROOT, env=env,
+        capture_output=True, encoding="utf-8", timeout=30,
+    )
+    assert check.returncode == 0, f"SQLite 迁移与 ORM 不一致:\n{check.stdout}\n{check.stderr}"
 
     second = subprocess.run(
         [sys.executable, str(BOOTSTRAP_PATH)],
         cwd=BACKEND_ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=120,
     )
     assert second.returncode == 0, f"重复 bootstrap 失败:\n{second.stdout}\n{second.stderr}"
@@ -216,7 +223,7 @@ def test_production_bootstrap_rejects_missing_digest_before_database_connection(
         cwd=BACKEND_ROOT,
         env=env,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=30,
     )
 

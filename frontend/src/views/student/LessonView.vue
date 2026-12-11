@@ -5,6 +5,9 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { progressAPI } from '../../api/progress.js'
 import { useAppStore } from '../../stores/app.js'
+import { fetchAllPages } from '../../utils/pagination.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import { marked } from 'marked'
 import CodeBlock from '../../components/common/CodeBlock.vue'
@@ -23,6 +26,10 @@ const dropdownOpen = ref(false)
 // TASK-018：本课时服务端进度状态（in_progress/completed，''=未知）
 const lessonStatus = ref('')
 const progressBusy = ref(false)
+const lessonRequest = createLatestRequestGuard()
+const progressRequest = createLatestRequestGuard()
+const videoRequest = createLatestRequestGuard()
+let loadedCourseId = null
 
 // 本地视频播放：签名 URL / 加载中 / 错误态
 const videoPlaybackUrl = ref('')
@@ -32,6 +39,7 @@ let videoRetryCount = 0 // 媒体 error 自动重新获取签名的次数（最�
 
 const courseId = computed(() => route.params.id)
 const lessonId = computed(() => route.params.lid)
+const offeringId = computed(() => positiveRouteId(route.query?.offering_id))
 
 // 扁平的课时导航数组 [{ lesson, chapterTitle, chapterIndex }]
 const flatLessons = computed(() => {
@@ -57,7 +65,7 @@ const prevLesson = computed(() => {
 })
 
 const nextLesson = computed(() => {
-  if (currentIndex.value >= flatLessons.value.length - 1) return null
+  if (currentIndex.value < 0 || currentIndex.value >= flatLessons.value.length - 1) return null
   return flatLessons.value[currentIndex.value + 1]
 })
 
@@ -66,23 +74,9 @@ const currentChapterTitle = computed(() => {
   return flatLessons.value[currentIndex.value]?.chapterTitle || ''
 })
 
-function findLesson() {
-  for (let i = 0; i < chapters.value.length; i++) {
-    const ch = chapters.value[i]
-    if (ch.lessons) {
-      const found = ch.lessons.find(l => String(l.id) === String(lessonId.value))
-      if (found) {
-        lesson.value = found
-        // notebook 类型自动跳转到 NotebookView
-        if (found.content_type === 'notebook') {
-          router.replace(`/student/courses/${courseId.value}/notebook/${found.id}`)
-        }
-        loadVideoForCurrentLesson()
-        return
-      }
-    }
-  }
-  lesson.value = null
+function withOffering(path) {
+  const offering = offeringId.value
+  return offering ? { path, query: { offering_id: offering } } : path
 }
 
 // ── 本地视频播放 ────────────────────────────────────────────────────
@@ -102,22 +96,16 @@ function loadVideoForCurrentLesson() {
 }
 
 async function fetchVideoPlayback(id) {
+  const token = videoRequest.begin()
   videoLoading.value = true
   videoError.value = ''
   try {
     const res = await coursesAPI.getLessonVideoPlaybackUrl(id)
-    // 防竞态：期间切换了课时则丢弃过期响应
-    if (lesson.value && String(lesson.value.id) === String(id)) {
-      videoPlaybackUrl.value = res.data.url
-    }
+    if (videoRequest.isLatest(token)) videoPlaybackUrl.value = res.data.url
   } catch {
-    if (lesson.value && String(lesson.value.id) === String(id)) {
-      videoError.value = '视频加载失败，请重试'
-    }
+    if (videoRequest.isLatest(token)) videoError.value = '视频加载失败，请重试'
   } finally {
-    if (lesson.value && String(lesson.value.id) === String(id)) {
-      videoLoading.value = false
-    }
+    if (videoRequest.isLatest(token)) videoLoading.value = false
   }
 }
 
@@ -142,67 +130,84 @@ async function recordStart() {
   // TASK-018：打开课时只记录 in_progress 与最后访问时间（服务端事实）。
   // 静默失败不阻断学习；已完成的课时保持 completed（服务端保证）。
   if (!lesson.value) return
+  const token = progressRequest.begin()
   try {
-    const res = await progressAPI.start(lesson.value.id)
-    lessonStatus.value = res.data.status
+    const res = await progressAPI.start(lesson.value.id, offeringId.value)
+    if (progressRequest.isLatest(token)) lessonStatus.value = res.data.status
   } catch { /* ignore */ }
 }
 
-async function completeLesson() {
+async function updateProgress(action, message) {
   if (!lesson.value || progressBusy.value) return
+  const token = progressRequest.begin()
   progressBusy.value = true
   try {
-    const res = await progressAPI.complete(lesson.value.id)
+    const res = await action(lesson.value.id, offeringId.value)
+    if (!progressRequest.isLatest(token)) return
     lessonStatus.value = res.data.status
-    app.showToast('已标记完成本课时', 'success')
+    app.showToast(message, 'success')
   } catch (e) {
-    app.showToast(e.response?.data?.detail?.message || '操作失败', 'error')
+    if (progressRequest.isLatest(token)) app.showToast(e.response?.data?.detail?.message || '操作失败', 'error')
   } finally {
-    progressBusy.value = false
+    if (progressRequest.isLatest(token)) progressBusy.value = false
   }
 }
 
-async function revertLesson() {
-  if (!lesson.value || progressBusy.value) return
-  progressBusy.value = true
-  try {
-    const res = await progressAPI.revert(lesson.value.id)
-    lessonStatus.value = res.data.status
-    app.showToast('已撤回完成标记', 'success')
-  } catch (e) {
-    app.showToast(e.response?.data?.detail?.message || '操作失败', 'error')
-  } finally {
-    progressBusy.value = false
-  }
+const completeLesson = () => updateProgress(progressAPI.complete, '已标记完成本课时')
+const revertLesson = () => updateProgress(progressAPI.revert, '已撤回完成标记')
+
+async function findOrFetchLesson(id) {
+  const cached = flatLessons.value.find(entry => String(entry.lesson.id) === String(id))
+  if (cached) return cached.lesson
+  const { data } = await coursesAPI.getLesson(id)
+  return String(data?.id) === String(id) && chapters.value.some(ch => ch.id === data.chapter_id) ? data : null
 }
 
-async function fetchData() {
+async function fetchData(id, cid) {
+  const token = lessonRequest.begin()
+  progressRequest.invalidate()
+  videoRequest.invalidate()
   loading.value = true
   forbidden.value = false
+  lesson.value = null
+  lessonStatus.value = ''
+  progressBusy.value = false
+  resetVideoState()
   try {
-    const [chRes, cRes] = await Promise.all([
-      coursesAPI.getChapters(courseId.value),
-      coursesAPI.get(courseId.value),
-    ])
-    const raw = chRes.data
-    chapters.value = Array.isArray(raw) ? raw : (raw.items || [])
-    course.value = cRes.data
-    lessonStatus.value = ''
-    findLesson()
-    if (lesson.value) recordStart()
+    if (loadedCourseId !== cid) {
+      const [chapterItems, cRes] = await Promise.all([
+        fetchAllPages((params) => coursesAPI.getChapters(cid, params)),
+        coursesAPI.get(cid),
+      ])
+      if (!lessonRequest.isLatest(token)) return
+      chapters.value = chapterItems
+      course.value = cRes.data
+      loadedCourseId = cid
+    }
+    const found = await findOrFetchLesson(id)
+    if (!lessonRequest.isLatest(token) || !found) return
+    lesson.value = found
+    recordStart()
+    if (found.content_type === 'notebook') {
+      router.replace(withOffering(`/student/courses/${cid}/notebook/${found.id}`))
+      return
+    }
+    loadVideoForCurrentLesson()
   } catch (e) {
+    if (!lessonRequest.isLatest(token)) return
     if (e.response?.status === 403) {
-      // 未选课 / 已移出白名单 / 课程不可见：给出明确错误态而非仅 toast
       forbidden.value = true
-    } else {
+    } else if (e.response?.status !== 404) {
       app.showToast('加载课时失败', 'error')
     }
-  } finally { loading.value = false }
+  } finally {
+    if (lessonRequest.isLatest(token)) loading.value = false
+  }
 }
 
 function goLesson(lessonId) {
   dropdownOpen.value = false
-  router.push(`/student/courses/${courseId.value}/lessons/${lessonId}`)
+  router.push(withOffering(`/student/courses/${courseId.value}/lessons/${lessonId}`))
 }
 
 function goPrev() {
@@ -214,7 +219,7 @@ function goNext() {
 }
 
 function goCourse() {
-  router.push(`/student/courses/${courseId.value}`)
+  router.push(withOffering(`/student/courses/${courseId.value}`))
 }
 
 // ── 内容分段：将 markdown 拆分为文字块和代码块 ──────────────────────
@@ -331,8 +336,7 @@ function onDocClick(e) {
   if (el && !el.contains(e.target)) dropdownOpen.value = false
 }
 
-onMounted(async () => {
-  await fetchData()
+onMounted(() => {
   document.addEventListener('click', onDocClick)
 })
 
@@ -351,6 +355,9 @@ watch(() => lesson.value?.content, () => {
 })
 
 onBeforeUnmount(() => {
+  lessonRequest.invalidate()
+  progressRequest.invalidate()
+  videoRequest.invalidate()
   tocDisposed = true
   document.removeEventListener('click', onDocClick)
   for (const timerId of tocTimerIds) clearTimeout(timerId)
@@ -359,16 +366,7 @@ onBeforeUnmount(() => {
   tocObserver = null
 })
 
-// 路由参数变化时重新查找
-watch([lessonId, courseId], async ([, newCid], [, oldCid]) => {
-  if (newCid !== oldCid || chapters.value.length === 0) {
-    await fetchData()
-  } else {
-    lessonStatus.value = ''
-    findLesson()
-    if (lesson.value) recordStart()
-  }
-})
+watch([lessonId, courseId, offeringId], ([id, cid]) => fetchData(id, cid), { immediate: true })
 </script>
 
 <template>

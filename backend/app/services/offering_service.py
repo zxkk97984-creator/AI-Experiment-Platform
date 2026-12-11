@@ -100,11 +100,15 @@ def course_offering_summaries(db, course_ids, user, *, student_current_only=True
     return result
 
 
-def student_offering_ids(db, user_id, course_id=None):
+def student_offering_ids(db, user_id, course_id=None, *, current_only=False):
     query = select(CourseOffering.id).join(OfferingEnrollment).join(Course, Course.id == CourseOffering.course_id).where(
         Course.status == "published",
         OfferingEnrollment.student_id == user_id, OfferingEnrollment.status == 'active',
         CourseOffering.status == 'active')
+    if current_only:
+        query = query.join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id).where(
+            AcademicTerm.status != 'closed'
+        )
     if course_id is not None:
         query = query.where(CourseOffering.course_id == course_id)
     return list(db.scalars(query))
@@ -360,14 +364,17 @@ def enroll_student(db, offering, student_id, origin="class"):
 
 
 def resolve_student_offering(db, course_id, user, offering_id=None, *, write=True):
-    ids = student_offering_ids(db, user.id, course_id)
+    all_ids = student_offering_ids(db, user.id, course_id)
     if offering_id is not None:
-        if offering_id not in ids:
+        if offering_id not in all_ids:
             raise api_error(403, 'FORBIDDEN', '未加入该授课班级')
         return require_offering(db, offering_id, user, write=write)
-    if len(ids) != 1:
+    # F07：未显式指定教学班时优先在未关闭学期的当前教学班中解析，避免跨学期重修报 OFFERING_REQUIRED。
+    current_ids = student_offering_ids(db, user.id, course_id, current_only=True)
+    candidates = current_ids or all_ids
+    if len(candidates) != 1:
         raise api_error(409, 'OFFERING_REQUIRED', '请选择已获授权的授课实例')
-    return require_offering(db, ids[0], user, write=write)
+    return require_offering(db, candidates[0], user, write=write)
 
 
 def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False):

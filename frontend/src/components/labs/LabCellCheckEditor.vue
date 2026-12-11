@@ -1,4 +1,5 @@
 <script setup>
+import { randomUuid } from '../../utils/randomUuid.js'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { labsAPI } from '../../api/labs.js'
 import { errorMessage } from './labHelpers.js'
@@ -23,7 +24,7 @@ watch(() => config.value.criteria.filter(c => c.source === 'cell').map(c => c.id
   if (ids.length && config.value.task_type !== 'notebook') { config.value.require_platform_training = true; config.value.allow_external = false }
 }, { immediate: true })
 function addPreset(kind) {
-  const id = `cell_${crypto.randomUUID().slice(0, 8)}`
+  const id = `cell_${randomUuid().slice(0, 8)}`
   config.value.criteria.push({ id, name: labels[kind], description: '完成指定单元格的计算与输出要求', source: 'cell', max_score: 10, levels: [] })
   config.value.cell_checks.push({ id, cell_id: codeCells.value[0]?.id || '', kind, variable: 'result', minimum: 0, maximum: 1, expected_value: 0, tolerance: 0.000001, expected_output: '', stdout_mode: 'exact', shape: [1], script: '' })
 }

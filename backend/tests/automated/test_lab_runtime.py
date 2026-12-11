@@ -2,16 +2,44 @@
 import io
 import os
 import subprocess
+import sys
 import tarfile
 import uuid
 from pathlib import Path
 
 import pytest
 
+from app.services import lab_runtime
 from app.services.lab_runtime import (RuntimeFailure, _extract_output_tar,
     container_name, docker_create_command, execute_prediction, execute_training)
+from lab_test_support import create_test_symlink
 
 IMAGE = "sha256:" + "a" * 64
+
+
+def test_runtime_reads_controller_output_from_subprocess_pipe(test_settings, tmp_path, monkeypatch):
+    popen = subprocess.Popen
+
+    def local_controller(_args, **kwargs):
+        return popen([sys.executable, "-c", "print('controller output')"], **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", local_controller)
+    monkeypatch.setattr(subprocess, "run", lambda args, **_: subprocess.CompletedProcess(
+        args, 0, stdout="", stderr="",
+    ))
+    monkeypatch.setattr(lab_runtime, "_copy_outputs", lambda *_: None)
+    chunks = []
+
+    result = lab_runtime._execute(
+        run_id=1, lease_token="a" * 32, phase="train", image_ref=IMAGE,
+        mounts=[], command=["unused"], output_mount="/work", output_dir=tmp_path / "output",
+        resources={"disk_mb": 16, "timeout_seconds": 10}, settings=test_settings,
+        on_log=chunks.append,
+    )
+
+    assert result.exit_code == 0
+    assert result.logs.splitlines() == ["controller output"]
+    assert "".join(chunks) == result.logs
 
 
 def test_sandbox_has_explicit_security_and_hard_disk_limits(test_settings, tmp_path):
@@ -37,7 +65,9 @@ def test_mutable_images_cannot_execute(test_settings, tmp_path, image):
 
 
 def test_mount_links_rejected(test_settings, tmp_path):
-    (tmp_path / "secret").symlink_to("/etc/passwd")
+    target = tmp_path / "target.txt"
+    target.write_text("test", encoding="utf-8")
+    create_test_symlink(tmp_path / "link.txt", target)
     with pytest.raises(RuntimeFailure, match="链接"):
         docker_create_command(name="test", image_ref=IMAGE, mounts=[(tmp_path, "/course")],
             output_mount="/work", resources={}, settings=test_settings)

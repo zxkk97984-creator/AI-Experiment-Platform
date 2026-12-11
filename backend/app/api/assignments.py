@@ -572,6 +572,8 @@ def update_question(
     if not question or question.assignment_id != assignment_id:
         raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在或不属于该作业")
     updates = payload.model_dump(exclude_unset=True)
+    if "hidden_tests" in updates and updates["hidden_tests"] is None:
+        updates["hidden_tests"] = ""
     # Phase 4：题目覆盖环境必须 available；None 表示继承作业默认
     from app.services.environment_service import validate_environment_selection
 

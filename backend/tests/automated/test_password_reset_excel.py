@@ -7,7 +7,9 @@ from sqlalchemy import select
 from app.models import AdminBatch, Course, Exam, ExamSubmission, User
 from app.security import verify_password
 from conftest import auth_header, create_user, login
-from test_account_batches import admin_headers, confirm, exported_passwords, run_worker  # noqa: F401
+from test_account_batches import admin_headers, confirm, exported_passwords, run_worker
+
+__all__ = ["admin_headers"]
 
 API = '/api/v1/admin/password-resets'
 

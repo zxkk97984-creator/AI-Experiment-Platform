@@ -360,6 +360,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 ExamSubmission.student_id == user.id,
                 ExamSubmission.status == "graded",
                 ExamSubmission.score.is_not(None),
+                Exam.show_score_after_grading.is_(True),
                 Course.id.in_(enrolled_ids),
                 Course.status == "published",
             )
@@ -405,7 +406,11 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
 
 
 def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
-    """教师课程内的待复核数据：实验提交（未复核）与 AI 评分（需复核）"""
+    """教师课程内的待复核数据：实验提交（未复核）与 AI 评分（需复核）。
+    F09：同时覆盖课时实验与模块实验，按 ExperimentRecord.offering_id → CourseOffering.course_id
+    兜底归属课程（无 offering 时回退 Lesson → Chapter → Course）。
+    """
+    resolved_course_id = func.coalesce(CourseOffering.course_id, Chapter.course_id)
     exp_rows = db.execute(
         select(
             ExperimentSubmission, ExperimentRecord, User.real_name, User.student_no,
@@ -416,13 +421,20 @@ def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
         .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
         .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
         .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
+        .outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
         .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
         .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
         .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
-        .outerjoin(Course, Course.id == Chapter.course_id)
+        .outerjoin(Course, Course.id == resolved_course_id)
         .join(User, User.id == ExperimentRecord.student_id)
-        .where(or_(LabSubmission.review_requested.is_(True), LabRun.status == "needs_review",
-                   and_(LabSubmission.submission_id.is_(None), ExperimentSubmission.reviewed_at.is_(None))), Course.id.in_(owned_ids))
+        .where(
+            or_(
+                LabSubmission.review_requested.is_(True),
+                LabRun.status == "needs_review",
+                and_(LabSubmission.submission_id.is_(None), ExperimentSubmission.reviewed_at.is_(None)),
+            ),
+            resolved_course_id.in_(owned_ids),
+        )
         .order_by(ExperimentSubmission.submitted_at)
     ).all()
     ai_rows = db.execute(
@@ -454,14 +466,15 @@ def _teacher_pending_review_counts(
     db: Session, owned_ids: list[int]
 ) -> tuple[int, int, int]:
     """侧栏徽标只需要数量：与工作队列相同的 join/where，但不加载实体。"""
+    resolved_course_id = func.coalesce(CourseOffering.course_id, Chapter.course_id)
     exp_count = db.scalar(
         select(func.count(ExperimentSubmission.id))
         .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
         .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
         .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
+        .outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
         .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
         .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
-        .outerjoin(Course, Course.id == Chapter.course_id)
         .where(
             or_(
                 LabSubmission.review_requested.is_(True),
@@ -471,7 +484,7 @@ def _teacher_pending_review_counts(
                     ExperimentSubmission.reviewed_at.is_(None),
                 ),
             ),
-            Course.id.in_(owned_ids),
+            resolved_course_id.in_(owned_ids),
         )
     ) or 0
     ai_count = db.scalar(

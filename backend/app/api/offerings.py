@@ -286,7 +286,13 @@ def create_offering(payload: OfferingCreate, db=Depends(get_db),
     if user.role == 'teacher' and course.teacher_id != user.id:
         raise api_error(403, 'FORBIDDEN', '只能为本人负责的课程创建教学班')
     _teacher(db, payload.teacher_id)
-    row = CourseOffering(**payload.model_dump())
+    from app.services.gradebook_service import course_template
+    import copy
+    # F06：开班时冻结课程当前默认成绩模板快照，后续修改课程模板不回溯已开班。
+    row = CourseOffering(
+        **payload.model_dump(),
+        initial_gradebook_config=copy.deepcopy(course_template(course)),
+    )
     db.add(row)
     try:
         db.flush()

@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test'
 
 test.describe('课程学习主流程', () => {
   test('学生登录、选课、阅读课时', async ({ page }) => {
+    await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ contentType: 'text/css', body: '' }))
     // 学生登录
     await page.goto('/login')
     await expect(page.locator('#login-username')).toBeVisible()

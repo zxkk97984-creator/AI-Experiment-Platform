@@ -27,6 +27,8 @@ from app.models import (
     User,
 )
 from app.schemas.studio import (
+    ALLOWED_ATTACHMENT_MIMES,
+    MAX_CELL_ATTACHMENTS_BYTES,
     StudioAssetRead,
     StudioCell,
     StudioDraftUpdate,
@@ -83,6 +85,36 @@ def preview_session_key(template_id: int, user_id: int) -> int:
     return -(((total * (total + 1)) // 2) + user_id + 1)
 
 
+def _sanitize_attachments(raw: object) -> dict[str, dict[str, str]] | None:
+    """保留白名单位图附件，自动忽略 SVG/HTML 等非安全 MIME。"""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    total_bytes = 0
+    cleaned: dict[str, dict[str, str]] = {}
+    for name, mime_map in raw.items():
+        if not isinstance(name, str) or not isinstance(mime_map, dict):
+            continue
+        key = name.strip()
+        if not key or len(key) > 255 or "/" in key or "\\" in key or ".." in key:
+            continue
+        filtered: dict[str, str] = {}
+        for mime, payload in mime_map.items():
+            if not isinstance(mime, str) or not isinstance(payload, str):
+                continue
+            mime_norm = mime.strip().lower()
+            if mime_norm not in ALLOWED_ATTACHMENT_MIMES or not payload:
+                continue
+            total_bytes += len(payload.encode("utf-8"))
+            if total_bytes > MAX_CELL_ATTACHMENTS_BYTES:
+                raise api_error(400, "IMPORT_INVALID_CELL", "单元格内联图片附件超过 5 MiB 上限")
+            filtered[mime_norm] = payload
+        if filtered:
+            cleaned[key] = filtered
+            if len(cleaned) >= 32:
+                break
+    return cleaned or None
+
+
 def _normalize_cell(cell: dict) -> dict:
     """兼容历史数据：早期草稿/版本可能缺少 student_editable / source_hidden 字段，读取时补齐默认值。
 
@@ -90,7 +122,7 @@ def _normalize_cell(cell: dict) -> dict:
     code cell 被误判为隐藏初始化 Cell）。
     """
     cell_type = cell.get("type") if cell.get("type") in ("markdown", "code") else "markdown"
-    return {
+    normalized = {
         "id": str(cell.get("id", "")).strip(),
         "type": cell_type,
         "source": cell.get("source", ""),
@@ -98,6 +130,11 @@ def _normalize_cell(cell: dict) -> dict:
         "student_editable": bool(cell.get("student_editable", cell_type == "code")),
         "source_hidden": bool(cell.get("source_hidden", False)),
     }
+    if cell_type == "markdown":
+        attachments = _sanitize_attachments(cell.get("attachments"))
+        if attachments:
+            normalized["attachments"] = attachments
+    return normalized
 
 
 def _normalize_cells(cells: list[dict] | None) -> list[dict]:
@@ -511,7 +548,7 @@ def bind_template(
 def normalize_cells(cells: list[StudioCell]) -> list[dict]:
     ordered = sorted(cells, key=lambda cell: (cell.order, cell.id))
     return [
-        {**cell.model_dump(), "order": index}
+        {**cell.model_dump(exclude_none=True), "order": index}
         for index, cell in enumerate(ordered)
     ]
 
@@ -675,6 +712,11 @@ def _parse_notebook(data: bytes) -> tuple[list[dict], dict]:
             editable = cell_type == "code"
         if not isinstance(hidden, bool):
             hidden = False
+        attachments = (
+            _sanitize_attachments(cell.get("attachments"))
+            if cell_type == "markdown"
+            else None
+        )
         try:
             normalized = StudioCell(
                 id=cell_id,
@@ -683,10 +725,11 @@ def _parse_notebook(data: bytes) -> tuple[list[dict], dict]:
                 order=index,
                 student_editable=editable,
                 source_hidden=hidden,
+                attachments=attachments,
             )
         except Exception as exc:
             raise api_error(400, "IMPORT_INVALID_CELL", str(exc))
-        result.append(normalized.model_dump())
+        result.append(normalized.model_dump(exclude_none=True))
 
     try:
         metadata = json.loads(json.dumps(dict(notebook.metadata)))
@@ -1040,6 +1083,8 @@ def export_notebook(cells: list[dict], metadata: dict) -> bytes:
                 metadata=cell_metadata,
                 id=definition["id"],
             )
+            if definition.get("attachments"):
+                cell["attachments"] = copy.deepcopy(definition["attachments"])
         else:
             cell = nbformat.v4.new_code_cell(
                 source=definition["source"],

@@ -120,26 +120,32 @@ def resolve_appeal_target(
         )
 
     if target_kind == "exam_answer":
+        from app.models import Exam
+        from app.services.exam_service import exam_score_visible_at, is_exam_score_visible
+        from app.services.grading_version_service import frozen_points_for_question
+
         answer = db.get(ExamAnswer, target_id)
         parent = db.get(ExamSubmission, answer.submission_id) if answer is not None else None
         if answer is None or parent is None or parent.student_id != student_id:
             raise api_error(404, "APPEAL_TARGET_NOT_FOUND", "成绩记录不存在")
         question = db.get(ExamQuestion, answer.question_id)
-        from app.services.grading_version_service import frozen_points_for_question
+        exam_id = question.exam_id if question is not None else parent.exam_id
+        exam = db.scalar(
+            select(Exam).where(Exam.id == exam_id).execution_options(teaching_history=True)
+        )
+        if not is_exam_score_visible(exam, parent):
+            raise api_error(403, "EXAM_SCORE_NOT_PUBLISHED", "考试成绩尚未向学生公开，暂不能查看或申请异议")
 
         score_max = frozen_points_for_question(parent, answer.question_id)
         if score_max is None or score_max <= 0:
             raise api_error(409, "FROZEN_POINTS_MISSING",
                             "该考试提交缺少可信分值快照，不能建立可处理的成绩异议")
         grade = db.scalar(select(CodeGrade).where(CodeGrade.exam_answer_id == answer.id))
-        visible = (grade.finished_at if grade and grade.finished_at else None) \
-            or answer.finished_at or answer.created_at
+        visible = exam_score_visible_at(exam, parent, grade=grade, answer=answer)
         return AppealTarget(
             target_kind=target_kind, target_id=answer.id,
             title=(question.prompt if question else "考试编程题"),
-            # 直接用题目上的 exam_id 拼路由：学生请求作用域策略会过滤 Exam 读取，
-            # 依赖 db.get(Exam) 会让路由在学生侧静默变成 None。
-            route=f"/student/exams/{question.exam_id}" if question else None,
+            route=f"/student/exams/{exam_id}" if exam_id else None,
             score_before=(answer.score if answer.score is not None
                           else grade.scaled_score if grade is not None else None),
             score_max=float(score_max),

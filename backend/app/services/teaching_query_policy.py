@@ -18,6 +18,21 @@ logger = logging.getLogger(__name__)
 # the teacher read scope for the duration of a projection reconcile, never for
 # an ordinary client read.
 ROSTER_PROJECTION_WRITE = 'roster_projection_write'
+COURSE_EXAM_GUARD_READ = 'course_exam_guard_read'
+
+
+@contextmanager
+def course_exam_guard_read(db):
+    """Allow course publish/archive guard to detect started exams across all offerings."""
+    previous = db.info.get(COURSE_EXAM_GUARD_READ)
+    db.info[COURSE_EXAM_GUARD_READ] = True
+    try:
+        yield
+    finally:
+        if previous is None:
+            db.info.pop(COURSE_EXAM_GUARD_READ, None)
+        else:
+            db.info[COURSE_EXAM_GUARD_READ] = previous
 
 
 @contextmanager
@@ -86,6 +101,8 @@ def _scope_queries(state):
             # teacher enrolment would duplicate-insert on uq_course_student or
             # skip a dropped transition. Every other teaching rule stays in force.
             rules = [(model, predicate) for model, predicate in rules if model is not CourseEnrollment]
+        if state.session.info.get(COURSE_EXAM_GUARD_READ):
+            rules = [(model, predicate) for model, predicate in rules if model not in (Exam, ExamSubmission)]
     else:
         scopes = select(CourseOffering.id).join(OfferingEnrollment).where(
             OfferingEnrollment.student_id == ident, OfferingEnrollment.status == 'active', CourseOffering.status == 'active')

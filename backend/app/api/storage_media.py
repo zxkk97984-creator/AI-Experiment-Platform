@@ -46,22 +46,22 @@ def _parse_ranges(value: str | None, size: int) -> list[tuple[int, int]] | None:
         if not match or match.groups() == ("", ""):
             raise _MalformedRange("Range header must contain a byte range")
         start_text, end_text = match.groups()
-        if not size:
-            raise _UnsatisfiableRange(size)
-        if not start_text:
-            suffix_length = int(end_text)
-            if suffix_length <= 0:
-                raise _UnsatisfiableRange(size)
-            start = max(0, size - suffix_length)
-            end = size
-        else:
-            start = int(start_text)
-            if start >= size:
-                raise _UnsatisfiableRange(size)
-            end = size if not end_text else min(size, int(end_text) + 1)
-            if end <= start:
-                raise _MalformedRange("Range start must be before range end")
-        ranges.append((start, end))
+        try:
+            first = int(start_text) if start_text else None
+            last = int(end_text) if end_text else None
+        except ValueError as exc:
+            raise _MalformedRange("Invalid range number") from exc
+        if first is None:
+            if last and size:
+                ranges.append((max(0, size - last), size))
+            continue
+        if last is not None and last < first:
+            raise _MalformedRange("Range start must be before range end")
+        if first < size:
+            ranges.append((first, size if last is None else min(size, last + 1)))
+
+    if not ranges:
+        raise _UnsatisfiableRange(size)
 
     ranges.sort()
     merged: list[tuple[int, int]] = []
@@ -115,26 +115,28 @@ def _iter_stream(stream: StorageReadStream):
         stream.close()
 
 
+def _multipart_part_header(boundary, media_type, start, end, size):
+    return (
+        f"--{boundary}\r\n"
+        f"Content-Type: {media_type}\r\n"
+        f"Content-Range: bytes {start}-{end - 1}/{size}\r\n\r\n"
+    ).encode("latin-1")
+
+
 def _iter_multipart(
     storage: StorageService,
     area: StorageArea,
     key: str,
     ranges: list[tuple[int, int]],
-    boundary: str,
-    media_type: str,
-    size: int,
+    part_headers: list[bytes],
+    closing_boundary: bytes,
 ):
-    for start, end in ranges:
-        yield (
-            f"--{boundary}\n"
-            f"Content-Type: {media_type}\n"
-            f"Content-Range: bytes {start}-{end - 1}/{size}\n"
-            "\n"
-        ).encode("latin-1")
+    for (start, end), part_header in zip(ranges, part_headers):
+        yield part_header
         stream = storage.open_read(area, key, offset=start, length=end - start)
         yield from _iter_stream(stream)
-        yield b"\n"
-    yield f"\n--{boundary}--\n".encode("latin-1")
+        yield b"\r\n"
+    yield closing_boundary
 
 
 def storage_response(
@@ -160,14 +162,7 @@ def storage_response(
             _content_disposition(filename, content_disposition_type),
         )
 
-    try:
-        ranges = _parse_ranges(request.headers.get("range"), metadata.size)
-    except _MalformedRange as exc:
-        return PlainTextResponse(str(exc), status_code=400, headers=response_headers)
-    except _UnsatisfiableRange as exc:
-        _set_header(response_headers, "Content-Range", f"*/{exc.size}")
-        return PlainTextResponse(status_code=416, headers=response_headers)
-
+    range_header = request.headers.get("range")
     if_range = request.headers.get("if-range")
     if if_range:
         last_modified = (
@@ -175,45 +170,41 @@ def storage_response(
             if metadata.last_modified
             else None
         )
-        if if_range not in {metadata.etag, last_modified}:
-            ranges = None
+        if if_range.startswith("W/") or if_range not in {metadata.etag, last_modified}:
+            range_header = None
+
+    try:
+        ranges = _parse_ranges(range_header, metadata.size)
+    except _MalformedRange as exc:
+        return PlainTextResponse(str(exc), status_code=400, headers=response_headers)
+    except _UnsatisfiableRange as exc:
+        _set_header(response_headers, "Content-Range", f"bytes */{exc.size}")
+        return PlainTextResponse(status_code=416, headers=response_headers)
 
     if ranges is None:
         status_code = 200
         _set_header(response_headers, "Content-Length", str(metadata.size))
         response_media_type = media_type
-        stream_ranges = None
     elif len(ranges) == 1:
         start, end = ranges[0]
         status_code = 206
         _set_header(response_headers, "Content-Range", f"bytes {start}-{end - 1}/{metadata.size}")
         _set_header(response_headers, "Content-Length", str(end - start))
         response_media_type = media_type
-        stream_ranges = ranges
     else:
         boundary = token_hex(13)
         status_code = 206
         response_media_type = f"multipart/byteranges; boundary={boundary}"
-        _set_header(
-            response_headers,
-            "Content-Range",
-            f"multipart/byteranges; boundary={boundary}",
-        )
-        multipart_length = sum(
-            len(
-                (
-                    f"--{boundary}\n"
-                    f"Content-Type: {media_type}\n"
-                    f"Content-Range: bytes {start}-{end - 1}/{metadata.size}\n"
-                    "\n"
-                ).encode("latin-1")
-            )
-            + (end - start)
-            + 1
+        part_headers = [
+            _multipart_part_header(boundary, media_type, start, end, metadata.size)
             for start, end in ranges
-        ) + len(f"\n--{boundary}--\n".encode("latin-1"))
+        ]
+        closing_boundary = f"--{boundary}--\r\n".encode("latin-1")
+        multipart_length = sum(
+            len(header) + (end - start) + len(b"\r\n")
+            for (start, end), header in zip(ranges, part_headers)
+        ) + len(closing_boundary)
         _set_header(response_headers, "Content-Length", str(multipart_length))
-        stream_ranges = (ranges, boundary)
 
     if request.method.upper() == "HEAD":
         return Response(
@@ -222,7 +213,7 @@ def storage_response(
             media_type=response_media_type,
         )
 
-    if stream_ranges is None:
+    if ranges is None:
         stream = storage.open_read(area, key)
         body = _iter_stream(stream)
     elif len(ranges) == 1:
@@ -230,16 +221,7 @@ def storage_response(
         stream = storage.open_read(area, key, offset=start, length=end - start)
         body = _iter_stream(stream)
     else:
-        range_list, boundary = stream_ranges
-        body = _iter_multipart(
-            storage,
-            area,
-            key,
-            range_list,
-            boundary,
-            media_type,
-            metadata.size,
-        )
+        body = _iter_multipart(storage, area, key, ranges, part_headers, closing_boundary)
     return StreamingResponse(
         body,
         status_code=status_code,

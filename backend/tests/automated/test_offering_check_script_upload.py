@@ -61,7 +61,8 @@ def test_class_teacher_upload_only_fills_draft_then_explicit_save_round_trips_wi
 
 @pytest.mark.parametrize('filename,content', [
     ('check.txt', b'pass\n'), ('check.py', b'bad python {'), ('check.py', b'\xff'),
-    ('check.py', b'#' + b'a' * 20000), ('check.py', b'#' + '中'.encode() * 6667),
+    pytest.param('check.py', b'#' + b'a' * 20000, id='oversize-ascii'),
+    pytest.param('check.py', b'#' + '中'.encode() * 6667, id='oversize-utf8'),
 ])
 def test_class_upload_rejects_extension_syntax_encoding_and_byte_limit(client, test_settings, upload_case, filename, content):
     response = upload(client, upload_case, test_settings, filename=filename, content=content)

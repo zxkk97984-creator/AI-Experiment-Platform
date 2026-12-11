@@ -60,7 +60,8 @@ def extract_zip(source: Path, destination: Path, settings) -> list[Path]:
             if sum(info.file_size for info in infos) > settings.lab_expanded_max_bytes:
                 raise LabDataError("压缩包展开大小超出限制")
             for info in infos:
-                relative = safe_relative_path(info.filename.rstrip("/") if info.is_dir() else info.filename)
+                name = info.orig_filename
+                relative = safe_relative_path(name.rstrip("/") if info.is_dir() else name)
                 if relative.casefold() in seen:
                     raise LabDataError("压缩包含重复文件路径")
                 seen.add(relative.casefold())

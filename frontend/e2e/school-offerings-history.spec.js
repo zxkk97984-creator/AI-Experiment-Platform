@@ -79,9 +79,11 @@ for (const role of ['admin', 'teacher']) {
       await page.getByRole('button', { name: /共享课程.*A班/ }).click()
       await expect(page).toHaveURL(new RegExp(`/${role}/offerings/10$`))
       await expect(page.getByRole('link', { name: '成绩管理', exact: true })).toHaveAttribute('href', `/${role}/courses/1/manage?tab=grades&offering_id=10`)
+      await expect(page.getByRole('link', { name: '课程资料', exact: true })).toHaveAttribute('href', `/${role}/materials?course_id=1&offering_id=10`)
       if (role !== 'admin') {
         await expect(page.getByRole('heading', { name: '历史归属核对' })).toHaveCount(0)
-        await expect(page.getByLabel('变更原因')).toHaveCount(0)
+        await expect(page.getByRole('button', { name: /历史核对/ })).toHaveCount(0)
+        await expect(page.getByLabel('操作与变更原因')).toBeVisible()
         expect(state.reads.some(path => path.includes('legacy-review'))).toBe(false)
         expect(state.writes).toEqual([])
       } else {

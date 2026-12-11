@@ -1,3 +1,4 @@
+import { randomUuid } from '../utils/randomUuid.js'
 import { ref, computed } from 'vue'
 import { defineStore } from 'pinia'
 import { studioAPI } from '../api/studio.js'
@@ -42,7 +43,7 @@ export const useStudioStore = defineStore('studio', () => {
   })
 
   function _genId() {
-    return 'cell-' + crypto.randomUUID().slice(0, 8)
+    return 'cell-' + randomUuid().slice(0, 8)
   }
 
   // 加载
@@ -199,6 +200,17 @@ export const useStudioStore = defineStore('studio', () => {
     cell.source = source
     dirty.value = true
     saved.value = false
+  }
+
+  function convertReportCell(cellId) {
+    const cell = cells.value.find(c => c.id === cellId)
+    if (cell?.type !== 'code' || !/^\s*答[：:]/.test(cell.source || '')) return false
+    cell.type = 'markdown'
+    cell.student_editable = true
+    cell.source_hidden = false
+    dirty.value = true
+    saved.value = false
+    return true
   }
 
   function setCellEditable(cellId, val) {
@@ -434,7 +446,7 @@ export const useStudioStore = defineStore('studio', () => {
     executingCellId, runningCellId,
     open, create, importNew, importExisting, updateMetadata, bind,
     addCell, duplicateCell, deleteCell, moveCell, moveCellTo,
-    updateCellSource, setCellEditable, setCellHidden,
+    updateCellSource, convertReportCell, setCellEditable, setCellHidden,
     setEnvironment, setImportPolicy, setKernelConfig,
     saveDraft, publish, exportDraft, exportVersion,
     previewRun, previewInterrupt, previewReset,

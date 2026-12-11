@@ -25,15 +25,18 @@ router = APIRouter(prefix="/appeals", tags=["成绩异议"])
 def _appeal_read(db: Session, appeal: GradeAppeal, *, window_days: int, teacher_view: bool) -> dict:
     title = None
     route = appeal.route
+    score_hidden = False
     try:
         target = appeal_service.resolve_appeal_target(
             db, target_kind=appeal.target_kind, target_id=appeal.target_id,
             student_id=appeal.student_id,
         )
         title, route = target.title, target.route or route
-    except HTTPException:
-        # 目标已删除（例如提交被清理）：异议记录仍可读，只是没有链接
-        pass
+    except HTTPException as exc:
+        # 成绩重新隐藏时，学生侧不得借历史异议记录读取未公开分数（F01）
+        detail = exc.detail if isinstance(exc.detail, dict) else {}
+        if not teacher_view and detail.get("code") == "EXAM_SCORE_NOT_PUBLISHED":
+            score_hidden = True
     visible_at = appeal.visible_at
     payload = {
         "id": appeal.id,
@@ -42,9 +45,9 @@ def _appeal_read(db: Session, appeal: GradeAppeal, *, window_days: int, teacher_
         "status": appeal.status,
         "reason": appeal.reason,
         "student_reply": appeal.student_reply,
-        "handler_comment": appeal.handler_comment,
-        "score_before": appeal.score_before,
-        "score_after": appeal.score_after,
+        "handler_comment": None if score_hidden else appeal.handler_comment,
+        "score_before": None if score_hidden else appeal.score_before,
+        "score_after": None if score_hidden else appeal.score_after,
         "score_max": appeal.score_max,
         "regrade_run_id": appeal.regrade_run_id,
         "result_revision_snapshot": appeal.result_revision_snapshot,

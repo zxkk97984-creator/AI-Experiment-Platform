@@ -16,6 +16,7 @@ import EnvironmentProfilePicker from '../../components/common/EnvironmentProfile
 import SafeHtml from '../../components/common/SafeHtml.vue'
 import { useAppStore } from '../../stores/app.js'
 import { getCoursePublishMissingFields } from '../../utils/coursePublish.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 
 const route = useRoute()
@@ -136,13 +137,12 @@ function settingsFromCourse(value) {
 async function loadPage() {
   loading.value = true
   try {
-    const [courseResponse, chapterResponse] = await Promise.all([
+    const [courseResponse, chapterItems] = await Promise.all([
       coursesAPI.get(courseId.value),
-      coursesAPI.getChapters(courseId.value),
+      fetchAllPages((params) => coursesAPI.getChapters(courseId.value, params)),
     ])
     course.value = courseResponse.data
-    const raw = chapterResponse.data
-    chapters.value = Array.isArray(raw) ? raw : (raw.items || [])
+    chapters.value = chapterItems
     settings.value = settingsFromCourse(course.value)
     restoreExpandedState()
   } catch {
@@ -174,7 +174,7 @@ function toggleAllChapters() {
 }
 
 function persistExpandedState() {
-  sessionStorage.setItem(`teacher-course-${courseId.value}-chapters`, JSON.stringify(expanded.value))
+  try { sessionStorage.setItem(`teacher-course-${courseId.value}-chapters`, JSON.stringify(expanded.value)) } catch { /* optional preference */ }
 }
 
 function toggleMenu(key) {

@@ -43,20 +43,21 @@ MANIFEST = FIXTURES / "manifest.json"
 
 @pytest.fixture(scope="module")
 def notebooks() -> dict:
-    raw_student = json.loads(STUDENT_NOTEBOOK.read_text(encoding="utf-8"))
-    raw_reference = json.loads(REFERENCE_NOTEBOOK.read_text(encoding="utf-8"))
+    # Match the bytes hashed in the fixture manifest even with core.autocrlf.
+    student_bytes = STUDENT_NOTEBOOK.read_bytes().replace(b"\r\n", b"\n")
+    reference_bytes = REFERENCE_NOTEBOOK.read_bytes().replace(b"\r\n", b"\n")
     with IRIS_CSV.open(encoding="utf-8") as handle:
         rows = list(csv.reader(handle))
     return {
         "manifest": json.loads(MANIFEST.read_text(encoding="utf-8")),
         "student": refsvc.parse_reference_notebook(
-            STUDENT_NOTEBOOK.read_bytes(), filename=STUDENT_NOTEBOOK.name
+            student_bytes, filename=STUDENT_NOTEBOOK.name
         ),
         "reference": refsvc.parse_reference_notebook(
-            REFERENCE_NOTEBOOK.read_bytes(), filename=REFERENCE_NOTEBOOK.name
+            reference_bytes, filename=REFERENCE_NOTEBOOK.name
         ),
-        "raw_student": raw_student,
-        "raw_reference": raw_reference,
+        "raw_student": json.loads(student_bytes),
+        "raw_reference": json.loads(reference_bytes),
         "iris_columns": [name.strip() for name in rows[0]],
         "iris_rows": len(rows) - 1,
     }

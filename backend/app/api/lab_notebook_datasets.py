@@ -177,12 +177,12 @@ def download_notebook_file(ident: int, file_id: int, db: Session = Depends(get_d
     dataset = db.get(LabDatasetVersion, ident)
     if dataset is None or dataset.task_type != "notebook":
         raise api_error(404, "LAB_DATASET_NOT_FOUND", "Notebook 数据集不存在")
+    if not _download_allowed(db, dataset, user):
+        raise api_error(403, "FORBIDDEN", "无权下载此数据文件")
     try:
         _, file, obj = data.dataset_file_for_download(db, ident, file_id)
     except LabDataError as exc:
         raise api_error(404, "LAB_DATA_FILE_NOT_FOUND", str(exc)) from exc
-    if not _download_allowed(db, dataset, user):
-        raise api_error(403, "FORBIDDEN", "无权下载此数据文件")
     stream = StorageService.from_settings(settings).open_read(StorageArea.DATASETS, obj.object_key)
 
     def chunks():

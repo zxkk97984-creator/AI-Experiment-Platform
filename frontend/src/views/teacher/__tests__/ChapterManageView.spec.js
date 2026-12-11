@@ -135,7 +135,7 @@ describe('课程管理页 ChapterManageView', () => {
     expect(text).toContain('第一章')
     expect(text).toContain('第一课')
     expect(coursesAPI.get).toHaveBeenCalledWith('1')
-    expect(coursesAPI.getChapters).toHaveBeenCalledWith('1')
+    expect(coursesAPI.getChapters).toHaveBeenCalledWith('1', { page: 1, page_size: 100 })
     expect(wrapper.findAll('.course-sections .tab').map(tab => tab.text())).toEqual(['课程内容', '成绩管理', '课程资料'])
   })
 

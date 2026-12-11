@@ -346,11 +346,16 @@ def test_duplicate_sources_cross_student_edits_and_override_without_reason_rejec
     assert outside.status_code == 422
     assert client.patch(f'{API}/offerings/{case.offering}/entries', headers=case.student_headers,
         json={'expected_revision': 1, 'entries': scored(case, {'main': '100'})}).status_code == 403
+
+    # Historical accounts can already have a changed role. The active class
+    # enrollment continues to own their gradebook row.
     with db_session_factory() as db:
         db.get(User, case.second.id).role = 'teacher'; db.commit()
     changed_role = client.patch(f'{API}/offerings/{case.offering}/entries', headers=case.headers,
         json={'expected_revision': 1, 'entries': [{'student_id': case.second.id, 'column_key': 'main', 'state': 'scored', 'score': '90', 'reason': 'Role was changed'}]})
-    assert changed_role.status_code == 422
+    assert changed_role.status_code == 200, changed_role.text
+    second_row = next(row for row in changed_role.json()['draft']['rows'] if row['student_id'] == case.second.id)
+    assert second_row['cells']['main']['score'] == '90.00'
 
 
 def test_partial_assignment_missing_needs_confirmation_and_keeps_earned_points(client, db_session_factory, case):

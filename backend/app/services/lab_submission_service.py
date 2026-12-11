@@ -178,6 +178,14 @@ def submit_lab(db, record, user, payload, settings):
     offering_id = db.scalar(select(ExperimentRecord.offering_id).where(ExperimentRecord.id == record.id))
     if offering_id is None and db.scalar(select(ExperimentRecord.id).where(ExperimentRecord.id == record.id)) is None:
         raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
+    # F10：校验本人归属后，先返回匹配的既有幂等提交回执，不因截止后重试而误报失败。
+    if record.student_id != user.id:
+        raise api_error(403, 'FORBIDDEN', '无权提交他人实验记录')
+    existing = db.scalar(select(ExperimentSubmission).where(
+        ExperimentSubmission.record_id == record.id,
+        ExperimentSubmission.client_request_id == str(payload.client_request_id)))
+    if existing:
+        return existing
     if offering_id is not None:
         require_offering(db, offering_id, user, write=True)
     record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id).with_for_update().execution_options(populate_existing=True))
@@ -185,6 +193,7 @@ def submit_lab(db, record, user, payload, settings):
         raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
     if record.offering_id != offering_id:
         raise api_error(409, 'RECORD_SCOPE_CHANGED', '实验记录归属已变化，请刷新后重试')
+    delivery = None
     if record.offering_id:
         # Keep the same record -> delivery lock order as class regrading. Once
         # a replacement is pending no new old-version formal score may appear,
@@ -208,11 +217,14 @@ def submit_lab(db, record, user, payload, settings):
     binding = db.scalar(select(LabRecord).where(LabRecord.record_id == record.id).with_for_update().execution_options(populate_existing=True))
     assessment = db.get(LabAssessment, binding.assessment_id)
     cfg = assessment.config
+    # B01：以本班 OfferingExperiment.deadline 为最终依据（已由 require_delivery 校验）；
+    # 本班显式设置 deadline 时覆盖共享内容 due_at，允许单班延期；未设本班截止时回落共享 due_at。
     entry = db.get(Lesson, record.lesson_id) if record.lesson_id else db.get(ExperimentModule, record.module_id)
     now = datetime.now(timezone.utc)
-    deadline = getattr(entry, 'due_at', None)
-    if deadline and now > deadline.replace(tzinfo=timezone.utc):
-        raise api_error(403, 'LAB_DEADLINE_PASSED', '实验提交已截止')
+    if delivery is None or delivery.deadline is None:
+        deadline = getattr(entry, 'due_at', None)
+        if deadline and now > deadline.replace(tzinfo=timezone.utc):
+            raise api_error(403, 'LAB_DEADLINE_PASSED', '实验提交已截止')
     # Freeze a record while its entire comparable score history is being migrated.
     if db.scalar(select(LabRun.id).where(LabRun.record_id == record.id,
         LabRun.kind == 'evaluate', LabRun.status.in_(['queued','running','recovering']))):

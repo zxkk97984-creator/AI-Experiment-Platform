@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.schemas.environments import EnvironmentSummaryRead, ImportDiagnosticRead
 from app.roles import UserRole
 from app.security import validate_password_rules
+from app.services.time_utils import as_utc
 
 # ── 输入硬上限（TASK-004） ────────────────────────────────────
 # 超限在 Schema 校验层拒绝（422），发生在写库、入队或启动 Docker 之前。
@@ -34,6 +35,12 @@ def validate_code_size(v: str) -> str:
 
 def validate_text_answer_size(v: str) -> str:
     return _bounded(v, "文本答案", MAX_TEXT_ANSWER_CHARS, MAX_TEXT_ANSWER_BYTES)
+
+
+def _reject_null_update(value: Any) -> Any:
+    if value is None:
+        raise ValueError("不能为 null")
+    return value
 
 
 class PaginatedResponse(BaseModel):
@@ -184,6 +191,8 @@ class AcademicTermUpdate(BaseModel):
     end_date: date | None = None
     status: Literal["planned", "active", "closed"] | None = None
 
+    _check_required_fields = field_validator("code", "name", "start_date", "end_date", "status")(_reject_null_update)
+
 
 class AcademicTermRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -266,16 +275,7 @@ class CourseUpdate(BaseModel):
     academic_term_id: int | None = None
     teaching_class_ids: list[int] | None = None
 
-    @model_validator(mode="before")
-    @classmethod
-    def _reject_null_settings(cls, data: Any) -> Any:
-        """可见范围与默认评分为非空字段，显式传 null 直接 422（而非落库 500）"""
-        if isinstance(data, dict):
-            if "visibility" in data and data["visibility"] is None:
-                raise ValueError("visibility 不能为 null")
-            if "default_score" in data and data["default_score"] is None:
-                raise ValueError("default_score 不能为 null")
-        return data
+    _check_required_fields = field_validator("title", "status", "visibility", "default_score")(_reject_null_update)
 
 
 class CourseRead(BaseModel):
@@ -381,6 +381,8 @@ class ChapterUpdate(BaseModel):
     title: str | None = None
     order_index: int | None = None
 
+    _check_required_fields = field_validator("title", "order_index")(_reject_null_update)
+
 
 def normalize_video_url(v: str | None) -> str | None:
     """归一化并校验外链地址：空白归一为 None，非空只允许 http(s)，长度上限 500。"""
@@ -424,6 +426,10 @@ class LessonUpdate(BaseModel):
     order_index: int | None = None
     chapter_id: int | None = None
     status: Literal["draft", "published", "pending"] | None = None
+
+    _check_required_fields = field_validator(
+        "title", "content_type", "order_index", "chapter_id", "status",
+    )(_reject_null_update)
 
     @field_validator("video_url")
     @classmethod
@@ -517,7 +523,7 @@ class AssignmentUpdate(BaseModel):
     title: str | None = None
     description: str | None = None
     due_at: datetime | None = None
-    # 环境字段仅在作业 draft 状态可修改（API 层门禁）；exclude_unset 区分未传与显式 null
+    # 环境字段仅在作业 draft 状态可修改（API 层门禁）
     environment_version_id: int | None = None
     import_policy_mode: Literal["unrestricted", "restricted"] | None = None
     allowed_imports: list[str] | None = None
@@ -525,6 +531,10 @@ class AssignmentUpdate(BaseModel):
     audience_class_ids: list[int] | None = None
     whitelist_student_ids: list[int] | None = None
     excluded_student_ids: list[int] | None = None
+
+    _check_required_fields = field_validator(
+        "title", "environment_version_id", "import_policy_mode", "allowed_imports", "audience_mode",
+    )(_reject_null_update)
 
     @field_validator("allowed_imports")
     @classmethod
@@ -672,6 +682,11 @@ class JudgeQuestionUpdate(BaseModel):
     import_policy_mode: Literal["inherit", "unrestricted", "restricted"] | None = None
     allowed_imports: list[str] | None = None
 
+    _check_required_fields = field_validator(
+        "title", "function_name", "public_cases", "time_limit_ms",
+        "memory_limit_mb", "grading_mode", "import_policy_mode", "allowed_imports",
+    )(_reject_null_update)
+
     @field_validator("allowed_imports")
     @classmethod
     def _check_allowed_imports(cls, v: list[str] | None) -> list[str] | None:
@@ -803,6 +818,8 @@ class ExamCreate(BaseModel):
     whitelist_student_ids: list[int] = Field(default_factory=list)
     excluded_student_ids: list[int] = Field(default_factory=list)
 
+    _normalize_schedule = field_validator("start_at", "end_at")(as_utc)
+
 
 class ExamUpdate(BaseModel):
     title: str | None = None
@@ -821,6 +838,12 @@ class ExamUpdate(BaseModel):
     audience_class_ids: list[int] | None = None
     whitelist_student_ids: list[int] | None = None
     excluded_student_ids: list[int] | None = None
+
+    _normalize_schedule = field_validator("start_at", "end_at")(as_utc)
+    _check_required_fields = field_validator(
+        "title", "status", "duration_minutes", "exam_kind", "timing_mode", "shuffle_questions", "shuffle_options",
+        "show_score_after_grading", "show_questions_after_review", "show_answers_after_review", "audience_mode",
+    )(_reject_null_update)
 
 
 class ExamRead(BaseModel):
@@ -962,6 +985,10 @@ class ExamQuestionUpdate(BaseModel):
     hidden_tests: str | None = None
     time_limit_ms: int | None = None
     memory_limit_mb: int | None = None
+
+    _check_required_fields = field_validator(
+        "question_type", "prompt", "correct_answer", "points", "order_index",
+    )(_reject_null_update)
 
 
 class ExamQuestionRead(BaseModel):
@@ -1230,6 +1257,7 @@ class ExperimentCellOut(BaseModel):
     # source_hidden=true 的 cell 完全不返回
     outputs: dict | None = None
     is_running: bool = False
+    attachments: dict[str, dict[str, str]] | None = None
 
 
 class ExperimentRecordRead(BaseModel):

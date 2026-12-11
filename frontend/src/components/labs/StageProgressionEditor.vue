@@ -18,6 +18,7 @@ import {
   stageStateLabel,
   stageStateTone,
   stageViews,
+  totalBonusScore,
   validateProgression,
 } from './labProgressionHelpers.js'
 
@@ -32,7 +33,7 @@ const props = defineProps({
   saveConfig: { type: Function, default: null },
   disabled: Boolean,
 })
-const emit = defineEmits(['issues', 'reference-cells', 'reload'])
+const emit = defineEmits(['issues', 'reference-cells', 'reload', 'convert-report-cell'])
 const app = useAppStore()
 
 const busyAction = ref('')
@@ -368,7 +369,8 @@ async function generateChecks() {
     }, props.offeringId)
     const data = response.data || {}
     const added = mergeGeneratedChecks(data.checks || [])
-    if (data.warnings?.length) notice.value = data.warnings.join('；')
+    const messages = (data.warnings || []).map(w => typeof w === 'string' ? w : w?.message || w?.code).filter(Boolean)
+    if (messages.length) notice.value = messages.join('；')
     else notice.value = added
       ? `已生成 ${added} 条待确认检查规则，请逐项检查判据与学生提示后保存。`
       : '没有生成新的检查规则，请先圈选关卡并确保代码格可执行。'
@@ -397,6 +399,27 @@ function mergeGeneratedChecks(rawChecks) {
 }
 
 // ── 基线逐关结果 ────────────────────────────────────────────
+const optionalStages = computed(() => stages.value.filter(stage => stage.required === false))
+const bonusTotal = computed(() => totalBonusScore(progression.value?.bonus_criteria)
+  .toLocaleString('zh-CN', { maximumFractionDigits: 6 }))
+
+function addBonus() {
+  if (!optionalStages.value.length || progression.value.bonus_criteria.length >= 30) return
+  progression.value.bonus_criteria.push({ id: newProgressionId('bonus'), stage_id: optionalStages.value[0].id, name: '', description: '', max_score: 1, levels: [] })
+}
+function addFeedbackCriterion() {
+  if (progression.value.feedback.criteria.length >= 30) return
+  progression.value.feedback.criteria.push({ id: newProgressionId('feedback'), name: '', description: '' })
+}
+function codeAnswers(stage) {
+  return stageView(stage).code_cells.filter(cell => /^\s*答[：:]/.test(cell.source || ''))
+}
+function convertAnswer(stage, cell) {
+  if (props.disabled || props.offeringId || !codeAnswers(stage).some(item => item.id === cell.id)) return
+  emit('convert-report-cell', cell.id)
+  stage.report_cell_ids = [...new Set([...(stage.report_cell_ids || []), cell.id])]
+}
+function baselineCheckPassed(item) { return item.passed === true || item.status === 'passed' }
 function baselineFor(stageId) {
   return (props.baselineStages || []).find((stage) => stage.stage_id === stageId) || null
 }
@@ -435,6 +458,35 @@ function baselineTone(stage) {
               </select>
             </label>
           </div>
+        </details>
+
+        <details>
+          <summary>选做加分项 · 合计 {{ bonusTotal }} / 100</summary>
+          <p v-if="errors.some(issue => issue.code === 'BONUS_TOTAL_LIMIT')" class="lab-error" role="alert">选做加分总额不得超过 100 分。</p>
+          <p v-if="!optionalStages.length" class="lab-muted">建立选做关后可配置加分项。</p>
+          <fieldset v-for="(item, index) in progression.bonus_criteria" :key="item.id" class="lab-record">
+            <legend>加分项 {{ index + 1 }}</legend>
+            <label class="lab-field">选做关<select v-model="item.stage_id">
+              <option v-if="!optionalStages.some(stage => stage.id === item.stage_id)" :value="item.stage_id" disabled>原关卡不再是选做，请重新选择</option>
+              <option v-for="stage in optionalStages" :key="stage.id" :value="stage.id">{{ stage.title || stage.id }}</option>
+            </select></label>
+            <label class="lab-field">加分项名称<input v-model.trim="item.name" maxlength="200" /></label>
+            <label class="lab-field">加分说明<textarea v-model.trim="item.description" maxlength="3000" rows="2" /></label>
+            <label class="lab-field">最高加分<input v-model.number="item.max_score" type="number" min="0.01" max="100" step="0.01" /></label>
+            <button type="button" class="btn btn-ghost btn-sm" @click="progression.bonus_criteria.splice(index, 1)">删除加分项</button>
+          </fieldset>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="!optionalStages.length || progression.bonus_criteria.length >= 30" @click="addBonus">添加加分项</button>
+        </details>
+        <details>
+          <summary>关后 AI 学习反馈</summary>
+          <label><input v-model="progression.feedback.enabled" type="checkbox" /> 启用 AI 学习反馈</label>
+          <fieldset v-for="(item, index) in progression.feedback.criteria" :key="item.id" class="lab-record">
+            <legend>反馈维度 {{ index + 1 }}</legend>
+            <label class="lab-field">维度名称<input v-model.trim="item.name" maxlength="200" /></label>
+            <label class="lab-field">维度说明<textarea v-model.trim="item.description" maxlength="3000" rows="2" /></label>
+            <button type="button" class="btn btn-ghost btn-sm" @click="progression.feedback.criteria.splice(index, 1)">删除反馈维度</button>
+          </fieldset>
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="progression.feedback.criteria.length >= 30" @click="addFeedbackCriterion">添加反馈维度</button>
         </details>
 
         <div class="stage-create">
@@ -485,6 +537,11 @@ function baselineTone(stage) {
             </div>
             <p class="stage-trigger-hint">检查触发块：{{ stageView(stage).check_trigger_cell_id || '（缺少可执行代码格）' }}</p>
 
+            <div v-if="!offeringId && codeAnswers(stage).length" class="lab-actions">
+              <button v-for="cell in codeAnswers(stage)" :key="cell.id" class="btn btn-secondary btn-sm" type="button" @click="convertAnswer(stage, cell)">
+                将 {{ cell.id }} 转为可填写 Markdown 报告格
+              </button>
+            </div>
             <div v-if="splitOptions(stage).length" class="stage-split">
               <label class="stage-inline-field">拆分关卡
                 <select v-model="splitPosition[stage.id]" aria-label="拆分位置">
@@ -513,6 +570,9 @@ function baselineTone(stage) {
                   v-if="editingCheckId === check.id"
                   :model-value="check"
                   :cells="stageView(stage).code_cells"
+                  :entry-kind="kind"
+                  :entry-id="entryId"
+                  :offering-id="offeringId"
                   :disabled="disabled || busyAction !== ''"
                   @update:model-value="replaceCheck(check.id, $event)"
                   @remove="removeCheck(check)"
@@ -552,10 +612,11 @@ function baselineTone(stage) {
               <p :class="`stage-baseline-status ${baselineTone(baselineFor(stage.id))}`">
                 {{ statusLabel(baselineFor(stage.id).status || (baselineFor(stage.id).passed ? 'succeeded' : 'failed')) }}
                 <span v-if="baselineFor(stage.id).elapsed_seconds != null"> · {{ baselineFor(stage.id).elapsed_seconds }} 秒</span>
-                <span v-if="baselineFor(stage.id).checks?.length"> · {{ baselineFor(stage.id).checks.filter((item) => item.passed).length }}/{{ baselineFor(stage.id).checks.length }} 项通过</span>
+                <span v-if="baselineFor(stage.id).checks?.length"> · {{ baselineFor(stage.id).checks.filter(baselineCheckPassed).length }}/{{ baselineFor(stage.id).checks.length }} 项通过</span>
               </p>
+              <p v-if="baselineFor(stage.id).negative_verified === true" class="lab-notice">反例验证已通过</p>
               <ul v-if="baselineFor(stage.id).checks?.length" class="stage-baseline-checks">
-                <li v-for="item in baselineFor(stage.id).checks" :key="item.id">{{ item.passed ? '通过' : '未通过' }} · {{ item.id }}<span v-if="item.message">：{{ item.message }}</span></li>
+                <li v-for="item in baselineFor(stage.id).checks" :key="item.id">{{ baselineCheckPassed(item) ? '通过' : '未通过' }} · {{ item.id }}<span v-if="item.message">：{{ item.message }}</span></li>
               </ul>
             </section>
           </article>

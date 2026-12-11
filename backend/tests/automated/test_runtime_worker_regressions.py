@@ -60,11 +60,10 @@ def test_case_input_permissions_allow_sandbox_uid_with_restrictive_umask(
     assert result[2] == 0
     assert observed
     for directory, directory_mode, modes, command in observed:
-        assert directory_mode == 0o755
-        assert modes == {
-            data_grading.RUNNER_FILENAME: 0o644,
-            "user_code.py": 0o644, "dai_cases.json": 0o644,
-        }
+        assert set(modes) == {data_grading.RUNNER_FILENAME, "user_code.py", "dai_cases.json"}
+        if os.name == "posix":
+            assert directory_mode == 0o755
+            assert set(modes.values()) == {0o644}
         assert command[command.index("--user") + 1] == "1000:1000"
         assert command[command.index("--network") + 1] == "none"
         assert command[command.index("-v") + 1].endswith(":/work:ro")

@@ -479,6 +479,38 @@ def test_media_stream_supports_range(client, db_session_factory):
     assert r.headers["accept-ranges"] == "bytes"
 
 
+def test_media_stream_handles_multiple_ranges_and_stale_if_range(client, db_session_factory):
+    url = _uploaded_setup(client, db_session_factory)["playback_url"]
+    full = client.get(url)
+
+    unsatisfiable = client.get(url, headers={"Range": "bytes=500-"})
+    assert unsatisfiable.status_code == 416
+    assert unsatisfiable.headers["content-range"] == "bytes */500"
+
+    stale = client.get(url, headers={"Range": "bytes=500-", "If-Range": '"old-video"'})
+    assert stale.status_code == 200
+    assert stale.content == full.content
+
+    partial = client.get(url, headers={"Range": "bytes=500-,0-9"})
+    assert partial.status_code == 206
+    assert partial.content == full.content[:10]
+    assert partial.headers["content-range"] == "bytes 0-9/500"
+
+    multiple = client.get(url, headers={"Range": "bytes=0-9,20-29"})
+    assert multiple.status_code == 206
+    assert "content-range" not in multiple.headers
+    content_type = multiple.headers["content-type"]
+    assert content_type.startswith("multipart/byteranges; boundary=")
+    boundary = content_type.split("boundary=")[1].encode("ascii")
+    assert multiple.content == (
+        b"--" + boundary + b"\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-9/500\r\n\r\n"
+        + full.content[:10] + b"\r\n--" + boundary
+        + b"\r\nContent-Type: video/mp4\r\nContent-Range: bytes 20-29/500\r\n\r\n"
+        + full.content[20:30] + b"\r\n--" + boundary + b"--\r\n"
+    )
+    assert int(multiple.headers["content-length"]) == len(multiple.content)
+
+
 def test_media_stream_rejects_tampered_signature(client, db_session_factory):
     d = _uploaded_setup(client, db_session_factory)
     base, query = d["playback_url"].split("?", 1)

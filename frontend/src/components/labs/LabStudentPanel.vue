@@ -1,4 +1,5 @@
 <script setup>
+import { randomUuid } from '../../utils/randomUuid.js'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { labsAPI } from '../../api/labs.js'
 import { useAppStore } from '../../stores/app.js'
@@ -10,6 +11,8 @@ import LabRunComparison from './LabRunComparison.vue'
 import LabLeaderboard from './LabLeaderboard.vue'
 import { downloadLabFile, errorMessage, isActive, statusLabel, taskLabels, metricLabels } from './labHelpers.js'
 import './labs.css'
+
+const props = defineProps({ staged: Boolean })
 const emit = defineEmits(['enabled'])
 const store = useExperimentStore()
 const app = useAppStore()
@@ -64,7 +67,7 @@ async function saveNotebook() {
   if (store.conflict || !(await store.flushSave()) || store.dirty) throw new Error('请先保存 Notebook 并解决版本冲突')
 }
 function requestFor(key) {
-  if (requestKey !== key || !requestId) { requestKey = key; requestId = crypto.randomUUID() }
+  if (requestKey !== key || !requestId) { requestKey = key; requestId = randomUuid() }
   return requestId
 }
 async function train() {
@@ -100,7 +103,7 @@ async function validate() {
   })
 }
 async function submit() {
-  if (!canSubmit.value) return
+  if (props.staged || !canSubmit.value) return
   await action(async () => {
     const ok = await store.submitExperiment({ artifact_id: config.value.task_type === 'notebook' ? undefined : selectedArtifact.value })
     if (ok) { polls = 0; await load() }
@@ -128,7 +131,7 @@ async function moreFiles(artifact) {
 async function download(file) { await action(() => downloadLabFile(labsAPI, file)) }
 onMounted(() => { lastRecordId = store.recordId; load() })
 onBeforeUnmount(() => { disposed = true; clearTimeout(timer); if (lastRecordId === store.recordId) emit('enabled', false) })
-defineExpose({ submit, canSubmit })
+defineExpose({ submit, canSubmit, load })
 </script>
 <template>
   <section v-if="overview?.enabled || error" class="lab-panel" aria-label="实验训练与评测" :aria-busy="loading">
@@ -153,7 +156,7 @@ defineExpose({ submit, canSubmit })
         <details v-if="artifacts.length"><summary>管理成果文件（{{ artifacts.length }}）</summary><p class="lab-muted">可删除不再使用的成果释放空间。已被正式提交、发布参考或运行任务引用的成果会保留。</p><div v-for="artifact in artifacts" :key="artifact.id" class="lab-record"><div class="lab-heading"><span>成果 #{{ artifact.id }} · {{ artifact.source === 'external' ? '外部上传' : '平台训练' }} · {{ statusLabel(artifact.status) }}</span><button class="btn btn-ghost btn-sm" type="button" :disabled="busy || isActive(artifact.status)" @click="deleteTarget = artifact">删除成果</button></div><p v-if="artifact.error" class="lab-error">{{ artifact.error }}</p></div></details>
         <button class="btn btn-secondary" :disabled="busy || activeValidation || !artifacts.some(a => a.id === selectedArtifact && a.status === 'ready' && a.compatible !== false)" @click="validate">{{ activeValidation ? '公开验证进行中…' : '公开验证（不占提交次数）' }}</button>
       </div>
-      <div class="lab-actions"><button class="btn btn-primary" :disabled="!canSubmit" @click="submit">{{ store.submitting ? '提交中…' : activeEvaluation ? '正在评测上次提交…' : '保存并正式提交' }}</button><span>已用 {{ overview.attempts_used }} / {{ overview.max_submissions }} 次 · {{ config.grade_selection === 'latest' ? '取最后一次成绩' : '取同标准最高分' }}</span><strong v-if="overview.score != null">当前成绩 {{ overview.score }} 分</strong></div>
+      <div class="lab-actions"><button v-if="!staged" class="btn btn-primary" :disabled="!canSubmit" @click="submit">{{ store.submitting ? '提交中…' : activeEvaluation ? '正在评测上次提交…' : '保存并正式提交' }}</button><span>已用 {{ overview.attempts_used }} / {{ overview.max_submissions }} 次 · {{ config.grade_selection === 'latest' ? '取最后一次成绩' : '取同标准最高分' }}</span><strong v-if="overview.score != null">当前成绩 {{ overview.score }} 分</strong></div>
       <LabRunComparison :runs="overview.runs || []" />
       <LabLeaderboard :record-id="store.recordId" />
       <details v-if="overview.runs?.length"><summary>训练与评测记录（{{ overview.runs.length }}）</summary><p class="lab-muted">可比较各次任务的结果、损失曲线与日志。修改代码后请重新训练并选择对应成果。</p><LabRunCard v-for="run in overview.runs" :key="run.id" :run="run" cancellable @cancel="cancel" /></details>

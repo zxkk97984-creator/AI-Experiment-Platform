@@ -5,6 +5,7 @@
 - 标题/描述/截止时间等非评分元数据始终可调。
 """
 
+from app.models import JudgeQuestion
 from conftest import activate_legacy_assignment_versions, auth_header, create_course_db, create_user, login
 
 from teaching_test_support import grant_course_students
@@ -113,6 +114,13 @@ def test_unpublished_without_submissions_allows_edits(client, db_session_factory
     assert _add_question(client, d["t_tok"], d["aid"]).status_code == 201
     assert _patch_question(client, d["t_tok"], d["aid"], d["qid"]).status_code == 200
     assert _patch_env(client, d["t_tok"], d["aid"]).status_code == 200
+    cleared = client.patch(
+        f"{API}/assignments/{d['aid']}/questions/{d['qid']}",
+        headers=auth_header(d["t_tok"]), json={"hidden_tests": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    with db_session_factory() as db:
+        assert db.get(JudgeQuestion, d["qid"]).hidden_tests == ""
 
 
 def test_unpublished_with_submissions_still_blocks_scoring_mutations(client, db_session_factory):

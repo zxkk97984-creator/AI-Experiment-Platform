@@ -142,6 +142,7 @@ class LabGradeRevision(TimestampMixin, Base):
     total: Mapped[float] = mapped_column(Float)
     items: Mapped[list] = mapped_column(JSON, default=list)
     metrics: Mapped[dict] = mapped_column(JSON, default=dict)
+    breakdown: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     feedback: Mapped[str] = mapped_column(Text, default="")
     reason: Mapped[str | None] = mapped_column(String(2000))
     reviewer_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))

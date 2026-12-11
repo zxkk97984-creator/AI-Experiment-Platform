@@ -14,7 +14,108 @@ from app.services.lab_archive import LabDataError
 
 def observation_requests(rules):
     return [{"id": rule["id"], "cell_id": rule["cell_id"], "variable": rule.get("variable", ""),
-             "kind": rule["kind"]} for rule in rules if rule["kind"] in {"numeric_range", "numeric_close", "shape"}]
+             "kind": rule["kind"]} for rule in rules
+            if rule["kind"] in {"numeric_range", "numeric_close", "shape", "table", "array", "plot"}]
+
+
+def stage_observation_requests(rules, *, cell_id_overrides=None):
+    """将分关检查规则列表转换为 TRAINING_RUNNER 可用的安全观察请求（不含任何私有判据）。"""
+    overrides = cell_id_overrides or {}
+    requests = []
+    for rule in rules or []:
+        kind = getattr(rule, "kind", None) if not isinstance(rule, dict) else rule.get("kind")
+        if kind not in {"numeric_range", "numeric_close", "shape", "table", "array", "plot"}:
+            continue
+        rid = getattr(rule, "id", None) if not isinstance(rule, dict) else rule.get("id")
+        cid = getattr(rule, "cell_id", None) if not isinstance(rule, dict) else rule.get("cell_id")
+        var = getattr(rule, "variable", "") if not isinstance(rule, dict) else rule.get("variable", "")
+        requests.append({
+            "id": str(rid),
+            "cell_id": str(overrides.get(cid, cid)),
+            "variable": str(var or ""),
+            "kind": str(kind),
+        })
+    return requests
+
+
+def stage_evidence_from_training(rules, training_observations, *, cell_id_overrides=None) -> dict:
+    """把 TRAINING_RUNNER 采集的 per-cell observations 转换为 judge_stage_checks 契约格式。"""
+    overrides = cell_id_overrides or {}
+    obs_list = []
+    stdout_parts = []
+    seen_stdout_cells = set()
+    all_completed = True
+    for rule in rules or []:
+        cid = overrides.get(rule.cell_id, rule.cell_id)
+        cell_obs = (training_observations or {}).get(cid)
+        if not isinstance(cell_obs, dict) or cell_obs.get("completed") is not True:
+            all_completed = False
+            continue
+        if cid not in seen_stdout_cells:
+            seen_stdout_cells.add(cid)
+            stdout_parts.append(str(cell_obs.get("stdout") or ""))
+        if rule.kind == "stdout":
+            obs_list.append({"id": rule.id, "kind": "stdout", "ok": True,
+                             "value": {"text": str(cell_obs.get("stdout") or "")}})
+            continue
+        if rule.kind == "python":
+            continue
+        raw_val = (cell_obs.get("values") or {}).get(rule.id)
+        if raw_val is None:
+            obs_list.append({"id": rule.id, "kind": rule.kind, "ok": False, "error": "observation missing"})
+            continue
+        if rule.kind in {"numeric_range", "numeric_close"}:
+            val = raw_val.get("value") if isinstance(raw_val, dict) else raw_val
+            obs_list.append({"id": rule.id, "kind": "numeric", "ok": True, "value": val})
+        else:
+            obs_list.append({"id": rule.id, "kind": rule.kind, "ok": True, "value": raw_val})
+    return {
+        "status": "succeeded" if all_completed else "error",
+        "stdout": "\n".join(part for part in stdout_parts if part),
+        "observations": obs_list,
+    }
+
+
+def negative_probe_evidence(rules) -> dict:
+    """构造用于 §7.5 #6 反例验证的合成错误观察证据：有效规则必须拒绝此反例。"""
+    obs_list = []
+    stdout_probe = "__NEGATIVE_SAMPLE_MISMATCH__"
+    for rule in rules or []:
+        if rule.kind == "stdout":
+            if rule.expected_output and stdout_probe in rule.expected_output:
+                stdout_probe = ""
+        elif rule.kind == "numeric_range":
+            span = abs((rule.maximum or 0.0) - (rule.minimum or 0.0))
+            bad = float(rule.minimum or 0.0) - span - 1000.0
+            obs_list.append({"id": rule.id, "kind": "numeric", "ok": True, "value": bad})
+        elif rule.kind == "numeric_close":
+            tol = abs(float(rule.tolerance or 0.0))
+            bad = float(rule.expected_value or 0.0) + max(tol * 10.0, 1000.0) + 1.0
+            obs_list.append({"id": rule.id, "kind": "numeric", "ok": True, "value": bad})
+        elif rule.kind == "shape":
+            obs_list.append({"id": rule.id, "kind": "shape", "ok": True, "value": {"shape": [-1]}})
+        elif rule.kind == "table":
+            obs_list.append({
+                "id": rule.id,
+                "kind": "table",
+                "ok": True,
+                "value": {"columns": ["__invalid_col__"], "rows": 0, "dtypes": ["object"]},
+            })
+        elif rule.kind == "array":
+            obs_list.append({
+                "id": rule.id,
+                "kind": "array",
+                "ok": True,
+                "value": {"length": 0, "unique": ["__invalid__"], "unique_count": 0},
+            })
+        elif rule.kind == "plot":
+            obs_list.append({
+                "id": rule.id,
+                "kind": "plot",
+                "ok": True,
+                "value": {"present": False, "count": 0, "formats": []},
+            })
+    return {"status": "succeeded", "stdout": stdout_probe, "observations": obs_list}
 
 
 def read_observations(directory):
@@ -34,7 +135,7 @@ def read_observations(directory):
                 or not isinstance(cell.get("stdout", ""), str)
                 or len(cell.get("stdout", "")) > 32768
                 or not isinstance(cell.get("values", {}), dict)
-                or len(cell.get("values", {})) > 30):
+                or len(cell.get("values", {})) > 60):
             raise LabDataError("Cell 运行证据无效")
         result[cell_id] = {"completed": cell["completed"], "stdout": cell.get("stdout", ""),
                            "values": cell.get("values", {})}
@@ -198,7 +299,16 @@ def _normalize_stdout(text: str) -> str:
 
 
 def _judge_stdout(rule, evidence) -> tuple[str, str]:
-    actual = _normalize_stdout(evidence_stdout(evidence))
+    if rule.id in evidence_observations(evidence):
+        value, unavailable = _observation_value(evidence, rule.id, bool(evidence.get("truncated")))
+        if unavailable or not isinstance(value, dict) or value.get("truncated"):
+            return CHECK_UNAVAILABLE, "输出证据缺失或被截断"
+        text = value.get("text")
+    else:
+        text = evidence.get("stdout")
+    if not isinstance(text, str):
+        return CHECK_UNAVAILABLE, "输出证据缺失"
+    actual = _normalize_stdout(text)
     expected = _normalize_stdout(rule.expected_output)
     if rule.stdout_mode == "contains":
         passed = bool(expected) and expected in actual
@@ -421,7 +531,10 @@ __all__ = [
     "evidence_stdout",
     "judge_stage_checks",
     "judge_stage_rule",
+    "negative_probe_evidence",
     "observation_requests",
     "read_observations",
+    "stage_evidence_from_training",
+    "stage_observation_requests",
     "template_marks",
 ]

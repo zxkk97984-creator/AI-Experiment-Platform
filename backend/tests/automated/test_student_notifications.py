@@ -155,7 +155,12 @@ def test_upheld_appeal_notification_reports_original_score(client, db_session_fa
                             json={"target_kind": "submission",
                                   "target_id": world["submission_id"], "reason": REASON}).json()["id"]
     teacher_headers = _headers(client, "teacher")
+    comment = "已复核，原分无误。" * 100
     assert client.post(f"{APPEALS}/{appeal_id}/handle", headers=teacher_headers,
-                       json={"action": "uphold", "comment": "已复核，原分无误"}).status_code == 200
+                       json={"action": "uphold", "comment": comment}).status_code == 200
     items = client.get(API, headers=student_headers).json()["items"]
-    assert any(item["title"] == "成绩异议维持原分" for item in items)
+    notice = next(item for item in items if item["title"] == "成绩异议维持原分")
+    assert len(notice["content"]) == 500
+    assert notice["content"].startswith("原分 60 → 60")
+    appeal = client.get(f"{APPEALS}/mine", headers=student_headers).json()["items"][0]
+    assert appeal["handler_comment"] == comment

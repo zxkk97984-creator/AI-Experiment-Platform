@@ -1,8 +1,10 @@
 import pytest
 
 from app.models import Assignment, AssignmentAudienceStudent, JudgeQuestion, Submission
-from test_assignment_student_access import assignment_case  # noqa: F401
-from test_school_offerings import school  # noqa: F401
+from test_assignment_student_access import assignment_case
+from test_school_offerings import school
+
+__all__ = ["assignment_case", "school"]
 
 
 def test_progress_is_assignment_scoped_latest_by_id_and_success_is_historical(client, db_session_factory, assignment_case):

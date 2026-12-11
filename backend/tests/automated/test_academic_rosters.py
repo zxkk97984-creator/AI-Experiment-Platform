@@ -42,6 +42,16 @@ def test_legacy_teaching_class_roster_write_flow_is_disabled(client, db_session_
     assert response.json()['detail']['code'] == 'LEGACY_CLASS_READ_ONLY'
 
 
+def test_academic_term_update_rejects_null_dates(client, db_session_factory):
+    _, _, teacher, header, _, _ = make_context(client, db_session_factory)
+    _, term_id = create_offering(client, db_session_factory, teacher=teacher, header=header)
+    url = f'{BASE}/academic-terms/{term_id}'
+    assert client.patch(url, headers=header, json={'name': '更新学期'}).status_code == 200
+    for field in ('start_date', 'end_date'):
+        response = client.patch(url, headers=header, json={field: None})
+        assert response.status_code == 422, response.text
+
+
 def test_administrative_class_student_search_filters_before_pagination(client, db_session_factory):
     _, first, _, header, _, (klass, _) = make_context(client, db_session_factory)
     extra = create_user(db_session_factory, 'admin-roster-search', 'student', real_name='搜索目标')

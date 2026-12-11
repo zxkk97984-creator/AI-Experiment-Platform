@@ -118,7 +118,8 @@ def material_access_url(material_id: int, offering_id: int | None = None, previe
     return MaterialAccessRead(url=url, expires_at=expires_at, previewable=previewable)
 
 
-@router.api_route("/media/course-materials/{material_id}", methods=["GET", "HEAD"])
+@router.head("/media/course-materials/{material_id}")
+@router.get("/media/course-materials/{material_id}")
 def material_media(material_id: int, request: Request, uid: int, offering_id: int, expires: int,
                    disposition: Literal["attachment", "inline"], sig: str = Query(..., max_length=128),
                    db=Depends(get_db), settings=Depends(get_settings)):

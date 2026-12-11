@@ -13,6 +13,8 @@ from test_exam_review_promotion import _setup, _add_active_cg
 from test_manual_score_and_projection import _case, _tokens
 from test_ai_grade_terminal_state import grading_world, _seed_ai_grade, _FakeAIClient, _ai_payload
 
+__all__ = ["grading_world"]
+
 
 def test_override_recalculates_already_graded_exam(client, db_session_factory):
     token, parent_id, answer_id, question_id = _setup(client, db_session_factory)

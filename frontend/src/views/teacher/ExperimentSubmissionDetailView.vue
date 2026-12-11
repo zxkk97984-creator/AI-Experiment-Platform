@@ -8,6 +8,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import SubmissionSnapshotCell from '../../components/teacher/SubmissionSnapshotCell.vue'
 import SubmissionReviewPanel from '../../components/teacher/SubmissionReviewPanel.vue'
 import LabReviewPanel from '../../components/labs/LabReviewPanel.vue'
+import StageClassProgressPanel from '../../components/labs/StageClassProgressPanel.vue'
 import { submissionStatus } from '../../components/labs/labHelpers.js'
 import { formatDateTime } from '../../utils/format.js'
 
@@ -175,6 +176,7 @@ onMounted(load)
           </section>
 
           <div>
+            <StageClassProgressPanel v-if="submission.record_id && submission.lab_enabled" :key="submission.record_id" :record-id="submission.record_id" />
             <LabReviewPanel v-if="labEnabled" :key="submission.id" :submission-id="submission.id" :enabled="labEnabled" @enabled="labEnabled = $event" @reviewed="load" />
             <SubmissionReviewPanel v-if="!labEnabled" :submission="submission" :saving="saving" @submit="submitReview" />
           </div>

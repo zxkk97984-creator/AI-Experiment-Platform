@@ -151,16 +151,10 @@ def test_redis_lock_failure_prevents_execution():
 def test_redis_lock_token_safe_release():
     """释放锁时使用 Lua eval token-safe 释放，不是简单 del"""
     km = KernelManager()
-    session = MagicMock(spec=KernelSession)
-    session.is_alive = True
-    session.container_name = 'test-container'
-    session.conn_info = {
+    km._sessions[1] = KernelSession(1, 'test-container', {
         'shell_port': 1, 'iopub_port': 2, 'stdin_port': 3,
         'control_port': 4, 'hb_port': 5, 'ip': '127.0.0.1',
-    }
-    session.runner_path = None
-    session.environment_version_id = None
-    km._sessions[1] = session
+    })
 
     fake_redis = MagicMock()
     fake_redis.set.return_value = True

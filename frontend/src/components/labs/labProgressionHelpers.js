@@ -349,6 +349,10 @@ export function checkRuleIssues(check) {
 
 const issueKey = (issue) => [issue.level, issue.code, issue.stage_id || '', issue.check_id || '', issue.message].join('|')
 
+export function totalBonusScore(criteria = []) {
+  return criteria.reduce((total, item) => total + (Number(item.max_score) || 0), 0)
+}
+
 /**
  * 校验整份分关配置：映射完整性、连续区间、必做关规则、检查字段、报告格。
  * 错误会阻止发布（规格 §4.1：失效草稿可保存，发布时列出需修复位置）。
@@ -470,6 +474,18 @@ export function validateProgression(progression, cells = []) {
   if (progression.reference?.status === 'matched' && stages.some((stage) => !mappedStages.has(stage.id))) {
     add('warning', 'REFERENCE_STAGE_UNMATCHED', '部分关卡缺少参考解答配对，发布前请确认')
   }
+
+  const optionalIds = new Set(stages.filter(stage => stage.required === false).map(stage => stage.id))
+  const bonus = progression.bonus_criteria || []
+  const feedback = progression.feedback?.criteria || []
+  for (const item of bonus) {
+    if (!optionalIds.has(item.stage_id)) add('error', 'BONUS_STAGE_INVALID', '加分项必须绑定选做关。', { stage_id: item.stage_id })
+    if (!Number.isFinite(item.max_score) || item.max_score <= 0 || item.max_score > 100) add('error', 'BONUS_SCORE_INVALID', '加分项分值必须大于 0 且不超过 100。')
+    if (item.levels?.length && Math.max(...item.levels.map(level => level.points)) !== item.max_score) add('error', 'BONUS_LEVEL_SCORE', '已有加分等级时，最高分必须与最高等级分一致。')
+  }
+  if (totalBonusScore(bonus) > 100 + 1e-9) add('error', 'BONUS_TOTAL_LIMIT', '选做加分总额不得超过 100 分。')
+  if (bonus.some(item => !item.name?.trim() || !item.description?.trim())) add('error', 'BONUS_FIELDS_REQUIRED', '请填写所有加分项的名称和说明。')
+  if (feedback.some(item => !item.name?.trim() || !item.description?.trim())) add('error', 'FEEDBACK_FIELDS_REQUIRED', '请填写所有反馈维度的名称和说明。')
 
   return issues.filter((issue, index, list) => list.findIndex((other) => issueKey(other) === issueKey(issue)) === index)
 }

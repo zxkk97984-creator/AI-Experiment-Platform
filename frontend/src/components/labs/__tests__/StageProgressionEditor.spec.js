@@ -166,6 +166,36 @@ describe('教师端分关编辑（§4.1）', () => {
     expect(model.value.stages[0].check_ids).toContain('check-1')
   })
 
+  it('converts an answer cell and configures optional scoring and AI feedback', async () => {
+    const progression = stageOne()
+    progression.stages.push(defaultStage({ id: 'stage-2', title: '选做', required: false, cell_ids: ['c4', 'c5', 'answer'] }))
+    const { wrapper, model } = await setup({ progression, cells: [...cells, { id: 'answer', type: 'code', source: '答：', order: 5 }] })
+    await button(wrapper, '转为可填写 Markdown 报告格').trigger('click')
+    expect(wrapper.emitted('convert-report-cell').at(-1)).toEqual(['answer'])
+    expect(model.value.stages[1].report_cell_ids).toContain('answer')
+    await button(wrapper, '添加加分项').trigger('click')
+    expect(model.value.bonus_criteria[0]).toMatchObject({ stage_id: 'stage-2', max_score: 1 })
+    await button(wrapper, '添加反馈维度').trigger('click')
+    expect(model.value.feedback.criteria).toHaveLength(1)
+  })
+
+  it('reads checker status and reports negative baseline verification', async () => {
+    const { wrapper } = await setup({ baselineStages: [{ stage_id: 'stage-1', status: 'passed', negative_verified: true, checks: [{ id: 'c', status: 'passed' }] }] })
+    expect(wrapper.text()).toContain('1/1 项通过')
+    expect(wrapper.text()).toContain('反例验证已通过')
+  })
+
+  it('rejects an optional score total above 100 before rounding the display', async () => {
+    const progression = stageOne()
+    progression.stages.push(defaultStage({ id: 'stage-2', title: '选做', required: false, cell_ids: ['c4', 'c5'] }))
+    progression.bonus_criteria = Array.from({ length: 3 }, (_, i) => ({
+      id: `bonus-${i}`, stage_id: 'stage-2', name: `加分项 ${i + 1}`, description: '完成选做任务', max_score: 33.334,
+    }))
+    const { wrapper } = await setup({ progression })
+    expect(wrapper.emitted('issues').at(-1)[0]).toContainEqual(expect.objectContaining({ code: 'BONUS_TOTAL_LIMIT' }))
+    expect(wrapper.text()).toContain('选做加分总额不得超过 100 分')
+  })
+
   it('toggles report cells inside the stage', async () => {
     const progression = stageOne()
     progression.stages[0].cell_ids = ['c1', 'c2', 'c3', 'c4']
@@ -247,6 +277,17 @@ describe('教师端分关编辑（§4.1）', () => {
     expect(model.value.checks.map((check) => check.id)).toContain('gen-1')
     expect(model.value.stages[0].check_ids).toContain('gen-1')
     expect(wrapper.text()).toContain('已生成 1 条待确认检查规则')
+  })
+
+  it('shows rule-generation warning messages for object and legacy string responses', async () => {
+    labProgressionAPI.generateStageChecks.mockResolvedValue({ data: {
+      checks: [], warnings: [{ code: 'AI_DISABLED', message: '已改用静态推断' }, { code: 'NO_MATCH' }, '请核对目标代码格'],
+    } })
+    const { wrapper } = await setup()
+    await button(wrapper, '根据关卡生成检查规则').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已改用静态推断；NO_MATCH；请核对目标代码格')
+    expect(wrapper.text()).not.toContain('[object Object]')
   })
 
   it('enables and disables progression with explicit confirmation when stages exist', async () => {

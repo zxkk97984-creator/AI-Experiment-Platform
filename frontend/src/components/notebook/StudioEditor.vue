@@ -141,6 +141,9 @@ function showStageProgression() {
 }
 
 // Notebook 数据面板的旧路径修改建议：教师确认后写入对应单元格源码（纳入 dirty）。
+function handleConvertReportCell(cellId) {
+  if (store.convertReportCell(cellId)) app.showToast('已转换为可填写报告格，保存后生效', 'success')
+}
 function handleApplyCellSource(payload) {
   if (!payload?.cell_id || typeof payload.source !== 'string') return
   store.updateCellSource(payload.cell_id, payload.source)
@@ -596,7 +599,7 @@ function handleMarkdownEdit(cellId) {
       </div>
     </div>
 
-    <LabAssessmentPanel v-if="labPanelOpened && (store.lessonId || store.moduleId)" v-show="showLabPanel" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :focus-progression="focusStageProgression" :save-template="handleSave" @dirty="labDirty = $event" @configured="labConfigured = $event" @environment="store.setEnvironment($event, store.importPolicyMode, [...store.allowedImports])" @import-starter="replaceWithStarter" @apply-cell-source="handleApplyCellSource" />
+    <LabAssessmentPanel v-if="labPanelOpened && (store.lessonId || store.moduleId)" v-show="showLabPanel" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :focus-progression="focusStageProgression" :save-template="handleSave" @dirty="labDirty = $event" @configured="labConfigured = $event" @environment="store.setEnvironment($event, store.importPolicyMode, [...store.allowedImports])" @import-starter="replaceWithStarter" @apply-cell-source="handleApplyCellSource" @convert-report-cell="handleConvertReportCell" />
 
     <!-- ── 环境设置面板（Phase 4：教师选择，纳入 dirty 随草稿保存） ── -->
     <div v-if="showEnvPanel" class="env-panel">

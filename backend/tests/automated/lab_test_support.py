@@ -3,12 +3,23 @@ import copy
 from datetime import date, timedelta
 from types import SimpleNamespace
 
+import pytest
+
 from app.models import (AcademicTerm, Course, TeachingClass, EnvironmentVersion, ExperimentModule, LabAssessment,
     NotebookTemplate, NotebookTemplateVersion, User)
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.schemas.lab import LabAssessmentConfig
 from app.security import create_token
 from app.services.lab_assessment_service import digest, template_hash
+
+
+def create_test_symlink(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Creating symbolic links requires Windows Developer Mode or elevated privileges")
+        raise
 
 
 def headers(user, settings):

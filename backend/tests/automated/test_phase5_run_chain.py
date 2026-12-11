@@ -880,7 +880,7 @@ def test_recover_from_docker_skips_containers_without_env_labels():
                 return MagicMock(returncode=0, stdout=(digest + "\n") if args[-1] == "cid1" else "\n")
         if "docker exec" in cmd_str and "cat" in cmd_str:
             return MagicMock(returncode=0, stdout=conn_json + "\n")
-        return MagicMock(returncode=0)
+        return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
     km = KernelManager()
     with patch("subprocess.run", side_effect=fake_run), \

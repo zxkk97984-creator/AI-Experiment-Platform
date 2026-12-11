@@ -7,7 +7,7 @@ and are materialized only by an explicit trusted caller request.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 import ast
 import csv
@@ -205,38 +205,38 @@ def _load_tabular(index, paths, config, regression):
     expected_features = None
     count = 0
     for path in paths:
-        rows = _csv_reader(path)
-        fields = next(rows)
-        if target not in fields or (split_column and split_column not in fields):
-            raise LabDataError("CSV 缺少目标列或配置的分区列")
-        if "id_column" in config and id_column not in fields:
-            raise LabDataError("CSV 缺少配置的样本 ID 列")
-        feature_columns = [f for f in fields if f not in {target, id_column, split_column}]
-        if not feature_columns or "sample_id" in feature_columns:
-            raise LabDataError("CSV 至少需要一个特征列，sample_id 为保留列名")
-        if expected_features is not None and feature_columns != expected_features:
-            raise LabDataError("各分区的特征列必须相同且顺序一致")
-        expected_features = feature_columns
-        explicit_split = path.stem if len(paths) > 1 else None
-        for row in rows:
-            count += 1
-            sample_id = row.get(id_column, f"sample-{count}")
-            label = row[target]
-            if regression:
-                try:
-                    value = float(label)
-                except (ValueError, TypeError) as exc:
-                    raise LabDataError("回归标签必须为有限数值") from exc
-                if not math.isfinite(value):
-                    raise LabDataError("回归标签必须为有限数值")
-            features = {f: row[f] for f in feature_columns}
-            # Targets are excluded: identical inputs across splits are leakage
-            # even when the supplied labels disagree.
-            digest = hashlib.sha256(_canonical(features).encode()).hexdigest()
-            split = row.get(split_column) if split_column else explicit_split
-            if explicit_split and split != explicit_split:
-                raise LabDataError("文件名分区与 CSV 分区列冲突")
-            _add_sample(index, sample_id, label, features, split, digest)
+        with closing(_csv_reader(path)) as rows:
+            fields = next(rows)
+            if target not in fields or (split_column and split_column not in fields):
+                raise LabDataError("CSV 缺少目标列或配置的分区列")
+            if "id_column" in config and id_column not in fields:
+                raise LabDataError("CSV 缺少配置的样本 ID 列")
+            feature_columns = [f for f in fields if f not in {target, id_column, split_column}]
+            if not feature_columns or "sample_id" in feature_columns:
+                raise LabDataError("CSV 至少需要一个特征列，sample_id 为保留列名")
+            if expected_features is not None and feature_columns != expected_features:
+                raise LabDataError("各分区的特征列必须相同且顺序一致")
+            expected_features = feature_columns
+            explicit_split = path.stem if len(paths) > 1 else None
+            for row in rows:
+                count += 1
+                sample_id = row.get(id_column, f"sample-{count}")
+                label = row[target]
+                if regression:
+                    try:
+                        value = float(label)
+                    except (ValueError, TypeError) as exc:
+                        raise LabDataError("回归标签必须为有限数值") from exc
+                    if not math.isfinite(value):
+                        raise LabDataError("回归标签必须为有限数值")
+                features = {f: row[f] for f in feature_columns}
+                # Targets are excluded: identical inputs across splits are leakage
+                # even when the supplied labels disagree.
+                digest = hashlib.sha256(_canonical(features).encode()).hexdigest()
+                split = row.get(split_column) if split_column else explicit_split
+                if explicit_split and split != explicit_split:
+                    raise LabDataError("文件名分区与 CSV 分区列冲突")
+                _add_sample(index, sample_id, label, features, split, digest)
     return expected_features or []
 
 
@@ -252,33 +252,33 @@ def _load_images(index, root, files, config):
         raise LabDataError("图像压缩包只允许图片和根目录 labels.csv")
     labels_path = root / "labels.csv"
     seen = set()
-    if labels_path.is_file():
-        reader = _csv_reader(labels_path)
-        fields = next(reader)
-        path_column = "image_path" if "image_path" in fields else "path"
-        target = config.get("target_column", "label")
-        if path_column not in fields or target not in fields:
-            raise LabDataError("labels.csv 必须包含 image_path（或 path）和标签列")
-        rows = reader
-    else:
-        path_column, target = "path", "label"
-        rows = []
-        for relative in sorted(images):
-            parts = relative.split("/")
-            split = parts[0] if parts[0] in SPLITS else None
-            expected_depth = 3 if split else 2
-            if len(parts) != expected_depth:
-                raise LabDataError("无 labels.csv 时使用 类别/图片 或 分区/类别/图片 目录")
-            rows.append({"path": relative, "label": parts[-2], "split": split})
-    for number, row in enumerate(rows, 1):
-        relative = safe_relative_path(row[path_column])
-        path = images.get(relative)
-        if path is None or relative in seen:
-            raise LabDataError("图像清单引用不存在或重复的文件")
-        seen.add(relative)
-        _image_magic(path)
-        _add_sample(index, row.get("sample_id", f"sample-{number}"), row[target], {},
-                    row.get("split") or None, sha256_file(path), str(path))
+    with ExitStack() as opened:
+        if labels_path.is_file():
+            rows = opened.enter_context(closing(_csv_reader(labels_path)))
+            fields = next(rows)
+            path_column = "image_path" if "image_path" in fields else "path"
+            target = config.get("target_column", "label")
+            if path_column not in fields or target not in fields:
+                raise LabDataError("labels.csv 必须包含 image_path（或 path）和标签列")
+        else:
+            path_column, target = "path", "label"
+            rows = []
+            for relative in sorted(images):
+                parts = relative.split("/")
+                split = parts[0] if parts[0] in SPLITS else None
+                expected_depth = 3 if split else 2
+                if len(parts) != expected_depth:
+                    raise LabDataError("无 labels.csv 时使用 类别/图片 或 分区/类别/图片 目录")
+                rows.append({"path": relative, "label": parts[-2], "split": split})
+        for number, row in enumerate(rows, 1):
+            relative = safe_relative_path(row[path_column])
+            path = images.get(relative)
+            if path is None or relative in seen:
+                raise LabDataError("图像清单引用不存在或重复的文件")
+            seen.add(relative)
+            _image_magic(path)
+            _add_sample(index, row.get("sample_id", f"sample-{number}"), row[target], {},
+                        row.get("split") or None, sha256_file(path), str(path))
     if len(seen) != len(images):
         raise LabDataError("所有图片必须在 labels.csv 中恰好出现一次")
     return ["image_path"]
@@ -495,7 +495,7 @@ def _validate_npz_archive(archive, settings) -> None:
         raise LabDataError("NPZ 展开大小超出限制")
     seen = set()
     for info in infos:
-        relative = safe_relative_path(info.filename)
+        relative = safe_relative_path(info.orig_filename)
         if not relative.lower().endswith(".npy"):
             raise LabDataError("NPZ 只能包含 .npy 数组成员")
         if relative.casefold() in seen:
@@ -619,7 +619,8 @@ def _precheck_notebook_zip(reader: "_StorageRangeReader", settings) -> None:
             seen = set()
             files = 0
             for info in infos:
-                relative = safe_relative_path(info.filename.rstrip("/") if info.is_dir() else info.filename)
+                name = info.orig_filename
+                relative = safe_relative_path(name.rstrip("/") if info.is_dir() else name)
                 if relative.casefold() in seen:
                     raise LabDataError("压缩包含重复文件路径")
                 seen.add(relative.casefold())

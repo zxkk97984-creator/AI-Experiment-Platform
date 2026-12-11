@@ -17,7 +17,7 @@ const chapters = [
 async function openCatalog(page, width) {
   await page.setViewportSize({ width, height: 900 })
   await layoutFixture(page, 'teacher')
-  await page.route('**/api/v1/courses/1/chapters', route => route.fulfill({ json: chapters }))
+  await page.route(url => url.pathname === '/api/v1/courses/1/chapters', route => route.fulfill({ json: chapters }))
   await page.goto('/teacher/courses/1/manage')
   await expect(page.getByRole('heading', { name: '课程目录' })).toBeVisible()
 }

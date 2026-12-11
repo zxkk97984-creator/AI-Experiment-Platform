@@ -11,6 +11,7 @@ from app.models import (
     AuditEvent,
     CodeGrade,
     Course,
+    Exam,
     ExamAnswer,
     ExamQuestion,
     ExamSubmission,
@@ -496,9 +497,23 @@ def test_regrade_does_not_close_when_ai_write_is_review_required(
 # ── 考试编程题与实验目标 ────────────────────────────────────────
 
 
+def _visible_exam_chain(db_session_factory):
+    chain = make_exam_chain(db_session_factory)
+    with db_session_factory() as db:
+        now = datetime.now(timezone.utc)
+        exam = db.get(Exam, chain["exam_id"])
+        exam.show_score_after_grading = True
+        exam.score_published_at = now
+        submission = db.get(ExamSubmission, chain["submission_id"])
+        submission.status = "graded"
+        submission.graded_at = now
+        db.commit()
+    return chain
+
+
 def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory, student_headers):
     make_teacher(db_session_factory)
-    chain = make_exam_chain(db_session_factory)
+    chain = _visible_exam_chain(db_session_factory)
     with db_session_factory() as db:
         answer = db.get(ExamAnswer, chain["answer_id"])
         answer.grading_status = "completed"
@@ -537,12 +552,20 @@ def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory
         assert grade.final_score_100 == 90.0
         assert grade.scaled_score == 9.0, "考试改分必须按题目分值同步折算"
         assert db.get(ExamAnswer, chain["answer_id"]).score == 9.0
+        db.get(Exam, chain["exam_id"]).show_score_after_grading = False
+        db.commit()
+
+    item = client.get(f"{API}/mine", headers=student_headers).json()["items"][0]
+    assert (item["score_before"], item["score_after"], item["handler_comment"]) == (None, None, None)
+    notices = client.get("/api/v1/notifications", headers=student_headers).json()["items"]
+    appeal_notice = next(notice for notice in notices if notice["entity_kind"] == "grade_appeal")
+    assert appeal_notice["content"] == "教师已完成处理"
 
 
 def test_exam_appeal_requires_trusted_frozen_max_and_rejects_out_of_range(client, db_session_factory,
                                                                             student_headers):
     make_teacher(db_session_factory)
-    chain = make_exam_chain(db_session_factory)
+    chain = _visible_exam_chain(db_session_factory)
     with db_session_factory() as db:
         answer = db.get(ExamAnswer, chain["answer_id"])
         answer.grading_status, answer.score = "completed", 8.0
@@ -579,7 +602,7 @@ def test_exam_appeal_requires_trusted_frozen_max_and_rejects_out_of_range(client
 
 def test_exam_appeal_without_frozen_points_fails_closed(client, db_session_factory, student_headers):
     make_teacher(db_session_factory)
-    chain = make_exam_chain(db_session_factory)
+    chain = _visible_exam_chain(db_session_factory)
     with db_session_factory() as db:
         answer = db.get(ExamAnswer, chain["answer_id"])
         answer.grading_status, answer.score = "completed", 8.0
@@ -602,7 +625,7 @@ def test_exam_appeal_ordinary_score_supports_frozen_max_above_100(
     client, db_session_factory, student_headers,
 ):
     make_teacher(db_session_factory)
-    chain = make_exam_chain(db_session_factory)
+    chain = _visible_exam_chain(db_session_factory)
     with db_session_factory() as db:
         answer = db.get(ExamAnswer, chain["answer_id"])
         answer.grading_status, answer.score = "completed", 101.0

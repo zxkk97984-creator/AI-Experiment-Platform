@@ -331,6 +331,29 @@ def _course_detail(course_id: int, db: Session, current_user: User, settings: Se
                             course_offerings=offerings, settings=settings)
 
 
+def _ensure_no_active_exams_for_course(db: Session, course_id: int) -> None:
+    """F02：课程下任一教学班存在进行中考试时，禁止下架、退草稿或归档课程。"""
+    from app.models import Exam, ExamSubmission
+    from app.services.teaching_query_policy import course_exam_guard_read
+
+    with course_exam_guard_read(db):
+        active_id = db.scalar(
+            select(ExamSubmission.id)
+            .join(Exam, Exam.id == ExamSubmission.exam_id)
+            .where(
+                Exam.course_id == course_id,
+                ExamSubmission.status == "started",
+            )
+            .limit(1)
+        )
+    if active_id is not None:
+        raise api_error(
+            409,
+            "COURSE_HAS_ACTIVE_EXAMS",
+            "该课程下仍有学生正在考试，请等待全部收卷后再调整课程状态或归档",
+        )
+
+
 @router.patch("/courses/{course_id}", response_model=CourseRead)
 def update_course(
     course_id: int,
@@ -344,6 +367,13 @@ def update_course(
     _ensure_course_term_writable(course)
     updates = payload.model_dump(exclude_unset=True)
     publishing = updates.get("status") == "published" and course.status != "published"
+    leaving_published = (
+        course.status == "published"
+        and "status" in updates
+        and updates["status"] != "published"
+    )
+    if leaving_published:
+        _ensure_no_active_exams_for_course(db, course.id)
     class_ids = updates.pop("teaching_class_ids", None)
     old_cover_key = course.cover
     old_cover_object_id = course.cover_object_id
@@ -388,6 +418,7 @@ def archive_course(course_id: int, db: Session = Depends(get_db), current_user: 
     course = lock_course_for_write(course_id, db, current_user)
     ensure_course_manager(course, current_user)
     _ensure_course_term_writable(course)
+    _ensure_no_active_exams_for_course(db, course.id)
     course.status = "archived"
     db.commit()
     return None
@@ -580,6 +611,24 @@ def create_lesson(
     db.add(lesson)
     db.commit()
     db.refresh(lesson)
+    return lesson
+
+
+@router.get("/lessons/{lesson_id}", response_model=LessonRead)
+def get_lesson_detail(
+    lesson_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """按课时 ID 独立读取详情（F03：支持超过 20 章后的课时直达加载）。"""
+    lesson = db.get(Lesson, lesson_id)
+    if not lesson:
+        raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
+    course = lesson.chapter.course if lesson.chapter else None
+    if not course or not can_access_course_content(course, current_user, db):
+        raise api_error(403, "FORBIDDEN", "没有权限查看该课时")
+    if current_user.role == "student" and lesson.status != "published":
+        raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
     return lesson
 
 

@@ -23,6 +23,12 @@ def _non_empty_cell_id(value: str) -> str:
 CellId = Annotated[str, AfterValidator(_non_empty_cell_id)]
 
 
+ALLOWED_ATTACHMENT_MIMES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "image/webp"}
+)
+MAX_CELL_ATTACHMENTS_BYTES = 5 * 1024 * 1024
+
+
 class StudioCell(BaseModel):
     """The complete, fixed Studio cell contract."""
 
@@ -35,11 +41,47 @@ class StudioCell(BaseModel):
     # 历史草稿/版本数据可能缺失这两个字段，读取时按默认值兼容
     student_editable: bool = True
     source_hidden: bool = False
+    # Jupyter Markdown 单元格内联图片附件：{filename: {mime: base64}}
+    attachments: dict[str, dict[str, str]] | None = None
+
+    @field_validator("attachments")
+    @classmethod
+    def validate_attachments(
+        cls, value: dict[str, dict[str, str]] | None
+    ) -> dict[str, dict[str, str]] | None:
+        if not value:
+            return None
+        if len(value) > 32:
+            raise ValueError("single cell attachments limit exceeded")
+        total_bytes = 0
+        cleaned: dict[str, dict[str, str]] = {}
+        for name, mime_map in value.items():
+            key = name.strip()
+            if not key or len(key) > 255 or "/" in key or "\\" in key or ".." in key:
+                raise ValueError(f"invalid attachment name: {name!r}")
+            if not mime_map:
+                continue
+            filtered: dict[str, str] = {}
+            for mime, payload in mime_map.items():
+                mime_norm = mime.strip().lower()
+                if mime_norm not in ALLOWED_ATTACHMENT_MIMES:
+                    raise ValueError(f"unsupported attachment mime type: {mime!r}")
+                if not payload:
+                    continue
+                total_bytes += len(payload.encode("utf-8"))
+                if total_bytes > MAX_CELL_ATTACHMENTS_BYTES:
+                    raise ValueError("cell attachments exceed 5 MiB limit")
+                filtered[mime_norm] = payload
+            if filtered:
+                cleaned[key] = filtered
+        return cleaned or None
 
     @model_validator(mode="after")
     def reject_hidden_markdown(self):
         if self.type == "markdown" and self.source_hidden:
             raise ValueError("markdown cells cannot be hidden")
+        if self.type != "markdown" and self.attachments:
+            raise ValueError("only markdown cells can have attachments")
         return self
 
 

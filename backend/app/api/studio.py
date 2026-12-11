@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Annotated, Literal
 
 from fastapi import (
@@ -38,6 +39,16 @@ from app.storage import StorageError, StorageNotFound
 
 router = APIRouter(prefix="/studio", tags=["studio"])
 studio_user = require_roles("admin", "teacher")
+logger = logging.getLogger(__name__)
+
+
+def _invalidate_preview(template_id: int, user_id: int) -> None:
+    session_id = studio_service.preview_session_key(template_id, user_id)
+    try:
+        get_kernel_manager().destroy(session_id)
+    except RuntimeError:
+        # The draft is already committed. The next preview requires the new workspace.
+        logger.warning("草稿预览内核暂未停止，session_id=%s", session_id, exc_info=True)
 
 
 def _import_create_form(
@@ -178,10 +189,7 @@ def put_draft(
 ):
     template = studio_service.get_managed_template(db, template_id, current_user)
     template = studio_service.save_draft(db, template, payload, settings)
-    # Invalidation must not eagerly create a replacement container.
-    get_kernel_manager().destroy(
-        studio_service.preview_session_key(template.id, current_user.id)
-    )
+    _invalidate_preview(template.id, current_user.id)
     return studio_service.template_read(db, template, settings)
 
 
@@ -207,9 +215,7 @@ def import_existing_template(
         expected_revision=payload.draft_revision,
         imported=imported,
     )
-    get_kernel_manager().destroy(
-        studio_service.preview_session_key(template.id, current_user.id)
-    )
+    _invalidate_preview(template.id, current_user.id)
     return studio_service.template_read(db, template, settings)
 
 

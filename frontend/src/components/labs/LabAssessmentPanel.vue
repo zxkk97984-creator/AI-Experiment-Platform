@@ -23,7 +23,7 @@ const props = defineProps({
   focusProgression: { type: Number, default: 0 },
 })
 const entryArgs = () => props.offeringId ? [props.kind, props.entryId, props.offeringId] : [props.kind, props.entryId]
-const emit = defineEmits(['dirty', 'import-starter', 'configured', 'environment', 'apply-cell-source'])
+const emit = defineEmits(['dirty', 'import-starter', 'configured', 'environment', 'apply-cell-source', 'convert-report-cell'])
 const app = useAppStore()
 const config = ref(defaultConfig())
 const assessment = ref(null)
@@ -292,6 +292,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
             :disabled="busy || Boolean(offeringId)"
             @issues="progressionIssues = $event"
             @reference-cells="config.reference_cells = $event"
+            @convert-report-cell="emit('convert-report-cell', $event)"
             @reload="load"
           />
           <p v-else class="lab-muted">分关学习用于 Notebook 代码实验；其他实验类型继续使用现有评分与提交流程。</p>

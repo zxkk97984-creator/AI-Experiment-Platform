@@ -8,7 +8,8 @@ export const coursesAPI = {
   delete(id) { return client.delete(`/courses/${id}`) },
   enroll(courseId) { return client.post(`/courses/${courseId}/enroll`) },
   unenroll(courseId) { return client.delete(`/courses/${courseId}/enroll`) },
-  getChapters(courseId) { return client.get(`/courses/${courseId}/chapters`) },
+  getChapters(courseId, params) { return params ? client.get(`/courses/${courseId}/chapters`, { params }) : client.get(`/courses/${courseId}/chapters`) },
+  getLesson(lessonId) { return client.get(`/lessons/${lessonId}`) },
   listStudents(courseId, params) { return client.get(`/courses/${courseId}/students`, { params }) },
   addStudent(courseId, studentId) { return client.post(`/courses/${courseId}/students`, { student_id: studentId }) },
   importStudents(courseId, file) {

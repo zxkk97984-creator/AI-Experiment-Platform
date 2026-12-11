@@ -1,5 +1,6 @@
 """Container validation rejects forged metadata before replacing stored bytes."""
 from io import BytesIO
+import os
 import stat
 import struct
 import zipfile
@@ -49,7 +50,9 @@ def test_rejects_pdf_magic_without_valid_objects_or_cross_reference(test_setting
 
 
 @pytest.mark.parametrize('names', [
-    ['../answer.txt'], ['/etc/passwd'], ['C:/answer.txt'], ['chapter\\answer.txt'],
+    ['../answer.txt'], ['/etc/passwd'], ['C:/answer.txt'],
+    pytest.param(['chapter\\answer.txt'], marks=pytest.mark.skipif(
+        os.name == 'nt', reason='ZipFile.writestr normalizes Windows separators')),
     ['chapter/./answer.txt'], ['chapter//answer.txt'], ['chapter/answer.txt '],
     ['same.txt', 'same.txt'], ['same.txt', 'SAME.txt'], ['A.txt', 'Ａ.txt'],
     ['folder', 'folder/notes.txt'],

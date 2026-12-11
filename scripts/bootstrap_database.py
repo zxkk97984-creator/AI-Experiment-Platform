@@ -53,7 +53,9 @@ def _database_url(backend_dir: Path) -> str:
     try:
         from app.config import Settings
 
-        return Settings().database_url
+        if "DAI_ENV_FILE" in os.environ:
+            return Settings().database_url
+        return Settings(_env_file=backend_dir / ".env").database_url
     except Exception as exc:  # pragma: no cover - configuration failures vary by host
         raise BootstrapError("DAI_DATABASE_URL 未设置，且无法从应用配置读取数据库 URL") from exc
 
@@ -77,9 +79,7 @@ def _script_directory(backend_dir: Path) -> ScriptDirectory:
 def _alembic_config(backend_dir: Path, database_url: str) -> Config:
     config = Config(str(backend_dir / "alembic.ini"))
     config.set_main_option("script_location", str(backend_dir / "alembic"))
-    # ConfigParser treats '%' as interpolation syntax; environment URLs may
-    # contain an encoded percent in a password.
-    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    config.attributes["database_url"] = database_url
     return config
 
 

@@ -6,9 +6,9 @@ AI 评分完成与教师改分结果。所有条目用 ``dedupe_key`` 幂等物�
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,7 +16,6 @@ from app.models import (
     CodeGrade,
     Exam,
     ExamAnswer,
-    ExamQuestion,
     ExamSubmission,
     GradeAppeal,
     GradeOverride,
@@ -124,20 +123,29 @@ def sync_teacher_notifications(db: Session, user: User, now: datetime | None = N
 def sync_student_notifications(db: Session, user: User, now: datetime | None = None,
                                *, commit: bool = True) -> None:
     """学生通知：成绩异议进度/结果、AI 评分完成、教师改分。"""
+    from app.services.exam_service import is_exam_score_visible
+
     current: dict[str, dict] = {}
 
-    appeals = db.scalars(
-        select(GradeAppeal).where(GradeAppeal.student_id == user.id)
+    appeals = db.execute(
+        select(GradeAppeal, ExamSubmission, Exam)
+        .outerjoin(ExamAnswer, and_(GradeAppeal.target_kind == "exam_answer", ExamAnswer.id == GradeAppeal.target_id))
+        .outerjoin(ExamSubmission, and_(ExamSubmission.id == ExamAnswer.submission_id, ExamSubmission.student_id == user.id))
+        .outerjoin(Exam, Exam.id == ExamSubmission.exam_id)
+        .where(GradeAppeal.student_id == user.id)
+        .execution_options(teaching_history=True)
         .order_by(GradeAppeal.created_at.desc(), GradeAppeal.id.desc()).limit(STUDENT_GRADE_LIMIT)
     ).all()
-    for appeal in appeals:
+    for appeal, exam_sub, exam in appeals:
+        show_score = appeal.target_kind != "exam_answer" or is_exam_score_visible(exam, exam_sub)
         if appeal.status in ("pending", "regrading"):
             status_text = "已受理，等待教师处理" if appeal.status == "pending" else "重评进行中"
+            if show_score:
+                status_text += f"（{appeal.target_kind} 原分 {_score_text(appeal.score_before)}）"
             current[f"appeal:{appeal.id}:received"] = {
                 "type": "appeal",
                 "title": "成绩异议已提交",
-                "content": f"{status_text}（{appeal.target_kind} 原分 "
-                           f"{_score_text(appeal.score_before)}）",
+                "content": status_text,
                 "entity_kind": "grade_appeal",
                 "entity_id": appeal.id,
                 "route": appeal.route or "",
@@ -146,12 +154,14 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
         elif appeal.status in ("upheld", "adjusted", "rejected"):
             title = {"adjusted": "成绩异议已改分", "upheld": "成绩异议维持原分",
                      "rejected": "成绩异议未受理"}[appeal.status]
+            content = "教师已完成处理"
+            if show_score:
+                comment = appeal.handler_comment or content
+                content = f"原分 {_score_text(appeal.score_before)} → {_score_text(appeal.score_after)}；{comment}"
             current[f"appeal:{appeal.id}:resolved"] = {
                 "type": "appeal",
                 "title": title,
-                "content": f"原分 {_score_text(appeal.score_before)} → "
-                           f"{_score_text(appeal.score_after)}；"
-                           f"{appeal.handler_comment or '教师已完成处理'}",
+                "content": content[:500],
                 "entity_kind": "grade_appeal",
                 "entity_id": appeal.id,
                 "route": appeal.route or "",
@@ -175,14 +185,15 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
             "priority": "normal",
         }
 
-    # AI 评分完成（考试编程题）
-    for grade, answer, exam in db.execute(
-        select(CodeGrade, ExamAnswer, Exam)
+    exam_score_visible = and_(ExamSubmission.status == "graded", Exam.show_score_after_grading.is_(True))
+
+    # AI 评分完成（考试编程题）：仅在考试成绩已对学生公开时派发（F01）
+    for grade, exam in db.execute(
+        select(CodeGrade, Exam)
         .join(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
         .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
-        .join(ExamQuestion, ExamQuestion.id == ExamAnswer.question_id)
-        .join(Exam, Exam.id == ExamQuestion.exam_id)
-        .where(ExamSubmission.student_id == user.id, CodeGrade.status == "completed")
+        .join(Exam, Exam.id == ExamSubmission.exam_id)
+        .where(ExamSubmission.student_id == user.id, CodeGrade.status == "completed", exam_score_visible)
         .order_by(CodeGrade.id.desc()).limit(STUDENT_GRADE_LIMIT)
     ).all():
         current[f"grade:{grade.id}:completed"] = {
@@ -195,14 +206,15 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
             "priority": "normal",
         }
 
-    # 教师改分（含异议改分）：按 GradeOverride 审计派生
-    for override, grade in db.execute(
-        select(GradeOverride, CodeGrade)
+    # 教师改分（含异议改分）：按 GradeOverride 审计派生；考试类同样受成绩公开开关约束（F01）
+    for override, grade, exam in db.execute(
+        select(GradeOverride, CodeGrade, Exam)
         .join(CodeGrade, CodeGrade.id == GradeOverride.code_grade_id)
         .outerjoin(Submission, Submission.id == CodeGrade.submission_id)
         .outerjoin(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
         .outerjoin(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
-        .where((Submission.student_id == user.id) | (ExamSubmission.student_id == user.id))
+        .outerjoin(Exam, Exam.id == ExamSubmission.exam_id)
+        .where(or_(Submission.student_id == user.id, and_(ExamSubmission.student_id == user.id, exam_score_visible)))
         .order_by(GradeOverride.id.desc()).limit(STUDENT_GRADE_LIMIT)
     ).all():
         before = (override.original_snapshot or {}).get("final_score_100")
@@ -213,7 +225,7 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
             "content": f"复核后成绩：{_score_text(before)} → {_score_text(after)}",
             "entity_kind": "code_grade",
             "entity_id": grade.id,
-            "route": "",
+            "route": f"/student/exams/{exam.id}" if exam is not None else "",
             "priority": "important",
         }
 

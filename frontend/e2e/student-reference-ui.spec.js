@@ -10,6 +10,8 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
 
   test.beforeEach(async ({ page }) => {
     errors.length = 0
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ contentType: 'text/css', body: '' }))
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`))
     page.on('console', (msg) => {
       if (msg.type() === 'error') errors.push(`console: ${msg.text()}`)
@@ -17,16 +19,17 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     page.on('response', (res) => {
       if (res.status() >= 400) errors.push(`http ${res.status()}: ${res.url()}`)
     })
+
+    await page.goto('/login', { waitUntil: 'domcontentloaded' })
+    await page.fill('#login-username', 'student')
+    await page.fill('#login-password', 'Passw0rd!')
+    const login = page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1/auth/login')
+    await page.click('button[type="submit"]')
+    expect((await login).status()).toBe(200)
+    await expect(page).toHaveURL(/\/student$/)
   })
 
   test('五个学生路由可导航且无 404/500', async ({ page }) => {
-    // ── 登录 ──────────────────────────────────────────────────
-    await page.goto('/login')
-    await page.fill('#login-username', 'student')
-    await page.fill('#login-password', 'Passw0rd!')
-    await page.click('button[type="submit"]')
-    await expect(page).toHaveURL(/\/student$/, { timeout: 15000 })
-
     // ── 首页：摘要卡与续学面板就绪 ────────────────────────────
     await expect(page.locator('[aria-label="本学期学习概览"]')).toBeVisible({ timeout: 15000 })
 
@@ -37,9 +40,9 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     await expect(page.locator('.user-menu')).toHaveCount(0)
 
     // 侧栏折叠与展开
-    await page.click('.collapse-btn')
+    await page.getByRole('button', { name: '收起侧栏', exact: true }).click()
     await expect(page.locator('.sidebar')).toHaveClass(/collapsed/)
-    await page.click('.collapse-btn')
+    await page.getByRole('button', { name: '展开侧栏', exact: true }).click()
     await expect(page.locator('.sidebar')).not.toHaveClass(/collapsed/)
 
     // ── 我的课程 ──────────────────────────────────────────────
@@ -103,12 +106,6 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
   })
 
   test('实验目录快速连续搜索保留最新结果（防抖与防竞态）', async ({ page }) => {
-    await page.goto('/login')
-    await page.fill('#login-username', 'student')
-    await page.fill('#login-password', 'Passw0rd!')
-    await page.click('button[type="submit"]')
-    await expect(page).toHaveURL(/\/student$/, { timeout: 15000 })
-
     await page.goto('/student/experiments')
     await expect(page.getByRole('heading', { name: '实验模块', exact: true })).toBeVisible({ timeout: 15000 })
 

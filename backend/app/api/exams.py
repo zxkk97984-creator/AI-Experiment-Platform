@@ -387,6 +387,8 @@ def create_exam(
     excluded_student_ids = exam_data.pop("excluded_student_ids")
     if exam_data.get("show_answers_after_review"):
         exam_data["show_questions_after_review"] = True
+    if exam_data.get("show_score_after_grading"):
+        exam_data["score_published_at"] = utc_now()
     exam = Exam(**exam_data, created_by_id=current_user.id)
     db.add(exam)
     db.flush()
@@ -434,6 +436,7 @@ def update_exam(
     exam = require_exam(exam_id, db)
     ensure_exam_manager(exam, current_user)
     previous_status = exam.status
+    previous_score_visible = bool(exam.show_score_after_grading)
     changes = payload.model_dump(exclude_unset=True)
     changes.pop("gradebook_binding", None)
     audience_updates = {key: changes.pop(key) for key in (
@@ -469,6 +472,8 @@ def update_exam(
             )
     for key, value in changes.items():
         setattr(exam, key, value)
+    if exam.show_score_after_grading and not previous_score_visible:
+        exam.score_published_at = utc_now()
     if audience_updates:
         # 已发布且有学生开始后：禁止切换基础模式，且不能移除已开始的学生
         if previous_status == "published" and has_attempts:

@@ -31,6 +31,8 @@ from test_lab_stage_api import (
 )
 from lab_test_support import record
 
+__all__ = ["staged_case"]
+
 
 def _load(factory, record_id: int):
     with factory() as db:
@@ -217,6 +219,29 @@ def test_judge_stage_checks_covers_all_kinds():
         [rules[-1]], evidence, python_results={"custom": {"error": "RuntimeError: secret"}})
     assert private["stage_status"] == "unavailable"
     assert "secret" not in str(private)
+
+
+def test_replayed_stdout_is_matched_to_the_configured_cell():
+    rules = [
+        LabStageCheckRule(id="out-1", stage_id="stage-1", cell_id="c1",
+                          kind="stdout", expected_output="first"),
+        LabStageCheckRule(id="out-2", stage_id="stage-1", cell_id="c2",
+                          kind="stdout", expected_output="second"),
+    ]
+    evidence = lab_cell_checks.stage_evidence_from_training(rules, {
+        "c1": {"completed": True, "stdout": "first\n"},
+        "reference-c2": {"completed": True, "stdout": "second\n"},
+    }, cell_id_overrides={"c2": "reference-c2"})
+
+    assert lab_cell_checks.judge_stage_checks(rules, evidence)["stage_status"] == "passed"
+
+
+def test_stdout_without_an_observation_is_unavailable_even_for_an_empty_expected_output():
+    rule = LabStageCheckRule(id="out", stage_id="stage-1", cell_id="c1", kind="stdout")
+
+    result = lab_cell_checks.judge_stage_checks([rule], {"status": "succeeded", "observations": []})
+
+    assert result["stage_status"] == "unavailable"
 
 
 def test_non_required_check_alone_controls_optional_stage(client, staged_case,

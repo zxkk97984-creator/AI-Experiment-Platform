@@ -1,5 +1,5 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import {
   ARRAY_KIND_LABELS,
   CHECK_KIND_LABELS,
@@ -9,12 +9,44 @@ import {
   defaultStageCheck,
   PLOT_KIND_LABELS,
 } from './labProgressionHelpers.js'
+import { labsAPI } from '../../api/labs.js'
+import { errorMessage } from './labHelpers.js'
+
 const check = defineModel({ type: Object, required: true })
-defineProps({
+const props = defineProps({
+  entryKind: { type: String, default: 'module' },
+  entryId: { type: [Number, String], default: null },
+  offeringId: { type: [Number, String], default: null },
   cells: { type: Array, default: () => [] },
   disabled: Boolean,
 })
 const emit = defineEmits(['remove'])
+const uploadError = ref('')
+const uploading = ref(false)
+async function uploadScript(event) {
+  const input = event.target
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || props.disabled || uploading.value) return
+  uploadError.value = ''
+  if (!/\.py$/i.test(file.name) || file.size > 20000) {
+    uploadError.value = '请选择不超过 20 KB 的 .py 脚本。'
+    return
+  }
+  const id = check.value.id
+  uploading.value = true
+  try {
+    const script = props.entryId == null
+      ? await file.text()
+      : (await labsAPI.uploadCheckScript(props.entryKind, props.entryId, file, props.offeringId)).data.script
+    if (typeof script !== 'string' || !script.trim()) throw new Error('脚本为空')
+    if (check.value.id === id && check.value.kind === 'python') check.value = { ...check.value, script }
+  } catch (error) {
+    uploadError.value = errorMessage(error, '脚本读取或校验失败。')
+  } finally {
+    uploading.value = false
+  }
+}
 const kind = computed({
   get: () => check.value.kind,
   set: (nextKind) => {
@@ -129,6 +161,8 @@ function setDtypes(text) {
     </template>
     <template v-if="check.kind === 'python'">
       <p class="lab-muted">脚本接收 --evidence-dir 与 --output-dir，读取观察证据并在输出目录生成 checks.json：<code>{"&lt;检查规则 ID&gt;": {"passed": true, "message": "说明"}}</code>。脚本在独立检查器执行，仅教师可见。</p>
+      <label class="lab-field">上传 .py 脚本文件<input type="file" accept=".py" :disabled="disabled || uploading" @change="uploadScript" /></label>
+      <p v-if="uploadError" class="lab-error" role="alert">{{ uploadError }}</p>
       <label class="lab-field">Python 检查脚本<textarea v-model="check.script" rows="7" maxlength="20000" /></label>
     </template>
 

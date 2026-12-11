@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import LabAssessmentPanel from '../../components/labs/LabAssessmentPanel.vue'
+import StageClassProgressPanel from '../../components/labs/StageClassProgressPanel.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
 import PagedCandidateDialog from '../../components/common/PagedCandidateDialog.vue'
 import { useAuthStore } from '../../stores/auth.js'
@@ -236,7 +237,7 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
 
         <section class="panel workspace-panel detail-workspace" aria-label="教学班管理工作区">
           <div class="workspace-links">
-            <RouterLink class="btn btn-secondary btn-sm" :to="`${prefix}/materials?course_id=${selected.course_id}`"><AppIcon name="book" :size="14" />课程资料</RouterLink>
+            <RouterLink class="btn btn-secondary btn-sm" :to="`${prefix}/materials?course_id=${selected.course_id}&offering_id=${selected.id}`"><AppIcon name="book" :size="14" />课程资料</RouterLink>
             <RouterLink class="btn btn-secondary btn-sm" :to="`${prefix}/courses/${selected.course_id}/manage?tab=grades&offering_id=${selected.id}`"><AppIcon name="chart" :size="14" />成绩管理</RouterLink>
             <RouterLink v-if="auth.isStudent" class="btn btn-primary btn-sm" :to="`/student/courses/${selected.course_id}?offering_id=${selected.id}`">进入课程<AppIcon name="arrow-right" :size="14" /></RouterLink>
             <span class="workspace-teacher"><AppIcon name="user" :size="14" />{{ selected.teacher_name || '待分配教师' }}</span>
@@ -296,6 +297,7 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
               <label>本班实验<select v-model="assessmentEditor"><option value="">请选择已向本班发布的实验</option><option v-for="e in templates.experiments" :key="`${e.kind}:${e.id}`" :value="`${e.kind}:${e.id}`">{{ e.title }}</option></select></label>
             </section>
             <LabAssessmentPanel v-if="selectedExperiment" :key="`${selected.id}:${assessmentEditor}`" :offering-id="selected.id" :kind="selectedExperiment.kind" :entry-id="selectedExperiment.id" :cells="selectedExperiment.cells" :environment-id="selectedExperiment.environment_version_id" :save-template="saveSharedTemplate" :template-signature="String(selectedExperiment.template_version_id)" />
+            <StageClassProgressPanel v-if="selectedExperiment" :key="'progress:' + selected.id + ':' + assessmentEditor" :offering-id="selected.id" :kind="selectedExperiment.kind" :entry-id="selectedExperiment.id" />
           </div>
 
           <div v-if="auth.isAdmin" v-show="activeSection === 'settings'" class="workspace-section settings-grid">

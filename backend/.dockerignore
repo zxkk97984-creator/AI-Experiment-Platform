@@ -36,6 +36,8 @@ htmlcov
 .coverage
 
 # 日志与缓存
+logs/
+MagicMock/
 *.log
 *.pid
 .ruff_cache

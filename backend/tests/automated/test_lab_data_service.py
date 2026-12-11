@@ -27,6 +27,7 @@ from app.services.lab_data_service import (
 from app.services.storage_reconcile import business_references
 from app.storage import S3CompatibleStorage, StorageArea, StorageLimitExceeded, StorageService
 from conftest import create_user
+from lab_test_support import create_test_symlink
 
 
 def _zip(files):
@@ -160,6 +161,8 @@ def test_image_zip_anonymizes_class_paths_and_separates_labels(db_session_factor
 
 @pytest.mark.parametrize("path", ["../escape.csv", "/etc/data.csv", "a\\b.csv", "a/../../x.csv", "C:/x.csv"])
 def test_reject_zip_path_traversal(db_session_factory, owner, test_settings, path):
+    if zipfile.ZipInfo(path).filename != path:
+        pytest.skip("The host ZIP writer normalizes this fixture name")
     with db_session_factory() as db:
         dataset = _dataset(db, owner, test_settings, data=_zip({path: _csv()}), filename="unsafe.zip")
         assert dataset.status == "failed"
@@ -243,7 +246,9 @@ def test_completed_training_archive_and_modified_storage_detection(db_session_fa
 def test_artifact_rejects_local_symlinks(db_session_factory, owner, test_settings, tmp_path):
     source = tmp_path / "training"
     source.mkdir()
-    (source / "predict.py").symlink_to("/etc/passwd")
+    target = tmp_path / "reference.py"
+    target.write_text("pass\n", encoding="utf-8")
+    create_test_symlink(source / "predict.py", target)
     with db_session_factory() as db:
         with pytest.raises(LabDataError, match="普通文件"):
             archive_artifact(db, owner.id, source, {"cell": "x"}, test_settings)
@@ -255,7 +260,7 @@ def test_artifact_rejects_local_symlinks(db_session_factory, owner, test_setting
     ("train.ipynb", b"[]"),
     ("train.ipynb", b'{"cells":[4]}'),
     ("train.ipynb", b'{"cells":[{"cell_type":"code","source":[4]}]}'),
-    ("train.py", b"x" * (2 * 1024 * 1024 + 1)),
+    pytest.param("train.py", b"x" * (2 * 1024 * 1024 + 1), id="oversize-python"),
 ])
 def test_source_validation_fails_before_artifact_becomes_ready(db_session_factory, owner, test_settings, name, body):
     with db_session_factory() as db:

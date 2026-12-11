@@ -7,7 +7,7 @@ import { createPinia, setActivePinia } from 'pinia'
 enableAutoUnmount(afterEach)
 
 const routerState = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }))
-const routeState = vi.hoisted(() => ({ params: { id: '7', lid: '701' } }))
+const routeState = vi.hoisted(() => ({ params: { id: '7', lid: '701' }, query: {} }))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
@@ -18,19 +18,22 @@ vi.mock('vue-router', async (importOriginal) => {
   return {
     ...actual,
     useRouter: () => ({ push: routerState.push, replace: routerState.replace }),
-    useRoute: () => ({ params, path: '/student/courses/7/lessons/701' }),
+    useRoute: () => ({ params, query: routeState.query, path: '/student/courses/7/lessons/701' }),
   }
 })
 
 const coursesMock = vi.hoisted(() => ({
   get: vi.fn(),
   getChapters: vi.fn(),
+  getLesson: vi.fn(),
   getLessonVideoPlaybackUrl: vi.fn(),
 }))
 const toastMock = vi.hoisted(() => ({ showToast: vi.fn() }))
+const progressMock = vi.hoisted(() => ({ start: vi.fn() }))
 
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => toastMock }))
+vi.mock('../../../api/progress.js', () => ({ progressAPI: progressMock }))
 vi.mock('../../../components/common/CodeBlock.vue', () => ({
   default: { template: '<div class="code-block" />' },
 }))
@@ -70,6 +73,8 @@ describe('LessonView 本地视频播放', () => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
     routeState.params.lid = '701'
+    routeState.query = {}
+    coursesMock.getLesson.mockRejectedValue({ response: { status: 404 } })
   })
 
   it('本地来源调用播放 URL 接口并渲染带 controls 的 video', async () => {
@@ -161,6 +166,32 @@ describe('LessonView 本地视频播放', () => {
     await flushPromises()
     expect(coursesMock.getLessonVideoPlaybackUrl).toHaveBeenCalledTimes(2)
     expect(wrapper.find('video.lesson-video-player').exists()).toBe(true)
+  })
+
+  it('同一用户访问另一个课程的课时 ID 时，拒绝把课时挂到当前课程', async () => {
+    coursesMock.getLesson.mockResolvedValue({ data: videoLesson({ chapter_id: 88 }) })
+    const wrapper = await mountPage([])
+    expect(wrapper.text()).toContain('课时不存在')
+    expect(coursesMock.getLessonVideoPlaybackUrl).not.toHaveBeenCalled()
+    expect(progressMock.start).not.toHaveBeenCalled()
+  })
+
+  it('从普通课时切换 Notebook 时保留授课实例，普通课时的进度也写入同一实例', async () => {
+    routeState.query = { offering_id: '42' }
+    const wrapper = await mountPage([
+      videoLesson({ video_source: 'external' }),
+      videoLesson({ id: 702, content_type: 'notebook' }),
+    ])
+    expect(progressMock.start).toHaveBeenCalledWith(701, '42')
+
+    routeState.paramsProxy.lid = '702'
+    await flushPromises()
+    expect(routerState.replace).toHaveBeenCalledWith({
+      path: '/student/courses/7/notebook/702',
+      query: { offering_id: '42' },
+    })
+    expect(progressMock.start).toHaveBeenCalledWith(702, '42')
+    wrapper.unmount()
   })
 
   it('组件卸载时清理待执行的 TOC 定时器', async () => {

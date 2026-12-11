@@ -6,6 +6,7 @@ import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 
 const router = useRouter()
 const app = useAppStore()
@@ -32,8 +33,7 @@ const metaFor = (exam) => statusMeta[exam.student_status] || statusMeta.schedule
 
 onMounted(async () => {
   try {
-    const res = await examsAPI.list()
-    exams.value = res.data.items || res.data || []
+    exams.value = await fetchAllPages((params) => examsAPI.list(params))
   } catch {
     app.showToast('考试列表加载失败，请稍后重试', 'error')
   } finally {

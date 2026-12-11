@@ -20,6 +20,9 @@ const recordPath = (recordId) => `/labs/records/${recordId}`
 const stagePath = (recordId, stageId) => `${recordPath(recordId)}/stages/${encodeURIComponent(stageId)}`
 
 export const labProgressionAPI = {
+  getClassProgressionSummary(offeringId, kind, entryId) {
+    return client.get(`/labs/offerings/${offeringId}/entries/${kind}/${entryId}/progression-summary`)
+  },
   // ── 教师备课 ────────────────────────────────────────────────
   /** 导入整份参考 Notebook，返回按关卡的配对候选（§4.2）。 */
   importReferenceNotebook(kind, id, file, offeringId) {

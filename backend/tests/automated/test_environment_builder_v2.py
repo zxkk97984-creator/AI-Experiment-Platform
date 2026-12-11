@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -194,7 +196,9 @@ def test_docker_subprocess_environment_isolated_from_host_proxy(test_settings, m
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
     env = _subprocess_env(settings)
-    assert env["DOCKER_CONFIG"] == "/tmp/dai-v2-docker-config"
+    config_dir = Path(env["DOCKER_CONFIG"])
+    assert config_dir.parent == Path(tempfile.gettempdir())
+    assert (config_dir / "config.json").is_file()
     assert "HTTP_PROXY" not in env
     assert "HTTPS_PROXY" not in env
 

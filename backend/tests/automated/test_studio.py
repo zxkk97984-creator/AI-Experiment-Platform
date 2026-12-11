@@ -43,7 +43,14 @@ def _cell(
 
 
 @pytest.fixture()
-def studio_context(client, db_session_factory):
+def studio_context(client, db_session_factory, monkeypatch):
+    # This suite exercises the Studio HTTP API and snapshots, not Docker.
+    # Draft edits still call destroy; preview tests can replace and assert
+    # on this same interface without touching the host's Docker daemon.
+    from app.api import studio as studio_api
+
+    kernel = FakeKernelManager()
+    monkeypatch.setattr(studio_api, "get_kernel_manager", lambda: kernel)
     users = {}
     tokens = {}
     for username, role in (
@@ -255,12 +262,9 @@ def test_metadata_patch_does_not_touch_draft_or_published_snapshot(client, studi
         json={"name": "Renamed", "description": "Metadata only"},
     )
     assert patched.status_code == 200, patched.text
-    assert patched.json()["draft_cells"] == [
-        _cell("c1", "print(1)", 0)
-    ]
-    assert patched.json()["current_version"]["cells"] == [
-        _cell("c1", "print(1)", 0)
-    ]
+    expected_cells = [_cell("c1", "print(1)", 0) | {"attachments": None}]
+    assert patched.json()["draft_cells"] == saved.json()["draft_cells"] == expected_cells
+    assert patched.json()["current_version"]["cells"] == published.json()["cells"] == expected_cells
 
 
 @pytest.mark.parametrize(
@@ -473,8 +477,14 @@ def test_publish_history_sha_immutability_and_student_version_pinning(
         headers=_headers(ctx, "studio_teacher"),
     )
     assert history.status_code == 200
-    assert history.json()[0]["cells"] == v1_cells
-    assert history.json()[1]["cells"] == v2_cells
+    # Response schemas include an optional attachments field; the persisted
+    # snapshot and the SHA above still compare the original canonical cells.
+    assert history.json()[0]["cells"] == v1["cells"] == [
+        cell | {"attachments": None} for cell in v1_cells
+    ]
+    assert history.json()[1]["cells"] == v2["cells"] == [
+        cell | {"attachments": None} for cell in v2_cells
+    ]
 
     old_again = client.post(
         f"/api/v1/experiments/records/ensure-for-lesson/{ctx['lesson_id']}",

@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -493,12 +494,16 @@ def registry_auth_check(settings: Settings) -> dict[str, str]:
     }
 
 
+@cache
+def _docker_config_directory() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="dai-v2-docker-config-")
+
+
 def _write_isolated_docker_config(settings: Settings) -> str:
     """Copy only safe auths into a private temporary Docker config directory."""
 
     config = _load_registry_docker_config(settings, required=False)
-    config_dir = Path("/tmp/dai-v2-docker-config")
-    config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    config_dir = Path(_docker_config_directory().name)
     config_file = config_dir / "config.json"
     config_file.write_text(
         json.dumps(config, ensure_ascii=False, sort_keys=True, separators=(",", ":")),

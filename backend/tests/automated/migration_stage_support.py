@@ -37,20 +37,7 @@ def assert_historical_integer_types(connection):
 
 def assert_head_metadata(connection):
     differences = compare_metadata(MigrationContext.configure(connection), Base.metadata)
-    if connection.dialect.name != 'sqlite':
-        assert differences == []
-        return
-    assert_historical_integer_types(connection)
-    keys = set()
-    for group in differences:
-        assert isinstance(group, list) and len(group) == 1, group
-        diff = group[0]
-        assert diff[0] == 'modify_type', diff
-        assert isinstance(diff[5], sa.BigInteger), diff
-        assert isinstance(diff[6].dialect_impl(connection.dialect), sa.Integer), diff
-        keys.add((diff[2], diff[3]))
-    assert len(differences) == len(SQLITE_HISTORICAL_BIGINT_COLUMNS)
-    assert keys == SQLITE_HISTORICAL_BIGINT_COLUMNS
+    assert differences == []
 
 
 def load_revision(revision):

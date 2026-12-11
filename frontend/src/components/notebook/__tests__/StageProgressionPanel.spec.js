@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { nextTick } from 'vue'
 vi.mock('../../../api/labProgression.js', () => ({
   labProgressionAPI: {
     getProgression: vi.fn(),
@@ -80,6 +81,7 @@ describe('学生端分关学习面板', () => {
   afterEach(() => {
     for (const wrapper of wrappers.splice(0)) wrapper.unmount()
     try { useProgressionStore().destroy() } catch { /* ignore */ }
+    vi.useRealTimers()
   })
 
   it('renders stage states, progress summary, feedback, checks and public data', async () => {
@@ -96,6 +98,31 @@ describe('学生端分关学习面板', () => {
     expect(wrapper.text()).toContain('/course/iris.csv')
   })
 
+  it('refreshes queued AI feedback through completion without disabling submission', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const feedbackPayload = feedback => {
+      const stages = payload().stages
+      stages[0].feedback = feedback
+      return { data: payload({ stages, can_submit: true }) }
+    }
+    const { wrapper } = await setup(feedbackPayload({ status: 'queued' }).data)
+    expect(wrapper.text()).toContain('AI 反馈排队中')
+    expect(button(wrapper, '提交实验').element.disabled).toBe(false)
+    labProgressionAPI.getProgression
+      .mockResolvedValueOnce(feedbackPayload({ status: 'running' }))
+      .mockResolvedValueOnce(feedbackPayload({
+        status: 'ready',
+        result: { summary: '检查已完成', strengths: ['成功读取数据'], suggestions: ['补充异常值说明'] },
+      }))
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(wrapper.text()).toContain('正在生成 AI 反馈')
+    await vi.advanceTimersByTimeAsync(2500)
+    expect(stageItem(wrapper, 'stage-1').text()).toContain('亮点：成功读取数据')
+    expect(stageItem(wrapper, 'stage-1').text()).toContain('建议：补充异常值说明')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(labProgressionAPI.getProgression).toHaveBeenCalledTimes(3)
+  })
+
   it('runs the current stage and all stages through store actions', async () => {
     const { wrapper, progression } = await setup()
     const runStageSpy = vi.spyOn(progression, 'runStage').mockResolvedValue(true)
@@ -106,6 +133,33 @@ describe('学生端分关学习面板', () => {
     expect(runAllSpy).toHaveBeenCalled()
     // 下移的 stage-2 允许运行，锁定关卡按钮禁用
     expect(stageItem(wrapper, 'stage-3').findAll('button').find((item) => item.text() === '运行本关').element.disabled).toBe(true)
+  })
+
+  it('continues running subsequent stages when execution triggers an automatic progress refresh', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const [required, , optional] = payload().stages
+    required.state = 'available'
+    required.cell_ids = ['c2']
+    const { wrapper, experiment } = await setup(payload({ stages: [required, optional] }))
+    const execute = vi.spyOn(experiment, 'executeCell').mockImplementation(async cellId => {
+      experiment.executingCellId = cellId
+      await nextTick()
+      experiment.progressionRevision += 1
+      labProgressionAPI.getProgression.mockResolvedValue({ data: payload({
+        progression_revision: experiment.progressionRevision,
+        stages: [
+          { ...required, state: 'program_passed' },
+          { ...optional, state: cellId === 'c2' ? 'available' : 'program_passed' },
+        ],
+      }) })
+      experiment.executingCellId = null
+      return { status: 'succeeded' }
+    })
+    await button(wrapper, '运行全部').trigger('click')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(execute.mock.calls.map(([id]) => id)).toEqual(['c2', 'c4'])
+    expect(stageItem(wrapper, 'stage-3').text()).toContain('程序通过')
+    expect(wrapper.text()).not.toContain('已取消本次运行')
   })
 
   it('shows the read-only lock and lets the student cancel an active check', async () => {
@@ -156,10 +210,13 @@ describe('学生端分关学习面板', () => {
     expect(button(first.wrapper, '提交实验').element.disabled).toBe(true)
     first.wrapper.unmount()
     wrappers = wrappers.filter((item) => item !== first.wrapper)
-    const { wrapper, experiment } = await setup(payload({ can_submit: true }))
+    const stages = payload().stages
+    stages[2].state = 'teacher_confirmed'
+    const { wrapper, experiment } = await setup(payload({ can_submit: true, stages }))
+    expect(stageItem(wrapper, 'stage-3').get('input[type="checkbox"]').element.checked).toBe(true)
     const submitSpy = vi.spyOn(experiment, 'submitExperiment').mockResolvedValue(true)
     await button(wrapper, '提交实验').trigger('click')
-    expect(submitSpy).toHaveBeenCalled()
+    expect(submitSpy).toHaveBeenCalledWith({ optional_stage_ids: ['stage-3'] })
   })
 
   it('refreshes stage states when a save or execution bumps the progression revision', async () => {

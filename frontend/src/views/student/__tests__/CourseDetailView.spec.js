@@ -9,10 +9,13 @@ const routerState = vi.hoisted(() => ({ push: vi.fn(), query: {} }))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
+  const { reactive } = await import('vue')
+  const route = reactive({ params: { id: '7' }, path: '/student/courses/7', query: routerState.query })
+  routerState.route = route
   return {
     ...actual,
     useRouter: () => ({ push: routerState.push }),
-    useRoute: () => ({ params: { id: '7' }, path: '/student/courses/7', query: routerState.query }),
+    useRoute: () => route,
   }
 })
 
@@ -57,7 +60,7 @@ const assignments = [
 ]
 
 const exams = [
-  { id: 81, course_id: 7, title: '期中考试', status: 'published', starts_at: '2026-08-15T02:00:00Z', ends_at: '2026-08-15T04:00:00Z', duration_minutes: 120 },
+  { id: 81, course_id: 7, title: '期中考试', status: 'published', start_at: '2099-08-15T02:00:00Z', end_at: '2099-08-15T04:00:00Z', duration_minutes: 120 },
 ]
 
 const dashboardData = () => ({
@@ -117,6 +120,7 @@ beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
   routerState.query = {}
+  if (routerState.route) routerState.route.query = routerState.query
   gradebookMock.offerings.mockResolvedValue({ data: { items: [] } })
   coursesMock.get.mockReset()
   coursesMock.getChapters.mockReset()
@@ -154,6 +158,7 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
 
   it('栏目切换写入 URL，并保留班级上下文', async () => {
     routerState.query = { offering_id: '42' }
+    if (routerState.route) routerState.route.query = routerState.query
     mockOk()
     const wrapper = mountView()
     await flushPromises()
@@ -163,6 +168,7 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
 
   it('内容权限已失效时仍能进入独立授权的往期课程成绩', async () => {
     routerState.query = { tab: 'grades' }
+    if (routerState.route) routerState.route.query = routerState.query
     coursesMock.get.mockRejectedValue({ response: { status: 403 } })
     gradebookMock.offerings.mockResolvedValue({ data: { items: [{ id: 42, course_id: 7, course_title: '往期课程', read_only: true }] } })
     gradebookMock.read.mockResolvedValue({ data: { snapshot: null } })
@@ -203,16 +209,95 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
     expect(routerState.push).toHaveBeenCalledWith('/student/courses/7/lessons/701')
   })
 
-  it.each([{}, { offering_id: '42' }])('实验课时进入 Notebook 并保留授课实例 %o', async (query) => {
+  it.each([{}, { offering_id: '42' }])('实验课时进入 Notebook 并始终传递已解析授课实例 %o', async (query) => {
     routerState.query = query
+    if (routerState.route) routerState.route.query = routerState.query
     mockOk()
     const wrapper = mountView()
     await flushPromises()
     await wrapper.findAll('.course-tab').find((t) => t.text() === '实验').trigger('click')
     await wrapper.get('.recent-row').trigger('click')
     expect(routerState.push).toHaveBeenCalledWith({
-      name: 'StudentNotebook', params: { id: '7', lid: 712 }, query,
+      name: 'StudentNotebook', params: { id: '7', lid: 712 }, query: { offering_id: '42' },
     })
+  })
+
+  it('切换 URL 中的 offering_id 时重新加载目标班级实验清单且不串班', async () => {
+    const multiCourse = {
+      ...course,
+      course_offerings: [
+        { id: 42, course_id: 7, name: '机器学习导论 · 1班', status: 'active' },
+        { id: 43, course_id: 7, name: '机器学习导论 · 2班', status: 'active' },
+      ],
+    }
+    mockOk()
+    coursesMock.get.mockResolvedValue({ data: multiCourse })
+    offeringsMock.experiments.mockImplementation((id) => {
+      if (Number(id) === 42) {
+        return Promise.resolve({ data: { items: [{ entry_kind: 'lesson', entry_id: 712, status: 'published' }] } })
+      }
+      return Promise.resolve({ data: { items: [] } })
+    })
+    routerState.query = { offering_id: '42' }
+    if (routerState.route) routerState.route.query = routerState.query
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('.course-tab').find((t) => t.text() === '实验').trigger('click')
+    expect(wrapper.find('.recent-row').exists()).toBe(true)
+
+    routerState.route.query = { offering_id: '43' }
+    await flushPromises()
+    expect(offeringsMock.experiments).toHaveBeenCalledWith(43)
+    expect(wrapper.text()).toContain('本班暂未发布实验')
+    expect(wrapper.find('.recent-row').exists()).toBe(false)
+  })
+
+  it('首次加载期间切换授课实例后，旧实验请求不会阻塞或覆盖新实例', async () => {
+    mockOk()
+    coursesMock.get.mockResolvedValue({
+      data: { ...course, course_offerings: [{ id: 42 }, { id: 43 }] },
+    })
+    let finishOld
+    offeringsMock.experiments.mockImplementation(id => id === 42
+      ? new Promise(resolve => { finishOld = resolve })
+      : Promise.resolve({ data: { items: [] } }))
+    routerState.query = { tab: 'experiments', offering_id: '42' }
+    if (routerState.route) routerState.route.query = routerState.query
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在加载本班实验')
+
+    routerState.route.query = { tab: 'experiments', offering_id: '43' }
+    await flushPromises()
+    expect(offeringsMock.experiments).toHaveBeenCalledWith(43)
+    finishOld({ data: { items: [{ entry_kind: 'lesson', entry_id: 712, status: 'published' }] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('本班暂未发布实验')
+    expect(wrapper.find('.recent-row').exists()).toBe(false)
+  })
+
+  it('概览右侧“考试与公告”使用 start_at 展示下一场考试预报', async () => {
+    mockOk()
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('下一场考试：期中考试')
+    expect(wrapper.text()).toContain('120 分钟')
+  })
+
+  it('章节/作业/考试超过单页时自动翻页合并展示全部记录', async () => {
+    mockOk()
+    coursesMock.getChapters.mockImplementation((_id, params) => {
+      const page = params?.page || 1
+      if (page === 1) {
+        return Promise.resolve({ data: { items: [chapters[0]], total: 2, page: 1, page_size: 1 } })
+      }
+      return Promise.resolve({ data: { items: [chapters[1]], total: 2, page: 2, page_size: 1 } })
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(coursesMock.getChapters).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('第一章 线性回归')
+    expect(wrapper.text()).toContain('第二章 决策树')
   })
 
   it('未向本班发布的 notebook 课时不会出现在实验入口', async () => {
