@@ -145,6 +145,7 @@ def test_old_ai_publication_requires_complete_unchanged_evidence(
         details = dict(grade.deterministic_details)
         source = dict(details["source"])
         source.pop("accepted_result_revision")
+        teacher_id = db.get(Course, grading_world["course_id"]).teacher_id
         if mutation == "revision": target.result_revision += 1
         elif mutation == "score": target.score += 1
         elif mutation == "review": grade.needs_teacher_review = True
@@ -152,9 +153,9 @@ def test_old_ai_publication_requires_complete_unchanged_evidence(
         elif mutation == "no_evidence": grade.ai_result = None
         elif mutation == "manual_audit":
             db.add(ManualScoreAudit(target_kind="submission", target_id=target.id, score=target.score,
-                                   reason="same score", actor_id=1, actor_role="teacher", result_revision=1))
+                                   reason="same score", actor_id=teacher_id, actor_role="teacher", result_revision=1))
         elif mutation == "override":
-            db.add(GradeOverride(code_grade_id=grade.id, original_snapshot={}, replacement_snapshot={}, reason="same score", reviewer_id=1))
+            db.add(GradeOverride(code_grade_id=grade.id, original_snapshot={}, replacement_snapshot={}, reason="same score", reviewer_id=teacher_id))
         grade.deterministic_details = {**details, "source": source}
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(grade, "deterministic_details")

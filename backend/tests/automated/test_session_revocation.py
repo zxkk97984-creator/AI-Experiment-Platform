@@ -93,8 +93,7 @@ def test_token_without_sv_is_rejected(client, db_session_factory):
     from app.security import create_token
     from app.config import Settings
 
-    create_user(db_session_factory, "sv_legacy", "student")
-    user_id = 1  # 该测试库首个用户 id 为 1
+    user_id = create_user(db_session_factory, "sv_legacy", "student").id
     settings = Settings(
         database_url="sqlite://", secret_key="test-secret-key", algorithm="HS256",
     )

@@ -446,8 +446,7 @@ def test_teacher_available_option_shape(client, db_session_factory, test_setting
 def test_studio_create_template_with_environment(client, db_session_factory, test_settings):
     """教师创建 Notebook 模板显式带环境（plan 9.1）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok, _ = _login_teacher(client, db_session_factory)
-    teacher_id = 1
+    tok, teacher_id = _login_teacher(client, db_session_factory)
     _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id)
 
     r = client.post(

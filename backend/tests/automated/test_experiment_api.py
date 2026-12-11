@@ -451,7 +451,7 @@ def test_ensure_record_validation(client, db_session_factory):
 def test_p0_4_teacher_submission_isolation(client, db_session_factory):
     """P0-4: 教师 A 不能看到教师 B 课程的实验提交"""
     # 创建教师 A 和课程 A
-    create_user(db_session_factory, "t_iso_a", "teacher")
+    teacher_a = create_user(db_session_factory, "t_iso_a", "teacher")
     create_user(db_session_factory, "s_iso_a", "student")
     t_a_tok, _ = login(client, "t_iso_a")
     s_a_tok, _ = login(client, "s_iso_a")
@@ -477,13 +477,13 @@ def test_p0_4_teacher_submission_isolation(client, db_session_factory):
     # 需要创建模板才能创建课时（使用测试的 db_session_factory）
     from app.models import NotebookTemplate, NotebookTemplateVersion
     with db_session_factory() as db:
-        tpl = NotebookTemplate(name="tpl_a", status="published", owner_id=1)
+        tpl = NotebookTemplate(name="tpl_a", status="published", owner_id=teacher_a.id)
         db.add(tpl)
         db.flush()
         ver = NotebookTemplateVersion(
             template_id=tpl.id, version_number=1, sha256="abc",
             cells=[{"id": "c1", "type": "code", "source": "print(1)", "order": 0}],
-            published_by_id=1,
+            published_by_id=teacher_a.id,
         )
         db.add(ver)
         db.flush()

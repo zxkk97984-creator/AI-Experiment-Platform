@@ -375,7 +375,7 @@ def test_teacher_a_cannot_see_teacher_b_submissions(client, db_session_factory):
 
 def test_student_b_cannot_access_student_a_record(client, db_session_factory):
     """真实: sa 创建 record, sb 尝试所有操作→404，不泄露记录存在"""
-    create_user(db_session_factory, 't_rec', 'teacher')
+    teacher = create_user(db_session_factory, 't_rec', 'teacher')
     create_user(db_session_factory, 'sa1', 'student')
     create_user(db_session_factory, 'sb1', 'student')
     t_tok, _ = login(client, 't_rec')
@@ -384,13 +384,13 @@ def test_student_b_cannot_access_student_a_record(client, db_session_factory):
 
     # 创建模板+版本+课程+lesson
     with db_session_factory() as db:
-        tmpl = models.NotebookTemplate(name='Test', status='published', owner_id=1,
+        tmpl = models.NotebookTemplate(name='Test', status='published', owner_id=teacher.id,
                                         draft_cells=[])
         db.add(tmpl); db.flush()
         ver = models.NotebookTemplateVersion(
             template_id=tmpl.id, version_number=1, sha256='a'*64,
             cells=[{'id':'c1','type':'code','source':'print(1)','order':0,'student_editable':True,'source_hidden':False}],
-            cell_order=['c1'], published_by_id=1)
+            cell_order=['c1'], published_by_id=teacher.id)
         db.add(ver); db.flush()
         tmpl.current_version_id = ver.id
         db.commit()
