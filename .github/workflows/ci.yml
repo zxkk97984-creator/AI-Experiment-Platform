@@ -431,6 +431,12 @@ jobs:
             backend/tests/automated/test_data_grading.py backend/tests/automated/test_runtime_worker_regressions.py \
             -k 'real and not pytorch' --junitxml=runtime-junit.xml
           python scripts/check_runtime_junit.py runtime-junit.xml
+      - name: Install ACL tooling for the real kernel workspace fixture
+        run: |
+          if ! command -v setfacl >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y acl
+          fi
       - name: Exercise real Docker kernel and staged observations
         timeout-minutes: 10
         run: |
