@@ -45,8 +45,8 @@ jobs:
   backend-test-mysql:
     name: 后端 pytest (MySQL)
     runs-on: ubuntu-latest
-    # 本地实测约 30 分钟；CI runner 更慢（2026-08 实测 40 分钟跑到 93% 被取消）
-    timeout-minutes: 60
+    # Hosted CI reached 96% at the 60-minute job cap after MySQL setup and concurrency checks.
+    timeout-minutes: 90
     services:
       mysql:
         image: mysql:8.0
@@ -165,7 +165,12 @@ jobs:
           python ../scripts/bootstrap_database.py
           alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
+        run: python -m pytest -v --tb=short --durations=30 --junitxml=mysql-suite-junit.xml --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mysql-suite-results
+          path: backend/mysql-suite-junit.xml
 
   backend-test-native-http:
     name: 后端原生 HTTP 集成（真实 Uvicorn 子进程）
