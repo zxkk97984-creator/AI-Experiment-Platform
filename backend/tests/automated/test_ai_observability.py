@@ -41,13 +41,13 @@ def test_client_repr_no_leak():
 
     settings = Settings(
         _env_file=None,
-        ai_api_key="sk-do-not-leak-this-key",
+        ai_api_key="unit-test-ai-credential",
         ai_base_url="https://aihub.codingpython.cn",
         ai_model="deepseek-v4-flash",
     )
     client = DeepSeekClient(settings)
     repr_str = repr(client)
-    assert "sk-do-not-leak-this-key" not in repr_str
+    assert "unit-test-ai-credential" not in repr_str
 
 
 def test_settings_str_no_leak():

@@ -19,11 +19,36 @@ env/
 
 # 环境变量
 .env
-.env.local
+.env.*
+!.env.example
+!.env.*.example
 
 # 数据库
 *.db
+*.sqlite
 *.sqlite3
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-journal
+*.db-wal
+*.db-shm
+
+# 本地凭据、数据库备份和日志
+*.key
+*.p12
+*.pfx
+*.private.pem
+id_rsa
+id_ed25519
+*.sql.gz
+*.sql.zst
+*.dump
+*.log
+/deploy/registry-docker-config.json
 
 # Docker
 docker/judge/image.tar
@@ -40,6 +65,8 @@ Thumbs.db
 
 # Playwright / 自动化截图
 .playwright-mcp/
+/frontend/test-results/
+/frontend/playwright-report/
 
 # 临时/中间产物（Codex 等工作目录）
 .pt-*/
@@ -80,6 +107,7 @@ backend/storage/covers/
 backend/logs/
 /logs/
 /.runtime/
+/.claude/settings.local.json
 
 # 本地启动脚本
 start.bat

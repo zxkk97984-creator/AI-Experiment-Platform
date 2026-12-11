@@ -73,7 +73,7 @@ def test_json_formatter_drops_sensitive_extra_keys():
     )
     record.request_id = "rid123"
     record.operation = "ai_grading"
-    record.api_key = "sk-secret-should-not-leak"
+    record.api_key = "unit-test-ai-credential"
     record.authorization = "Bearer token"
     record.prompt_tokens = 12
 

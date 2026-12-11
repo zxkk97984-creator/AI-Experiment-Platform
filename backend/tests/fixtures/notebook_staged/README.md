@@ -7,11 +7,19 @@ Docker / 浏览器专项复用。
 ## 1. 来源
 
 - 规格记录的交接源目录（原机器绝对路径）：
-  `/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/temp/RWTemp/2026-10/53e3316cef4afd5b9757d33339fa753f`
+  `[private acceptance handoff]`
 - 本机实际文件目录（本次复制来源）：
-  `/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/msg/file/2026-10/`
+  `[private course materials handoff]`
 - 复制日期：2026-11-02（接手基线 `master` @ `95aa3c5`）。
 - 复制方式：逐字节 `cp -p` 复制，复制后与源文件 `cmp` 一致；源文件未做任何修改。
+
+数据集署名：R. A. Fisher (1936), *Iris*, UCI Machine Learning Repository。
+本夹具的 `iris.csv` 与 UCI 的 `bezdekIris.data` 150 行数据逐行一致，
+夹具增加了列名，并将三种分类按原顺序编码为 `0`、`1` 和 `2`。
+UCI 将该数据集标为 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。
+[数据集来源与引用](https://doi.org/10.24432/C56C76)
+
+课堂 Notebook 和参考解答的公开分发授权需另行向材料权利人确认。
 
 ## 2. 文件清单
 

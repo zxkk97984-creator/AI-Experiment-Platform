@@ -166,7 +166,7 @@ def test_child_environment_does_not_leak_dotenv_or_ai_configuration(monkeypatch,
 
     empty = tmp_path / "empty.env"
     empty.write_text("", encoding="utf-8")
-    monkeypatch.setenv("DAI_ENV_FILE", "/home/zxk/Projects/dai-experiment-platform/backend/.env")
+    monkeypatch.setenv("DAI_ENV_FILE", "/path/to/dai-experiment-platform/backend/.env")
     monkeypatch.setenv("DAI_AI_API_KEY", "must-not-leak")
     env = module.child_environment({"run_id": "settings", "secret_key": "isolated",
                                     "redis_url": "redis://127.0.0.1:6388/15",

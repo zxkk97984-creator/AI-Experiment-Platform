@@ -405,7 +405,7 @@ def test_api_key_not_in_repr():
     from app.services.ai_client import DeepSeekClient
 
     client = DeepSeekClient(
-        make_test_settings(ai_api_key="sk-very-secret-do-not-leak")
+        make_test_settings(ai_api_key="unit-test-ai-credential")
     )
     client_repr = repr(client)
-    assert "sk-very-secret-do-not-leak" not in client_repr
+    assert "unit-test-ai-credential" not in client_repr

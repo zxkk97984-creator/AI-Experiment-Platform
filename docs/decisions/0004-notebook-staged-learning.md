@@ -135,7 +135,7 @@ P0 只交付契约与失败用例，不实现 API、Service、Worker 行为。
 ### 验证
 
 ```bash
-cd /home/zxk/Projects/dai-experiment-platform/backend
+cd /path/to/dai-experiment-platform/backend
 env -u DAI_DATABASE_URL -u DAI_REDIS_URL DAI_ENV_FILE= DAI_ENVIRONMENT=development \
   DAI_MIGRATION_MODE=disposable DAI_AI_ENABLED=false \
   .venv/bin/python -m pytest -q tests/automated/test_lab_progression_schema.py

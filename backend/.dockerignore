@@ -1,7 +1,19 @@
 # 本地环境与凭据（示例配置保留，实际 .env 严禁进入构建上下文）
-.env
-.env.*
-!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.private.pem
+**/id_rsa
+**/id_ed25519
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.sql.gz
+**/*.sql.zst
+**/*.dump
 
 # 业务存储与教学内容（运行时由命名卷挂载，本地数据不进入镜像）
 storage/

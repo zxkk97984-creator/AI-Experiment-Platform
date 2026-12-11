@@ -50,6 +50,8 @@
 
 具体依赖版本以 [Python 依赖文件](backend/requirements.txt)和 [npm 锁文件](frontend/package-lock.json)为准。
 
+前端通过 Google Fonts 加载 IBM Plex Sans 和 JetBrains Mono，两者采用 SIL Open Font License 1.1。[IBM Plex 许可](https://github.com/IBM/plex/blob/master/LICENSE.txt) · [JetBrains Mono 许可](https://github.com/JetBrains/JetBrainsMono/blob/master/OFL.txt)
+
 ```text
 浏览器 → Vite（开发）/ Nginx（生产）→ FastAPI
                                       ├─ MySQL：业务、任务与结果事实源
@@ -96,7 +98,7 @@ DAI_AI_ENABLED=false
 DAI_API_DOCS_ENABLED=true
 ```
 
-**注意**：当前开发模板的 `DAI_AI_ENABLED=true`，一键脚本会据此启动 AI Worker；首次使用应显式改为 `false`。API 的 `/docs`、`/redoc`、`/openapi.json` 默认关闭，上面的配置仅为本地调试开启它们。生产 AI 启用前必须完成[数据治理审批](docs/ai-data-governance.md)。
+开发模板默认关闭 AI。配置有效凭据并设置 `DAI_AI_ENABLED=true` 后，一键脚本才会启动 AI Worker。API 的 `/docs`、`/redoc`、`/openapi.json` 默认关闭，上面的配置仅为本地调试开启它们。生产 AI 启用前必须完成[数据治理审批](docs/ai-data-governance.md)。
 
 密钥、账号凭据加密和更多配置见[本地开发指南](docs/development.md#配置文件与密钥)。不要提交真实 `.env` 或 API Key。
 
@@ -190,3 +192,27 @@ start.sh       Linux / WSL2 开发栈统一入口
 - [架构](docs/架构设计总览.md) · [设计系统](docs/dai-design-system-v2.md) · [生产证据](docs/production-evidence-checklist.md)
 
 修改时保持当前角色权限和数据归属边界，先运行受影响的检查，再按需要运行完整门禁。新增或修改配置、Worker、迁移及界面约定时，同步专题文档；不要用历史测试数量或本地 Fixture 结果代替本次验证。
+
+## Copyright & Usage
+
+Copyright © 2026 [Copyright Holder]. All Rights Reserved.
+
+This repository is publicly available for viewing and evaluation on GitHub.
+
+Except as permitted by applicable law and GitHub's Terms of Service, no license or other permission is granted to use, reproduce, modify, distribute, sublicense, or commercially exploit any part of this repository without prior written permission from the copyright holder.
+
+For commercial licensing or other permissions, please contact the copyright holder.
+
+Third-party components remain subject to their respective licenses.
+
+## 版权与使用声明
+
+Copyright © 2026 [版权持有人]. 保留所有权利。
+
+本仓库公开用于项目展示、技术交流和学习参考。
+
+除适用法律及 GitHub 平台条款允许的范围外，未经版权持有人事先书面许可，任何个人或组织均不得擅自复制、修改、分发、再许可或将本项目代码及相关原创内容用于商业用途。
+
+如需商业授权或其他使用许可，请事先联系版权持有人。
+
+本项目中涉及的第三方组件、依赖和素材，仍遵循其各自适用的许可证及授权协议。

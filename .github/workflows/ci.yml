@@ -8,6 +8,9 @@ on:
     branches: [master, main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   backend-test-sqlite:
     name: 后端 pytest (SQLite)
@@ -18,9 +21,11 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 安装 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: 安装依赖
@@ -85,9 +90,11 @@ jobs:
       DAI_TEST_LAB_LOCK_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_lab_lock_verify
       DAI_TEST_SEARCH_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_search_verify
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 安装 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: 安装依赖
@@ -142,7 +149,7 @@ jobs:
             tests/automated/test_lab_mysql_concurrency.py \
             tests/automated/test_notebook_staged_mysql.py
           python ../scripts/check_runtime_junit.py mysql-concurrency-junit.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: mysql-concurrency-results
@@ -176,9 +183,11 @@ jobs:
       DAI_NATIVE_HTTP_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_SECRET_KEY: ci-native-http-key
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 安装 Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: 安装依赖
@@ -197,7 +206,9 @@ jobs:
       run:
         working-directory: backend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 安装 Ruff
         run: pip install ruff
       - name: 高信号规则阻断（TASK-026：仅 E9/F63/F7/F82/F811，禁止新增）
@@ -211,9 +222,11 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 安装 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
           cache: npm
@@ -264,9 +277,11 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 安装 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "20"
           cache: npm
@@ -335,7 +350,9 @@ jobs:
       DAI_FRONTEND_IMAGE: dai-frontend:ci-smoke
       COMPOSE_FILES: "-f docker-compose.prod.yml -f docker-compose.build.yml"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 验证 Compose 配置
         run: |
           docker compose -f docker-compose.prod.yml config -q
@@ -388,8 +405,10 @@ jobs:
       DAI_DOCKER_WORKER_IMAGE: dai-backend:ci-runtime
       DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install test dependencies
@@ -420,7 +439,7 @@ jobs:
             backend/tests/automated/test_kernel_async_docker_smoke.py \
             --junitxml=kernel-runtime-junit.xml
           python scripts/check_runtime_junit.py kernel-runtime-junit.xml
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: cpu-runtime-results
@@ -460,20 +479,22 @@ jobs:
       DAI_JUDGE_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
       DAI_KERNEL_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: 计算 GHCR 镜像前缀（仓库名必须小写）
         id: repo
         run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: 登录 GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: 生成 backend 标签
         id: meta-backend
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ steps.repo.outputs.prefix }}/dai-backend
           tags: |
@@ -483,7 +504,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       - name: 生成 frontend 标签
         id: meta-frontend
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ steps.repo.outputs.prefix }}/dai-frontend
           tags: |
@@ -493,7 +514,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       - name: 生成 judge 标签
         id: meta-judge
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ steps.repo.outputs.prefix }}/dai-judge
           tags: |
@@ -503,7 +524,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       - name: 生成 kernel 标签
         id: meta-kernel
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ steps.repo.outputs.prefix }}/dai-kernel
           tags: |
@@ -513,7 +534,7 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
       - name: 构建并推送 backend
         id: backend
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: backend
           push: true
@@ -523,7 +544,7 @@ jobs:
           labels: ${{ steps.meta-backend.outputs.labels }}
       - name: 构建并推送 frontend
         id: frontend
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: frontend
           push: true
@@ -534,7 +555,7 @@ jobs:
           labels: ${{ steps.meta-frontend.outputs.labels }}
       - name: 构建并推送 judge
         id: judge
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: backend/docker/judge
           push: true
@@ -544,7 +565,7 @@ jobs:
           labels: ${{ steps.meta-judge.outputs.labels }}
       - name: 构建并推送 kernel
         id: kernel
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: backend/docker/kernel
           push: true

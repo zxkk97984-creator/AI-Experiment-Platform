@@ -27,7 +27,7 @@ DAI_AI_ENABLED=false
 DAI_API_DOCS_ENABLED=true
 ```
 
-当前开发模板开启了 AI 开关，但未提供 API Key。首次运行应显式关闭；不要依赖缺 Key 作为关闭机制。一键脚本仅根据开关决定是否启动 AI Worker。`DAI_API_DOCS_ENABLED` 默认 `false`，不开启时 `/docs`、`/redoc` 和 `/openapi.json` 不提供服务。
+开发模板默认关闭 AI，API Key 留空。需要运行 AI Worker 时，先配置有效凭据，再显式开启 AI。`DAI_API_DOCS_ENABLED` 默认为 `false`，开启后可访问 `/docs`、`/redoc` 和 `/openapi.json`。
 
 JWT 密钥应替换为自己的随机值。账号批次、密码策略和凭据交付另需独立 Fernet 密钥，不能复用 JWT 密钥：
 

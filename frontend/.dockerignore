@@ -1,7 +1,13 @@
 # 本地环境与凭据（示例配置保留，实际 .env 严禁进入构建上下文）
-.env
-.env.*
-!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.private.pem
+**/id_rsa
+**/id_ed25519
 
 # 本地依赖与构建产物（容器内由 npm ci 与 npm run build 重新生成）
 node_modules/

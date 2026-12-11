@@ -7,10 +7,16 @@ import subprocess
 import sys
 
 TARGETS = ('backend', 'frontend', 'scripts', 'docs', '.github')
-EXTENSIONS = {'.py', '.yml', '.yaml', '.js', '.vue', '.md', '.sh', '.json', '.toml'}
+EXTENSIONS = {
+    '.py', '.yml', '.yaml', '.js', '.ts', '.vue', '.md', '.sh', '.json',
+    '.toml', '.ini', '.ipynb', '.ps1', '.cmd', '.bat', '.pem', '.key',
+    '.txt', '.html', '.css', '.xml', '.cfg',
+}
 PATTERN = re.compile(
-    rb'(?:sk-[A-Za-z0-9]{20,}|oc_sk_[A-Za-z0-9_-]{20,})'
-    rb'|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----'
+    rb'(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|oc_sk_[A-Za-z0-9_-]{20,})'
+    rb'|\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b'
+    rb'|\b(?:AIza[A-Za-z0-9_-]{35}|xox[baprs]-[A-Za-z0-9-]{16,})\b'
+    rb'|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----'
 )
 
 
@@ -18,14 +24,21 @@ def scan(root):
     root = root.resolve(strict=True)
     if any(not (root / target).is_dir() for target in TARGETS):
         raise ValueError('A required scan directory is missing')
-    result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z', '--', *TARGETS],
+    result = subprocess.run(['git', '-C', str(root), 'ls-files', '-z'],
                             check=True, capture_output=True)
     candidates = [Path(path.decode('utf-8')) for path in result.stdout.split(b'\0') if path]
-    candidates = [path for path in candidates if path.suffix in EXTENSIONS]
+    candidates = [
+        path for path in candidates
+        if path.suffix.lower() in EXTENSIONS or path.name == '.env' or path.name.startswith('.env.')
+    ]
     if not candidates:
         raise ValueError('No tracked source files found')
     found = []
     for relative in candidates:
+        env_file = relative.name == '.env' or relative.name.startswith('.env.')
+        if env_file and not relative.name.endswith('.example'):
+            found.append(relative.as_posix())
+            continue
         path = (root / relative).resolve(strict=True)
         if not path.is_relative_to(root):
             raise ValueError('A tracked source path escapes the repository')

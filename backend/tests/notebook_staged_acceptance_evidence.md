@@ -6,12 +6,12 @@
 
 ## 1. 环境与命令原文
 
-- 仓库：`/home/zxk/Projects/dai-experiment-platform`，分支 `master`，接手基线 `95aa3c5`。
+- 仓库：`/path/to/dai-experiment-platform`，分支 `master`，接手基线 `95aa3c5`。
 - 后端解释器：`backend/.venv/bin/python`（Python 3.12.13，pytest 9.1.1）。
 - 规格 §9.3 后端回归命令（后续阶段复用同一命令）：
 
 ```bash
-cd /home/zxk/Projects/dai-experiment-platform/backend
+cd /path/to/dai-experiment-platform/backend
 
 env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
   DAI_ENV_FILE= \
@@ -37,7 +37,7 @@ env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
 - 新增验收测试命令：
 
 ```bash
-cd /home/zxk/Projects/dai-experiment-platform/backend
+cd /path/to/dai-experiment-platform/backend
 
 env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
   DAI_ENV_FILE= \
@@ -81,7 +81,7 @@ DAI_TEST_LAB_LOCK_MYSQL_URL='mysql+pymysql://.../dai_lab_lock_verify' \
 | `iris.csv` | `753b2c2aedcef161282d5175430b5841e91a01539622e799c562aa4d8febad02` | 150 行 × 5 列，`species` 0/1/2 |
 | `README.md` / `manifest.json` | — | 来源目录、用途、不可修改约定、§8.2 五关映射 |
 
-来源目录：`/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/msg/file/2026-10/`；
+来源目录：`[private course materials handoff]`；
 复制方式 `cp -p` 后与源文件 `cmp` 一致，源文件未修改。
 
 ### 3.2 测试文件
@@ -262,7 +262,7 @@ tests/automated/test_notebook_staged_mysql.py --tb=line`（env 同 §1）。
 ### 7.2 规格 §9.3 基础回归（后端 10 文件）
 
 ```bash
-cd /home/zxk/Projects/dai-experiment-platform/backend
+cd /path/to/dai-experiment-platform/backend
 
 env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
   DAI_ENV_FILE= \

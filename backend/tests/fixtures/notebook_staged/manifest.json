@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "purpose": "docs/notebook-staged-learning-spec.md §8 验收输入夹具（只读副本）",
-  "source_directory": "/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/msg/file/2026-10/",
-  "spec_source_directory": "/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/temp/RWTemp/2026-10/53e3316cef4afd5b9757d33339fa753f",
+  "source_directory": "[private course materials handoff]",
+  "spec_source_directory": "[private acceptance handoff]",
   "copied_at": "2026-11-02",
   "baseline_commit": "95aa3c5",
   "read_only": true,

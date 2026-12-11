@@ -9,7 +9,7 @@
 
 ### 1.1 当前工程基线
 
-- 项目位于 `/home/zxk/Projects/dai-experiment-platform`。
+- 项目位于 `/path/to/dai-experiment-platform`。
 - 本轮查看时，分支为 `master`，HEAD 为 `95aa3c5`，工作树干净（接手前为 `daa0586` 加未提交修改，已由交接提交处理）。
 - 实施 agent 开始工作时重新检查 AGENTS.md（本仓库无该文件）、Git 状态、迁移 head（当前 `20261102_0001`）和相关代码。
 - 本轮完成了源码与附件检查。功能运行结果、实际训练耗时和部署机能力由实施阶段取证。
@@ -519,13 +519,13 @@ Notebook、数据、关卡、规则、参考解答、环境或运行配置变化
 交接材料给出的源目录（原机器绝对路径）：
 
 ```text
-/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/temp/RWTemp/2026-10/53e3316cef4afd5b9757d33339fa753f
+[private acceptance handoff]
 ```
 
 本机实际文件位于：
 
 ```text
-/home/zxk/文档/xwechat_files/wxid_dzbdwq7kn9ad22_c8c3/msg/file/2026-10/
+[private course materials handoff]
 ```
 
 包含：
@@ -619,7 +619,7 @@ P2 必须通过真实持久内核证据完成过关，后续批次以此扩展�
 后端（隔离测试配置）：
 
 ```bash
-cd /home/zxk/Projects/dai-experiment-platform/backend
+cd /path/to/dai-experiment-platform/backend
 
 env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
   DAI_ENV_FILE= \
@@ -644,7 +644,7 @@ env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
 前端：
 
 ```bash
-cd /home/zxk/Projects/dai-experiment-platform/frontend
+cd /path/to/dai-experiment-platform/frontend
 npm run check
 ```
 
