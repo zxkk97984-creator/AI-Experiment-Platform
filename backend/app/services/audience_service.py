@@ -185,13 +185,12 @@ def save_audience(
 
 
 def effective_student_ids(db: Session, *, task_type: str, task_id: int, course: Course,
-                          current: bool = False) -> set[int]:
-    # Write admission calls this while holding the policy lock. FOR UPDATE is
-    # required on every membership read: the lock alone does not reset an
-    # InnoDB snapshot established earlier by authentication or task lookup.
+                          current: bool = False, shared: bool = False) -> set[int]:
+    # A locking read observes current state even after an earlier snapshot.
+    # Student admission only reads audience state and must not promote locks.
     def rows(query):
         if current:
-            query = query.with_for_update().execution_options(populate_existing=True)
+            query = query.with_for_update(read=shared).execution_options(populate_existing=True)
         return db.scalars(query).all()
 
     task = _task_model(db, task_type, task_id, current=current)
@@ -200,7 +199,7 @@ def effective_student_ids(db: Session, *, task_type: str, task_id: int, course: 
     if task.offering_id is None:
         return set()
     offering = (db.scalar(select(CourseOffering).where(CourseOffering.id == task.offering_id)
-                          .with_for_update().execution_options(populate_existing=True))
+                          .with_for_update(read=shared).execution_options(populate_existing=True))
                 if current else db.get(CourseOffering, task.offering_id))
     if not offering or offering.status != "active":
         return set()
@@ -340,7 +339,7 @@ def student_in_assignment_audience(db: Session, assignment: Assignment, student_
                                    *, current: bool = False) -> bool:
     return student_id in effective_student_ids(
         db, task_type="assignment", task_id=assignment.id,
-        course=assignment.course if assignment.course else None, current=current,
+        course=assignment.course if assignment.course else None, current=current, shared=True,
     ) if assignment.course else False
 
 
@@ -353,7 +352,7 @@ def require_student_assignment_access(db: Session, assignment: Assignment, stude
     """
     if student.role != 'student':
         raise api_error(403, 'FORBIDDEN', '仅学生可以访问作业作答入口')
-    course = (db.scalar(select(Course).where(Course.id == assignment.course_id).with_for_update()
+    course = (db.scalar(select(Course).where(Course.id == assignment.course_id).with_for_update(read=True)
                         .execution_options(populate_existing=True)) if current else db.get(Course, assignment.course_id))
     if not course or course.status != 'published':
         raise api_error(403, 'COURSE_NOT_AVAILABLE', '课程未发布')

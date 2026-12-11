@@ -67,6 +67,12 @@ def enqueue_cell_check(db, record, cell_id, user, payload):
     rules = [r for r in assessment.config.get('cell_checks', []) if r['cell_id'] == cell_id]
     if not rules:
         raise api_error(404, 'LAB_CELL_CHECK_NOT_FOUND', '此单元格没有评分检查')
+    # Serialize requests on the existing record before locking a potentially
+    # missing request key. InnoDB gap locks can otherwise deadlock with insert.
+    record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id)
+                       .with_for_update().execution_options(populate_existing=True))
+    if not record:
+        raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
     request_key = 'cell:' + str(payload.client_request_id)
     existing = db.scalar(select(LabRun).where(LabRun.owner_id == user.id, LabRun.request_key == request_key).with_for_update())
     if existing:
@@ -75,12 +81,10 @@ def enqueue_cell_check(db, record, cell_id, user, payload):
                 or bool(existing.snapshot.get('check_all')) != payload.all_cells):
             raise api_error(409, 'LAB_REQUEST_CONFLICT', '请求标识已用于其他检查')
         return existing
-    record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id)
-        .with_for_update().execution_options(populate_existing=True))
     ensure_revision(record, payload.expected_record_revision)
     if db.scalar(select(LabRun.id).where(LabRun.active_student_id == user.id).with_for_update()):
         existing = db.scalar(select(LabRun).where(LabRun.owner_id == user.id,
-                                                  LabRun.request_key == request_key))
+                                                  LabRun.request_key == request_key).with_for_update())
         if existing:
             if (existing.record_id != record.id or existing.snapshot.get('cell_id') != cell_id
                     or existing.snapshot.get('record_revision') != payload.expected_record_revision
@@ -119,20 +123,25 @@ def enqueue_training(db, record, user, payload, settings):
     assessment = assessments.record_assessment(db, record.id)
     if not assessment:
         raise api_error(409, 'LAB_NOT_ENABLED', '此实验尚未启用训练功能')
+    # Serialize requests on the existing record before locking a potentially
+    # missing request key. InnoDB gap locks can otherwise deadlock with insert.
+    record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id)
+                       .with_for_update().execution_options(populate_existing=True))
+    if not record:
+        raise api_error(404, 'RECORD_NOT_FOUND', '实验记录不存在')
     request_key = 'train:' + str(payload.client_request_id)
     existing = db.scalar(select(LabRun).where(LabRun.owner_id == user.id, LabRun.request_key == request_key).with_for_update())
     if existing:
         if existing.record_id != record.id:
             raise api_error(409, 'LAB_REQUEST_CONFLICT', '请求标识已用于其他实验')
         return existing
-    record = db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record.id).with_for_update().execution_options(populate_existing=True))
     ensure_revision(record, payload.expected_record_revision)
     if db.scalar(select(LabRun.id).where(LabRun.active_student_id == user.id).with_for_update()):
         # A retry can pass the first lookup just before the winning request
         # commits, then see its active run here. Re-check the request key so
         # the retry stays idempotent instead of reporting an active task.
         existing = db.scalar(select(LabRun).where(LabRun.owner_id == user.id,
-                                                  LabRun.request_key == request_key))
+                                                  LabRun.request_key == request_key).with_for_update())
         if existing:
             if existing.record_id != record.id:
                 raise api_error(409, 'LAB_REQUEST_CONFLICT', '请求标识已用于其他实验')

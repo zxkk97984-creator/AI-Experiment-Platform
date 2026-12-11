@@ -160,7 +160,7 @@ def require_offering(db, ident, user, write=False):
         allowed = offering.teacher_id == user.id and offering.status in ('active', 'archived')
     elif user.role == 'student':
         query = select(OfferingEnrollment).where(OfferingEnrollment.offering_id == ident, OfferingEnrollment.student_id == user.id)
-        membership = db.scalar(query.with_for_update().execution_options(populate_existing=True) if write else query)
+        membership = db.scalar(query.with_for_update(read=True).execution_options(populate_existing=True) if write else query)
         allowed = bool(membership and offering.status in ('active', 'archived') and (not write or (membership.status == 'active' and course and course.status == 'published')))
     if not allowed:
         raise api_error(403, 'FORBIDDEN', '无权访问该班级的教学数据')
