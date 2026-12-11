@@ -3,7 +3,7 @@ from datetime import date
 
 import pytest
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.models import (AcademicTerm, AdministrativeClassMembership, AuditEvent, Course,
                         CourseEnrollment, CourseOffering, OfferingEnrollment, TeachingClass)
@@ -172,8 +172,14 @@ def test_db_enforces_single_active_identity_and_consistent_key(db_session_factor
         db.rollback()
         db.add(AdministrativeClassMembership(administrative_class_id=target['id'], student_id=student.id,
                                             active_student_id=None, joined_at=utc_now()))
-        with pytest.raises(IntegrityError):
-            db.commit()
+        if db.get_bind().dialect.name == "mysql":
+            with pytest.raises(OperationalError) as err:
+                db.commit()
+            assert err.value.orig.args[0] == 3819
+            assert "ck_administrative_member_active_key" in str(err.value.orig)
+        else:
+            with pytest.raises(IntegrityError):
+                db.commit()
         db.rollback()
 
 

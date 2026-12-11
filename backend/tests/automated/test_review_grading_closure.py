@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
-from app.models import AcademicTerm, Assignment, CodeGrade, CourseOffering, ExamAnswer, ExamGrade, ExamSubmission, GradeOverride, ManualScoreAudit, Submission, TeachingClass, User
+from app.models import AcademicTerm, Assignment, CodeGrade, Course, CourseOffering, ExamAnswer, ExamGrade, ExamSubmission, GradeOverride, ManualScoreAudit, Submission, TeachingClass, User
 from app.services.gradebook_service import source_score
 from app.services.submission_status import assignment_display
 from tests.automated.conftest import auth_header, create_user, login, make_code_grade, make_rubric

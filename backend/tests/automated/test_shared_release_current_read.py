@@ -93,7 +93,10 @@ def test_mysql_release_waits_then_rejects_old_repeatable_read_snapshot(mysql_sco
     engine = factory.kw['bind']
 
     def cursor_started(_connection, _cursor, statement, _parameters, _context, _executemany):
-        if reader_thread and get_ident() == reader_thread[0] and statement.lower().startswith('update account_security_policies'):
+        sql = ' '.join(statement.lower().split())
+        if (reader_thread and get_ident() == reader_thread[0]
+                and sql.startswith('select ') and ' from users ' in sql
+                and ' for update' in sql):
             waiting.set()
 
     event.listen(engine, 'before_cursor_execute', cursor_started)
@@ -112,7 +115,8 @@ def test_mysql_release_waits_then_rejects_old_repeatable_read_snapshot(mysql_sco
         assert cached.wait(timeout=10)
         with factory() as db:
             connections.append(db.scalar(text('SELECT CONNECTION_ID()')))
-            lock_policy(db)
+            # Teaching writes serialize on the actor row, not on the global policy.
+            db.scalar(select(User).where(User.id == case.other_teacher.id).with_for_update())
             held.set()
             assert waiting.wait(timeout=10)
             withdraw(db, case, change)
