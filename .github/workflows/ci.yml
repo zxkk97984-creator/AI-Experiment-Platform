@@ -15,8 +15,8 @@ jobs:
   backend-test-sqlite:
     name: 后端 pytest (SQLite)
     runs-on: ubuntu-latest
-    # 全套约 15+ 分钟（2026-08 实测 15 分钟跑到 80% 被取消），留足余量
-    timeout-minutes: 30
+    # 实际 CI 全量回归 30 分钟仅完成 73%，为慢用例保留余量。
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: backend
@@ -40,7 +40,7 @@ jobs:
           pip install pip-audit
           python ../scripts/check_sca.py
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py
+        run: python -m pytest -q --durations=20 --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py
 
   backend-test-mysql:
     name: 后端 pytest (MySQL)

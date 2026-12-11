@@ -315,6 +315,10 @@ def _run_docker_pytest(workdir: Path, settings: Settings, timeout_seconds: int,
     - 安全参数全部保留：--network none / --cap-drop ALL / no-new-privileges /
       --read-only / tmpfs / pids / cpu / 内存限制 / 非 root UID 1000——只改镜像，不放松安全。
     """
+    if os.name == "posix":
+        # The disposable input directory may come from TemporaryDirectory (0700).
+        # Let the container UID read/traverse it; the bind mount stays read-only.
+        workdir.chmod(workdir.stat().st_mode | 0o055)
     argv = ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     if extra_args:
         argv.extend(extra_args)
