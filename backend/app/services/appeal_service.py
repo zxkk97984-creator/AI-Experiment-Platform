@@ -398,8 +398,9 @@ def handle_appeal(
         appeal.resolved_at = datetime.now(timezone.utc)
         db.add(AuditEvent(
             actor_id=actor.id, action=f"appeal.{appeal.status}", target_type="grade_appeal",
-            target_id=str(appeal.id), reason=comment,
-            changes={"score_before": appeal.score_before, "score_after": appeal.score_after},
+            target_id=str(appeal.id), reason=comment[:500],
+            changes={"score_before": appeal.score_before, "score_after": appeal.score_after,
+                     "handler_comment": comment},
         ))
         sync_appeal_notification(db, appeal.student_id)
         db.commit()

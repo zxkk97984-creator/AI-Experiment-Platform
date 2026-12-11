@@ -189,7 +189,8 @@ def require_no_started_exams(db, *, term_id=None, class_id=None, offering_id=Non
         return
     exam_ids = {exam_id for _, exam_id in pending}
     contexts = db.execute(select(Exam.id, CourseOffering.academic_term_id,
-                                 CourseOffering.teaching_class_id, CourseOffering.id)
+                                 CourseOffering.teaching_class_id,
+                                 CourseOffering.id.label('exam_offering_id'))
                           .select_from(Exam)
                           .join(CourseOffering, CourseOffering.id == Exam.offering_id)
                           .where(Exam.id.in_(exam_ids))).all()
@@ -198,7 +199,7 @@ def require_no_started_exams(db, *, term_id=None, class_id=None, offering_id=Non
     elif class_id is not None:
         blocked = any(row.teaching_class_id == class_id for row in contexts)
     else:
-        blocked = any(row.id == offering_id for row in contexts)
+        blocked = any(row.exam_offering_id == offering_id for row in contexts)
     if blocked:
         raise api_error(409, 'EXAMS_IN_PROGRESS', '仍有考试未收卷，请先完成收卷后再关闭或归档')
 
