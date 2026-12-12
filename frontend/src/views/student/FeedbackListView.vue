@@ -9,6 +9,7 @@ import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
+import { accountAPI } from '../../api/accountManagement.js'
 import { dashboardAPI } from '../../api/dashboard.js'
 import { feedbackStatus, filterFeedback } from '../../utils/studentUi.js'
 
@@ -24,10 +25,26 @@ const page = ref(1)
 const pageSize = ref(10)
 
 const timeFmt = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-const statusLabel = { pending: '等待评分', needs_revision: '需修改', passed: '已通过' }
-const statusIcon = { pending: 'clock', needs_revision: 'close', passed: 'check' }
-const statusTone = { pending: 'warning', needs_revision: 'danger', passed: 'success' }
+const statusLabel = { unclassified: '暂无法判定', pending: '等待评分', needs_revision: '需修改', passed: '已通过' }
+const statusIcon = { unclassified: 'check', pending: 'clock', needs_revision: 'close', passed: 'check' }
+const statusTone = { unclassified: 'neutral', pending: 'warning', needs_revision: 'danger', passed: 'success' }
 const kindLabel = { assignment: '作业', exam: '考试', experiment: '实验' }
+
+const history = ref(null)
+const loadingHistory = ref(false)
+const historyError = ref(false)
+async function loadHistory(number) {
+  loadingHistory.value = true
+  historyError.value = false
+  try {
+    const { data } = await accountAPI.history({ page: number, page_size: 10 })
+    history.value = { ...data, page: number }
+  } catch {
+    historyError.value = true
+  } finally {
+    loadingHistory.value = false
+  }
+}
 
 async function loadFeedback() {
   loading.value = true
@@ -52,7 +69,7 @@ const courseOptions = computed(() => {
 })
 
 const statusCounts = computed(() => {
-  const counts = { all: items.value.length, pending: 0, needs_revision: 0, passed: 0 }
+  const counts = { all: items.value.length, unclassified: 0, pending: 0, needs_revision: 0, passed: 0 }
   for (const item of items.value) {
     counts[feedbackStatus(item)]++
   }
@@ -188,7 +205,7 @@ onMounted(loadFeedback)
               <div class="feedback-head">
                 <span class="feedback-title">{{ item.title }}</span>
                 <span class="feedback-score" :class="'status-' + statusTone[feedbackStatus(item)]">
-                  {{ item.score ?? '—' }}
+                  {{ item.score ?? '—' }}{{ item.max_score ? ` / ${item.max_score}` : '' }}
                 </span>
               </div>
               <span class="feedback-course">{{ item.course_title || '—' }} · {{ kindLabel[item.kind] || item.kind }}</span>
@@ -197,7 +214,7 @@ onMounted(loadFeedback)
             </div>
             <div class="feedback-right">
               <span class="feedback-pill" :class="'status-' + statusTone[feedbackStatus(item)]">
-                {{ statusLabel[feedbackStatus(item)] }}
+                {{ item.kind === 'exam' && feedbackStatus(item) === 'needs_revision' ? '未及格' : item.feedback && item.score == null ? '已反馈，待评分' : statusLabel[feedbackStatus(item)] }}
               </span>
               <button type="button" class="detail-link" @click="go(item.route)">
                 查看详情
@@ -227,6 +244,25 @@ onMounted(loadFeedback)
           </div>
         </footer>
       </DashboardAsyncState>
+      <section aria-label="往期提交">
+        <button class="btn btn-secondary" :disabled="loadingHistory" @click="history ? history = null : loadHistory(1)">
+          {{ history ? '收起往期提交' : '查看往期提交与反馈' }}
+        </button>
+        <p v-if="historyError" role="alert">历史记录加载失败，请重试</p>
+        <template v-if="history">
+          <p v-if="!history.total">暂无提交记录</p>
+          <p v-for="row in history.items" :key="row.kind + row.submission_id">
+            <button class="btn btn-secondary" @click="go('/student/history/' + row.kind + '/' + row.submission_id)">
+              {{ formatTime(row.submitted_at) }} · {{ row.course_title }} · {{ kindLabel[row.kind] }} · {{ row.entry_title }}
+            </button>
+          </p>
+          <div class="page-nav">
+            <button :disabled="loadingHistory || history.page <= 1" @click="loadHistory(history.page - 1)">上一页</button>
+            <span>第 {{ history.page }} 页，共 {{ history.total }} 条</span>
+            <button :disabled="loadingHistory || history.page * 10 >= history.total" @click="loadHistory(history.page + 1)">下一页</button>
+          </div>
+        </template>
+      </section>
     </div>
   </AppLayout>
 </template>

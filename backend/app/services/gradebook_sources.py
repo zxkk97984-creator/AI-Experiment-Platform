@@ -4,7 +4,7 @@ from collections import defaultdict
 from sqlalchemy import or_, select
 from sqlalchemy.orm import load_only
 
-from app.models import (CodeGrade, ExamQuestion, ExamSubmission, ExperimentRecord,
+from app.models import (CodeGrade, Exam, ExamQuestion, ExamSubmission, ExperimentRecord,
                         ExperimentSubmission, JudgeQuestion, LabGradeRevision, LabRecord,
                         LabRun, LabSubmission, Submission)
 
@@ -39,12 +39,21 @@ def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=Fals
                   'id submission_id mode status needs_teacher_review rubric_id updated_at') if submissions else []
     group('code_grades', grades, lambda row: row.submission_id)
 
+    from app.services.audience_service import effective_student_ids
+    makeup = read(Exam, (Exam.offering_id == offering_id) & Exam.makeup_for_id.in_(kinds['exam'])
+                  & (Exam.status == 'published'),
+                  'id offering_id course_id makeup_for_id makeup_rule audience_mode end_at show_score_after_grading') if kinds['exam'] else []
+    cache['makeup'] = {e.makeup_for_id: e for e in makeup}
+    kinds['exam'].update(e.id for e in makeup)
+    cache['audience'] = {(kind, ident): effective_student_ids(
+        db, task_type=kind, task_id=ident, course=None, current=lock)
+        for kind in ('assignment', 'exam') for ident in kinds[kind]}
     exam_questions = read(ExamQuestion, ExamQuestion.exam_id.in_(kinds['exam']),
                           'id exam_id points') if kinds['exam'] and student_ids else []
     group('exam_questions', exam_questions, lambda row: row.exam_id)
     exams = read(ExamSubmission, ExamSubmission.exam_id.in_(kinds['exam'])
                  & ExamSubmission.student_id.in_(student_ids),
-                 'id exam_id student_id status score updated_at graded_at') if kinds['exam'] and student_ids else []
+                 'id exam_id student_id status score updated_at graded_at grading_version_map') if kinds['exam'] and student_ids else []
     group('exams', exams, lambda row: (row.exam_id, row.student_id))
 
     experiments = [targets[col.id] for col in columns

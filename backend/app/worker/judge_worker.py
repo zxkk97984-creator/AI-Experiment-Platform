@@ -8,6 +8,7 @@ import subprocess
 import threading
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -1614,8 +1615,8 @@ def process_ai_grade(db: Session, redis_client, settings: Settings, code_grade_i
         return None
 
     try:
-        client = DeepSeekClient(settings, metrics_sink=metrics_sink or ai_metrics_sink())
-        cg = grade_code_submission(db, client, code_grade_id)
+        with closing(DeepSeekClient(settings, metrics_sink=metrics_sink or ai_metrics_sink())) as client:
+            cg = grade_code_submission(db, client, code_grade_id)
         # 终态（completed / review_required）已由 grade_code_submission 在**同一事务**
         # 内写入并释放认领；这里只按已提交终态推进考试汇总。
         # 原先的第二次 complete_ai_grade 必然被栅栏拒绝，使 CodeGrade 永久停在 running。

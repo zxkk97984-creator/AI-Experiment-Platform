@@ -116,7 +116,7 @@ const focusSteps = computed(() => {
     .map((item) => ({
       id: `feedback-${item.id}`,
       title: item.title,
-      description: item.feedback || (item.score != null ? `最近评分 ${item.score} 分` : '已获得学习反馈'),
+      description: item.feedback || (item.score != null ? `最近评分 ${item.score}${item.max_score ? ` / ${item.max_score}` : ''} 分` : '已获得学习反馈'),
       isCompleted: true,
       isCurrent: false,
     }))
@@ -136,9 +136,9 @@ const filteredTasks = computed(() => {
   return items.filter((item) => item.kind === activeTaskFilter.value)
 })
 
-const scheduleItems = computed(() => (dashboard.value?.priority_items || [])
+const scheduleItems = computed(() => (dashboard.value?.schedule_items || dashboard.value?.priority_items || [])
   .filter((item) => ['assignment', 'exam'].includes(item.kind) && validDate(item.time_at))
-  .sort((a, b) => new Date(a.time_at).getTime() - new Date(b.time_at).getTime())
+  .sort((a, b) => Number(!!b.in_progress) - Number(!!a.in_progress) || new Date(a.time_at).getTime() - new Date(b.time_at).getTime())
   .slice(0, 2))
 
 const scheduleNote = computed(() => {
@@ -199,7 +199,7 @@ function taskMeta(item) {
   const parts = []
   if (item.course_title) parts.push(item.course_title)
   if (validDate(item.time_at)) {
-    const prefix = item.kind === 'assignment' ? '截止 ' : item.kind === 'experiment' ? '更新于 ' : ''
+    const prefix = item.in_progress ? '交卷截止 ' : item.kind === 'exam' ? '' : '截止 '
     parts.push(`${prefix}${formatDateTime(item.time_at)}`)
   }
   return parts.join(' · ')
@@ -462,7 +462,7 @@ onMounted(loadDashboard)
                         <strong class="task-title">{{ item.title }}</strong>
                         <span class="task-meta">{{ taskMeta(item) }}</span>
                       </span>
-                      <span class="status-pill">{{ kindLabel[item.kind] || item.kind }}</span>
+                      <span class="status-pill">{{ item.in_progress ? '继续考试' : kindLabel[item.kind] || item.kind }}</span>
                     </button>
                     <p v-if="filteredTasks.length === 0" class="filter-empty">当前筛选下没有任务。</p>
                   </div>

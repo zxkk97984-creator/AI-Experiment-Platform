@@ -135,7 +135,7 @@ def lock_book(db, offering_id, actor, expected_revision, *, write=True, create=F
 def categories(db, book, *, lock=False):
     rows = query_rows(db, select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id)
                       .order_by(GradebookCategory.position, GradebookCategory.id), lock)
-    columns = query_rows(db, select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id)
+    columns = query_rows(db, select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id, GradebookColumn.inactive.is_(False))
                          .order_by(GradebookColumn.position, GradebookColumn.id), lock)
     return rows, columns
 
@@ -156,6 +156,8 @@ def source_target(db, kind, ident, offering_id, *, lock=False):
     source = db.scalar(query)
     if not source or source.offering_id != offering_id:
         raise api_error(422, 'GRADE_SOURCE_SCOPE', '成绩来源必须属于当前授课实例')
+    if kind == 'exam' and source.makeup_for_id:
+        raise api_error(422, 'GRADE_SOURCE_SCOPE', '补考只能合并至正考')
     if source.status != 'published':
         raise api_error(422, 'GRADE_SOURCE_UNPUBLISHED', '只能绑定已发布的班级教学活动')
     return source
@@ -171,6 +173,17 @@ def save_config(db, offering_id, actor, payload):
     column_map = {row.key: row for row in old_columns}
     keep_category_keys = {cfg.key for cfg in payload.categories}
     keep_column_keys = {col.key for cfg in payload.categories for col in cfg.columns}
+    for hidden in db.scalars(select(GradebookColumn).where(
+            GradebookColumn.gradebook_id == book.id, GradebookColumn.inactive.is_(True))):
+        if hidden.key in keep_column_keys or any((c.source_kind, c.source_id) == (hidden.source_kind, hidden.source_id)
+                                                for group in payload.categories for c in group.columns):
+            raise api_error(409, 'COLUMN_DISABLED', '该分项已停用，请从任务发布页重新启用')
+        if db.get(GradebookCategory, hidden.category_id).key not in keep_category_keys:
+            raise api_error(409, 'COLUMN_DISABLED', '此栏目含停用分项，请先恢复并移动该分项')
+    retained = {c.source_id for group in payload.categories for c in group.columns if c.source_kind == 'exam'}
+    removed = {c.source_id for c in old_columns if c.source_kind == 'exam'} - retained
+    if removed and db.scalar(select(Exam.id).where(Exam.makeup_for_id.in_(removed))):
+        raise api_error(409, 'MAKEUP_BOUND', '不能移除已关联补考的正考')
     removed_columns = [c for c in old_columns if c.key not in keep_column_keys]
     if removed_columns:
         # 先删被移除的分项：否则把它的来源改绑给别的分项时会撞 uq_gradebook_column_source。
@@ -237,6 +250,68 @@ def bound_column(db, offering_id, source_kind, source_id):
         GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
 
 
+def validate_makeup(db, exam, parent_id):
+    if not exam.offering_id or parent_id == exam.id or bound_column(db, exam.offering_id, 'exam', exam.id):
+        raise api_error(422, 'MAKEUP_INVALID', '请使用独立的班级试卷作为补考')
+    parent = source_target(db, 'exam', parent_id, exam.offering_id, lock=True)
+    column = bound_column(db, exam.offering_id, 'exam', parent_id)
+    if not column or column.inactive or parent.makeup_for_id:
+        raise api_error(422, 'MAKEUP_INVALID', '请选择同班已计入总评的正考')
+    if db.scalar(select(Exam.id).where(Exam.makeup_for_id == parent_id, Exam.id != exam.id).with_for_update()):
+        raise api_error(409, 'MAKEUP_EXISTS', '该正考已关联补考')
+
+
+def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
+    book = book_for(db, offering_id, lock=True)
+    column = bound_column(db, offering_id, kind, ident)
+    enabled = binding is None or binding.enabled
+    key = (binding and binding.category_key) or default_key
+    if not column:
+        if not enabled:
+            return
+        if not key:
+            raise api_error(422, 'GRADEBOOK_CATEGORY_REQUIRED', '请选择计入总评的分类')
+        return bind_task_column(db, offering_id, actor_id, source_kind=kind,
+                                source_id=ident, title=title, category_key=key)
+    if binding is None:
+        return
+    old = db.get(GradebookCategory, column.category_id)
+    dest = old
+    if enabled and binding.category_key:
+        dest = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
+                                                        GradebookCategory.key == key))
+        if dest is None:
+            raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '分类不存在，请刷新')
+    if column.inactive == (not enabled) and dest.id == old.id:
+        return
+    if not enabled and kind == 'exam' and db.scalar(select(Exam.id).where(Exam.makeup_for_id == ident)):
+        raise api_error(409, 'MAKEUP_BOUND', '正考已关联补考，不能取消计入')
+    draft = calculate(db, book, lock=True)
+    entries = query_rows(db, select(GradebookEntry).where(GradebookEntry.column_id == column.id), True)
+    before = '不计入' if column.inactive else old.title
+    after = dest.title if enabled else '不计入'
+    scores = [(row['student_id'], key, cell['state'], cell['score'])
+              for row in draft['rows'] for key, cell in row['cells'].items()]
+    token = hashlib.sha256(repr((scores, book.revision, column.id, enabled, dest.id,
+                                 [(e.id, str(e.updated_at), str(e.score)) for e in entries])).encode()).hexdigest()
+    if (entries or book.published_snapshot_id or any(
+            cell.get('score') is not None for row in draft['rows'] for cell in row['cells'].values())
+            or column.inactive) and binding.confirmation != token:
+        message = (f'将「{title}」从「{before}」改为「{after}」，涉及 {len(draft["rows"])} 人、'
+                   f'{len(entries)} 条人工记录。等权栏目会重新分配比例，自定义栏目需核对权重。'
+                   '保留原始成绩与已发布版本，确认修改草稿？')
+        raise api_error(409, 'GRADEBOOK_BINDING_CONFIRM', message, fields={'confirmation': [token]})
+    column.inactive = not enabled
+    column.category_id = dest.id
+    if enabled:
+        column.weight = None
+        column.allocation_status = 'pending' if dest.weight_mode == 'custom' else 'allocated'
+    book.revision += 1
+    audit(db, actor_id, 'gradebook.rebind', 'gradebook', book.id,
+          changes={'column': column.key, 'from': before, 'to': after, 'revision': book.revision})
+    db.flush()
+
+
 def bind_task_column(db, offering_id, actor_id, *, source_kind, source_id, title, category_key):
     """把已发布任务登记为班级成绩册的自动分项；同一任务重复发布不会产生第二列。"""
     book = book_for(db, offering_id, lock=True)
@@ -300,10 +375,18 @@ def require_student(db, offering_id, student_id, *, lock=False):
 def update_entries(db, offering_id, actor, payload):
     book = lock_book(db, offering_id, actor, payload.expected_revision)
     columns = {c.key: c for c in categories(db, book, lock=True)[1]}
+    from app.services.audience_service import effective_student_ids
+    audiences = {}
     for change in payload.entries:
         require_student(db, offering_id, change.student_id, lock=True)
         column = columns.get(change.column_key)
         if not column: raise api_error(422, 'GRADEBOOK_COLUMN_NOT_FOUND', '成绩栏目不存在')
+        if column.source_kind in ('exam', 'assignment') and change.state != 'auto':
+            if column.id not in audiences:
+                audiences[column.id] = effective_student_ids(db, task_type=column.source_kind,
+                    task_id=column.source_id, course=None, current=True)
+            if change.student_id not in audiences[column.id]:
+                raise api_error(422, 'GRADE_NOT_ASSIGNED', '未安排此任务，不能录入成绩或确认缺交')
         if change.state == 'auto' and column.source_kind == 'manual':
             raise api_error(422, 'GRADEBOOK_SOURCE_REQUIRED', '人工栏目不能自动取分')
         if change.state == 'scored' and column.source_kind != 'manual' and not (change.reason and change.reason.strip()):
@@ -409,18 +492,56 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
         return source_result(earned / full * HUNDRED, {'kind': 'assignment', 'id': target.id, 'selection': column.selection,
                              'task_updated_at': str(target.updated_at), 'questions': evidence})
     if column.source_kind == 'exam':
-        if not (target.show_score_after_grading or target.review_released_at): return pending('考试成绩尚未公开')
-        rows = fetch('exams', (target.id, student_id), select(ExamSubmission).where(ExamSubmission.exam_id == target.id,
-                                                         ExamSubmission.student_id == student_id).order_by(ExamSubmission.id))
-        if not rows:
-            return source_result(0, {'kind': 'exam', 'id': target.id, 'confirmed_missing': True}) if missing_confirmed else pending('考试未参加，需要教师确认缺交', 'missing_pending')
-        submission = rows[0]
-        if submission.status != 'graded' or submission.score is None: return pending('考试尚未评分完成')
-        full = sum((decimal(q.points) for q in fetch('exam_questions', target.id, select(ExamQuestion).where(ExamQuestion.exam_id == target.id).order_by(ExamQuestion.id))), Decimal(0))
-        if full <= 0: return pending('考试满分必须大于0')
-        return source_result(decimal(submission.score) / full * HUNDRED, {'kind': 'exam', 'id': target.id,
-                             'submission_id': submission.id, 'score': str(submission.score), 'max_score': str(full),
-                             'updated_at': str(submission.updated_at), 'graded_at': str(submission.graded_at)})
+        from app.services.exam_service import _frozen_exam_max_score
+
+        def result_for(exam, submission):
+            if not exam.show_score_after_grading:
+                return pending('考试成绩尚未公开')
+            if submission is None:
+                if exam.end_at and as_utc(exam.end_at) > utc_now():
+                    return pending('考试尚未结束')
+                return (source_result(0, {'kind': 'exam', 'id': exam.id, 'confirmed_missing': True})
+                        if missing_confirmed else pending('考试未参加，需要教师确认缺交', 'missing_pending'))
+            if submission.status != 'graded' or submission.score is None:
+                return pending('考试尚未评分完成')
+            full = _frozen_exam_max_score(submission)
+            if not submission.grading_version_map:
+                full = sum((decimal(q.points) for q in fetch('exam_questions', exam.id,
+                           select(ExamQuestion).where(ExamQuestion.exam_id == exam.id))), Decimal(0))
+            if not full or full <= 0:
+                return pending('考试满分必须大于0')
+            return source_result(decimal(submission.score) / decimal(full) * HUNDRED, {
+                'kind': 'exam', 'id': exam.id, 'submission_id': submission.id,
+                'score': str(submission.score), 'max_score': str(full),
+                'updated_at': str(submission.updated_at), 'graded_at': str(submission.graded_at)})
+
+        rows = fetch('exams', (target.id, student_id), select(ExamSubmission).where(
+            ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id))
+        original = result_for(target, rows[0] if rows else None)
+        makeup = source_rows['makeup'].get(target.id) if source_rows else None
+        if not makeup or student_id not in source_rows['audience']['exam', makeup.id]:
+            return original
+        attempts = source_rows['exams'].get((makeup.id, student_id))
+        if not attempts:
+            if not makeup.end_at or as_utc(makeup.end_at) > utc_now():
+                return pending('等待补考')
+            if original['source']:
+                original['source']['makeup'] = {'id': makeup.id, 'status': 'absent'}
+                original['message'] = '补考缺考，保留正考成绩'
+            return original
+        retake = result_for(makeup, attempts[0])
+        if retake['score'] is None:
+            return retake
+        if original['score'] is None:
+            return original
+        first, second = decimal(original['score']), decimal(retake['score'])
+        score = second if makeup.makeup_rule == 'replace' else max(first, second)
+        if makeup.makeup_rule == 'capped' and second >= 60:
+            score = Decimal(60)
+        evidence = original['source']
+        evidence.update(makeup=retake['source'], rule=makeup.makeup_rule,
+                        original_percent=original['score'], makeup_percent=retake['score'])
+        return source_result(score, evidence)
     query = select(ExperimentRecord).where(ExperimentRecord.offering_id == offering_id, ExperimentRecord.student_id == student_id)
     query = query.where(ExperimentRecord.lesson_id == target.entry_id) if target.entry_kind == 'lesson' else query.where(ExperimentRecord.module_id == target.entry_id)
     records = fetch('records', (target.entry_kind, target.entry_id, student_id), query.order_by(ExperimentRecord.id))
@@ -518,6 +639,10 @@ def source_change_times(db, column, target, student_id, source_rows, *, lock=Fal
         for submission in fetch('exams', (target.id, student_id), select(ExamSubmission).where(
                 ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id)):
             times.extend((submission.updated_at, submission.graded_at))
+        makeup = source_rows['makeup'].get(target.id) if source_rows else None
+        if makeup and student_id in source_rows['audience']['exam', makeup.id]:
+            for attempt in source_rows['exams'].get((makeup.id, student_id), []):
+                times.extend((attempt.updated_at, attempt.graded_at))
     else:
         key = (target.entry_kind, target.entry_id, student_id)
         records = select(ExperimentRecord).where(ExperimentRecord.student_id == student_id,
@@ -591,6 +716,10 @@ def calculate(db, book, *, lock=False):
             blockers.append({'column': col.key, 'code': 'UNALLOCATED_WEIGHTS',
                              'message': f'自动关联分项「{col.title}」尚未分配栏目内比例，确认分配后才能发布正式总评'})
     source_rows = preload_sources(db, columns, targets, book.offering_id, [s.id for s in students], lock=lock)
+    for group in groups:
+        active = [c for c in columns if c.category_id == group.id]
+        if group.weight and group.weight_mode == 'custom' and sum(c.weight or 0 for c in active) != HUNDRED:
+            blockers.append({'category': group.key, 'message': '请重新分配栏目内比例至100%'})
     book_times, student_times = gradebook_change_times(db, book)
     for student in students:
         cells, results, total, valid = {}, [], Decimal(0), True
@@ -608,6 +737,11 @@ def calculate(db, book, *, lock=False):
                 entry_state = entry.state if entry else None
                 if col.source_kind != 'manual' and targets.get(col.id) is None:
                     item = pending('原成绩来源不可用，请重新确认分项；官方历史版本保留')
+                elif (col.source_kind in ('assignment', 'exam') and
+                      student.id not in source_rows['audience'][col.source_kind, col.source_id]):
+                    item = pending('未安排，不计入本栏权重', 'not_assigned')
+                    item['source'] = {'kind': col.source_kind, 'id': col.source_id,
+                                      'offering_id': book.offering_id, 'assigned': False}
                 elif entry and entry.state == 'missing' and col.source_kind != 'manual':
                     item = source_score(db, col, book.offering_id, student.id, lock=lock, missing_confirmed=True, target=targets[col.id], source_rows=source_rows)
                     if item['source']: item['source']['missing_confirmation_reason'] = entry.reason
@@ -617,6 +751,13 @@ def calculate(db, book, *, lock=False):
                 elif entry and entry.state == 'pending': item = pending('教师标记为待评分')
                 elif col.source_kind == 'manual': item = pending('人工成绩待录入')
                 else: item = source_score(db, col, book.offering_id, student.id, lock=lock, target=targets[col.id], source_rows=source_rows)
+                if col.source_kind == 'exam' and entry_state == 'scored' and item['state'] == 'scored':
+                    auto = source_score(db, col, book.offering_id, student.id, lock=lock,
+                                        target=targets[col.id], source_rows=source_rows)
+                    item['source'].update(automatic=auto, adjusted_by=entry.updated_by_id)
+                    if auto['state'] == 'pending' and group.weight > 0:
+                        valid = False
+                        blockers.append({'student_id': student.id, 'column': col.key, 'message': auto['message']})
                 item['entry_state'] = entry_state
                 item['entry_score'] = score_text(entry.score) if entry and entry.state == 'scored' else None
                 item['entry_reason'] = entry.reason if entry else None
@@ -624,14 +765,14 @@ def calculate(db, book, *, lock=False):
             if group.weight == 0:
                 results.append({'key': group.key, 'score': None, 'weighted_points': '0.00', 'effective_weights': {}})
                 continue
-            included = [c for c in children if cells[c.key]['state'] != 'exempt'
+            included = [c for c in children if cells[c.key]['state'] not in ('exempt', 'not_assigned')
                         and c.allocation_status != 'pending' and (c.weight is None or c.weight > 0)]
             if not included:
                 valid = False
                 all_pending = bool(children) and all(c.allocation_status == 'pending' for c in children)
                 blockers.append({'student_id': student.id, 'category': group.key,
                                  'message': '整个一级栏目的分项都在待分配，必须确认分配后才能发布' if all_pending
-                                            else '整个一级栏目免修，必须调整栏目配置后才能发布'})
+                                            else '本栏目全部免修或未安排，请添加可计分项或调整栏目配置后再发布'})
                 results.append({'key': group.key, 'score': None, 'weighted_points': None, 'effective_weights': {}})
                 continue
             units = effective_units(included)
@@ -738,7 +879,7 @@ def source_options(db, offering_id):
     for kind, model in [('assignment', Assignment), ('exam', Exam)]:
         options.extend({'kind': kind, 'id': r.id, 'title': r.title,
                         'created_at': str(r.created_at) if r.created_at else None}
-                       for r in db.scalars(select(model).where(model.offering_id == offering_id, model.status == 'published')))
+                       for r in db.scalars(select(model).where(model.offering_id == offering_id, model.status == 'published')) if not getattr(r, 'makeup_for_id', None))
     for r in db.scalars(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.status == 'published')):
         entry = db.get(Lesson if r.entry_kind == 'lesson' else ExperimentModule, r.entry_id)
         if entry: options.append({'kind': 'experiment', 'id': r.id,

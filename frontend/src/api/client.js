@@ -30,6 +30,17 @@ client.interceptors.response.use(
   async (error) => {
     const { config, response } = error
     const code = response?.data?.detail?.code
+    if (code === 'GRADEBOOK_BINDING_CONFIRM' && !config.bindingConfirmed) {
+      const detail = response.data.detail
+      if (!window.confirm(detail.message)) {
+        detail.message = '已取消修改，原分类和成绩保持不变'
+        return Promise.reject(error)
+      }
+      const data = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
+      const binding = data.gradebook_binding || data
+      binding.confirmation = detail.fields.confirmation[0]
+      return client.request({ ...config, bindingConfirmed: true, data })
+    }
     if (code === 'PASSWORD_CHANGE_REQUIRED') {
       const auth = useAuthStore()
       auth.setUser({ ...auth.user, must_change_password: true })

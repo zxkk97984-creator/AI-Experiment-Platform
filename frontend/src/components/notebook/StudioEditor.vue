@@ -1,7 +1,7 @@
 <script setup>
 import { vDialogFocus } from '../../directives/dialogFocus.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import CodeCell from './CodeCell.vue'
 import MarkdownCell from './MarkdownCell.vue'
 import LabAssessmentPanel from '../labs/LabAssessmentPanel.vue'
@@ -202,7 +202,7 @@ let leaveResolver = null
 
 const visibleCells = computed(() => store.studentPreview ? store.sortedCells.filter(c => !c.source_hidden) : store.sortedCells)
 
-onBeforeRouteLeave((_to, _from) => {
+function checkUnsavedTemplate() {
   if (confirmedLeave || !((hasUnsavedChanges.value) && !store.conflict)) {
     store.destroy()
     return true
@@ -211,7 +211,10 @@ onBeforeRouteLeave((_to, _from) => {
     leaveResolver = resolve
     showLeaveDialog.value = true
   })
-})
+}
+
+onBeforeRouteLeave(checkUnsavedTemplate)
+onBeforeRouteUpdate((to, from) => to.path === from.path || checkUnsavedTemplate())
 
 // goBack 路径的确认标志：router.back() 是原生历史导航，不经过路由守卫，
 // dirty 时需在按钮内手动弹确认框，确认后再 back

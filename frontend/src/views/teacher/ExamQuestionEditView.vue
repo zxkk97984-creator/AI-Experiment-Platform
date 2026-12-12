@@ -12,9 +12,11 @@ import FillBlankEditor from '../../components/teacher/exam/FillBlankEditor.vue'
 import QeTestCases from '../../components/teacher/question-editor/QeTestCases.vue'
 import TaskAudiencePicker from '../../components/teacher/TaskAudiencePicker.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
+import { gradebookAPI } from '../../api/gradebook.js'
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
 import { taskEditorReturn } from '../../utils/taskEditorNavigation.js'
+import { fromDateTimeLocal, toDateTimeLocal } from '../../utils/format.js'
 const route = useRoute(); const router = useRouter(); const app = useAppStore()
 const examId = route.params.id; const exam = ref(null); const questions = ref([])
 const returnNavigation = computed(() => taskEditorReturn({ role: route.meta?.role, kind: 'exam', task: exam.value, query: route.query }))
@@ -28,6 +30,9 @@ const settingsReady = ref(false)
 const settingsSaving = ref(false)
 // 发布考试默认计入课程总评：分类按考试类型预选（测验→平时、期中→期中、期末→期末、其他由教师选择）。
 const EXAM_CATEGORY_BY_KIND = { quiz: 'regular', midterm: 'midterm', final: 'final' }
+const originals = ref([])
+const makeupFor = ref(null)
+const makeupRule = ref('highest')
 const gradebookBinding = ref({ enabled: true, category_key: 'regular' })
 const bindingDefaultKey = computed(() => EXAM_CATEGORY_BY_KIND[settings.value.exam_kind] || '')
 const bindingRequiresChoice = computed(() => settings.value.exam_kind === 'other')
@@ -50,12 +55,6 @@ function blankForm(type = 'single_choice') {
 }
 const form = ref(blankForm())
 
-function toLocalInput(value) {
-  if (!value) return ''
-  const date = new Date(value)
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
-  return local.toISOString().slice(0, 16)
-}
 function onAudienceImported() { load() }
 
 async function load() {
@@ -67,12 +66,20 @@ async function load() {
     if (!settingsReady.value) {
       settings.value = {
         title: exam.value.title || '', duration_minutes: exam.value.duration_minutes || 60,
-        start_at: toLocalInput(exam.value.start_at), end_at: toLocalInput(exam.value.end_at),
+        start_at: toDateTimeLocal(exam.value.start_at), end_at: toDateTimeLocal(exam.value.end_at),
         exam_kind: exam.value.exam_kind || 'quiz', timing_mode: exam.value.timing_mode || 'unified',
         shuffle_questions: Boolean(exam.value.shuffle_questions), shuffle_options: Boolean(exam.value.shuffle_options),
         show_score_after_grading: Boolean(exam.value.show_score_after_grading),
         show_questions_after_review: Boolean(exam.value.show_questions_after_review),
         show_answers_after_review: Boolean(exam.value.show_answers_after_review),
+      }
+      gradebookBinding.value = { enabled: true, category_key: bindingDefaultKey.value || null }
+      makeupFor.value = exam.value.makeup_for_id || null
+      makeupRule.value = exam.value.makeup_rule || 'highest'
+      if (exam.value.offering_id) {
+        gradebookAPI.bindingOptions(exam.value.offering_id).then(({data}) => {
+          originals.value = (data.exams || []).filter(e => e.id !== Number(examId))
+        }).catch(() => { originals.value = [] })
       }
       audienceMode.value = exam.value.audience_mode || 'all_enrolled'
       audienceClassIds.value = [...(exam.value.audience_class_ids || [])]
@@ -213,10 +220,11 @@ const publishChecks = computed(() => [
   { label: '已设置考试名称', ok: Boolean(settings.value.title.trim()) },
   { label: '开始时间早于最晚进入时间', ok: Boolean(settings.value.start_at && settings.value.end_at && new Date(settings.value.start_at) < new Date(settings.value.end_at)) },
   { label: '考试时长有效', ok: Number(settings.value.duration_minutes) > 0 },
+  { label: '至少一道题且满分大于零', ok: questions.value.length > 0 && totalPoints.value > 0 },
   ...questionChecks.value,
   { label: '已设置有效考生范围', ok: audienceMode.value === 'all_enrolled' || (audienceMode.value === 'selected_classes' && audienceClassIds.value.length > 0) || (audienceMode.value === 'whitelist_only' && audienceWhitelistIds.value.length > 0) },
   // 「其他」类型考试必须选择计入总评的分类，否则后端 422 GRADEBOOK_CATEGORY_REQUIRED。
-  ...(bindingRequiresChoice.value ? [{ label: '已为其他类型考试选择总评分类', ok: !gradebookBinding.value.enabled || Boolean(gradebookBinding.value.category_key) }] : []),
+  ...(!makeupFor.value && bindingRequiresChoice.value ? [{ label: '已为其他类型考试选择总评分类', ok: !gradebookBinding.value.enabled || Boolean(gradebookBinding.value.category_key) }] : []),
 ])
 const readyToPublish = computed(() => publishChecks.value.every(check => check.ok))
 const totalPoints = computed(() => questions.value.reduce((sum, item) => sum + Number(item.points || 0), 0))
@@ -242,8 +250,6 @@ async function saveSettings({ publish = false, unpublish = false } = {}) {
       exam_kind: settings.value.exam_kind, timing_mode: settings.value.timing_mode,
       shuffle_questions: Boolean(settings.value.shuffle_questions),
       shuffle_options: Boolean(settings.value.shuffle_options),
-      start_at: settings.value.start_at ? new Date(settings.value.start_at).toISOString() : null,
-      end_at: settings.value.end_at ? new Date(settings.value.end_at).toISOString() : null,
       show_score_after_grading: settings.value.show_score_after_grading,
       show_questions_after_review: settings.value.show_questions_after_review || settings.value.show_answers_after_review,
       show_answers_after_review: settings.value.show_answers_after_review,
@@ -252,10 +258,19 @@ async function saveSettings({ publish = false, unpublish = false } = {}) {
       whitelist_student_ids: audienceWhitelistIds.value,
       excluded_student_ids: audienceExcludedIds.value,
     }
+    for (const field of ['start_at', 'end_at']) {
+      if (settings.value[field] !== toDateTimeLocal(exam.value[field])) {
+        payload[field] = fromDateTimeLocal(settings.value[field])
+      }
+    }
+    if (makeupFor.value || exam.value.makeup_for_id) {
+      payload.makeup_for_id = makeupFor.value
+      payload.makeup_rule = makeupFor.value ? makeupRule.value : null
+    }
     if (publish) {
       payload.status = 'published'
-      // 只有首次发布需要归类；已发布考试的重复提交不携带归类，避免误改分项。
-      if (exam.value?.status !== 'published') payload.gradebook_binding = gradebookBinding.value
+      // 草稿发布同步总评归属，已发布的试卷使用单独的保存归属操作。
+      if (!makeupFor.value && exam.value?.status !== 'published') payload.gradebook_binding = gradebookBinding.value
     }
     if (unpublish) payload.status = 'draft'
     const response = await examsAPI.update(examId, payload)
@@ -496,7 +511,23 @@ onMounted(load)
                 <small>{{ check.ok ? '通过' : '待完善' }}</small>
               </div>
             </div>
-            <GradebookBindingField v-if="exam?.status === 'draft'" v-model="gradebookBinding"
+            <div v-if="exam?.offering_id" class="rail-form">
+              <label>关联正考
+                <select v-model="makeupFor" :disabled="isPublishedLocked">
+                  <option :value="null">独立考试</option>
+                  <option v-for="item in originals" :key="item.id" :value="item.id">补考 · {{ item.title }}</option>
+                </select>
+              </label>
+              <label v-if="makeupFor">全场补考计分
+                <select v-model="makeupRule" :disabled="isPublishedLocked">
+                  <option value="highest">取两次最高分</option>
+                  <option value="replace">补考替代正考</option>
+                  <option value="capped">及格计 60 分，未及格取高分</option>
+                </select>
+              </label>
+              <p v-if="makeupFor">仅计入正考分项，缺考保留原分。请核对上方考生范围，默认全班。</p>
+            </div>
+            <GradebookBindingField v-if="!makeupFor && (exam?.status === 'draft' || exam?.offering_id)" kind="exam" :source="examId" :published="exam?.status === 'published'" v-model="gradebookBinding"
                                    :offering-id="exam?.offering_id" :default-key="bindingDefaultKey"
                                    :require-choice="bindingRequiresChoice" :disabled="settingsSaving" />
             <p class="server-check-note">发布时，服务端还会校验标准答案、填空占位符、隐藏测试和 AI 评分规则。</p>

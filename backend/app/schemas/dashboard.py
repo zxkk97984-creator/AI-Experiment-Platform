@@ -18,6 +18,9 @@ class StudentSummary(BaseModel):
 
 
 class PriorityItem(BaseModel):
+    in_progress: bool = False
+    course_id: int | None = None
+    offering_id: int | None = None
     kind: str
     id: int
     title: str
@@ -49,6 +52,10 @@ class CourseSnapshot(BaseModel):
 
 
 class RecentFeedback(BaseModel):
+    percentage: float | None = None
+    max_score: float | None = None
+    course_id: int | None = None
+    offering_id: int | None = None
     kind: str
     id: int
     title: str
@@ -63,6 +70,7 @@ class StudentDashboardRead(BaseModel):
     student_no: str | None = None
     teaching_classes: list[str] = Field(default_factory=list)
     summary: StudentSummary = Field(default_factory=StudentSummary)
+    schedule_items: list[PriorityItem] = Field(default_factory=list)
     priority_items: list[PriorityItem] = Field(default_factory=list)
     continue_learning: ContinueLearning | None = None
     courses: list[CourseSnapshot] = Field(default_factory=list)

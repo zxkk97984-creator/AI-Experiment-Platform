@@ -40,8 +40,8 @@ const routes = [
   { path: '/student/exams', name: 'StudentExams', component: () => import('../views/student/ExamListView.vue'), meta: { role: 'student' } },
   { path: '/student/exams/:id', name: 'StudentExam', component: () => import('../views/student/ExamView.vue'), meta: { role: 'student' } },
   { path: '/student/experiments', name: 'StudentExperiments', component: () => import('../views/student/ExperimentView.vue'), meta: { role: 'student' } },
-  { path: '/student/experiments/:id', name: 'StudentExperimentDetail', component: () => import('../views/student/ExperimentDetailView.vue'), meta: { role: 'student' } },
-  { path: '/student/courses/:id/notebook/:lid', name: 'StudentNotebook', component: () => import('../views/student/NotebookView.vue'), meta: { role: 'student' } },
+  { path: '/student/experiments/:id', name: 'StudentExperimentDetail', component: () => import('../views/student/ExperimentDetailView.vue'), meta: { role: 'student', preserveRouteView: true } },
+  { path: '/student/courses/:id/notebook/:lid', name: 'StudentNotebook', component: () => import('../views/student/NotebookView.vue'), meta: { role: 'student', preserveRouteView: true } },
   { path: '/student/notifications', name: 'StudentNotifications', component: () => import('../views/student/StudentNotificationsView.vue'), meta: { role: 'student' } },
   // 自主练习（批次 5）：中心 / 我的练习 / 作答 / 作答反馈
   { path: '/student/practice', name: 'StudentPractice', component: () => import('../views/student/PracticeCenterView.vue'), meta: { role: 'student' } },

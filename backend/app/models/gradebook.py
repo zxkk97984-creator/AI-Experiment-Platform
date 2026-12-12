@@ -39,6 +39,7 @@ class GradebookCategory(Base):
 
 class GradebookColumn(Base):
     __tablename__ = 'gradebook_columns'
+    inactive: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text('0'))
     __table_args__ = (UniqueConstraint('gradebook_id', 'key', name='uq_gradebook_column_key'),
                       # 同一班级成绩册内一个任务最多一个分项；manual 分项 source_id 为 NULL，
                       # MySQL 与 SQLite 都认为 NULL 互不相等，所以人工分项不受约束影响。

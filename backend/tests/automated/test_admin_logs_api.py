@@ -168,6 +168,8 @@ def test_setup_logging_writes_json_file(tmp_path):
         for handler in logging.getLogger().handlers:
             handler.flush()
         log_path = tmp_path / "logs2" / "dai-unit.log"
+        file_handler = next(h for h in logging.getLogger().handlers
+                            if isinstance(h, logging.FileHandler))
         assert log_path.exists()
         record = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
         assert record["level"] == "WARNING"
@@ -176,3 +178,4 @@ def test_setup_logging_writes_json_file(tmp_path):
     finally:
         # 还原全局 root handlers，避免污染其他测试的 stdout 捕获
         setup_logging("development", process_name="", settings=None)
+    assert file_handler.stream is None

@@ -1,5 +1,6 @@
 """角色首页聚合服务——学生/教师真实数据聚合，JOIN/子查询避免 N+1 循环"""
 
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, distinct, exists, func, or_, select
@@ -26,8 +27,8 @@ from app.schemas.dashboard import (
 from app.services.submission_status import (
     assignment_display, exam_display, experiment_display,
 )
-from app.services.offering_service import course_offering_summaries, teacher_course_condition
-from app.models.teaching import CourseOffering, OfferingEnrollment
+from app.services.offering_service import student_offering_ids, course_offering_summaries, teacher_course_condition
+from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.services.audience_service import (
     assignment_visible_condition, effective_student_ids, exam_visible_condition,
 )
@@ -81,7 +82,20 @@ def _desc_sort_key(value: datetime | None):
 # ── 学生首页 ───────────────────────────────────────────────────
 
 
-def build_student_dashboard(db: Session, user: User, now: datetime | None = None):
+def build_student_dashboard(db: Session, user: User, now: datetime | None = None,
+                            *, scope_course=None, scope_offering=None):
+    from app.services.exam_service import _frozen_exam_max_score
+
+    def feedback_route(kind, submission_id, offering_id, route):
+        if offering_id and offering_id not in current:
+            return f"/student/history/{kind}/{submission_id}"
+        return route
+
+    def in_scope(item):
+        return ((scope_course is None or item.course_id == scope_course)
+                and (scope_offering is None or item.offering_id == scope_offering))
+
+    current = set(student_offering_ids(db, user.id, current_only=True))
     now = now or datetime.now(timezone.utc)
     summary = StudentSummary()
     priority_items: list[PriorityItem] = []
@@ -93,13 +107,15 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
         student_visible_course_predicate(user.id))).all())
     summary.course_count = len(enrolled_ids)
 
-    # ── 待交作业：任务发布范围优先于选课关系（白名单学生无需选课）──
+    # ── 待交作业：限定当前班级、发布范围与截止时间 ──
     pending_rows = db.execute(
         select(Assignment, Course.title)
         .join(Course, Course.id == Assignment.course_id)
         .where(
             Course.status == "published",
             assignment_visible_condition(user.id),
+            Assignment.offering_id.in_(current),
+            or_(Assignment.due_at.is_(None), Assignment.due_at > now),
             exists().where(
                 and_(
                     JudgeQuestion.assignment_id == Assignment.id,
@@ -116,6 +132,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
     for assignment, course_title in pending_rows:
         priority_items.append(
             PriorityItem(
+                course_id=assignment.course_id, offering_id=assignment.offering_id,
                 kind="assignment", id=assignment.id, title=assignment.title,
                 course_title=course_title, time_at=assignment.due_at,
                 urgency=_urgency(_hours_until(now, assignment.due_at)),
@@ -125,25 +142,24 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
 
     # ── 即将考试：任务发布范围优先于选课关系 ──
     exam_rows = db.execute(
-        select(Exam, Course.title)
+        select(Exam, Course.title, ExamSubmission)
         .join(Course, Course.id == Exam.course_id)
+        .outerjoin(ExamSubmission, and_(ExamSubmission.exam_id == Exam.id,
+                                       ExamSubmission.student_id == user.id))
         .where(
-            Course.status == "published",
-            exam_visible_condition(user.id),
-            or_(Exam.start_at > now, Exam.end_at > now),
-            ~exists().where(
-                ExamSubmission.exam_id == Exam.id,
-                ExamSubmission.student_id == user.id,
-                ExamSubmission.status.in_(("submitted", "grading", "graded")),
-            ),
+            Exam.offering_id.in_(current), exam_visible_condition(user.id),
+            Exam.review_released_at.is_(None),
+            or_(and_(ExamSubmission.id.is_(None), or_(Exam.end_at > now, Exam.start_at > now)),
+                and_(ExamSubmission.status == "started", ExamSubmission.expires_at > now)),
         )
-        .order_by(Exam.start_at)
     ).all()
     summary.upcoming_exam_count = len(exam_rows)
-    for exam, course_title in exam_rows:
-        time_at = exam.start_at or exam.end_at
+    for exam, course_title, attempt in exam_rows:
+        time_at = attempt.expires_at if attempt else (
+            exam.start_at if exam.start_at and _hours_until(now, exam.start_at) > 0 else exam.end_at)
         priority_items.append(
             PriorityItem(
+                course_id=exam.course_id, offering_id=exam.offering_id, in_progress=attempt is not None,
                 kind="exam", id=exam.id, title=exam.title,
                 course_title=course_title, time_at=time_at,
                 urgency=_urgency(_hours_until(now, time_at)),
@@ -153,116 +169,41 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
 
     if enrolled_ids:
         # ── 进行中实验：课程课时记录（需课程可达）与模块记录 ──
-        lesson_rows = db.execute(
-            select(ExperimentRecord, Lesson.title, Course.id, Course.title)
-            .join(Lesson, Lesson.id == ExperimentRecord.lesson_id)
-            .join(Chapter, Chapter.id == Lesson.chapter_id)
-            .join(Course, Course.id == Chapter.course_id)
-            .where(
-                ExperimentRecord.student_id == user.id,
-                ExperimentRecord.status == "started",
-                ExperimentRecord.lesson_id.is_not(None),
-                Course.id.in_(enrolled_ids),
-            )
+        delivery = OfferingExperiment
+        records = db.execute(
+            select(ExperimentRecord, Lesson.title, ExperimentModule.name, Course.id, Course.title,
+                   func.coalesce(delivery.deadline, Lesson.due_at, ExperimentModule.due_at))
+            .join(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
+            .join(Course, Course.id == CourseOffering.course_id)
+            .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
+            .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
+            .join(delivery, and_(delivery.offering_id == CourseOffering.id, or_(
+                and_(delivery.entry_kind == 'lesson', delivery.entry_id == Lesson.id),
+                and_(delivery.entry_kind == 'module', delivery.entry_id == ExperimentModule.id))))
+            .where(ExperimentRecord.student_id == user.id, CourseOffering.id.in_(current),
+                   delivery.status == 'published', or_(delivery.opens_at.is_(None), delivery.opens_at <= now))
             .order_by(ExperimentRecord.updated_at.desc())
         ).all()
-        module_rows = db.execute(
-            select(ExperimentRecord, ExperimentModule.name)
-            .join(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
-            .where(
-                ExperimentRecord.student_id == user.id,
-                ExperimentRecord.status == "started",
-                ExperimentRecord.module_id.is_not(None),
-            )
-            .order_by(ExperimentRecord.updated_at.desc())
-        ).all()
-        for record, lesson_title, course_id, course_title in lesson_rows:
-            priority_items.append(
-                PriorityItem(
-                    kind="experiment", id=record.id, title=lesson_title,
-                    course_title=course_title, time_at=record.updated_at,
-                    urgency=_urgency(_hours_until(now, record.updated_at)),
-                    route=f"/student/courses/{course_id}/notebook/{record.lesson_id}",
+        for record, lesson, module, course_id, course_title, deadline in records:
+            if deadline and _hours_until(now, deadline) <= 0:
+                continue
+            route = (f"/student/courses/{course_id}/notebook/{record.lesson_id}" if record.lesson_id
+                     else f"/student/experiments/{record.module_id}") + f"?offering_id={record.offering_id}"
+            if record.status == 'started':
+                priority_items.append(PriorityItem(
+                    course_id=course_id, offering_id=record.offering_id,
+                    kind="experiment", id=record.id, title=lesson or module,
+                    course_title=course_title, time_at=deadline,
+                    urgency=_urgency(_hours_until(now, deadline)), route=route,
+                ))
+            if continue_learning is None:
+                continue_learning = ContinueLearning(
+                    kind="lesson_experiment" if record.lesson_id else "module_experiment",
+                    title=lesson or module, subtitle=course_title, updated_at=record.updated_at, route=route,
                 )
-            )
-        for record, module_name in module_rows:
-            priority_items.append(
-                PriorityItem(
-                    kind="experiment", id=record.id, title=module_name,
-                    course_title=None, time_at=record.updated_at,
-                    urgency=_urgency(_hours_until(now, record.updated_at)),
-                    route=f"/student/experiments/{record.module_id}",
-                )
-            )
 
-        # ── 续学：最近更新的可达实验记录，回退到第一门课 ──
-        cont_rows = db.execute(
-            select(ExperimentRecord, Lesson.title, Course.id, Course.title)
-            .join(Lesson, Lesson.id == ExperimentRecord.lesson_id)
-            .join(Chapter, Chapter.id == Lesson.chapter_id)
-            .join(Course, Course.id == Chapter.course_id)
-            .where(ExperimentRecord.student_id == user.id, Course.id.in_(enrolled_ids))
-            .order_by(ExperimentRecord.updated_at.desc())
-            .limit(1)
-        ).all()
-        cont_module = db.execute(
-            select(ExperimentRecord, ExperimentModule.name)
-            .join(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
-            .where(ExperimentRecord.student_id == user.id)
-            .order_by(ExperimentRecord.updated_at.desc())
-            .limit(1)
-        ).all()
-        if cont_rows:
-            record, lesson_title, course_id, course_title = cont_rows[0]
-            continue_learning = ContinueLearning(
-                kind="lesson_experiment", title=lesson_title, subtitle=course_title,
-                updated_at=record.updated_at,
-                route=f"/student/courses/{course_id}/notebook/{record.lesson_id}",
-            )
-        elif cont_module:
-            record, module_name = cont_module[0]
-            continue_learning = ContinueLearning(
-                kind="module_experiment", title=module_name, subtitle=None,
-                updated_at=record.updated_at,
-                route=f"/student/experiments/{record.module_id}",
-            )
-
-        # ── 课程快照：按课程聚合真实计数 ──
-        pending_by_course = dict(
-            db.execute(
-                select(Assignment.course_id, func.count(Assignment.id))
-                .where(
-                    Assignment.course_id.in_(enrolled_ids),
-                    assignment_visible_condition(user.id),
-                    exists().where(
-                        and_(
-                            JudgeQuestion.assignment_id == Assignment.id,
-                            ~exists().where(
-                                Submission.question_id == JudgeQuestion.id,
-                                Submission.student_id == user.id,
-                            ),
-                        )
-                    ),
-                )
-                .group_by(Assignment.course_id)
-            ).all()
-        )
-        exams_by_course = dict(
-            db.execute(
-                select(Exam.course_id, func.count(Exam.id))
-                .where(
-                    Exam.course_id.in_(enrolled_ids),
-                    exam_visible_condition(user.id),
-                    or_(Exam.start_at > now, Exam.end_at > now),
-                    ~exists().where(
-                        ExamSubmission.exam_id == Exam.id,
-                        ExamSubmission.student_id == user.id,
-                        ExamSubmission.status.in_(("submitted", "grading", "graded")),
-                    ),
-                )
-                .group_by(Exam.course_id)
-            ).all()
-        )
+        pending_by_course = Counter(task.course_id for task, _ in pending_rows)
+        exams_by_course = Counter(task.course_id for task, _, _ in exam_rows)
         activity_by_course = dict(
             db.execute(
                 select(Course.id, func.max(ExperimentRecord.updated_at))
@@ -307,7 +248,8 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
             .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
             .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
-            .outerjoin(Course, Course.id == Chapter.course_id)
+            .outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
+            .outerjoin(Course, Course.id == func.coalesce(CourseOffering.course_id, Chapter.course_id))
             .where(
                 ExperimentRecord.student_id == user.id,
                 or_(LabGradeRevision.published_at.is_not(None), and_(LabSubmission.submission_id.is_(None), ExperimentSubmission.reviewed_at.is_not(None))),
@@ -325,13 +267,15 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             )
             feedback.append(
                 RecentFeedback(
+                    course_id=course_id, offering_id=record.offering_id,
                     kind="experiment", id=sub.id, title=f"{title} 反馈",
                     course_title=course_title, score=sub.score, feedback=sub.feedback,
-                    graded_at=published_at, route=route,
+                    graded_at=published_at, route=feedback_route('experiment', sub.id, record.offering_id,
+                        route + (f"?offering_id={record.offering_id}" if record.offering_id else "")),
                 )
             )
         assign_fb = db.execute(
-            select(Submission, JudgeQuestion.title, Assignment.title, Course.title)
+            select(Submission, Assignment, Course.title)
             .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
             .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
             .join(Course, Course.id == Assignment.course_id)
@@ -344,16 +288,20 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             )
             .order_by(Submission.finished_at.desc())
         ).all()
-        for sub, _q_title, assignment_title, course_title in assign_fb:
+        for sub, task, course_title in assign_fb:
             feedback.append(
                 RecentFeedback(
-                    kind="assignment", id=sub.id, title=assignment_title,
+                    course_id=task.course_id, offering_id=task.offering_id,
+                    kind="assignment", id=sub.id, title=task.title,
                     course_title=course_title, score=sub.score, feedback=None,
-                    graded_at=sub.finished_at, route=f"/student/submissions/{sub.id}",
+                    graded_at=sub.finished_at, route=feedback_route(
+                        'assignment', sub.id, task.offering_id, f"/student/submissions/{sub.id}"),
                 )
             )
         exam_fb = db.execute(
-            select(ExamSubmission, Exam.title, Course.title)
+            select(ExamSubmission, Exam, Course.title,
+                   select(func.sum(ExamQuestion.points)).where(ExamQuestion.exam_id == Exam.id)
+                   .correlate(Exam).scalar_subquery())
             .join(Exam, Exam.id == ExamSubmission.exam_id)
             .join(Course, Course.id == Exam.course_id)
             .where(
@@ -366,16 +314,21 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             )
             .order_by(ExamSubmission.graded_at.desc())
         ).all()
-        for sub, exam_title, course_title in exam_fb:
+        for sub, task, course_title, live_max in exam_fb:
+            maximum = _frozen_exam_max_score(sub) if sub.grading_version_map else live_max
             feedback.append(
                 RecentFeedback(
-                    kind="exam", id=sub.id, title=f"{exam_title} 成绩",
+                    course_id=task.course_id, offering_id=task.offering_id,
+                    max_score=maximum, percentage=round(float(sub.score) * 100 / float(maximum), 2)
+                    if maximum and maximum > 0 else None,
+                    kind="exam", id=sub.id, title=f"{task.title} 成绩",
                     course_title=course_title, score=sub.score, feedback=None,
-                    graded_at=sub.graded_at, route=f"/student/exams/{sub.exam_id}",
+                    graded_at=sub.graded_at, route=feedback_route(
+                        'exam', sub.id, task.offering_id, f"/student/exams/{sub.exam_id}"),
                 )
             )
         feedback.sort(key=lambda f: _desc_sort_key(f.graded_at))
-        feedback = feedback[:FEEDBACK_CAP]
+        feedback = [item for item in feedback if in_scope(item)][:FEEDBACK_CAP]
 
     if continue_learning is None and courses:
         first = courses[0]
@@ -386,7 +339,10 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
 
     announcements = list_visible_announcements(db, user, now, limit=PRIORITY_CAP)
     summary.unread_announcement_count = unread_announcement_count(db, user, now)
-    priority_items = priority_items[:PRIORITY_CAP]
+    priority_items = sorted(filter(in_scope, priority_items),
+                            key=lambda item: (not item.in_progress, _asc_sort_key(item.time_at),
+                                              item.kind != 'exam', item.id))
+    schedule = [item for item in priority_items if item.time_at and item.kind in ('assignment', 'exam')]
 
     student_class_names = list(db.scalars(
         select(TeachingClass.name).join(TeachingClassStudent, TeachingClassStudent.teaching_class_id == TeachingClass.id)
@@ -396,7 +352,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
     return StudentDashboardRead(
         student_no=user.student_no,
         teaching_classes=student_class_names,
-        summary=summary, priority_items=priority_items,
+        summary=summary, priority_items=priority_items[:PRIORITY_CAP], schedule_items=schedule[:PRIORITY_CAP],
         continue_learning=continue_learning, courses=courses,
         recent_feedback=feedback, announcements=announcements,
     )
@@ -431,7 +387,7 @@ def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
             or_(
                 LabSubmission.review_requested.is_(True),
                 LabRun.status == "needs_review",
-                and_(LabSubmission.submission_id.is_(None), ExperimentSubmission.reviewed_at.is_(None)),
+                and_(LabSubmission.submission_id.is_(None), ExperimentSubmission.score.is_(None)),
             ),
             resolved_course_id.in_(owned_ids),
         )
@@ -481,7 +437,7 @@ def _teacher_pending_review_counts(
                 LabRun.status == "needs_review",
                 and_(
                     LabSubmission.submission_id.is_(None),
-                    ExperimentSubmission.reviewed_at.is_(None),
+                    ExperimentSubmission.score.is_(None),
                 ),
             ),
             resolved_course_id.in_(owned_ids),

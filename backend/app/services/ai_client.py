@@ -25,6 +25,8 @@ _NON_RETRYABLE_HTTP_STATUS = {401, 403}
 OPERATION_MAX_TOKENS: dict[str, int] = {
     "lab_grading": 10000,
     "lab_rubric": 8000,
+    "lab_stage_checks": 8000,
+    "lab_stage_feedback": 4000,
     # 1500 实测不足：reasoning 模型在复杂 Rubric 下推理 token 与 JSON 正文
     # 相加超限 → 输出被截断（Expecting ',' delimiter）甚至 content 为空
     # （finish_reason=length）。max_tokens 是上限不是花费，放宽不影响成功短响应的成本。
@@ -71,11 +73,17 @@ def extract_json_object(text: str) -> dict:
     fence_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?\s*```", text, re.DOTALL)
     if fence_match:
         text = fence_match.group(1).strip()
-    # 尝试提取最外层 {...}
-    brace_match = re.search(r"\{.*\}", text, re.DOTALL)
-    if brace_match:
-        text = brace_match.group(0)
-    return json.loads(text)
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError:
+        # 兼容模型在对象前后附带的说明文字。
+        brace_match = re.search(r"\{.*\}", text, re.DOTALL)
+        if brace_match is None:
+            raise
+        result = json.loads(brace_match.group(0))
+    if not isinstance(result, dict):
+        raise ValueError("AI 返回的 JSON 内容必须是对象")
+    return result
 
 
 class DeepSeekClient:
@@ -197,9 +205,15 @@ class DeepSeekClient:
 
                 response.raise_for_status()
                 data = response.json()
+                if not isinstance(data, dict):
+                    raise ValueError("AI 响应必须是 JSON 对象")
 
-                usage = data.get("usage") or {}
+                usage = data.get("usage")
+                if not isinstance(usage, dict):
+                    usage = {}
                 choices = data.get("choices", [])
+                if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
+                    raise ValueError("AI 响应的 choices 格式错误")
                 logger.info(
                     "ai_chat_completed",
                     extra={
@@ -236,8 +250,8 @@ class DeepSeekClient:
                         retryable=True,
                     )
 
-                message = choices[0].get("message") or {}
-                content = message.get("content")
+                message = choices[0].get("message")
+                content = message.get("content") if isinstance(message, dict) else None
                 if not isinstance(content, str) or not content.strip():
                     finish_reason = choices[0].get("finish_reason")
                     hint = "（finish_reason=length，reasoning token 可能耗尽预算）" if finish_reason == "length" else ""
@@ -272,7 +286,7 @@ class DeepSeekClient:
                     "ai_timeout",
                     extra={"request_id": request_id, "operation": operation, "attempt": attempt},
                 )
-            except httpx.NetworkError as exc:
+            except httpx.TransportError as exc:
                 last_error = AIServiceError(
                     "network_error",
                     f"AI 网络错误: {exc}",

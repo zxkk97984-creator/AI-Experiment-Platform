@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { formatDateTime } from '../../utils/format.js'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import LabAssessmentPanel from '../../components/labs/LabAssessmentPanel.vue'
@@ -41,6 +42,7 @@ const filteredMembers = computed(() => {
   return members.value.filter(member => [member.student_no, member.real_name, member.username].some(value => String(value || '').toLowerCase().includes(query)))
 })
 const activeMemberCount = computed(() => members.value.filter(member => member.status === 'active').length)
+const sharedDeadline = computed(() => templates.value.experiments.find(entry => `${entry.kind}:${entry.id}` === experimentKey.value)?.due_at)
 const selectedExperiment = computed(() => templates.value.experiments.find(entry => `${entry.kind}:${entry.id}` === assessmentEditor.value))
 const saveSharedTemplate = async () => true
 
@@ -288,7 +290,8 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
                 <label class="task-template">实验模板<select v-model="experimentKey" @change="assessmentId = ''"><option value="">请选择实验模板</option><option v-for="e in templates.experiments" :key="`${e.kind}:${e.id}`" :value="`${e.kind}:${e.id}`">{{ e.title }}</option></select></label>
                 <label>评测版本<select v-model="assessmentId"><option value="">人工评分</option><option v-for="a in templates.experiments.find(e => `${e.kind}:${e.id}` === experimentKey)?.assessments || []" :key="a.id" :value="a.id">评测 v{{ a.version }}</option></select></label>
                 <label>开放时间<input v-model="opensAt" class="input" type="datetime-local"></label><label>截止时间<input v-model="deadline" class="input" type="datetime-local"></label>
-                <GradebookBindingField v-model="experimentBinding" class="task-binding" :offering-id="selected.id" default-key="labs" :disabled="busy" />
+                <small v-if="experimentKey">提交截止 {{ deadline ? formatDateTime(new Date(deadline).toISOString()) + '（本班设置）' : sharedDeadline ? formatDateTime(sharedDeadline) + '（共享实验设置）' : '未设置' }}</small>
+                <GradebookBindingField kind="experiment" :source="experimentKey" v-model="experimentBinding" class="task-binding" :offering-id="selected.id" default-key="labs" :disabled="busy" />
                 <div class="task-submit"><button type="button" class="btn btn-primary" :disabled="busy || !experimentKey" @click="release"><AppIcon name="send" :size="14" />发布本班实验</button></div>
               </div>
             </section>

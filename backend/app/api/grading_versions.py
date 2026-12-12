@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import tempfile
+from contextlib import closing
 
 from fastapi import APIRouter, Depends, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -546,9 +547,11 @@ def ai_generate_data_draft(
         reference_solution=question.reference_solution,
         teacher_constraints=question.teacher_constraints,
     )
-    client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
     try:
-        with tempfile.TemporaryDirectory(prefix="dai-datagen-") as tmp:
+        with (
+            closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
+            tempfile.TemporaryDirectory(prefix="dai-datagen-") as tmp,
+        ):
             result = generate_test_groups(client, snapshot, settings, workdir=tmp,
                                           host_workdir=settings.judge_host_work_dir or None)
     except TestGroupValidationError as exc:

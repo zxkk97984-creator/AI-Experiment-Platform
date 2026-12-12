@@ -5,7 +5,7 @@
 * 只有**当前评分版本**下的提交计入：``grading_version_id`` 必须等于该榜口径
   （deterministic=legacy / ai=active）下该题的最新版本，改题后旧成绩自动退出当前榜；
 * 每题只取历史最高分；得分 ≥ ``PRACTICE_SOLVED_SCORE`` 记为「通过」；
-* ``achieved_at`` 取计入提交里最早的完成时间，作为排序第三关键字；
+* ``achieved_at`` 取各题首次取得最高分的时间中最晚者，作为排序第三关键字；
 * 打卡：以「某题首次通过」的日期为活跃日，同日多次通关只算一天；
   ``streak_days`` 是截至最后一次活跃日的连续天数，距今超过 1 天即断签归零。
 
@@ -96,15 +96,18 @@ def counted_rows(db: Session, *, student_id: int) -> list[dict]:
 def board_metrics(rows: list[dict], board: str) -> dict:
     """单个榜的聚合：每题最高分 → 总分 / 通过题数 / 平均分 / 正确率 / 达成时间。"""
     best: dict[int, float] = {}
-    achieved: datetime | None = None
+    best_times: dict[int, datetime] = {}
     for row in rows:
         if row["board"] != board:
             continue
         problem_id = row["problem_id"]
-        best[problem_id] = max(best.get(problem_id, 0.0), row["score"])
         finished = row["finished_at"]
-        if finished is not None and (achieved is None or finished < achieved):
-            achieved = finished
+        if problem_id not in best or row["score"] > best[problem_id]:
+            best[problem_id] = row["score"]
+            best_times.pop(problem_id, None)
+        if finished is not None and row["score"] == best[problem_id]:
+            best_times[problem_id] = min(best_times.get(problem_id, finished), finished)
+    achieved = max(best_times.values(), default=None)
     solved = sum(1 for value in best.values()
                  if value >= practice_service.PRACTICE_SOLVED_SCORE)
     total = round(sum(best.values()), 4)

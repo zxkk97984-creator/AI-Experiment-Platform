@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from contextlib import closing
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Query
@@ -426,9 +427,9 @@ def generate_rubric_endpoint(
         is_exam=(kind == "exam"),
     )
 
-    client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
     try:
-        rubric = generate_rubric(db, client, kind=kind, question_id=question_id, snapshot=snapshot)
+        with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
+            rubric = generate_rubric(db, client, kind=kind, question_id=question_id, snapshot=snapshot)
     except RubricGenerationError as exc:
         # AI 输出结构不合规：可读错误 + 可重试，而非 500
         raise api_error(502, "AI_GENERATION_INVALID", str(exc), fields={"retryable": True})
@@ -505,9 +506,11 @@ def generate_test_groups_endpoint(
         teacher_constraints=teacher_constraints,
     )
 
-    client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
     try:
-        with tempfile.TemporaryDirectory(prefix="dai-testgen-") as tmp:
+        with (
+            closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
+            tempfile.TemporaryDirectory(prefix="dai-testgen-") as tmp,
+        ):
             result = generate_test_groups(
                 client, snapshot, settings,
                 workdir=tmp,

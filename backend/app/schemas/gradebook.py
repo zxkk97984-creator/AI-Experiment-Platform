@@ -124,6 +124,7 @@ class AdjustmentUpdate(RevisionAction):
 class GradebookBinding(StrictModel):
     """发布任务时的「计入课程总评 + 分类」选择：默认勾选，分类预选由前端给出。"""
 
+    confirmation: str | None = None
     enabled: bool = True
     category_key: str | None = Field(default=None, pattern=r'^[A-Za-z0-9_-]{1,64}$')
 

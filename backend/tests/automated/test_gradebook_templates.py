@@ -511,3 +511,17 @@ def test_duplicate_auto_binding_is_blocked_by_unique_constraint(db_session_facto
         db.commit()
         assert len(db.scalars(select(GradebookColumn).where(
             GradebookColumn.gradebook_id == row.id)).all()) == 3
+
+
+def test_publish_makeup_reuses_original_and_rejects_duplicate(client, book):
+    original = create_exam(client, book, exam_kind='midterm', title='正考')
+    def release(ident, **changes):
+        return client.patch(f'/api/v1/exams/{ident}', headers=book.headers, json={'status': 'published', **changes})
+    assert release(original).status_code == 200
+    retake = create_exam(client, book, exam_kind='midterm', title='补考')
+    result = release(retake, makeup_for_id=original, makeup_rule='capped')
+    assert result.status_code == 200, result.text
+    assert result.json()['makeup_for_id'] == original
+    assert not any(c['source_id'] == retake for group in read(client, book)['config'] for c in group['columns'])
+    duplicate = create_exam(client, book, exam_kind='midterm', title='重复补考')
+    assert release(duplicate, makeup_for_id=original, makeup_rule='highest').status_code == 409

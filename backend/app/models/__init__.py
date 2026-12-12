@@ -658,9 +658,12 @@ class Submission(TimestampMixin, Base):
 
 class Exam(TimestampMixin, Base):
     __tablename__ = "exams"
+    makeup_for_id: Mapped[int | None] = mapped_column(Integer)
+    makeup_rule: Mapped[str | None] = mapped_column(String(16))
     __table_args__ = (
         CheckConstraint("exam_kind IN ('quiz', 'midterm', 'final', 'other')", name="ck_exam_kind"),
         CheckConstraint("timing_mode IN ('unified', 'per_student')", name="ck_exam_timing_mode"),
+        Index("uq_exam_makeup_for", "makeup_for_id", unique=True),
         Index("ft_exams_title", "title", mysql_prefix="FULLTEXT", mysql_with_parser="ngram"),
     )
 

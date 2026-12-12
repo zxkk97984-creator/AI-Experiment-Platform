@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import { examsAPI } from '../../api/exams.js'
@@ -899,7 +899,7 @@ watch(secondsLeft, (seconds, previous) => {
   if (seconds === 0) onTimeExpired()
 }, { immediate: true })
 
-onBeforeRouteLeave((to, _from, next) => {
+function checkPendingAnswers(to, _from, next) {
   if (allowLeave.value || !active.value) { next(); return }
   if (hasUnanswered.value) {
     next(false)
@@ -912,6 +912,12 @@ onBeforeRouteLeave((to, _from, next) => {
     return
   }
   next()
+}
+
+onBeforeRouteLeave(checkPendingAnswers)
+onBeforeRouteUpdate((to, from, next) => {
+  if (to.path === from.path) next()
+  else checkPendingAnswers(to, from, next)
 })
 
 onMounted(() => {

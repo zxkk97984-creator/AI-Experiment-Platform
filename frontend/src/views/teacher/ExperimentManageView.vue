@@ -10,7 +10,7 @@ import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { experimentsAPI } from '../../api/experiments.js'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
-import { formatDateTime } from '../../utils/format.js'
+import { formatDateTime, fromDateTimeLocal, toDateTimeLocal } from '../../utils/format.js'
 import { useClientPagination } from '../../composables/useClientPagination.js'
 
 const router = useRouter()
@@ -38,6 +38,7 @@ const modalMode = ref('create')
 const modalBusy = ref(false)
 const editorBusyModuleId = ref(null)
 const editingModuleId = ref(null)
+let originalDueLocal = ''
 const form = reactive({ name: '', description: '', due_at: '' })
 
 const modalTitle = computed(() => (modalMode.value === 'create' ? '创建实验' : '编辑实验信息'))
@@ -68,7 +69,8 @@ function openInfoModal(module) {
   editingModuleId.value = module.id
   form.name = module.name || ''
   form.description = module.description || ''
-  form.due_at = module.due_at ? module.due_at.slice(0, 16) : ''
+  originalDueLocal = toDateTimeLocal(module.due_at)
+  form.due_at = originalDueLocal
   showModuleModal.value = true
 }
 
@@ -77,11 +79,14 @@ function closeModuleModal() {
 }
 
 function buildModulePayload() {
-  return {
+  const payload = {
     name: form.name.trim(),
     description: form.description.trim() || null,
-    due_at: form.due_at ? new Date(form.due_at).toISOString() : null,
   }
+  if (modalMode.value === 'create' || form.due_at !== originalDueLocal) {
+    payload.due_at = fromDateTimeLocal(form.due_at)
+  }
+  return payload
 }
 
 async function openModuleEditor(module) {

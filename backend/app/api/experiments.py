@@ -391,8 +391,14 @@ def patch_module(
 ):
     """更新模块元数据：强类型 Schema，status 不可修改，未知字段拒绝。"""
     module = _managed_module_for_write(db, module_id, current_user)
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    updates = payload.model_dump(exclude_unset=True)
+    changing_template = "template_id" in updates and payload.template_id != module.template_id
+    if changing_template and payload.template_id is not None:
+        studio_service.get_managed_template(db, payload.template_id, current_user)
+    for key, value in updates.items():
         setattr(module, key, value)
+    if changing_template and module.status == "published":
+        _ensure_module_publishable(module, db)
     db.commit()
     db.refresh(module)
     return module
@@ -615,7 +621,13 @@ def get_record_detail(
     binding = db.get(LabRecord, record.id)
     assessment = db.get(LabAssessment, binding.assessment_id) if binding else None
     progression_enabled = bool(assessment and (assessment.config or {}).get("progression"))
+    delivery = db.scalar(select(OfferingExperiment).where(
+        OfferingExperiment.offering_id == record.offering_id,
+        OfferingExperiment.entry_kind == ('lesson' if record.lesson_id else 'module'),
+        OfferingExperiment.entry_id == (record.lesson_id or record.module_id)))
+    deadline, source = offering_scope.submission_deadline(db, record, delivery)
     return ExperimentRecordDetailResponse(
+        deadline=deadline, deadline_source=source,
         id=record.id, offering_id=record.offering_id, lesson_id=record.lesson_id, module_id=record.module_id,
         lab_enabled=binding is not None, progression_enabled=progression_enabled,
         student_id=record.student_id, status=record.status,
@@ -1242,6 +1254,15 @@ def submit_record(
     if existing_locked:
         return ExperimentSubmissionRead.model_validate(existing_locked)
 
+    def validate_new_attempt():
+        if record.status not in ("started", "submitted"):
+            raise api_error(400, "ALREADY_GRADED", "实验已评分，不能再次提交")
+        if payload.expected_record_revision is not None:
+            from app.services.lab_submission_service import ensure_revision
+            ensure_revision(record, payload.expected_record_revision)
+        offering_scope.check_submission_deadline(db, record, delivery)
+
+    validate_new_attempt()
     # 6. 锁内计算下一个 attempt_number（避免幻读）
     max_attempt = db.scalar(
         select(ExperimentSubmission.attempt_number)
@@ -1306,6 +1327,8 @@ def submit_record(
         )
         if existing_retry:
             return ExperimentSubmissionRead.model_validate(existing_retry)
+        db.refresh(record)
+        validate_new_attempt()
         db.add(submission)
         record.status = "submitted"
         record.submitted_at = now

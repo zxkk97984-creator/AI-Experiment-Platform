@@ -44,7 +44,7 @@ def teaching_templates(course_id: int, db=Depends(get_db), user=Depends(require_
         template = db.get(NotebookTemplate, r.template_id)
         version = db.get(NotebookTemplateVersion, template.current_version_id) if template and template.current_version_id else None
         assessments = db.scalars(select(LabAssessment).where(LabAssessment.entry_key == f'{kind}:{r.id}', LabAssessment.status == 'published')).all()
-        experiments.append({'kind': kind, 'id': r.id, 'title': title, 'status': r.status,
+        experiments.append({'kind': kind, 'id': r.id, 'due_at': r.due_at, 'title': title, 'status': r.status,
             'template_version_id': version.id if version else None, 'cells': version.cells if version else [],
             'environment_version_id': version.environment_version_id if version else None,
             'assessments': [{'id': a.id, 'version': a.version} for a in assessments]})
@@ -531,7 +531,8 @@ def release_experiment(offering_id: int, payload: ExperimentRelease, db=Depends(
     if not template or not template.current_version_id:
         raise api_error(422, 'TEMPLATE_UNPUBLISHED', 'Notebook模板尚未发布')
     from app.services.time_utils import as_utc
-    if payload.deadline and payload.opens_at and as_utc(payload.deadline) <= as_utc(payload.opens_at):
+    effective_deadline = payload.deadline or entry.due_at
+    if effective_deadline and payload.opens_at and as_utc(effective_deadline) <= as_utc(payload.opens_at):
         raise api_error(422, 'INVALID_WINDOW', '截止时间需晚于开放时间')
     if payload.assessment_id:
         assessment = _current(db, LabAssessment, payload.assessment_id)
@@ -557,13 +558,10 @@ def release_experiment(offering_id: int, payload: ExperimentRelease, db=Depends(
     audit(db, user.id, 'offering.experiment.release', 'course_offering', offering_id, changes=payload.model_dump(mode='json'))
     # 班级级发布实验默认计入课程总评；同一实验重复发布不会产生第二个分项。
     binding = payload.gradebook_binding
-    if payload.status == 'published' and (binding is None or binding.enabled):
+    if payload.status == 'published':
         from app.services import gradebook_service as grades
-
-        grades.bind_task_column(db, offering_id, user.id, source_kind='experiment', source_id=row.id,
-                                title=entry.title if payload.entry_kind == 'lesson' else entry.name,
-                                category_key=(binding.category_key if binding and binding.category_key
-                                              else grades.TASK_CATEGORY_BY_KIND['experiment']))
+        grades.sync_binding(db, offering_id, user.id, 'experiment', row.id,
+                            entry.title if payload.entry_kind == 'lesson' else entry.name, binding, 'labs')
     db.commit()
     return {'id': row.id, 'offering_id': row.offering_id, 'assessment_id': row.assessment_id, 'status': row.status}
 

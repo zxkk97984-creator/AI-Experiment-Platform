@@ -21,7 +21,7 @@ function offeringLabel(item) {
   const termName = item?.term_name || ''
   return termName && !className.includes(termName) ? `${className} · ${termName}` : className
 }
-const states = { scored: '已评分', pending: '待评分', missing: '确认缺交', missing_pending: '缺交待确认', exempt: '免修' }
+const states = { not_assigned: '未安排', scored: '已评分', pending: '待评分', missing: '确认缺交', missing_pending: '缺交待确认', exempt: '免修' }
 
 async function loadBook() {
   const request = ++generation

@@ -47,6 +47,9 @@ describe('ExamCreateDialog', () => {
     await wrapper.get('.course-item').trigger('click')
     await wrapper.get('[data-testid="exam-kind"]').setValue('midterm')
     await wrapper.get('[data-testid="exam-timing"]').setValue('per_student')
+    const [start, end] = wrapper.findAll('input[type="datetime-local"]')
+    await start.setValue('2026-12-31T23:15')
+    await end.setValue('2027-01-01T01:15')
     await wrapper.get('[data-testid="shuffle-questions"]').setValue(true)
     await wrapper.get('[data-testid="shuffle-options"]').setValue(true)
     await wrapper.get('[data-action="save-exam"]').trigger('click')
@@ -55,8 +58,8 @@ describe('ExamCreateDialog', () => {
       title: '期中考试',
       course_id: 2,
       duration_minutes: 60,
-      start_at: null,
-      end_at: null,
+      start_at: new Date('2026-12-31T23:15').toISOString(),
+      end_at: new Date('2027-01-01T01:15').toISOString(),
       exam_kind: 'midterm',
       timing_mode: 'per_student',
       shuffle_questions: true,

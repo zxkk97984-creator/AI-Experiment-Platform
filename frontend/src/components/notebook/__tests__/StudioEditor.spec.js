@@ -58,6 +58,7 @@ const storeState = vi.hoisted(() => ({
 
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: routerState.push, back: routerState.back }),
+  onBeforeRouteUpdate: vi.fn(),
   onBeforeRouteLeave: (hook) => {
     routerState.leaveHook = hook
   },

@@ -10,9 +10,9 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.errors import api_error
-from app.models import (ExperimentModule, ExperimentRecord, ExperimentSubmission, LabArtifact,
+from app.models import (ExperimentRecord, ExperimentSubmission, LabArtifact,
                         LabAssessment, LabFile, LabGradeRevision, LabRecord, LabRegradeBatch,
-                        LabRun, LabSubmission, Lesson, StorageObject)
+                        LabRun, LabSubmission, StorageObject)
 from app.services import lab_assessment_service as assessments
 from app.services import lab_data_service as data
 from app.services.lab_grading import grade_read, refresh_selected
@@ -217,14 +217,9 @@ def submit_lab(db, record, user, payload, settings):
     binding = db.scalar(select(LabRecord).where(LabRecord.record_id == record.id).with_for_update().execution_options(populate_existing=True))
     assessment = db.get(LabAssessment, binding.assessment_id)
     cfg = assessment.config
-    # B01：以本班 OfferingExperiment.deadline 为最终依据（已由 require_delivery 校验）；
-    # 本班显式设置 deadline 时覆盖共享内容 due_at，允许单班延期；未设本班截止时回落共享 due_at。
-    entry = db.get(Lesson, record.lesson_id) if record.lesson_id else db.get(ExperimentModule, record.module_id)
+    from app.services.offering_service import check_submission_deadline
+    check_submission_deadline(db, record, delivery)
     now = datetime.now(timezone.utc)
-    if delivery is None or delivery.deadline is None:
-        deadline = getattr(entry, 'due_at', None)
-        if deadline and now > deadline.replace(tzinfo=timezone.utc):
-            raise api_error(403, 'LAB_DEADLINE_PASSED', '实验提交已截止')
     # Freeze a record while its entire comparable score history is being migrated.
     if db.scalar(select(LabRun.id).where(LabRun.record_id == record.id,
         LabRun.kind == 'evaluate', LabRun.status.in_(['queued','running','recovering']))):

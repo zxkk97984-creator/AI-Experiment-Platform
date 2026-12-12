@@ -335,6 +335,47 @@ def test_switch_to_external_clears_metadata_and_file(client, db_session_factory,
     assert _video_keys(test_settings) == [], "切换外链后本地文件应被删除"
 
 
+def test_switch_away_from_video_clears_url_in_the_same_patch(client, db_session_factory, test_settings):
+    d = _setup(client, db_session_factory)
+    assert _upload(client, d["tok"]["t_own"], d["lid"], "a.mp4", mp4_bytes(), "video/mp4").status_code == 200
+
+    response = client.patch(f"{API}/lessons/{d['lid']}", headers=auth_header(d["tok"]["t_own"]), json={
+        "content_type": "markdown",
+        "video_url": "https://v.example.com/new.mp4",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["content_type"] == "markdown"
+    assert response.json()["video_url"] is None
+    assert response.json()["video_source"] == "external"
+    assert _video_keys(test_settings) == []
+
+
+def test_upload_rechecks_lesson_type_before_binding_file(
+    client, db_session_factory, test_settings, monkeypatch,
+):
+    from app.api import lesson_videos
+
+    d = _setup(client, db_session_factory)
+    original_store_upload = lesson_videos.store_upload
+
+    async def switch_type_during_upload(file, lesson_id, settings):
+        stored = await original_store_upload(file, lesson_id, settings)
+        with db_session_factory() as db:
+            lesson = db.get(models.Lesson, lesson_id)
+            lesson.content_type = "markdown"
+            db.commit()
+        return stored
+
+    monkeypatch.setattr(lesson_videos, "store_upload", switch_type_during_upload)
+    response = _upload(client, d["tok"]["t_own"], d["lid"], "a.mp4", mp4_bytes(), "video/mp4")
+    assert response.status_code == 409, response.text
+    assert _video_keys(test_settings) == []
+    with db_session_factory() as db:
+        lesson = db.get(models.Lesson, d["lid"])
+        assert lesson.content_type == "markdown"
+        assert lesson.video_object_id is None
+
+
 def test_video_url_none_keeps_uploaded_file(client, db_session_factory, test_settings):
     """video_url=None 且当前来源为 upload：不得隐式删除本地文件"""
     d = _setup(client, db_session_factory)

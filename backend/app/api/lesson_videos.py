@@ -42,8 +42,12 @@ router = APIRouter(tags=["lesson-videos"])
 logger = logging.getLogger("lesson_video")
 
 
-def _require_video_lesson(lesson_id: int, db: Session) -> Lesson:
-    lesson = db.get(Lesson, lesson_id)
+def _require_video_lesson(lesson_id: int, db: Session, *, lock: bool = False) -> Lesson:
+    if lock:
+        lesson = db.scalar(select(Lesson).where(Lesson.id == lesson_id).with_for_update()
+                           .execution_options(populate_existing=True))
+    else:
+        lesson = db.get(Lesson, lesson_id)
     if not lesson:
         raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
     if lesson.content_type != "video":
@@ -90,10 +94,8 @@ async def put_lesson_video(
             size_bytes=stored.size,
             created_by_id=current_user.id,
         )
-        # 文件写入和对象元数据准备好后再锁定最新课时，避免并发替换时误删。
-        lesson = db.execute(
-            select(Lesson).where(Lesson.id == lesson_id).with_for_update()
-        ).scalar_one()
+        lesson = _require_video_lesson(lesson_id, db, lock=True)
+        ensure_course_manager(lesson.chapter.course, current_user)
         old_key = lesson.video_storage_key
         old_object_id = lesson.video_object_id
         lesson.video_source = "upload"
@@ -140,7 +142,7 @@ def delete_lesson_video(
     current_user: User = Depends(get_current_user),
 ):
     """移除本地视频：恢复 external 来源，保持 video_url 为空；提交成功后删除文件。"""
-    lesson = _require_video_lesson(lesson_id, db)
+    lesson = _require_video_lesson(lesson_id, db, lock=True)
     ensure_course_manager(lesson.chapter.course, current_user)
 
     old_key = lesson.video_storage_key

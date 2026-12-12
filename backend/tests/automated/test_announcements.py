@@ -170,6 +170,25 @@ def test_publish_rejects_past_expiry(client, db_session_factory):
     assert resp.status_code == 422
 
 
+def test_announcement_expiry_preserves_the_instant_with_an_offset(client, db_session_factory):
+    from app.services.announcement_service import list_visible_announcements
+
+    admin = create_user(db_session_factory, "pub-offset-expiry", "admin")
+    token, _ = login(client, "pub-offset-expiry")
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(microsecond=0)
+    offset_expiry = expiry.astimezone(timezone(timedelta(hours=8)))
+
+    response = _publish_global(client, auth_header(token), expires_at=offset_expiry.isoformat())
+    assert response.status_code == 201
+    notice_id = response.json()["id"]
+    with db_session_factory() as db:
+        before = list_visible_announcements(db, admin, expiry - timedelta(seconds=1))
+        after = list_visible_announcements(db, admin, expiry)
+    assert notice_id in {notice.id for notice in before}
+    assert notice_id not in {notice.id for notice in after}
+    assert datetime.fromisoformat(response.json()["expires_at"]) == expiry
+
+
 # ── 可见性与幂等已读 ───────────────────────────────────────────
 
 

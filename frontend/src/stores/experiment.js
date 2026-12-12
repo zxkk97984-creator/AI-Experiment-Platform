@@ -33,6 +33,8 @@ export const useExperimentStore = defineStore('experiment', () => {
     if (Number.isInteger(nextProgression) && nextProgression > progressionRevision.value) progressionRevision.value = nextProgression
   }
   const cells = ref([])
+  const deadline = ref(null)
+  const deadlineSource = ref(null)
   const entryName = ref('')
   const entryDescription = ref('')
   // Phase 5：学生可见环境摘要（NotebookPlayer 标题下提示；不含 digest/tag）
@@ -158,6 +160,8 @@ export const useExperimentStore = defineStore('experiment', () => {
       }))
       raw.sort((a, b) => a.order - b.order)
       cells.value = raw
+      deadline.value = d.deadline
+      deadlineSource.value = d.deadline_source
       entryName.value = d.entry_name || ''
       entryDescription.value = d.entry_description || ''
       environmentSummary.value = d.environment_summary || null
@@ -640,7 +644,7 @@ export const useExperimentStore = defineStore('experiment', () => {
       }
     }
 
-    const payload = options ? { ...options, expected_record_revision: recordRevision.value } : undefined
+    const payload = { ...options, expected_record_revision: recordRevision.value }
     const submissionKey = JSON.stringify([recordId.value, recordRevision.value, payload])
     if (currentSubmissionKey !== submissionKey) { currentClientRequestId.value = null; currentSubmissionKey = submissionKey }
     // 生成/复用 client_request_id
@@ -653,10 +657,11 @@ export const useExperimentStore = defineStore('experiment', () => {
       const res = await experimentsAPI.submitRecord(
         recordId.value,
         currentClientRequestId.value,
-        ...(payload ? [payload] : []),
+        payload,
       )
       if (generation !== recordGeneration) return false
       const sub = res.data
+      recordRevision.value = Math.max(recordRevision.value, payload.expected_record_revision + 1)
       lastSubmitTime.value = new Date().toISOString()
       submitAttemptCount.value = sub.attempt_number
 
@@ -724,7 +729,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   return {
-    context, recordId, recordRevision, progressionRevision, cells, entryName, entryDescription,
+    context, recordId, recordRevision, progressionRevision, cells, entryName, entryDescription, deadline, deadlineSource,
     environmentSummary, labEnabled, progressionEnabled, cellCheckTargets, cellCheckResults,
     dirty, saving, saved, error, conflict, executingCellId,
     executionNotices, activeExecutionId, kernelStateLost, executionPollingPaused,

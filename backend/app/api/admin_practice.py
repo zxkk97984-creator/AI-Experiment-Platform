@@ -51,8 +51,9 @@ def _encode_cases(items: list[PracticeCaseInput]) -> list[dict]:
     return encoded
 
 
-def _problem_read(db: Session, problem: PracticeProblem, *, detail: bool = True) -> dict:
-    payload = practice_service.problem_read(db, problem, detail=False)
+def _problem_read(db: Session, problem: PracticeProblem, *, detail: bool = True,
+                  solver_count: int | None = None) -> dict:
+    payload = practice_service.problem_read(db, problem, solver_count=solver_count)
     # 当前评分版本（发布/改题后指向最新版本；未发布为 None）——所有管理端点同形状
     version = (db.get(JudgeGradingVersion, problem.current_grading_version_id)
                if problem.current_grading_version_id else None)
@@ -122,8 +123,9 @@ def list_problems(
         select(PracticeProblem.status, func.count()).group_by(PracticeProblem.status)
     ).all():
         summary[state] = int(count)
+    solver_counts = practice_service.distinct_solver_counts(db, [row.id for row in rows])
     return {
-        "items": [_problem_read(db, row) for row in rows],
+        "items": [_problem_read(db, row, solver_count=solver_counts.get(row.id, 0)) for row in rows],
         "total": total, "page": page.page, "page_size": page.page_size,
         "summary": summary,
     }

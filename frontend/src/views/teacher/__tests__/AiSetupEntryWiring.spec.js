@@ -41,6 +41,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => routeState,
   useRouter: () => routerState,
   onBeforeRouteLeave: vi.fn(),
+  onBeforeRouteUpdate: vi.fn(),
   RouterLink: { template: '<a><slot /></a>' },
 }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => appState }))

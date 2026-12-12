@@ -17,6 +17,7 @@ vi.mock('../../../api/exams.js', () => ({
 }))
 
 import { examsAPI } from '../../../api/exams.js'
+import { toDateTimeLocal } from '../../../utils/format.js'
 import ExamQuestionEditView from '../ExamQuestionEditView.vue'
 
 describe('ExamQuestionEditView', () => {
@@ -28,6 +29,25 @@ describe('ExamQuestionEditView', () => {
     examsAPI.getQuestions.mockResolvedValue({ data: { items: [] } })
     examsAPI.createQuestion.mockResolvedValue({ data: { id: 91 } })
     examsAPI.update.mockResolvedValue({ data: { id: 8, title: '期中考试', status: 'draft' } })
+  })
+
+  it.each(['midterm', 'final', 'other', 'empty'])('已有草稿的发布归属与题量校验 %s', async kind => {
+    examsAPI.get.mockResolvedValue({ data: { id: 8, status: 'draft', title: '考核',
+      exam_kind: kind === 'empty' ? 'midterm' : kind,
+      start_at: '2027-01-01T08:00:00Z', end_at: '2027-01-01T09:00:00Z' } })
+    if (kind !== 'empty') examsAPI.getQuestions.mockResolvedValue({ data: { items: [
+      { id: 1, prompt: 'Q', question_type: 'single_choice', options: { A: '1', B: '2' }, correct_answer: { correct: ['A'] }, points: 10 },
+    ] } })
+    const wrapper = mount(ExamQuestionEditView, { global: { stubs: { AppLayout: { template: '<main><slot /></main>' } } } })
+    await flushPromises()
+    const button = wrapper.get('.publish-button')
+    if (kind === 'other' || kind === 'empty') {
+      expect(button.element.disabled).toBe(true)
+    } else {
+      await button.trigger('click')
+      await flushPromises()
+      expect(examsAPI.update.mock.calls[0][1].gradebook_binding.category_key).toBe(kind)
+    }
   })
 
   it('管理员从课程资料进入后，按真实任务归属返回资料', async () => {
@@ -52,6 +72,23 @@ describe('ExamQuestionEditView', () => {
     expect(wrapper.find('.back-btn').text()).toContain(label)
     await wrapper.find('.back-btn').trigger('click')
     expect(navigation.push).toHaveBeenCalledWith(destination)
+  })
+
+  it('以本地时间显示 UTC 考试时间，只回写修改过的日期', async () => {
+    examsAPI.get.mockResolvedValue({ data: {
+      id: 8, title: '期中考试', status: 'draft',
+      start_at: '2026-12-31T15:15:40', end_at: '2026-12-31T17:15:30Z',
+    } })
+    const wrapper = mount(ExamQuestionEditView, { global: { stubs: { AppLayout: { template: '<main><slot /></main>' } } } })
+    await flushPromises()
+    expect(wrapper.get('#exam-start').element.value).toBe(toDateTimeLocal('2026-12-31T15:15:40Z'))
+    expect(wrapper.get('#exam-end').element.value).toBe(toDateTimeLocal('2026-12-31T17:15:30Z'))
+    await wrapper.get('#exam-end').setValue('2027-01-02T01:30')
+    await wrapper.get('.save-settings').trigger('click')
+    await flushPromises()
+    const payload = examsAPI.update.mock.calls[0][1]
+    expect(payload).not.toHaveProperty('start_at')
+    expect(payload.end_at).toBe(new Date('2027-01-02T01:30').toISOString())
   })
 
   it('使用双栏布局，并通过两个下拉框配置公开策略', async () => {

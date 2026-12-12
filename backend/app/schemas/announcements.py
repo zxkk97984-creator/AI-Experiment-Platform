@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.services.time_utils import as_utc
+
 
 class AnnouncementCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)
@@ -29,11 +31,11 @@ class AnnouncementCreate(BaseModel):
 
     @field_validator("expires_at")
     @classmethod
-    def reject_naive_expires_at(cls, value):
+    def normalize_expires_at(cls, value):
         # naive datetime 与 aware 服务端时间比较会产生 TypeError，明确拒绝
         if value is not None and value.tzinfo is None:
             raise ValueError("expires_at 必须包含时区（如 2026-08-08T00:00:00Z）")
-        return value
+        return as_utc(value)
 
 
 class AnnouncementRead(BaseModel):
@@ -48,3 +50,5 @@ class AnnouncementRead(BaseModel):
     published_at: datetime
     expires_at: datetime | None
     is_read: bool
+
+    _normalize_read_times = field_validator("published_at", "expires_at")(as_utc)

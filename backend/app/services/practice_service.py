@@ -807,9 +807,27 @@ def ai_token_sink():
     return totals, _sink
 
 
+def distinct_solver_counts(db: Session, problem_ids: list[int]) -> dict[int, int]:
+    if not problem_ids:
+        return {}
+    rows = db.execute(
+        select(PracticeSubmission.problem_id, func.count(PracticeSubmission.student_id.distinct()))
+        .where(
+            PracticeSubmission.problem_id.in_(problem_ids),
+            PracticeSubmission.grading_status == "completed",
+            PracticeSubmission.score >= PRACTICE_SOLVED_SCORE,
+        )
+        .group_by(PracticeSubmission.problem_id)
+    )
+    return {problem_id: count for problem_id, count in rows}
+
+
 def problem_read(db: Session, problem: PracticeProblem, *, student_id: int | None = None,
-                 detail: bool = False, progress: dict | None = None) -> dict:
+                 detail: bool = False, progress: dict | None = None,
+                 solver_count: int | None = None) -> dict:
     """题目序列化：学生视角不含隐藏用例与参考解法。"""
+    if solver_count is None:
+        solver_count = distinct_solver_counts(db, [problem.id]).get(problem.id, 0)
     payload = {
         "id": problem.id,
         "title": problem.title,
@@ -821,7 +839,7 @@ def problem_read(db: Session, problem: PracticeProblem, *, student_id: int | Non
         "time_limit_ms": problem.time_limit_ms,
         "memory_limit_kb": problem.memory_limit_kb,
         "total_attempts": int(problem.total_attempts or 0),
-        "distinct_solvers": int(problem.distinct_solvers or 0),
+        "distinct_solvers": solver_count,
         "current_grading_version_id": problem.current_grading_version_id,
         "created_at": problem.created_at.isoformat() if problem.created_at else None,
     }

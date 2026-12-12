@@ -320,3 +320,25 @@ def test_teacher_can_view_and_review_module_submission(client, db_session_factor
                                 headers=auth_header(t2_tok),
                                 json={"score": 90.0})
     assert other_review.status_code == 404
+
+
+def test_feedback_without_score_stays_pending_until_zero_score(client, db_session_factory):
+    ctx = _setup_submission(client, db_session_factory)
+    teacher = auth_header(ctx['t_tok'])
+    student = auth_header(ctx['s_tok'])
+    url = f"{API}/experiments/submissions/{ctx['sub_id']}/review"
+    def pending():
+        summary = client.get(f'{API}/dashboard/teacher', headers=teacher).json()['summary']
+        return summary['pending_review_count']
+    initial = pending()
+    assert initial > 0
+    assert client.patch(url, headers=teacher, json={'feedback': '请补充分析'}).status_code == 200
+    assert pending() == initial
+    history = f"{API}/users/me/history/experiment/{ctx['sub_id']}"
+    item = client.get(history, headers=student).json()
+    assert item['status'] == 'submitted' and item['feedback'] == '请补充分析'
+    assert client.patch(url, headers=teacher, json={'score': 0}).status_code == 200
+    assert client.patch(url, headers=teacher, json={'feedback': '已复核'}).status_code == 200
+    assert pending() == initial - 1
+    item = client.get(history, headers=student).json()
+    assert item['status'] == 'graded' and item['score'] == 0 and item['feedback'] == '已复核'

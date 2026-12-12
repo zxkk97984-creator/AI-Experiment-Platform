@@ -98,6 +98,9 @@ class _FakeAIClient:
     def __init__(self, settings=None, *args, **kwargs):
         self._settings = settings
 
+    def close(self):
+        self.closed = True
+
     def chat_json(self, messages, operation=None, **kwargs):
         return RUBRIC_JSON if operation == "rubric_generation" else AI_GRADE_JSON
 
@@ -688,8 +691,7 @@ def test_ai_failure_preserves_deterministic_stage_and_never_fabricates_total(
     with db_session_factory() as db:
         setup.run_trial_deterministic(db, redis_client, test_settings, created.json()["id"])
 
-    class InvalidAIClient:
-        def __init__(self, *args, **kwargs): pass
+    class InvalidAIClient(_FakeAIClient):
         def chat_json(self, *args, **kwargs): return {}
 
     monkeypatch.setattr(setup, "DeepSeekClient", InvalidAIClient)

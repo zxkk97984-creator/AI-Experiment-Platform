@@ -21,7 +21,7 @@ import logging
 import secrets
 import threading
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -435,8 +435,10 @@ def run_setup_job(db: Session, redis_client: Redis, settings: Settings, job_id: 
 
     if job.stage == "generating_rubric" and job.draft_rubric_id is None:
         try:
-            with _setup_lease_heartbeat(db, job_id, token):
-                client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
+            with (
+                _setup_lease_heartbeat(db, job_id, token),
+                closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
+            ):
                 rubric = rubric_service.generate_rubric(
                     db, client, kind=job.question_kind, question_id=job.question_id,
                     snapshot=_snapshot_for(db, job),
@@ -607,8 +609,10 @@ def _generate_test_groups(db: Session, job: AiGradingSetupJob, settings: Setting
         if job.requested_reference_solution is not None else getattr(question, "reference_solution", None),
         teacher_constraints=job.requested_teacher_constraints or question.teacher_constraints,
     )
-    client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
-    with tempfile.TemporaryDirectory(prefix="dai-setup-gen-") as tmp:
+    with (
+        closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
+        tempfile.TemporaryDirectory(prefix="dai-setup-gen-") as tmp,
+    ):
         result = generate_test_groups(
             client, snapshot, settings, workdir=tmp,
             host_workdir=settings.judge_host_work_dir or None,
@@ -993,8 +997,10 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
             rubric, dict(candidate.get("context") or {}), run.code,
             deterministic, static, rubric_version=int(candidate.get("rubric_version") or 1),
         )
-        with _trial_lease_heartbeat(db, run_id, token):
-            client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
+        with (
+            _trial_lease_heartbeat(db, run_id, token),
+            closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
+        ):
             raw = client.chat_json(messages, operation="ai_grading")
         parsed = AIGradeResponse.model_validate(raw)
         errors = validate_ai_output(
@@ -1076,8 +1082,10 @@ def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
         }
         messages = build_grading_messages(dict(rubric.rubric_json or {}), question_snapshot,
                                           run.code, {}, static, rubric_version=rubric.version)
-        with _trial_lease_heartbeat(db, run_id, token):
-            client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
+        with (
+            _trial_lease_heartbeat(db, run_id, token),
+            closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
+        ):
             raw = client.chat_json(messages, operation="ai_grading")
         parsed = AIGradeResponse.model_validate(raw)
         errors = validate_ai_output(dict(rubric.rubric_json or {}), parsed.model_dump(),

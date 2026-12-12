@@ -413,3 +413,38 @@ def test_exam_sample_run_requires_an_active_owned_attempt(client, db_session_fac
     )
     assert not_started.status_code == 403
     assert forbidden_teacher.status_code == 403
+
+
+def test_active_exam_blocks_account_disable_and_csv_and_pins_dashboard(client, db_session_factory):
+    from app.models import Exam, ExamSubmission, Assignment, JudgeQuestion
+    from sqlalchemy import select
+    ctx = _seed(client, db_session_factory, timing_mode='per_student')
+    create_user(db_session_factory, 'life_admin', 'admin')
+    admin = auth_header(login(client, 'life_admin')[0])
+    teacher = auth_header(ctx['teacher'])
+    student = auth_header(ctx['student'])
+    path = f"{API}/exams/{ctx['exam_id']}"
+    assert client.patch(path, headers=teacher, json={'status': 'published'}).status_code == 200
+    assert client.post(path + '/start', headers=student).status_code == 201
+    with db_session_factory() as db:
+        exam = db.get(Exam, ctx['exam_id'])
+        exam.end_at = utc_now() - timedelta(minutes=1)
+        attempt = db.scalar(select(ExamSubmission).where(ExamSubmission.exam_id == exam.id))
+        sid = attempt.student_id
+        for i in range(-1, 11):
+            task = Assignment(course_id=exam.course_id, offering_id=exam.offering_id,
+                              title=f'A{i}', status='published', due_at=utc_now() + timedelta(minutes=i))
+            db.add(task)
+            db.flush()
+            db.add(JudgeQuestion(assignment_id=task.id, title='Q', function_name='f', hidden_tests=''))
+        db.commit()
+    body = client.get(f'{API}/dashboard/student', headers=student).json()
+    assert body['priority_items'][0]['in_progress'] and body['priority_items'][0]['kind'] == 'exam'
+    assert body['summary']['pending_assignment_count'] == 10
+    for suffix in ('', '/status'):
+        denied = client.patch(f'{API}/users/{sid}{suffix}', headers=admin,
+                              json={'status': 'disabled', 'reason': '测试在考保护'})
+        assert denied.status_code == 409 and denied.json()['detail']['code'] == 'EXAM_IN_PROGRESS', denied.text
+    result = client.post(path + '/audience/import?kind=exclude', headers=teacher, files={
+        'file': ('audience.csv', '学号,姓名,账号\nS001,学生,life_student\n'.encode('utf-8-sig'), 'text/csv')})
+    assert result.status_code == 409 and result.json()['detail']['code'] == 'AUDIENCE_IMPORT_LOCKED', result.text

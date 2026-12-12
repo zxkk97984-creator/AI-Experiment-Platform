@@ -29,6 +29,7 @@ vi.mock('../../../stores/auth', () => ({
 }))
 
 import { experimentsAPI } from '../../../api/experiments.js'
+import { toDateTimeLocal } from '../../../utils/format.js'
 
 function makeModules(count) {
   return Array.from({ length: count }, (_, index) => ({
@@ -151,7 +152,9 @@ describe('实验模块管理页 ExperimentManageView', () => {
   })
 
   it('编辑信息弹窗可保存修改并刷新列表', async () => {
-    experimentsAPI.listModules.mockResolvedValue({ data: { items: makeModules(1) } })
+    const modules = makeModules(1)
+    modules[0].due_at = '2026-08-01T10:30:45-04:00'
+    experimentsAPI.listModules.mockResolvedValue({ data: { items: modules } })
     const wrapper = await mountPage()
     await flushPromises()
 
@@ -159,6 +162,7 @@ describe('实验模块管理页 ExperimentManageView', () => {
     await flushPromises()
 
     const panel = wrapper.get('.create-panel')
+    expect(panel.get('#experiment-due-at').element.value).toBe(toDateTimeLocal('2026-08-01T14:30:45Z'))
     await panel.get('input[type="text"]').setValue('改名后的实验')
     const saveButton = wrapper.findAll('button').find((item) => item.text().includes('保存信息'))
     expect(saveButton).toBeDefined()
@@ -166,8 +170,26 @@ describe('实验模块管理页 ExperimentManageView', () => {
     await flushPromises()
 
     expect(experimentsAPI.updateModule).toHaveBeenCalledWith(1, expect.objectContaining({ name: '改名后的实验' }))
+    expect(experimentsAPI.updateModule.mock.calls[0][1]).not.toHaveProperty('due_at')
     expect(showToastMock).toHaveBeenCalledWith('保存成功', 'success')
     expect(wrapper.find('.create-panel').exists()).toBe(false)
+  })
+
+  it.each(['2026-08-03T11:15', ''])('编辑实验截止时间为 %s 时使用本地时间或清空期限', async (value) => {
+    const modules = makeModules(1)
+    modules[0].due_at = '2026-08-01T10:30:00'
+    experimentsAPI.listModules.mockResolvedValue({ data: { items: modules } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.get('[data-action="edit-info"]').trigger('click')
+    const input = wrapper.get('#experiment-due-at')
+    expect(input.element.value).toBe(toDateTimeLocal('2026-08-01T10:30:00Z'))
+    await input.setValue(value)
+    await wrapper.get('.create-panel').trigger('submit')
+    await flushPromises()
+    expect(experimentsAPI.updateModule).toHaveBeenCalledWith(1, expect.objectContaining({
+      due_at: value ? new Date(value).toISOString() : null,
+    }))
   })
 
   it('编辑没有 Notebook 的历史模块时自动初始化并进入编辑器', async () => {

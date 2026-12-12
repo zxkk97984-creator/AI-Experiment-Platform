@@ -1,13 +1,15 @@
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.schemas.environments import EnvironmentSummaryRead, ImportDiagnosticRead
 from app.roles import UserRole
 from app.security import validate_password_rules
 from app.services.time_utils import as_utc
+
+UTCDateTime = Annotated[datetime, AfterValidator(as_utc)]
 
 # ── 输入硬上限（TASK-004） ────────────────────────────────────
 # 超限在 Schema 校验层拒绝（422），发生在写库、入队或启动 Docker 之前。
@@ -404,7 +406,7 @@ class LessonCreate(BaseModel):
     content: str | None = None
     notebook_path: str | None = None
     video_url: str | None = None
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     order_index: int = 0
     status: Literal["draft", "published", "pending"] = "draft"
 
@@ -422,7 +424,7 @@ class LessonUpdate(BaseModel):
     content: str | None = None
     notebook_path: str | None = None
     video_url: str | None = None
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     order_index: int | None = None
     chapter_id: int | None = None
     status: Literal["draft", "published", "pending"] | None = None
@@ -455,7 +457,7 @@ class LessonRead(BaseModel):
     video_filename: str | None = None
     video_content_type: str | None = None
     video_size: int | None = None
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     order_index: int
     status: str = "published"
 
@@ -499,7 +501,7 @@ class AssignmentCreate(BaseModel):
     description: str | None = None
     # 创建只允许草稿；发布必须走 POST /assignments/{id}/publish
     status: Literal["draft"] = "draft"
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     # ── 环境档位绑定（Phase 4：教师选择） ─────────────────────
     # 教师显式选择 available 环境版本；省略时服务层解析 basic 当前可用版本。
     environment_version_id: int | None = None
@@ -522,7 +524,7 @@ class AssignmentUpdate(BaseModel):
     """更新作业：status 不可修改，发布/取消发布只能走 /publish 与 /unpublish"""
     title: str | None = None
     description: str | None = None
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     # 环境字段仅在作业 draft 状态可修改（API 层门禁）
     environment_version_id: int | None = None
     import_policy_mode: Literal["unrestricted", "restricted"] | None = None
@@ -555,7 +557,7 @@ class AssignmentRead(BaseModel):
     title: str
     description: str | None = None
     status: str
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     published_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -822,6 +824,8 @@ class ExamCreate(BaseModel):
 
 
 class ExamUpdate(BaseModel):
+    makeup_for_id: int | None = Field(default=None, gt=0)
+    makeup_rule: Literal["highest", "replace", "capped"] | None = None
     title: str | None = None
     status: Literal["draft", "published"] | None = None
     duration_minutes: int | None = None
@@ -847,6 +851,8 @@ class ExamUpdate(BaseModel):
 
 
 class ExamRead(BaseModel):
+    makeup_for_id: int | None = Field(default=None, gt=0)
+    makeup_rule: Literal["highest", "replace", "capped"] | None = None
     model_config = ConfigDict(from_attributes=True)
 
     offering_id: int | None = None
@@ -1120,10 +1126,10 @@ class NotebookTemplateVersionRead(BaseModel):
 
 class ExperimentModuleCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    name: str
+    name: str = Field(min_length=1, max_length=200)
     description: str | None = None
     template_id: int | None = None
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     # 创建只允许草稿；发布必须走 POST /experiments/modules/{id}/publish
     status: Literal["draft"] = "draft"
 
@@ -1131,10 +1137,12 @@ class ExperimentModuleCreate(BaseModel):
 class ExperimentModuleUpdate(BaseModel):
     """更新模块：status 不可修改，发布/取消发布只能走 publish/unpublish 端点"""
     model_config = ConfigDict(extra="forbid")
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
     template_id: int | None = None
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
+
+    _check_name = field_validator("name")(_reject_null_update)
 
 
 class ExperimentModuleRead(BaseModel):
@@ -1146,7 +1154,7 @@ class ExperimentModuleRead(BaseModel):
     template_id: int | None = None
     owner_id: int | None = None
     status: str
-    due_at: datetime | None = None
+    due_at: UTCDateTime | None = None
     origin: str = "manual"
 
 
@@ -1354,6 +1362,8 @@ class ExperimentReviewUpdate(BaseModel):
 
 
 class ExperimentRecordDetailResponse(BaseModel):
+    deadline: datetime | None = None
+    deadline_source: str | None = None
     offering_id: int | None = None
     """GET /records/{id} 完整响应（学生不含 source_hidden cells）"""
     id: int

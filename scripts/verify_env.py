@@ -32,6 +32,7 @@ import subprocess
 import tempfile
 import sys
 import time
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -101,16 +102,29 @@ def docker_available() -> tuple[bool, str]:
     return True, result.stdout.strip()
 
 
+def _remove_container(docker: str, container_id: str) -> bool:
+    try:
+        result = subprocess.run([docker, "rm", "-f", container_id], capture_output=True,
+                                text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"清理容器 {container_id} 失败: {exc}", file=sys.stderr)
+        return False
+    if result.returncode:
+        print(f"清理容器 {container_id} 失败: {result.stderr}", file=sys.stderr)
+        return False
+    return True
+
+
 def run_container(name: str, run_id: str, args: list[str], port: int, container_port: int,
-                  timeout: float) -> None:
+                  timeout: float, rollback: ExitStack) -> None:
     docker = shutil.which("docker") or "docker"
     cmd = [docker, "run", "-d", "--rm", "--name", name, "--label", f"{LABEL_KEY}={run_id}",
            "-p", f"127.0.0.1:{port}:{container_port}"] + args
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     if result.returncode != 0:
-        raise SystemExit(f"启动容器失败: {' '.join(cmd)}\n{result.stdout}\n{result.stderr}")
+        raise SystemExit(f"启动容器 {name} 失败: {result.stderr}")
+    rollback.callback(_remove_container, docker, result.stdout.strip())
     if not wait_tcp(port, timeout=timeout):
-        subprocess.run([docker, "rm", "-f", name], capture_output=True, text=True)
         raise SystemExit(f"容器 {name} 在 {timeout}s 内未就绪（127.0.0.1:{port}）")
 
 
@@ -156,6 +170,14 @@ def child_environment(ctx: dict) -> dict:
 
 
 def cmd_up(args: argparse.Namespace) -> int:
+    with ExitStack() as rollback:
+        status = _start_environment(args, rollback)
+        if status == 0:
+            rollback.pop_all()
+        return status
+
+
+def _start_environment(args: argparse.Namespace, rollback: ExitStack) -> int:
     ok, detail = docker_available()
     if not ok:
         print(json.dumps({"ok": False, "reason": detail}, ensure_ascii=False), file=sys.stderr)
@@ -175,7 +197,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     redis_port = free_port()
     run_container(f"dai-verify-redis-{run_id}", run_id, [REDIS_IMAGE], redis_port, 6379,
-                  timeout=30)
+                  timeout=30, rollback=rollback)
     ctx["redis_port"] = redis_port
     ctx["redis_url"] = f"redis://127.0.0.1:{redis_port}/15"
     ctx["redis_image"] = REDIS_IMAGE
@@ -187,7 +209,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             f"dai-verify-mysql-{run_id}", run_id,
             ["-e", f"MYSQL_ROOT_PASSWORD={password}", "-e", "MYSQL_DATABASE=dai_verify",
              MYSQL_IMAGE],
-            mysql_port, 3306, timeout=180,
+            mysql_port, 3306, timeout=180, rollback=rollback,
         )
         ctx["mysql_port"] = mysql_port
         ctx["mysql_password"] = password
@@ -211,11 +233,14 @@ def cmd_down(args: argparse.Namespace) -> int:
         return 3
     filters = ["--filter", f"label={LABEL_KEY}={args.run_id}"]
     listed = subprocess.run([docker, "ps", "-aq", *filters], capture_output=True, text=True, timeout=60)
-    ids = [line for line in listed.stdout.split() if line]
-    for container_id in ids:
-        subprocess.run([docker, "rm", "-f", container_id], capture_output=True, text=True, timeout=120)
-    print(json.dumps({"ok": True, "run_id": args.run_id, "removed": len(ids)}, ensure_ascii=False))
-    return 0
+    if listed.returncode:
+        print(f"查询容器失败: {listed.stderr}", file=sys.stderr)
+        return 3
+    ids = listed.stdout.split()
+    removed = sum(_remove_container(docker, container_id) for container_id in ids)
+    ok = removed == len(ids)
+    print(json.dumps({"ok": ok, "run_id": args.run_id, "removed": removed}, ensure_ascii=False))
+    return 0 if ok else 3
 
 
 def cmd_status(args: argparse.Namespace) -> int:

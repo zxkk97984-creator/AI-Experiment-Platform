@@ -201,6 +201,7 @@ def test_middleware_counts_5xx_and_logs_template(
     http_logs = [r for r in caplog.records if r.getMessage() == "http_request"]
     assert http_logs
     rec = http_logs[-1]
+    assert rec.request_id == resp.headers["X-Request-ID"]
     assert rec.status_code == 503
     assert rec.path == f"{API}/health/ready"
     assert rec.latency_ms >= 0
@@ -215,9 +216,11 @@ def test_middleware_path_template_is_low_cardinality(
     token, _ = login(client, "ops-teacher")
     caplog.clear()
     with caplog.at_level(logging.INFO, logger="dai.main"):
-        resp = client.get(f"{API}/courses/987654", headers=auth_header(token))
+        resp = client.get(f"{API}/courses/987654",
+                          headers={**auth_header(token), "X-Request-ID": "course-request"})
     assert resp.status_code == 404
     rec = next(r for r in caplog.records if r.getMessage() == "http_request")
+    assert rec.request_id == resp.headers["X-Request-ID"] == "course-request"
     assert rec.path == f"{API}/courses/{{course_id}}"
     assert "987654" not in rec.path
 

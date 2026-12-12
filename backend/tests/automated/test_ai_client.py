@@ -409,3 +409,40 @@ def test_api_key_not_in_repr():
     )
     client_repr = repr(client)
     assert "unit-test-ai-credential" not in client_repr
+
+
+@pytest.mark.parametrize("operation", ["lab_stage_checks", "lab_stage_feedback"])
+def test_notebook_stage_operations_send_bounded_requests(operation):
+    from app.services.ai_client import DeepSeekClient
+
+    def handler(request):
+        assert json.loads(request.content)["max_tokens"] > 0
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    client = DeepSeekClient(make_test_settings(), transport=httpx.MockTransport(handler))
+    try:
+        assert client.chat_json([{"role": "user", "content": "test"}], operation=operation) == {"ok": True}
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("body", [
+    [],
+    {"choices": [None]},
+    {"choices": [{"message": ["unexpected"]}]},
+    {"choices": [{"message": {"content": '[{"ok": true}]'}}]},
+])
+def test_malformed_completion_reports_retryable_json_error(body):
+    from app.services.ai_client import AIServiceError, DeepSeekClient
+
+    client = DeepSeekClient(
+        make_test_settings(ai_max_retries=0),
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body)),
+    )
+    try:
+        with pytest.raises(AIServiceError) as exc_info:
+            client.chat_json([{"role": "user", "content": "test"}], operation="ai_grading")
+    finally:
+        client.close()
+    assert exc_info.value.retryable is True
+    assert exc_info.value.code == "bad_json"

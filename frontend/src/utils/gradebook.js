@@ -4,6 +4,7 @@ export const SOURCE_KIND_LABELS = { manual: '人工录入', assignment: '作业'
 export const PENDING_ISSUES = ['manual', 'pending', 'missing_pending', 'source_pending', 'empty']
 
 export const CELL_STATE_LABELS = {
+  not_assigned: '未安排',
   scored: '已评分',
   pending: '待评分',
   missing: '确认缺交',

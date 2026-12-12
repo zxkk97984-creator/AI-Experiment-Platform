@@ -10,6 +10,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: '4' } }),
   useRouter: () => ({ push: mocks.push }),
   onBeforeRouteLeave: (hook) => { mocks.leave = hook },
+  onBeforeRouteUpdate: vi.fn(),
 }))
 vi.mock('../../../api/assignments.js', () => ({ assignmentsAPI: mocks }))
 vi.mock('../../../api/judge.js', () => ({ judgeAPI: mocks }))

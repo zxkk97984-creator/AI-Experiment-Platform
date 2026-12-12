@@ -6,7 +6,7 @@
 // 题目统一继承作业环境与导入规则，不再提供题目级覆盖。
 // 数据契约不变：public_cases 仍为 JSON 数组、hidden_tests 仍为 pytest 代码字符串提交。
 import { ref, computed, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import AIQuestionConfig from '../../components/ai/AIQuestionConfig.vue'
@@ -119,10 +119,16 @@ function formSnapshot() {
 function markFormClean() { cleanSnapshot.value = formSnapshot() }
 const isDirty = computed(() => activeId.value !== null && formSnapshot() !== cleanSnapshot.value)
 
-onBeforeRouteLeave((_to, _from, next) => {
+function checkUnsavedQuestion(_to, _from, next) {
   if (!isDirty.value) { next(); return }
   if (window.confirm('当前题目有未保存的修改，确定离开吗？')) next()
   else next(false)
+}
+
+onBeforeRouteLeave(checkUnsavedQuestion)
+onBeforeRouteUpdate((to, from, next) => {
+  if (to.path === from.path) next()
+  else checkUnsavedQuestion(to, from, next)
 })
 
 function handleBeforeUnload(event) {
@@ -657,7 +663,7 @@ onBeforeUnmount(() => {
             <dd><input id="assignment-due-at" v-model="scheduleDueLocal" type="datetime-local" /></dd>
           </div>
         </dl>
-        <GradebookBindingField v-if="assignmentDraft" v-model="gradebookBinding" class="qe-binding"
+        <GradebookBindingField v-if="assignmentDraft || assignment?.offering_id" kind="assignment" :source="assignment?.id" :published="!assignmentDraft" v-model="gradebookBinding" class="qe-binding"
                                :offering-id="assignment?.offering_id" default-key="regular" :disabled="publishing" />
         <button type="button" class="btn btn-sm btn-primary qe-schedule-save" :disabled="scheduleSaving" @click="requestScheduleSave">
           {{ scheduleSaving ? '保存中...' : '保存时间设置' }}

@@ -27,7 +27,9 @@ const toastIcon = {
       <span class="toast-text">{{ app.toastMessage }}</span>
     </div>
   </Transition>
-  <RouterView />
+  <RouterView v-slot="{ Component, route }">
+    <component :is="Component" :key="route.meta.preserveRouteView ? route.name : route.path" />
+  </RouterView>
 </template>
 
 <style scoped>

@@ -164,9 +164,13 @@ def test_metrics_never_block_request(client, db_session_factory, monkeypatch):
     assert response.status_code == 200, response.text
 
 
-def test_flush_task_start_and_stop_are_bounded():
+def test_flush_task_start_and_stop_are_bounded(monkeypatch):
     """启动/停止 flush 任务在事件循环中可用且有界（不阻塞退出）。"""
     import asyncio
+    from unittest.mock import Mock
+
+    metrics_client = Mock()
+    monkeypatch.setattr(op_metrics, "_metrics_redis", metrics_client)
 
     async def _run():
         task = op_metrics.start_flush_task()
@@ -175,6 +179,8 @@ def test_flush_task_start_and_stop_are_bounded():
         return task.cancelled() or task.done()
 
     assert asyncio.run(_run()) is True
+    metrics_client.close.assert_called_once_with()
+    assert op_metrics._metrics_redis is None
 
 
 # ─────────────────────────────────────────────────────────────

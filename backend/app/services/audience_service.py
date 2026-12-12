@@ -300,7 +300,7 @@ def assignment_visible_condition(student_id: int):
         ),
     )
     from app.services.offering_service import offering_student_predicate
-    return and_(or_(base, include), or_(~exclude, include), offering_student_predicate(Assignment.offering_id, student_id))
+    return and_(Assignment.status == "published", or_(base, include), or_(~exclude, include), offering_student_predicate(Assignment.offering_id, student_id))
 
 
 def exam_visible_condition(student_id: int):
@@ -333,7 +333,7 @@ def exam_visible_condition(student_id: int):
         ),
     )
     from app.services.offering_service import offering_student_predicate
-    return and_(or_(base, include), or_(~exclude, include), offering_student_predicate(Exam.offering_id, student_id))
+    return and_(Exam.status == "published", or_(base, include), or_(~exclude, include), offering_student_predicate(Exam.offering_id, student_id))
 
 
 def student_in_assignment_audience(db: Session, assignment: Assignment, student_id: int,
@@ -490,7 +490,9 @@ def import_audience_students(
     """按 CSV 行导入任务级白名单 / 排除名单。返回 created/updated/skipped/errors。"""
     if kind not in ("include", "exclude"):
         raise ValueError("kind 必须为 include 或 exclude")
-    task = _task_model(db, task_type, task_id)
+    task = _task_model(db, task_type, task_id, current=True)
+    if task.status != 'draft':
+        raise api_error(409, 'AUDIENCE_IMPORT_LOCKED', '仅草稿可批量导入名单')
     class_model, student_model = _link_models(task_type)
     if task_type == "assignment":
         existing_rows = db.scalars(select(AssignmentAudienceStudent).where(

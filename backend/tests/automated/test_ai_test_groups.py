@@ -712,6 +712,10 @@ class FakeAIClient:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = []
+        self.closed = False
+
+    def close(self):
+        self.closed = True
 
     def chat_json(self, messages, *, operation=None):
         self.calls.append(messages)

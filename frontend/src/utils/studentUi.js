@@ -132,7 +132,9 @@ export function feedbackStatus(item) {
   if (score == null || score === '') return 'pending'
   const s = Number(score)
   if (Number.isNaN(s)) return 'pending'
-  return s < 60 ? 'needs_revision' : 'passed'
+  const maximum = Number(item.max_score ?? (item.kind === 'exam' ? 0 : 100))
+  if (!Number.isFinite(maximum) || maximum <= 0) return 'unclassified'
+  return s * 100 < maximum * 60 ? 'needs_revision' : 'passed'
 }
 
 /** 反馈组合过滤：状态 / 课程 / 关键字（标题与课程名） */
@@ -143,11 +145,11 @@ export function filterFeedback(items, filters) {
     if (f.status && f.status !== 'all' && feedbackStatus(item) !== f.status) return false
     if (f.courseId != null && f.courseId !== '') {
       // 优先按 courseId 数字比较；数据源无 courseId 时按 courseTitle 兜底（如 dashboard 聚合）
-      const own = item?.courseId ?? item?.course_title
+      const own = item?.courseId ?? item?.course_id ?? item?.course_title
       if (own == null || String(own) !== String(f.courseId)) return false
     }
     if (query) {
-      const hay = `${item?.title || ''} ${item?.courseTitle || ''}`.toLowerCase()
+      const hay = `${item?.title || ''} ${item?.courseTitle || item?.course_title || ''}`.toLowerCase()
       if (!hay.includes(query)) return false
     }
     return true

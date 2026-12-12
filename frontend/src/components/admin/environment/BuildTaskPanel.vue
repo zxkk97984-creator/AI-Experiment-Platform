@@ -4,6 +4,7 @@ import { ref, onMounted, computed, watch, onBeforeUnmount } from 'vue'
 import { environmentsAPI } from '../../../api/environments.js'
 import { useAppStore } from '../../../stores/app.js'
 import { statusBadge } from '../../../utils/status.js'
+import { createLatestRequestGuard } from '../../../utils/latestRequest.js'
 
 const app = useAppStore()
 const builds = ref([])
@@ -11,6 +12,9 @@ const loading = ref(true)
 const activeLog = ref(null)   // 当前查看日志的任务
 const logText = ref('')
 const logLoading = ref(false)
+const buildsRequest = createLatestRequestGuard()
+const logRequest = createLatestRequestGuard()
+let buildsPending = false
 
 const BUILD_STATUS_MAP = {
   queued: { label: '排队中', color: 'info' },
@@ -30,33 +34,41 @@ function fmtTime(value) {
 }
 
 async function fetchBuilds() {
+  const request = buildsRequest.begin()
+  buildsPending = true
   try {
     const res = await environmentsAPI.listBuilds(100)
-    builds.value = res.data || []
+    if (buildsRequest.isLatest(request)) builds.value = res.data || []
   } catch {
-    app.showToast('加载失败', 'error')
+    if (buildsRequest.isLatest(request)) app.showToast('加载失败', 'error')
   } finally {
-    loading.value = false
+    if (buildsRequest.isLatest(request)) {
+      buildsPending = false
+      loading.value = false
+    }
   }
 }
 
 async function openLog(job) {
+  const request = logRequest.begin()
   activeLog.value = job
   logText.value = ''
   logLoading.value = true
   try {
     const res = await environmentsAPI.getBuildLog(job.id)
-    logText.value = res.data?.log_text || ''
+    if (logRequest.isLatest(request)) logText.value = res.data?.log_text || ''
   } catch {
-    logText.value = '日志加载失败'
+    if (logRequest.isLatest(request)) logText.value = '日志加载失败'
   } finally {
-    logLoading.value = false
+    if (logRequest.isLatest(request)) logLoading.value = false
   }
 }
 
 function closeLog() {
+  logRequest.invalidate()
   activeLog.value = null
   logText.value = ''
+  logLoading.value = false
 }
 
 function canRetry(job) {
@@ -87,11 +99,17 @@ function stopPolling() {
 }
 watch(hasActive, (active) => {
   stopPolling()
-  if (active) timer = setInterval(fetchBuilds, 2000)
+  if (active) timer = setInterval(() => {
+    if (!buildsPending) fetchBuilds()
+  }, 2000)
 })
 
 onMounted(fetchBuilds)
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  buildsRequest.invalidate()
+  logRequest.invalidate()
+  stopPolling()
+})
 </script>
 
 <template>

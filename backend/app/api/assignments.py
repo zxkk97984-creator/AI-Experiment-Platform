@@ -1,3 +1,5 @@
+from contextlib import closing
+
 from fastapi import APIRouter, Body, Depends, File, UploadFile, status
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session
@@ -416,8 +418,8 @@ def publish_assignment(
         from app.services.op_metrics import ai_metrics_sink
         from app.services.rubric_service import ensure_locked_rubrics_for_publish
         try:
-            client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
-            ensure_locked_rubrics_for_publish(db, client, questions)
+            with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
+                ensure_locked_rubrics_for_publish(db, client, questions)
         except AIServiceError as exc:
             raise api_error(503, "AI_RUBRIC_UNAVAILABLE", f"Rubric 生成失败: {exc}")
 
@@ -426,15 +428,10 @@ def publish_assignment(
         assignment.published_at = utc_now()
     # 发布任务默认计入课程总评：只有带 offering_id 的班级任务才建分项，课程模板不建。
     binding = payload.gradebook_binding if payload else None
-    if assignment.offering_id and (binding is None or binding.enabled):
+    if assignment.offering_id:
         from app.services import gradebook_service as grades
-
-        grades.bind_task_column(
-            db, assignment.offering_id, current_user.id, source_kind="assignment", source_id=assignment.id,
-            title=assignment.title,
-            category_key=(binding.category_key if binding and binding.category_key
-                          else grades.TASK_CATEGORY_BY_KIND["assignment"]),
-        )
+        grades.sync_binding(db, assignment.offering_id, current_user.id, 'assignment',
+                            assignment.id, assignment.title, binding, 'regular')
     db.commit()
     db.refresh(assignment)
     return assignment

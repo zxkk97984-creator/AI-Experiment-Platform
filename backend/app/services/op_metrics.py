@@ -176,6 +176,16 @@ def start_flush_task() -> asyncio.Task:
     return _FLUSH_TASK
 
 
+def _flush_and_close():
+    global _metrics_redis
+    try:
+        flush_pending()
+    finally:
+        client, _metrics_redis = _metrics_redis, None
+        if client is not None:
+            client.close()
+
+
 async def stop_flush_task(timeout: float = SHUTDOWN_FLUSH_TIMEOUT_SECONDS) -> None:
     """关闭：先取消任务，再在时限内做一次 best-effort flush（不阻塞退出）。"""
     global _FLUSH_TASK
@@ -188,7 +198,7 @@ async def stop_flush_task(timeout: float = SHUTDOWN_FLUSH_TIMEOUT_SECONDS) -> No
         except (asyncio.TimeoutError, Exception):
             pass
     try:
-        await asyncio.wait_for(asyncio.to_thread(flush_pending), timeout=timeout)
+        await asyncio.wait_for(asyncio.to_thread(_flush_and_close), timeout=timeout)
     except Exception:
         pass
 

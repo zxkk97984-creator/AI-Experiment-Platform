@@ -20,6 +20,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => navigation.route,
   useRouter: () => ({ push: navigation.push }),
   onBeforeRouteLeave: (guard) => { navigation.leaveGuards.push(guard) },
+  onBeforeRouteUpdate: vi.fn(),
   createRouter: vi.fn(() => ({
     beforeEach: vi.fn(),
     afterEach: vi.fn(),

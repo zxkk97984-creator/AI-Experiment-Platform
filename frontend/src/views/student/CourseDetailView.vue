@@ -17,6 +17,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { progressAPI } from '../../api/progress.js'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { examsAPI } from '../../api/exams.js'
+import { feedbackStatus } from '../../utils/studentUi.js'
 import { dashboardAPI } from '../../api/dashboard.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { useAppStore } from '../../stores/app.js'
@@ -30,8 +31,10 @@ const app = useAppStore()
 
 const course = ref(null)
 const chapters = ref([])
-const assignments = ref([])
-const exams = ref([])
+const allAssignments = ref([])
+const allExams = ref([])
+const assignments = computed(() => allAssignments.value.filter(matchesOffering))
+const exams = computed(() => allExams.value.filter(matchesOffering))
 const dashboard = ref(null)
 const releasedExperiments = ref([])
 const experimentsLoadFailed = ref(false)
@@ -107,19 +110,15 @@ const lessonStates = computed(() => {
   return states
 })
 
-/** 概览右列：待办任务（来自首页聚合，按课程名匹配） */
-const pendingTasks = computed(() => {
-  const title = course.value?.title
-  if (!title) return []
-  return (dashboard.value?.priority_items || []).filter((i) => i.course_title === title).slice(0, 3)
-})
-
-/** 课程反馈（聚合中本课程的最近反馈） */
-const courseFeedback = computed(() => {
-  const title = course.value?.title
-  if (!title) return []
-  return (dashboard.value?.recent_feedback || []).filter((i) => i.course_title === title)
-})
+function matchesOffering(item) {
+  return (!item.course_id || Number(item.course_id) === Number(courseId.value))
+    && (!item.offering_id || Number(item.offering_id) === offeringId.value)
+}
+function matchesCourse(item) {
+  return matchesOffering(item) && (item.course_id != null || item.course_title === course.value?.title)
+}
+const pendingTasks = computed(() => (dashboard.value?.priority_items || []).filter(matchesCourse).slice(0, 3))
+const courseFeedback = computed(() => (dashboard.value?.recent_feedback || []).filter(matchesCourse))
 
 /** 本课程公告 */
 const courseAnnouncements = computed(() =>
@@ -214,7 +213,7 @@ async function fetchAll() {
   progressGuard.invalidate()
   lastExperimentsOfferingId = null
   const id = courseId.value
-  course.value = null; chapters.value = []; assignments.value = []; exams.value = []; dashboard.value = null; courseProgress.value = null; enrolled.value = false
+  course.value = null; chapters.value = []; allAssignments.value = []; allExams.value = []; dashboard.value = null; courseProgress.value = null; enrolled.value = false
   releasedExperiments.value = []; experimentsLoadFailed.value = false
   experimentsLoading.value = false
   loading.value = true
@@ -249,7 +248,7 @@ async function fetchAll() {
       fetchAllPages((params) => coursesAPI.getChapters(id, params)),
       fetchAllPages((params) => assignmentsAPI.list({ course_id: id, ...params })),
       fetchAllPages((params) => examsAPI.list({ course_id: id, ...params })),
-      dashboardAPI.student(),
+      dashboardAPI.student({ course_id: id, offering_id: offering }),
       loadCourseProgress(id, offering),
     ])
     if (generation !== fetchGeneration) return
@@ -257,19 +256,19 @@ async function fetchAll() {
       chapters.value = results[0].value
     }
     if (results[1].status === 'fulfilled') {
-      assignments.value = results[1].value
+      allAssignments.value = results[1].value
     }
     if (results[2].status === 'fulfilled') {
-      exams.value = results[2].value
+      allExams.value = results[2].value
     }
-    if (results[3].status === 'fulfilled') {
+    if (results[3].status === 'fulfilled' && offering === offeringId.value) {
       dashboard.value = results[3].value.data
     }
   } else {
     // 未选课：不请求章节/作业/考试/dashboard，避免预期中的 403
     chapters.value = []
-    assignments.value = []
-    exams.value = []
+    allAssignments.value = []
+    allExams.value = []
     dashboard.value = null
     releasedExperiments.value = []
   }
@@ -325,20 +324,23 @@ function go(route) {
 }
 
 /** 分数色调：null → 待评分（warning）；<60 → 需修改（danger）；≥60 → 通过（success） */
-function scoreTone(score) {
-  if (score == null) return ''
-  const s = Number(score)
-  if (Number.isNaN(s)) return ''
-  return s < 60 ? 'is-needs-revision' : 'is-passed'
+function scoreTone(item) {
+  return { needs_revision: 'is-needs-revision', passed: 'is-passed' }[feedbackStatus(item)] || ''
 }
 
 watch(courseId, fetchAll, { immediate: true })
-watch(offeringId, (next) => {
+watch(offeringId, async (next) => {
   if (!enrolled.value) return
   if (next === lastExperimentsOfferingId) return
+  const generation = fetchGeneration
+  dashboard.value = null
   lastExperimentsOfferingId = next
   loadOfferingExperiments(next)
   loadCourseProgress(courseId.value, next)
+  try {
+    const { data } = await dashboardAPI.student({ course_id: courseId.value, offering_id: next })
+    if (generation === fetchGeneration && next === offeringId.value) dashboard.value = data
+  } catch { /* 课程正文独立加载 */ }
 })
 onBeforeUnmount(() => {
   ++fetchGeneration
@@ -520,7 +522,7 @@ onBeforeUnmount(() => {
               <template #header><h2 class="panel-title">课程反馈</h2></template>
               <ul v-if="courseFeedback.length" class="side-list">
                 <li v-for="item in courseFeedback.slice(0, 3)" :key="item.kind + '-' + item.id" class="side-row">
-                  <span class="side-score" :class="scoreTone(item.score)">{{ item.score ?? '—' }}</span>
+                  <span class="side-score" :class="scoreTone(item)">{{ item.score ?? '—' }}{{ item.max_score ? ` / ${item.max_score}` : '' }}</span>
                   <button type="button" class="side-row-main" @click="go(item.route)">
                     <span class="side-row-title">{{ item.title }}</span>
                     <span class="side-row-meta">{{ item.feedback || '暂无文字反馈' }}</span>

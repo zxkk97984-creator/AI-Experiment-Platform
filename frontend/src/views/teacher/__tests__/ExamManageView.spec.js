@@ -107,6 +107,16 @@ describe('考试管理页 ExamManageView', () => {
     expect(wrapper.text()).toContain('期中考试')
   })
 
+  it('按 UTC 比较服务器当前时间和未带后缀的考试截止时间', async () => {
+    examsAPI.list.mockResolvedValue({ data: { items: [{
+      id: 1, title: '期中考试', status: 'published', duration_minutes: 60,
+      end_at: '2026-12-31T15:00:00', server_now: '2026-12-31T14:45:00Z',
+    }] } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    expect(wrapper.get('.status-pill').classes()).toContain('published')
+  })
+
   it('把筛选和排序交给服务端，并按 total 分页', async () => {
     coursesAPI.list.mockResolvedValue({ data: { items: courses } })
     examsAPI.list.mockResolvedValue({

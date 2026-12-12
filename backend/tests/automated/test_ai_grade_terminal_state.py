@@ -49,6 +49,9 @@ class _FakeAIClient:
     def chat_json(self, *args, **kwargs):
         return self._payload
 
+    def close(self):
+        self.closed = True
+
 
 def _ai_payload(*, needs_review: bool = False) -> dict:
     return {
@@ -746,6 +749,9 @@ def test_unavailable_analyzer_skips_external_ai_and_needs_review(
         def __init__(self, *args, **kwargs):
             calls.append("constructed")
 
+        def close(self):
+            calls.append("closed")
+
         def chat_json(self, *args, **kwargs):
             calls.append("called")      # 任何真实外呼都会记录在这里
             return _ai_payload()
@@ -759,6 +765,7 @@ def test_unavailable_analyzer_skips_external_ai_and_needs_review(
         worker.process_ai_grade(db, redis_client, test_settings, grade_id)
 
     assert "called" not in calls, "分析器故障时不得发起任何外部 AI 调用"
+    assert calls == ["constructed", "closed"]
     with db_session_factory() as db:
         grade = db.get(CodeGrade, grade_id)
         submission = db.get(Submission, grade.submission_id)
@@ -777,6 +784,9 @@ def test_timeout_analyzer_also_requires_manual_review(
     class _NeverCallClient:
         def __init__(self, *args, **kwargs):
             pass
+
+        def close(self):
+            self.closed = True
 
         def chat_json(self, *args, **kwargs):
             called.append("chat_json")

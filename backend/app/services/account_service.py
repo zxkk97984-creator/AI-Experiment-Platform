@@ -197,6 +197,13 @@ def update_identity(db, user_id, updates, actor, *, request_id=None):
         raise api_error(422, 'INVALID_ROLE', '角色无效')
     if updates.get('status', user.status) not in {'active', 'disabled'}:
         raise api_error(422, 'INVALID_STATUS', '状态无效')
+    if updates.get('status') == 'disabled' and user.status != 'disabled':
+        from app.models import ExamSubmission
+        active = db.scalar(select(ExamSubmission.id).where(
+            ExamSubmission.student_id == user.id, ExamSubmission.status == 'started'
+        ).limit(1).with_for_update())
+        if active is not None:
+            raise api_error(409, 'EXAM_IN_PROGRESS', '学生有尚未收卷的考试，交卷后才能禁用账号')
     student_no = updates.get('student_no', user.student_no)
     student_no = student_no.strip() if student_no else None
     if updates.get('role', user.role) == 'student' and not student_no and ('role' in updates or 'student_no' in updates):

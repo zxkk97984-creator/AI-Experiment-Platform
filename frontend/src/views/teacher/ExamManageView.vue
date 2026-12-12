@@ -11,7 +11,7 @@ import { offeringsAPI } from '../../api/offerings.js'
 import { coursesAPI } from '../../api/courses.js'
 import { useAppStore } from '../../stores/app.js'
 import { areaPathForRole } from '../../router/roleHome.js'
-import { formatDateTime } from '../../utils/format.js'
+import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 import { EXAM_STATUS_MAP, statusBadge } from '../../utils/status.js'
 
 const route = useRoute()
@@ -49,7 +49,7 @@ const total = ref(0)
 
 function displayStatus(exam) {
   if (exam.status === 'draft') return 'draft'
-  if (exam.end_at && exam.server_now && new Date(exam.end_at).getTime() < new Date(exam.server_now).getTime()) return 'ended'
+  if (exam.end_at && exam.server_now && parseApiDateTime(exam.end_at) < parseApiDateTime(exam.server_now)) return 'ended'
   return 'published'
 }
 const summary = computed(() => ({

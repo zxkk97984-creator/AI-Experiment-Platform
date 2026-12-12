@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import case, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
+from app.models.teaching import CourseOffering
 from app.dependencies import get_db, pagination, PaginationParams, require_roles
 from app.errors import api_error
 from app.models import (Assignment, Chapter, Course, Exam, ExamAnswer, ExamSubmission, ExperimentModule,
@@ -29,14 +30,15 @@ def history_query(student_id):
         func.coalesce(Lesson.title, ExperimentModule.name), Course.id, Course.title, ExperimentSubmission.submitted_at,
         case((LabSubmission.published_grade_id.is_not(None), 'graded'),
              (LabSubmission.submission_id.is_not(None), func.coalesce(LabRun.status, 'submitted')),
-             (ExperimentSubmission.reviewed_at.is_not(None), 'graded'), else_='submitted'),
+             (ExperimentSubmission.reviewed_at.is_not(None) & ExperimentSubmission.score.is_not(None), 'graded'), else_='submitted'),
         case((LabSubmission.published_grade_id.is_not(None), ExperimentSubmission.score),
              ((LabSubmission.submission_id.is_(None)) & ExperimentSubmission.reviewed_at.is_not(None), ExperimentSubmission.score), else_=None)
     ).outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id
     ).outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id
     ).join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id
     ).outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id).outerjoin(Chapter, Chapter.id == Lesson.chapter_id
-    ).outerjoin(Course, Course.id == Chapter.course_id).outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id
+    ).outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id
+    ).outerjoin(Course, Course.id == func.coalesce(CourseOffering.course_id, Chapter.course_id)).outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id
     ).where(ExperimentRecord.student_id == student_id)
     return union_all(assignment, exam, experiment).subquery()
 
@@ -101,6 +103,6 @@ def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission
         run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
         result['lab_enabled'] = lab is not None
         result['lab_status'] = run.status if run else None
-        result['feedback'] = submission.feedback if row['score'] is not None else None
+        result['feedback'] = submission.feedback if (lab is None and submission.reviewed_at is not None) or row['score'] is not None else None
         result['attempt_number'] = submission.attempt_number
     return result

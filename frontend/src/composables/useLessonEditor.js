@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import { coursesAPI } from '../api/courses.js'
 import { useAppStore } from '../stores/app.js'
 
@@ -46,13 +46,16 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
   let confirmedLeave = false
   let leaveResolver = null
 
-  onBeforeRouteLeave((_to, _from) => {
+  function checkUnsavedLesson() {
     if (confirmedLeave || !isDirty()) return true
     return new Promise((resolve) => {
       leaveResolver = resolve
       showLeaveDialog.value = true
     })
-  })
+  }
+
+  onBeforeRouteLeave(checkUnsavedLesson)
+  onBeforeRouteUpdate((to, from) => to.path === from.path || checkUnsavedLesson())
 
   function onConfirmLeave() {
     if (!leaveResolver) return

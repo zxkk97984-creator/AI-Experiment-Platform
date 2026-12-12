@@ -393,6 +393,8 @@ def start_exam(exam, student, db, *, settings=None):
         raise api_error(403, 'EXAM_NOT_STARTED', '考试尚未开始')
     if exam.end_at is not None and as_utc(exam.end_at) <= now:
         raise api_error(403, 'EXAM_EXPIRED', '考试已结束')
+    if exam.review_released_at:
+        raise api_error(409, 'REVIEW_RELEASED', '已发布讲评，不能开考')
     expires_at = _submission_expiry(exam, now)
     sub = ExamSubmission(exam_id=exam.id, student_id=student.id, status="started",
                          started_at=now, expires_at=expires_at, write_generation=1)
@@ -969,7 +971,7 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
         ExamSubmission.exam_id == exam.id,
         ExamSubmission.student_id == student.id,
     ))
-    if submission and submission.status == "started" and submission.expires_at and as_utc(submission.expires_at) <= now:
+    if submission is not None and submission.status == "started" and submission.expires_at and as_utc(submission.expires_at) <= now:
         try:
             require_student_task_write(db, exam, student)
         except HTTPException as exc:
@@ -992,6 +994,8 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
     answers_visible = bool(questions_visible and exam.show_answers_after_review)
     student_status, _is_completed, _can_start = student_exam_status(exam, submission, now)
     active = bool(submission and student_status == "in_progress")
+    if submission and submission.status == "started":
+        answers_visible = questions_visible = False
     include_questions = active or questions_visible
     questions = list_questions(db, exam.id) if include_questions else []
     saved_answers = []
@@ -1076,6 +1080,9 @@ def _apply_frozen_shuffle(submission: ExamSubmission | None, payloads: list[dict
 def release_exam_review(exam: Exam, actor: User, db: Session) -> Exam:
     from app.services.time_utils import as_utc, utc_now
     now = utc_now()
+    db.refresh(exam, with_for_update=True)
+    if exam.status != 'published':
+        raise api_error(409, 'EXAM_NOT_AVAILABLE', '试卷尚未发布')
     if not exam.end_at or now < as_utc(exam.end_at):
         raise api_error(409, "REVIEW_TOO_EARLY", "最晚进入时间尚未结束，不能发布讲评")
     active_rows = db.scalars(select(ExamSubmission).where(
@@ -1085,10 +1092,14 @@ def release_exam_review(exam: Exam, actor: User, db: Session) -> Exam:
     for submission in active_rows:
         if submission.expires_at and as_utc(submission.expires_at) <= now:
             _auto_submit(submission, db, now)
+    # 自动收卷可能提交事务，重新锁定试卷并核对当前开放窗口。
+    db.refresh(exam, with_for_update=True)
+    if exam.status != 'published' or not exam.end_at or now < as_utc(exam.end_at):
+        raise api_error(409, "REVIEW_TOO_EARLY", "考试开放状态已改变，请刷新后再发布讲评")
     active = db.scalar(select(ExamSubmission.id).where(
         ExamSubmission.exam_id == exam.id,
         ExamSubmission.status == "started",
-    ).limit(1))
+    ).limit(1).with_for_update())
     if active is not None:
         raise api_error(409, "ACTIVE_EXAMS_EXIST", "仍有学生正在考试，不能发布讲评")
     exam.review_released_at = now

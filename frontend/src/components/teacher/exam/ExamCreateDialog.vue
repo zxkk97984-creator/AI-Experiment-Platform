@@ -3,6 +3,7 @@ import { vDialogFocus } from '../../../directives/dialogFocus.js'
 /** 创建考试弹窗：表单与课程选择在组件内，save 上抛规范化载荷，完整校验与 API 由父组件负责。 */
 import { computed, ref, watch } from 'vue'
 import AppIcon from '../../ui/AppIcon.vue'
+import { fromDateTimeLocal } from '../../../utils/format.js'
 
 const props = defineProps({
   open: { type: Boolean, required: true },
@@ -53,8 +54,8 @@ function save() {
     title: form.value.title.trim(),
     course_id: Number(form.value.course_id),
     duration_minutes: Number(form.value.duration_minutes),
-    start_at: form.value.start_at || null,
-    end_at: form.value.end_at || null,
+    start_at: fromDateTimeLocal(form.value.start_at),
+    end_at: fromDateTimeLocal(form.value.end_at),
     exam_kind: form.value.exam_kind,
     timing_mode: form.value.timing_mode,
     shuffle_questions: Boolean(form.value.shuffle_questions),

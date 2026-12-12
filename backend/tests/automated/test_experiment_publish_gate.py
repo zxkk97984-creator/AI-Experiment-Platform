@@ -1,6 +1,8 @@
 """实验模块发布门禁测试：POST 仅 draft、PATCH 强类型（无 status/未知字段拒绝）、
 publish 需模板就绪、unpublish 专用端点、角色可见性。"""
 
+from datetime import datetime, timezone
+
 from app import models
 from teaching_test_support import grant_experiment
 from conftest import auth_header, create_user, login, seed_basic_environment
@@ -70,6 +72,58 @@ def test_create_module_rejects_published_status(client, db_session_factory):
     )
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"]["code"] == "VALIDATION_ERROR"
+
+
+def test_module_due_at_preserves_the_instant_on_create_and_patch(client, db_session_factory):
+    token = _module_owner(client, db_session_factory)
+    module = _create_module(client, token, name="时区", due_at="2027-01-01T12:00:00+08:00")
+    assert datetime.fromisoformat(module["due_at"]) == datetime(2027, 1, 1, 4, tzinfo=timezone.utc)
+    path = f"{API}/experiments/modules/{module['id']}"
+    response = client.patch(path, headers=auth_header(token), json={"due_at": "2027-01-02T12:00:00-05:00"})
+    assert response.status_code == 200, response.text
+    assert datetime.fromisoformat(response.json()["due_at"]) == datetime(2027, 1, 2, 17, tzinfo=timezone.utc)
+    cleared = client.patch(path, headers=auth_header(token), json={"due_at": None})
+    assert cleared.status_code == 200 and cleared.json()["due_at"] is None
+
+
+def test_module_rejects_invalid_name_before_creating_template(client, db_session_factory):
+    token = _module_owner(client, db_session_factory)
+    for name in ("", "a" * 201):
+        response = client.post(f"{API}/experiments/modules", headers=auth_header(token), json={"name": name})
+        assert response.status_code == 422, response.text
+    with db_session_factory() as db:
+        assert db.query(models.ExperimentModule).count() == 0
+
+
+def test_module_patch_rejects_null_name_and_missing_template(client, db_session_factory):
+    token = _module_owner(client, db_session_factory)
+    module = _create_module(client, token, name="原模块")
+    path = f"{API}/experiments/modules/{module['id']}"
+    invalid = client.patch(path, headers=auth_header(token), json={"name": None})
+    assert invalid.status_code == 422, invalid.text
+    missing = client.patch(path, headers=auth_header(token), json={"template_id": 987654321})
+    assert missing.status_code == 404, missing.text
+    assert missing.json()["detail"]["code"] == "TEMPLATE_NOT_FOUND"
+    original = client.get(path, headers=auth_header(token)).json()
+    assert original["name"] == module["name"]
+    assert original["template_id"] == module["template_id"]
+
+
+def test_module_patch_keeps_published_template_when_new_binding_is_not_ready(client, db_session_factory):
+    token = _module_owner(client, db_session_factory)
+    module = _create_module(client, token, name="发布后换绑")
+    path = f"{API}/experiments/modules/{module['id']}"
+    ready = _create_template_with_version(db_session_factory)
+    with db_session_factory() as db:
+        record = db.get(models.ExperimentModule, module["id"])
+        record.template_id = ready
+        record.status = "published"
+        db.commit()
+    for template_id in (None, module["template_id"]):
+        response = client.patch(path, headers=auth_header(token), json={"template_id": template_id})
+        assert response.status_code == 422, response.text
+    original = client.get(path, headers=auth_header(token)).json()
+    assert original["template_id"] == ready
 
 
 def test_patch_module_rejects_status_and_unknown_fields(client, db_session_factory):

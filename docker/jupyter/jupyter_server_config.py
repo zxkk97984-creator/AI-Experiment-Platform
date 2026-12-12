@@ -1,4 +1,4 @@
-c = get_config()
+c = get_config()  # noqa: F821 - injected by the Traitlets config loader
 
 # Allow iframe embedding from frontend dev server (all localhost ports)
 c.ServerApp.tornado_settings = {

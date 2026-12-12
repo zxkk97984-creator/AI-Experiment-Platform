@@ -1,6 +1,6 @@
 <script setup>
 import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
-import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import StudentAIGradingResult from '../../components/ai/StudentAIGradingResult.vue'
@@ -164,10 +164,16 @@ function onBeforeUnload(event) {
   event.returnValue = ''
 }
 
-onBeforeRouteLeave((to, _from, next) => {
+function checkUnsavedDrafts(to, _from, next) {
   if (allowLeave.value || !hasUnsavedDrafts.value) { next(); return }
   next(false)
   leaveTarget.value = to.fullPath
+}
+
+onBeforeRouteLeave(checkUnsavedDrafts)
+onBeforeRouteUpdate((to, from, next) => {
+  if (to.path === from.path) next()
+  else checkUnsavedDrafts(to, from, next)
 })
 
 async function confirmLeave() {

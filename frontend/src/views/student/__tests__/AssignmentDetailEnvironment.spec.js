@@ -9,6 +9,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: '4' }, path: '/student/assignments/4' }),
   useRouter: () => ({ push }),
   onBeforeRouteLeave: vi.fn(),
+  onBeforeRouteUpdate: vi.fn(),
   createRouter: vi.fn(() => ({
     beforeEach: vi.fn(),
     afterEach: vi.fn(),

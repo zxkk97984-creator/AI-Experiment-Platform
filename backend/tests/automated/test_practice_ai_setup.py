@@ -57,6 +57,9 @@ class _FakeAIClient:
     def __init__(self, settings=None, *args, **kwargs):
         self._settings = settings
 
+    def close(self):
+        self.closed = True
+
     def chat_json(self, messages, operation=None, **kwargs):
         return RUBRIC_JSON
 

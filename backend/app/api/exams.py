@@ -435,17 +435,32 @@ def update_exam(
 ):
     exam = require_exam(exam_id, db)
     ensure_exam_manager(exam, current_user)
+    db.refresh(exam, with_for_update=True)
     previous_status = exam.status
     previous_score_visible = bool(exam.show_score_after_grading)
     changes = payload.model_dump(exclude_unset=True)
     changes.pop("gradebook_binding", None)
+    if any(k in changes and changes[k] != getattr(exam, k) for k in ('makeup_for_id', 'makeup_rule')):
+        if previous_status != 'draft' or exam.review_released_at:
+            raise api_error(409, 'MAKEUP_LOCKED', '发布后不能修改补考关联与规则')
+        from app.services import gradebook_service as grades
+        parent_id = changes.get('makeup_for_id', exam.makeup_for_id)
+        rule = changes.get('makeup_rule', exam.makeup_rule)
+        if bool(parent_id) != bool(rule):
+            raise api_error(422, 'MAKEUP_RULE', '请选择正考和补考规则')
+        if parent_id:
+            grades.validate_makeup(db, exam, parent_id)
     audience_updates = {key: changes.pop(key) for key in (
         "audience_mode", "audience_class_ids", "whitelist_student_ids", "excluded_student_ids",
     ) if key in changes}
     has_attempts = db.scalar(select(ExamSubmission.id).where(ExamSubmission.exam_id == exam_id).limit(1)) is not None
+    if exam.review_released_at and (
+        changes.get('status', exam.status) != exam.status or
+        any(k in changes and as_utc(changes[k]) != as_utc(getattr(exam, k)) for k in ('start_at', 'end_at'))
+    ):
+        raise api_error(409, "REVIEW_RELEASED", "已发布讲评，不能重新开放试卷，请另建补考")
     previous_mode = exam.audience_mode
     if has_attempts:
-        from app.services.time_utils import as_utc
         duration_changed = "duration_minutes" in changes and changes["duration_minutes"] != exam.duration_minutes
         start_changed = "start_at" in changes and as_utc(changes["start_at"]) != as_utc(exam.start_at)
         if duration_changed or start_changed:
@@ -505,6 +520,9 @@ def update_exam(
                 raise api_error(409, "EXAM_AUDIENCE_STUDENT_STARTED", "不能移除已经开始考试的学生")
     # 发布时强制校验
     if exam.status == "published":
+        if exam.makeup_for_id:
+            from app.services import gradebook_service as grades
+            grades.validate_makeup(db, exam, exam.makeup_for_id)
         validate_publish(exam, db)
         require_effective_audience(db, task_type="exam", task_id=exam.id, course=exam.course)
         if previous_status != "published":
@@ -533,16 +551,13 @@ def update_exam(
             if missing:
                 raise api_error(422, "AI_RUBRIC_REQUIRED", "以下编程题尚未锁定 Rubric：第 " + "、".join(missing) + " 题")
         # 首次发布时按 exam_kind 自动归入成绩册分类；重复发布不会产生第二个分项。
-        if previous_status != "published" and exam.offering_id:
+        if exam.offering_id and not exam.makeup_for_id and (
+                previous_status != 'published' or (payload.gradebook_binding and 'status' in changes)):
             from app.services import gradebook_service as grades
 
             binding = payload.gradebook_binding
-            if (binding is None or binding.enabled) and grades.bound_column(db, exam.offering_id, "exam", exam.id) is None:
-                category_key = binding.category_key if binding and binding.category_key else grades.EXAM_CATEGORY_BY_KIND.get(exam.exam_kind)
-                if not category_key:
-                    raise api_error(422, "GRADEBOOK_CATEGORY_REQUIRED", "「其他」类型考试必须选择计入总评的分类，或取消计入课程总评")
-                grades.bind_task_column(db, exam.offering_id, current_user.id, source_kind="exam", source_id=exam.id,
-                                        title=exam.title, category_key=category_key)
+            grades.sync_binding(db, exam.offering_id, current_user.id, 'exam', exam.id,
+                                exam.title, binding, grades.EXAM_CATEGORY_BY_KIND.get(exam.exam_kind))
     db.commit()
     db.refresh(exam)
     return exam

@@ -9,7 +9,7 @@ from app.errors import api_error
 from app.models import AcademicTerm, Course, TeachingClass
 from app.models.gradebook import GradebookSnapshot
 from app.models.teaching import CourseOffering, OfferingEnrollment
-from app.schemas.gradebook import AdjustmentUpdate, ConfigUpdate, CourseTemplateUpdate, EntriesUpdate, RevisionAction
+from app.schemas.gradebook import GradebookBinding, AdjustmentUpdate, ConfigUpdate, CourseTemplateUpdate, EntriesUpdate, RevisionAction
 from app.services import gradebook_service as grades
 from app.services.account_service import audit
 from app.services.offering_service import require_offering
@@ -91,13 +91,39 @@ def restore_default(offering_id: int, payload: RevisionAction, db=Depends(get_db
     return grades.read_book(db, offering_id, user, include_draft=True)
 
 
+@router.put('/offerings/{offering_id}/binding/{kind}/{ident}')
+def change_binding(offering_id: int, kind: Literal['assignment', 'exam', 'experiment'], ident: int,
+                   payload: GradebookBinding, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
+    require_offering(db, offering_id, user, write=True)
+    task = grades.source_target(db, kind, ident, offering_id, lock=True)
+    if kind == 'experiment':
+        entry = db.get(grades.Lesson if task.entry_kind == 'lesson' else grades.ExperimentModule, task.entry_id)
+        title = entry.title if task.entry_kind == 'lesson' else entry.name
+    else:
+        title = task.title
+    grades.sync_binding(db, offering_id, user.id, kind, ident, title, payload, None)
+    db.commit()
+    return {'ok': True}
+
+
 @router.get('/offerings/{offering_id}/binding-options')
 def binding_options(offering_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
     # 发布表单只需要分类，不必触发整册草稿计算（含名单与来源预载）。
     require_offering(db, offering_id, user)
     book = grades.book_for(db, offering_id)
     config = grades.config_read(db, book) if book else grades.book_config_for(db, offering_id)
-    return {'book_revision': book.revision if book else 0,
+    bindings = []
+    if book:
+        for col in db.scalars(select(grades.GradebookColumn).where(
+                grades.GradebookColumn.gradebook_id == book.id, grades.GradebookColumn.source_id.is_not(None))):
+            source = db.get(grades.OfferingExperiment, col.source_id) if col.source_kind == 'experiment' else None
+            bindings.append({'kind': col.source_kind, 'id': col.source_id, 'enabled': not col.inactive,
+                             'entry': f'{source.entry_kind}:{source.entry_id}' if source else None,
+                             'category_key': db.get(grades.GradebookCategory, col.category_id).key})
+    sources = grades.source_options(db, offering_id)
+    exams = [s for s in sources if s['kind'] == 'exam' and any(
+        b['kind'] == 'exam' and b['id'] == s['id'] and b['enabled'] for b in bindings)]
+    return {'exams': exams, 'bindings': bindings, 'book_revision': book.revision if book else 0,
             'categories': [{'key': row['key'], 'title': row['title'], 'weight_mode': row['weight_mode']}
                            for row in config]}
 

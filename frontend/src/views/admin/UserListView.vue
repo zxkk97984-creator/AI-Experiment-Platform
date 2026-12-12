@@ -55,7 +55,7 @@ onBeforeUnmount(() => clearTimeout(searchTimer))
 async function toggleStatus(u) {
   const newStatus = u.status === 'active' ? 'disabled' : 'active'
   try { await usersAPI.updateStatus(u.id, { status: newStatus }); app.showToast('状态已更新', 'success'); fetch() }
-  catch { app.showToast('操作失败', 'error') }
+  catch (error) { app.showToast(error.response?.data?.detail?.message || '操作失败', 'error') }
 }
 
 onMounted(fetch)

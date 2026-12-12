@@ -90,3 +90,30 @@ test('离开后迟到的运行中历史不会重新开始轮询', async ({ page 
   await page.clock.runFor(2500)
   expect(requests).toBe(1)
 })
+
+test('全局搜索切换作业时确认草稿并加载新题面', async ({ page }) => {
+  await prepare(page)
+  await page.route('**/api/v1/search?*', route => route.fulfill({ json: {
+    assignments: [{ id: 2, title: '另一份作业', route: '/student/assignments/2' }],
+  } }))
+  await page.route('**/api/v1/assignments/2', route => route.fulfill({ json: {
+    id: 2, course_id: 1, title: '另一份作业', status: 'published', due_at: null,
+  } }))
+  await page.route('**/api/v1/assignments/2/questions', route => route.fulfill({ json: [
+    { id: 22, title: '新题目', starter_code: 'another_assignment', public_cases: [] },
+  ] }))
+
+  await page.goto('/student/assignments/1')
+  await expect(page.locator('#code-editor')).toHaveValue('starter_10')
+  await page.locator('#code-editor').fill('unfinished_draft')
+  await page.getByRole('textbox', { name: '全局搜索' }).fill('另一份作业')
+  await page.getByRole('option', { name: /另一份作业/ }).click()
+
+  await expect(page.getByRole('dialog')).toContainText('有尚未提交的代码')
+  await expect(page).toHaveURL(/\/student\/assignments\/1$/)
+  await page.getByRole('button', { name: '放弃草稿并离开' }).click()
+
+  await expect(page).toHaveURL(/\/student\/assignments\/2$/)
+  await expect(page.getByRole('heading', { name: '另一份作业' })).toBeVisible()
+  await expect(page.locator('#code-editor')).toHaveValue('another_assignment')
+})

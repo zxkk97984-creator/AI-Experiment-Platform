@@ -1,8 +1,8 @@
 import client from './client.js'
 
 export const dashboardAPI = {
-  student() {
-    return client.get('/dashboard/student')
+  student(params) {
+    return client.get('/dashboard/student', { params })
   },
   teacher() {
     return client.get('/dashboard/teacher')

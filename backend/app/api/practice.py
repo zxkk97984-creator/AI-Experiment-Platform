@@ -111,8 +111,10 @@ def list_problems(
                                     PracticeProblem.prompt.ilike(like)))
 
     rows = db.scalars(query.order_by(PracticeProblem.id)).all()
+    problem_ids = [problem.id for problem in rows]
     progress = practice_service.student_problem_progress_map(
-        db, problem_ids=[problem.id for problem in rows], student_id=current_user.id)
+        db, problem_ids=problem_ids, student_id=current_user.id)
+    solver_counts = practice_service.distinct_solver_counts(db, problem_ids)
     items = []
     for problem in rows:
         if tag and tag not in (problem.tags or []):
@@ -120,6 +122,7 @@ def list_problems(
         payload = practice_service.problem_read(
             db, problem, student_id=current_user.id,
             progress=progress.get(problem.id),
+            solver_count=solver_counts.get(problem.id, 0),
         )
         if not _matches_completion(payload["my_status"], completion):
             continue

@@ -230,7 +230,7 @@ const stateOptions = row => row.automatic
               <span>{{ autoSummary(row) }}</span>
             </p>
 
-            <div class="gb-entry-fields">
+            <div v-if="row.issue !== 'not_assigned'" class="gb-entry-fields">
               <label>
                 处理方式
                 <DsSelect :model-value="row.state" :aria-label="`${row.title}的处理方式`" @update:model-value="changeState(row, $event)">

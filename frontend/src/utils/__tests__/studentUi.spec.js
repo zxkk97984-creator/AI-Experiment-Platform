@@ -186,3 +186,10 @@ describe('filterFeedback', () => {
     expect(filterFeedback(items, {}).length).toBe(3)
   })
 })
+
+
+it('按试卷满分判断是否及格，缺少满分时不推断', () => {
+  expect(feedbackStatus({ kind: 'exam', score: 6, max_score: 10 })).toBe('passed')
+  expect(feedbackStatus({ kind: 'exam', score: 90, max_score: 200 })).toBe('needs_revision')
+  expect(feedbackStatus({ kind: 'exam', score: 90, max_score: 0 })).toBe('unclassified')
+})

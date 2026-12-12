@@ -122,6 +122,32 @@ def test_child_environment_strips_test_overrides(monkeypatch, tmp_path, capacity
     assert env["DAI_MIGRATION_MODE"] == "disposable"
 
 
+def test_verify_env_rollback_and_cleanup_errors(tmp_path, monkeypatch, capsys):
+    from argparse import Namespace
+    from subprocess import CompletedProcess
+    from unittest.mock import Mock
+
+    spec = importlib.util.spec_from_file_location("verify_env", REPO_ROOT / "scripts" / "verify_env.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.ENV_ROOT = tmp_path
+    module.docker_available = lambda: (True, "test")
+    module.wait_tcp = lambda *args, **kwargs: True
+    monkeypatch.setattr(module.shutil, "which", lambda name: "docker")
+    ok = CompletedProcess([], 0, "redis-id\n", "")
+    failure = CompletedProcess([], 1, "", "unavailable")
+    run = Mock(side_effect=[ok, failure, ok, failure, ok, failure])
+    monkeypatch.setattr(module.subprocess, "run", run)
+    args = Namespace(run_id="test", mysql=True)
+    with pytest.raises(SystemExit, match="unavailable") as error:
+        module.cmd_up(args)
+    assert "MYSQL_ROOT_PASSWORD" not in str(error.value)
+    assert run.call_args.args[0] == ["docker", "rm", "-f", "redis-id"]
+    assert module.cmd_down(args) != 0
+    assert module.cmd_down(args) != 0
+    assert json.loads(capsys.readouterr().out) == {"ok": False, "run_id": "test", "removed": 0}
+
+
 def test_launcher_defaults_to_isolated_temp_cwd():
     source = (REPO_ROOT / "scripts" / "verify_env.py").read_text(encoding="utf-8")
     assert 'run.add_argument("--cwd", default="temp"' in source

@@ -275,3 +275,21 @@ def test_p0_2_concurrent_different_client_request_id_distinct_attempts(client, d
     # id 应不同
     ids = [r["id"] for _, _, r in results]
     assert ids[0] != ids[1], f"两个提交应有不同 id: {ids}"
+
+
+def test_ordinary_submit_checks_revision_and_shared_deadline(client, db_session_factory):
+    from datetime import datetime, timedelta, timezone
+    from app.models import ExperimentRecord, Lesson
+    ctx = _setup_experiment(client, db_session_factory)
+    with db_session_factory() as db:
+        rev = db.get(ExperimentRecord, ctx['rid']).record_revision
+    def send(key, version):
+        return client.post(f"{API}/experiments/records/{ctx['rid']}/submit", headers=auth_header(ctx['s_tok']),
+                           json={'client_request_id': str(uuid.uuid5(uuid.NAMESPACE_URL, key)), 'expected_record_revision': version})
+    assert send('stale', rev + 1).status_code == 409
+    assert send('valid', rev).status_code == 201
+    with db_session_factory() as db:
+        db.get(Lesson, ctx['leid']).due_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        db.commit()
+    assert send('valid', rev).status_code == 201
+    assert send('late', rev + 1).status_code == 403

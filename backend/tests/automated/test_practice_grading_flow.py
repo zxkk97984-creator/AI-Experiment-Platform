@@ -78,6 +78,10 @@ class _FakeAIClient:
         self.error = None
         self.retryable = False
         self.calls = 0
+        self.closed = False
+
+    def close(self):
+        self.closed = True
 
     def chat_json(self, messages, operation=None, **kwargs):
         self.calls += 1
@@ -309,6 +313,32 @@ def test_partial_pass_scores_proportionally(client, db_session_factory,
                       headers=student).json()
     assert body["score"] == 50.0
     assert body["deterministic"]["passed_count"] == 1
+    assert client.get(f"/api/v1/practice/problems/{problem['id']}",
+                      headers=student).json()["distinct_solvers"] == 0
+
+
+def test_problem_counts_distinct_students_with_passing_scores(
+    client, db_session_factory, test_settings, redis_client, monkeypatch,
+):
+    _, admin_header = as_admin(client, db_session_factory)
+    problem, _ = create_and_publish(client, admin_header)
+    _, first_student = as_student(client, db_session_factory, "first-solver")
+    _, second_student = as_student(client, db_session_factory, "second-solver")
+    problem_id = problem["id"]
+    expected = expected_value_map(db_session_factory, problem_id)
+    for index, student in enumerate((first_student, first_student, second_student)):
+        created = client.post(f"/api/v1/practice/problems/{problem_id}/submissions",
+                              json={"code": CODE, "client_request_id": f"solver-{index}"},
+                              headers=student)
+        grade_now(db_session_factory, redis_client, created.json()["id"], monkeypatch,
+                  expected, test_settings)
+
+    detail = client.get(f"/api/v1/practice/problems/{problem_id}", headers=first_student).json()
+    catalogue = client.get("/api/v1/practice/problems", headers=first_student).json()
+    admin_catalogue = client.get("/api/v1/admin/practice/problems", headers=admin_header).json()
+    assert detail["distinct_solvers"] == 2
+    assert catalogue["items"][0]["distinct_solvers"] == 2
+    assert admin_catalogue["items"][0]["distinct_solvers"] == 2
 
 
 def test_idempotent_submissions_and_quota_charge(client, db_session_factory):
@@ -679,10 +709,11 @@ def test_ai_failure_keeps_deterministic_score_and_never_zero(
         assert row.score is None, "AI 未完成前不得公布总分"
         code_grade_id = row.code_grade_id
 
-    _install_fake_ai(monkeypatch, error="模拟 AI 服务不可用", retryable=False)
+    fake = _install_fake_ai(monkeypatch, error="模拟 AI 服务不可用", retryable=False)
     from app.worker import practice_worker
 
     practice_worker.process_ai_grade_message(db_session_factory, test_settings, code_grade_id)
+    assert fake.closed
 
     with db_session_factory() as db:
         row = db.get(PracticeSubmission, submission_id)
@@ -696,6 +727,8 @@ def test_ai_failure_keeps_deterministic_score_and_never_zero(
     assert body["ai_result"] is None, "未完成的 AI 评分绝不冒充完整成绩"
     assert body["score"] == 70.0
     assert body["deterministic"]["passed_count"] == 2
+    assert client.get(f"/api/v1/practice/problems/{problem['id']}",
+                      headers=student).json()["distinct_solvers"] == 0
 
 
 def test_ai_success_merges_four_dimensions(client, db_session_factory, test_settings,
@@ -719,6 +752,7 @@ def test_ai_success_merges_four_dimensions(client, db_session_factory, test_sett
         code_grade_id = db.get(PracticeSubmission, submission_id).code_grade_id
     practice_worker.process_ai_grade_message(db_session_factory, test_settings, code_grade_id)
     assert fake.calls == 1
+    assert fake.closed
 
     body = client.get(f"/api/v1/practice/submissions/{submission_id}", headers=student).json()
     assert body["grading_status"] == "completed"
@@ -728,6 +762,8 @@ def test_ai_success_merges_four_dimensions(client, db_session_factory, test_sett
     assert body["ai_result"]["algorithm_score"] == 20
     assert body["ai_result"]["quality_score"] == 10
     assert body["can_appeal"] is True
+    assert client.get(f"/api/v1/practice/problems/{problem['id']}",
+                      headers=student).json()["distinct_solvers"] == 1
 
 
 # ─────────────────────────────────────────────────────────────

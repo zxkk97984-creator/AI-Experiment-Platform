@@ -147,6 +147,7 @@ const pendingMetric = computed(() => (data.value?.draft ? pendingCellCount.value
 
 const ISSUE_ORDER = [
   ['manual', '人工待录入'],
+  ['not_assigned', '未安排'],
   ['missing_pending', '缺交待确认'],
   ['source_pending', '来源未就绪'],
   ['pending', '待评分'],

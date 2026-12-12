@@ -24,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 import sqlalchemy as sa
 
@@ -59,22 +60,23 @@ def _local_get(url: str, timeout: float = 5.0, **kwargs):
     httpx 在解析这类环境变量时会拒绝本机 URL——验证真实 HTTP 时必须与
     环境代理解耦，否则测试结果取决于宿主环境。
     """
-    import httpx
-
     with httpx.Client(trust_env=False, timeout=timeout) as client:
         return client.get(url, **kwargs)
 
 
-def _wait_http(url: str, timeout: float = 30.0) -> bool:
+def _wait_http(url: str, process: subprocess.Popen, timeout: float = 30.0) -> str | None:
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    failure = "未收到 HTTP 响应"
+    while process.poll() is None and time.monotonic() < deadline:
         try:
             response = _local_get(url, timeout=2.0)
-            if response.status_code < 500:
-                return True
-        except Exception:
-            time.sleep(0.2)
-    return False
+            if response.status_code == 200:
+                return None
+            failure = f"HTTP {response.status_code}"
+        except (OSError, httpx.TransportError) as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.2)
+    return failure
 
 
 @pytest.fixture(scope="session")
@@ -163,14 +165,13 @@ class NativeServer:
             stderr=subprocess.STDOUT,
         )
         if wait:
-            ready = _wait_http(f"{self.base_url}/api/v1/health/live")
-            if not ready:
-                self.log.flush()
-                tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+            failure = _wait_http(f"{self.base_url}/api/v1/health/live", self.process)
+            if failure is not None:
                 # 启动失败也必须回收子进程：失败用例不得泄漏 Uvicorn
-                self.stop()
+                exit_code = self.stop()
+                tail = self.log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
                 raise AssertionError(
-                    f"Uvicorn 未在时限内就绪（exit={self.process}）：\n{tail}"
+                    f"Uvicorn 未在时限内就绪（exit={exit_code}，{failure}）：\n{tail}"
                 )
         return self
 

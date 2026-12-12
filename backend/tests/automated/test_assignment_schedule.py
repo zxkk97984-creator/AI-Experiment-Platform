@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from conftest import activate_legacy_assignment_versions, auth_header, create_course_db, create_user, login
 from app.api import judge as judge_api
 from app.models import Assignment
+from app.services.time_utils import as_utc
 from teaching_test_support import grant_course_students
 
 
@@ -73,6 +74,21 @@ def _published_assignment_with_question(client, db_sf, teacher_token, course_id,
 
 def _iso(delta: timedelta) -> str:
     return (datetime.now(timezone.utc) + delta).isoformat()
+
+
+def test_deadline_in_an_explicit_offset_is_stored_in_utc(client, db_session_factory):
+    teacher, _, _, course_id = _setup(client, db_session_factory)
+    assignment = _assignment(client, db_session_factory, teacher, course_id, due_at="2027-01-01T12:00:00+08:00")
+    with db_session_factory() as db:
+        assert as_utc(db.get(Assignment, assignment["id"]).due_at) == datetime(2027, 1, 1, 4, tzinfo=timezone.utc)
+
+    response = client.patch(
+        f"/api/v1/assignments/{assignment['id']}",
+        headers=auth_header(teacher),
+        json={"due_at": "2027-01-02T12:00:00-05:00"},
+    )
+    assert response.status_code == 200, response.text
+    assert datetime.fromisoformat(response.json()["due_at"]) == datetime(2027, 1, 2, 17, tzinfo=timezone.utc)
 
 
 def test_first_published_at_survives_unpublish_and_republish(client, db_session_factory):

@@ -210,32 +210,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             response.headers["X-Request-ID"] = rid
             return response
         finally:
-            _request_id_var.reset(token)  # 请求结束后重置，避免泄漏到下一个请求
-            latency_ms = (time.perf_counter() - start) * 1000
-            status_class = f"{status_code // 100}xx"
-            # 路径模板（路由匹配后 scope 提供，如 /api/v1/courses/{course_id}）——
-            # 绝不记录带资源 id 的原始路径（防高基数与内容泄露）
-            path_template = ""
-            route = request.scope.get("route")
-            if route is not None:
-                # FastAPI 0.142 keeps the original APIRoute in scope while
-                # its effective context owns the included router prefixes.
-                # Both values are registered templates; never use URL.path.
-                context = request.scope.get("fastapi", {}).get("effective_route_context")
-                path_template = (getattr(context, "path_format", "")
-                                 or getattr(route, "path_format", "")
-                                 or getattr(route, "path", "") or "")
-            log_method = logger.warning if status_code >= 500 else logger.info
-            log_method(
-                "http_request",
-                extra={
-                    "method": request.method,
-                    "path": path_template or "unmatched",
-                    "status_code": status_code,
-                    "latency_ms": round(latency_ms, 1),
-                },
-            )
-            _http_metrics(status_class, latency_ms)
+            try:
+                record_request(request, status_code, start)
+            finally:
+                _request_id_var.reset(token)
+
+    def record_request(request: Request, status_code: int, start: float):
+        latency_ms = (time.perf_counter() - start) * 1000
+        status_class = f"{status_code // 100}xx"
+        # 路径模板（路由匹配后 scope 提供，如 /api/v1/courses/{course_id}）——
+        # 绝不记录带资源 id 的原始路径（防高基数与内容泄露）
+        path_template = ""
+        route = request.scope.get("route")
+        if route is not None:
+            # FastAPI 0.142 keeps the original APIRoute in scope while
+            # its effective context owns the included router prefixes.
+            # Both values are registered templates; never use URL.path.
+            context = request.scope.get("fastapi", {}).get("effective_route_context")
+            path_template = (getattr(context, "path_format", "")
+                             or getattr(route, "path_format", "")
+                             or getattr(route, "path", "") or "")
+        log_method = logger.warning if status_code >= 500 else logger.info
+        log_method(
+            "http_request",
+            extra={
+                "method": request.method,
+                "path": path_template or "unmatched",
+                "status_code": status_code,
+                "latency_ms": round(latency_ms, 1),
+            },
+        )
+        _http_metrics(status_class, latency_ms)
 
     app.add_middleware(
         CORSMiddleware,
@@ -317,7 +322,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(status_code=500, content={"detail": {"code": "INTERNAL_ERROR", "message": "服务器内部错误", "fields": {}}})
 
     @app.get("/api/v1/health/live", tags=["health"])
-    def health_live():
+    async def health_live():
         """存活检查——总是返回 ok"""
         return {"status": "ok", "app": settings.app_name}
 
@@ -371,7 +376,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/health", tags=["health"])
-    def health():
+    async def health():
         return {"status": "ok", "app": settings.app_name}
 
     @app.get("/api/v1/metrics", tags=["metrics"])

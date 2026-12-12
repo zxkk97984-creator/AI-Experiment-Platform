@@ -16,6 +16,7 @@ import logging
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -183,16 +184,13 @@ def _grade_claimed(db, submission: PracticeSubmission, settings: Settings,
             "last_error": None,
         })
         practice_queue.finish_submission(db, submission.id, base_values)
-        _update_problem_counters(db, problem.id, solved=bool(score is not None
-                                                            and score > 0))
         return
 
-    _start_ai_phase(db, submission, version, problem, base_values, passed, total)
+    _start_ai_phase(db, submission, version, base_values)
 
 
 def _start_ai_phase(db, submission: PracticeSubmission, version: JudgeGradingVersion,
-                    problem: PracticeProblem, base_values: dict, passed: int,
-                    total: int) -> None:
+                    base_values: dict) -> None:
     """AI 模式：先把确定性分落库（保留认领），再复用/创建唯一 CodeGrade 并入队。
 
     恢复扫描会把 running 超时的提交重置为 queued；重跑必须复用该提交已有的
@@ -287,32 +285,11 @@ def _start_ai_phase(db, submission: PracticeSubmission, version: JudgeGradingVer
             db, submission_id, {"code_grade_id": grade.id},
             release_claim=True, stamp_finished=False, bump_revision=False):
         return
-    _update_problem_counters(db, problem.id, solved=False)
 
     from app.services.ai_grading_queue import enqueue_ai_grade
 
-    enqueue_ai_grade(db, _get_redis(), grade.id)
-
-
-def _update_problem_counters(db, problem_id: int, *, solved: bool) -> None:
-    """distinct_solvers 只在首次通过时 +1（幂等：以已存在的通过记录判据）。"""
-    from sqlalchemy import func, update
-
-    if not solved:
-        db.commit()
-        return
-    passed_before = db.scalar(
-        select(func.count()).select_from(PracticeSubmission).where(
-            PracticeSubmission.problem_id == problem_id,
-            PracticeSubmission.grading_status == "completed",
-            PracticeSubmission.score.is_not(None),
-            PracticeSubmission.score >= 60.0,
-        )
-    ) or 0
-    if passed_before <= 1:
-        db.execute(update(PracticeProblem).where(PracticeProblem.id == problem_id)
-                   .values(distinct_solvers=PracticeProblem.distinct_solvers + 1))
-    db.commit()
+    with closing(_get_redis()) as client:
+        enqueue_ai_grade(db, client, grade.id)
 
 
 def _get_redis():
@@ -338,7 +315,8 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
         cg = db.get(CodeGrade, code_grade_id)
         if cg is not None:
             submission_id = cg.practice_submission_id
-        process_ai_grade(db, _get_redis(), settings, code_grade_id, metrics_sink=sink)
+        with closing(_get_redis()) as client:
+            process_ai_grade(db, client, settings, code_grade_id, metrics_sink=sink)
         if submission_id is not None:
             reserved = 0
             from app.services.practice_service import settings_row
@@ -434,8 +412,10 @@ def main(force: bool = False) -> None:
     except KeyboardInterrupt:
         logger.info("practice worker 正在退出（等待当前任务结束）")
     finally:
-        client.close()
-        pool.shutdown(wait=True)
+        try:
+            pool.shutdown(wait=True)
+        finally:
+            client.close()
 
 
 if __name__ == "__main__":

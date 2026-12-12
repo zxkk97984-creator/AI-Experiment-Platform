@@ -500,3 +500,94 @@ def test_teacher_entered_export_headers_remain_text_in_excel_and_csv(client, cas
     assert exported.status_code == 200
     headers = next(csv.reader(StringIO(exported.content.decode('utf-8-sig'))))
     assert headers[2] == "'" + title
+
+
+def test_makeup_and_binding_business_rules(client, db_session_factory, case):
+    from app.models import ExamAudienceStudent
+    first, submission = exam_source(db_session_factory, case)
+    retake, attempt = exam_source(db_session_factory, case)
+    with db_session_factory() as db:
+        db.get(ExamSubmission, submission).score = 90
+        exam = db.get(Exam, retake)
+        exam.makeup_for_id, exam.makeup_rule = first, 'capped'
+        exam.end_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        db.add(ExamAudienceStudent(exam_id=first, student_id=case.second.id,
+                                   kind='exclude', created_by_id=case.teacher.id))
+        db.commit()
+    saved = save(client, case, single_config([column(weight='60', source_kind='exam', source_id=first),
+                                             column('other', '40')]))
+    base = f'{API}/offerings/{case.offering}'
+    rows = saved['draft']['rows']
+    assert rows[0]['cells']['main']['score'] == '60.00'
+    assert rows[1]['cells']['main']['state'] == 'not_assigned'
+    assert rows[1]['categories'][0]['effective_weights'] == {'other': '100.0000'}
+    invalid = client.patch(base + '/entries', headers=case.headers, json={
+        'expected_revision': saved['revision'], 'entries': [{'student_id': case.second.id,
+        'column_key': 'main', 'state': 'missing', 'reason': 'absent'}]})
+    assert invalid.status_code == 422 and invalid.json()['detail']['code'] == 'GRADE_NOT_ASSIGNED'
+
+    def current():
+        return client.get(base, params={'include_draft': True}, headers=case.headers).json()['draft']['rows'][0]['cells']['main']
+
+    for rule, raw, expected in [('capped', 80, '45.00'), ('capped', 106, '53.00'),
+                                 ('replace', 60, '30.00'), ('highest', 180, '90.00')]:
+        with db_session_factory() as db:
+            db.get(Exam, retake).makeup_rule = rule
+            db.get(ExamSubmission, attempt).score = raw
+            db.commit()
+        assert current()['score'] == expected
+    with db_session_factory() as db:
+        db.delete(db.get(ExamSubmission, attempt))
+        db.commit()
+    assert current()['score'] == '45.00'
+    assert current()['source']['makeup']['status'] == 'absent'
+    edited = edit(client, case, [{'student_id': case.student.id, 'column_key': 'main',
+                                  'state': 'scored', 'score': '57', 'reason': '复核调分'}], saved['revision'])
+    assert edited['draft']['rows'][0]['cells']['main']['source']['automatic']['score'] == '45.00'
+    with db_session_factory() as db:
+        exam = db.get(Exam, first)
+        exam.show_score_after_grading = False
+        exam.review_released_at = datetime.now(timezone.utc)
+        db.commit()
+    assert current()['source']['automatic']['score'] is None
+    assert publish(client, case, edited['revision']).status_code != 200
+    patch = client.patch(f'/api/v1/exams/{first}', headers=case.headers, json={'status': 'draft'})
+    assert patch.status_code == 409 and patch.json()['detail']['code'] == 'REVIEW_RELEASED'
+
+
+def test_confirm_binding_move_and_disable(client, db_session_factory, case):
+    ident, _ = exam_source(db_session_factory, case)
+    save(client, case)
+    path = f'{API}/offerings/{case.offering}/binding/exam/{ident}'
+    def send(**body):
+        return client.put(path, headers=case.headers, json=body)
+    assert send(enabled=True, category_key='regular').status_code == 200
+    for enabled in (True, False, True):
+        body = dict(enabled=enabled, category_key='midterm' if enabled else None)
+        first = send(**body)
+        assert first.status_code == 409, first.text
+        token = first.json()['detail']['fields']['confirmation'][0]
+        result = send(**body, confirmation=token)
+        assert result.status_code == 200, result.text
+        assert send(**body).status_code == 200
+        with db_session_factory() as db:
+            col = db.scalars(select(GradebookColumn).where(GradebookColumn.source_kind == 'exam',
+                             GradebookColumn.source_id == ident)).one()
+            assert col.inactive != enabled
+            assert db.get(GradebookCategory, col.category_id).key == 'midterm'
+
+
+def test_dashboard_uses_frozen_max_and_filters_before_limit(client, db_session_factory, case):
+    ident, sid = exam_source(db_session_factory, case)
+    with db_session_factory() as db:
+        sub = db.get(ExamSubmission, sid)
+        sub.grading_version_map = {'1': {'points': 10}}
+        sub.score = 6
+        db.commit()
+    url = '/api/v1/dashboard/student'
+    body = client.get(url, headers=case.student_headers, params={'offering_id': case.offering}).json()
+    item = body['recent_feedback'][0]
+    assert item['max_score'] == 10 and item['percentage'] == 60 and item['score'] == 6
+    assert item['course_id'] == case.course and item['offering_id'] == case.offering
+    assert client.get(url, headers=case.student_headers, params={
+        'offering_id': case.other_offering}).json()['recent_feedback'] == []

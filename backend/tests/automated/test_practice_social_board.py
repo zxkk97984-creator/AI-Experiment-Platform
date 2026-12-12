@@ -491,3 +491,11 @@ def test_settlement_only_targets_practice_submissions(client, db_session_factory
         db.commit()
         assert db.scalar(select(func.count()).select_from(PracticeBoardPreference)) == 0
     assert calls == [submission_id]
+
+
+def test_achievement_time_is_when_combined_best_was_reached():
+    from app.services.practice_stats_service import board_metrics
+    now = datetime.now(UTC)
+    rows = [{'board': 'test', 'problem_id': problem, 'score': score, 'finished_at': now + timedelta(minutes=minute)}
+            for problem, score, minute in [(1, 10, 1), (2, 80, 3), (1, 90, 6), (1, 90, 4)]]
+    assert board_metrics(rows, 'test')['achieved_at'] == now + timedelta(minutes=4)

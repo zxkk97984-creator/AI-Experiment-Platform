@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from app.models import CodeGrade
 from app.models.practice import PracticeSubmission
-from app.services import practice_queue
+from app.services import practice_queue, practice_service
 from practice_test_support import (
     as_admin, as_student, create_and_publish, expected_value_map, grade_now,
 )
@@ -75,17 +75,20 @@ def test_rerun_after_crash_reuses_code_grade(client, db_session_factory,
         assert row.grading_status == "running", f"应重新进入 AI 阶段: {row.last_error}"
         assert row.last_error is None
         assert row.code_grade_id == grade_id, "必须复用原 CodeGrade id"
+        assert practice_service.distinct_solver_counts(db, [problem["id"]]) == {}
     assert _single_grade(db_session_factory, submission_id) == grade_id
 
     # 复用后的评分行仍可正常完成 AI，最终分数写回提交
     from app.worker import practice_worker
 
     practice_worker.process_ai_grade_message(db_session_factory, test_settings, grade_id)
+    practice_worker.process_ai_grade_message(db_session_factory, test_settings, grade_id)
     with db_session_factory() as db:
         row = db.get(PracticeSubmission, submission_id)
         assert row.grading_status == "completed", row.last_error
         assert row.score == 100.0
         assert row.code_grade_id == grade_id
+        assert practice_service.distinct_solver_counts(db, [problem["id"]]) == {problem["id"]: 1}
 
 
 def test_rerun_reuses_pending_grade_without_integrity_error(

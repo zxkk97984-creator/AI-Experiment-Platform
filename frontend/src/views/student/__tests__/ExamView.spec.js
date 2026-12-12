@@ -8,6 +8,7 @@ vi.mock('vue-router', () => ({
   useRoute: () => ({ params: { id: '3' } }),
   useRouter: () => router,
   onBeforeRouteLeave: vi.fn((hook) => { routeState.leaveHook = hook }),
+  onBeforeRouteUpdate: vi.fn(),
   createRouter: vi.fn(() => ({ beforeEach: vi.fn(), afterEach: vi.fn(), beforeResolve: vi.fn(), push: vi.fn(), replace: vi.fn(), currentRoute: { value: { path: '/student/exams/3' } } })),
   createWebHistory: vi.fn(() => ({})),
 }))

@@ -226,7 +226,7 @@ if pid_alive frontend; then
 elif port_busy "$FRONTEND_PORT"; then
     fail "端口 $FRONTEND_PORT 已被其他/残留进程占用。请先运行 ./scripts/dev-down.sh；仍占用时执行: ss -ltnp | grep ':$FRONTEND_PORT '"
 else
-    launch frontend "$PROJECT_DIR/frontend" env VITE_API_PROXY_TARGET="http://localhost:${API_PORT}" npm run dev
+    launch frontend "$PROJECT_DIR/frontend" env VITE_API_PROXY_TARGET="http://localhost:${API_PORT}" npm run dev -- --strictPort
 fi
 echo "$FRONTEND_PORT" >"$RUN_DIR/frontend.port"
 
@@ -244,7 +244,10 @@ check_alive api
 check_alive judge
 check_alive envbuilder
 check_alive accounts
+check_alive kernel
+check_alive practice
 if [ "$LAB_ENABLED" = "1" ]; then check_alive lab; fi
+if [ "$AI_ENABLED" = "1" ]; then check_alive ai; fi
 check_alive frontend
 
 printf '\n\033[32m✔ 全部启动完成，并已通过存活/HTTP 检查\033[0m\n'

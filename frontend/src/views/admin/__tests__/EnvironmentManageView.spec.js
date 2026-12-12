@@ -185,6 +185,27 @@ describe('EnvironmentManageView 构建任务交互', () => {
     expect(pre.html()).toContain('&lt;secret&gt;')
   })
 
+  it('关闭旧日志再打开另一任务时，迟到响应不会覆盖当前日志', async () => {
+    let resolveOldLog
+    environmentsAPI.getBuildLog.mockImplementationOnce(() => new Promise(resolve => { resolveOldLog = resolve }))
+    const wrapper = await mountPage()
+    try {
+      await wrapper.findAll('.tab-btn').find(tab => tab.text().includes('构建任务')).trigger('click')
+      await wrapper.findAll('.log-btn')[0].trigger('click')
+      await wrapper.get('.log-head button').trigger('click')
+      await wrapper.findAll('.log-btn')[1].trigger('click')
+      await flushPromises()
+
+      resolveOldLog({ data: { log_text: '另一个任务的日志' } })
+      await flushPromises()
+
+      expect(wrapper.get('.log-head').text()).toContain('#101')
+      expect(wrapper.get('pre.log-text').text()).toContain('STEP 1')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('failed/timed_out 任务显示重试按钮并调用 retryBuild', async () => {
     const wrapper = await mountPage()
     const buildTab = wrapper.findAll('.tab-btn').find((t) => t.text().includes('构建任务'))

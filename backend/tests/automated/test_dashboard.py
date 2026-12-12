@@ -122,7 +122,10 @@ def _build_graph(db_session_factory):
             course_id=course_b.id, author_id=teacher_b.id,
         )
         db.add_all([notice_visible, notice_invisible])
-        grant_teaching_fixture(db, course_a, student_ids=[student.id])
+        from app.models.teaching import OfferingExperiment
+        offering = grant_teaching_fixture(db, course_a, student_ids=[student.id])
+        db.add(OfferingExperiment(offering_id=offering.id, entry_kind='lesson', entry_id=lesson.id,
+                                  status='published', template_version_id=ver.id))
         db.commit()
         for obj in [course_a, course_b, lesson, pending, done, exam, record]:
             db.refresh(obj)
@@ -158,7 +161,7 @@ def test_student_dashboard_real_data(client, db_session_factory):
     # 续学：最近实验记录
     assert body["continue_learning"]["kind"] == "lesson_experiment"
     assert body["continue_learning"]["route"] == (
-        f"/student/courses/{g['course_a'].id}/notebook/{g['lesson'].id}"
+        f"/student/courses/{g['course_a'].id}/notebook/{g['lesson'].id}?offering_id={g['record'].offering_id}"
     )
 
     # 课程快照：真实计数而非编造完成率
@@ -264,7 +267,13 @@ def test_priority_experiments_only_unsubmitted(client, db_session_factory):
         )
         db.add_all([rec_started, rec_graded, rec_mod_started, rec_mod_submitted])
         from app.models import Course
-        grant_teaching_fixture(db, db.get(Course, g["course_a"].id), student_ids=[g["student"].id])
+        from app.models.teaching import OfferingExperiment
+        offering = grant_teaching_fixture(db, db.get(Course, g["course_a"].id), student_ids=[g["student"].id])
+        rec_mod_started.offering_id = rec_mod_submitted.offering_id = offering.id
+        for kind, entry in [('lesson', lesson_started), ('module', module_started),
+                            ('lesson', lesson_graded), ('module', module_submitted)]:
+            db.add(OfferingExperiment(offering_id=offering.id, entry_kind=kind, entry_id=entry.id,
+                                      status='published', template_version_id=ver.id))
         db.commit()
 
     token, _ = login(client, "dash-student")

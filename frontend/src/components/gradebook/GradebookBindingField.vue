@@ -10,6 +10,9 @@ const props = defineProps({
   defaultKey: { type: String, default: 'regular' },
   // 「其他」类型考试必须由教师显式选择分类，此时不自动预选。
   requireChoice: { type: Boolean, default: false },
+  kind: { type: String, default: '' },
+  source: { type: [Number, String], default: null },
+  published: Boolean,
   disabled: { type: Boolean, default: false },
 })
 const emit = defineEmits(['update:modelValue'])
@@ -28,12 +31,35 @@ function publishValue(key) {
   emit('update:modelValue', { enabled: true, category_key: key })
 }
 
+const saving = ref(false)
+const notice = ref('')
+const bindingId = ref(null)
+let ticket = 0
+async function saveBinding() {
+  saving.value = true
+  try {
+    await gradebookAPI.changeBinding(props.offeringId, props.kind, bindingId.value, props.modelValue)
+    notice.value = '已更新成绩簿草稿，请核对栏目比例'
+  } catch (e) { notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试' }
+  finally { saving.value = false }
+}
 async function load() {
+  const current = ++ticket
+  bindingId.value = null
+  notice.value = ''
   if (props.offeringId) {
     try {
       const result = await gradebookAPI.bindingOptions(props.offeringId)
+      if (current !== ticket) return
+      const bound = result.data?.bindings?.find(b => b.kind === props.kind &&
+        (b.kind === 'experiment' ? b.entry === props.source : b.id === Number(props.source)))
+      bindingId.value = bound?.id || (props.kind !== 'experiment' ? Number(props.source) : null)
+      if (bound || props.published) {
+        emit('update:modelValue', { enabled: !!bound?.enabled, category_key: bound?.category_key || props.defaultKey || null })
+      } else if (props.kind === 'experiment') publishValue(props.defaultKey)
       categories.value = result.data?.categories?.length ? result.data.categories : FALLBACK
-    } catch { categories.value = FALLBACK }
+      if (bound || props.published || props.kind === 'experiment') return
+    } catch { if (current !== ticket) return; categories.value = FALLBACK }
   } else {
     categories.value = FALLBACK
   }
@@ -61,16 +87,16 @@ watch(() => props.defaultKey, key => {
 })
 watch(() => props.requireChoice, () => selectPreferred(props.modelValue?.category_key || props.defaultKey))
 
-watch(() => props.offeringId, load)
+watch(() => [props.offeringId, props.source, props.published], load)
 onMounted(load)
 </script>
 
 <template>
-  <fieldset class="binding-field" :disabled="disabled">
+  <fieldset class="binding-field" :disabled="disabled || saving">
     <legend>课程总评</legend>
     <label class="binding-toggle">
       <input type="checkbox" :checked="enabled" :disabled="disabled"
-             @change="enabled ? emit('update:modelValue', { enabled: false, category_key: null }) : publishValue(selected || categories[0]?.key || null)" />
+             @change="enabled ? emit('update:modelValue', { enabled: false, category_key: null }) : publishValue(selected || (requireChoice ? null : defaultKey) || null)" />
       计入课程总评
     </label>
     <label v-if="enabled" class="binding-category">计入分类
@@ -80,6 +106,8 @@ onMounted(load)
         <option v-for="item in categories" :key="item.key" :value="item.key">{{ item.title }}</option>
       </DsSelect>
     </label>
+    <button v-if="bindingId && (published || kind === 'experiment')" type="button" class="btn btn-secondary" :disabled="saving || (enabled && !selected)" @click="saveBinding">保存计分归属</button>
+    <small v-if="notice" role="status">{{ notice }}</small>
     <small class="account-muted">不计入的发布不会出现在班级成绩册；计入后仍可在成绩册中调整栏目与比例。</small>
   </fieldset>
 </template>

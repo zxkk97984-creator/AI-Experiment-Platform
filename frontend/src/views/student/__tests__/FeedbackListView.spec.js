@@ -35,7 +35,7 @@ function feedbackData() {
         { kind: 'assignment', id: 1, title: '线性回归作业', course_title: '机器学习导论', score: 88, feedback: '推导清晰', graded_at: recent(1), route: '/student/submissions/11' },
         { kind: 'assignment', id: 2, title: '决策树作业', course_title: '机器学习导论', score: 45, feedback: '需补充实验分析', graded_at: recent(2), route: '/student/submissions/12' },
         { kind: 'experiment', id: 3, title: '实验反馈', course_title: '数据结构', score: null, feedback: '等待评分', graded_at: recent(3), route: '/student/experiments/7' },
-        { kind: 'exam', id: 4, title: '期中考试', course_title: '数据结构', score: 92, feedback: '表现优秀', graded_at: recent(4), route: '/student/submissions/13' },
+        { kind: 'exam', id: 4, title: '期中考试', course_title: '数据结构', score: 92, max_score: 100, feedback: '表现优秀', graded_at: recent(4), route: '/student/submissions/13' },
       ],
       announcements: [],
     },

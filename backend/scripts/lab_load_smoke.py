@@ -15,8 +15,10 @@ import statistics
 import sys
 import tempfile
 import time
-from datetime import timedelta
+from contextlib import ExitStack
+from datetime import date, timedelta
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,11 +32,13 @@ from app.config import Settings, get_settings
 from app.database import Base, create_engine_from_url, sessionmaker_for_engine
 from app.dependencies import get_db, get_redis_client
 from app.main import create_app
-from app.models import (EnvironmentProfile, EnvironmentVersion, ExperimentModule,
+from app.models import (AcademicTerm, Course, EnvironmentProfile, EnvironmentVersion, ExperimentModule,
     ExperimentSubmission, LabAssessment, LabRun, NotebookTemplate, NotebookTemplateVersion, User)
+from app.models.teaching import CourseOffering, OfferingExperiment
 from app.schemas.lab import LabAssessmentConfig
 from app.security import create_token
 from app.services.lab_queue import claim_run
+from app.services.offering_service import enroll_student
 
 
 @classmethod
@@ -44,14 +48,15 @@ async def _inline_sync(cls, func, args, abandon_on_cancel=False, limiter=None):
 
 
 async def exercise(clients):
-    AsyncIOBackend.run_sync_in_worker_thread = _inline_sync
-    with tempfile.TemporaryDirectory(prefix="dai-lab-load-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="dai-lab-load-") as temporary, ExitStack() as resources:
+        resources.enter_context(patch.object(AsyncIOBackend, "run_sync_in_worker_thread", _inline_sync))
         root = Path(temporary)
         settings = Settings(_env_file=None, environment="development",
             database_url=f"sqlite:///{root / 'test.sqlite'}", secret_key="isolated-lab-smoke-only-not-production",
             studio_storage_dir=str(root / "studio"), judge_work_dir=str(root / "work"),
-            judge_host_work_dir="", lab_enabled=True, ai_enabled=False)
-        engine = create_engine_from_url(settings.database_url)
+            judge_host_work_dir="", lab_enabled=True, ai_enabled=False, lab_training_concurrency=1)
+        engine = create_engine_from_url(settings.database_url, settings=settings)
+        resources.callback(engine.dispose)
         Base.metadata.create_all(engine)
         factory = sessionmaker_for_engine(engine)
         with factory() as db:
@@ -81,16 +86,34 @@ async def exercise(clients):
             db.flush()
             config = LabAssessmentConfig(criteria=[{"id": "method", "name": "Method", "description": "Check implementation",
                 "source": "check", "max_score": 100}], check_script="# synthetic; worker is not invoked", confirmed=True).model_dump()
-            db.add(LabAssessment(owner_id=teacher.id, entry_key=f"module:{module.id}", version=1,
-                template_version_id=version.id, config=config, config_hash="c" * 64, status="published"))
+            assessment = LabAssessment(owner_id=teacher.id, entry_key=f"module:{module.id}", version=1,
+                template_version_id=version.id, config=config, config_hash="c" * 64, status="published")
+            term = AcademicTerm(code="smoke", name="Load term", status="active",
+                                start_date=date.today(), end_date=date.today() + timedelta(days=30))
+            db.add_all([term, assessment])
+            db.flush()
+            course = Course(title="Load course", teacher_id=teacher.id, academic_term_id=term.id,
+                            status="published")
+            db.add(course)
+            db.flush()
+            offering = CourseOffering(course_id=course.id, teacher_id=teacher.id, academic_term_id=term.id,
+                                      code="load", name="Load class", status="active")
+            db.add(offering)
             students = [User(username=f"smoke-{i}", real_name=f"Student {i}", role="student", password_hash="unused") for i in range(clients)]
             db.add_all(students)
+            db.flush()
+            db.add(OfferingExperiment(offering_id=offering.id, entry_kind="module", entry_id=module.id,
+                                      template_version_id=version.id, assessment_id=assessment.id,
+                                      status="published"))
+            for student in students:
+                enroll_student(db, offering, student.id)
             db.commit()
             module_id = module.id
             tokens = [create_token(subject=u.id, role="student", token_type="access", secret_key=settings.secret_key,
                 algorithm=settings.algorithm, expires_delta=timedelta(hours=1), session_version=u.session_version) for u in students]
         app = create_app(settings)
         fake = fakeredis.FakeRedis(decode_responses=True)
+        resources.callback(fake.close)
         def database():
             with factory() as db:
                 yield db
@@ -116,7 +139,13 @@ async def exercise(clients):
                 checks += 1
                 return response.json()
             started = time.monotonic()
-            records = await asyncio.gather(*(request(i, "POST", f"/experiments/records/ensure-for-module/{module_id}") for i in range(clients)))
+            async with asyncio.TaskGroup() as group:
+                pending = [
+                    group.create_task(request(i, "POST", f"/experiments/records/ensure-for-module/{module_id}",
+                                              params={"offering_id": offering.id}))
+                    for i in range(clients)
+                ]
+            records = [task.result() for task in pending]
             async def student_flow(index):
                 row = records[index]
                 saved = await request(index, "PUT", f"/experiments/records/{row['id']}/cells",
@@ -128,10 +157,13 @@ async def exercise(clients):
                 assert queued["id"] == repeated["id"]
                 await request(index, "GET", f"/labs/records/{row['id']}/overview")
                 neighbor = records[(index + 1) % clients]
-                await request(index, "GET", f"/labs/records/{neighbor['id']}/overview", expected=403)
+                denial = await request(index, "GET", f"/labs/records/{neighbor['id']}/overview", expected=404)
+                assert denial["detail"]["code"] == "RECORD_NOT_FOUND"
                 await request(index, "POST", f"/experiments/records/{row['id']}/submit", expected=201,
                     json={"client_request_id": str(uuid4()), "expected_record_revision": saved["record_revision"]})
-            await asyncio.gather(*(student_flow(i) for i in range(clients)))
+            async with asyncio.TaskGroup() as group:
+                for i in range(clients):
+                    group.create_task(student_flow(i))
             duration = time.monotonic() - started
         with factory() as db:
             submission_count = db.scalar(select(func.count()).select_from(ExperimentSubmission))
@@ -141,7 +173,6 @@ async def exercise(clients):
             assert claim_run(db, settings) is None
             running = db.scalar(select(func.count()).select_from(LabRun).where(LabRun.status == "running"))
             assert running == 1
-        engine.dispose()
         return {"clients": clients, "max_in_flight_requests": 8, "requests_checked": checks, "submissions": submission_count,
             "jobs": total_jobs, "simultaneously_admitted_jobs": running, "elapsed_seconds": round(duration, 3),
             "median_request_ms": round(statistics.median(timings), 3),

@@ -105,7 +105,10 @@ def setup_logging(environment: str = "development", *, process_name: str = "api"
         handler.setFormatter(logging.Formatter(fmt, datefmt="%Y-%m-%dT%H:%M:%S"))
     # Filter 加到 handler 而非 root logger，确保子 logger 记录也能获得 request_id
     handler.addFilter(RequestIDFilter())
-    root.handlers = []
+    for previous in root.handlers[:]:
+        root.removeHandler(previous)
+        if any(isinstance(f, RequestIDFilter) for f in previous.filters):
+            previous.close()
     root.addHandler(handler)
 
     # 文件日志（可选）：日志页读取的就是这些文件

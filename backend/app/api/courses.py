@@ -647,7 +647,8 @@ def update_lesson(
     - video_url=None 且当前来源为 upload：不得隐式删除本地文件（必须走专用 DELETE 接口）；
     - content_type 从 video 改为其他类型：清空全部视频字段并清理本地文件。
     """
-    lesson = db.get(Lesson, lesson_id)
+    lesson = db.scalar(select(Lesson).where(Lesson.id == lesson_id).with_for_update()
+                       .execution_options(populate_existing=True))
     if not lesson:
         raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
     ensure_course_manager(lesson.chapter.course, current_user)
@@ -660,31 +661,17 @@ def update_lesson(
 
     old_key = lesson.video_storage_key
     old_object_id = lesson.video_object_id
-    clear_files = False  # 提交成功后需要删除旧本地文件
-    if "video_url" in data and data["video_url"]:
-        # 写入非空外链：切换为 external 并清空上传元数据
-        if lesson.video_source == "upload":
-            lesson.video_source = "external"
-            lesson.video_storage_key = None
-            lesson.video_filename = None
-            lesson.video_content_type = None
-            lesson.video_size = None
-            lesson.video_object_id = None
-            clear_files = True
-    if (
-        data.get("content_type")
-        and data["content_type"] != lesson.content_type
-        and lesson.content_type == "video"
-    ):
-        # 视频课时改为其他类型：清空全部视频字段并清理本地文件
+    leaves_video = lesson.content_type == "video" and data.get("content_type", "video") != "video"
+    if leaves_video:
+        data["video_url"] = None
+    clear_files = leaves_video or (bool(data.get("video_url")) and lesson.video_source == "upload")
+    if clear_files:
         lesson.video_source = "external"
         lesson.video_storage_key = None
         lesson.video_filename = None
         lesson.video_content_type = None
         lesson.video_size = None
         lesson.video_object_id = None
-        lesson.video_url = None
-        clear_files = True
 
     # Notebook 课时进入学生可见态前，必须已绑定且模板已有发布版本
     effective_content_type = data.get("content_type", lesson.content_type)

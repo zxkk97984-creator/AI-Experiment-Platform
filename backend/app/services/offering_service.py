@@ -377,6 +377,20 @@ def resolve_student_offering(db, course_id, user, offering_id=None, *, write=Tru
     return require_offering(db, candidates[0], user, write=write)
 
 
+def submission_deadline(db, record, delivery):
+    from app.models import Lesson, ExperimentModule
+    if delivery and delivery.deadline:
+        return as_utc(delivery.deadline), 'offering'
+    entry = db.get(Lesson, record.lesson_id) if record.lesson_id else db.get(ExperimentModule, record.module_id)
+    return (as_utc(entry.due_at), 'shared') if entry and entry.due_at else (None, None)
+
+
+def check_submission_deadline(db, record, delivery):
+    deadline, _ = submission_deadline(db, record, delivery)
+    if deadline and utc_now() >= deadline:
+        raise api_error(403, 'LAB_DEADLINE_PASSED', '实验提交已截止')
+
+
 def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False):
     from app.models.teaching import OfferingExperiment
     offering = require_offering(db, offering_id, user, write=write)
@@ -390,7 +404,7 @@ def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False)
     if not row or row.status != 'published':
         raise api_error(403, 'EXPERIMENT_NOT_RELEASED', '该实验尚未向本班发布')
     now = utc_now()
-    if write and ((row.opens_at and as_utc(row.opens_at) > now) or (row.deadline and as_utc(row.deadline) < now)):
+    if write and ((row.opens_at and as_utc(row.opens_at) > now) or (row.deadline and as_utc(row.deadline) <= now)):
         raise api_error(409, 'EXPERIMENT_OUTSIDE_WINDOW', '当前不在本班实验开放时间内')
     return offering, row
 

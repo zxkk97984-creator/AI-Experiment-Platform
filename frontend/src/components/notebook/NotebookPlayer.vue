@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
+import { formatDateTime } from '../../utils/format.js'
 import MarkdownCell from './MarkdownCell.vue'
 import ReportCell from './ReportCell.vue'
 import LabStudentPanel from '../labs/LabStudentPanel.vue'
@@ -274,6 +275,7 @@ function handleUpdateSource(cellId, source) {
       </div>
     </div>
 
+    <p v-if="store.deadline" class="player-desc">提交截止 {{ formatDateTime(store.deadline) }}（{{ store.deadlineSource === 'offering' ? '本班设置' : '共享实验设置' }}）</p>
     <p v-if="store.entryDescription" class="player-desc">{{ store.entryDescription }}</p>
 
     <div v-if="store.conflict" class="player-conflict" role="alert">

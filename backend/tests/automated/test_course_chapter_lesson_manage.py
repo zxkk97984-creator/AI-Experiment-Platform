@@ -1,6 +1,8 @@
 """教师端课程目录管理接口测试：章节编辑/删除、课时删除/移动/发布切换"""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from conftest import auth_header, create_user, login
 
 
@@ -24,11 +26,11 @@ def _create_chapter(client, teacher_token, course_id, title="第一章", order_i
     return resp.json()
 
 
-def _create_lesson(client, teacher_token, chapter_id, title="第一课"):
+def _create_lesson(client, teacher_token, chapter_id, title="第一课", **fields):
     resp = client.post(
         f"/api/v1/chapters/{chapter_id}/lessons",
         headers=auth_header(teacher_token),
-        json={"title": title, "content_type": "markdown", "content": "# 内容", "order_index": 1},
+        json={"title": title, "content_type": "markdown", "content": "# 内容", "order_index": 1, **fields},
     )
     assert resp.status_code == 201, resp.text
     return resp.json()
@@ -93,6 +95,23 @@ def test_update_lesson_title_and_status(client, db_session_factory):
     assert resp.status_code == 200, resp.text
     assert resp.json()["title"] == "改名后的课"
     assert resp.json()["status"] == "published"
+
+
+def test_lesson_deadlines_preserve_instants_on_create_and_update(client, db_session_factory):
+    create_user(db_session_factory, "teacher", "teacher")
+    teacher_token, _ = login(client, "teacher")
+    course_id = _create_course(client, teacher_token)
+    chapter = _create_chapter(client, teacher_token, course_id)
+    lesson = _create_lesson(client, teacher_token, chapter["id"], due_at="2027-01-01T12:00:00+08:00")
+    assert datetime.fromisoformat(lesson["due_at"]) == datetime(2027, 1, 1, 4, tzinfo=timezone.utc)
+
+    response = client.patch(
+        f"/api/v1/lessons/{lesson['id']}",
+        headers=auth_header(teacher_token),
+        json={"due_at": "2027-01-02T12:00:00-05:00"},
+    )
+    assert response.status_code == 200, response.text
+    assert datetime.fromisoformat(response.json()["due_at"]) == datetime(2027, 1, 2, 17, tzinfo=timezone.utc)
 
 
 def test_move_lesson_to_another_chapter(client, db_session_factory):

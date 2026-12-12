@@ -12,6 +12,7 @@ const appState = vi.hoisted(() => ({ showToast: vi.fn() }))
 
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: routerState.push }),
+  onBeforeRouteUpdate: vi.fn(),
   onBeforeRouteLeave: (hook) => {
     routerState.leaveHook = hook
   },
