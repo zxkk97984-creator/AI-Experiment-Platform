@@ -5,7 +5,7 @@
 ## 环境与约定
 
 - Python 3.12、Node.js 20、Docker Engine / Desktop、Docker Compose v2。
-- Linux 一键脚本还需要 `curl`、`setsid`、`ps` 和 `/proc`。macOS 与原生 Windows 使用手动方式；Windows 推荐 WSL2。
+- 原生 Windows 使用根目录 `start.ps1` / `start.bat`；Linux / WSL2 一键脚本还需要 `curl`、`setsid`、`ps` 和 `/proc`。
 - 下文命令会注明工作目录。Unix 使用 `.venv/bin/python`；PowerShell 对应 `.venv\Scripts\python.exe`。
 - Python 依赖：`backend/requirements-dev.txt`；前端使用 `npm ci`，不要跳过锁文件。
 
@@ -41,7 +41,17 @@ JWT 密钥应替换为自己的随机值。账号批次、密码策略和凭据�
 
 ## 一键启动与停止
 
-在仓库根目录执行：
+Windows（PowerShell，仓库根目录）：
+
+```powershell
+.\start.ps1 --no-browser
+.\start.ps1 status
+.\start.ps1 logs api
+.\start.ps1 restart
+.\start.ps1 stop
+```
+
+Linux / WSL2：
 
 ```bash
 ./start.sh --no-browser
@@ -53,17 +63,18 @@ JWT 密钥应替换为自己的随机值。账号批次、密码策略和凭据�
 ./start.sh stop
 ```
 
-不带参数的 `./start.sh` 还会尝试打开浏览器。支持的日志名为 `api`、`frontend`、`judge`、`envbuilder`、`accounts`、`kernel`、`practice`、`lab`、`ai`。
+不带参数启动会尝试打开浏览器。支持的日志名为 `api`、`frontend`、`judge`、`envbuilder`、`accounts`、`kernel`、`practice`、`lab`、`ai`。Windows 的 `start.bat` 只是 `start.ps1` 的薄包装。
 
-`scripts/dev-up.sh` 的实际顺序：
+启动入口的实际顺序：
 
 1. 检查依赖和 Docker 权限，启动并等待 MySQL / Redis 健康。
 2. 固定 `DAI_ENVIRONMENT=development`、`DAI_MIGRATION_MODE=disposable`，执行统一 bootstrap。
-3. 缺少本地 Judge / Kernel 镜像时构建它们。
-4. 启动 API、Judge、Environment Builder、Account、Kernel、Practice Worker；按配置启动 Lab / AI Worker。
-5. 启动 Vite，检查进程存活、API ready 和前端 HTTP。
+3. 运行 `scripts/ensure_dev_environment.py`：检测 basic 环境版本；若只有 disposable 占位 digest 或镜像已丢失，则真实构建镜像并回写 digest；已可用时跳过。
+4. 缺少本地 Judge / Kernel 镜像时构建它们。
+5. 启动 API、Judge、Environment Builder、Account、Kernel、Practice Worker；按配置启动 Lab / AI Worker。
+6. 启动 Vite，检查进程存活、API ready 和前端 HTTP。
 
-固定 disposable 模式不代表可以连接生产库：数据库 URL 仍必须是隔离开发库。脚本不会自动创建管理员、播种 Demo 或完成真实 basic 环境镜像构建。停止入口保留 MySQL / Redis 数据卷。
+固定 disposable 模式不代表可以连接生产库：数据库 URL 仍必须是隔离开发库。启动脚本不会自动播种 Demo 数据；使用 `seed-demo` 显式执行。停止入口保留 MySQL / Redis 数据卷。
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -86,7 +97,7 @@ DAI_ENVIRONMENT=development DAI_MIGRATION_MODE=disposable .venv/bin/python ../sc
 .venv/bin/python -m alembic heads
 ```
 
-全新库必须经过 `base → b4c5d6e7f890 → basic seed → head`，不要跳过中间种子直接 `alembic upgrade head`。basic 的 disposable 记录不代表镜像已经可执行。
+全新库必须经过 `base → b4c5d6e7f890 → basic seed → head`，不要跳过中间种子直接 `alembic upgrade head`。basic 的 disposable 记录本身只是迁移占位；紧接着运行 `scripts/ensure_dev_environment.py` 构建并回写真实本地镜像，或使用一键启动入口自动完成。
 
 如不使用 Demo 管理员，可手动创建（Bash，仍在 `backend/`）：
 
@@ -131,7 +142,7 @@ PowerShell 安装及手动命令示例：
 
 ```powershell
 # 仓库根目录：尚未安装依赖时执行
-py -3.12 -m venv backend/.venv
+python -m venv backend/.venv
 backend/.venv/Scripts/python.exe -m pip install -r backend/requirements-dev.txt
 Copy-Item backend/.env.example backend/.env
 # 编辑 backend/.env：关闭 AI，按需开启本地 API 文档
@@ -140,6 +151,7 @@ cd backend
 $env:DAI_ENVIRONMENT = 'development'
 $env:DAI_MIGRATION_MODE = 'disposable'
 .venv/Scripts/python.exe ../scripts/bootstrap_database.py
+.venv/Scripts/python.exe ../scripts/ensure_dev_environment.py
 .venv/Scripts/python.exe -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
@@ -152,7 +164,7 @@ Worker 用相同的解释器逐个启动；设置角色时用 `$env:DAI_WORKER_R
 | Vite | `http://localhost:5173` |
 | API | `http://localhost:8000` |
 | MySQL | `127.0.0.1:3306` |
-| Redis | `127.0.0.1:6379` |
+| Redis（开发专用） | `127.0.0.1:6380` |
 | Legacy Jupyter | `127.0.0.1:8888`，仅 `legacy-jupyter` profile 启动 |
 
 Vite 会代理 `/api`。API 的 live 只检查存活，ready 还检查 MySQL 和 Redis；它们不验证判题镜像或所有 Worker 的可用性。
@@ -161,15 +173,15 @@ Vite 会代理 `/api`。API 的 live 只检查存活，ready 还检查 MySQL 和
 
 ```bash
 # backend/；先完成 bootstrap
-.venv/bin/python -m app.cli seed-demo --force-fixture
+.venv/bin/python -m app.cli seed-demo --force-fixture --reference-date now
 ```
 
-Fixture 用于跨机器演示业务页面，不调用真实 Docker 判题。`--reset-demo` 只清理登记过的 Demo 数据，但仍会修改数据库；不要对业务库运行。账号、默认密码、参考日期和重置约束见 [Demo 文档](demo-data.md)。
+`--force-fixture` 让种子历史提交使用明确标记的 Fixture；Demo 同时保留一个已启用可信评分版本的拓展题，新的真实提交会走绑定版本的自动判题。`--reset-demo` 只清理登记过的 Demo 数据，但仍会修改数据库；不要对业务库运行。账号、默认密码、参考日期和重置约束见 [Demo 文档](demo-data.md)。
 
 真实执行另需：
 
 1. 当前 Docker daemon 有 Judge / Kernel 镜像；一键脚本只在缺失时构建，不自动重建旧镜像。
-2. basic 环境存在真实可解析的 `available` 版本。`seed-environments --enqueue` 只构建 draft / failed，不会替换 disposable bootstrap 已标为 available 的占位 basic；首个真实 basic 使用[隔离构建与导入流程](deployment.md#3-准备首个-basic-环境)，不要手工改写已有绑定版本。
+2. `scripts/ensure_dev_environment.py` 已把 basic 迁移占位记录替换为真实可解析的本地镜像 digest。生产仍须使用[隔离构建与导入流程](deployment.md#3-准备首个-basic-环境)，不要手工改写已有绑定版本。
 3. Kernel、Judge、Practice、Lab Worker 与当前数据库、Docker daemon、Storage 和工作目录配置一致。
 
 手动构建本地镜像（根目录）：
@@ -188,11 +200,13 @@ docker build -t dai-kernel-python:latest backend/docker/kernel
 ```bash
 # frontend/
 npm run lint
-npm test
+npm test -- --maxWorkers=2 --testTimeout=15000
 npm run build
-# 或一次执行以上三项
+# 或一次执行以上三项（高并发机器建议给 npm test 同样加 --maxWorkers=2）
 npm run check
 ```
+
+本机默认并行运行 169 个测试文件时，部分 CodeMirror/页面用例会超过 5 秒默认超时；`--maxWorkers=2 --testTimeout=15000` 是本次实际通过的参数，不是降低断言标准。
 
 Playwright 配置不会自动启动服务，默认 `baseURL` 为 `http://localhost:8080`。首次运行需安装浏览器：
 

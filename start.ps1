@@ -204,6 +204,11 @@ function Start-All {
         if ($LASTEXITCODE -ne 0) { Fail '数据库 bootstrap 失败' }
     } finally { Pop-Location }
 
+    # 3.5 开发 basic 环境镜像（把迁移占位记录替换为真实镜像，已存在则跳过）
+    Write-Step '确保开发 basic 环境镜像可用...'
+    & $Py (Join-Path $ProjectDir 'scripts\ensure_dev_environment.py')
+    if ($LASTEXITCODE -ne 0) { Fail '开发 basic 环境初始化失败' }
+
     # 4. 判题 / 内核镜像（仅缺失时构建）
     foreach ($img in @('dai-judge-python:latest','dai-kernel-python:latest')) {
         & docker image inspect $img 2>$null | Out-Null

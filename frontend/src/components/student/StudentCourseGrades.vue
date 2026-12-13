@@ -22,6 +22,15 @@ function offeringLabel(item) {
   return termName && !className.includes(termName) ? `${className} · ${termName}` : className
 }
 const states = { not_assigned: '未安排', scored: '已评分', pending: '待评分', missing: '确认缺交', missing_pending: '缺交待确认', exempt: '免修' }
+function displayState(cell) {
+  if (!cell) return '—'
+  // 自动来源确认缺交后，计算值仍按 0 分计入，但展示状态必须保留“确认缺交”。
+  if (cell.entry_state === 'missing') {
+    return Number(cell.score) > 0 ? '部分缺交' : states.missing
+  }
+  if (cell.entry_state === 'exempt') return states.exempt
+  return states[cell.state] || '—'
+}
 
 async function loadBook() {
   const request = ++generation
@@ -113,7 +122,7 @@ onBeforeUnmount(() => { ++generation; ++versionGeneration })
         <section v-for="category in categories" :key="category.key" class="account-panel">
           <h3>{{ category.title }} <span class="account-muted">总评占比 {{ category.weight }}%</span></h3>
           <div class="grade-table-wrap"><table class="account-data"><thead><tr><th>分项</th><th>栏目内占比</th><th>成绩</th><th>状态</th></tr></thead><tbody>
-            <tr v-for="column in category.columns" :key="column.key"><td>{{ column.title }}</td><td>{{ column.weight == null ? '等权' : `${column.weight}%` }}</td><td>{{ row?.cells?.[column.key]?.score ?? '—' }}</td><td>{{ states[row?.cells?.[column.key]?.state] || '—' }}</td></tr>
+            <tr v-for="column in category.columns" :key="column.key"><td>{{ column.title }}</td><td>{{ column.weight == null ? '等权' : `${column.weight}%` }}</td><td>{{ row?.cells?.[column.key]?.score ?? '—' }}</td><td>{{ displayState(row?.cells?.[column.key]) }}</td></tr>
           </tbody></table></div>
         </section>
         <p v-if="row?.adjustment?.reason" class="account-notice">调分说明：{{ row.adjustment.reason }}</p>

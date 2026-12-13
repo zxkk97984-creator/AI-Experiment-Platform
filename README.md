@@ -66,21 +66,38 @@
 
 ## 快速开始
 
-以下是 **Linux / WSL2 本地开发与演示**路径，需要 Python 3.12、Node.js 20、Docker Engine 和 Docker Compose v2；当前用户必须能直接执行 `docker info`。一键脚本还依赖 `curl`、`setsid`、`ps` 和 Linux `/proc`。
+以下开发路径需要 Python 3.12、Node.js 20、Docker Engine / Desktop 和 Docker Compose v2；当前用户必须能直接执行 `docker info`。
 
-macOS 和原生 Windows 请使用[手动启动说明](docs/development.md#手动启动)。不要将本地开发入口指向生产数据库。
+- **原生 Windows（推荐）**：使用根目录 `start.ps1`（或 `start.bat`），不依赖 bash / setsid / /proc。
+- **Linux / WSL2**：使用 `start.sh`，另需 `curl`、`setsid`、`ps` 和 Linux `/proc`。
+
+不要将本地开发入口指向生产数据库。
 
 ### 1. 获取源码并安装依赖
 
+Linux / WSL2：
+
 ```bash
-git clone https://github.com/zxkk97984-creator/dai-experiment-platform.git
-cd dai-experiment-platform
+git clone https://github.com/zxkk97984-creator/AI-Experiment-Platform.git
+cd AI-Experiment-Platform
 python3.12 -m venv backend/.venv
 backend/.venv/bin/python -m pip install --upgrade pip
 backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt
 cp backend/.env.example backend/.env
 cd frontend
 npm ci
+cd ..
+```
+
+Windows PowerShell（在仓库根目录）：
+
+```powershell
+python -m venv backend\.venv
+backend\.venv\Scripts\python.exe -m pip install --upgrade pip
+backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
+Copy-Item backend\.env.example backend\.env
+cd frontend
+npm.cmd ci
 cd ..
 ```
 
@@ -93,7 +110,7 @@ cd ..
 ```dotenv
 DAI_ENVIRONMENT=development
 DAI_DATABASE_URL=mysql+pymysql://dai:dai_password@localhost:3306/dai_platform
-DAI_REDIS_URL=redis://localhost:6379/0
+DAI_REDIS_URL=redis://localhost:6380/0
 DAI_AI_ENABLED=false
 DAI_API_DOCS_ENABLED=true
 ```
@@ -104,26 +121,42 @@ DAI_API_DOCS_ENABLED=true
 
 ### 3. 启动并准备演示数据
 
+Windows（PowerShell，仓库根目录）：
+
+```powershell
+.\start.ps1 --no-browser
+cd backend
+.venv\Scripts\python.exe -m app.cli seed-demo --force-fixture --reference-date now
+cd ..
+```
+
+Linux / WSL2：
+
 ```bash
 ./start.sh --no-browser
 cd backend
-.venv/bin/python -m app.cli seed-demo --force-fixture
+.venv/bin/python -m app.cli seed-demo --force-fixture --reference-date now
+cd ..
 ```
 
-脚本会启动 MySQL / Redis，通过统一入口 `scripts/bootstrap_database.py` 完成数据库引导，按需构建 Judge / Kernel 镜像并启动 API、各类 Worker 和 Vite。首次运行需要网络和镜像构建时间；Lab、AI Worker 是否启动由配置决定。
+脚本会启动 MySQL / Redis，通过统一入口 `scripts/bootstrap_database.py` 完成数据库引导，再用 `scripts/ensure_dev_environment.py` 构建并绑定真实可运行的 basic 环境镜像，按需构建 Judge / Kernel 镜像并启动 API、各类 Worker 和 Vite。首次运行需要网络和镜像构建时间；Lab、AI Worker 是否启动由配置决定。
 
 `--force-fixture` 只生成确定性的演示结果，**不证明真实 Docker 判题或 Notebook 执行可用**。实际运行还需准备可用的 basic 环境镜像，见[开发指南](docs/development.md#demo-与真实执行环境)。
+
+随堂测验过期后，在已启动的本机开发环境进入 `backend`，执行 `.venv\Scripts\python.exe -m app.seed_demo.refresh`。追加 `--lab` 可通过 Lab Worker 试评并发布两关实验。详见[演示数据说明](docs/demo-data.md#refresh)。
 
 | 入口 | 地址 / 账号 |
 | --- | --- |
 | 前端 | <http://localhost:5173> |
 | API 文档（显式开启后） | <http://localhost:8000/docs> |
+| MySQL | `127.0.0.1:3306` |
+| Redis（开发专用） | `127.0.0.1:6380` |
 | 存活 / 就绪 | `/api/v1/health/live` / `/api/v1/health/ready` |
 | 演示管理员 | `demo_admin` |
 | 演示教师 | `teacher_zhang` |
 | 演示学生 | `demo_student_elite`、`demo_student_average` |
 
-Demo 默认密码为 `Demo1234!`，可用 `DAI_DEMO_PASSWORD` 覆盖；仅供隔离开发环境使用。完整账号与重置边界见 [Demo 文档](docs/demo-data.md)。
+Demo 默认密码为 `Demo1234!`，可用 `DAI_DEMO_PASSWORD` 覆盖；仅供隔离开发环境使用。演示数据包含成绩册两个正式版本、正考/补考合并、未安排学生权重重分配、缺交确认、免修和人工调分；完整账号与重置边界见 [Demo 文档](docs/demo-data.md)。
 
 ## 开发与测试
 
@@ -181,6 +214,8 @@ deploy/        不含真实凭据的部署示例
 docker/        legacy Jupyter 兼容配置
 .github/       CI、镜像发布等自动化工作流
 start.sh       Linux / WSL2 开发栈统一入口
+start.ps1      原生 Windows 开发栈统一入口
+start.bat      Windows 入口薄包装（转发到 start.ps1）
 ```
 
 业务数据目录、Docker 数据卷和 `judge-work/` 不是缓存，不要用递归删除或全局 prune 清理它们。

@@ -921,6 +921,32 @@ def force_submit_submission(
     return force_submit_exam_submission(submission, current_user, db)
 
 
+@router.get("/{exam_id}/makeup-candidates")
+def makeup_candidates(exam_id: int, db: Session = Depends(get_db),
+                      actor: User = Depends(require_roles("teacher", "admin"))):
+    from app.services.exam_service import _frozen_exam_max_score, exam_max_score
+    exam = require_exam(exam_id, db)
+    ensure_exam_manager(exam, actor)
+    if exam.status != "published" or exam.makeup_for_id or not exam.offering_id:
+        raise api_error(422, "MAKEUP_INVALID", "请选择已发布的班级正考")
+    eligible = effective_student_ids(db, task_type="exam", task_id=exam_id, course=exam.course)
+    submissions = {s.student_id: s for s in db.scalars(select(ExamSubmission).where(
+        ExamSubmission.exam_id == exam_id, ExamSubmission.student_id.in_(eligible)))}
+    maximum = exam_max_score(exam_id, db)
+    ended = exam.end_at and as_utc(exam.end_at) <= utc_now()
+    selected = []
+    for sid in sorted(eligible):
+        sub = submissions.get(sid)
+        if not sub:
+            if ended:
+                selected.append(sid)
+        elif sub.status == "graded" and sub.score is not None:
+            full = _frozen_exam_max_score(sub) if sub.grading_version_map else maximum
+            if full and full > 0 and float(sub.score) < float(full) * 0.6:
+                selected.append(sid)
+    return {"student_ids": selected}
+
+
 @router.get("/{exam_id}/grades")
 def exam_grades(
     exam_id: int,

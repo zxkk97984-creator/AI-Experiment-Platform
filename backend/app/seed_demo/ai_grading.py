@@ -336,10 +336,15 @@ def create_exam_ai_grades(
                 q = _dimension_score(profile, rng, 10, archetype)
                 merged = merge_scores(f=f, a=a, r=r, q=q, cap=None, exam_points=question.points)
                 needs_review = rng.random() < profile["review_prob"]
+                # 期中考试在 seed 中已发布讲评，必须保证全部提交 graded；
+                # 需复核的 AI 场景由章节测验和作业承载。
+                if exam.exam_kind == "midterm":
+                    needs_review = False
+                exam_kind = exam.exam_kind
 
                 released_at = (
-                    clock.midterm_review_released() if exam.title.startswith("期中")
-                    else clock.quiz_end() if exam.title.startswith("章节")
+                    clock.midterm_review_released() if exam_kind == "midterm"
+                    else clock.quiz_end() if exam_kind == "quiz"
                     else clock.final_published()
                 )
                 cg = CodeGrade(

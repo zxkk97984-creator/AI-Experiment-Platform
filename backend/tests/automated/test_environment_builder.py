@@ -204,8 +204,9 @@ def test_dockerfile_pytorch_cpu_uses_builtin_index(db_session_factory, test_sett
     assert '--index-url https://download.pytorch.org/whl/cpu "torch==2.6.0+cpu"' in dockerfile
 
 
-def test_docker_build_rewrites_loopback_proxy_for_linux_build_container():
+def test_docker_build_rewrites_loopback_proxy_for_linux_build_container(monkeypatch):
     """宿主机代理的 loopback 地址不能直接传入 Linux Docker build 容器。"""
+    monkeypatch.setattr("app.services.environment_builder._is_windows_host", lambda: False)
     args = _docker_build_proxy_args({
         "http_proxy": "http://127.0.0.1:7890",
         "https_proxy": "http://localhost:7890",
@@ -219,6 +220,15 @@ def test_docker_build_rewrites_loopback_proxy_for_linux_build_container():
     assert "HTTPS_PROXY=http://localhost:7890" in build_args
     assert "ALL_PROXY=socks://[::1]:7890" in build_args
     assert any(value.startswith("NO_PROXY=") and "127.0.0.1" in value for value in build_args)
+
+
+def test_docker_build_leaves_proxy_to_docker_desktop_on_windows(monkeypatch):
+    """Docker Desktop for Windows 自己把宿主机代理映射进 Linux VM。"""
+    monkeypatch.setattr("app.services.environment_builder._is_windows_host", lambda: True)
+    assert _docker_build_proxy_args({
+        "http_proxy": "http://127.0.0.1:7890",
+        "https_proxy": "http://localhost:7890",
+    }) == []
 
 
 # ═══════════════════════════════════════════════════════════════

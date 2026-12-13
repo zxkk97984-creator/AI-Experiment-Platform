@@ -31,7 +31,7 @@
 
 全新库统一调用 `scripts/bootstrap_database.py` 或生产 `migrate`，完成 `base → b4c5d6e7f890 → basic seed → head`。`c5d6e7f8a901` 的旧业务绑定迁移要求 basic 前置；V2 历史迁移 `20260820_0001`—`20260820_0003` 不是当前仓库终点。不得跳过 seed 直接 upgrade head。
 
-首次真实 basic 的隔离构建、smoke、导出 / 导入见[部署指南](deployment.md#3-准备首个-basic-环境)。`seed-environments --enqueue` 仅处理 draft / failed 且无活动任务的版本，不修复 disposable bootstrap 已标为 available 的占位 basic。已有绑定版本禁止手工覆盖 digest。
+首次真实 basic 的隔离构建、smoke、导出 / 导入见[部署指南](deployment.md#3-准备首个-basic-环境)。开发启动脚本在 bootstrap 后运行 `scripts/ensure_dev_environment.py`，把 disposable 占位 basic 替换为真实本地镜像；生产仍须使用已验证 digest。`seed-environments --enqueue` 仅处理 draft / failed 且无活动任务的版本，不修复 disposable bootstrap 已标为 available 的占位 basic。已有绑定版本禁止手工覆盖 digest。
 
 ## 3. 配置与 Registry
 

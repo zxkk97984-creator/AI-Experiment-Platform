@@ -301,6 +301,10 @@ def _proxy_uses_loopback(proxy_url: str) -> bool:
     return hostname in _LOOPBACK_PROXY_HOSTS
 
 
+def _is_windows_host() -> bool:
+    return os.name == "nt"
+
+
 def _docker_build_proxy_args(env: Mapping[str, str] | None = None) -> list[str]:
     """生成 Docker build 的代理参数，修复 Linux 上的 loopback 代理不可达问题。
 
@@ -309,6 +313,12 @@ def _docker_build_proxy_args(env: Mapping[str, str] | None = None) -> list[str]:
     旧值。若代理只监听宿主机 loopback，则构建阶段使用 host network；运行时
     smoke 仍保持 ``--network none``，不扩大环境镜像的运行时网络权限。
     """
+    # Docker Desktop for Windows 会在 Linux 构建 VM 内自动接入`http.docker.internal`
+    # 代理；宿主机的 127.0.0.1:7890 在 VM 内不可达，强制 --network=host 反而会
+    # 破坏有网构建。Windows 交给 Docker Desktop 管理，仅 Linux 原生 Docker 做改写。
+    if _is_windows_host():
+        return []
+
     source = os.environ if env is None else env
     proxy_values: dict[str, str] = {}
     rewrote_loopback = False

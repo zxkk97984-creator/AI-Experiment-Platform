@@ -32,6 +32,25 @@ const settingsSaving = ref(false)
 const EXAM_CATEGORY_BY_KIND = { quiz: 'regular', midterm: 'midterm', final: 'final' }
 const originals = ref([])
 const makeupFor = ref(null)
+const loadingCandidates = ref(false)
+async function suggestCandidates() {
+  const original = makeupFor.value
+  if (!original) return
+  audienceMode.value = 'whitelist_only'
+  audienceClassIds.value = []
+  audienceExcludedIds.value = []
+  audienceWhitelistIds.value = []
+  loadingCandidates.value = true
+  try {
+    const { data } = await examsAPI.makeupCandidates(original)
+    if (makeupFor.value === original) audienceWhitelistIds.value = data.student_ids
+    app.showToast(`已选 ${data.student_ids.length} 名未及格或缺考学生，请核对考生范围`, 'info')
+  } catch {
+    app.showToast('无法读取正考名单，请手动选择补考学生', 'error')
+  } finally {
+    loadingCandidates.value = false
+  }
+}
 const makeupRule = ref('highest')
 const gradebookBinding = ref({ enabled: true, category_key: 'regular' })
 const bindingDefaultKey = computed(() => EXAM_CATEGORY_BY_KIND[settings.value.exam_kind] || '')
@@ -226,7 +245,7 @@ const publishChecks = computed(() => [
   // 「其他」类型考试必须选择计入总评的分类，否则后端 422 GRADEBOOK_CATEGORY_REQUIRED。
   ...(!makeupFor.value && bindingRequiresChoice.value ? [{ label: '已为其他类型考试选择总评分类', ok: !gradebookBinding.value.enabled || Boolean(gradebookBinding.value.category_key) }] : []),
 ])
-const readyToPublish = computed(() => publishChecks.value.every(check => check.ok))
+const readyToPublish = computed(() => !loadingCandidates.value && publishChecks.value.every(check => check.ok))
 const totalPoints = computed(() => questions.value.reduce((sum, item) => sum + Number(item.points || 0), 0))
 const scoreVisibility = computed({
   get: () => settings.value.show_score_after_grading ? 'after_grading' : 'hidden',
@@ -513,7 +532,7 @@ onMounted(load)
             </div>
             <div v-if="exam?.offering_id" class="rail-form">
               <label>关联正考
-                <select v-model="makeupFor" :disabled="isPublishedLocked">
+                <select v-model="makeupFor" :disabled="isPublishedLocked || loadingCandidates" @change="suggestCandidates">
                   <option :value="null">独立考试</option>
                   <option v-for="item in originals" :key="item.id" :value="item.id">补考 · {{ item.title }}</option>
                 </select>
@@ -525,8 +544,9 @@ onMounted(load)
                   <option value="capped">及格计 60 分，未及格取高分</option>
                 </select>
               </label>
-              <p v-if="makeupFor">仅计入正考分项，缺考保留原分。请核对上方考生范围，默认全班。</p>
+              <p v-if="makeupFor">仅计入正考分项，缺考保留原分。请优先选择未及格或缺考学生。</p>
             </div>
+            <p v-if="makeupFor && makeupRule !== 'highest'" role="alert">已及格学生也会按本场规则重新计分，可能降低原分。请核对考生名单。</p>
             <GradebookBindingField v-if="!makeupFor && (exam?.status === 'draft' || exam?.offering_id)" kind="exam" :source="examId" :published="exam?.status === 'published'" v-model="gradebookBinding"
                                    :offering-id="exam?.offering_id" :default-key="bindingDefaultKey"
                                    :require-choice="bindingRequiresChoice" :disabled="settingsSaving" />

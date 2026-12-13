@@ -17,6 +17,7 @@ export const examsAPI = {
     return client.post(`/exams/${id}/submit`, { expected_write_generation: expectedWriteGeneration })
   },
   takeover(id, data) { return client.post(`/exams/${id}/takeover`, data) },
+  makeupCandidates(id) { return client.get(`/exams/${id}/makeup-candidates`) },
   getGrades(id, params) { return client.get(`/exams/${id}/grades`, { params }) },
   getGradeDetail(examId, submissionId) { return client.get(`/exams/${examId}/grades/${submissionId}`) },
   getProctor(id, params) { return client.get(`/exams/${id}/proctor`, { params }) },

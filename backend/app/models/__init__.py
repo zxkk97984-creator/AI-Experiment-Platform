@@ -1,6 +1,6 @@
 from datetime import date, datetime
 
-from sqlalchemy import BigInteger, Boolean, CHAR, CheckConstraint, Date, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy import BigInteger, Boolean, CHAR, CheckConstraint, Computed, Date, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -658,11 +658,25 @@ class Submission(TimestampMixin, Base):
 
 class Exam(TimestampMixin, Base):
     __tablename__ = "exams"
-    makeup_for_id: Mapped[int | None] = mapped_column(Integer)
+    makeup_for_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("exams.id", ondelete="RESTRICT"), nullable=True
+    )
     makeup_rule: Mapped[str | None] = mapped_column(String(16))
+    # A retake may only target a row which itself has no parent.
+    is_original_exam: Mapped[int | None] = mapped_column(Integer, Computed("makeup_for_id IS NULL", persisted=True))
+    requires_original: Mapped[int | None] = mapped_column(Integer, Computed("1", persisted=True))
     __table_args__ = (
         CheckConstraint("exam_kind IN ('quiz', 'midterm', 'final', 'other')", name="ck_exam_kind"),
         CheckConstraint("timing_mode IN ('unified', 'per_student')", name="ck_exam_timing_mode"),
+        CheckConstraint(
+            "(makeup_for_id IS NULL AND makeup_rule IS NULL) OR "
+            "(makeup_for_id IS NOT NULL AND makeup_rule IS NOT NULL AND makeup_rule IN ('highest', 'replace', 'capped'))",
+            name="ck_exam_makeup_rule_required",
+        ),
+        CheckConstraint("makeup_for_id <> id", name="ck_exam_no_self").ddl_if(dialect="sqlite"),
+        UniqueConstraint("id", "is_original_exam", name="uq_exam_original_flag"),
+        ForeignKeyConstraint(["makeup_for_id", "requires_original"], ["exams.id", "exams.is_original_exam"],
+                             name="fk_exam_original_only", ondelete="RESTRICT"),
         Index("uq_exam_makeup_for", "makeup_for_id", unique=True),
         Index("ft_exams_title", "title", mysql_prefix="FULLTEXT", mysql_with_parser="ngram"),
     )

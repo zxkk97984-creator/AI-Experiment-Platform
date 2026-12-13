@@ -98,10 +98,13 @@ def _semantic_outcomes(db_session_factory):
                     CodeGrade.scaled_score, CodeGrade.needs_teacher_review, CodeGrade.finished_at]
     with db_session_factory() as db:
         return {
+            # 开放中的随堂测验保留一条真实“started”会话，用于在考账号保护演示；
+            # 它的开始/过期时间取决于播种墙钟，不属于可复现的历史语义结果。
             'exam_submissions': rows(db, select(Exam.title, User.username, ExamSubmission.status,
                 ExamSubmission.score, ExamSubmission.submission_reason, ExamSubmission.started_at,
                 ExamSubmission.submitted_at).join(ExamSubmission, ExamSubmission.exam_id == Exam.id)
-                .join(User, User.id == ExamSubmission.student_id)),
+                .join(User, User.id == ExamSubmission.student_id)
+                .where(ExamSubmission.status != "started")),
             'exam_answers': rows(db, select(Exam.title, User.username, ExamQuestion.order_index,
                 ExamQuestion.question_type, ExamAnswer.selected_options, ExamAnswer.text_answers,
                 ExamAnswer.code_answer, ExamAnswer.score, ExamAnswer.grading_status)
@@ -124,16 +127,16 @@ def _semantic_outcomes(db_session_factory):
 def test_seed_demo_runs_and_is_idempotent(db_session_factory):
     _seed_basic_env(db_session_factory)
     first = _run_seed(db_session_factory)
-    second = _run_seed(db_session_factory)
-
     c1 = _counts(db_session_factory)
+    second = _run_seed(db_session_factory)
     c2 = _counts(db_session_factory)
     assert c1 == c2, f"二次播种计数漂移: {c1} vs {c2}"
 
     # 核心数量断言
     assert c1["users"] >= 64
-    assert c1["courses"] >= 8
-    assert c1["course_offerings"] >= 8
+    assert first["gradebook"]["snapshots"] == 2
+    assert c1["courses"] >= 9
+    assert c1["course_offerings"] >= 11
     assert c1["offering_enrollments"] >= 200
     assert c1["course_whitelist_students"] >= 3
     assert c1["assignments"] >= 9

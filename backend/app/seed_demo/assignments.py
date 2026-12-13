@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     Assignment,
+    AssignmentAudienceStudent,
     Course,
     EnvironmentVersion,
     JudgeQuestion,
@@ -171,8 +172,157 @@ def create_assignments_and_questions(
                 ai_enabled_questions.append(question)
             if (course_title, key) not in questions_by_key:
                 questions_by_key[(course_title, key)] = question
+    _ensure_draft_assignment(
+        db, users, courses, env, offerings.get("Web API 开发入门"),
+    )
+    _ensure_extension_assignment(
+        db, clock, users, courses[FLAGSHIP_COURSE_TITLE],
+        offerings.get(FLAGSHIP_COURSE_TITLE), env,
+        assignments_by_course, questions_by_key,
+    )
     db.flush()
     return assignments_by_course, questions_by_key
+
+
+def _ensure_draft_assignment(
+    db: Session, users: dict, courses: dict, env: EnvironmentVersion, offering,
+) -> None:
+    """保留一个草稿作业，验证教师编辑态不会出现在学生待办。"""
+    course = courses.get("Web API 开发入门")
+    if course is None:
+        return
+    title = "草稿作业：REST 接口设计"
+    assignment = db.scalar(select(Assignment).where(
+        Assignment.course_id == course.id, Assignment.title == title))
+    if assignment is None:
+        assignment = Assignment(
+            course_id=course.id, title=title,
+            description="教师草稿，尚未发布；学生不可见。",
+            status="draft", created_by_id=users["teacher_zhao"].id,
+            offering_id=offering.id if offering else None,
+            environment_version_id=env.id, import_policy_mode="restricted",
+            allowed_imports=["pytest"],
+        )
+        db.add(assignment)
+        db.flush()
+        logger.info("[创建] 草稿作业 %s", title)
+    else:
+        assignment.status = "draft"
+        assignment.offering_id = offering.id if offering else assignment.offering_id
+        db.flush()
+    mark(db, "assignments", assignment.id)
+
+
+def _ensure_extension_assignment(
+    db: Session, clock: DemoClock, users: dict, course: Course, offering,
+    env: EnvironmentVersion, assignments_by_course: dict, questions_by_key: dict,
+) -> None:
+    """发布范围只有 12 人的拓展作业，用于验证未安排学生的权重重分配。"""
+    title = "拓展挑战：正数求和限时赛"
+    assignment = db.scalar(select(Assignment).where(
+        Assignment.course_id == course.id, Assignment.title == title))
+    if assignment is None:
+        assignment = Assignment(
+            course_id=course.id, title=title,
+            description="限时拓展挑战，只有获得邀请的学生参加；不计入缺交。",
+            status="published", due_at=clock.day(10, 23, 59),
+            published_at=clock.day(-3, 9), created_by_id=users["teacher_zhang"].id,
+            environment_version_id=env.id,
+            offering_id=offering.id if offering else None,
+            audience_mode="whitelist_only",
+            import_policy_mode="restricted", allowed_imports=["pytest"],
+        )
+        db.add(assignment)
+        db.flush()
+        logger.info("[创建] 拓展作业 %s", title)
+    else:
+        assignment.status = "published"
+        assignment.audience_mode = "whitelist_only"
+        assignment.due_at = clock.day(10, 23, 59)
+        if offering is not None:
+            assignment.offering_id = offering.id
+        db.flush()
+    mark(db, "assignments", assignment.id)
+
+    invitees = users["students"][:12]
+    for student in invitees:
+        link = db.scalar(select(AssignmentAudienceStudent).where(
+            AssignmentAudienceStudent.assignment_id == assignment.id,
+            AssignmentAudienceStudent.student_id == student.id,
+            AssignmentAudienceStudent.kind == "include",
+        ))
+        if link is None:
+            link = AssignmentAudienceStudent(
+                assignment_id=assignment.id, student_id=student.id,
+                kind="include", created_by_id=users["teacher_zhang"].id,
+            )
+            db.add(link)
+            db.flush()
+        mark(db, "assignment_audience_students", link.id)
+
+    task = BASIC_TASKS[0]
+    question = db.scalar(select(JudgeQuestion).where(
+        JudgeQuestion.assignment_id == assignment.id,
+        JudgeQuestion.title == title,
+    ))
+    if question is None:
+        question = JudgeQuestion(
+            assignment_id=assignment.id, title=title,
+            description=task["description"], function_name=task["function_name"],
+            signature=task["signature"], starter_code=task["starter"],
+            public_cases=task["cases"], hidden_tests=task["hidden"],
+            time_limit_ms=10000, memory_limit_mb=256, max_attempts=1,
+            environment_version_id=None, import_policy_mode="inherit",
+            allowed_imports=[],
+        )
+        db.add(question)
+        db.flush()
+        logger.info("[创建] 拓展作业题目 %s", title)
+    mark(db, "judge_questions", question.id)
+    _ensure_extension_grading_version(db, question, users["teacher_zhang"])
+    assignments_by_course.setdefault(course.title, {})["extension"] = assignment
+    questions_by_key[(course.title, "extension")] = question
+
+
+def _ensure_extension_grading_version(db: Session, question: JudgeQuestion, teacher: User) -> None:
+    """为拓展题建立可信逐例隔离评分版本，保证演示提交走真实自动判题。"""
+    from app.services import grading_version_service as grading_versions
+    from app.services.grading_values import encode_value
+
+    if grading_versions.active_version_for(
+            db, question_kind="assignment", question_id=question.id) is not None:
+        return
+    payload = {
+        "schema_version": 2,
+        "entry_function": "sum_positive",
+        "execution_model": "data_v1",
+        "binary_cases": [
+            {"id": "EXT-1", "input": encode_value(([-2, 3, 4],)), "expected": encode_value(7),
+             "compare": {"kind": "literal"}},
+            {"id": "EXT-2", "input": encode_value(([],)), "expected": encode_value(0),
+             "compare": {"kind": "literal"}},
+            {"id": "EXT-3", "input": encode_value(([-1, -2],)), "expected": encode_value(0),
+             "compare": {"kind": "literal"}},
+            {"id": "EXT-4", "input": encode_value(([5, 6, 7],)), "expected": encode_value(18),
+             "compare": {"kind": "literal"}},
+        ],
+        "groups": [],
+    }
+    version = grading_versions.create_draft(
+        db, question_kind="assignment", question_id=question.id, payload=payload,
+        entry_function="sum_positive", source_kind="manual",
+        context_snapshot={"seed": True, "purpose": "演示真实 Docker 自动判题"},
+        actor_id=teacher.id,
+    )
+    grading_versions.confirm_version(
+        db, version, actor_id=teacher.id, confirm_isolated_case_v2=True,
+    )
+    grading_versions.activate_version(db, version, actor_id=teacher.id)
+    grading_versions.set_question_current_version(
+        db, question_kind="assignment", question_id=question.id, version_id=version.id,
+    )
+    mark(db, "judge_grading_versions", version.id)
+    logger.info("[创建] 拓展题可信评分版本 v%s", version.version)
 
 
 def _ai_test_groups(task: dict) -> list[dict]:
@@ -209,7 +359,14 @@ def create_submissions(
     for (course_title, key), question in questions_by_key.items():
         assignment = assignments_by_course[course_title][key]
         ai = question.grading_mode == "active"
+        audience_ids = None
+        if getattr(assignment, "audience_mode", "all_enrolled") != "all_enrolled":
+            from app.services.audience_service import effective_student_ids
+            audience_ids = set(effective_student_ids(
+                db, task_type="assignment", task_id=assignment.id, course=assignment.course))
         for student in students:
+            if audience_ids is not None and student.id not in audience_ids:
+                continue
             archetype = archetype_map.get(student.username, BACKGROUND_ARCHETYPE)
             profile = ARCHETYPES[archetype]
             rng = make_rng("submission", student.username, question.title)
@@ -253,7 +410,10 @@ def create_submissions(
                     wrong = True  # 前几次尝试是错的
                 code, outcome = _student_code(question, wrong, rng)
 
-                submitted_at = _submission_time(clock, rng, key)
+                submitted_at = (
+                    clock.day(2, 10) if key == "extension"
+                    else _submission_time(clock, rng, key)
+                )
 
                 sub = Submission(
                     question_id=question.id,

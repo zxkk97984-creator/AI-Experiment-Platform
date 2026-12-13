@@ -38,10 +38,19 @@ DELETE_ORDER = [
     "code_grades",                  # -> submissions/exam_answers, question_rubrics
     "question_rubrics",             # -> judge_questions/exam_questions
     "submissions",                  # -> judge_questions, users, environment_versions
+    "judge_grading_versions",       # -> judge_questions
     "exam_answers",                 # -> exam_submissions, exam_questions
     "exam_submissions",             # -> exams, users
     "exam_grades",                  # -> exams, users（API 派生汇总）
+    "gradebook_entries",            # -> gradebook_columns, users
+    "gradebook_adjustments",        # -> gradebooks, users
+    "gradebook_columns",            # -> gradebook_categories, users
+    "gradebook_categories",         # -> gradebooks
+    "gradebooks",                   # -> course_offerings
     "experiment_submissions",       # -> experiment_records, users
+    "offering_experiments",         # -> course_offerings, notebook_template_versions
+    "lab_runs",
+    "lab_assessments",
     "experiment_records",           # -> lessons/modules, notebook_template_versions, users
     "lesson_progress",              # -> lessons, users
     "course_whitelist_students",    # -> courses, users
@@ -50,7 +59,9 @@ DELETE_ORDER = [
     "experiment_modules",           # -> notebook_templates, users
     "lessons",                      # -> chapters, notebook_templates
     "judge_questions",              # -> assignments
+    "exam_audience_students",
     "exam_questions",               # -> exams
+    "assignment_audience_students", # -> assignments, users
     "assignments",                  # -> courses, users
     "exams",                        # -> courses, users
     "chapters",                     # -> courses
@@ -148,6 +159,115 @@ def _delete_dependent_exam_rows(db: Session, marks: dict[str, list[int]]) -> int
     return total
 
 
+def _delete_demo_audit_events(db: Session, marks: dict[str, list[int]]) -> int:
+    """清理 Demo 用户产生的成绩册/发布审计，避免 users 外键阻断。"""
+    user_ids = marks.get("users", [])
+    if not user_ids:
+        return 0
+    total = 0
+    for i in range(0, len(user_ids), 200):
+        chunk = user_ids[i:i + 200]
+        placeholders = ",".join(f":id{j}" for j in range(len(chunk)))
+        params = {f"id{j}": rid for j, rid in enumerate(chunk)}
+        result = db.execute(
+            text(f"DELETE FROM audit_events WHERE actor_id IN ({placeholders})"),
+            params,
+        )
+        total += result.rowcount or 0
+    # 再移除目标为已登记成绩册的审计（即使由非 Demo 管理员操作）。
+    book_ids = marks.get("gradebooks", [])
+    for i in range(0, len(book_ids), 200):
+        chunk = book_ids[i:i + 200]
+        placeholders = ",".join(f":id{j}" for j in range(len(chunk)))
+        params = {f"id{j}": rid for j, rid in enumerate(chunk)}
+        result = db.execute(
+            text(
+                "DELETE FROM audit_events WHERE target_type = 'gradebook' "
+                f"AND target_id IN ({placeholders})"
+            ),
+            params,
+        )
+        total += result.rowcount or 0
+    return total
+
+
+def _delete_dependent_exam_submission_rows(db: Session, marks: dict[str, list[int]]) -> int:
+    """清理已登记考试提交上由运行时自动生成的答案/事件/评分子行。
+
+    开放考试的自动收卷会在标记过的 ExamSubmission 上新增未登记的 ExamAnswer；
+    若不先清理，reset 会被外键阻断。这里只处理已登记提交的子行，不触碰其他考试。
+    """
+    submission_ids = marks.get("exam_submissions", [])
+    if not submission_ids:
+        return 0
+    total = 0
+    for i in range(0, len(submission_ids), 200):
+        chunk = submission_ids[i:i + 200]
+        placeholders = ",".join(f":id{j}" for j in range(len(chunk)))
+        params = {f"id{j}": rid for j, rid in enumerate(chunk)}
+        answer_filter = (
+            "SELECT id FROM exam_answers WHERE submission_id IN (" + placeholders + ")"
+        )
+        result = db.execute(text(
+            f"DELETE FROM exam_events WHERE submission_id IN ({placeholders})"
+        ), params)
+        total += result.rowcount or 0
+        grade_filter = (
+            "SELECT id FROM code_grades WHERE exam_answer_id IN ("
+            + answer_filter + ")"
+        )
+        for table, column in (("grade_appeals", "code_grade_id"),
+                              ("grade_overrides", "code_grade_id")):
+            result = db.execute(text(
+                f"DELETE FROM {table} WHERE {column} IN ({grade_filter})"
+            ), params)
+            total += result.rowcount or 0
+        result = db.execute(text(
+            f"DELETE FROM code_grades WHERE exam_answer_id IN ({answer_filter})"
+        ), params)
+        total += result.rowcount or 0
+        result = db.execute(text(
+            f"DELETE FROM exam_answers WHERE submission_id IN ({placeholders})"
+        ), params)
+        total += result.rowcount or 0
+    return total
+
+
+def _detach_makeup_links(db: Session, marks: dict[str, list[int]]) -> int:
+    """解除补考自引用后再删考试，避免自外键阻断同批 DELETE。"""
+    exam_ids = marks.get("exams", [])
+    if not exam_ids:
+        return 0
+    placeholders = ",".join(f":id{j}" for j in range(len(exam_ids)))
+    params = {f"id{j}": rid for j, rid in enumerate(exam_ids)}
+    result = db.execute(
+        text(
+            "UPDATE exams SET makeup_for_id = NULL, makeup_rule = NULL "
+            f"WHERE id IN ({placeholders})"
+        ),
+        params,
+    )
+    return result.rowcount or 0
+
+
+def _delete_dependent_gradebook_rows(db: Session, marks: dict[str, list[int]]) -> int:
+    """删除已登记成绩册的快照（UUID 主键无法写入 BIGINT 所有权表）。"""
+    book_ids = marks.get("gradebooks", [])
+    if not book_ids:
+        return 0
+    total = 0
+    for i in range(0, len(book_ids), 200):
+        chunk = book_ids[i:i + 200]
+        placeholders = ",".join(f":id{j}" for j in range(len(chunk)))
+        params = {f"id{j}": rid for j, rid in enumerate(chunk)}
+        result = db.execute(
+            text(f"DELETE FROM gradebook_snapshots WHERE gradebook_id IN ({placeholders})"),
+            params,
+        )
+        total += result.rowcount or 0
+    return total
+
+
 def _detach_environment_user_references(db: Session, marks: dict[str, list[int]]) -> int:
     """保留环境控制面，只移除指向将被删除用户的可空审计引用。"""
     user_ids = marks.get("users", [])
@@ -182,7 +302,11 @@ def reset_demo_data(db: Session) -> int:
     try:
         total += _delete_derived_system_rows(db, marks)
         total += _delete_dependent_audit_rows(db, marks)
+        total += _delete_dependent_exam_submission_rows(db, marks)
         total += _delete_dependent_exam_rows(db, marks)
+        total += _delete_demo_audit_events(db, marks)
+        total += _detach_makeup_links(db, marks)
+        total += _delete_dependent_gradebook_rows(db, marks)
         total += _detach_environment_user_references(db, marks)
         # 先断开 notebook_templates 的循环外键（current_version_id）——
         # 仅对登记过的 Demo 模板置空，不触碰非 Demo 模板

@@ -11,6 +11,7 @@ from app.models import (
     AcademicTerm, AdministrativeClass, AdministrativeClassMembership, Major,
     Announcement,
     Assignment,
+    AssignmentAudienceStudent,
     Chapter,
     CodeGrade,
     Course,
@@ -27,6 +28,13 @@ from app.models import (
     ExperimentModule,
     ExperimentRecord,
     ExperimentSubmission,
+    Gradebook,
+    GradebookAdjustment,
+    GradebookCategory,
+    GradebookColumn,
+    GradebookEntry,
+    GradebookSnapshot,
+    JudgeGradingVersion,
     JudgeQuestion,
     Lesson,
     LessonProgress,
@@ -39,13 +47,18 @@ from app.models import (
     TeachingClassStudent,
     User,
 )
-from app.models.teaching import CourseOffering, OfferingEnrollment
+from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from .marks import all_marks
 
 logger = logging.getLogger("dai.seed_demo.verify")
 
 
+from app.models import ExamAudienceStudent, LabAssessment, LabRun
+
 MARKED_MODELS = {
+    "lab_assessments": LabAssessment,
+    "lab_runs": LabRun,
+    "exam_audience_students": ExamAudienceStudent,
     "users": User,
     "academic_terms": AcademicTerm,
     "majors": Major,
@@ -63,7 +76,9 @@ MARKED_MODELS = {
     "course_whitelist_students": CourseWhitelistStudent,
     "lesson_progress": LessonProgress,
     "assignments": Assignment,
+    "assignment_audience_students": AssignmentAudienceStudent,
     "judge_questions": JudgeQuestion,
+    "judge_grading_versions": JudgeGradingVersion,
     "submissions": Submission,
     "question_rubrics": QuestionRubric,
     "code_grades": CodeGrade,
@@ -71,9 +86,15 @@ MARKED_MODELS = {
     "exam_questions": ExamQuestion,
     "exam_submissions": ExamSubmission,
     "exam_answers": ExamAnswer,
+    "gradebooks": Gradebook,
+    "gradebook_categories": GradebookCategory,
+    "gradebook_columns": GradebookColumn,
+    "gradebook_entries": GradebookEntry,
+    "gradebook_adjustments": GradebookAdjustment,
     "notebook_templates": NotebookTemplate,
     "notebook_template_versions": NotebookTemplateVersion,
     "experiment_modules": ExperimentModule,
+    "offering_experiments": OfferingExperiment,
     "experiment_records": ExperimentRecord,
     "experiment_submissions": ExperimentSubmission,
     "announcements": Announcement,
@@ -107,14 +128,22 @@ def verify_demo_data(db: Session) -> dict:
         "assignments": count(db, Assignment),
         "judge_questions": count(db, JudgeQuestion),
         "submissions": count(db, Submission),
+        "judge_grading_versions": count(db, JudgeGradingVersion),
         "exams": count(db, Exam),
         "exam_questions": count(db, ExamQuestion),
         "exam_submissions": count(db, ExamSubmission),
         "exam_answers": count(db, ExamAnswer),
         "exam_grades": count(db, ExamGrade),
+        "gradebooks": count(db, Gradebook),
+        "gradebook_categories": count(db, GradebookCategory),
+        "gradebook_columns": count(db, GradebookColumn),
+        "gradebook_entries": count(db, GradebookEntry),
+        "gradebook_adjustments": count(db, GradebookAdjustment),
+        "gradebook_snapshots": count(db, GradebookSnapshot),
         "notebook_templates": count(db, NotebookTemplate),
         "notebook_template_versions": count(db, NotebookTemplateVersion),
         "experiment_modules": count(db, ExperimentModule),
+        "offering_experiments": count(db, OfferingExperiment),
         "experiment_records": count(db, ExperimentRecord),
         "experiment_submissions": count(db, ExperimentSubmission),
         "question_rubrics": count(db, QuestionRubric),
@@ -139,14 +168,42 @@ def verify_demo_data(db: Session) -> dict:
         errors.append(f"课程教学班数不足 8：{counts['course_offerings']}")
     if counts["course_whitelist_students"] < 3:
         errors.append(f"课程白名单数不足 3：{counts['course_whitelist_students']}")
-    if counts["assignments"] < 9:
-        errors.append(f"作业数不足 9：{counts['assignments']}")
+    if counts["assignments"] < 10:
+        errors.append(f"作业数不足 10：{counts['assignments']}")
+    restricted = db.scalar(select(func.count()).select_from(Assignment).where(
+        Assignment.audience_mode != "all_enrolled")) or 0
+    if restricted < 1:
+        errors.append("缺少限制发布范围的作业场景")
     if counts["submissions"] < 200:
         errors.append(f"提交数不足 200：{counts['submissions']}")
-    if counts["exams"] < 3:
-        errors.append(f"考试数不足 3：{counts['exams']}")
+    if counts["exams"] < 4:
+        errors.append(f"考试数不足 4：{counts['exams']}")
     if counts["code_grades"] < 100:
         errors.append(f"AI 评分记录不足 100：{counts['code_grades']}")
+    if counts["judge_grading_versions"] < 1:
+        errors.append("缺少可自动判题的可信评分版本")
+    if counts["offering_experiments"] < 1:
+        errors.append("缺少已发布到班级的实验")
+    if counts["gradebooks"] < 1:
+        errors.append(f"成绩册数不足 1：{counts['gradebooks']}")
+    if counts["gradebook_snapshots"] < 2:
+        errors.append(f"成绩册历史快照不足 2：{counts['gradebook_snapshots']}")
+    makeup_count = db.scalar(
+        select(func.count()).select_from(Exam).where(Exam.makeup_for_id.is_not(None))
+    ) or 0
+    if makeup_count != 1:
+        errors.append(f"补考关联数应为 1：{makeup_count}")
+    invalid_makeup = db.scalar(
+        select(func.count()).select_from(Exam).where(
+            Exam.makeup_for_id.is_not(None),
+            ~Exam.makeup_rule.in_(("highest", "replace", "capped")),
+        )
+    ) or 0
+    if invalid_makeup:
+        errors.append(f"存在 {invalid_makeup} 条非法补考规则")
+    exam_kinds = set(db.scalars(select(Exam.exam_kind).distinct()).all())
+    if not {"quiz", "midterm", "final"}.issubset(exam_kinds):
+        errors.append(f"考试类型覆盖不足：{sorted(exam_kinds)}")
 
     # Demo 用户角色闭集：只检查本次登记的 Demo 用户，不误伤同库中的其他租户/测试用户。
     demo_user_ids = marks.get("users", [])

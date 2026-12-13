@@ -317,6 +317,46 @@ def create_academics(db: Session, clock: DemoClock, users: dict) -> dict:
     return {"term": term, "classes": classes, "administrative_classes": administrative_classes}
 
 
+def create_retake_classes(db, users, courses, term):
+    from app.models import CourseEnrollment
+    from app.models.teaching import CourseOffering
+    from app.services.offering_service import enroll_student
+    from .constants import FLAGSHIP_COURSE_TITLE
+    original = courses[FLAGSHIP_COURSE_TITLE]
+    teacher = users["teacher_chen"]
+    previous = db.scalar(select(AcademicTerm).where(AcademicTerm.code == CLOSED_TERM["code"]))
+    twin = db.scalar(select(Course).where(Course.code == "DEMO-PARALLEL"))
+    if twin is None:
+        twin = Course(title=original.title, code="DEMO-PARALLEL", teacher_id=teacher.id,
+                      academic_term_id=term.id, visibility="class", status="published",
+                      description="同名独立课程，分班授课演示")
+        db.add(twin)
+        db.flush()
+    elif twin.teacher_id != teacher.id:
+        raise RuntimeError("演示课程编号已被占用")
+    mark(db, "courses", twin.id)
+    for course, semester, instructor, code, label, students in [
+        (original, previous, original.teacher_id, "DEMO-PAST", "上学期重修前班级", users["students"][:6]),
+        (twin, term, teacher.id, "DEMO-A", "平行班 A", users["students"][:12]),
+        (twin, term, original.teacher_id, "DEMO-B", "平行班 B", users["students"][12:24]),
+    ]:
+        row = db.scalar(select(CourseOffering).where(CourseOffering.course_id == course.id,
+                        CourseOffering.academic_term_id == semester.id, CourseOffering.code == code))
+        if row is None:
+            row = CourseOffering(course_id=course.id, academic_term_id=semester.id,
+                                 teacher_id=instructor, code=code, name=label, status="active")
+            db.add(row)
+            db.flush()
+        mark(db, "course_offerings", row.id)
+        for student in students:
+            member = enroll_student(db, row, student.id)
+            db.flush()
+            mark(db, "offering_enrollments", member.id)
+            projection = db.scalar(select(CourseEnrollment).where(
+                CourseEnrollment.course_id == course.id, CourseEnrollment.student_id == student.id))
+            mark(db, "course_enrollments", projection.id)
+
+
 def link_courses_to_classes(
     db: Session, courses: dict[str, Course], classes: list[TeachingClass],
 ) -> dict[str, object]:

@@ -164,6 +164,13 @@ if ! "$PY" "$PROJECT_DIR/scripts/bootstrap_database.py"; then
     fail "数据库 bootstrap 失败"
 fi
 
+# ── 3.5 开发 basic 环境镜像（已存在则跳过） ───────────────────
+log "确保开发 basic 环境镜像可用..."
+cd "$PROJECT_DIR"
+if ! "$PY" "$PROJECT_DIR/scripts/ensure_dev_environment.py"; then
+    fail "开发 basic 环境初始化失败"
+fi
+
 # ── 4. 判题镜像 ───────────────────────────────────────────────
 cd "$PROJECT_DIR"
 for img in dai-judge-python:latest dai-kernel-python:latest; do

@@ -25,7 +25,7 @@ from .verify import verify_demo_data
 
 logger = logging.getLogger("dai.seed_demo")
 
-MODULES = ["users", "courses", "experiments", "assignments", "ai_grading", "exams", "announcements"]
+MODULES = ["users", "courses", "experiments", "assignments", "ai_grading", "exams", "gradebook", "announcements"]
 
 
 def resolve_reference_date(value: str | None) -> date:
@@ -87,12 +87,19 @@ def run_demo_seed(
     offerings = users_mod.link_courses_to_classes(db, courses, academics["classes"])
     from .constants import WHITELIST_COURSE_TITLE
     offerings[WHITELIST_COURSE_TITLE] = courses_mod.create_course_whitelists(db, user_map, courses)
+    users_mod.create_retake_classes(db, user_map, courses, academics["term"])
     courses_mod.create_lesson_progress(db, clock, user_map, courses)
 
     # 3. 实验模板 / 模块 / 记录 / 提交
     from . import experiments as experiments_mod
+    from .constants import FLAGSHIP_COURSE_TITLE
     experiments = experiments_mod.create_experiments(db, clock, user_map, env_by_slug)
-    experiments_mod.create_experiment_records(db, clock, user_map, experiments, courses)
+    experiments_mod.create_offering_experiments(db, clock, experiments, offerings)
+    flagship_offering = offerings.get(FLAGSHIP_COURSE_TITLE)
+    experiments_mod.create_experiment_records(
+        db, clock, user_map, experiments, courses,
+        offering_id=flagship_offering.id if flagship_offering else None,
+    )
 
     # 4. 作业 / 题目 / 提交（真实判题优先 + Fixture 降级）
     from . import assignments as assignments_mod
@@ -125,13 +132,22 @@ def run_demo_seed(
     cg_count += ai_mod.create_exam_ai_grades(db, clock, user_map, exams)
     exam_grade_count = exams_mod.sync_exam_grades(db, exams)
 
-    # 7. 公告 + 已读
+    # 7. 成绩册正式来源、缺交确认、免修、调分与历史发布版本
+    exams_mod.fill_makeup(db, clock, user_map, exams)
+    exam_grade_count += exams_mod.sync_exam_grades(db, {"makeup": exams["makeup"]})
+
+    from . import gradebook as gradebook_mod
+    gradebook_summary = gradebook_mod.create_flagship_gradebook(
+        db, user_map, courses, offerings, exams, reference_at=clock.ref,
+    )
+
+    # 8. 公告 + 已读
     from . import announcements as ann_mod
     ann_mod.create_announcements(db, clock, user_map, courses, exams)
 
     db.commit()
 
-    # 8. 校验
+    # 9. 校验
     summary = {}
     if run_verify:
         summary = verify_demo_data(db)
@@ -143,5 +159,6 @@ def run_demo_seed(
         "submissions": sub_count,
         "code_grades": cg_count,
         "exam_grades": exam_grade_count,
+        "gradebook": gradebook_summary,
         **summary,
     }

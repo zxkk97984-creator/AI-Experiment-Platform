@@ -24,8 +24,9 @@ from app.models import (
     NotebookTemplateVersion,
     User,
 )
+from app.models.teaching import OfferingExperiment
 
-from .constants import ARCHETYPES, BACKGROUND_ARCHETYPE, FIXED_STUDENT_DEFS
+from .constants import ARCHETYPES, BACKGROUND_ARCHETYPE, FIXED_STUDENT_DEFS, FLAGSHIP_COURSE_TITLE
 from .marks import mark
 from .rng import make_rng
 from .tasks import EXPERIMENT_SPECS
@@ -181,8 +182,46 @@ def create_experiments(
     }
 
 
+def create_offering_experiments(db: Session, clock: DemoClock, experiments: dict, offerings: dict) -> None:
+    """把实验模块发布到旗舰课程的授课实例，形成学生可见的实验目录。"""
+    offering = offerings.get(FLAGSHIP_COURSE_TITLE)
+    if offering is None:
+        return
+    modules = experiments.get("modules", [])
+    versions = experiments.get("versions_by_template", {})
+    deadlines = [clock.day(-20, 23, 59), clock.day(5, 23, 59), None, clock.day(-5, 23, 59)]
+    for index, module in enumerate(modules):
+        template = db.get(NotebookTemplate, module.template_id)
+        version = versions.get(template.id) if template else None
+        if version is None:
+            continue
+        delivery = db.scalar(select(OfferingExperiment).where(
+            OfferingExperiment.offering_id == offering.id,
+            OfferingExperiment.entry_kind == "module",
+            OfferingExperiment.entry_id == module.id,
+        ))
+        if delivery is None:
+            delivery = OfferingExperiment(
+                offering_id=offering.id, entry_kind="module", entry_id=module.id,
+                template_version_id=version.id, status="published",
+                opens_at=clock.day(-55, 9), deadline=deadlines[index % len(deadlines)],
+            )
+            db.add(delivery)
+            db.flush()
+            logger.info("[创建] 班级实验发布 %s", module.name)
+        else:
+            delivery.template_version_id = version.id
+            delivery.status = "published"
+            delivery.opens_at = clock.day(-55, 9)
+            delivery.deadline = deadlines[index % len(deadlines)]
+            db.flush()
+        mark(db, "offering_experiments", delivery.id)
+    db.flush()
+
+
 def create_experiment_records(
     db: Session, clock: DemoClock, users: dict, experiments: dict, courses: dict,
+    offering_id: int | None = None,
 ) -> None:
     """为学生创建实验记录与提交（实验模块维度）。
 
@@ -193,7 +232,7 @@ def create_experiment_records(
     students: list[User] = users["students"]
     archetype_map = {uname: a for uname, _n, a in FIXED_STUDENT_DEFS}
 
-    for module in modules:
+    for module_index, module in enumerate(modules):
         template = db.get(NotebookTemplate, module.template_id)
         if template is None:
             continue
@@ -225,6 +264,8 @@ def create_experiment_records(
             if record is None:
                 record = ExperimentRecord(
                     module_id=module.id,
+                    offering_id=offering_id,
+                    scope_key=f"offering:{offering_id}" if offering_id else "legacy",
                     template_version_id=version.id,
                     student_id=student.id,
                     status="started",
@@ -238,6 +279,9 @@ def create_experiment_records(
                 logger.info("[创建] 实验记录 %s / %s", student.username, module.name)
             else:
                 record.environment_version_id = version.environment_version_id
+                if offering_id is not None:
+                    record.offering_id = offering_id
+                    record.scope_key = f"offering:{offering_id}"
                 db.flush()
             mark(db, "experiment_records", record.id)
 
@@ -266,11 +310,22 @@ def create_experiment_records(
                     logger.info("[创建] 实验提交 %s / %s", student.username, module.name)
                 mark(db, "experiment_submissions", sub.id)
 
-                # 教师复核：elite 全部已复核；average/background 约半数；struggling 少量
+                # 教师复核：elite 全部已复核；average/background 约半数；struggling 少量。
+                # 其中保留一条“只写评语、未给分”的记录，验证评语不等于已完成评分。
                 reviewed = rng.random() < {
                     "elite": 1.0, "average": 0.5, "struggling": 0.2, "new": 0.3,
                 }.get(archetype, 0.5)
-                if reviewed:
+                comment_only = (
+                    module_index == min(1, len(modules) - 1)
+                    and student.username == "demo_student_new"
+                )
+                if comment_only:
+                    sub.feedback = "代码结构完整，请补充边界情况说明后由教师复核。"
+                    sub.score = None
+                    sub.reviewed_by_id = None
+                    sub.reviewed_at = None
+                    record.status = "submitted"
+                elif reviewed:
                     score = rng.randint(60, 100) if archetype != "struggling" else rng.randint(40, 70)
                     sub.score = score
                     sub.feedback = "实现正确，逻辑清晰，继续保持！" if score >= 85 else "整体不错，注意边界情况处理。"
@@ -278,6 +333,64 @@ def create_experiment_records(
                     sub.reviewed_at = _random_time_after(clock, rng, submitted)
                     record.status = "graded"
                     record.completed_at = sub.reviewed_at
+    _ensure_comment_only_submission(db, clock, users, experiments, offering_id)
+    db.flush()
+
+
+def _ensure_comment_only_submission(
+    db: Session, clock: DemoClock, users: dict, experiments: dict, offering_id: int | None,
+) -> None:
+    """固定生成一条“教师只写评语、未给分”的实验提交。"""
+    modules = experiments.get("modules", [])
+    versions = experiments.get("versions_by_template", {})
+    if len(modules) < 2:
+        return
+    module = modules[1]
+    template = db.get(NotebookTemplate, module.template_id)
+    version = versions.get(template.id) if template else None
+    student = next((row for row in users["students"] if row.username == "demo_student_new"), None)
+    if version is None or student is None:
+        return
+    record = db.scalar(select(ExperimentRecord).where(
+        ExperimentRecord.module_id == module.id,
+        ExperimentRecord.student_id == student.id,
+    ))
+    if record is None:
+        record = ExperimentRecord(
+            module_id=module.id, offering_id=offering_id,
+            scope_key=f"offering:{offering_id}" if offering_id else "legacy",
+            template_version_id=version.id, student_id=student.id,
+            status="submitted", cells_sources={c["id"]: c["source"] for c in (version.cells or [])},
+            record_revision=1, started_at=clock.day(-8, 9), submitted_at=clock.day(-3, 10),
+            environment_version_id=version.environment_version_id,
+        )
+        db.add(record)
+        db.flush()
+        mark(db, "experiment_records", record.id)
+    sub = db.scalar(select(ExperimentSubmission).where(
+        ExperimentSubmission.record_id == record.id,
+        ExperimentSubmission.attempt_number == 1,
+    ))
+    if sub is None:
+        sub = ExperimentSubmission(
+            record_id=record.id, attempt_number=1,
+            client_request_id=f"demo-comment-{record.id}-1",
+            cells_snapshot={c["id"]: c["source"] for c in (version.cells or [])},
+            submitted_at=clock.day(-3, 10),
+            score=None,
+            feedback="代码结构完整，请补充边界情况说明后由教师复核。",
+        )
+        db.add(sub)
+        db.flush()
+        mark(db, "experiment_submissions", sub.id)
+    else:
+        sub.score = None
+        sub.feedback = sub.feedback or "代码结构完整，请补充边界情况说明后由教师复核。"
+        sub.reviewed_by_id = None
+        sub.reviewed_at = None
+        db.flush()
+    record.status = "submitted"
+    record.submitted_at = record.submitted_at or clock.day(-3, 10)
     db.flush()
 
 

@@ -179,7 +179,7 @@ def create_courses(
         meta = COURSE_META.get(title, {})
         visibility = meta.get("visibility", "class")
         start_time = clock.day(meta.get("start_offset_days", -90), 9) if status == "published" else None
-        course = db.scalar(select(Course).where(Course.title == title))
+        course = db.scalar(select(Course).where(Course.title == title, Course.teacher_id == teacher.id))
         if course is None:
             course = Course(
                 title=title,

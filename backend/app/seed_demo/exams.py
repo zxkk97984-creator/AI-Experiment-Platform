@@ -8,7 +8,7 @@ started/submitted/grading/graded/review_required。期中全量 graded 且复核
 from __future__ import annotations
 
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -38,6 +38,7 @@ def create_exams(
     ml_course = courses.get("机器学习基础", flagship)
     teacher_zhang = users["teacher_zhang"]
     teacher_chen = users["teacher_chen"]
+    teacher_zhao = users["teacher_zhao"]
     offerings = offerings or {}
 
     exams = {
@@ -46,38 +47,69 @@ def create_exams(
             clock.midterm_start(), clock.midterm_end(), teacher_zhang.id,
             offering_id=offerings.get(FLAGSHIP_COURSE_TITLE).id if offerings.get(FLAGSHIP_COURSE_TITLE) else None,
             show_score=True, show_questions=True, show_answers=True,
-            review_released_at=clock.midterm_review_released(),
+            review_released_at=clock.midterm_review_released(), exam_kind="midterm",
         ),
         "final": _ensure_exam(
             db, flagship, "期末上机考试：Python 与 AI 综合",
             clock.final_start(), clock.final_end(), teacher_zhang.id,
             offering_id=offerings.get(FLAGSHIP_COURSE_TITLE).id if offerings.get(FLAGSHIP_COURSE_TITLE) else None,
+            exam_kind="final",
         ),
         "quiz": _ensure_exam(
             db, ml_course, "章节测验：线性模型",
             clock.quiz_start(), clock.quiz_end(), teacher_chen.id,
             offering_id=offerings.get("机器学习基础").id if offerings.get("机器学习基础") else None,
+            exam_kind="quiz",
+        ),
+        "draft": _ensure_exam(
+            db, courses.get("Web API 开发入门", flagship), "草稿考试：REST 接口基础",
+            None, None, teacher_zhao.id,
+            offering_id=offerings.get("Web API 开发入门").id if offerings.get("Web API 开发入门") else None,
+            exam_kind="other", status="draft",
+        ),
+        "open": _ensure_exam(
+            db, flagship, "随堂测验：函数与列表（开放中）",
+            datetime.now(timezone.utc) - timedelta(minutes=10),
+            datetime.now(timezone.utc) + timedelta(minutes=90),
+            teacher_zhang.id,
+            offering_id=offerings.get(FLAGSHIP_COURSE_TITLE).id if offerings.get(FLAGSHIP_COURSE_TITLE) else None,
+            exam_kind="quiz",
+        ),
+        "makeup": _ensure_exam(
+            db, flagship, "期中补考：Python 函数与数据结构",
+            clock.day(-21, 9), clock.day(-20, 17), teacher_zhang.id,
+            offering_id=offerings.get(FLAGSHIP_COURSE_TITLE).id if offerings.get(FLAGSHIP_COURSE_TITLE) else None,
+            show_score=True, show_questions=True, show_answers=True,
+            review_released_at=clock.day(-19, 10), exam_kind="midterm",
+            makeup_for_id=None,
         ),
     }
+    # 关联必须在正考已经落库后设置；移动作业范围之外的考试不会进入任何成绩册分项。
+    exams["makeup"].makeup_for_id = exams["midterm"].id
+    exams["makeup"].makeup_rule = "capped"
 
     # 题目（幂等：按 exam + order_index + question_type 查重）
     _ensure_questions(db, exams["midterm"], "midterm")
     _ensure_questions(db, exams["final"], "final")
     _ensure_questions(db, exams["quiz"], "quiz")
+    _ensure_questions(db, exams["makeup"], "makeup")
+    _ensure_questions(db, exams["open"], "open")
+    _ensure_questions(db, exams["draft"], "draft")
     db.flush()
     return exams
 
 
 def _ensure_exam(db, course, title, start_at, end_at, teacher_id, *,
                  show_score=False, show_questions=False, show_answers=False,
-                 review_released_at=None, offering_id=None) -> Exam:
+                 review_released_at=None, offering_id=None, exam_kind="quiz",
+                 makeup_for_id=None, status="published") -> Exam:
     exam = db.scalar(select(Exam).where(Exam.course_id == course.id, Exam.title == title))
     if exam is None:
         exam = Exam(
             course_id=course.id,
             offering_id=offering_id,
             title=title,
-            status="published",
+            status=status,
             duration_minutes=60,
             start_at=start_at,
             end_at=end_at,
@@ -87,18 +119,20 @@ def _ensure_exam(db, course, title, start_at, end_at, teacher_id, *,
             show_answers_after_review=show_answers,
             review_released_at=review_released_at,
             review_released_by_id=teacher_id if review_released_at else None,
+            exam_kind=exam_kind,
         )
         db.add(exam)
         db.flush()
         logger.info("[创建] 考试 %s", title)
     else:
-        exam.status = "published"
+        exam.status = status
         exam.start_at = start_at
         exam.end_at = end_at
         exam.show_score_after_grading = show_score
         exam.show_questions_after_review = show_questions
         exam.show_answers_after_review = show_answers
         exam.review_released_at = review_released_at
+        exam.exam_kind = exam_kind
         if offering_id is not None:
             exam.offering_id = offering_id
         db.flush()
@@ -122,18 +156,45 @@ def _ensure_questions(db, exam: Exam, kind: str) -> None:
              {"blanks": [{"id": "b1", "accepted_answers": ["def"], "case_sensitive": False}]}),
             ("code", "编程题：实现正数求和函数（AI 评分）", 20, None, {}),
         ]
+    elif kind == "draft":
+        spec = [
+            ("single_choice", "REST 中 GET 请求的语义是？", 20,
+             {"A": "读取资源", "B": "删除资源", "C": "替换资源", "D": "局部更新"},
+             {"correct": ["A"]}),
+        ]
+    elif kind == "open":
+        spec = [
+            ("single_choice", "Python 中列表下标从几开始？", 5,
+             {"A": "0", "B": "1", "C": "-1", "D": "任意"}, {"correct": ["A"]}),
+            ("single_choice", "len([1, 2, 3]) 的结果是？", 5,
+             {"A": "2", "B": "3", "C": "4", "D": "报错"}, {"correct": ["B"]}),
+        ]
+    elif kind == "makeup":
+        # 补考只使用客观题，便于确定性汇总，不伪造 AI 编程评分。
+        spec = [
+            ("single_choice", "补考：Python 函数返回值使用哪个关键字？", 20,
+             {"A": "return", "B": "yield", "C": "break", "D": "pass"}, {"correct": ["A"]}),
+            ("single_choice", "补考：列表下标从几开始？", 20,
+             {"A": "0", "B": "1", "C": "-1", "D": "任意"}, {"correct": ["A"]}),
+            ("multi_choice", "补考：以下哪些是可变对象？（多选）", 20,
+             {"A": "list", "B": "dict", "C": "tuple", "D": "set"}, {"correct": ["A", "B", "D"]}),
+            ("fill_blank", "补考：Python 中定义函数使用关键字 ____。", 20, None,
+             {"blanks": [{"id": "b1", "accepted_answers": ["def"], "case_sensitive": False}]}),
+            ("fill_blank", "补考：len('补考') 的结果是 ____。", 20, None,
+             {"blanks": [{"id": "b1", "accepted_answers": ["2"], "case_sensitive": False}]}),
+        ]
     elif kind == "final":
         spec = [
-            ("single_choice", "下列关于 Python 字典的说法，正确的是？", 20,
+            ("single_choice", "下列关于 Python 字典的说法，正确的是？", 40,
              {"A": "键必须唯一", "B": "值必须唯一", "C": "键可以是列表", "D": "字典不可遍历"},
              {"correct": ["A"]}),
-            ("single_choice", "import numpy as np 中 np 是 numpy 的？", 20,
+            ("single_choice", "import numpy as np 中 np 是 numpy 的？", 40,
              {"A": "函数", "B": "别名", "C": "模块", "D": "包"}, {"correct": ["B"]}),
-            ("multi_choice", "以下哪些操作会修改原列表？（多选）", 20,
+            ("multi_choice", "以下哪些操作会修改原列表？（多选）", 40,
              {"A": "append", "B": "extend", "C": "sort", "D": "sorted"}, {"correct": ["A", "B", "C"]}),
-            ("fill_blank", "Python 中生成 1 到 5 的整数序列使用 range(____)。", 20, None,
+            ("fill_blank", "Python 中生成 1 到 5 的整数序列使用 range(____)。", 40, None,
              {"blanks": [{"id": "b1", "accepted_answers": ["1, 6", "1,6"], "case_sensitive": False}]}),
-            ("code", "编程题：实现括号匹配（AI 评分）", 20, None, {}),
+            ("code", "编程题：实现括号匹配（AI 评分）", 40, None, {}),
         ]
     else:  # quiz
         spec = [
@@ -211,6 +272,7 @@ def create_exam_submissions(
     archetype_map = {uname: a for uname, _n, a in FIXED_STUDENT_DEFS}
 
     _fill_midterm(db, clock, users, exams["midterm"], students, archetype_map)
+    _fill_open(db, clock, users, exams["open"], students)
     _fill_final(db, clock, users, exams["final"], students, archetype_map)
     _fill_quiz(db, clock, users, exams["quiz"], students, archetype_map)
     db.flush()
@@ -370,6 +432,102 @@ def _fill_midterm(db, clock, users, exam, students, archetype_map):
         # still in grading.
         sub.score = None
         db.flush()
+
+
+def _fill_open(db, clock, users, exam, students):
+    """保留一名正在随堂测验中的学生，供在考账号保护回归与演示。"""
+    student = next((row for row in students if row.username == "demo_student_average"), None)
+    if student is None:
+        return
+    existing = db.scalar(select(ExamSubmission).where(
+        ExamSubmission.exam_id == exam.id,
+        ExamSubmission.student_id == student.id,
+    ))
+    if existing is not None:
+        mark(db, "exam_submissions", existing.id)
+        return
+    now = datetime.now(timezone.utc)
+    sub = ExamSubmission(
+        exam_id=exam.id, student_id=student.id, status="started", score=None,
+        started_at=now, expires_at=now + timedelta(minutes=exam.duration_minutes),
+        last_saved_at=None, submission_reason=None, submitted_at=None,
+        write_generation=1,
+    )
+    db.add(sub)
+    db.flush()
+    mark(db, "exam_submissions", sub.id)
+
+
+def fill_makeup(db, clock, users, exams):
+    """仅为未及格学生安排补考，保留缺考、通过和未通过样例。"""
+    from app.models import ExamAudienceStudent
+    from app.services.exam_service import score_non_code_answer
+    exam = exams["makeup"]
+    students = list(db.scalars(select(User).join(
+        ExamSubmission, ExamSubmission.student_id == User.id
+    ).where(ExamSubmission.exam_id == exams["midterm"].id,
+            ExamSubmission.status == "graded", ExamSubmission.score < 60).order_by(User.username)))
+    exam.audience_mode = "whitelist_only"
+    targets = {}
+    for student in students:
+        member = db.scalar(select(ExamAudienceStudent).where(
+            ExamAudienceStudent.exam_id == exam.id,
+            ExamAudienceStudent.student_id == student.id))
+        if member is None:
+            member = ExamAudienceStudent(exam_id=exam.id, student_id=student.id,
+                                         kind="include", created_by_id=exam.created_by_id)
+            db.add(member)
+            db.flush()
+        mark(db, "exam_audience_students", member.id)
+        if student.username != "demo_student_new":
+            targets[student.username] = 2 if student.username == "demo_student_struggling" else 4
+    questions = _exam_questions(db, exam)
+    for student in students:
+        target = targets.get(student.username)
+        if target is None:
+            continue
+        existing = db.scalar(select(ExamSubmission).where(
+            ExamSubmission.exam_id == exam.id,
+            ExamSubmission.student_id == student.id,
+        ))
+        if existing is not None:
+            mark(db, "exam_submissions", existing.id)
+            for ans in existing.answers:
+                mark(db, "exam_answers", ans.id)
+            continue
+        started_at = clock.day(-21, 10)
+        submitted_at = started_at + timedelta(minutes=45)
+        sub = ExamSubmission(
+            exam_id=exam.id, student_id=student.id, status="grading", score=None,
+            started_at=started_at, expires_at=started_at + timedelta(minutes=exam.duration_minutes),
+            last_saved_at=submitted_at, submission_reason="submit", submitted_at=submitted_at,
+        )
+        db.add(sub)
+        db.flush()
+        mark(db, "exam_submissions", sub.id)
+        for index, question in enumerate(questions):
+            score = None
+            if question.question_type == "fill_blank":
+                blanks = (question.correct_answer or {}).get("blanks", [])
+                answers = {str(b.get("id", "")): (b.get("accepted_answers") or [""])[0] for b in blanks}
+                ans = ExamAnswer(submission_id=sub.id, question_id=question.id,
+                                 text_answers=answers, score=score, grading_status="completed")
+            elif question.question_type == "multi_choice":
+                correct = sorted((question.correct_answer or {}).get("correct", []))
+                ans = ExamAnswer(submission_id=sub.id, question_id=question.id,
+                                 selected_options=correct, score=score, grading_status="completed")
+            else:
+                correct = (question.correct_answer or {}).get("correct", [])
+                ans = ExamAnswer(submission_id=sub.id, question_id=question.id,
+                                 selected_options=correct, score=score, grading_status="completed")
+            if index >= target:
+                ans.text_answers = {}
+                ans.selected_options = []
+            ans.score = score_non_code_answer(question, ans, points=question.points)
+            db.add(ans)
+            db.flush()
+            mark(db, "exam_answers", ans.id)
+    db.flush()
 
 
 def _fill_final(db, clock, users, exam, students, archetype_map):
