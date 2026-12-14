@@ -156,8 +156,8 @@ def my_overview(
         },
         "badges": practice_badge_service.badge_wall(
             db, student_id=current_user.id,
-            solved_count=int(deterministic.get("solved_count")
-                             or summary.get("solved_count") or 0),
+            # 与徽章结算一致：确定性计榜题数为 0 时，也不能用全部个人通关数替代。
+            solved_count=int(deterministic.get("solved_count") or 0),
             streak_days=streak_days,
         ),
         "checkin": {

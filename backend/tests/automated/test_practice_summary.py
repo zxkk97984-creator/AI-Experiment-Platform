@@ -45,6 +45,22 @@ def test_streak_counts_only_first_eligible_solves_without_snapshot(
     assert mine["accuracy"] == 0.8  # personal scores still include non-ranking results
 
 
+def test_badge_progress_does_not_fall_back_to_non_ranking_solves(client, db_session_factory):
+    student_id, headers = _history(client, db_session_factory, [("普通练习", 0, 100, False)])
+    for has_snapshot in (False, True):
+        if has_snapshot:
+            with db_session_factory.begin() as db:
+                practice_stats_service.recompute_student_stats(db, student_id=student_id)
+        response = client.get("/api/v1/practice/social/me/overview", headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["summary"]["solved_count"] == 1
+        assert body["boards"]["deterministic"]["solved_count"] == 0
+        badge = next(item for item in body["badges"] if item["key"] == "first_solved")
+        assert badge["earned"] is False
+        assert badge["progress"] == 0
+
+
 def test_streak_expires_without_another_submission(client, db_session_factory, monkeypatch):
     monkeypatch.setattr(practice_stats_service, "utcnow", lambda: NOW)
     student_id, headers = _history(client, db_session_factory, [
