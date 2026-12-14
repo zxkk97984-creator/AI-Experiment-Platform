@@ -423,6 +423,10 @@ function requestOfferingChange(value) {
   void applyOffering(next)
 }
 function applyOffering(value) {
+  // 只在切班已确认时清空；取消切换、同班刷新或重试应保留输入。
+  publishReason.value = ''
+  archiveReason.value = ''
+  restoreReason.value = ''
   offeringId.value = String(value || '')
   view.value = 'sheet'
   syncOfferingQuery(offeringId.value)
