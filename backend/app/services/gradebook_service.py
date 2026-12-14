@@ -18,7 +18,7 @@ from app.models import (AcademicTerm, Assignment, AuditEvent, CodeGrade, Course,
 from app.models.gradebook import (Gradebook, GradebookAdjustment, GradebookCategory,
                                  GradebookColumn, GradebookEntry, GradebookSnapshot)
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
-from app.schemas.gradebook import ConfigUpdate
+from app.schemas.gradebook import MAX_COLUMNS_PER_CATEGORY, ConfigUpdate
 from app.services.account_service import audit
 from app.services.offering_service import offering_read_only, require_offering
 from app.services.time_utils import as_utc, utc_now
@@ -261,6 +261,17 @@ def validate_makeup(db, exam, parent_id):
         raise api_error(409, 'MAKEUP_EXISTS', '该正考已关联补考')
 
 
+def _require_category_space(db, category_id):
+    # 调用方已锁住成绩册。对第 30 个有效分项做当前读，避免 MySQL 复用旧快照；
+    # 停用项不出现在可编辑配置中，不占名额。
+    last_slot = db.scalar(select(GradebookColumn.id).where(
+        GradebookColumn.category_id == category_id, GradebookColumn.inactive.is_(False))
+        .order_by(GradebookColumn.id).offset(MAX_COLUMNS_PER_CATEGORY - 1).limit(1).with_for_update())
+    if last_slot is not None:
+        raise api_error(409, 'GRADEBOOK_CATEGORY_FULL',
+                        f'该成绩分类最多计入 {MAX_COLUMNS_PER_CATEGORY} 个分项，请改选其他分类或取消计入总评')
+
+
 def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
     book = book_for(db, offering_id, lock=True)
     column = bound_column(db, offering_id, kind, ident)
@@ -284,6 +295,8 @@ def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default
             raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '分类不存在，请刷新')
     if column.inactive == (not enabled) and dest.id == old.id:
         return
+    if enabled:
+        _require_category_space(db, dest.id)
     if not enabled and kind == 'exam' and db.scalar(select(Exam.id).where(Exam.makeup_for_id == ident)):
         raise api_error(409, 'MAKEUP_BOUND', '正考已关联补考，不能取消计入')
     draft = calculate(db, book, lock=True)
@@ -326,6 +339,7 @@ def bind_task_column(db, offering_id, actor_id, *, source_kind, source_id, title
                                                         GradebookCategory.key == category_key))
     if category is None:
         raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '成绩册没有该分类，请先在成绩册栏目中补充分类')
+    _require_category_space(db, category.id)
     position = db.scalar(select(func.max(GradebookColumn.position))
                          .where(GradebookColumn.gradebook_id == book.id)) or 0
     column = GradebookColumn(gradebook_id=book.id, category_id=category.id,
