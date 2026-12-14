@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useDatasetCatalog } from './useDatasetCatalog.js'
 import { labProgressionAPI } from '../../api/labProgression.js'
 import { useAppStore } from '../../stores/app.js'
 import { errorMessage } from './labHelpers.js'
@@ -21,8 +22,10 @@ const props = defineProps({
 const emit = defineEmits(['apply-source'])
 const app = useAppStore()
 
-const datasets = ref([])
-const loading = ref(false)
+const { datasets, loading, listError, nextPage, load, retryList } = useDatasetCatalog(
+  async params => (await labProgressionAPI.listNotebookDatasets(params)).data,
+)
+const detailError = ref('')
 const error = ref('')
 const notice = ref('')
 const uploadName = ref('')
@@ -37,67 +40,72 @@ const copiedKey = ref('')
 let pollTimer
 let disposed = false
 let polls = 0
+let detailRequest = 0
+let previewRequest = 0
+let pollRequest = 0
+let selectionRevision = 0
+let uploadSelection = 0
 
-const readyDatasets = computed(() => datasets.value.filter((dataset) => dataset.status === 'ready'))
+const readyDatasets = computed(() => {
+  const ready = datasets.value.filter(dataset => dataset.status === 'ready' && (!dataset.task_type || dataset.task_type === 'notebook'))
+  // The saved version can be outside the first page.
+  if (detail.value?.status === 'ready' && !ready.some(dataset => dataset.id === detail.value.id)) {
+    return [detail.value, ...ready]
+  }
+  return ready
+})
 const selectedDataset = computed(() => detail.value || datasets.value.find((dataset) => dataset.id === datasetId.value) || null)
 const dataFiles = computed(() => selectedDataset.value?.files || [])
 const pathSuggestions = computed(() => findDatasetPathSuggestions(props.cells, dataFiles.value))
 const canPreview = (file) => ['csv', 'tsv', 'json', 'txt'].includes(String(file.path || '').split('.').pop().toLowerCase())
 const fileExamples = computed(() => dataFiles.value.map((file) => ({ file, example: datasetReadExample(file) })))
 
-async function load() {
-  loading.value = true
-  error.value = ''
-  try {
-    const response = await labProgressionAPI.listNotebookDatasets({ page: 1, page_size: 100 })
-    if (disposed) return
-    datasets.value = (response.data?.items || []).filter((dataset) => !dataset.task_type || dataset.task_type === 'notebook')
-    if (datasetId.value && !datasets.value.some((dataset) => dataset.id === datasetId.value)) await loadDetail(datasetId.value)
-  } catch (cause) {
-    if (!disposed) error.value = errorMessage(cause, 'Notebook 数据集加载失败')
-  } finally {
-    if (!disposed) loading.value = false
-  }
-}
 async function loadDetail(id) {
-  if (!id) { detail.value = null; return }
-  detailLoading.value = true
+  const request = ++detailRequest
+  detail.value = null
+  detailError.value = ''
+  detailLoading.value = Boolean(id)
+  if (!id) return
   try {
     const response = await labProgressionAPI.getNotebookDataset(id)
-    if (!disposed) detail.value = response.data || null
+    if (!disposed && request === detailRequest && response.data?.id === id) detail.value = response.data
   } catch (cause) {
-    if (!disposed) error.value = errorMessage(cause, '数据集清单加载失败')
+    if (!disposed && request === detailRequest) detailError.value = errorMessage(cause, '数据集清单加载失败')
   } finally {
-    if (!disposed) detailLoading.value = false
+    if (!disposed && request === detailRequest) detailLoading.value = false
   }
 }
 function selectDataset(id) {
   datasetId.value = id ? Number(id) : null
-  preview.value = null
-  previewError.value = ''
 }
 async function pollUpload() {
   clearTimeout(pollTimer)
   if (disposed || !activeUpload.value || polls++ >= 360) return
+  const request = ++pollRequest
+  error.value = ''
   try {
-    activeUpload.value = (await labProgressionAPI.getNotebookDataset(activeUpload.value.id)).data
-    if (disposed) return
+    const { data } = await labProgressionAPI.getNotebookDataset(activeUpload.value.id)
+    if (disposed || request !== pollRequest) return
+    activeUpload.value = data
     if ((activeUpload.value.status || 'queued') === 'ready') {
-      notice.value = `数据集「${activeUpload.value.name}」校验完成，已选择该版本。请运行参考试跑验证数据读取。`
+      const select = selectionRevision === uploadSelection && !props.disabled
+      if (select) selectDataset(data.id)
+      notice.value = `数据集「${data.name}」校验完成，${select ? '已选择该版本。请运行参考试跑验证数据读取。' : '已保留当前设置，可手动选择新版本。'}`
       await load()
-      selectDataset(activeUpload.value.id)
-      await loadDetail(activeUpload.value.id)
     } else if (['queued', 'pending', 'running', 'validating'].includes(activeUpload.value.status || 'queued')) {
       pollTimer = setTimeout(pollUpload, 5000)
     }
   } catch (cause) {
-    error.value = errorMessage(cause, '数据集校验状态加载失败，可手动刷新')
+    if (!disposed && request === pollRequest) error.value = errorMessage(cause, '数据集校验状态加载失败，可手动刷新')
   }
 }
 async function upload(event) {
   const file = event.target.files?.[0]
   if (!file) return
   uploading.value = true
+  pollRequest++
+  activeUpload.value = null
+  uploadSelection = selectionRevision
   error.value = ''
   notice.value = ''
   clearTimeout(pollTimer)
@@ -115,15 +123,17 @@ async function upload(event) {
 }
 async function showPreview(file) {
   if (!selectedDataset.value || !canPreview(file)) return
+  const request = ++previewRequest
+  preview.value = null
   previewLoadingId.value = file.id
   previewError.value = ''
   try {
     const response = await labProgressionAPI.previewNotebookDataset(selectedDataset.value.id, { file_id: file.id, row_limit: 20 })
-    if (!disposed) preview.value = { file, ...(response.data || {}) }
+    if (!disposed && request === previewRequest) preview.value = { file, ...(response.data || {}) }
   } catch (cause) {
-    if (!disposed) previewError.value = progressionErrorMessage(cause, '预览失败，请下载后查看')
+    if (!disposed && request === previewRequest) previewError.value = progressionErrorMessage(cause, '预览失败，请下载后查看')
   } finally {
-    if (!disposed) previewLoadingId.value = null
+    if (!disposed && request === previewRequest) previewLoadingId.value = null
   }
 }
 async function copyExample(example) {
@@ -156,22 +166,24 @@ function applySuggestion(suggestion) {
   notice.value = `已应用建议：${suggestion.message}`
 }
 
-onMounted(async () => {
-  await load()
-  if (datasetId.value && detail.value?.id !== datasetId.value) await loadDetail(datasetId.value)
-})
-watch(datasetId, (id, previous) => {
-  if (id !== previous) {
-    if (id) loadDetail(id)
-    else detail.value = null
-  }
-})
+watch(datasetId, id => {
+  selectionRevision++
+  if (activeUpload.value?.id !== id) notice.value = ''
+  previewRequest++
+  preview.value = null
+  previewError.value = ''
+  previewLoadingId.value = null
+  copiedKey.value = ''
+  loadDetail(id)
+}, { immediate: true })
 onBeforeUnmount(() => { disposed = true; clearTimeout(pollTimer) })
 </script>
 <template>
   <section class="notebook-data-panel" aria-label="Notebook 教学数据">
     <p class="lab-muted">{{ NOTEBOOK_DATA_HINT }}</p>
-    <p v-if="error" role="alert" class="lab-error">{{ error }} <button class="btn btn-ghost btn-sm" type="button" @click="load">重新加载</button></p>
+    <p v-if="error" role="alert" class="lab-error">{{ error }}</p>
+    <p v-if="listError" role="alert" class="lab-error">{{ listError }} <button class="btn btn-ghost btn-sm" type="button" @click="retryList">重新加载列表</button></p>
+    <p v-if="detailError" role="alert" class="lab-error">{{ detailError }} <button class="btn btn-ghost btn-sm" type="button" @click="loadDetail(datasetId)">重试清单</button></p>
     <p v-if="notice" role="status" class="lab-notice">{{ notice }}</p>
     <p v-if="loading" role="status" class="lab-muted">正在加载 Notebook 数据集…</p>
 
@@ -179,18 +191,20 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(pollTimer) })
       <label class="lab-field">数据集版本
         <select :value="datasetId ?? ''" :disabled="disabled" aria-label="Notebook 数据集版本" @change="selectDataset($event.target.value)">
           <option value="">未选择（学生运行时没有 /course 数据）</option>
+          <option v-if="datasetId && !readyDatasets.some(d => d.id === datasetId)" :value="datasetId" disabled>版本 #{{ datasetId }} · {{ detailLoading ? '加载中' : '暂不可用' }}</option>
           <option v-for="dataset in readyDatasets" :key="dataset.id" :value="dataset.id">{{ dataset.name }} · 版本 #{{ dataset.id }}</option>
         </select>
       </label>
       <label class="lab-field">上传名称
-        <input v-model="uploadName" maxlength="200" placeholder="例如：实验二 Iris 教学数据" :disabled="disabled || uploading" />
+        <input v-model="uploadName" maxlength="160" placeholder="例如：实验二 Iris 教学数据" :disabled="disabled || uploading" />
       </label>
     </div>
     <div class="lab-actions">
       <label class="btn btn-secondary btn-sm">上传 CSV / ZIP 数据集
         <input class="hidden-input" type="file" accept=".csv,.tsv,.txt,.json,.npy,.npz,.png,.jpg,.jpeg,.gif,.webp,.zip" :disabled="disabled || uploading" @change="upload" />
       </label>
-      <button class="btn btn-ghost btn-sm" type="button" :disabled="loading" @click="load">刷新数据列表</button>
+      <button class="btn btn-ghost btn-sm" type="button" :disabled="loading" @click="load()">刷新数据列表</button>
+      <button v-if="nextPage" type="button" class="btn btn-ghost btn-sm" :disabled="loading" @click="load(nextPage)">加载更多版本</button>
       <span v-if="uploading" role="status" class="lab-muted">上传中，请保持页面打开…</span>
     </div>
     <div v-if="activeUpload" class="lab-notice" role="status">
@@ -203,7 +217,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(pollTimer) })
       <div class="notebook-data-detail">
         <div class="lab-heading">
           <h4>数据清单：{{ selectedDataset.name }}</h4>
-          <span class="lab-pill">{{ dataFiles.length }} 个文件<template v-if="selectedDataset.checksum"> · 校验 {{ String(selectedDataset.checksum).slice(0, 12) }}</template></span>
+          <span class="lab-pill">{{ selectedDataset.file_count ?? dataFiles.length }} 个文件<template v-if="selectedDataset.checksum"> · 校验 {{ String(selectedDataset.checksum).slice(0, 12) }}</template></span>
         </div>
         <p v-if="detailLoading" class="lab-muted" role="status">正在加载文件清单…</p>
         <ul v-else class="notebook-data-files">
@@ -216,6 +230,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(pollTimer) })
             </button>
           </li>
         </ul>
+        <p v-if="selectedDataset.files_truncated" class="lab-muted">这里只显示前 {{ dataFiles.length }} 个文件，示例和路径建议仅针对当前清单。</p>
         <div v-if="preview" class="notebook-data-preview">
           <h5>预览：/course/{{ preview.file.path }}<template v-if="preview.total_rows != null"> · 共 {{ preview.total_rows }} 行</template></h5>
           <p v-if="previewError" role="alert" class="lab-error">{{ previewError }}</p>
@@ -251,7 +266,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(pollTimer) })
             <button class="btn btn-secondary btn-sm" type="button" :disabled="disabled" @click="applySuggestion(suggestion)">应用建议</button>
           </div>
         </div>
-        <p v-else-if="dataFiles.length && cells.length" class="lab-muted">未检测到与数据清单匹配的旧相对路径，Notebook 读取路径无需调整。</p>
+        <p v-else-if="dataFiles.length && cells.length && !selectedDataset.files_truncated" class="lab-muted">未检测到与数据清单匹配的旧相对路径，Notebook 读取路径无需调整。</p>
       </div>
     </template>
   </section>
