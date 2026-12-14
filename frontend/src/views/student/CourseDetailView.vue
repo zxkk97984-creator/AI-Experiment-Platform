@@ -51,6 +51,7 @@ const gradeCourseTitle = ref('')
 let fetchGeneration = 0
 const experimentsGuard = createLatestRequestGuard()
 const progressGuard = createLatestRequestGuard()
+const dashboardGuard = createLatestRequestGuard()
 let lastExperimentsOfferingId = null
 const experimentsLoading = ref(false)
 function changeTab(value) {
@@ -136,12 +137,19 @@ const nextExam = computed(() => {
   return future.sort((a, b) => parseApiDateTime(a.start_at) - parseApiDateTime(b.start_at))[0] || null
 })
 
-const offeringId = computed(() => {
+const currentOffering = computed(() => {
   const offerings = course.value?.course_offerings || []
   const requested = route.query.offering_id ? Number(route.query.offering_id) : null
-  if (requested && offerings.some((item) => Number(item.id) === requested)) return requested
-  return offerings.length ? Number(offerings[0].id) : null
+  // 详情接口也会返回已关闭学期，不能直接把最早的旧班当成当前班。
+  return offerings.find(item => Number(item.id) === requested)
+    || offerings.find(item => item.term_status !== 'closed' && !item.read_only)
+    || offerings.find(item => item.term_status !== 'closed')
+    || offerings[0]
 })
+const offeringId = computed(() => currentOffering.value ? Number(currentOffering.value.id) : null)
+const displayedCourse = computed(() => currentOffering.value
+  ? { ...course.value, course_offerings: [currentOffering.value] }
+  : course.value)
 
 /** 实验入口：只展示本班已经发布的 notebook 课时，未发布内容不暴露入口 */
 const releasedLessonIds = computed(() => new Set(
@@ -207,10 +215,20 @@ async function loadCourseProgress(id, offering) {
   } catch { /* progress does not block course content */ }
 }
 
+async function loadDashboard(id, offering) {
+  const token = dashboardGuard.begin()
+  dashboard.value = null
+  try {
+    const { data } = await dashboardAPI.student({ course_id: id, offering_id: offering })
+    if (dashboardGuard.isLatest(token)) dashboard.value = data
+  } catch { /* 课程正文独立加载 */ }
+}
+
 async function fetchAll() {
   const generation = ++fetchGeneration
   experimentsGuard.invalidate()
   progressGuard.invalidate()
+  dashboardGuard.invalidate()
   lastExperimentsOfferingId = null
   const id = courseId.value
   course.value = null; chapters.value = []; allAssignments.value = []; allExams.value = []; dashboard.value = null; courseProgress.value = null; enrolled.value = false
@@ -248,7 +266,7 @@ async function fetchAll() {
       fetchAllPages((params) => coursesAPI.getChapters(id, params)),
       fetchAllPages((params) => assignmentsAPI.list({ course_id: id, ...params })),
       fetchAllPages((params) => examsAPI.list({ course_id: id, ...params })),
-      dashboardAPI.student({ course_id: id, offering_id: offering }),
+      loadDashboard(id, offering),
       loadCourseProgress(id, offering),
     ])
     if (generation !== fetchGeneration) return
@@ -260,9 +278,6 @@ async function fetchAll() {
     }
     if (results[2].status === 'fulfilled') {
       allExams.value = results[2].value
-    }
-    if (results[3].status === 'fulfilled' && offering === offeringId.value) {
-      dashboard.value = results[3].value.data
     }
   } else {
     // 未选课：不请求章节/作业/考试/dashboard，避免预期中的 403
@@ -329,23 +344,19 @@ function scoreTone(item) {
 }
 
 watch(courseId, fetchAll, { immediate: true })
-watch(offeringId, async (next) => {
+watch(offeringId, (next) => {
   if (!enrolled.value) return
   if (next === lastExperimentsOfferingId) return
-  const generation = fetchGeneration
-  dashboard.value = null
   lastExperimentsOfferingId = next
   loadOfferingExperiments(next)
   loadCourseProgress(courseId.value, next)
-  try {
-    const { data } = await dashboardAPI.student({ course_id: courseId.value, offering_id: next })
-    if (generation === fetchGeneration && next === offeringId.value) dashboard.value = data
-  } catch { /* 课程正文独立加载 */ }
+  loadDashboard(courseId.value, next)
 })
 onBeforeUnmount(() => {
   ++fetchGeneration
   experimentsGuard.invalidate()
   progressGuard.invalidate()
+  dashboardGuard.invalidate()
 })
 </script>
 
@@ -424,7 +435,7 @@ onBeforeUnmount(() => {
     <template v-else>
       <div class="course-detail">
         <StudentCourseHero
-          :course="course"
+          :course="displayedCourse"
           :progress="progressPercent"
           :total-lessons="totalLessons"
           :completed-lessons="completedLessonIds.length"

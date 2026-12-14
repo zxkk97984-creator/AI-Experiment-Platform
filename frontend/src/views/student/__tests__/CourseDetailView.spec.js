@@ -133,6 +133,48 @@ beforeEach(() => {
 })
 
 describe('课程概览 CourseDetailView（参考图 03）', () => {
+  it('快速切换 A→B→A 后，旧 A 班的迟到公告不能覆盖新 A 班的结果', async () => {
+    mockOk()
+    coursesMock.get.mockResolvedValue({ data: { ...course, course_offerings: [{ id: 42 }, { id: 43 }] } })
+    const withNotice = title => ({ data: { ...dashboardData(), announcements: [{ id: 1, course_id: 7, title }] } })
+    let finishOld
+    dashboardMock.student.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockResolvedValueOnce(withNotice('B 班通知'))
+      .mockResolvedValueOnce(withNotice('A 班最新通知'))
+    const wrapper = mountView()
+    await flushPromises()
+    routerState.route.query = { offering_id: '43' }
+    await flushPromises()
+    routerState.route.query = { offering_id: '42' }
+    await flushPromises()
+    finishOld(withNotice('A 班过期通知'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('A 班最新通知')
+    expect(wrapper.text()).not.toContain('A 班过期通知')
+    wrapper.unmount()
+  })
+
+  it.each([['', 43, '本学期班'], ['42', 42, '往期班']])('重修课程默认进入当前教学班并尊重显式班级 %s', async (requested, expected, label) => {
+    mockOk()
+    coursesMock.get.mockResolvedValue({ data: {
+      ...course,
+      course_offerings: [
+        { id: 42, term_status: 'closed', read_only: true, name: '往期班' },
+        { id: 43, term_status: 'active', read_only: false, name: '本学期班' },
+      ],
+    } })
+    if (requested) routerState.route.query = { offering_id: requested }
+    const wrapper = mountView()
+    await flushPromises()
+    expect(progressMock.getCourse).toHaveBeenCalledWith('7', expected)
+    expect(offeringsMock.experiments).toHaveBeenCalledWith(expected)
+    expect(wrapper.text()).toContain(label)
+    expect(wrapper.text()).not.toContain(expected === 43 ? '往期班' : '本学期班')
+    await wrapper.get('.hero-continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/7/lessons/711', query: { offering_id: String(expected) } })
+    wrapper.unmount()
+  })
+
   it('面包屑、英雄元数据、进度与 CTA 渲染真实值', async () => {
     mockOk()
     // 课程共 3 课时，服务端完成 1 个 → 33%
