@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, UploadFile
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
@@ -858,12 +858,20 @@ from app.schemas.lab import LabRegradeRequest
 
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/regrade', status_code=202)
-def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabRegradeRequest, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
+def regrade_offering(
+    offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabRegradeRequest,
+    db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')),
+    expected_assessment_id: PositiveInt | None = None,
+):
     from app.models import LabAssessment, LabRecord, LabSubmission, LabRegradeBatch, ExperimentSubmission
     from app.services import lab_submission_service as submissions
     from app.services.lab_grading import lock_lab_records
-    scope.require_offering(db, offering_id, user, write=True)
+    _lock_assessment_edit(db, offering_id, user)
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id))
+    if expected_assessment_id is not None and (
+        delivery is None or delivery.pending_assessment_id != expected_assessment_id
+    ):
+        raise api_error(409, 'LAB_TARGET_CHANGED', '目标评分版本已变化，请刷新后重试')
     target = db.get(LabAssessment, delivery.pending_assessment_id) if delivery and delivery.pending_assessment_id else None
     if not target or target.status != 'published':
         raise api_error(409, 'LAB_TARGET_REQUIRED', '请先发布新的本班评分版本')
@@ -874,7 +882,7 @@ def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_
         db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record_id)
                   .with_for_update().execution_options(populate_existing=True))
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.id == delivery.id).with_for_update().execution_options(populate_existing=True))
-    if delivery.pending_assessment_id != target.id:
+    if delivery is None or delivery.pending_assessment_id != target.id:
         raise api_error(409, 'LAB_TARGET_CHANGED', '目标评分版本已变化，请刷新后重试')
     if any(r.template_version_id != target.template_version_id for r in records):
         raise api_error(422, 'LAB_TEMPLATE_INCOMPATIBLE', '历史提交必须使用相同模板版本')

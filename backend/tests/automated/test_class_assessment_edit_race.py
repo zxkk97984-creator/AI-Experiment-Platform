@@ -166,3 +166,50 @@ def test_class_regrade_can_only_start_once(app, client, db_session_factory, test
         assert db.get(ExperimentSubmission, ident).score == 88
     assert delayed.status_code == 409, delayed.text
     assert delayed.json()["detail"]["code"] == "LAB_REGRADE_RUNNING"
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_regrade_reviewed_target_cannot_change_between_tabs(
+    app, client, db_session_factory, test_settings, in_flight,
+):
+    case = make_case(db_session_factory, test_settings)
+    ident, _ = _regrade_request(client, db_session_factory, test_settings, case)
+    teacher = headers(case.teacher, test_settings)
+    url = f"/api/v1/offerings/{case.offering_id}/experiments/module/{case.module_id}/assessment"
+    reviewed = client.get(url, headers=teacher).json()["pending_assessment_id"]
+    assert reviewed
+    next_draft = client.put(url, headers=teacher, json={**case.config, "max_submissions": 8})
+    assert next_draft.status_code == 200, next_draft.text
+    with db_session_factory() as db:
+        draft = db.get(LabAssessment, next_draft.json()["id"])
+        draft.validated_hash = draft.config_hash
+        db.commit()
+
+    def confirm(tab, target):
+        return tab.post(url + "/regrade", headers=teacher,
+                        params={"expected_assessment_id": target},
+                        json={"reason": "确认当前标准", "submission_ids": [ident]})
+
+    def publish(tab):
+        return tab.post(url + "/publish", headers=teacher)
+
+    assert confirm(client, 0).status_code == 422
+    if in_flight:
+        published, late = _interleave(app, client, db_session_factory, publish,
+                                      lambda tab: confirm(tab, reviewed))
+    else:
+        published = publish(client)
+        late = confirm(client, reviewed)
+    assert published.status_code == 200, published.text
+    current = published.json()["id"]
+    assert current != reviewed
+    with db_session_factory() as db:
+        assert list(db.scalars(select(LabRegradeBatch.assessment_id))) == [], (reviewed, current, late.status_code)
+        assert db.get(ExperimentSubmission, ident).score == 88
+        assert db.scalar(select(LabRun.id).where(LabRun.submission_id == ident,
+                                                  LabRun.status == "queued")) is None
+    assert late.status_code == 409 and late.json()["detail"]["code"] == "LAB_TARGET_CHANGED"
+    accepted = confirm(client, current)
+    assert accepted.status_code == 202
+    with db_session_factory() as db:
+        assert db.get(LabRegradeBatch, accepted.json()["id"]).assessment_id == current
