@@ -10,6 +10,7 @@ import GradingVersionPanel from '../../components/grading/GradingVersionPanel.vu
 import ChoiceOptionsEditor from '../../components/teacher/exam/ChoiceOptionsEditor.vue'
 import FillBlankEditor from '../../components/teacher/exam/FillBlankEditor.vue'
 import QeTestCases from '../../components/teacher/question-editor/QeTestCases.vue'
+import { useTaskAudienceImport } from '../../composables/useTaskAudienceImport.js'
 import TaskAudiencePicker from '../../components/teacher/TaskAudiencePicker.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
 import { gradebookAPI } from '../../api/gradebook.js'
@@ -61,6 +62,7 @@ const audienceMode = ref('all_enrolled')
 const audienceClassIds = ref([])
 const audienceWhitelistIds = ref([])
 const audienceExcludedIds = ref([])
+const csv = useTaskAudienceImport(exam, examsAPI, audienceWhitelistIds, audienceExcludedIds)
 
 function blankChoice() {
   return { options: [{ key: 'A', text: '', correct: false }, { key: 'B', text: '', correct: false }], scoring_mode: 'all_or_nothing' }
@@ -73,8 +75,6 @@ function blankForm(type = 'single_choice') {
   }
 }
 const form = ref(blankForm())
-
-function onAudienceImported() { load() }
 
 async function load() {
   loading.value = true
@@ -262,6 +262,7 @@ const reviewVisibility = computed({
 })
 
 async function saveSettings({ publish = false, unpublish = false } = {}) {
+  if (csv.blocked || settingsSaving.value) return
   settingsSaving.value = true
   try {
     const payload = {
@@ -464,7 +465,7 @@ onMounted(load)
             <div class="audience-section">
               <div class="strategy-heading">
                 <h3>考生范围</h3>
-                <p>班级 + 白名单，白名单优先于排除名单。</p>
+                <p>班级 + 白名单，白名单与排除名单不能重复。</p>
               </div>
               <TaskAudiencePicker
                 task-kind="exam"
@@ -475,12 +476,12 @@ onMounted(load)
                 :class-ids="audienceClassIds"
                 :whitelist-ids="audienceWhitelistIds"
                 :excluded-ids="audienceExcludedIds"
-                :disabled="exam?.status !== 'draft'"
+                :disabled="exam?.status !== 'draft' || settingsSaving || loadingCandidates"
                 @update:audience-mode="audienceMode = $event"
                 @update:class-ids="audienceClassIds = $event"
                 @update:whitelist-ids="audienceWhitelistIds = $event"
                 @update:excluded-ids="audienceExcludedIds = $event"
-                @imported="onAudienceImported"
+                :csv="csv"
               />
             </div>
 
@@ -508,7 +509,7 @@ onMounted(load)
             </div>
 
             <div class="rail-actions">
-              <button class="btn-accent save-settings" :disabled="settingsSaving" @click="saveSettings()">
+              <button class="btn-accent save-settings" :disabled="settingsSaving || csv.blocked || !settingsReady" @click="saveSettings()">
                 <AppIcon name="save" :size="16" />
                 {{ settingsSaving ? '正在保存…' : '保存设置' }}
               </button>
@@ -532,7 +533,7 @@ onMounted(load)
             </div>
             <div v-if="exam?.offering_id" class="rail-form">
               <label>关联正考
-                <select v-model="makeupFor" :disabled="isPublishedLocked || loadingCandidates" @change="suggestCandidates">
+                <select v-model="makeupFor" :disabled="isPublishedLocked || loadingCandidates || csv.blocked" @change="suggestCandidates">
                   <option :value="null">独立考试</option>
                   <option v-for="item in originals" :key="item.id" :value="item.id">补考 · {{ item.title }}</option>
                 </select>
@@ -551,7 +552,7 @@ onMounted(load)
                                    :offering-id="exam?.offering_id" :default-key="bindingDefaultKey"
                                    :require-choice="bindingRequiresChoice" :disabled="settingsSaving" />
             <p class="server-check-note">发布时，服务端还会校验标准答案、填空占位符、隐藏测试和 AI 评分规则。</p>
-            <button v-if="exam?.status === 'draft'" class="btn-accent publish-button" :disabled="!readyToPublish || settingsSaving" @click="saveSettings({ publish: true })">检查通过并发布考试</button>
+            <button v-if="exam?.status === 'draft'" class="btn-accent publish-button" :disabled="!readyToPublish || settingsSaving || csv.blocked" @click="saveSettings({ publish: true })">检查通过并发布考试</button>
             <p v-else class="published-note">考试已发布；如有学生开始作答，关键考试内容将由服务端锁定。</p>
           </section>
         </aside>

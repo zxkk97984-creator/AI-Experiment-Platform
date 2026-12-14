@@ -34,6 +34,7 @@ vi.mock('vue-router', () => ({
 
 vi.mock('../../../api/assignments', () => ({
   assignmentsAPI: {
+    importAudienceStudents: vi.fn(),
     get: vi.fn(),
     getQuestions: vi.fn(),
     createQuestion: vi.fn(),
@@ -119,9 +120,10 @@ afterEach(() => {
   for (const wrapper of wrappers.splice(0)) wrapper.unmount()
 })
 
-async function mountPage() {
+async function mountPage(attachTo) {
   const mod = await import('../QuestionEditView.vue')
   const wrapper = mount(mod.default, {
+    attachTo,
     global: {
       stubs: {
         AppLayout: { template: '<div><slot /></div>' },
@@ -162,6 +164,27 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     assignmentsAPI.get.mockResolvedValue({ data: assignmentDraft })
     assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [] } })
     environmentsAPI.listAvailable.mockResolvedValue({ data: envOptions })
+  })
+
+  it('作业排除名单导入后保留截止时间草稿和未保存题目，保存范围使用新名单', async () => {
+    const wrapper = await mountPage(document.body)
+    await flushPromises()
+    await wrapper.get('#assignment-due-at').setValue('2027-01-10T18:00')
+    await wrapper.get('input[placeholder="如: 两数之和"]').setValue('新题草稿')
+    assignmentsAPI.importAudienceStudents.mockResolvedValueOnce({ data: { created: 1, updated: 0, skipped: 0 } })
+    const data = { ...assignmentDraft, whitelist_student_ids: [], excluded_student_ids: [4] }
+    assignmentsAPI.get.mockResolvedValueOnce({ data })
+    const input = wrapper.get('#audience-csv-assignment-7-exclude')
+    Object.defineProperty(input.element, 'files', { value: [new File(['学号\n004'], '学生.csv')] })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('#assignment-due-at').element.value).toBe('2027-01-10T18:00')
+    expect(wrapper.get('input[placeholder="如: 两数之和"]').element.value).toBe('新题草稿')
+    expect(assignmentsAPI.getQuestions).toHaveBeenCalledTimes(1)
+    expect(appStore.showToast).toHaveBeenCalledWith(expect.stringContaining('新增 1'), 'success')
+    assignmentsAPI.update.mockResolvedValueOnce({ data })
+    await clickBtn(wrapper, '保存发布范围')
+    expect(assignmentsAPI.update.mock.calls[0][1].excluded_student_ids).toEqual([4])
   })
 
   it('加载后展示作业默认环境并默认选中', async () => {

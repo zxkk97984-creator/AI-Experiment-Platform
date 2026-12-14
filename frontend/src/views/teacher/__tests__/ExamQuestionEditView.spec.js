@@ -12,11 +12,12 @@ vi.mock('vue-router', async (importOriginal) => ({
 
 vi.mock('../../../api/exams.js', () => ({
   examsAPI: {
-    get: vi.fn(), getQuestions: vi.fn(), createQuestion: vi.fn(), updateQuestion: vi.fn(), deleteQuestion: vi.fn(), update: vi.fn(),
+    importAudienceStudents: vi.fn(), get: vi.fn(), getQuestions: vi.fn(), createQuestion: vi.fn(), updateQuestion: vi.fn(), deleteQuestion: vi.fn(), update: vi.fn(),
   },
 }))
 
 import { examsAPI } from '../../../api/exams.js'
+import { useAppStore } from '../../../stores/app.js'
 import { toDateTimeLocal } from '../../../utils/format.js'
 import ExamQuestionEditView from '../ExamQuestionEditView.vue'
 
@@ -29,6 +30,117 @@ describe('ExamQuestionEditView', () => {
     examsAPI.getQuestions.mockResolvedValue({ data: { items: [] } })
     examsAPI.createQuestion.mockResolvedValue({ data: { id: 91 } })
     examsAPI.update.mockResolvedValue({ data: { id: 8, title: '期中考试', status: 'draft' } })
+  })
+
+  describe('CSV 名单导入', () => {
+    const draft = {
+      id: 8, title: '考试', status: 'draft', whitelist_student_ids: [1], excluded_student_ids: [],
+      start_at: '2027-01-01T08:00:00Z', end_at: '2027-01-01T09:00:00Z',
+    }
+
+    async function openEditor({ onTestFinished }) {
+      examsAPI.get.mockResolvedValue({ data: { ...draft } })
+      examsAPI.getQuestions.mockResolvedValue({ data: { items: [
+        { id: 1, prompt: 'Q', question_type: 'single_choice', options: { A: '1', B: '2' }, correct_answer: { correct: ['A'] }, points: 10 },
+      ] } })
+      const wrapper = mount(ExamQuestionEditView, {
+        attachTo: document.body,
+        global: { stubs: { AppLayout: { template: '<main><slot /></main>' } } },
+      })
+      onTestFinished(() => wrapper.unmount())
+      await flushPromises()
+      return wrapper
+    }
+
+    async function upload(wrapper, kind = 'include') {
+      const input = wrapper.get('#audience-csv-exam-8-' + kind)
+      const file = new File(['学号\n001'], '学生.csv')
+      Object.defineProperty(input.element, 'files', { configurable: true, value: [file] })
+      await input.trigger('change')
+      await flushPromises()
+    }
+
+    it('部分成功保留跳过原因，同时保留手改标题，保存时不覆盖刚导入的学生', async ctx => {
+      const wrapper = await openEditor(ctx)
+      await wrapper.get('#exam-title').setValue('未保存标题')
+      examsAPI.importAudienceStudents.mockResolvedValueOnce({ data: {
+        created: 1, updated: 1, skipped: 2, errors: [{ row: 3, message: '学生不在本班' }],
+      } })
+      examsAPI.get.mockResolvedValue({ data: { ...draft, whitelist_student_ids: [1, 3] } })
+      await upload(wrapper)
+      expect(useAppStore().toastType).toBe('warning')
+      expect(wrapper.text()).toContain('跳过 2')
+      expect(wrapper.text()).toContain('第 3 行')
+      expect(wrapper.text()).toContain('学生不在本班')
+      expect(wrapper.text()).toContain('学生 #3')
+      await wrapper.get('.save-settings').trigger('click')
+      await flushPromises()
+      expect(examsAPI.update).toHaveBeenCalledWith('8', expect.objectContaining({
+        title: '未保存标题', whitelist_student_ids: [1, 3],
+      }))
+    })
+
+    for (const skipped of [0, 2]) it(`没有有效行（跳过 ${skipped} 行）不报成功、不刷新编辑器`, async ctx => {
+      const wrapper = await openEditor(ctx)
+      examsAPI.importAudienceStudents.mockResolvedValueOnce({ data: { created: 0, updated: 0, skipped, errors: [] } })
+      await upload(wrapper)
+      expect(useAppStore().toastType).toBe('warning')
+      expect(wrapper.text()).toContain('未导入')
+      expect(examsAPI.get).toHaveBeenCalledTimes(1)
+      expect(examsAPI.getQuestions).toHaveBeenCalledTimes(1)
+      expect(wrapper.get('.save-settings').element.disabled).toBe(false)
+    })
+
+    it('提交和回读期间禁用并发保存；回读出错只重取名单，不重发 CSV', async ctx => {
+      const wrapper = await openEditor(ctx)
+      let finish
+      examsAPI.importAudienceStudents.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      expect(wrapper.get('.publish-button').element.disabled).toBe(false)
+      await upload(wrapper, 'exclude')
+      expect(wrapper.get('.save-settings').element.disabled).toBe(true)
+      expect(wrapper.get('.publish-button').element.disabled).toBe(true)
+      expect(wrapper.get('#audience-csv-exam-8-include').element.disabled).toBe(true)
+      examsAPI.get.mockRejectedValueOnce(new Error('network'))
+      finish({ data: { created: 1, updated: 0, skipped: 0 } })
+      await flushPromises()
+      expect(wrapper.get('.save-settings').element.disabled).toBe(true)
+      expect(wrapper.text()).toContain('名单刷新失败')
+      examsAPI.get.mockResolvedValue({ data: { ...draft, excluded_student_ids: [4] } })
+      await wrapper.get('.audience-picker [role="alert"] button').trigger('click')
+      await flushPromises()
+      expect(examsAPI.importAudienceStudents).toHaveBeenCalledTimes(1)
+      expect(wrapper.get('.save-settings').element.disabled).toBe(false)
+      await wrapper.get('.save-settings').trigger('click')
+      expect(examsAPI.update.mock.calls[0][1].excluded_student_ids).toEqual([4])
+    })
+
+    it('手动改动名单后先保存，避免 CSV 回读冲掉未保存的移除', async ctx => {
+      const wrapper = await openEditor(ctx)
+      await wrapper.get('.student-tag button').trigger('click')
+      expect(wrapper.get('#audience-csv-exam-8-exclude').element.disabled).toBe(true)
+      expect(wrapper.text()).toContain('请先保存')
+      expect(wrapper.get('.save-settings').element.disabled).toBe(false)
+    })
+
+    it('上传途中断网先回读确认名单，不把未知结果当作导入成功或自动重传', async ctx => {
+      const wrapper = await openEditor(ctx)
+      examsAPI.importAudienceStudents.mockRejectedValueOnce(new Error('timeout'))
+      examsAPI.get.mockResolvedValueOnce({ data: { ...draft, whitelist_student_ids: [1, 3] } })
+      await upload(wrapper)
+      expect(wrapper.text()).toContain('无法确认')
+      expect(wrapper.text()).toContain('学生 #3')
+      expect(examsAPI.importAudienceStudents).toHaveBeenCalledTimes(1)
+      expect(wrapper.get('.save-settings').element.disabled).toBe(false)
+    })
+
+    it('服务端拒绝时展示具体原因并允许重新导入', async ctx => {
+      const wrapper = await openEditor(ctx)
+      examsAPI.importAudienceStudents.mockRejectedValueOnce({ response: { status: 422, data: { detail: { message: 'CSV 超出限制' } } } })
+      await upload(wrapper)
+      expect(wrapper.get('.audience-picker [role="alert"]').text()).toContain('CSV 超出限制')
+      expect(wrapper.get('#audience-csv-exam-8-include').element.disabled).toBe(false)
+      expect(examsAPI.get).toHaveBeenCalledTimes(1)
+    })
   })
 
   it.each(['midterm', 'final', 'other', 'empty'])('已有草稿的发布归属与题量校验 %s', async kind => {
