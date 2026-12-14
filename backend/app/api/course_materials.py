@@ -150,24 +150,15 @@ def list_activities(offering_id: int, db=Depends(get_db), user=Depends(get_curre
     offering = offering_service.require_offering(db, offering_id, user)
     rows = db.scalars(select(ChapterActivityLink).where(ChapterActivityLink.offering_id == offering_id)
         .order_by(ChapterActivityLink.order_index, ChapterActivityLink.id)).all()
-    result = []
-    for link in rows:
-        target = service.target_for_link(db, link, offering)
-        if not target or (user.role == "student" and target.status != "published"):
-            continue
-        if user.role == "student" and link.target_type in ("assignment", "exam"):
-            from app.services import audience_service
-            checker = audience_service.student_in_assignment_audience if link.target_type == "assignment" else audience_service.student_in_exam_audience
-            if not checker(db, target, user.id):
-                continue
-        if user.role == "student" and link.target_type in ("lesson", "module"):
-            from app.models.teaching import OfferingExperiment
-            delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id,
-                OfferingExperiment.entry_kind == link.target_type, OfferingExperiment.entry_id == target.id))
-            if not delivery or delivery.status != "published":
-                continue
-        result.append(service.activity_read(link, target, user, offering.course_id))
-    return result
+    targets = service.targets_for_keys(
+        db, offering, ((link.target_type, link.target_id) for link in rows),
+        student_id=user.id if user.role == "student" else None,
+    )
+    return [
+        service.activity_read(link, target, user, offering.course_id)
+        for link in rows
+        if (target := targets.get((link.target_type, link.target_id))) is not None
+    ]
 
 
 @router.get("/offerings/{offering_id}/chapter-activity-options", response_model=list[ChapterActivityTargetRead])
@@ -178,14 +169,18 @@ def activity_options(offering_id: int, db=Depends(get_db), user=Depends(get_curr
     result = []
     for kind in ("assignment", "exam"):
         model = service.TARGETS[kind]
-        for target in db.scalars(select(model).where(model.offering_id == offering_id).order_by(model.id).limit(1000)):
+        query = select(model.id, model.title, model.status).where(model.offering_id == offering_id)
+        for target in db.execute(query.order_by(model.id).limit(1000)):
             result.append(ChapterActivityTargetRead(target_type=kind, target_id=target.id, title=target.title, status=target.status))
     from app.models.teaching import OfferingExperiment
-    for delivery in db.scalars(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id).limit(1000)):
-        if delivery.entry_kind not in ("lesson", "module"):
-            continue
-        link = ChapterActivityLink(offering_id=offering_id, **{f"{delivery.entry_kind}_id": delivery.entry_id})
-        target = service.target_for_link(db, link, offering)
+    deliveries = db.execute(
+        select(OfferingExperiment.entry_kind, OfferingExperiment.entry_id, OfferingExperiment.status)
+        .where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind.in_(("lesson", "module")))
+        .order_by(OfferingExperiment.id).limit(1000)
+    ).all()
+    targets = service.targets_for_keys(db, offering, ((row.entry_kind, row.entry_id) for row in deliveries))
+    for delivery in deliveries:
+        target = targets.get((delivery.entry_kind, delivery.entry_id))
         if target:
             result.append(ChapterActivityTargetRead(target_type=delivery.entry_kind, target_id=target.id,
                 title=getattr(target, "title", None) or target.name, status=delivery.status))
