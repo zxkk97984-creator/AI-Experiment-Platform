@@ -2,6 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from conftest import auth_header, create_user, grant_teaching_fixture, login, seed_basic_environment
 from app.models import (
     AcademicTerm, Assignment, Chapter, Course, CourseEnrollment,
@@ -126,3 +128,66 @@ def test_audience_csv_import(client, db_session_factory):
 
     fetched = client.get(f"/api/v1/assignments/{g['assignment'].id}", headers=auth_header(token)).json()
     assert g["extra"].id in fetched["whitelist_student_ids"]
+
+
+def _import_task_csv(client, path, headers, csv_text, kind="include", encoding="utf-8-sig"):
+    return client.post(
+        f"{path}/audience/import", params={"kind": kind}, headers=headers,
+        files={"file": ("students.csv", csv_text.encode(encoding), "text/csv")},
+    )
+
+
+@pytest.mark.parametrize("task", ["assignment", "exam"])
+def test_audience_csv_opposite_list(client, db_session_factory, task):
+    g = _seed(db_session_factory)
+    token, _ = login(client, "aud-teacher")
+    headers = auth_header(token)
+    path = f"/api/v1/{task}s/{g[task].id}"
+
+    initial = _import_task_csv(client, path, headers, "账号\naud-extra-student\n")
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["created"] == 1
+
+    mixed = _import_task_csv(
+        client, path, headers, "账号\naud-extra-student\naud-excluded-student\n", kind="exclude",
+    )
+    assert mixed.status_code == 200, mixed.text
+    body = mixed.json()
+    assert (body["created"], body["updated"], body["skipped"]) == (1, 0, 1)
+    assert len(body["errors"]) == 1
+    assert body["errors"][0]["row"] == 1
+    assert "白名单" in body["errors"][0]["message"]
+
+    reverse = _import_task_csv(client, path, headers, "账号\naud-excluded-student\n")
+    assert reverse.status_code == 200, reverse.text
+    assert reverse.json()["skipped"] == 1
+    assert "排除名单" in reverse.json()["errors"][0]["message"]
+    saved = client.get(path, headers=headers).json()
+    assert saved["whitelist_student_ids"] == [g["extra"].id]
+    assert saved["excluded_student_ids"] == [g["excluded"].id]
+
+
+def test_audience_csv_malformed_rows_are_rejected_before_import(client, db_session_factory):
+    g = _seed(db_session_factory)
+    token, _ = login(client, "aud-teacher")
+    headers = auth_header(token)
+    path = f"/api/v1/assignments/{g['assignment'].id}"
+    for malformed in (
+        '账号\naud-extra-student\n"未闭合\n',
+        "账号\naud-extra-student\naud-class-student,多余列\n",
+        "账号,账号\naud-extra-student,aud-class-student\n",
+    ):
+        result = _import_task_csv(client, path, headers, malformed)
+        assert result.status_code == 422, result.text
+        assert result.json()["detail"]["code"] == "CSV_INVALID"
+        assert client.get(path, headers=headers).json()["whitelist_student_ids"] == []
+
+
+def test_audience_csv_allows_omitted_optional_name_at_end_of_row(client, db_session_factory):
+    g = _seed(db_session_factory)
+    token, _ = login(client, "aud-teacher")
+    path = f"/api/v1/assignments/{g['assignment'].id}"
+    # 部分表格导出会直接省略行尾空白姓名列。
+    result = _import_task_csv(client, path, auth_header(token), "账号,姓名\r\naud-extra-student\r\n", encoding="gb18030")
+    assert result.status_code == 200, result.text
+    assert result.json()["created"] == 1
