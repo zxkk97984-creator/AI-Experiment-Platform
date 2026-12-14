@@ -216,3 +216,49 @@ test('管理员直达考试成绩详情：路由可解析且链接使用 admin �
   await expect.poll(() => new URL(page.url()).pathname).toBe('/admin/exams/41/grades')
   expect(unmatched).toEqual([])
 })
+
+test('换机重新接管时，旧草稿必须显式选择，不能覆盖其他题', async ({ page }) => {
+  const unmatched = await isolate(page, [/\/exams\/41\/(session|takeover|answers)$/, /\/auth\/(refresh|me)$/, /\/users/, /\/notifications/])
+  await page.route('**/api/v1/auth/refresh', route => route.fulfill({
+    json: { access_token: 'exam-regression-token', user: { id: 9, username: 'student', real_name: '验收学生', role: 'student', must_change_password: false } },
+  }))
+  await page.addInitScript(() => {
+    // 旧端没有 baseVersions，且整卷快照里的第 2 题早已过时。
+    localStorage.setItem('exam-answer-queue:41:77', JSON.stringify({
+      submissionId: 77, answers: { 1: ['A'], 2: ['A'] }, pending: { 1: ['A'] },
+    }))
+  })
+  const session = sessionPayload({
+    questions: questionsOf(2), expiresAt: '2026-08-14T11:00:00Z',
+    saved: [1, 2].map(id => ({ question_id: id, selected_options: ['B'], version: 4 })),
+  })
+  let canWrite = false
+  const writes = []
+  await page.route('**/api/v1/exams/41/session', route => route.fulfill({
+    json: { ...session, can_write: canWrite, takeover_required: !canWrite },
+  }))
+  await page.route('**/api/v1/exams/41/takeover', route => {
+    canWrite = true
+    return route.fulfill({ json: session })
+  })
+  await page.route('**/api/v1/exams/41/answers', route => {
+    const { answers } = route.request().postDataJSON()
+    writes.push(...answers)
+    return route.fulfill({ json: { server_now: serverNow, results: answers.map(answer => ({
+      question_id: answer.question_id, ok: true, version: 5,
+    })) } })
+  })
+  await page.goto('/student/exams/41')
+  await page.getByRole('button', { name: '验证密码并接管' }).click({ timeout: 5000 })
+  await page.getByTestId('takeover-password').fill('test-only')
+  await page.getByTestId('takeover-confirm').click()
+  await expect(page.getByTestId('conflict-local')).toHaveText('A')
+  await expect(page.getByTestId('conflict-server')).toHaveText('B')
+  await expect(page.locator('input[name="q-2"]').nth(1)).toBeChecked()
+  await page.locator('.conflict-backdrop').click({ position: { x: 3, y: 3 } })
+  await expect(page.getByTestId('conflict-use-local')).toBeVisible()
+  expect(writes).toEqual([])
+  await page.getByTestId('conflict-use-local').click()
+  await expect.poll(() => writes).toEqual([{ question_id: 1, selected_options: ['A'], expected_version: 4 }])
+  expect(unmatched).toEqual([])
+})

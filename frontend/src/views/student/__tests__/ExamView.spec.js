@@ -641,8 +641,12 @@ describe('ExamView 批量响应校验与冲突排队', () => {
     localStorage.clear()
   })
 
+  // 关闭上一例的 BroadcastChannel，避免其把下一例标成只读副标签页。
+  let activeWrapper
+  afterEach(() => activeWrapper?.unmount())
   async function mountActive(extra = {}) {
-    return mountExam('started', extra)
+    activeWrapper = await mountExam('started', extra)
+    return activeWrapper
   }
 
   async function stageChoice(wrapper, questionId, option = 'A') {
@@ -842,5 +846,122 @@ describe('ExamView 到时自动交卷重试', () => {
     await settle()
     expect(examsAPI.submit).toHaveBeenCalledTimes(1)
     wrapper.unmount()
+  })
+})
+
+describe('ExamView 离线草稿与服务器逐题合并', () => {
+  const key = 'exam-answer-queue:3:7'
+  const server = [
+    { question_id: 1, selected_options: ['B'], version: 6 },
+    { question_id: 3, code_answer: 'new server code', version: 3 },
+  ]
+  function cache(data) {
+    localStorage.setItem(key, JSON.stringify({ submissionId: 7, ...data }))
+  }
+  let wrapper
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    localStorage.clear()
+    examsAPI.saveAnswers.mockImplementation((_id, items) => Promise.resolve({ data: {
+      server_now: SERVER_NOW,
+      results: items.map(item => ({ question_id: item.question_id, ok: true, version: item.expected_version + 1 })),
+    } }))
+  })
+  afterEach(() => { wrapper?.unmount(); vi.useRealTimers() })
+
+  it('仅存待确认题目和编辑基线，事件队列不能让未编辑题回滚', async () => {
+    wrapper = await mountExam('started', { saved_answers: server })
+    wrapper.vm.stageAnswer(1, ['A'])
+    wrapper.vm.stageAnswer(2, { blank1: '草稿' })
+    const saved = JSON.parse(localStorage.getItem(key))
+    expect(saved.baseVersions).toEqual({ 1: 6, 2: 0 })
+    expect(saved.pending).toEqual({ 1: ['A'], 2: { blank1: '草稿' } })
+    expect(saved.answers).toBeUndefined()
+    wrapper.unmount()
+    cache({ pending: {}, answers: { 1: ['A'], 3: 'old server code' }, events: [{ kind: 'blur', client_ts: SERVER_NOW }] })
+    wrapper = await mountExam('started', { saved_answers: server })
+    expect(wrapper.vm.answers[1]).toEqual(['B'])
+    expect(wrapper.vm.answers[3]).toBe('new server code')
+    await vi.advanceTimersByTimeAsync(110)
+    expect(examsAPI.saveAnswers.mock.calls[0][1]).toEqual([])
+    expect(examsAPI.saveAnswers.mock.calls[0][3][0].kind).toBe('blur')
+  })
+
+  it.each([{ 1: 5, 2: 0 }, { 2: 0 }])('旧版或基线落后：只自动同步无冲突题，点击遮罩或再次刷新不等于选用服务器 %o', async baseVersions => {
+    cache({ answers: { 1: ['A'], 3: 'old' }, pending: { 1: ['A'], 2: { blank1: '草稿' } }, baseVersions })
+    wrapper = await mountExam('started', { saved_answers: server })
+    await vi.advanceTimersByTimeAsync(220)
+    expect(examsAPI.saveAnswers.mock.calls[0][1]).toEqual([{ question_id: 2, expected_version: 0, text_answers: { blank1: '草稿' } }])
+    expect(wrapper.vm.answers[3]).toBe('new server code')
+    expect(wrapper.get('[data-testid="conflict-server"]').text()).toBe('B')
+    expect(wrapper.get('[data-testid="conflict-local"]').text()).toBe('A')
+    await wrapper.get('.conflict-backdrop').trigger('click')
+    expect(wrapper.vm.pending[1]).toEqual(['A'])
+    wrapper.unmount()
+    wrapper = await mountExam('started', { saved_answers: server })
+    await vi.advanceTimersByTimeAsync(110)
+    expect(examsAPI.saveAnswers).toHaveBeenCalledTimes(1)
+    await wrapper.get('[data-testid="conflict-use-local"]').trigger('click')
+    await flushPromises()
+    expect(examsAPI.saveAnswers.mock.calls[1][1]).toEqual([{ question_id: 1, expected_version: 6, selected_options: ['A'] }])
+    expect(wrapper.vm.versions[1]).toBe(7)
+    expect(localStorage.getItem(key)).toBeNull()
+  })
+
+  it('旧缓存无版本且服务端从未作答，也须明确确认；选服务端应恢复默认内容并显示已保存', async () => {
+    cache({ pending: { 3: '不可自动提交' }, answers: { 3: '不可自动提交' } })
+    wrapper = await mountExam('started')
+    await vi.advanceTimersByTimeAsync(110)
+    expect(examsAPI.saveAnswers).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="conflict-use-server"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.vm.answers[3]).toBe(QUESTIONS[2].starter_code)
+    expect(wrapper.vm.saveState).toBe('saved')
+    expect(localStorage.getItem(key)).toBeNull()
+  })
+
+  it('版本一致允许自动续传，未保存题不从旧整卷快照获取', async () => {
+    cache({ pending: { 1: ['A'] }, baseVersions: { 1: 6 } })
+    wrapper = await mountExam('started', { saved_answers: server })
+    expect(wrapper.vm.answers[1]).toEqual(['A'])
+    await vi.advanceTimersByTimeAsync(110)
+    expect(examsAPI.saveAnswers.mock.calls[0][1][0].expected_version).toBe(6)
+    expect(localStorage.getItem(key)).toBeNull()
+  })
+
+  it('换机尚未接管时保留本地未同步稿，不遮挡接管、不盖过服务器当前答案', async () => {
+    cache({ pending: { 1: ['A'] }, answers: { 1: ['A'] } })
+    wrapper = await mountExam('started', { saved_answers: server, access: { can_write: false, takeover_required: true } })
+    window.dispatchEvent(new Event('blur'))
+    await vi.advanceTimersByTimeAsync(12000)
+    expect(wrapper.vm.answers[1]).toEqual(['B'])
+    expect(wrapper.vm.conflict).toBeNull()
+    expect(examsAPI.saveAnswers).not.toHaveBeenCalled()
+    expect(JSON.parse(localStorage.getItem(key)).pending[1]).toEqual(['A'])
+  })
+
+  it('冲突读取失败禁止误用空答案；重试成功后选择服务器版不发写入', async () => {
+    wrapper = await mountExam('started')
+    examsAPI.getSession.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ data: sessionFor('started', { saved_answers: server }) })
+    examsAPI.saveAnswers.mockResolvedValueOnce({ data: { server_now: SERVER_NOW, results: [
+      { question_id: 1, ok: false, code: 'ANSWER_VERSION_CONFLICT' },
+    ] } })
+    wrapper.vm.stageAnswer(1, ['A'])
+    await wrapper.vm.flushPending()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="conflict-local"]').text()).toBe('A')
+    expect(wrapper.find('[data-testid="conflict-use-server"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="conflict-use-local"]').exists()).toBe(false)
+    expect(localStorage.getItem(key)).toContain('"A"')
+    await wrapper.get('[data-testid="conflict-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="conflict-server"]').text()).toBe('B')
+    await wrapper.get('[data-testid="conflict-use-server"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.vm.answers[1]).toEqual(['B'])
+    expect(wrapper.vm.saveState).toBe('saved')
+    expect(examsAPI.saveAnswers).toHaveBeenCalledTimes(1)
   })
 })
