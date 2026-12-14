@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from app.models.lab import LabWizardDraft
 from app.models import NotebookTemplate
 from sqlalchemy import func, insert, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -87,7 +88,12 @@ def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=
         raise api_error(422, 'INVALID_PROGRESS', '向导内容格式或大小不符合要求')
     authoring.lock_authoring_entry(db, entry)
     identity = (LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key)
-    current = db.scalar(select(LabWizardDraft.revision).where(*identity).with_for_update())
+    # A missing InnoDB row can lock the same gap as another teacher's draft.
+    # Keep the entry lock; for first saves let the composite PK arbitrate.
+    mysql_first = db.get_bind().dialect.name == "mysql" and payload.revision == 0
+    current = None
+    if not mysql_first:
+        current = db.scalar(select(LabWizardDraft.revision).where(*identity).with_for_update())
     if (current if current is not None else 0) != payload.revision:
         raise _wizard_conflict()
 
@@ -102,7 +108,14 @@ def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=
         statement = statement.values(owner_id=user.id, entry_key=key)
     else:
         statement = update(LabWizardDraft).where(*identity, LabWizardDraft.revision == current)
-    written = db.execute(statement.values(revision=payload.revision + 1, state=state))
+    try:
+        written = db.execute(statement.values(revision=payload.revision + 1, state=state))
+    except IntegrityError as exc:
+        if (not mysql_first or exc.orig.args[:1] != (1062,)
+                or not str(exc.orig.args[-1]).endswith(("'PRIMARY'", ".PRIMARY'"))):
+            raise
+        db.rollback()
+        raise _wizard_conflict() from exc
     if written.rowcount != 1:
         raise _wizard_conflict()
     if db.get_bind().dialect.name == "sqlite":
