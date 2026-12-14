@@ -11,7 +11,9 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from app.models.lab import LabWizardDraft
 from app.models import NotebookTemplate
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -70,6 +72,10 @@ def read_wizard(kind: EntryType, ident: int, db: Session=Depends(get_db),
                 current=template.current_version_id if template else None)
 
 
+def _wizard_conflict():
+    return api_error(409, 'WIZARD_CONFLICT', '另一台设备已更新草稿，请核对后再保存')
+
+
 @router.put('/entries/{kind}/{ident}/wizard')
 def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=Depends(get_db),
                  user: User=Depends(require_roles('teacher','admin'))):
@@ -80,16 +86,40 @@ def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=
                   or not isinstance(state.get('config'), dict)
                   or len(json.dumps(state, ensure_ascii=False).encode()) > 2000000):
         raise api_error(422, 'INVALID_PROGRESS', '向导内容格式或大小不符合要求')
-    db.execute(select(type(entry)).where(type(entry).id == ident).with_for_update())
-    row = db.scalar(select(LabWizardDraft).where(
-        LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key).with_for_update())
-    if (row.revision if row else 0) != payload.revision:
-        raise api_error(409, 'WIZARD_CONFLICT', '另一台设备已更新草稿，请核对后再保存')
-    if not row:
-        row = LabWizardDraft(owner_id=user.id, entry_key=key)
-        db.add(row)
-    row.revision = payload.revision + 1
-    row.state = state
+    authoring.lock_authoring_entry(db, entry)
+    identity = (LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key)
+    # A missing InnoDB row can lock the same gap as another teacher's draft.
+    # Keep the entry lock; for first saves let the composite PK arbitrate.
+    mysql_first = db.get_bind().dialect.name == "mysql" and payload.revision == 0
+    current = None
+    if not mysql_first:
+        current = db.scalar(select(LabWizardDraft.revision).where(*identity).with_for_update())
+    if (current if current is not None else 0) != payload.revision:
+        raise _wizard_conflict()
+
+    # SQLite ignores FOR UPDATE. Check the expected version in the write
+    # itself, including the race where neither window saw an existing row.
+    if current is None:
+        if db.get_bind().dialect.name == "sqlite":
+            statement = sqlite_insert(LabWizardDraft).on_conflict_do_nothing(
+                index_elements=[LabWizardDraft.owner_id, LabWizardDraft.entry_key])
+        else:
+            statement = insert(LabWizardDraft)
+        statement = statement.values(owner_id=user.id, entry_key=key)
+    else:
+        statement = update(LabWizardDraft).where(*identity, LabWizardDraft.revision == current)
+    try:
+        written = db.execute(statement.values(revision=payload.revision + 1, state=state))
+    except IntegrityError as exc:
+        if (not mysql_first or exc.orig.args[:1] != (1062,)
+                or not str(exc.orig.args[-1]).endswith(("'PRIMARY'", ".PRIMARY'"))):
+            raise
+        db.rollback()
+        raise _wizard_conflict() from exc
+    if written.rowcount != 1:
+        raise _wizard_conflict()
+    if db.get_bind().dialect.name == "sqlite":
+        authoring.lock_authoring_entry(db, entry)
     db.commit()
     return {'revision': payload.revision + 1}
 
@@ -154,19 +184,14 @@ def generate_rubric(kind: EntryType, ident: int, payload: LabAssessmentConfig, d
 @router.post('/entries/{kind}/{ident}/assessment/baseline', status_code=202)
 def baseline(kind: EntryType, ident: int, db: Session=Depends(get_db),
              user: User=Depends(require_roles('teacher','admin')),settings: Settings=Depends(get_settings)):
-    authoring.managed_entry(db,kind,ident,user)
-    draft,_ = authoring.get_assessments(db,kind,ident)
-    if not draft:
-        raise api_error(404,'LAB_DRAFT_NOT_FOUND','请先保存实验配置')
-    authoring.validate_configuration(db,draft,settings)
-    old = db.get(LabRun,draft.validation_run_id) if draft.validation_run_id else None
-    if old and old.status in ('queued','running','recovering') and old.snapshot.get('assessment_hash') == draft.config_hash:
-        return authoring.run_read(old,teacher=True)
-    run = authoring.create_run(db,owner_id=user.id,kind='baseline',assessment=draft,
-        artifact_id=draft.config.get('reference_artifact_id'),snapshot={'cells':draft.config.get('reference_cells',[])})
-    draft.validation_run_id = run.id
-    db.commit()
-    return authoring.run_read(run,teacher=True)
+    def load_draft():
+        authoring.managed_entry(db,kind,ident,user)
+        draft,_ = authoring.get_assessments(db,kind,ident)
+        if not draft:
+            raise api_error(404,'LAB_DRAFT_NOT_FOUND','请先保存实验配置')
+        return draft
+
+    return authoring.request_baseline(db, load_draft, user, settings)
 
 
 @router.post('/entries/{kind}/{ident}/assessment/publish')
@@ -544,7 +569,14 @@ def regrade_batch_status(ident:int,db:Session=Depends(get_db),user:User=Depends(
     if batch.offering_id:
         from app.services.offering_service import require_offering
         require_offering(db, batch.offering_id, user)
-    states=db.scalars(select(LabSubmission).where(LabSubmission.submission_id.in_(batch.submission_ids))).all()
-    ids=[state.current_run_id for state in states if state.current_run_id]
-    complete=db.scalar(select(func.count()).select_from(LabRun).where(LabRun.id.in_(ids),LabRun.status=='succeeded')) or 0
+    # 人工改分会清空 current_run_id，后续单次或整班重评也会替换它。
+    # 进度只统计本批次的成功评测；同一份提交即使有多次运行也只计一次。
+    complete = db.scalar(select(func.count(func.distinct(LabRun.submission_id))).where(
+        LabRun.owner_id == batch.owner_id,
+        LabRun.assessment_id == batch.assessment_id,
+        LabRun.submission_id.in_(batch.submission_ids),
+        LabRun.kind == 'evaluate',
+        LabRun.status == 'succeeded',
+        LabRun.snapshot['batch_id'].as_integer() == batch.id,
+    )) or 0
     return {'id':batch.id,'status':batch.status,'total':len(batch.submission_ids),'completed':complete}

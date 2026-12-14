@@ -12,7 +12,7 @@ import PracticeAppealPanel from './PracticeAppealPanel.vue'
 import PracticeCodeEditor from './PracticeCodeEditor.vue'
 import {
   aiIncomplete, aiStatusText, gradingModeMeta, gradingStatusMeta,
-  isActiveStatus, queuePositionText, scoreText, testSummary,
+  isActiveStatus, queuePositionText, scoreText, testSummary, practiceResetTime,
 } from './practiceHelpers.js'
 import { formatDateTime } from '../../utils/format.js'
 
@@ -85,7 +85,7 @@ function onAppealChanged() {
       title="今日额度已用完"
       assertive
     >
-      今日练习提交额度或 AI 预算已用尽，明天 0 点后恢复；已完成的成绩不受影响。
+      今日练习提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime() }} 重置后可重试；已完成的成绩不受影响。
     </PracticeNotice>
 
     <PracticeNotice
@@ -143,10 +143,11 @@ function onAppealChanged() {
       <PracticeTestResults v-if="deterministic" :deterministic="deterministic" />
       <p v-else class="score-pending">测试结果尚未生成。</p>
     </section>
-    <section v-if="selectedPanel === 'ai'" class="ai-panel" aria-label="AI 反馈">
+    <!-- 查看代码、测试结果时保留正在编写或提交的异议；记录切换不得沿用。 -->
+    <section v-if="submission.grading_mode === 'ai'" v-show="selectedPanel === 'ai'" :key="submission.id" class="ai-panel" aria-label="AI 反馈">
       <StudentAIGradingResult v-if="aiResult && !aiPending && !active && !failed" :breakdown="aiResult" heading="AI 四维评分" />
       <p v-else class="score-pending">AI 反馈尚未完成，请查看上方评分状态。</p>
-      <PracticeAppealPanel v-if="!active && !failed && !quota" :submission="submission" @changed="onAppealChanged" />
+      <PracticeAppealPanel v-if="!active && !failed && !quota" :key="submission.appeal?.id" :submission="submission" @changed="onAppealChanged" />
     </section>
     <PracticeCodeEditor v-if="selectedPanel === 'code'" :model-value="code" readonly label="本次提交的代码" />
   </section>

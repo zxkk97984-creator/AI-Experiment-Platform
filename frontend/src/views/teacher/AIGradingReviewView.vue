@@ -107,7 +107,13 @@
                     <span class="raw-score">{{ displayScore(item.raw_total) }}</span>
                     <div v-if="item.score_cap != null" class="cell-sub">上限 {{ item.score_cap }}</div>
                   </td>
-                  <td class="cell-num final-score">{{ displayScore(item.final_score_100) }}</td>
+                  <td class="cell-num final-score">
+                    <template v-if="item.assignment_manual_score_100 != null">
+                      <strong>{{ displayScore(item.assignment_manual_score_100) }}</strong>
+                      <div class="cell-sub">人工评分 · AI 记录 {{ displayScore(item.final_score_100) }}</div>
+                    </template>
+                    <template v-else>{{ displayScore(item.final_score_100) }}</template>
+                  </td>
                   <td><span class="badge" :class="statusBadgeClass(item.status)"><span class="dot"></span>{{ statusMap[item.status] || item.status }}</span></td>
                   <td><span class="badge" :class="item.needs_teacher_review ? 'badge-warning' : 'badge-neutral'"><span class="dot"></span>{{ item.needs_teacher_review ? '需复核' : '无需复核' }}</span></td>
                   <td class="col-actions"><router-link class="btn btn-ghost btn-sm row-action" :to="`${basePath}/${item.id}`">查看详情</router-link></td>
@@ -130,12 +136,13 @@
       <section v-else class="table-wrap" aria-label="成绩异议">
         <form class="toolbar filter-bar" @submit.prevent="loadAppeals">
           <label class="select" style="width: 160px;">
-            <DsSelect v-model="appealStatus" aria-label="异议状态" @change="loadAppeals">
+            <DsSelect v-model="appealStatus" aria-label="异议状态" @change="changeAppealPage(1)">
               <option value="pending">待处理</option>
               <option value="regrading">重评中</option>
               <option value="">全部状态</option>
               <option value="adjusted">已改分</option>
               <option value="upheld">维持原分</option>
+              <option value="rejected">未受理</option>
               <option value="withdrawn">已撤回</option>
             </DsSelect>
           </label>
@@ -181,21 +188,25 @@
                   <td class="cell-num">{{ displayScore(appeal.score_before) }} / {{ displayScore(appeal.score_max) }}</td>
                   <td class="appeal-reason">{{ appeal.reason }}</td>
                   <td><span class="badge" :class="appealBadgeClass(appeal.status)"><span class="dot"></span>{{ appealStatusMap[appeal.status] || appeal.status }}</span></td>
-                  <td class="col-actions">
+                  <td v-if="appeal.status === 'pending' || appeal.status === 'regrading'" class="col-actions">
                     <button type="button" class="btn btn-ghost btn-sm" @click="openHandle(appeal, 'uphold')">维持</button>
                     <button type="button" class="btn btn-ghost btn-sm" @click="openHandle(appeal, 'adjust')">改分</button>
                     <button type="button" class="btn btn-ghost btn-sm" @click="openHandle(appeal, 'regrade')">重评</button>
                   </td>
+                  <td v-else class="col-actions">—</td>
                 </tr>
               </tbody>
             </table>
           </div>
-          <p class="cell-sub">共 {{ appealTotal }} 条</p>
+          <TeacherPagination
+            :current-page="appealPage" :page-count="appealPages" :total="appealTotal" :page-size="appealPageSize"
+            aria-label="成绩异议分页" @change="changeAppealPage"
+          />
         </template>
 
         <div v-else class="empty">
           <div class="empty-mark"><AppIcon name="clipboard" :size="20" /></div>
-          <h3>当前没有待处理的成绩异议</h3>
+          <h3>{{ appealStatus === 'pending' ? '当前没有待处理的成绩异议' : '暂无符合条件的成绩异议' }}</h3>
           <p>学生提交异议后会出现在这里，处理记录与改分结果会同时通知学生。</p>
         </div>
       </section>
@@ -261,6 +272,9 @@ const appealLoading = ref(false)
 const appealError = ref('')
 const appealStatus = ref('pending')
 const appealTotal = ref(0)
+const appealPage = ref(1)
+const appealPageSize = 20
+const appealPages = computed(() => Math.max(1, Math.ceil(appealTotal.value / appealPageSize)))
 const appealSummary = reactive({ pending: 0 })
 const handleTarget = ref(null)
 const handleAction = ref('uphold')
@@ -270,7 +284,7 @@ const handleBusy = ref(false)
 const handleError = ref('')
 
 const targetKindMap = { submission: '作业提交', exam_answer: '考试编程题', lab_submission: '实验提交', practice_submission: '自主练习' }
-const appealStatusMap = { pending: '待处理', regrading: '重评中', adjusted: '已改分', upheld: '维持原分', rejected: '未受理', withdrawn: '已撤回' }
+const appealStatusMap = { pending: '待处理', regrading: '重评中', adjusted: '已改分', upheld: '维持当前成绩', rejected: '未受理', withdrawn: '已撤回' }
 const handleActionMap = { uphold: '维持', adjust: '改分', regrade: '重评' }
 
 const statusMap = {
@@ -359,17 +373,24 @@ function switchMode(mode) {
 
 const appealGuard = createLatestRequestGuard()
 
+function changeAppealPage(nextPage) {
+  appealPage.value = nextPage
+  return loadAppeals()
+}
+
 async function loadAppeals() {
   const token = appealGuard.begin()
   appealLoading.value = true
   appealError.value = ''
   try {
-    const params = { page: 1, page_size: 20 }
+    const params = { page: appealPage.value, page_size: appealPageSize }
     if (appealStatus.value) params.status = appealStatus.value
     const res = await appealsAPI.list(params)
     if (!appealGuard.isLatest(token)) return
     appeals.value = res.data.items || []
-    appealTotal.value = res.data.total || 0
+    appealTotal.value = res.data.total ?? appeals.value.length
+    // 处理末页最后一条记录后，总页数可能减少。
+    if (appealPage.value > appealPages.value) return changeAppealPage(appealPages.value)
     if (appealStatus.value === 'pending') appealSummary.pending = res.data.total || 0
   } catch (e) {
     if (!appealGuard.isLatest(token)) return
@@ -406,13 +427,13 @@ async function submitHandle() {
   const payload = { action: handleAction.value, comment: handleComment.value.trim() }
   if (handleAction.value === 'adjust') {
     if (!payload.comment) { handleError.value = '改分必须填写处理说明'; return }
-    if (adjustScore.value == null || Number.isNaN(adjustScore.value)) { handleError.value = '请填写改分后的总分'; return }
+    if (!Number.isFinite(adjustScore.value)) { handleError.value = '请填写改分后的总分'; return }
     const maximum = Number(handleTarget.value.score_max ?? 100)
     if (adjustScore.value < 0 || adjustScore.value > maximum) {
       handleError.value = `分数必须在 0 到 ${maximum} 之间`
       return
     }
-    payload.score = Number(adjustScore.value)
+    payload.score = adjustScore.value
   }
   handleBusy.value = true
   handleError.value = ''

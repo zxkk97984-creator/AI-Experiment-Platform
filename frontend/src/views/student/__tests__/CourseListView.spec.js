@@ -83,6 +83,70 @@ beforeEach(() => {
 })
 
 describe('我的课程 CourseListView（参考图 02）', () => {
+  it('同一门课按教学班分别展示进度，继续学习、课程详情携带对应班级', async () => {
+    const course = coursesData().items[0]
+    course.course_offerings.push({ id: 12, class_name: 'Python B班' })
+    coursesMock.list.mockResolvedValue({ data: { items: [course], total: 1 } })
+    mockChaptersPerCourse()
+    progressMock.getCourse.mockImplementation(async (_, offering) => ({
+      data: offering === 11
+        ? { total: 2, completed: 2, percent: 100, next_lesson_id: null }
+        : { total: 2, completed: 1, percent: 50, next_lesson_id: 102 },
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    const rows = wrapper.findAll('.course-row')
+    expect(rows).toHaveLength(2)
+    expect(wrapper.get('.page-count').text()).toBe('1 门课程')
+    expect(rows[0].text()).toContain('Python A班')
+    expect(rows[0].text()).toContain('已全部完成')
+    expect(rows[1].text()).toContain('Python B班')
+    expect(rows[1].text()).toContain('50%')
+    expect(coursesMock.getChapters).toHaveBeenCalledOnce()
+    expect(progressMock.getCourse).toHaveBeenCalledWith(1, 11)
+    expect(progressMock.getCourse).toHaveBeenCalledWith(1, 12)
+    await rows[1].get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/1/lessons/102', query: { offering_id: '12' } })
+    await rows[0].get('.detail-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/1', query: { offering_id: '11' } })
+    await wrapper.findAll('.tab-btn').find(t => t.text() === '进行中').trigger('click')
+    expect(wrapper.findAll('.course-row')).toHaveLength(1)
+    expect(wrapper.get('.course-row').text()).toContain('Python B班')
+    wrapper.unmount()
+  })
+
+  it.each(['章节未返回下一课', '章节请求失败'])('%s 时仍可通过服务端下一课 ID 继续', async scenario => {
+    coursesMock.list.mockResolvedValue({ data: coursesData() })
+    if (scenario === '章节请求失败') coursesMock.getChapters.mockRejectedValue(new Error('offline'))
+    else mockChaptersPerCourse()
+    progressMock.getCourse.mockResolvedValue({ data: { total: 200, completed: 199, percent: 100, next_lesson_id: 999 } })
+    const wrapper = mountView()
+    await flushPromises()
+    const row = wrapper.get('.course-row')
+    expect(row.text()).not.toContain('已全部完成')
+    expect(row.text()).toContain('199 / 200')
+    await row.get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/1/lessons/999', query: { offering_id: '11' } })
+    await wrapper.findAll('.tab-btn').find(t => t.text() === '已完成').trigger('click')
+    expect(wrapper.find('.course-row').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('空课程和进度失败都不误报已完成', async () => {
+    const course = coursesData().items[0]
+    course.course_offerings.push({ id: 12, class_name: 'Python B班' })
+    coursesMock.list.mockResolvedValue({ data: { items: [course] } })
+    coursesMock.getChapters.mockResolvedValue({ data: { items: [] } })
+    progressMock.getCourse.mockResolvedValueOnce({ data: { total: 0, completed: 0, percent: 0, next_lesson_id: null } })
+      .mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('已全部完成')
+    expect(wrapper.text()).toContain('暂无已发布课时')
+    expect(wrapper.text()).toContain('进度暂不可用')
+    wrapper.unmount()
+  })
+
   it('标题为“我的课程”并带副标题', async () => {
     coursesMock.list.mockResolvedValue({ data: coursesData() })
     mockChaptersPerCourse()
@@ -143,10 +207,10 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     expect(row.text()).toContain('50%')
     expect(row.find('.course-row-action').exists()).toBe(true)
     // 下一步指向服务端 next_lesson_id
-    expect(progressMock.getCourse).toHaveBeenCalledWith(1)
+    expect(progressMock.getCourse).toHaveBeenCalledWith(1, 11)
   })
 
-  it('进度请求失败降级为 0 且课程仍然显示', async () => {
+  it('进度请求失败提示暂不可用且课程仍然显示', async () => {
     coursesMock.list.mockResolvedValue({ data: coursesData() })
     mockChaptersPerCourse()
     progressMock.getCourse.mockRejectedValue(new Error('boom'))
@@ -165,7 +229,7 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     expect(coursesMock.getChapters).toHaveBeenCalledTimes(1)
     expect(coursesMock.getChapters).toHaveBeenCalledWith(1)
     expect(progressMock.getCourse).toHaveBeenCalledTimes(1)
-    expect(progressMock.getCourse).toHaveBeenCalledWith(1)
+    expect(progressMock.getCourse).toHaveBeenCalledWith(1, 11)
     const rows = wrapper.findAll('.course-row')
     expect(rows.length).toBe(2)
     expect(rows[1].text()).toContain('等待管理员安排教学班')
@@ -211,7 +275,7 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     const wrapper = mountView()
     await flushPromises()
     await wrapper.findAll('.course-row-link')[0].trigger('click')
-    expect(routerState.push).toHaveBeenCalledWith('/student/courses/1')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/1', query: { offering_id: '11' } })
   })
 
   it('请求失败展示错误并可重试', async () => {

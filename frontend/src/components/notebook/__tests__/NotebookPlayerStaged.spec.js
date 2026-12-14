@@ -237,6 +237,40 @@ describe('NotebookPlayer 分关模式', () => {
     wrapper.unmount()
   })
 
+  it.each([new Error('网络断开'), { response: { status: 404 } }])('已声明分关但进度读取失败时不进入普通实验，能原地重试：%j', async cause => {
+    labProgressionAPI.getProgression.mockRejectedValueOnce(cause)
+    const wrapper = await mountPlayer()
+    expect(wrapper.find('.notebook-player').exists()).toBe(false)
+    expect(wrapper.find('.code-cell-stub').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('分关进度')
+    await wrapper.get('.retry-progression').trigger('click')
+    await flushPromises()
+    expect(labProgressionAPI.getProgression).toHaveBeenCalledTimes(2)
+    expect(experimentsAPI.ensureForModule).toHaveBeenCalledOnce()
+    expect(wrapper.find('.stage-progression').exists()).toBe(true)
+    expect(wrapper.get('[data-id="c3"]').attributes('data-readonly')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('旧版普通实验探测不到分关接口时保留原有入口', async () => {
+    const { data } = detailResponse()
+    delete data.progression_enabled
+    experimentsAPI.getRecordDetail.mockResolvedValue({ data })
+    labProgressionAPI.getProgression.mockRejectedValueOnce({ response: { status: 404 } })
+    const wrapper = await mountPlayer()
+    expect(wrapper.find('.notebook-player').exists()).toBe(true)
+    expect(wrapper.find('.retry-progression').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('服务端明确返回未启用时仍走普通实验', async () => {
+    labProgressionAPI.getProgression.mockResolvedValueOnce({ data: { enabled: false } })
+    const wrapper = await mountPlayer()
+    expect(wrapper.find('.notebook-player').exists()).toBe(true)
+    expect(wrapper.find('.retry-progression').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('keeps legacy notebooks free of staged UI and progression requests', async () => {
     experimentsAPI.getRecordDetail.mockResolvedValue({
       data: { id: 101, record_revision: 3, entry_name: '普通实验', lab_enabled: false, cells: [{ id: 'c1', type: 'code', source: 'a=1', order: 0, student_editable: true }] },

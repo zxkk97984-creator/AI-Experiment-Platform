@@ -4,12 +4,13 @@
 // 用户菜单键盘可访问性保持不变：打开后焦点移入菜单；
 // Escape / 外部点击关闭后焦点恢复；退出登录仍为唯一状态改变动作。
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../ui/AppIcon.vue'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { searchAPI } from '../../api/search.js'
+import { notificationCenterKey } from '../../composables/useNotificationCenter.js'
 import { notificationsAPI } from '../../api/notifications.js'
 import { ROLE_MAP, statusBadge } from '../../utils/status.js'
 
@@ -35,7 +36,8 @@ const searchOpen = ref(false)
 const searchLoading = ref(false)
 const searchResults = ref(null)
 const searchEl = ref(null)
-const unreadCount = ref(0)
+const center = inject(notificationCenterKey, null)
+const unreadCount = center?.unreadCount ?? ref(0)
 let notificationsTimer = null
 const wrapEl = ref(null)
 const triggerEl = ref(null)
@@ -146,10 +148,14 @@ const flatResults = computed(() => {
   )
 })
 
+const searchFailed = ref(false)
 let searchTimer = null
 let searchController = null
 
 function resetSearch() {
+  window.clearTimeout(searchTimer)
+  searchTimer = null
+  searchFailed.value = false
   searchController?.abort()
   searchController = null
   searchOpen.value = false
@@ -157,27 +163,22 @@ function resetSearch() {
   searchLoading.value = false
 }
 
-function scheduleSearch() {
-  if (searchTimer) window.clearTimeout(searchTimer)
-  if (searchText.value.trim().length < 2) {
-    searchTimer = null
-    resetSearch()
-    return
-  }
-  searchTimer = window.setTimeout(() => {
-    searchTimer = null
-    submitSearch()
-  }, 300)
+function scheduleSearch(event) {
+  // Invalidate the previous query immediately, not when the new debounce fires.
+  resetSearch()
+  if (event?.isComposing || event?.target?.composing || searchText.value.trim().length < 2) return
+  searchOpen.value = true
+  searchLoading.value = true
+  searchTimer = window.setTimeout(submitSearch, 300)
 }
 
-async function submitSearch() {
+async function submitSearch(event) {
+  if (event?.isComposing || event?.target?.composing) return
+  event?.preventDefault()
+  resetSearch()
   const q = searchText.value.trim()
   app.closeMobileNav()
-  if (q.length < 2) {
-    resetSearch()
-    return
-  }
-  searchController?.abort()
+  if (q.length < 2) return
   const controller = new AbortController()
   searchController = controller
   searchLoading.value = true
@@ -186,24 +187,29 @@ async function submitSearch() {
     const { data } = await searchAPI.global(q, { signal: controller.signal })
     if (searchController === controller) searchResults.value = data
   } catch {
-    if (searchController === controller) searchResults.value = null
+    if (searchController === controller) searchFailed.value = true
   } finally {
     if (searchController === controller) searchLoading.value = false
   }
 }
 
 function openSearch(item) {
-  searchOpen.value = false
-  searchResults.value = null
+  resetSearch()
   if (item?.route) router.push(item.route)
 }
 
 function onSearchFocus() {
-  if (searchText.value.trim()) searchOpen.value = true
+  if (!searchOpen.value && searchText.value.trim().length >= 2) scheduleSearch()
 }
 
-function onSearchBlur() {
-  window.setTimeout(() => { searchOpen.value = false }, 120)
+function onSearchBlur(event) {
+  if (!searchEl.value?.contains(event.relatedTarget)) resetSearch()
+}
+
+function closeSearch(event) {
+  if (event.isComposing || !searchOpen.value) return
+  searchEl.value?.querySelector('input')?.focus()
+  resetSearch()
 }
 
 function onGlobalKeydown(event) {
@@ -246,6 +252,7 @@ function handleLogout() {
 
 async function loadUnreadNotifications() {
   if (auth.role !== 'teacher') return
+  if (center) return center.refresh()
   try {
     const { data } = await notificationsAPI.list({ unread_only: true })
     unreadCount.value = data?.unread_count || 0
@@ -257,15 +264,14 @@ async function loadUnreadNotifications() {
 onMounted(() => {
   document.addEventListener('pointerdown', onDocPointerDown)
   document.addEventListener('keydown', onGlobalKeydown)
-  loadUnreadNotifications()
+  if (!center) loadUnreadNotifications()
   notificationsTimer = window.setInterval(loadUnreadNotifications, 60000)
 })
 onBeforeUnmount(() => {
   document.removeEventListener('pointerdown', onDocPointerDown)
   document.removeEventListener('keydown', onGlobalKeydown)
   if (notificationsTimer) window.clearInterval(notificationsTimer)
-  if (searchTimer) window.clearTimeout(searchTimer)
-  searchController?.abort()
+  resetSearch()
 })
 </script>
 
@@ -296,7 +302,7 @@ onBeforeUnmount(() => {
 
     <div class="grow"></div>
 
-    <div ref="searchEl" class="header-search-wrap">
+    <div ref="searchEl" class="header-search-wrap" @focusout="onSearchBlur" @keydown.esc="closeSearch">
       <label class="header-search" :class="{ 'workspace-control': isWorkspace }">
         <AppIcon name="search" :size="15" aria-hidden="true" />
         <input
@@ -305,27 +311,28 @@ onBeforeUnmount(() => {
           :placeholder="isStudentWorkspace ? '搜索课程、作业、考试' : '搜索课程、作业、学生、提交'"
           aria-label="全局搜索"
           @input="scheduleSearch"
-          @keydown.enter.prevent="submitSearch"
+          @keydown.enter="submitSearch"
           @focus="onSearchFocus"
-          @blur="onSearchBlur"
         />
       </label>
       <div v-if="searchOpen" class="search-results" role="listbox" aria-label="搜索结果">
         <p v-if="searchLoading" class="search-note">搜索中…</p>
+        <p v-else-if="searchFailed" class="search-note" role="alert">搜索失败，请按回车重试</p>
         <p v-else-if="flatResults.length === 0" class="search-note">没有找到相关内容</p>
         <template v-else>
           <button
             v-for="item in flatResults"
-            :key="item.group + '-' + item.id"
+            :key="item.group + '-' + item.id + '-' + item.route"
             type="button"
             class="search-result"
             role="option"
-            @mousedown.prevent="openSearch(item)"
+            @mousedown.prevent
+            @click="openSearch(item)"
           >
             <span class="search-result-type">{{ groupLabels[item.group] || item.group }}</span>
             <span class="search-result-main">
               <strong>{{ item.title }}</strong>
-              <small>{{ item.subtitle || item.meta || '' }}</small>
+              <small>{{ [item.subtitle, item.meta].filter(Boolean).join(' · ') }}</small>
             </span>
           </button>
         </template>

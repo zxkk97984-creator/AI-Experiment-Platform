@@ -30,11 +30,27 @@ const codeViewerRef = ref(null)
 const reviewPanelRef = ref(null)
 
 const basePath = computed(() => (auth.isAdmin ? '/admin/ai-grading' : '/teacher/ai-grading'))
-const state = computed(() => reviewState(detail.value))
+const manualScore = computed(() => detail.value?.assignment_manual_score_100)
+const finalScore = computed(() => manualScore.value ?? detail.value?.final_score_100)
+const originalRecord = computed(() => manualScore.value != null && !detail.value?.ai_result)
+const state = computed(() => manualScore.value != null
+  ? { label: '人工评分已生效', tone: 'success' }
+  : reviewState(detail.value))
+
+function openManualScore() {
+  const role = auth.isAdmin ? 'admin' : 'teacher'
+  router.push(`/${role}/judge-submissions/${detail.value.submission_id}`)
+}
+
 const blocks = computed(() => feedbackBlocks(detail.value?.ai_result?.student_feedback))
 const summary = computed(() => testSummary(detail.value?.deterministic_details?.groups))
 
-const pageTitle = computed(() => `提交 #${gradeId} · 评分详情`)
+const pageTitle = computed(() => {
+  const { submission_id, exam_answer_id } = detail.value || {}
+  if (submission_id != null) return `作业提交 #${submission_id} · 评分详情`
+  if (exam_answer_id != null) return `考试答案 #${exam_answer_id} · 评分详情`
+  return '评分详情'
+})
 
 const testScore = computed(() => {
   const groups = detail.value?.deterministic_details?.groups || []
@@ -119,8 +135,9 @@ async function handleOverride(payload) {
   error.value = ''
   try {
     await aiGradingAPI.overrideGrade(gradeId, payload)
-    await fetchDetail()
+    // 重新加载会卸载并重建复核面板；先清理已保存草稿，避免被恢复为下一次调整。
     reviewPanelRef.value?.clearDraft()
+    await fetchDetail()
     reviewPanelRef.value?.closeEditor()
   } catch (e) {
     error.value = e.response?.data?.detail?.message || e.message || '覆盖失败'
@@ -166,7 +183,7 @@ onMounted(fetchDetail)
       <template v-else-if="detail">
         <section class="page-head grading-head">
           <div class="ph-title">
-            <p class="eyebrow">提交 #{{ gradeId }} · {{ submittedLabel }}</p>
+            <p class="eyebrow">评分记录 #{{ gradeId }}<template v-if="submittedLabel"> · {{ submittedLabel }}</template></p>
             <h1>{{ pageTitle }}</h1>
             <div class="row-wrap grading-context">
               <UiStatusPill :tone="state.tone" :label="state.label" />
@@ -197,14 +214,16 @@ onMounted(fetchDetail)
             <span class="m-sub">{{ summaryLine || '暂无测试摘要' }}</span>
           </div>
           <div class="metric">
-            <span class="m-label" style="color: var(--info);">AI 建议分</span>
-            <span class="m-value" style="font-size: 26px;">{{ detail.ai_result ? safeNumber(detail.ai_result.final_score_100 ?? detail.final_score_100) : '—' }} / 100</span>
+            <span class="m-label" style="color: var(--info);">{{ originalRecord ? '原评分记录' : 'AI 建议分' }}</span>
+            <span v-if="originalRecord" class="m-value" style="font-size: 26px;">{{ detail.final_score_100 ?? '—' }} / 100</span>
+            <span v-else class="m-value" style="font-size: 26px;">{{ detail.ai_result ? safeNumber(detail.ai_result.final_score_100 ?? detail.final_score_100) : '—' }} / 100</span>
             <span class="m-sub">{{ detail.ai_result?.rubric_version ? `rubric v${detail.ai_result.rubric_version}` : 'rubric 未记录' }}</span>
           </div>
           <div class="metric em">
             <span class="m-label" style="color: var(--accent);">教师最终得分</span>
-            <span class="m-value" style="font-size: 26px;">{{ detail.final_score_100 != null ? safeNumber(detail.final_score_100) : '—' }} / 100</span>
-            <span class="m-sub">{{ detail.overrides?.length ? '已由教师调整' : '待确认后对学生可见' }}</span>
+            <span class="m-value" style="font-size: 26px;">{{ finalScore != null ? safeNumber(finalScore) : '—' }} / 100</span>
+            <span v-if="manualScore != null" class="m-sub">以作业提交中的人工评分为准</span>
+            <span v-else class="m-sub">{{ detail.overrides?.length ? '已由教师调整' : '待确认后对学生可见' }}</span>
           </div>
         </section>
 
@@ -310,6 +329,7 @@ onMounted(fetchDetail)
           :detail="detail"
           :teacher-id="auth.user?.id"
           :submitting="submitting"
+          @open-manual="openManualScore"
           @submit="handleOverride"
         />
 

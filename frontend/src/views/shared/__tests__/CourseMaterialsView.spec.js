@@ -192,4 +192,159 @@ describe('course material page', () => {
     expect(api.create).not.toHaveBeenCalled()
     expect(api.upload).not.toHaveBeenCalled()
   })
+
+  describe('分步上传与发布失败后的重试', () => {
+    const draft = { ...pdf, id: 12, title: '新讲义', status: 'draft', chapter_id: null, filename: null,
+      description: null, order_index: 0, version: 1 }
+    const uploaded = { ...draft, filename: 'new.pdf', version: 2 }
+    const file = new File(['PDF'], 'new.pdf', { type: 'application/pdf' })
+
+    async function openEditor() {
+      state.role = 'teacher'
+      api.list.mockResolvedValue({ data: { items: [], can_edit: true, total: 0, ordinary_max_bytes: 1024, large_max_bytes: 2048 } })
+      api.create.mockReset().mockResolvedValue({ data: draft })
+      api.upload.mockReset().mockResolvedValue({ data: uploaded })
+      api.update.mockReset().mockResolvedValue({ data: { ...uploaded, status: 'published', version: 3 } })
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      await view.get('.page-heading button').trigger('click')
+      await view.get('[role="dialog"] input[maxlength="200"]').setValue('新讲义')
+      const input = view.get('input[type="file"]')
+      Object.defineProperty(input.element, 'files', { value: [file] })
+      await input.trigger('change')
+      await view.findAll('[role="dialog"] select').at(-1).setValue('published')
+      return view
+    }
+    async function save(view) {
+      await view.get('[role="dialog"] form').trigger('submit')
+      await flushPromises()
+    }
+
+    it.each([undefined, 408, 503])('新建回执不明时保留表单，核对前不能重发 (%s)', async status => {
+      const view = await openEditor()
+      api.create.mockRejectedValueOnce(status ? { response: { status } } : new Error('offline'))
+      await save(view)
+      const dialog = view.get('[role="dialog"]')
+      expect(dialog.get('[role="alert"]').text()).toContain('可能已创建草稿')
+      expect(dialog.get('a[target="_blank"]').attributes('href')).toBe('/teacher/courses/1/manage?tab=materials&offering_id=9')
+      expect(dialog.get('button[type="submit"]').element.disabled).toBe(true)
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(1)
+      expect(api.upload).not.toHaveBeenCalled()
+      expect(dialog.get('input[maxlength="200"]').element.value).toBe('新讲义')
+      expect(dialog.findAll('select').at(-1).element.value).toBe('published')
+      await dialog.get('.check-create button').trigger('click')
+      expect(api.create).toHaveBeenCalledTimes(1)
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(2)
+      expect(api.upload.mock.calls[0].slice(0, 3)).toEqual([12, file, 1])
+      expect(view.find('[role="dialog"]').exists()).toBe(false)
+    })
+
+    it('明确拒绝的新建可直接修正后重试', async () => {
+      const view = await openEditor()
+      api.create.mockRejectedValueOnce({ response: { status: 422, data: { detail: { message: '标题无效' } } } })
+      await save(view)
+      expect(view.get('[role="dialog"] [role="alert"]').text()).toContain('标题无效')
+      expect(view.find('.check-create').exists()).toBe(false)
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(2)
+      expect(api.upload).toHaveBeenCalledTimes(1)
+    })
+
+    it('上传失败后原文件仍可重试，不重复建草稿或改版本，沿用发布选择', async () => {
+      const view = await openEditor()
+      api.upload.mockRejectedValueOnce(new Error('offline'))
+      await save(view)
+      expect(view.get('[role="dialog"] [role="alert"]').exists()).toBe(true)
+      expect(view.findAll('[role="dialog"] select').at(-1).element.value).toBe('published')
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(1)
+      expect(api.upload.mock.calls.map(args => args.slice(0, 3))).toEqual([[12, file, 1], [12, file, 1]])
+      expect(api.update.mock.calls).toEqual([[12, { version: 2, status: 'published' }]])
+      expect(view.find('[role="dialog"]').exists()).toBe(false)
+    })
+
+    it('上传成功但发布失败时仅用最新版本重试发布，不再上传同一文件', async () => {
+      const view = await openEditor()
+      api.update.mockRejectedValueOnce(new Error('offline'))
+      await save(view)
+      expect(view.get('[role="dialog"]').text()).toContain('new.pdf')
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(1)
+      expect(api.upload).toHaveBeenCalledTimes(1)
+      expect(api.update.mock.calls).toEqual(Array(2).fill([12, { version: 2, status: 'published' }]))
+      expect(view.find('[role="dialog"]').exists()).toBe(false)
+    })
+
+    it('重试前仍能编辑标题，下一步上传使用最新元数据版本', async () => {
+      const view = await openEditor()
+      api.upload.mockRejectedValueOnce({ code: 'ERR_CANCELED' })
+      await save(view)
+      await view.get('[role="dialog"] input[maxlength="200"]').setValue('另一份讲义')
+      api.update.mockResolvedValueOnce({ data: { ...draft, title: '另一份讲义', version: 2 } })
+      api.upload.mockResolvedValueOnce({ data: { ...uploaded, title: '另一份讲义', version: 3 } })
+      await save(view)
+      expect(api.update.mock.calls[0][1]).toMatchObject({ title: '另一份讲义', version: 1 })
+      expect(api.upload.mock.calls.at(-1).slice(0, 3)).toEqual([12, file, 2])
+      expect(api.update.mock.calls.at(-1)[1]).toEqual({ version: 3, status: 'published' })
+    })
+
+    it('中途放弃重试，重新获取已落库的草稿', async () => {
+      const view = await openEditor()
+      api.upload.mockRejectedValueOnce(new Error('offline'))
+      await save(view)
+      api.list.mockResolvedValueOnce({ data: { items: [draft], total: 1, can_edit: true } })
+      await view.get('.material-editor .modal-foot button[type="button"]').trigger('click')
+      await flushPromises()
+      expect(view.find('[role="dialog"]').exists()).toBe(false)
+      expect(view.text()).toContain('新讲义')
+      expect(api.update).not.toHaveBeenCalled()
+    })
+
+    it('请求仍在进行时不重复创建，离开本页后不继续发起上传或发布', async () => {
+      const view = await openEditor()
+      let finish
+      api.create.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      const editor = view.getComponent({ name: 'MaterialEditor' })
+      await view.get('[role="dialog"] form').trigger('submit')
+      editor.vm.$emit('save', { ...draft, status: 'published', file })
+      expect(api.create).toHaveBeenCalledTimes(1)
+      view.unmount()
+      finish({ data: draft })
+      await flushPromises()
+      expect(api.upload).not.toHaveBeenCalled()
+      expect(api.update).not.toHaveBeenCalled()
+    })
+
+    it('选择上传文件后切换到链接再切回，不暗中提交已不可见的文件', async () => {
+      const view = await openEditor()
+      const source = view.findAll('[role="dialog"] select')[2]
+      await source.setValue('external')
+      await source.setValue('file')
+      await save(view)
+      expect(api.create).not.toHaveBeenCalled()
+      expect(api.upload).not.toHaveBeenCalled()
+      expect(view.get('[role="dialog"] [role="alert"]').text()).toContain('文件')
+    })
+  })
+
+  it('移除末页最后一份资料后自动回到最后一个有效页', async () => {
+    state.role = 'teacher'
+    const first = { data: { total: 51, can_edit: true, items: [{ ...pdf, title: '第一页讲义' }] } }
+    const last = { data: { total: 51, can_edit: true, items: [pdf] } }
+    api.list.mockResolvedValueOnce(first).mockResolvedValueOnce(last)
+      .mockResolvedValueOnce({ data: { total: 50, can_edit: true, items: [] } })
+      .mockResolvedValueOnce({ data: { ...first.data, total: 50 } })
+    api.archive.mockResolvedValueOnce({})
+    const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+    await view.findAll('.pagination button').at(-1).trigger('click')
+    await flushPromises()
+    await view.findAll('.actions button').find(button => button.text() === '移除').trigger('click')
+    await view.get('.confirm-modal .btn-danger-solid').trigger('click')
+    await flushPromises()
+    expect(api.archive).toHaveBeenCalledWith(pdf.id, pdf.version)
+    expect(api.list.mock.calls.map(([, params]) => params.page)).toEqual([1, 2, 2, 1])
+    expect(view.get('.material-copy').text()).toContain('第一页讲义')
+    expect(view.find('.pagination').exists()).toBe(false)
+  })
 })

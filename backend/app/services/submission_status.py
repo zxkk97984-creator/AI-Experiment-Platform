@@ -19,7 +19,17 @@ TONES = {
 }
 
 
-def experiment_display(sub: ExperimentSubmission) -> tuple[str, str]:
+def experiment_display(
+    sub: ExperimentSubmission, *, review_requested: bool | None = None, run_status: str | None = None,
+) -> tuple[str, str]:
+    # Match the priority used by the unified submission list, including
+    # a review or regrade that starts after a previous grade was published.
+    if review_requested or run_status == "needs_review":
+        return REVIEW, "warning"
+    if run_status == "failed":
+        return FAILED, "warning"
+    if run_status in ("queued", "running", "recovering"):
+        return PENDING, TONES[PENDING]
     if sub.score is not None:
         return GRADED, TONES[GRADED]
     return PENDING, TONES[PENDING]
@@ -43,6 +53,11 @@ def assignment_display(sub: Submission, code_grade: CodeGrade | None = None) -> 
     if sub.score is not None:
         return GRADED, TONES[GRADED]
     return PENDING, TONES[PENDING]
+
+
+def exam_submitted_condition():
+    """教师提交列表只统计交卷后的状态，自动保存的 started 作答仍属监考范围。"""
+    return ExamSubmission.status.in_(("submitted", "grading", "graded", "review_required"))
 
 
 def exam_display(sub: ExamSubmission) -> tuple[str, str]:

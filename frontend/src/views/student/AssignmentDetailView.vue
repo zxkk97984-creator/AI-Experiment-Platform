@@ -7,6 +7,7 @@ import StudentAIGradingResult from '../../components/ai/StudentAIGradingResult.v
 import SafeHtml from '../../components/common/SafeHtml.vue'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { judgeAPI } from '../../api/judge.js'
+import { hasPublishedScore, isSubmissionComplete, resultStatus, showGradingBreakdown } from '../../utils/submissionResult.js'
 import { useAppStore } from '../../stores/app.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
@@ -89,20 +90,21 @@ const publicCasesPretty = computed(() => {
   return JSON.stringify(cases, null, 2)
 })
 
-const TERMINAL_ERROR_STATUSES = ['wrong_answer', 'runtime_error', 'time_limit_exceeded', 'system_error']
-
 const TEST_STATUS_ICON = { queued: '⏳', running: '🔄', accepted: '✓', wrong_answer: '✗', runtime_error: '✗', time_limit_exceeded: '⏱', system_error: '✗', no_public_cases: '—' }
 const TEST_STATUS_LABEL = { queued: '排队等待判题...', running: '正在判题中...', accepted: '全部测试通过', wrong_answer: '答案错误', runtime_error: '运行错误', time_limit_exceeded: '执行超时', system_error: '系统错误', no_public_cases: '无公开样例' }
 const TEST_STATUS_CLASS = { queued: 'muted', running: 'muted', accepted: 'success', wrong_answer: 'error', runtime_error: 'error', time_limit_exceeded: 'warning', system_error: 'error', no_public_cases: 'muted' }
 
-const SUBMIT_STATUS_LABEL = { queued: '⏳ 排队等待判题...', running: '🔄 正在判题中...', accepted: '✓ 全部通过', graded: '✓ AI 评分完成', review_required: '⚠ 待教师复核', wrong_answer: '✗ 答案错误', runtime_error: '✗ 运行错误', time_limit_exceeded: '⏱ 执行超时', system_error: '⚠ 系统错误' }
+const SUBMIT_STATUS_LABEL = { queued: '⏳ 排队等待判题...', running: '🔄 正在判题中...', accepted: '✓ 全部通过', graded: '✓ AI 评分完成', manual: '✓ 教师已人工评定', review_required: '⚠ 待教师复核', wrong_answer: '✗ 答案错误', runtime_error: '✗ 运行错误', time_limit_exceeded: '⏱ 执行超时', system_error: '⚠ 系统错误' }
 
 const submitResult = ref(null)
 const submitPolling = ref(false)
+const readingResult = ref(false)
+const resultError = ref('')
 const completedQuestions = ref(new Set())
 const latestSubmissionByQuestion = new Map()
 const currentGradingMode = computed(() => questions.value[activeQ.value]?.grading_mode || 'legacy')
-const submitSucceeded = computed(() => ['accepted', 'graded'].includes(submitResult.value?.status))
+const displayStatus = computed(() => resultStatus(submitResult.value))
+const submitSucceeded = computed(() => ['accepted', 'graded', 'manual'].includes(displayStatus.value))
 
 // ── Phase 5：学生端环境提示与 import 诊断 ────────────────────
 // 当前题目的有效环境摘要：题目覆盖优先（本题环境），否则作业默认（本作业环境）
@@ -260,6 +262,7 @@ async function selectQuestion(idx) {
   questionGeneration++
   sampleRequests.invalidate()
   stopSubmitPolling()
+  resultError.value = ''
   activeQ.value = idx
   testResult.value = null
   submitResult.value = null
@@ -281,21 +284,26 @@ async function restoreLatestSubmission(question) {
   const isCurrent = () => isCurrentQuestion(context) && resultRequests.isLatest(request)
   bottomTab.value = 'submit'
   try {
+    resultError.value = ''
+    readingResult.value = true
     const res = await judgeAPI.getResult(latest.id)
     if (!isCurrent()) return
     submitResult.value = res.data
-    if (['accepted', 'graded'].includes(res.data.status)) completedQuestions.value.add(question.id)
+    const complete = isSubmissionComplete(res.data, question.grading_mode || 'legacy')
+    if (complete && ['accepted', 'graded'].includes(res.data.status)) completedQuestions.value.add(question.id)
     const draft = drafts.get(question.id)
     if (draft && !draft.edited && typeof res.data.code === 'string') {
       draft.code = res.data.code
       draft.baseline = res.data.code
     }
-    if (!isSubmissionComplete(res.data, question.grading_mode || 'legacy')) {
+    if (!complete) {
       submitting.value = true
       pollSubmitResult(latest.id, question.id, question.grading_mode || 'legacy', isCurrent)
     }
-  } catch {
-    // 历史结果回载失败不阻塞做题；用户仍可从提交记录页查看。
+  } catch (error) {
+    if (isCurrent()) resultError.value = resultErrorText(error)
+  } finally {
+    if (isCurrent()) readingResult.value = false
   }
 }
 
@@ -352,6 +360,7 @@ async function handleSubmit() {
   const context = questionContext(q)
   const request = resultRequests.begin()
   const isCurrent = () => isCurrentQuestion(context) && resultRequests.isLatest(request)
+  resultError.value = ''
   const sequence = ++submissionSequence
   submitting.value = true
   submitResult.value = null
@@ -424,23 +433,23 @@ function onEditorDragEnd() {
   document.removeEventListener('mouseup', onEditorDragEnd)
 }
 
-function isSubmissionComplete(result, gradingMode) {
-  if (!result) return false
-  // 后端终态（人工定分/进入复核/completed）优先：停止轮询，避免"判题超时"（A06）
-  if (result.processing_terminal) return true
-  if (TERMINAL_ERROR_STATUSES.includes(result.status)) return true
-  if (gradingMode === 'active') {
-    // CodeGrade 与 Submission 分两次落库时可能短暂出现 graded 但尚无明细；
-    // 此时继续轮询，避免学生永远错过 AI 评分结果。
-    return result.status === 'graded' && Boolean(result.grading_breakdown)
-  }
-  return ['accepted', 'graded'].includes(result.status)
+function resultErrorText(error) {
+  if (error.response?.status === 403) return '无权查看该提交'
+  if (error.response?.status === 404) return '提交不存在或已不可访问'
+  return '暂时无法读取提交结果，请稍后重新查询，无需重复提交。'
 }
 
 function pollSubmitResult(submissionId, questionId, gradingMode, isCurrent) {
   if (!isCurrent()) return
   submitPolling.value = true
   let submitPollCount = 0
+  let failures = 0
+  function pause(message) {
+    stopSubmitPolling()
+    submitting.value = false
+    submitResult.value = null
+    resultError.value = message
+  }
   const poll = async () => {
     if (!isCurrent()) return
     submitPollTimer = null
@@ -448,6 +457,7 @@ function pollSubmitResult(submissionId, questionId, gradingMode, isCurrent) {
     try {
       const res = await judgeAPI.getResult(submissionId)
       if (!isCurrent()) return
+      failures = 0
       submitResult.value = res.data
       if (isSubmissionComplete(res.data, gradingMode)) {
         stopSubmitPolling()
@@ -458,22 +468,24 @@ function pollSubmitResult(submissionId, questionId, gradingMode, isCurrent) {
         }
         return
       }
-    } catch { /* ignore */ }
-    if (!isCurrent()) return
-    if (submitPollCount >= MAX_POLL_COUNT) {
-      stopSubmitPolling()
-      submitting.value = false
-      submitPolling.value = false
-      app.showToast('判题超时，请重试', 'error')
-      return
+    } catch (error) {
+      if (!isCurrent()) return
+      const status = error.response?.status
+      const permanent = status >= 400 && status < 500 && ![408, 429].includes(status)
+      failures++
+      if (permanent || failures >= 5) return pause(resultErrorText(error))
     }
-    submitPollTimer = setTimeout(poll, 1000)
+    if (submitPollCount >= MAX_POLL_COUNT) {
+      return pause('已收到提交，尚未获取最终结果，请重新查询，无需重复提交。')
+    }
+    submitPollTimer = setTimeout(poll, 1000 * 2 ** failures)
   }
   submitPollTimer = setTimeout(poll, 1000)
 }
 
 function stopSubmitPolling() {
   resultRequests.invalidate()
+  readingResult.value = false
   if (submitPollTimer) { clearTimeout(submitPollTimer); submitPollTimer = null }
   submitPolling.value = false
 }
@@ -719,7 +731,12 @@ function stopSubmitPolling() {
 
             <!-- Submit content -->
             <div v-else class="tab-content submit-tab" key="submit">
-              <div v-if="!submitResult && !submitPolling" class="submit-hint">
+              <div v-if="resultError" role="alert" class="submit-hint">
+                <span>{{ resultError }}</span>
+                <button type="button" class="btn-ghost" @click="restoreLatestSubmission(questions[activeQ])">重新查询结果</button>
+              </div>
+              <div v-else-if="readingResult" role="status">正在读取提交结果…</div>
+              <div v-else-if="!submitResult && !submitPolling && !submitting" class="submit-hint">
                 <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
                   <circle cx="8" cy="8" r="7"/><path d="M8 5v3M8 11.5v.01"/>
                 </svg>
@@ -727,7 +744,7 @@ function stopSubmitPolling() {
               </div>
               <!-- Submit result -->
               <div v-if="submitPolling || submitResult" class="submit-result-card" :class="{
-                'result-pass': submitSucceeded,
+                'result-pass': !submitPolling && submitSucceeded,
                 'result-fail': !submitPolling && submitResult && !submitSucceeded,
                 'result-pending': submitPolling
               }">
@@ -737,7 +754,7 @@ function stopSubmitPolling() {
                 </div>
                 <template v-else>
                   <div class="result-status">
-                    <span>{{ SUBMIT_STATUS_LABEL[submitResult?.status] || '✗ ' + submitResult?.status }}</span>
+                    <span>{{ SUBMIT_STATUS_LABEL[displayStatus] || '✗ ' + displayStatus }}</span>
                   </div>
                   <!-- Phase 5：结构化诊断优先显示安全中文文案（IMPORT_NOT_ALLOWED 等），
                        不把底层 Docker 信息或裸 traceback 作为主要提示 -->
@@ -746,18 +763,19 @@ function stopSubmitPolling() {
                     {{ submitDiagnostic.message }}
                   </div>
                   <div class="result-meta">
+                    <span v-if="hasPublishedScore(submitResult) && submitResult.score != null && !showGradingBreakdown(submitResult)">得分：{{ submitResult.score }}</span>
                     <span v-if="submitResult?.execution_time_ms != null">{{ submitResult.execution_time_ms }}ms</span>
                   </div>
                 </template>
               </div>
 
               <StudentAIGradingResult
-                v-if="submitResult?.grading_breakdown"
+                v-if="!submitPolling && showGradingBreakdown(submitResult)"
                 :breakdown="submitResult.grading_breakdown"
               />
 
               <div
-                v-if="!submitResult?.grading_breakdown && currentGradingMode === 'shadow' && submitResult?.status === 'accepted'"
+                v-if="!submitPolling && !submitResult?.grading_breakdown && currentGradingMode === 'shadow' && displayStatus === 'accepted'"
                 class="shadow-mode-note"
               >
                 <strong>影子评分：</strong>AI 评分结果仅供教师复核，不向学生展示，也不影响本次成绩。
@@ -1307,6 +1325,7 @@ function stopSubmitPolling() {
   color: var(--warning);
   line-height: 1.6;
 }
+.submit-hint button { flex-shrink: 0; }
 .submit-hint svg { flex-shrink: 0; margin-top: 1px; color: var(--warning); }
 
 /* ── Submit result card ───────────────────── */

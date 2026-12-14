@@ -1,17 +1,18 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import { examsAPI } from '../../api/exams.js'
-import { useAppStore } from '../../stores/app.js'
-import { formatDateTime } from '../../utils/format.js'
+import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 import { fetchAllPages } from '../../utils/pagination.js'
 
 const router = useRouter()
-const app = useAppStore()
 const exams = ref([])
-const loading = ref(true)
+const loading = ref(false)
+const failed = ref(false)
+let refreshTimer
+let disposed = false
 const waitingExam = ref(null)
 
 const statusMeta = {
@@ -31,14 +32,57 @@ const examKindLabel = (exam) => EXAM_KIND_LABELS[exam.exam_kind] || '测验'
 const timingLabel = (exam) => (exam.timing_mode === 'per_student' ? '进入后完整时长' : '统一时间交卷')
 const metaFor = (exam) => statusMeta[exam.student_status] || statusMeta.scheduled
 
-onMounted(async () => {
+// 只用服务端给出的时间差安排下一次查询，不由浏览器时钟判定开考或缺考。
+function scheduleRefresh() {
+  let delay = Infinity
+  for (const exam of exams.value) {
+    const boundary = exam.student_status === 'scheduled' ? exam.start_at
+      : exam.student_status === 'ready' ? exam.end_at : null
+    if (!boundary || !exam.server_now) continue
+    const remaining = parseApiDateTime(boundary) - parseApiDateTime(exam.server_now)
+    if (remaining > 0) delay = Math.min(delay, remaining)
+  }
+  if (Number.isFinite(delay)) {
+    // 长学期的考试可能超过浏览器单次定时器上限；至少间隔 250ms 避免临界点密集刷新。
+    refreshTimer = setTimeout(refreshIfVisible, Math.min(Math.max(delay, 250), 2_147_483_647))
+  }
+}
+
+async function loadExams() {
+  if (loading.value) return
+  clearTimeout(refreshTimer)
+  loading.value = true
   try {
-    exams.value = await fetchAllPages((params) => examsAPI.list(params))
+    const items = await fetchAllPages((params) => examsAPI.list(params))
+    if (disposed) return
+    exams.value = items
+    failed.value = false
+    if (waitingExam.value) {
+      waitingExam.value = items.find(item => item.id === waitingExam.value.id && item.student_status === 'scheduled') ?? null
+    }
+    scheduleRefresh()
   } catch {
-    app.showToast('考试列表加载失败，请稍后重试', 'error')
+    failed.value = true
+    waitingExam.value = null
   } finally {
     loading.value = false
   }
+}
+
+function refreshIfVisible() {
+  if (!document.hidden) loadExams()
+}
+
+onMounted(() => {
+  loadExams()
+  document.addEventListener('visibilitychange', refreshIfVisible)
+  window.addEventListener('online', refreshIfVisible)
+})
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(refreshTimer)
+  document.removeEventListener('visibilitychange', refreshIfVisible)
+  window.removeEventListener('online', refreshIfVisible)
 })
 
 function openExam(exam) {
@@ -60,10 +104,19 @@ function openExam(exam) {
           <h1>考试中心</h1>
           <p class="lead subtitle">按服务器时间开放考试，进行中的作答可随时继续</p>
         </div>
-        <div class="ph-actions"><span class="count-pill"><span></span>{{ totalText }}</span></div>
+        <div class="ph-actions">
+          <span v-if="!failed && !loading" class="count-pill"><span></span>{{ totalText }}</span>
+          <button type="button" class="btn btn-ghost" :disabled="loading" @click="loadExams">
+            {{ loading ? '刷新中…' : failed ? '重试' : '刷新列表' }}
+          </button>
+        </div>
       </section>
 
-      <div v-if="loading" class="exam-grid" aria-label="正在加载考试">
+      <div v-if="failed" class="error-panel" role="alert">
+        {{ exams.length ? '刷新失败，以下为上次加载的考试安排，请重试。' : '考试列表加载失败，请重试。' }}
+      </div>
+
+      <div v-if="loading && !exams.length" class="exam-grid" role="status" aria-label="正在加载考试">
         <div v-for="i in 4" :key="i" class="exam-card skeleton-card">
           <div class="skeleton line wide"></div>
           <div class="skeleton line"></div>
@@ -71,13 +124,13 @@ function openExam(exam) {
         </div>
       </div>
 
-      <section v-else-if="exams.length === 0" class="empty empty-card">
+      <section v-else-if="!failed && exams.length === 0" class="empty empty-card">
         <div class="empty-mark empty-icon">✓</div>
         <h3>当前没有考试安排</h3>
         <p>教师发布考试后会显示在这里。</p>
       </section>
 
-      <section v-else class="exam-grid" aria-label="考试列表">
+      <section v-else-if="exams.length" class="exam-grid" aria-label="考试列表">
         <article
           v-for="exam in exams"
           :key="exam.id"
@@ -94,7 +147,7 @@ function openExam(exam) {
           <dl>
             <div><dt>考试时长</dt><dd>{{ exam.duration_minutes }} 分钟</dd></div>
             <div><dt>开始时间</dt><dd>{{ formatDateTime(exam.start_at) }}</dd></div>
-            <div><dt>{{ exam.timing_mode === 'per_student' ? '最晚可开考' : '最晚进入' }}</dt><dd>{{ formatDateTime(exam.end_at) }}</dd></div>
+            <div v-if="exam.end_at"><dt>{{ exam.timing_mode === 'per_student' ? '最晚可开考' : '最晚交卷' }}</dt><dd>{{ formatDateTime(exam.end_at) }}</dd></div>
           </dl>
           <button
             type="button"

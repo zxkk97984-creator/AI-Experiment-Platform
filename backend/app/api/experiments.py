@@ -39,6 +39,7 @@ from app.schemas import (
     ExperimentRecordRead,
     ExperimentReviewUpdate,
     ExperimentSubmissionDetailRead,
+    ExperimentSubmissionEntryOption,
     ExperimentSubmissionFilterOption,
     ExperimentSubmissionFilterOptions,
     ExperimentSubmissionListRead,
@@ -1174,6 +1175,13 @@ def restart_kernel(
 # ── 实验提交（快照）─────────────────────────────────────────────
 
 
+def _submission_read(submission: ExperimentSubmission, record: ExperimentRecord | None) -> ExperimentSubmissionRead:
+    """学生转班后，历史提交的归属仍以原实验记录为准。"""
+    item = ExperimentSubmissionRead.model_validate(submission)
+    item.offering_id = record.offering_id if record else None
+    return item
+
+
 @router.post("/records/{record_id}/submit", response_model=ExperimentSubmissionRead, status_code=status.HTTP_201_CREATED)
 def submit_record(
     record_id: int,
@@ -1196,23 +1204,32 @@ def submit_record(
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
     _require_owner(record, current_user)
 
-    # 2. 快速幂等检查（无锁）：同一 client_request_id 已存在 → 直接返回既有回执
-    existing = db.scalar(
-        select(ExperimentSubmission).where(
-            ExperimentSubmission.record_id == record_id,
-            ExperimentSubmission.client_request_id == client_request_id,
-        )
+    # Keep the fast replay independent of today's delivery/deadline. A single
+    # query also returns the run state from the same view as the receipt.
+    receipt_query = (
+        select(ExperimentSubmission, LabSubmission.submission_id, LabRun.status)
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
+        .where(ExperimentSubmission.record_id == record_id,
+               ExperimentSubmission.client_request_id == client_request_id)
     )
-    if existing:
-        response = ExperimentSubmissionRead.model_validate(existing)
-        lab = db.get(LabSubmission, existing.id)
-        response.lab_enabled = lab is not None
-        run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
-        response.lab_status = run.status if run else None
-        return response
+    receipt = db.execute(receipt_query).one_or_none()
+    if receipt is None:
+        revision = record.record_revision
+        _require_record_accessible(record, current_user, db)
+        # The write guard locks and refreshes this record. A concurrent submit
+        # can advance its revision without becoming visible in MySQL's earlier
+        # consistent read. Do not take gap locks on a normal new request.
+        if record.record_revision != revision:
+            receipt = db.execute(receipt_query.with_for_update(read=True)
+                                 .execution_options(populate_existing=True)).one_or_none()
 
-    # 仅新提交执行当前授课可写与截止时间校验
-    _require_record_accessible(record, current_user, db)
+    if receipt is not None:
+        existing, lab_id, run_status = receipt
+        response = _submission_read(existing, record)
+        response.lab_enabled = lab_id is not None
+        response.lab_status = run_status
+        return response
 
     if db.get(LabRecord, record.id):
         from app.services.lab_submission_service import submit_lab
@@ -1221,7 +1238,7 @@ def submit_record(
             raise api_error(503, "LAB_DISABLED", "实验评测暂未启用")
         result = submit_lab(db, record, current_user, payload, settings)
         db.commit()
-        response = ExperimentSubmissionRead.model_validate(result)
+        response = _submission_read(result, record)
         response.lab_enabled = True
         response.lab_status = "queued"
         return response
@@ -1252,7 +1269,7 @@ def submit_record(
         )
     )
     if existing_locked:
-        return ExperimentSubmissionRead.model_validate(existing_locked)
+        return _submission_read(existing_locked, record)
 
     def validate_new_attempt():
         if record.status not in ("started", "submitted"):
@@ -1326,7 +1343,7 @@ def submit_record(
             )
         )
         if existing_retry:
-            return ExperimentSubmissionRead.model_validate(existing_retry)
+            return _submission_read(existing_retry, record)
         db.refresh(record)
         validate_new_attempt()
         db.add(submission)
@@ -1336,7 +1353,7 @@ def submit_record(
         db.commit()
 
     db.refresh(submission)
-    return ExperimentSubmissionRead.model_validate(submission)
+    return _submission_read(submission, record)
 
 
 def _submission_records_query(*columns):
@@ -1374,6 +1391,7 @@ def list_submissions(
     q: str | None = None,
     course_id: int | None = None,
     entry_id: int | None = None,
+    entry_type: Literal["lesson", "module"] | None = None,
     review_status: Literal["pending", "graded"] | None = None,
     sort: Literal["submitted_desc", "submitted_asc"] = "submitted_desc",
     pagination: PaginationParams = Depends(pagination),
@@ -1391,7 +1409,7 @@ def list_submissions(
     page = max(page, 1)
     page_size = min(max(page_size, 1), 100)
 
-    # 汇总与筛选项只受权限（及 record_id 上下文）影响，不跟随当前筛选变化。
+    # 汇总、筛选项和列表共享权限及班级、记录范围；只有列表应用其余筛选条件。
     scope_ids = _apply_submission_visibility(
         _submission_records_query(ExperimentRecord.id), current_user
     )
@@ -1414,19 +1432,9 @@ def list_submissions(
     ) or 0
     summary_graded = summary_total - summary_pending
 
-    option_query = _apply_submission_visibility(
-        _submission_records_query(
-            Course.id,
-            Course.title,
-            Lesson.id,
-            Lesson.title,
-            ExperimentModule.id,
-            ExperimentModule.name,
-        ),
-        current_user,
+    option_query = scope_ids.with_only_columns(
+        Course.id, Course.title, Lesson.id, Lesson.title, ExperimentModule.id, ExperimentModule.name,
     )
-    if record_id is not None:
-        option_query = option_query.where(ExperimentRecord.id == record_id)
     option_rows = db.execute(option_query.distinct()).all()
     course_options = {}
     entry_options = {}
@@ -1434,19 +1442,17 @@ def list_submissions(
         if course_row_id is not None:
             course_options[course_row_id] = course_title
         if lesson_id is not None:
-            entry_options[lesson_id] = lesson_title
+            entry_options[("lesson", lesson_id)] = lesson_title
         elif module_id is not None:
-            entry_options[module_id] = module_name
+            entry_options[("module", module_id)] = module_name
 
-    visible_ids = _apply_submission_visibility(
-        _submission_records_query(ExperimentRecord.id), current_user
-    )
-    if offering_id is not None:
-        visible_ids = visible_ids.where(ExperimentRecord.offering_id == offering_id)
-    if record_id is not None:
-        visible_ids = visible_ids.where(ExperimentRecord.id == record_id)
+    visible_ids = scope_ids
     if course_id is not None:
         visible_ids = visible_ids.where(Course.id == course_id)
+    if entry_type == "lesson":
+        visible_ids = visible_ids.where(ExperimentRecord.lesson_id.is_not(None))
+    elif entry_type == "module":
+        visible_ids = visible_ids.where(ExperimentRecord.module_id.is_not(None))
     if entry_id is not None:
         visible_ids = visible_ids.where(or_(
             ExperimentRecord.lesson_id == entry_id,
@@ -1462,8 +1468,13 @@ def list_submissions(
             ExperimentModule.name.ilike(pattern),
         ))
 
-    query = select(ExperimentSubmission).where(
-        ExperimentSubmission.record_id.in_(visible_ids)
+    # 两个关联都按主键至多命中一行，保留手动提交和暂无运行的记录。
+    # 只取状态，不逐条加载运行快照、产物及日志。
+    query = (
+        select(ExperimentSubmission, LabSubmission.submission_id, LabSubmission.review_requested, LabRun.status)
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
+        .where(ExperimentSubmission.record_id.in_(visible_ids))
     )
     count_query = select(func.count()).select_from(ExperimentSubmission).where(
         ExperimentSubmission.record_id.in_(visible_ids)
@@ -1485,14 +1496,14 @@ def list_submissions(
         if sort == "submitted_asc"
         else ExperimentSubmission.submitted_at.desc()
     )
-    submissions = db.scalars(
+    submissions = db.execute(
         query.order_by(order_by, ExperimentSubmission.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).all()
 
     # 批量填充学生姓名和入口名称
-    record_ids = [s.record_id for s in submissions]
+    record_ids = [s.record_id for s, *_ in submissions]
     records_map = {}
     if record_ids:
         records = db.scalars(
@@ -1532,13 +1543,11 @@ def list_submissions(
         module_map = {m.id: m for m in modules}
 
     items = []
-    for s in submissions:
-        item = ExperimentSubmissionRead.model_validate(s)
-        lab = db.get(LabSubmission, s.id)
-        item.lab_enabled = lab is not None
-        run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
-        item.lab_status = "needs_review" if lab and lab.review_requested else run.status if run else None
-        record = records_map.get(s.record_id)
+    for submission, lab_id, review_requested, run_status in submissions:
+        record = records_map.get(submission.record_id)
+        item = _submission_read(submission, record)
+        item.lab_enabled = lab_id is not None
+        item.lab_status = "needs_review" if review_requested else run_status
         if record:
             student = students_map.get(record.student_id)
             if student:
@@ -1574,8 +1583,8 @@ def list_submissions(
                 for option_id, name in sorted(course_options.items(), key=lambda item: item[1])
             ],
             entries=[
-                ExperimentSubmissionFilterOption(id=option_id, name=name)
-                for option_id, name in sorted(entry_options.items(), key=lambda item: item[1])
+                ExperimentSubmissionEntryOption(id=option_id, name=name, entry_type=kind)
+                for (kind, option_id), name in sorted(entry_options.items(), key=lambda item: (item[1], item[0]))
             ],
         ),
     )
@@ -1631,6 +1640,7 @@ def get_submission(
         }
 
     detail = ExperimentSubmissionDetailRead.model_validate(submission)
+    detail.offering_id = record.offering_id
     lab = db.get(LabSubmission, submission.id)
     detail.lab_enabled = lab is not None
     run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
@@ -1714,4 +1724,4 @@ def review_submission(
 
     db.commit()
     db.refresh(submission)
-    return ExperimentSubmissionRead.model_validate(submission)
+    return _submission_read(submission, record)

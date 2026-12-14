@@ -252,7 +252,7 @@ class TeachingClassStudentBatch(BaseModel):
 
 class CourseCreate(BaseModel):
     title: str
-    code: str | None = None
+    code: str | None = Field(default=None, max_length=50)
     description: str | None = None
     # 创建只允许草稿；发布必须走 PATCH 且经过完整性门禁（COURSE_INCOMPLETE）
     status: Literal["draft"] = "draft"
@@ -267,7 +267,7 @@ class CourseCreate(BaseModel):
 class CourseUpdate(BaseModel):
     """更新课程：全部字段可选，仅更新传入字段"""
     title: str | None = None
-    code: str | None = None
+    code: str | None = Field(default=None, max_length=50)
     description: str | None = None
     status: Literal["draft", "published", "archived"] | None = None
     cover: str | None = None
@@ -773,9 +773,10 @@ class StudentSubmissionRead(BaseModel):
 class ManualScoreRequest(BaseModel):
     """教师/管理员对作业提交的人工最终分（独立于 AI 与自动判题）。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    score: float = Field(ge=0)
+    # 作业题按百分制进入总评，超满分会阻断整班的成绩册预览。
+    score: float = Field(ge=0, le=100, allow_inf_nan=False)
     reason: str = Field(min_length=1, max_length=500)
     expected_result_revision: int = Field(ge=0)
 
@@ -874,10 +875,10 @@ class ExamRead(BaseModel):
     max_score: float = 0
     server_now: datetime | None = None
     student_status: str | None = None
+    attempt_expires_at: UTCDateTime | None = None
     is_completed: bool = False
     can_start: bool = False
-    # 当前学生对考试的已交状态：存在 submitted/grading/graded 任一状态的提交记录即视为已考
-    # （与 dashboard 待办语义一致）。仅学生考试列表接口计算该值；教师/管理员视图与详情接口保持默认 False。
+    # 学生列表和详情复用考试摘要的已交状态；教师/管理员视图默认 False。
     is_submitted: bool = False
     audience_mode: str = "all_enrolled"
     audience_class_ids: list[int] = Field(default_factory=list)
@@ -1290,6 +1291,8 @@ class ExperimentSubmissionRead(BaseModel):
     lab_enabled: bool = False
     lab_status: str | None = None
     record_id: int
+    # 以提交所属的实验记录为准；仅未确认归属的历史记录为空。
+    offering_id: int | None = None
     attempt_number: int
     client_request_id: str | None = None
     cells_snapshot: dict = Field(default_factory=dict)
@@ -1319,9 +1322,13 @@ class ExperimentSubmissionFilterOption(BaseModel):
     name: str
 
 
+class ExperimentSubmissionEntryOption(ExperimentSubmissionFilterOption):
+    entry_type: Literal["lesson", "module"]
+
+
 class ExperimentSubmissionFilterOptions(BaseModel):
     courses: list[ExperimentSubmissionFilterOption] = Field(default_factory=list)
-    entries: list[ExperimentSubmissionFilterOption] = Field(default_factory=list)
+    entries: list[ExperimentSubmissionEntryOption] = Field(default_factory=list)
 
 
 class ExperimentSubmissionListRead(BaseModel):

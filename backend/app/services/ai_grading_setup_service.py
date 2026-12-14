@@ -165,6 +165,27 @@ def create_or_get_job(
     return job, True
 
 
+def _expire_if_still_stale(db: Session, job: AiGradingSetupJob, now: datetime) -> bool:
+    # 查询和写入之间，worker 可能已续租或完成；只有同一阶段同一租约仍过期才能结案。
+    result = db.execute(
+        update(AiGradingSetupJob)
+        .where(
+            AiGradingSetupJob.id == job.id,
+            AiGradingSetupJob.stage == job.stage,
+            AiGradingSetupJob.lease_token == job.lease_token,
+            or_(AiGradingSetupJob.lease_until.is_(None), AiGradingSetupJob.lease_until < now),
+        )
+        .execution_options(synchronize_session=False)
+        .values(
+            stage="failed", failed_stage=job.stage, progress=JOB_STAGE_PROGRESS["failed"],
+            error_code="SETUP_JOB_INTERRUPTED",
+            error_message="生成任务中断（worker 租约过期），草稿已保留，请手动重试",
+            lease_token=None, lease_until=None, finished_at=now,
+        )
+    )
+    return result.rowcount == 1
+
+
 def expire_stale_job(db: Session, job: AiGradingSetupJob) -> AiGradingSetupJob:
     """租约过期的生成中任务标记为失败，保留已生成草稿，由教师点重试续跑。"""
     if job.stage not in GENERATING_STAGES:
@@ -175,13 +196,7 @@ def expire_stale_job(db: Session, job: AiGradingSetupJob) -> AiGradingSetupJob:
         lease = lease.replace(tzinfo=timezone.utc)
     if lease is not None and lease >= now:
         return job
-    job.stage = "failed"
-    job.failed_stage = job.failed_stage or ("generating_rubric" if job.draft_rubric_id is None
-                                            else "generating_test_groups")
-    job.error_code = "SETUP_JOB_INTERRUPTED"
-    job.error_message = "生成任务中断（worker 未在租约内完成），已保留草稿，请重试"
-    job.lease_token = None
-    job.lease_until = None
+    _expire_if_still_stale(db, job, now)
     db.commit()
     db.refresh(job)
     return job
@@ -209,24 +224,36 @@ def retry_setup_job(db: Session, redis_client: Redis, job: AiGradingSetupJob) ->
     """从失败阶段续跑：已生成的草稿一律保留（draft_rubric_id / draft_test_groups）。"""
     if job.stage == "enabled":
         raise SetupJobError("任务已启用，无需重试")
-    resume = job.failed_stage or (job.stage if job.stage in GENERATING_STAGES else None)
+    if job.stage == "queued":
+        return job
+    if job.stage != "failed":
+        raise SetupJobError("仅失败的任务可以重试，请刷新任务状态")
+    resume = job.failed_stage
     if resume not in GENERATING_STAGES:
         resume = "generating_rubric" if job.draft_rubric_id is None else "generating_test_groups"
     if resume == "generating_test_groups" and job.draft_rubric_id is None:
         resume = "generating_rubric"
-    job.stage = "queued"
-    job.resume_stage = resume
-    job.failed_stage = None
-    job.progress = JOB_STAGE_PROGRESS["queued"]
-    job.error_code = None
-    job.error_message = None
-    job.lease_token = None
-    job.lease_until = None
-    job.wake_published_at = None
-    job.finished_at = None
+    # 只重排教师看到的这一轮失败。重复请求不能撤销新 worker 的租约或覆盖就绪草稿。
+    result = db.execute(
+        update(AiGradingSetupJob)
+        .where(
+            AiGradingSetupJob.id == job.id,
+            AiGradingSetupJob.stage == "failed",
+            AiGradingSetupJob.attempts == job.attempts,
+        )
+        .execution_options(synchronize_session=False)
+        .values(
+            stage="queued", resume_stage=resume, failed_stage=None,
+            progress=JOB_STAGE_PROGRESS["queued"], error_code=None, error_message=None,
+            lease_token=None, lease_until=None, wake_published_at=None, finished_at=None,
+        )
+    )
     db.commit()
     db.refresh(job)
-    enqueue_setup_job(db, redis_client, job.id)
+    if result.rowcount == 1:
+        enqueue_setup_job(db, redis_client, job.id)
+    elif job.stage != "queued":
+        raise SetupJobError("任务状态已变化，请刷新后重试")
     return job
 
 
@@ -240,17 +267,7 @@ def recover_durable_setup_work(
         AiGradingSetupJob.stage.in_(GENERATING_STAGES),
         or_(AiGradingSetupJob.lease_until.is_(None), AiGradingSetupJob.lease_until < now),
     ).order_by(AiGradingSetupJob.id).limit(limit)).all())
-    for job in stale_jobs:
-        failed_stage = job.stage
-        db.execute(update(AiGradingSetupJob).where(
-            AiGradingSetupJob.id == job.id,
-            AiGradingSetupJob.stage == failed_stage,
-            AiGradingSetupJob.lease_token == job.lease_token,
-            or_(AiGradingSetupJob.lease_until.is_(None), AiGradingSetupJob.lease_until < now),
-        ).execution_options(synchronize_session=False).values(stage="failed", failed_stage=failed_stage,
-                 progress=JOB_STAGE_PROGRESS["failed"], error_code="SETUP_JOB_INTERRUPTED",
-                 error_message="生成任务中断（worker 租约过期），草稿已保留，请手动重试",
-                 lease_token=None, lease_until=None, finished_at=now))
+    expired_jobs = sum(_expire_if_still_stale(db, job, now) for job in stale_jobs)
     stale_trials = list(db.scalars(select(RubricTrialRun).where(
         RubricTrialRun.stage.in_(("deterministic_running", "ai_running")),
         or_(RubricTrialRun.lease_until.is_(None), RubricTrialRun.lease_until < now),
@@ -269,7 +286,7 @@ def recover_durable_setup_work(
 
     wake_before = now - timedelta(seconds=60)
     stats = {"setup_jobs": 0, "deterministic_trials": 0, "ai_trials": 0,
-             "expired_setup_jobs": len(stale_jobs), "expired_trials": len(stale_trials)}
+             "expired_setup_jobs": expired_jobs, "expired_trials": len(stale_trials)}
     if include_ai:
         job_ids = list(db.scalars(select(AiGradingSetupJob.id).where(
             AiGradingSetupJob.stage == "queued",
@@ -303,7 +320,7 @@ def recover_durable_setup_work(
 
 
 def claim_setup_job(db: Session, job_id: int) -> str | None:
-    """条件认领：仅 queued/生成中且租约空闲的任务可被认领，铸造新的租约令牌。"""
+    """只认领尚未开始生成的任务。生成中断须先结案，再由教师手动重试。"""
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(32)
     result = db.execute(
@@ -311,7 +328,7 @@ def claim_setup_job(db: Session, job_id: int) -> str | None:
         .execution_options(synchronize_session=False)
         .where(
             AiGradingSetupJob.id == job_id,
-            AiGradingSetupJob.stage.in_(("queued",) + GENERATING_STAGES),
+            AiGradingSetupJob.stage == "queued",
             or_(AiGradingSetupJob.lease_until.is_(None), AiGradingSetupJob.lease_until < now),
         )
         .values(
@@ -349,8 +366,11 @@ def _update_job(db: Session, job_id: int, token: str, **values) -> bool:
         .where(*conditions)
         .values(**values)
     )
-    matched = result.rowcount == 1
-    if matched and renew_lease:
+    if result.rowcount != 1:
+        # generate_rubric 已在本事务 flush 草稿；失去租约时不能将它留在教师的标准列表中。
+        db.rollback()
+        return False
+    if renew_lease:
         db.execute(
             update(AiGradingSetupJob)
             .execution_options(synchronize_session=False)
@@ -360,7 +380,7 @@ def _update_job(db: Session, job_id: int, token: str, **values) -> bool:
         )
     db.commit()
     db.expire_all()
-    return matched
+    return True
 
 
 def _fresh_job(db: Session, job_id: int) -> AiGradingSetupJob | None:
@@ -533,6 +553,28 @@ def _draft_default_values(db: Session, job: AiGradingSetupJob) -> dict:
     }
 
 
+def _check_draft_at_write(db: Session, job: AiGradingSetupJob) -> None:
+    """SQLite ignores FOR UPDATE; claim the reviewed state before writing dependent rows."""
+    if db.get_bind().dialect.name != "sqlite":
+        return
+    # Keep the revision unchanged here: only a save increments it. A matching
+    # write holds the SQLite writer lock until the existing transaction ends.
+    claimed = db.execute(
+        update(AiGradingSetupJob)
+        .where(
+            AiGradingSetupJob.id == job.id,
+            AiGradingSetupJob.stage == "draft_ready",
+            AiGradingSetupJob.draft_revision == job.draft_revision,
+        )
+        .values(draft_revision=AiGradingSetupJob.draft_revision)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.refresh(job)
+        raise DraftRevisionConflict(
+            f"草稿状态或内容已更新（当前修订号 {job.draft_revision}），请刷新后重试")
+
+
 def save_setup_draft(
     db: Session, *, job_id: int, expected_revision: int, rubric: dict,
     test_groups: list, entry_function: str, teacher_constraints: dict,
@@ -581,6 +623,7 @@ def save_setup_draft(
     if len(serialized.encode("utf-8")) > 200_000:
         raise SetupJobError("草稿配置超过 200KB")
 
+    _check_draft_at_write(db, job)
     rubric_service.update_draft_rubric(db, rubric_row.id, document, commit=False)
     job.draft_test_groups = groups
     job.draft_entry_function = entry_function
@@ -1287,6 +1330,10 @@ def enable_setup_job(
     if rubric_row is None:
         raise SetupJobError("草稿评分标准不存在，请先完成生成")
 
+    # An empty legacy enable request has no selected revision; preserve its
+    # existing behavior. Edits always carry an explicit expected revision.
+    if expected_revision is not None:
+        _check_draft_at_write(db, job)
     # 教师填写的参考解法与评分侧重属于本次保存内容，与启用在同一事务落库
     question.teacher_constraints = effective_teacher_constraints
     if job.requested_reference_solution is not None:

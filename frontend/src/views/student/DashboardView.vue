@@ -5,12 +5,14 @@ import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { academicsAPI } from '../../api/academics.js'
 import { announcementsAPI } from '../../api/announcements.js'
 import { coursesAPI } from '../../api/courses.js'
 import { dashboardAPI } from '../../api/dashboard.js'
 import { progressAPI } from '../../api/progress.js'
 import { accountAPI } from '../../api/accountManagement.js'
+import { parseApiDateTime } from '../../utils/format.js'
 import { courseOfferingLabel } from '../../utils/courseOffering.js'
 import { useAuthStore } from '../../stores/auth.js'
 
@@ -88,16 +90,11 @@ const focusSteps = computed(() => {
   if (focusLessons.value.length) {
     return focusLessons.value.map((lesson) => {
       const progressItem = focusProgress.value?.items?.find((item) => item.lesson_id === lesson.id)
-      const status = progressItem?.status || (
-        focusProgress.value?.next_lesson_id === lesson.id ? 'in_progress' : 'not_started'
-      )
-      const isCompleted = status === 'completed'
-      const isCurrent = status === 'in_progress' || (
-        !isCompleted && focusProgress.value?.next_lesson_id === lesson.id
-      )
+      const isCompleted = progressItem?.status === 'completed'
+      // 接口也把尚未访问的课时标为 in_progress；只有 next_lesson_id 表示当前一步。
+      const isCurrent = !isCompleted && focusProgress.value?.next_lesson_id === lesson.id
       return {
         ...lesson,
-        status,
         isCompleted,
         isCurrent,
         description: isCompleted
@@ -136,14 +133,15 @@ const filteredTasks = computed(() => {
   return items.filter((item) => item.kind === activeTaskFilter.value)
 })
 
-const scheduleItems = computed(() => (dashboard.value?.schedule_items || dashboard.value?.priority_items || [])
+const schedule = computed(() => (dashboard.value?.schedule_items || dashboard.value?.priority_items || [])
   .filter((item) => ['assignment', 'exam'].includes(item.kind) && validDate(item.time_at))
-  .sort((a, b) => Number(!!b.in_progress) - Number(!!a.in_progress) || new Date(a.time_at).getTime() - new Date(b.time_at).getTime())
-  .slice(0, 2))
+  .sort((a, b) => Number(!!b.in_progress) - Number(!!a.in_progress) || parseApiDateTime(a.time_at).getTime() - parseApiDateTime(b.time_at).getTime())
+)
+const scheduleItems = computed(() => schedule.value.slice(0, 2))
 
 const scheduleNote = computed(() => {
-  const count = scheduleItems.value.filter((item) => {
-    const date = new Date(item.time_at)
+  const count = schedule.value.filter((item) => {
+    const date = parseApiDateTime(item.time_at)
     return date.getFullYear() === now.getFullYear()
       && date.getMonth() === now.getMonth()
       && date.getDate() === now.getDate()
@@ -165,7 +163,7 @@ const visibleCourses = computed(() => {
 
 function validDate(value) {
   if (!value) return false
-  return !Number.isNaN(new Date(value).getTime())
+  return !Number.isNaN(parseApiDateTime(value).getTime())
 }
 
 function resolveCurrentTerm(terms) {
@@ -187,12 +185,12 @@ function resolveCurrentTerm(terms) {
 }
 
 function formatDateTime(value) {
-  return validDate(value) ? dateTimeFormatter.format(new Date(value)) : ''
+  return validDate(value) ? dateTimeFormatter.format(parseApiDateTime(value)) : ''
 }
 
 function formatScheduleDate(value) {
   if (!validDate(value)) return ''
-  return shortDateFormatter.format(new Date(value)).replace('/', ' / ')
+  return shortDateFormatter.format(parseApiDateTime(value)).replace('/', ' / ')
 }
 
 function taskMeta(item) {
@@ -250,23 +248,25 @@ function selectFocusLessons(lessons, nextLessonId) {
 async function loadFocusDetails() {
   focusLessons.value = []
   focusProgress.value = null
-  const match = focusItem.value?.route?.match(/^\/student\/courses\/(\d+)(?:\/|$)/)
+  const route = focusItem.value?.route
+  const match = route?.match(/^\/student\/courses\/(\d+)(?:[/?#]|$)/)
   if (!match) return
 
   const courseId = Number(match[1])
+  const offeringId = Number(new URL(route, window.location.origin).searchParams.get('offering_id'))
   const [chaptersResult, progressResult] = await Promise.allSettled([
-    coursesAPI.getChapters(courseId),
-    progressAPI.getCourse(courseId),
+    fetchAllPages(params => coursesAPI.getChapters(courseId, params)),
+    Number.isSafeInteger(offeringId) && offeringId > 0
+      ? progressAPI.getCourse(courseId, offeringId)
+      : progressAPI.getCourse(courseId),
   ])
 
   if (progressResult.status === 'fulfilled') {
     focusProgress.value = progressResult.value.data || null
   }
 
-  if (chaptersResult.status === 'fulfilled') {
-    const payload = chaptersResult.value.data
-    const chapters = Array.isArray(payload) ? payload : payload?.items || []
-    const lessons = chapters
+  if (chaptersResult.status === 'fulfilled' && focusProgress.value) {
+    const lessons = chaptersResult.value
       .flatMap((chapter) => chapter?.lessons || [])
       .filter((lesson) => lesson?.id != null && lesson?.title)
     focusLessons.value = selectFocusLessons(lessons, focusProgress.value?.next_lesson_id)

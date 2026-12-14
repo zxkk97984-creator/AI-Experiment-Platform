@@ -34,6 +34,7 @@ vi.mock('vue-router', () => ({
 
 vi.mock('../../../api/assignments', () => ({
   assignmentsAPI: {
+    importAudienceStudents: vi.fn(),
     get: vi.fn(),
     getQuestions: vi.fn(),
     createQuestion: vi.fn(),
@@ -119,9 +120,10 @@ afterEach(() => {
   for (const wrapper of wrappers.splice(0)) wrapper.unmount()
 })
 
-async function mountPage() {
+async function mountPage(attachTo) {
   const mod = await import('../QuestionEditView.vue')
   const wrapper = mount(mod.default, {
+    attachTo,
     global: {
       stubs: {
         AppLayout: { template: '<div><slot /></div>' },
@@ -162,6 +164,27 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     assignmentsAPI.get.mockResolvedValue({ data: assignmentDraft })
     assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [] } })
     environmentsAPI.listAvailable.mockResolvedValue({ data: envOptions })
+  })
+
+  it('作业排除名单导入后保留截止时间草稿和未保存题目，保存范围使用新名单', async () => {
+    const wrapper = await mountPage(document.body)
+    await flushPromises()
+    await wrapper.get('#assignment-due-at').setValue('2027-01-10T18:00')
+    await wrapper.get('input[placeholder="如: 两数之和"]').setValue('新题草稿')
+    assignmentsAPI.importAudienceStudents.mockResolvedValueOnce({ data: { created: 1, updated: 0, skipped: 0 } })
+    const data = { ...assignmentDraft, whitelist_student_ids: [], excluded_student_ids: [4] }
+    assignmentsAPI.get.mockResolvedValueOnce({ data })
+    const input = wrapper.get('#audience-csv-assignment-7-exclude')
+    Object.defineProperty(input.element, 'files', { value: [new File(['学号\n004'], '学生.csv')] })
+    await input.trigger('change')
+    await flushPromises()
+    expect(wrapper.get('#assignment-due-at').element.value).toBe('2027-01-10T18:00')
+    expect(wrapper.get('input[placeholder="如: 两数之和"]').element.value).toBe('新题草稿')
+    expect(assignmentsAPI.getQuestions).toHaveBeenCalledTimes(1)
+    expect(appStore.showToast).toHaveBeenCalledWith(expect.stringContaining('新增 1'), 'success')
+    assignmentsAPI.update.mockResolvedValueOnce({ data })
+    await clickBtn(wrapper, '保存发布范围')
+    expect(assignmentsAPI.update.mock.calls[0][1].excluded_student_ids).toEqual([4])
   })
 
   it('加载后展示作业默认环境并默认选中', async () => {
@@ -822,6 +845,95 @@ describe('题目编辑页 QuestionEditView（IDE 布局重构）', () => {
     expect(wrapper.find('.qe-ai-draft').exists()).toBe(true)
     expect(wrapper.findComponent({ name: 'AIQuestionConfig' }).exists()).toBe(false)
     expect(appStore.showToast).toHaveBeenCalledWith('AI 配置已保存，已进入下一题', 'success')
+  })
+
+  it('教师列表未回填私有测试时，修改标题只更新已知数据，非空替换必须确认', async () => {
+    assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [{ id: 55, title: '加法', function_name: 'add' }] } })
+    assignmentsAPI.updateQuestion.mockResolvedValue({})
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.get('.qe-list-actions button').trigger('click')
+    await wrapper.get('input[placeholder="如: 两数之和"]').setValue('加法（修订）')
+    await clickBtn(wrapper, '保存题目')
+    await flushPromises()
+    expect(assignmentsAPI.updateQuestion.mock.calls[0][2]).not.toHaveProperty('hidden_tests')
+    expect(wrapper.text()).toContain('保留原有私有测试')
+
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    try {
+      wrapper.getComponent({ name: 'QeTestCases' }).vm.$emit('update:hiddenTests', 'def test_ok(): pass')
+      await clickBtn(wrapper, '保存题目')
+      await flushPromises()
+      expect(assignmentsAPI.updateQuestion).toHaveBeenCalledTimes(1)
+      await clickBtn(wrapper, '保存题目')
+      await flushPromises()
+      expect(assignmentsAPI.updateQuestion).toHaveBeenLastCalledWith('7', 55, expect.objectContaining({ hidden_tests: 'def test_ok(): pass' }))
+      expect(confirm).toHaveBeenCalledTimes(2)
+    } finally { confirm.mockRestore() }
+  })
+
+  it('作业发布时题目已创建但 AI 配置失败：不发布，不清草稿，重试只更新同一题', async () => {
+    assignmentsAPI.createQuestion.mockResolvedValue({ data: { id: 99 } })
+    assignmentsAPI.updateQuestion.mockResolvedValue({})
+    aiGradingAPI.updateConfig.mockRejectedValueOnce(new Error('配置服务失败'))
+    const wrapper = await mountPage()
+    await flushPromises()
+    await startNewQuestion(wrapper, '加法')
+    await wrapper.get('#assignment-due-at').setValue('2027-01-10T18:00')
+    const constraints = '[data-testid="teacher-constraints-input"]'
+    await wrapper.get(constraints).setValue('保留参数名称')
+    await clickBtn(wrapper, '发布作业')
+    await clickBtn(wrapper, '确认发布')
+    await flushPromises()
+    expect(assignmentsAPI.publish).not.toHaveBeenCalled()
+    expect(wrapper.get(constraints).element.value).toBe('保留参数名称')
+    expect(wrapper.get('.qe-body [role="alert"]').text()).toContain('#99')
+    expect(wrapper.find('.confirm-panel').exists()).toBe(false)
+    await wrapper.get('input[placeholder="如: 两数之和"]').setValue('加法（二）')
+    await clickBtn(wrapper, '保存题目')
+    await flushPromises()
+    expect(assignmentsAPI.createQuestion).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('#assignment-due-at').element.value).toBe('2027-01-10T18:00')
+    expect(assignmentsAPI.updateQuestion).toHaveBeenCalledWith('7', 99, expect.objectContaining({ title: '加法（二）' }))
+    expect(aiGradingAPI.updateConfig).toHaveBeenCalledTimes(2)
+    expect(aiGradingAPI.updateConfig).toHaveBeenLastCalledWith('assignment', 99, expect.objectContaining({ teacher_constraints: { requirements_text: '保留参数名称' } }))
+    expect(wrapper.get('input[placeholder="如: 两数之和"]').element.value).toBe('')
+  })
+
+  it('新增题保存后可直接发布，不校验下一题空白占位或重复创建', async () => {
+    assignmentsAPI.createQuestion.mockResolvedValue({ data: { id: 99 } })
+    assignmentsAPI.publish.mockResolvedValue({})
+    const wrapper = await mountPage()
+    await flushPromises()
+    await startNewQuestion(wrapper, '新题')
+    assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [{ id: 99, title: '新题', function_name: 'add' }] } })
+    await clickBtn(wrapper, '保存题目')
+    await flushPromises()
+    await clickBtn(wrapper, '发布作业')
+    await clickBtn(wrapper, '确认发布')
+    await flushPromises()
+    expect(assignmentsAPI.publish).toHaveBeenCalledTimes(1)
+    expect(assignmentsAPI.createQuestion).toHaveBeenCalledTimes(1)
+    expect(assignmentsAPI.updateQuestion).not.toHaveBeenCalled()
+  })
+
+  it('题目保存等待响应时，不允许发布、切题或重复保存', async () => {
+    let finish
+    assignmentsAPI.createQuestion.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountPage()
+    await flushPromises()
+    await startNewQuestion(wrapper, '新题')
+    await clickBtn(wrapper, '保存题目')
+    expect(wrapper.get('.qe-topbar-publish').element.matches(':disabled')).toBe(true)
+    expect(wrapper.get('.qe-list-head button').element.disabled).toBe(true)
+    expect(wrapper.get('.qe-body').attributes('inert')).toBeDefined()
+    await wrapper.vm.submitQuestion()
+    await wrapper.vm.publishAssignment()
+    expect(assignmentsAPI.createQuestion).toHaveBeenCalledTimes(1)
+    expect(assignmentsAPI.publish).not.toHaveBeenCalled()
+    finish({ data: { id: 99 } })
+    await flushPromises()
+    expect(wrapper.get('.qe-topbar-publish').element.matches(':disabled')).toBe(false)
   })
 
   // ══ 右上角「🚀 发布作业」 ═════════════════════════════════════════

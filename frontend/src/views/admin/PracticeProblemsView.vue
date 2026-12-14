@@ -17,6 +17,7 @@ import {
 } from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
 import { assignmentsAPI } from '../../api/assignments.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useAppStore } from '../../stores/app.js'
 
 const router = useRouter()
@@ -32,14 +33,23 @@ const meta = ref({})
 const busyId = ref(null)
 const pendingAction = ref(null)
 
-const { loading, error, forbidden, quotaExhausted, load } = usePracticeLoad(async () => {
-  const res = await adminPracticeAPI.listProblems({
+const { loading, error, forbidden, quotaExhausted, load } = usePracticeLoad(async ({ isCurrent }) => {
+  const fetchPage = () => adminPracticeAPI.listProblems({
     search: filters.value.search || undefined,
     status: filters.value.status || undefined,
     difficulty: filters.value.difficulty || undefined,
     page: page.value,
     page_size: PAGE_SIZE,
   })
+  let res = await fetchPage()
+  if (!isCurrent()) return
+  // 发布、归档、删除都可能使筛选后的最后一页消失。
+  const lastPage = Math.max(1, Math.ceil((res.data?.total ?? 0) / PAGE_SIZE))
+  if (page.value > lastPage && !listOf(res.data).length) {
+    page.value = lastPage
+    res = await fetchPage()
+    if (!isCurrent()) return
+  }
   problems.value = listOf(res.data)
   total.value = Number(res.data?.total ?? problems.value.length)
   summary.value = res.data?.summary || {}
@@ -102,7 +112,7 @@ const pendingMessage = computed(() => {
 
 async function confirmPending() {
   const action = pendingAction.value
-  if (!action) return
+  if (!action || busyId.value) return
   busyId.value = action.problem.id
   try {
     if (action.kind === 'publish') await adminPracticeAPI.publishProblem(action.problem.id)
@@ -119,6 +129,9 @@ async function confirmPending() {
 }
 
 /* ── 从已有作业复制题目 ─────────────────────────────────────────────── */
+const copyRequest = createLatestRequestGuard()
+const assignmentPage = ref(0)
+const hasMoreAssignments = ref(false)
 const copyOpen = ref(false)
 const copyAssignments = ref([])
 const copyQuestions = ref([])
@@ -127,54 +140,73 @@ const copySaving = ref(false)
 const copyError = ref('')
 const copyForm = ref({ assignment_id: '', question_id: '', title: '' })
 
-async function openCopy() {
+function openCopy() {
   copyOpen.value = true
-  copyError.value = ''
   copyForm.value = { assignment_id: '', question_id: '', title: '' }
+  copyAssignments.value = []
   copyQuestions.value = []
+  assignmentPage.value = 0
+  hasMoreAssignments.value = false
+  loadAssignments()
+}
+
+function closeCopy() {
+  if (copySaving.value) return
+  copyRequest.invalidate()
+  copyOpen.value = false
+}
+
+async function loadAssignments() {
+  const request = copyRequest.begin()
+  const next = assignmentPage.value + 1
   copyLoading.value = true
+  copyError.value = ''
   try {
-    const res = await assignmentsAPI.list({ page: 1, page_size: 50 })
-    copyAssignments.value = listOf(res.data)
+    const res = await assignmentsAPI.list({ page: next, page_size: 50 })
+    if (!copyRequest.isLatest(request)) return
+    const rows = listOf(res.data)
+    copyAssignments.value.push(...rows)
+    assignmentPage.value = next
+    hasMoreAssignments.value = rows.length > 0 && copyAssignments.value.length < res.data.total
   } catch (e) {
-    copyError.value = practiceErrorMessage(e, '作业列表加载失败')
+    if (copyRequest.isLatest(request)) copyError.value = practiceErrorMessage(e, '作业列表加载失败')
   } finally {
-    copyLoading.value = false
+    if (copyRequest.isLatest(request)) copyLoading.value = false
   }
 }
 
 async function onCopyAssignmentChange(value) {
+  const request = copyRequest.begin()
   copyForm.value.assignment_id = Number(value) || ''
   copyForm.value.question_id = ''
   copyQuestions.value = []
-  if (!copyForm.value.assignment_id) return
-  copyLoading.value = true
   copyError.value = ''
+  copyLoading.value = Boolean(copyForm.value.assignment_id)
+  if (!copyLoading.value) return
   try {
     const res = await assignmentsAPI.getQuestions(copyForm.value.assignment_id)
-    copyQuestions.value = Array.isArray(res.data) ? res.data : listOf(res.data)
+    if (copyRequest.isLatest(request)) copyQuestions.value = listOf(res.data)
   } catch (e) {
-    copyError.value = practiceErrorMessage(e, '作业题目加载失败')
+    if (copyRequest.isLatest(request)) copyError.value = practiceErrorMessage(e, '作业题目加载失败')
   } finally {
-    copyLoading.value = false
+    if (copyRequest.isLatest(request)) copyLoading.value = false
   }
 }
 
 function onCopyQuestionChange(value) {
+  // 题目名称只保存用户的显式改名；留空由后端采用最终选中的原题名。
   copyForm.value.question_id = Number(value) || ''
-  const question = copyQuestions.value.find((item) => item.id === copyForm.value.question_id)
-  if (question && !copyForm.value.title) copyForm.value.title = question.title
 }
 
 async function submitCopy() {
-  if (!copyForm.value.assignment_id || !copyForm.value.question_id) return
+  if (copySaving.value || copyLoading.value || !copyForm.value.assignment_id || !copyForm.value.question_id) return
   copySaving.value = true
   copyError.value = ''
   try {
     const res = await adminPracticeAPI.copyFromAssignment({
       assignment_id: copyForm.value.assignment_id,
       question_id: copyForm.value.question_id,
-      title: copyForm.value.title || undefined,
+      title: copyForm.value.title.trim() || undefined,
     })
     app.showToast('已复制为草稿题，请确认内容后发布', 'success')
     copyOpen.value = false
@@ -233,7 +265,7 @@ onMounted(load)
         </div>
       </div>
 
-      <form v-if="!forbidden" class="filter-bar" role="search" @submit.prevent="load">
+      <form v-if="!forbidden" class="filter-bar" role="search" @submit.prevent="changePage(1)">
         <div class="searchbox grow" :class="{ 'has-value': filters.search }">
           <AppIcon name="search" :size="15" />
           <input
@@ -241,7 +273,7 @@ onMounted(load)
             class="input"
             type="search"
             placeholder="搜索题目标题"
-            aria-label="搜索练习题"
+            aria-label="搜索练习题" maxlength="100"
           />
         </div>
         <button type="submit" class="btn btn-secondary">搜索</button>
@@ -341,27 +373,34 @@ onMounted(load)
         :danger="pendingAction.kind === 'delete'"
         :busy="busyId === pendingAction.problem.id"
         @confirm="confirmPending"
-        @cancel="pendingAction = null"
+        @cancel="!busyId && (pendingAction = null)"
       />
 
-      <div v-if="copyOpen" class="modal-backdrop" @click.self="copyOpen = false">
+      <div v-if="copyOpen" class="modal-backdrop" @click.self="closeCopy">
         <section class="modal" role="dialog" aria-modal="true" aria-label="从已有作业复制题目">
           <header class="modal-head"><h2>从已有作业复制题目</h2></header>
           <div class="modal-body">
             <p class="copy-hint">复制会新建一条草稿题，原作业不受影响；发布前请确认判题用例与评分标准。</p>
             <label class="field">
               <span class="field-label">选择作业</span>
-              <DsSelect :model-value="copyForm.assignment_id" aria-label="选择作业" @update:model-value="onCopyAssignmentChange">
+              <DsSelect :model-value="copyForm.assignment_id" aria-label="选择作业" :disabled="copySaving" @update:model-value="onCopyAssignmentChange">
                 <option value="">请选择作业</option>
                 <option v-for="item in copyAssignments" :key="item.id" :value="item.id">{{ item.title }}</option>
               </DsSelect>
             </label>
+            <button
+              v-if="hasMoreAssignments || (!assignmentPage && copyError)"
+              type="button"
+              class="btn btn-ghost btn-sm"
+              :disabled="copyLoading || copySaving"
+              @click="loadAssignments"
+            >{{ assignmentPage ? '加载更多作业' : '重新加载作业' }}</button>
             <label class="field">
               <span class="field-label">选择题目</span>
               <DsSelect
                 :model-value="copyForm.question_id"
                 aria-label="选择题目"
-                :disabled="!copyForm.assignment_id"
+                :disabled="copyLoading || copySaving || !copyForm.assignment_id"
                 @update:model-value="onCopyQuestionChange"
               >
                 <option value="">请选择题目</option>
@@ -370,17 +409,17 @@ onMounted(load)
             </label>
             <label class="field">
               <span class="field-label">题目名称（可修改）</span>
-              <input v-model="copyForm.title" class="input" type="text" placeholder="留空则使用原题目标题" />
+              <input v-model="copyForm.title" :disabled="copySaving" maxlength="200" class="input" type="text" placeholder="留空则使用原题目标题" />
             </label>
             <p v-if="copyLoading" class="copy-hint">正在加载…</p>
             <p v-if="copyError" class="copy-error" role="alert">{{ copyError }}</p>
           </div>
           <footer class="modal-foot">
-            <button type="button" class="btn btn-ghost" @click="copyOpen = false">取消</button>
+            <button type="button" class="btn btn-ghost" :disabled="copySaving" @click="closeCopy">取消</button>
             <button
               type="button"
               class="btn btn-primary"
-              :disabled="copySaving || !copyForm.assignment_id || !copyForm.question_id"
+              :disabled="copyLoading || copySaving || !copyForm.assignment_id || !copyForm.question_id"
               @click="submitCopy"
             >
               {{ copySaving ? '复制中…' : '复制为草稿' }}

@@ -1,5 +1,5 @@
 // AppHeader：右侧用户菜单触发器；姓名 + 圆形头像 + chevron；键盘可访问下拉菜单
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import AppHeader from '../AppHeader.vue'
@@ -182,6 +182,90 @@ describe('AppHeader 用户菜单', () => {
     expect(searchState.global).toHaveBeenCalledTimes(2)
     expect(firstSignal.aborted).toBe(true)
     vi.useRealTimers()
+  })
+
+  describe('全局搜索', () => {
+    const rows = { data: { submissions: [
+      { id: 1, title: '实验记录', route: '/student/history/experiment/1' },
+      { id: 1, title: '作业记录', route: '/student/submissions/1' },
+    ] } }
+    let wrapper, input
+    beforeEach(() => {
+      vi.useFakeTimers()
+      searchState.global.mockResolvedValue(rows)
+      wrapper = mountAs().wrapper
+      input = wrapper.get('.header-search input')
+      input.element.focus()
+    })
+    afterEach(() => { wrapper.unmount(); vi.useRealTimers() })
+
+    it('防抖内按回车立即查询一次；离开后不重开下拉', async () => {
+      await input.setValue('查询记录')
+      await input.trigger('keydown.enter')
+      expect(searchState.global).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(350)
+      expect(searchState.global).toHaveBeenCalledOnce()
+      await input.setValue('第二次')
+      input.element.blur()
+      await vi.advanceTimersByTimeAsync(350)
+      expect(searchState.global).toHaveBeenCalledOnce()
+      expect(wrapper.find('[role=listbox]').exists()).toBe(false)
+    })
+
+    it('输入新词时立即取消旧请求，不在防抖窗口展示旧结果', async () => {
+      let finishOld
+      searchState.global.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+      await input.setValue('上一次')
+      await vi.advanceTimersByTimeAsync(300)
+      const { signal } = searchState.global.mock.calls[0][1]
+      await input.setValue('这一次')
+      finishOld(rows)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(signal.aborted).toBe(true)
+      expect(wrapper.find('.search-result').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(wrapper.findAll('.search-result')).toHaveLength(2)
+      await input.setValue('新查询')
+      expect(wrapper.find('.search-result').exists()).toBe(false)
+      await input.trigger('keydown.esc')
+      await vi.advanceTimersByTimeAsync(350)
+      expect(searchState.global).toHaveBeenCalledTimes(2)
+      expect(wrapper.find('[role=listbox]').exists()).toBe(false)
+    })
+
+    it.each(rows.data.submissions)('同号的 $title 可通过聚焦及原生点击独立打开', async row => {
+      await input.setValue('记录')
+      await vi.advanceTimersByTimeAsync(300)
+      const option = wrapper.findAll('.search-result').find(item => item.text().includes(row.title))
+      option.element.focus()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(document.activeElement).toBe(option.element)
+      await option.trigger('click')
+      expect(routerState.push).toHaveBeenCalledOnce()
+      expect(routerState.push).toHaveBeenCalledWith(row.route)
+      expect(wrapper.find('[role=listbox]').exists()).toBe(false)
+    })
+
+    it('同名学员可同时核对学号和课程班级', async () => {
+      searchState.global.mockResolvedValueOnce({ data: { students: [
+        { id: 2, title: '同学', subtitle: 'NO-22', meta: '机器学习 · 实验二班', route: '/teacher/classes?offering_id=9&student_id=2' },
+      ] } })
+      await input.setValue('同学')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(wrapper.get('.search-result small').text()).toBe('NO-22 · 机器学习 · 实验二班')
+    })
+
+    it('输入法确认字符时不提前查询，失败后可回车重试', async () => {
+      searchState.global.mockRejectedValueOnce(new Error('offline'))
+      await input.setValue('选词')
+      input.element.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }))
+      expect(searchState.global).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(wrapper.get('.search-note').text()).toContain('搜索失败')
+      await input.trigger('keydown.enter')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(wrapper.findAll('.search-result')).toHaveLength(2)
+    })
   })
 
   it('退出是唯一状态改变动作并路由到 /login', async () => {

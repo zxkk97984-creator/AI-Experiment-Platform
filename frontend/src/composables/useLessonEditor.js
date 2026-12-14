@@ -4,6 +4,27 @@ import { coursesAPI } from '../api/courses.js'
 import { useAppStore } from '../stores/app.js'
 
 /**
+ * 在当前课程的章节中定位课时。独立 /lessons/:id 不返回课程 ID，
+ * 不能据此判断路由里的课时是否属于当前课程。找到后无需再取后续页。
+ */
+export async function findCourseLesson(courseId, lessonId) {
+  let pageSize = 100
+  for (let page = 1; ; page++) {
+    const { data } = await coursesAPI.getChapters(courseId, { page, page_size: pageSize })
+    const chapters = Array.isArray(data) ? data : (data.items || [])
+    for (const chapter of chapters) {
+      const found = chapter.lessons?.find(item => String(item.id) === String(lessonId))
+      if (found) return found
+    }
+
+    const total = Number(data.total)
+    if (!chapters.length || !Number.isFinite(total)) return null
+    pageSize = Math.max(1, Number(data.page_size) || chapters.length)
+    if (page * pageSize >= total) return null
+  }
+}
+
+/**
  * 课时编辑页共享逻辑：加载课时、保存、dirty 离开守卫（自定义确认弹窗）、
  * beforeunload 浏览器刷新守卫。
  *
@@ -14,7 +35,7 @@ import { useAppStore } from '../stores/app.js'
  *     useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPayload })
  *
  * 组件负责：表单双向绑定 lesson 字段、isDirty 快照对比、
- * 保存成功后重置快照（await save() 返回后）、渲染 ConfirmDialog。
+ * 保存成功后用发出请求时的表单重置快照、渲染 ConfirmDialog。
  *
  * @param {object} opts
  * @param {string|number} opts.courseId 课程 id
@@ -36,7 +57,7 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
 
   // 保存状态文字：保存中… / 未保存 / 已保存（加载完成前固定"已保存"占位，不闪动）
   const saveState = computed(() => {
-    if (saving.value) return '保存中…'
+    if (saving.value || publishing.value) return '保存中…'
     if (lesson.value && isDirty()) return '未保存'
     return '已保存'
   })
@@ -74,16 +95,13 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
     resolve(false)
   }
 
-  async function load() {
+  async function load(initialLesson) {
     loading.value = true
     loadError.value = ''
     try {
-      const response = await coursesAPI.getChapters(courseId)
-      const raw = response.data
-      const list = Array.isArray(raw) ? raw : (raw.items || [])
-      const found = list
-        .flatMap((chapter) => chapter.lessons || [])
-        .find((item) => String(item.id) === String(lessonId))
+      const found = initialLesson && String(initialLesson.id) === String(lessonId)
+        ? initialLesson
+        : await findCourseLesson(courseId, lessonId)
       if (!found) {
         loadError.value = '课时不存在或已被删除'
         lesson.value = null
@@ -100,7 +118,7 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
 
   /** @returns {Promise<boolean>} 保存是否成功（组件据此决定是否重置 dirty 快照） */
   async function save() {
-    if (!lesson.value || saving.value) return false
+    if (!lesson.value || saving.value || publishing.value) return false
     saving.value = true
     try {
       await coursesAPI.updateLesson(lessonId, buildPayload(lesson.value))

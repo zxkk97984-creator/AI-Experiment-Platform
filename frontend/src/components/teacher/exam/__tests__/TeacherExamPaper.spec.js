@@ -49,8 +49,26 @@ describe('TeacherExamPaper', () => {
 
     await input.setValue('18.5')
     await input.trigger('change')
-    expect(wrapper.emitted('save-score')[0]).toEqual([{ answerId: 11, questionId: 1, score: 18.5 }])
+    expect(wrapper.emitted('save-score')[0]).toEqual([{ answerId: 11, questionId: 1, questionNumber: 1, score: 18.5 }])
   })
+
+  it.each([{ grading_status: 'running' }, { ai_grading: { status: 'queued' } }])(
+    '正在评分的题目不可覆盖，其他可编辑题目不受影响', grading => {
+      const wrapper = mount(TeacherExamPaper, {
+        props: {
+          questions: [question(), question({ id: 2, order_index: 2 })],
+          answers: [
+            { id: 11, question_id: 1, ...grading },
+            { id: 12, question_id: 2, grading_status: 'completed' },
+          ],
+          editable: true,
+        },
+      })
+      const fields = wrapper.findAll('.score-edit input')
+      expect(fields[0].element.disabled).toBe(true)
+      expect(fields[1].element.disabled).toBe(false)
+    },
+  )
 
   it('不可编辑状态时得分输入禁用', () => {
     const wrapper = mount(TeacherExamPaper, {
@@ -92,7 +110,7 @@ describe('TeacherExamPaper', () => {
     expect(input.attributes('disabled')).toBeUndefined()
     await input.setValue('15')
     await input.trigger('change')
-    expect(wrapper.emitted('save-score')[0]).toEqual([{ answerId: null, questionId: 1, score: 15 }])
+    expect(wrapper.emitted('save-score')[0]).toEqual([{ answerId: null, questionId: 1, questionNumber: 1, score: 15 }])
   })
 
   it('编程题展示学生代码与参考答案', () => {

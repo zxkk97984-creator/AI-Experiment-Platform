@@ -30,6 +30,17 @@ beforeEach(() => {
 })
 
 describe('TeacherReviewPanel', () => {
+  it.each([REVIEW_DETAIL, DONE_DETAIL])('人工作业分生效时保留历史，不再通过 AI 面板改分', async detail => {
+    const wrapper = mountPanel({ ...detail, assignment_manual_score_100: 0, submission_id: 42 })
+    expect(wrapper.get('.summary-item strong').text()).toBe('0')
+    expect(wrapper.text()).not.toContain('尚未经过教师调整')
+    expect(wrapper.find('.review-edit-btn').exists()).toBe(false)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.findAll('.history-item')).toHaveLength(detail.overrides.length)
+    await wrapper.get('.manual-score-link').trigger('click')
+    expect(wrapper.emitted('open-manual')).toHaveLength(1)
+  })
+
   it('review_required 默认进入编辑模式，纵向表单不换行', () => {
     const wrapper = mountPanel()
     expect(wrapper.find('input#ov-a').exists()).toBe(true)
@@ -71,6 +82,48 @@ describe('TeacherReviewPanel', () => {
     await wrapper.find('input#ov-final').setValue(88)
     await flushPromises()
     expect(wrapper.find('.preview__value').text()).toBe('88')
+  })
+
+  it('自动合分遵守封顶，教师直接给分的预览、确认及提交则一致采用输入值', async () => {
+    const wrapper = mountPanel({ ...REVIEW_DETAIL, score_cap: 60, final_score_100: 60 })
+    expect(wrapper.get('.preview__value').text()).toBe('60')
+    await wrapper.get('.final-switch input').setValue(true)
+    await wrapper.get('#ov-final').setValue('95')
+    await wrapper.get('#ov-reason').setValue('单独复核总分')
+    expect(wrapper.get('.preview__value').text()).toBe('95')
+    await wrapper.get('.review-submit').trigger('click')
+    expect(wrapper.findAll('.confirm-row dd')[1].text()).toBe('95')
+    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+    expect(wrapper.emitted('submit')).toEqual([[{ final_score_100: 95, reason: '单独复核总分' }]])
+  })
+
+  it('清空可选分项恢复原分，不把空串当成调分提交', async () => {
+    const wrapper = mountPanel()
+    await wrapper.get('#ov-reason').setValue('只调整代码质量')
+    await wrapper.get('#ov-a').setValue('8')
+    await wrapper.get('#ov-a').setValue('')
+    expect(wrapper.get('.preview__value').text()).toBe('79')
+    expect(wrapper.get('.review-submit').element.disabled).toBe(true)
+    await wrapper.get('#ov-q').setValue('0')
+    expect(wrapper.get('.preview__value').text()).toBe('74')
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+    expect(wrapper.emitted('submit')).toEqual([[{ quality_score: 0, reason: '只调整代码质量' }]])
+  })
+
+  it('选择直接调整后必须明确输入合法总分，即便分项已经修改', async () => {
+    const wrapper = mountPanel()
+    await wrapper.get('#ov-a').setValue('11')
+    await wrapper.get('#ov-reason').setValue('调整总分并复核算法')
+    await wrapper.get('.final-switch input').setValue(true)
+    for (const input of ['101', '-1', '']) {
+      await wrapper.get('#ov-final').setValue(input)
+      expect(wrapper.get('.review-submit').element.disabled).toBe(true)
+      expect(wrapper.get('.preview__value').text()).toBe('—')
+    }
+    await wrapper.get('#ov-final').setValue('0')
+    expect(wrapper.get('.preview__value').text()).toBe('0')
+    expect(wrapper.get('.review-submit').element.disabled).toBe(false)
   })
 
   it('理由必填（≥3 字）时按钮禁用并说明原因', async () => {

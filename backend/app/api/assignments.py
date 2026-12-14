@@ -10,7 +10,6 @@ from app.dependencies import get_current_user, get_db, require_roles, Pagination
 from app.errors import api_error
 from app.models import (
     Assignment,
-    CodeGrade,
     Course,
     JudgeQuestion,
     JudgeGradingVersion,
@@ -95,15 +94,17 @@ def ensure_assignment_manager(assignment: Assignment, user: User, db: Session):
 
 
 def _assignment_has_submissions(db: Session, assignment_id: int) -> bool:
-    return (
-        db.scalar(
-            select(Submission.id)
-            .join(JudgeQuestion, Submission.question_id == JudgeQuestion.id)
-            .where(JudgeQuestion.assignment_id == assignment_id)
-            .limit(1)
-        )
-        is not None
-    )
+    """仅用于鉴权后的写入守卫。历史提交未归班也应保护评分事实；
+    只检查本作业是否有关联，不加载提交内容。使用当前读避免沿用鉴权时的旧快照。
+    """
+    submissions = Submission.__table__
+    questions = JudgeQuestion.__table__
+    return db.scalar(
+        select(1)
+        .select_from(questions.join(submissions, submissions.c.question_id == questions.c.id))
+        .where(questions.c.assignment_id == assignment_id)
+        .limit(1).with_for_update(read=True)
+    ) is not None
 
 
 def ensure_scoring_editable(db: Session, assignment: Assignment) -> None:
@@ -301,6 +302,7 @@ def update_assignment(
     for key, value in updates.items():
         setattr(assignment, key, value)
     if audience_updates:
+        course = assignment.course or db.get(Course, assignment.course_id)
         previous_mode = assignment.audience_mode
         has_submissions = db.scalar(
             select(Submission.id)
@@ -314,7 +316,7 @@ def update_assignment(
             from app.services.audience_service import effective_student_ids
             current_ids = effective_student_ids(
                 db, task_type="assignment", task_id=assignment.id,
-                course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
+                course=course,
             )
         current = {
             "audience_mode": previous_mode,
@@ -325,7 +327,7 @@ def update_assignment(
         current.update(audience_updates)
         save_audience(
             db, task_type="assignment", task_id=assignment.id,
-            course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
+            course=course,
             actor_id=current_user.id, **current,
         )
         if assignment.status == "published" and has_submissions:
@@ -337,10 +339,13 @@ def update_assignment(
             from app.services.audience_service import effective_student_ids as _effective_ids
             new_ids = _effective_ids(
                 db, task_type="assignment", task_id=assignment.id,
-                course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
+                course=course,
             )
             if (current_ids - new_ids) & started_ids:
                 raise api_error(409, "ASSIGNMENT_AUDIENCE_STUDENT_SUBMITTED", "不能移除已经提交作业的学生")
+        if assignment.status == "published":
+            # 已交学生的冲突仍优先返回 409；随后按首次发布规则校验本次完整范围。
+            require_effective_audience(db, task_type="assignment", task_id=assignment.id, course=course)
     db.commit()
     db.refresh(assignment)
     return assignment
@@ -403,7 +408,8 @@ def publish_assignment(
         course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
     )
 
-    if assignment.status != "published" and assignment.published_at is None:
+    # published_at 只记录首次发布。撤回后可增删题目，重新发布也须验证当前题集。
+    if assignment.status != "published":
         from app.services.grading_version_service import require_task_grading_versions_for_publish
 
         require_task_grading_versions_for_publish(db, question_kind="assignment", questions=all_questions)
@@ -443,34 +449,26 @@ def delete_assignment(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """删除草稿作业：事务内级联清理题目/提交/Rubric/AI 评分记录（外键 RESTRICT，顺序重要）"""
+    """仅删除无提交、无派生副本的草稿，绝不级联删除提交或成绩。"""
     assignment = require_assignment(assignment_id, db)
     ensure_assignment_manager(assignment, current_user, db)
     if assignment.status != "draft":
         raise api_error(409, "ASSIGNMENT_NOT_DRAFT", "仅草稿作业可删除")
-    # 有提交检查（草稿理论无提交，防边界）：任一题目存在提交即拒绝
-    has_submission = db.scalar(
-        select(Submission.id)
-        .join(JudgeQuestion, Submission.question_id == JudgeQuestion.id)
-        .where(JudgeQuestion.assignment_id == assignment_id)
-        .limit(1)
-    )
-    if has_submission:
+    if _assignment_has_submissions(db, assignment_id):
         raise api_error(409, "ASSIGNMENT_HAS_SUBMISSIONS", "该作业已有学生提交记录，不可删除")
+    # 教学班副本可能属于其他教师，和历史提交一样只检查是否存在。
+    if db.scalar(
+        select(1).where(Assignment.__table__.c.source_task_id == assignment_id)
+        .limit(1).with_for_update(read=True)
+    ) is not None:
+        raise api_error(409, "ASSIGNMENT_IN_USE", "该作业仍被引用，无法删除")
 
     question_ids = db.scalars(
-        select(JudgeQuestion.id).where(JudgeQuestion.assignment_id == assignment_id)
+        select(JudgeQuestion.id).where(JudgeQuestion.assignment_id == assignment_id).with_for_update()
     ).all()
-    submission_ids = db.scalars(
-        select(Submission.id).where(Submission.question_id.in_(question_ids))
-    ).all() if question_ids else []
-    # 级联清理：code_grades 外键引用 question_rubrics 与 submissions，必须先于二者删除
-    if submission_ids:
-        db.execute(delete(CodeGrade).where(CodeGrade.submission_id.in_(submission_ids)))
     if question_ids:
         db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.judge_question_id.in_(question_ids)))
         db.execute(delete(QuestionRubric).where(QuestionRubric.judge_question_id.in_(question_ids)))
-        db.execute(delete(Submission).where(Submission.question_id.in_(question_ids)))
         db.execute(delete(JudgeQuestion).where(JudgeQuestion.id.in_(question_ids)))
     db.delete(assignment)
     db.commit()
@@ -506,20 +504,19 @@ def list_questions(
         require_student_assignment_access(db, assignment, current_user)
     elif not course or not can_access_course_content(course, current_user, db):
         raise api_error(403, "FORBIDDEN", "没有权限查看题目")
-    questions = db.scalars(select(JudgeQuestion).where(JudgeQuestion.assignment_id == assignment_id).order_by(JudgeQuestion.id)).all()
+    from app.services.environment_service import public_environment_summaries, resolve_effective_policy
+
+    questions = db.scalars(select(JudgeQuestion).where(
+        JudgeQuestion.assignment_id == assignment_id).order_by(JudgeQuestion.id)).all()
+    summaries = public_environment_summaries(db, [
+        (question.environment_version_id or assignment.environment_version_id,
+         resolve_effective_policy(assignment, question))
+        for question in questions
+    ])
     items = []
-    for question in questions:
+    for question, summary in zip(questions, summaries, strict=True):
         data = JudgeQuestionRead.model_validate(question)
-        # Phase 5：题目 effective environment summary（覆盖时显示题目环境，否则作业默认）
-        env_id = question.environment_version_id or assignment.environment_version_id
-        if env_id is not None:
-            from app.services.environment_service import (
-                public_environment_summary,
-                resolve_effective_policy,
-            )
-            data.environment_summary = public_environment_summary(
-                db, env_id, resolve_effective_policy(assignment, question),
-            )
+        data.environment_summary = summary
         items.append(data)
     return PaginatedResponse(items=items, page=1, page_size=len(items) or 20, total=len(items))
 

@@ -6,7 +6,8 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from fastapi import HTTPException
 
@@ -84,16 +85,54 @@ def template_hash(db, template):
                    'assets': [template.draft_assets_dir, manifest.revision if manifest else None]})
 
 
+def lock_authoring_entry(db, entry):
+    """Check the locking read itself: another editor may have deleted the entry."""
+    model = type(entry)
+    if db.scalar(select(model.id).where(model.id == entry.id).with_for_update()) is None:
+        raise api_error(404, 'LAB_ENTRY_NOT_FOUND', '实验入口不存在')
+
+
+def _lock_edit(db, entry):
+    # Use the same lock order for saves and publication: entry, template,
+    # then assessment. Manual template publication also locks the template first.
+    lock_authoring_entry(db, entry)
+    if entry.template_id:
+        return db.scalar(select(NotebookTemplate).where(
+            NotebookTemplate.id == entry.template_id).with_for_update().execution_options(populate_existing=True))
+
+
+def _guard_sqlite_draft(db, draft):
+    if db.get_bind().dialect.name != 'sqlite':
+        return
+    # SQLite ignores FOR UPDATE. Acquire its write lock only if the draft
+    # we validated is still current, without touching the modification time.
+    guard = db.execute(update(LabAssessment).where(
+        LabAssessment.id == draft.id, LabAssessment.status == 'draft',
+        LabAssessment.config_hash == draft.config_hash,
+        LabAssessment.template_draft_hash == draft.template_draft_hash,
+        LabAssessment.validated_hash == draft.validated_hash,
+        LabAssessment.validation_run_id == draft.validation_run_id,
+    ).values(updated_at=LabAssessment.updated_at).execution_options(synchronize_session=False))
+    if guard.rowcount != 1:
+        raise api_error(409, 'LAB_VERSION_CHANGED', '实验版本已更新，请重新核对后重试')
+
+
 def save_draft(db, kind, ident, user, payload: LabAssessmentConfig, settings):
     entry = managed_entry(db, kind, ident, user)
-    # Serialize version allocation on the durable entry, including empty drafts.
-    db.execute(select(type(entry)).where(type(entry).id == ident).with_for_update())
-    draft, published = get_assessments(db, kind, ident)
-    if draft is None:
-        version = (db.scalar(select(func.max(LabAssessment.version)).where(
-            LabAssessment.entry_key == entry_key(kind, ident))) or 0) + 1
-        draft = LabAssessment(entry_key=entry_key(kind, ident), owner_id=user.id,
-                              version=version, status='draft')
+    template = _lock_edit(db, entry)
+    # A prior authentication query may have established an old InnoDB snapshot.
+    # Lock only the observed primary key: locking an empty version range can
+    # deadlock unrelated entries that both create a first draft.
+    key = entry_key(kind, ident)
+    latest_id = db.scalar(select(LabAssessment.id).where(LabAssessment.entry_key == key)
+                          .order_by(LabAssessment.version.desc()).limit(1))
+    latest = db.get(LabAssessment, latest_id, with_for_update=True, populate_existing=True) if latest_id else None
+    if latest is not None and latest.status == 'draft':
+        draft = latest
+        _guard_sqlite_draft(db, draft)
+    else:
+        draft = LabAssessment(entry_key=key, owner_id=user.id,
+                              version=latest.version + 1 if latest else 1, status='draft')
         db.add(draft)
     config = bind_benchmark_config(payload.model_dump(), settings)
     if config['dataset_id']:
@@ -104,12 +143,16 @@ def save_draft(db, kind, ident, user, payload: LabAssessmentConfig, settings):
         artifact = db.get(LabArtifact, config['reference_artifact_id'])
         if not artifact or (user.role != 'admin' and artifact.owner_id != user.id) or artifact.source != 'reference':
             raise api_error(403, 'LAB_ARTIFACT_FORBIDDEN', '请选择本人的参考成果')
-    template = db.get(NotebookTemplate, entry.template_id) if entry.template_id else None
     current_template_hash = template_hash(db, template) if template else None
-    if template and not draft.template_version_id and published and published.template_version_id == template.current_version_id and published.template_draft_hash == current_template_hash:
-        draft.template_version_id = published.template_version_id
-        draft.template_draft_revision = published.template_draft_revision
-        draft.template_draft_hash = current_template_hash
+    if template and not draft.template_version_id:
+        published = latest if latest is not None and latest.status == 'published' else None
+        if latest is draft:
+            _, published = get_assessments(db, kind, ident)
+        if (published and published.template_version_id == template.current_version_id
+                and published.template_draft_hash == current_template_hash):
+            draft.template_version_id = published.template_version_id
+            draft.template_draft_revision = published.template_draft_revision
+            draft.template_draft_hash = current_template_hash
     if template and (not draft.template_version_id or draft.template_draft_hash != current_template_hash):
         from app.services.studio_service import publish_template
         version = publish_template(db, settings, template.id, user, activate=False, commit=False)
@@ -122,7 +165,17 @@ def save_draft(db, kind, ident, user, payload: LabAssessmentConfig, settings):
     if draft.config_hash != old_hash:
         draft.validated_hash = None
         draft.validation_run_id = None
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        # A concurrent writer can already own this exact version number.
+        if ("uq_lab_assessment_version" not in str(exc.orig)
+                and "lab_assessments.entry_key, lab_assessments.version" not in str(exc.orig)):
+            raise
+        raise api_error(409, 'LAB_VERSION_CHANGED', '实验版本已更新，请重新核对后重试') from exc
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite only serializes with deletion once we have actually written.
+        lock_authoring_entry(db, entry)
     return draft
 
 
@@ -324,17 +377,15 @@ def _validate_published_readiness(db, published, template) -> None:
 
 def publish_assessment(db, kind, ident, user, settings, *, expected_base=None, expected_hash=None):
     entry = managed_entry(db, kind, ident, user)
+    template = _lock_edit(db, entry)
     draft, published = get_assessments(db, kind, ident)
     if not draft:
         if published is not None:
-            template = db.get(NotebookTemplate, entry.template_id) if entry.template_id else None
             if template is not None and published.template_version_id:
                 version = db.get(NotebookTemplateVersion, published.template_version_id)
                 if version is not None:
                     _validate_published_readiness(db, published, version)
         raise api_error(404, 'LAB_DRAFT_NOT_FOUND', '请先保存实验配置')
-    template = db.scalar(select(NotebookTemplate).where(
-        NotebookTemplate.id == entry.template_id).with_for_update().execution_options(populate_existing=True))
     draft = db.scalar(select(LabAssessment).where(LabAssessment.id == draft.id)
                       .with_for_update().execution_options(populate_existing=True))
     if (not draft or draft.status != 'draft'
@@ -344,6 +395,7 @@ def publish_assessment(db, kind, ident, user, settings, *, expected_base=None, e
     if not template or template_hash(db, template) != draft.template_draft_hash:
         raise api_error(409, 'LAB_TEMPLATE_CHANGED', 'Notebook 模板已变化，请重新保存配置并试评')
     validate_configuration(db, draft, settings, publishing=True)
+    _guard_sqlite_draft(db, draft)
     template.current_version_id = draft.template_version_id
     template.status = 'published'
     entry.status = 'published'
@@ -381,6 +433,50 @@ def record_snapshot(db, record):
     return {'cells': cells, 'record_revision': record.record_revision,
             'template_version_id': record.template_version_id,
             'environment_version_id': record.environment_version_id}
+
+
+def _active_baseline(run, draft):
+    return (run and run.kind == 'baseline' and run.assessment_id == draft.id
+            and run.status in ('queued', 'running', 'recovering')
+            and run.snapshot.get('assessment_hash') == draft.config_hash)
+
+
+def request_baseline(db, load_draft, user, settings):
+    """Reuse a live trial, or reserve this exact draft before queuing another."""
+    from sqlalchemy import update
+
+    draft = load_draft()
+    validate_configuration(db, draft, settings)
+    previous = db.get(LabRun, draft.validation_run_id, populate_existing=True) if draft.validation_run_id else None
+    if _active_baseline(previous, draft):
+        return run_read(previous, teacher=True)
+
+    # Reserve before inserting: SQLite ignores FOR UPDATE and concurrent
+    # inserts can already hold shared foreign-key locks on the same draft.
+    # A locking draft read can also see an id newer than MySQL's run snapshot.
+    claimed = False
+    if draft.validation_run_id is None or previous is not None:
+        claimed = db.execute(update(LabAssessment).where(
+            LabAssessment.id == draft.id, LabAssessment.status == 'draft',
+            LabAssessment.config_hash == draft.config_hash,
+            LabAssessment.validation_run_id == draft.validation_run_id,
+        ).values(validation_run_id=None)).rowcount == 1
+    if not claimed:
+        expected = draft.id, draft.config_hash
+        db.rollback()  # release locks and discard the old REPEATABLE READ view
+        current = load_draft()  # recheck the caller's scope in the new transaction
+        if (current.id, current.config_hash) == expected and current.validation_run_id:
+            existing = db.get(LabRun, current.validation_run_id)
+            if _active_baseline(existing, current):
+                return run_read(existing, teacher=True)
+        raise api_error(409, 'LAB_VERSION_CHANGED', '实验版本已更新，请重新核对后试评')
+
+    run = create_run(db, owner_id=user.id, kind='baseline', assessment=draft,
+                     artifact_id=draft.config.get('reference_artifact_id'),
+                     snapshot={'cells': draft.config.get('reference_cells', [])})
+    draft.validation_run_id = run.id
+    db.commit()
+    return run_read(run, teacher=True)
 
 
 def create_run(db, *, owner_id, kind, assessment=None, record=None, snapshot=None,

@@ -5,6 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from app.schemas import ExamUpdate
 
+MAX_COLUMNS_PER_CATEGORY = 30
+
 
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -39,7 +41,7 @@ class CategoryConfig(StrictModel):
     title: str = Field(min_length=1, max_length=120)
     weight: Decimal = Field(ge=0, le=100, decimal_places=4)
     weight_mode: Literal['equal', 'custom'] = 'equal'
-    columns: list[ColumnConfig] = Field(min_length=1, max_length=30)
+    columns: list[ColumnConfig] = Field(min_length=1, max_length=MAX_COLUMNS_PER_CATEGORY)
 
     @field_validator('title')
     @classmethod

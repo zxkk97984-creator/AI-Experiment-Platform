@@ -2,6 +2,8 @@
 // 全部为纯函数，任何缺失/损坏的字段都不抛异常；
 // 数字一律经 safeNumber 转换，避免字符串拼接（"60"+20）与 cap=0 误判。
 
+import { parseApiDateTime } from './format.js'
+
 /** 数字安全转换：非有限值归 0 */
 export function safeNumber(value) {
   const n = Number(value)
@@ -91,7 +93,8 @@ export function autoTotal(detail, opts = {}) {
   const d = detail || {}
   if (opts.useFinal) {
     const f = safeNumber(opts.final)
-    return { raw: f, final: applyCap(f, d), direct: true }
+    // 显式 final_score_100 由后端直接采用；仅自动合分使用 score_cap。
+    return { raw: f, final: f, direct: true }
   }
   const a = opts.a == null ? safeNumber(d.algorithm_score) : safeNumber(opts.a)
   const q = opts.q == null ? safeNumber(d.quality_score) : safeNumber(opts.q)
@@ -139,6 +142,6 @@ const TIME_FMT = new Intl.DateTimeFormat('zh-CN', {
 /** 时间格式化；坏数据返回空串 */
 export function fmtDateTime(value) {
   if (value == null || value === '') return ''
-  const d = new Date(value)
+  const d = parseApiDateTime(value)
   return Number.isNaN(d.getTime()) ? '' : TIME_FMT.format(d)
 }

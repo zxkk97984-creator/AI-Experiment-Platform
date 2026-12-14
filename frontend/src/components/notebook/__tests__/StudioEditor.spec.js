@@ -77,6 +77,9 @@ vi.mock('../../../api/environments.js', () => ({
   environmentsAPI: environmentsState,
 }))
 
+const versions = vi.hoisted(() => vi.fn())
+vi.mock('../../../api/studio.js', () => ({ studioAPI: { getVersions: versions } }))
+
 const CellStubs = {
   CodeCell: { name: 'CodeCell', template: '<div class="code-cell-stub" />' },
   MarkdownCell: { name: 'MarkdownCell', template: '<div class="md-cell-stub" />' },
@@ -101,6 +104,8 @@ describe('StudioEditor', () => {
     routerState.leaveHook = null
     storeState.dirty = false
     storeState.conflict = false
+    storeState.conflictMessage = ''
+    storeState.error = null
     storeState.name = '测试模板'
     storeState.environmentVersionId = null
     storeState.lessonId = null
@@ -113,6 +118,16 @@ describe('StudioEditor', () => {
     for (const wrapper of mountedWrappers.splice(0)) {
       wrapper.unmount()
     }
+  })
+
+  it('版本历史中无时区的发布时间使用与显式 UTC 相同的本地时间', async () => {
+    versions.mockResolvedValueOnce({ data: [
+      { id: 1, version_number: 1, sha256: '1234567890abcdef', published_at: '2026-11-02T17:04:05' },
+    ] })
+    const wrapper = await mountEditor()
+    await wrapper.findAll('button').find(item => item.text() === '历史').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.version-date').text()).toBe(new Date('2026-11-02T17:04:05Z').toLocaleString())
   })
 
   describe('未保存离开守卫', () => {
@@ -176,6 +191,36 @@ describe('StudioEditor', () => {
     })
   })
 
+  it('模板读取失败不显示上一份草稿的操作栏，点击重试后才可编辑', async () => {
+    storeState.open.mockRejectedValueOnce(new Error('断线'))
+    const wrapper = await mountEditor()
+    expect(wrapper.find('.studio-toolbar').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('模板')
+    await wrapper.findAll('button').find(b => b.text() === '重新加载模板').trigger('click')
+    await flushPromises()
+    expect(storeState.open).toHaveBeenLastCalledWith('5')
+    expect(storeState.open).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.studio-toolbar').exists()).toBe(true)
+  })
+
+  it('导入替换前确认未保存的内容；取消不发请求，重新选择同一文件可确认导入', async () => {
+    storeState.dirty = true
+    const wrapper = await mountEditor()
+    const input = wrapper.get('input[type=file]')
+    const file = new File(['{}'], 'draft.ipynb')
+    storeState.importExisting.mockResolvedValueOnce({ id: 5 })
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    expect(storeState.importExisting).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find(b => b.text() === '取消').trigger('click')
+    expect(storeState.importExisting).not.toHaveBeenCalled()
+    await input.trigger('change')
+    await wrapper.findAll('button').find(b => b.text() === '替换草稿').trigger('click')
+    await flushPromises()
+    expect(storeState.importExisting).toHaveBeenCalledOnce()
+    expect(storeState.importExisting).toHaveBeenCalledWith(file)
+  })
+
   describe('返回按钮', () => {
     it('backTo 存在时 push 到目标路径', async () => {
       const wrapper = await mountEditor({ backTo: '/teacher/courses/1/manage' })
@@ -218,6 +263,45 @@ describe('StudioEditor', () => {
   })
 
   describe('发布确认', () => {
+    it('发布冲突关闭弹窗，原地显示刷新提示并停用发布，不能静默重试', async () => {
+      const wrapper = await mountEditor()
+      const publish = () => wrapper.findAll('button').find(b => b.text() === '发布')
+      await publish().trigger('click')
+      storeState.publish.mockImplementationOnce(async () => {
+        storeState.conflict = true
+        storeState.conflictMessage = '草稿已变化，请刷新后核对'
+        return null
+      })
+      await wrapper.get('.publish-modal .tb-btn-accent').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.publish-modal').exists()).toBe(false)
+      expect(wrapper.get('.conflict-banner').text()).toContain('请刷新后核对')
+      expect(publish().element.disabled).toBe(true)
+      expect(storeState.open).toHaveBeenCalledTimes(1)
+      await wrapper.get('.conflict-reload').trigger('click')
+      expect(storeState.open).toHaveBeenCalledTimes(2)
+      expect(storeState.publish).toHaveBeenCalledTimes(1)
+    })
+
+    it('普通发布失败展示原因，留住配置并允许教师自己再次确认', async () => {
+      const wrapper = await mountEditor()
+      await wrapper.findAll('button').find(b => b.text() === '发布').trigger('click')
+      await wrapper.get('input[aria-label="单格执行超时秒数"]').setValue('300')
+      storeState.publish.mockImplementationOnce(async () => {
+        storeState.error = { code: 'PUBLISH_FAILED', message: '运行环境暂不可用' }
+        return null
+      }).mockResolvedValueOnce({ id: 7 })
+      const confirm = wrapper.get('.publish-modal .tb-btn-accent')
+      await confirm.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.publish-modal [role=alert]').text()).toContain('运行环境暂不可用')
+      expect(wrapper.get('input[aria-label="单格执行超时秒数"]').element.value).toBe('300')
+      expect(storeState.publish).toHaveBeenCalledTimes(1)
+      await confirm.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.publish-modal').exists()).toBe(false)
+    })
+
     it('优先显示实验标题，并将环境与可用库作为辅助信息', async () => {
       storeState.name = '基础环境：排序与查找'
       storeState.environmentVersionId = 7

@@ -10,6 +10,7 @@ import { useLessonEditor } from '../../composables/useLessonEditor.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 
 const props = defineProps({
+  initialLesson: { type: Object, default: null },
   courseId: { type: [String, Number], required: true },
   lessonId: { type: [String, Number], required: true },
   backPath: { type: [String, Object], required: true },
@@ -20,6 +21,10 @@ const task = ref('')
 const submission = ref('')
 const mode = ref('edit') // edit | preview
 const snapshot = ref(null)
+
+function readForm() {
+  return { title: title.value, task: task.value, submission: submission.value }
+}
 
 function isDirty() {
   if (!snapshot.value) return false
@@ -81,20 +86,22 @@ function buildContent() {
 }
 
 async function initForm() {
-  await load()
+  await load(props.initialLesson)
   if (lesson.value) {
     title.value = lesson.value.title || ''
-    const split = splitContent(lesson.value.content)
+    const split = splitContent(lesson.value.content ?? '')
     task.value = split.task
     submission.value = split.submission
-    snapshot.value = { title: title.value, task: task.value, submission: submission.value }
+    snapshot.value = readForm()
   }
 }
 onMounted(initForm)
 
-async function handleSave() {
-  const ok = await save()
-  if (ok) snapshot.value = { title: title.value, task: task.value, submission: submission.value }
+async function submit(status) {
+  if (!canSave.value) return
+  const sent = readForm()
+  const ok = status ? await publish(status) : await save()
+  if (ok) snapshot.value = sent
 }
 
 const previewHtml = computed(() => {
@@ -103,18 +110,12 @@ const previewHtml = computed(() => {
 })
 
 const totalChars = computed(() => task.value.length + submission.value.length)
-const canSave = computed(() => !saving.value && title.value.trim().length > 0)
+const canSave = computed(() => !!lesson.value && !saving.value && !publishing.value && title.value.trim().length > 0)
 
 // 发布状态判断：兼容后端旧字段 published 布尔值（与 ChapterManageView 一致）
 const isPublished = computed(() =>
   lesson.value?.status === 'published' || lesson.value?.published === true
 )
-
-// 发布/转为草稿：一次 PATCH 提交当前内容 + status，成功后重置快照
-async function handlePublish() {
-  const ok = await publish(isPublished.value ? 'draft' : 'published')
-  if (ok) snapshot.value = { title: title.value, task: task.value, submission: submission.value }
-}
 </script>
 
 <template>
@@ -127,13 +128,13 @@ async function handlePublish() {
       <em class="type-badge">普通实验</em>
       <input v-model="title" class="title-input" placeholder="课时标题" aria-label="课时标题" />
       <span class="save-state" :class="{ dirty: isDirty() }">{{ saveState }}</span>
-      <button class="btn-primary save-btn" type="button" :disabled="!canSave" @click="handleSave">保存</button>
+      <button class="btn-primary save-btn" type="button" :disabled="!canSave" @click="submit()">保存</button>
       <button
         v-if="lesson"
         class="btn-outline publish-btn"
         type="button"
-        :disabled="publishing || saving || loading"
-        @click="handlePublish"
+        :disabled="!canSave"
+        @click="submit(isPublished ? 'draft' : 'published')"
       >{{ isPublished ? '转为草稿' : '发布' }}</button>
     </header>
 

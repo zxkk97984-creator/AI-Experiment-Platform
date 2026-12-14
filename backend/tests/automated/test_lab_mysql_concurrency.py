@@ -156,3 +156,103 @@ def test_same_student_concurrent_submissions_only_one_wins(mysql_factory, case):
         from app.models import ExperimentSubmission
 
         assert db.scalar(select(func.count()).select_from(ExperimentSubmission)) == 1
+
+
+@pytest.mark.parametrize(
+    ("second_score", "chosen_index"),
+    [(65, 0), (70, 1)],
+)
+def test_interleaved_reviews_select_current_highest(mysql_factory, case, second_score, chosen_index):
+    """Two windows review different attempts. The second commit must compare current scores."""
+    from app.api.labs import review
+    from app.models import ExperimentSubmission
+    from app.schemas.lab import LabReviewRequest
+    from lab_test_support import complete
+
+    result, first = _submit(mysql_factory, case.settings, case.student_one, case.record_one)
+    assert result == "ok", first
+    complete(mysql_factory, first, 95)
+    with mysql_factory() as db:
+        record = db.get(ExperimentRecord, case.record_one)
+        record.cells_sources = {**record.cells_sources, "code": "print(2)"}
+        record.record_revision += 1
+        revision = record.record_revision
+        db.commit()
+    result, second = _submit(mysql_factory, case.settings, case.student_one, case.record_one, revision)
+    assert result == "ok", second
+    complete(mysql_factory, second, 85)
+
+    def teacher(db):
+        return db.scalar(select(User).where(User.username == "lab-teacher"))
+
+    def change(db, user, ident, score):
+        return review(ident, LabReviewRequest(score=score, reason="Checked notebook", feedback="Final"),
+                      db=db, user=user)
+
+    with mysql_factory() as delayed:
+        actor = teacher(delayed)  # authentication establishes a REPEATABLE READ snapshot
+        with mysql_factory() as fresh:
+            assert change(fresh, teacher(fresh), second, second_score)["total"] == second_score
+        assert change(delayed, actor, first, 70)["total"] == 70
+
+    with mysql_factory() as db:
+        assert db.get(ExperimentSubmission, first).score == 70
+        assert db.get(ExperimentSubmission, second).score == second_score
+        assert db.get(LabRecord, case.record_one).selected_submission_id == (first, second)[chosen_index]
+
+
+def test_selection_does_not_lock_another_student_on_same_assessment(mysql_factory, case):
+    from app.models import ExperimentSubmission
+    from app.api.labs import review
+    from app.schemas.lab import LabReviewRequest
+    from app.services.lab_grading import lock_lab_records, refresh_selected
+    from lab_test_support import complete
+
+    for user_id, record_id in ((case.student_one, case.record_one), (case.student_two, case.record_two)):
+        status, ident = _submit(mysql_factory, case.settings, user_id, record_id)
+        assert status == "ok", ident
+        complete(mysql_factory, ident, 75)
+
+    with mysql_factory() as first, mysql_factory() as second:
+        lock_lab_records(first, [case.record_one])
+        refresh_selected(first, case.record_one)
+        second.execute(text("SET SESSION innodb_lock_wait_timeout=2"))
+        actor = second.scalar(select(User).where(User.username == "lab-teacher"))
+        other_id = second.scalar(select(ExperimentSubmission.id).where(
+            ExperimentSubmission.record_id == case.record_two))
+        # The first transaction is still open. Another learner's grade can publish.
+        review(other_id, LabReviewRequest(score=87, reason="Checked notebook", feedback="Final"),
+               db=second, user=actor)
+    with mysql_factory() as db:
+        assert db.get(ExperimentSubmission, other_id).score == 87
+
+
+def test_review_restoring_previous_values_updates_submission_projection(mysql_factory, case):
+    """The published revision and the submission row must agree, even for a restored score."""
+    from app.api.labs import review
+    from app.models import ExperimentSubmission, LabGradeRevision, LabSubmission
+    from app.schemas.lab import LabReviewRequest
+    from lab_test_support import complete
+
+    status, ident = _submit(mysql_factory, case.settings, case.student_one, case.record_one)
+    assert status == "ok", ident
+    complete(mysql_factory, ident, 95)
+
+    def teacher(db):
+        return db.scalar(select(User).where(User.username == "lab-teacher"))
+
+    with mysql_factory() as delayed:
+        actor = teacher(delayed)
+        original = delayed.get(ExperimentSubmission, ident)
+        restore = LabReviewRequest(score=original.score, feedback=original.feedback, reason="Rechecked")
+        with mysql_factory() as fresh:
+            review(ident, LabReviewRequest(score=80, feedback="Provisional", reason="First check"),
+                   db=fresh, user=teacher(fresh))
+        published = review(ident, restore, db=delayed, user=actor)
+
+    with mysql_factory() as db:
+        cached = db.get(ExperimentSubmission, ident)
+        grade = db.get(LabGradeRevision, db.get(LabSubmission, ident).published_grade_id)
+        assert grade.id == published["id"]
+        assert (grade.total, grade.feedback) == (restore.score, restore.feedback)
+        assert (cached.score, cached.feedback) == (grade.total, grade.feedback)

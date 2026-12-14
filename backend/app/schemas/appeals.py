@@ -5,6 +5,14 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.schemas.ai_grading import GradeOverrideCreate
+
+
+class AppealScoreOverride(GradeOverrideCreate):
+    """内部改分参数：保留异议处理说明的完整长度，不改变直接改分接口契约。"""
+
+    reason: str = Field(min_length=1, max_length=2000)
+
 
 class AppealCreate(BaseModel):
     """学生申请：只覆盖实际参与计分的 AI 评分结果。"""

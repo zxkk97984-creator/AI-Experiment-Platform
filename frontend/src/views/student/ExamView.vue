@@ -56,6 +56,7 @@ let sessionGeneration = 0
 let expiredHandled = false
 let debounceTimer = null
 let fallbackTimer = null
+let recoveryTimer = null
 let warningTimer = null
 let channel = null
 const joinedAt = performance.now()
@@ -71,9 +72,14 @@ const scoreVisible = computed(() => Boolean(submission.value?.score_visible && s
 const canEdit = computed(() => active.value && canWrite.value && !locked.value && !deviceSuperseded.value && !secondaryTab.value && !autoSubmitting.value)
 // 时间模式文案：统一时间交卷 vs 进入后完整时长（后者 end_at 只是最晚可开考时间）
 const timingMode = computed(() => exam.value?.timing_mode || 'unified')
-const timingNote = computed(() => timingMode.value === 'per_student'
-  ? `进入后获得完整 ${exam.value?.duration_minutes ?? '—'} 分钟，最晚 ${formatDateTime(exam.value?.end_at)} 前可开考`
-  : `统一时间交卷：${formatDateTime(exam.value?.end_at)} 统一收卷，个人时长不会越过该时间`)
+const timingNote = computed(() => {
+  const minutes = exam.value?.duration_minutes ?? '—'
+  const end = exam.value?.end_at
+  if (!end) return `开始后可获得完整 ${minutes} 分钟作答时间。`
+  if (timingMode.value === 'per_student') return `进入后可获得完整 ${minutes} 分钟作答时间，最晚须在 ${formatDateTime(end)} 前开考。`
+  return `作答最多 ${minutes} 分钟，最迟 ${formatDateTime(end)} 统一收卷。晚入场可能不足 ${minutes} 分钟。`
+})
+const startNote = computed(() => `${timingNote.value}确认开始后立即计时，退出或刷新不会暂停倒计时。`)
 const saveLabel = computed(() => ({
   saving: '保存中…', saved: '已保存', pending: '等待保存', offline: '离线待同步', error: '保存失败',
 }[saveState.value] || '已保存'))
@@ -202,10 +208,16 @@ function serverAnswerValue(question, saved) {
   return saved.selected_options || []
 }
 
+function initialAnswer(question) {
+  if (question.question_type === 'fill_blank') return {}
+  if (question.question_type === 'code') return question.starter_code || ''
+  return []
+}
+
 function buildAnswers(payload) {
   const nextAnswers = {}
   for (const question of payload.questions || []) {
-    nextAnswers[question.id] = question.question_type === 'fill_blank' ? {} : question.question_type === 'code' ? (question.starter_code || '') : []
+    nextAnswers[question.id] = initialAnswer(question)
   }
   for (const saved of payload.saved_answers || []) {
     const question = (payload.questions || []).find(item => item.id === saved.question_id)
@@ -246,7 +258,7 @@ function hydrate(payload, { mergeQueue = true, syncOnly = false } = {}) {
   codeRunVersions.value = {}
   restoreCodeRuns()
   currentQuestion.value = payload.questions?.[0]?.id || null
-  if (mergeQueue && active.value) restoreLocalQueue()
+  if (mergeQueue && active.value && canWrite.value) restoreLocalQueue()
   if (!active.value) clearLocalQueue()
   if (active.value) activateTabCoordination()
 }
@@ -487,26 +499,32 @@ function validateBatchResults(rawResults, entries) {
   return { ok: true, results }
 }
 
-async function openConflict(questionId) {
+async function openConflict(questionId, snapshot) {
   const qid = Number(questionId)
   if (conflicted.value.has(qid)) return
   conflicted.value = new Set([...conflicted.value, qid])
-  // 冲突时重新读取服务器版本，用于展示两侧答案与最新版本号
-  const data = await syncSession()
-  const serverSaved = (data?.saved_answers || []).find(item => item.question_id === qid)
   const question = questions.value.find(item => item.id === qid)
-  const entry = {
-    questionId: qid,
-    prompt: question?.prompt || '',
-    local: answers.value[qid],
-    server: serverAnswerValue(question, serverSaved),
-    serverSaved,
-    serverVersion: serverSaved?.version ?? (versions.value[qid] || 0),
-  }
-  // 同批多题冲突：逐题排队，处理完一题后自动展示下一题（不互相覆盖、不永久 blocked）
+  const entry = { questionId: qid, prompt: question?.prompt || '', loading: false, ready: false }
   conflictQueue.value = [...conflictQueue.value, entry]
   if (!conflict.value) conflict.value = conflictQueue.value[0]
   saveState.value = 'error'
+  await readConflict(conflictQueue.value[conflictQueue.value.length - 1], snapshot)
+}
+
+async function readConflict(entry, snapshot) {
+  if (!entry || entry.loading) return
+  entry.loading = true
+  const data = snapshot || await syncSession()
+  entry.loading = false
+  // 读取失败不是“服务器没有答案”，必须先重试，不能清除本地未保存内容。
+  if (!data || !active.value || data.submission?.id !== submission.value?.id || !Array.isArray(data.saved_answers)) return
+  const question = questions.value.find(item => item.id === entry.questionId)
+  if (!question) return
+  const saved = data.saved_answers.find(item => item.question_id === entry.questionId)
+  if (saved && (!Number.isInteger(saved.version) || saved.version < 0)) return
+  entry.server = saved ? serverAnswerValue(question, saved) : initialAnswer(question)
+  entry.serverVersion = saved?.version ?? 0
+  entry.ready = true
 }
 
 /** 弹出一题冲突：队列中还有下一题时继续展示，否则清空。 */
@@ -519,7 +537,7 @@ function displayAnswer(side) {
   const current = conflict.value
   if (!current) return ''
   const question = questions.value.find(item => item.id === current.questionId)
-  const value = side === 'local' ? current.local : current.server
+  const value = side === 'local' ? answers.value[current.questionId] : current.server
   if (question?.question_type === 'fill_blank') {
     return Object.entries(value || {}).map(([key, text]) => `${key}: ${text}`).join('\n') || '（空）'
   }
@@ -529,12 +547,11 @@ function displayAnswer(side) {
 
 function resolveConflict(choice) {
   const current = conflict.value
-  if (!current) return
+  if (!current?.ready || !canEdit.value) return
   const qid = current.questionId
-  const question = questions.value.find(item => item.id === qid)
   if (choice === 'server') {
     // 明确采用服务器版本
-    answers.value = { ...answers.value, [qid]: serverAnswerValue(question, current.serverSaved) }
+    answers.value = { ...answers.value, [qid]: current.server }
     versions.value = { ...versions.value, [qid]: current.serverVersion }
     const nextPending = { ...pending.value }
     delete nextPending[qid]
@@ -550,6 +567,10 @@ function resolveConflict(choice) {
   conflicted.value = nextConflicted
   shiftConflict()
   persistLocalQueue()
+  if (!Object.keys(pending.value).length && !monitorEvents.value.length) {
+    saveState.value = 'saved'
+    return
+  }
   saveState.value = navigator.onLine ? 'pending' : 'offline'
   flushPending()
 }
@@ -565,15 +586,19 @@ function writeLocalBackup(key, payload) {
 }
 
 function persistLocalQueue() {
-  if (!submission.value?.id) return
+  // 等待换机验证的只读页不得用切屏事件覆盖本机旧草稿。
+  if (!submission.value?.id || !canWrite.value || secondaryTab.value || deviceSuperseded.value) return
   if (!Object.keys(pending.value).length && !monitorEvents.value.length) {
     writeLocalBackup(queueKey.value)
     return
   }
   writeLocalBackup(queueKey.value, {
     submissionId: submission.value.id,
-    answers: answers.value,
+    // 只备份待确认的题，并绑定编辑基线。冲突未解决时即使再次刷新也必须确认。
     pending: pending.value,
+    baseVersions: Object.fromEntries(Object.keys(pending.value).map(id =>
+      [id, conflicted.value.has(Number(id)) ? null : versions.value[id] ?? 0],
+    )),
     // 断网期间的监考事件随答案一起缓存，联网后原样补报（client_ts 不变，服务端幂等去重）
     events: monitorEvents.value,
   })
@@ -585,12 +610,21 @@ function restoreLocalQueue() {
     if (!raw) return
     const saved = JSON.parse(raw)
     if (saved.submissionId !== submission.value?.id) { clearLocalQueue(); return }
-    answers.value = { ...answers.value, ...(saved.answers || {}) }
+    // 旧缓存的 answers 是整卷快照，不得覆盖服务器已确认的其他题。
     pending.value = saved.pending || {}
+    answers.value = { ...answers.value, ...pending.value }
+    for (const id of Object.keys(pending.value)) {
+      const base = saved.baseVersions?.[id]
+      if (base !== (versions.value[id] ?? 0)) {
+        // 服务器有更新，或旧版缓存缺失编辑基线：保留本地答案，交由学生选择。
+        openConflict(id, session.value)
+      }
+    }
     monitorEvents.value = Array.isArray(saved.events) ? saved.events : []
     if (Object.keys(pending.value).length || monitorEvents.value.length) {
-      saveState.value = navigator.onLine ? 'pending' : 'offline'
-      window.setTimeout(flushPending, 100)
+      if (!conflict.value) saveState.value = navigator.onLine ? 'pending' : 'offline'
+      window.clearTimeout(recoveryTimer)
+      recoveryTimer = window.setTimeout(flushPending, 100)
     }
   } catch { clearLocalQueue() }
 }
@@ -931,6 +965,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  sessionGeneration++
+  window.clearTimeout(recoveryTimer)
   window.clearTimeout(debounceTimer)
   window.clearTimeout(warningTimer)
   window.clearInterval(fallbackTimer)
@@ -1038,8 +1074,8 @@ onBeforeUnmount(() => {
 
       <section v-else-if="!active && exam.student_status === 'ready'" class="start-panel">
         <div class="start-icon">▶</div><h2>准备开始考试</h2>
-        <p>确认开始后，系统会立即创建考试记录并按完整时长计时。刷新或退出后可继续，但倒计时不会暂停。</p>
-        <dl><div><dt>考试时长</dt><dd>{{ exam.duration_minutes }} 分钟</dd></div><div><dt>满分</dt><dd>{{ exam.max_score ?? '—' }} 分</dd></div><div><dt>最晚进入</dt><dd>{{ formatDateTime(exam.end_at) }}</dd></div></dl>
+        <p>{{ startNote }}</p>
+        <dl><div><dt>考试时长</dt><dd>{{ exam.duration_minutes }} 分钟</dd></div><div><dt>满分</dt><dd>{{ exam.max_score ?? '—' }} 分</dd></div><div v-if="exam.end_at"><dt>{{ timingMode === 'per_student' ? '最晚可开考' : '最晚交卷' }}</dt><dd>{{ formatDateTime(exam.end_at) }}</dd></div></dl>
         <button type="button" class="btn-primary start-button" @click="dialog = { kind: 'start' }">确认并开始考试</button>
       </section>
 
@@ -1100,22 +1136,29 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <section v-if="conflict" class="modal-backdrop conflict-backdrop" @click.self="resolveConflict('server')">
+    <section v-if="conflict && canEdit" class="modal-backdrop conflict-backdrop">
       <section class="modal conflict-panel" role="dialog" aria-modal="true" aria-label="答案版本冲突">
         <header class="modal-head"><h2>答案版本冲突</h2></header>
         <div class="modal-body">
-          <p>这道题在另一个页面被更新过。请选择要保留的版本，系统不会自动覆盖。</p>
+          <p>本地草稿与服务器版本需要核对。请选择要保留的答案，系统不会自动覆盖。</p>
           <p class="conflict-prompt">{{ conflict.prompt }}</p>
           <div class="conflict-grid">
             <div class="conflict-side">
               <strong>本地草稿</strong>
               <pre class="conflict-value" data-testid="conflict-local">{{ displayAnswer('local') }}</pre>
-              <button type="button" class="btn btn-primary" data-testid="conflict-use-local" @click="resolveConflict('local')">使用本地答案</button>
+              <button v-if="conflict.ready" type="button" class="btn btn-primary" data-testid="conflict-use-local" @click="resolveConflict('local')">使用本地答案</button>
             </div>
             <div class="conflict-side">
               <strong>服务器当前答案</strong>
-              <pre class="conflict-value" data-testid="conflict-server">{{ displayAnswer('server') }}</pre>
-              <button type="button" class="btn btn-ghost" data-testid="conflict-use-server" @click="resolveConflict('server')">采用服务器答案</button>
+              <template v-if="conflict.ready">
+                <pre class="conflict-value" data-testid="conflict-server">{{ displayAnswer('server') }}</pre>
+                <button type="button" class="btn btn-ghost" data-testid="conflict-use-server" @click="resolveConflict('server')">采用服务器答案</button>
+              </template>
+              <p v-else-if="conflict.loading" role="status">正在读取服务器答案…</p>
+              <template v-else>
+                <p role="alert">暂时无法核对服务器答案，本地草稿已保留。</p>
+                <button type="button" class="btn btn-ghost" data-testid="conflict-retry" @click="readConflict(conflict)">重新读取</button>
+              </template>
             </div>
           </div>
         </div>
@@ -1146,7 +1189,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       v-if="dialog && dialog.kind !== 'takeover'"
       :title="dialog.kind === 'scheduled' ? '考试尚未开始' : dialog.kind === 'start' ? '确认开始考试' : dialog.kind === 'expired-offline' ? '时间已到，网络不可用' : dialog.kind.startsWith('submit') ? '确认提交试卷' : '确认退出考试'"
-      :message="dialog.kind === 'scheduled' ? `本场考试将于 ${formatDateTime(exam?.start_at)} 开放，系统以服务器时间为准。` : dialog.kind === 'start' ? `开始后将获得 ${exam?.duration_minutes} 分钟完整作答时间，倒计时不会因退出或刷新暂停。` : dialog.kind === 'expired-offline' ? '当前无法连接服务器确认考试状态。答案草稿已保留在本机，系统不会依据本地时间自动交卷。可稍后重试连接，或立即尝试交卷。' : dialog.kind === 'submit-incomplete' ? '当前尚有未完成的题目，确定交卷吗' : dialog.kind === 'submit' ? '系统会先保存最新答案。交卷完成后将无法继续修改。' : dialog.kind === 'leave-incomplete' ? '当前尚有未完成的题目，退出将暂存题目' : '仍有答案尚未同步，确定保存并退出吗？'"
+      :message="dialog.kind === 'scheduled' ? `本场考试将于 ${formatDateTime(exam?.start_at)} 开放，系统以服务器时间为准。` : dialog.kind === 'start' ? startNote : dialog.kind === 'expired-offline' ? '当前无法连接服务器确认考试状态。答案草稿已保留在本机，系统不会依据本地时间自动交卷。可稍后重试连接，或立即尝试交卷。' : dialog.kind === 'submit-incomplete' ? '当前尚有未完成的题目，确定交卷吗' : dialog.kind === 'submit' ? '系统会先保存最新答案。交卷完成后将无法继续修改。' : dialog.kind === 'leave-incomplete' ? '当前尚有未完成的题目，退出将暂存题目' : '仍有答案尚未同步，确定保存并退出吗？'"
       :confirm-text="dialog.kind === 'scheduled' ? '返回考试中心' : dialog.kind === 'start' ? '开始计时' : dialog.kind === 'expired-offline' ? '立即尝试交卷' : ['submit-incomplete', 'leave-incomplete'].includes(dialog.kind) ? '确定' : dialog.kind === 'submit' ? '确认交卷' : '保存并离开'"
       :cancel-text="dialog.kind === 'scheduled' ? '关闭' : '取消'"
       :danger="dialog.kind.startsWith('submit')"
@@ -1182,5 +1225,5 @@ onBeforeUnmount(() => {
   .question-card { padding: 20px 24px; }
 }
 .conflict-panel{width:min(720px,calc(100vw - 32px))}.conflict-prompt{margin:12px 0 0;color:var(--muted);font-size:13px}.conflict-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:14px}.conflict-side{display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--surface)}.conflict-value{margin:0;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-word;font:12px/1.5 var(--font-mono);color:var(--fg)}@media(max-width:620px){.conflict-grid{grid-template-columns:1fr}}
-/* 活动考试（桌面/平板）：整页高度锁定在视口内，题目列内部滚动，计时与交卷入口始终留在视口中（上次验收 40 题短屏失败的根因是侧栏在首屏位于折叠线以下）。 */@media(min-width:861px){.exam-page.exam-active{display:grid;grid-template-rows:auto minmax(0,1fr);height:calc(100vh - var(--header-height) - 2 * var(--page-pad));min-height:420px;gap:14px}.exam-page.exam-active .exam-heading h1{font-size:22px}.exam-page.exam-active .back-link{margin-bottom:12px}.exam-page.exam-active .workspace{height:100%;min-height:0;align-items:stretch;gap:18px;grid-template-rows:minmax(0,1fr)}.exam-page.exam-active .questions-column{min-height:0;overflow-y:auto;overscroll-behavior:contain;padding-right:6px}.exam-page.exam-active .exam-sidebar{position:static;height:auto;max-height:100%;top:auto}}
+/* 活动考试（桌面/平板）：整页高度锁定在视口内，题目列内部滚动，计时与交卷入口始终留在视口中（上次验收 40 题短屏失败的根因是侧栏在首屏位于折叠线以下）。 */@media(min-width:861px){.exam-page.exam-active{height:calc(100vh - var(--header-height) - 2 * var(--page-pad));min-height:420px;gap:14px}.exam-page.exam-active .exam-heading h1{font-size:22px}.exam-page.exam-active .back-link{margin-bottom:12px}.exam-page.exam-active>:not(.workspace){flex-shrink:0}.exam-page.exam-active .workspace{flex:1 1 auto;min-height:180px;align-items:stretch;gap:18px;grid-template-rows:minmax(0,1fr)}.exam-page.exam-active .questions-column{min-height:0;overflow-y:auto;overscroll-behavior:contain;padding-right:6px}.exam-page.exam-active .exam-sidebar{position:static;height:auto;max-height:100%;top:auto}}
 </style>

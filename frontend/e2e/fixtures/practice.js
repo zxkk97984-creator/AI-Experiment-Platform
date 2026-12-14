@@ -217,7 +217,7 @@ export async function practiceFixture(page, role, options = {}) {
       })])
       return reply(route, {
         summary: options.summary || {
-          solved_count: 3, total_score: 270, avg_score: 90, accuracy: 75,
+          solved_count: 3, total_score: 270, avg_score: 67.5, accuracy: 0.75,
           submission_count: 5, streak_days: 2, daily_submission_cap: 20, daily_submissions_used: 4,
         },
         items,

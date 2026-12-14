@@ -18,7 +18,7 @@ from app.models import (AcademicTerm, Assignment, AuditEvent, CodeGrade, Course,
 from app.models.gradebook import (Gradebook, GradebookAdjustment, GradebookCategory,
                                  GradebookColumn, GradebookEntry, GradebookSnapshot)
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
-from app.schemas.gradebook import ConfigUpdate
+from app.schemas.gradebook import MAX_COLUMNS_PER_CATEGORY, ConfigUpdate
 from app.services.account_service import audit
 from app.services.offering_service import offering_read_only, require_offering
 from app.services.time_utils import as_utc, utc_now
@@ -49,11 +49,20 @@ TASK_CATEGORY_BY_KIND = {'assignment': 'regular', 'experiment': 'labs'}
 EXAM_CATEGORY_BY_KIND = {'quiz': 'regular', 'midterm': 'midterm', 'final': 'final'}
 
 
+def _template_column_key(category_key: str) -> str:
+    """保留既有分项键；超长时按完整分类键生成 64 位、不会以 -main 结尾的标识。"""
+    legacy = f"{category_key}-main"
+    if len(legacy) <= 64:
+        return legacy
+    # 截断会让同前缀分类共用分项；顺序编号会在重排模板后错配已有成绩。
+    return hashlib.sha256(category_key.encode()).hexdigest()
+
+
 def expand_template(categories):
     """课程模板只存分类与规则、不含任务 ID；展开时每个分类带一个人工录入分项。"""
     return [{'key': item['key'], 'title': item['title'], 'weight': str(item['weight']),
              'weight_mode': item.get('weight_mode', 'equal'), 'columns': [
-                 {'key': f"{item['key']}-main", 'title': item['title'], 'weight': None, 'source_kind': 'manual',
+                 {'key': _template_column_key(item['key']), 'title': item['title'], 'weight': None, 'source_kind': 'manual',
                   'source_id': None, 'selection': 'highest', 'allocation_status': 'allocated'}]}
             for item in categories]
 
@@ -114,8 +123,36 @@ def lock_authority(db, offering_id, actor, *, write=True):
     return require_offering(db, offering_id, current, write=write)
 
 
+def _claim_initial_book(db, offering_id):
+    # The teaching-offering lock already protects this write. Don't lock
+    # a missing InnoDB key: unrelated classes may share its index gap.
+    if db.get_bind().dialect.name != 'mysql':
+        return None
+    if db.scalar(select(Gradebook.id).where(Gradebook.offering_id == offering_id)) is not None:
+        return None
+
+    from sqlalchemy.exc import IntegrityError
+    try:
+        with db.begin_nested():
+            book = Gradebook(offering_id=offering_id, revision=1)
+            db.add(book)
+            db.flush()
+    except IntegrityError as exc:
+        # An older authentication snapshot may not see an existing book.
+        # Fall through to the original locking read, including revision checks.
+        if not db.is_active or exc.orig.args[:1] != (1062,) or 'uq_gradebook_offering' not in str(exc.orig):
+            raise
+        return None
+    seed_book(db, book)
+    return book
+
+
 def lock_book(db, offering_id, actor, expected_revision, *, write=True, create=False):
     lock_authority(db, offering_id, actor, write=write)
+    if create and expected_revision == 0:
+        initial = _claim_initial_book(db, offering_id)
+        if initial is not None:
+            return initial
     book = book_for(db, offering_id, lock=True)
     if book is None:
         if not create or expected_revision != 0:
@@ -148,12 +185,30 @@ def config_read(db, book, *, lock=False):
          'allocation_status': col.allocation_status} for col in columns if col.category_id == c.id]} for c in groups]
 
 
+_SOURCE_MODELS = {'assignment': Assignment, 'exam': Exam, 'experiment': OfferingExperiment}
+
+
+def _draft_target_rows(db, columns, offering_id):
+    # Only the non-locking preview uses this map. A publication still follows
+    # the established ordering for acquiring each source and delivery lock.
+    rows = {}
+    for kind, model in _SOURCE_MODELS.items():
+        ids = {col.source_id for col in columns if col.source_kind == kind}
+        if ids:
+            query = select(model).where(model.offering_id == offering_id, model.id.in_(ids))
+            rows.update(((kind, task.id), task) for task in db.scalars(query))
+    return rows
+
+
 def source_target(db, kind, ident, offering_id, *, lock=False):
-    model = {'assignment': Assignment, 'exam': Exam, 'experiment': OfferingExperiment}.get(kind)
+    model = _SOURCE_MODELS.get(kind)
     if not model: return None
     query = select(model).where(model.id == ident)
     if lock: query = query.with_for_update().execution_options(populate_existing=True)
-    source = db.scalar(query)
+    return _checked_source(db.scalar(query), kind, offering_id)
+
+
+def _checked_source(source, kind, offering_id):
     if not source or source.offering_id != offering_id:
         raise api_error(422, 'GRADE_SOURCE_SCOPE', '成绩来源必须属于当前授课实例')
     if kind == 'exam' and source.makeup_for_id:
@@ -161,6 +216,13 @@ def source_target(db, kind, ident, offering_id, *, lock=False):
     if source.status != 'published':
         raise api_error(422, 'GRADE_SOURCE_UNPUBLISHED', '只能绑定已发布的班级教学活动')
     return source
+
+
+def _has_makeup(db, original_ids):
+    # The offering lock serializes these writers, but authentication can have
+    # opened an older InnoDB snapshot. Check the indexed link with a current read.
+    return db.scalar(select(Exam.id).where(Exam.makeup_for_id.in_(original_ids))
+                     .limit(1).with_for_update(read=True)) is not None
 
 
 def save_config(db, offering_id, actor, payload):
@@ -182,7 +244,7 @@ def save_config(db, offering_id, actor, payload):
             raise api_error(409, 'COLUMN_DISABLED', '此栏目含停用分项，请先恢复并移动该分项')
     retained = {c.source_id for group in payload.categories for c in group.columns if c.source_kind == 'exam'}
     removed = {c.source_id for c in old_columns if c.source_kind == 'exam'} - retained
-    if removed and db.scalar(select(Exam.id).where(Exam.makeup_for_id.in_(removed))):
+    if removed and _has_makeup(db, removed):
         raise api_error(409, 'MAKEUP_BOUND', '不能移除已关联补考的正考')
     removed_columns = [c for c in old_columns if c.key not in keep_column_keys]
     if removed_columns:
@@ -200,7 +262,6 @@ def save_config(db, offering_id, actor, payload):
         db.execute(update(GradebookColumn).where(GradebookColumn.id.in_([c.id for c in reassigned]))
                    .values(source_kind='manual', source_id=None))
         db.flush()
-    keep_categories = set()
     for pos, cfg in enumerate(payload.categories):
         category = category_map.get(cfg.key)
         if not category:
@@ -208,7 +269,7 @@ def save_config(db, offering_id, actor, payload):
             db.add(category)
         category.title, category.weight, category.position = cfg.title, cfg.weight, pos
         category.weight_mode = cfg.weight_mode
-        db.flush(); keep_categories.add(category.id)
+        db.flush()
         for index, col_cfg in enumerate(cfg.columns):
             column = column_map.get(col_cfg.key)
             is_new = column is None
@@ -227,8 +288,12 @@ def save_config(db, offering_id, actor, payload):
             column.source_kind, column.source_id = col_cfg.source_kind, col_cfg.source_id
             column.selection, column.position = col_cfg.selection, index
             db.flush()
-    db.execute(delete(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                               GradebookCategory.id.not_in(keep_categories)))
+    # Only delete locked categories from this book. A negative range DELETE
+    # can scan and lock a concurrent teacher's newly seeded categories.
+    for category in old_categories:
+        if category.key not in keep_category_keys:
+            db.delete(category)
+    db.flush()
     audit(db, actor.id, 'gradebook.configure', 'offering', offering_id,
           changes={'revision': book.revision, 'categories': sorted(keep_category_keys)})
     return book
@@ -243,27 +308,47 @@ def free_column_key(db, gradebook_id, base):
     return key
 
 
-def bound_column(db, offering_id, source_kind, source_id):
-    book = book_for(db, offering_id)
-    if book is None: return None
-    return db.scalar(select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id,
-        GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
+def bound_column(db, offering_id, source_kind, source_id, *, current=False):
+    # Read both sides together: the gradebook itself may also have been created
+    # after this request's snapshot, before it acquired the offering lock.
+    query = select(GradebookColumn).join(Gradebook, Gradebook.id == GradebookColumn.gradebook_id).where(
+        Gradebook.offering_id == offering_id, GradebookColumn.source_kind == source_kind,
+        GradebookColumn.source_id == source_id)
+    if current:
+        query = query.with_for_update(read=True).execution_options(populate_existing=True)
+    return db.scalar(query)
 
 
 def validate_makeup(db, exam, parent_id):
-    if not exam.offering_id or parent_id == exam.id or bound_column(db, exam.offering_id, 'exam', exam.id):
+    if (not exam.offering_id or parent_id == exam.id
+            or bound_column(db, exam.offering_id, 'exam', exam.id, current=True)):
         raise api_error(422, 'MAKEUP_INVALID', '请使用独立的班级试卷作为补考')
     parent = source_target(db, 'exam', parent_id, exam.offering_id, lock=True)
-    column = bound_column(db, exam.offering_id, 'exam', parent_id)
+    column = bound_column(db, exam.offering_id, 'exam', parent_id, current=True)
     if not column or column.inactive or parent.makeup_for_id:
         raise api_error(422, 'MAKEUP_INVALID', '请选择同班已计入总评的正考')
     if db.scalar(select(Exam.id).where(Exam.makeup_for_id == parent_id, Exam.id != exam.id).with_for_update()):
         raise api_error(409, 'MAKEUP_EXISTS', '该正考已关联补考')
 
 
+def _require_category_space(db, category_id):
+    # 调用方已锁住成绩册。对第 30 个有效分项做当前读，避免 MySQL 复用旧快照；
+    # 停用项不出现在可编辑配置中，不占名额。
+    last_slot = db.scalar(select(GradebookColumn.id).where(
+        GradebookColumn.category_id == category_id, GradebookColumn.inactive.is_(False))
+        .order_by(GradebookColumn.id).offset(MAX_COLUMNS_PER_CATEGORY - 1).limit(1).with_for_update())
+    if last_slot is not None:
+        raise api_error(409, 'GRADEBOOK_CATEGORY_FULL',
+                        f'该成绩分类最多计入 {MAX_COLUMNS_PER_CATEGORY} 个分项，请改选其他分类或取消计入总评')
+
+
 def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
+    if (binding is None or binding.enabled) and ((binding and binding.category_key) or default_key):
+        _claim_initial_book(db, offering_id)
     book = book_for(db, offering_id, lock=True)
-    column = bound_column(db, offering_id, kind, ident)
+    # A concurrent first binding may have created the book, category and column
+    # together. Resolve all three from the state protected by the offering lock.
+    column = bound_column(db, offering_id, kind, ident, current=True)
     enabled = binding is None or binding.enabled
     key = (binding and binding.category_key) or default_key
     if not column:
@@ -275,16 +360,20 @@ def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default
                                 source_id=ident, title=title, category_key=key)
     if binding is None:
         return
-    old = db.get(GradebookCategory, column.category_id)
+    old = db.get(GradebookCategory, column.category_id, with_for_update={'read': True},
+                 populate_existing=True)
     dest = old
     if enabled and binding.category_key:
-        dest = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                                        GradebookCategory.key == key))
+        dest = db.scalar(select(GradebookCategory).where(
+            GradebookCategory.gradebook_id == book.id, GradebookCategory.key == key)
+            .with_for_update(read=True).execution_options(populate_existing=True))
         if dest is None:
             raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '分类不存在，请刷新')
     if column.inactive == (not enabled) and dest.id == old.id:
         return
-    if not enabled and kind == 'exam' and db.scalar(select(Exam.id).where(Exam.makeup_for_id == ident)):
+    if enabled:
+        _require_category_space(db, dest.id)
+    if not enabled and kind == 'exam' and _has_makeup(db, [ident]):
         raise api_error(409, 'MAKEUP_BOUND', '正考已关联补考，不能取消计入')
     draft = calculate(db, book, lock=True)
     entries = query_rows(db, select(GradebookEntry).where(GradebookEntry.column_id == column.id), True)
@@ -322,12 +411,16 @@ def bind_task_column(db, offering_id, actor_id, *, source_kind, source_id, title
     existing = db.scalar(select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id,
         GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
     if existing: return existing
-    category = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                                        GradebookCategory.key == category_key))
+    # The preceding writer may have seeded this category or just appended a
+    # different task. Read both the category and the column tail under the book lock.
+    category = db.scalar(select(GradebookCategory).where(
+        GradebookCategory.gradebook_id == book.id, GradebookCategory.key == category_key)
+        .with_for_update(read=True).execution_options(populate_existing=True))
     if category is None:
         raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '成绩册没有该分类，请先在成绩册栏目中补充分类')
-    position = db.scalar(select(func.max(GradebookColumn.position))
-                         .where(GradebookColumn.gradebook_id == book.id)) or 0
+    _require_category_space(db, category.id)
+    position = db.scalar(select(GradebookColumn.position).where(GradebookColumn.gradebook_id == book.id)
+                         .order_by(GradebookColumn.position.desc()).limit(1).with_for_update(read=True)) or 0
     column = GradebookColumn(gradebook_id=book.id, category_id=category.id,
         key=free_column_key(db, book.id, f'{source_kind}-{source_id}'), title=(title or '自动分项').strip()[:120],
         weight=None, source_kind=source_kind, source_id=source_id, selection='highest', position=position + 1,
@@ -372,13 +465,30 @@ def require_student(db, offering_id, student_id, *, lock=False):
     if found is None: raise api_error(422, 'GRADEBOOK_STUDENT_SCOPE', '学生不在当前授课实例')
 
 
+def _try_grade_insert(db, constraint, write, *args):
+    # A repeatable-read snapshot can miss an already committed grade. Roll
+    # back only this batch, then let the caller re-read the actual cells
+    # under the original book lock. Never retry a different integrity error.
+    from sqlalchemy.exc import IntegrityError
+    try:
+        with db.begin_nested():
+            write(db, *args)
+        return True
+    except IntegrityError as exc:
+        if not db.is_active or exc.orig.args[:1] != (1062,) or constraint not in str(exc.orig):
+            raise
+        return False
+
+
 def update_entries(db, offering_id, actor, payload):
     book = lock_book(db, offering_id, actor, payload.expected_revision)
     columns = {c.key: c for c in categories(db, book, lock=True)[1]}
     from app.services.audience_service import effective_student_ids
-    audiences = {}
+    audiences, members, edits = {}, set(), []
     for change in payload.entries:
-        require_student(db, offering_id, change.student_id, lock=True)
+        if change.student_id not in members:
+            require_student(db, offering_id, change.student_id, lock=True)
+            members.add(change.student_id)
         column = columns.get(change.column_key)
         if not column: raise api_error(422, 'GRADEBOOK_COLUMN_NOT_FOUND', '成绩栏目不存在')
         if column.source_kind in ('exam', 'assignment') and change.state != 'auto':
@@ -391,9 +501,33 @@ def update_entries(db, offering_id, actor, payload):
             raise api_error(422, 'GRADEBOOK_SOURCE_REQUIRED', '人工栏目不能自动取分')
         if change.state == 'scored' and column.source_kind != 'manual' and not (change.reason and change.reason.strip()):
             raise api_error(422, 'GRADEBOOK_REASON_REQUIRED', '覆盖来源成绩必须填写调分原因')
-        entry = db.scalar(select(GradebookEntry).where(GradebookEntry.column_id == column.id,
-                                                       GradebookEntry.student_id == change.student_id)
-                          .with_for_update().execution_options(populate_existing=True))
+        edits.append((column, change))
+
+    # InnoDB locks gaps even for a point FOR UPDATE that found nothing.
+    # On a new gradebook two unrelated classes can then block each other's
+    # very first INSERT. Use a snapshot only to skip *absent* keys; existing
+    # cells still need a current read for the before-value in the audit.
+    if db.get_bind().dialect.name == 'mysql':
+        students_by_column = {}
+        for column, change in edits:
+            students_by_column.setdefault(column.id, []).append(change.student_id)
+        known = {(column_id, student_id) for column_id, students in students_by_column.items()
+                 for student_id in db.scalars(select(GradebookEntry.student_id).where(
+                     GradebookEntry.column_id == column_id, GradebookEntry.student_id.in_(students)))}
+        if len(known) < len(edits) and _try_grade_insert(
+                db, 'uq_gradebook_entry', _write_entries, book, actor, edits, known):
+            return book
+    _write_entries(db, book, actor, edits)
+    return book
+
+
+def _write_entries(db, book, actor, edits, known=None):
+    for column, change in edits:
+        entry = None
+        if known is None or (column.id, change.student_id) in known:
+            entry = db.scalar(select(GradebookEntry).where(GradebookEntry.column_id == column.id,
+                                                           GradebookEntry.student_id == change.student_id)
+                              .with_for_update().execution_options(populate_existing=True))
         if entry is None:
             entry = GradebookEntry(column_id=column.id, student_id=change.student_id)
             db.add(entry)
@@ -404,15 +538,23 @@ def update_entries(db, offering_id, actor, payload):
               changes={'student_id': change.student_id, 'column': column.key, 'before': before,
                        'state': change.state, 'score': score_text(change.score), 'revision': book.revision})
     db.flush()
-    return book
 
 
 def adjust(db, offering_id, actor, payload):
     book = lock_book(db, offering_id, actor, payload.expected_revision)
     require_student(db, offering_id, payload.student_id, lock=True)
-    current = db.scalar(select(GradebookAdjustment).where(GradebookAdjustment.gradebook_id == book.id,
-                                                         GradebookAdjustment.student_id == payload.student_id)
-                            .with_for_update().execution_options(populate_existing=True))
+    query = select(GradebookAdjustment).where(GradebookAdjustment.gradebook_id == book.id,
+                                              GradebookAdjustment.student_id == payload.student_id)
+    if (payload.score is not None and db.get_bind().dialect.name == 'mysql'
+            and db.scalar(query.with_only_columns(GradebookAdjustment.id)) is None
+            and _try_grade_insert(db, 'uq_gradebook_adjustment', _write_adjustment, book, actor, payload, None)):
+        return book
+    current = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+    _write_adjustment(db, book, actor, payload, current)
+    return book
+
+
+def _write_adjustment(db, book, actor, payload, current):
     previous = score_text(current.score) if current else None
     if payload.score is None:
         if current: db.delete(current)
@@ -424,7 +566,6 @@ def adjust(db, offering_id, actor, payload):
     audit(db, actor.id, 'gradebook.adjust', 'gradebook', book.id, reason=payload.reason,
           changes={'student_id': payload.student_id, 'before': previous, 'after': score_text(payload.score), 'revision': book.revision})
     db.flush()
-    return book
 
 
 def pending(message, state='pending'):
@@ -697,9 +838,15 @@ def calculate(db, book, *, lock=False):
     # before the record would deadlock with a student's formal submission.
     students = roster(db, book.offering_id, lock=lock)
     targets = {}
+    loaded = None if lock else _draft_target_rows(db, columns, book.offering_id)
     for col in columns:
         if col.source_kind == 'manual': continue
-        try: targets[col.id] = source_target(db, col.source_kind, col.source_id, book.offering_id, lock=False)
+        try:
+            if loaded is None:
+                targets[col.id] = source_target(db, col.source_kind, col.source_id, book.offering_id)
+            else:
+                task = loaded.get((col.source_kind, col.source_id))
+                targets[col.id] = _checked_source(task, col.source_kind, book.offering_id)
         except HTTPException as exc:
             if exc.detail['code'] not in ('GRADE_SOURCE_SCOPE', 'GRADE_SOURCE_UNPUBLISHED'): raise
             targets[col.id] = None
@@ -902,11 +1049,19 @@ def source_options(db, offering_id):
         options.extend({'kind': kind, 'id': r.id, 'title': r.title,
                         'created_at': str(r.created_at) if r.created_at else None}
                        for r in db.scalars(select(model).where(model.offering_id == offering_id, model.status == 'published')) if not getattr(r, 'makeup_for_id', None))
-    for r in db.scalars(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.status == 'published')):
-        entry = db.get(Lesson if r.entry_kind == 'lesson' else ExperimentModule, r.entry_id)
-        if entry: options.append({'kind': 'experiment', 'id': r.id,
-                                  'title': entry.title if r.entry_kind == 'lesson' else entry.name,
-                                  'created_at': str(r.created_at) if r.created_at else None})
+    # Lesson and module IDs can coincide. Keep the type in the join and
+    # project only the title, not the entire lesson body for every option.
+    delivery = OfferingExperiment
+    lesson = delivery.entry_kind == 'lesson'
+    query = (select(delivery.id, delivery.created_at, func.coalesce(Lesson.title, ExperimentModule.name))
+             .select_from(delivery)
+             .outerjoin(Lesson, lesson & (Lesson.id == delivery.entry_id))
+             .outerjoin(ExperimentModule, ~lesson & (ExperimentModule.id == delivery.entry_id))
+             .where(delivery.offering_id == offering_id, delivery.status == 'published'))
+    for ident, created_at, title in db.execute(query):
+        if title is not None:
+            options.append({'kind': 'experiment', 'id': ident, 'title': title,
+                            'created_at': str(created_at) if created_at else None})
     return options
 
 
@@ -930,7 +1085,9 @@ def read_book(db, offering_id, actor, *, include_draft=False):
                 OfferingEnrollment.offering_id == offering_id,
                 OfferingEnrollment.status == 'active')) or 0,
             'config': config_read(db, book) if book else book_config_for(db, offering_id),
-            'draft': (calculate(db, book) if include_draft else None) if book else None,
+            # 非活动授课实例的任务名单为空，重算会把已交考试/作业当作未安排，错误放大人工分。
+            # 只返回已有的正式快照；重新激活后仍可按原条目加载草稿。
+            'draft': calculate(db, book) if book and include_draft and offering.status == 'active' else None,
             'snapshot': snapshot_read(db, latest, actor) if latest else None,
             'sources': source_options(db, offering_id)}
 

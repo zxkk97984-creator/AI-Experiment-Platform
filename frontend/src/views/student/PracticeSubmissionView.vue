@@ -9,7 +9,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import PracticeSubmissionFeedback from '../../components/practice/PracticeSubmissionFeedback.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
 import { usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
-import { isActiveStatus } from '../../components/practice/practiceHelpers.js'
+import { isActiveStatus, practiceResetTime } from '../../components/practice/practiceHelpers.js'
 import { practiceAPI } from '../../api/practice.js'
 
 import { practiceReturnLocation } from '../../components/practice/practiceNavigation.js'
@@ -79,7 +79,7 @@ onBeforeUnmount(stopPolling)
       </PracticeNotice>
 
       <PracticeNotice v-else-if="quotaExhausted" tone="danger" title="今日额度已用完" assertive>
-        今日提交额度或 AI 预算已用尽，明天 0 点后恢复。
+        今日提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime() }} 重置后可重试。
       </PracticeNotice>
 
       <DashboardAsyncState

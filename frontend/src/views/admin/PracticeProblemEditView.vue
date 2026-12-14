@@ -10,6 +10,7 @@ import DsSelect from '../../components/ui/DsSelect.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import UiStatusPill from '../../components/ui/UiStatusPill.vue'
 import AISetupPanel from '../../components/ai/AISetupPanel.vue'
+import { editableCases } from '../../components/practice/practiceCaseEditor.js'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
 import { isPermissionError, isQuotaError, missingRequirementsText, practiceErrorMessage, problemStatusMeta } from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
@@ -47,13 +48,15 @@ const form = ref({
   teacher_constraints: '',
 })
 
+const savedForm = ref({})
+const caseLocks = ref({})
+const busy = computed(() => saving.value || actionBusy.value)
+const dirty = computed(() => Object.keys(form.value).some(key => form.value[key] !== savedForm.value[key]))
 const hasId = computed(() => Boolean(problemId.value))
 const status = computed(() => problemStatusMeta(problem.value?.status || 'draft'))
-const aiReady = computed(() => {
-  const entry = (preflight.value?.problems || []).find((item) => item.id === problemId.value)
-  if (preflight.value?.ready === true && !entry) return true
-  return !entry
-})
+// 预检接口只统计已发布题目。草稿不在待补齐列表中，不代表已就绪。
+const canShowPreflight = computed(() => problem.value?.status === 'published' && Array.isArray(preflight.value?.problems))
+const aiReady = computed(() => !preflight.value?.problems?.some(item => item.id === problemId.value))
 const aiMissing = computed(() => {
   const entry = (preflight.value?.problems || []).find((item) => item.id === problemId.value)
   return entry?.missing || []
@@ -64,22 +67,27 @@ const quotaExhausted = computed(() => aiBudget.value.exhausted === true)
 
 function applyProblem(data) {
   problem.value = data
+  const publicCases = editableCases(data.public_cases || [])
+  const hiddenTests = editableCases(data.hidden_tests || [])
+  caseLocks.value = { public_cases: publicCases.readOnly, hidden_tests: hiddenTests.readOnly }
   form.value = {
     title: data.title || '',
     difficulty: data.difficulty || 'easy',
     tags: (data.tags || []).join(', '),
     prompt: data.prompt || '',
     starter_code: data.starter_code || '',
-    public_cases: JSON.stringify(data.public_cases || [], null, 2),
-    hidden_tests: JSON.stringify(data.hidden_tests || [], null, 2),
+    public_cases: publicCases.text,
+    hidden_tests: hiddenTests.text,
     time_limit_ms: data.time_limit_ms ?? 2000,
     memory_limit_kb: data.memory_limit_kb ?? 262144,
     reference_solution: data.reference_solution || '',
     teacher_constraints: data.teacher_constraints ? JSON.stringify(data.teacher_constraints, null, 2) : '',
   }
+  savedForm.value = { ...form.value }
 }
 
 async function loadPreflight() {
+  preflight.value = null
   try {
     const res = await adminPracticeAPI.getAiPreflight()
     preflight.value = res.data
@@ -128,85 +136,109 @@ function parseJsonField(key, label) {
 
 function buildPayload() {
   jsonErrors.value = {}
-  const publicCases = parseJsonField('public_cases', '公开用例')
-  const hiddenTests = parseJsonField('hidden_tests', '隐藏测试')
-  let constraints
-  if (String(form.value.teacher_constraints || '').trim()) {
-    try {
-      constraints = JSON.parse(form.value.teacher_constraints)
-    } catch {
-      jsonErrors.value = { ...jsonErrors.value, teacher_constraints: '评分侧重不是合法的 JSON' }
+  const payload = {
+    ...form.value,
+    title: form.value.title.trim(),
+    tags: form.value.tags.split(',').map((tag) => tag.trim()).filter(Boolean),
+  }
+  // 更新时只写用户编辑过的字段；标题变更不应重编码用例或覆盖其他页面的配置。
+  if (hasId.value) {
+    for (const key of Object.keys(payload)) {
+      if (form.value[key] === savedForm.value[key]) delete payload[key]
     }
   }
-  if (Object.keys(jsonErrors.value).length) return null
-  return {
-    title: form.value.title.trim(),
-    difficulty: form.value.difficulty,
-    tags: form.value.tags.split(',').map((tag) => tag.trim()).filter(Boolean),
-    prompt: form.value.prompt,
-    starter_code: form.value.starter_code,
-    public_cases: publicCases ?? [],
-    hidden_tests: hiddenTests ?? [],
-    time_limit_ms: Number(form.value.time_limit_ms) || 2000,
-    memory_limit_kb: Number(form.value.memory_limit_kb) || 262144,
-    reference_solution: form.value.reference_solution,
-    teacher_constraints: constraints ?? null,
+  for (const [key, label] of [['public_cases', '公开用例'], ['hidden_tests', '隐藏测试']]) {
+    if (!(key in payload)) continue
+    const items = form.value[key].trim() ? parseJsonField(key, label) : []
+    if (!Array.isArray(items)) {
+      jsonErrors.value[key] ||= label + '必须是 JSON 数组'
+    }
+    payload[key] = items
   }
-}
-
-async function save({ silent = false } = {}) {
-  const payload = buildPayload()
-  if (!payload) return null
-  if (!payload.title) {
+  if ('teacher_constraints' in payload) {
+    const constraints = parseJsonField('teacher_constraints', '评分侧重')
+    if (constraints !== undefined && (!constraints || typeof constraints !== 'object' || Array.isArray(constraints))) {
+      jsonErrors.value.teacher_constraints ||= '评分侧重必须是 JSON 对象'
+    }
+    payload.teacher_constraints = constraints ?? {}
+  }
+  if (Object.keys(jsonErrors.value).length) return null
+  if (!form.value.title.trim()) {
     app.showToast('请填写题目名称', 'error')
     return null
   }
+  return payload
+}
+
+async function persist(payload) {
+  if (!Object.keys(payload).length) return problem.value
+  const res = hasId.value
+    ? await adminPracticeAPI.updateProblem(problemId.value, payload)
+    : await adminPracticeAPI.createProblem(payload)
+  applyProblem(res.data)
+  return res.data
+}
+
+async function save() {
+  if (busy.value) return
+  const payload = buildPayload()
+  if (!payload) return
   saving.value = true
   try {
-    const res = hasId.value
-      ? await adminPracticeAPI.updateProblem(problemId.value, payload)
-      : await adminPracticeAPI.createProblem(payload)
-    applyProblem(res.data)
-    if (!silent) app.showToast('已保存', 'success')
-    if (!hasId.value && res.data?.id) await router.replace(`/admin/practice/problems/${res.data.id}/edit`)
-    await loadPreflight()
-    return res.data
+    const saved = await persist(payload)
+    app.showToast('已保存', 'success')
+    if (!hasId.value) await router.replace(`/admin/practice/problems/${saved.id}/edit`)
+    else await loadPreflight()
   } catch (e) {
     if (isQuotaError(e)) app.showToast('今日额度已用完', 'error')
     else app.showToast(practiceErrorMessage(e, '保存失败，请稍后重试'), 'error')
-    return null
   } finally {
     saving.value = false
   }
 }
 
-async function publish() {
-  if (!hasId.value) {
-    const saved = await save({ silent: true })
-    if (!saved) return
-  }
-  pendingAction.value = 'publish'
+function publish() {
+  if (!busy.value && buildPayload()) pendingAction.value = 'publish'
 }
 
-async function archive() {
+function archive() {
+  if (busy.value) return
+  if (dirty.value) {
+    app.showToast('请先保存修改，再归档题目', 'warning')
+    return
+  }
   pendingAction.value = 'archive'
 }
 
 async function confirmAction() {
   const action = pendingAction.value
-  if (!action) return
+  if (!action || busy.value) return
   actionBusy.value = true
+  let createdId
   try {
-    const res = action === 'publish'
-      ? await adminPracticeAPI.publishProblem(problemId.value)
-      : await adminPracticeAPI.archiveProblem(problemId.value)
-    applyProblem(res.data)
+    let result
+    if (action === 'publish') {
+      const payload = buildPayload()
+      if (!payload) return
+      const saved = await persist(payload)
+      if (!hasId.value) createdId = saved.id
+      result = await adminPracticeAPI.publishProblem(saved.id)
+    } else {
+      result = await adminPracticeAPI.archiveProblem(problemId.value)
+    }
+    applyProblem(result.data)
+    if (!createdId && action === 'publish') await loadPreflight()
     app.showToast(action === 'publish' ? '已发布，学生现在可以看到该题' : '已归档，历史提交与成绩保留', 'success')
-    pendingAction.value = ''
   } catch (e) {
     app.showToast(practiceErrorMessage(e, '操作失败，请稍后重试'), 'error')
   } finally {
-    actionBusy.value = false
+    pendingAction.value = ''
+    // 新建路由按路径重新挂载。先完成发布，再跳转；即使发布失败，也保留已创建的草稿。
+    try {
+      if (createdId) await router.replace(`/admin/practice/problems/${createdId}/edit`)
+    } finally {
+      actionBusy.value = false
+    }
   }
 }
 
@@ -253,7 +285,7 @@ onMounted(load)
               <p class="head-meta">
                 <UiStatusPill :tone="status.tone" :label="status.label" />
                 <UiStatusPill
-                  v-if="hasId"
+                  v-if="canShowPreflight"
                   :tone="aiReady ? 'success' : 'warning'"
                   :label="aiReady ? 'AI 评分标准已就绪' : 'AI 评分标准未就绪'"
                 />
@@ -261,32 +293,31 @@ onMounted(load)
               </p>
             </div>
             <div class="head-actions">
-              <button type="button" class="btn btn-secondary" :disabled="saving" @click="save()">
+              <button type="button" class="btn btn-secondary" :disabled="busy || problem?.status === 'archived'" @click="save()">
                 {{ saving ? '保存中…' : '保存' }}
               </button>
               <button
-                v-if="problem?.status !== 'published'"
                 type="button"
                 class="btn btn-primary"
-                :disabled="saving || actionBusy"
+                :disabled="busy"
                 @click="publish"
-              >发布</button>
+              >{{ problem?.status === 'published' ? '重新发布' : '发布' }}</button>
               <button
-                v-else
+                v-if="problem?.status === 'published'"
                 type="button"
                 class="btn btn-danger"
-                :disabled="actionBusy"
+                :disabled="busy"
                 @click="archive"
               >归档</button>
             </div>
           </header>
 
           <PracticeNotice v-if="isNew" tone="info" title="尚未保存的草稿">
-            保存后才会生成题目记录，AI 评分标准配置在学生可见之前必须准备完成。
+            保存后可配置 AI 评分标准。使用普通判题发布前，请先填写隐藏测试。
           </PracticeNotice>
 
           <PracticeNotice
-            v-if="hasId && !aiReady"
+            v-if="canShowPreflight && !aiReady"
             tone="warning"
             title="AI 评分标准未就绪"
             assertive
@@ -294,7 +325,7 @@ onMounted(load)
             缺少：{{ missingRequirementsText(aiMissing) || '评分标准或评分版本' }}。切换到 AI 综合判题前必须补齐，否则全局切换会被拒绝。
           </PracticeNotice>
 
-          <div class="edit-grid">
+          <fieldset class="edit-grid" :disabled="busy || problem?.status === 'archived'">
             <section class="form-panel">
               <h2 class="panel-title">基础信息</h2>
               <label class="field">
@@ -326,7 +357,7 @@ onMounted(load)
               <div class="two-col">
                 <label class="field">
                   <span class="field-label">时间限制（毫秒）</span>
-                  <input v-model.number="form.time_limit_ms" class="input" type="number" min="100" max="60000" />
+                  <input v-model.number="form.time_limit_ms" class="input" type="number" min="500" max="60000" />
                 </label>
                 <label class="field">
                   <span class="field-label">内存限制（KB）</span>
@@ -339,12 +370,14 @@ onMounted(load)
               <h2 class="panel-title">判题与评分</h2>
               <label class="field">
                 <span class="field-label">公开用例（JSON 数组）</span>
-                <textarea v-model="form.public_cases" class="textarea mono" rows="5" placeholder='[{"args": [[1, -2, 3]], "expected": 4}]'></textarea>
+                <textarea v-model="form.public_cases" :readonly="caseLocks.public_cases" class="textarea mono" rows="5" placeholder='[{"args": [[1, -2, 3]], "expected": 4}]'></textarea>
+                <span v-if="caseLocks.public_cases" class="panel-sub">历史用例含特殊类型，仅供查看；保存其他字段时会原样保留。</span>
                 <span v-if="jsonErrors.public_cases" class="field-error">{{ jsonErrors.public_cases }}</span>
               </label>
               <label class="field">
                 <span class="field-label">隐藏测试（JSON 数组）</span>
-                <textarea v-model="form.hidden_tests" class="textarea mono" rows="5" placeholder='[{"args": [[]], "expected": 0}]'></textarea>
+                <textarea v-model="form.hidden_tests" :readonly="caseLocks.hidden_tests" class="textarea mono" rows="5" placeholder='[{"args": [[]], "expected": 0}]'></textarea>
+                <span v-if="caseLocks.hidden_tests" class="panel-sub">历史用例含特殊类型，仅供查看；保存其他字段时会原样保留。</span>
                 <span v-if="jsonErrors.hidden_tests" class="field-error">{{ jsonErrors.hidden_tests }}</span>
               </label>
               <label class="field">
@@ -357,7 +390,7 @@ onMounted(load)
                 <span v-if="jsonErrors.teacher_constraints" class="field-error">{{ jsonErrors.teacher_constraints }}</span>
               </label>
             </section>
-          </div>
+          </fieldset>
 
           <section class="ai-panel">
             <h2 class="panel-title">AI 评分标准</h2>
@@ -385,12 +418,12 @@ onMounted(load)
       <ConfirmDialog
         v-if="pendingAction"
         :title="pendingAction === 'publish' ? '发布练习题' : '归档练习题'"
-        :message="pendingAction === 'publish' ? `发布后学生可在练习中心看到《${form.title}》。` : `归档后学生不再看到《${form.title}》，历史提交与成绩保留。`"
+        :message="pendingAction === 'publish' ? `确认后将保存当前内容并发布，学生可在练习中心看到《${form.title}》。` : `归档后学生不再看到《${form.title}》，历史提交与成绩保留。`"
         :confirm-text="pendingAction === 'publish' ? '发布' : '归档'"
         :danger="pendingAction === 'archive'"
         :busy="actionBusy"
         @confirm="confirmAction"
-        @cancel="pendingAction = ''"
+        @cancel="!busy && (pendingAction = '')"
       />
     </section>
   </AppLayout>
@@ -404,7 +437,7 @@ onMounted(load)
 .head-meta { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; margin: var(--space-3) 0 0; }
 .head-actions { display: flex; gap: var(--space-2); }
 .meta { color: var(--muted); font-size: var(--text-sm); }
-.edit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-4); align-items: start; }
+.edit-grid { min-width: 0; border: 0; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-4); align-items: start; }
 .form-panel, .ai-panel { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .panel-title { margin: 0; font-size: var(--text-md); }
 .panel-sub { margin: 0; color: var(--muted); font-size: var(--text-md); }

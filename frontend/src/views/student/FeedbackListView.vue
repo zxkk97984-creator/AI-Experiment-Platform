@@ -11,6 +11,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import AppIcon from '../../components/ui/AppIcon.vue'
 import { accountAPI } from '../../api/accountManagement.js'
 import { dashboardAPI } from '../../api/dashboard.js'
+import { parseApiDateTime } from '../../utils/format.js'
 import { feedbackStatus, filterFeedback } from '../../utils/studentUi.js'
 
 const router = useRouter()
@@ -83,10 +84,11 @@ const filteredItems = computed(() => {
     query: filters.query,
   })
   if (filters.time === 'week') {
-    const cutoff = Date.now() - 7 * DAY
+    const now = Date.now()
+    const cutoff = now - 7 * DAY
     list = list.filter((item) => {
-      const t = item.graded_at ? new Date(item.graded_at).getTime() : null
-      return t != null && !Number.isNaN(t) && t >= cutoff
+      const t = item.graded_at ? parseApiDateTime(item.graded_at).getTime() : null
+      return t != null && !Number.isNaN(t) && t >= cutoff && t <= now
     })
   }
   return list
@@ -108,6 +110,15 @@ function onPageSizeChange() {
   page.value = 1
 }
 
+function openFeedback(item) {
+  // 实验 route 指向可继续编辑的 Notebook；详情应当展示本次提交的快照和评语。
+  if (item.kind === 'experiment' && Number.isSafeInteger(item.id) && item.id > 0) {
+    go('/student/history/experiment/' + item.id)
+    return
+  }
+  go(item.route)
+}
+
 function go(route) {
   // 仅允许服务端返回的学生相对路由
   if (route === '/student' || route.startsWith('/student/')) {
@@ -117,7 +128,7 @@ function go(route) {
 
 function formatTime(value) {
   if (!value) return ''
-  const date = new Date(value)
+  const date = parseApiDateTime(value)
   return Number.isNaN(date.getTime()) ? '' : timeFmt.format(date)
 }
 
@@ -216,7 +227,7 @@ onMounted(loadFeedback)
               <span class="feedback-pill" :class="'status-' + statusTone[feedbackStatus(item)]">
                 {{ item.kind === 'exam' && feedbackStatus(item) === 'needs_revision' ? '未及格' : item.feedback && item.score == null ? '已反馈，待评分' : statusLabel[feedbackStatus(item)] }}
               </span>
-              <button type="button" class="detail-link" @click="go(item.route)">
+              <button type="button" class="detail-link" @click="openFeedback(item)">
                 查看详情
                 <AppIcon name="arrow-right" :size="14" />
               </button>
@@ -253,7 +264,7 @@ onMounted(loadFeedback)
           <p v-if="!history.total">暂无提交记录</p>
           <p v-for="row in history.items" :key="row.kind + row.submission_id">
             <button class="btn btn-secondary" @click="go('/student/history/' + row.kind + '/' + row.submission_id)">
-              {{ formatTime(row.submitted_at) }} · {{ row.course_title }} · {{ kindLabel[row.kind] }} · {{ row.entry_title }}
+              {{ formatTime(row.submitted_at) }} · {{ row.course_title }} · {{ kindLabel[row.kind] }} · {{ row.entry_title }} · 提交 #{{ row.submission_id }}
             </button>
           </p>
           <div class="page-nav">

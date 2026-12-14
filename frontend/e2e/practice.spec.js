@@ -181,6 +181,7 @@ test.describe('学生：作答与反馈', () => {
     await page.goto('/student/practice/mine')
     await expect(page.getByRole('heading', { name: '练习记录' })).toBeVisible()
     await expect(page.getByText('已通过题目')).toBeVisible()
+    await expect(page.locator('.metric').filter({ hasText: '正确率' }).locator('.m-value')).toHaveText('75%')
     await expect(page.getByText('今日已提交 4 / 20 次')).toBeVisible()
     await expect(page.getByText('100 / 100')).toBeVisible()
     await shot(page, 'student-practice-mine-desktop-1542')
@@ -256,9 +257,17 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await expect.poll(() => state.settingsPatches.at(-1)).toMatchObject({ grading_mode: 'ai' })
     await shot(page, 'admin-practice-settings-preflight-blocked')
 
-    // 额度与并发保存
-    await page.getByRole('button', { name: '保存配置' }).click()
-    await expect.poll(() => state.settingsPatches.at(-1)).toMatchObject({ max_concurrent_practice_jobs: 4 })
+    // 只提交已修改字段，空白不是不限额。
+    const save = page.getByRole('button', { name: '保存配置' })
+    await expect(save).toBeDisabled()
+    await page.getByLabel('练习队列并发上限').fill('8')
+    await page.getByLabel('每日 AI 预算（tokens）').fill('')
+    await expect(save).toBeDisabled()
+    await page.getByLabel('每日 AI 预算（tokens）').fill('0')
+    await save.click()
+    await expect.poll(() => state.settingsPatches.at(-1)).toEqual({
+      max_concurrent_practice_jobs: 8, daily_ai_budget_tokens: 0,
+    })
   })
 
   test('用量页：预算耗尽与队列占用', async ({ page }) => {

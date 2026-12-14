@@ -78,10 +78,20 @@ export function queuePositionText(submission) {
   return `排队中（第 ${position} 位）`
 }
 
+// 服务端按 UTC 日期结算；本地时钟只用于显示和恢复手动重试，额度仍由服务端判定。
+export function nextPracticeReset(now = Date.now()) {
+  const next = new Date(now)
+  return next.setUTCHours(24, 0, 0, 0)
+}
+
+export function practiceResetTime(at) {
+  return new Date(at ?? nextPracticeReset()).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
 export function isQuotaError(error) {
   const detail = error?.response?.data?.detail
   const code = typeof detail === 'string' ? detail : detail?.code
-  return error?.response?.status === 429 || code === 'QUOTA_EXHAUSTED'
+  return code === 'QUOTA_EXHAUSTED'
 }
 
 export function isPermissionError(error) {
@@ -105,11 +115,13 @@ const ERROR_CODE_TEXT = {
 /** 学生可见的错误文案：额度、权限、未找到、限流各有明确说法 */
 export function practiceErrorMessage(error, fallback = '操作失败，请稍后重试') {
   if (!error?.response) return '网络异常，请检查连接后重试'
+  const detail = error.response.data?.detail
+  // 成绩异议与练习提交共用 429，但次数限制彼此独立。
+  if (detail?.code === 'APPEAL_DAILY_LIMITED') return detail.message || '今日成绩异议次数已达上限，请明天再试'
   if (isQuotaError(error)) return ERROR_CODE_TEXT.QUOTA_EXHAUSTED
   if (isPermissionError(error)) return '当前账号没有自主练习的管理权限'
   if (isNotFoundError(error)) return '题目或提交记录不存在'
   if (error.response.status === 429) return '操作过于频繁，请稍后再试'
-  const detail = error.response.data?.detail
   const code = detail?.code
   if (code && ERROR_CODE_TEXT[code]) return ERROR_CODE_TEXT[code]
   if (detail?.message) return detail.message

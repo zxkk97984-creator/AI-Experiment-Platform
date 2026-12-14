@@ -7,7 +7,7 @@ import hmac
 from sqlalchemy import select
 
 from app.errors import api_error
-from app.models import ExperimentRecord, ExperimentSubmission, User
+from app.models import ExperimentRecord, ExperimentSubmission, OfferingEnrollment, User
 from app.models.lab import LabAssessment, LabGradeRevision, LabRecord, LabRun, LabSubmission
 
 
@@ -26,13 +26,19 @@ def leaderboard(db, record, user, settings):
     rec, bound = ExperimentRecord.__table__, LabRecord.__table__
     submitted, state = ExperimentSubmission.__table__, LabSubmission.__table__
     grade, users = LabGradeRevision.__table__, User.__table__
+    # A transfer preserves the old submission and grade for history, but that
+    # learner is no longer part of the original class's current ranking.
+    enrollment = OfferingEnrollment.__table__
     query = (select(rec.c.student_id, users.c.real_name, grade.c.total,
         grade.c.metrics, grade.c.run_id, submitted.c.id.label('submission_id'))
         .select_from(rec.join(bound, bound.c.record_id == rec.c.id)
             .join(submitted, submitted.c.id == bound.c.selected_submission_id)
             .join(state, state.c.submission_id == submitted.c.id)
             .join(grade, grade.c.id == state.c.published_grade_id)
-            .join(users, users.c.id == rec.c.student_id))
+            .join(users, users.c.id == rec.c.student_id)
+            .join(enrollment, (enrollment.c.offering_id == rec.c.offering_id)
+                  & (enrollment.c.student_id == rec.c.student_id)
+                  & (enrollment.c.status == 'active')))
         .where(rec.c.offering_id == offering.id, bound.c.assessment_id == assessment.id,
             grade.c.assessment_id == assessment.id, grade.c.published_at.is_not(None),
             rec.c.lesson_id == record.lesson_id, rec.c.module_id == record.module_id)

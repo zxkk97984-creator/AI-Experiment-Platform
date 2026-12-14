@@ -8,8 +8,10 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { submissionsAPI } from '../../api/submissions.js'
+import { formatSubmissionScore } from '../../utils/submissionScore.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
+import { submissionEntry, submissionOptions } from '../../utils/submissionEntryFilter.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const route = useRoute()
@@ -24,12 +26,18 @@ const pageSize = 10
 const total = ref(0)
 const summary = reactive({ total: 0, pending: 0, graded: 0, review: 0, failed: 0 })
 const filterOptions = reactive({ courses: [], entries: [] })
+const queryKind = typeof route.query.kind === 'string' ? route.query.kind : 'all'
+const initialKind = queryKind === 'all' && route.query.entry_id && ['lesson', 'module'].includes(route.query.entry_type)
+  ? 'experiment'
+  : queryKind
 const filters = reactive({
   q: typeof route.query.q === 'string' ? route.query.q : '',
   courseId: typeof route.query.course_id === 'string' ? route.query.course_id : '',
-  kind: typeof route.query.kind === 'string' ? route.query.kind : 'all',
+  kind: initialKind,
   status: typeof route.query.status === 'string' ? route.query.status : typeof route.query.review_status === 'string' ? 'pending_grading' : 'all',
-  entryId: typeof route.query.entry_id === 'string' ? route.query.entry_id : '',
+  entry: typeof route.query.entry_id === 'string' && route.query.entry_id
+    ? submissionEntry({ id: route.query.entry_id, kind: initialKind, entry_type: route.query.entry_type })
+    : null,
   sort: 'submitted_desc',
 })
 
@@ -48,9 +56,34 @@ const statusMap = {
 }
 const kindMap = { experiment: '实验', assignment: '作业', exam: '考试' }
 
+const selectedKind = computed({
+  get: () => filters.kind,
+  set(kind) {
+    filters.kind = kind
+    filters.entry = null
+  },
+})
+const entryOptions = computed(() => {
+  const options = submissionOptions(filterOptions.entries)
+    .filter(entry => filters.kind === 'all' || entry.kind === filters.kind)
+  const selected = filters.entry
+  // 旧深链可能只有编号，仍按所有匹配来源查询，不能把它显示成某一条同号任务。
+  if (selected && !options.some(entry => entry.key === selected.key)) {
+    options.unshift({ ...selected, label: (kindMap[filters.kind] || '全部类型') + ' · 编号 ' + selected.id })
+  }
+  return options
+})
+const selectedEntry = computed({
+  get: () => filters.entry?.key || '',
+  set(key) {
+    filters.entry = entryOptions.value.find(entry => entry.key === key) || null
+    if (filters.entry) filters.kind = filters.entry.kind
+  },
+})
+
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const hasFilters = computed(() => Boolean(
-  filters.q.trim() || filters.courseId || filters.entryId || filters.kind !== 'all' || filters.status !== 'all',
+  filters.q.trim() || filters.courseId || filters.entry || filters.kind !== 'all' || filters.status !== 'all',
 ))
 
 let searchTimer = null
@@ -75,7 +108,10 @@ async function load() {
     }
     if (filters.q.trim()) params.q = filters.q.trim()
     if (filters.courseId) params.course_id = Number(filters.courseId)
-    if (filters.entryId) params.entry_id = Number(filters.entryId)
+    if (filters.entry) {
+      params.entry_id = filters.entry.id
+      if (filters.entry.entryType) params.entry_type = filters.entry.entryType
+    }
 
     const res = await submissionsAPI.unified(params)
     if (!requestGuard.isLatest(token)) return
@@ -124,7 +160,7 @@ function openRow(row) {
 function clearFilters() {
   filters.q = ''
   filters.courseId = ''
-  filters.entryId = ''
+  filters.entry = null
   filters.kind = 'all'
   filters.status = 'all'
   window.clearTimeout(searchTimer)
@@ -132,7 +168,7 @@ function clearFilters() {
 }
 
 watch(() => filters.q, scheduleSearch)
-watch(() => [filters.courseId, filters.entryId, filters.kind, filters.status, filters.sort], reloadFromFirstPage)
+watch(() => [filters.courseId, filters.entry, filters.kind, filters.status, filters.sort], reloadFromFirstPage)
 onMounted(() => {
   loadOptions()
   load()
@@ -177,7 +213,7 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
           </label>
 
           <label class="select" style="width: 160px;">
-            <DsSelect v-model="filters.kind" aria-label="按提交类型筛选">
+            <DsSelect v-model="selectedKind" aria-label="按提交类型筛选">
               <option value="all">全部类型</option>
               <option value="experiment">实验</option>
               <option value="assignment">作业</option>
@@ -186,9 +222,9 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
           </label>
 
           <label class="select" style="width: 190px;">
-            <DsSelect v-model="filters.entryId" aria-label="按任务筛选">
+            <DsSelect v-model="selectedEntry" aria-label="按任务筛选">
               <option value="">全部实验 / 作业 / 考试</option>
-              <option v-for="entry in filterOptions.entries" :key="entry.kind + '-' + entry.id" :value="String(entry.id)">{{ entry.name }}</option>
+              <option v-for="entry in entryOptions" :key="entry.key" :value="entry.key">{{ entry.label }}</option>
             </DsSelect>
           </label>
 
@@ -244,7 +280,7 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
                   <th>课程</th>
                   <th>状态</th>
                   <th class="cell-num">测试</th>
-                  <th class="cell-num">AI 得分</th>
+                  <th class="cell-num">得分</th>
                   <th>提交时间</th>
                   <th class="col-actions">操作</th>
                 </tr>
@@ -264,7 +300,11 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
                     </span>
                   </td>
                   <td class="cell-num">{{ row.tests_total != null ? `${row.tests_passed ?? 0} / ${row.tests_total}` : '—' }}</td>
-                  <td class="cell-num score-cell">{{ row.ai_score != null ? Number(row.ai_score).toFixed(1) : row.score != null ? Number(row.score).toFixed(1) : '—' }}</td>
+                  <td class="cell-num score-cell">
+                    <template v-if="row.score != null">{{ formatSubmissionScore(row.score) }}</template>
+                    <template v-else-if="row.ai_score != null">AI {{ formatSubmissionScore(row.ai_score) }}</template>
+                    <template v-else>—</template>
+                  </td>
                   <td class="meta">{{ formatDateTime(row.submitted_at) }}</td>
                   <td class="col-actions">
                     <button type="button" class="btn row-action" :class="row.status === 'pending_grading' ? 'btn-primary btn-sm' : 'btn-ghost btn-sm'" @click.stop="openRow(row)">

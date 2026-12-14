@@ -78,16 +78,19 @@ export function useWizard(props, config, emit) {
       flush()
     }
   }
+  // 在途请求可能把服务器改成中间值。即使用户改回上次保存的内容，
+  // 也要让 flush 等待新修订号，再比较最终快照，避免撤回的内容丢失。
+  const needsFlush = () => ready && !conflict.value && (saving || snapshot() !== previous)
   watch(snapshot, () => {
-    if (!ready || conflict.value || snapshot() === previous) return
+    if (!needsFlush()) return
     clearTimeout(timer)
     status.value = '待保存'
     emit('pending', true)
     timer = setTimeout(() => flush(), 650)
   })
-  watch(step, () => { if (ready && snapshot() !== previous) flush() })
+  watch(step, () => { if (needsFlush()) flush() })
   watch(mode, () => { if (step.value >= steps.value.length) step.value = 0 })
-  onBeforeUnmount(() => { if (ready && snapshot() !== previous) flush() })
+  onBeforeUnmount(() => { if (needsFlush()) flush() })
   function discard() {
     ready = false
     clearTimeout(timer)

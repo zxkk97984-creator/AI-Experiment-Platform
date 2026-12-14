@@ -12,6 +12,8 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { formatDateTime } from '../../utils/format.js'
+import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
+import { submissionEntry, submissionOptions } from '../../utils/submissionEntryFilter.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const route = useRoute()
@@ -28,10 +30,13 @@ const pageSize = 10
 const total = ref(0)
 const summary = reactive({ total: 0, pending: 0, graded: 0 })
 const filterOptions = reactive({ courses: [], entries: [] })
+const initialEntryId = positiveRouteId(route.query.entry_id)
 const filters = reactive({
   q: typeof route.query.q === 'string' ? route.query.q : '',
   courseId: '',
-  entryId: '',
+  entry: initialEntryId && ['lesson', 'module'].includes(route.query.entry_type)
+    ? submissionEntry({ id: initialEntryId, entry_type: route.query.entry_type })
+    : null,
   reviewStatus: '',
   sort: 'submitted_desc',
 })
@@ -39,9 +44,25 @@ const filters = reactive({
 let searchTimer = null
 const requestGuard = createLatestRequestGuard()
 
+const entryOptions = computed(() => {
+  const options = submissionOptions(filterOptions.entries)
+  const selected = filters.entry
+  // 深链指向尚无提交的实验或旧后端没有来源标识时，不能误显示为“全部实验”。
+  if (selected && !options.some(option => option.key === selected.key)) {
+    const unknownSource = options.some(option => option.id === selected.id && !option.entryType)
+    const label = unknownSource || !selected.entryType ? '未区分来源' : selected.entryType === 'module' ? '独立实验' : '课时实验'
+    options.unshift({ ...selected, label: label + ' · 编号 ' + selected.id })
+  }
+  return options
+})
+const selectedEntry = computed({
+  get: () => filters.entry?.key || '',
+  set(key) { filters.entry = entryOptions.value.find(entry => entry.key === key) || null },
+})
+
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const hasFilters = computed(() => Boolean(
-  filters.q || filters.courseId || filters.entryId || filters.reviewStatus,
+  filters.q || filters.courseId || filters.entry || filters.reviewStatus,
 ))
 
 async function load({ initial = false } = {}) {
@@ -58,7 +79,10 @@ async function load({ initial = false } = {}) {
     if (route.query.record_id) params.record_id = route.query.record_id
     if (filters.q.trim()) params.q = filters.q.trim()
     if (filters.courseId) params.course_id = Number(filters.courseId)
-    if (filters.entryId) params.entry_id = Number(filters.entryId)
+    if (filters.entry) {
+      params.entry_id = filters.entry.id
+      if (filters.entry.entryType) params.entry_type = filters.entry.entryType
+    }
     if (filters.reviewStatus) params.review_status = filters.reviewStatus
 
     const res = await experimentsAPI.listSubmissions(params)
@@ -104,7 +128,7 @@ function goPage(nextPage) {
 function clearFilters() {
   filters.q = ''
   filters.courseId = ''
-  filters.entryId = ''
+  filters.entry = null
   filters.reviewStatus = ''
   filters.sort = 'submitted_desc'
   window.clearTimeout(searchTimer)
@@ -114,7 +138,7 @@ function clearFilters() {
 
 watch(() => filters.q, scheduleSearch)
 watch(
-  () => [filters.courseId, filters.entryId, filters.reviewStatus, filters.sort],
+  () => [filters.courseId, filters.entry, filters.reviewStatus, filters.sort],
   reloadFromFirstPage,
 )
 
@@ -157,9 +181,9 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
           </label>
 
           <label class="select" style="width: 170px;">
-            <DsSelect v-model="filters.entryId" aria-label="按实验筛选">
+            <DsSelect v-model="selectedEntry" aria-label="按实验筛选">
               <option value="">全部实验</option>
-              <option v-for="entry in filterOptions.entries" :key="entry.id" :value="String(entry.id)">{{ entry.name }}</option>
+              <option v-for="entry in entryOptions" :key="entry.key" :value="entry.key">{{ entry.label }}</option>
             </DsSelect>
           </label>
 

@@ -190,7 +190,7 @@ describe('学生端分关学习面板', () => {
 
   it('offers check retry and attempt history for a failed stage', async () => {
     labProgressionAPI.listAttempts.mockResolvedValue({
-      data: { items: [{ id: 1, attempt_number: 2, status: 'failed', created_at: '2026-11-02T12:00:00Z', checks: [{ id: 'check-2', status: 'failed', message: '形状不正确' }], teacher_decision: { action: 'confirm', reason: '课堂检查' } }], total: 1 },
+      data: { items: [{ id: 1, attempt_number: 2, status: 'failed', created_at: '2026-11-02T17:04:05', checks: [{ id: 'check-2', status: 'failed', message: '形状不正确' }], teacher_decision: { action: 'confirm', reason: '课堂检查' } }], total: 1 },
     })
     const { wrapper, progression } = await setup()
     const retrySpy = vi.spyOn(progression, 'retryCheck').mockResolvedValue(true)
@@ -202,7 +202,58 @@ describe('学生端分关学习面板', () => {
     await flushPromises()
     expect(labProgressionAPI.listAttempts).toHaveBeenCalledWith(101, 'stage-2', { page: 1, page_size: 20 })
     expect(failedStage.text()).toContain('第 2 次')
+    expect(failedStage.get('.stage-attempt-time').text()).toBe(new Date('2026-11-02T17:04:05Z').toLocaleString('zh-CN'))
     expect(failedStage.text()).toContain('教师确认通过：课堂检查')
+  })
+
+  it('翻页失败时不伪装空记录，重试仍取该页，能回到最新尝试', async () => {
+    const page = n => ({ data: {
+      items: [{ id: n, status: 'failed', attempt_number: n === 1 ? 21 : 1 }], total: 21, page: n, page_size: 20,
+    } })
+    labProgressionAPI.listAttempts.mockResolvedValueOnce(page(1)).mockRejectedValueOnce(new Error('断网'))
+      .mockResolvedValueOnce(page(2)).mockResolvedValueOnce(page(1))
+    const { wrapper } = await setup()
+    const failed = stageItem(wrapper, 'stage-2')
+    await button(failed, '查看尝试记录').trigger('click')
+    await flushPromises()
+    const history = failed.get('.stage-attempts')
+    expect(history.text()).toContain('第 21 次')
+    expect(history.text()).toContain('1 / 2')
+    await button(history, '下一页').trigger('click')
+    await flushPromises()
+    expect(history.find('[role="alert"]').exists()).toBe(true)
+    expect(history.text()).not.toContain('暂无尝试记录')
+    await button(history, '重试').trigger('click')
+    await flushPromises()
+    expect(history.text()).toContain('第 1 次')
+    expect(button(history, '下一页').element.disabled).toBe(true)
+    await button(history, '上一页').trigger('click')
+    await flushPromises()
+    expect(history.text()).toContain('第 21 次')
+    expect(labProgressionAPI.listAttempts.mock.calls.map(([, , params]) => params.page)).toEqual([1, 2, 2, 1])
+  })
+
+  it('关卡尝试次数变化时重新载入展开的历史，关闭后不重复请求', async () => {
+    const { wrapper, progression } = await setup()
+    labProgressionAPI.listAttempts.mockResolvedValueOnce({ data: { items: [{ id: 2 }] } })
+      .mockResolvedValueOnce({ data: { items: [{ id: 3 }] } })
+    const stage = stageItem(wrapper, 'stage-2')
+    await button(stage, '查看尝试记录').trigger('click')
+    await flushPromises()
+    const update = async count => {
+      const data = payload()
+      data.stages[1].attempt_count = count
+      labProgressionAPI.getProgression.mockResolvedValue({ data })
+      await progression.refresh()
+      await flushPromises()
+    }
+    await update(2)
+    expect(labProgressionAPI.listAttempts).toHaveBeenCalledTimes(1)
+    await update(3)
+    expect(stage.get('.stage-attempts').text()).toContain('第 3 次')
+    await button(stage, '收起尝试').trigger('click')
+    await update(4)
+    expect(labProgressionAPI.listAttempts).toHaveBeenCalledTimes(2)
   })
 
   it('only enables formal submission when the server permission allows it', async () => {

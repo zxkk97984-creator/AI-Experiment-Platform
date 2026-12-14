@@ -469,6 +469,8 @@ def requeue_stale_jobs(db: Session, *, job_type: str | None = None,
                     model.id == job.id,
                     model.grading_status == "queued",
                     model.queued_at == job.queued_at,
+                    # A previous row can expire this object; recheck the cutoff on the current row.
+                    model.queued_at < queued_deadline,
                 )
                 .values(queued_at=now)
             )

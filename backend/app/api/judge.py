@@ -144,19 +144,6 @@ def create_submission(
             return student_projection(existing, db)
 
     require_assignment_before_deadline(assignment)
-    # check max attempts
-    # 平台自身故障（system_error：Docker/环境/结果不可验证等）不消耗学生次数——
-    # 只统计真正产生了判题结论的提交（见 docs 中的"系统错误不扣分"约定）。
-    if question.max_attempts is not None:
-        count = db.scalar(
-            select(func.count()).select_from(Submission).where(
-                Submission.question_id == payload.question_id,
-                Submission.student_id == current_user.id,
-                Submission.grading_status != "system_error",
-            )
-        ) or 0
-        if count >= question.max_attempts:
-            raise api_error(400, "MAX_ATTEMPTS_REACHED", f"已达到最大提交次数（{question.max_attempts}次）")
     # Phase 5（计划 8.2）：入队前冻结实际使用的环境版本与 import 策略快照。
     # 题目覆盖优先，否则作业默认环境；策略 inherit → 作业策略。
     env_id = question.environment_version_id or assignment.environment_version_id
@@ -184,6 +171,22 @@ def create_submission(
 
     bind_submission_version(db, submission)
     try:
+        if question.max_attempts is not None:
+            # 先写入本次待提交记录，再在作业写锁内做当前读。鉴权可能已建立旧的
+            # InnoDB 快照；先锁未命中的范围再插入也会使不同班级的首次提交互相等待。
+            # 系统错误不计次；超额时回滚本次记录，提交成功前不触发入队。
+            db.flush()
+            used = db.scalar(
+                select(func.count()).select_from(Submission).where(
+                    Submission.question_id == payload.question_id,
+                    Submission.student_id == current_user.id,
+                    Submission.grading_status != "system_error",
+                ).with_for_update(read=True)
+            )
+            if used > question.max_attempts:
+                limit = question.max_attempts
+                db.rollback()
+                raise api_error(400, "MAX_ATTEMPTS_REACHED", f"已达到最大提交次数（{limit}次）")
         db.commit()
     except IntegrityError:
         # 并发同键：唯一约束是事实源，读取 winner 并按幂等语义返回；
@@ -291,6 +294,7 @@ def get_teacher_submission_detail(
         status=submission.status,
         grading_status=submission.grading_status,
         score=submission.score,
+        result_revision=submission.result_revision,
         created_at=submission.created_at,
         finished_at=submission.finished_at,
         tests_passed=submission.tests_passed,

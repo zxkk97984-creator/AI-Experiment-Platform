@@ -11,6 +11,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import { useAuthStore } from '../../stores/auth.js'
+import { parseApiDateTime } from '../../utils/format.js'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -35,6 +36,10 @@ const timeFmt = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
+const scoreFmt = new Intl.NumberFormat('zh-CN', {
+  useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 2,
+})
+
 const workStatusMap = {
   pending_grading: { label: '待评分', tone: 'badge-warning' },
   review_required: { label: '待复核', tone: 'badge-info' },
@@ -44,22 +49,34 @@ const workStatusMap = {
 }
 
 const allWorkItems = computed(() => dashboard.value?.work_items || [])
-const aiReviewItems = computed(() => allWorkItems.value.filter((item) => (
+const reviewItems = computed(() => allWorkItems.value.filter((item) => (
   item.kind === 'ai_review' || item.status === 'review_required'
 )))
-const focusItems = computed(() => aiReviewItems.value.length ? aiReviewItems.value : allWorkItems.value)
-const focusBreakdown = computed(() => focusItems.value.slice(0, 3))
-const focusCount = computed(() => {
-  if (aiReviewItems.value.length) {
-    return aiReviewItems.value.reduce((total, item) => total + Number(item.count || 0), 0)
-      || Number(dashboard.value?.summary?.pending_review_count || 0)
-  }
-  return Number(focusItems.value[0]?.count || dashboard.value?.summary?.pending_grading_count || 0)
+const gradingItems = computed(() => allWorkItems.value.filter((item) => item.status === 'pending_grading'))
+// Work items are urgency-sorted and capped. Keep the original first action,
+// and count only the matching batches in this queue (not global totals).
+const gradingFirst = computed(() => allWorkItems.value[0]?.status === 'pending_grading')
+const focusItems = computed(() => {
+  if (reviewItems.value.length) return reviewItems.value
+  if (gradingFirst.value) return gradingItems.value
+  return allWorkItems.value.filter((item) => item.status !== 'pending_grading')
 })
-const focusKind = computed(() => aiReviewItems.value.length ? 'AI 评分复核' : '待评分工作')
-const focusTitle = computed(() => (
-  focusItems.value.length ? `${focusCount.value} 份结果等待教师确认` : '当前没有需要教师处理的事项'
-))
+const focusBreakdown = computed(() => focusItems.value.slice(0, 3))
+const focusKind = computed(() => {
+  if (!focusItems.value.length) return '教学工作'
+  if (!reviewItems.value.length) return gradingFirst.value ? '待评分工作' : '教学提醒'
+  if (reviewItems.value.every((item) => item.kind === 'ai_review')) return 'AI 评分复核'
+  if (reviewItems.value.every((item) => item.kind === 'experiment_review')) return '实验复核'
+  return '评分复核'
+})
+const focusTitle = computed(() => {
+  if (!focusItems.value.length) return '当前没有需要教师处理的事项'
+  if (!reviewItems.value.length && !gradingFirst.value) {
+    return `${focusItems.value.length} 项教学提醒待处理`
+  }
+  const count = focusItems.value.reduce((total, item) => total + Number(item.count ?? 1), 0)
+  return reviewItems.value.length ? `${count} 份结果等待教师确认` : `${count} 份提交等待评分`
+})
 const focusMeta = computed(() => {
   const courses = [...new Set(focusItems.value.map((item) => item.course_title).filter(Boolean))]
   if (!courses.length) return '课程运行平稳，可以继续查看教学进度'
@@ -67,10 +84,8 @@ const focusMeta = computed(() => {
 })
 const focusRoute = computed(() => focusItems.value[0]?.route || '/teacher/courses')
 const filteredWorkItems = computed(() => {
-  if (queueFilter.value === 'ai') return aiReviewItems.value
-  if (queueFilter.value === 'grading') {
-    return allWorkItems.value.filter((item) => item.status === 'pending_grading')
-  }
+  if (queueFilter.value === 'review') return reviewItems.value
+  if (queueFilter.value === 'grading') return gradingItems.value
   return allWorkItems.value
 })
 const recentSubmissions = computed(() => (dashboard.value?.recent_submissions || []).slice(0, 10))
@@ -125,7 +140,7 @@ function go(route) {
 
 function formatTime(value) {
   if (!value) return ''
-  const date = new Date(value)
+  const date = parseApiDateTime(value)
   return Number.isNaN(date.getTime()) ? '' : timeFmt.format(date)
 }
 
@@ -152,8 +167,8 @@ function submissionStatus(row) {
   return workStatusMap[row.status] || { label: row.status || '—', tone: 'badge-neutral' }
 }
 function submissionScore(row) {
-  if (row.ai_score != null) return Number(row.ai_score).toFixed(1)
-  if (row.score != null) return Number(row.score).toFixed(1)
+  if (row.score != null) return scoreFmt.format(row.score)
+  if (row.ai_score != null) return `AI ${scoreFmt.format(row.ai_score)}`
   return '—'
 }
 function testsText(row) {
@@ -236,7 +251,7 @@ onMounted(loadDashboard)
                   </button>
                 </div>
                 <div v-if="focusBreakdown.length" class="review-breakdown" aria-label="重点批次概览">
-                  <div v-for="item in focusBreakdown" :key="item.kind + '-' + item.id" class="review-stat">
+                  <div v-for="item in focusBreakdown" :key="item.kind + '-' + item.id + '-' + item.route" class="review-stat">
                     <strong>{{ item.count ?? 1 }}</strong>
                     <span>{{ item.course_title || item.title }}<template v-if="item.time_at"> · {{ formatTime(item.time_at) }}</template></span>
                   </div>
@@ -248,12 +263,12 @@ onMounted(loadDashboard)
               <div class="card-head">
                 <div><p class="eyebrow">处理队列</p><h2>待处理工作</h2></div>
                 <div class="segmented" aria-label="筛选待处理工作">
-                  <button v-for="option in [{ key: 'all', label: '全部' }, { key: 'ai', label: 'AI 复核' }, { key: 'grading', label: '待评分' }]" :key="option.key" type="button" class="segment" :aria-pressed="queueFilter === option.key" @click="queueFilter = option.key">{{ option.label }}</button>
+                  <button v-for="option in [{ key: 'all', label: '全部' }, { key: 'review', label: '待复核' }, { key: 'grading', label: '待评分' }]" :key="option.key" type="button" class="segment" :aria-pressed="queueFilter === option.key" @click="queueFilter = option.key">{{ option.label }}</button>
                 </div>
               </div>
               <DashboardAsyncState :loading="loading" :error="error" :empty="!filteredWorkItems.length" empty-title="暂无待处理工作" empty-body="当前筛选下没有需要处理的事项" @retry="loadDashboard">
                 <div class="queue-list">
-                  <button v-for="item in filteredWorkItems" :key="item.kind + '-' + item.id" type="button" class="queue-item" @click="go(item.route)">
+                  <button v-for="item in filteredWorkItems" :key="item.kind + '-' + item.id + '-' + item.route" type="button" class="queue-item" @click="go(item.route)">
                     <span class="queue-glyph"><AppIcon :name="queueIcon(item)" :size="16" /></span>
                     <span class="queue-main"><strong>{{ item.title }}</strong><small>{{ item.course_title }}<template v-if="item.time_at"> · {{ formatTime(item.time_at) }}</template></small></span>
                     <span class="queue-action">{{ queueAction(item) }}</span>
@@ -298,14 +313,14 @@ onMounted(loadDashboard)
           <DashboardAsyncState :loading="loading" :error="error" :empty="!recentSubmissions.length" empty-title="暂无提交" empty-body="学生提交实验、作业或考试后，记录会出现在这里" @retry="loadDashboard">
             <div class="table-scroll">
               <table class="recent-table">
-                <thead><tr><th>学生</th><th>实验 / 作业</th><th>状态</th><th>测试</th><th>AI 得分</th><th>提交时间</th></tr></thead>
+                <thead><tr><th>学生</th><th>实验 / 作业</th><th>状态</th><th>测试</th><th>得分</th><th>提交时间</th></tr></thead>
                 <tbody>
                   <tr v-for="row in recentSubmissions" :key="row.kind + '-' + row.id" @click="go(row.route)">
                     <td data-label="学生"><strong>{{ row.student_name || '未命名学生' }}</strong><small>{{ row.student_no || '—' }}</small></td>
                     <td data-label="实验 / 作业"><strong>{{ row.entry_title || '未命名任务' }}</strong><small>{{ row.course_title || '—' }}</small></td>
                     <td data-label="状态"><span class="badge" :class="submissionStatus(row).tone"><span class="dot"></span>{{ submissionStatus(row).label }}</span></td>
                     <td data-label="测试" class="numeric">{{ testsText(row) }}</td>
-                    <td data-label="AI 得分" class="numeric score-cell">{{ submissionScore(row) }}</td>
+                    <td data-label="得分" class="numeric score-cell">{{ submissionScore(row) }}</td>
                     <td data-label="提交时间" class="submission-time">{{ formatTime(row.submitted_at) }}</td>
                   </tr>
                 </tbody>

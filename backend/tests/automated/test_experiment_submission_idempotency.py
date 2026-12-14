@@ -279,7 +279,7 @@ def test_p0_2_concurrent_different_client_request_id_distinct_attempts(client, d
 
 def test_ordinary_submit_checks_revision_and_shared_deadline(client, db_session_factory):
     from datetime import datetime, timedelta, timezone
-    from app.models import ExperimentRecord, Lesson
+    from app.models import Lesson
     ctx = _setup_experiment(client, db_session_factory)
     with db_session_factory() as db:
         rev = db.get(ExperimentRecord, ctx['rid']).record_revision

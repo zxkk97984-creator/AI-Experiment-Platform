@@ -170,6 +170,36 @@ def test_publish_rejects_past_expiry(client, db_session_factory):
     assert resp.status_code == 422
 
 
+def test_announcement_published_at_uses_the_utc_request_clock(client, db_session_factory, monkeypatch):
+    from app.api import announcements
+    from app.services.announcement_service import list_visible_announcements
+
+    teacher = create_user(db_session_factory, "pub-time-teacher", "teacher")
+    student = create_user(db_session_factory, "pub-time-student", "student")
+    course = _make_course(db_session_factory, teacher)
+    _enroll(db_session_factory, student, course)
+    token, _ = login(client, teacher.username)
+    published = datetime(2026, 8, 1, 16, 17, tzinfo=timezone.utc)
+    expiry = published + timedelta(minutes=30)
+
+    class RequestClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return published.astimezone(tz)
+
+    monkeypatch.setattr(announcements, "datetime", RequestClock)
+    response = _publish_course_notice(client, auth_header(token), course, expires_at=expiry.isoformat())
+    assert response.status_code == 201, response.text
+    result = response.json()
+    assert datetime.fromisoformat(result["published_at"]) == published
+    with db_session_factory() as db:
+        for viewer in (teacher, student):
+            visible = list_visible_announcements(db, viewer, published + timedelta(minutes=1))
+            read = next(item for item in visible if item.id == result["id"])
+            assert read.published_at == published
+            assert read.expires_at == expiry
+
+
 def test_announcement_expiry_preserves_the_instant_with_an_offset(client, db_session_factory):
     from app.services.announcement_service import list_visible_announcements
 

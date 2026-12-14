@@ -29,7 +29,8 @@ const showMenu = ref(false)
 const labEnabled = ref(false)
 const labPanel = ref(null)
 const stagePanel = ref(null)
-let leaving = false
+const navigation = createLatestRequestGuard()
+let pendingNavigation = null
 const notebookRequest = createLatestRequestGuard()
 
 const statusClass = computed(() => {
@@ -149,21 +150,28 @@ async function loadNotebook(mode, entryId, courseId, query) {
 onMounted(() => loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query))
 
 // ── 路由保护 ──
-onBeforeRouteLeave(async (_to, _from) => {
-  if (leaving) return true
-  leaving = true
-  const ok = await store.canNavigate()
-  if (!ok) { leaving = false; return false }
-  return true
-})
+// 连续点击只触发一次保存和离开确认，后一次导航也必须等待同一结果。
+// 放行只对当前目标生效，不能让后续跳转沿用本次的许可。
+async function mayNavigate() {
+  const token = navigation.begin()
+  const check = pendingNavigation ??= store.canNavigate()
+  try {
+    return (await check) && navigation.isLatest(token)
+  } finally {
+    if (pendingNavigation === check) pendingNavigation = null
+  }
+}
+
+onBeforeRouteLeave(mayNavigate)
 
 // 同一路由切换 lesson/module 时重新 load
 onBeforeRouteUpdate(async (to, from) => {
-  if (leaving) return
   if (to.params.id === from.params?.id && to.params.lid === from.params?.lid
-      && positiveRouteId(to.query?.offering_id) === positiveRouteId(from.query?.offering_id)) return
-  const ok = await store.canNavigate()
-  if (!ok) return false
+      && positiveRouteId(to.query?.offering_id) === positiveRouteId(from.query?.offering_id)) {
+    navigation.invalidate()
+    return
+  }
+  if (!(await mayNavigate())) return false
   progression.destroy()
   store.destroy()
   if (to.params.lid) await loadNotebook('lesson', to.params.lid, to.params.id, to.query)
@@ -190,6 +198,7 @@ if (typeof window !== 'undefined') {
 }
 
 onBeforeUnmount(() => {
+  navigation.invalidate()
   notebookRequest.invalidate()
   progression.destroy()
   store.destroy()
@@ -221,6 +230,20 @@ function handleUpdateSource(cellId, source) {
     <p class="error-hint">{{ errorView.hint }}</p>
     <button class="btn btn-secondary btn-sm player-error-back" @click="goBack">
       <AppIcon name="back" :size="14" />{{ errorView.back }}
+    </button>
+  </div>
+
+  <!-- 明确启用了分关的记录不能因临时断线退回普通编辑器。旧记录仍可探测，
+       且进度接口明确回答 enabled: false 时，保留普通实验流程。 -->
+  <div v-else-if="store.progressionEnabled && !progression.data" class="player-error" role="alert">
+    <h2 class="error-title">暂时无法读取分关进度</h2>
+    <p class="error-hint">需要先确认哪些关卡已解锁，才能继续编辑和运行。</p>
+    <button
+      type="button" class="btn btn-primary btn-sm retry-progression"
+      :disabled="progression.loading" @click="progression.refresh()"
+    >{{ progression.loading ? '正在加载…' : '重新加载分关进度' }}</button>
+    <button type="button" class="btn btn-secondary btn-sm player-error-back" @click="goBack">
+      <AppIcon name="back" :size="14" />返回课程
     </button>
   </div>
 
@@ -319,11 +342,11 @@ function handleUpdateSource(cellId, source) {
       <span v-else class="submit-status submitted">
         ✅ 最近提交：第 {{ store.submitAttemptCount }} 次
         <span v-if="store.lastSubmitTime">
-          （{{ new Date(store.lastSubmitTime).toLocaleString('zh-CN') }}）
+          （{{ formatDateTime(store.lastSubmitTime, { seconds: true }) }}）
         </span>
       </span>
-      <span v-if="store.submissions.length > 1" class="submit-history-hint">
-        | 共 {{ store.submissions.length }} 次提交记录
+      <span v-if="store.submissionTotal > 1" class="submit-history-hint">
+        | 共 {{ store.submissionTotal }} 次提交记录
       </span>
     </div>
 

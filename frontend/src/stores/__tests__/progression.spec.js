@@ -337,6 +337,113 @@ describe('学生端分关学习状态机', () => {
     expect(progression.stageById('stage-1').state).toBe('available')
   })
 
+  it.each(['retryCheck', 'recover', 'runStage'])('%s 在保存后遇到换实验，不把旧操作发给新记录', async action => {
+    const stage = { ...payload().stages[0], state: 'not_passed' }
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload({ stages: [stage], kernel_state: 'needs_recovery' }) })
+    const { experiment, progression } = setupStores()
+    let saved
+    experiment.flushSave.mockImplementationOnce(() => new Promise(resolve => { saved = resolve }))
+    labProgressionAPI.retryStageCheck.mockRejectedValue(new Error('不应发出旧请求'))
+    labProgressionAPI.createRecovery.mockRejectedValue(new Error('不应发出旧请求'))
+
+    await progression.open(101)
+    const old = progression[action]('stage-1')
+    expect(experiment.flushSave).toHaveBeenCalledOnce()
+    progression.destroy()
+    experiment.recordId = 102
+    await progression.open(102)
+    saved(true)
+    expect(await old).toBe(false)
+    expect(labProgressionAPI.retryStageCheck).not.toHaveBeenCalled()
+    expect(labProgressionAPI.createRecovery).not.toHaveBeenCalled()
+    expect(experiment.executeCell).not.toHaveBeenCalled()
+    expect(progression.note).toBe('')
+    expect(progression.error).toBe('')
+    expect(labProgressionAPI.getProgression).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([['retryCheck', 'retryStageCheck'], ['recover', 'createRecovery']])('%s 请求中阻止双击；重新进入同一实验时忽略旧失败', async (action, method) => {
+    const stage = { ...payload().stages[0], state: 'not_passed' }
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload({ stages: [stage], kernel_state: 'needs_recovery' }) })
+    const { progression } = setupStores()
+    let rejectOld
+    labProgressionAPI[method].mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject }))
+    await progression.open(101)
+    const old = progression[action]('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(progression.busy).toBe(true)
+    expect(await progression[action]('stage-1')).toBe(false)
+    expect(labProgressionAPI[method]).toHaveBeenCalledOnce()
+
+    progression.destroy()
+    await progression.open(101)
+    toast.mockClear()
+    rejectOld(new Error('旧操作失败'))
+    expect(await old).toBe(false)
+    expect(progression.busy).toBe(false)
+    expect(progression.error).toBe('')
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it.each([['retryCheck', 'retryStageCheck'], ['recover', 'createRecovery']])('%s 保存推进版本后断线，重试沿用实际发送的版本和请求号', async (action, method) => {
+    const stage = { ...payload().stages[0], state: 'not_passed' }
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload({ stages: [stage], kernel_state: 'needs_recovery' }) })
+    labProgressionAPI[method].mockRejectedValue(new Error('network'))
+    const { experiment, progression } = setupStores()
+    await progression.open(101)
+    experiment.flushSave.mockImplementationOnce(async () => {
+      experiment.syncServerRevisions({ record_revision: 4 })
+      return true
+    })
+    await progression[action]('stage-1')
+    await progression[action]('stage-1')
+    const sent = labProgressionAPI[method].mock.calls.map(args => args.at(-1))
+    expect(sent[0]).toMatchObject({ expected_record_revision: 4, client_request_id: expect.any(String) })
+    expect(sent[1]).toEqual(sent[0])
+  })
+
+  it('上次执行的迟到结果不能解除本次执行锁或显示取消提示', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { experiment, progression } = setupStores()
+    let finishOld, finishNew
+    experiment.executeCell
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve }))
+    await progression.open(101)
+    const old = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    progression.destroy()
+    await progression.open(101)
+    const current = progression.runStage('stage-1')
+    await vi.advanceTimersByTimeAsync(0)
+    finishOld({ status: 'succeeded' })
+    expect(await old).toBe(false)
+    expect(progression.busy).toBe(true)
+    expect(progression.note).toBe('')
+    finishNew({ status: 'failed' })
+    await current
+    expect(progression.busy).toBe(false)
+  })
+
+  it.each(['success', 'not found'])('刷新先后返回颠倒：抛弃较早请求的 %s 响应', async outcome => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { progression } = setupStores()
+    await progression.open(101)
+    let finish
+    labProgressionAPI.getProgression
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finish = () => outcome === 'success' ? resolve({ data: payload() }) : reject({ response: { status: 404 } })
+      }))
+      .mockResolvedValueOnce({ data: payload({ can_submit: true, progression_revision: 8 }) })
+    const old = progression.refresh()
+    await progression.refresh()
+    finish()
+    await old
+    expect(progression.enabled).toBe(true)
+    expect(progression.canSubmit).toBe(true)
+    expect(progression.refreshing).toBe(false)
+  })
+
   it('loads and caches per-stage attempt history', async () => {
     labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
     labProgressionAPI.listAttempts.mockResolvedValue({ data: { items: [{ id: 1, attempt_number: 1, status: 'failed', checks: [] }], total: 1 } })
@@ -346,6 +453,38 @@ describe('学生端分关学习状态机', () => {
     expect(labProgressionAPI.listAttempts).toHaveBeenCalledWith(101, 'stage-1', { page: 1, page_size: 20 })
     expect(items).toHaveLength(1)
     expect(progression.attemptsByStage['stage-1'].items).toHaveLength(1)
+  })
+
+  it.each(['resolve', 'reject'])('切换实验后同名关卡不接受上一份尝试记录的 %s', async mode => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { progression } = setupStores()
+    await progression.open(101)
+    let resolve, reject
+    labProgressionAPI.listAttempts.mockReturnValueOnce(new Promise((ok, fail) => { resolve = ok; reject = fail }))
+    const stale = progression.loadAttempts('stage-1')
+    await progression.open(102)
+    labProgressionAPI.listAttempts.mockResolvedValueOnce({ data: { items: [{ id: 202 }], total: 1 } })
+    await progression.loadAttempts('stage-1')
+    if (mode === 'resolve') resolve({ data: { items: [{ id: 101 }], total: 1 } })
+    else reject(new Error('上个实验已关闭'))
+    await stale
+    expect(progression.attemptsByStage['stage-1'].items).toEqual([{ id: 202 }])
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it('清除或退出后，不让迟到的尝试历史重新出现', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { progression } = setupStores()
+    await progression.open(101)
+    for (const close of [() => progression.clearAttempts('stage-1'), () => progression.destroy()]) {
+      let resolve
+      labProgressionAPI.listAttempts.mockReturnValueOnce(new Promise(ok => { resolve = ok }))
+      const stale = progression.loadAttempts('stage-1')
+      close()
+      resolve({ data: { items: [{ id: 1 }], total: 1 } })
+      await stale
+      expect(progression.attemptsByStage).toEqual({})
+    }
   })
 
   it('passes the configured stage timeout to the execution poll deadline', async () => {

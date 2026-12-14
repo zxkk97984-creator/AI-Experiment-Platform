@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 from conftest import auth_header, create_user, login
 
 
@@ -238,3 +240,92 @@ def test_non_owner_teacher_cannot_manage_chapters(client, db_session_factory):
         f"/api/v1/chapters/{chapter['id']}", headers=auth_header(token_b)
     )
     assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("remove_chapter", [False, True], ids=["lesson", "chapter"])
+def test_removed_lesson_does_not_reopen_wizard_progress(client, db_session_factory, remove_chapter):
+    from sqlalchemy import select
+    from app.models.lab import LabWizardDraft
+
+    create_user(db_session_factory, "teacher", "teacher")
+    token, _ = login(client, "teacher")
+    headers = auth_header(token)
+    course = _create_course(client, token)
+    keep = _create_chapter(client, token, _create_course(client, token), "保留章节")
+    other = _create_lesson(client, token, keep["id"], "其他实验", content_type="notebook")
+    old = _create_chapter(client, token, course, "待删除章节")
+    original = _create_lesson(client, token, old["id"], "旧实验", content_type="notebook")
+
+    def wizard(lesson):
+        return f"/api/v1/labs/entries/lesson/{lesson['id']}/wizard"
+
+    for lesson in (other, original):
+        state = {"mode": "auto", "step": 2, "config": {"title": lesson["title"]}}
+        response = client.put(wizard(lesson), headers=headers, json={"revision": 0, "state": state})
+        assert response.json() == {"revision": 1}
+    target = f"chapters/{old['id']}" if remove_chapter else f"lessons/{original['id']}"
+    assert client.delete(f"/api/v1/{target}", headers=headers).status_code == 204
+    fresh = _create_lesson(client, token, keep["id"], "全新实验", content_type="notebook")
+    progress = client.get(wizard(fresh), headers=headers).json()
+    assert (progress["revision"], progress["state"]) == (0, {})
+    retained = client.get(wizard(other), headers=headers).json()
+    assert retained["state"]["config"]["title"] == other["title"]
+    with db_session_factory() as db:
+        assert db.scalars(select(LabWizardDraft.entry_key)).all() == [f"lesson:{other['id']}"]
+
+
+@pytest.mark.parametrize("status", ["draft", "published"])
+def test_grading_history_blocks_removal_and_preserves_wizard_progress(client, db_session_factory, status):
+    from app.models import LabAssessment, Lesson
+
+    owner = create_user(db_session_factory, "teacher", "teacher")
+    token, _ = login(client, "teacher")
+    headers = auth_header(token)
+    chapter = _create_chapter(client, token, _create_course(client, token))
+    first = _create_lesson(client, token, chapter["id"], "临时进度", content_type="notebook")
+    second = _create_lesson(client, token, chapter["id"], "带评测", content_type="notebook")
+    wizard = f"/api/v1/labs/entries/lesson/{first['id']}/wizard"
+    state = {"mode": "manual", "step": 1, "config": {}}
+    assert client.put(wizard, headers=headers, json={"revision": 0, "state": state}).status_code == 200
+    with db_session_factory() as db:
+        assessment = LabAssessment(entry_key=f"lesson:{second['id']}", owner_id=owner.id,
+                                   version=1, status=status, config={"title": "评分标准"})
+        db.add(assessment)
+        db.commit()
+    for target in (f"lessons/{second['id']}", f"chapters/{chapter['id']}"):
+        response = client.delete(f"/api/v1/{target}", headers=headers)
+        assert response.status_code == 409
+        assert response.json()["detail"]["code"] == "LESSON_HAS_HISTORY"
+    assert client.get(wizard, headers=headers).json()["state"] == state
+    with db_session_factory() as db:
+        assert db.get(Lesson, second["id"]) is not None
+        retained = db.get(LabAssessment, assessment.id)
+        assert (retained.status, retained.config) == (status, {"title": "评分标准"})
+
+
+def test_lesson_removal_rolls_back_wizard_cleanup(client, db_session_factory):
+    from sqlalchemy import event, select
+    from app.models import Lesson
+    from app.models.lab import LabWizardDraft
+
+    create_user(db_session_factory, "teacher", "teacher")
+    token, _ = login(client, "teacher")
+    headers = auth_header(token)
+    chapter = _create_chapter(client, token, _create_course(client, token))
+    lesson = _create_lesson(client, token, chapter["id"], content_type="notebook")
+    wizard = f"/api/v1/labs/entries/lesson/{lesson['id']}/wizard"
+    state = {"mode": "auto", "step": 3, "config": {}}
+    assert client.put(wizard, headers=headers, json={"revision": 0, "state": state}).status_code == 200
+
+    def fail_after_cleanup(mapper, connection, target):
+        assert connection.scalar(select(LabWizardDraft.revision).where(
+            LabWizardDraft.entry_key == f"lesson:{target.id}")) is None
+        raise RuntimeError("simulated lesson delete failure")
+
+    event.listen(Lesson, "before_delete", fail_after_cleanup)
+    try:
+        with pytest.raises(RuntimeError, match="simulated lesson delete failure"):
+            client.delete(f"/api/v1/lessons/{lesson['id']}", headers=headers)
+    finally:
+        event.remove(Lesson, "before_delete", fail_after_cleanup)
+    assert client.get(wizard, headers=headers).json()["state"] == state

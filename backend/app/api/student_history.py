@@ -3,12 +3,13 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends
 from sqlalchemy import case, func, literal, select, union_all
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
-from app.models.teaching import CourseOffering
+from app.models.teaching import CourseOffering, OfferingEnrollment
+from app.services.offering_service import offering_read_only
 from app.dependencies import get_db, pagination, PaginationParams, require_roles
 from app.errors import api_error
-from app.models import (Assignment, Chapter, Course, Exam, ExamAnswer, ExamSubmission, ExperimentModule,
+from app.models import (AcademicTerm, TeachingClass, Assignment, Chapter, Course, Exam, ExamAnswer, ExamSubmission, ExperimentModule,
                         ExperimentRecord, ExperimentSubmission, JudgeQuestion, Lesson, Submission, User, LabSubmission, LabRun)
 
 router = APIRouter(prefix='/users/me/history', tags=['student-history'])
@@ -64,6 +65,27 @@ def list_history(kind: Literal['all', 'assignment', 'exam', 'experiment'] = 'all
             'courses': [{'id': r[0], 'name': r[1]} for r in options]}
 
 
+def _read_only_experiment(db, offering_id, course_id, student_id):
+    # This is a display hint for an already-owned submission. Writes must still
+    # recheck the current class, term, enrollment and course under their own locks.
+    if not offering_id:
+        return True
+    scope = db.execute(
+        select(CourseOffering, AcademicTerm, TeachingClass)
+        .select_from(CourseOffering)
+        .join(Course, Course.id == CourseOffering.course_id)
+        .join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
+        .options(load_only(CourseOffering.status, CourseOffering.academic_term_id),
+                 load_only(AcademicTerm.status),
+                 load_only(TeachingClass.status, TeachingClass.academic_term_id))
+        .where(CourseOffering.id == offering_id, Course.id == course_id, Course.status == 'published',
+               OfferingEnrollment.student_id == student_id, OfferingEnrollment.status == 'active')
+    ).first()
+    return scope is None or offering_read_only(*scope)
+
+
 @router.get('/{kind}/{submission_id}')
 def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission_id: int,
                    db: Session = Depends(get_db), user: User = Depends(require_roles('student'))):
@@ -89,9 +111,14 @@ def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission
     else:
         submission = db.get(ExperimentSubmission, submission_id)
         record = submission.record
-        context = f'?offering_id={record.offering_id}' if record.offering_id else ''
-        result['task_route'] = (f'/student/courses/{row["course_id"]}/notebook/{record.lesson_id}{context}'
-                                if record.lesson_id else f'/student/experiments/{record.module_id}{context}')
+        # Historical submissions remain readable even when the notebook can no longer open.
+        result['read_only'] = _read_only_experiment(db, record.offering_id, row['course_id'], user.id)
+        if record.offering_id and result['read_only']:
+            result['task_route'] = '/student/feedback'
+        else:
+            context = f'?offering_id={record.offering_id}' if record.offering_id else ''
+            result['task_route'] = (f'/student/courses/{row["course_id"]}/notebook/{record.lesson_id}{context}'
+                                    if record.lesson_id else f'/student/experiments/{record.module_id}{context}')
         snapshot = submission.cells_snapshot or {}
         if isinstance(snapshot.get('cells'), dict):
             snapshot = snapshot['cells']

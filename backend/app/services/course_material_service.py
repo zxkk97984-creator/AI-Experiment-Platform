@@ -9,7 +9,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
+from sqlalchemy.orm import load_only
 
 from app.errors import api_error
 from app.models import Assignment, Chapter, Course, Exam, ExperimentModule, Lesson, StorageObject, User
@@ -130,9 +131,23 @@ def remember(db, material):
         "content_type": obj.content_type if obj else None, "size_bytes": obj.size_bytes if obj else None,
         "sha256": obj.sha256 if obj else None,
     }
+    if db.get_bind().dialect.name == "sqlite":
+        from sqlalchemy import update
+
+        # SQLite ignores the earlier FOR UPDATE. Claim this exact revision
+        # before touching history, binding new bytes or retiring the old file.
+        claimed = db.execute(
+            update(CourseMaterial)
+            .where(CourseMaterial.id == material.id, CourseMaterial.version == material.version)
+            .values(version=material.version + 1)
+            .execution_options(synchronize_session="evaluate")
+        )
+        if claimed.rowcount != 1:
+            raise api_error(409, "MATERIAL_CHANGED", "资料已被更新，请刷新后重试")
+    else:
+        material.version += 1
     # Metadata history is bounded; retired file bytes and URLs are not retained.
     material.history = [*(material.history or [])[-99:], previous]
-    material.version += 1
 
 
 def check_version(material, expected):
@@ -306,28 +321,49 @@ def verify_access(material, user, offering_id, expires, disposition, sig, settin
         raise api_error(401, "MATERIAL_SIGNATURE_INVALID", "资料访问地址无效，请重新打开")
 
 
-def target_for_link(db, link, offering):
-    target = db.get(TARGETS[link.target_type], link.target_id)
-    if not target:
-        return None
-    if link.target_type == "lesson":
-        if not target.chapter or target.chapter.course_id != offering.course_id or target.content_type not in ("notebook", "experiment"):
-            return None
-    elif link.target_type == "module":
-        from app.models.teaching import OfferingExperiment
-        if not db.scalar(select(OfferingExperiment.id).where(OfferingExperiment.offering_id == offering.id,
-                OfferingExperiment.entry_kind == "module", OfferingExperiment.entry_id == target.id)):
-            return None
-    elif getattr(target, "offering_id", None) != offering.id:
-        return None
-    if link.target_type in ("assignment", "exam") and target.course_id != offering.course_id:
-        return None
-    if link.target_type == "lesson":
-        from app.models.teaching import OfferingExperiment
-        if not db.scalar(select(OfferingExperiment.id).where(OfferingExperiment.offering_id == offering.id,
-                OfferingExperiment.entry_kind == "lesson", OfferingExperiment.entry_id == target.id)):
-            return None
-    return target
+def targets_for_keys(db, offering, keys, *, student_id=None):
+    """按类型批量取章节活动；列表、关联候选与单条关联共用同一授课范围。"""
+    from app.models.teaching import OfferingExperiment
+    from app.services.audience_service import assignment_visible_condition, exam_visible_condition
+
+    ids = {}
+    for kind, ident in keys:
+        ids.setdefault(kind, set()).add(ident)
+
+    targets = {}
+    for kind, identifiers in ids.items():
+        model = TARGETS[kind]
+        fields = [model.id, model.status, model.name if kind == "module" else model.title]
+        query = select(model).where(model.id.in_(identifiers))
+        if kind in ("assignment", "exam"):
+            query = query.where(model.offering_id == offering.id, model.course_id == offering.course_id)
+            if student_id is not None:
+                if offering.status != "active":
+                    continue
+                visible = assignment_visible_condition if kind == "assignment" else exam_visible_condition
+                query = query.where(visible(student_id))
+        else:
+            # 课时和模块可能有相同的主键，必须同时匹配类型、班级与目标。
+            query = query.join(OfferingExperiment, and_(
+                OfferingExperiment.offering_id == offering.id,
+                OfferingExperiment.entry_kind == kind,
+                OfferingExperiment.entry_id == model.id,
+            ))
+            if kind == "lesson":
+                fields.append(Lesson.content_type)
+                query = query.join(Chapter, Chapter.id == Lesson.chapter_id).where(
+                    Chapter.course_id == offering.course_id, Lesson.content_type.in_(("notebook", "experiment")),
+                )
+            if student_id is not None:
+                query = query.where(model.status == "published", OfferingExperiment.status == "published")
+        for target in db.scalars(query.options(load_only(*fields))):
+            targets[kind, target.id] = target
+    return targets
+
+
+def target_for_link(db, link: ChapterActivityLink, offering):
+    key = (link.target_type, link.target_id)
+    return targets_for_keys(db, offering, [key]).get(key)
 
 
 def activity_read(link, target, user, course_id):

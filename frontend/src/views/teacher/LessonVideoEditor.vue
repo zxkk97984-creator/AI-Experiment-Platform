@@ -8,6 +8,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { useLessonEditor } from '../../composables/useLessonEditor.js'
 
 const props = defineProps({
+  initialLesson: { type: Object, default: null },
   courseId: { type: [String, Number], required: true },
   lessonId: { type: [String, Number], required: true },
   backPath: { type: [String, Object], required: true },
@@ -28,14 +29,18 @@ const uploadCancelled = ref(false)
 const playbackUrl = ref('')
 const previewError = ref('')
 const uploadController = ref(null)
-const showSwitchConfirm = ref(false)
-const pendingExternalSave = ref(false)
+const removing = ref(false)
+const pendingSwitch = ref(null)
 const dragOver = ref(false)
 
 // 前端快速校验（后端仍执行权威校验）
 const MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 const ALLOWED_EXTS = ['.mp4', '.webm', '.mov']
 const ALLOWED_MIMES = ['video/mp4', 'video/webm', 'video/quicktime']
+
+function readForm() {
+  return { title: title.value, videoUrl: videoUrl.value, content: content.value }
+}
 
 function isDirty() {
   if (!snapshot.value) return false
@@ -56,17 +61,20 @@ const {
     title: title.value.trim(),
     // 空串归一 null：后端字段可空
     video_url: videoUrl.value.trim() || null,
-    content: content.value || undefined,
+    content: content.value,
   }),
 })
 
+let previewRequest = 0
 async function fetchPlaybackUrl() {
   if (!lesson.value) return
+  const request = ++previewRequest
   previewError.value = ''
   try {
     const res = await coursesAPI.getLessonVideoPlaybackUrl(props.lessonId)
-    playbackUrl.value = res.data.url
+    if (request === previewRequest) playbackUrl.value = res.data.url
   } catch (err) {
+    if (request !== previewRequest) return
     previewError.value = '视频预览加载失败，请重试'
     playbackUrl.value = ''
     console.error('[LessonVideoEditor] 获取播放地址失败', err)
@@ -74,7 +82,7 @@ async function fetchPlaybackUrl() {
 }
 
 async function initForm() {
-  await load()
+  await load(props.initialLesson)
   if (lesson.value) {
     title.value = lesson.value.title || ''
     content.value = lesson.value.content || ''
@@ -82,12 +90,12 @@ async function initForm() {
     if (lesson.value.video_source === 'upload') {
       sourceMode.value = 'upload'
       videoUrl.value = ''
-      await fetchPlaybackUrl()
     } else {
       sourceMode.value = 'external'
       videoUrl.value = lesson.value.video_url || ''
     }
-    snapshot.value = { title: title.value, videoUrl: videoUrl.value, content: content.value }
+    snapshot.value = readForm()
+    if (sourceMode.value === 'upload') await fetchPlaybackUrl()
   }
 }
 onMounted(initForm)
@@ -130,6 +138,7 @@ function errorMessage(err) {
 }
 
 async function uploadFile(file) {
+  if (!canUpload.value) return
   const invalid = validateFile(file)
   if (invalid) {
     uploadError.value = invalid
@@ -150,13 +159,15 @@ async function uploadFile(file) {
       signal: uploadController.value.signal,
     })
     // 上传成功：更新课时状态、来源与播放器地址
+    previewRequest++
     lesson.value = res.data.lesson
     sourceMode.value = 'upload'
     videoUrl.value = ''
     playbackUrl.value = res.data.playback_url
     previewError.value = ''
     uploadProgress.value = 100
-    snapshot.value = { title: title.value, videoUrl: videoUrl.value, content: content.value }
+    // 文件接口只改变来源，未发出的标题、简介仍需保留离开提示。
+    snapshot.value = { ...snapshot.value, videoUrl: '' }
   } catch (err) {
     if (err.code === 'ERR_CANCELED') {
       uploadCancelled.value = true
@@ -189,69 +200,60 @@ function cancelUpload() {
 
 // ── 移除本地视频 ─────────────────────────────────────────────────
 async function removeVideo() {
+  if (!canUpload.value) return
+  removing.value = true
   uploadError.value = ''
   try {
     await coursesAPI.deleteLessonVideo(props.lessonId)
+    previewRequest++
     sourceMode.value = 'external'
     playbackUrl.value = ''
     selectedFile.value = null
     uploadProgress.value = null
     lesson.value = { ...lesson.value, video_source: 'external', video_filename: null, video_content_type: null, video_size: null }
-    snapshot.value = { title: title.value, videoUrl: videoUrl.value, content: content.value }
+    snapshot.value = { ...snapshot.value, videoUrl: '' }
   } catch (err) {
     uploadError.value = errorMessage(err)
+  } finally {
+    removing.value = false
   }
-}
-
-// ── 保存（外链切换需确认） ───────────────────────────────────────
-async function handleSave() {
-  // 课时已有本地视频且填写了外链：保存会切换来源并删除已上传文件，先确认
-  if (lesson.value?.video_filename && videoUrl.value.trim()) {
-    pendingExternalSave.value = true
-    showSwitchConfirm.value = true
-    return
-  }
-  await doSave()
-}
-
-async function doSave() {
-  const ok = await save()
-  if (ok) snapshot.value = { title: title.value, videoUrl: videoUrl.value, content: content.value }
-}
-
-async function confirmSwitchToExternal() {
-  showSwitchConfirm.value = false
-  const ok = await save()
-  if (ok) {
-    // 保存成功：来源已切换为外链，清空本地视频状态
-    sourceMode.value = 'external'
-    playbackUrl.value = ''
-    if (lesson.value) {
-      lesson.value = { ...lesson.value, video_source: 'external', video_filename: null, video_content_type: null, video_size: null }
-    }
-    snapshot.value = { title: title.value, videoUrl: videoUrl.value, content: content.value }
-  }
-  pendingExternalSave.value = false
-}
-
-function cancelSwitchToExternal() {
-  showSwitchConfirm.value = false
-  pendingExternalSave.value = false
 }
 
 const charCount = computed(() => content.value.length)
-const canSave = computed(() => !saving.value && title.value.trim().length > 0 && !uploading.value)
-const canUpload = computed(() => !uploading.value)
-
-// 发布状态判断：兼容后端旧字段 published 布尔值（与 ChapterManageView 一致）
+const canUpload = computed(() => !!lesson.value && !uploading.value && !removing.value && !saving.value && !publishing.value)
+const canSave = computed(() => canUpload.value && title.value.trim().length > 0)
 const isPublished = computed(() =>
   lesson.value?.status === 'published' || lesson.value?.published === true
 )
 
-// 发布/转为草稿：一次 PATCH 提交当前内容 + status，成功后重置快照
-async function handlePublish() {
-  const ok = await publish(isPublished.value ? 'draft' : 'published')
-  if (ok) snapshot.value = { title: title.value, videoUrl: videoUrl.value, content: content.value }
+// 保存、发布和转草稿均会 PATCH video_url；替换本地视频必须先确认。
+async function submit(status, confirmed = false) {
+  if (!canSave.value) return
+  const hasUpload = lesson.value.video_source === 'upload' || !!lesson.value.video_filename
+  const switchesSource = hasUpload && videoUrl.value.trim() !== ''
+  if (switchesSource && !confirmed) {
+    pendingSwitch.value = { status }
+    return
+  }
+  const sent = readForm()
+  const ok = status ? await publish(status) : await save()
+  if (!ok) return
+  snapshot.value = sent
+  if (switchesSource) {
+    previewRequest++
+    sourceMode.value = 'external'
+    playbackUrl.value = ''
+    selectedFile.value = null
+    uploadProgress.value = null
+    lesson.value = { ...lesson.value, video_source: 'external', video_filename: null, video_content_type: null, video_size: null }
+  }
+}
+
+function confirmSwitchToExternal() {
+  if (!pendingSwitch.value) return
+  const { status } = pendingSwitch.value
+  pendingSwitch.value = null
+  return submit(status, true)
 }
 </script>
 
@@ -265,13 +267,13 @@ async function handlePublish() {
       <em class="type-badge">视频</em>
       <input v-model="title" class="title-input" placeholder="课时标题" aria-label="课时标题" />
       <span class="save-state" :class="{ dirty: isDirty() }">{{ saveState }}</span>
-      <button class="btn-primary save-btn" type="button" :disabled="!canSave" @click="handleSave">保存</button>
+      <button class="btn-primary save-btn" type="button" :disabled="!canSave" @click="submit()">保存</button>
       <button
         v-if="lesson"
         class="btn-outline publish-btn"
         type="button"
-        :disabled="publishing || saving || loading"
-        @click="handlePublish"
+        :disabled="!canSave"
+        @click="submit(isPublished ? 'draft' : 'published')"
       >{{ isPublished ? '转为草稿' : '发布' }}</button>
     </header>
 
@@ -295,7 +297,7 @@ async function handlePublish() {
           role="tab"
           :aria-selected="sourceMode === 'external'"
           :class="{ active: sourceMode === 'external' }"
-          :disabled="uploading"
+          :disabled="!canUpload"
           @click="sourceMode = 'external'"
         ><AppIcon name="video" :size="15" />视频链接</button>
         <button
@@ -304,7 +306,7 @@ async function handlePublish() {
           role="tab"
           :aria-selected="sourceMode === 'upload'"
           :class="{ active: sourceMode === 'upload' }"
-          :disabled="uploading"
+          :disabled="!canUpload"
           @click="sourceMode = 'upload'"
         ><AppIcon name="upload" :size="15" />上传视频文件</button>
       </div>
@@ -372,7 +374,7 @@ async function handlePublish() {
             {{ lesson.video_filename }}
             <span v-if="lesson.video_size">（{{ formatBytes(lesson.video_size) }}）</span>
           </p>
-          <button type="button" class="btn-ghost remove-btn" @click="removeVideo">移除已上传视频</button>
+          <button type="button" class="btn-ghost remove-btn" :disabled="!canUpload" @click="removeVideo">移除已上传视频</button>
         </section>
       </template>
 
@@ -429,13 +431,13 @@ async function handlePublish() {
     />
     <!-- 外链切换确认：切换后将删除已上传文件 -->
     <ConfirmDialog
-      v-if="showSwitchConfirm"
+      v-if="pendingSwitch"
       title="切换为视频链接"
       message="切换后将删除已上传文件，确定继续吗？"
       confirm-text="确定切换"
       cancel-text="取消"
       @confirm="confirmSwitchToExternal"
-      @cancel="cancelSwitchToExternal"
+      @cancel="pendingSwitch = null"
     />
   </div>
 </template>

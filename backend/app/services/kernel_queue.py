@@ -274,7 +274,7 @@ def execution_read(db, execution: KernelExecution) -> dict:
 
 def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
                       client_request_id=None, context=None, node_id=None,
-                      observations=None, stage_id=None):
+                      observations=None, stage_id=None, commit=True):
     """写入一条 queued 执行；同 (record_id, client_request_id) 重复点击返回原行。
 
     ``observations`` 是本次执行声明的结构化观察（来自分关检查冻结配置），
@@ -313,6 +313,10 @@ def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
         values["stage_id"] = stage_id
     execution = KernelExecution(**values)
     db.add(execution)
+    if not commit:
+        # 恢复批次须先绑定 current_execution_id，再由外层一起提交。
+        db.flush()
+        return execution, True
     try:
         db.commit()
     except IntegrityError:

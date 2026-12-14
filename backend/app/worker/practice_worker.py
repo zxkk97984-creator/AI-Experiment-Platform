@@ -304,7 +304,6 @@ def _get_redis():
 def process_ai_grade_message(session_factory, settings: Settings, code_grade_id: int) -> None:
     from app.worker.judge_worker import process_ai_grade
 
-    totals, sink = None, None
     from app.services.practice_service import ai_token_sink
 
     totals, sink = ai_token_sink()
@@ -318,19 +317,16 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
         with closing(_get_redis()) as client:
             process_ai_grade(db, client, settings, code_grade_id, metrics_sink=sink)
         if submission_id is not None:
-            reserved = 0
-            from app.services.practice_service import settings_row
-
-            row = settings_row(db)
-            reserved = 0
-            if row is not None:
-                reserved = int(settings.practice_ai_token_estimate)
-            actual = (totals or {}).get("prompt_tokens", 0) + (totals or {}).get(
-                "completion_tokens", 0)
+            actual = totals["prompt_tokens"] + totals["completion_tokens"]
             if actual:
                 from app.services.practice_service import settle_ai_usage
 
-                settle_ai_usage(db, reserved_tokens=reserved, actual_tokens=actual)
+                submission = db.get(PracticeSubmission, submission_id)
+                if submission is not None:
+                    settle_ai_usage(
+                        db, reserved_tokens=settings.practice_ai_token_estimate,
+                        actual_tokens=actual, on_date=submission.created_at.date(),
+                    )
             from app.services.practice_service import reconcile_after_ai
 
             reconcile_after_ai(db, submission_id)

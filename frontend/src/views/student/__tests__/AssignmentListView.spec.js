@@ -164,6 +164,59 @@ describe('作业列表 AssignmentListView', () => {
     expect(wrapper.text()).not.toContain('线性回归作业')
   })
 
+  it('未来 7 天按当前时刻向后筛选，不把逾期作业或窗口外作业一起列出', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2031, 9, 11, 12))
+    onTestFinished(() => vi.useRealTimers())
+    mockSources({ assignmentItems: [
+      { id: 1, title: '过去', due_at: past(9) },
+      { id: 2, title: '今早', due_at: past(0.1) },
+      { id: 3, title: '第七天上午', due_at: future(6.9) },
+      { id: 4, title: '下一周', due_at: future(7.1) },
+      { id: 5, title: '无截止' },
+    ] })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.get('.filter-time').setValue('week')
+    expect(wrapper.findAll('.task-name').map(row => row.text())).toEqual(['第七天上午'])
+    await wrapper.get('.filter-time').setValue('today')
+    expect(wrapper.findAll('.task-name').map(row => row.text())).toEqual(['今早'])
+  })
+
+  it('最近截止优先显示下一份待办；无后续待办时明确标记最近一次逾期', async () => {
+    mockSources({ assignmentItems: [
+      { id: 1, title: '过期', due_at: past(14) },
+      { id: 2, title: '已交', due_at: future(1), is_submitted: true },
+      { id: 3, title: '待办', due_at: future(4) },
+    ] })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.nearest-deadline').text()).toBe(wrapper.findAll('[data-label="截止时间"]')[2].text())
+    mockSources({ assignmentItems: [
+      { id: 4, title: '更久', due_at: past(14) },
+      { id: 5, title: '昨日', due_at: past(1) },
+    ] })
+    const overdue = mountView()
+    await flushPromises()
+    expect(overdue.get('.lead').text()).toContain('最近逾期')
+    expect(overdue.get('.nearest-deadline').text()).toBe(overdue.findAll('[data-label="截止时间"]')[1].text())
+  })
+
+  it('页面停留跨过截止时间后，同步更新状态计数、筛选和页头', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    onTestFinished(() => vi.useRealTimers())
+    mockSources({ assignmentItems: [{ id: 1, title: '即将截止', due_at: new Date(Date.now() + 5000).toISOString() }] })
+    const wrapper = mountView()
+    onTestFinished(() => wrapper.unmount())
+    await flushPromises()
+    await wrapper.findAll('.status-tab')[1].trigger('click')
+    expect(wrapper.findAll('.task-name')).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(61000)
+    expect(wrapper.findAll('.task-name')).toHaveLength(0)
+    expect(wrapper.findAll('.status-tab')[2].text()).toContain('1')
+    expect(wrapper.get('.lead').text()).toContain('最近逾期')
+  })
+
   it('排序按截止时间升序', async () => {
     mockSources()
     const wrapper = mountView()

@@ -1,6 +1,6 @@
 // 练习作答反馈：排队态、AI 未完成态（不得显示 0 分或完整 AI 成绩）、完成态与异议入口
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia } from 'pinia'
 
 const appeals = vi.hoisted(() => ({ create: vi.fn(), withdraw: vi.fn(), reply: vi.fn() }))
@@ -33,6 +33,47 @@ const baseSubmission = {
 
 describe('PracticeSubmissionFeedback', () => {
   beforeEach(() => vi.resetAllMocks())
+
+  it('切换到提交代码核对时保留异议草稿和在途请求；换提交时隔离', async () => {
+    const submission = { ...baseSubmission, grading_mode: 'ai', ai_status: 'completed', can_appeal: true }
+    const wrapper = mountFeedback(submission)
+    const tab = label => wrapper.findAll('.feedback-tabs button').find(el => el.text() === label).trigger('click')
+    const reason = '请再核对本次练习的函数返回值与代码规范评分依据。'
+    await tab('AI 反馈')
+    await wrapper.get('.appeal-form textarea').setValue(reason)
+    await tab('提交代码')
+    await tab('AI 反馈')
+    expect(wrapper.get('.appeal-form textarea').element.value).toBe(reason)
+    let finish
+    appeals.create.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    await wrapper.get('.appeal-form').trigger('submit')
+    await tab('测试结果')
+    await tab('AI 反馈')
+    expect(wrapper.get('.appeal-form textarea').element.value).toBe(reason)
+    expect(wrapper.get('.appeal-form button').element.disabled).toBe(true)
+    expect(appeals.create).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ submission: { ...submission, id: 42 } })
+    await tab('AI 反馈')
+    expect(wrapper.get('.appeal-form textarea').element.value).toBe('')
+    await wrapper.get('.appeal-form textarea').setValue('下一份异议说明')
+    finish({})
+    await flushPromises()
+    expect(wrapper.get('.appeal-form textarea').element.value).toBe('下一份异议说明')
+    expect(wrapper.emitted('changed')).toBeUndefined()
+  })
+
+  it('达到成绩异议日上限时保留说明、显示服务端次数限制而非练习额度', async () => {
+    const wrapper = mountFeedback({ ...baseSubmission, grading_mode: 'ai', ai_status: 'completed', can_appeal: true })
+    const message = '每天最多提交 5 次成绩异议，请明天再试'
+    appeals.create.mockRejectedValueOnce({ response: { status: 429, data: { detail: { code: 'APPEAL_DAILY_LIMITED', message } } } })
+    await wrapper.findAll('.feedback-tabs button').find(el => el.text() === 'AI 反馈').trigger('click')
+    const text = '请再核对本次练习的函数返回值与代码规范评分依据。'
+    await wrapper.get('.appeal-form textarea').setValue(text)
+    await wrapper.get('.appeal-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('.appeal-form textarea').element.value).toBe(text)
+    expect(wrapper.get('.appeal-error').text()).toBe(message)
+  })
 
   it('排队中展示名次，且不展示任何分数', () => {
     const wrapper = mountFeedback({
@@ -98,5 +139,23 @@ describe('PracticeSubmissionFeedback', () => {
   it('评分标准更新时提示历史成绩不参与当前榜单', () => {
     const wrapper = mountFeedback({ ...baseSubmission, grading_version_stale: true })
     expect(wrapper.text()).toContain('本题评分标准已更新')
+  })
+
+  it('保留撤回记录，同时允许在有效期内重新申请；关闭后只读', async () => {
+    const submission = {
+      ...baseSubmission, grading_mode: 'ai', ai_status: 'completed', can_appeal: true,
+      appeal: { id: 7, status: 'withdrawn', reason: '原说明', score_before: 0 },
+    }
+    const wrapper = mountFeedback(submission)
+    await wrapper.findAll('.feedback-tabs button').find(button => button.text() === 'AI 反馈').trigger('click')
+    expect(wrapper.text()).toContain('已撤回')
+    expect(wrapper.text()).toContain('原说明')
+    const reason = '请再次核对本次练习的函数返回值与代码规范评分依据。'
+    await wrapper.get('.appeal-form textarea').setValue(reason)
+    await wrapper.get('.appeal-form').trigger('submit')
+    expect(appeals.create).toHaveBeenCalledWith({ target_kind: 'practice_submission', target_id: 11, reason })
+    await wrapper.setProps({ submission: { ...submission, can_appeal: false } })
+    expect(wrapper.find('.appeal-form').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已撤回')
   })
 })

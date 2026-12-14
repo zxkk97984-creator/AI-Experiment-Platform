@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.courses import can_access_course_content, ensure_course_manager, require_course
@@ -15,15 +15,13 @@ from app.config import Settings, get_settings
 from app.dependencies import get_current_user, get_db, get_redis_client, require_roles, PaginationParams, pagination
 from app.errors import api_error
 from app.models import (
-    CodeGrade, Course, Exam, ExamAnswer, ExamAudienceClass,
-    ExamAudienceStudent, ExamGrade, ExamQuestion, ExamSubmission,
-    ManualScoreAudit, QuestionRubric, TeachingClassStudent, User,
+    CodeGrade, Course, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission,
+    ManualScoreAudit, QuestionRubric, User,
 )
-from app.models.teaching import OfferingEnrollment
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
 from app.schemas.gradebook import ExamUpdateWithGradebook
 from app.services.exam_service import build_proctor_overview, build_student_exam_session, build_student_exam_summary, create_question, delete_question, exam_max_score, extend_exam_submission, force_submit_exam_submission, get_my_grade, get_question, hash_client_identity, list_questions, record_exam_events, release_exam_review, require_exam_editable, retry_exam_submission as retry_exam_submission_service, save_answer, start_exam as svc_start_exam, student_exam_status, submit_exam as svc_submit_exam, takeover_exam_session, update_question, validate_publish
-from app.services.exam_statistics_query import exam_score_percentage, frozen_exam_totals
+from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, expected_exam_roster, frozen_exam_totals
 from app.services.time_utils import as_utc, utc_now
 from app.services.audience_service import (
     effective_student_ids, exam_visible_condition, import_audience_students,
@@ -261,12 +259,12 @@ def list_exams(
             query = query.where(
                 Exam.status == "published",
                 Exam.end_at.is_not(None),
-                Exam.end_at < server_now,
+                Exam.end_at <= server_now,
             )
         elif normalized_status == "published":
             query = query.where(
                 Exam.status == "published",
-                or_(Exam.end_at.is_(None), Exam.end_at >= server_now),
+                or_(Exam.end_at.is_(None), Exam.end_at > server_now),
             )
         else:
             raise api_error(422, "INVALID_EXAM_STATUS_FILTER", "考试状态筛选值无效")
@@ -291,6 +289,9 @@ def list_exams(
         .limit(page_size)
     ).all()
     total = rows[0]._total if rows else 0
+    if page > 1 and not rows:
+        # 越界空页没有窗口计数；沿用原查询的角色范围与筛选条件，避免误报总数为零。
+        total = db.scalar(query.with_only_columns(func.count(Exam.id))) or 0
     exams = [row.Exam for row in rows]
     populate_audience_cache(db, task_type="exam", tasks=exams)
     student_submissions = {}
@@ -327,19 +328,7 @@ def list_exams(
             .group_by(ExamSubmission.exam_id)
         ).all()
         agg_maps["participant"] = dict(participant_rows)
-        offering_ids = [exam.offering_id for exam in exams if exam.offering_id]
-        offering_counts = dict(db.execute(
-            select(OfferingEnrollment.offering_id, func.count(func.distinct(OfferingEnrollment.student_id)))
-            .where(OfferingEnrollment.offering_id.in_(offering_ids), OfferingEnrollment.status == "active")
-            .group_by(OfferingEnrollment.offering_id)
-        ).all()) if offering_ids else {}
-        agg_maps["expected_by_exam"] = {}
-        for exam in exams:
-            custom = (exam.audience_mode != "all_enrolled" or bool(exam.whitelist_student_ids)
-                      or bool(exam.excluded_student_ids))
-            agg_maps["expected_by_exam"][exam.id] = (
-                len(effective_student_ids(db, task_type="exam", task_id=exam.id, course=exam.course))
-                if custom else offering_counts.get(exam.offering_id, 0))
+        agg_maps["expected_by_exam"] = expected_exam_counts(db, exam_ids)
 
     items = []
     for exam in exams:
@@ -924,15 +913,22 @@ def force_submit_submission(
 @router.get("/{exam_id}/makeup-candidates")
 def makeup_candidates(exam_id: int, db: Session = Depends(get_db),
                       actor: User = Depends(require_roles("teacher", "admin"))):
-    from app.services.exam_service import _frozen_exam_max_score, exam_max_score
     exam = require_exam(exam_id, db)
     ensure_exam_manager(exam, actor)
     if exam.status != "published" or exam.makeup_for_id or not exam.offering_id:
         raise api_error(422, "MAKEUP_INVALID", "请选择已发布的班级正考")
     eligible = effective_student_ids(db, task_type="exam", task_id=exam_id, course=exam.course)
-    submissions = {s.student_id: s for s in db.scalars(select(ExamSubmission).where(
-        ExamSubmission.exam_id == exam_id, ExamSubmission.student_id.in_(eligible)))}
-    maximum = exam_max_score(exam_id, db)
+    # Only suggest failures confirmed by the grade report. Today's questions
+    # cannot establish the maximum for a missing or incomplete frozen paper.
+    if not eligible:
+        return {"student_ids": []}
+    totals = frozen_exam_totals(db, exam_ids=[exam_id])
+    rows = db.execute(
+        select(ExamSubmission.student_id, ExamSubmission.status, exam_score_percentage(totals).label("percentage"))
+        .outerjoin(totals, totals.c.submission_id == ExamSubmission.id)
+        .where(ExamSubmission.exam_id == exam_id, ExamSubmission.student_id.in_(eligible))
+    )
+    submissions = {row.student_id: row for row in rows}
     ended = exam.end_at and as_utc(exam.end_at) <= utc_now()
     selected = []
     for sid in sorted(eligible):
@@ -940,10 +936,8 @@ def makeup_candidates(exam_id: int, db: Session = Depends(get_db),
         if not sub:
             if ended:
                 selected.append(sid)
-        elif sub.status == "graded" and sub.score is not None:
-            full = _frozen_exam_max_score(sub) if sub.grading_version_map else maximum
-            if full and full > 0 and float(sub.score) < float(full) * 0.6:
-                selected.append(sid)
+        elif sub.status == "graded" and sub.percentage is not None and 0 <= sub.percentage < 60:
+            selected.append(sid)
     return {"student_ids": selected}
 
 
@@ -967,54 +961,8 @@ def exam_grades(
         ExamSubmission.student_id == User.id,
     )
 
-    offering_member = exists(
-        select(OfferingEnrollment.id).where(
-            OfferingEnrollment.offering_id == Exam.offering_id,
-            OfferingEnrollment.student_id == User.id,
-            OfferingEnrollment.status == "active",
-        )
-    )
-    selected_class_member = exists(
-        select(ExamAudienceClass.id)
-        .join(
-            TeachingClassStudent,
-            TeachingClassStudent.teaching_class_id == ExamAudienceClass.teaching_class_id,
-        )
-        .where(
-            ExamAudienceClass.exam_id == Exam.id,
-            TeachingClassStudent.student_id == User.id,
-            TeachingClassStudent.status == "active",
-        )
-    )
-    include_student = exists(
-        select(ExamAudienceStudent.id).where(
-            ExamAudienceStudent.exam_id == Exam.id,
-            ExamAudienceStudent.student_id == User.id,
-            ExamAudienceStudent.kind == "include",
-        )
-    )
-    exclude_student = exists(
-        select(ExamAudienceStudent.id).where(
-            ExamAudienceStudent.exam_id == Exam.id,
-            ExamAudienceStudent.student_id == User.id,
-            ExamAudienceStudent.kind == "exclude",
-        )
-    )
-    audience_condition = and_(
-        or_(
-            and_(Exam.audience_mode == "all_enrolled", offering_member),
-            and_(Exam.audience_mode == "selected_classes", selected_class_member),
-            include_student,
-        ),
-        or_(~exclude_student, include_student),
-    )
-    has_submission = exists(
-        select(ExamSubmission.id).where(
-            ExamSubmission.exam_id == exam_id,
-            ExamSubmission.student_id == User.id,
-        ).correlate(User, Exam)
-    )
-    student_scope = or_(audience_condition, has_submission)
+    roster = expected_exam_roster([exam_id])
+    student_scope = User.id.in_(select(roster.c.student_id))
 
     frozen_totals = frozen_exam_totals(db, exam_ids=[exam_id])
     percentage = exam_score_percentage(frozen_totals)

@@ -50,7 +50,7 @@ export async function layoutFixture(page, role, options = {}) {
     if (path.endsWith('/sample-run')) return reply({ status: 'accepted', stdout: '1 passed', execution_time_ms: 12 })
     if (path.startsWith('/experiments/records/ensure-for-')) return reply({ id: 99, record_revision: 1 })
     if (path === '/experiments/records/99') return reply(notebook)
-    if (path === '/ai-grading/grades/1') return reply({ id: 1, question_title: '给定一个整数数组，验证所有边界条件并返回符合要求的结果。'.repeat(20), student_name: user.real_name, student_username: user.username, course_title: longTitle, status: 'completed', final_score_100: 80, deterministic_details: { groups: [] }, ai_result: null })
+    if (path === '/ai-grading/grades/1') return reply({ id: 1, submission_id: 42, question_title: '给定一个整数数组，验证所有边界条件并返回符合要求的结果。'.repeat(20), student_name: user.real_name, student_username: user.username, course_title: longTitle, status: 'completed', final_score_100: 80, deterministic_details: { groups: [] }, ai_result: null })
     return reply({ items: [], total: 0 })
   })
 }

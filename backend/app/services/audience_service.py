@@ -477,14 +477,25 @@ def parse_student_csv(content: bytes) -> tuple[list[dict], str | None]:
             continue
     else:
         return [], "仅支持 UTF-8 或 GB18030 编码的 CSV 文件"
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        return [], "CSV 缺少表头"
+    # 先检查整份表格的结构，再逐行写入，避免坏行前面的名单被部分导入。
+    reader = csv.DictReader(io.StringIO(text, newline=""), restval="", strict=True)
     rows = []
-    for row in reader:
-        cleaned = {key.strip(): value.strip() for key, value in row.items() if key}
-        if any(cleaned.values()):
-            rows.append(cleaned)
+    try:
+        if not reader.fieldnames:
+            return [], "CSV 缺少表头"
+        names = [name.strip().lower() for name in reader.fieldnames if name.strip()]
+        if not names:
+            return [], "CSV 缺少表头"
+        if len(names) != len(set(names)):
+            return [], "CSV 表头包含重复列名"
+        for row in reader:
+            if any(value.strip() for value in row.get(None, [])):
+                return [], f"CSV 第 {reader.line_num} 行的数据多于表头列数"
+            cleaned = {key.strip(): value.strip() for key, value in row.items() if key and key.strip()}
+            if any(cleaned.values()):
+                rows.append(cleaned)
+    except csv.Error:
+        return [], "CSV 格式错误，请检查引号、分隔符与字段长度"
     return rows, None
 
 
@@ -530,16 +541,15 @@ def import_audience_students(
     task = _task_model(db, task_type, task_id, current=True)
     if task.status != 'draft':
         raise api_error(409, 'AUDIENCE_IMPORT_LOCKED', '仅草稿可批量导入名单')
-    class_model, student_model = _link_models(task_type)
-    if task_type == "assignment":
-        existing_rows = db.scalars(select(AssignmentAudienceStudent).where(
-            AssignmentAudienceStudent.assignment_id == task_id,
-        )).all()
-    else:
-        existing_rows = db.scalars(select(ExamAudienceStudent).where(
-            ExamAudienceStudent.exam_id == task_id,
-        )).all()
-    existing = {(row.student_id, row.kind): row for row in existing_rows}
+    opposite_kind = "exclude" if kind == "include" else "include"
+    # 获取任务锁前可能已建立了 REPEATABLE READ 快照。这里必须当前读，
+    # 才能识别另一端先完成的相同导入或相反名单。
+    _, link_model = _link_models(task_type)
+    owner = (link_model.assignment_id if task_type == "assignment" else link_model.exam_id)
+    existing = set(db.execute(
+        select(link_model.student_id, link_model.kind).where(owner == task_id)
+        .with_for_update(read=True)
+    ).all())
 
     result = {"created": 0, "updated": 0, "skipped": 0, "errors": []}
     seen: set[int] = set()
@@ -561,8 +571,16 @@ def import_audience_students(
             result["skipped"] += 1
             continue
         seen.add(student.id)
-        link = existing.get((student.id, kind))
-        if link is None:
+        if (student.id, opposite_kind) in existing:
+            # 与手动编辑使用相同的名单互斥规则；保留原选择，不自动改动另一份名单。
+            prior_list = "白名单" if opposite_kind == "include" else "排除名单"
+            result["skipped"] += 1
+            result["errors"].append({
+                "row": index, "student_no": student_no, "username": username,
+                "status": "skipped", "message": f"学生已在{prior_list}中，请先移除再导入",
+            })
+            continue
+        if (student.id, kind) not in existing:
             if task_type == "assignment":
                 db.add(AssignmentAudienceStudent(assignment_id=task_id, student_id=student.id, kind=kind))
             else:

@@ -53,6 +53,28 @@ describe('AI 评分复核列表', () => {
     })
   })
 
+  it('作业人工零分在最终分列生效，保留原记录，未人工评分的记录不变', async () => {
+    aiGradingAPI.listGrades.mockResolvedValue({
+      data: {
+        items: [
+          { id: 1, submission_id: 5, status: 'completed', final_score_100: 55, assignment_manual_score_100: 0 },
+          { id: 2, submission_id: 6, status: 'completed', final_score_100: 76 },
+          { id: 3, exam_answer_id: 8, status: 'completed', final_score_100: 94 },
+        ],
+        total: 3, page: 1, page_size: 10,
+      },
+    })
+    const mod = await import('../AIGradingReviewView.vue')
+    const wrapper = mount(mod.default, {
+      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
+    })
+    await flushPromises()
+    const cells = wrapper.findAll('.final-score')
+    expect(cells[0].get('strong').text()).toBe('0')
+    expect(cells[0].get('.cell-sub').text()).toBe('人工评分 · AI 记录 55')
+    expect(cells.slice(1).map(cell => cell.text())).toEqual(['76', '94'])
+  })
+
   it('加载并展示评分列表', async () => {
     aiGradingAPI.listGrades.mockResolvedValue({
       data: {
@@ -290,7 +312,7 @@ const DETAIL_FIXTURE = {
   overrides: [],
 }
 
-async function mountDetail(fixture = DETAIL_FIXTURE) {
+async function mountDetail(fixture = DETAIL_FIXTURE, realReview = false) {
   aiGradingAPI.getGrade.mockResolvedValue({ data: fixture })
   const mod = await import('../AIGradingReviewDetailView.vue')
   const wrapper = mount(mod.default, {
@@ -301,7 +323,7 @@ async function mountDetail(fixture = DETAIL_FIXTURE) {
           props: ['code', 'highlightLines', 'activeLine'],
           template: '<div class="cv-stub" :data-active="activeLine">{{ code }}</div>',
         },
-        TeacherReviewPanel: { template: '<div class="review-panel-stub" />' },
+        TeacherReviewPanel: realReview ? false : { template: '<div class="review-panel-stub" />' },
       },
     },
   })
@@ -322,6 +344,47 @@ describe('AI 评分详情（评分工作台）', () => {
     })
   })
 
+  it.each([true, false])('评分保存成功即清理草稿，不依赖详情刷新成功（刷新成功：%s）', async refreshed => {
+    const key = 'ai_grade_draft_v1_1_7'
+    localStorage.removeItem(key)
+    const wrapper = await mountDetail(DETAIL_FIXTURE, true)
+    await wrapper.get('#ov-a').setValue('11')
+    await wrapper.get('#ov-reason').setValue('按评分标准复核')
+    expect(localStorage.getItem(key)).toBeTruthy()
+    aiGradingAPI.overrideGrade.mockResolvedValueOnce({ data: { ok: true } })
+    if (refreshed) aiGradingAPI.getGrade.mockResolvedValueOnce({ data: { ...DETAIL_FIXTURE, status: 'completed' } })
+    else aiGradingAPI.getGrade.mockRejectedValueOnce(new Error('读取详情暂不可用'))
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem(key)).toBeNull()
+    if (refreshed) {
+      await wrapper.get('.review-edit-btn').trigger('click')
+      expect(wrapper.find('.draft-tip').exists()).toBe(false)
+      expect(wrapper.get('#ov-reason').element.value).toBe('')
+    } else {
+      expect(wrapper.text()).toContain('读取详情暂不可用')
+    }
+    wrapper.unmount()
+  })
+
+  it('覆盖请求失败时保留未提交草稿', async () => {
+    const key = 'ai_grade_draft_v1_1_7'
+    localStorage.removeItem(key)
+    const wrapper = await mountDetail(DETAIL_FIXTURE, true)
+    await wrapper.get('#ov-q').setValue('8')
+    await wrapper.get('#ov-reason').setValue('修改代码质量')
+    aiGradingAPI.overrideGrade.mockRejectedValueOnce(new Error('保存请求失败'))
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+    await flushPromises()
+    expect(JSON.parse(localStorage.getItem(key))).toMatchObject({ q: 8, reason: '修改代码质量' })
+    expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    localStorage.removeItem(key)
+  })
+
   it('标题含作业标题，编号为辅助信息', async () => {
     const wrapper = await mountDetail()
     expect(wrapper.text()).toContain('有效括号')
@@ -336,6 +399,32 @@ describe('AI 评分详情（评分工作台）', () => {
     expect(text).toContain('student_alice')
     expect(text).toContain('Python 编程与算法实践')
     expect(text).toContain('提交时间')
+  })
+
+  it.each([0, 59.99])('人工作业分 %s 为当前分，原 AI 结果仅作参考', async score => {
+    const wrapper = await mountDetail({
+      ...DETAIL_FIXTURE, submission_id: 42, assignment_manual_score_100: score,
+      status: 'completed', mode: 'active', final_score_100: 55,
+      ai_result: { ...DETAIL_FIXTURE.ai_result, final_score_100: 55 },
+    })
+    const summary = wrapper.get('.score-strip')
+    expect(summary.get('.metric.em .m-value').text()).toBe(`${score} / 100`)
+    expect(summary.text()).toContain('55 / 100')
+    expect(wrapper.text()).toContain('人工评分已生效')
+    expect(wrapper.text()).not.toContain('待确认后对学生可见')
+    expect(wrapper.text()).not.toContain('AI 评分已生效')
+  })
+
+  it('没有原始 AI 明细时保留历史记录，不冒充当前分或 AI 建议', async () => {
+    const wrapper = await mountDetail({
+      ...DETAIL_FIXTURE, submission_id: 42, assignment_manual_score_100: 0,
+      status: 'completed', ai_result: null, final_score_100: 55,
+    })
+    const summary = wrapper.get('.score-strip')
+    expect(summary.text()).toContain('原评分记录')
+    expect(summary.text()).toContain('55 / 100')
+    expect(summary.text()).not.toContain('AI 建议分')
+    expect(summary.get('.metric.em .m-value').text()).toBe('0 / 100')
   })
 
   it('状态徽章：review_required 显示等待教师复核', async () => {
@@ -405,12 +494,28 @@ describe('AI 评分详情（评分工作台）', () => {
     expect(wrapper.text()).toContain('圈复杂度 3')
   })
 
-  it('无上下文字段时回退"提交 #id"', async () => {
+  it('作业提交编号与评分记录编号分别来自各自的实体', async () => {
     const wrapper = await mountDetail({
       ...DETAIL_FIXTURE, question_title: null, course_title: null, student_name: null,
       student_username: null, submitted_at: null,
     })
-    expect(wrapper.text()).toContain('提交 #7')
+    expect(wrapper.get('.ph-title h1').text()).toContain('作业提交 #5')
+    expect(wrapper.get('.ph-title .eyebrow').text()).toBe('评分记录 #7')
+    expect(wrapper.text()).not.toContain('提交 #7')
+  })
+
+  it('考试展示答案编号，保留评分记录和提交时间', async () => {
+    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, submission_id: null, exam_answer_id: 63 })
+    expect(wrapper.get('.ph-title h1').text()).toContain('考试答案 #63')
+    expect(wrapper.get('.ph-title .eyebrow').text()).toContain('评分记录 #7 · 提交时间')
+    expect(wrapper.text()).not.toContain('提交 #7')
+  })
+
+  it('没有关联实体编号时不将评分记录误称为提交', async () => {
+    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, submission_id: null, exam_answer_id: null })
+    expect(wrapper.get('.ph-title h1').text()).toBe('评分详情')
+    expect(wrapper.get('.ph-title .eyebrow').text()).toContain('评分记录 #7')
+    expect(wrapper.text()).not.toContain('提交 #7')
   })
 
   it('加载中与错误状态', async () => {

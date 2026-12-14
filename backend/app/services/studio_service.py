@@ -947,14 +947,18 @@ def publish_template(
     activate: bool = True,
     commit: bool = True,
 ) -> NotebookTemplateVersion:
-    template = db.scalar(
-        select(NotebookTemplate)
+    locked = db.execute(
+        select(NotebookTemplate, NotebookTemplate.draft_revision)
         .where(NotebookTemplate.id == template_id)
         .with_for_update()
-    )
-    if not template:
+    ).one_or_none()
+    if not locked:
         raise api_error(404, "TEMPLATE_NOT_FOUND", "Notebook 模板不存在")
+    template, revision = locked
     require_manager(template, user)
+    # An assessment can already hold a template instance in its session.
+    if template.draft_revision != revision:
+        _revision_conflict(db, template_id)
     if activate:
         from app.models import LabAssessment
         active_lab = db.scalar(select(LabAssessment.id).join(
@@ -969,6 +973,14 @@ def publish_template(
                 LabAssessment.template_version_id.in_(select(NotebookTemplateVersion.id).where(
                     NotebookTemplateVersion.template_id == template.id))
             ).values(validated_hash=None, validation_run_id=None, template_draft_hash=None))
+            if db.get_bind().dialect.name == "sqlite":
+                # FOR UPDATE is ignored here. The UPDATE above acquired the
+                # writer lock, so recheck before allocating a newer version.
+                base = db.scalar(select(func.coalesce(NotebookTemplate.current_version_id, 0))
+                                 .where(NotebookTemplate.id == template_id))
+                if base != manual_base:
+                    db.rollback()
+                    raise api_error(409, "VERSION_CHANGED", "发布版本已变化，请刷新后核对")
         if active_lab and manual_base is None:
             raise api_error(409, "LAB_ASSESSMENT_PUBLISH_REQUIRED", "该实验已启用自动评测，请通过实验配置试评后发布新版本")
     # The draft already owns an exact environment binding.  It may be a
@@ -1011,6 +1023,13 @@ def publish_template(
         )
         db.add(version)
         db.flush()
+        # The INSERT now holds SQLite's writer lock. On MySQL the plain read
+        # uses the same repeatable-read snapshot as the manifest lookup, not
+        # the earlier locking current read. Never pair cells with other assets.
+        asset_revision = db.scalar(select(NotebookTemplate.draft_revision).where(
+            NotebookTemplate.id == template_id))
+        if asset_revision != revision:
+            _revision_conflict(db, template_id)
         asset_plan = assets_service.create_version_snapshot(
             db,
             template_id=template.id,
@@ -1060,13 +1079,10 @@ def list_versions(
         .order_by(NotebookTemplateVersion.version_number)
     ).all()
     assets_service = StudioAssetManifestService.from_settings(settings or Settings())
-    result: list[StudioVersionRead] = []
-    for version in versions:
-        manifest_id, assets = assets_service.version_assets(
-            db, version.id, version.assets_dir
-        )
-        result.append(_version_read(version, manifest_id=manifest_id, assets=assets))
-    return result
+    return [
+        _version_read(version, manifest_id=manifest_id, assets=assets)
+        for version, manifest_id, assets in assets_service.history_assets(db, versions)
+    ]
 
 
 def get_version(
@@ -1111,6 +1127,18 @@ def export_notebook(cells: list[dict], metadata: dict) -> bytes:
     return nbformat.writes(notebook).encode("utf-8")
 
 
+def _verify_export_revision(db: Session, template: NotebookTemplate) -> None:
+    # A reimport can retire the old files after the notebook was read. Check
+    # the current revision only after I/O; never hold a row lock while zipping.
+    current = db.scalar(
+        select(NotebookTemplate.draft_revision)
+        .where(NotebookTemplate.id == template.id)
+        .with_for_update(read=True)
+    )
+    if current != template.draft_revision:
+        _revision_conflict(db, template.id)
+
+
 def export_template_zip(
     db: Session,
     settings: Settings,
@@ -1136,7 +1164,15 @@ def export_template_zip(
     else:
         raise api_error(422, "VERSION_REQUIRED", "请选择要导出的模板版本")
     notebook = export_notebook(cells, metadata)
-    return assets_service.export_zip(notebook, assets), suffix
+    if version_id is not None:
+        return assets_service.export_zip(notebook, assets), suffix
+    try:
+        archive = assets_service.export_zip(notebook, assets)
+    except StorageNotFound:
+        _verify_export_revision(db, template)
+        raise
+    _verify_export_revision(db, template)
+    return archive, suffix
 
 
 def preview_run(template: NotebookTemplate, user: User, cell_id: str, manager,

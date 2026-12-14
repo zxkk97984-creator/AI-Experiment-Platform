@@ -429,26 +429,41 @@ def grade_read(grade):
 
 
 def refresh_selected(db, record_id):
-    binding = db.get(LabRecord, record_id)
-    if not binding:
+    # The parent is already write-locked. Flush a staged batch switch before
+    # reloading its binding; authentication may predate another review's commit.
+    db.flush()
+    current = db.execute(select(LabRecord, LabAssessment.config["grade_selection"].as_string())
+        .join(LabAssessment, LabAssessment.id == LabRecord.assessment_id)
+        .where(LabRecord.record_id == record_id).with_for_update(read=True)
+        .execution_options(populate_existing=True)).one_or_none()
+    if not current:
         return
-    config = db.get(LabAssessment, binding.assessment_id).config
-    candidates = db.execute(select(ExperimentSubmission, LabGradeRevision)
-        .join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
-        .join(LabGradeRevision, LabGradeRevision.id == LabSubmission.published_grade_id)
-        .where(ExperimentSubmission.record_id == record_id,
-               LabGradeRevision.assessment_id == binding.assessment_id,
-               LabGradeRevision.published_at.is_not(None))).all()
+    binding, selection = current
+    # Read the *current* pointers/scores, not the REPEATABLE READ snapshot.
+    # Drive from this record's attempts; don't load frozen notebooks or lock a
+    # whole assessment's revisions when only one learner is being reviewed.
+    rows = db.execute(select(ExperimentSubmission.id, ExperimentSubmission.attempt_number,
+                             LabGradeRevision.total)
+        .select_from(ExperimentSubmission)
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabGradeRevision, (LabGradeRevision.id == LabSubmission.published_grade_id)
+                   & (LabGradeRevision.assessment_id == binding.assessment_id)
+                   & LabGradeRevision.published_at.is_not(None))
+        .where(ExperimentSubmission.record_id == record_id).with_for_update(read=True))
+    candidates = [row for row in rows if row.total is not None]
     if candidates:
-        if config['grade_selection'] == 'highest':
-            chosen = max(candidates, key=lambda pair: (pair[1].total, pair[0].attempt_number))[0]
+        if selection == 'highest':
+            chosen = max(candidates, key=lambda row: (row.total, row.attempt_number))
         else:
-            chosen = max(candidates, key=lambda pair: pair[0].attempt_number)[0]
+            chosen = max(candidates, key=lambda row: row.attempt_number)
         binding.selected_submission_id = chosen.id
 
 
 def _activate_grade(db, state, grade):
-    submission = db.get(ExperimentSubmission, state.submission_id)
+    # A restored score can equal this session's old value but differ from the
+    # current row. Compare against the locked projection before dirty tracking.
+    submission = db.get(ExperimentSubmission, state.submission_id,
+                        with_for_update=True, populate_existing=True)
     state.published_grade_id = grade.id
     state.assessment_id = grade.assessment_id
     state.review_requested = False
@@ -656,6 +671,22 @@ def manual_review(db, submission, user, payload):
     return grade
 
 
+def lock_class_record_versions(db, offering_id, kind, entry_id):
+    """Lock this offering's records before the delivery, including first attempts not yet submitted."""
+    entry = ExperimentRecord.lesson_id if kind == 'lesson' else ExperimentRecord.module_id
+    return dict(db.execute(select(ExperimentRecord.id, ExperimentRecord.template_version_id)
+        .where(ExperimentRecord.offering_id == offering_id, entry == entry_id)
+        .order_by(ExperimentRecord.id).with_for_update()).all())
+
+
+def current_class_bindings(db, versions):
+    """Read bindings after locking the delivery. Manual-only records have no LabRecord."""
+    if not versions:
+        return []
+    return list(db.scalars(select(LabRecord).where(LabRecord.record_id.in_(versions.keys()))
+        .order_by(LabRecord.record_id).with_for_update().execution_options(populate_existing=True)))
+
+
 def refresh_regrade_batch(db, batch_id):
     batch = db.get(LabRegradeBatch, batch_id)
     if not batch or batch.status != 'running':
@@ -710,10 +741,17 @@ def refresh_regrade_batch(db, batch_id):
         if any((r.lesson_id, r.module_id) != (first.lesson_id, first.module_id) for r in rows):
             batch.status = 'needs_review'
             return
+        kind = 'lesson' if first.lesson_id else 'module'
+        entry_id = first.lesson_id or first.module_id
+        versions = lock_class_record_versions(db, offering.id, kind, entry_id)
         delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering.id,
-            OfferingExperiment.entry_kind == ('lesson' if first.lesson_id else 'module'),
-            OfferingExperiment.entry_id == (first.lesson_id or first.module_id)).with_for_update().execution_options(populate_existing=True))
+            OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id)
+            .with_for_update().execution_options(populate_existing=True))
         if not delivery or delivery.pending_assessment_id != batch.assessment_id:
+            batch.status = 'needs_review'
+            return
+        bindings = current_class_bindings(db, versions)
+        if any(versions[b.record_id] != delivery.template_version_id for b in bindings):
             batch.status = 'needs_review'
             return
         lock_lab_records(db, record_ids)
@@ -764,5 +802,9 @@ def refresh_regrade_batch(db, batch_id):
     for ident in records:
         refresh_selected(db, ident)
     if delivery:
+        # Students who only opened the experiment have no grades to activate.
+        # Their first submission must still use the same standard as their classmates.
+        for binding in bindings:
+            binding.assessment_id = batch.assessment_id
         delivery.assessment_id, delivery.pending_assessment_id = batch.assessment_id, None
     batch.status, batch.finished_at = 'succeeded', datetime.now(timezone.utc)

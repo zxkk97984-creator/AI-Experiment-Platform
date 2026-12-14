@@ -182,3 +182,54 @@ def test_archived_instance_is_read_only(client, school):
     assert client.get(f'/api/v1/offerings/{offering}/students', headers=school['headers']['owner']).status_code == 200
     response = client.post(f'/api/v1/offerings/{offering}/tasks/copy', json={'kind': 'assignment', 'source_id': 999}, headers=school['headers']['owner'])
     assert response.status_code == 409
+
+
+def _course_projections(factory, course_id):
+    from sqlalchemy import select
+    from app.models import CourseEnrollment
+
+    with factory() as db:
+        rows = db.scalars(select(CourseEnrollment).where(CourseEnrollment.course_id == course_id))
+        return {r.student_id: (r.id, r.status, r.origin) for r in rows}
+
+
+def test_student_refresh_reconciles_only_own_course_projection(client, school, db_session_factory):
+    course = school['course']
+    before = _course_projections(db_session_factory, course)
+    assert len(before) == 2
+    for who in ('a', 'a', 'b'):
+        result = client.post(f'/api/v1/courses/{course}/enroll', headers=school['headers'][who])
+        assert result.status_code == 201, result.text
+        student = school['users'][who].id
+        assert result.json() == {'id': before[student][0], 'student_id': student,
+                                 'course_id': course, 'status': 'enrolled'}
+    assert _course_projections(db_session_factory, course) == before
+
+
+def test_archiving_and_reactivating_refresh_course_projection_in_same_transaction(
+        client, school, db_session_factory):
+    source, target = school['offerings']
+    admin = school['headers']['admin']
+    student = school['users']['a'].id
+    course = school['course']
+    initial = _course_projections(db_session_factory, course)
+    dropped = {**initial, student: (initial[student][0], 'dropped', 'manual')}
+
+    def update(status):
+        return client.patch(f'/api/v1/offerings/{source}', headers=admin,
+                            json={'status': status, 'reason': '调整教学计划'})
+
+    assert update('archived').status_code == 200
+    assert _course_projections(db_session_factory, course) == dropped
+    added = client.post(f'/api/v1/offerings/{target}/students', headers=admin,
+                        json={'student_ids': [student], 'reason': '改选其他班'})
+    assert added.status_code == 200, added.text
+    conflict = update('active')
+    assert conflict.status_code == 409 and conflict.json()['detail']['code'] == 'STUDENT_OFFERING_CONFLICT'
+    assert _course_projections(db_session_factory, course) == initial
+    removed = client.request('DELETE', f'/api/v1/offerings/{target}/students/{student}',
+                             headers=admin, json={'reason': '恢复原班'})
+    assert removed.status_code == 200, removed.text
+    assert _course_projections(db_session_factory, course) == dropped
+    assert update('active').status_code == 200
+    assert _course_projections(db_session_factory, course) == initial

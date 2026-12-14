@@ -62,6 +62,7 @@ def publish_announcement(
         course_id=payload.course_id if payload.scope in ("course", "offering") else None,
         offering_id=payload.offering_id,
         author_id=current_user.id,
+        published_at=now,
         expires_at=payload.expires_at,
     )
     db.add(notice)

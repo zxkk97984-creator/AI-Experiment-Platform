@@ -215,6 +215,28 @@ def test_concurrent_revision_rejects_stale_edits_without_changing_scores(client,
     assert current['revision'] == 2 and current['draft']['rows'][0]['final_score'] == '80.00'
 
 
+def test_archive_history_identifies_its_official_source(client, case):
+    save(client, case, single_config([column()]))
+    edit(client, case, scored(case, {'main': '81'}), 1)
+    first = publish(client, case, 2).json()
+    path = f'{API}/offerings/{case.offering}'
+    archived = client.post(f'{path}/archive', headers=case.headers,
+                           json={'expected_revision': 3, 'reason': 'Archive original transcript'})
+    assert archived.status_code == 201, archived.text
+    history = client.get(f'{path}/snapshots', headers=case.headers).json()['items']
+    assert [row['id'] for row in history] == [archived.json()['id'], first['id']]
+    assert history[0]['source_snapshot_id'] == first['id']
+    assert history[0]['revision'] == 4
+    assert all('payload' not in row for row in history)
+    student = client.get(f'{path}/snapshots', headers=case.student_headers).json()['items']
+    assert [row['id'] for row in student] == [row['id'] for row in history]
+    assert all('source_snapshot_id' not in row for row in student)
+    duplicate = client.post(f'{path}/archive', headers=case.headers,
+                            json={'expected_revision': 4, 'reason': 'Already archived'})
+    assert duplicate.status_code == 409
+    assert duplicate.json()['detail']['code'] == 'GRADEBOOK_ALREADY_ARCHIVED'
+
+
 def test_snapshots_archive_and_adjustment_are_immutable_and_student_filtered(client, db_session_factory, case):
     save(client, case, single_config([column()]))
     edit(client, case, scored(case, {'main': '80'}), 1)
@@ -462,6 +484,49 @@ def test_source_regrade_after_preview_requires_a_fresh_human_review(client, db_s
     assert publish(client, case, 2).status_code == 201
 
 
+@pytest.mark.parametrize('published', [False, True])
+def test_archived_offering_refresh_never_reweights_exam_as_unassigned(
+        client, db_session_factory, case, published):
+    exam_id, _ = exam_source(db_session_factory, case)
+    config = single_config([column('manual', '50'), column('exam', '50', source_kind='exam', source_id=exam_id)])
+    save(client, case, config)
+    entries = scored(case, {'manual': '20'})
+    entries.append({'student_id': case.second.id, 'column_key': 'exam', 'state': 'missing', 'reason': '未到考'})
+    edit(client, case, entries, 1)
+    url = f'{API}/offerings/{case.offering}'
+
+    def refresh():
+        result = client.get(url, headers=case.headers, params={'include_draft': True})
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    # 平时 20、考试 140/200（70 分）各占一半，归档不能把考试视为未安排。
+    active = refresh()
+    assert active['draft']['rows'][0]['final_score'] == '45.00'
+    if published:
+        result = publish(client, case, 2)
+        assert result.status_code == 201, result.text
+        official = result.json()
+
+    admin = create_user(db_session_factory, 'grade-archive-admin', 'admin')
+    headers = auth_header(login(client, admin.username)[0])
+    for status in ('archived', 'active'):
+        changed = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
+                               json={'status': status, 'reason': '核对归档前后成绩'})
+        assert changed.status_code == 200, changed.text
+        current = refresh()
+        if published:
+            assert current['snapshot'] == official
+        else:
+            assert current['snapshot'] is None
+        if status == 'archived':
+            assert current['read_only'] is True
+            assert current['draft'] is None
+        else:
+            assert current['read_only'] is False
+            assert current['draft']['rows'][0]['final_score'] == '45.00'
+
+
 def test_closed_term_prevents_grade_changes_but_preserves_official_archiving(client, db_session_factory, case):
     save(client, case, single_config([column()]))
     edit(client, case, scored(case, {'main': '80'}), 1)
@@ -472,6 +537,9 @@ def test_closed_term_prevents_grade_changes_but_preserves_official_archiving(cli
         db.commit()
     current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()
     assert current['read_only'] is True
+    preview = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                         params={'include_draft': True}).json()
+    assert preview['draft']['rows'][0]['final_score'] == '80.00'
     refused = client.patch(f'{API}/offerings/{case.offering}/entries', headers=case.headers,
         json={'expected_revision': 3, 'entries': scored(case, {'main': '90'})})
     assert refused.status_code == 409

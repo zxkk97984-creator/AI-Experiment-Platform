@@ -1,13 +1,16 @@
 """Frozen submissions, quotas and learner-safe projections."""
 from __future__ import annotations
 
+import base64
 import copy
 import json
+from collections import defaultdict
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer, load_only
 
 from app.errors import api_error
 from app.models import (ExperimentRecord, ExperimentSubmission, LabArtifact,
@@ -178,6 +181,45 @@ def require_artifact(db, ident, record, assessment, user):
     return artifact
 
 
+_NOTEBOOK_HASH_PREFIX = "nb2:"
+
+
+def _notebook_digest(snapshot, assessment_hash, *, legacy_revision=None):
+    # record_revision changes on submit itself. Keep it in the frozen evidence,
+    # not in the identity of the work. All grading inputs remain significant.
+    content = dict(snapshot)
+    if "progression" in content:
+        content["progression"] = dict(content["progression"])
+    for part in (content, content.get("progression")):
+        if part is not None:
+            if legacy_revision is None:
+                part.pop("record_revision", None)
+            else:
+                part["record_revision"] = legacy_revision
+    value = assessments.digest({"snapshot": content, "artifact": None, "assessment": assessment_hash})
+    if legacy_revision is not None:
+        return value
+    # Version the full SHA-256 within the existing 64-character column so new
+    # submissions never require a legacy run lookup on a new record.
+    return _NOTEBOOK_HASH_PREFIX + base64.b64encode(bytes.fromhex(value)).decode("ascii")
+
+
+def _matches_legacy_notebook(db, charged, snapshot, assessment_hash):
+    legacy = {key: value for key, value in charged.items() if not value.startswith(_NOTEBOOK_HASH_PREFIX)}
+    if not legacy:
+        return False
+    # Only original evaluations carry the submitted revision. A regrade may
+    # replace current_run_id, and a teacher review may clear it entirely.
+    revisions = db.execute(select(LabRun.submission_id, LabRun.snapshot["record_revision"].as_integer())
+        .where(LabRun.submission_id.in_(legacy.keys()), LabRun.kind == "evaluate",
+               LabRun.request_key.is_(None)))
+    return any(
+        revision is not None
+        and legacy[key] == _notebook_digest(snapshot, assessment_hash, legacy_revision=revision)
+        for key, revision in revisions
+    )
+
+
 def submit_lab(db, record, user, payload, settings):
     from app.services.offering_service import require_delivery, require_offering
     from app.services.teaching_query_policy import lock_current_actor
@@ -235,11 +277,11 @@ def submit_lab(db, record, user, payload, settings):
         raise api_error(409, 'LAB_EVALUATION_ACTIVE', '上一份提交正在评测，请等待完成后再提交')
     # LabRecord 行锁已串行化同一记录的尝试分配；这里的计数不能再取
     # FOR UPDATE——空结果会锁住索引间隙，跨记录阻塞其他学生。
-    attempts = len(db.scalars(select(LabSubmission.submission_id)
+    charged = dict(db.execute(select(LabSubmission.submission_id, LabSubmission.submission_hash)
         .join(ExperimentSubmission, ExperimentSubmission.id == LabSubmission.submission_id)
         .where(ExperimentSubmission.record_id == record.id, LabSubmission.quota_charged.is_(True))
         ).all())
-    if attempts >= cfg['max_submissions']:
+    if len(charged) >= cfg['max_submissions']:
         raise api_error(409, 'LAB_ATTEMPTS_EXHAUSTED', '已达到正式提交次数上限')
     current_snapshot = assessments.record_snapshot(db, record)
     # ── 分关必做闸门与冻结快照（§7.1 / §7.3） ─────────────────────────────
@@ -283,13 +325,14 @@ def submit_lab(db, record, user, payload, settings):
                    and c.get('student_editable') and not c.get('source_hidden')]
         snapshot = artifact_snapshot(db, artifact, settings, reports)
     snapshot['assessment_config'] = copy.deepcopy(cfg)
-    digest = assessments.digest({'snapshot': snapshot, 'artifact': artifact.manifest_hash if artifact else None,
-                                  'assessment': assessment.config_hash})
-    prior = db.scalar(select(LabSubmission).join(ExperimentSubmission,
-        ExperimentSubmission.id == LabSubmission.submission_id).where(
-        ExperimentSubmission.record_id == record.id, LabSubmission.submission_hash == digest,
-        LabSubmission.quota_charged.is_(True)))
-    if prior:
+    if artifact is None:
+        digest = _notebook_digest(snapshot, assessment.config_hash)
+    else:
+        digest = assessments.digest({"snapshot": snapshot, "artifact": artifact.manifest_hash,
+                                     "assessment": assessment.config_hash})
+    if digest in charged.values() or (
+        artifact is None and _matches_legacy_notebook(db, charged, snapshot, assessment.config_hash)
+    ):
         raise api_error(409, 'LAB_IDENTICAL_SUBMISSION', '相同成果已提交，可查看原结果或请求教师复核')
     attempt = (db.scalar(select(ExperimentSubmission.attempt_number).where(
         ExperimentSubmission.record_id == record.id).order_by(ExperimentSubmission.attempt_number.desc()).limit(1)) or 0) + 1
@@ -320,17 +363,76 @@ def submission_lab_read(db, submission, *, teacher=False):
     history = db.scalars(select(LabGradeRevision).where(
         LabGradeRevision.submission_id == submission.id, LabGradeRevision.published_at.is_not(None))
         .order_by(LabGradeRevision.id.desc())).all()
+    run = db.get(LabRun, state.current_run_id) if state.current_run_id else None
+    return _submission_details(submission, state, assessment, run, grade, history, teacher=teacher)
+
+
+def _submission_details(submission, state, assessment, run, grade, history, *, teacher):
     return {'enabled': True, 'record_id': submission.record_id, 'assessment': assessments.assessment_read(assessment, teacher=teacher),
-        'run': assessments.run_read(db.get(LabRun,state.current_run_id) if state.current_run_id else None, teacher=teacher),
+        'run': assessments.run_read(run, teacher=teacher),
         'grade': grade_read(grade), 'history': [grade_read(g) for g in history],
         'review_requested': state.review_requested, 'review_reason': state.review_reason}
 
 
+def _overview_attempts(db, binding, assessment, *, teacher):
+    """Fetch the record's attempts, current runs and published grades in bulk."""
+    query = (
+        select(ExperimentSubmission, LabSubmission, LabRun)
+        .outerjoin_from(ExperimentSubmission, LabSubmission,
+                        LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
+        .where(ExperimentSubmission.record_id == binding.record_id)
+        .options(load_only(ExperimentSubmission.record_id, ExperimentSubmission.attempt_number,
+                           ExperimentSubmission.submitted_at, ExperimentSubmission.score),
+                 defer(LabRun.snapshot))
+        .order_by(ExperimentSubmission.id.desc())
+    )
+    if not teacher:
+        query = query.options(defer(LabRun.logs))
+    rows = db.execute(query).all()
+    versions = {assessment.id: assessment}
+    other_ids = {state.assessment_id for _, state, _ in rows if state} - versions.keys()
+    if other_ids:
+        versions.update((a.id, a) for a in db.scalars(
+            select(LabAssessment).where(LabAssessment.id.in_(other_ids))))
+
+    history = defaultdict(list)
+    published = {}
+    if rows:
+        revisions = db.scalars(
+            select(LabGradeRevision)
+            .join(ExperimentSubmission, ExperimentSubmission.id == LabGradeRevision.submission_id)
+            .where(ExperimentSubmission.record_id == binding.record_id,
+                   LabGradeRevision.published_at.is_not(None))
+            .order_by(LabGradeRevision.id.desc())
+        )
+        for grade in revisions:
+            history[grade.submission_id].append(grade)
+            published[grade.submission_id, grade.id] = grade
+
+    attempts, score, submissions = 0, None, []
+    for sub, state, run in rows:
+        if sub.id == binding.selected_submission_id:
+            score = sub.score
+        details = {"enabled": False}
+        if state:
+            attempts += int(state.quota_charged)
+            details = _submission_details(
+                sub, state, versions.get(state.assessment_id), run,
+                published.get((sub.id, state.published_grade_id)), history[sub.id], teacher=teacher,
+            )
+        submissions.append({"id": sub.id, "attempt_number": sub.attempt_number,
+                            "submitted_at": sub.submitted_at, **details})
+    return submissions, attempts, score
+
+
 def record_overview(db, record, *, teacher=False):
-    assessment = assessments.record_assessment(db, record.id)
+    binding = db.get(LabRecord, record.id)
+    assessment = db.get(LabAssessment, binding.assessment_id) if binding else None
     if not assessment:
         return {'enabled': False}
-    artifacts = db.scalars(select(LabArtifact).where(LabArtifact.record_id == record.id, LabArtifact.status != 'deleted')
+    artifacts = db.scalars(select(LabArtifact).options(defer(LabArtifact.code_snapshot))
+                          .where(LabArtifact.record_id == record.id, LabArtifact.status != 'deleted')
                           .order_by(LabArtifact.id.desc()).limit(20)).all()
     run_rows = db.execute(select(LabRun.id, LabRun.kind, LabRun.status, LabRun.device,
         LabRun.created_at, LabRun.started_at, LabRun.finished_at, LabRun.error_code, LabRun.error_message,
@@ -343,13 +445,7 @@ def record_overview(db, record, *, teacher=False):
         public_result = {k: row[k] for k in ('metrics','artifact_id','elapsed_seconds') if row[k] is not None}
         summary.update(logs='', result=public_result if teacher or row['kind'] not in ('evaluate','baseline') else {})
         run_summaries.append(summary)
-    submissions = db.scalars(select(ExperimentSubmission).where(ExperimentSubmission.record_id == record.id)
-                            .order_by(ExperimentSubmission.id.desc())).all()
-    attempts = db.scalar(select(func.count()).select_from(LabSubmission).join(ExperimentSubmission,
-        ExperimentSubmission.id == LabSubmission.submission_id).where(
-        ExperimentSubmission.record_id == record.id, LabSubmission.quota_charged.is_(True))) or 0
-    binding = db.get(LabRecord,record.id)
-    selected = db.get(ExperimentSubmission,binding.selected_submission_id) if binding.selected_submission_id else None
+    submissions, attempts, score = _overview_attempts(db, binding, assessment, teacher=teacher)
     dataset = None
     if assessment.config.get('dataset_id'):
         from app.models import LabDatasetVersion
@@ -363,11 +459,11 @@ def record_overview(db, record, *, teacher=False):
             dataset['files'].append({'id':file.id,'path':file.path,'role':file.role,'size_bytes':stored.size_bytes})
     return {'enabled': True, 'assessment': assessments.assessment_read(assessment,teacher=teacher),
         'attempts_used': attempts, 'max_submissions':assessment.config['max_submissions'],
-        'selected_submission_id': binding.selected_submission_id, 'score': selected.score if selected else None,
-        'runs':run_summaries,
-        'artifacts':[{**data.artifact_projection(db,a), 'compatible': a.assessment_id == assessment.id} for a in artifacts], 'dataset':dataset,
-        'submissions':[{'id':s.id,'attempt_number':s.attempt_number,'submitted_at':s.submitted_at,
-                        **submission_lab_read(db,s,teacher=teacher)} for s in submissions]}
+        'selected_submission_id': binding.selected_submission_id, 'score': score,
+        'runs': run_summaries,
+        'artifacts': [{**item, 'compatible': item['assessment_id'] == assessment.id}
+                      for item in data.artifact_summaries(db, artifacts)],
+        'dataset': dataset, 'submissions': submissions}
 
 
 def enqueue_regrade(db, submission, user, *, reason, assessment=None, batch_id=None):

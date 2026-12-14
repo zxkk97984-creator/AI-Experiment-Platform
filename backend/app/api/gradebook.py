@@ -2,11 +2,12 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.api.courses import ensure_course_manager, lock_course_for_write
 from app.dependencies import get_current_user, get_db, require_roles
 from app.errors import api_error
-from app.models import AcademicTerm, Course, TeachingClass
+from app.models import AcademicTerm, Course, Exam, TeachingClass
 from app.models.gradebook import GradebookSnapshot
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.schemas.gradebook import GradebookBinding, AdjustmentUpdate, ConfigUpdate, CourseTemplateUpdate, EntriesUpdate, RevisionAction
@@ -114,15 +115,28 @@ def binding_options(offering_id: int, db=Depends(get_db), user=Depends(require_r
     config = grades.config_read(db, book) if book else grades.book_config_for(db, offering_id)
     bindings = []
     if book:
-        for col in db.scalars(select(grades.GradebookColumn).where(
-                grades.GradebookColumn.gradebook_id == book.id, grades.GradebookColumn.source_id.is_not(None))):
-            source = db.get(grades.OfferingExperiment, col.source_id) if col.source_kind == 'experiment' else None
-            bindings.append({'kind': col.source_kind, 'id': col.source_id, 'enabled': not col.inactive,
-                             'entry': f'{source.entry_kind}:{source.entry_id}' if source else None,
-                             'category_key': db.get(grades.GradebookCategory, col.category_id).key})
+        column, category, lab = grades.GradebookColumn, grades.GradebookCategory, grades.OfferingExperiment
+        # Include disabled bindings; only experiments have a lesson/module key.
+        linked = (select(column.source_kind, column.source_id, column.inactive, category.key,
+                         lab.entry_kind, lab.entry_id)
+                  .select_from(column)
+                  .join(category, category.id == column.category_id)
+                  .outerjoin(lab, (column.source_kind == 'experiment') & (column.source_id == lab.id)
+                             & (lab.offering_id == offering_id))
+                  .where(column.gradebook_id == book.id, column.source_id.is_not(None)))
+        for kind, ident, inactive, key, entry_kind, entry_id in db.execute(linked):
+            bindings.append({'kind': kind, 'id': ident, 'enabled': not inactive,
+                             'entry': f'{entry_kind}:{entry_id}' if entry_kind else None,
+                             'category_key': key})
     sources = grades.source_options(db, offering_id)
     exams = [s for s in sources if s['kind'] == 'exam' and any(
         b['kind'] == 'exam' and b['id'] == s['id'] and b['enabled'] for b in bindings)]
+    if exams:
+        # Draft retakes reserve an original too. Do not expose other drafts' details.
+        reserved = set(db.scalars(select(Exam.makeup_for_id).where(
+            Exam.offering_id == offering_id, Exam.makeup_for_id.is_not(None))))
+        for original in exams:
+            original['has_makeup'] = original['id'] in reserved
     return {'exams': exams, 'bindings': bindings, 'book_revision': book.revision if book else 0,
             'categories': [{'key': row['key'], 'title': row['title'], 'weight_mode': row['weight_mode']}
                            for row in config]}
@@ -166,10 +180,22 @@ def require_snapshot(db, snapshot_id):
 def snapshots(offering_id: int, db=Depends(get_db), user=Depends(get_current_user)):
     book = grades.book_for(db, offering_id)
     if user.role != 'student' or not book: require_offering(db, offering_id, user)
-    rows = db.scalars(select(GradebookSnapshot).where(GradebookSnapshot.gradebook_id == book.id)
+    query = select(GradebookSnapshot)
+    if user.role in ('teacher', 'admin'):
+        # Staff history only needs metadata. Students still need each frozen
+        # roster to find their own results after a transfer.
+        query = query.options(defer(GradebookSnapshot.payload))
+    rows = db.scalars(query.where(GradebookSnapshot.gradebook_id == book.id)
                       .order_by(GradebookSnapshot.revision.desc())).all() if book else []
     if user.role == 'student': rows = [r for r in rows if any(x['student_id'] == user.id for x in r.payload['rows'])]
-    return {'items': [{'id': r.id, 'revision': r.revision, 'kind': r.kind, 'created_at': r.created_at, 'reason': r.reason} for r in rows]}
+    items = []
+    for row in rows:
+        item = {'id': row.id, 'revision': row.revision, 'kind': row.kind,
+                'created_at': row.created_at, 'reason': row.reason}
+        if user.role in ('teacher', 'admin') and row.kind == 'archive':
+            item['source_snapshot_id'] = row.source_snapshot_id
+        items.append(item)
+    return {'items': items}
 
 
 @router.get('/snapshots/{snapshot_id}')

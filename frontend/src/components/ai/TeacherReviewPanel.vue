@@ -13,9 +13,10 @@ const props = defineProps({
   submitting: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['submit'])
+const emit = defineEmits(['submit', 'open-manual'])
+const manualScore = computed(() => props.detail?.assignment_manual_score_100)
 
-const editing = ref(props.detail?.status === 'review_required')
+const editing = ref(manualScore.value == null && props.detail?.status === 'review_required')
 const a = ref(null)
 const q = ref(null)
 const useFinal = ref(false)
@@ -36,30 +37,40 @@ const origA = computed(() => (props.detail?.algorithm_score == null ? null : saf
 const origQ = computed(() => (props.detail?.quality_score == null ? null : safeNumber(props.detail.quality_score)))
 const origFinal = computed(() => (props.detail?.final_score_100 == null ? null : safeNumber(props.detail.final_score_100)))
 
-const hasChanges = computed(() => {
-  const aChanged = a.value != null && safeNumber(a.value) !== safeNumber(origA.value)
-  const qChanged = q.value != null && safeNumber(q.value) !== safeNumber(origQ.value)
-  const fChanged = useFinal.value && final.value != null && safeNumber(final.value) !== safeNumber(origFinal.value)
-  return aChanged || qChanged || fChanged
+// v-model.number 清空后为 ''：可选分项表示保留原分，手动总分则必须明确填写。
+const changedA = computed(() => Number.isFinite(a.value) && a.value !== origA.value)
+const changedQ = computed(() => Number.isFinite(q.value) && q.value !== origQ.value)
+const changedFinal = computed(() => useFinal.value && Number.isFinite(final.value) && final.value !== origFinal.value)
+const hasChanges = computed(() => changedA.value || changedQ.value || changedFinal.value)
+
+function inRange(value, max) {
+  return Number.isFinite(value) && value >= 0 && value <= max
+}
+
+const scoreError = computed(() => {
+  if (a.value != null && a.value !== '' && !inRange(a.value, 20)) return '算法关键步骤分数应在 0–20 之间'
+  if (q.value != null && q.value !== '' && !inRange(q.value, 10)) return '代码质量分数应在 0–10 之间'
+  if (useFinal.value && !inRange(final.value, 100)) return '请填写 0–100 之间的调整后总分'
+  return ''
 })
 
 const reasonOk = computed(() => (reason.value || '').trim().length >= 3)
-const valid = computed(() => hasChanges.value && reasonOk.value)
+const valid = computed(() => !scoreError.value && hasChanges.value && reasonOk.value)
 
-// 总分预览（系统自动计算，提交后以后端合分为准）
-const preview = computed(() => autoTotal(props.detail, {
-  a: a.value, q: q.value, useFinal: useFinal.value, final: final.value,
+const preview = computed(() => scoreError.value ? { final: '—' } : autoTotal(props.detail, {
+  a: changedA.value ? a.value : null, q: changedQ.value ? q.value : null,
+  useFinal: useFinal.value, final: final.value,
 }))
 
 const changeSummary = computed(() => {
   const parts = []
-  if (a.value != null && safeNumber(a.value) !== safeNumber(origA.value)) {
+  if (changedA.value) {
     parts.push(`算法关键步骤 ${origA.value ?? '—'} → ${a.value}`)
   }
-  if (q.value != null && safeNumber(q.value) !== safeNumber(origQ.value)) {
+  if (changedQ.value) {
     parts.push(`代码质量 ${origQ.value ?? '—'} → ${q.value}`)
   }
-  if (useFinal.value && final.value != null && safeNumber(final.value) !== safeNumber(origFinal.value)) {
+  if (changedFinal.value) {
     parts.push(`最终得分 ${origFinal.value ?? '—'} → ${final.value}`)
   }
   return parts.join('、') || '—'
@@ -131,7 +142,7 @@ function closeEditor() {
 defineExpose({ clearDraft, closeEditor })
 
 onMounted(() => {
-  if (loadDraft()) {
+  if (manualScore.value == null && loadDraft()) {
     restoredTip.value = true
   }
 })
@@ -139,14 +150,15 @@ onMounted(() => {
 // ── 提交 ────────────────────────────────────────────────────────
 function buildPayload() {
   const payload = {}
-  if (a.value != null && safeNumber(a.value) !== safeNumber(origA.value)) payload.algorithm_score = a.value
-  if (q.value != null && safeNumber(q.value) !== safeNumber(origQ.value)) payload.quality_score = q.value
+  if (changedA.value) payload.algorithm_score = a.value
+  if (changedQ.value) payload.quality_score = q.value
   if (useFinal.value) payload.final_score_100 = final.value
   payload.reason = (reason.value || '').trim()
   return payload
 }
 
 function doConfirm() {
+  if (!valid.value || props.submitting) return
   confirmOpen.value = false
   emit('submit', buildPayload())
 }
@@ -173,19 +185,22 @@ const historyRows = computed(() => {
     <header class="review-panel__head">
       <div class="review-panel__heading">
         <h3 class="review-panel__title">教师复核</h3>
-        <span class="review-panel__status">{{ panelTitle }}</span>
+        <span class="review-panel__status">{{ manualScore != null ? '人工评分已生效' : panelTitle }}</span>
       </div>
       <div class="review-panel__summary">
         <div class="summary-item">
           <span>当前正式得分</span>
-          <strong>{{ origFinal ?? '—' }}</strong>
+          <strong>{{ manualScore ?? origFinal ?? '—' }}</strong>
         </div>
-        <div class="summary-item">
+        <div v-if="manualScore == null" class="summary-item">
           <span>是否经教师调整</span>
           <strong>{{ historyRows.length ? `已调整 ${historyRows.length} 次` : '尚未经过教师调整' }}</strong>
         </div>
       </div>
-      <button type="button" class="btn-outline review-edit-btn" @click="editing = true">
+      <button v-if="manualScore != null" type="button" class="btn-outline manual-score-link" @click="emit('open-manual')">
+        前往作业提交调整
+      </button>
+      <button v-else type="button" class="btn-outline review-edit-btn" @click="editing = true">
         {{ isReview ? '立即复核' : '调整评分' }}
       </button>
     </header>
@@ -203,7 +218,7 @@ const historyRows = computed(() => {
     </div>
 
     <!-- 调整评分弹窗：字段与原先内嵌表单一致，仅从页面内嵌改为弹窗填写 -->
-    <div v-if="editing" class="confirm-overlay" @click.self="editing = false">
+    <div v-if="editing && manualScore == null" class="confirm-overlay" @click.self="editing = false">
       <div class="review-dialog" v-dialog-focus role="dialog" aria-modal="true" aria-label="教师复核调整">
         <h3 class="review-dialog__title">{{ isReview ? '教师复核' : '调整评分' }}</h3>
 
@@ -237,7 +252,7 @@ const historyRows = computed(() => {
               <strong class="preview__value">{{ preview.final }}</strong>
             </div>
             <p class="preview__hint">
-              {{ useFinal ? '将按手动总分提交' : '系统自动计算（F+R+A+Q）' }}，提交后以后端合分为准
+              {{ useFinal ? '将按手动总分提交，不应用自动评分上限' : '系统自动计算（F+R+A+Q），提交后以后端合分为准' }}
             </p>
           </div>
 
@@ -247,7 +262,8 @@ const historyRows = computed(() => {
             <p class="field__hint">必填，将记录在评分历史中</p>
           </div>
 
-          <p v-if="!valid" class="form-error">
+          <p v-if="scoreError" class="form-error" role="alert">{{ scoreError }}</p>
+          <p v-else-if="!valid" class="form-error">
             请至少修改一个评分项，并填写调整理由（将记录在评分历史中）。
           </p>
           <p v-if="restoredTip" class="draft-tip">已恢复本机未提交的调整内容</p>
@@ -268,7 +284,7 @@ const historyRows = computed(() => {
     </div>
 
     <!-- 确认弹窗 -->
-    <div v-if="confirmOpen" class="confirm-overlay confirm-overlay--above" @click.self="confirmOpen = false">
+    <div v-if="confirmOpen && manualScore == null" class="confirm-overlay confirm-overlay--above" @click.self="confirmOpen = false">
       <div class="confirm-dialog" v-dialog-focus role="dialog" aria-modal="true" aria-label="确认覆盖评分">
         <h3 class="confirm-dialog__title">确认{{ confirmTitle }}？</h3>
         <dl class="confirm-dialog__list">

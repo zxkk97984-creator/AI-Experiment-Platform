@@ -19,13 +19,13 @@ from sqlalchemy import func, select, update
 
 from app.models import NotebookTemplateVersion
 from app.models.lab import (LAB_RUN_STAGE_CHECK, LAB_RUN_STAGE_FEEDBACK, LabAssessment,
-                            LabResourceLease, LabRun, LabSubmission, LabStageFeedback)
+                            LabResourceLease, LabRun, LabStageFeedback)
 from app.models.lab_data import LabArtifact, LabDatasetVersion
 from app.services.lab_archive import LabDataError
 from app.services.lab_data_service import (archive_artifact, materialize_artifact,
     materialize_dataset, validate_artifact, validate_dataset)
 from app.services.lab_queue import (LeaseGuard, LeaseLost, RunCancelled, append_logs,
-    assert_run_owned, finish_run, get_run_guard)
+    assert_run_owned, finish_run, get_run_guard, refund_ungraded_attempt)
 from app.services.lab_resources import release_resources
 from app.services.lab_runtime import (RuntimeFailure, execute_check,
     execute_prediction, execute_training, stop_run_containers)
@@ -962,8 +962,7 @@ def _failure(session_factory, run_id, token, settings, exc):
             message = str(exc)[:500] if isinstance(exc, (LabDataError, RuntimeFailure)) else "评分证据不足或评分服务异常，已转交教师复核。"
             _commit_completion(db, run, status, error_code=code, error_message=message)
             if infrastructure and run.submission_id:
-                db.execute(update(LabSubmission).where(LabSubmission.submission_id == run.submission_id,
-                    LabSubmission.current_run_id == run.id).values(quota_charged=False))
+                refund_ungraded_attempt(db, run)
         if run.snapshot.get("batch_id"):
             refresh_regrade_batch(db, run.snapshot["batch_id"])
         db.commit()

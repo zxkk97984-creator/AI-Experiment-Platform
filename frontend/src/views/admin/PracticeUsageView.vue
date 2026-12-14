@@ -12,9 +12,12 @@ import { useAppStore } from '../../stores/app.js'
 
 const app = useAppStore()
 
-const today = new Date().toISOString().slice(0, 10)
-const date = ref(today)
+// 练习额度按服务端 UTC 日结算，并非本地自然日。
+const utcDay = () => new Date().toISOString().slice(0, 10)
+const date = ref(utcDay())
 const usage = ref(null)
+const isToday = computed(() => usage.value?.date === utcDay())
+let requestId = 0
 const loading = ref(true)
 const error = ref('')
 const forbidden = ref(false)
@@ -28,27 +31,36 @@ const quotaExhausted = computed(() =>
   (tokensBudget.value > 0 && tokensUsed.value >= tokensBudget.value)
   || (amountBudget.value > 0 && amountUsed.value >= amountBudget.value))
 const metrics = computed(() => [
-  { label: '今日提交', value: usage.value?.submissions_today ?? 0 },
+  { label: isToday.value ? '今日提交' : '所选日提交', value: usage.value?.submissions_today ?? 0 },
   { label: 'AI tokens', value: `${formatTokenCount(tokensUsed.value)} / ${tokensBudget.value ? formatTokenCount(tokensBudget.value) : '不限'}` },
   { label: 'AI 金额', value: `${formatAmount(amountUsed.value)} / ${amountBudget.value ? formatAmount(amountBudget.value) : '不限'}` },
-  { label: '队列（排队 / 运行 / 上限）', value: `${queue.value.queued ?? 0} / ${queue.value.running ?? 0} / ${queue.value.max_concurrent ?? '—'}` },
+  { label: '当前队列（排队 / 运行 / 上限）', value: `${queue.value.queued ?? 0} / ${queue.value.running ?? 0} / ${queue.value.max_concurrent ?? '—'}` },
 ])
 const daily = computed(() => usage.value?.daily || [])
+const rangeTitle = computed(() => {
+  const dates = daily.value.map(row => row.date).sort()
+  if (!dates.length) return '每日用量'
+  return dates.length === 1 ? dates[0] + ' 用量' : `${dates[0]} 至 ${dates.at(-1)} 用量`
+})
 const pendingJobs = computed(() => Number(queue.value.pending_ai_jobs ?? 0))
 
 async function load() {
+  const id = ++requestId
+  if (!date.value) date.value = utcDay()
+  usage.value = null
   loading.value = true
   error.value = ''
   forbidden.value = false
   try {
     const res = await adminPracticeAPI.getUsage({ date: date.value })
-    usage.value = res.data
+    if (id === requestId) usage.value = res.data
   } catch (e) {
+    if (id !== requestId) return
     if (e.response?.status === 403) forbidden.value = true
     error.value = practiceErrorMessage(e, '用量数据加载失败，请稍后重试')
     app.showToast(error.value, 'error')
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
@@ -62,7 +74,7 @@ onMounted(load)
         <div class="ph-title">
           <p class="eyebrow">PRACTICE ADMIN</p>
           <h1>练习用量</h1>
-          <p class="lead subtitle">提交量、AI 预算消耗与练习队列占用；练习队列与正式作业、考试隔离</p>
+          <p class="lead subtitle">按 UTC 日期统计用量，预算上限和练习队列均为当前值。</p>
         </div>
         <div class="ph-actions">
           <label class="date-field">
@@ -79,7 +91,7 @@ onMounted(load)
         练习用量仅管理员可查看。
       </PracticeNotice>
 
-      <PracticeNotice v-else-if="quotaExhausted" tone="danger" title="今日额度已用完" assertive>
+      <PracticeNotice v-else-if="isToday && quotaExhausted" tone="danger" title="今日额度已用完" assertive>
         今日 AI 预算已用尽，新的 AI 判题提交会被拒绝并显示「今日额度已用完」，普通判题不受影响。
       </PracticeNotice>
 
@@ -115,7 +127,7 @@ onMounted(load)
           </div>
 
           <section class="usage-panel">
-            <h2 class="panel-title">近 30 天用量</h2>
+            <h2 class="panel-title">{{ rangeTitle }}</h2>
             <div v-if="daily.length" class="table-wrap">
               <div class="table-scroll">
                 <table class="ds-table">

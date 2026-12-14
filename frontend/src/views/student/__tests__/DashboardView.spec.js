@@ -318,13 +318,65 @@ describe('学生工作台（student workspace redesign）', () => {
     expect(focus.get('.focus-title').text()).toBe('机器学习导论')
     expect(focus.get('.focus-meta').text()).toContain('学习记录 · 决策树实验')
     expect(focus.get('.focus-meta').text()).toContain('33%')
-    expect(coursesMock.getChapters).toHaveBeenCalledWith(2)
+    expect(coursesMock.getChapters).toHaveBeenCalledWith(2, { page: 1, page_size: 100 })
     expect(progressMock.getCourse).toHaveBeenCalledWith(2)
     const steps = focus.findAll('.learning-step')
     expect(steps).toHaveLength(3)
     expect(steps.map((step) => step.get('.step-title').text())).toEqual(['数据准备', '模型训练', '综合实践'])
     expect(steps[0].classes()).toContain('is-completed')
     expect(steps[1].classes()).toContain('is-current')
+  })
+
+  it.each([
+    '/student/courses/2/notebook/8?from=home&offering_id=14',
+    '/student/courses/2?offering_id=14#lessons',
+  ])('按续学链接指定的授课实例加载进度：%s', async route => {
+    const data = dashboardData()
+    data.continue_learning.route = route
+    studentMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(progressMock.getCourse).toHaveBeenCalledWith(2, 14)
+    expect(wrapper.get('.focus-meta').text()).toContain('33%')
+    await wrapper.get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith(route)
+  })
+
+  it('未访问课时也返回 in_progress 时，只有服务端 next_lesson_id 是当前步', async () => {
+    progressMock.getCourse.mockResolvedValue({ data: {
+      ...progressData,
+      items: progressData.items.map(item => item.status === 'completed'
+        ? item : { ...item, status: 'in_progress', last_accessed_at: null }),
+    } })
+    const wrapper = mountView()
+    await flushPromises()
+    const current = wrapper.findAll('[aria-current="step"]')
+    expect(current.map(step => step.get('.step-title').text())).toEqual(['模型训练'])
+    expect(wrapper.findAll('.learning-step')[2].text()).toContain('完成当前内容后继续')
+  })
+
+  it('下一课位于后续章节页时，学习路径围绕该课而不是第一章', async () => {
+    const chapters = Array.from({ length: 104 }, (_, i) => ({ lessons: [{ id: i + 1, title: '课时' + (i + 1) }] }))
+    coursesMock.getChapters.mockImplementation(async (_, { page = 1 } = {}) => ({
+      data: { items: chapters.slice((page - 1) * 100, page * 100), page_size: 100, total: 104 },
+    }))
+    progressMock.getCourse.mockResolvedValue({ data: { next_lesson_id: 103, items: [] } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(coursesMock.getChapters).toHaveBeenCalledTimes(2)
+    expect(coursesMock.getChapters).toHaveBeenLastCalledWith(2, { page: 2, page_size: 100 })
+    expect(wrapper.findAll('.step-title').map(item => item.text())).toEqual(['课时102', '课时103', '课时104'])
+    expect(wrapper.get('[aria-current="step"] .step-title').text()).toBe('课时103')
+  })
+
+  it('仅进度不可用时，不展示猜测的学习路径，仍可继续学习', async () => {
+    progressMock.getCourse.mockRejectedValue(new Error('缺少授课实例'))
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('.learning-path').exists()).toBe(false)
+    expect(wrapper.get('.focus-meta').text()).not.toMatch(/\d+%/)
+    await wrapper.get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith(dashboardData().continue_learning.route)
   })
 
   it('继续学习和待办行只接受 /student 范围内的服务端路由', async () => {
@@ -373,6 +425,41 @@ describe('学生工作台（student workspace redesign）', () => {
     expect(assignment.attributes('aria-pressed')).toBe('false')
     expect(wrapper.findAll('.task-row')).toHaveLength(1)
     expect(wrapper.get('.task-row').text()).toContain('阶段测试')
+  })
+
+  it('日程只预览两项，今天的安排数量按所有返回的有效日程统计', async ({ onTestFinished }) => {
+    const now = new Date(2031, 9, 11, 10)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(now)
+    onTestFinished(() => vi.useRealTimers())
+    const data = dashboardData()
+    data.schedule_items = [1, 2, 3, 24].map(id => ({
+      ...data.priority_items[0], id, title: '任务' + id, time_at: new Date(+now + id * 3600000).toISOString(),
+    }))
+    studentMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.findAll('.schedule-item')).toHaveLength(2)
+    expect(wrapper.get('.schedule-note').text()).toContain('今天有 3 项安排')
+  })
+
+  it('混用无时区 UTC 与显式时区时，日程按真实先后排序，跨日时间与待办一致', async ({ onTestFinished }) => {
+    const first = new Date(2031, 9, 11, 1, 15)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(first.getTime() - 60000)
+    onTestFinished(() => vi.useRealTimers())
+    const data = dashboardData()
+    data.priority_items = [
+      { ...data.priority_items[0], title: '第一项', time_at: first.toISOString() },
+      { ...data.priority_items[1], title: '第二项', time_at: new Date(+first + 3600000).toISOString().slice(0, -1) },
+    ]
+    studentMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.findAll('.task-row')[1].text()).toContain('02:15')
+    expect(wrapper.get('.schedule-note').text()).toContain('今天有 2 项安排')
+    expect(wrapper.get('.schedule-item').text()).toContain('第一项')
+    expect(wrapper.findAll('.schedule-time')[1].text()).toBe('10 / 11')
   })
 
   it('学习日程仅使用带有效时间的作业和考试，并按时间排序', async () => {

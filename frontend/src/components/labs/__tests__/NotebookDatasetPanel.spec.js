@@ -155,4 +155,158 @@ describe('教师端 Notebook 数据面板（§4.5）', () => {
     expect(wrapper.get('[role="alert"]').text()).toContain('展开体积超过限制')
     expect(wrapper.get('input[type="file"]').element.disabled).toBe(false)
   })
+
+  const other = { id: 9, name: '不同数据集', status: 'ready', files: [{ id: 21, path: 'new.csv' }] }
+  function defer() {
+    let resolve
+    let reject
+    const promise = new Promise((ok, fail) => { resolve = ok; reject = fail })
+    return { promise, resolve, reject }
+  }
+  function twoDatasets() {
+    labProgressionAPI.listNotebookDatasets.mockResolvedValue({
+      data: { items: [datasetList.data.items[0], { ...other, files: undefined }], total: 2 },
+    })
+    labProgressionAPI.getNotebookDataset.mockImplementation(async id => id === 9 ? { data: other } : datasetDetail)
+  }
+  async function select(w, value) {
+    await w.get('select').setValue(value)
+    await flushPromises()
+  }
+
+  it('切换版本时立即清除旧文件和路径建议，忽略迟到的清单', async () => {
+    twoDatasets()
+    const old = defer()
+    labProgressionAPI.getNotebookDataset.mockReturnValueOnce(old.promise)
+    const w = await setup({ cells: [{ id: 'a', type: 'code', source: 'pd.read_csv("./iris.csv")' }] })
+    await select(w, '7')
+    await select(w, '9')
+    old.resolve(datasetDetail)
+    await flushPromises()
+    expect(w.text()).toContain('/course/new.csv')
+    expect(w.text()).not.toContain('/course/iris.csv')
+    expect(button(w, '应用建议')).toBeUndefined()
+    const next = defer()
+    labProgressionAPI.getNotebookDataset.mockReturnValueOnce(next.promise)
+    await select(w, '7')
+    expect(w.text()).not.toContain('/course/new.csv')
+    await select(w, '')
+    next.reject(new Error('旧版网络异常'))
+    await flushPromises()
+    expect(w.text()).not.toContain('旧版网络异常')
+    expect(w.find('.notebook-data-detail').exists()).toBe(false)
+  })
+
+  it('切换数据集后旧预览不可显示，父级恢复旧版时也清空预览', async () => {
+    twoDatasets()
+    const old = defer()
+    labProgressionAPI.previewNotebookDataset.mockReturnValueOnce(old.promise).mockResolvedValue({
+      data: { columns: ['值'], rows: [['新预览']] },
+    })
+    const w = await setup({ datasetId: 7 })
+    await button(w, '预览前').trigger('click')
+    await select(w, '9')
+    await button(w, '预览前').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('新预览')
+    old.resolve({ data: { columns: ['值'], rows: [['过时预览']] } })
+    await flushPromises()
+    expect(w.text()).toContain('新预览')
+    expect(w.text()).not.toContain('过时预览')
+    await w.setProps({ modelValue: 7 })
+    await flushPromises()
+    expect(w.find('.notebook-data-preview').exists()).toBe(false)
+  })
+
+  it('同一版内先后预览两份文件，先发请求迟到失败不能干扰新的内容', async () => {
+    const old = defer()
+    labProgressionAPI.getNotebookDataset.mockResolvedValue({
+      data: { ...datasetDetail.data, files: [...datasetDetail.data.files, { id: 23, path: 'notes.txt' }] },
+    })
+    labProgressionAPI.previewNotebookDataset.mockReturnValueOnce(old.promise).mockResolvedValue({
+      data: { columns: ['值'], rows: [['新预览']] },
+    })
+    const w = await setup({ datasetId: 7 })
+    const buttons = w.findAll('.notebook-data-file button')
+    await buttons[0].trigger('click')
+    await buttons[1].trigger('click')
+    await flushPromises()
+    old.reject(new Error('过时预览错误'))
+    await flushPromises()
+    expect(w.text()).toContain('新预览')
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('清单读取失败时重试当前版本而不是只拉列表', async () => {
+    const w = await setup()
+    labProgressionAPI.getNotebookDataset.mockRejectedValueOnce(new Error('清单离线'))
+    await select(w, '7')
+    expect(w.text()).toContain('清单离线')
+    await w.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('/course/iris.csv')
+    expect(w.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('能加载第二页，刷新后保留该页已选择的版本，重新翻页不重复', async () => {
+    labProgressionAPI.listNotebookDatasets.mockImplementation(async ({ page }) => ({
+      data: { items: page === 1 ? [datasetList.data.items[0]] : [other], total: 101, page, page_size: 100 },
+    }))
+    labProgressionAPI.getNotebookDataset.mockResolvedValue({ data: other })
+    const w = await setup()
+    await button(w, '加载更多版本').trigger('click')
+    await flushPromises()
+    expect(labProgressionAPI.listNotebookDatasets).toHaveBeenLastCalledWith({ page: 2, page_size: 100 })
+    await select(w, '9')
+    await button(w, '刷新数据列表').trigger('click')
+    await flushPromises()
+    expect(w.get('select').element.value).toBe('9')
+    await button(w, '加载更多版本').trigger('click')
+    await flushPromises()
+    expect(w.findAll('option[value="9"]')).toHaveLength(1)
+  })
+
+  it('上传校验期间手动选中其他版本，完成后不得偷偷改回上传版本', async () => {
+    const pending = defer()
+    labProgressionAPI.uploadNotebookDataset.mockResolvedValue({ data: { id: 9, status: 'queued', name: '不同数据集' } })
+    labProgressionAPI.getNotebookDataset.mockReturnValueOnce(pending.promise)
+    const w = await setup()
+    const input = w.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['1'], 'test.csv')] })
+    await input.trigger('change')
+    await flushPromises()
+    await select(w, '7')
+    pending.resolve({ data: other })
+    await flushPromises()
+    expect(w.props('modelValue')).toBe(7)
+    expect(w.text()).toContain('/course/iris.csv')
+    expect(w.text()).not.toContain('已选择该版本')
+  })
+
+  it('分页失败重试相同页，列表刷新不替换当前清单', async () => {
+    labProgressionAPI.listNotebookDatasets
+      .mockResolvedValueOnce({ data: { ...datasetList.data, total: 101 } })
+      .mockRejectedValueOnce(new Error('加载第二页失败'))
+      .mockResolvedValue({ data: { items: [other], total: 101 } })
+    const w = await setup({ datasetId: 7 })
+    await button(w, '加载更多版本').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('加载第二页失败')
+    await button(w, '重新加载列表').trigger('click')
+    await flushPromises()
+    expect(labProgressionAPI.listNotebookDatasets.mock.calls.map(([params]) => params.page)).toEqual([1, 2, 2])
+    expect(w.get('select').element.value).toBe('7')
+    expect(w.text()).toContain('不同数据集')
+    expect(w.text()).toContain('/course/iris.csv')
+  })
+
+  it('超出清单上限时标示总数和已显示范围，不断言所有读取路径都正确', async () => {
+    labProgressionAPI.getNotebookDataset.mockResolvedValue({
+      data: { ...datasetDetail.data, file_count: 1001, files_truncated: true },
+    })
+    const w = await setup({ datasetId: 7, cells: [{ id: 'c1', type: 'markdown', source: '讲解' }] })
+    expect(w.text()).toContain('1001 个文件')
+    expect(w.text()).toContain('这里只显示前 2 个文件')
+    expect(w.text()).not.toContain('读取路径无需调整')
+  })
 })

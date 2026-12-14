@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, UploadFile
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, field_validator, model_validator
 from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 
@@ -350,6 +350,8 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
             setattr(row, field, value)
     try:
         from app.services.roster_service import sync_course_enrollment_projection
+        # autoflush=False: reconcile against this transaction's new status and roster.
+        db.flush()
         sync_course_enrollment_projection(db, row.course_id)
         audit(db, user.id, 'offering.update', 'course_offering', row.id, reason=payload.reason, changes=payload.model_dump(exclude_unset=True))
         db.commit()
@@ -614,35 +616,52 @@ def legacy_review(offering_id: int, paging: PaginationParams = Depends(paginatio
         CourseOffering.academic_term_id == offering.academic_term_id, CourseOffering.id != offering_id)
     active_members = select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == offering_id,
         OfferingEnrollment.status == 'active')
-    query = select(ExperimentRecord).where(or_(ExperimentRecord.offering_id.is_(None),
+    records = select(ExperimentRecord.id).where(or_(ExperimentRecord.offering_id.is_(None),
         (ExperimentRecord.offering_id.in_(previous) & ExperimentRecord.student_id.in_(active_members))),
-        or_(ExperimentRecord.lesson_id.in_(lesson_ids), ExperimentRecord.module_id.in_(module_ids))).order_by(ExperimentRecord.id)
-    count = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    records = db.scalars(query.offset((paging.page - 1) * paging.page_size).limit(paging.page_size)).all()
-    roster_ids = set(db.scalars(select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == offering_id)))
-    result = []
-    for record in records:
-        student = db.get(User, record.student_id)
-        entry = db.get(Lesson if record.lesson_id else ExperimentModule, record.lesson_id or record.module_id)
-        result.append({'id': record.id, 'title': entry.title if record.lesson_id else entry.name,
-            'student_id': record.student_id, 'student_no': student.student_no or student.username,
-            'student_name': student.real_name, 'status': record.status,
-            'template_version_id': record.template_version_id, 'source_offering_id': record.offering_id,
-            'can_confirm': record.student_id in roster_ids})
+        or_(ExperimentRecord.lesson_id.in_(lesson_ids), ExperimentRecord.module_id.in_(module_ids)))
+    count = db.scalar(select(func.count()).select_from(records.subquery())) or 0
+    # Keep historical membership for confirmation. Only the transfer-candidate
+    # filter above requires an active enrollment, as on the original write path.
+    roster = select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == offering_id).subquery()
+    offset = (paging.page - 1) * paging.page_size
+    rows = db.execute(records.add_columns(
+        func.coalesce(Lesson.title, ExperimentModule.name).label("title"),
+        ExperimentRecord.student_id, User.student_no, User.username, User.real_name,
+        ExperimentRecord.status, ExperimentRecord.template_version_id, ExperimentRecord.offering_id,
+        roster.c.student_id.is_not(None).label("can_confirm"),
+    ).select_from(ExperimentRecord)
+        .join(User, User.id == ExperimentRecord.student_id)
+        .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
+        .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
+        .outerjoin(roster, roster.c.student_id == ExperimentRecord.student_id)
+        .order_by(ExperimentRecord.id).offset(offset).limit(paging.page_size))
+    result = [{'id': row.id, 'title': row.title, 'student_id': row.student_id,
+               'student_no': row.student_no or row.username, 'student_name': row.real_name,
+               'status': row.status, 'template_version_id': row.template_version_id,
+               'source_offering_id': row.offering_id, 'can_confirm': row.can_confirm} for row in rows]
+
     tasks, task_totals = [], {}
     for kind, model in [('assignment', Assignment), ('exam', Exam)]:
         participant_query = (select(Submission.student_id).join(JudgeQuestion).where(JudgeQuestion.assignment_id == model.id)
             if kind == 'assignment' else select(ExamSubmission.student_id).where(ExamSubmission.exam_id == model.id))
-        task_query = select(model).where(model.course_id == offering.course_id, model.offering_id.is_(None),
-            exists(participant_query)).order_by(model.id)
+        task_query = select(model.id, model.title).where(model.course_id == offering.course_id,
+            model.offering_id.is_(None), exists(participant_query))
         task_totals[kind] = db.scalar(select(func.count()).select_from(task_query.subquery())) or 0
-        # Task cards are bounded independently of the record page.
-        for task in db.scalars(task_query.offset((paging.page - 1) * paging.page_size).limit(paging.page_size)):
-            ids = (db.scalars(select(Submission.student_id).join(JudgeQuestion).where(JudgeQuestion.assignment_id == task.id)).all()
-                if kind == 'assignment' else db.scalars(select(ExamSubmission.student_id).where(ExamSubmission.exam_id == task.id)).all())
-            participants = set(ids)
-            tasks.append({'id': task.id, 'kind': kind, 'title': task.title, 'participants': len(participants),
-                'unmatched': len(participants - roster_ids), 'can_confirm': participants <= roster_ids})
+        # Page first, then count each participant once across questions and retries.
+        page = task_query.order_by(model.id).offset(offset).limit(paging.page_size).subquery()
+        student_id = Submission.student_id if kind == 'assignment' else ExamSubmission.student_id
+        stats = select(page.c.id, page.c.title, func.count(func.distinct(student_id)),
+                       func.count(func.distinct(roster.c.student_id))).select_from(page)
+        if kind == 'assignment':
+            stats = (stats.join(JudgeQuestion, JudgeQuestion.assignment_id == page.c.id)
+                     .join(Submission, Submission.question_id == JudgeQuestion.id))
+        else:
+            stats = stats.join(ExamSubmission, ExamSubmission.exam_id == page.c.id)
+        stats = (stats.outerjoin(roster, roster.c.student_id == student_id)
+                 .group_by(page.c.id, page.c.title).order_by(page.c.id))
+        for ident, title, participants, matched in db.execute(stats):
+            tasks.append({'id': ident, 'kind': kind, 'title': title, 'participants': participants,
+                          'unmatched': participants - matched, 'can_confirm': participants == matched})
     return {'items': result, 'total': count, 'page': paging.page, 'page_size': paging.page_size,
             'tasks': tasks, 'task_totals': task_totals}
 
@@ -721,7 +740,10 @@ def offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], ent
     rows = list(db.scalars(select(LabAssessment).where(LabAssessment.entry_key == key).order_by(LabAssessment.version.desc())))
     draft = next((r for r in rows if r.status == 'draft'), None)
     published = next((r for r in rows if r.status == 'published'), None) or (db.get(LabAssessment, delivery.assessment_id) if delivery.assessment_id else None)
-    result = {'draft': assessment_read(draft, teacher=True), 'published': assessment_read(published, teacher=True)}
+    result = {
+        'draft': assessment_read(draft, teacher=True), 'published': assessment_read(published, teacher=True),
+        'assessment_id': delivery.assessment_id, 'pending_assessment_id': delivery.pending_assessment_id,
+    }
     if result['published'] and published.owner_id != user.id:
         result['published']['validation_run_id'] = None
     return result
@@ -750,11 +772,23 @@ def upload_offering_check_script(offering_id: int, kind: Literal['lesson', 'modu
     return {'script': validate_check_script(file.filename, content)}
 
 
+def _lock_assessment_edit(db, offering_id, user):
+    # SQLite ignores FOR UPDATE. Reserve the writer before reading a draft or
+    # its class bindings, not after the publishing checks. A zero-row update
+    # starts the write transaction without touching any row or timestamp.
+    if db.get_bind().dialect.name == 'sqlite':
+        from sqlalchemy import false, update
+        db.execute(update(OfferingExperiment).where(false())
+                   .values(updated_at=OfferingExperiment.updated_at)
+                   .execution_options(synchronize_session=False))
+    scope.require_offering(db, offering_id, user, write=True)
+
+
 @router.put('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment')
 def save_offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabAssessmentConfig, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
     from app.models import LabAssessment, LabArtifact, LabDatasetVersion
     from app.services import lab_assessment_service as authoring
-    scope.require_offering(db, offering_id, user, write=True)
+    _lock_assessment_edit(db, offering_id, user)
     current = offering_assessment(offering_id, kind, entry_id, db, user)
     key = f'offering:{offering_id}:{kind}:{entry_id}'
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
@@ -786,30 +820,28 @@ def save_offering_assessment(offering_id: int, kind: Literal['lesson', 'module']
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/baseline', status_code=202)
 def offering_baseline(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    from app.models import LabAssessment, LabRun
+    from app.models import LabAssessment
     from app.services import lab_assessment_service as authoring
-    scope.require_offering(db, offering_id, user, write=True)
-    delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
-    if not delivery:
-        raise api_error(404, 'EXPERIMENT_RELEASE_REQUIRED', '实验尚未向本班发布')
-    draft = db.scalar(select(LabAssessment).where(LabAssessment.entry_key == f'offering:{offering_id}:{kind}:{entry_id}', LabAssessment.status == 'draft').with_for_update())
-    if not draft:
-        raise api_error(404, 'LAB_DRAFT_REQUIRED', '请先保存本班评分配置')
-    authoring.validate_configuration(db, draft, settings)
-    old = db.get(LabRun, draft.validation_run_id) if draft.validation_run_id else None
-    if old and old.status in ('queued', 'running', 'recovering') and old.snapshot.get('assessment_hash') == draft.config_hash:
-        return authoring.run_read(old, teacher=True)
-    run = authoring.create_run(db, owner_id=user.id, kind='baseline', assessment=draft, artifact_id=draft.config.get('reference_artifact_id'), snapshot={'cells': draft.config.get('reference_cells', [])})
-    draft.validation_run_id = run.id
-    db.commit()
-    return authoring.run_read(run, teacher=True)
+    def load_draft():
+        scope.require_offering(db, offering_id, user, write=True)
+        delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
+        if not delivery:
+            raise api_error(404, 'EXPERIMENT_RELEASE_REQUIRED', '实验尚未向本班发布')
+        draft = db.scalar(select(LabAssessment).where(LabAssessment.entry_key == f'offering:{offering_id}:{kind}:{entry_id}', LabAssessment.status == 'draft').with_for_update())
+        if not draft:
+            raise api_error(404, 'LAB_DRAFT_REQUIRED', '请先保存本班评分配置')
+        return draft
+
+    return authoring.request_baseline(db, load_draft, user, settings)
 
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/publish')
 def publish_offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    from app.models import LabAssessment, LabRecord
+    from app.models import ExperimentSubmission, LabAssessment, LabSubmission
     from app.services import lab_assessment_service as authoring
-    scope.require_offering(db, offering_id, user, write=True)
+    from app.services.lab_grading import current_class_bindings, lock_class_record_versions
+    _lock_assessment_edit(db, offering_id, user)
+    versions = lock_class_record_versions(db, offering_id, kind, entry_id)
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
     if not delivery:
         raise api_error(404, 'EXPERIMENT_RELEASE_REQUIRED', '实验尚未向本班发布')
@@ -817,13 +849,23 @@ def publish_offering_assessment(offering_id: int, kind: Literal['lesson', 'modul
     if not draft:
         raise api_error(404, 'LAB_DRAFT_REQUIRED', '请先保存本班评分配置')
     authoring.validate_configuration(db, draft, settings, publishing=True)
-    delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update())
-    has_records = bool(db.scalar(select(ExperimentRecord.id).join(LabRecord, LabRecord.record_id == ExperimentRecord.id).where(ExperimentRecord.offering_id == offering_id, (ExperimentRecord.lesson_id == entry_id) if kind == 'lesson' else (ExperimentRecord.module_id == entry_id))))
+    bindings = current_class_bindings(db, versions)
+    if (draft.template_version_id != delivery.template_version_id
+            or any(versions[b.record_id] != draft.template_version_id for b in bindings)):
+        raise api_error(422, 'LAB_TEMPLATE_INCOMPATIBLE', '历史提交必须使用相同模板版本')
+    # Opening a notebook creates a LabRecord but does not create a formal submission.
+    # An empty regrade batch cannot be started; only real grading history requires one.
+    has_history = bool(bindings) and db.scalar(select(ExperimentSubmission.id)
+        .join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .where(ExperimentSubmission.record_id.in_([b.record_id for b in bindings]))
+        .limit(1).with_for_update()) is not None
     draft.status, draft.published_at = 'published', datetime.now(timezone.utc)
-    if has_records:
+    if has_history:
         delivery.pending_assessment_id = draft.id
     else:
-        delivery.assessment_id = draft.id
+        for binding in bindings:
+            binding.assessment_id = draft.id
+        delivery.assessment_id, delivery.pending_assessment_id = draft.id, None
     audit(db, user.id, 'offering.assessment.publish', 'lab_assessment', draft.id, changes={'offering_id': offering_id})
     db.commit()
     return authoring.assessment_read(draft, teacher=True)
@@ -833,12 +875,20 @@ from app.schemas.lab import LabRegradeRequest
 
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/regrade', status_code=202)
-def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabRegradeRequest, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin'))):
+def regrade_offering(
+    offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, payload: LabRegradeRequest,
+    db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')),
+    expected_assessment_id: PositiveInt | None = None,
+):
     from app.models import LabAssessment, LabRecord, LabSubmission, LabRegradeBatch, ExperimentSubmission
     from app.services import lab_submission_service as submissions
     from app.services.lab_grading import lock_lab_records
-    scope.require_offering(db, offering_id, user, write=True)
+    _lock_assessment_edit(db, offering_id, user)
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id))
+    if expected_assessment_id is not None and (
+        delivery is None or delivery.pending_assessment_id != expected_assessment_id
+    ):
+        raise api_error(409, 'LAB_TARGET_CHANGED', '目标评分版本已变化，请刷新后重试')
     target = db.get(LabAssessment, delivery.pending_assessment_id) if delivery and delivery.pending_assessment_id else None
     if not target or target.status != 'published':
         raise api_error(409, 'LAB_TARGET_REQUIRED', '请先发布新的本班评分版本')
@@ -849,7 +899,7 @@ def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_
         db.scalar(select(ExperimentRecord).where(ExperimentRecord.id == record_id)
                   .with_for_update().execution_options(populate_existing=True))
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.id == delivery.id).with_for_update().execution_options(populate_existing=True))
-    if delivery.pending_assessment_id != target.id:
+    if delivery is None or delivery.pending_assessment_id != target.id:
         raise api_error(409, 'LAB_TARGET_CHANGED', '目标评分版本已变化，请刷新后重试')
     if any(r.template_version_id != target.template_version_id for r in records):
         raise api_error(422, 'LAB_TEMPLATE_INCOMPATIBLE', '历史提交必须使用相同模板版本')
@@ -857,11 +907,19 @@ def regrade_offering(offering_id: int, kind: Literal['lesson', 'module'], entry_
     attempts = list(db.scalars(select(ExperimentSubmission).join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id).where(ExperimentSubmission.record_id.in_([r.id for r in records])).order_by(ExperimentSubmission.id).with_for_update()))
     if not attempts or set(payload.submission_ids) != {s.id for s in attempts}:
         raise api_error(422, 'LAB_FULL_HISTORY_REQUIRED', '必须包含本班该实验的全部正式提交')
-    active = db.scalar(select(LabRegradeBatch.id).where(LabRegradeBatch.offering_id == offering_id, LabRegradeBatch.status == 'running'))
-    if active:
+    batch = LabRegradeBatch(offering_id=offering_id, assessment_id=target.id, owner_id=user.id,
+                            reason=payload.reason, submission_ids=sorted(payload.submission_ids))
+    db.add(batch)
+    db.flush()
+    # The offering write lock serializes admissions, but authentication may
+    # already have established an old InnoDB snapshot. Check earlier batches
+    # with a current read after reserving this ID, not a lock on an empty
+    # range before insertion. A conflict rolls back the reservation, too.
+    active = db.scalar(select(LabRegradeBatch.id).where(
+        LabRegradeBatch.offering_id == offering_id, LabRegradeBatch.id < batch.id,
+        LabRegradeBatch.status == 'running').limit(1).with_for_update())
+    if active is not None:
         raise api_error(409, 'LAB_REGRADE_RUNNING', '本班已有重评正在执行')
-    batch = LabRegradeBatch(offering_id=offering_id, assessment_id=target.id, owner_id=user.id, reason=payload.reason, submission_ids=sorted(payload.submission_ids))
-    db.add(batch); db.flush()
     for attempt in attempts:
         submissions.enqueue_regrade(db, attempt, user, reason=payload.reason, assessment=target, batch_id=batch.id)
     audit(db, user.id, 'offering.assessment.regrade', 'course_offering', offering_id, reason=payload.reason, changes={'batch_id': batch.id, 'assessment_id': target.id})

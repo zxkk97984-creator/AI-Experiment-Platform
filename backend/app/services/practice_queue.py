@@ -247,6 +247,8 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
                 PracticeSubmission.id == row.id,
                 PracticeSubmission.grading_status == "queued",
                 PracticeSubmission.queued_at == row.queued_at,
+                # A previous row can expire this object; recheck the cutoff on the current row.
+                PracticeSubmission.queued_at < queued_deadline,
             )
             .values(queued_at=now)
         )
@@ -258,12 +260,20 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
         stats["queued_repushed"] += 1
 
     running_deadline = now - timedelta(seconds=STALE_RUNNING_SECONDS)
+    # A long multi-case run may still renew between selection and reset.
+    # An unowned AI handoff can retain a timestamp from its former worker.
+    no_live_lease = (
+        PracticeSubmission.claim_token.is_(None)
+        | PracticeSubmission.lease_until.is_(None)
+        | (PracticeSubmission.lease_until <= now)
+    )
     stale_running = db.scalars(
         select(PracticeSubmission)
         .execution_options(populate_existing=True)
         .where(
             PracticeSubmission.grading_status == "running",
             PracticeSubmission.started_at < running_deadline,
+            no_live_lease,
         )
         .limit(200)
     ).all()
@@ -277,6 +287,7 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
                 # 以认领 token 作栅栏：token 不受 MySQL DATETIME(0) 截断影响
                 PracticeSubmission.claim_token.is_not_distinct_from(row.claim_token),
                 PracticeSubmission.started_at < running_deadline,
+                no_live_lease,
             )
             .values(grading_status="queued", queued_at=now, claim_token=None,
                     last_error="Worker 超时未响应")

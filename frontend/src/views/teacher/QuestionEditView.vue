@@ -15,6 +15,7 @@ import AiConfigForm from '../../components/ai/AiConfigForm.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
 import EnvironmentProfilePicker from '../../components/common/EnvironmentProfilePicker.vue'
+import { useTaskAudienceImport } from '../../composables/useTaskAudienceImport.js'
 import TaskAudiencePicker from '../../components/teacher/TaskAudiencePicker.vue'
 import QeMarkdownEditor from '../../components/teacher/question-editor/QeMarkdownEditor.vue'
 import QeCodeEditor from '../../components/teacher/question-editor/QeCodeEditor.vue'
@@ -49,6 +50,10 @@ const saving = ref(false)
 const publishing = ref(false)  // 发布作业进行中（防重复点击）
 // 发布作业默认计入课程总评，分类预选「平时」；教师可在发布卡片里取消或改分类。
 const gradebookBinding = ref({ enabled: true, category_key: 'regular' })
+const questionBusy = computed(() => saving.value || publishing.value)
+const privateTestsMissing = ref(false)
+// A successful create and a failed config PUT still refer to one real question.
+const pendingConfigId = ref(null)
 const confirmPublish = ref(false)  // 发布作业确认弹窗
 const runResult = ref(null)
 const fullscreenCode = ref(false)
@@ -117,7 +122,7 @@ function formSnapshot() {
   })
 }
 function markFormClean() { cleanSnapshot.value = formSnapshot() }
-const isDirty = computed(() => activeId.value !== null && formSnapshot() !== cleanSnapshot.value)
+const isDirty = computed(() => !!pendingConfigId.value || (activeId.value !== null && formSnapshot() !== cleanSnapshot.value))
 
 function checkUnsavedQuestion(_to, _from, next) {
   if (!isDirty.value) { next(); return }
@@ -147,6 +152,7 @@ const audienceMode = ref('all_enrolled')
 const audienceClassIds = ref([])
 const audienceWhitelistIds = ref([])
 const audienceExcludedIds = ref([])
+const csv = useTaskAudienceImport(assignment, assignmentsAPI, audienceWhitelistIds, audienceExcludedIds)
 const audienceSaving = ref(false)
 const assignmentDraft = computed(() => assignment.value?.status === 'draft')
 // TASK-020：AI 服务状态（enabled/ready）——禁用时显示治理门提示，AI 动作被服务端拒绝前先行禁用
@@ -331,6 +337,7 @@ async function saveSchedule(nextDue = pendingScheduleDue.value) {
 }
 
 async function saveAssignmentAudience() {
+  if (csv.blocked || audienceSaving.value) return
   audienceSaving.value = true
   try {
     const res = await assignmentsAPI.update(route.params.id, {
@@ -347,8 +354,6 @@ async function saveAssignmentAudience() {
     audienceSaving.value = false
   }
 }
-
-function onAudienceImported() { fetch() }
 
 // 保存作业默认环境与白名单（发布后绑定不可变，后端 409）
 async function saveAssignmentEnv() {
@@ -382,7 +387,20 @@ function resetQuestionForm() {
 }
 
 // 添加新题目：清空表单进入编辑区
+function canSwitchQuestion() {
+ if (questionBusy.value) return false
+ if (pendingConfigId.value && !window.confirm(`题目 #${pendingConfigId.value} 已创建，但 AI 配置尚未保存。确定丢弃草稿并切换吗？`)) return false
+ pendingConfigId.value = null
+ return true
+}
+
 function startNew() {
+ if (!canSwitchQuestion()) return
+ resetToNextQuestion()
+}
+
+function resetToNextQuestion() {
+ privateTestsMissing.value = false
  discardAiDraftIfDirty()
  resetAiDraft()
  resetQuestionForm()
@@ -395,6 +413,8 @@ function startNew() {
 
 // 编辑已有题目 → 回填表单（环境与导入规则始终继承作业，不回填旧覆盖值）
 function openEdit(q) {
+ if (!canSwitchQuestion()) return false
+ privateTestsMissing.value = typeof q.hidden_tests !== 'string'
  discardAiDraftIfDirty()
  resetAiDraft()
  editingId.value = q.id
@@ -409,10 +429,33 @@ function openEdit(q) {
  runResult.value = null
  markFormClean()
  window.scrollTo({ top: 0, behavior: 'smooth' })
+ return true
+}
+
+function draftConfig() {
+ const draft = aiDraft.value
+ return {
+   grading_mode: draft.grading_mode,
+   teacher_constraints: draft.teacher_constraints || {},
+   reference_solution: draft.reference_solution || null,
+   test_groups: draft.test_groups,
+   score_cap_rules: draft.score_cap_rules,
+ }
+}
+
+// 保存一道题不应刷新整份作业，避免覆盖其他面板仍未提交的草稿。
+async function refreshQuestions() {
+ try {
+   const { data } = await assignmentsAPI.getQuestions(route.params.id)
+   questions.value = data.items || data
+ } catch {
+   app.showToast('题目已保存，但列表刷新失败，请稍后重新加载', 'error')
+ }
 }
 
 // 保存草稿（创建或更新），返回是否成功
-async function submitQuestion() {
+async function submitQuestion(fromPublish = false) {
+ if (saving.value || (publishing.value && !fromPublish) || !assignmentDraft.value || activeId.value === null) return false
  if (!form.value.title || !form.value.function_name) {
    app.showToast('请填写标题和函数名', 'error'); return false
  }
@@ -429,46 +472,45 @@ async function submitQuestion() {
      import_policy_mode: 'inherit',
      allowed_imports: [],
    }
-   // 新建题：AI 草稿字段随 payload 一起提交（显式传 grading_mode，默认 legacy，
-   // 不依赖后端默认 active；其余 AI 字段为 create 链路前瞻，落库仍走独立接口）
-   if (!editingId.value) {
-     payload.grading_mode = aiDraft.value.grading_mode
-     payload.teacher_constraints = aiDraft.value.teacher_constraints || {}
-     payload.reference_solution = aiDraft.value.reference_solution || null
-     payload.test_groups = aiDraft.value.test_groups
-     payload.score_cap_rules = aiDraft.value.score_cap_rules
+   // 列表不一定回填私有测试。空编辑框不代表服务端为空，PATCH 必须省略未知值。
+   if (editingId.value && privateTestsMissing.value) {
+     if (!payload.hidden_tests.trim()) delete payload.hidden_tests
+     else if (!window.confirm('原有私有测试未回填。保存将用当前内容替换原有私有测试，确定继续吗？')) return false
    }
-   let res
-   if (editingId.value) {
-     await assignmentsAPI.updateQuestion(route.params.id, editingId.value, payload)
-     app.showToast('题目已更新', 'success')
+
+   const targetId = editingId.value || pendingConfigId.value
+   if (targetId) {
+     await assignmentsAPI.updateQuestion(route.params.id, targetId, payload)
+     if (payload.hidden_tests !== undefined) privateTestsMissing.value = false
    } else {
-     res = await assignmentsAPI.createQuestion(route.params.id, payload)
-     app.showToast('题目已创建', 'success')
-     // 新建成功后获得真实题目 id；修改过的 AI 草稿经独立接口落库到新题目。
-     if (res?.data?.id && aiDraftDirty.value) {
-       try {
-         await aiGradingAPI.updateConfig('assignment', res.data.id, {
-           grading_mode: aiDraft.value.grading_mode,
-           teacher_constraints: aiDraft.value.teacher_constraints || {},
-           reference_solution: aiDraft.value.reference_solution || null,
-           test_groups: aiDraft.value.test_groups,
-           score_cap_rules: aiDraft.value.score_cap_rules,
-         })
-       } catch (e) {
-         app.showToast(`AI 配置未随题目保存：${e.response?.data?.detail?.message || e.message || '保存失败'}`, 'error')
-       }
+     // 题目与 AI 配置分两步保存，模式默认为 legacy。
+     Object.assign(payload, draftConfig())
+     const res = await assignmentsAPI.createQuestion(route.params.id, payload)
+     if (aiDraftDirty.value) {
+       if (!res?.data?.id) throw new Error('未收到题目编号，请先核对题目列表')
+       pendingConfigId.value = res.data.id
      }
-     resetAiDraft()  // 草稿已随本题落库，清除后由 startNew 进入下一题
    }
+   if (pendingConfigId.value) {
+     try {
+       await aiGradingAPI.updateConfig('assignment', pendingConfigId.value, draftConfig())
+     } catch (e) {
+       app.showToast(`AI 配置未保存：${e.response?.data?.detail?.message || e.message || '请重试'}`, 'error')
+       return false
+     }
+     pendingConfigId.value = null
+   }
+   app.showToast(editingId.value ? '题目已更新' : '题目已创建', 'success')
    lastSavedAt.value = new Date()
-   await fetch()
+   await refreshQuestions()
    // 新题保存成功即视为「配置完一道题」：列表刷新后清空下方编辑区，准备录入下一题。
-   if (!editingId.value) startNew()
-   else markFormClean()
+   if (!editingId.value) {
+     aiDraftDirty.value = false
+     resetToNextQuestion()
+   } else markFormClean()
    return true
  } catch (e) {
-   app.showToast(e.response?.data?.detail?.message || '保存失败', 'error')
+   app.showToast(e.response?.data?.detail?.message || e.message || '保存失败', 'error')
    return false
  } finally { saving.value = false }
 }
@@ -477,18 +519,20 @@ async function submitQuestion() {
 // 流程：先保存当前题目（草稿，失败即停）→ 调用发布接口 → 刷新作业状态。
 // 发布失败时明确区分「题目已保存」与「发布失败」两段。
 async function publishAssignment() {
- if (publishing.value) return
+ if (publishing.value || csv.blocked) return
  publishing.value = true
  let saved = false
  try {
-   if (activeId.value !== null) {
-     saved = await submitQuestion()  // 保存失败已由 submitQuestion toast 错误
+   if (saving.value || !assignmentDraft.value) return
+   // “保存题目并下一题”会自动创建空白占位。只提交未保存的修改，不重写原题。
+   if (isDirty.value || (activeId.value === 'new' && !questions.value.length)) {
+     saved = await submitQuestion(true)  // 保存失败已由 submitQuestion toast 错误
      if (!saved) { confirmPublish.value = false; return }
    }
    await assignmentsAPI.publish(route.params.id, { gradebook_binding: gradebookBinding.value })
    app.showToast('作业已发布', 'success')
    confirmPublish.value = false
-   fetch()  // 刷新作业状态：按钮随之变为「已发布」禁用
+   await fetch()  // 刷新作业状态：按钮随之变为「已发布」禁用
  } catch (e) {
    const msg = e.response?.data?.detail?.message || '发布失败，请稍后重试'
    app.showToast(saved ? `题目已保存为草稿，但发布失败：${msg}` : `发布失败：${msg}`, 'error')
@@ -498,7 +542,7 @@ async function publishAssignment() {
 }
 
 function openPublishConfirm() {
- if (!assignmentDraft.value || publishing.value) return
+ if (!assignmentDraft.value || questionBusy.value) return
  // Rubric 门禁前置提示：当前题 shadow/active 时提前提醒（后端 503 仍兜底）
  if (aiGateNotice.value) app.showToast(aiGateNotice.value, 'error')
  confirmPublish.value = true
@@ -506,7 +550,7 @@ function openPublishConfirm() {
 
 // 列表行「AI 配置」按钮收敛：选中该题后滚动到题目编辑区下方的 AI 评分配置
 function openAiConfig(q) {
- openEdit(q)
+ if (!openEdit(q)) return
  nextTick(() => {
    document.getElementById('ai-config-section')
      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
@@ -623,7 +667,7 @@ onBeforeUnmount(() => {
           </nav>
           <h1 class="qe-title">{{ activeId === 'new' ? '添加题目' : '编辑题目' }}</h1>
         </div>
-        <div class="qe-topbar-right">
+        <fieldset class="qe-topbar-right" :disabled="saving" aria-label="作业发布">
           <span v-if="lastSavedAt" class="qe-saved" role="status">
             <AppIcon name="check" :size="14" />
             {{ formatSavedAt(lastSavedAt) }} 已保存
@@ -631,13 +675,13 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-sm btn-primary qe-topbar-publish"
-            :disabled="!assignmentDraft || publishing"
+            :disabled="!assignmentDraft || publishing || csv.blocked"
             @click="openPublishConfirm"
           >
             <AppIcon name="arrow-right" :size="14" />
             {{ publishing ? '发布中...' : (assignmentDraft ? '发布作业' : '已发布') }}
           </button>
-        </div>
+        </fieldset>
       </header>
 
       <section v-if="loadError" class="card qe-load-error" role="alert">
@@ -678,7 +722,7 @@ onBeforeUnmount(() => {
             <AppIcon name="assignment" :size="18" />
             <p>暂无题目，点击「添加题目」创建第一道题目</p>
           </div>
-          <button class="btn-primary btn-sm" @click="startNew">
+          <button class="btn-primary btn-sm" :disabled="!assignmentDraft || questionBusy" @click="startNew">
             <AppIcon name="plus" :size="14" />
             添加题目
           </button>
@@ -689,7 +733,7 @@ onBeforeUnmount(() => {
         <div v-if="loading" class="qe-list-loading">
           <div class="skeleton" style="height:20px;width:260px"></div>
         </div>
-        <div v-else-if="questions.length > 0" class="qe-list">
+        <div v-else-if="questions.length > 0" class="qe-list" :inert="questionBusy || undefined">
           <div
             v-for="(q, i) in questions"
             :key="q.id"
@@ -782,23 +826,26 @@ onBeforeUnmount(() => {
                 :class-ids="audienceClassIds"
                 :whitelist-ids="audienceWhitelistIds"
                 :excluded-ids="audienceExcludedIds"
-                :disabled="!assignmentDraft"
+                :disabled="!assignmentDraft || publishing || audienceSaving || loading"
                 @update:audience-mode="audienceMode = $event"
                 @update:class-ids="audienceClassIds = $event"
                 @update:whitelist-ids="audienceWhitelistIds = $event"
                 @update:excluded-ids="audienceExcludedIds = $event"
-                @imported="onAudienceImported"
+                :csv="csv"
               />
-              <button v-if="assignmentDraft" class="btn-primary btn-sm" :disabled="audienceSaving" @click="saveAssignmentAudience">保存发布范围</button>
+              <button v-if="assignmentDraft" class="btn-primary btn-sm" :disabled="audienceSaving || csv.blocked" @click="saveAssignmentAudience">保存发布范围</button>
             </div>
           </div>
         </div>
       </aside>
 
       <!-- ── 主编辑区：选择题目后显示在作业运行设置下方 ─────────────── -->
-      <div v-if="!loadError && activeId !== null" class="qe-body">
+      <div v-if="!loadError && activeId !== null" class="qe-body" :inert="questionBusy || undefined">
         <!-- 中间主编辑区：基础信息 → 运行参数 → 代码模板 → 测试用例 → AI 评分配置 -->
         <div class="qe-main">
+          <p v-if="pendingConfigId && !saving" role="alert" class="qe-warn-card">
+            题目 #{{ pendingConfigId }} 已创建，AI 配置尚未保存。草稿已保留，再次保存会更新这道题，不会重复创建。
+          </p>
           <!-- ① 基础信息 -->
           <section class="card qe-card">
             <h2 class="qe-card-title">基础信息</h2>
@@ -869,6 +916,9 @@ onBeforeUnmount(() => {
             <div class="qe-card-head">
               <h2 class="qe-card-title">测试用例</h2>
             </div>
+            <p v-if="privateTestsMissing" class="qe-hint">
+              列表未回填私有测试。留空将保留原有私有测试，填写新内容后需确认替换。
+            </p>
             <QeTestCases
               :key="'cases-' + formKey"
               :public-cases="publicCasesArr"
@@ -953,7 +1003,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="qe-bottom-actions">
             <button type="button" class="btn btn-sm" @click="cancel">{{ returnNavigation.label }}</button>
-            <button type="button" class="btn btn-sm btn-primary" :disabled="saving || activeId === null" @click="submitQuestion">
+            <button type="button" class="btn btn-sm btn-primary" :disabled="questionBusy || !assignmentDraft || activeId === null" @click="submitQuestion()">
               {{ saving ? '保存中...' : (activeId === 'new' ? '保存题目并下一题' : '保存题目') }}
             </button>
           </div>
@@ -1058,6 +1108,7 @@ onBeforeUnmount(() => {
 }
 
 .qe-topbar-right {
+ margin: 0; padding: 0; min-width: 0; border: 0;
  display: flex;
  align-items: center;
  gap: 10px;

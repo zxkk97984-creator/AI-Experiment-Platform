@@ -303,6 +303,85 @@ describe('课程管理页 ChapterManageView', () => {
     expect(coursesAPI.updateLesson).toHaveBeenCalledWith(111, { status: 'draft' })
   })
 
+  it('删除请求进行中不会切换目标，课时或章节已有记录时在对话框说明保留办法', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData([lessonData(111, '第一课')])] })
+    let fail
+    coursesAPI.deleteLesson.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    coursesAPI.deleteChapter.mockRejectedValueOnce({ response: { status: 409, data: {
+      detail: { code: 'LESSON_IN_USE', message: '已关联授课班级，请改为草稿' },
+    } } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '删除课时')
+    await wrapper.get('.confirm-actions .button-danger').trigger('click')
+    expect(wrapper.get('.confirm-actions .button-secondary').element.disabled).toBe(true)
+    await wrapper.get('.confirm-backdrop').trigger('click')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.get('.confirm-panel').text()).toContain('第一课')
+    fail({ response: { status: 409, data: { detail: { code: 'LESSON_HAS_HISTORY', message: '请改为草稿以保留历史' } } } })
+    await flushPromises()
+    expect(wrapper.get('.confirm-panel [role="alert"]').text()).toContain('请改为草稿以保留历史')
+    expect(wrapper.get('.confirm-actions .button-danger').element.disabled).toBe(true)
+    await wrapper.get('.confirm-actions .button-secondary').trigger('click')
+    await wrapper.get('[aria-label="章节更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '删除章节')
+    expect(wrapper.find('.confirm-panel [role="alert"]').exists()).toBe(false)
+    await wrapper.get('.confirm-actions .button-danger').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.confirm-panel [role="alert"]').text()).toContain('已关联授课班级')
+    wrapper.unmount()
+  })
+
+  it('取消发布等所有课时结束再刷新，部分失败和重试只处理非草稿项', async () => {
+    const original = [lessonData(111, '课一'), lessonData(112, '课二', 'pending'), lessonData(113, '课三', 'draft')]
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData(original)] })
+    let complete
+    coursesAPI.updateLesson.mockImplementationOnce(() => new Promise(resolve => { complete = resolve })).mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountPage()
+    await flushPromises()
+    const withdraw = async () => {
+      await wrapper.get('[aria-label="章节更多操作"]').trigger('click')
+      await clickMenuButton(wrapper, '取消发布章节')
+      await flushPromises()
+    }
+    await withdraw()
+    expect(coursesAPI.updateLesson).toHaveBeenCalledTimes(2)
+    expect(coursesAPI.getChapters).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[aria-label="章节更多操作"]').element.disabled).toBe(true)
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData([lessonData(111, '课一', 'draft'), ...original.slice(1)])] })
+    complete({ data: { id: 111, status: 'draft' } })
+    await flushPromises()
+    expect(coursesAPI.getChapters).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.publish-status.draft')).toHaveLength(2)
+    expect(wrapper.get('.chapter-result').text()).toContain('课二')
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData(original.map(x => ({ ...x, status: 'draft' })))] })
+    await withdraw()
+    expect(coursesAPI.updateLesson.mock.calls.map(([id]) => id)).toEqual([111, 112, 112])
+    expect(wrapper.findAll('.publish-status.draft')).toHaveLength(3)
+    expect(wrapper.find('.chapter-result').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('批量撤下后刷新出错，保留已确认状态并提示核对，不把失败当全成功', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData([lessonData(111, '课一'), lessonData(112, '课二')])] })
+    const wrapper = await mountPage()
+    await flushPromises()
+    coursesAPI.updateLesson.mockResolvedValueOnce({ data: { id: 111, status: 'draft' } }).mockRejectedValueOnce(new Error('timeout'))
+    coursesAPI.getChapters.mockRejectedValue(new Error('offline'))
+    await wrapper.get('[aria-label="章节更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '取消发布章节')
+    await flushPromises()
+    expect(wrapper.findAll('.publish-status.draft')).toHaveLength(1)
+    expect(wrapper.get('.chapter-result').text()).toContain('刷新失败')
+    expect(wrapper.get('.chapter-result').text()).toContain('课二')
+    wrapper.unmount()
+  })
+
   it('删除章节弹出确认框（含课时数提示），确认后调用删除接口', async () => {
     coursesAPI.get.mockResolvedValue({ data: courseData })
     coursesAPI.getChapters.mockResolvedValue({
@@ -403,6 +482,71 @@ describe('课程管理页 ChapterManageView', () => {
     expect(coursesAPI.updateChapter).toHaveBeenCalledWith(11, { title: '第一章改名' })
   })
 
+
+  async function editSettings() {
+    const draft = { ...courseData, description: '旧内容', visibility: 'class', start_time: '2026-07-01T12:34:56', default_score: 0 }
+    coursesAPI.get.mockResolvedValue({ data: draft })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData()] })
+    coursesAPI.update.mockImplementation((id, patch) => Promise.resolve({ data: { ...draft, ...patch } }))
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text().includes('课程设置')).trigger('click')
+    return wrapper
+  }
+
+  it('仅改标题不回写其他窗口的可见范围、发布状态、开课秒数或空学期', async () => {
+    const wrapper = await editSettings()
+    await wrapper.get('.course-settings-content input').setValue('标题修订')
+    await wrapper.get('form.side-panel').trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).toHaveBeenCalledWith('1', { title: '标题修订' })
+    wrapper.unmount()
+  })
+
+  it('封面回包刷新课程后仍以打开表单时的快照识别本人改动', async () => {
+    const wrapper = await editSettings()
+    await wrapper.get('.course-settings-content textarea').setValue('我写的内容')
+    wrapper.getComponent(CourseCoverUploader).vm.$emit('updated', {
+      ...courseData, description: '旧内容', cover: 'new-cover.png', title: '另一位教师修订', visibility: 'private',
+    })
+    await flushPromises()
+    await wrapper.get('form.side-panel').trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).toHaveBeenCalledWith('1', { description: '我写的内容' })
+    wrapper.unmount()
+  })
+
+  it('恢复原值后关闭设置不发送更新，不重复提交独立保存的封面', async () => {
+    const wrapper = await editSettings()
+    const name = wrapper.get('.course-settings-content input')
+    await name.setValue('临时')
+    await name.setValue(courseData.title)
+    await wrapper.get('form.side-panel').trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).not.toHaveBeenCalled()
+    expect(wrapper.find('form.side-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('保存期间的重复提交与 Esc 不应丢弃尚未收到回执的编辑', async () => {
+    const wrapper = await editSettings()
+    let finish
+    const pending = new Promise(resolve => { finish = resolve })
+    coursesAPI.update.mockReturnValue(pending)
+    await wrapper.get('input[type="number"]').setValue('95')
+    await wrapper.get('form.side-panel').trigger('submit')
+    await wrapper.get('form.side-panel').trigger('submit')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    const during = wrapper.find('form.side-panel').exists()
+    finish({ data: { ...courseData, default_score: 95 } })
+    await flushPromises()
+    expect(coursesAPI.update).toHaveBeenCalledTimes(1)
+    expect(coursesAPI.update).toHaveBeenCalledWith('1', { default_score: 95 })
+    expect(during).toBe(true)
+    expect(wrapper.find('form.side-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('课程设置保存时提交开课时间、可见范围与默认评分，payload 不含 cover', async () => {
     coursesAPI.get.mockResolvedValue({
       data: {
@@ -425,7 +569,8 @@ describe('课程管理页 ChapterManageView', () => {
     // 后端字段应回填（datetime-local 截取前 16 位）
     expect(wrapper.find('input[type="datetime-local"]').element.value).toBe('2026-09-01T09:00')
 
-    // 修改开课时间、默认评分后保存
+    // 显式修改可见范围、开课时间和默认评分后保存
+    await wrapper.get('[data-testid="visibility-select"]').setValue('class')
     await wrapper.find('input[type="datetime-local"]').setValue('2026-10-01T10:30')
     await wrapper.find('input[type="number"]').setValue('95')
     await wrapper.find('form.side-panel').trigger('submit')
@@ -435,7 +580,7 @@ describe('课程管理页 ChapterManageView', () => {
       '1',
       expect.objectContaining({
         start_time: '2026-10-01T10:30',
-        visibility: 'private',
+        visibility: 'class',
         default_score: 95,
       }),
     )

@@ -30,6 +30,34 @@ describe('班级课程成绩簿', () => {
     mocks.configure.mockResolvedValue({}); mocks.entries.mockResolvedValue({})
   })
 
+  it('调分切换学生重新填入该生分数，不携带上一位学生的未提交原因', async () => {
+    const other = { ...student, student_id: 10, student_no: '0010', student_name: '李同学',
+      final_score: '0.00', adjustment: { score: '0.00', reason: '上次调分记录' } }
+    const wrapper = await open({ ...draft, draft: { ...draft.draft, rows: [student, other] } })
+    await wrapper.get('button[aria-label="调整陈同学的总成绩"]').trigger('click')
+    const form = wrapper.get('.gb-adjust-form')
+    const score = form.get('input[type="number"]')
+    const reason = form.get('input[maxlength="500"]')
+    await score.setValue('91.25')
+    await reason.setValue('陈同学的加分依据')
+    await form.get('select').setValue('9')
+    expect(score.element.value).toBe('91.25')
+    expect(reason.element.value).toBe('陈同学的加分依据')
+    await form.get('select').setValue('10')
+    expect(score.element.value).toBe('0.00')
+    expect(reason.element.value).toBe('')
+    expect(form.get('button[type="submit"]').element.disabled).toBe(true)
+    expect(form.get('button.btn-danger').element.disabled).toBe(true)
+    await reason.setValue('李同学的复核说明')
+    await form.get('select').setValue('')
+    expect(score.element.value).toBe('')
+    expect(reason.element.value).toBe('')
+    await form.get('select').setValue('9')
+    expect(score.element.value).toBe('80.00')
+    expect(mocks.adjustment).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('教师成绩表按八列展示，下拉只切换一级栏目汇总', async () => {
     const mixed = [{ key: 'regular', title: '平时成绩', weight: '50', columns: [
       { key: 'a', title: '作业一', source_kind: 'manual' },
@@ -376,6 +404,31 @@ describe('班级课程成绩簿', () => {
     mocks.routerReplace.mockClear()
     await wrapper.get('.offering-picker select').setValue('20'); await flushPromises()
     expect(mocks.routerReplace).toHaveBeenCalledWith({ path: '/teacher/courses/98/manage', query: { offering_id: '20' } })
+    wrapper.unmount()
+  })
+
+  it('确认切换班级后清空本班发布、归档和恢复模板的原因，取消切换则保留', async () => {
+    mocks.offerings.mockResolvedValue({ data: { items: [10, 20].map(id => ({
+      id, course_title: '共享课程', class_name: `${id}班`, term_name: '秋季', read_only: false,
+    })) } })
+    const wrapper = await open()
+    const reasons = () => wrapper.findAll('.gb-publish-form input, .gb-restore-controls input')
+    const notes = ['一班模板说明', '一班发布说明', '一班归档说明']
+    expect(reasons()).toHaveLength(notes.length)
+    for (const [index, input] of reasons().entries()) await input.setValue(notes[index])
+    await wrapper.get('.category-heading input').setValue('尚未保存的栏目')
+    const picker = wrapper.get('.offering-picker select')
+    await picker.setValue('20')
+    await wrapper.findAll('button').find(item => item.text() === '留在本班').trigger('click')
+    await flushPromises()
+    expect(reasons().map(input => input.element.value)).toEqual(notes)
+    await picker.setValue('20')
+    await wrapper.findAll('button').find(item => item.text() === '放弃并切换').trigger('click')
+    await flushPromises()
+    expect(mocks.read).toHaveBeenLastCalledWith('20', { include_draft: false })
+    expect(reasons().map(input => input.element.value)).toEqual(['', '', ''])
+    expect(wrapper.get('.gb-archive button').element.disabled).toBe(true)
+    expect(wrapper.get('.gb-restore button').element.disabled).toBe(true)
     wrapper.unmount()
   })
 

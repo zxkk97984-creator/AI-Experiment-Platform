@@ -102,6 +102,34 @@ def test_course_roster_count_uses_the_same_student_scope_as_rows(client, school,
     assert response.json()['total'] == 3
 
 
+def test_teacher_enrollment_totals_match_their_active_roster(client, school, db_session_factory):  # noqa: F811
+    """同一门共享课程，两位任课教师各自看到 2 人和 1 人，管理员仍看到 3 人。"""
+    from app.services.offering_service import enroll_student
+    from app.models.teaching import CourseOffering
+
+    extra = create_user(db_session_factory, 'dashboard-extra', 'student')
+    with db_session_factory.begin() as db:
+        enroll_student(db, db.get(CourseOffering, school['offerings'][0]), extra.id)
+
+    def get(path, role):
+        result = client.get(f"/api/v1/{path}", headers=school["headers"][role])
+        assert result.status_code == 200, result.text
+        return result.json()
+
+    for role, expected in (("owner", 2), ("other", 1), ("admin", 3)):
+        course_id = school["course"]
+        assert get(f"courses/{course_id}/students", role)["total"] == expected
+        listed = next(c for c in get("courses", role)["items"] if c["id"] == course_id)
+        detail = get(f"courses/{course_id}", role)
+        counts = [listed["student_count"], detail["student_count"]]
+        if role != "admin":
+            dashboard = get("dashboard/teacher", role)
+            card = next(c for c in dashboard["course_health"] if c["course_id"] == course_id)
+            stats = get("teacher/grade-statistics", role)
+            counts += [dashboard["summary"]["student_count"], card["student_count"], stats["student_count"]]
+        assert counts == [expected] * len(counts)
+
+
 def test_shared_content_deletion_protects_other_class_history(client, school, db_session_factory):  # noqa: F811
     from datetime import datetime, timezone
     with db_session_factory() as db:

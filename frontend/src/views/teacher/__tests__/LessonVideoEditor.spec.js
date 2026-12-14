@@ -85,6 +85,22 @@ describe('LessonVideoEditor', () => {
     expect(appState.showToast).toHaveBeenCalledWith('课时已保存', 'success')
   })
 
+  it('发布时可清空简介，且不把之后输入的标题当作已保存', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
+    let finish
+    coursesAPI.updateLesson.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountEditor()
+    await wrapper.find('#video-desc').setValue('')
+    await wrapper.find('.publish-btn').trigger('click')
+    await wrapper.find('.title-input').setValue('新标题')
+    finish({})
+    await flushPromises()
+    expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', expect.objectContaining({
+      title: '视频一课', content: '', status: 'published',
+    }))
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+  })
+
   it('video_url 空串归一 null', async () => {
     coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
     coursesAPI.updateLesson.mockResolvedValue({})
@@ -163,6 +179,29 @@ describe('LessonVideoEditor 本地上传', () => {
     }))
     expect(wrapper.text()).toContain('demo.mp4')
     expect(wrapper.find('video.video-player').attributes('src')).toBe('http://testserver/media?sig=y')
+  })
+
+  it('等待旧视频预览时可以编辑；迟到的预览不能覆盖新文件', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: [{ lessons: [{
+      id: 2, title: '原课时', video_source: 'upload', video_filename: 'old.mp4',
+    }] }] })
+    let finish
+    coursesAPI.getLessonVideoPlaybackUrl.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    coursesAPI.uploadLessonVideo.mockResolvedValue({ data: {
+      lesson: { id: 2, title: '原课时', video_source: 'upload', video_filename: 'new.mp4' },
+      playback_url: 'http://testserver/new',
+    } })
+    const wrapper = await mountEditor()
+    await wrapper.find('#video-desc').setValue('未提交的简介')
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+    const input = wrapper.find('#video-file')
+    Object.defineProperty(input.element, 'files', { value: [new File(['x'], 'new.mp4', { type: 'video/mp4' })] })
+    await input.trigger('change')
+    await flushPromises()
+    finish({ data: { url: 'http://testserver/old' } })
+    await flushPromises()
+    expect(wrapper.find('video.video-player').attributes('src')).toBe('http://testserver/new')
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
   })
 
   it('上传过程中显示进度并可取消', async () => {
@@ -282,8 +321,62 @@ describe('LessonVideoEditor 本地上传', () => {
     expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', {
       title: '本地视频课',
       video_url: 'https://example.com/new.mp4',
-      content: undefined,
+      content: '',
     })
+  })
+
+  it.each(['draft', 'published'])('本地视频 %s 修改为外链，切换发布状态也必须确认', async (status) => {
+    coursesAPI.getChapters.mockResolvedValue({
+      data: [{ id: 11, lessons: [{
+        id: 2, title: '本地视频课', content_type: 'video', status,
+        video_source: 'upload', video_url: null, video_filename: 'old.mp4',
+      }] }],
+    })
+    coursesAPI.getLessonVideoPlaybackUrl.mockResolvedValue({ data: { url: 'http://testserver/old' } })
+    coursesAPI.updateLesson.mockResolvedValue({})
+    const wrapper = await mountEditor()
+    await wrapper.find('.source-tab').trigger('click')
+    await wrapper.find('#video-url').setValue('https://example.com/new.mp4')
+    await wrapper.find('.publish-btn').trigger('click')
+    expect(coursesAPI.updateLesson).not.toHaveBeenCalled()
+    await wrapper.find('.confirm-panel .btn-ghost').trigger('click')
+    expect(coursesAPI.updateLesson).not.toHaveBeenCalled()
+    await wrapper.find('.publish-btn').trigger('click')
+    await wrapper.find('.confirm-panel .btn-primary').trigger('click')
+    await flushPromises()
+    expect(coursesAPI.updateLesson).toHaveBeenCalledTimes(1)
+    expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', expect.objectContaining({
+      video_url: 'https://example.com/new.mp4', status: status === 'draft' ? 'published' : 'draft',
+    }))
+    expect(wrapper.find('.save-state').text()).toBe('已保存')
+  })
+
+  it('上传和移除只同步视频字段，不替未提交的标题、简介重置快照', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
+    const file = new File(['x'], 'new.mp4', { type: 'video/mp4' })
+    let finish
+    coursesAPI.uploadLessonVideo.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    coursesAPI.deleteLessonVideo.mockResolvedValue({})
+    const wrapper = await mountEditor()
+    await wrapper.find('.title-input').setValue('新标题')
+    await wrapper.findAll('.source-tab')[1].trigger('click')
+    const input = wrapper.find('#video-file')
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    expect(wrapper.find('.publish-btn').element.disabled).toBe(true)
+    await wrapper.find('.dropzone').trigger('drop', { dataTransfer: { files: [file] } })
+    expect(coursesAPI.uploadLessonVideo).toHaveBeenCalledTimes(1)
+    finish({ data: { lesson: { ...chapterResponse[0].lessons[0], video_source: 'upload', video_filename: 'new.mp4', video_url: null } } })
+    await flushPromises()
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+    await wrapper.find('.title-input').setValue('视频一课')
+    expect(wrapper.find('.save-state').text()).toBe('已保存')
+    await wrapper.find('#video-desc').setValue('新简介')
+    await wrapper.find('.remove-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+    await wrapper.find('#video-desc').setValue('视频简介')
+    expect(wrapper.find('.save-state').text()).toBe('已保存')
   })
 
   it('移除本地视频调用专用 DELETE 并回到外链模式', async () => {

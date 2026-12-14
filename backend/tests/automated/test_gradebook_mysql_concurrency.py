@@ -219,6 +219,31 @@ def test_mysql_publish_cannot_reuse_stale_cached_values_with_new_revision(mysql_
         assert db.scalar(select(func.count()).select_from(GradebookSnapshot)) == 0
 
 
+def test_mysql_binding_checks_capacity_after_another_commit(mysql_factory, case):
+    from app.models import Exam
+
+    with mysql_factory() as reader:
+        book = grades.book_for(reader, case.offering)
+        assert len(grades.config_read(reader, book)[0]['columns']) == 1
+        with mysql_factory() as writer:
+            offering = writer.get(CourseOffering, case.offering)
+            exam = Exam(course_id=offering.course_id, offering_id=offering.id, title='Late exam', status='published')
+            writer.add(exam)
+            config = deepcopy(case.config)
+            config[0]['columns'].extend({'key': f'col-{i}', 'title': f'Column {i}'} for i in range(29))
+            grades.save_config(writer, case.offering, writer.get(User, case.teacher),
+                               ConfigUpdate(expected_revision=2, categories=config))
+            writer.commit()
+            exam_id = exam.id
+
+        # REPEATABLE READ still shows the old count; binding must use a current read.
+        assert len(grades.config_read(reader, book)[0]['columns']) == 1
+        with pytest.raises(HTTPException) as conflict:
+            grades.bind_task_column(reader, case.offering, case.teacher, source_kind='exam',
+                                    source_id=exam_id, title='Late exam', category_key='main')
+        assert conflict.value.status_code == 409 and conflict.value.detail['code'] == 'GRADEBOOK_CATEGORY_FULL'
+
+
 def test_mysql_two_simultaneous_publish_requests_only_one_commits(mysql_factory, case):
     barrier = Barrier(2)
     def publish():

@@ -372,6 +372,8 @@ def confirm_version(db: Session, version: JudgeGradingVersion, *, actor_id: int 
     if (version.payload or {}).get("execution_model") != "isolated_case_v2" \
             or (version.payload or {}).get("schema_version") != 2:
         raise GradingVersionError("旧执行规范不能重新解释，请预检并创建新的逐例隔离版本")
+    # 迟到的确认不能把另一窗口已经启用的版本重新写回 confirmed。
+    _lock_task_version(db, version)
     context = dict(version.context_snapshot or {})
     if not context.get("isolated_case_v2_confirmed"):
         if not confirm_isolated_case_v2:
@@ -394,6 +396,31 @@ def confirm_version(db: Session, version: JudgeGradingVersion, *, actor_id: int 
     return version
 
 
+def _lock_task_version(db: Session, version: JudgeGradingVersion) -> None:
+    """同题的切换按题目行串行，再核对窗口先前读到的版本状态。"""
+    if version.judge_question_id is not None:
+        model, target = JudgeQuestion, JudgeGradingVersion.judge_question_id
+        question_id = version.judge_question_id
+    elif version.exam_question_id is not None:
+        model, target = ExamQuestion, JudgeGradingVersion.exam_question_id
+        question_id = version.exam_question_id
+    else:
+        return  # 练习按不同评分口径独立管理，不共享作业/考试的单活动版本规则。
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite 忽略 FOR UPDATE。先取得写锁，不改变题目内容或更新时间。
+        db.execute(update(model).where(model.id == question_id)
+                   .values(updated_at=model.updated_at)
+                   .execution_options(synchronize_session=False))
+    else:
+        db.scalar(select(model.id).where(model.id == question_id).with_for_update())
+    status = db.scalar(select(JudgeGradingVersion.status).where(
+        JudgeGradingVersion.id == version.id,
+        target == question_id,
+    ).with_for_update())
+    if status != version.status:
+        raise GradingVersionError("评分版本状态已变化，请刷新后重试")
+
+
 def activate_version(db: Session, version: JudgeGradingVersion, *,
                      actor_id: int | None = None,
                      commit: bool = False) -> JudgeGradingVersion:
@@ -403,6 +430,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
     """
     if version.status not in ("confirmed", "retired"):
         raise GradingVersionError("只有 confirmed 版本可以启用")
+    _lock_task_version(db, version)
     _validate_activation_strategy(db, version)
     query = select(JudgeGradingVersion).where(JudgeGradingVersion.status == "active")
     if version.practice_problem_id is not None:
@@ -412,10 +440,13 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
             JudgeGradingVersion.practice_problem_id == version.practice_problem_id,
             JudgeGradingVersion.grading_mode_snapshot == version.grading_mode_snapshot,
         )
-    elif version.judge_question_id is not None:
-        query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
     else:
-        query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
+        # InnoDB 的普通读可能仍在使用鉴权时的旧快照；锁后要重新读当前 active。
+        if version.judge_question_id is not None:
+            query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
+        else:
+            query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
+        query = query.with_for_update().execution_options(populate_existing=True)
     for previous in db.scalars(query).all():
         if previous.id != version.id:
             previous.status = "retired"
@@ -434,6 +465,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
 def retire_version(db: Session, version: JudgeGradingVersion) -> JudgeGradingVersion:
     if version.status != "active":
         raise GradingVersionError("只有 active 版本可以退役")
+    _lock_task_version(db, version)
     version.status = "retired"
     db.flush()
     return version
@@ -587,12 +619,18 @@ def clone_current_version_for_question(db: Session, *, question_kind: str,
 
 def bind_submission_version(db: Session, submission: Submission) -> int | None:
     """提交创建时绑定题目当前 active 版本；没有则留空（后续转人工，不猜最新配置）。"""
-    question = db.get(JudgeQuestion, submission.question_id)
-    if question is None:
-        submission.grading_version_id = None
-        return None
-    active = active_version_for(db, question_kind="assignment", question_id=question.id)
-    submission.grading_version_id = active.id if active else None
+    # 与教师切换顺序一致：题目 → 活动版本。共享当前读避免沿用登录时的
+    # InnoDB 旧快照，其他学生可以并行读；只取 ID，不加载评分用例和上下文。
+    submission.grading_version_id = db.scalar(
+        select(JudgeGradingVersion.id).select_from(JudgeQuestion)
+        .outerjoin(JudgeGradingVersion, (
+            (JudgeGradingVersion.judge_question_id == JudgeQuestion.id)
+            & (JudgeGradingVersion.status == "active")
+        ))
+        .where(JudgeQuestion.id == submission.question_id)
+        .order_by(JudgeGradingVersion.version.desc()).limit(1)
+        .with_for_update(read=True)
+    )
     return submission.grading_version_id
 
 
@@ -602,17 +640,24 @@ def freeze_exam_versions(db: Session, submission: ExamSubmission) -> dict:
     每道题都记录 ``{"version_id": int|None, "points": float}``：代码题版本与全部题目
     分值都在**开始考试时**冻结，教师之后修改实时题目不会影响本场考试。
     """
-    questions = db.scalars(
-        select(ExamQuestion).where(ExamQuestion.exam_id == submission.exam_id)
-    ).all()
+    # 开考鉴权的普通读可能已建立旧快照。按题目 → 版本的顺序一次共享当前读，
+    # 只取映射需要的列；非代码题和无活动版本的题也必须保留原始分值。
+    rows = db.execute(
+        select(ExamQuestion.id, ExamQuestion.points, JudgeGradingVersion.id)
+        .select_from(ExamQuestion)
+        .outerjoin(JudgeGradingVersion, (
+            (JudgeGradingVersion.exam_question_id == ExamQuestion.id)
+            & (ExamQuestion.question_type == "code")
+            & (JudgeGradingVersion.status == "active")
+        ))
+        .where(ExamQuestion.exam_id == submission.exam_id)
+        .order_by(ExamQuestion.id, JudgeGradingVersion.version.desc())
+        .with_for_update(read=True)
+    )
     mapping: dict[str, dict] = {}
-    for question in questions:
-        active = (active_version_for(db, question_kind="exam", question_id=question.id)
-                  if question.question_type == "code" else None)
-        mapping[str(question.id)] = {
-            "version_id": active.id if active else None,
-            "points": float(question.points or 0),
-        }
+    for question_id, points, version_id in rows:
+        # 若历史数据留下多个活动版本，仍按原有规则取最高版本号，不改写历史。
+        mapping.setdefault(str(question_id), {"version_id": version_id, "points": float(points or 0)})
     submission.grading_version_map = mapping
     db.flush()
     return mapping

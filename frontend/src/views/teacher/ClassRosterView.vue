@@ -1,15 +1,22 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
+import { fetchAllPages } from '../../utils/pagination.js'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import CredentialExportPanel from '../../components/admin/CredentialExportPanel.vue'
 import { administrativeAPI } from '../../api/administrative.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { usersAPI } from '../../api/users.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useAppStore } from '../../stores/app.js'
 
 const app = useAppStore()
+const route = useRoute()
+const router = useRouter()
+const targetStudentId = ref(null)
+const targetUnavailable = ref(false)
 const classes = ref([])
 const selectedClassId = ref(null)
 const roster = ref([])
@@ -17,6 +24,9 @@ const classPage = ref(1)
 const studentPage = ref(1)
 const loading = ref(true)
 const rosterLoading = ref(false)
+const classesFailed = ref(false)
+const rosterFailed = ref(false)
+const rosterRequest = createLatestRequestGuard()
 const query = ref('')
 const pageSize = 20
 const createOpen = ref(false)
@@ -24,6 +34,9 @@ const createBusy = ref(false)
 const createError = ref('')
 const createForm = ref({ student_no: '', real_name: '', department: '', administrative_class_id: '', reason: '' })
 const administrativeClasses = ref([])
+const classesLoading = ref(false)
+const classesError = ref('')
+const majorsError = ref('')
 const classDialogOpen = ref(false)
 const classDialogBusy = ref(false)
 const classDialogError = ref('')
@@ -40,6 +53,7 @@ const selectedClass = computed(() => classes.value.find(item => String(item.id) 
 const classPageCount = computed(() => Math.max(1, Math.ceil(classes.value.length / pageSize)))
 const visibleClasses = computed(() => classes.value.slice((classPage.value - 1) * pageSize, classPage.value * pageSize))
 const filteredStudents = computed(() => {
+  if (targetStudentId.value) return roster.value.filter(student => String(student.id) === targetStudentId.value)
   const text = query.value.trim().toLocaleLowerCase()
   return roster.value.filter(student => !text || [student.real_name, student.student_no, student.username]
     .some(value => String(value || '').toLocaleLowerCase().includes(text)))
@@ -65,29 +79,69 @@ function administrativeClassLabel(item) {
   return item.code ? `${base}（${item.code}）` : base
 }
 async function loadRoster(id) {
+  const request = rosterRequest.begin()
+  rosterFailed.value = false
   rosterLoading.value = true
   roster.value = []
   studentPage.value = 1
   try {
     const response = await offeringsAPI.students(Number(id))
-    if (String(selectedClassId.value) !== String(id)) return
-    roster.value = response.data.items || []
+    if (!rosterRequest.isLatest(request)) return
+    const members = response.data.items
+    roster.value = Array.isArray(members) ? members : []
+    // The directory predates roster changes. Count all active members, not
+    // just the focused learner or the search results, after a complete read.
+    if (Array.isArray(members)) {
+      classes.value = classes.value.map(item => String(item.id) === String(id)
+        ? { ...item, student_count: activeStudents.value }
+        : item)
+    }
   } catch {
-    if (String(selectedClassId.value) === String(id)) app.showToast('加载授课名单失败，请重试', 'error')
+    if (rosterRequest.isLatest(request)) rosterFailed.value = true
   } finally {
-    if (String(selectedClassId.value) === String(id)) rosterLoading.value = false
+    if (rosterRequest.isLatest(request)) rosterLoading.value = false
   }
 }
-async function selectClass(item) {
-  selectedClassId.value = String(item.id)
+function clearTarget() {
+  targetStudentId.value = null
+  targetUnavailable.value = false
+  if (route.query.offering_id === undefined && route.query.student_id === undefined) return
+  const next = { ...route.query }
+  delete next.offering_id
+  delete next.student_id
+  router.replace({ query: next })
+}
+async function selectClass(item, studentId = null) {
+  if (item && !studentId) clearTarget()
+  targetStudentId.value = studentId
+  targetUnavailable.value = !item
+  selectedClassId.value = item ? String(item.id) : null
   query.value = ''
   createOpen.value = false
   classDialogOpen.value = false
   resetTarget.value = null
   credentialStudent.value = null
-  await loadRoster(item.id)
+  if (item) return loadRoster(item.id)
+  rosterRequest.invalidate()
+  roster.value = []
+  rosterLoading.value = false
+}
+function openSearchTarget() {
+  const { offering_id: offeringId, student_id: studentId } = route.query
+  if (offeringId === undefined && studentId === undefined) return false
+  // Resolve only against the teacher's loaded offerings. Never fall back to the
+  // first roster for a stale link, or fetch a class directly by the URL ID.
+  const index = classes.value.findIndex(item => String(item.id) === offeringId)
+  if (index < 0 || typeof studentId !== 'string' || !/^[1-9]\d*$/.test(studentId)) {
+    selectClass(null)
+    return true
+  }
+  classPage.value = Math.floor(index / pageSize) + 1
+  selectClass(classes.value[index], studentId)
+  return true
 }
 async function load() {
+  classesFailed.value = false
   loading.value = true
   try {
     const first = await offeringsAPI.list({ page: 1, page_size: 100 })
@@ -100,37 +154,52 @@ async function load() {
       items.push(...batch)
     }
     classes.value = items
+    if (openSearchTarget()) return
     if (!selectedClassId.value && visibleClasses.value.length) selectedClassId.value = String(visibleClasses.value[0].id)
-    if (selectedClassId.value) await loadRoster(selectedClassId.value)
+    if (selectedClassId.value) loadRoster(selectedClassId.value)
   } catch {
     classes.value = []
     roster.value = []
-    app.showToast('加载课程教学班失败，请重试', 'error')
+    classesFailed.value = true
   } finally {
     loading.value = false
   }
 }
 async function changeClassPage(nextPage) {
   classPage.value = nextPage
-  studentPage.value = 1
+  if (visibleClasses.value.length) await selectClass(visibleClasses.value[0])
 }
-function searchStudents() { studentPage.value = 1 }
+function searchStudents() { clearTarget(); studentPage.value = 1 }
 function clearSearch() { query.value = ''; studentPage.value = 1 }
 
+async function activeDirectory(fetchPage) {
+  let expected
+  const rows = await fetchAllPages(async params => {
+    const result = await fetchPage({ ...params, status: 'active' })
+    expected ??= result.data.total
+    return result
+  })
+  const unique = new Map(rows.map(row => [row.id, row]))
+  // A page can disappear when someone archives a class during loading.
+  if (unique.size < expected) throw new Error('候选列表已变化')
+  return [...unique.values()]
+}
 async function loadAdministrativeClasses() {
-  if (administrativeClasses.value.length) return
+  if (administrativeClasses.value.length || classesLoading.value) return
+  classesLoading.value = true
+  classesError.value = ''
   try {
-    const { data } = await administrativeAPI.listClasses({ status: 'active', page: 1, page_size: 100 })
-    administrativeClasses.value = data.items || []
+    administrativeClasses.value = await activeDirectory(administrativeAPI.listClasses)
   } catch (e) {
-    createError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
-  }
+    classesError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
+  } finally { classesLoading.value = false }
 }
 async function loadMajors() {
   if (majors.value.length || majorsLoading.value) return
-  majorsLoading.value = true; classDialogError.value = ''
-  try { const { data } = await administrativeAPI.listMajors({ status: 'active', page: 1, page_size: 100 }); majors.value = data.items || [] }
-  catch (e) { classDialogError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
+  majorsLoading.value = true
+  majorsError.value = ''
+  try { majors.value = await activeDirectory(administrativeAPI.listMajors) }
+  catch (e) { majorsError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
   finally { majorsLoading.value = false }
 }
 function openClassDialog() {
@@ -146,6 +215,7 @@ async function createAdministrativeClass() {
   try {
     const { data } = await administrativeAPI.createClass({
       code: form.code.trim(), name: form.name.trim(), entry_year: Number(form.entry_year), major_id: Number(form.major_id),
+      reason: form.reason.trim(),
     })
     administrativeClasses.value = [data, ...administrativeClasses.value]
     createForm.value.administrative_class_id = data.id
@@ -220,7 +290,15 @@ function openCredentials(student) {
   credentialStudent.value = student
 }
 
+watch(() => [route.query.offering_id, route.query.student_id], () => {
+  if (loading.value || classesFailed.value) return
+  if (!openSearchTarget()) {
+    targetStudentId.value = null
+    targetUnavailable.value = false
+  }
+})
 onMounted(load)
+onBeforeUnmount(() => rosterRequest.invalidate())
 </script>
 
 <template>
@@ -245,6 +323,10 @@ onMounted(load)
           <div class="panel-head"><div class="ph-label"><p class="eyebrow">Offerings</p><h3>课程教学班</h3></div></div>
           <div class="panel-body">
             <div v-if="loading" class="loading-text">加载中…</div>
+            <div v-else-if="classesFailed" role="alert" class="empty">
+              <p>课程教学班加载失败。</p>
+              <button type="button" class="button button-secondary" @click="load">重新加载教学班</button>
+            </div>
             <div v-else-if="classes.length === 0" class="empty">
               <div class="empty-mark"><AppIcon name="user" :size="20" /></div>
               <h3>暂无课程教学班</h3>
@@ -280,15 +362,26 @@ onMounted(load)
               <AppIcon name="lock" :size="14" />
               当前教学班只读或未处于教学中，不能新建学生或重置密码；既有名单与凭据仍可查看。
             </p>
+            <p v-if="targetStudentId" class="roster-readonly" role="status">
+              当前只显示全局搜索命中的学员。
+              <button type="button" class="button button-ghost" @click="clearTarget">显示全班</button>
+            </p>
             <label class="searchbox" style="width: 100%; margin-bottom: 12px;">
               <AppIcon name="search" :size="15" />
-              <input v-model="query" type="search" class="input" placeholder="搜索姓名、学号或账号" @keyup.enter="searchStudents" />
+              <input v-model="query" type="search" class="input" placeholder="搜索姓名、学号或账号" @input="searchStudents" @keyup.enter="searchStudents" />
               <button v-if="query" type="button" class="clear" aria-label="清空搜索" @click="clearSearch">
                 <AppIcon name="close" :size="13" />
               </button>
             </label>
             <button type="button" class="button button-secondary roster-search-button" @click="searchStudents">搜索</button>
-            <div v-if="rosterLoading" class="loading-text">正在加载授课名单…</div>
+            <div v-if="loading || rosterLoading" class="loading-text">正在加载授课名单…</div>
+            <div v-else-if="targetUnavailable" role="alert" class="empty">未找到对应的教学班，请重新搜索或手动选班。</div>
+            <div v-else-if="!selectedClass" class="empty">请先选择课程教学班。</div>
+            <div v-else-if="rosterFailed" role="alert" class="empty">
+              <p>授课名单加载失败。</p>
+              <button type="button" class="button button-secondary" @click="loadRoster(selectedClass.id)">重新加载名单</button>
+            </div>
+            <div v-else-if="targetStudentId && !filteredStudents.length" role="alert" class="empty">在本班未找到该学员，请重新搜索或显示全班。</div>
             <div v-else-if="filteredStudents.length === 0" class="empty">
               <div class="empty-mark"><AppIcon name="user" :size="20" /></div>
               <h3>{{ roster.length ? '没有匹配学员' : '暂无学员' }}</h3>
@@ -327,9 +420,10 @@ onMounted(load)
           <label>姓名<input v-model="createForm.real_name" required maxlength="80" /></label>
           <label>院系（可选）<input v-model="createForm.department" maxlength="120" /></label>
           <div class="roster-class-field">
-            <label>行政班<DsSelect v-model="createForm.administrative_class_id" required :disabled="createBusy"><option value="">请选择行政班</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
-            <button type="button" class="button button-secondary" :disabled="createBusy" @click="openClassDialog">新建行政班</button>
+            <label>行政班<DsSelect v-model="createForm.administrative_class_id" required :disabled="createBusy || classesLoading || !!classesError"><option value="">{{ classesLoading ? '正在加载行政班…' : '请选择行政班' }}</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
+            <button type="button" class="button button-secondary" :disabled="createBusy || classesLoading || !!classesError" @click="openClassDialog">新建行政班</button>
           </div>
+          <p v-if="classesError" role="alert" class="error">{{ classesError }} <button type="button" @click="loadAdministrativeClasses">重试加载行政班</button></p>
           <label>操作原因<input v-model="createForm.reason" required maxlength="500" placeholder="如：本学期补录学生" /></label>
           <p v-if="createError" role="alert" class="error">{{ createError }}</p>
           <footer class="roster-dialog-actions">
@@ -347,7 +441,8 @@ onMounted(load)
           <button type="button" class="roster-dialog-close" aria-label="关闭新建行政班对话框" @click="classDialogOpen = false"><AppIcon name="close" :size="15" /></button>
         </header>
         <form class="roster-form" @submit.prevent="createAdministrativeClass">
-          <label>专业<DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
+          <label>专业<DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading || !!majorsError"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
+          <p v-if="majorsError" role="alert" class="error">{{ majorsError }} <button type="button" @click="loadMajors">重试加载专业</button></p>
           <div class="roster-class-grid">
             <label>入学年份<input v-model.number="classForm.entry_year" type="number" min="1900" max="9999" required placeholder="如 2026" :disabled="classDialogBusy" /></label>
             <label>行政班编码<input v-model="classForm.code" required maxlength="80" placeholder="如 24621601" :disabled="classDialogBusy" /></label>
@@ -412,8 +507,9 @@ onMounted(load)
 .roster-class-field { display: flex; align-items: flex-end; gap: 8px; }
 .roster-class-field label { flex: 1; min-width: 0; }
 .roster-class-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.roster-dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: var(--space-4); background: color-mix(in oklch, var(--fg) 35%, transparent); }
-.roster-dialog-backdrop--stacked { z-index: 1200; }
+/* 两层弹窗都需低于传送至 body 的 DsSelect 菜单（1000）。 */
+.roster-dialog-backdrop { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; padding: var(--space-4); background: color-mix(in oklch, var(--fg) 35%, transparent); }
+.roster-dialog-backdrop--stacked { z-index: 910; }
 .roster-dialog { width: min(100%, 560px); max-height: 90vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
 .roster-dialog--credential { width: min(100%, 620px); }
 .roster-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: var(--space-5); border-bottom: 1px solid var(--border); }
