@@ -908,7 +908,9 @@ def read_book(db, offering_id, actor, *, include_draft=False):
                 OfferingEnrollment.offering_id == offering_id,
                 OfferingEnrollment.status == 'active')) or 0,
             'config': config_read(db, book) if book else book_config_for(db, offering_id),
-            'draft': (calculate(db, book) if include_draft else None) if book else None,
+            # 非活动授课实例的任务名单为空，重算会把已交考试/作业当作未安排，错误放大人工分。
+            # 只返回已有的正式快照；重新激活后仍可按原条目加载草稿。
+            'draft': calculate(db, book) if book and include_draft and offering.status == 'active' else None,
             'snapshot': snapshot_read(db, latest, actor) if latest else None,
             'sources': source_options(db, offering_id)}
 
