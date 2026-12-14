@@ -1,6 +1,7 @@
 """Frozen submissions, quotas and learner-safe projections."""
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from datetime import datetime, timezone
@@ -178,6 +179,45 @@ def require_artifact(db, ident, record, assessment, user):
     return artifact
 
 
+_NOTEBOOK_HASH_PREFIX = "nb2:"
+
+
+def _notebook_digest(snapshot, assessment_hash, *, legacy_revision=None):
+    # record_revision changes on submit itself. Keep it in the frozen evidence,
+    # not in the identity of the work. All grading inputs remain significant.
+    content = dict(snapshot)
+    if "progression" in content:
+        content["progression"] = dict(content["progression"])
+    for part in (content, content.get("progression")):
+        if part is not None:
+            if legacy_revision is None:
+                part.pop("record_revision", None)
+            else:
+                part["record_revision"] = legacy_revision
+    value = assessments.digest({"snapshot": content, "artifact": None, "assessment": assessment_hash})
+    if legacy_revision is not None:
+        return value
+    # Version the full SHA-256 within the existing 64-character column so new
+    # submissions never require a legacy run lookup on a new record.
+    return _NOTEBOOK_HASH_PREFIX + base64.b64encode(bytes.fromhex(value)).decode("ascii")
+
+
+def _matches_legacy_notebook(db, charged, snapshot, assessment_hash):
+    legacy = {key: value for key, value in charged.items() if not value.startswith(_NOTEBOOK_HASH_PREFIX)}
+    if not legacy:
+        return False
+    # Only original evaluations carry the submitted revision. A regrade may
+    # replace current_run_id, and a teacher review may clear it entirely.
+    revisions = db.execute(select(LabRun.submission_id, LabRun.snapshot["record_revision"].as_integer())
+        .where(LabRun.submission_id.in_(legacy.keys()), LabRun.kind == "evaluate",
+               LabRun.request_key.is_(None)))
+    return any(
+        revision is not None
+        and legacy[key] == _notebook_digest(snapshot, assessment_hash, legacy_revision=revision)
+        for key, revision in revisions
+    )
+
+
 def submit_lab(db, record, user, payload, settings):
     from app.services.offering_service import require_delivery, require_offering
     from app.services.teaching_query_policy import lock_current_actor
@@ -235,11 +275,11 @@ def submit_lab(db, record, user, payload, settings):
         raise api_error(409, 'LAB_EVALUATION_ACTIVE', '上一份提交正在评测，请等待完成后再提交')
     # LabRecord 行锁已串行化同一记录的尝试分配；这里的计数不能再取
     # FOR UPDATE——空结果会锁住索引间隙，跨记录阻塞其他学生。
-    attempts = len(db.scalars(select(LabSubmission.submission_id)
+    charged = dict(db.execute(select(LabSubmission.submission_id, LabSubmission.submission_hash)
         .join(ExperimentSubmission, ExperimentSubmission.id == LabSubmission.submission_id)
         .where(ExperimentSubmission.record_id == record.id, LabSubmission.quota_charged.is_(True))
         ).all())
-    if attempts >= cfg['max_submissions']:
+    if len(charged) >= cfg['max_submissions']:
         raise api_error(409, 'LAB_ATTEMPTS_EXHAUSTED', '已达到正式提交次数上限')
     current_snapshot = assessments.record_snapshot(db, record)
     # ── 分关必做闸门与冻结快照（§7.1 / §7.3） ─────────────────────────────
@@ -283,13 +323,14 @@ def submit_lab(db, record, user, payload, settings):
                    and c.get('student_editable') and not c.get('source_hidden')]
         snapshot = artifact_snapshot(db, artifact, settings, reports)
     snapshot['assessment_config'] = copy.deepcopy(cfg)
-    digest = assessments.digest({'snapshot': snapshot, 'artifact': artifact.manifest_hash if artifact else None,
-                                  'assessment': assessment.config_hash})
-    prior = db.scalar(select(LabSubmission).join(ExperimentSubmission,
-        ExperimentSubmission.id == LabSubmission.submission_id).where(
-        ExperimentSubmission.record_id == record.id, LabSubmission.submission_hash == digest,
-        LabSubmission.quota_charged.is_(True)))
-    if prior:
+    if artifact is None:
+        digest = _notebook_digest(snapshot, assessment.config_hash)
+    else:
+        digest = assessments.digest({"snapshot": snapshot, "artifact": artifact.manifest_hash,
+                                     "assessment": assessment.config_hash})
+    if digest in charged.values() or (
+        artifact is None and _matches_legacy_notebook(db, charged, snapshot, assessment.config_hash)
+    ):
         raise api_error(409, 'LAB_IDENTICAL_SUBMISSION', '相同成果已提交，可查看原结果或请求教师复核')
     attempt = (db.scalar(select(ExperimentSubmission.attempt_number).where(
         ExperimentSubmission.record_id == record.id).order_by(ExperimentSubmission.attempt_number.desc()).limit(1)) or 0) + 1
