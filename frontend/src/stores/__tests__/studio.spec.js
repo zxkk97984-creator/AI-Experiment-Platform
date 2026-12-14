@@ -52,6 +52,39 @@ describe('Studio 草稿与模板会话隔离', () => {
     mocks.getTemplate.mockImplementation(async id => template(id))
   })
 
+  it('导出草稿的 409 Blob 只提示重新核对，不自动下载新版', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    const detail = { code: 'REVISION_CONFLICT', message: '草稿已变化，请刷新后重试' }
+    const body = new Blob([JSON.stringify({ detail })], { type: 'application/json' })
+    body.text = async () => JSON.stringify({ detail })
+    mocks.exportDraft.mockRejectedValueOnce({ response: { status: 409, data: body } })
+    await store.exportDraft()
+    expect(store.conflict).toBe(true)
+    expect(store.conflictMessage).toBe(detail.message)
+    expect(store.cells[0].source).toBe('模板1')
+    await store.exportDraft()
+    expect(mocks.exportDraft).toHaveBeenCalledTimes(1)
+    expect(mocks.getTemplate).toHaveBeenCalledTimes(1)
+  })
+
+  it('原窗口迟到的导出冲突不能冻结新模板，普通失败仍允许再次尝试', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    let reject
+    mocks.exportDraft.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+    const first = store.exportDraft()
+    await store.open(2)
+    reject({ response: { status: 409, data: { detail: { code: 'REVISION_CONFLICT' } } } })
+    await first
+    expect(store.conflict).toBe(false)
+    expect(useAppStore().toastMessage).not.toBe('导出失败')
+    mocks.exportDraft.mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'ASSET_MISSING' } } } })
+    await store.exportDraft()
+    expect(store.conflict).toBe(false)
+    expect(useAppStore().toastMessage).toBe('导出失败')
+  })
+
   it('迟到的模板导入不能替换重新打开的草稿', async () => {
     const store = useStudioStore()
     await store.open(1)

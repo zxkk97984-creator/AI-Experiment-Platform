@@ -381,10 +381,24 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   async function exportDraft() {
+    if (conflict.value || !templateId.value) return
+    const owner = session
     try {
       const res = await studioAPI.exportDraft(templateId.value)
+      if (owner !== session) return
       downloadBlob(res, `template-${templateId.value}-draft.zip`)
-    } catch {
+    } catch (e) {
+      // 下载请求使用 responseType: blob，服务端的冲突 JSON 也可能是 Blob。
+      let body = e.response?.data
+      if (e.response?.status === 409 && body instanceof Blob) {
+        try { body = JSON.parse(await body.text()) } catch { body = null }
+      }
+      if (owner !== session) return
+      if (body?.detail?.code === 'REVISION_CONFLICT') {
+        conflict.value = true
+        conflictMessage.value = body.detail.message || '草稿已被其他会话修改，请刷新后核对'
+        return
+      }
       app.showToast('导出失败', 'error')
     }
   }
