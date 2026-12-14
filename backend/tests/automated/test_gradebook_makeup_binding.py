@@ -114,36 +114,53 @@ def test_makeup_and_original_binding_use_current_state(
             assert original_column.inactive is (first == "disable")
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_repeated_exam_binding_is_a_noop_after_another_commit(
-    app, client, case, db_session_factory, monkeypatch, existing,  # noqa: F811
+@pytest.mark.parametrize("initial, repeat", [
+    (None, True), (29, True), (None, False), (28, False), (29, False),
+])
+def test_concurrent_exam_binding_respects_existing_columns_and_capacity(
+    app, client, case, db_session_factory, monkeypatch, initial, repeat,  # noqa: F811
 ):
-    exam, _ = exam_source(db_session_factory, case)
-    if existing:
-        # The first request fills the last slot. An unchanged retry needs no extra capacity.
+    first, _ = exam_source(db_session_factory, case)
+    second = first if repeat else exam_source(db_session_factory, case)[0]
+    if initial is not None:
         config = grades.default_config()
         regular = next(item for item in config if item["key"] == "regular")
-        regular["columns"] = [dict(regular["columns"][0], key=f"col-{i}") for i in range(29)]
+        regular["columns"] = [dict(regular["columns"][0], key=f"col-{i}") for i in range(initial)]
         save(client, case, config)
-    route = f"{API}/offerings/{case.offering}/binding/exam/{exam}"
 
-    def enable(view, category="regular"):
+    def enable(view, exam, category="regular"):
+        route = f"{API}/offerings/{case.offering}/binding/exam/{exam}"
         return view.put(route, headers=case.headers, json={"enabled": True, "category_key": category})
 
-    result = _after_other_commit(app, client, monkeypatch, (gradebook, "require_offering"), enable, enable)
-    assert result.status_code == 200, result.text
+    result = _after_other_commit(
+        app, client, monkeypatch, (gradebook, "require_offering"),
+        lambda view: enable(view, first), lambda view: enable(view, second),
+    )
+    # Only a different task needs another slot. Repeating the 30th is a no-op.
+    full = initial == 29 and not repeat
+    if full:
+        assert result.status_code == 409 and result.json()["detail"]["code"] == "GRADEBOOK_CATEGORY_FULL"
+    else:
+        assert result.status_code == 200, result.text
+    expected = [first] if repeat or full else [first, second]
     # Moving the graded exam is not a retry: the existing confirmation still applies.
-    move = enable(client, "final")
+    move = enable(client, first, "final")
     assert move.status_code == 409 and move.json()["detail"]["code"] == "GRADEBOOK_BINDING_CONFIRM"
     with db_session_factory() as db:
         book = db.scalar(select(Gradebook).where(Gradebook.offering_id == case.offering))
-        assert book.revision == 2
+        assert book.revision == 1 + len(expected)
+        category = db.scalar(select(GradebookCategory).where(
+            GradebookCategory.gradebook_id == book.id, GradebookCategory.key == "regular",
+        ))
         bound = db.scalars(select(GradebookColumn).where(
-            GradebookColumn.gradebook_id == book.id,
-            GradebookColumn.source_kind == "exam", GradebookColumn.source_id == exam,
-        )).one()
-        assert not bound.inactive and db.get(GradebookCategory, bound.category_id).key == "regular"
+            GradebookColumn.gradebook_id == book.id, GradebookColumn.source_kind == "exam",
+        ).order_by(GradebookColumn.id)).all()
+        assert [c.source_id for c in bound] == expected
+        assert all(not c.inactive and c.category_id == category.id for c in bound)
+        # A newly seeded book starts with one manual column at position zero.
+        start = 1 if initial is None else initial
+        assert [c.position for c in bound] == list(range(start, start + len(expected)))
         events = db.scalars(select(AuditEvent).where(
             AuditEvent.action == "gradebook.bind", AuditEvent.target_id == str(book.id),
         )).all()
-        assert len(events) == 1
+        assert len(events) == len(expected)

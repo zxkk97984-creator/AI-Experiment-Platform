@@ -351,13 +351,16 @@ def bind_task_column(db, offering_id, actor_id, *, source_kind, source_id, title
     existing = db.scalar(select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id,
         GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
     if existing: return existing
-    category = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                                        GradebookCategory.key == category_key))
+    # The preceding writer may have seeded this category or just appended a
+    # different task. Read both the category and the column tail under the book lock.
+    category = db.scalar(select(GradebookCategory).where(
+        GradebookCategory.gradebook_id == book.id, GradebookCategory.key == category_key)
+        .with_for_update(read=True).execution_options(populate_existing=True))
     if category is None:
         raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '成绩册没有该分类，请先在成绩册栏目中补充分类')
     _require_category_space(db, category.id)
-    position = db.scalar(select(func.max(GradebookColumn.position))
-                         .where(GradebookColumn.gradebook_id == book.id)) or 0
+    position = db.scalar(select(GradebookColumn.position).where(GradebookColumn.gradebook_id == book.id)
+                         .order_by(GradebookColumn.position.desc()).limit(1).with_for_update(read=True)) or 0
     column = GradebookColumn(gradebook_id=book.id, category_id=category.id,
         key=free_column_key(db, book.id, f'{source_kind}-{source_id}'), title=(title or '自动分项').strip()[:120],
         weight=None, source_kind=source_kind, source_id=source_id, selection='highest', position=position + 1,
