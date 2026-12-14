@@ -106,7 +106,7 @@ def save_draft(db, kind, ident, user, payload: LabAssessmentConfig, settings):
             raise api_error(403, 'LAB_ARTIFACT_FORBIDDEN', '请选择本人的参考成果')
     template = db.get(NotebookTemplate, entry.template_id) if entry.template_id else None
     current_template_hash = template_hash(db, template) if template else None
-    if template and not draft.template_version_id and published and published.template_draft_hash == current_template_hash:
+    if template and not draft.template_version_id and published and published.template_version_id == template.current_version_id and published.template_draft_hash == current_template_hash:
         draft.template_version_id = published.template_version_id
         draft.template_draft_revision = published.template_draft_revision
         draft.template_draft_hash = current_template_hash
@@ -322,7 +322,7 @@ def _validate_published_readiness(db, published, template) -> None:
                         str(detail.get('message') or '实验配置未通过发布校验')) from exc
 
 
-def publish_assessment(db, kind, ident, user, settings):
+def publish_assessment(db, kind, ident, user, settings, *, expected_base=None, expected_hash=None):
     entry = managed_entry(db, kind, ident, user)
     draft, published = get_assessments(db, kind, ident)
     if not draft:
@@ -333,8 +333,14 @@ def publish_assessment(db, kind, ident, user, settings):
                 if version is not None:
                     _validate_published_readiness(db, published, version)
         raise api_error(404, 'LAB_DRAFT_NOT_FOUND', '请先保存实验配置')
-    db.execute(select(LabAssessment).where(LabAssessment.id == draft.id).with_for_update())
-    template = db.get(NotebookTemplate, entry.template_id)
+    template = db.scalar(select(NotebookTemplate).where(
+        NotebookTemplate.id == entry.template_id).with_for_update().execution_options(populate_existing=True))
+    draft = db.scalar(select(LabAssessment).where(LabAssessment.id == draft.id)
+                      .with_for_update().execution_options(populate_existing=True))
+    if (not draft or draft.status != 'draft'
+            or (expected_base is not None and expected_base != (template.current_version_id or 0))
+            or (expected_hash and draft.config_hash != expected_hash)):
+        raise api_error(409, 'LAB_VERSION_CHANGED', '实验版本已更新，请重新核对后发布')
     if not template or template_hash(db, template) != draft.template_draft_hash:
         raise api_error(409, 'LAB_TEMPLATE_CHANGED', 'Notebook 模板已变化，请重新保存配置并试评')
     validate_configuration(db, draft, settings, publishing=True)

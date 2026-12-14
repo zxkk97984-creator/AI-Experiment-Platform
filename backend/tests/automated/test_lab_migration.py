@@ -1,5 +1,7 @@
 """Validate Lab and School migrations against their actual historical phases."""
 
+from shutil import copyfile
+
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
@@ -59,6 +61,10 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
 
     # 历史阶段手动应用完成后，用 Alembic 自身收敛到当前 head：后续新增迁移
     # （认领代次、结果修订号等）自动纳入，不再硬编码某一个 revision 号。
+    # Exercise the two historical downgrades on their own schema. Later exam
+    # generated columns cannot be copied by these older SQLite batch rebuilds.
+    old_path = tmp_path / 'teaching-stage.db'
+    copyfile(path, old_path)
     upgrade_to_current_head(path, stamped_at='20261003_0001')
 
     engine = create_engine(f'sqlite:///{path}')
@@ -66,6 +72,16 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
         assert_head_metadata(conn)
         assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
         assert conn.execute(text('SELECT password_hash FROM users WHERE id=999')).scalar() == 'unchanged'
+        wizard = load_revision('20261214_0001')
+        with Operations.context(MigrationContext.configure(conn)):
+            wizard.downgrade()
+            assert 'lab_wizard_drafts' not in inspect(conn).get_table_names()
+            wizard.upgrade()
+        assert_head_metadata(conn)
+    engine.dispose()
+
+    engine = create_engine(f'sqlite:///{old_path}')
+    with engine.begin() as conn:
         monkeypatch.setenv('DAI_ALLOW_TEACHING_DOWNGRADE','1')
         monkeypatch.setenv('DAI_ALLOW_LAB_DOWNGRADE','true')
         monkeypatch.setenv('DAI_ENVIRONMENT','development')

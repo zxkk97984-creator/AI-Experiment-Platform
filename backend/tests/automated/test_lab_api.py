@@ -394,3 +394,36 @@ def test_parallel_training_retry_is_idempotent(db_session_factory, test_settings
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids=list(pool.map(lambda _:request(),range(2)))
     assert ids[0]==ids[1]
+
+
+def test_wizard_partial_is_private_and_versioned(client, lab_case, test_settings):
+    case = lab_case
+    url = f"/api/v1/labs/entries/module/{case.module_id}/wizard"
+    teacher = headers(case.teacher, test_settings)
+    state = {"mode": "auto", "step": 2, "config": {"criteria": [{"max_score": 70}, {"max_score": ""}]}}
+    body = {"revision": 0, "state": state}
+    assert client.put(url, headers=teacher, json=body).json() == {"revision": 1}
+    assert client.get(url, headers=teacher).json()["state"] == state
+    assert client.get(url, headers=headers(case.admin, test_settings)).json()["state"] == {}
+    assert client.get(url, headers=headers(case.student, test_settings)).status_code == 403
+    assert client.put(url, headers=teacher, json=body).status_code == 409
+    assert client.put(url, headers=teacher, json={"revision": 1, "state": {}}).json()["revision"] == 2
+    assert client.get(url, headers=teacher).json()["state"] == {}
+
+
+def test_new_manual_version_keeps_old_class_binding(client, lab_case, test_settings, db_session_factory):
+    case = lab_case
+    url = f"/api/v1/studio/templates/{case.template_id}/publish"
+    teacher = headers(case.teacher, test_settings)
+    assert client.post(url, headers=teacher).status_code == 409
+    response = client.post(url, headers=teacher, params={"manual_base": case.version_id})
+    assert response.status_code == 201, response.text
+    assert response.json()["id"] != case.version_id
+    assert client.post(url, headers=teacher, params={"manual_base": case.version_id}).status_code == 409
+    old = record(client, case, test_settings)
+    with db_session_factory() as db:
+        assert db.get(ExperimentRecord, old["id"]).template_version_id == case.version_id
+        assert db.get(LabRecord, old["id"]) is not None
+    draft = client.put(f"/api/v1/labs/entries/module/{case.module_id}/assessment", json=case.config, headers=teacher)
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["template_version_id"] not in (case.version_id, response.json()["id"])

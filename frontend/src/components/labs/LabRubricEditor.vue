@@ -1,12 +1,18 @@
 <script setup>
 import { randomUuid } from '../../utils/randomUuid.js'
-import { computed } from 'vue'
+import { computed, shallowRef } from 'vue'
 const criteria = defineModel({ type: Array, required: true })
 const total = computed(() => criteria.value.reduce((sum, c) => sum + Number(c.max_score || 0), 0))
+const expanded = shallowRef(null)
+function toggleRow(event, criterion) {
+  if (event.target.open) expanded.value = criterion
+  else if (expanded.value === criterion) expanded.value = null
+}
 function addCriterion() {
   criteria.value.push({ id: `criterion_${randomUuid().slice(0, 8)}`, name: '', description: '', source: 'ai', max_score: 10, levels: [
     { id: 'missing', description: '未达到要求', points: 0 }, { id: 'complete', description: '完整达到要求', points: 10 },
   ] })
+  expanded.value = criteria.value.at(-1)
 }
 function setSource(c) {
   if (c.source === 'ai' && !c.levels.length) c.levels = [{ id: 'missing', description: '未达到要求', points: 0 }, { id: 'complete', description: '完整达到要求', points: Number(c.max_score) }]
@@ -15,8 +21,11 @@ function setSource(c) {
 </script>
 <template>
   <div>
-    <p :class="total === 100 ? 'lab-muted' : 'lab-error'">评分总分：{{ total }} / 100</p>
-    <fieldset v-for="(criterion, index) in criteria" :key="criterion.id" class="criterion">
+    <p :class="total === 100 ? 'lab-muted' : 'lab-error'">评分总分：{{ total }} / 100 {{ total < 100 ? '还差 ' + (100-total) + ' 分' : total > 100 ? '超出 ' + (total-100) + ' 分' : '✓' }}</p>
+    <progress :value="total" max="100" style="width:100%;accent-color:var(--accent)" />
+    <details v-for="(criterion, index) in criteria" :key="index" :open="criterion === expanded" @toggle="toggleRow($event,criterion)">
+      <summary>{{ index+1 }} {{ criterion.name || '新评分项' }} · {{ ({ai:'AI 评阅',metric:'客观指标',check:'检查脚本',cell:'单元格',efficiency:'运行效率'})[criterion.source] }}<span style="float:right;color:var(--accent)">{{ criterion.max_score || 0 }} 分 {{ expanded === criterion ? "收起" : "编辑" }}</span></summary>
+      <fieldset class="criterion">
       <legend>第 {{ index + 1 }} 项标准</legend>
       <div class="lab-grid">
         <label class="lab-field">名称<input v-model="criterion.name" maxlength="200" required /></label>
@@ -34,7 +43,7 @@ function setSource(c) {
         <button class="btn btn-secondary btn-sm" type="button" :disabled="criterion.levels.length >= 10" @click="criterion.levels.push({ id: `level_${randomUuid().slice(0, 8)}`, description: '', points: 0 })">添加等级</button>
       </template>
       <div class="lab-actions"><button class="btn btn-ghost btn-sm" type="button" @click="criteria.splice(index, 1)">删除这项标准</button></div>
-    </fieldset>
+    </fieldset></details>
     <button class="btn btn-secondary btn-sm" type="button" @click="addCriterion">添加评分项</button>
   </div>
 </template>

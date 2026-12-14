@@ -7,7 +7,7 @@ const config = { ...defaultConfig('tabular_classification'), requirements: '训�
 const assessment = { id: 6, version: 1, config, status: 'draft', validated: false }
 const run = { id: 8, kind: 'train', device: 'cpu', status: 'succeeded', created_at: '2026-09-26T08:00:00Z', result: { curves: [{ epoch: 1, train_loss: 0.9, val_loss: 1.1 }, { epoch: 2, train_loss: 0.4, val_loss: 0.6 }], metrics: { macro_f1: 0.87, accuracy: 0.9 } }, logs: 'Epoch 1 loss=0.9\nEpoch 2 loss=0.4' }
 const grade = { id: 2, total: 87, source: 'auto', published_at: '2026-09-26T09:00:00Z', feedback: '实现完整，请继续分析误分类样本。', metrics: run.result.metrics, items: [{ criterion_id: 'implementation', name: '实现与训练方法', score: 40, max_score: 40, reason: '训练与验证分离，算法符合要求。', evidence: [{ cell_id: 'code', line_start: 1, line_end: 2, quote: 'model.fit(train_x, train_y)' }] }] }
-async function fixture(page, role) {
+async function fixture(page, role, progress = { revision: 0, state: {}, current: null }) {
   await layoutFixture(page, role)
   const writes = []
   const current = structuredClone(assessment)
@@ -21,8 +21,19 @@ async function fixture(page, role) {
     const path = new URL(request.url()).pathname.replace('/api/v1', '')
     if (request.method() !== 'GET') writes.push({ path, body: request.postDataJSON() })
     const reply = json => route.fulfill({ json })
+    if (path.endsWith('/wizard')) {
+      if (request.method() === 'PUT') {
+        const body = request.postDataJSON()
+        if (body.revision !== progress.revision) return route.fulfill({status:409,json:{}})
+        progress.state = body.state
+        progress.revision++
+      }
+      return reply(progress)
+    }
     if (path === '/environments/available') return reply([{ environment_version_id: 2, display_name: '机器学习 CPU', version_number: 1, minimum_memory_mb: 4096, packages: [{ pip_name: 'torch', import_names: ['torch'] }] }])
     const template = { id: 7, name: '图像与表格分类实验', module_id: 3, lesson_id: null, status: 'draft', draft_revision: 1, draft_environment_version_id: 2, draft_cells: draftCells, current_version_id: null }
+    if (path === '/studio/templates/7/publish') return reply({id:8,version_number:2})
+    if (path === '/experiments/modules/3/publish') return reply({id:3,status:'published'})
     if (path === '/studio/templates/7') return reply(template)
     if (path === '/studio/templates/7/draft') {
       const next = request.postDataJSON().cells
@@ -95,32 +106,32 @@ test(`教师试跑与发布门禁 ${width}`, async ({ page }) => {
   page.on('pageerror', error => errors.push(error.message))
   const writes = await fixture(page, 'teacher')
   await page.goto('/teacher/experiments/3/studio/7')
-  await page.getByRole('button', { name: '实验评测', exact: true }).click()
+  await page.getByRole('button', { name: '实验设置', exact: true }).click()
+  await page.getByRole('radio',{name:/自动测评/}).check()
   await page.getByLabel('任务与预期结果').fill('实现分类算法，并讨论验证结果与过拟合。')
-  await page.getByRole('button', { name: '实验评测 · 未保存' }).click()
-  await page.getByRole('button', { name: '实验评测 · 未保存' }).click()
+  await page.getByRole('button', { name: '关闭实验设置' }).click()
+  await page.getByRole('button', { name: '实验设置', exact:true }).click()
   await expect(page.getByLabel('任务与预期结果')).toHaveValue('实现分类算法，并讨论验证结果与过拟合。')
-  await page.getByText('4. 参考试跑与发布', { exact: true }).click()
+  await page.locator('.wizard-nav button').last().click()
   await expect(page.getByRole('button', { name: '发布实验评测', exact: true })).toBeDisabled()
+  await page.getByRole('checkbox',{name:/我已确认评分/}).check()
   await page.getByRole('button', { name: '保存并参考试跑', exact: true }).click()
   await page.getByRole('button', { name: '刷新试跑结果' }).click()
   await expect(page.getByText('参考试跑通过，可发布本版标准。')).toBeVisible()
+  await page.getByRole('button',{name:'关闭实验设置'}).click()
   await page.getByRole('button', { name: '学生填写', exact: true }).click()
   await page.getByRole('button', { name: '保存', exact: true }).click()
+  await page.getByRole('button',{name:'实验设置',exact:true}).click()
   await expect(page.getByRole('button', { name: '发布实验评测', exact: true })).toBeDisabled()
+  await page.getByRole('checkbox',{name:/我已确认评分/}).check()
   await page.getByRole('button', { name: '保存并参考试跑', exact: true }).click()
   await page.getByRole('button', { name: '刷新试跑结果' }).click()
   await expect(page.getByRole('button', { name: '发布实验评测', exact: true })).toBeEnabled()
   await page.getByRole('button', { name: '发布实验评测', exact: true }).click()
-  await expect(page.getByText('已发布第 1 版', { exact: true })).toBeVisible()
+  await expect(page.locator('.wizard')).toHaveCount(0)
   expect(writes.filter(w => w.path.endsWith('/assessment/publish'))).toHaveLength(1)
   await checkPage(page)
   expect(errors).toEqual([])
-  await page.evaluate(() => window.scrollTo(0, 0))
-  await page.getByText('2. 评分标准', { exact: true }).click()
-  await checkPage(page)
-  await page.evaluate(() => window.scrollTo(0, 0))
-  await page.screenshot({ path: `/tmp/lab-teacher-${width}.png`, fullPage: true })
 })
 }
 test('教师复核记录原因并发布分数', async ({ page }) => {
@@ -141,4 +152,65 @@ test('管理员查看生效资源预算', async ({ page }) => {
   await expect(page.getByText('16384 MiB', { exact: true })).toBeVisible()
   await expect(page.getByText('2 / 1', { exact: true })).toBeVisible()
   await checkPage(page)
+})
+
+test('双设备恢复未完成量表', async ({page,browser}) => {
+  const shared = {revision:0,state:{},current:null}
+  const other = await browser.newPage()
+  for (const device of [page, other]) {
+    await fixture(device,'teacher',shared)
+    await device.goto('/teacher/experiments/3/studio/7')
+    await device.getByRole('button',{name:'实验设置',exact:true}).click()
+    if (device === page) {
+      await device.getByRole('radio',{name:/自动测评/}).check()
+      await device.locator('.wizard-nav button').nth(2).click()
+      await device.locator('.criterion').first().locator('..').locator('summary').first().click()
+      await device.locator('.criterion input[type=number]').first().fill('70')
+      await expect.poll(() => shared.state.config?.criteria[0].max_score).toBe(70)
+    }
+    await expect(device.locator('.wizard-intro h2')).toHaveText('评分标准')
+    await expect(device.locator('.criterion input[type=number]').first()).toHaveValue('70')
+  }
+  await other.locator('.wizard-nav button').first().click()
+  await expect.poll(() => shared.state.step).toBe(0)
+  await page.locator('.wizard-nav button').nth(1).click()
+  await expect(page.getByText('其他设备已更新，请核对')).toBeVisible()
+  await page.getByRole('button',{name:'载入服务器草稿'}).click()
+  await expect(page.locator('.wizard-intro h2')).toHaveText('实验任务')
+  await other.close()
+})
+
+test('人工评分与向导布局', async ({page},testInfo) => {
+  await fixture(page, 'teacher')
+  await page.goto('/teacher/experiments/3/studio/7')
+  await page.getByRole('button',{name:'实验设置',exact:true}).click()
+  const nav = page.locator('.wizard-nav button')
+  await expect(nav).toHaveCount(3)
+  await nav.last().click()
+  await expect(page.getByRole('button',{name:'核对运行参数并发布'})).toBeVisible()
+  await nav.first().click()
+  await page.getByRole('radio',{name:/自动测评/}).check()
+  await expect(nav).toHaveCount(5)
+  await page.getByLabel('实验类型').selectOption('notebook')
+  await page.getByLabel('任务与预期结果').fill('实现归一化函数，编写单元测试并分析边界情况。')
+  for (const [width,height] of [[1366,768],[1920,1080]]) {
+    await page.setViewportSize({width,height})
+    for (const i of [0,1,2,3,4]) {
+      await nav.nth(i).click()
+      const rect = await page.locator('.wizard footer').boundingBox()
+      expect(rect.y + rect.height).toBeLessThanOrEqual(height)
+      await page.screenshot({path:testInfo.outputPath(`wizard-${width}-${i}.png`)})
+    }
+  }
+})
+
+test('人工评分发布不启动试跑', async ({page}) => {
+  const writes = await fixture(page,'teacher')
+  await page.goto('/teacher/experiments/3/studio/7')
+  await page.getByRole('button',{name:'实验设置',exact:true}).click()
+  await page.locator('.wizard-nav button').last().click()
+  await page.getByRole('button',{name:'核对运行参数并发布'}).click()
+  await page.getByRole('dialog',{name:'发布实验版本'}).getByRole('button',{name:'发布',exact:true}).click()
+  await expect.poll(() => writes.some(w=>w.path==='/studio/templates/7/publish')).toBe(true)
+  expect(writes.some(w=>w.path.includes('/assessment'))).toBe(false)
 })

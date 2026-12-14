@@ -4,6 +4,8 @@ const entry = (kind, id, offeringId) => offeringId ? `/offerings/${offeringId}/e
 // Axios supplies the multipart boundary; never serialize an uploaded File as JSON.
 const multipart = { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 600000 }
 export const labsAPI = {
+  wizard: (kind,id) => client.get(`/labs/entries/${kind}/${id}/wizard`),
+  saveWizard: (kind,id,payload) => client.put(`/labs/entries/${kind}/${id}/wizard`,payload),
   checkCell: (id, cellId, payload) => client.post(`/labs/records/${id}/cells/${encodeURIComponent(cellId)}/check`, payload),
   leaderboard: (id) => client.get(`/labs/records/${id}/leaderboard`),
   uploadCheckScript(kind, id, file, offeringId) {
@@ -18,7 +20,10 @@ export const labsAPI = {
   saveAssessment: (kind, id, config, offeringId) => client.put(entry(kind, id, offeringId), config),
   generateRubric: (kind, id, config) => client.post(`${entry(kind, id)}/generate-rubric`, config, { timeout: 200000 }),
   baseline: (kind, id, offeringId) => client.post(`${entry(kind, id, offeringId)}/baseline`),
-  publish: (kind, id, offeringId) => client.post(`${entry(kind, id, offeringId)}/publish`),
+  publish(kind, id, offeringId, params) {
+    const url = `${entry(kind, id, offeringId)}/publish`
+    return params ? client.post(url, undefined, { params }) : client.post(url)
+  },
   regradeBatch: (kind, id, payload, offeringId) => client.post(`${entry(kind, id, offeringId)}/regrade`, payload),
   listDatasets: (params) => client.get('/labs/datasets', { params }),
   uploadDataset(file, name, taskType, config) {
