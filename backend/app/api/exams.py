@@ -261,12 +261,12 @@ def list_exams(
             query = query.where(
                 Exam.status == "published",
                 Exam.end_at.is_not(None),
-                Exam.end_at < server_now,
+                Exam.end_at <= server_now,
             )
         elif normalized_status == "published":
             query = query.where(
                 Exam.status == "published",
-                or_(Exam.end_at.is_(None), Exam.end_at >= server_now),
+                or_(Exam.end_at.is_(None), Exam.end_at > server_now),
             )
         else:
             raise api_error(422, "INVALID_EXAM_STATUS_FILTER", "考试状态筛选值无效")
@@ -291,6 +291,9 @@ def list_exams(
         .limit(page_size)
     ).all()
     total = rows[0]._total if rows else 0
+    if page > 1 and not rows:
+        # 越界空页没有窗口计数；沿用原查询的角色范围与筛选条件，避免误报总数为零。
+        total = db.scalar(query.with_only_columns(func.count(Exam.id))) or 0
     exams = [row.Exam for row in rows]
     populate_audience_cache(db, task_type="exam", tasks=exams)
     student_submissions = {}

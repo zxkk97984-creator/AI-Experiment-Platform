@@ -4,7 +4,7 @@
 - 列表 SQL 数不随 N 线性增长：20 场考试下每页 ≤5 次 SQL
 - 空数据与多角色回归
 """
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 import sqlalchemy as sa
@@ -235,3 +235,67 @@ def test_teacher_exam_list_filters_and_sorts_before_pagination(
         "排序-Z",
         "排序-A",
     ]
+
+
+def test_student_exam_summary_keeps_offering_and_deadline_across_routes(
+    client, db_session_factory, exam_seed
+):
+    """课程页按授课实例过滤；列表、详情和考试会话必须指向同一班级与个人截止时间。"""
+    with db_session_factory() as db:
+        exam_id, offering_id = db.execute(
+            select(Exam.id, Exam.offering_id).order_by(Exam.id).limit(1)
+        ).one()
+    assert offering_id is not None
+    token, _ = login(client, "agg-s1")
+    headers = auth_header(token)
+    path = f"{API}/exams/{exam_id}"
+    started = client.post(f"{path}/start", headers=headers)
+    assert started.status_code == 201, started.text
+    deadline = datetime.fromisoformat(started.json()["submission"]["expires_at"])
+    listing = client.get(f"{API}/exams", headers=headers, params={"course_id": exam_seed[0]})
+    detail = client.get(path, headers=headers)
+    session = client.get(f"{path}/session", headers=headers)
+    for response in (listing, detail, session):
+        assert response.status_code == 200, response.text
+    item = next(row for row in listing.json()["items"] if row["id"] == exam_id)
+    for summary in (item, detail.json(), session.json()["exam"]):
+        assert summary["offering_id"] == offering_id
+        assert summary["student_status"] == "in_progress"
+        assert datetime.fromisoformat(summary["attempt_expires_at"]) == deadline
+        for key in ("start_at", "end_at", "attempt_expires_at"):
+            assert datetime.fromisoformat(summary[key]).utcoffset() == timedelta(0)
+
+
+def test_exam_list_out_of_range_preserves_filtered_role_total(client, db_session_factory, exam_seed):
+    with db_session_factory() as db:
+        first, second = db.scalars(select(Exam).order_by(Exam.id).limit(2)).all()
+        first.title, second.title = "筛选甲", "筛选乙"
+        second.status = "draft"
+        db.commit()
+
+    for username, expected in (("agg-teacher", 2), ("agg-s1", 1)):
+        token, _ = login(client, username)
+        params = {"q": "筛选", "course_id": exam_seed[0], "page_size": 1, "page": 3}
+        response = client.get(f"{API}/exams", params=params, headers=auth_header(token))
+        assert response.status_code == 200, response.text
+        assert response.json() == {"items": [], "page": 3, "page_size": 1, "total": expected}
+
+
+def test_exam_list_entry_deadline_is_exclusive(client, db_session_factory, exam_seed, monkeypatch):
+    now = utc_now().replace(microsecond=0)
+    with db_session_factory() as db:
+        exam = db.scalar(select(Exam).order_by(Exam.id).limit(1))
+        exam.end_at = now
+        exam_id = exam.id
+        db.commit()
+
+    token, _ = login(client, "agg-s1")
+    monkeypatch.setattr("app.api.exams.utc_now", lambda: now)
+    headers = auth_header(token)
+    ended = client.get(f"{API}/exams", params={"status": "ended"}, headers=headers)
+    published = client.get(f"{API}/exams", params={"status": "published"}, headers=headers)
+    assert ended.status_code == published.status_code == 200
+    assert [row["id"] for row in ended.json()["items"]] == [exam_id]
+    assert ended.json()["items"][0]["student_status"] == "missed"
+    assert published.json()["total"] == 19
+    assert all(row["id"] != exam_id for row in published.json()["items"])
