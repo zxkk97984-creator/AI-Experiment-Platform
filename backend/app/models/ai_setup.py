@@ -40,6 +40,7 @@ class AiGradingSetupJob(TimestampMixin, Base):
         UniqueConstraint("active_key", name="uq_ai_setup_job_active_key"),
         Index("ix_ai_setup_jobs_target", "question_kind", "question_id"),
         Index("ix_ai_setup_jobs_teacher", "teacher_id"),
+        Index("ix_ai_setup_jobs_stage", "stage"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -94,6 +95,7 @@ class RubricTrialRun(TimestampMixin, Base):
         ),
         UniqueConstraint("job_id", "client_request_id", name="uq_rubric_trial_run_client_request"),
         Index("ix_rubric_trial_runs_job", "job_id", "created_at"),
+        Index("ix_rubric_trial_runs_stage", "stage"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
