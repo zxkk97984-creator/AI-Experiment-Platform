@@ -373,6 +373,7 @@ def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
             Lesson.id, Lesson.title, Lesson.due_at,
             ExperimentModule.id, ExperimentModule.name, ExperimentModule.due_at,
             Course.id, Course.title,
+            LabSubmission.submission_id.is_not(None).label("lab_review"),
         )
         .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
         .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
@@ -554,12 +555,13 @@ def _task_urgency(now: datetime, due_at: datetime | None, oldest_at: datetime | 
     return "normal"
 
 
-def _exp_entry_route(lesson_id, module_id):
+def _exp_entry_route(lesson_id, module_id, course_id, status):
+    route = f"/teacher/submissions/unified?kind=experiment&course_id={course_id}&status={status}"
     if lesson_id is not None:
-        return f"/teacher/submissions/unified?kind=experiment&entry_id={lesson_id}&status=pending_grading"
+        return f"{route}&entry_type=lesson&entry_id={lesson_id}"
     if module_id is not None:
-        return f"/teacher/submissions/unified?kind=experiment&entry_id={module_id}&status=pending_grading"
-    return "/teacher/submissions/unified?kind=experiment&status=pending_grading"
+        return f"{route}&entry_type=module&entry_id={module_id}"
+    return route
 
 
 def _teacher_pending_assignment_rows(db: Session, owned_ids: list[int]):
@@ -781,10 +783,11 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         ).all()
         summary.upcoming_deadline_count = len(deadline_rows)
 
-        # ── 工作队列：实验待评分按课程+入口聚合 ──
+        # Lab 复核与普通人工评分在统一提交中心使用不同状态，不能共用队列入口。
         exp_groups: dict[tuple, dict] = {}
-        for sub, record, student_name, student_no, lesson_id, lesson_title, lesson_due, module_id, module_name, module_due, course_id, course_title in exp_rows:
-            key = (course_id or 0, lesson_id, module_id)
+        for sub, record, student_name, student_no, lesson_id, lesson_title, lesson_due, module_id, module_name, module_due, course_id, course_title, lab_review in exp_rows:
+            status = "review_required" if lab_review else "pending_grading"
+            key = (course_id, lesson_id, module_id, status)
             bucket = exp_groups.setdefault(key, {
                 "count": 0, "oldest": sub.submitted_at, "last": sub.submitted_at,
                 "title": lesson_title or module_name,
@@ -800,19 +803,20 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                 bucket["last"] is None or sub.submitted_at > bucket["last"]
             ):
                 bucket["last"] = sub.submitted_at
-        for (course_id, lesson_id, module_id), bucket in exp_groups.items():
+        for (course_id, lesson_id, module_id, status), bucket in exp_groups.items():
+            action = "待复核" if status == "review_required" else "待评分"
             work_items.append(
                 WorkItem(
                     kind="experiment_review",
                     id=lesson_id or module_id or course_id,
-                    title=f"{bucket['title']} · {bucket['count']} 份提交待评分",
+                    title=f"{bucket['title']} · {bucket['count']} 份提交{action}",
                     course_id=course_id or None,
                     course_title=bucket["course_title"],
                     detail=f"共 {bucket['count']} 份等待教师反馈",
-                    count=bucket["count"], status="pending_grading",
+                    count=bucket["count"], status=status,
                     time_at=bucket["due_at"] or bucket["oldest"],
                     urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
-                    route=_exp_entry_route(lesson_id, module_id),
+                    route=_exp_entry_route(lesson_id, module_id, course_id, status),
                 )
             )
 
@@ -926,7 +930,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         # ── 课程概览：按课程聚合待复核与截止数 ──
         exp_by_course: dict[int, int] = {}
         ai_by_course: dict[int, int] = {}
-        for sub, record, _n, _no, _lid, _lt, _ld, _mid, _mn, _md, course_id, _ct in exp_rows:
+        for sub, record, _n, _no, _lid, _lt, _ld, _mid, _mn, _md, course_id, _ct, _lab_review in exp_rows:
             exp_by_course[course_id] = exp_by_course.get(course_id, 0) + 1
         for cg, _s, _a, course_id, _ct, _n in ai_rows:
             ai_by_course[course_id] = ai_by_course.get(course_id, 0) + 1
