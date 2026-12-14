@@ -294,6 +294,7 @@ def get_teacher_submission_detail(
         status=submission.status,
         grading_status=submission.grading_status,
         score=submission.score,
+        result_revision=submission.result_revision,
         created_at=submission.created_at,
         finished_at=submission.finished_at,
         tests_passed=submission.tests_passed,

@@ -234,12 +234,14 @@ def test_students_and_outsiders_cannot_manual_score(client, db_session_factory):
 
 
 @pytest.mark.parametrize("payload", [
-    {"score": -1, "reason": "负数"},
-    {"score": 10, "reason": ""},
-    {"score": 10},
+    {"score": -1, "reason": "负数", "expected_result_revision": 0},
+    {"score": 100.5, "reason": "超过百分制满分", "expected_result_revision": 0},
+    {"score": 10, "reason": "   ", "expected_result_revision": 0},
+    {"score": 10, "reason": "", "expected_result_revision": 0},
+    {"score": 10, "expected_result_revision": 0},
     {"score": 10, "reason": "x", "expected_result_revision": -1},
     {"score": 10, "reason": "缺少修订号"},
-    {"score": 10, "reason": "x", "extra": 1},
+    {"score": 10, "reason": "x", "extra": 1, "expected_result_revision": 0},
 ])
 def test_manual_score_request_validation(client, db_session_factory, payload):
     submission_id, _ = _case(db_session_factory)
@@ -334,3 +336,38 @@ def test_manual_score_flows_into_gradebook_source(client, db_session_factory):
     assert after["score"] == "95.00", after
     assert after["source"]["kind"] == "assignment"
     assert after["source"]["questions"][0]["score"] == "95.0"
+
+
+def test_manual_score_uses_revision_from_teacher_responses(client, db_session_factory):
+    """教师只能从接口读取修订号，保存和刷新后均可继续修改，旧页仍被拒绝。"""
+    submission_id, _ = _case(db_session_factory)
+    _, teacher_token = _tokens(client, db_session_factory)
+    headers = auth_header(teacher_token)
+    path = f"/api/v1/judge/submissions/{submission_id}"
+
+    def read_detail():
+        response = client.get(f"{path}/teacher", headers=headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def save(score, revision):
+        return client.patch(
+            f"{path}/manual-score", headers=headers,
+            json={"score": score, "reason": "核对提交", "expected_result_revision": revision},
+        )
+
+    initial = read_detail()["result_revision"]
+    first = save(100, initial)
+    assert first.status_code == 200, first.text
+    assert first.json()["score"] == 100
+    assert first.json()["result_revision"] == initial + 1
+    refreshed = read_detail()
+    assert refreshed["result_revision"] == initial + 1
+    stale = save(55, initial)
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "RESULT_REVISION_CONFLICT"
+
+    second = save(0, refreshed["result_revision"])
+    assert second.status_code == 200, second.text
+    assert second.json()["result_revision"] == initial + 2
+    assert read_detail()["score"] == 0

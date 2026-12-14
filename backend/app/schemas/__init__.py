@@ -773,9 +773,10 @@ class StudentSubmissionRead(BaseModel):
 class ManualScoreRequest(BaseModel):
     """教师/管理员对作业提交的人工最终分（独立于 AI 与自动判题）。"""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    score: float = Field(ge=0)
+    # 作业题按百分制进入总评，超满分会阻断整班的成绩册预览。
+    score: float = Field(ge=0, le=100, allow_inf_nan=False)
     reason: str = Field(min_length=1, max_length=500)
     expected_result_revision: int = Field(ge=0)
 

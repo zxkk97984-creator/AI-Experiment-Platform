@@ -87,3 +87,29 @@ describe('统一提交中心 UnifiedSubmissionsView', () => {
     expect(unifiedMock.options).toHaveBeenCalledTimes(1)
   })
 })
+
+it('统一列表显示 59.99 原分，保留两位的 AI 参考分和既有整数格式', async () => {
+  unifiedMock.unified.mockResolvedValue({
+    data: { ...response, total: 3, items: [
+      { ...response.items[0], score: 59.99, ai_score: 89, status: 'graded' },
+      { ...response.items[0], id: 12, ai_score: 59.99, score: null },
+      { ...response.items[0], id: 13, score: 60 },
+    ] },
+  })
+  const wrapper = mountView()
+  await flushPromises()
+  expect(wrapper.findAll('.score-cell').map(cell => cell.text())).toEqual(['59.99', 'AI 59.99', '60.0'])
+  wrapper.unmount()
+})
+
+it('有最终分时优先展示，未定分时标注 AI 参考分', async () => {
+  unifiedMock.unified.mockResolvedValue({
+    data: { ...response, total: 2, items: [
+      { ...response.items[0], ai_score: 80, score: 0, status: 'graded' },
+      { ...response.items[0], id: 12, ai_score: 71, score: null },
+    ] },
+  })
+  const wrapper = mountView()
+  await flushPromises()
+  expect(wrapper.findAll('.score-cell').map(cell => cell.text())).toEqual(['0.0', 'AI 71.0'])
+})
