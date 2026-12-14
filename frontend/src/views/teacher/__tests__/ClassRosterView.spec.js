@@ -1,6 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 
+const nav = vi.hoisted(() => ({ route: null, replace: vi.fn() }))
+vi.mock('vue-router', async original => ({ ...await original(), useRoute: () => nav.route, useRouter: () => nav }))
 const toast = vi.hoisted(() => vi.fn())
 const api = vi.hoisted(() => ({ list: vi.fn(), students: vi.fn() }))
 const users = vi.hoisted(() => ({ create: vi.fn(), resetPassword: vi.fn() }))
@@ -35,6 +38,7 @@ function labelWith(wrapper, text) {
 describe('教师课程教学班名单', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    nav.route = reactive({ query: {} })
     api.list.mockResolvedValue({ data: { items: offerings } })
     api.students.mockImplementation(id => Promise.resolve({ data: { items: Number(id) === 11 ? students : [students[0]] } }))
     users.create.mockResolvedValue({ data: { id: 99, real_name: '丙同学', student_no: '20240003' } })
@@ -42,6 +46,72 @@ describe('教师课程教学班名单', () => {
     admin.listClasses.mockResolvedValue({ data: { items: [{ id: 5, code: 'CS-01', name: '计科1班', entry_year: 2026, major: { name: '计算机科学' }, status: 'active' }] } })
     admin.listMajors.mockResolvedValue({ data: { items: [{ id: 1, code: 'CS', name: '计算机科学', status: 'active' }] } })
     admin.createClass.mockResolvedValue({ data: { id: 9, code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1, major: { id: 1, name: '计算机科学' }, status: 'active', student_count: 0 } })
+  })
+
+  it('全局检索打开教师名下后续页的班级，按同名学生的精确 ID 定位', async () => {
+    const rows = Array.from({ length: 101 }, (_, i) => ({ ...offerings[0], id: 100 + i, code: 'PY-' + i }))
+    const names = Array.from({ length: 23 }, (_, i) => ({ ...students[0], id: i + 1, student_no: 'NO-' + i }))
+    api.list.mockResolvedValueOnce({ data: { items: rows.slice(0, 100), total: 101 } })
+      .mockResolvedValueOnce({ data: { items: rows.slice(100), total: 101 } })
+    api.students.mockResolvedValueOnce({ data: { items: names } })
+    nav.route.query = { offering_id: '200', student_id: '22', tab: 'search' }
+    const wrapper = mountPage(); await flushPromises()
+    expect(api.students.mock.calls).toEqual([[200]])
+    expect(wrapper.get('.class-row.active').text()).toContain('PY-100')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('tbody').text()).toContain('NO-21')
+    expect(wrapper.get('a[href="/teacher/offerings/200"]').exists()).toBe(true)
+    await buttonByText(wrapper, '显示全班').trigger('click')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(20)
+    expect(nav.replace).toHaveBeenCalledWith({ query: { tab: 'search' } })
+    expect(users.create).not.toHaveBeenCalled()
+    expect(users.resetPassword).not.toHaveBeenCalled()
+  })
+
+  it('同页再搜索时以新命中为准，迟到的上次名单不能替换当前学生', async () => {
+    let resolveFirst
+    api.students.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    nav.route.query = { offering_id: '12', student_id: '1' }
+    const wrapper = mountPage(); await flushPromises()
+    nav.route.query = { offering_id: '11', student_id: '2' }
+    await flushPromises()
+    expect(api.students.mock.calls).toEqual([[12], [11]])
+    resolveFirst({ data: { items: [students[0]] } })
+    await flushPromises()
+    expect(wrapper.get('tbody').text()).toContain('乙同学')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    await wrapper.get('input[type=search]').setValue('甲同学')
+    expect(wrapper.get('tbody').text()).toContain('甲同学')
+    expect(nav.replace).toHaveBeenCalledWith({ query: {} })
+  })
+
+  it('从普通名单页进入搜索时，即使默认班还在加载也能及时切换', async () => {
+    let resolveFirst
+    api.students.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    const wrapper = mountPage(); await flushPromises()
+    nav.route.query = { offering_id: '12', student_id: '1' }
+    await flushPromises()
+    expect(api.students.mock.calls).toEqual([[11], [12]])
+    resolveFirst({ data: { items: students } })
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('.class-row.active').text()).toContain('DB-B')
+  })
+
+  it('过期链接不自动展示第一个班级或错误的学生；手动切班可以恢复', async () => {
+    nav.route.query = { offering_id: '77', student_id: '1' }
+    const wrapper = mountPage(); await flushPromises()
+    expect(api.students).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('未找到对应的教学班')
+    expect(wrapper.find('.roster-head-actions').exists()).toBe(false)
+    nav.route.query = { offering_id: '11', student_id: '201' }
+    await flushPromises()
+    expect(wrapper.text()).toContain('在本班未找到该学员')
+    expect(wrapper.find('tbody').exists()).toBe(false)
+    await wrapper.findAll('.class-row')[1].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('tbody').text()).toContain('甲同学')
+    expect(nav.replace).toHaveBeenCalledWith({ query: {} })
   })
 
   it('只读取教师自己的课程教学班与独立授课名单', async () => {

@@ -1,5 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
@@ -11,6 +12,10 @@ import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useAppStore } from '../../stores/app.js'
 
 const app = useAppStore()
+const route = useRoute()
+const router = useRouter()
+const targetStudentId = ref(null)
+const targetUnavailable = ref(false)
 const classes = ref([])
 const selectedClassId = ref(null)
 const roster = ref([])
@@ -44,6 +49,7 @@ const selectedClass = computed(() => classes.value.find(item => String(item.id) 
 const classPageCount = computed(() => Math.max(1, Math.ceil(classes.value.length / pageSize)))
 const visibleClasses = computed(() => classes.value.slice((classPage.value - 1) * pageSize, classPage.value * pageSize))
 const filteredStudents = computed(() => {
+  if (targetStudentId.value) return roster.value.filter(student => String(student.id) === targetStudentId.value)
   const text = query.value.trim().toLocaleLowerCase()
   return roster.value.filter(student => !text || [student.real_name, student.student_no, student.username]
     .some(value => String(value || '').toLocaleLowerCase().includes(text)))
@@ -84,14 +90,43 @@ async function loadRoster(id) {
     if (rosterRequest.isLatest(request)) rosterLoading.value = false
   }
 }
-async function selectClass(item) {
-  selectedClassId.value = String(item.id)
+function clearTarget() {
+  targetStudentId.value = null
+  targetUnavailable.value = false
+  if (route.query.offering_id === undefined && route.query.student_id === undefined) return
+  const next = { ...route.query }
+  delete next.offering_id
+  delete next.student_id
+  router.replace({ query: next })
+}
+async function selectClass(item, studentId = null) {
+  if (item && !studentId) clearTarget()
+  targetStudentId.value = studentId
+  targetUnavailable.value = !item
+  selectedClassId.value = item ? String(item.id) : null
   query.value = ''
   createOpen.value = false
   classDialogOpen.value = false
   resetTarget.value = null
   credentialStudent.value = null
-  await loadRoster(item.id)
+  if (item) return loadRoster(item.id)
+  rosterRequest.invalidate()
+  roster.value = []
+  rosterLoading.value = false
+}
+function openSearchTarget() {
+  const { offering_id: offeringId, student_id: studentId } = route.query
+  if (offeringId === undefined && studentId === undefined) return false
+  // Resolve only against the teacher's loaded offerings. Never fall back to the
+  // first roster for a stale link, or fetch a class directly by the URL ID.
+  const index = classes.value.findIndex(item => String(item.id) === offeringId)
+  if (index < 0 || typeof studentId !== 'string' || !/^[1-9]\d*$/.test(studentId)) {
+    selectClass(null)
+    return true
+  }
+  classPage.value = Math.floor(index / pageSize) + 1
+  selectClass(classes.value[index], studentId)
+  return true
 }
 async function load() {
   classesFailed.value = false
@@ -107,8 +142,9 @@ async function load() {
       items.push(...batch)
     }
     classes.value = items
+    if (openSearchTarget()) return
     if (!selectedClassId.value && visibleClasses.value.length) selectedClassId.value = String(visibleClasses.value[0].id)
-    if (selectedClassId.value) await loadRoster(selectedClassId.value)
+    if (selectedClassId.value) loadRoster(selectedClassId.value)
   } catch {
     classes.value = []
     roster.value = []
@@ -121,7 +157,7 @@ async function changeClassPage(nextPage) {
   classPage.value = nextPage
   if (visibleClasses.value.length) await selectClass(visibleClasses.value[0])
 }
-function searchStudents() { studentPage.value = 1 }
+function searchStudents() { clearTarget(); studentPage.value = 1 }
 function clearSearch() { query.value = ''; studentPage.value = 1 }
 
 async function loadAdministrativeClasses() {
@@ -227,7 +263,13 @@ function openCredentials(student) {
   credentialStudent.value = student
 }
 
-watch(query, searchStudents)
+watch(() => [route.query.offering_id, route.query.student_id], () => {
+  if (loading.value || classesFailed.value) return
+  if (!openSearchTarget()) {
+    targetStudentId.value = null
+    targetUnavailable.value = false
+  }
+})
 onMounted(load)
 onBeforeUnmount(() => rosterRequest.invalidate())
 </script>
@@ -293,20 +335,26 @@ onBeforeUnmount(() => rosterRequest.invalidate())
               <AppIcon name="lock" :size="14" />
               当前教学班只读或未处于教学中，不能新建学生或重置密码；既有名单与凭据仍可查看。
             </p>
+            <p v-if="targetStudentId" class="roster-readonly" role="status">
+              当前只显示全局搜索命中的学员。
+              <button type="button" class="button button-ghost" @click="clearTarget">显示全班</button>
+            </p>
             <label class="searchbox" style="width: 100%; margin-bottom: 12px;">
               <AppIcon name="search" :size="15" />
-              <input v-model="query" type="search" class="input" placeholder="搜索姓名、学号或账号" @keyup.enter="searchStudents" />
+              <input v-model="query" type="search" class="input" placeholder="搜索姓名、学号或账号" @input="searchStudents" @keyup.enter="searchStudents" />
               <button v-if="query" type="button" class="clear" aria-label="清空搜索" @click="clearSearch">
                 <AppIcon name="close" :size="13" />
               </button>
             </label>
             <button type="button" class="button button-secondary roster-search-button" @click="searchStudents">搜索</button>
             <div v-if="loading || rosterLoading" class="loading-text">正在加载授课名单…</div>
+            <div v-else-if="targetUnavailable" role="alert" class="empty">未找到对应的教学班，请重新搜索或手动选班。</div>
             <div v-else-if="!selectedClass" class="empty">请先选择课程教学班。</div>
             <div v-else-if="rosterFailed" role="alert" class="empty">
               <p>授课名单加载失败。</p>
               <button type="button" class="button button-secondary" @click="loadRoster(selectedClass.id)">重新加载名单</button>
             </div>
+            <div v-else-if="targetStudentId && !filteredStudents.length" role="alert" class="empty">在本班未找到该学员，请重新搜索或显示全班。</div>
             <div v-else-if="filteredStudents.length === 0" class="empty">
               <div class="empty-mark"><AppIcon name="user" :size="20" /></div>
               <h3>{{ roster.length ? '没有匹配学员' : '暂无学员' }}</h3>
