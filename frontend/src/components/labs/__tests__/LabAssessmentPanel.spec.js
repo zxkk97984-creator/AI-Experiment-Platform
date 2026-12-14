@@ -143,11 +143,11 @@ describe('实验备课发布门禁', () => {
     config: { ...defaultConfig(), requirements: '解释归一化', confirmed: true },
   }
 
-  async function openClass(binding) {
+  async function openClass(binding, stubs = {}) {
     labsAPI.getAssessment.mockResolvedValue({ data: { draft: null, published: classVersion, ...binding } })
     wrapper = mount(LabAssessmentPanel, {
       props: { kind: 'module', entryId: 3, offeringId: 11, saveTemplate: vi.fn().mockResolvedValue(true) },
-      global: { stubs: { EnvironmentProfilePicker: true } },
+      global: { stubs: { EnvironmentProfilePicker: true, ...stubs } },
     })
     await flushPromises()
   }
@@ -177,10 +177,27 @@ describe('实验备课发布门禁', () => {
     await regrade.get('textarea').setValue('更正测试标签')
     await regrade.findAll('button').find(b => b.text().startsWith('重评已选')).trigger('click')
     await flushPromises()
-    expect(labsAPI.regradeBatch).toHaveBeenCalledWith('module', 3, { submission_ids: [13], reason: '更正测试标签' }, 11)
+    expect(labsAPI.regradeBatch).toHaveBeenCalledOnce()
+    expect(labsAPI.regradeBatch.mock.calls[0].slice(0, 4)).toEqual(['module', 3, { submission_ids: [13], reason: '更正测试标签' }, 11])
     expect(wrapper.text()).toContain('本班已生效')
     expect(wrapper.text()).not.toContain('标准重评历史提交')
     expect(wrapper.get('textarea').element.value).toBe('保留这次备课草稿')
+  })
+
+  it('将本班已核对的目标评测 ID 交给重评组件，刷新后不自动切换到他人刚发布的版本', async () => {
+    await openClass({ assessment_id: 5, pending_assessment_id: 7 }, { LabRegradeBatch: {
+      props: ['expectedAssessmentId', 'refreshBinding'],
+      template: '<button class="refresh-target" @click="refreshBinding">核对目标 {{ expectedAssessmentId }}</button>',
+    } })
+    expect(wrapper.get('.refresh-target').text()).toBe('核对目标 7')
+    await wrapper.get('textarea').setValue('不能丢失的备课修改')
+    labsAPI.getAssessment.mockResolvedValueOnce({ data: { published: { ...classVersion, id: 8, version: 3 }, assessment_id: 5, pending_assessment_id: 8 } })
+    await wrapper.get('.refresh-target').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('版本不一致')
+    expect(wrapper.find('.refresh-target').exists()).toBe(false)
+    expect(wrapper.get('textarea').element.value).toBe('不能丢失的备课修改')
+    expect(labsAPI.regradeBatch).not.toHaveBeenCalled()
   })
 
   it('旧接口未返回绑定字段时仍能重评，不把缺失字段误判为已生效', async () => {

@@ -464,7 +464,8 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
     <LabRegradeBatch
       v-if="!wizard && published && (!offeringId || ['legacy', 'pending'].includes(bindingState))"
       :key="published.id" :kind="kind" :entry-id="entryId" :version="published.version"
-      :offering-id="offeringId" @applied="refreshBinding"
+      :offering-id="offeringId" :expected-assessment-id="bindingState === 'pending' ? published.id : null"
+      :refresh-binding="refreshBinding" @applied="refreshBinding"
     />
     <ConfirmDialog v-if="showDiscard" title="仍有未保存的输入" message="关闭会丢失当前设备尚未保存的更改，服务器草稿保持不变。" confirm-text="放弃本页修改" cancel-text="继续编辑" danger @cancel="showDiscard=false" @confirm="discard(); emit('finished')" />
     <ConfirmDialog v-if="replaceRubric" title="替换评分标准" message="现有评分项和等级判据将被替换，是否继续？" confirm-text="替换" @cancel="replaceRubric=null" @confirm="applyRubric(replaceRubric)" />

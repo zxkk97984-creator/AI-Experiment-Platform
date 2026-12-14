@@ -5,10 +5,10 @@ import { experimentsAPI } from '../../api/experiments.js'
 import { useAppStore } from '../../stores/app.js'
 import { errorMessage } from './labHelpers.js'
 const props = defineProps({ kind: { type: String, required: true }, entryId: { type: [Number, String], required: true }, version: { type: Number, required: true }, offeringId: { type: [Number, String], default: null } })
-const emit = defineEmits(['applied'])
 const app = useAppStore()
 const rows = ref([])
 const selected = ref([])
+const emit = defineEmits(['applied'])
 const query = ref('')
 const reason = ref('')
 const busy = ref(false)
