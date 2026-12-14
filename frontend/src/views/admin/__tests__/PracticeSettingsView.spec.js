@@ -124,3 +124,87 @@ describe('PracticeSettingsView', () => {
     expect(wrapper.text()).toContain('练习判题队列积压 3 项')
   })
 })
+
+describe('练习额度修改安全性', () => {
+  const control = (wrapper, index) => wrapper.findAll('input[type="number"]')[index]
+  const button = (wrapper, text) => wrapper.findAll('button').find(b => b.text() === text)
+  const save = wrapper => button(wrapper, '保存配置')
+  beforeEach(() => {
+    vi.resetAllMocks()
+    api.getSettings.mockResolvedValue({ data: settings })
+    api.getAiPreflight.mockResolvedValue({ data: preflightReady })
+    api.updateSettings.mockImplementation(values => Promise.resolve({ data: { ...settings, ...values } }))
+  })
+
+  it('清空预算不能被静默转换为不限制，明确输入 0 可以保存', async () => {
+    const wrapper = await mountView(); await flushPromises()
+    const token = control(wrapper, 1)
+    await token.setValue('')
+    expect(save(wrapper).element.disabled).toBe(true)
+    await save(wrapper).trigger('click')
+    expect(api.updateSettings).not.toHaveBeenCalled()
+    await token.setValue('0')
+    expect(save(wrapper).element.disabled).toBe(false)
+    await save(wrapper).trigger('click')
+    expect(api.updateSettings).toHaveBeenCalledExactlyOnceWith({ daily_ai_budget_tokens: 0 })
+  })
+
+  it('只修改并发量时不回写旧预算，以服务端回执更新其他字段', async () => {
+    api.updateSettings.mockResolvedValueOnce({ data: { ...settings, daily_ai_budget_tokens: 72000, max_concurrent_practice_jobs: 8 } })
+    const wrapper = await mountView(); await flushPromises()
+    await control(wrapper, 3).setValue('8')
+    await save(wrapper).trigger('click')
+    await flushPromises()
+    expect(api.updateSettings).toHaveBeenCalledExactlyOnceWith({ max_concurrent_practice_jobs: 8 })
+    expect(control(wrapper, 1).element.value).toBe('72000')
+    expect(save(wrapper).element.disabled).toBe(true)
+  })
+
+  it('表单遵守接口上下限、整数与金额类型', async () => {
+    const wrapper = await mountView(); await flushPromises()
+    const invalid = [[0, '10001'], [0, '0.5'], [1, '-1'], [1, '100000001'], [2, '1000001'], [3, '0'], [3, '17'], [3, '2.1']]
+    for (const [index, value] of invalid) {
+      const input = control(wrapper, index)
+      const original = input.element.value
+      await input.setValue(value)
+      expect(save(wrapper).element.disabled, String(value)).toBe(true)
+      await input.setValue(original)
+    }
+    await control(wrapper, 2).setValue('0.25')
+    await control(wrapper, 3).setValue('16')
+    await save(wrapper).trigger('click')
+    expect(api.updateSettings).toHaveBeenCalledWith({ daily_ai_budget_amount: 0.25, max_concurrent_practice_jobs: 16 })
+  })
+
+  it('重新预检和切换判题模式都保留尚未保存的额度，不把新接口值当成本地修改', async () => {
+    const wrapper = await mountView(); await flushPromises()
+    await control(wrapper, 1).setValue('65000')
+    api.getSettings.mockResolvedValue({ data: { ...settings, daily_submission_cap_per_student: 40 } })
+    await button(wrapper, '重新预检').trigger('click')
+    await flushPromises()
+    expect(control(wrapper, 1).element.value).toBe('65000')
+    expect(control(wrapper, 0).element.value).toBe('40')
+    api.getSettings.mockResolvedValue({ data: { ...settings, grading_mode: 'ai', daily_submission_cap_per_student: 40 } })
+    await button(wrapper, 'AI 综合判题').trigger('click')
+    await flushPromises()
+    expect(control(wrapper, 1).element.value).toBe('65000')
+    await save(wrapper).trigger('click')
+    expect(api.updateSettings.mock.calls.map(([values]) => values)).toEqual([{ grading_mode: 'ai' }, { daily_ai_budget_tokens: 65000 }])
+  })
+
+  it('保存期间不能重复提交或切换模式，失败后保留输入以便重试', async () => {
+    let reject
+    api.updateSettings.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
+    const wrapper = await mountView(); await flushPromises()
+    await control(wrapper, 2).setValue('25')
+    const submit = save(wrapper)
+    await Promise.all([submit.trigger('click'), submit.trigger('click')])
+    expect(api.updateSettings).toHaveBeenCalledTimes(1)
+    expect(button(wrapper, 'AI 综合判题').element.disabled).toBe(true)
+    expect(button(wrapper, '重新预检').element.disabled).toBe(true)
+    reject(new Error('offline'))
+    await flushPromises()
+    expect(control(wrapper, 2).element.value).toBe('25')
+    expect(save(wrapper).element.disabled).toBe(false)
+  })
+})

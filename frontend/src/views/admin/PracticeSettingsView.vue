@@ -23,12 +23,35 @@ const quotaExhausted = ref(false)
 const settings = ref(null)
 const preflight = ref(null)
 const blocked = ref([])
-const form = ref({
-  daily_submission_cap_per_student: 0,
-  daily_ai_budget_tokens: 0,
-  daily_ai_budget_amount: 0,
-  max_concurrent_practice_jobs: 1,
+const quotaFields = [
+  { key: 'daily_submission_cap_per_student', label: '每生每日提交上限', min: 0, max: 10000 },
+  { key: 'daily_ai_budget_tokens', label: '每日 AI 预算（tokens）', min: 0, max: 100000000 },
+  { key: 'daily_ai_budget_amount', label: '每日 AI 预算（金额）', min: 0, max: 1000000, decimal: true },
+  { key: 'max_concurrent_practice_jobs', label: '练习队列并发上限', min: 1, max: 16 },
+]
+const form = ref({})
+const busy = computed(() => switching.value || saving.value)
+const quotaChanges = computed(() => {
+  if (!settings.value) return {}
+  return Object.fromEntries(quotaFields
+    .filter(({ key }) => form.value[key] !== settings.value[key])
+    .map(({ key }) => [key, form.value[key]]))
 })
+const quotaError = computed(() => {
+  for (const { key, label, min, max, decimal } of quotaFields) {
+    const value = form.value[key]
+    if (!Number.isFinite(value) || value < min || value > max || (!decimal && !Number.isInteger(value))) {
+      return label + '须填写 ' + min + ' 至 ' + max + (decimal ? ' 的数值' : ' 的整数')
+    }
+  }
+  return ''
+})
+const canSave = computed(() => !busy.value && !quotaError.value && Object.keys(quotaChanges.value).length > 0)
+
+function applySettings(data, edits = {}) {
+  settings.value = data
+  form.value = { ...Object.fromEntries(quotaFields.map(({ key }) => [key, data[key]])), ...edits }
+}
 
 const currentMode = computed(() => settings.value?.grading_mode || 'deterministic')
 const modeMeta = computed(() => gradingModeMeta(currentMode.value))
@@ -38,6 +61,7 @@ const queue = computed(() => preflight.value?.queue || {})
 const aiBudget = computed(() => preflight.value?.ai_budget || {})
 
 async function load() {
+  const edits = quotaChanges.value
   loading.value = true
   error.value = ''
   forbidden.value = false
@@ -46,13 +70,8 @@ async function load() {
       adminPracticeAPI.getSettings(),
       adminPracticeAPI.getAiPreflight(),
     ])
-    settings.value = settingsRes.data
-    form.value = {
-      daily_submission_cap_per_student: settingsRes.data?.daily_submission_cap_per_student ?? 0,
-      daily_ai_budget_tokens: settingsRes.data?.daily_ai_budget_tokens ?? 0,
-      daily_ai_budget_amount: settingsRes.data?.daily_ai_budget_amount ?? 0,
-      max_concurrent_practice_jobs: settingsRes.data?.max_concurrent_practice_jobs ?? 1,
-    }
+    applySettings(settingsRes.data, edits)
+    blocked.value = []
     preflight.value = preflightRes.data
     quotaExhausted.value = preflightRes.data?.ai_budget?.exhausted === true
   } catch (e) {
@@ -65,12 +84,11 @@ async function load() {
 }
 
 async function switchMode(mode) {
-  if (mode === currentMode.value || switching.value) return
+  if (mode === currentMode.value || busy.value) return
   switching.value = true
   blocked.value = []
   try {
-    const res = await adminPracticeAPI.updateSettings({ grading_mode: mode })
-    settings.value = res.data
+    await adminPracticeAPI.updateSettings({ grading_mode: mode })
     app.showToast(mode === 'ai' ? '已切换为 AI 综合判题，仅影响新提交' : '已切换为普通判题，仅影响新提交', 'success')
     await load()
   } catch (e) {
@@ -88,15 +106,12 @@ async function switchMode(mode) {
 }
 
 async function saveQuota() {
+  if (!canSave.value) return
   saving.value = true
   try {
-    const res = await adminPracticeAPI.updateSettings({
-      daily_submission_cap_per_student: Number(form.value.daily_submission_cap_per_student) || 0,
-      daily_ai_budget_tokens: Number(form.value.daily_ai_budget_tokens) || 0,
-      daily_ai_budget_amount: Number(form.value.daily_ai_budget_amount) || 0,
-      max_concurrent_practice_jobs: Number(form.value.max_concurrent_practice_jobs) || 1,
-    })
-    settings.value = res.data
+    // 0 明确表示不限额，不能把空白转成 0，也不能用本页旧值覆盖其他窗口的预算。
+    const res = await adminPracticeAPI.updateSettings(quotaChanges.value)
+    applySettings(res.data)
     app.showToast('额度与并发配置已保存', 'success')
   } catch (e) {
     if (e.response?.status === 429) quotaExhausted.value = true
@@ -149,14 +164,14 @@ onMounted(load)
                 type="button"
                 :class="{ active: currentMode === 'deterministic' }"
                 :aria-pressed="currentMode === 'deterministic'"
-                :disabled="switching"
+                :disabled="busy"
                 @click="switchMode('deterministic')"
               >普通判题</button>
               <button
                 type="button"
                 :class="{ active: currentMode === 'ai' }"
                 :aria-pressed="currentMode === 'ai'"
-                :disabled="switching"
+                :disabled="busy"
                 @click="switchMode('ai')"
               >AI 综合判题</button>
             </div>
@@ -169,7 +184,7 @@ onMounted(load)
                 :tone="preflightReady ? 'success' : 'warning'"
                 :label="preflightReady ? 'AI 预检通过' : `AI 预检有 ${notReady.length} 道题未就绪`"
               />
-              <button type="button" class="btn btn-ghost btn-sm" @click="load">
+              <button type="button" class="btn btn-ghost btn-sm" :disabled="busy" @click="load">
                 <AppIcon name="refresh" :size="14" />重新预检
               </button>
             </div>
@@ -187,27 +202,25 @@ onMounted(load)
 
           <section class="settings-card">
             <h2 class="card-title">额度与并发</h2>
-            <p class="card-sub">0 表示不限制；额度按日重置，用 Redis 计数并以数据库为准。</p>
+            <p class="card-sub">前三项填 0 表示不限制，留空不能保存。并发上限为 1–16。</p>
             <div class="field-grid">
-              <label class="field">
-                <span class="field-label">每生每日提交上限</span>
-                <input v-model.number="form.daily_submission_cap_per_student" class="input" type="number" min="0" />
-              </label>
-              <label class="field">
-                <span class="field-label">每日 AI 预算（tokens）</span>
-                <input v-model.number="form.daily_ai_budget_tokens" class="input" type="number" min="0" />
-              </label>
-              <label class="field">
-                <span class="field-label">每日 AI 预算（金额）</span>
-                <input v-model.number="form.daily_ai_budget_amount" class="input" type="number" min="0" step="0.01" />
-              </label>
-              <label class="field">
-                <span class="field-label">练习队列并发上限</span>
-                <input v-model.number="form.max_concurrent_practice_jobs" class="input" type="number" min="1" max="64" />
+              <label v-for="field in quotaFields" :key="field.key" class="field">
+                <span class="field-label">{{ field.label }}</span>
+                <input
+                  v-model.number="form[field.key]"
+                  class="input"
+                  type="number"
+                  required
+                  :disabled="busy"
+                  :min="field.min"
+                  :max="field.max"
+                  :step="field.decimal ? 'any' : 1"
+                />
               </label>
             </div>
+            <p v-if="quotaError" class="card-hint" role="alert">{{ quotaError }}</p>
             <div class="card-actions">
-              <button type="button" class="btn btn-primary" :disabled="saving" @click="saveQuota">
+              <button type="button" class="btn btn-primary" :disabled="!canSave" @click="saveQuota">
                 {{ saving ? '保存中…' : '保存配置' }}
               </button>
             </div>
