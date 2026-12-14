@@ -270,7 +270,7 @@ const handleBusy = ref(false)
 const handleError = ref('')
 
 const targetKindMap = { submission: '作业提交', exam_answer: '考试编程题', lab_submission: '实验提交', practice_submission: '自主练习' }
-const appealStatusMap = { pending: '待处理', regrading: '重评中', adjusted: '已改分', upheld: '维持原分', rejected: '未受理', withdrawn: '已撤回' }
+const appealStatusMap = { pending: '待处理', regrading: '重评中', adjusted: '已改分', upheld: '维持当前成绩', rejected: '未受理', withdrawn: '已撤回' }
 const handleActionMap = { uphold: '维持', adjust: '改分', regrade: '重评' }
 
 const statusMap = {

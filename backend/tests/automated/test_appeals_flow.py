@@ -430,6 +430,94 @@ def test_adjust_reuses_override_path_and_fences_stale_ai_write(
             "旧 worker 不得覆盖人工改分"
 
 
+@pytest.mark.parametrize("action", ["adjust", "regrade", "uphold", "reject"])
+def test_pending_appeal_sees_new_score_revision(client, db_session_factory, student_headers, action):
+    grade_id, submission_id = _versioned_grade(db_session_factory)
+    created = client.post(API, headers=student_headers,
+                          json={"target_kind": "submission", "target_id": submission_id, "reason": REASON})
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    teacher = _headers(client, "teacher")
+
+    # 同一教师在另一个窗口先更正了成绩；旧异议页面仍显示申请时的 55 分。
+    changed = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override", headers=teacher,
+                          json={"final_score_100": 81.0, "reason": "已从评分页复核并修正漏计的用例"})
+    assert changed.status_code == 200, changed.text
+    payload = {"action": action, "comment": "处理先前打开的成绩异议"}
+    if action == "adjust":
+        payload["score"] = 63
+    handled = client.post(f"{API}/{appeal_id}/handle", headers=teacher, json=payload)
+    if action in ("adjust", "regrade"):
+        assert handled.status_code == 409, handled.text
+        assert handled.json()["detail"]["code"] == "APPEAL_RESULT_CHANGED"
+        # 教师仍可明确保留最新成绩并结束旧异议。
+        handled = client.post(f"{API}/{appeal_id}/handle", headers=teacher,
+                              json={"action": "uphold", "comment": "已在评分页更正，保留最新成绩"})
+    assert handled.status_code == 200, handled.text
+    assert handled.json()["score_before"] == 55.0
+    assert handled.json()["score_after"] == 81.0
+    if action != "reject":
+        items = client.get("/api/v1/notifications", headers=student_headers).json()["items"]
+        notice = next(item for item in items if item["entity_kind"] == "grade_appeal")
+        assert notice["title"] == "成绩异议维持最新成绩"
+        assert "55 → 81" in notice["content"]
+    with db_session_factory() as db:
+        assert db.get(Submission, submission_id).score == 81.0
+        assert db.get(CodeGrade, grade_id).status == "completed"
+        assert db.scalar(select(func.count()).select_from(GradeOverride).where(
+            GradeOverride.code_grade_id == grade_id)) == 1
+
+
+@pytest.mark.parametrize(("action", "length"), [
+    ("adjust", 2), ("adjust", 501), ("adjust", 2000), ("regrade", 2000),
+])
+def test_appeal_comment_contract(client, db_session_factory, student_headers, action, length):
+    grade_id, submission_id = _versioned_grade(db_session_factory)
+    created = client.post(API, headers=student_headers,
+                          json={"target_kind": "submission", "target_id": submission_id, "reason": REASON})
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    comment = ("复核已完成，参考每个测试用例的判题结果。" * 1000)[:length]
+    payload = {"action": action, "comment": comment}
+    if action == "adjust":
+        payload["score"] = 74.0
+    result = client.post(f"{API}/{appeal_id}/handle", headers=_headers(client, "teacher"), json=payload)
+    assert result.status_code == 200, result.text
+    event = "appeal.adjusted" if action == "adjust" else "appeal.regrade_requested"
+    with db_session_factory() as db:
+        assert db.get(GradeAppeal, appeal_id).handler_comment == comment
+        audit = db.scalar(select(AuditEvent).where(
+            AuditEvent.action == event, AuditEvent.target_type == "grade_appeal",
+            AuditEvent.target_id == str(appeal_id)))
+        assert audit.reason == comment[:500]
+        assert audit.changes["handler_comment"] == comment
+        if action == "adjust":
+            assert db.get(Submission, submission_id).score == 74.0
+            assert db.scalar(select(GradeOverride).where(GradeOverride.code_grade_id == grade_id)).reason == comment
+
+
+def test_pending_appeal_keeps_later_manual_zero(client, db_session_factory, student_headers):
+    grade_id, submission_id = _simple_grade(db_session_factory)
+    created = client.post(API, headers=student_headers,
+                          json={"target_kind": "submission", "target_id": submission_id, "reason": REASON})
+    assert created.status_code == 201, created.text
+    teacher = _headers(client, "teacher")
+    with db_session_factory() as db:
+        revision = db.get(Submission, submission_id).result_revision
+    manual = client.patch(f"/api/v1/judge/submissions/{submission_id}/manual-score", headers=teacher,
+                          json={"score": 0, "reason": "人工复核后定分", "expected_result_revision": revision})
+    assert manual.status_code == 200, manual.text
+
+    handled = client.post(f"{API}/{created.json()['id']}/handle", headers=teacher,
+                          json={"action": "uphold", "comment": "维持人工复核结果"})
+    assert handled.status_code == 200, handled.text
+    assert handled.json()["score_before"] == 55
+    assert handled.json()["score_after"] == 0
+    with db_session_factory() as db:
+        assert db.get(CodeGrade, grade_id).final_score_100 == 55
+        assert db.get(Submission, submission_id).score == 0
+
+
 def test_adjust_requires_score_and_comment(client, db_session_factory, student_headers):
     _, submission_id = _simple_grade(db_session_factory)
     appeal_id = client.post(API, headers=student_headers,
@@ -565,7 +653,7 @@ def _visible_exam_chain(db_session_factory):
     return chain
 
 
-def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory, student_headers):
+def _active_exam_grade(db_session_factory):
     make_teacher(db_session_factory)
     chain = _visible_exam_chain(db_session_factory)
     with db_session_factory() as db:
@@ -587,6 +675,66 @@ def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory
         db.commit()
         grade_id = grade.id
 
+    return chain, grade_id
+
+
+@pytest.mark.parametrize("source", ["submission", "exam_timestamp", "exam_reason"])
+def test_manual_final_excludes_stale_active_ai_grade(client, db_session_factory, student_headers, source):
+    if source == "submission":
+        kind = "submission"
+        _, target_id = _simple_grade(db_session_factory, extra_result_details={"manual_review": {"score": 0}})
+        with db_session_factory() as db:
+            db.get(Submission, target_id).score = 0
+            db.commit()
+    else:
+        kind = "exam_answer"
+        chain, _ = _active_exam_grade(db_session_factory)
+        target_id = chain["answer_id"]
+        with db_session_factory() as db:
+            answer = db.get(ExamAnswer, target_id)
+            answer.score = 0
+            if source == "exam_timestamp":
+                answer.manual_score_at = datetime.now(timezone.utc)
+            else:
+                answer.manual_score_reason = "复核后人工定分"
+            db.commit()
+    response = client.post(API, headers=student_headers,
+                           json={"target_kind": kind, "target_id": target_id, "reason": REASON})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "MANUAL_SCORE_FINAL"
+    with db_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(GradeAppeal)) == 0
+
+
+def test_active_ai_without_manual_score_remains_appealable(client, db_session_factory, student_headers):
+    _, target_id = _simple_grade(db_session_factory, extra_result_details={"manual_review": {"score": None}})
+    response = client.post(API, headers=student_headers,
+                           json={"target_kind": "submission", "target_id": target_id, "reason": REASON})
+    assert response.status_code == 201, response.text
+    assert response.json()["score_before"] == 55
+
+
+def test_changed_exam_appeal_records_current_rounded_points(client, db_session_factory, student_headers):
+    chain, grade_id = _active_exam_grade(db_session_factory)
+    created = client.post(API, headers=student_headers,
+                          json={"target_kind": "exam_answer", "target_id": chain["answer_id"], "reason": REASON})
+    assert created.status_code == 201, created.text
+    teacher = _headers(client, "teacher")
+    changed = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override", headers=teacher,
+                          json={"final_score_100": 82.5, "reason": "按冻结满分复核本题"})
+    assert changed.status_code == 200, changed.text
+
+    handled = client.post(f"{API}/{created.json()['id']}/handle", headers=teacher,
+                          json={"action": "uphold", "comment": "维持最新折算分数"})
+    assert handled.status_code == 200, handled.text
+    assert handled.json()["score_before"] == 6.0
+    assert handled.json()["score_after"] == 8.3
+    with db_session_factory() as db:
+        assert db.get(ExamAnswer, chain["answer_id"]).score == 8.3
+
+
+def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory, student_headers):
+    chain, grade_id = _active_exam_grade(db_session_factory)
     created = client.post(API, headers=student_headers,
                           json={"target_kind": "exam_answer", "target_id": chain["answer_id"],
                                 "reason": REASON})
