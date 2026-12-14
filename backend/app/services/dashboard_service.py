@@ -17,7 +17,7 @@ from app.models import (
 from app.services.announcement_service import (
     list_visible_announcements, unread_announcement_count,
 )
-from app.services.course_access_service import student_visible_course_predicate
+from app.services.course_access_service import active_course_roster_predicate, student_visible_course_predicate
 from app.schemas.dashboard import (
     ContinueLearning, CourseHealth, CourseSnapshot, ManagedCourse,
     PriorityItem, RecentFeedback, RecentSubmission, StudentDashboardRead,
@@ -764,8 +764,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
             db.scalar(
                 select(func.count(distinct(OfferingEnrollment.student_id)))
                 .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
-                .where(CourseOffering.course_id.in_(owned_ids), CourseOffering.status == "active",
-                       OfferingEnrollment.status == "active")
+                .where(CourseOffering.course_id.in_(owned_ids), active_course_roster_predicate(user))
             )
             or 0
         )
@@ -955,8 +954,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                 .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
                 .where(
                     CourseOffering.course_id.in_(owned_ids),
-                    CourseOffering.status == "active",
-                    OfferingEnrollment.status == "active",
+                    active_course_roster_predicate(user),
                 )
                 .group_by(CourseOffering.course_id)
             ).all()

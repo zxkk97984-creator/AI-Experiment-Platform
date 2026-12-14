@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Course, Exam, ExamSubmission, User
 from app.models.teaching import CourseOffering, OfferingEnrollment
+from app.services.course_access_service import active_course_roster_predicate
 from app.services.offering_service import teacher_course_condition
 from app.schemas.statistics import ExamStatisticsRead, TeacherGradeStatisticsRead
 from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, frozen_exam_totals
@@ -28,8 +29,7 @@ def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStati
         db.scalar(
             select(func.count(func.distinct(OfferingEnrollment.student_id)))
             .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
-            .where(CourseOffering.course_id.in_(course_ids), CourseOffering.status == "active",
-                   OfferingEnrollment.status == "active")
+            .where(CourseOffering.course_id.in_(course_ids), active_course_roster_predicate(user))
         )
         or 0
     )
