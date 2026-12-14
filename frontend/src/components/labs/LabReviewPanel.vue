@@ -70,7 +70,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer) })
       <LabGradeResult v-if="data.grade" :grade="data.grade" />
       <LabLeaderboard v-if="data.record_id" :record-id="data.record_id" />
       <form @submit.prevent="review">
-        <label class="lab-field">最终成绩<input v-model="score" type="number" min="0" max="100" step="0.1" required /></label>
+        <label class="lab-field">最终成绩<input v-model="score" type="number" min="0" max="100" step="0.01" required /></label>
         <label class="lab-field">给学生的反馈<textarea v-model="feedback" rows="4" maxlength="20000" /></label>
         <label class="lab-field">复核或重评原因（必填）<textarea v-model="reason" rows="2" maxlength="2000" placeholder="说明纠正内容、依据或重新评测原因" required /></label>
         <div class="lab-actions"><button class="btn btn-primary" :disabled="busy || !reason.trim() || score === ''">发布复核成绩</button><button class="btn btn-secondary" type="button" :disabled="busy || !reason.trim() || isActive(data.run?.status)" @click="regrade">重新自动评测</button></div>
