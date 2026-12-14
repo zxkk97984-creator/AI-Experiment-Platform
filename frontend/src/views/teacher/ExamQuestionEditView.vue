@@ -22,6 +22,8 @@ const route = useRoute(); const router = useRouter(); const app = useAppStore()
 const examId = route.params.id; const exam = ref(null); const questions = ref([])
 const returnNavigation = computed(() => taskEditorReturn({ role: route.meta?.role, kind: 'exam', task: exam.value, query: route.query }))
 const loading = ref(true); const showForm = ref(false); const editingQ = ref(null)
+const questionSaving = ref(false)
+const creationCheck = ref(null)
 const aiConfigQid = ref(null)  // 当前展开 AI 配置的题目 ID
 const choiceEditor = ref(null)
 const testCasesKey = ref(0)
@@ -109,6 +111,8 @@ async function load() {
   } catch { app.showToast('加载失败', 'error') } finally { loading.value = false }
 }
 function openAdd() {
+  if (questionSaving.value) return
+  creationCheck.value = null
   editingQ.value = null
   form.value = blankForm()
   modalAiExpanded.value = true
@@ -116,6 +120,8 @@ function openAdd() {
   showForm.value = true
 }
 function openEdit(q) {
+  if (questionSaving.value) return
+  creationCheck.value = null
   editingQ.value = q.id
   const correct = new Set(q.correct_answer?.correct || [])
   form.value = {
@@ -163,7 +169,28 @@ function configStatus(q) {
   return { ok, text: q.grading_mode === 'active' ? 'AI 正式评分' : 'AI 影子评分' }
 }
 
+// A failed POST response does not tell us whether the server committed.
+// Matching text is a hint for the teacher, never an identifier for an update.
+async function reviewCreate() {
+  const check = creationCheck.value
+  if (!check || check.loading) return
+  check.loading = true
+  try {
+    const { data } = await examsAPI.getQuestions(examId)
+    if (creationCheck.value !== check || !Array.isArray(data?.items)) return
+    questions.value = data.items
+    check.count = data.items.filter(q => q.prompt?.trim() === check.prompt).length
+  } catch {
+    check.count = null
+  } finally {
+    check.loading = false
+  }
+}
+
 async function save() {
+  if (questionSaving.value || creationCheck.value || !showForm.value) return
+  questionSaving.value = true
+  let pendingCreate = null
   try {
     if (!form.value.prompt.trim()) throw new Error('请输入题目内容')
     if (!(Number(form.value.points) > 0)) throw new Error('分值必须大于 0')
@@ -204,13 +231,26 @@ async function save() {
     if (editingQ.value) {
       await examsAPI.updateQuestion(examId, editingQ.value, p)
     } else {
+      pendingCreate = p.prompt
       const response = await examsAPI.createQuestion(examId, p)
+      if (!response.data?.id) throw new Error('未收到题目编号')
       editingQ.value = response.data.id
+      pendingCreate = null
     }
     await load()
     app.showToast(form.value.question_type === 'code' ? '基础信息已保存，可继续配置测试与 AI 评分' : '保存成功', 'success')
     if (form.value.question_type !== 'code') showForm.value = false
-  } catch(e) { app.showToast(e.response?.data?.detail?.message || e.message || '保存失败', 'error') }
+  } catch (e) {
+    const status = e.response?.status
+    if (pendingCreate && (!status || status >= 500 || status === 408)) {
+      creationCheck.value = { prompt: pendingCreate, count: null, loading: false }
+      await reviewCreate()
+    } else {
+      app.showToast(e.response?.data?.detail?.message || e.message || '保存失败', 'error')
+    }
+  } finally {
+    questionSaving.value = false
+  }
 }
 function finishEditing() { showForm.value = false; load() }
 async function remove(qId) { if(confirm('确认删除此题？')) { try { await examsAPI.deleteQuestion(examId, qId); load() } catch { app.showToast('删除失败', 'error') } } }
@@ -559,17 +599,17 @@ onMounted(load)
       </div>
 
       <!-- ── Modal Form ─────────────────────────────────────────────────── -->
-      <div v-if="showForm" class="modal-overlay" @click.self="showForm = false">
-        <div class="modal-card" v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="exam-question-title">
+      <div v-if="showForm" class="modal-overlay" @click.self="!questionSaving && (showForm = false)">
+        <div class="modal-card" :aria-busy="questionSaving" v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="exam-question-title">
           <div class="modal-header">
             <div>
               <h3 id="exam-question-title" class="modal-title">{{ editingQ ? '编辑题目' : '新建题目' }}</h3>
               <p>按题型填写内容，所有高级配置都可在保存前检查。</p>
             </div>
-            <button class="modal-close" aria-label="关闭" @click="showForm = false">×</button>
+            <button class="modal-close" :disabled="questionSaving" aria-label="关闭" @click="showForm = false">×</button>
           </div>
 
-          <div class="modal-body">
+          <div class="modal-body" :inert="questionSaving || undefined">
           <section class="editor-section">
             <div class="section-heading"><span>1</span><div><h4>基础信息</h4><p>设置题型、题目内容和本题分值</p></div></div>
 
@@ -669,11 +709,23 @@ onMounted(load)
             </section>
           </div>
 
+          <div v-if="creationCheck" class="creation-check" role="alert">
+            <span v-if="creationCheck.loading">未收到新增确认，正在核对试题列表…</span>
+            <template v-else-if="creationCheck.count === null">
+              新增结果不确定，暂时无法读取试题列表。请先核对，避免重复出题。
+              <button class="btn-ghost" @click="reviewCreate">重新核对列表</button>
+            </template>
+            <template v-else>
+              新增结果不确定。列表中有 {{ creationCheck.count }} 道相同题干的题目，请先核对，避免重复出题。
+              <button class="btn-ghost" @click="creationCheck = null">已核对，允许再次新增</button>
+            </template>
+          </div>
           <div class="modal-actions">
-            <button class="btn-ghost" @click="showForm = false">取消</button>
-            <button v-if="form.question_type === 'code' && editingQ" class="btn-ghost" @click="finishEditing">完成</button>
-            <button class="btn-accent" @click="save">
-              {{ form.question_type === 'code' ? (editingQ ? '保存基础信息' : '保存并继续配置') : '保存题目' }}
+            <button class="btn-ghost" :disabled="questionSaving" @click="showForm = false">取消</button>
+            <button v-if="form.question_type === 'code' && editingQ" class="btn-ghost" :disabled="questionSaving" @click="finishEditing">完成</button>
+            <button class="btn-accent" :disabled="questionSaving || !!creationCheck" @click="save">
+              <template v-if="questionSaving">保存中…</template>
+              <template v-else>{{ form.question_type === 'code' ? (editingQ ? '保存基础信息' : '保存并继续配置') : '保存题目' }}</template>
             </button>
           </div>
         </div>
@@ -852,6 +904,10 @@ onMounted(load)
 .modal-title {
   font-size: 20px; font-weight: 650; color: var(--fg);
   margin: 0; letter-spacing: -0.01em;
+}
+.creation-check {
+  padding: 12px 16px; border-top: 1px solid var(--border);
+  font-size: 14px; line-height: 1.6; overflow-y: auto;
 }
 .modal-actions {
   display: flex; gap: 8px; justify-content: flex-end;
