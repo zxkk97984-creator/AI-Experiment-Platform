@@ -423,6 +423,10 @@ function requestOfferingChange(value) {
   void applyOffering(next)
 }
 function applyOffering(value) {
+  // 只在切班已确认时清空；取消切换、同班刷新或重试应保留输入。
+  publishReason.value = ''
+  archiveReason.value = ''
+  restoreReason.value = ''
   offeringId.value = String(value || '')
   view.value = 'sheet'
   syncOfferingQuery(offeringId.value)
@@ -608,6 +612,11 @@ function openAdjustment(student = null) {
   adjustmentScore.value = prefill !== null && prefill !== undefined && Number.isFinite(Number(prefill)) ? prefill : ''
   adjustmentReason.value = ''
   adjustmentOpen.value = true
+}
+function changeAdjustmentStudent(id) {
+  if (id === adjustmentStudent.value) return
+  // 切换对象时按新学生重新预填，不沿用上一人的分数或调分依据。
+  openAdjustment(rows.value.find(student => String(student.student_id) === id))
 }
 function closeAdjustment() {
   adjustmentOpen.value = false
@@ -1348,7 +1357,7 @@ function goToPending() {
         <form class="modal-body gb-adjust-form" @submit.prevent="adjust(false)">
           <div class="gb-adjust-grid">
             <label>学生
-              <DsSelect v-model="adjustmentStudent" required>
+              <DsSelect :model-value="adjustmentStudent" required @update:model-value="changeAdjustmentStudent">
                 <option value="">请选择</option>
                 <option v-for="student in rows" :key="student.student_id" :value="String(student.student_id)">{{ student.student_no }} · {{ student.student_name }}</option>
               </DsSelect>
