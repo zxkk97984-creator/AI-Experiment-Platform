@@ -282,6 +282,7 @@ def create_course(
             raise api_error(409, "ACADEMIC_TERM_CLOSED", "已关闭学期不能新建或调整课程")
     course = Course(
         title=payload.title,
+        code=payload.code,
         description=payload.description,
         status=payload.status,
         cover=payload.cover,
