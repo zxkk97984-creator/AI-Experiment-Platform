@@ -6,6 +6,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
 import { usersAPI } from '../../api/users.js'
 import { useAppStore } from '../../stores/app.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { statusBadge, ROLE_MAP, USER_STATUS_MAP } from '../../utils/status.js'
 
 const router = useRouter()
@@ -14,30 +15,52 @@ const users = ref([])
 const selected = ref([])
 const batchBusy = ref(false)
 const loading = ref(true)
+const loadFailed = ref(false)
+const requests = createLatestRequestGuard()
+const pageSize = 20
 const total = ref(0)
 const page = ref(1)
 const filters = ref({ query: '', role: '', status: '' })
 let searchTimer
+let disposed = false
 
 function requestParams() {
   return {
     page: page.value,
-    page_size: 20,
+    page_size: pageSize,
     q: filters.value.query.trim() || undefined,
     role: filters.value.role || undefined,
     status_filter: filters.value.status || undefined,
   }
 }
 
-async function fetch() {
+function clearResults() {
+  clearTimeout(searchTimer)
   loading.value = true
+  loadFailed.value = false
   selected.value = []
+  users.value = []
+  total.value = 0
+}
+
+async function fetch() {
+  const token = requests.begin()
+  clearResults()
   try {
     const res = await usersAPI.list(requestParams())
-    users.value = res.data.items; total.value = res.data.total
+    if (!requests.isLatest(token)) return
+    total.value = res.data.total
+    const lastPage = Math.max(1, Math.ceil(total.value / pageSize))
+    if (page.value > lastPage) {
+      page.value = lastPage
+      return fetch()
+    }
+    users.value = res.data.items
+  } catch {
+    if (requests.isLatest(token)) loadFailed.value = true
+  } finally {
+    if (requests.isLatest(token)) loading.value = false
   }
-  catch { app.showToast('加载失败', 'error') }
-  finally { loading.value = false }
 }
 
 function resetAndFetch() {
@@ -46,26 +69,41 @@ function resetAndFetch() {
 }
 
 watch(() => filters.value.query, () => {
-  clearTimeout(searchTimer)
-  searchTimer = setTimeout(resetAndFetch, 250)
-})
+  // 关键词更改即撤销旧选中项，不等防抖结束。
+  requests.invalidate()
+  clearResults()
+  page.value = 1
+  searchTimer = setTimeout(fetch, 250)
+}, { flush: 'sync' })
 
-onBeforeUnmount(() => clearTimeout(searchTimer))
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(searchTimer)
+  requests.invalidate()
+})
 
 async function toggleStatus(u) {
   const newStatus = u.status === 'active' ? 'disabled' : 'active'
-  try { await usersAPI.updateStatus(u.id, { status: newStatus }); app.showToast('状态已更新', 'success'); fetch() }
-  catch (error) { app.showToast(error.response?.data?.detail?.message || '操作失败', 'error') }
+  try {
+    await usersAPI.updateStatus(u.id, { status: newStatus })
+    if (disposed) return
+    app.showToast('状态已更新', 'success')
+    fetch()
+  } catch (error) {
+    if (!disposed) app.showToast(error.response?.data?.detail?.message || '操作失败', 'error')
+  }
 }
 
 onMounted(fetch)
 async function resetSelected(allMatching = false) {
+  if (loading.value || loadFailed.value || batchBusy.value) return
+  const token = requests.begin()
   batchBusy.value = true
   try {
     const selection = allMatching ? { all_matching: true, q: filters.value.query.trim() || null, status_filter: filters.value.status || null } : { student_ids: selected.value }
     const { data } = await accountAPI.previewReset(selection)
-    await router.push(`/admin/batches/${data.id}`)
-  } catch (e) { app.showToast(errorMessage(e), 'error') }
+    if (requests.isLatest(token)) await router.push(`/admin/batches/${data.id}`)
+  } catch (e) { if (requests.isLatest(token)) app.showToast(errorMessage(e), 'error') }
   finally { batchBusy.value = false }
 }
 </script>
@@ -113,15 +151,15 @@ async function resetSelected(allMatching = false) {
           <option value="active">正常</option>
           <option value="disabled">已禁用</option>
         </DsSelect>
-        <div class="filter-count">
+        <div v-if="!loading && !loadFailed" class="filter-count">
           共 {{ total }} 名用户
         </div>
       </div>
 
       <div class="account-actions">
         <RouterLink to="/admin/accounts">Excel 导入与批次记录</RouterLink>
-        <button :disabled="!selected.length || batchBusy" class="btn-ghost" @click="resetSelected(false)">预览重置已选 {{ selected.length }} 人</button>
-        <button :disabled="batchBusy || (filters.role && filters.role !== 'student')" class="btn-ghost" @click="resetSelected(true)">预览全部匹配学生</button>
+        <button :disabled="!selected.length || batchBusy || loading || loadFailed" class="btn-ghost" @click="resetSelected(false)">预览重置已选 {{ selected.length }} 人</button>
+        <button :disabled="loading || loadFailed || !total || batchBusy || (filters.role && filters.role !== 'student')" class="btn-ghost" @click="resetSelected(true)">预览全部匹配学生</button>
       </div>
       <!-- ── Loading ────────────────────────────────────────────────────── -->
       <div v-if="loading" class="card table-card">
@@ -133,6 +171,11 @@ async function resetSelected(allMatching = false) {
           <div class="skeleton skel-cell w-15"></div>
           <div class="skeleton skel-cell w-20"></div>
         </div>
+      </div>
+
+      <div v-else-if="loadFailed" class="error-panel" role="alert">
+        <span>用户列表加载失败，请重试。</span>
+        <button type="button" class="btn-ghost" @click="fetch">重试</button>
       </div>
 
       <!-- ── Empty ──────────────────────────────────────────────────────── -->
@@ -177,7 +220,7 @@ async function resetSelected(allMatching = false) {
       </div>
 
       <!-- ── Pagination ─────────────────────────────────────────────────── -->
-      <nav v-if="total > 20" class="pagination">
+      <nav v-if="total > pageSize" class="pagination">
         <button class="pg-btn" :disabled="page <= 1" @click="page--;fetch()">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M10 3l-5 5 5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
           上一页
@@ -185,9 +228,9 @@ async function resetSelected(allMatching = false) {
         <div class="pg-info">
           <span class="pg-current">{{ page }}</span>
           <span class="pg-sep">/</span>
-          <span class="pg-total">{{ Math.ceil(total / 20) }}</span>
+          <span class="pg-total">{{ Math.ceil(total / pageSize) }}</span>
         </div>
-        <button class="pg-btn" :disabled="page >= Math.ceil(total / 20)" @click="page++;fetch()">
+        <button class="pg-btn" :disabled="page >= Math.ceil(total / pageSize)" @click="page++;fetch()">
           下一页
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
