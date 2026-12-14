@@ -612,35 +612,52 @@ def legacy_review(offering_id: int, paging: PaginationParams = Depends(paginatio
         CourseOffering.academic_term_id == offering.academic_term_id, CourseOffering.id != offering_id)
     active_members = select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == offering_id,
         OfferingEnrollment.status == 'active')
-    query = select(ExperimentRecord).where(or_(ExperimentRecord.offering_id.is_(None),
+    records = select(ExperimentRecord.id).where(or_(ExperimentRecord.offering_id.is_(None),
         (ExperimentRecord.offering_id.in_(previous) & ExperimentRecord.student_id.in_(active_members))),
-        or_(ExperimentRecord.lesson_id.in_(lesson_ids), ExperimentRecord.module_id.in_(module_ids))).order_by(ExperimentRecord.id)
-    count = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    records = db.scalars(query.offset((paging.page - 1) * paging.page_size).limit(paging.page_size)).all()
-    roster_ids = set(db.scalars(select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == offering_id)))
-    result = []
-    for record in records:
-        student = db.get(User, record.student_id)
-        entry = db.get(Lesson if record.lesson_id else ExperimentModule, record.lesson_id or record.module_id)
-        result.append({'id': record.id, 'title': entry.title if record.lesson_id else entry.name,
-            'student_id': record.student_id, 'student_no': student.student_no or student.username,
-            'student_name': student.real_name, 'status': record.status,
-            'template_version_id': record.template_version_id, 'source_offering_id': record.offering_id,
-            'can_confirm': record.student_id in roster_ids})
+        or_(ExperimentRecord.lesson_id.in_(lesson_ids), ExperimentRecord.module_id.in_(module_ids)))
+    count = db.scalar(select(func.count()).select_from(records.subquery())) or 0
+    # Keep historical membership for confirmation. Only the transfer-candidate
+    # filter above requires an active enrollment, as on the original write path.
+    roster = select(OfferingEnrollment.student_id).where(OfferingEnrollment.offering_id == offering_id).subquery()
+    offset = (paging.page - 1) * paging.page_size
+    rows = db.execute(records.add_columns(
+        func.coalesce(Lesson.title, ExperimentModule.name).label("title"),
+        ExperimentRecord.student_id, User.student_no, User.username, User.real_name,
+        ExperimentRecord.status, ExperimentRecord.template_version_id, ExperimentRecord.offering_id,
+        roster.c.student_id.is_not(None).label("can_confirm"),
+    ).select_from(ExperimentRecord)
+        .join(User, User.id == ExperimentRecord.student_id)
+        .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
+        .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
+        .outerjoin(roster, roster.c.student_id == ExperimentRecord.student_id)
+        .order_by(ExperimentRecord.id).offset(offset).limit(paging.page_size))
+    result = [{'id': row.id, 'title': row.title, 'student_id': row.student_id,
+               'student_no': row.student_no or row.username, 'student_name': row.real_name,
+               'status': row.status, 'template_version_id': row.template_version_id,
+               'source_offering_id': row.offering_id, 'can_confirm': row.can_confirm} for row in rows]
+
     tasks, task_totals = [], {}
     for kind, model in [('assignment', Assignment), ('exam', Exam)]:
         participant_query = (select(Submission.student_id).join(JudgeQuestion).where(JudgeQuestion.assignment_id == model.id)
             if kind == 'assignment' else select(ExamSubmission.student_id).where(ExamSubmission.exam_id == model.id))
-        task_query = select(model).where(model.course_id == offering.course_id, model.offering_id.is_(None),
-            exists(participant_query)).order_by(model.id)
+        task_query = select(model.id, model.title).where(model.course_id == offering.course_id,
+            model.offering_id.is_(None), exists(participant_query))
         task_totals[kind] = db.scalar(select(func.count()).select_from(task_query.subquery())) or 0
-        # Task cards are bounded independently of the record page.
-        for task in db.scalars(task_query.offset((paging.page - 1) * paging.page_size).limit(paging.page_size)):
-            ids = (db.scalars(select(Submission.student_id).join(JudgeQuestion).where(JudgeQuestion.assignment_id == task.id)).all()
-                if kind == 'assignment' else db.scalars(select(ExamSubmission.student_id).where(ExamSubmission.exam_id == task.id)).all())
-            participants = set(ids)
-            tasks.append({'id': task.id, 'kind': kind, 'title': task.title, 'participants': len(participants),
-                'unmatched': len(participants - roster_ids), 'can_confirm': participants <= roster_ids})
+        # Page first, then count each participant once across questions and retries.
+        page = task_query.order_by(model.id).offset(offset).limit(paging.page_size).subquery()
+        student_id = Submission.student_id if kind == 'assignment' else ExamSubmission.student_id
+        stats = select(page.c.id, page.c.title, func.count(func.distinct(student_id)),
+                       func.count(func.distinct(roster.c.student_id))).select_from(page)
+        if kind == 'assignment':
+            stats = (stats.join(JudgeQuestion, JudgeQuestion.assignment_id == page.c.id)
+                     .join(Submission, Submission.question_id == JudgeQuestion.id))
+        else:
+            stats = stats.join(ExamSubmission, ExamSubmission.exam_id == page.c.id)
+        stats = (stats.outerjoin(roster, roster.c.student_id == student_id)
+                 .group_by(page.c.id, page.c.title).order_by(page.c.id))
+        for ident, title, participants, matched in db.execute(stats):
+            tasks.append({'id': ident, 'kind': kind, 'title': title, 'participants': participants,
+                          'unmatched': participants - matched, 'can_confirm': participants == matched})
     return {'items': result, 'total': count, 'page': paging.page, 'page_size': paging.page_size,
             'tasks': tasks, 'task_totals': task_totals}
 

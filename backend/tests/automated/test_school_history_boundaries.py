@@ -1,8 +1,8 @@
 """Historical confirmation is bounded, refuses moving work, and preserves facts."""
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
-from app.models import (Assignment, AuditEvent, ExperimentRecord, ExperimentSubmission,
+from app.models import (Assignment, AuditEvent, Exam, ExamSubmission, ExperimentRecord, ExperimentSubmission,
     JudgeQuestion, LabAssessment, LabRecord, LabRun, Lesson, Submission)
 from app.models.teaching import CourseOffering, OfferingExperiment
 from conftest import make_template_version
@@ -102,16 +102,44 @@ def test_history_pages_are_bounded_for_records_and_tasks(client, school, db_sess
             db.add(task); db.flush()
             question = JudgeQuestion(assignment_id=task.id, title='题', function_name='f', hidden_tests='')
             db.add(question); db.flush()
-            db.add(Submission(question_id=question.id, student_id=school['users']['a'].id, code='pass',
-                              status='completed', grading_status='completed', score=70))
+            exam = Exam(course_id=school['course'], title=f'历史考试{index:02d}', status='published')
+            db.add(exam); db.flush()
+            # 重复提交只算一名参与者；第二页含一名尚未匹配的历史学生。
+            for who in (['a', 'b'] if index == 20 else ['a']):
+                student_id = school['users'][who].id
+                db.add(ExamSubmission(exam_id=exam.id, student_id=student_id, status='graded', score=75))
+                for score in (70, 80):
+                    db.add(Submission(question_id=question.id, student_id=student_id, code='pass',
+                                      status='completed', grading_status='completed', score=score))
         db.commit()
     route = f"/api/v1/offerings/{school['offerings'][0]}/legacy-review"
-    first = client.get(route, params={'page': 1, 'page_size': 20}, headers=school['headers']['admin']).json()
-    second = client.get(route, params={'page': 2, 'page_size': 20}, headers=school['headers']['admin']).json()
-    assert (first['total'], first['task_totals']['assignment']) == (21, 21)
-    assert (len(first['items']), len(first['tasks']), len(second['items']), len(second['tasks'])) == (20, 20, 1, 1)
+    engine = db_session_factory.kw['bind']
+
+    def fetch(page):
+        queries = []
+
+        def count_selects(conn, cursor, statement, parameters, context, executemany):
+            if statement.lstrip().lower().startswith('select'):
+                queries.append(statement)
+
+        event.listen(engine, 'before_cursor_execute', count_selects)
+        try:
+            response = client.get(route, params={'page': page, 'page_size': 20}, headers=school['headers']['admin'])
+        finally:
+            event.remove(engine, 'before_cursor_execute', count_selects)
+        assert response.status_code == 200, response.text
+        return response.json(), len(queries)
+
+    first, full_queries = fetch(1)
+    second, last_queries = fetch(2)
+    assert full_queries == last_queries
+    assert first['total'] == 21 and first['task_totals'] == {'assignment': 21, 'exam': 21}
+    assert (len(first['items']), len(first['tasks']), len(second['items']), len(second['tasks'])) == (20, 40, 1, 2)
     assert {r['id'] for r in first['items']}.isdisjoint(r['id'] for r in second['items'])
-    assert {r['id'] for r in first['tasks']}.isdisjoint(r['id'] for r in second['tasks'])
+    assert {(r['kind'], r['id']) for r in first['tasks']}.isdisjoint((r['kind'], r['id']) for r in second['tasks'])
+    assert all((t['participants'], t['unmatched'], t['can_confirm']) == (1, 0, True) for t in first['tasks'])
+    assert [(t['kind'], t['participants'], t['unmatched'], t['can_confirm']) for t in second['tasks']] == [
+        ('assignment', 2, 1, False), ('exam', 2, 1, False)]
     assert client.get(route, params={'page': 0}, headers=school['headers']['admin']).status_code == 422
 
 
