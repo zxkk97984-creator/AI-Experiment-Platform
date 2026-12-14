@@ -89,5 +89,5 @@ test('教师监考页只读展示切屏、离开时长与换机时间线', async
 
   // 只读观测页只有刷新按钮，没有任何写操作入口
   await expect(page.locator('.page-heading').getByRole('button', { name: '刷新' })).toBeVisible()
-  expect(page.locator('button:has-text("保存")')).toHaveCount(0)
+  await expect(page.locator('button:has-text("保存")')).toHaveCount(0)
 })

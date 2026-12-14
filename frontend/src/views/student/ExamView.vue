@@ -71,9 +71,14 @@ const scoreVisible = computed(() => Boolean(submission.value?.score_visible && s
 const canEdit = computed(() => active.value && canWrite.value && !locked.value && !deviceSuperseded.value && !secondaryTab.value && !autoSubmitting.value)
 // 时间模式文案：统一时间交卷 vs 进入后完整时长（后者 end_at 只是最晚可开考时间）
 const timingMode = computed(() => exam.value?.timing_mode || 'unified')
-const timingNote = computed(() => timingMode.value === 'per_student'
-  ? `进入后获得完整 ${exam.value?.duration_minutes ?? '—'} 分钟，最晚 ${formatDateTime(exam.value?.end_at)} 前可开考`
-  : `统一时间交卷：${formatDateTime(exam.value?.end_at)} 统一收卷，个人时长不会越过该时间`)
+const timingNote = computed(() => {
+  const minutes = exam.value?.duration_minutes ?? '—'
+  const end = exam.value?.end_at
+  if (!end) return `开始后可获得完整 ${minutes} 分钟作答时间。`
+  if (timingMode.value === 'per_student') return `进入后可获得完整 ${minutes} 分钟作答时间，最晚须在 ${formatDateTime(end)} 前开考。`
+  return `作答最多 ${minutes} 分钟，最迟 ${formatDateTime(end)} 统一收卷。晚入场可能不足 ${minutes} 分钟。`
+})
+const startNote = computed(() => `${timingNote.value}确认开始后立即计时，退出或刷新不会暂停倒计时。`)
 const saveLabel = computed(() => ({
   saving: '保存中…', saved: '已保存', pending: '等待保存', offline: '离线待同步', error: '保存失败',
 }[saveState.value] || '已保存'))
@@ -1038,8 +1043,8 @@ onBeforeUnmount(() => {
 
       <section v-else-if="!active && exam.student_status === 'ready'" class="start-panel">
         <div class="start-icon">▶</div><h2>准备开始考试</h2>
-        <p>确认开始后，系统会立即创建考试记录并按完整时长计时。刷新或退出后可继续，但倒计时不会暂停。</p>
-        <dl><div><dt>考试时长</dt><dd>{{ exam.duration_minutes }} 分钟</dd></div><div><dt>满分</dt><dd>{{ exam.max_score ?? '—' }} 分</dd></div><div><dt>最晚进入</dt><dd>{{ formatDateTime(exam.end_at) }}</dd></div></dl>
+        <p>{{ startNote }}</p>
+        <dl><div><dt>考试时长</dt><dd>{{ exam.duration_minutes }} 分钟</dd></div><div><dt>满分</dt><dd>{{ exam.max_score ?? '—' }} 分</dd></div><div v-if="exam.end_at"><dt>{{ timingMode === 'per_student' ? '最晚可开考' : '最晚交卷' }}</dt><dd>{{ formatDateTime(exam.end_at) }}</dd></div></dl>
         <button type="button" class="btn-primary start-button" @click="dialog = { kind: 'start' }">确认并开始考试</button>
       </section>
 
@@ -1146,7 +1151,7 @@ onBeforeUnmount(() => {
     <ConfirmDialog
       v-if="dialog && dialog.kind !== 'takeover'"
       :title="dialog.kind === 'scheduled' ? '考试尚未开始' : dialog.kind === 'start' ? '确认开始考试' : dialog.kind === 'expired-offline' ? '时间已到，网络不可用' : dialog.kind.startsWith('submit') ? '确认提交试卷' : '确认退出考试'"
-      :message="dialog.kind === 'scheduled' ? `本场考试将于 ${formatDateTime(exam?.start_at)} 开放，系统以服务器时间为准。` : dialog.kind === 'start' ? `开始后将获得 ${exam?.duration_minutes} 分钟完整作答时间，倒计时不会因退出或刷新暂停。` : dialog.kind === 'expired-offline' ? '当前无法连接服务器确认考试状态。答案草稿已保留在本机，系统不会依据本地时间自动交卷。可稍后重试连接，或立即尝试交卷。' : dialog.kind === 'submit-incomplete' ? '当前尚有未完成的题目，确定交卷吗' : dialog.kind === 'submit' ? '系统会先保存最新答案。交卷完成后将无法继续修改。' : dialog.kind === 'leave-incomplete' ? '当前尚有未完成的题目，退出将暂存题目' : '仍有答案尚未同步，确定保存并退出吗？'"
+      :message="dialog.kind === 'scheduled' ? `本场考试将于 ${formatDateTime(exam?.start_at)} 开放，系统以服务器时间为准。` : dialog.kind === 'start' ? startNote : dialog.kind === 'expired-offline' ? '当前无法连接服务器确认考试状态。答案草稿已保留在本机，系统不会依据本地时间自动交卷。可稍后重试连接，或立即尝试交卷。' : dialog.kind === 'submit-incomplete' ? '当前尚有未完成的题目，确定交卷吗' : dialog.kind === 'submit' ? '系统会先保存最新答案。交卷完成后将无法继续修改。' : dialog.kind === 'leave-incomplete' ? '当前尚有未完成的题目，退出将暂存题目' : '仍有答案尚未同步，确定保存并退出吗？'"
       :confirm-text="dialog.kind === 'scheduled' ? '返回考试中心' : dialog.kind === 'start' ? '开始计时' : dialog.kind === 'expired-offline' ? '立即尝试交卷' : ['submit-incomplete', 'leave-incomplete'].includes(dialog.kind) ? '确定' : dialog.kind === 'submit' ? '确认交卷' : '保存并离开'"
       :cancel-text="dialog.kind === 'scheduled' ? '关闭' : '取消'"
       :danger="dialog.kind.startsWith('submit')"

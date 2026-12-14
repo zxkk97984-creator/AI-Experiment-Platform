@@ -351,6 +351,25 @@ describe('ExamView 安全状态与结果展示', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['unified', '2026-08-12T04:05:00Z', '作答最多 60 分钟，最迟'],
+    ['per_student', '2026-08-12T04:05:00Z', '完整 60 分钟'],
+    ['unified', null, '完整 60 分钟'],
+  ])('开考前和确认框一致说明 %s 模式的时长限制（结束时间 %s）', async (timingMode, endAt, expected) => {
+    const wrapper = await mountExam(null, {
+      exam: { student_status: 'ready', timing_mode: timingMode, end_at: endAt },
+      access: { submission: null },
+    })
+    try {
+      expect(wrapper.get('.start-panel p').text()).toContain(expected)
+      await wrapper.get('.start-button').trigger('click')
+      expect(wrapper.get('[role="dialog"]').text()).toContain(expected)
+      expect(examsAPI.start).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('未来 started 的异常数据不展示答题界面和倒计时', async () => {
     const wrapper = await mountExam('started', {
       exam: { student_status: 'scheduled' },
