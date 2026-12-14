@@ -92,6 +92,68 @@ describe('授课安排完整候选', () => {
     expect(wrapper.find('.workspace-panel').exists()).toBe(false)
   })
 
+  it('待确认按教学班 API 的原状态值查询', async () => {
+    const wrapper = await open()
+    const pending = { ...offerings[0], id: 3, status: 'pending_assignment', class_name: '待分配班' }
+    mocks.list.mockImplementation(({ status }) => {
+      const items = [pending].filter(row => row.status === status)
+      return { data: { items, total: items.length } }
+    })
+    const select = wrapper.get('[aria-label="教学班状态"]')
+    const option = select.findAll('option').find(node => node.text() === '待确认')
+    await select.setValue(option.element.value)
+    await flushPromises()
+    expect(mocks.list).toHaveBeenLastCalledWith({ page: 1, page_size: 20, status: 'pending_assignment' })
+    expect(wrapper.get('.class-card').text()).toContain('待分配班')
+  })
+
+  it.each(['resolve', 'reject'])('快速切换教学班状态后不接受迟到的目录、统计或错误：%s', async mode => {
+    const wrapper = await open()
+    let resolve, reject
+    const archived = { ...offerings[1], class_name: '已结束班', status: 'archived' }
+    const data = { items: [archived], total: 1 }
+    mocks.list.mockReturnValueOnce(new Promise((ok, fail) => { resolve = ok; reject = fail }))
+      .mockResolvedValueOnce({ data })
+    mocks.options.mockResolvedValueOnce({ data: { items: offerings } }).mockResolvedValueOnce({ data })
+    const select = wrapper.get('[aria-label="教学班状态"]')
+    await select.setValue('active')
+    await select.setValue('archived')
+    await flushPromises()
+    if (mode === 'resolve') resolve({ data: { items: offerings, total: 2 } })
+    else reject(new Error('旧筛选失败'))
+    await flushPromises()
+    expect(wrapper.find('.feedback-error').exists()).toBe(false)
+    expect(wrapper.get('.directory-total').text()).toContain('1 个教学班')
+    expect(wrapper.get('.offering-metrics .m-value').text()).toBe('1')
+    expect(wrapper.get('.class-card').text()).toContain('已结束班')
+    await wrapper.get('.class-card').trigger('click')
+    expect(mocks.routerPush).toHaveBeenCalledWith('/admin/offerings/2')
+  })
+
+  it('筛选失败不再展示可操作的旧班级，查询可重试；过期请求也不能解除最新请求的忙状态', async () => {
+    const wrapper = await open()
+    let finishOld, failCurrent
+    mocks.list.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
+      .mockReturnValueOnce(new Promise((_, reject) => { failCurrent = reject }))
+    const select = wrapper.get('[aria-label="教学班状态"]')
+    await select.setValue('active')
+    await select.setValue('archived')
+    finishOld({ data: { items: offerings, total: 2 } })
+    await flushPromises()
+    expect(wrapper.get('.directory-filters button[type="submit"]').element.disabled).toBe(true)
+    failCurrent(new Error('当前筛选失败'))
+    await flushPromises()
+    expect(wrapper.get('.feedback-error').text()).toContain('当前筛选失败')
+    expect(wrapper.findAll('.class-card')).toHaveLength(0)
+    expect(wrapper.find('.directory-empty').exists()).toBe(false)
+    const items = [{ ...offerings[1], status: 'archived', class_name: '归档课' }]
+    mocks.list.mockResolvedValueOnce({ data: { items, total: 1 } })
+    await wrapper.get('.directory-filters').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('.class-card').text()).toContain('归档课')
+    expect(wrapper.find('.feedback-error').exists()).toBe(false)
+  })
+
   it('详情页直接加载当前实例，转班候选来自轻量options全集', async () => {
     const all = Array.from({ length: 25 }, (_, index) => ({ ...offerings[0], id: index + 1, class_name: `${index + 1}班` }))
     mocks.options.mockResolvedValue({ data: { items: all } })

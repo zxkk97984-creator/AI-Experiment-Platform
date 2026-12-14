@@ -19,7 +19,10 @@ const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.va
 const termsLoading = ref(false), termsError = ref('')
 const choices = ref({}), picker = ref(null)
 const termGuard = createLatestRequestGuard()
-const busy = ref(false), error = ref(''), notice = ref('')
+const directoryGuard = createLatestRequestGuard()
+const creating = ref(false), loading = ref(false)
+const busy = computed(() => creating.value || loading.value)
+const error = ref(''), notice = ref('')
 const createOpen = ref(false)
 const filters = ref({ q: '', status: '' })
 const createForm = ref({ course_id: '', academic_term_id: '', teacher_id: '', code: '', name: '' })
@@ -44,36 +47,45 @@ function statusLabel(status) {
 function statusClass(status) {
   return status === 'active' ? 'badge-success' : status === 'archived' ? 'badge-neutral' : 'badge-warning'
 }
-async function run(action) {
-  busy.value = true; error.value = ''; notice.value = ''
-  try { await action() } catch (e) { error.value = e.response?.data?.detail?.message || e.message || '操作失败，请重试' }
-  finally { busy.value = false }
-}
-async function load() {
+async function load({ keepNotice = false } = {}) {
+  const ticket = directoryGuard.begin()
   const params = { page: page.value, page_size: pageSize.value }
   if (filters.value.q.trim()) params.q = filters.value.q.trim()
   if (filters.value.status) params.status = filters.value.status
-  const [{ data }, options] = await Promise.all([
-    offeringsAPI.list(params),
-    auth.isAdmin ? offeringsAPI.options() : Promise.resolve(null),
-  ])
-  rows.value = data.items || []
-  total.value = data.total || 0
-  if (options) offeringOptions.value = options.data.items || []
-  if (!rows.value.length && page.value > 1 && total.value) {
-    page.value = pageCount.value
-    return load()
+  loading.value = true
+  error.value = ''
+  if (!keepNotice) notice.value = ''
+  rows.value = []
+  total.value = 0
+  try {
+    const [{ data }, options] = await Promise.all([
+      offeringsAPI.list(params),
+      auth.isAdmin ? offeringsAPI.options() : Promise.resolve(null),
+    ])
+    if (!directoryGuard.isLatest(ticket)) return
+    rows.value = data.items || []
+    total.value = data.total || 0
+    if (options) offeringOptions.value = options.data.items || []
+    if (!rows.value.length && page.value > pageCount.value) {
+      page.value = pageCount.value
+      return load({ keepNotice })
+    }
+  } catch (e) {
+    if (directoryGuard.isLatest(ticket)) error.value = e.response?.data?.detail?.message || e.message || '加载教学班失败，请重试'
+  } finally {
+    if (directoryGuard.isLatest(ticket)) loading.value = false
   }
 }
 async function changePage(next) {
+  if (creating.value) return
   page.value = next
-  await run(load)
+  await load()
 }
 async function applyFilters() {
-  page.value = 1
-  await run(load)
+  await changePage(1)
 }
 async function resetFilters() {
+  if (creating.value) return
   filters.value = { q: '', status: '' }
   await applyFilters()
 }
@@ -124,7 +136,10 @@ function confirmPicker(items) {
 }
 async function create() {
   if (busy.value || !canCreate.value) return
-  await run(async () => {
+  creating.value = true
+  error.value = ''
+  notice.value = ''
+  try {
     const form = createForm.value
     const payload = {
       course_id: Number(form.course_id), academic_term_id: Number(form.academic_term_id),
@@ -137,14 +152,18 @@ async function create() {
     notice.value = auth.isTeacher ? '教学班已创建，可进入教学班维护学生名单' : '课程教学班已创建，请进入教学班维护学生名单'
     createOpen.value = false
     page.value = 1
-    await load()
-  })
+    await load({ keepNotice: true })
+  } catch (e) {
+    error.value = e.response?.data?.detail?.message || e.message || '创建教学班失败，请重试'
+  } finally {
+    creating.value = false
+  }
 }
 function openOffering(row) {
   router.push(`${prefix.value}/offerings/${row.id}`)
 }
-onMounted(() => { run(load); if (auth.isAdmin || auth.isTeacher) loadTerms() })
-onBeforeUnmount(() => termGuard.invalidate())
+onMounted(() => { load(); if (auth.isAdmin || auth.isTeacher) loadTerms() })
+onBeforeUnmount(() => { termGuard.invalidate(); directoryGuard.invalidate() })
 </script>
 
 <template>
@@ -200,23 +219,23 @@ onBeforeUnmount(() => termGuard.invalidate())
         <form class="directory-filters" @submit.prevent="applyFilters">
           <label class="searchbox directory-search" :class="{ 'has-value': filters.q }">
             <AppIcon name="search" :size="15" />
-            <input v-model="filters.q" class="input" type="text" maxlength="100" placeholder="搜索教学班名称或编码" aria-label="搜索教学班" />
-            <button v-if="filters.q" type="button" class="clear" aria-label="清空搜索" @click="filters.q = ''"><AppIcon name="close" :size="13" /></button>
+            <input v-model="filters.q" :disabled="creating" class="input" type="text" maxlength="100" placeholder="搜索教学班名称或编码" aria-label="搜索教学班" />
+            <button v-if="filters.q" type="button" class="clear" :disabled="creating" aria-label="清空搜索" @click="filters.q = ''"><AppIcon name="close" :size="13" /></button>
           </label>
-          <label class="filter-select"><span class="sr-only">教学班状态</span><select v-model="filters.status" aria-label="教学班状态" @change="applyFilters"><option value="">全部状态</option><option value="active">教学中</option><option value="pending">待确认</option><option value="archived">已归档</option></select></label>
+          <label class="filter-select"><span class="sr-only">教学班状态</span><select v-model="filters.status" :disabled="creating" aria-label="教学班状态" @change="applyFilters"><option value="">全部状态</option><option value="active">教学中</option><option value="pending_assignment">待确认</option><option value="archived">已归档</option></select></label>
           <button type="submit" class="btn btn-secondary" :disabled="busy"><AppIcon name="search" :size="14" />查询</button>
           <button v-if="filters.q || filters.status" type="button" class="btn btn-ghost" :disabled="busy" @click="resetFilters">重置</button>
           <span class="filter-note">支持名称或编码模糊搜索，结果自动分页</span>
         </form>
 
-        <div v-if="busy && !rows.length" class="directory-loading" aria-label="正在加载教学班"><span v-for="i in 5" :key="i"></span></div>
-        <div v-else-if="!rows.length" class="empty directory-empty">
+        <div v-if="loading" class="directory-loading" aria-label="正在加载教学班"><span v-for="i in 5" :key="i"></span></div>
+        <div v-else-if="!rows.length && !error" class="empty directory-empty">
           <span class="empty-mark"><AppIcon name="course" :size="21" /></span>
           <h3>{{ filters.q || filters.status ? '没有匹配的教学班' : '还没有授课安排' }}</h3>
           <p>{{ filters.q || filters.status ? '请调整关键词或状态后重新查询。' : auth.isAdmin ? '点击右上角“新建教学班”开始安排授课。' : auth.isTeacher ? '点击右上角“新建教学班”为你负责的课程开班。' : '暂无授课安排，请联系管理员分配。' }}</p>
           <button v-if="filters.q || filters.status" type="button" class="btn btn-secondary" @click="resetFilters">清除筛选</button>
         </div>
-        <div v-else class="table-scroll">
+        <div v-else-if="rows.length" class="table-scroll">
           <table class="ds-table offering-table">
             <thead><tr><th>课程 / 教学班</th><th>授课学期</th><th>授课教师</th><th class="cell-num">在班学生</th><th>状态</th><th class="col-actions">操作</th></tr></thead>
             <tbody>
@@ -237,7 +256,7 @@ onBeforeUnmount(() => termGuard.invalidate())
             </tbody>
           </table>
         </div>
-        <TeacherPagination v-if="total > pageSize" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="教学班列表分页" @change="changePage" />
+        <TeacherPagination v-if="total > pageSize && !creating" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="教学班列表分页" @change="changePage" />
       </section>
     </div>
 
