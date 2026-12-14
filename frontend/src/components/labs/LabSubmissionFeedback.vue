@@ -15,16 +15,20 @@ const busy = ref(false)
 let timer
 let disposed = false
 let polls = 0
+let generation = 0
 async function load() {
   if (disposed) return
+  const request = ++generation
+  clearTimeout(timer)
   try {
     const { data } = await labsAPI.getSubmission(props.submissionId)
-    if (disposed) return
+    if (disposed || request !== generation) return
     detail.value = data
     error.value = ''
-    clearTimeout(timer)
     if (data.enabled && isActive(data.run?.status) && polls++ < 1440) timer = setTimeout(load, 5000)
-  } catch (e) { error.value = errorMessage(e, '评测反馈加载失败') }
+  } catch (e) {
+    if (!disposed && request === generation) error.value = errorMessage(e, '评测反馈加载失败')
+  }
 }
 async function appeal() {
   if (busy.value || !reason.value.trim()) return
@@ -36,6 +40,7 @@ async function appeal() {
   } catch (e) { error.value = errorMessage(e) }
   finally { busy.value = false }
 }
+defineExpose({ reload: load })
 onMounted(load)
 onBeforeUnmount(() => { disposed = true; clearTimeout(timer) })
 </script>

@@ -26,6 +26,8 @@ const busy = ref(false)
 const selectedArtifact = ref(null)
 const device = ref('cpu')
 const detailId = ref(null)
+const feedbackPanel = ref(null)
+const selectedGrade = data => data?.submissions?.find(item => item.id === detailId.value)?.grade?.id
 const deleteTarget = ref(null)
 const config = computed(() => overview.value?.assessment?.config || {})
 const artifacts = computed(() => overview.value?.artifacts || [])
@@ -57,7 +59,10 @@ async function load({ silent = false } = {}) {
     const { data } = await labsAPI.getOverview(recordId)
     if (!current()) return
     overviewError.value = ''
+    const gradeChanged = selectedGrade(overview.value) !== selectedGrade(data)
     overview.value = data
+    // Refresh the open panel in place: a new component would discard an unsent reason.
+    if (data.enabled && (!silent || gradeChanged)) feedbackPanel.value?.reload()
     store.cellCheckTargets = [...new Set((data.assessment?.config?.cell_checks || []).map(c => c.cell_id))]
     emit('enabled', Boolean(data.enabled))
     if (!data.enabled) return
@@ -186,7 +191,7 @@ defineExpose({ submit, canSubmit, load })
       <LabLeaderboard :record-id="store.recordId" />
       <details v-if="overview.runs?.length"><summary>训练与评测记录（{{ overview.runs.length }}）</summary><p class="lab-muted">可比较各次任务的结果、损失曲线与日志。修改代码后请重新训练并选择对应成果。</p><LabRunCard v-for="run in overview.runs" :key="run.id" :run="run" cancellable @cancel="cancel" /></details>
       <details v-if="overview.submissions?.length" open><summary>提交与反馈</summary><div class="lab-actions"><button v-for="s in overview.submissions" :key="s.id" class="btn btn-secondary btn-sm" :disabled="busy" @click="showSubmission(s.id)">第 {{ s.attempt_number }} 次 · {{ (s.grade?.total ?? s.score) == null ? '查看进度' : `${s.grade?.total ?? s.score} 分` }}</button></div>
-        <LabSubmissionFeedback v-if="detailId" :key="detailId" :submission-id="detailId" />
+        <LabSubmissionFeedback v-if="detailId" ref="feedbackPanel" :key="detailId" :submission-id="detailId" />
       </details>
       <button class="btn btn-ghost btn-sm" :disabled="busy" @click="polls = 0; load()">刷新任务与成绩</button>
     </template>
