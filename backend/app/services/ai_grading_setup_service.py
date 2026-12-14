@@ -553,6 +553,28 @@ def _draft_default_values(db: Session, job: AiGradingSetupJob) -> dict:
     }
 
 
+def _check_draft_at_write(db: Session, job: AiGradingSetupJob) -> None:
+    """SQLite ignores FOR UPDATE; claim the reviewed state before writing dependent rows."""
+    if db.get_bind().dialect.name != "sqlite":
+        return
+    # Keep the revision unchanged here: only a save increments it. A matching
+    # write holds the SQLite writer lock until the existing transaction ends.
+    claimed = db.execute(
+        update(AiGradingSetupJob)
+        .where(
+            AiGradingSetupJob.id == job.id,
+            AiGradingSetupJob.stage == "draft_ready",
+            AiGradingSetupJob.draft_revision == job.draft_revision,
+        )
+        .values(draft_revision=AiGradingSetupJob.draft_revision)
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.refresh(job)
+        raise DraftRevisionConflict(
+            f"草稿状态或内容已更新（当前修订号 {job.draft_revision}），请刷新后重试")
+
+
 def save_setup_draft(
     db: Session, *, job_id: int, expected_revision: int, rubric: dict,
     test_groups: list, entry_function: str, teacher_constraints: dict,
@@ -601,6 +623,7 @@ def save_setup_draft(
     if len(serialized.encode("utf-8")) > 200_000:
         raise SetupJobError("草稿配置超过 200KB")
 
+    _check_draft_at_write(db, job)
     rubric_service.update_draft_rubric(db, rubric_row.id, document, commit=False)
     job.draft_test_groups = groups
     job.draft_entry_function = entry_function
@@ -1307,6 +1330,10 @@ def enable_setup_job(
     if rubric_row is None:
         raise SetupJobError("草稿评分标准不存在，请先完成生成")
 
+    # An empty legacy enable request has no selected revision; preserve its
+    # existing behavior. Edits always carry an explicit expected revision.
+    if expected_revision is not None:
+        _check_draft_at_write(db, job)
     # 教师填写的参考解法与评分侧重属于本次保存内容，与启用在同一事务落库
     question.teacher_constraints = effective_teacher_constraints
     if job.requested_reference_solution is not None:
