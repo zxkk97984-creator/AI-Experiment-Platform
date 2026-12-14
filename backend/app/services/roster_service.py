@@ -7,18 +7,25 @@ from app.models import (
 )
 
 
-def sync_course_enrollment_projection(db: Session, course_id: int) -> None:
+def sync_course_enrollment_projection(db: Session, course_id: int, *, only_student_id: int | None = None) -> None:
     """CourseEnrollment is a compatibility projection, never a source of authority."""
     from app.models import AcademicTerm
     from app.models.teaching import CourseOffering, OfferingEnrollment
     from app.services.teaching_query_policy import roster_projection_write
     with roster_projection_write(db):
-        active_ids = set(db.scalars(select(OfferingEnrollment.student_id).join(CourseOffering).join(
+        members = select(OfferingEnrollment.student_id).join(CourseOffering).join(
             AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id).where(
             CourseOffering.course_id == course_id, CourseOffering.status == 'active',
-            AcademicTerm.status != 'closed', OfferingEnrollment.status == 'active')))
-        existing = {row.student_id: row for row in db.scalars(select(CourseEnrollment).where(
-            CourseEnrollment.course_id == course_id).with_for_update().execution_options(populate_existing=True))}
+            AcademicTerm.status != 'closed', OfferingEnrollment.status == 'active')
+        projections = select(CourseEnrollment).where(CourseEnrollment.course_id == course_id)
+        if only_student_id is not None:
+            # A student can only see their own projection. Diff the same subset
+            # on both sides rather than trying to reinsert hidden classmates.
+            members = members.where(OfferingEnrollment.student_id == only_student_id)
+            projections = projections.where(CourseEnrollment.student_id == only_student_id)
+        active_ids = set(db.scalars(members))
+        existing = {row.student_id: row for row in db.scalars(
+            projections.with_for_update().execution_options(populate_existing=True))}
         for student_id in active_ids:
             if student_id not in existing:
                 db.add(CourseEnrollment(course_id=course_id, student_id=student_id, status='enrolled', origin='manual'))
