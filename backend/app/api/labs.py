@@ -544,7 +544,14 @@ def regrade_batch_status(ident:int,db:Session=Depends(get_db),user:User=Depends(
     if batch.offering_id:
         from app.services.offering_service import require_offering
         require_offering(db, batch.offering_id, user)
-    states=db.scalars(select(LabSubmission).where(LabSubmission.submission_id.in_(batch.submission_ids))).all()
-    ids=[state.current_run_id for state in states if state.current_run_id]
-    complete=db.scalar(select(func.count()).select_from(LabRun).where(LabRun.id.in_(ids),LabRun.status=='succeeded')) or 0
+    # 人工改分会清空 current_run_id，后续单次或整班重评也会替换它。
+    # 进度只统计本批次的成功评测；同一份提交即使有多次运行也只计一次。
+    complete = db.scalar(select(func.count(func.distinct(LabRun.submission_id))).where(
+        LabRun.owner_id == batch.owner_id,
+        LabRun.assessment_id == batch.assessment_id,
+        LabRun.submission_id.in_(batch.submission_ids),
+        LabRun.kind == 'evaluate',
+        LabRun.status == 'succeeded',
+        LabRun.snapshot['batch_id'].as_integer() == batch.id,
+    )) or 0
     return {'id':batch.id,'status':batch.status,'total':len(batch.submission_ids),'completed':complete}
