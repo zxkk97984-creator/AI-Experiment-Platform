@@ -19,6 +19,9 @@ vi.mock('vue-router', async (importOriginal) => {
 const dashboardMock = vi.hoisted(() => ({ student: vi.fn() }))
 vi.mock('../../../api/dashboard.js', () => ({ dashboardAPI: dashboardMock }))
 
+const accountMock = vi.hoisted(() => ({ history: vi.fn() }))
+vi.mock('../../../api/accountManagement.js', () => ({ accountAPI: accountMock }))
+
 import FeedbackListView from '../FeedbackListView.vue'
 
 const DAY = 86400000
@@ -120,6 +123,41 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     await flushPromises()
     await wrapper2.get('.detail-link').trigger('click')
     expect(routerState.push).not.toHaveBeenCalledWith('https://evil.example/x')
+  })
+
+  it('同一实验多次反馈按提交打开详情，而不是进入同一个最新 Notebook', async () => {
+    const data = feedbackData().data
+    const experiment = data.recent_feedback[2]
+    data.recent_feedback = [
+      { ...experiment, id: 21, score: 0, feedback: '第一次需补充' },
+      { ...experiment, id: 22, score: 88, feedback: '第二次已完善' },
+    ]
+    dashboardMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    const links = wrapper.findAll('.detail-link')
+    await links[0].trigger('click')
+    await links[1].trigger('click')
+    expect(routerState.push).toHaveBeenNthCalledWith(1, '/student/history/experiment/21')
+    expect(routerState.push).toHaveBeenNthCalledWith(2, '/student/history/experiment/22')
+  })
+
+  it('同一分钟的同名实验历史可分辨，入口与所标提交一致', async () => {
+    dashboardMock.student.mockResolvedValue(feedbackData())
+    const row = { kind: 'experiment', course_title: '课程', entry_title: '实验一', submitted_at: recent(1) }
+    accountMock.history.mockResolvedValue({
+      data: { total: 2, items: [22, 21].map((submission_id) => ({ ...row, submission_id })) },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '查看往期提交与反馈').trigger('click')
+    await flushPromises()
+    const buttons = wrapper.findAll('button').filter((button) => button.text().includes('实验一'))
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0].text()).toContain('提交 #22')
+    expect(buttons[1].text()).toContain('提交 #21')
+    await buttons[1].trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/student/history/experiment/21')
   })
 
   it('分页页脚可见且一页时也连贯', async () => {
