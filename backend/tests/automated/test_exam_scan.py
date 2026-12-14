@@ -3,6 +3,8 @@ import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from app.models import ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission
 from app.services.exam_service import scan_expired_exams, submit_exam
 from conftest import create_user
@@ -46,6 +48,41 @@ def _seed_exam(db_session_factory, *, q1_type="single_choice", q2_type="code",
                           code_answer="def f(): pass", grading_status="pending")
         db.add_all([ans1, ans2]); db.commit()
         return {"submission_id": sub.id, "exam_id": exam.id, "ans1_id": ans1.id, "ans2_id": ans2.id}
+
+
+@pytest.mark.parametrize(("status", "metric"), [
+    ("started", "auto_submitted"),
+    ("submitted", "submitted_resumed"),
+])
+def test_scan_finalizes_choice_paper_on_first_pass(db_session_factory, status, metric):
+    """离场或提交中断后，纯客观题应在认领当轮出分，不能依赖五分钟后的补偿。"""
+    from tests.automated.conftest import (
+        make_exam, make_exam_answer, make_exam_question, make_exam_submission,
+    )
+
+    now = datetime.now(timezone.utc)
+    exam_id = make_exam(db_session_factory, duration_minutes=10)
+    qid = make_exam_question(db_session_factory, exam_id=exam_id, question_type="single_choice",
+                             options={"A": "1", "B": "2"}, correct_answer={"correct": ["B"]})
+    sid = make_exam_submission(
+        db_session_factory, exam_id=exam_id, status=status,
+        started_at=now - timedelta(minutes=20), expires_at=now - timedelta(minutes=10),
+        submitted_at=now - timedelta(minutes=10) if status == "submitted" else None,
+        grading_version_map={str(qid): {"version_id": None, "points": 10.0}},
+    )
+    make_exam_answer(db_session_factory, submission_id=sid, question_id=qid,
+                     code_answer=None, selected_options=["B"], grading_status="pending")
+
+    with db_session_factory() as db:
+        metrics = scan_expired_exams(db, now)
+        assert metrics[metric] == 1
+        assert metrics["graded"] == 1 and metrics["noop"] == 0, metrics
+
+    with db_session_factory() as db:
+        sub = db.get(ExamSubmission, sid)
+        assert sub.status == "graded" and sub.score == 10
+        assert scan_expired_exams(db, now + timedelta(minutes=6))["graded"] == 0
+        assert db.query(ExamGrade).filter_by(exam_id=exam_id).one().score == 10
 
 
 class TestExpiredClaimConcurrency:

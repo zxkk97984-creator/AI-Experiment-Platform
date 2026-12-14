@@ -1424,6 +1424,9 @@ def scan_expired_exams(db, now) -> dict:
             db.rollback()
             return  # 已被并发实例处理
         db.commit()
+        # 条件 UPDATE 跳过 ORM 同步，且会话提交后不自动过期。让汇总的
+        # SELECT 读取真实状态，否则仍会看到 submitted，跳过当轮出分。
+        db.expire(sub, ["status"])
         metrics["auto_submitted" if is_new else "submitted_resumed"] += 1
         _enqueue_and_finalize(sub.id, code_answers, db, metrics)
         _finish_read_txn()
