@@ -728,7 +728,7 @@ def delete_lesson(
         raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
     ensure_course_manager(lesson.chapter.course, current_user)
     _ensure_course_term_writable(lesson.chapter.course)
-    _ensure_lessons_unused(db, [lesson.id])
+    _prepare_lesson_deletion(db, [lesson.id])
     # 删除前保存对象绑定，数据库提交成功后清理本地文件
     old_key = lesson.video_storage_key
     old_object_id = lesson.video_object_id
@@ -742,6 +742,26 @@ def delete_lesson(
         legacy_key=old_key,
         logger_name="lesson_video",
     )
+
+
+def _prepare_lesson_deletion(db, lesson_ids):
+    """Keep versioned assessments, but remove private progress with its lesson."""
+    from sqlalchemy import delete
+    from app.models import LabAssessment
+    from app.models.lab import LabWizardDraft
+    from app.services.lab_assessment_service import entry_key
+
+    if not lesson_ids:
+        return
+    _ensure_lessons_unused(db, lesson_ids)
+    keys = [entry_key("lesson", ident) for ident in lesson_ids]
+    # SQLite acquires its write lock only at the first DML. Check for a
+    # concurrent assessment *after* that point; rejection rolls this back.
+    db.execute(delete(LabWizardDraft).where(LabWizardDraft.entry_key.in_(keys)))
+    # A version can already have validation work before the first class delivery.
+    if db.scalar(select(LabAssessment.id).where(
+        LabAssessment.entry_key.in_(keys)).limit(1).with_for_update()) is not None:
+        raise api_error(409, "LESSON_HAS_HISTORY", "课时已有实验评测配置，请改为草稿以保留评测历史")
 
 
 def _ensure_lessons_unused(db, lesson_ids):
@@ -797,7 +817,7 @@ def delete_chapter(
     ensure_course_manager(chapter.course, current_user)
     _ensure_course_term_writable(chapter.course)
     lesson_ids = list(db.scalars(select(Lesson.id).where(Lesson.chapter_id == chapter.id).with_for_update()))
-    _ensure_lessons_unused(db, lesson_ids)
+    _prepare_lesson_deletion(db, lesson_ids)
     # 删除前收集章节内全部视频对象绑定，级联删除成功后逐个清理文件
     old_objects = [
         (lesson.video_object_id, lesson.video_storage_key)
