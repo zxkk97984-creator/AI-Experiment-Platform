@@ -94,15 +94,17 @@ def ensure_assignment_manager(assignment: Assignment, user: User, db: Session):
 
 
 def _assignment_has_submissions(db: Session, assignment_id: int) -> bool:
-    return (
-        db.scalar(
-            select(Submission.id)
-            .join(JudgeQuestion, Submission.question_id == JudgeQuestion.id)
-            .where(JudgeQuestion.assignment_id == assignment_id)
-            .limit(1)
-        )
-        is not None
-    )
+    """仅用于鉴权后的写入守卫。历史提交未归班也应保护评分事实；
+    只检查本作业是否有关联，不加载提交内容。使用当前读避免沿用鉴权时的旧快照。
+    """
+    submissions = Submission.__table__
+    questions = JudgeQuestion.__table__
+    return db.scalar(
+        select(1)
+        .select_from(questions.join(submissions, submissions.c.question_id == questions.c.id))
+        .where(questions.c.assignment_id == assignment_id)
+        .limit(1).with_for_update(read=True)
+    ) is not None
 
 
 def ensure_scoring_editable(db: Session, assignment: Assignment) -> None:
@@ -447,18 +449,9 @@ def delete_assignment(
     ensure_assignment_manager(assignment, current_user, db)
     if assignment.status != "draft":
         raise api_error(409, "ASSIGNMENT_NOT_DRAFT", "仅草稿作业可删除")
-    # 管理权限及作业行锁已确认。删除约束不能受常规列表的班级过滤影响：
-    # 旧提交可能尚未归班，副本也可能属于别的教师。只查本作业是否被引用，
-    # 不返回引用行的任何字段；当前读可看见等待作业锁期间已提交的引用。
-    submissions = Submission.__table__
-    questions = JudgeQuestion.__table__
-    if db.scalar(
-        select(1)
-        .select_from(questions.join(submissions, submissions.c.question_id == questions.c.id))
-        .where(questions.c.assignment_id == assignment_id)
-        .limit(1).with_for_update(read=True)
-    ) is not None:
+    if _assignment_has_submissions(db, assignment_id):
         raise api_error(409, "ASSIGNMENT_HAS_SUBMISSIONS", "该作业已有学生提交记录，不可删除")
+    # 教学班副本可能属于其他教师，和历史提交一样只检查是否存在。
     if db.scalar(
         select(1).where(Assignment.__table__.c.source_task_id == assignment_id)
         .limit(1).with_for_update(read=True)

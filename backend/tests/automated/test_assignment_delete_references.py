@@ -72,3 +72,40 @@ def test_keep_unassigned_history_on_draft_delete(client, school, db_session_fact
         if with_grade:
             grade = db.get(CodeGrade, grade_id)
             assert (grade.submission_id, grade.final_score_100) == (submission_id, 85)
+
+
+def test_unpublished_legacy_assignment_keeps_scoring_but_allows_metadata(client, school, db_session_factory):
+    with db_session_factory() as db:
+        source_id, qid, version_id = _source(db, school, "assignment")
+        db.get(Assignment, source_id).status = "published"
+        db.add(Submission(
+            question_id=qid, student_id=school["users"]["a"].id, code="def f(x): return x + 1",
+            grading_version_id=version_id, grading_status="completed", status="accepted", score=85,
+        ))
+        db.commit()
+
+    headers = school["headers"]["owner"]
+    url = f"/api/v1/assignments/{source_id}"
+    assert client.post(f"{url}/unpublish", headers=headers).status_code == 200
+    metadata = client.patch(url, headers=headers, json={"title": "旧作业", "due_at": "2099-01-01T00:00:00Z"})
+    assert metadata.status_code == 200, metadata.text
+    assert metadata.json()["title"] == "旧作业"
+    assert metadata.json()["due_at"].startswith("2099-01-01")
+
+    changes = [
+        client.post(f"{url}/questions", headers=headers, json={"title": "新题", "function_name": "g", "hidden_tests": "pass"}),
+        client.patch(f"{url}/questions/{qid}", headers=headers, json={"hidden_tests": "assert f(2) == 3"}),
+        client.patch(url, headers=headers, json={"import_policy_mode": "restricted", "allowed_imports": ["os"]}),
+        client.put(f"/api/v1/ai-grading/questions/assignment/{qid}/config", headers=headers,
+                   json={"grading_mode": "legacy", "teacher_constraints": {}, "reference_solution": "def f(x): return x+1"}),
+    ]
+    for change in changes:
+        assert change.status_code == 409, change.text
+        assert change.json()["detail"]["code"] == "ASSIGNMENT_HAS_SUBMISSIONS"
+    with db_session_factory() as db:
+        assert db.scalars(select(JudgeQuestion.id).where(JudgeQuestion.assignment_id == source_id)).all() == [qid]
+        question = db.get(JudgeQuestion, qid)
+        assert question.hidden_tests == "assert f(1) == 2"
+        assert question.current_grading_version_id == version_id
+        submission = db.scalar(select(Submission).where(Submission.question_id == qid))
+        assert (submission.grading_version_id, submission.score) == (version_id, 85)
