@@ -506,20 +506,19 @@ def list_questions(
         require_student_assignment_access(db, assignment, current_user)
     elif not course or not can_access_course_content(course, current_user, db):
         raise api_error(403, "FORBIDDEN", "没有权限查看题目")
-    questions = db.scalars(select(JudgeQuestion).where(JudgeQuestion.assignment_id == assignment_id).order_by(JudgeQuestion.id)).all()
+    from app.services.environment_service import public_environment_summaries, resolve_effective_policy
+
+    questions = db.scalars(select(JudgeQuestion).where(
+        JudgeQuestion.assignment_id == assignment_id).order_by(JudgeQuestion.id)).all()
+    summaries = public_environment_summaries(db, [
+        (question.environment_version_id or assignment.environment_version_id,
+         resolve_effective_policy(assignment, question))
+        for question in questions
+    ])
     items = []
-    for question in questions:
+    for question, summary in zip(questions, summaries, strict=True):
         data = JudgeQuestionRead.model_validate(question)
-        # Phase 5：题目 effective environment summary（覆盖时显示题目环境，否则作业默认）
-        env_id = question.environment_version_id or assignment.environment_version_id
-        if env_id is not None:
-            from app.services.environment_service import (
-                public_environment_summary,
-                resolve_effective_policy,
-            )
-            data.environment_summary = public_environment_summary(
-                db, env_id, resolve_effective_policy(assignment, question),
-            )
+        data.environment_summary = summary
         items.append(data)
     return PaginatedResponse(items=items, page=1, page_size=len(items) or 20, total=len(items))
 
