@@ -97,7 +97,9 @@ async function load() {
       makeupRule.value = exam.value.makeup_rule || 'highest'
       if (exam.value.offering_id) {
         gradebookAPI.bindingOptions(exam.value.offering_id).then(({data}) => {
-          originals.value = (data.exams || []).filter(e => e.id !== Number(examId))
+          originals.value = (data.exams || []).filter(e =>
+            e.id !== Number(examId) && (!e.has_makeup || e.id === exam.value.makeup_for_id),
+          )
         }).catch(() => { originals.value = [] })
       }
       audienceMode.value = exam.value.audience_mode || 'all_enrolled'

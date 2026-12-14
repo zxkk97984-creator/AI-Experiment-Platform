@@ -50,6 +50,31 @@ describe('ExamQuestionEditView', () => {
     }
   })
 
+  it.each([null, 7])('隐藏其他补考已占用的正考，保留自己原有的关联 %s', async (parent) => {
+    const { gradebookAPI } = await import('../../../api/gradebook.js')
+    const options = vi.spyOn(gradebookAPI, 'bindingOptions').mockResolvedValue({ data: { exams: [
+      { id: 5, title: '空闲正考', has_makeup: false },
+      { id: 6, title: '其他补考的正考', has_makeup: true },
+      { id: 7, title: '已关联正考', has_makeup: true },
+    ] } })
+    examsAPI.get.mockResolvedValue({ data: {
+      id: 8, title: '补考', course_id: 1, offering_id: 9, status: 'draft', makeup_for_id: parent,
+    } })
+    const wrapper = mount(ExamQuestionEditView, { global: { stubs: {
+      AppLayout: { template: '<main><slot /></main>' }, TaskAudiencePicker: true, GradebookBindingField: true,
+    } } })
+    try {
+      await flushPromises()
+      const select = wrapper.get('.publish-panel select')
+      const ids = select.findAll('option').slice(1).map(option => Number(option.element.value))
+      expect(ids).toEqual(parent ? [5, 7] : [5])
+      if (parent) expect(select.element.value).toBe(String(parent))
+    } finally {
+      wrapper.unmount()
+      options.mockRestore()
+    }
+  })
+
   it('管理员从课程资料进入后，按真实任务归属返回资料', async () => {
     navigation.route = { params: { id: '8' }, query: { from: 'materials', course_id: '999', offering_id: '999' }, meta: { role: 'admin' } }
     examsAPI.get.mockResolvedValue({ data: { id: 8, title: '期中考试', status: 'draft', course_id: 101, offering_id: 109 } })

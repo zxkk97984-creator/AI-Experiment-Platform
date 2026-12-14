@@ -215,6 +215,28 @@ def test_concurrent_revision_rejects_stale_edits_without_changing_scores(client,
     assert current['revision'] == 2 and current['draft']['rows'][0]['final_score'] == '80.00'
 
 
+def test_archive_history_identifies_its_official_source(client, case):
+    save(client, case, single_config([column()]))
+    edit(client, case, scored(case, {'main': '81'}), 1)
+    first = publish(client, case, 2).json()
+    path = f'{API}/offerings/{case.offering}'
+    archived = client.post(f'{path}/archive', headers=case.headers,
+                           json={'expected_revision': 3, 'reason': 'Archive original transcript'})
+    assert archived.status_code == 201, archived.text
+    history = client.get(f'{path}/snapshots', headers=case.headers).json()['items']
+    assert [row['id'] for row in history] == [archived.json()['id'], first['id']]
+    assert history[0]['source_snapshot_id'] == first['id']
+    assert history[0]['revision'] == 4
+    assert all('payload' not in row for row in history)
+    student = client.get(f'{path}/snapshots', headers=case.student_headers).json()['items']
+    assert [row['id'] for row in student] == [row['id'] for row in history]
+    assert all('source_snapshot_id' not in row for row in student)
+    duplicate = client.post(f'{path}/archive', headers=case.headers,
+                            json={'expected_revision': 4, 'reason': 'Already archived'})
+    assert duplicate.status_code == 409
+    assert duplicate.json()['detail']['code'] == 'GRADEBOOK_ALREADY_ARCHIVED'
+
+
 def test_snapshots_archive_and_adjustment_are_immutable_and_student_filtered(client, db_session_factory, case):
     save(client, case, single_config([column()]))
     edit(client, case, scored(case, {'main': '80'}), 1)
