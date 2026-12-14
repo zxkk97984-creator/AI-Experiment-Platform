@@ -1,6 +1,6 @@
 """TASK-018（F-06）：服务端学习进度——打开记录 in_progress，完成显式操作。
 
-- 唯一键 (lesson_id, student_id)；状态仅 in_progress/completed
+- 唯一键 (scope_key, lesson_id, student_id)；状态仅 in_progress/completed
 - 幂等：start/complete/revert 重复调用结果一致；start 不会把 completed 降级
 - 完成可撤回为 in_progress；课程进度聚合返回 total/completed/percent/next_lesson_id
 - 不导入不可信 localStorage 历史，不记录视频播放位置/停留时长
@@ -8,7 +8,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from app.api.courses import can_access_course_content, require_course
@@ -38,16 +38,6 @@ def _student_only(current_user: User) -> None:
         raise api_error(403, "STUDENT_ONLY", "仅学生可记录学习进度")
 
 
-def _get_progress(db: Session, lesson_id: int, student_id: int, offering_id: int) -> LessonProgress | None:
-    return db.scalar(
-        select(LessonProgress).where(
-            LessonProgress.lesson_id == lesson_id,
-            LessonProgress.student_id == student_id,
-            LessonProgress.offering_id == offering_id,
-        )
-    )
-
-
 def _upsert_progress(
     db: Session, lesson: Lesson, student: User, target_status: str, *,
     offering_id: int | None = None, force: bool = False,
@@ -58,25 +48,44 @@ def _upsert_progress(
     - in_progress（start，force=False）：不降级已完成的课时，只更新访问时间
     - in_progress（revert，force=True）：completed → in_progress 撤回
     """
-    now = datetime.now(UTC)
     from app.services.offering_service import resolve_student_offering
+
     offering = resolve_student_offering(db, lesson.chapter.course_id, student, offering_id)
-    row = _get_progress(db, lesson.id, student.id, offering.id)
-    if row is None:
-        row = LessonProgress(
-            lesson_id=lesson.id, student_id=student.id, status=target_status,
-            offering_id=offering.id, scope_key=f"offering:{offering.id}"
-        )
-        row.last_accessed_at = now
-        db.add(row)
+    now = datetime.now(UTC)
+    scope = (
+        LessonProgress.lesson_id == lesson.id,
+        LessonProgress.student_id == student.id,
+        LessonProgress.offering_id == offering.id,
+    )
+    values = dict(lesson_id=lesson.id, student_id=student.id, offering_id=offering.id,
+                  scope_key=f"offering:{offering.id}", status=target_status, last_accessed_at=now)
+    # 打开只更新访问时间；不从早先读取的对象推导或覆盖另一设备的完成状态。
+    changes = {"last_accessed_at": now, "updated_at": func.now()}
+    if target_status == "completed" or force:
+        changes["status"] = target_status
+
+    query = select(LessonProgress).where(*scope)
+    if db.get_bind().dialect.name == "mysql":
+        # REPEATABLE READ 下即使已取得选课行锁，普通 SELECT 仍可能看不到
+        # 另一设备刚提交的首条记录。直接按复合唯一键写入，不对空区间加锁。
+        from sqlalchemy.dialects.mysql import insert
+
+        # 已关联班级的旧数据可能保留默认 scope_key；不能另建一行。
+        existing_key = db.scalar(select(LessonProgress.scope_key).where(*scope))
+        if existing_key is not None:
+            values["scope_key"] = existing_key
+        db.execute(insert(LessonProgress).values(**values).on_duplicate_key_update(**changes))
+        # 同秒重复打开可能是一次无变化写入，仍须用当前读返回实际状态。
+        query = query.where(LessonProgress.scope_key == values["scope_key"]).with_for_update()
     else:
-        if target_status == "completed" or force:
-            row.status = target_status
-        elif row.status != "completed":
-            row.status = "in_progress"
-        row.last_accessed_at = now
+        # SQLite 的第一条 UPDATE 会取得写锁；同一事务内只有未命中才新建。
+        result = db.execute(update(LessonProgress).where(*scope).values(**changes)
+                            .execution_options(synchronize_session=False))
+        if result.rowcount == 0:
+            db.add(LessonProgress(**values))
+            db.flush()
+    row = db.scalars(query.execution_options(populate_existing=True)).one()
     db.commit()
-    db.refresh(row)
     return row
 
 
