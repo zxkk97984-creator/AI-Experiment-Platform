@@ -323,26 +323,27 @@ def mark_notification_read(db: Session, user: User, notification_id: int) -> boo
 
 
 def mark_all_notifications_read(db: Session, user: User) -> int:
-    rows = db.scalars(
-        select(Notification).where(
-            Notification.recipient_id == user.id,
-            Notification.visible.is_(True),
-        )
-    ).all()
-    existing = set(
-        db.scalars(
-            select(NotificationRead.notification_id).where(
-                NotificationRead.user_id == user.id,
+    read = select(NotificationRead.notification_id).where(NotificationRead.user_id == user.id)
+    ids = db.scalars(select(Notification.id).where(
+        Notification.recipient_id == user.id, Notification.visible.is_(True),
+        ~Notification.id.in_(read),
+    ).order_by(Notification.id)).all()
+    if ids:
+        # A single-item receipt may commit after this lookup. Resolve just the
+        # duplicate row, not the entire batch, and keep its original read time.
+        rows = [{"notification_id": ident, "user_id": user.id} for ident in ids]
+        dialect = db.get_bind().dialect.name
+        if dialect == "mysql":
+            from sqlalchemy.dialects.mysql import insert
+            statement = insert(NotificationRead.__table__).on_duplicate_key_update(read_at=NotificationRead.read_at)
+            db.execute(statement, rows)
+        elif dialect == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert
+            statement = insert(NotificationRead.__table__).on_conflict_do_nothing(
+                index_elements=["notification_id", "user_id"],
             )
-        ).all()
-    )
-    created = 0
-    for row in rows:
-        if row.id not in existing:
-            db.add(NotificationRead(notification_id=row.id, user_id=user.id))
-            created += 1
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
-    return created
+            db.execute(statement, rows)
+        else:
+            db.add_all(NotificationRead(**row) for row in rows)
+    db.commit()
+    return len(ids)
