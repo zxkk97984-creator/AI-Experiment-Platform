@@ -275,7 +275,7 @@ def test_removed_lesson_does_not_reopen_wizard_progress(client, db_session_facto
 
 
 @pytest.mark.parametrize("status", ["draft", "published"])
-def test_grading_history_blocks_removal_before_wizard_cleanup(client, db_session_factory, status):
+def test_grading_history_blocks_removal_and_preserves_wizard_progress(client, db_session_factory, status):
     from app.models import LabAssessment, Lesson
 
     owner = create_user(db_session_factory, "teacher", "teacher")

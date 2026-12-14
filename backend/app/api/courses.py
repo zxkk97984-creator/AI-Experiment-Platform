@@ -755,12 +755,13 @@ def _prepare_lesson_deletion(db, lesson_ids):
         return
     _ensure_lessons_unused(db, lesson_ids)
     keys = [entry_key("lesson", ident) for ident in lesson_ids]
+    # SQLite acquires its write lock only at the first DML. Check for a
+    # concurrent assessment *after* that point; rejection rolls this back.
+    db.execute(delete(LabWizardDraft).where(LabWizardDraft.entry_key.in_(keys)))
     # A version can already have validation work before the first class delivery.
     if db.scalar(select(LabAssessment.id).where(
         LabAssessment.entry_key.in_(keys)).limit(1).with_for_update()) is not None:
         raise api_error(409, "LESSON_HAS_HISTORY", "课时已有实验评测配置，请改为草稿以保留评测历史")
-    # Polymorphic entry keys have no FK cascade. SQLite can reuse a deleted id.
-    db.execute(delete(LabWizardDraft).where(LabWizardDraft.entry_key.in_(keys)))
 
 
 def _ensure_lessons_unused(db, lesson_ids):
