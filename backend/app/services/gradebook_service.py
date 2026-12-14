@@ -286,7 +286,9 @@ def _require_category_space(db, category_id):
 
 def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
     book = book_for(db, offering_id, lock=True)
-    column = bound_column(db, offering_id, kind, ident)
+    # A concurrent first binding may have created the book, category and column
+    # together. Resolve all three from the state protected by the offering lock.
+    column = bound_column(db, offering_id, kind, ident, current=True)
     enabled = binding is None or binding.enabled
     key = (binding and binding.category_key) or default_key
     if not column:
@@ -298,11 +300,13 @@ def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default
                                 source_id=ident, title=title, category_key=key)
     if binding is None:
         return
-    old = db.get(GradebookCategory, column.category_id)
+    old = db.get(GradebookCategory, column.category_id, with_for_update={'read': True},
+                 populate_existing=True)
     dest = old
     if enabled and binding.category_key:
-        dest = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                                        GradebookCategory.key == key))
+        dest = db.scalar(select(GradebookCategory).where(
+            GradebookCategory.gradebook_id == book.id, GradebookCategory.key == key)
+            .with_for_update(read=True).execution_options(populate_existing=True))
         if dest is None:
             raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '分类不存在，请刷新')
     if column.inactive == (not enabled) and dest.id == old.id:
