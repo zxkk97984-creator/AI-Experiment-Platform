@@ -8,6 +8,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -15,7 +16,10 @@ const app = useAppStore()
 const examId = Number(route.params.id)
 
 const loading = ref(true)
-const error = ref(false)
+const error = ref('')
+const timelineLoading = ref(false)
+const stale = ref(false)
+const requests = createLatestRequestGuard()
 const data = ref(null)
 const selectedStudentId = ref(null)
 let pollTimer = null
@@ -66,27 +70,57 @@ function statusLabel(status) {
   }[status] || status
 }
 
+function selectStudent(studentId) {
+  selectedStudentId.value = studentId
+  load()
+}
+
 async function load({ silent = false } = {}) {
-  if (!silent) loading.value = true
-  error.value = false
+  const token = requests.begin()
+  window.clearTimeout(pollTimer)
+  if (!silent) {
+    loading.value = !data.value
+    timelineLoading.value = true
+    error.value = ''
+  }
+  let retry = true
   try {
-    const response = await examsAPI.getProctor(examId, { limit: 200 })
+    // 服务端先按学生筛选再截取最近 200 条。班级汇总与名单不受筛选影响。
+    const params = { limit: 200 }
+    if (selectedStudentId.value != null) params.student_id = selectedStudentId.value
+    const response = await examsAPI.getProctor(examId, params)
+    if (!requests.isLatest(token)) return
     data.value = response.data
+    stale.value = false
+    error.value = ''
   } catch (err) {
-    if (!silent) error.value = true
-    if (err.response?.status === 403) app.showToast('只有本场考试的任课教师可以查看监考数据', 'error')
+    if (!requests.isLatest(token)) return
+    if (err.response?.status === 403) {
+      retry = false
+      data.value = null
+      selectedStudentId.value = null
+      error.value = '只有本场考试的任课教师可以查看监考数据'
+      app.showToast(error.value, 'error')
+    } else if (silent && data.value) {
+      stale.value = true
+    } else {
+      data.value = null
+      error.value = '监考数据加载失败，请重试'
+    }
   } finally {
-    loading.value = false
+    if (requests.isLatest(token)) {
+      loading.value = false
+      timelineLoading.value = false
+      if (retry) pollTimer = window.setTimeout(() => load({ silent: true }), 15_000)
+    }
   }
 }
 
-onMounted(() => {
-  load()
-  // 只读轮询刷新，避免教师手动刷新页面
-  pollTimer = window.setInterval(() => load({ silent: true }), 15_000)
+onMounted(() => load())
+onBeforeUnmount(() => {
+  requests.invalidate()
+  window.clearTimeout(pollTimer)
 })
-
-onBeforeUnmount(() => { window.clearInterval(pollTimer) })
 </script>
 
 <template>
@@ -116,6 +150,7 @@ onBeforeUnmount(() => { window.clearInterval(pollTimer) })
                            empty-title="还没有学生开始考试"
                            empty-body="学生点击开始后，这里会显示作答状态与异常事件。"
                            @retry="load()">
+        <p v-if="stale" class="readonly-note" role="status">自动刷新失败，当前展示上次成功获取的数据。可点击刷新重试。</p>
         <section class="totals">
           <article><span>参与学生</span><strong>{{ totals.students }}</strong></article>
           <article><span>作答中</span><strong>{{ totals.in_progress }}</strong></article>
@@ -127,7 +162,7 @@ onBeforeUnmount(() => { window.clearInterval(pollTimer) })
         <section class="panel">
           <header class="panel-head">
             <h2>学生状态</h2>
-            <button v-if="selectedStudentId != null" type="button" class="btn btn-ghost" @click="selectedStudentId = null">查看全部事件</button>
+            <button v-if="selectedStudentId != null" type="button" class="btn btn-ghost" @click="selectStudent(null)">查看全部事件</button>
           </header>
           <div class="table-wrap">
             <table>
@@ -142,7 +177,7 @@ onBeforeUnmount(() => { window.clearInterval(pollTimer) })
                   <td>{{ formatDuration(row.away_total_ms) }}</td>
                   <td>{{ row.device_switch_count }}</td>
                   <td>{{ row.last_saved_at ? formatDateTime(row.last_saved_at) : '—' }}</td>
-                  <td><button type="button" class="btn btn-ghost" @click="selectedStudentId = row.student_id">事件</button></td>
+                  <td><button type="button" class="btn btn-ghost" @click="selectStudent(row.student_id)">事件</button></td>
                 </tr>
               </tbody>
             </table>
@@ -152,9 +187,10 @@ onBeforeUnmount(() => { window.clearInterval(pollTimer) })
         <section class="panel">
           <header class="panel-head">
             <h2>事件时间线</h2>
-            <span class="panel-note">{{ selectedStudent ? `${selectedStudent.display_name} · ` : '' }}最近 {{ visibleEvents.length }} 条</span>
+            <span v-if="!timelineLoading" class="panel-note">{{ selectedStudent ? `${selectedStudent.display_name} · ` : '' }}最近 {{ visibleEvents.length }} 条</span>
           </header>
-          <ol v-if="visibleEvents.length" class="timeline">
+          <p v-if="timelineLoading" class="panel-empty" role="status">正在加载事件…</p>
+          <ol v-else-if="visibleEvents.length" class="timeline">
             <li v-for="event in visibleEvents" :key="event.id" :class="event.kind">
               <span class="time">{{ formatDateTime(event.server_ts) }}</span>
               <strong>{{ eventLabel(event.kind) }}</strong>
