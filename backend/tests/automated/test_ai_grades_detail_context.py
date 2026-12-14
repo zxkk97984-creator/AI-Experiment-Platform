@@ -191,6 +191,23 @@ class TestDetailContextExam:
         # 考试题无 title 列 → question_title 回退 prompt
         assert data["question_title"] == "写函数"
 
+    def test_saved_answer_uses_paper_submission_time(self, client, db_session_factory):
+        teacher = create_user(db_session_factory, "dce_time_t", "teacher", real_name="王老师")
+        student = create_user(db_session_factory, "dce_time_s", "student", real_name="李同学")
+        saved = datetime(2026, 9, 17, 1, 5, tzinfo=timezone.utc)
+        submitted = datetime(2026, 9, 17, 1, 48, tzinfo=timezone.utc)
+        with db_session_factory() as db:
+            grade_id, _ = _seed_exam_grade(db, teacher, student)
+            answer = db.get(ExamAnswer, db.get(CodeGrade, grade_id).exam_answer_id)
+            answer.created_at = saved
+            db.get(ExamSubmission, answer.submission_id).submitted_at = submitted
+            db.commit()
+
+        token, _ = login(client, "dce_time_t")
+        detail = client.get(f"/api/v1/ai-grading/grades/{grade_id}", headers=auth_header(token))
+        assert detail.status_code == 200
+        assert detail.json()["submitted_at"] == _iso(submitted)
+
 
 class TestDetailContextIncomplete:
     """进行中评分：finished_at 等终态字段为 None"""
