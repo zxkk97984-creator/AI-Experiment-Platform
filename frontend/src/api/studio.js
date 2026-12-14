@@ -26,7 +26,7 @@ export const studioAPI = {
   },
 
   // 发布与版本
-  publish(id) { return client.post(`/studio/templates/${id}/publish`) },
+  publish(id, base) { return client.post(`/studio/templates/${id}/publish` + (base == null ? "" : "?manual_base=" + base)) },
   getVersions(id) { return client.get(`/studio/templates/${id}/versions`) },
   getVersion(id, versionId) { return client.get(`/studio/templates/${id}/versions/${versionId}`) },
 

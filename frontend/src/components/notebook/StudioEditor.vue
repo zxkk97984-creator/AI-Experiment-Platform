@@ -24,12 +24,38 @@ const loading = ref(true)
 const history = ref([])
 const showHistory = ref(false)
 const showLabPanel = ref(false)
-const labPanelOpened = ref(false)
-watch(showLabPanel, (show) => { if (show) labPanelOpened.value = true })
+
+watch(showLabPanel, (show) => { if (show) {
+    envDraftPolicy.value = store.importPolicyMode
+    envDraftAllowed.value = [...store.allowedImports]
+    envDraftId.value = store.environmentVersionId
+  } else focusLabPublishing.value = 0 })
 const labDirty = ref(false)
 const labConfigured = ref(false)
 const focusLabPublishing = ref(0)
-const focusStageProgression = ref(0)
+const wizard = ref(null)
+const manualBase = ref(null)
+function restoreSettings(state) {
+  envDraftPolicy.value = state.policy || 'unrestricted'
+  envDraftAllowed.value = state.allowed || []
+  envDraftId.value = state.config.environment_version_id
+}
+function syncEnvironment(id) {
+  envDraftId.value = id
+  if (id === store.environmentVersionId && envDraftPolicy.value === store.importPolicyMode &&
+      JSON.stringify(envDraftAllowed.value) === JSON.stringify(store.allowedImports)) return
+  store.setEnvironment(id, envDraftPolicy.value, envDraftPolicy.value === 'restricted' ? [...envDraftAllowed.value] : [])
+}
+async function closeWizard() {
+  if (await wizard.value?.close() !== false) showLabPanel.value = false
+}
+let clearProgress
+function publishManual(base, flush) {
+  clearProgress = flush
+  manualBase.value = base
+  showLabPanel.value = false
+  openPublishDialog()
+}
 const hasUnsavedChanges = computed(() => store.dirty || labDirty.value)
 const templateSignature = computed(() => JSON.stringify({
   cells: store.sortedCells.map(({ id, type, source, order, student_editable, source_hidden }) => ({ id, type, source, order, student_editable, source_hidden })),
@@ -134,12 +160,6 @@ function showLabPublishing() {
   focusLabPublishing.value += 1
 }
 
-// 分关编辑入口：打开实验评测面板并定位到「分关学习与逐关检查」。
-function showStageProgression() {
-  showLabPanel.value = true
-  focusStageProgression.value += 1
-}
-
 // Notebook 数据面板的旧路径修改建议：教师确认后写入对应单元格源码（纳入 dirty）。
 function handleConvertReportCell(cellId) {
   if (store.convertReportCell(cellId)) app.showToast('已转换为可填写报告格，保存后生效', 'success')
@@ -169,7 +189,10 @@ const publishConfigError = computed(() => {
 })
 
 function confirmPublish() {
-  if (labConfigured.value) { showLabPublishing(); return }
+  if (store.lessonId || store.moduleId) { showLabPublishing(); return }
+  openPublishDialog()
+}
+function openPublishDialog() {
   publishTimeout.value = store.cellTimeoutSeconds ?? 120
   publishIdleMinutes.value = Math.round((store.kernelIdleSeconds ?? 900) / 60)
   showPublishDialog.value = true
@@ -184,8 +207,8 @@ async function doPublish() {
   })
   publishBusy.value = true
   try {
-    const version = await store.publish()
-    if (version) showPublishDialog.value = false
+    const version = await store.publish(manualBase.value)
+    if (version) { showPublishDialog.value = false; await clearProgress?.(true) }
     if (store.error?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED') {
       showPublishDialog.value = false
       labConfigured.value = true
@@ -587,9 +610,8 @@ function handleMarkdownEdit(cellId) {
         <span class="revision-badge">rev {{ store.draftRevision }}</span>
       </div>
       <div class="toolbar-right">
-        <button v-if="store.lessonId || store.moduleId" class="tb-btn" :class="{ active: showLabPanel }" :aria-expanded="showLabPanel" @click="showLabPanel = !showLabPanel">实验评测{{ labDirty ? ' · 未保存' : '' }}</button>
-        <button v-if="store.lessonId || store.moduleId" class="tb-btn" title="分关学习设置" @click="showStageProgression">分关</button>
-        <button class="tb-btn" :class="{ active: showEnvPanel }" @click="showEnvPanel ? (showEnvPanel = false) : openEnvPanel()" title="运行环境与导入规则">
+        <button v-if="store.lessonId || store.moduleId" class="tb-btn" :class="{ active: showLabPanel }" :aria-expanded="showLabPanel" @click="showLabPanel = !showLabPanel">实验设置{{ labDirty ? ' · 未保存' : '' }}</button>
+        <button v-else class="tb-btn" :class="{ active: showEnvPanel }" @click="showEnvPanel ? (showEnvPanel = false) : openEnvPanel()" title="运行环境与导入规则">
           环境{{ selectedEnv ? `：${selectedEnv.display_name} v${selectedEnv.version_number}` : '' }}
         </button>
         <span class="save-state" :class="{ dirty: store.dirty, conflict: store.conflict }">{{ store.conflict ? '冲突' : store.dirty ? '未保存' : store.saving ? '保存中…' : '已保存' }}</span>
@@ -602,7 +624,33 @@ function handleMarkdownEdit(cellId) {
       </div>
     </div>
 
-    <LabAssessmentPanel v-if="labPanelOpened && (store.lessonId || store.moduleId)" v-show="showLabPanel" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :focus-progression="focusStageProgression" :save-template="handleSave" @dirty="labDirty = $event" @configured="labConfigured = $event" @environment="store.setEnvironment($event, store.importPolicyMode, [...store.allowedImports])" @import-starter="replaceWithStarter" @apply-cell-source="handleApplyCellSource" @convert-report-cell="handleConvertReportCell" />
+    <Teleport to="body">
+      <div v-if="showLabPanel" class="modal-overlay" @keydown.esc.stop="closeWizard">
+        <div v-dialog-focus role="dialog" aria-modal="true" aria-label="实验设置" style="width:min(1120px,96vw)">
+          <LabAssessmentPanel ref="wizard" wizard :title="store.name" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :policy="envDraftPolicy" :allowed="envDraftAllowed" @restore="restoreSettings" @pending="labDirty = $event" @preview-env="envDraftId = $event" @finished="showLabPanel = false" @manual="publishManual" @close="closeWizard" :save-template="handleSave" @configured="labConfigured = $event" @environment="syncEnvironment" @import-starter="replaceWithStarter" @apply-cell-source="handleApplyCellSource" @convert-report-cell="handleConvertReportCell" >
+            <template #imports>
+              <div class="lab-field">
+          <label class="env-panel-label">导入规则</label>
+          <DsSelect v-model="envDraftPolicy" class="env-panel-select">
+            <option value="unrestricted">不限制（学生可导入任何库）</option>
+            <option value="restricted">限定白名单（教学规则）</option>
+          </DsSelect>
+
+      <div v-if="envDraftPolicy === 'restricted'" class="env-panel-chips">
+        <label v-for="name in envImportCandidates" :key="name" class="env-panel-chip">
+          <input type="checkbox" :checked="envDraftAllowed.includes(name)" @change="toggleEnvDraftImport(name)" />
+          {{ name }}
+        </label>
+        <p v-if="!envImportCandidates.length" class="env-panel-hint">当前环境未提供教学库，可留空白名单（仅标准库）</p>
+      </div>
+      <p v-if="envMismatch" class="env-panel-hint warn">{{ envMismatch }}</p>
+
+              </div>
+            </template>
+          </LabAssessmentPanel>
+        </div>
+      </div>
+    </Teleport>
 
     <!-- ── 环境设置面板（Phase 4：教师选择，纳入 dirty 随草稿保存） ── -->
     <div v-if="showEnvPanel" class="env-panel">

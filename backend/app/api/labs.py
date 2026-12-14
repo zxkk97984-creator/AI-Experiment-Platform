@@ -8,6 +8,9 @@ from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+from app.models.lab import LabWizardDraft
+from app.models import NotebookTemplate
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -29,7 +32,7 @@ from app.storage import StorageArea, StorageService
 
 
 def require_enabled(request: Request, settings: Settings = Depends(get_settings)):
-    if not settings.lab_enabled and not (request.method == 'GET' and request.url.path.endswith('/labs/runtime')):
+    if not settings.lab_enabled and not request.url.path.endswith('/wizard') and not (request.method == 'GET' and request.url.path.endswith('/labs/runtime')):
         raise api_error(503, 'LAB_DISABLED', '实验训练与自动评测尚未启用')
 
 
@@ -52,11 +55,56 @@ def _managed_dataset(db, ident, user):
     return row
 
 
+class WizardWrite(BaseModel):
+    revision: int = Field(ge=0)
+    state: dict = Field(max_length=12)
+
+
+@router.get('/entries/{kind}/{ident}/wizard')
+def read_wizard(kind: EntryType, ident: int, db: Session=Depends(get_db),
+                user: User=Depends(require_roles('teacher','admin'))):
+    entry = authoring.managed_entry(db, kind, ident, user)
+    row = db.get(LabWizardDraft, (user.id, authoring.entry_key(kind, ident)))
+    template = db.get(NotebookTemplate, entry.template_id) if entry.template_id else None
+    return dict(revision=row.revision if row else 0, state=row.state if row else {},
+                current=template.current_version_id if template else None)
+
+
+@router.put('/entries/{kind}/{ident}/wizard')
+def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=Depends(get_db),
+                 user: User=Depends(require_roles('teacher','admin'))):
+    entry = authoring.managed_entry(db, kind, ident, user)
+    key = authoring.entry_key(kind, ident)
+    state = payload.state
+    if state and (state.get('mode') not in ('manual', 'auto') or state.get('step') not in range(5)
+                  or not isinstance(state.get('config'), dict)
+                  or len(json.dumps(state, ensure_ascii=False).encode()) > 2000000):
+        raise api_error(422, 'INVALID_PROGRESS', '向导内容格式或大小不符合要求')
+    db.execute(select(type(entry)).where(type(entry).id == ident).with_for_update())
+    row = db.scalar(select(LabWizardDraft).where(
+        LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key).with_for_update())
+    if (row.revision if row else 0) != payload.revision:
+        raise api_error(409, 'WIZARD_CONFLICT', '另一台设备已更新草稿，请核对后再保存')
+    if not row:
+        row = LabWizardDraft(owner_id=user.id, entry_key=key)
+        db.add(row)
+    row.revision = payload.revision + 1
+    row.state = state
+    db.commit()
+    return {'revision': payload.revision + 1}
+
+
 @router.get('/entries/{kind}/{ident}/assessment')
 def get_assessment(kind: EntryType, ident: int, db: Session=Depends(get_db), user: User=Depends(require_roles('teacher','admin'))):
-    authoring.managed_entry(db,kind,ident,user)
+    entry = authoring.managed_entry(db,kind,ident,user)
     draft,published = authoring.get_assessments(db,kind,ident)
-    return {'draft':authoring.assessment_read(draft,teacher=True),'published':authoring.assessment_read(published,teacher=True)}
+    template = db.get(NotebookTemplate, entry.template_id) if entry.template_id else None
+    result = authoring.assessment_read(draft,teacher=True)
+    if draft and template and draft.template_draft_hash != authoring.template_hash(db, template):
+        result['validated'] = False
+    if result:
+        result["config_hash"] = draft.config_hash
+    return {'draft':result,'published':authoring.assessment_read(published,teacher=True)}
 
 
 @router.put('/entries/{kind}/{ident}/assessment')
@@ -64,7 +112,7 @@ def save_assessment(kind: EntryType, ident: int, payload: LabAssessmentConfig, d
                     user: User=Depends(require_roles('teacher','admin')), settings: Settings=Depends(get_settings)):
     row = authoring.save_draft(db,kind,ident,user,payload,settings)
     db.commit()
-    return authoring.assessment_read(row,teacher=True)
+    return {**authoring.assessment_read(row,teacher=True), "config_hash":row.config_hash}
 
 
 @router.post('/entries/{kind}/{ident}/assessment/check-script')
@@ -123,8 +171,9 @@ def baseline(kind: EntryType, ident: int, db: Session=Depends(get_db),
 
 @router.post('/entries/{kind}/{ident}/assessment/publish')
 def publish(kind: EntryType, ident: int, db: Session=Depends(get_db),
+            expected_base: int | None = None, expected_hash: str | None = None,
             user: User=Depends(require_roles('teacher','admin')),settings: Settings=Depends(get_settings)):
-    row = authoring.publish_assessment(db,kind,ident,user,settings)
+    row = authoring.publish_assessment(db,kind,ident,user,settings, expected_base=expected_base, expected_hash=expected_hash)
     db.commit()
     return authoring.assessment_read(row,teacher=True)
 

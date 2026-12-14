@@ -308,25 +308,25 @@ describe('StudioEditor', () => {
   describe('分关入口', () => {
     const LabPanelStub = {
       name: 'LabAssessmentPanel',
-      props: ['focusProgression', 'focusPublishing', 'kind', 'entryId'],
+      props: ['wizard', 'focusPublishing', 'kind', 'entryId'],
       emits: ['apply-cell-source', 'issues', 'configured', 'dirty'],
       template: '<div class="lab-panel-stub" />',
     }
 
-    it('opens the assessment panel and focuses staged settings from the toolbar', async () => {
+    it('opens the unified settings dialog from the toolbar', async () => {
       storeState.moduleId = 12
       const wrapper = await mountEditor({}, { LabAssessmentPanel: LabPanelStub })
-      await wrapper.findAll('button').find((button) => button.text() === '分关').trigger('click')
+      await wrapper.findAll('button').find((button) => button.text() === '实验设置').trigger('click')
       await flushPromises()
       const panel = wrapper.getComponent(LabPanelStub)
-      expect(panel.props('focusProgression')).toBe(1)
+      expect(panel.props('wizard')).toBeDefined()
       expect(wrapper.get('button[aria-expanded]').attributes('aria-expanded')).toBe('true')
     })
 
     it('applies a teacher-confirmed notebook data path fix to the target cell', async () => {
       storeState.moduleId = 12
       const wrapper = await mountEditor({}, { LabAssessmentPanel: LabPanelStub })
-      await wrapper.findAll('button').find((button) => button.text() === '分关').trigger('click')
+      await wrapper.findAll('button').find((button) => button.text() === '实验设置').trigger('click')
       await flushPromises()
       wrapper.getComponent(LabPanelStub).vm.$emit('apply-cell-source', {
         cell_id: 'c2', source: 'df = pd.read_csv("/course/iris.csv")', message: '建议把 ./iris.csv 改为 /course/iris.csv',
