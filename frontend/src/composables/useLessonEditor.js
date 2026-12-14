@@ -4,6 +4,27 @@ import { coursesAPI } from '../api/courses.js'
 import { useAppStore } from '../stores/app.js'
 
 /**
+ * 在当前课程的章节中定位课时。独立 /lessons/:id 不返回课程 ID，
+ * 不能据此判断路由里的课时是否属于当前课程。找到后无需再取后续页。
+ */
+export async function findCourseLesson(courseId, lessonId) {
+  let pageSize = 100
+  for (let page = 1; ; page++) {
+    const { data } = await coursesAPI.getChapters(courseId, { page, page_size: pageSize })
+    const chapters = Array.isArray(data) ? data : (data.items || [])
+    for (const chapter of chapters) {
+      const found = chapter.lessons?.find(item => String(item.id) === String(lessonId))
+      if (found) return found
+    }
+
+    const total = Number(data.total)
+    if (!chapters.length || !Number.isFinite(total)) return null
+    pageSize = Math.max(1, Number(data.page_size) || chapters.length)
+    if (page * pageSize >= total) return null
+  }
+}
+
+/**
  * 课时编辑页共享逻辑：加载课时、保存、dirty 离开守卫（自定义确认弹窗）、
  * beforeunload 浏览器刷新守卫。
  *
@@ -74,16 +95,13 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
     resolve(false)
   }
 
-  async function load() {
+  async function load(initialLesson) {
     loading.value = true
     loadError.value = ''
     try {
-      const response = await coursesAPI.getChapters(courseId)
-      const raw = response.data
-      const list = Array.isArray(raw) ? raw : (raw.items || [])
-      const found = list
-        .flatMap((chapter) => chapter.lessons || [])
-        .find((item) => String(item.id) === String(lessonId))
+      const found = initialLesson && String(initialLesson.id) === String(lessonId)
+        ? initialLesson
+        : await findCourseLesson(courseId, lessonId)
       if (!found) {
         loadError.value = '课时不存在或已被删除'
         lesson.value = null

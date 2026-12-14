@@ -8,6 +8,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { useLessonEditor } from '../../composables/useLessonEditor.js'
 
 const props = defineProps({
+  initialLesson: { type: Object, default: null },
   courseId: { type: [String, Number], required: true },
   lessonId: { type: [String, Number], required: true },
   backPath: { type: [String, Object], required: true },
@@ -74,7 +75,7 @@ async function fetchPlaybackUrl() {
 }
 
 async function initForm() {
-  await load()
+  await load(props.initialLesson)
   if (lesson.value) {
     title.value = lesson.value.title || ''
     content.value = lesson.value.content || ''

@@ -9,6 +9,7 @@ import { useLessonEditor } from '../../composables/useLessonEditor.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 
 const props = defineProps({
+  initialLesson: { type: Object, default: null },
   courseId: { type: [String, Number], required: true },
   lessonId: { type: [String, Number], required: true },
   backPath: { type: [String, Object], required: true },
@@ -37,7 +38,7 @@ const {
 })
 
 async function initForm() {
-  await load()
+  await load(props.initialLesson)
   if (lesson.value) {
     title.value = lesson.value.title || ''
     content.value = lesson.value.content || ''

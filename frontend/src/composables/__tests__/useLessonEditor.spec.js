@@ -66,6 +66,7 @@ const chaptersResponse = [
 describe('useLessonEditor', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    coursesAPI.getChapters.mockReset()
     routerState.leaveHook = null
     dirty = false
   })
@@ -82,7 +83,7 @@ describe('useLessonEditor', () => {
       const { result } = mountEditor()
       expect(result.loading.value).toBe(true)
       await result.load()
-      expect(coursesAPI.getChapters).toHaveBeenCalledWith(1)
+      expect(coursesAPI.getChapters).toHaveBeenCalledWith(1, { page: 1, page_size: 100 })
       expect(result.lesson.value.title).toBe('原标题')
       expect(result.loading.value).toBe(false)
       expect(result.loadError.value).toBe('')
@@ -93,6 +94,26 @@ describe('useLessonEditor', () => {
       const { result } = mountEditor()
       await result.load()
       expect(result.lesson.value.id).toBe(2)
+    })
+
+    it('复用分派页加载的目标课时，不再重复拉取全部章节', async () => {
+      const { result } = mountEditor()
+      const initial = chaptersResponse[0].lessons[0]
+      await result.load(initial)
+      expect(coursesAPI.getChapters).not.toHaveBeenCalled()
+      expect(result.lesson.value).toEqual(initial)
+      expect(result.loading.value).toBe(false)
+    })
+
+    it('忽略不匹配的初始课时，按接口实际分页大小继续查找并在命中时停止', async () => {
+      coursesAPI.getChapters
+        .mockResolvedValueOnce({ data: { items: [{ id: 3, lessons: [] }], total: 3, page_size: 1 } })
+        .mockResolvedValueOnce({ data: { items: chaptersResponse, total: 3, page_size: 1 } })
+      const { result } = mountEditor()
+      await result.load({ id: 999, title: '另一课时' })
+      expect(result.lesson.value?.id).toBe(2)
+      expect(coursesAPI.getChapters).toHaveBeenCalledTimes(2)
+      expect(coursesAPI.getChapters).toHaveBeenLastCalledWith(1, { page: 2, page_size: 1 })
     })
 
     it('课时不存在时置错误态', async () => {
