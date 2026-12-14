@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
+import { fetchAllPages } from '../../utils/pagination.js'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import CredentialExportPanel from '../../components/admin/CredentialExportPanel.vue'
 import { administrativeAPI } from '../../api/administrative.js'
@@ -24,6 +25,9 @@ const createBusy = ref(false)
 const createError = ref('')
 const createForm = ref({ student_no: '', real_name: '', department: '', administrative_class_id: '', reason: '' })
 const administrativeClasses = ref([])
+const classesLoading = ref(false)
+const classesError = ref('')
+const majorsError = ref('')
 const classDialogOpen = ref(false)
 const classDialogBusy = ref(false)
 const classDialogError = ref('')
@@ -117,20 +121,34 @@ async function changeClassPage(nextPage) {
 function searchStudents() { studentPage.value = 1 }
 function clearSearch() { query.value = ''; studentPage.value = 1 }
 
+async function activeDirectory(fetchPage) {
+  let expected
+  const rows = await fetchAllPages(async params => {
+    const result = await fetchPage({ ...params, status: 'active' })
+    expected ??= result.data.total
+    return result
+  })
+  const unique = new Map(rows.map(row => [row.id, row]))
+  // A page can disappear when someone archives a class during loading.
+  if (unique.size < expected) throw new Error('候选列表已变化')
+  return [...unique.values()]
+}
 async function loadAdministrativeClasses() {
-  if (administrativeClasses.value.length) return
+  if (administrativeClasses.value.length || classesLoading.value) return
+  classesLoading.value = true
+  classesError.value = ''
   try {
-    const { data } = await administrativeAPI.listClasses({ status: 'active', page: 1, page_size: 100 })
-    administrativeClasses.value = data.items || []
+    administrativeClasses.value = await activeDirectory(administrativeAPI.listClasses)
   } catch (e) {
-    createError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
-  }
+    classesError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
+  } finally { classesLoading.value = false }
 }
 async function loadMajors() {
   if (majors.value.length || majorsLoading.value) return
-  majorsLoading.value = true; classDialogError.value = ''
-  try { const { data } = await administrativeAPI.listMajors({ status: 'active', page: 1, page_size: 100 }); majors.value = data.items || [] }
-  catch (e) { classDialogError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
+  majorsLoading.value = true
+  majorsError.value = ''
+  try { majors.value = await activeDirectory(administrativeAPI.listMajors) }
+  catch (e) { majorsError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
   finally { majorsLoading.value = false }
 }
 function openClassDialog() {
@@ -146,6 +164,7 @@ async function createAdministrativeClass() {
   try {
     const { data } = await administrativeAPI.createClass({
       code: form.code.trim(), name: form.name.trim(), entry_year: Number(form.entry_year), major_id: Number(form.major_id),
+      reason: form.reason.trim(),
     })
     administrativeClasses.value = [data, ...administrativeClasses.value]
     createForm.value.administrative_class_id = data.id
@@ -327,9 +346,10 @@ onMounted(load)
           <label>姓名<input v-model="createForm.real_name" required maxlength="80" /></label>
           <label>院系（可选）<input v-model="createForm.department" maxlength="120" /></label>
           <div class="roster-class-field">
-            <label>行政班<DsSelect v-model="createForm.administrative_class_id" required :disabled="createBusy"><option value="">请选择行政班</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
-            <button type="button" class="button button-secondary" :disabled="createBusy" @click="openClassDialog">新建行政班</button>
+            <label>行政班<DsSelect v-model="createForm.administrative_class_id" required :disabled="createBusy || classesLoading || !!classesError"><option value="">{{ classesLoading ? '正在加载行政班…' : '请选择行政班' }}</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
+            <button type="button" class="button button-secondary" :disabled="createBusy || classesLoading || !!classesError" @click="openClassDialog">新建行政班</button>
           </div>
+          <p v-if="classesError" role="alert" class="error">{{ classesError }} <button type="button" @click="loadAdministrativeClasses">重试加载行政班</button></p>
           <label>操作原因<input v-model="createForm.reason" required maxlength="500" placeholder="如：本学期补录学生" /></label>
           <p v-if="createError" role="alert" class="error">{{ createError }}</p>
           <footer class="roster-dialog-actions">
@@ -347,7 +367,8 @@ onMounted(load)
           <button type="button" class="roster-dialog-close" aria-label="关闭新建行政班对话框" @click="classDialogOpen = false"><AppIcon name="close" :size="15" /></button>
         </header>
         <form class="roster-form" @submit.prevent="createAdministrativeClass">
-          <label>专业<DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
+          <label>专业<DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading || !!majorsError"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
+          <p v-if="majorsError" role="alert" class="error">{{ majorsError }} <button type="button" @click="loadMajors">重试加载专业</button></p>
           <div class="roster-class-grid">
             <label>入学年份<input v-model.number="classForm.entry_year" type="number" min="1900" max="9999" required placeholder="如 2026" :disabled="classDialogBusy" /></label>
             <label>行政班编码<input v-model="classForm.code" required maxlength="80" placeholder="如 24621601" :disabled="classDialogBusy" /></label>
@@ -412,8 +433,9 @@ onMounted(load)
 .roster-class-field { display: flex; align-items: flex-end; gap: 8px; }
 .roster-class-field label { flex: 1; min-width: 0; }
 .roster-class-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.roster-dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: var(--space-4); background: color-mix(in oklch, var(--fg) 35%, transparent); }
-.roster-dialog-backdrop--stacked { z-index: 1200; }
+/* 两层弹窗都需低于传送至 body 的 DsSelect 菜单（1000）。 */
+.roster-dialog-backdrop { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; padding: var(--space-4); background: color-mix(in oklch, var(--fg) 35%, transparent); }
+.roster-dialog-backdrop--stacked { z-index: 910; }
 .roster-dialog { width: min(100%, 560px); max-height: 90vh; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-lg); }
 .roster-dialog--credential { width: min(100%, 620px); }
 .roster-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding: var(--space-5); border-bottom: 1px solid var(--border); }
