@@ -21,6 +21,7 @@ const router = useRouter()
 const store = useStudioStore()
 const app = useAppStore()
 const loading = ref(true)
+const loadFailed = ref(false)
 const history = ref([])
 const showHistory = ref(false)
 const showLabPanel = ref(false)
@@ -543,10 +544,11 @@ onBeforeUnmount(() => {
 
 async function init() {
   loading.value = true
+  loadFailed.value = false
   try {
     await Promise.all([store.open(props.templateId), fetchEnvOptions()])
   }
-  catch { app.showToast('加载模板失败', 'error') }
+  catch { loadFailed.value = true }
   finally { loading.value = false }
 }
 init()
@@ -556,10 +558,32 @@ async function handleSave() {
   return await store.saveDraft()
 }
 
+const pendingImport = ref(null)
+const importing = ref(false)
+
 function onFileChange(e) {
-  const f = e.target.files[0]
-  if (!f) return
-  store.importExisting(f).then(() => app.showToast('导入成功', 'success')).catch(e => app.showToast(e.response?.data?.detail?.message || '导入失败', 'error'))
+  const file = e.target.files[0]
+  e.target.value = ''
+  if (!file || importing.value || store.saving || store.conflict) return
+  pendingImport.value = file
+  if (!store.dirty) importFile()
+}
+
+async function importFile() {
+  const file = pendingImport.value
+  pendingImport.value = null
+  if (!file || importing.value) return
+  importing.value = true
+  try {
+    if (await store.importExisting(file)) {
+      editingMarkdownCell.value = null
+      app.showToast('导入成功', 'success')
+    }
+  } catch (e) {
+    app.showToast(e.response?.data?.detail?.message || '导入失败', 'error')
+  } finally {
+    importing.value = false
+  }
 }
 
 function envName(versionId) {
@@ -600,7 +624,12 @@ function handleMarkdownEdit(cellId) {
   <div v-if="loading" class="studio-loading">
     <div class="skeleton-bar" v-for="i in 3" :key="i" :style="{ width: (60 + i * 15) + '%' }"></div>
   </div>
-  <div v-else class="studio-editor">
+  <div v-else-if="loadFailed" class="studio-load-error" role="alert">
+    <p>模板加载失败，请检查网络或确认模板是否仍可访问。</p>
+    <button type="button" class="tb-btn tb-btn-accent" @click="init">重新加载模板</button>
+    <button type="button" class="tb-btn" @click="goBack">返回</button>
+  </div>
+  <div v-else class="studio-editor" :inert="importing">
     <div class="studio-toolbar">
       <div class="toolbar-left">
         <button class="tb-btn" type="button" @click="goBack">
@@ -617,7 +646,7 @@ function handleMarkdownEdit(cellId) {
         <span class="save-state" :class="{ dirty: store.dirty, conflict: store.conflict }">{{ store.conflict ? '冲突' : store.dirty ? '未保存' : store.saving ? '保存中…' : '已保存' }}</span>
         <button class="tb-btn" @click="handleSave" :disabled="store.saving || store.conflict">保存</button>
         <button class="tb-btn tb-btn-accent" @click="confirmPublish" :disabled="store.saving">{{ labConfigured ? '实验发布' : '发布' }}</button>
-        <label class="tb-btn">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" @change="onFileChange" /></label>
+        <label class="tb-btn">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" :disabled="store.saving || store.conflict" @change="onFileChange" /></label>
         <button class="tb-btn" @click="store.exportDraft()">导出</button>
         <button class="tb-btn" @click="loadHistory">历史</button>
         <button class="tb-btn" :class="{ active: store.studentPreview }" @click="store.studentPreview = !store.studentPreview">预览</button>
@@ -800,19 +829,32 @@ function handleMarkdownEdit(cellId) {
       </div>
     </div>
 
-    <!-- 未保存离开确认（替代原 window.confirm，四页统一） -->
-    <ConfirmDialog
-      v-if="showLeaveDialog"
-      title="有未保存的修改"
-      message="确定离开吗？未保存的内容将丢失。"
-      confirm-text="离开"
-      cancel-text="取消"
-      @confirm="onConfirmLeave"
-      @cancel="onCancelLeave"
-    />
   </div>
+
+  <div v-if="importing" class="modal-overlay" role="status">
+    <p class="modal-content">正在导入模板，请稍候…</p>
+  </div>
+  <ConfirmDialog
+    v-if="pendingImport && !showLeaveDialog"
+    title="替换当前草稿？"
+    message="导入会替换当前草稿，未保存的修改将丢失。"
+    confirm-text="替换草稿"
+    danger
+    @confirm="importFile"
+    @cancel="pendingImport = null"
+  />
+  <ConfirmDialog
+    v-if="showLeaveDialog"
+    title="有未保存的修改"
+    message="确定离开吗？未保存的内容将丢失。"
+    confirm-text="离开"
+    cancel-text="取消"
+    @confirm="onConfirmLeave"
+    @cancel="onCancelLeave"
+  />
 </template>
 <style scoped>
+.studio-load-error { padding: var(--space-6); text-align: center; }
 .studio-loading { padding: var(--space-6); }
 .skeleton-bar { height: 16px; margin-bottom: var(--space-3); background: var(--border); border-radius: var(--radius-sm); animation: pulse 1.2s infinite; }
 @keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.8; } }

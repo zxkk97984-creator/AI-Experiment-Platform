@@ -176,6 +176,36 @@ describe('StudioEditor', () => {
     })
   })
 
+  it('模板读取失败不显示上一份草稿的操作栏，点击重试后才可编辑', async () => {
+    storeState.open.mockRejectedValueOnce(new Error('断线'))
+    const wrapper = await mountEditor()
+    expect(wrapper.find('.studio-toolbar').exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('模板')
+    await wrapper.findAll('button').find(b => b.text() === '重新加载模板').trigger('click')
+    await flushPromises()
+    expect(storeState.open).toHaveBeenLastCalledWith('5')
+    expect(storeState.open).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.studio-toolbar').exists()).toBe(true)
+  })
+
+  it('导入替换前确认未保存的内容；取消不发请求，重新选择同一文件可确认导入', async () => {
+    storeState.dirty = true
+    const wrapper = await mountEditor()
+    const input = wrapper.get('input[type=file]')
+    const file = new File(['{}'], 'draft.ipynb')
+    storeState.importExisting.mockResolvedValueOnce({ id: 5 })
+    Object.defineProperty(input.element, 'files', { value: [file] })
+    await input.trigger('change')
+    expect(storeState.importExisting).not.toHaveBeenCalled()
+    await wrapper.findAll('button').find(b => b.text() === '取消').trigger('click')
+    expect(storeState.importExisting).not.toHaveBeenCalled()
+    await input.trigger('change')
+    await wrapper.findAll('button').find(b => b.text() === '替换草稿').trigger('click')
+    await flushPromises()
+    expect(storeState.importExisting).toHaveBeenCalledOnce()
+    expect(storeState.importExisting).toHaveBeenCalledWith(file)
+  })
+
   describe('返回按钮', () => {
     it('backTo 存在时 push 到目标路径', async () => {
       const wrapper = await mountEditor({ backTo: '/teacher/courses/1/manage' })

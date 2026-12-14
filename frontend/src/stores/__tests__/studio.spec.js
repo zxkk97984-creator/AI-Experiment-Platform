@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 
 const mocks = vi.hoisted(() => ({
   getTemplate: vi.fn(),
+  importExisting: vi.fn(),
   createTemplate: vi.fn(),
   updateTemplate: vi.fn(),
   bindTemplate: vi.fn(),
@@ -37,6 +38,139 @@ const codeCell = (overrides = {}) => ({
   student_editable: true,
   source_hidden: false,
   ...overrides,
+})
+
+describe('Studio 草稿与模板会话隔离', () => {
+  const template = (id, revision = 1) => ({
+    data: { id, name: '模板' + id, draft_revision: revision, module_id: id, status: 'draft',
+      draft_cells: [codeCell({ source: '模板' + id })], draft_environment_version_id: 9 },
+  })
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    setActivePinia(createPinia())
+    mocks.getTemplate.mockImplementation(async id => template(id))
+  })
+
+  it('迟到的模板导入不能替换重新打开的草稿', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    let finish
+    mocks.importExisting.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const old = store.importExisting(new File(['{}'], 'draft.ipynb'))
+    store.destroy()
+    await store.open(2)
+    finish(template(1, 3))
+    expect(await old).toBeNull()
+    expect(store.cells[0].source).toBe('模板2')
+    expect(store.draftRevision).toBe(1)
+  })
+
+  it('在另一个模板重新预览同名格时，旧输出不再回填', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    let finish
+    mocks.previewRun.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const old = store.previewRun('cell-abc12345')
+    await store.open(2)
+    finish({ data: { outputs: ['先前模板'] } })
+    await old
+    expect(store.cells[0]._previewOutputs).toBeUndefined()
+  })
+
+  it('保存响应只确认提交时的草稿，之后的内容和设置保留到下一版', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    store.updateCellSource('cell-abc12345', '第一版')
+    let finish
+    mocks.saveDraft.mockImplementationOnce((_, payload) => new Promise(resolve => {
+      finish = () => resolve({ data: { ...template(1, 2).data, draft_cells: payload.cells } })
+    }))
+    const first = store.saveDraft()
+    store.updateCellSource('cell-abc12345', '第二版')
+    store.addCell('markdown', 'cell-abc12345')
+    store.setEnvironment(10, 'restricted', ['numpy'])
+    store.setKernelConfig({ cellTimeoutSeconds: 240 })
+    finish()
+    expect(await first).toBe(false)
+    expect(store.cells).toHaveLength(2)
+    expect(store.cells[0].source).toBe('第二版')
+    expect(store.dirty).toBe(true)
+    expect(store.saved).toBe(false)
+    expect(store.draftRevision).toBe(2)
+    mocks.saveDraft.mockImplementationOnce(async (_, payload) => ({
+      data: { ...template(1, 3).data, draft_cells: payload.cells, draft_environment_version_id: 10 },
+    }))
+    expect(await store.saveDraft()).toBe(true)
+    expect(mocks.saveDraft).toHaveBeenLastCalledWith(1, expect.objectContaining({
+      draft_revision: 2, environment_version_id: 10, allowed_imports: ['numpy'], cell_timeout_seconds: 240,
+      cells: expect.arrayContaining([expect.objectContaining({ source: '第二版' })]),
+    }))
+    expect(store.dirty).toBe(false)
+  })
+
+  it.each(['publish', 'previewRun'])('自动保存期间修改配置，中止 %s 而不继续使用过时版本', async action => {
+    const store = useStudioStore()
+    await store.open(1)
+    store.setKernelConfig({ cellTimeoutSeconds: 180 })
+    let finish
+    mocks.saveDraft.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const pending = action === 'publish' ? store.publish() : store.previewRun('cell-abc12345')
+    store.setEnvironment(12)
+    finish(template(1, 2))
+    await pending
+    expect(mocks[action]).not.toHaveBeenCalled()
+    expect(store.environmentVersionId).toBe(12)
+    expect(store.dirty).toBe(true)
+  })
+
+  it('先打开的模板迟到，不污染后打开的内容与保存目标', async () => {
+    const store = useStudioStore()
+    let finish
+    mocks.getTemplate.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const old = store.open(1)
+    await store.open(2)
+    finish(template(1))
+    await old
+    expect(store.templateId).toBe(2)
+    expect(store.cells[0].source).toBe('模板2')
+    expect(store.moduleId).toBe(2)
+  })
+
+  it('重进同一模板后旧保存不能覆盖新草稿或解除新保存锁', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    let oldDone, latestDone
+    mocks.saveDraft.mockImplementationOnce(() => new Promise(resolve => { oldDone = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { latestDone = resolve }))
+    const old = store.saveDraft()
+    store.destroy()
+    await store.open(1)
+    store.updateCellSource('cell-abc12345', '新窗口')
+    const latest = store.saveDraft()
+    oldDone(template(1, 2))
+    await old
+    expect(store.saving).toBe(true)
+    expect(store.cells[0].source).toBe('新窗口')
+    latestDone(template(1, 3))
+    expect(await latest).toBe(true)
+    expect(store.saving).toBe(false)
+  })
+
+  it('模板发布等待时切换实验，不将后打开的模块发布', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    let finish
+    mocks.publish.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const old = store.publish()
+    store.destroy()
+    await store.open(2)
+    finish({ data: { id: 7, version_number: 1 } })
+    await old
+    expect(mocks.publishModule).not.toHaveBeenCalledWith(2)
+    expect(store.status).toBe('draft')
+    expect(store.currentVersionId).not.toBe(7)
+  })
 })
 
 describe('useStudioStore previewRun', () => {
