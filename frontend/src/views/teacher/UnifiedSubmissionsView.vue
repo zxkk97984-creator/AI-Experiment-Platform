@@ -11,6 +11,7 @@ import { submissionsAPI } from '../../api/submissions.js'
 import { formatSubmissionScore } from '../../utils/submissionScore.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
+import { submissionEntry, submissionOptions } from '../../utils/submissionEntryFilter.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const route = useRoute()
@@ -25,12 +26,18 @@ const pageSize = 10
 const total = ref(0)
 const summary = reactive({ total: 0, pending: 0, graded: 0, review: 0, failed: 0 })
 const filterOptions = reactive({ courses: [], entries: [] })
+const queryKind = typeof route.query.kind === 'string' ? route.query.kind : 'all'
+const initialKind = queryKind === 'all' && route.query.entry_id && ['lesson', 'module'].includes(route.query.entry_type)
+  ? 'experiment'
+  : queryKind
 const filters = reactive({
   q: typeof route.query.q === 'string' ? route.query.q : '',
   courseId: typeof route.query.course_id === 'string' ? route.query.course_id : '',
-  kind: typeof route.query.kind === 'string' ? route.query.kind : 'all',
+  kind: initialKind,
   status: typeof route.query.status === 'string' ? route.query.status : typeof route.query.review_status === 'string' ? 'pending_grading' : 'all',
-  entryId: typeof route.query.entry_id === 'string' ? route.query.entry_id : '',
+  entry: typeof route.query.entry_id === 'string' && route.query.entry_id
+    ? submissionEntry({ id: route.query.entry_id, kind: initialKind, entry_type: route.query.entry_type })
+    : null,
   sort: 'submitted_desc',
 })
 
@@ -49,9 +56,34 @@ const statusMap = {
 }
 const kindMap = { experiment: '实验', assignment: '作业', exam: '考试' }
 
+const selectedKind = computed({
+  get: () => filters.kind,
+  set(kind) {
+    filters.kind = kind
+    filters.entry = null
+  },
+})
+const entryOptions = computed(() => {
+  const options = submissionOptions(filterOptions.entries)
+    .filter(entry => filters.kind === 'all' || entry.kind === filters.kind)
+  const selected = filters.entry
+  // 旧深链可能只有编号，仍按所有匹配来源查询，不能把它显示成某一条同号任务。
+  if (selected && !options.some(entry => entry.key === selected.key)) {
+    options.unshift({ ...selected, label: (kindMap[filters.kind] || '全部类型') + ' · 编号 ' + selected.id })
+  }
+  return options
+})
+const selectedEntry = computed({
+  get: () => filters.entry?.key || '',
+  set(key) {
+    filters.entry = entryOptions.value.find(entry => entry.key === key) || null
+    if (filters.entry) filters.kind = filters.entry.kind
+  },
+})
+
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const hasFilters = computed(() => Boolean(
-  filters.q.trim() || filters.courseId || filters.entryId || filters.kind !== 'all' || filters.status !== 'all',
+  filters.q.trim() || filters.courseId || filters.entry || filters.kind !== 'all' || filters.status !== 'all',
 ))
 
 let searchTimer = null
@@ -76,7 +108,10 @@ async function load() {
     }
     if (filters.q.trim()) params.q = filters.q.trim()
     if (filters.courseId) params.course_id = Number(filters.courseId)
-    if (filters.entryId) params.entry_id = Number(filters.entryId)
+    if (filters.entry) {
+      params.entry_id = filters.entry.id
+      if (filters.entry.entryType) params.entry_type = filters.entry.entryType
+    }
 
     const res = await submissionsAPI.unified(params)
     if (!requestGuard.isLatest(token)) return
@@ -125,7 +160,7 @@ function openRow(row) {
 function clearFilters() {
   filters.q = ''
   filters.courseId = ''
-  filters.entryId = ''
+  filters.entry = null
   filters.kind = 'all'
   filters.status = 'all'
   window.clearTimeout(searchTimer)
@@ -133,7 +168,7 @@ function clearFilters() {
 }
 
 watch(() => filters.q, scheduleSearch)
-watch(() => [filters.courseId, filters.entryId, filters.kind, filters.status, filters.sort], reloadFromFirstPage)
+watch(() => [filters.courseId, filters.entry, filters.kind, filters.status, filters.sort], reloadFromFirstPage)
 onMounted(() => {
   loadOptions()
   load()
@@ -178,7 +213,7 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
           </label>
 
           <label class="select" style="width: 160px;">
-            <DsSelect v-model="filters.kind" aria-label="按提交类型筛选">
+            <DsSelect v-model="selectedKind" aria-label="按提交类型筛选">
               <option value="all">全部类型</option>
               <option value="experiment">实验</option>
               <option value="assignment">作业</option>
@@ -187,9 +222,9 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
           </label>
 
           <label class="select" style="width: 190px;">
-            <DsSelect v-model="filters.entryId" aria-label="按任务筛选">
+            <DsSelect v-model="selectedEntry" aria-label="按任务筛选">
               <option value="">全部实验 / 作业 / 考试</option>
-              <option v-for="entry in filterOptions.entries" :key="entry.kind + '-' + entry.id" :value="String(entry.id)">{{ entry.name }}</option>
+              <option v-for="entry in entryOptions" :key="entry.key" :value="entry.key">{{ entry.label }}</option>
             </DsSelect>
           </label>
 

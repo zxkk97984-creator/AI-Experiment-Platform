@@ -246,4 +246,19 @@ describe('实验模块管理页 ExperimentManageView', () => {
     expect(experimentsAPI.unpublishModule).toHaveBeenCalledWith(1)
     expect(showToastMock).toHaveBeenCalledWith('已下架', 'success')
   })
+
+  it('页头查看全部提交，行内只查看该独立实验的提交', async () => {
+    experimentsAPI.listModules.mockResolvedValue({ data: { items: makeModules(2) } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    const view = scope => scope.findAll('button').find(button => button.text() === '查看提交')
+    await view(wrapper.get('.page-head')).trigger('click')
+    expect(pushMock).toHaveBeenCalledWith('/teacher/submissions')
+    await view(wrapper.findAll('.module-row')[1]).trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith({
+      path: '/teacher/submissions', query: { entry_id: '2', entry_type: 'module' },
+    })
+    expect(pushMock).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
 })
