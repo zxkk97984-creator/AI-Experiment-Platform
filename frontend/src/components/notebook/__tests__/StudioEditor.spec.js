@@ -101,6 +101,8 @@ describe('StudioEditor', () => {
     routerState.leaveHook = null
     storeState.dirty = false
     storeState.conflict = false
+    storeState.conflictMessage = ''
+    storeState.error = null
     storeState.name = '测试模板'
     storeState.environmentVersionId = null
     storeState.lessonId = null
@@ -248,6 +250,45 @@ describe('StudioEditor', () => {
   })
 
   describe('发布确认', () => {
+    it('发布冲突关闭弹窗，原地显示刷新提示并停用发布，不能静默重试', async () => {
+      const wrapper = await mountEditor()
+      const publish = () => wrapper.findAll('button').find(b => b.text() === '发布')
+      await publish().trigger('click')
+      storeState.publish.mockImplementationOnce(async () => {
+        storeState.conflict = true
+        storeState.conflictMessage = '草稿已变化，请刷新后核对'
+        return null
+      })
+      await wrapper.get('.publish-modal .tb-btn-accent').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.publish-modal').exists()).toBe(false)
+      expect(wrapper.get('.conflict-banner').text()).toContain('请刷新后核对')
+      expect(publish().element.disabled).toBe(true)
+      expect(storeState.open).toHaveBeenCalledTimes(1)
+      await wrapper.get('.conflict-reload').trigger('click')
+      expect(storeState.open).toHaveBeenCalledTimes(2)
+      expect(storeState.publish).toHaveBeenCalledTimes(1)
+    })
+
+    it('普通发布失败展示原因，留住配置并允许教师自己再次确认', async () => {
+      const wrapper = await mountEditor()
+      await wrapper.findAll('button').find(b => b.text() === '发布').trigger('click')
+      await wrapper.get('input[aria-label="单格执行超时秒数"]').setValue('300')
+      storeState.publish.mockImplementationOnce(async () => {
+        storeState.error = { code: 'PUBLISH_FAILED', message: '运行环境暂不可用' }
+        return null
+      }).mockResolvedValueOnce({ id: 7 })
+      const confirm = wrapper.get('.publish-modal .tb-btn-accent')
+      await confirm.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.publish-modal [role=alert]').text()).toContain('运行环境暂不可用')
+      expect(wrapper.get('input[aria-label="单格执行超时秒数"]').element.value).toBe('300')
+      expect(storeState.publish).toHaveBeenCalledTimes(1)
+      await confirm.trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.publish-modal').exists()).toBe(false)
+    })
+
     it('优先显示实验标题，并将环境与可用库作为辅助信息', async () => {
       storeState.name = '基础环境：排序与查找'
       storeState.environmentVersionId = 7

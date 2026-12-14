@@ -322,6 +322,7 @@ export const useStudioStore = defineStore('studio', () => {
     if (saving.value || conflict.value || !templateId.value) return null
     const owner = session
     const targetModule = moduleId.value
+    error.value = null
     if (dirty.value) {
       const ok = await saveDraft()
       if (!ok || owner !== session) return null
@@ -354,7 +355,14 @@ export const useStudioStore = defineStore('studio', () => {
       return res.data
     } catch (e) {
       if (owner !== session) return null
-      error.value = { code: e.response?.data?.detail?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED' ? 'LAB_ASSESSMENT_PUBLISH_REQUIRED' : 'PUBLISH_FAILED', message: e.response?.data?.detail?.message || '发布失败' }
+      const detail = e.response?.data?.detail
+      // 导入与发布之间草稿或已发布基线可能变化；保留本地版本，待教师主动刷新核对。
+      if (detail?.code === 'REVISION_CONFLICT' || detail?.code === 'VERSION_CHANGED') {
+        conflict.value = true
+        conflictMessage.value = detail.message || '模板已被其他会话修改，请刷新后核对'
+      } else {
+        error.value = { code: detail?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED' ? detail.code : 'PUBLISH_FAILED', message: detail?.message || '发布失败' }
+      }
       return null
     } finally {
       if (owner === session) saving.value = false
@@ -383,8 +391,12 @@ export const useStudioStore = defineStore('studio', () => {
 
   async function exportVersion(versionId) {
     try {
-      const res = await studioAPI.exportVersion(templateId.value, versionId)
-      downloadBlob(res, `template-${templateId.value}-v${versionId}.zip`)
+      const id = templateId.value
+      const res = await studioAPI.exportVersion(id, versionId)
+      // 版本记录 ID 跨模板递增，不是教师所见的版本号。采用服务端导出的本模板版本号。
+      const match = res.headers?.['content-disposition']?.match(/filename="template-(\d+)-v(\d+)\.zip"/i)
+      const suffix = match?.[1] === String(id) ? `v${match[2]}` : `record-${versionId}`
+      downloadBlob(res, `template-${id}-${suffix}.zip`)
     } catch {
       app.showToast('导出失败', 'error')
     }

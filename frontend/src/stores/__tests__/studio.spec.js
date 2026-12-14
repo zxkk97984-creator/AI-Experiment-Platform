@@ -547,6 +547,34 @@ describe('useStudioStore publish（实验模块联动发布）', () => {
     setActivePinia(createPinia())
   })
 
+  it.each(['REVISION_CONFLICT', 'VERSION_CHANGED'])('发布中遇到 %s 时锁住旧草稿，主动刷新后才可再发布', async code => {
+    const store = useStudioStore()
+    const template = revision => ({ data: { id: 64, name: '练习', draft_revision: revision,
+      status: 'draft', draft_cells: [codeCell({ source: 'v' + revision })] } })
+    mocks.getTemplate.mockResolvedValueOnce(template(2)).mockResolvedValue(template(3))
+    await store.open(64)
+    mocks.publish.mockRejectedValueOnce({ response: { status: 409, data: { detail: {
+      code, message: '草稿已变化，请刷新后核对', fields: { current_revision: 3 },
+    } } } }).mockResolvedValue({ data: { id: 9, version_number: 1 } })
+
+    expect(await store.publish(0)).toBeNull()
+    expect(store.conflict).toBe(true)
+    expect(store.conflictMessage).toContain('请刷新后核对')
+    expect(store.status).toBe('draft')
+    expect(store.cells[0].source).toBe('v2')
+    expect(store.draftRevision).toBe(2)
+    expect(await store.publish(0)).toBeNull()
+    expect(mocks.publish).toHaveBeenCalledTimes(1)
+    expect(mocks.getTemplate).toHaveBeenCalledTimes(1)
+    expect(mocks.publishModule).not.toHaveBeenCalled()
+
+    await store.open(64)
+    expect(store.conflict).toBe(false)
+    expect(store.cells[0].source).toBe('v3')
+    expect(await store.publish(0)).toEqual({ id: 9, version_number: 1 })
+    expect(mocks.publish).toHaveBeenCalledTimes(2)
+  })
+
   it('课时模板（未绑定模块）：仅发布模板版本，提示已发布版本', async () => {
     const store = useStudioStore()
     store.templateId = 64

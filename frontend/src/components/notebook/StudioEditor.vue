@@ -75,6 +75,7 @@ const historicalEnvLoads = new Map()
 const showEnvPanel = ref(false)
 const showPublishDialog = ref(false)
 const publishBusy = ref(false)
+const publishError = ref('')
 const envDraftId = ref(null)          // 面板中待应用的草稿环境（确认后写 store）
 const envDraftPolicy = ref('unrestricted')
 const envDraftAllowed = ref([])
@@ -198,13 +199,15 @@ function confirmPublish() {
   openPublishDialog()
 }
 function openPublishDialog() {
+  publishError.value = ''
   publishTimeout.value = store.cellTimeoutSeconds ?? 120
   publishIdleMinutes.value = Math.round((store.kernelIdleSeconds ?? 900) / 60)
   showPublishDialog.value = true
 }
 
 async function doPublish() {
-  if (publishConfigError.value) return
+  if (publishBusy.value || store.saving || store.conflict || publishConfigError.value) return
+  publishError.value = ''
   // 与 cells、环境同一草稿 revision 保存；publish() 会先保存草稿再发布，因此发布即冻结
   store.setKernelConfig({
     cellTimeoutSeconds: Number(publishTimeout.value),
@@ -213,11 +216,17 @@ async function doPublish() {
   publishBusy.value = true
   try {
     const version = await store.publish(manualBase.value)
-    if (version) { showPublishDialog.value = false; await clearProgress?.(true) }
-    if (store.error?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED') {
+    if (version) {
+      showPublishDialog.value = false
+      await clearProgress?.(true)
+    } else if (store.conflict) {
+      showPublishDialog.value = false
+    } else if (store.error?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED') {
       showPublishDialog.value = false
       labConfigured.value = true
       showLabPublishing()
+    } else {
+      publishError.value = store.error?.message || '未能完成发布，请核对当前草稿后重试'
     }
   } finally {
     publishBusy.value = false
@@ -677,7 +686,7 @@ function handleMarkdownEdit(cellId) {
         </button>
         <span class="save-state" :class="{ dirty: store.dirty, conflict: store.conflict }">{{ store.conflict ? '冲突' : store.dirty ? '未保存' : store.saving ? '保存中…' : '已保存' }}</span>
         <button class="tb-btn" @click="handleSave" :disabled="store.saving || store.conflict">保存</button>
-        <button class="tb-btn tb-btn-accent" @click="confirmPublish" :disabled="store.saving">{{ labConfigured ? '实验发布' : '发布' }}</button>
+        <button class="tb-btn tb-btn-accent" @click="confirmPublish" :disabled="store.saving || store.conflict">{{ labConfigured ? '实验发布' : '发布' }}</button>
         <label class="tb-btn">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" :disabled="store.saving || store.conflict" @change="onFileChange" /></label>
         <button class="tb-btn" @click="exportDraft()" :disabled="exporting || store.saving || store.conflict">导出</button>
         <button class="tb-btn" @click="loadHistory">历史</button>
@@ -741,7 +750,7 @@ function handleMarkdownEdit(cellId) {
         <button class="tb-btn tb-btn-accent" @click="applyEnvSettings">应用（保存后生效）</button>
       </div>
     </div>
-    <div v-if="store.conflict" class="conflict-banner">
+    <div v-if="store.conflict" class="conflict-banner" role="alert">
       <span>{{ store.conflictMessage }}</span>
       <button class="conflict-reload" @click="init">刷新</button>
     </div>
@@ -854,6 +863,7 @@ function handleMarkdownEdit(cellId) {
               />
             </label>
             <p v-if="publishConfigError" class="rc-error" role="alert">{{ publishConfigError }}</p>
+            <p v-else-if="publishError" class="rc-error" role="alert">{{ publishError }}</p>
             <p class="rc-hint">发布后锁定，调整需发布新版本；已有实验继续使用原版本配置。</p>
           </div>
         </div>
