@@ -11,6 +11,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import { useAuthStore } from '../../stores/auth.js'
+import { parseApiDateTime } from '../../utils/format.js'
 
 const auth = useAuthStore()
 const router = useRouter()
@@ -139,7 +140,7 @@ function go(route) {
 
 function formatTime(value) {
   if (!value) return ''
-  const date = new Date(value)
+  const date = parseApiDateTime(value)
   return Number.isNaN(date.getTime()) ? '' : timeFmt.format(date)
 }
 
