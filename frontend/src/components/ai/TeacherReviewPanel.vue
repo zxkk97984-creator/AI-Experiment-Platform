@@ -13,9 +13,10 @@ const props = defineProps({
   submitting: { type: Boolean, default: false },
 })
 
-const emit = defineEmits(['submit'])
+const emit = defineEmits(['submit', 'open-manual'])
+const manualScore = computed(() => props.detail?.assignment_manual_score_100)
 
-const editing = ref(props.detail?.status === 'review_required')
+const editing = ref(manualScore.value == null && props.detail?.status === 'review_required')
 const a = ref(null)
 const q = ref(null)
 const useFinal = ref(false)
@@ -131,7 +132,7 @@ function closeEditor() {
 defineExpose({ clearDraft, closeEditor })
 
 onMounted(() => {
-  if (loadDraft()) {
+  if (manualScore.value == null && loadDraft()) {
     restoredTip.value = true
   }
 })
@@ -173,19 +174,22 @@ const historyRows = computed(() => {
     <header class="review-panel__head">
       <div class="review-panel__heading">
         <h3 class="review-panel__title">教师复核</h3>
-        <span class="review-panel__status">{{ panelTitle }}</span>
+        <span class="review-panel__status">{{ manualScore != null ? '人工评分已生效' : panelTitle }}</span>
       </div>
       <div class="review-panel__summary">
         <div class="summary-item">
           <span>当前正式得分</span>
-          <strong>{{ origFinal ?? '—' }}</strong>
+          <strong>{{ manualScore ?? origFinal ?? '—' }}</strong>
         </div>
-        <div class="summary-item">
+        <div v-if="manualScore == null" class="summary-item">
           <span>是否经教师调整</span>
           <strong>{{ historyRows.length ? `已调整 ${historyRows.length} 次` : '尚未经过教师调整' }}</strong>
         </div>
       </div>
-      <button type="button" class="btn-outline review-edit-btn" @click="editing = true">
+      <button v-if="manualScore != null" type="button" class="btn-outline manual-score-link" @click="emit('open-manual')">
+        前往作业提交调整
+      </button>
+      <button v-else type="button" class="btn-outline review-edit-btn" @click="editing = true">
         {{ isReview ? '立即复核' : '调整评分' }}
       </button>
     </header>
@@ -203,7 +207,7 @@ const historyRows = computed(() => {
     </div>
 
     <!-- 调整评分弹窗：字段与原先内嵌表单一致，仅从页面内嵌改为弹窗填写 -->
-    <div v-if="editing" class="confirm-overlay" @click.self="editing = false">
+    <div v-if="editing && manualScore == null" class="confirm-overlay" @click.self="editing = false">
       <div class="review-dialog" v-dialog-focus role="dialog" aria-modal="true" aria-label="教师复核调整">
         <h3 class="review-dialog__title">{{ isReview ? '教师复核' : '调整评分' }}</h3>
 
@@ -268,7 +272,7 @@ const historyRows = computed(() => {
     </div>
 
     <!-- 确认弹窗 -->
-    <div v-if="confirmOpen" class="confirm-overlay confirm-overlay--above" @click.self="confirmOpen = false">
+    <div v-if="confirmOpen && manualScore == null" class="confirm-overlay confirm-overlay--above" @click.self="confirmOpen = false">
       <div class="confirm-dialog" v-dialog-focus role="dialog" aria-modal="true" aria-label="确认覆盖评分">
         <h3 class="confirm-dialog__title">确认{{ confirmTitle }}？</h3>
         <dl class="confirm-dialog__list">

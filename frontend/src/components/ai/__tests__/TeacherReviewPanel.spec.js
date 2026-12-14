@@ -30,6 +30,17 @@ beforeEach(() => {
 })
 
 describe('TeacherReviewPanel', () => {
+  it.each([REVIEW_DETAIL, DONE_DETAIL])('人工作业分生效时保留历史，不再通过 AI 面板改分', async detail => {
+    const wrapper = mountPanel({ ...detail, assignment_manual_score_100: 0, submission_id: 42 })
+    expect(wrapper.get('.summary-item strong').text()).toBe('0')
+    expect(wrapper.text()).not.toContain('尚未经过教师调整')
+    expect(wrapper.find('.review-edit-btn').exists()).toBe(false)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.findAll('.history-item')).toHaveLength(detail.overrides.length)
+    await wrapper.get('.manual-score-link').trigger('click')
+    expect(wrapper.emitted('open-manual')).toHaveLength(1)
+  })
+
   it('review_required 默认进入编辑模式，纵向表单不换行', () => {
     const wrapper = mountPanel()
     expect(wrapper.find('input#ov-a').exists()).toBe(true)

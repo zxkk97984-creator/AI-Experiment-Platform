@@ -844,12 +844,18 @@ def get_grade_detail(
     student_name = student_username = question_title = course_title = None
     submitted_at = None
     execution_time_ms = None
+    assignment_manual_score = None
     if cg.submission_id:
         sub = db.get(Submission, cg.submission_id)
         if sub:
             student_code = sub.code
             submitted_at = sub.created_at
             execution_time_ms = sub.execution_time_ms
+            # Preserve the AI evidence. Only the separate manual-score path
+            # makes an assignment score authoritative over this grade record.
+            manual = (sub.result_details or {}).get("manual_review")
+            if isinstance(manual, dict) and manual.get("score") is not None:
+                assignment_manual_score = sub.score
             student = db.get(User, sub.student_id)
             if student:
                 student_name = student.real_name
@@ -899,6 +905,7 @@ def get_grade_detail(
         "submitted_at": submitted_at.isoformat() if submitted_at else None,
         "finished_at": cg.finished_at.isoformat() if cg.finished_at else None,
         "execution_time_ms": execution_time_ms,
+        "assignment_manual_score_100": assignment_manual_score,
         "overrides": [{
             "id": o.id, "original_snapshot": o.original_snapshot,
             "replacement_snapshot": o.replacement_snapshot,
