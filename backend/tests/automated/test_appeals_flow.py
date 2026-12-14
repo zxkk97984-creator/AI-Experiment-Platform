@@ -227,6 +227,10 @@ def test_duplicate_then_withdraw_allows_reapply(client, db_session_factory, stud
     assert duplicate.json()["detail"]["code"] == "APPEAL_DUPLICATE"
     assert duplicate.json()["detail"]["fields"]["existing_appeal_id"] == appeal_id
 
+    replied = client.post(f"{API}/{appeal_id}/reply", headers=student_headers,
+                          json={"message": "  请复核边界样例。  "})
+    assert replied.status_code == 200, replied.text
+    assert replied.json()["appeal"]["student_reply"] == "请复核边界样例。"
     withdrawn = client.post(f"{API}/{appeal_id}/withdraw", headers=student_headers)
     assert withdrawn.status_code == 200, withdrawn.text
     assert withdrawn.json()["status"] == "withdrawn"
@@ -238,6 +242,56 @@ def test_duplicate_then_withdraw_allows_reapply(client, db_session_factory, stud
     assert again.json()["id"] != appeal_id
     with db_session_factory() as db:
         assert db.scalar(select(func.count()).select_from(GradeAppeal)) == 2
+
+
+@pytest.mark.parametrize("operation", ["reply", "withdraw"])
+def test_student_action_uses_current_appeal_after_teacher_resolution(
+    client, db_session_factory, student_headers, operation,
+):
+    """The teacher resolves the appeal between the student's read and write."""
+    from fastapi import HTTPException
+
+    from app.models import User
+    from app.services import appeal_service
+
+    _, submission_id = _simple_grade(db_session_factory)
+    created = client.post(API, headers=student_headers, json={
+        "target_kind": "submission", "target_id": submission_id, "reason": REASON,
+    })
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    teacher_headers = _headers(client, "teacher")
+
+    with db_session_factory() as student_db:
+        appeal = student_db.get(GradeAppeal, appeal_id)
+        student = student_db.get(User, appeal.student_id)
+        dedupe_key = appeal.dedupe_key
+        assert appeal.status == "pending"
+
+        handled = client.post(f"{API}/{appeal_id}/handle", headers=teacher_headers,
+                              json={"action": "uphold", "comment": "已复核，原分无误"})
+        assert handled.status_code == 200, handled.text
+        assert handled.json()["status"] == "upheld"
+
+        with pytest.raises(HTTPException) as error:
+            if operation == "withdraw":
+                appeal_service.withdraw_appeal(student_db, appeal=appeal, student=student)
+            else:
+                appeal_service.reply_appeal(
+                    student_db, appeal=appeal, student=student, message="补充题意说明",
+                )
+        assert error.value.status_code == 409
+        assert error.value.detail["code"] == "APPEAL_NOT_OPEN"
+
+    with db_session_factory() as db:
+        saved = db.get(GradeAppeal, appeal_id)
+        assert saved.status == "upheld" and saved.resolved_at is not None
+        assert saved.dedupe_key == dedupe_key
+        assert not saved.student_reply and saved.withdrawn_at is None
+        assert not db.scalar(select(AuditEvent.id).where(
+            AuditEvent.target_type == "grade_appeal", AuditEvent.target_id == str(appeal_id),
+            AuditEvent.action.in_(("appeal.replied", "appeal.withdrawn")),
+        ))
 
 
 def test_five_appeals_per_day_then_rate_limited(client, db_session_factory, student_headers):
