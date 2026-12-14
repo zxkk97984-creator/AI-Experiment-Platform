@@ -247,6 +247,8 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
                 PracticeSubmission.id == row.id,
                 PracticeSubmission.grading_status == "queued",
                 PracticeSubmission.queued_at == row.queued_at,
+                # A previous row can expire this object; recheck the cutoff on the current row.
+                PracticeSubmission.queued_at < queued_deadline,
             )
             .values(queued_at=now)
         )
