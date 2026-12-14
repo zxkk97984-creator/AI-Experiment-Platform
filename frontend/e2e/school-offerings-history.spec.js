@@ -98,8 +98,10 @@ for (const role of ['admin', 'teacher']) {
           body: { reason: '核对原始名册和评分版本', source_offering_id: 30 } })
         await page.getByRole('button', { name: '上一页', exact: true }).click()
         await page.getByRole('button', { name: '确认整项任务归属', exact: true }).click()
-        expect(state.writes[1].path).toBe('/offerings/10/legacy-tasks/assignment/5/assign')
         await expect(page.getByText('历史整班作业')).toHaveCount(0)
+        expect(state.writes).toHaveLength(2)
+        expect(state.writes[1]).toEqual({ path: '/offerings/10/legacy-tasks/assignment/5/assign',
+          body: { reason: '核对原始名册和评分版本' } })
         await page.getByRole('button', { name: '返回教学班列表', exact: true }).click()
         await page.getByRole('button', { name: /共享课程.*已归档B班/ }).click()
         await page.getByRole('button', { name: /历史核对/ }).click()
