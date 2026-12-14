@@ -113,3 +113,38 @@ it('仍在判题（非终态）继续轮询', async () => {
   await vi.advanceTimersByTimeAsync(60000)
   expect(judgeAPI.getResult.mock.calls.length).toBeGreaterThan(1)
 })
+
+it('人工定分覆盖已有 AI 明细时，只显示人工最终分，0 分仍可见', async () => {
+  judgeAPI.getResult.mockResolvedValue({ data: {
+    id: 1, status: 'graded', processing_terminal: true, grading_source: 'manual',
+    score_finalized: true, score: 0, grading_breakdown: { final_score_100: 90 },
+  } })
+  await open()
+  expect(wrapper.text()).toContain('得分：0')
+  expect(wrapper.text()).not.toContain('AI 评分完成')
+  expect(wrapper.findComponent({ name: 'StudentAIGradingResult' }).exists()).toBe(false)
+})
+
+it('明确非终态的旧结果继续查，进入复核后不将历史分作为最终分', async () => {
+  const pending = { id: 1, status: 'graded', score: 90, score_finalized: false, grading_breakdown: { final_score_100: 90 } }
+  judgeAPI.getResult.mockResolvedValueOnce({ data: { ...pending, processing_terminal: false } })
+    .mockResolvedValue({ data: { ...pending, processing_terminal: true } })
+  await open()
+  expect(wrapper.get('.polling-hint').text()).toContain('自动刷新')
+  expect(wrapper.text()).not.toContain('得分：90')
+  expect(wrapper.findComponent({ name: 'StudentAIGradingResult' }).exists()).toBe(false)
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(judgeAPI.getResult).toHaveBeenCalledTimes(2)
+  expect(wrapper.get('.badge').text()).toContain('待教师复核')
+  expect(wrapper.text()).not.toContain('得分：90')
+  expect(wrapper.findComponent({ name: 'StudentAIGradingResult' }).exists()).toBe(false)
+})
+
+it('判题系统错误不冒充等待人工复核', async () => {
+  judgeAPI.getResult.mockResolvedValue({ data: {
+    id: 1, status: 'system_error', grading_status: 'system_error', processing_terminal: true, score_finalized: false,
+  } })
+  await open()
+  expect(wrapper.get('.badge').text()).toContain('系统错误')
+  expect(wrapper.text()).not.toContain('人工复核')
+})
