@@ -444,7 +444,7 @@ def enroll_course(
     if not student_offering_ids(db, current_user.id, course_id):
         raise api_error(403, "OFFERING_REQUIRED", "课程名单由管理员授课安排授权，请联系管理员")
     # Compatibility projection only. OfferingEnrollment remains the sole authority.
-    sync_course_enrollment_projection(db, course_id)
+    sync_course_enrollment_projection(db, course_id, only_student_id=current_user.id)
     db.commit()
     enrollment = db.scalar(select(CourseEnrollment).where(
         CourseEnrollment.course_id == course_id, CourseEnrollment.student_id == current_user.id))

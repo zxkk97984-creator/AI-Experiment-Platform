@@ -350,6 +350,8 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
             setattr(row, field, value)
     try:
         from app.services.roster_service import sync_course_enrollment_projection
+        # autoflush=False: reconcile against this transaction's new status and roster.
+        db.flush()
         sync_course_enrollment_projection(db, row.course_id)
         audit(db, user.id, 'offering.update', 'course_offering', row.id, reason=payload.reason, changes=payload.model_dump(exclude_unset=True))
         db.commit()
