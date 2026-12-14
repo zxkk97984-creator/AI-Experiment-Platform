@@ -6,7 +6,7 @@ from __future__ import annotations
 from sqlalchemy import and_, case, func, literal, literal_column, or_, select, union_all
 from sqlalchemy.orm import Session
 
-from app.services.submission_status import manual_final_condition
+from app.services.submission_status import exam_submitted_condition, manual_final_condition
 
 from app.models import (
     Assignment, Chapter, CodeGrade, Course, Exam, ExamSubmission,
@@ -211,7 +211,7 @@ def _exam_stmt(db: Session, user: User):
         .join(Exam, Exam.id == ExamSubmission.exam_id)
         .join(Course, Course.id == Exam.course_id)
         .join(User, User.id == ExamSubmission.student_id)
-        .where(*scope)
+        .where(*scope, exam_submitted_condition())
     )
 
 

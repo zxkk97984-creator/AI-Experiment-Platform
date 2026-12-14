@@ -45,6 +45,11 @@ def assignment_display(sub: Submission, code_grade: CodeGrade | None = None) -> 
     return PENDING, TONES[PENDING]
 
 
+def exam_submitted_condition():
+    """教师提交列表只统计交卷后的状态，自动保存的 started 作答仍属监考范围。"""
+    return ExamSubmission.status.in_(("submitted", "grading", "graded", "review_required"))
+
+
 def exam_display(sub: ExamSubmission) -> tuple[str, str]:
     mapping = {
         "started": (PENDING, TONES[PENDING]),
