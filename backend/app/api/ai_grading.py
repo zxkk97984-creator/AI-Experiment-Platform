@@ -865,8 +865,9 @@ def get_grade_detail(
         ans = db.get(ExamAnswer, cg.exam_answer_id)
         if ans:
             student_code = ans.code_answer
-            submitted_at = ans.created_at
             es = db.get(ExamSubmission, ans.submission_id)
+            # 保存草稿时已创建答案。按试卷交卷时间展示，历史数据缺失时沿用原回退。
+            submitted_at = (es.submitted_at if es else None) or ans.created_at
             if es:
                 student = db.get(User, es.student_id)
                 if student:
