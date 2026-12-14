@@ -191,3 +191,34 @@ def test_audience_csv_allows_omitted_optional_name_at_end_of_row(client, db_sess
     result = _import_task_csv(client, path, auth_header(token), "账号,姓名\r\naud-extra-student\r\n", encoding="gb18030")
     assert result.status_code == 200, result.text
     assert result.json()["created"] == 1
+
+
+@pytest.mark.parametrize(("task", "retry_kind"), [("assignment", "include"), ("exam", "exclude")])
+def test_audience_csv_rechecks_after_another_import(client, db_session_factory, task, retry_kind):
+    """同一教师的另一场导入先完成，后续重试必须沿用最新名单。"""
+    from app.services.audience_service import import_audience_students, parse_student_csv
+
+    g = _seed(db_session_factory)
+    token, _ = login(client, "aud-teacher")
+    headers = auth_header(token)
+    task_id = g[task].id
+    path = f"/api/v1/{task}s/{task_id}"
+    csv_text = "账号\naud-extra-student\n"
+    rows, error = parse_student_csv(csv_text.encode("utf-8-sig"))
+    assert not error
+    with db_session_factory() as pending:
+        current = pending.get(Assignment if task == "assignment" else Exam, task_id)
+        assert current.status == "draft"
+        first = _import_task_csv(client, path, headers, csv_text)
+        assert first.status_code == 200, first.text
+        assert first.json()["created"] == 1
+        retry = import_audience_students(
+            pending, task_type=task, task_id=task_id, kind=retry_kind, rows=rows,
+        )
+        assert retry["created"] == 0
+        assert retry["updated"] == int(retry_kind == "include")
+        assert retry["skipped"] == int(retry_kind == "exclude")
+
+    saved = client.get(path, headers=headers).json()
+    assert saved["whitelist_student_ids"] == [g["extra"].id]
+    assert saved["excluded_student_ids"] == []

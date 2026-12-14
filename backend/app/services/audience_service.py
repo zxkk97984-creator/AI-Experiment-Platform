@@ -505,15 +505,14 @@ def import_audience_students(
     if task.status != 'draft':
         raise api_error(409, 'AUDIENCE_IMPORT_LOCKED', '仅草稿可批量导入名单')
     opposite_kind = "exclude" if kind == "include" else "include"
-    if task_type == "assignment":
-        existing_rows = db.scalars(select(AssignmentAudienceStudent).where(
-            AssignmentAudienceStudent.assignment_id == task_id,
-        )).all()
-    else:
-        existing_rows = db.scalars(select(ExamAudienceStudent).where(
-            ExamAudienceStudent.exam_id == task_id,
-        )).all()
-    existing = {(row.student_id, row.kind): row for row in existing_rows}
+    # 获取任务锁前可能已建立了 REPEATABLE READ 快照。这里必须当前读，
+    # 才能识别另一端先完成的相同导入或相反名单。
+    _, link_model = _link_models(task_type)
+    owner = (link_model.assignment_id if task_type == "assignment" else link_model.exam_id)
+    existing = set(db.execute(
+        select(link_model.student_id, link_model.kind).where(owner == task_id)
+        .with_for_update(read=True)
+    ).all())
 
     result = {"created": 0, "updated": 0, "skipped": 0, "errors": []}
     seen: set[int] = set()
@@ -544,8 +543,7 @@ def import_audience_students(
                 "status": "skipped", "message": f"学生已在{prior_list}中，请先移除再导入",
             })
             continue
-        link = existing.get((student.id, kind))
-        if link is None:
+        if (student.id, kind) not in existing:
             if task_type == "assignment":
                 db.add(AssignmentAudienceStudent(assignment_id=task_id, student_id=student.id, kind=kind))
             else:
