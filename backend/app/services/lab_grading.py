@@ -656,6 +656,22 @@ def manual_review(db, submission, user, payload):
     return grade
 
 
+def lock_class_record_versions(db, offering_id, kind, entry_id):
+    """Lock this offering's records before the delivery, including first attempts not yet submitted."""
+    entry = ExperimentRecord.lesson_id if kind == 'lesson' else ExperimentRecord.module_id
+    return dict(db.execute(select(ExperimentRecord.id, ExperimentRecord.template_version_id)
+        .where(ExperimentRecord.offering_id == offering_id, entry == entry_id)
+        .order_by(ExperimentRecord.id).with_for_update()).all())
+
+
+def current_class_bindings(db, versions):
+    """Read bindings after locking the delivery. Manual-only records have no LabRecord."""
+    if not versions:
+        return []
+    return list(db.scalars(select(LabRecord).where(LabRecord.record_id.in_(versions.keys()))
+        .order_by(LabRecord.record_id).with_for_update().execution_options(populate_existing=True)))
+
+
 def refresh_regrade_batch(db, batch_id):
     batch = db.get(LabRegradeBatch, batch_id)
     if not batch or batch.status != 'running':
@@ -710,10 +726,17 @@ def refresh_regrade_batch(db, batch_id):
         if any((r.lesson_id, r.module_id) != (first.lesson_id, first.module_id) for r in rows):
             batch.status = 'needs_review'
             return
+        kind = 'lesson' if first.lesson_id else 'module'
+        entry_id = first.lesson_id or first.module_id
+        versions = lock_class_record_versions(db, offering.id, kind, entry_id)
         delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering.id,
-            OfferingExperiment.entry_kind == ('lesson' if first.lesson_id else 'module'),
-            OfferingExperiment.entry_id == (first.lesson_id or first.module_id)).with_for_update().execution_options(populate_existing=True))
+            OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id)
+            .with_for_update().execution_options(populate_existing=True))
         if not delivery or delivery.pending_assessment_id != batch.assessment_id:
+            batch.status = 'needs_review'
+            return
+        bindings = current_class_bindings(db, versions)
+        if any(versions[b.record_id] != delivery.template_version_id for b in bindings):
             batch.status = 'needs_review'
             return
         lock_lab_records(db, record_ids)
@@ -764,5 +787,9 @@ def refresh_regrade_batch(db, batch_id):
     for ident in records:
         refresh_selected(db, ident)
     if delivery:
+        # Students who only opened the experiment have no grades to activate.
+        # Their first submission must still use the same standard as their classmates.
+        for binding in bindings:
+            binding.assessment_id = batch.assessment_id
         delivery.assessment_id, delivery.pending_assessment_id = batch.assessment_id, None
     batch.status, batch.finished_at = 'succeeded', datetime.now(timezone.utc)

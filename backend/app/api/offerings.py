@@ -719,7 +719,10 @@ def offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], ent
     rows = list(db.scalars(select(LabAssessment).where(LabAssessment.entry_key == key).order_by(LabAssessment.version.desc())))
     draft = next((r for r in rows if r.status == 'draft'), None)
     published = next((r for r in rows if r.status == 'published'), None) or (db.get(LabAssessment, delivery.assessment_id) if delivery.assessment_id else None)
-    result = {'draft': assessment_read(draft, teacher=True), 'published': assessment_read(published, teacher=True)}
+    result = {
+        'draft': assessment_read(draft, teacher=True), 'published': assessment_read(published, teacher=True),
+        'assessment_id': delivery.assessment_id, 'pending_assessment_id': delivery.pending_assessment_id,
+    }
     if result['published'] and published.owner_id != user.id:
         result['published']['validation_run_id'] = None
     return result
@@ -805,9 +808,11 @@ def offering_baseline(offering_id: int, kind: Literal['lesson', 'module'], entry
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/publish')
 def publish_offering_assessment(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    from app.models import LabAssessment, LabRecord
+    from app.models import ExperimentSubmission, LabAssessment, LabSubmission
     from app.services import lab_assessment_service as authoring
+    from app.services.lab_grading import current_class_bindings, lock_class_record_versions
     scope.require_offering(db, offering_id, user, write=True)
+    versions = lock_class_record_versions(db, offering_id, kind, entry_id)
     delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
     if not delivery:
         raise api_error(404, 'EXPERIMENT_RELEASE_REQUIRED', '实验尚未向本班发布')
@@ -815,13 +820,23 @@ def publish_offering_assessment(offering_id: int, kind: Literal['lesson', 'modul
     if not draft:
         raise api_error(404, 'LAB_DRAFT_REQUIRED', '请先保存本班评分配置')
     authoring.validate_configuration(db, draft, settings, publishing=True)
-    delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update())
-    has_records = bool(db.scalar(select(ExperimentRecord.id).join(LabRecord, LabRecord.record_id == ExperimentRecord.id).where(ExperimentRecord.offering_id == offering_id, (ExperimentRecord.lesson_id == entry_id) if kind == 'lesson' else (ExperimentRecord.module_id == entry_id))))
+    bindings = current_class_bindings(db, versions)
+    if (draft.template_version_id != delivery.template_version_id
+            or any(versions[b.record_id] != draft.template_version_id for b in bindings)):
+        raise api_error(422, 'LAB_TEMPLATE_INCOMPATIBLE', '历史提交必须使用相同模板版本')
+    # Opening a notebook creates a LabRecord but does not create a formal submission.
+    # An empty regrade batch cannot be started; only real grading history requires one.
+    has_history = bool(bindings) and db.scalar(select(ExperimentSubmission.id)
+        .join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .where(ExperimentSubmission.record_id.in_([b.record_id for b in bindings]))
+        .limit(1).with_for_update()) is not None
     draft.status, draft.published_at = 'published', datetime.now(timezone.utc)
-    if has_records:
+    if has_history:
         delivery.pending_assessment_id = draft.id
     else:
-        delivery.assessment_id = draft.id
+        for binding in bindings:
+            binding.assessment_id = draft.id
+        delivery.assessment_id, delivery.pending_assessment_id = draft.id, None
     audit(db, user.id, 'offering.assessment.publish', 'lab_assessment', draft.id, changes={'offering_id': offering_id})
     db.commit()
     return authoring.assessment_read(draft, teacher=True)
