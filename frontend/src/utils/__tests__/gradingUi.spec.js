@@ -194,8 +194,15 @@ describe('feedbackBlocks 学生反馈区块', () => {
 })
 
 describe('fmtDateTime', () => {
+  it('同一提交或调整时刻的无后缀、UTC、带偏移写法显示一致', () => {
+    const utc = fmtDateTime('2026-11-02T17:04:05Z')
+    expect(fmtDateTime('2026-11-02T17:04:05.123456')).toBe(utc)
+    expect(fmtDateTime('2026-11-03T01:04:05+08:00')).toBe(utc)
+  })
+
+
   it('正常时间格式化为 zh-CN（数字月日 + 时分）', () => {
-    const out = fmtDateTime('2026-08-02T11:32:00')
+    const out = fmtDateTime(new Date(2026, 7, 2, 11, 32).toISOString())
     expect(out).toContain('8/2')
     expect(out).toContain('11:32')
   })

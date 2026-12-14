@@ -190,7 +190,7 @@ describe('学生端分关学习面板', () => {
 
   it('offers check retry and attempt history for a failed stage', async () => {
     labProgressionAPI.listAttempts.mockResolvedValue({
-      data: { items: [{ id: 1, attempt_number: 2, status: 'failed', created_at: '2026-11-02T12:00:00Z', checks: [{ id: 'check-2', status: 'failed', message: '形状不正确' }], teacher_decision: { action: 'confirm', reason: '课堂检查' } }], total: 1 },
+      data: { items: [{ id: 1, attempt_number: 2, status: 'failed', created_at: '2026-11-02T17:04:05', checks: [{ id: 'check-2', status: 'failed', message: '形状不正确' }], teacher_decision: { action: 'confirm', reason: '课堂检查' } }], total: 1 },
     })
     const { wrapper, progression } = await setup()
     const retrySpy = vi.spyOn(progression, 'retryCheck').mockResolvedValue(true)
@@ -202,6 +202,7 @@ describe('学生端分关学习面板', () => {
     await flushPromises()
     expect(labProgressionAPI.listAttempts).toHaveBeenCalledWith(101, 'stage-2', { page: 1, page_size: 20 })
     expect(failedStage.text()).toContain('第 2 次')
+    expect(failedStage.get('.stage-attempt-time').text()).toBe(new Date('2026-11-02T17:04:05Z').toLocaleString('zh-CN'))
     expect(failedStage.text()).toContain('教师确认通过：课堂检查')
   })
 
