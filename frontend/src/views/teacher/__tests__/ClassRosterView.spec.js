@@ -240,6 +240,59 @@ describe('教师课程教学班名单', () => {
     expect(toast).toHaveBeenCalled()
   })
 
+  it('行政班与专业能选择第二页候选，跨页失败时不暴露半份名单且可原地重试', async () => {
+    const pages = (name) => {
+      let fail = true
+      return async ({ page, page_size, status }) => {
+        if (page === 2 && fail) {
+          fail = false
+          throw new Error('第二页中断')
+        }
+        const all = Array.from({ length: 101 }, (_, i) => ({ id: i + 1, name: name + (i + 1), code: 'C' + (i + 1), status }))
+        return { data: { items: all.slice((page - 1) * page_size, page * page_size), total: all.length, page_size } }
+      }
+    }
+    admin.listClasses.mockImplementation(pages('行政班'))
+    admin.listMajors.mockImplementation(pages('专业'))
+    const wrapper = mountPage(); await flushPromises()
+    await buttonByText(wrapper, '新建学生并加入本班').trigger('click'); await flushPromises()
+    const dialog = wrapper.get('.roster-dialog--create')
+    await dialog.get('input[placeholder="学生登录账号，须全校唯一"]').setValue('20260101')
+    const select = labelWith(dialog, '行政班').get('select')
+    expect(select.findAll('option')).toHaveLength(1)
+    await buttonByText(dialog, '重试加载行政班').trigger('click'); await flushPromises()
+    expect(select.findAll('option')).toHaveLength(102)
+    expect(select.text()).toContain('行政班101')
+    expect(dialog.get('input[placeholder="学生登录账号，须全校唯一"]').element.value).toBe('20260101')
+    await buttonByText(dialog, '新建行政班').trigger('click'); await flushPromises()
+    const subdialog = wrapper.get('.roster-dialog--class')
+    const major = labelWith(subdialog, '专业').get('select')
+    expect(major.findAll('option')).toHaveLength(1)
+    await buttonByText(subdialog, '重试加载专业').trigger('click'); await flushPromises()
+    expect(major.findAll('option')).toHaveLength(102)
+    await major.setValue('101')
+    expect(major.element.value).toBe('101')
+    for (const list of [admin.listClasses, admin.listMajors]) {
+      expect(list.mock.calls.map(([p]) => p.page)).toEqual([1, 2, 1, 2])
+      expect(list.mock.calls.every(([p]) => p.status === 'active' && p.page_size === 100)).toBe(true)
+    }
+  })
+
+  it('目录未取齐前不能创建新班；不完整的最后一页不能被当成全部候选', async () => {
+    let finish
+    admin.listClasses.mockResolvedValueOnce({ data: { items: [{ id: 1, name: '旧候选' }], total: 2, page_size: 1 } })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = mountPage(); await flushPromises()
+    await buttonByText(wrapper, '新建学生并加入本班').trigger('click'); await flushPromises()
+    const dialog = wrapper.get('.roster-dialog--create')
+    expect(buttonByText(dialog, '新建行政班').element.disabled).toBe(true)
+    finish({ data: { items: [], total: 2, page_size: 1 } })
+    await flushPromises()
+    expect(labelWith(dialog, '行政班').get('select').text()).not.toContain('旧候选')
+    expect(buttonByText(dialog, '重试加载行政班')).toBeDefined()
+    expect(admin.createClass).not.toHaveBeenCalled()
+  })
+
   it('内嵌新建行政班：创建后加入下拉并自动选中，最终建号带新行政班', async () => {
     const wrapper = mountPage(); await flushPromises()
     await buttonByText(wrapper, '新建学生并加入本班').trigger('click'); await flushPromises()
@@ -250,9 +303,9 @@ describe('教师课程教学班名单', () => {
     await classDialog.get('input[type="number"]').setValue('2026')
     await classDialog.get('input[placeholder="如 24621601"]').setValue(' CS-02 ')
     await classDialog.get('input[placeholder="如 2026级1班"]').setValue(' 计科2班 ')
-    await classDialog.get('input[placeholder="如：新生分班"]').setValue('新生分班')
+    await classDialog.get('input[placeholder="如：新生分班"]').setValue('  新生分班  ')
     await classDialog.get('form').trigger('submit'); await flushPromises()
-    expect(admin.createClass).toHaveBeenCalledWith({ code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1 })
+    expect(admin.createClass).toHaveBeenCalledWith({ code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1, reason: '新生分班' })
     expect(wrapper.find('.roster-dialog--class').exists()).toBe(false)
     // 创建学生对话框保留，新班已自动选中。
     const createDialog = wrapper.get('.roster-dialog--create')
