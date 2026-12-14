@@ -31,7 +31,7 @@ onBeforeUnmount(() => { ++generation })
     <header><h1>{{ detail ? detail.entry_title : '提交详情' }}</h1><p class="account-muted">查看本次提交及已公开的成绩。</p></header>
     <p v-if="error" role="alert" class="account-error">{{ error }}</p><p v-if="loading" role="status">正在加载记录…</p>
     <template v-if="detail">
-      <RouterLink :to="returnTarget">← 返回对应任务</RouterLink>
+      <RouterLink :to="returnTarget">← {{ returnTarget === '/student/feedback' ? '返回提交与反馈' : '返回对应任务' }}</RouterLink>
       <section class="account-panel"><h2>{{ labels[detail.kind] }}提交</h2><p>{{ detail.course_title || '独立实验' }} · {{ formatDateTime(detail.submitted_at, { seconds: true }) }}</p><p>成绩：{{ detail.score_visible ? detail.score : '尚未公开' }}</p>
         <CodeBlock v-if="detail.code !== undefined" :code="detail.code || ''" filename="submission.py" />
         <article v-for="answer in detail.answers" :key="answer.question_id"><h3>题目 #{{ answer.question_id }}</h3><pre class="account-code">{{ answer.code ?? answer.selected_options ?? answer.text_answers }}</pre></article>
