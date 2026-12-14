@@ -1,6 +1,8 @@
 /** 课程管理页 CourseManageView 组件测试：列表加载、真实分页控件、筛选复位、创建课程 */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
+import { enableAutoUnmount, mount, flushPromises } from '@vue/test-utils'
+
+enableAutoUnmount(afterEach)
 
 const showToastMock = vi.hoisted(() => vi.fn())
 const pushMock = vi.hoisted(() => vi.fn())
