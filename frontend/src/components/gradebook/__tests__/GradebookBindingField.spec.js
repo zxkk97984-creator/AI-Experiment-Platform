@@ -82,4 +82,21 @@ describe('发布任务：计入课程总评与分类', () => {
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
     expect(wrapper.get('select').element.value).toBe('')
   })
+
+  it.each([
+    ['exam', false, 'final'],
+    ['assignment', false, 'final'],
+    ['exam', true, null],
+    ['experiment', false, null],
+  ])('%s 默认分类已移除，重新勾选总评时不提交失效分类 (显式选择：%s)', async (kind, requireChoice, expected) => {
+    mocks.bindingOptions.mockResolvedValue({ data: { categories: [CATEGORIES[2]], bindings: [] } })
+    const wrapper = await mountField({ kind, offeringId: 10, defaultKey: 'regular', requireChoice })
+    const toggle = wrapper.get('input[type="checkbox"]')
+    await toggle.setValue(false)
+    await applyEmit(wrapper)
+    await toggle.setValue(true)
+    expect(lastEmit(wrapper)).toEqual({ enabled: true, category_key: expected })
+    await applyEmit(wrapper)
+    expect(wrapper.get('select').element.value).toBe(expected ?? '')
+  })
 })
