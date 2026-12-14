@@ -21,9 +21,12 @@ def frozen_exam_totals(db: Session, *, exam_ids: list[int] | None = None):
         entry = "CASE WHEN e.type = 'object' THEN e.value ELSE '{}' END"
         point = f"json_extract({entry}, '$.points')"
         point_type = f"json_type({entry}, '$.points')"
+        # SQLite can sum floating-point values directly and filter an infinite
+        # result below. Scaling by the question count introduces rounding at
+        # exact grade boundaries (e.g. ten 5s and a 50 no longer sum to 100).
         entries = f"""
             SELECT s.id AS submission_id,
-                   COUNT(*) OVER (PARTITION BY s.id) AS entry_count,
+                   1 AS sum_scale,
                    CASE WHEN {point_type} IN ('integer', 'real')
                              AND {point} > 0 AND {point} <= {_MAX_FLOAT}
                         THEN 1 ELSE 0 END AS valid_point,
@@ -35,7 +38,7 @@ def frozen_exam_totals(db: Session, *, exam_ids: list[int] | None = None):
     elif dialect == "mysql":
         safe_map = "CASE WHEN JSON_TYPE(s.grading_version_map) = 'OBJECT' THEN s.grading_version_map ELSE JSON_OBJECT() END"
         entries = f"""
-            SELECT s.id AS submission_id, JSON_LENGTH({safe_map}) AS entry_count,
+            SELECT s.id AS submission_id, JSON_LENGTH({safe_map}) AS sum_scale,
                    CASE WHEN JSON_TYPE(e.point_json) IN ('INTEGER', 'DOUBLE', 'DECIMAL')
                              AND e.points > 0 AND e.points <= {_MAX_FLOAT}
                         THEN 1 ELSE 0 END AS valid_point,
@@ -54,9 +57,9 @@ def frozen_exam_totals(db: Session, *, exam_ids: list[int] | None = None):
     statement = text(f"""
         SELECT submission_id,
                CASE WHEN COUNT(*) = SUM(valid_point)
-                         AND SUM((points * 1.0) / entry_count) > 0
-                         AND SUM((points * 1.0) / entry_count) <= {_MAX_FLOAT} / MAX(entry_count)
-                    THEN SUM((points * 1.0) / entry_count) * MAX(entry_count)
+                         AND SUM((points * 1.0) / sum_scale) > 0
+                         AND SUM((points * 1.0) / sum_scale) <= {_MAX_FLOAT} / MAX(sum_scale)
+                    THEN SUM((points * 1.0) / sum_scale) * MAX(sum_scale)
                     ELSE NULL END AS max_score
         FROM ({entries}) AS frozen_entries
         GROUP BY submission_id

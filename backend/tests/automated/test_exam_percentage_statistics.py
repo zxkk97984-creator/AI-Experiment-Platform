@@ -11,16 +11,16 @@ def _snapshot(points):
     return {str(index): {"points": point} for index, point in enumerate(points, 1)}
 
 
-def _seed(client, factory):
+def _seed(client, factory, *, attempts=None):
     teacher = create_user(factory, "pct_teacher", "teacher")
-    students = [create_user(factory, f"pct_{i:02}", "student") for i in range(16)]
     cid = create_course_db(factory, teacher_username=teacher.username, title="Percentages", status="published")
     # 40/100/200 point papers have the same 60%, 80%, 90%, 100% boundaries.
-    attempts = [(24, _snapshot([10, 30])), (80, _snapshot([100])), (180, _snapshot([50, 150])),
+    attempts = attempts or [(24, _snapshot([10, 30])), (80, _snapshot([100])), (180, _snapshot([50, 150])),
                 (200, _snapshot([200])), (23.9, _snapshot([40])), (89.9, _snapshot([100])),
                 (50, None), (50, {}), (50, []), (50, {"1": {"points": 100}, "2": {}}),
                 (50, _snapshot([0])), (50, _snapshot([-1])), (50, _snapshot(["100"])),
                 (50, _snapshot([True])), (50, {"1": 100}), (50, _snapshot([None]))]
+    students = [create_user(factory, f"pct_{i:02}", "student") for i in range(len(attempts))]
     with factory() as db:
         offering = grant_teaching_fixture(db, db.get(Course, cid), [s.id for s in students])
         exam = Exam(course_id=cid, offering_id=offering.id, title="Frozen paper", status="published")
@@ -70,6 +70,27 @@ def test_percentage_summary_filters_and_pagination_share_frozen_totals(client, d
                  for page in range(1, len(scores) + 1)]
         assert all(page["total"] == len(scores) for page in pages)
         assert sorted(page["items"][0]["score"] for page in pages) == scores
+
+
+def test_exact_boundaries_survive_frozen_point_summation(client, db_session_factory):
+    # Ten five-point questions plus a fifty-point project. Scaling each term
+    # by 1/11 and multiplying back can produce 100.00000000000001.
+    snapshot = _snapshot([5] * 10 + [50])
+    scores = [59.99, 60, 69.99, 70, 79.99, 80, 89.99, 90]
+    eid, headers = _seed(client, db_session_factory, attempts=[(score, snapshot) for score in scores])
+    path = f"/api/v1/exams/{eid}/grades"
+    result = client.get(path, headers=headers).json()
+    dashboard = client.get("/api/v1/teacher/grade-statistics", headers=headers).json()
+    for summary in (result["summary"], dashboard, dashboard["exams"][0]):
+        assert summary["pass_count"] == 7
+        assert summary["pass_rate"] == 87.5
+    assert result["summary"]["excellent_rate"] == 12.5
+    assert [bucket["count"] for bucket in result["distribution"]][:5] == [1, 2, 2, 2, 1]
+    expected = {"excellent": [90], "good": [80, 89.99], "pass": [60, 69.99, 70, 79.99], "fail": [59.99]}
+    for key, values in expected.items():
+        rows = client.get(path, headers=headers, params={"score": key}).json()
+        assert rows["total"] == len(values)
+        assert sorted(item["score"] for item in rows["items"]) == pytest.approx(values)
 
 
 def test_cross_exam_statistics_weight_attempt_percentages_not_raw_points(client, db_session_factory):
