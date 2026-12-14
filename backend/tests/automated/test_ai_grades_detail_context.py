@@ -133,6 +133,41 @@ def _seed_exam_grade(db, teacher, student, *, status="completed", finished=True)
 class TestDetailContextAssignment:
     """作业类详情上下文字段"""
 
+    def test_assignment_manual_zero_is_separate_from_original_grade(self, client, db_session_factory):
+        teacher = create_user(db_session_factory, "manual_zero_t", "teacher")
+        student = create_user(db_session_factory, "manual_zero_s", "student")
+        with db_session_factory() as db:
+            grade_id, _ = _seed_assignment_grade(db, teacher, student)
+            sub = db.get(Submission, db.get(CodeGrade, grade_id).submission_id)
+            submission_id, revision = sub.id, sub.result_revision
+        headers = auth_header(login(client, teacher.username)[0])
+        url = f"/api/v1/ai-grading/grades/{grade_id}"
+        def listed():
+            page = client.get("/api/v1/ai-grading/grades", headers=headers,
+                              params={"kind": "assignment", "student_id": student.id}).json()
+            assert page["total"] == 1
+            assert page["items"][0]["id"] == grade_id
+            return page["items"][0]
+
+        before = client.get(url, headers=headers).json()
+        assert listed().get("assignment_manual_score_100") is None
+        assert before.get("assignment_manual_score_100") is None
+        assert before["final_score_100"] == 93
+        patched = client.patch(
+            f"/api/v1/judge/submissions/{submission_id}/manual-score",
+            headers=headers,
+            json={"expected_result_revision": revision, "score": 0, "reason": "教师人工复核为零分"},
+        )
+        assert patched.status_code == 200, patched.text
+        after = client.get(url, headers=headers).json()
+        assert after["assignment_manual_score_100"] == 0
+        assert after["final_score_100"] == before["final_score_100"]
+        assert after["overrides"] == before["overrides"]
+        row = listed()
+        assert row["assignment_manual_score_100"] == 0
+        assert row["final_score_100"] == before["final_score_100"]
+        assert "result_details" not in row and "教师人工复核为零分" not in str(row)
+
     def test_returns_context_fields(self, client, db_session_factory):
         teacher = create_user(db_session_factory, "dca_t", "teacher", real_name="王老师")
         student = create_user(db_session_factory, "dca_s", "student", real_name="李同学")

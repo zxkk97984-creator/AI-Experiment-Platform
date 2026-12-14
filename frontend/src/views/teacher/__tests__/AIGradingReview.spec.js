@@ -53,6 +53,28 @@ describe('AI 评分复核列表', () => {
     })
   })
 
+  it('作业人工零分在最终分列生效，保留原记录，未人工评分的记录不变', async () => {
+    aiGradingAPI.listGrades.mockResolvedValue({
+      data: {
+        items: [
+          { id: 1, submission_id: 5, status: 'completed', final_score_100: 55, assignment_manual_score_100: 0 },
+          { id: 2, submission_id: 6, status: 'completed', final_score_100: 76 },
+          { id: 3, exam_answer_id: 8, status: 'completed', final_score_100: 94 },
+        ],
+        total: 3, page: 1, page_size: 10,
+      },
+    })
+    const mod = await import('../AIGradingReviewView.vue')
+    const wrapper = mount(mod.default, {
+      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
+    })
+    await flushPromises()
+    const cells = wrapper.findAll('.final-score')
+    expect(cells[0].get('strong').text()).toBe('0')
+    expect(cells[0].get('.cell-sub').text()).toBe('人工评分 · AI 记录 55')
+    expect(cells.slice(1).map(cell => cell.text())).toEqual(['76', '94'])
+  })
+
   it('加载并展示评分列表', async () => {
     aiGradingAPI.listGrades.mockResolvedValue({
       data: {
@@ -377,6 +399,32 @@ describe('AI 评分详情（评分工作台）', () => {
     expect(text).toContain('student_alice')
     expect(text).toContain('Python 编程与算法实践')
     expect(text).toContain('提交时间')
+  })
+
+  it.each([0, 59.99])('人工作业分 %s 为当前分，原 AI 结果仅作参考', async score => {
+    const wrapper = await mountDetail({
+      ...DETAIL_FIXTURE, submission_id: 42, assignment_manual_score_100: score,
+      status: 'completed', mode: 'active', final_score_100: 55,
+      ai_result: { ...DETAIL_FIXTURE.ai_result, final_score_100: 55 },
+    })
+    const summary = wrapper.get('.score-strip')
+    expect(summary.get('.metric.em .m-value').text()).toBe(`${score} / 100`)
+    expect(summary.text()).toContain('55 / 100')
+    expect(wrapper.text()).toContain('人工评分已生效')
+    expect(wrapper.text()).not.toContain('待确认后对学生可见')
+    expect(wrapper.text()).not.toContain('AI 评分已生效')
+  })
+
+  it('没有原始 AI 明细时保留历史记录，不冒充当前分或 AI 建议', async () => {
+    const wrapper = await mountDetail({
+      ...DETAIL_FIXTURE, submission_id: 42, assignment_manual_score_100: 0,
+      status: 'completed', ai_result: null, final_score_100: 55,
+    })
+    const summary = wrapper.get('.score-strip')
+    expect(summary.text()).toContain('原评分记录')
+    expect(summary.text()).toContain('55 / 100')
+    expect(summary.text()).not.toContain('AI 建议分')
+    expect(summary.get('.metric.em .m-value').text()).toBe('0 / 100')
   })
 
   it('状态徽章：review_required 显示等待教师复核', async () => {

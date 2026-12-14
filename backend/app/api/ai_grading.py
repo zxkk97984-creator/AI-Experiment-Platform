@@ -752,15 +752,19 @@ def list_grades(
     exam_answer_ids = [cg.exam_answer_id for cg in grades if cg.exam_answer_id]
     students_by_submission = {}
     students_by_exam_answer = {}
+    assignment_manual_scores = {}
     if submission_ids:
-        students_by_submission = {
-            submission_id: (student_id, student_name, student_username)
-            for submission_id, student_id, student_name, student_username in db.execute(
-                select(Submission.id, User.id, User.real_name, User.username)
-                .join(User, Submission.student_id == User.id)
-                .where(Submission.id.in_(submission_ids))
-            ).all()
-        }
+        # Keep the existing page-sized lookup. Never fetch the review reason
+        # or full judge output just to distinguish a manual zero from no mark.
+        for sid, uid, name, score, has_manual in db.execute(
+            select(Submission.id, User.id, User.real_name, Submission.score,
+                   Submission.result_details["manual_review"]["score"].as_float().is_not(None))
+            .join(User, Submission.student_id == User.id)
+            .where(Submission.id.in_(submission_ids))
+        ):
+            students_by_submission[sid] = (uid, name)
+            if has_manual:
+                assignment_manual_scores[sid] = score
     if exam_answer_ids:
         students_by_exam_answer = {
             exam_answer_id: (student_id, student_name, student_username)
@@ -785,6 +789,7 @@ def list_grades(
             "functional_score": cg.functional_score, "algorithm_score": cg.algorithm_score,
             "robustness_score": cg.robustness_score, "quality_score": cg.quality_score,
             "raw_total": cg.raw_total, "score_cap": cg.score_cap,
+            "assignment_manual_score_100": assignment_manual_scores.get(cg.submission_id),
             "final_score_100": cg.final_score_100,
             "needs_teacher_review": cg.needs_teacher_review,
             "attempt_count": cg.attempt_count,
@@ -844,12 +849,18 @@ def get_grade_detail(
     student_name = student_username = question_title = course_title = None
     submitted_at = None
     execution_time_ms = None
+    assignment_manual_score = None
     if cg.submission_id:
         sub = db.get(Submission, cg.submission_id)
         if sub:
             student_code = sub.code
             submitted_at = sub.created_at
             execution_time_ms = sub.execution_time_ms
+            # Preserve the AI evidence. Only the separate manual-score path
+            # makes an assignment score authoritative over this grade record.
+            manual = (sub.result_details or {}).get("manual_review")
+            if isinstance(manual, dict) and manual.get("score") is not None:
+                assignment_manual_score = sub.score
             student = db.get(User, sub.student_id)
             if student:
                 student_name = student.real_name
@@ -900,6 +911,7 @@ def get_grade_detail(
         "submitted_at": submitted_at.isoformat() if submitted_at else None,
         "finished_at": cg.finished_at.isoformat() if cg.finished_at else None,
         "execution_time_ms": execution_time_ms,
+        "assignment_manual_score_100": assignment_manual_score,
         "overrides": [{
             "id": o.id, "original_snapshot": o.original_snapshot,
             "replacement_snapshot": o.replacement_snapshot,
