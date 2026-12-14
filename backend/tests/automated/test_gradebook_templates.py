@@ -220,6 +220,49 @@ def test_course_template_seeds_new_classes_and_never_rewrites_existing_ones(clie
     assert read(client, fresh)['revision'] == 0  # 读取不建册；模板在首次写入时复制
 
 
+def test_template_main_keys_are_stable_across_length_boundary_and_reordering():
+    prefix = 'x' * 59
+    keys = ['regular', prefix, prefix + 'a', prefix + '-main', prefix + '12345', prefix + '12346']
+    categories = [{'key': key, 'title': key, 'weight': 0} for key in keys]
+
+    def mapping(items):
+        return {row['key']: row['columns'][0]['key'] for row in grades.expand_template(items)}
+
+    columns = mapping(categories)
+    assert columns == mapping(reversed(categories))
+    assert columns['regular'] == 'regular-main'
+    assert columns[prefix] == prefix + '-main'
+    assert len(set(columns.values())) == len(keys)
+    assert all(1 <= len(key) <= GradebookColumn.__table__.c.key.type.length for key in columns.values())
+
+
+def test_long_course_template_can_be_saved_scored_and_restored(client, book):
+    url = f'{API}/courses/{book.course}/default-config'
+    prefix = 'x' * 59
+    keys = [prefix, prefix + 'x', prefix + 'abcde', prefix + 'abcdf']
+    template = [{'key': key, 'title': f'成绩 {i}', 'weight': '25'} for i, key in enumerate(keys)]
+    created = client.put(url, headers=book.headers, json={'categories': template})
+    assert created.status_code == 200, created.text
+    invalid = client.put(url, headers=book.headers, json={'categories': [
+        {'key': 'z' * 65, 'title': '超长分类', 'weight': '100'},
+    ]})
+    assert invalid.status_code == 422
+
+    config = read(client, book)['config']
+    assert [group['key'] for group in config] == keys
+    saved = save(client, book, config, 0)
+    columns = [group['columns'][0]['key'] for group in saved['config']]
+    student_id = book.students[0].id
+    scored = enter(client, book, {(student_id, key): 80 + i for i, key in enumerate(columns)}, saved['revision'])
+    response = client.post(f'{API}/offerings/{book.offering}/config/restore-default', headers=book.headers,
+                           json={'expected_revision': scored['revision'], 'reason': '重新应用同一课程模板'})
+    assert response.status_code == 200, response.text
+    restored = response.json()
+    assert [group['columns'][0]['key'] for group in restored['config']] == columns
+    cells = next(row['cells'] for row in restored['draft']['rows'] if row['student_id'] == student_id)
+    assert [cells[key]['score'] for key in columns] == ['80.00', '81.00', '82.00', '83.00']
+
+
 def test_restore_course_default_endpoint_rebuilds_class_categories(client, book):
     template = [{'key': 'regular', 'title': '平时', 'weight': '60', 'weight_mode': 'equal'},
                 {'key': 'final', 'title': '期末', 'weight': '40', 'weight_mode': 'equal'}]

@@ -49,11 +49,20 @@ TASK_CATEGORY_BY_KIND = {'assignment': 'regular', 'experiment': 'labs'}
 EXAM_CATEGORY_BY_KIND = {'quiz': 'regular', 'midterm': 'midterm', 'final': 'final'}
 
 
+def _template_column_key(category_key: str) -> str:
+    """保留既有分项键；超长时按完整分类键生成 64 位、不会以 -main 结尾的标识。"""
+    legacy = f"{category_key}-main"
+    if len(legacy) <= 64:
+        return legacy
+    # 截断会让同前缀分类共用分项；顺序编号会在重排模板后错配已有成绩。
+    return hashlib.sha256(category_key.encode()).hexdigest()
+
+
 def expand_template(categories):
     """课程模板只存分类与规则、不含任务 ID；展开时每个分类带一个人工录入分项。"""
     return [{'key': item['key'], 'title': item['title'], 'weight': str(item['weight']),
              'weight_mode': item.get('weight_mode', 'equal'), 'columns': [
-                 {'key': f"{item['key']}-main", 'title': item['title'], 'weight': None, 'source_kind': 'manual',
+                 {'key': _template_column_key(item['key']), 'title': item['title'], 'weight': None, 'source_kind': 'manual',
                   'source_id': None, 'selection': 'highest', 'allocation_status': 'allocated'}]}
             for item in categories]
 
