@@ -693,32 +693,66 @@ def resolve_effective_policy(assignment, question) -> "ImportPolicy":
     return ImportPolicy.from_mode(mode, allowed)
 
 
+def public_environment_summaries(
+    db: Session, requests: list[tuple[int | None, ImportPolicy | None]],
+) -> list[EnvironmentSummaryRead | None]:
+    """Load only public display metadata once per version, then apply each question's policy."""
+    ids = {ident for ident, _ in requests if ident is not None}
+    if not ids:
+        return [None] * len(requests)
+
+    rows = db.execute(
+        select(
+            EnvironmentVersion.id, EnvironmentProfile.display_name, EnvironmentVersion.version_number,
+            EnvironmentVersion.python_version, EnvironmentVersion.resolved_spec["import_names"],
+        )
+        .join(EnvironmentProfile, EnvironmentProfile.id == EnvironmentVersion.profile_id)
+        .where(
+            EnvironmentVersion.id.in_(ids), EnvironmentVersion.status == "available",
+            EnvironmentVersion.image_digest.is_not(None), EnvironmentVersion.image_digest != "",
+        )
+    )
+    metadata = {}
+    imports: dict[int, set[str]] = {}
+    legacy = set()
+    for ident, name, number, python_version, resolved in rows:
+        metadata[ident] = (name, number, python_version)
+        # An explicit empty import list is authoritative, not a legacy version.
+        if isinstance(resolved, list):
+            imports[ident] = {str(value) for value in resolved if str(value).strip()}
+        else:
+            legacy.add(ident)
+            imports[ident] = set()
+    if legacy:
+        packages = db.execute(
+            select(ProfileVersionPackage.environment_version_id, PackageCatalog.import_names)
+            .join(PackageCatalog, PackageCatalog.id == ProfileVersionPackage.package_catalog_id)
+            .where(ProfileVersionPackage.environment_version_id.in_(legacy))
+        )
+        for ident, names in packages:
+            imports[ident].update(names or [])
+
+    available = {ident: sorted(names) for ident, names in imports.items()}
+    result = []
+    for ident, policy in requests:
+        if ident not in metadata:
+            result.append(None)
+            continue
+        name, number, python_version = metadata[ident]
+        policy = policy or ImportPolicy(mode="unrestricted")
+        result.append(EnvironmentSummaryRead(
+            display_name=name, version_label=f"v{number}", python_version=python_version or "",
+            imports=available[ident],
+            import_policy_mode=policy.mode if policy.mode != "inherit" else "unrestricted",
+            allowed_imports=sorted(policy.allowed_imports),
+        ))
+    return result
+
+
 def public_environment_summary(
     db: Session,
     version_id: int | None,
     policy: "ImportPolicy | None" = None,
 ) -> EnvironmentSummaryRead | None:
-    """学生可见的环境摘要（计划 6.1 EnvironmentSummaryRead）。
-
-    - 只含展示名 / 版本号 / Python 版本 / 可用 import / 策略；绝不包含 digest、tag、
-      基础镜像或构建日志。
-    - 版本缺失、未构建、档位停用 → 返回 None（不泄露内部状态）。
-    """
-    if version_id is None:
-        return None
-    version = db.get(EnvironmentVersion, version_id)
-    if version is None or version.status != "available" or not version.image_digest:
-        return None
-    profile = db.get(EnvironmentProfile, version.profile_id)
-    if profile is None:
-        return None
-    if policy is None:
-        policy = ImportPolicy(mode="unrestricted")
-    return EnvironmentSummaryRead(
-        display_name=profile.display_name,
-        version_label=f"v{version.version_number}",
-        python_version=version.python_version or "",
-        imports=sorted(installed_imports_for_version(db, version.id)),
-        import_policy_mode=policy.mode if policy.mode != "inherit" else "unrestricted",
-        allowed_imports=sorted(policy.allowed_imports),
-    )
+    """Single-item form of the student-facing summary; never include image or build details."""
+    return public_environment_summaries(db, [(version_id, policy)])[0]
