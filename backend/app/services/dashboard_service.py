@@ -25,7 +25,7 @@ from app.schemas.dashboard import (
     WorkItem,
 )
 from app.services.submission_status import (
-    assignment_display, exam_display, experiment_display,
+    assignment_display, exam_display, exam_submitted_condition, experiment_display,
 )
 from app.services.offering_service import student_offering_ids, course_offering_summaries, teacher_course_condition
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
@@ -469,29 +469,26 @@ def _teacher_pending_review_counts(
     return exp_count, ai_count, exam_ai_count
 
 
+def _pending_exam_release_conditions(owned_ids: list[int], now: datetime):
+    """入场截止不代表个人作答结束；徽标和工作台共用同一组条件。"""
+    return (
+        Exam.course_id.in_(owned_ids),
+        Exam.status == "published",
+        Exam.review_released_at.is_(None),
+        Exam.end_at.is_not(None),
+        Exam.end_at <= now,
+        ~exists().where(ExamSubmission.exam_id == Exam.id, ExamSubmission.status == "started"),
+        exists().where(ExamSubmission.exam_id == Exam.id, exam_submitted_condition()),
+    )
+
+
 def _teacher_pending_exam_release_count(
     db: Session, owned_ids: list[int], now: datetime
 ) -> int:
     return db.scalar(
         select(func.count(Exam.id))
         .join(Course, Course.id == Exam.course_id)
-        .where(
-            Exam.course_id.in_(owned_ids),
-            Exam.status == "published",
-            Exam.review_released_at.is_(None),
-            Exam.end_at.is_not(None),
-            Exam.end_at <= now,
-            ~exists().where(
-                ExamSubmission.exam_id == Exam.id,
-                ExamSubmission.status == "in_progress",
-            ),
-            exists().where(
-                ExamSubmission.exam_id == Exam.id,
-                ExamSubmission.status.in_(
-                    ("submitted", "grading", "graded", "review_required")
-                ),
-            ),
-        )
+        .where(*_pending_exam_release_conditions(owned_ids, now))
     ) or 0
 
 
@@ -583,21 +580,7 @@ def _teacher_pending_exam_release_rows(db: Session, owned_ids: list[int], now: d
     return db.execute(
         select(Exam, Course.id, Course.title)
         .join(Course, Course.id == Exam.course_id)
-        .where(
-            Exam.course_id.in_(owned_ids),
-            Exam.status == "published",
-            Exam.review_released_at.is_(None),
-            Exam.end_at.is_not(None),
-            Exam.end_at <= now,
-            ~exists().where(
-                ExamSubmission.exam_id == Exam.id,
-                ExamSubmission.status == "in_progress",
-            ),
-            exists().where(
-                ExamSubmission.exam_id == Exam.id,
-                ExamSubmission.status.in_(("submitted", "grading", "graded", "review_required")),
-            ),
-        )
+        .where(*_pending_exam_release_conditions(owned_ids, now))
         .order_by(Exam.end_at)
     ).all()
 
@@ -665,7 +648,7 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int]):
         .join(Exam, Exam.id == ExamSubmission.exam_id)
         .join(Course, Course.id == Exam.course_id)
         .join(User, User.id == ExamSubmission.student_id)
-        .where(Course.id.in_(owned_ids))
+        .where(Course.id.in_(owned_ids), exam_submitted_condition())
         .order_by(ExamSubmission.submitted_at.desc(), ExamSubmission.id.desc())
         .limit(RECENT_SUBMISSION_CAP)
     ).all()
@@ -895,7 +878,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                     id=exam.id,
                     title=f"{exam.title} · 待发布成绩",
                     course_id=course_id, course_title=course_title,
-                    detail="已全部判题，等待发布讲评",
+                    detail="已结束作答，核对评分后发布讲评",
                     count=None, status="pending_release",
                     time_at=exam.end_at,
                     urgency=_task_urgency(now, exam.end_at, exam.end_at),
