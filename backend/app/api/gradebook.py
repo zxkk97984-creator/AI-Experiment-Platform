@@ -2,6 +2,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy import select
+from sqlalchemy.orm import defer
 
 from app.api.courses import ensure_course_manager, lock_course_for_write
 from app.dependencies import get_current_user, get_db, require_roles
@@ -166,7 +167,12 @@ def require_snapshot(db, snapshot_id):
 def snapshots(offering_id: int, db=Depends(get_db), user=Depends(get_current_user)):
     book = grades.book_for(db, offering_id)
     if user.role != 'student' or not book: require_offering(db, offering_id, user)
-    rows = db.scalars(select(GradebookSnapshot).where(GradebookSnapshot.gradebook_id == book.id)
+    query = select(GradebookSnapshot)
+    if user.role in ('teacher', 'admin'):
+        # Staff history only needs metadata. Students still need each frozen
+        # roster to find their own results after a transfer.
+        query = query.options(defer(GradebookSnapshot.payload))
+    rows = db.scalars(query.where(GradebookSnapshot.gradebook_id == book.id)
                       .order_by(GradebookSnapshot.revision.desc())).all() if book else []
     if user.role == 'student': rows = [r for r in rows if any(x['student_id'] == user.id for x in r.payload['rows'])]
     return {'items': [{'id': r.id, 'revision': r.revision, 'kind': r.kind, 'created_at': r.created_at, 'reason': r.reason} for r in rows]}
