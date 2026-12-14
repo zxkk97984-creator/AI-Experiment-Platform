@@ -252,7 +252,7 @@ class TeachingClassStudentBatch(BaseModel):
 
 class CourseCreate(BaseModel):
     title: str
-    code: str | None = None
+    code: str | None = Field(default=None, max_length=50)
     description: str | None = None
     # 创建只允许草稿；发布必须走 PATCH 且经过完整性门禁（COURSE_INCOMPLETE）
     status: Literal["draft"] = "draft"
@@ -267,7 +267,7 @@ class CourseCreate(BaseModel):
 class CourseUpdate(BaseModel):
     """更新课程：全部字段可选，仅更新传入字段"""
     title: str | None = None
-    code: str | None = None
+    code: str | None = Field(default=None, max_length=50)
     description: str | None = None
     status: Literal["draft", "published", "archived"] | None = None
     cover: str | None = None
