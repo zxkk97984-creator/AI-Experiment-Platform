@@ -4,7 +4,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, distinct, exists, func, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, aliased, selectinload
 
 from app.services.submission_status import manual_final_condition
 
@@ -30,7 +30,7 @@ from app.services.submission_status import (
 from app.services.offering_service import student_offering_ids, course_offering_summaries, teacher_course_condition
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.services.audience_service import (
-    assignment_visible_condition, effective_student_ids, exam_visible_condition,
+    assignment_visible_condition, exam_visible_condition,
 )
 
 PRIORITY_CAP = 8
@@ -504,39 +504,38 @@ def _deadline_stats_batch(db: Session, assignments: list[Assignment]) -> dict[in
     if not assignments:
         return {}
     assignment_ids = [a.id for a in assignments]
-    total_questions = dict(
-        db.execute(
-            select(JudgeQuestion.assignment_id, func.count(JudgeQuestion.id))
-            .where(JudgeQuestion.assignment_id.in_(assignment_ids))
-            .group_by(JudgeQuestion.assignment_id)
-        ).all()
+    total = (
+        select(JudgeQuestion.assignment_id, func.count(JudgeQuestion.id).label("questions"))
+        .where(JudgeQuestion.assignment_id.in_(assignment_ids))
+        .group_by(JudgeQuestion.assignment_id).subquery()
     )
-    pairs = db.execute(
-        select(Submission.student_id, Submission.question_id, JudgeQuestion.assignment_id)
+    answered = (
+        select(JudgeQuestion.assignment_id, Submission.student_id,
+               func.count(distinct(Submission.question_id)).label("questions"))
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
         .where(JudgeQuestion.assignment_id.in_(assignment_ids))
-        .distinct()
-    ).all()
-    seen: dict[tuple[int, int], set[int]] = {}
-    for student_id, question_id, assignment_id in pairs:
-        seen.setdefault((assignment_id, student_id), set()).add(question_id)
-    completed: dict[int, set[int]] = {}
-    for (assignment_id, student_id), questions in seen.items():
-        if total_questions.get(assignment_id, 0) > 0 and len(questions) >= total_questions[assignment_id]:
-            completed.setdefault(assignment_id, set()).add(student_id)
-    # 有效发布范围：作业级 audience（课程在册 / 指定班级 / 白名单 ± 排除）
-    from app.models import Course as _Course
-
-    result = {}
-    for a in assignments:
-        course = db.get(_Course, a.course_id)
-        audience = effective_student_ids(
-            db, task_type="assignment", task_id=a.id, course=course,
-        ) if course else set()
-        result[a.id] = (
-            len(completed.get(a.id, set()) & audience),
-            len(audience),
-        )
+        .group_by(JudgeQuestion.assignment_id, Submission.student_id).subquery()
+    )
+    # 使用学生端相同的发布条件，以别名区分外层名单与条件中的选课子查询。
+    # 每名在册学生一行；只关联已经逐题提交完毕的答题计数。零题作业不算完成。
+    member = aliased(OfferingEnrollment)
+    rows = db.execute(
+        select(Assignment.id, func.count(answered.c.student_id), func.count(member.id))
+        .select_from(Assignment)
+        .join(CourseOffering, CourseOffering.id == Assignment.offering_id)
+        .join(member, member.offering_id == CourseOffering.id)
+        .outerjoin(total, total.c.assignment_id == Assignment.id)
+        .outerjoin(answered, and_(
+            answered.c.assignment_id == Assignment.id, answered.c.student_id == member.student_id,
+            answered.c.questions == total.c.questions,
+        ))
+        .where(Assignment.id.in_(assignment_ids), CourseOffering.status == "active",
+               member.status == "active", assignment_visible_condition(member.student_id))
+        .group_by(Assignment.id)
+    )
+    result = dict.fromkeys(assignment_ids, (0, 0))
+    for assignment_id, submitted, expected in rows:
+        result[assignment_id] = (submitted, expected)
     return result
 
 
