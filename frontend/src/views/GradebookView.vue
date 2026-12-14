@@ -609,6 +609,11 @@ function openAdjustment(student = null) {
   adjustmentReason.value = ''
   adjustmentOpen.value = true
 }
+function changeAdjustmentStudent(id) {
+  if (id === adjustmentStudent.value) return
+  // 切换对象时按新学生重新预填，不沿用上一人的分数或调分依据。
+  openAdjustment(rows.value.find(student => String(student.student_id) === id))
+}
 function closeAdjustment() {
   adjustmentOpen.value = false
 }
@@ -1348,7 +1353,7 @@ function goToPending() {
         <form class="modal-body gb-adjust-form" @submit.prevent="adjust(false)">
           <div class="gb-adjust-grid">
             <label>学生
-              <DsSelect v-model="adjustmentStudent" required>
+              <DsSelect :model-value="adjustmentStudent" required @update:model-value="changeAdjustmentStudent">
                 <option value="">请选择</option>
                 <option v-for="student in rows" :key="student.student_id" :value="String(student.student_id)">{{ student.student_no }} · {{ student.student_name }}</option>
               </DsSelect>

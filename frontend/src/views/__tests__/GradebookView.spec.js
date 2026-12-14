@@ -30,6 +30,34 @@ describe('班级课程成绩簿', () => {
     mocks.configure.mockResolvedValue({}); mocks.entries.mockResolvedValue({})
   })
 
+  it('调分切换学生重新填入该生分数，不携带上一位学生的未提交原因', async () => {
+    const other = { ...student, student_id: 10, student_no: '0010', student_name: '李同学',
+      final_score: '0.00', adjustment: { score: '0.00', reason: '上次调分记录' } }
+    const wrapper = await open({ ...draft, draft: { ...draft.draft, rows: [student, other] } })
+    await wrapper.get('button[aria-label="调整陈同学的总成绩"]').trigger('click')
+    const form = wrapper.get('.gb-adjust-form')
+    const score = form.get('input[type="number"]')
+    const reason = form.get('input[maxlength="500"]')
+    await score.setValue('91.25')
+    await reason.setValue('陈同学的加分依据')
+    await form.get('select').setValue('9')
+    expect(score.element.value).toBe('91.25')
+    expect(reason.element.value).toBe('陈同学的加分依据')
+    await form.get('select').setValue('10')
+    expect(score.element.value).toBe('0.00')
+    expect(reason.element.value).toBe('')
+    expect(form.get('button[type="submit"]').element.disabled).toBe(true)
+    expect(form.get('button.btn-danger').element.disabled).toBe(true)
+    await reason.setValue('李同学的复核说明')
+    await form.get('select').setValue('')
+    expect(score.element.value).toBe('')
+    expect(reason.element.value).toBe('')
+    await form.get('select').setValue('9')
+    expect(score.element.value).toBe('80.00')
+    expect(mocks.adjustment).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('教师成绩表按八列展示，下拉只切换一级栏目汇总', async () => {
     const mixed = [{ key: 'regular', title: '平时成绩', weight: '50', columns: [
       { key: 'a', title: '作业一', source_kind: 'manual' },
