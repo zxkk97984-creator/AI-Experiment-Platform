@@ -168,11 +168,14 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
                 "priority": "important" if appeal.status == "adjusted" else "normal",
             }
 
+    # shadow 只用于对照，不能代替正式成绩或触发学生改分通知。
+    official = CodeGrade.mode == "active"
+
     # AI 评分完成（作业提交）
     for grade, submission in db.execute(
         select(CodeGrade, Submission)
         .join(Submission, Submission.id == CodeGrade.submission_id)
-        .where(Submission.student_id == user.id, CodeGrade.status == "completed")
+        .where(Submission.student_id == user.id, official, CodeGrade.status == "completed")
         .order_by(CodeGrade.id.desc()).limit(STUDENT_GRADE_LIMIT)
     ).all():
         current[f"grade:{grade.id}:completed"] = {
@@ -188,18 +191,21 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
     exam_score_visible = and_(ExamSubmission.status == "graded", Exam.show_score_after_grading.is_(True))
 
     # AI 评分完成（考试编程题）：仅在考试成绩已对学生公开时派发（F01）
-    for grade, exam in db.execute(
-        select(CodeGrade, Exam)
+    for grade, exam, score in db.execute(
+        select(CodeGrade, Exam, ExamAnswer.score)
         .join(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
         .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
         .join(Exam, Exam.id == ExamSubmission.exam_id)
-        .where(ExamSubmission.student_id == user.id, CodeGrade.status == "completed", exam_score_visible)
+        .where(ExamSubmission.student_id == user.id, official, CodeGrade.status == "completed", exam_score_visible)
         .order_by(CodeGrade.id.desc()).limit(STUDENT_GRADE_LIMIT)
     ).all():
+        content = "你的考试编程题已评分"
+        if _exam_details_visible(exam) and score is not None:
+            content += f"：{_score_text(score)} 分"
         current[f"grade:{grade.id}:completed"] = {
             "type": "grading",
             "title": "AI 评分已完成",
-            "content": f"你的考试编程题已评分：{_score_text(grade.final_score_100)} 分",
+            "content": content,
             "entity_kind": "code_grade",
             "entity_id": grade.id,
             "route": f"/student/exams/{exam.id}",
@@ -207,29 +213,57 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
         }
 
     # 教师改分（含异议改分）：按 GradeOverride 审计派生；考试类同样受成绩公开开关约束（F01）
-    for override, grade, exam in db.execute(
-        select(GradeOverride, CodeGrade, Exam)
+    for override, grade, exam, exam_sub, question_id in db.execute(
+        select(GradeOverride, CodeGrade, Exam, ExamSubmission, ExamAnswer.question_id)
         .join(CodeGrade, CodeGrade.id == GradeOverride.code_grade_id)
         .outerjoin(Submission, Submission.id == CodeGrade.submission_id)
         .outerjoin(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
         .outerjoin(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
         .outerjoin(Exam, Exam.id == ExamSubmission.exam_id)
-        .where(or_(Submission.student_id == user.id, and_(ExamSubmission.student_id == user.id, exam_score_visible)))
+        .where(official, or_(Submission.student_id == user.id,
+                             and_(ExamSubmission.student_id == user.id, exam_score_visible)))
         .order_by(GradeOverride.id.desc()).limit(STUDENT_GRADE_LIMIT)
     ).all():
-        before = (override.original_snapshot or {}).get("final_score_100")
-        after = (override.replacement_snapshot or {}).get("final_score_100")
         current[f"grade:{grade.id}:override:{override.id}"] = {
             "type": "grading",
             "title": "教师已复核你的成绩",
-            "content": f"复核后成绩：{_score_text(before)} → {_score_text(after)}",
+            "content": _review_content(override, exam, exam_sub, question_id),
             "entity_kind": "code_grade",
             "entity_id": grade.id,
-            "route": f"/student/exams/{exam.id}" if exam is not None else "",
+            "route": (f"/student/exams/{exam.id}" if exam is not None
+                      else f"/student/submissions/{grade.submission_id}"),
             "priority": "important",
         }
 
     _materialize(db, user, current, commit=commit)
+
+
+def _exam_details_visible(exam: Exam) -> bool:
+    # 总分已公开不等于逐题讲评已开放。
+    return bool(exam.review_released_at and exam.show_questions_after_review and exam.show_answers_after_review)
+
+
+def _review_content(override, exam, exam_sub, question_id) -> str:
+    before = (override.original_snapshot or {}).get("final_score_100")
+    after = (override.replacement_snapshot or {}).get("final_score_100")
+    if exam is not None:
+        from app.services.exam_service import round_score
+        from app.services.grading_version_service import frozen_points_for_question
+
+        # 审计快照使用百分制。按改分时相同的冻结题分和舍入规则还原，不能套用当前题库分值。
+        summary = "教师已复核你的考试编程题"
+        if not _exam_details_visible(exam):
+            return summary
+        try:
+            points = frozen_points_for_question(exam_sub, question_id)
+            if not points or points <= 0 or before is None or after is None:
+                return summary
+            before = round_score(round(float(before) / 100 * points, 4))
+            after = round_score(round(float(after) / 100 * points, 4))
+        except (TypeError, ValueError, ArithmeticError):
+            # 旧快照无法可靠折算时只给状态，不回退到题库或百分制。
+            return summary
+    return f"复核后成绩：{_score_text(before)} → {_score_text(after)}"
 
 
 def _score_text(value) -> str:
