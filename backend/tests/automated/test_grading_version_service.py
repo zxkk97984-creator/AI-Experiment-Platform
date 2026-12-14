@@ -222,12 +222,12 @@ def test_only_confirmed_can_be_activated_and_only_active_retired(db_session_fact
 
 def test_ai_modes_require_existing_rubric(db_session_factory):
     version_id, _ = _draft(db_session_factory, grading_mode_snapshot="active")
+    legacy_id, _ = _draft(db_session_factory, grading_mode_snapshot="legacy")
     with db_session_factory() as db:
         version = db.get(JudgeGradingVersion, version_id)
         assert versions.rubric_binding_ok(db, version) is False
         version.rubric_id = 10 ** 9
         assert versions.rubric_binding_ok(db, version) is False
-        legacy_id, _ = _draft(db_session_factory, grading_mode_snapshot="legacy")
         assert versions.rubric_binding_ok(db, db.get(JudgeGradingVersion, legacy_id)) is True
 
 
@@ -352,13 +352,13 @@ def test_exam_freeze_map_and_answer_copy(db_session_factory):
         # 生产路径在创建答案后调用 bind_exam_answer_version（save_answer / 人工评分入口）
         versions.bind_exam_answer_version(db, answer)
         db.commit()
+    fresh_id = make_exam_submission(db_session_factory, exam_id=exam_id,
+                                    student_username="student2")
     with db_session_factory() as db:
         answer = db.get(ExamAnswer, answer_id)
         assert answer.grading_version_id == version_id, "必须使用冻结版本而非最新配置"
         assert versions.version_for_answer(db, answer).id == version_id
         # 新会话使用新版本
-        fresh_id = make_exam_submission(db_session_factory, exam_id=exam_id,
-                                        student_username="student2")
         fresh = db.get(ExamSubmission, fresh_id)
         assert versions.freeze_exam_versions(db, fresh) == {
             str(question_id): {"version_id": later_id, "points": 10.0}}

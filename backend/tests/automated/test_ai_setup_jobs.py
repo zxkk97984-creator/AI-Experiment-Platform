@@ -132,7 +132,7 @@ def _patch_ai(monkeypatch, *, groups=None, fail_groups=False):
 @pytest.fixture()
 def world(db_session_factory):
     """教师 + 未发布作业 + 一道 active 模式代码题（可配置一键 AI）。"""
-    make_teacher(db_session_factory)
+    teacher = make_teacher(db_session_factory)
     assignment_id = make_assignment(db_session_factory, status="draft")
     question_id = make_judge_question(db_session_factory, assignment_id=assignment_id,
                                       function_name="solve")
@@ -142,7 +142,7 @@ def world(db_session_factory):
         # 题目现有测试组与「AI 生成结果」保持一致：让发布门禁的来源摘要比对有真实意义
         question.test_groups = [group.model_dump() for group in TEST_GROUPS]
         db.commit()
-    return SimpleNamespace(assignment_id=assignment_id, question_id=question_id)
+    return SimpleNamespace(assignment_id=assignment_id, question_id=question_id, teacher_id=teacher.id)
 
 
 def _headers(client):
@@ -517,7 +517,7 @@ def test_trial_run_requires_draft_rubric(client, db_session_factory, world):
     """没有草稿 Rubric 时不得试判（fail-closed，不产生空白评分）。"""
     with db_session_factory() as db:
         job = AiGradingSetupJob(
-            question_kind="assignment", question_id=world.question_id, teacher_id=1,
+            question_kind="assignment", question_id=world.question_id, teacher_id=world.teacher_id,
             stage="queued", progress=5, active_key="assignment:pending",
         )
         db.add(job)
@@ -563,7 +563,7 @@ def test_persistent_scan_wakes_database_queued_setup_and_trial_work(
     with db_session_factory() as db:
         job, created = setup.create_or_get_job(
             db, question_kind="assignment", question_id=world.question_id,
-            teacher_id=1, reference_solution="def solve(n): return n", generate_test_groups=True,
+            teacher_id=world.teacher_id, reference_solution="def solve(n): return n", generate_test_groups=True,
         )
         assert created
         job_id = job.id
@@ -576,7 +576,7 @@ def test_persistent_scan_wakes_database_queued_setup_and_trial_work(
     with db_session_factory() as db:
         job = db.get(AiGradingSetupJob, job_id)
         run, created = setup.create_trial_run(
-            db, job=job, teacher_id=1, code="def solve(n): return n",
+            db, job=job, teacher_id=world.teacher_id, code="def solve(n): return n",
             client_request_id="scan-trial", expected_revision=1, settings=test_settings,
         )
         assert created

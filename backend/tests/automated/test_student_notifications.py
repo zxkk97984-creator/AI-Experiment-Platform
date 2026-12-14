@@ -164,3 +164,14 @@ def test_upheld_appeal_notification_reports_original_score(client, db_session_fa
     assert notice["content"].startswith("原分 60 → 60")
     appeal = client.get(f"{APPEALS}/mine", headers=student_headers).json()["items"][0]
     assert appeal["handler_comment"] == comment
+
+    from app.models import AuditEvent
+
+    with db_session_factory() as db:
+        event = db.scalar(select(AuditEvent).where(
+            AuditEvent.action == "appeal.upheld",
+            AuditEvent.target_type == "grade_appeal",
+            AuditEvent.target_id == str(appeal_id),
+        ))
+        assert event.reason == comment[:500]
+        assert event.changes["handler_comment"] == comment

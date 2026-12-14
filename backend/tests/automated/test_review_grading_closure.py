@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import select
 
-from app.models import AcademicTerm, Assignment, CodeGrade, CourseOffering, ExamAnswer, ExamGrade, ExamSubmission, GradeOverride, ManualScoreAudit, Submission, TeachingClass, User
+from app.models import AcademicTerm, Assignment, CodeGrade, Course, CourseOffering, ExamAnswer, ExamGrade, ExamSubmission, GradeOverride, ManualScoreAudit, Submission, TeachingClass, User
 from app.services.gradebook_service import source_score
 from app.services.submission_status import assignment_display
 from tests.automated.conftest import auth_header, create_user, login, make_code_grade, make_rubric
@@ -145,6 +145,7 @@ def test_old_ai_publication_requires_complete_unchanged_evidence(
         details = dict(grade.deterministic_details)
         source = dict(details["source"])
         source.pop("accepted_result_revision")
+        teacher_id = db.get(Course, grading_world["course_id"]).teacher_id
         if mutation == "revision": target.result_revision += 1
         elif mutation == "score": target.score += 1
         elif mutation == "review": grade.needs_teacher_review = True
@@ -152,9 +153,9 @@ def test_old_ai_publication_requires_complete_unchanged_evidence(
         elif mutation == "no_evidence": grade.ai_result = None
         elif mutation == "manual_audit":
             db.add(ManualScoreAudit(target_kind="submission", target_id=target.id, score=target.score,
-                                   reason="same score", actor_id=1, actor_role="teacher", result_revision=1))
+                                   reason="same score", actor_id=teacher_id, actor_role="teacher", result_revision=1))
         elif mutation == "override":
-            db.add(GradeOverride(code_grade_id=grade.id, original_snapshot={}, replacement_snapshot={}, reason="same score", reviewer_id=1))
+            db.add(GradeOverride(code_grade_id=grade.id, original_snapshot={}, replacement_snapshot={}, reason="same score", reviewer_id=teacher_id))
         grade.deterministic_details = {**details, "source": source}
         from sqlalchemy.orm.attributes import flag_modified
         flag_modified(grade, "deterministic_details")

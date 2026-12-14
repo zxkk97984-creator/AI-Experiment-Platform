@@ -15,8 +15,8 @@ jobs:
   backend-test-sqlite:
     name: 后端 pytest (SQLite)
     runs-on: ubuntu-latest
-    # 全套约 15+ 分钟（2026-08 实测 15 分钟跑到 80% 被取消），留足余量
-    timeout-minutes: 30
+    # 实际 CI 全量回归 30 分钟仅完成 73%，为慢用例保留余量。
+    timeout-minutes: 60
     defaults:
       run:
         working-directory: backend
@@ -40,13 +40,13 @@ jobs:
           pip install pip-audit
           python ../scripts/check_sca.py
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py
+        run: python -m pytest -q --durations=20 --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py
 
   backend-test-mysql:
     name: 后端 pytest (MySQL)
     runs-on: ubuntu-latest
-    # 本地实测约 30 分钟；CI runner 更慢（2026-08 实测 40 分钟跑到 93% 被取消）
-    timeout-minutes: 60
+    # Hosted CI reached 96% at the 60-minute job cap after MySQL setup and concurrency checks.
+    timeout-minutes: 90
     services:
       mysql:
         image: mysql:8.0
@@ -111,6 +111,7 @@ jobs:
       - name: 创建各并发组专用空库
         run: |
           mysql -h 127.0.0.1 -u root -ptest_root <<'SQL'
+          CREATE DATABASE dai_schema_verify;
           CREATE DATABASE dai_test_account_review;
           CREATE DATABASE dai_test_admin_review;
           CREATE DATABASE dai_judge_claim_verify;
@@ -120,6 +121,7 @@ jobs:
           CREATE DATABASE dai_exam_finalize_verify;
           CREATE DATABASE dai_lab_lock_verify;
           CREATE DATABASE dai_search_verify;
+          GRANT ALL ON dai_schema_verify.* TO 'dai'@'%';
           GRANT ALL ON dai_test_account_review.* TO 'dai'@'%';
           GRANT ALL ON dai_test_admin_review.* TO 'dai'@'%';
           GRANT ALL ON dai_judge_claim_verify.* TO 'dai'@'%';
@@ -154,10 +156,21 @@ jobs:
         with:
           name: mysql-concurrency-results
           path: backend/mysql-concurrency-junit.xml
+      # The pytest session creates and drops ORM tables in dai_platform.
+      # Verify the migration-built schema in a separate database never used by fixtures.
       - name: 模型/迁移收敛检查（TASK-010：ORM 与实库零漂移）
-        run: alembic check
+        env:
+          DAI_DATABASE_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_schema_verify
+        run: |
+          python ../scripts/bootstrap_database.py
+          alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
+        run: python -m pytest -v --tb=short --durations=30 --junitxml=mysql-suite-junit.xml --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: mysql-suite-results
+          path: backend/mysql-suite-junit.xml
 
   backend-test-native-http:
     name: 后端原生 HTTP 集成（真实 Uvicorn 子进程）
@@ -431,6 +444,12 @@ jobs:
             backend/tests/automated/test_data_grading.py backend/tests/automated/test_runtime_worker_regressions.py \
             -k 'real and not pytorch' --junitxml=runtime-junit.xml
           python scripts/check_runtime_junit.py runtime-junit.xml
+      - name: Install ACL tooling for the real kernel workspace fixture
+        run: |
+          if ! command -v setfacl >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y acl
+          fi
       - name: Exercise real Docker kernel and staged observations
         timeout-minutes: 10
         run: |

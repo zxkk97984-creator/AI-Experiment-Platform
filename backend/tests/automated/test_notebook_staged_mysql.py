@@ -271,9 +271,13 @@ def test_a05_concurrent_tab_saves_only_one_wins(mysql_env, mysql_api, staged_mys
 
 
 def test_a14_edit_during_active_execution_is_rejected_by_operation_lock(
-        mysql_env, mysql_api, staged_mysql):
+        mysql_env, mysql_api, staged_mysql, monkeypatch):
     """A14：执行期间跨标签页修改作答 → 服务端返回操作锁冲突。"""
     _require_routes(mysql_api.app, scenario="A14", routes=[PROGRESSION_ROUTE])
+    # This suite verifies MySQL admission/locking, not Docker image availability.
+    # Keep the real queue and operation lock; replace only container preparation.
+    monkeypatch.setattr("app.services.lab_workspace.ensure_record_kernel",
+                        lambda *args, **kwargs: None)
     row = _ensure_record(mysql_api, mysql_env, staged_mysql)
     revision = _revision(mysql_env, row["id"])
     accepted = mysql_api.client.post(
@@ -344,64 +348,77 @@ def test_a16_stale_worker_result_is_fenced_by_lease(mysql_env, staged_mysql):
 # ═══════════════════════════════════════════════════════════════
 
 
-def _stage_check_completion():
-    """backend-core 的关卡检查完成/迟到写回入口（实施后自动发现）。"""
-    try:
-        module = importlib.import_module("app.services.lab_stage_check_service")
-    except ImportError:
-        return None
-    for name in dir(module):
-        if name.startswith("_") or "check" not in name:
-            continue
-        candidate = getattr(module, name)
-        if callable(candidate) and any(token in name for token in
-                                       ("complete", "apply", "record", "finish", "evaluate")):
-            return candidate
-    return None
-
-
 def test_a09_late_check_result_after_new_modification_stays_history_only(
         mysql_env, mysql_api, staged_mysql):
     """A09：旧检查在新修改后返回 → 历史可查，当前关卡保持正确状态。"""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.lab import LabStageAttempt, LabStageProgress
+    from app.services import lab_progression_service as progression
+    from app.services.lab_stage_check_service import complete_work, load_work
+
     _require_routes(mysql_api.app, scenario="A09",
                     routes=[PROGRESSION_ROUTE, ATTEMPTS_ROUTE])
-    completion = _stage_check_completion()
-    if completion is None:
-        pytest.skip(
-            "待实施：app.services.lab_stage_check_service 的检查完成/迟到写回入口"
-            "（backend-core P2/P3，规格 §3.4/§6.2）")
     row = _ensure_record(mysql_api, mysql_env, staged_mysql)
     revision = _revision(mysql_env, row["id"])
-    # 1) 记录一次旧输入摘要下的检查尝试（模拟旧执行证据）
-    from app.models.lab import LabStageAttempt, LabStageProgress
+    record_id = row["id"]
+    assessment_id = staged_mysql.case.assessment_id
+    stage_id = "stage-1"
+    with mysql_env.factory() as db:
+        ctx = progression.load_context(db, db.get(ExperimentRecord, record_id))
+        old_digest = ctx.digests[stage_id]
+
+    saved = mysql_api.client.put(
+        f"/api/v1/experiments/records/{record_id}/cells",
+        headers=staged_mysql.student_headers,
+        json={"record_revision": revision, "cells": {"code": "n_rows = 0"}},
+    )
+    assert saved.status_code == 200, saved.text
+    with mysql_env.factory() as db:
+        ctx = progression.load_context(db, db.get(ExperimentRecord, record_id))
+        assert ctx.digests[stage_id] != old_digest
+        # Stage-check fixtures use a stale snapshot admitted after the edit.
+        # An already active run would correctly prevent that edit at the API.
+        attempt = LabStageAttempt(
+            record_id=record_id, assessment_id=assessment_id, stage_id=stage_id,
+            source="auto", status="running", input_digest=old_digest,
+        )
+        db.add(attempt)
+        db.flush()
+        run = LabRun(
+            kind="stage_check", owner_id=staged_mysql.case.student.id,
+            record_id=record_id, assessment_id=assessment_id,
+            status="running", lease_token="worker-test-token",
+            lease_until=datetime.now(timezone.utc) + timedelta(minutes=2),
+            request_key=f"stage-check:{uuid4()}",
+            snapshot={"attempt_id": attempt.id, "stage_id": stage_id,
+                      "input_digest": old_digest},
+        )
+        db.add(run)
+        db.flush()
+        attempt_id = attempt.id
+        work = load_work(db, run.id)
+        assert work is not None and work["input_digest"] == old_digest
+        result = complete_work(
+            db, work, {"checks": [{"id": "check-1", "passed": True}],
+                       "stage_status": "passed"},
+            settings=mysql_env.settings,
+        )
+        assert result == {"stage_status": "superseded", "reason": "input_digest"}
+        db.commit()
 
     with mysql_env.factory() as db:
-        old_attempt = LabStageAttempt(
-            record_id=row["id"], assessment_id=staged_mysql.case.assessment_id,
-            stage_id="stage-1", source="auto", status="pending",
-            input_digest="old-input-digest",
-            result={"checks": [{"id": "check-1", "passed": True, "message": "ok"}]})
-        db.add(old_attempt)
-        db.commit()
-        old_attempt_id = old_attempt.id
-    # 2) 学生修改代码 → 进度版本递增、该关进入待重新验证
-    saved = mysql_api.client.put(
-        f"/api/v1/experiments/records/{row['id']}/cells",
-        headers=staged_mysql.student_headers,
-        json={"record_revision": revision, "cells": {"code": "n_rows = 0"}})
-    assert saved.status_code == 200, saved.text
-    # 3) 旧检查结果此时才返回：只允许追加历史，不得把当前关写成 passed
-    completion(mysql_env.factory, old_attempt_id, mysql_env.settings)
-    with mysql_env.factory() as db:
         progress = db.scalar(select(LabStageProgress).where(
-            LabStageProgress.record_id == row["id"],
-            LabStageProgress.stage_id == "stage-1"))
-        assert progress is None or progress.status != "passed", (
-            "旧输入摘要的检查结果覆盖了当前关卡状态")
-        stored = db.get(LabStageAttempt, old_attempt_id)
-        assert stored.status in {"passed", "failed", "superseded", "error"}, stored.status
+            LabStageProgress.record_id == record_id, LabStageProgress.stage_id == stage_id))
+        assert progress is None or progress.status != "passed"
+        assert db.get(LabStageAttempt, attempt_id).status == "superseded"
+        assert db.get(LabRun, work["run_id"]).status == "succeeded"
+
     history = mysql_api.client.get(
-        f"/api/v1/labs/records/{row['id']}/stages/stage-1/attempts",
-        headers=staged_mysql.student_headers)
+        f"/api/v1/labs/records/{record_id}/stages/{stage_id}/attempts",
+        headers=staged_mysql.student_headers,
+    )
     assert history.status_code == 200, history.text
-    assert str(old_attempt_id) in history.text
+    body = history.json()
+    items = body if isinstance(body, list) else body["items"]
+    assert any(item["id"] == attempt_id for item in items), body

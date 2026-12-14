@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from unittest.mock import ANY, MagicMock, patch
@@ -168,14 +169,43 @@ def test_sample_run_permission_denied_all_cases(client, db_session_factory):
 # 3. Docker argv 精确断言
 # ═══════════════════════════════════════════════════════════════
 
-def test_docker_sandbox_argv_exact_params():
+@pytest.mark.skipif(os.name != "posix", reason="POSIX bind mount permissions")
+def test_private_judge_inputs_are_staged_without_exposing_parent(tmp_path):
+    tmp_path.chmod(0o700)
+    script = tmp_path / "test_user_code.py"
+    script.write_text("def test_example(): pass", encoding="utf-8")
+    script.chmod(0o600)
+    (tmp_path / "user_code.py").write_text("answer = 42", encoding="utf-8")
+    (tmp_path / "other.txt").write_text("not an input", encoding="utf-8")
+    host = Path("/host/judge-private")
+    seen = []
+
+    def run(inputs, *args, **kwargs):
+        seen.append(inputs)
+        assert inputs.parent == tmp_path
+        assert kwargs["host_workdir"] == host / inputs.name
+        assert inputs.stat().st_mode & 0o777 == 0o755
+        assert {p.name for p in inputs.iterdir()} == {"test_user_code.py", "user_code.py"}
+        assert (inputs / script.name).stat().st_mode & 0o777 == 0o644
+        assert (inputs / script.name).read_bytes() == script.read_bytes()
+        assert tmp_path.stat().st_mode & 0o777 == 0o700
+        return "", "", 124, 1000
+
+    with patch("app.worker.judge_worker._run_docker_argv", side_effect=run):
+        assert _run_docker_pytest(tmp_path, MagicMock(), 1, host_workdir=host)[2] == 124
+    assert len(seen) == 1 and not seen[0].exists()
+    assert script.stat().st_mode & 0o777 == 0o600
+    assert tmp_path.stat().st_mode & 0o777 == 0o700
+
+
+def test_docker_sandbox_argv_exact_params(tmp_path):
     settings = MagicMock()
     settings.judge_cpu_limit = 2.0
     settings.judge_image = 'dai-judge'
 
     with patch('subprocess.run') as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout='ok', stderr='')
-        _run_docker_pytest(Path('/tmp/t'), settings, timeout_seconds=5, memory_limit_mb=128,
+        _run_docker_pytest(tmp_path, settings, timeout_seconds=5, memory_limit_mb=128,
                            test_filename="test_sample.py")
 
     argv = mock_run.call_args[0][0]
@@ -204,7 +234,7 @@ def test_docker_sandbox_argv_exact_params():
 # 4. Timeout cleanup + 5. Hidden sentinel
 # ═══════════════════════════════════════════════════════════════
 
-def test_docker_timeout_cleans_up():
+def test_docker_timeout_cleans_up(tmp_path):
     settings = MagicMock()
     settings.judge_cpu_limit = 1.0
     settings.judge_image = 'dai-judge'
@@ -217,7 +247,7 @@ def test_docker_timeout_cleans_up():
         raise subprocess.TimeoutExpired(args, kwargs.get('timeout', 30))
 
     with patch('subprocess.run', side_effect=fake_run):
-        _, _, rc, _ = _run_docker_pytest(Path('/tmp/t'), settings, timeout_seconds=3, memory_limit_mb=128)
+        _, _, rc, _ = _run_docker_pytest(tmp_path, settings, timeout_seconds=3, memory_limit_mb=128)
     assert rc == 124
     assert len(rm_calls) >= 1
 
@@ -392,19 +422,20 @@ def test_p0_5_maybe_finalize_blocks_on_running(db_session_factory):
 # P0-1: DoD 宿主机路径与容器路径分离
 # ═══════════════════════════════════════════════════════════════
 
-def test_p0_1_docker_v_uses_host_workdir_when_configured():
+def test_p0_1_docker_v_uses_host_workdir_when_configured(tmp_path):
     """验证 judge_host_work_dir 设置后，Docker -v 参数使用宿主机路径"""
     from app.config import Settings
 
     settings = Settings(
         secret_key="test",
-        judge_work_dir="/container/judge-work",
+        judge_work_dir=str(tmp_path / "container" / "judge-work"),
         judge_host_work_dir="/host/real/judge-work",
         judge_image="dai-judge-python:latest",
     )
 
     # 模拟 workdir 在容器内路径 /container/judge-work/dai-judge-abc123
-    container_workdir = Path("/container/judge-work/dai-judge-abc123")
+    container_workdir = Path(settings.judge_work_dir) / "dai-judge-abc123"
+    container_workdir.mkdir(parents=True)
     host_workdir = Path("/host/real/judge-work/dai-judge-abc123")
 
     with patch("subprocess.run") as mock_run:
@@ -422,23 +453,24 @@ def test_p0_1_docker_v_uses_host_workdir_when_configured():
     assert str(host_workdir) in mount_arg, (
         f"Docker -v 应使用宿主机路径 {host_workdir}，实际为 {mount_arg}"
     )
-    assert "/container/" not in mount_arg, (
+    assert str(container_workdir) not in mount_arg, (
         f"Docker -v 不应包含容器内路径，实际为 {mount_arg}"
     )
 
 
-def test_p0_1_docker_v_falls_back_to_workdir_when_host_not_set():
+def test_p0_1_docker_v_falls_back_to_workdir_when_host_not_set(tmp_path):
     """未设置 judge_host_work_dir 时，Docker -v 回退到容器内路径（兼容旧行为）"""
     from app.config import Settings
 
     settings = Settings(
         secret_key="test",
-        judge_work_dir="/judge-work",
+        judge_work_dir=str(tmp_path),
         judge_host_work_dir="",  # 未设置
         judge_image="dai-judge-python:latest",
     )
 
-    workdir = Path("/judge-work/dai-judge-xyz789")
+    workdir = tmp_path / "dai-judge-xyz789"
+    workdir.mkdir()
 
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(stdout="1 passed", stderr="", returncode=0)

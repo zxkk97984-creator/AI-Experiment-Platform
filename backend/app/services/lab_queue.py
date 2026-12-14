@@ -249,7 +249,9 @@ def finish_run(db, run_id, token, status, result=None, error_code=None, error_me
                   finished_at=now, error_code=error_code, error_message=error_message)
     if result is not None:
         values["result"] = result
-    changed = db.execute(update(LabRun).where(*clauses).values(**values)).rowcount
+    # MySQL returns naive column values; let the database compare the lease times.
+    statement = update(LabRun).where(*clauses).values(**values)
+    changed = db.execute(statement.execution_options(synchronize_session="fetch")).rowcount
     if changed == 1:
         release_resources(db, f"run:{run_id}", token)
         _settle_unpublished_regrade(db, run_id, status, error_message)

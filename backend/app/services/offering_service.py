@@ -160,7 +160,7 @@ def require_offering(db, ident, user, write=False):
         allowed = offering.teacher_id == user.id and offering.status in ('active', 'archived')
     elif user.role == 'student':
         query = select(OfferingEnrollment).where(OfferingEnrollment.offering_id == ident, OfferingEnrollment.student_id == user.id)
-        membership = db.scalar(query.with_for_update().execution_options(populate_existing=True) if write else query)
+        membership = db.scalar(query.with_for_update(read=True).execution_options(populate_existing=True) if write else query)
         allowed = bool(membership and offering.status in ('active', 'archived') and (not write or (membership.status == 'active' and course and course.status == 'published')))
     if not allowed:
         raise api_error(403, 'FORBIDDEN', '无权访问该班级的教学数据')
@@ -189,7 +189,8 @@ def require_no_started_exams(db, *, term_id=None, class_id=None, offering_id=Non
         return
     exam_ids = {exam_id for _, exam_id in pending}
     contexts = db.execute(select(Exam.id, CourseOffering.academic_term_id,
-                                 CourseOffering.teaching_class_id, CourseOffering.id)
+                                 CourseOffering.teaching_class_id,
+                                 CourseOffering.id.label('exam_offering_id'))
                           .select_from(Exam)
                           .join(CourseOffering, CourseOffering.id == Exam.offering_id)
                           .where(Exam.id.in_(exam_ids))).all()
@@ -198,7 +199,7 @@ def require_no_started_exams(db, *, term_id=None, class_id=None, offering_id=Non
     elif class_id is not None:
         blocked = any(row.teaching_class_id == class_id for row in contexts)
     else:
-        blocked = any(row.id == offering_id for row in contexts)
+        blocked = any(row.exam_offering_id == offering_id for row in contexts)
     if blocked:
         raise api_error(409, 'EXAMS_IN_PROGRESS', '仍有考试未收卷，请先完成收卷后再关闭或归档')
 

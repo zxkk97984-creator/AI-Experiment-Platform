@@ -190,11 +190,11 @@ def test_a02_idempotent_replay_does_not_leak_hidden_output(client, db_session_fa
 
 def test_a02_concurrent_winner_is_projected(client, db_session_factory, monkeypatch):
     """并发同键：唯一约束 winner 的返回同样必须是投影。"""
-    question_id, _ = _student_with_question(db_session_factory)
+    question_id, student = _student_with_question(db_session_factory)
     token, _ = login(client, "student")
     key = "7f0f6f0f-2222-4222-8333-444455556666"
     with db_session_factory() as db:
-        winner = Submission(question_id=question_id, student_id=1,
+        winner = Submission(question_id=question_id, student_id=student.id,
                             code="def solve():\n    return 1", status="succeeded",
                             grading_status="completed", score=70.0,
                             stdout="WINNER-HIDDEN", result_details={"hidden": "x"},

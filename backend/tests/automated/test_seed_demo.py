@@ -18,8 +18,14 @@ def _seed_basic_env(db_session_factory):
     from sqlalchemy import select
 
     from app.models import EnvironmentProfile, EnvironmentVersion
+    from app.seed_demo.marks import clear_marks, ensure_marks_table
 
     with db_session_factory() as db:
+        # MySQL reuses the test schema. The auxiliary marks table is not an ORM
+        # model, so the global ORM fixture reset does not clear it.
+        ensure_marks_table(db)
+        clear_marks(db)
+        db.commit()
         existing = db.scalar(select(EnvironmentProfile).where(EnvironmentProfile.slug == "basic"))
         if existing is not None:
             return existing.id

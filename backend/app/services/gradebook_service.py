@@ -445,6 +445,26 @@ def select_score(rows, selection):
     return max(rows, key=lambda row: (decimal(row.score), row.id)) if selection == 'highest' else max(rows, key=lambda row: row.id)
 
 
+def _audience(db, kind, ident, source_rows, lock):
+    if source_rows is not None:
+        return source_rows['audience'][kind, ident]
+    from app.services.audience_service import effective_student_ids
+    return effective_student_ids(db, task_type=kind, task_id=ident, course=None, current=lock)
+
+
+def _assigned_makeup(db, target, student_id, source_rows, lock):
+    if source_rows is None:
+        exams = query_rows(db, select(Exam).where(
+            Exam.offering_id == target.offering_id, Exam.makeup_for_id == target.id,
+            Exam.status == 'published'), lock)
+        makeup = exams[0] if exams else None
+    else:
+        makeup = source_rows['makeup'].get(target.id)
+    if makeup and student_id in _audience(db, 'exam', makeup.id, source_rows, lock):
+        return makeup
+    return None
+
+
 def source_score(db, column, offering_id, student_id, *, lock=False, missing_confirmed=False, target=None, source_rows=None):
     def fetch(bucket, key, query):
         return source_rows[bucket].get(key, []) if source_rows is not None else query_rows(db, query, lock)
@@ -518,10 +538,11 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
         rows = fetch('exams', (target.id, student_id), select(ExamSubmission).where(
             ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id))
         original = result_for(target, rows[0] if rows else None)
-        makeup = source_rows['makeup'].get(target.id) if source_rows else None
-        if not makeup or student_id not in source_rows['audience']['exam', makeup.id]:
+        makeup = _assigned_makeup(db, target, student_id, source_rows, lock)
+        if not makeup:
             return original
-        attempts = source_rows['exams'].get((makeup.id, student_id))
+        attempts = fetch('exams', (makeup.id, student_id), select(ExamSubmission).where(
+            ExamSubmission.exam_id == makeup.id, ExamSubmission.student_id == student_id))
         if not attempts:
             if not makeup.end_at or as_utc(makeup.end_at) > utc_now():
                 return pending('等待补考')
@@ -639,9 +660,10 @@ def source_change_times(db, column, target, student_id, source_rows, *, lock=Fal
         for submission in fetch('exams', (target.id, student_id), select(ExamSubmission).where(
                 ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id)):
             times.extend((submission.updated_at, submission.graded_at))
-        makeup = source_rows['makeup'].get(target.id) if source_rows else None
-        if makeup and student_id in source_rows['audience']['exam', makeup.id]:
-            for attempt in source_rows['exams'].get((makeup.id, student_id), []):
+        makeup = _assigned_makeup(db, target, student_id, source_rows, lock)
+        if makeup:
+            for attempt in fetch('exams', (makeup.id, student_id), select(ExamSubmission).where(
+                    ExamSubmission.exam_id == makeup.id, ExamSubmission.student_id == student_id)):
                 times.extend((attempt.updated_at, attempt.graded_at))
     else:
         key = (target.entry_kind, target.entry_id, student_id)
@@ -738,7 +760,7 @@ def calculate(db, book, *, lock=False):
                 if col.source_kind != 'manual' and targets.get(col.id) is None:
                     item = pending('原成绩来源不可用，请重新确认分项；官方历史版本保留')
                 elif (col.source_kind in ('assignment', 'exam') and
-                      student.id not in source_rows['audience'][col.source_kind, col.source_id]):
+                      student.id not in _audience(db, col.source_kind, col.source_id, source_rows, lock)):
                     item = pending('未安排，不计入本栏权重', 'not_assigned')
                     item['source'] = {'kind': col.source_kind, 'id': col.source_id,
                                       'offering_id': book.offering_id, 'assigned': False}

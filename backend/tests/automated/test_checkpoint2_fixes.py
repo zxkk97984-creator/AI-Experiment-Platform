@@ -25,7 +25,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[2]
 # 辅助：构造真实 NotebookTemplate + Version + 绑定到 lesson
 # ═══════════════════════════════════════════════════════════════
 
-def _create_template_with_version(db_session_factory, owner_id=1) -> tuple[int, int]:
+def _create_template_with_version(db_session_factory, *, owner_id) -> tuple[int, int]:
     """创建模板并发布一个版本，返回 (template_id, version_id)"""
     with db_session_factory() as db:
         tmpl = models.NotebookTemplate(
@@ -56,12 +56,12 @@ def _create_template_with_version(db_session_factory, owner_id=1) -> tuple[int, 
 
 def _setup_lesson_with_template(client, db_session_factory, course_status="published"):
     """创建教师+课程+选课+章节+课时（绑定模板）+返回关键 ID"""
-    create_user(db_session_factory, "t1", "teacher")
+    teacher = create_user(db_session_factory, "t1", "teacher")
     create_user(db_session_factory, "s1", "student")
     t_tok, _ = login(client, "t1")
     s_tok, _ = login(client, "s1")
 
-    tid, vid = _create_template_with_version(db_session_factory)
+    tid, vid = _create_template_with_version(db_session_factory, owner_id=teacher.id)
 
     cid = create_course_db(
         db_session_factory, teacher_username="t1", title="测试课程",

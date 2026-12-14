@@ -160,7 +160,7 @@ def _data_runner_result(value=3):
 # 1. 判题：digest argv + 安全参数原样保留
 # ═══════════════════════════════════════════════════════════════
 
-def test_run_docker_pytest_uses_digest_image_and_keeps_security_args():
+def test_run_docker_pytest_uses_digest_image_and_keeps_security_args(tmp_path):
     """镜像参数使用 digest；--network none / --cap-drop ALL / 非 root 等安全参数原样保留"""
     settings = MagicMock()
     settings.judge_cpu_limit = 1.0
@@ -170,7 +170,7 @@ def test_run_docker_pytest_uses_digest_image_and_keeps_security_args():
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
         _run_docker_pytest(
-            Path("/tmp/t"), settings, timeout_seconds=5, memory_limit_mb=128,
+            tmp_path, settings, timeout_seconds=5, memory_limit_mb=128,
             image_ref=digest,
         )
 
@@ -189,7 +189,7 @@ def test_run_docker_pytest_uses_digest_image_and_keeps_security_args():
     assert "--memory" in argv
 
 
-def test_run_docker_pytest_falls_back_to_judge_image_when_unbound():
+def test_run_docker_pytest_falls_back_to_judge_image_when_unbound(tmp_path):
     """未绑定环境版本（存量兼容路径）回退 settings.judge_image——仅此兼容场景允许标签镜像"""
     settings = MagicMock()
     settings.judge_cpu_limit = 1.0
@@ -197,7 +197,7 @@ def test_run_docker_pytest_falls_back_to_judge_image_when_unbound():
 
     with patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
-        _run_docker_pytest(Path("/tmp/t"), settings, timeout_seconds=5, memory_limit_mb=128)
+        _run_docker_pytest(tmp_path, settings, timeout_seconds=5, memory_limit_mb=128)
 
     argv = mock_run.call_args[0][0]
     assert "dai-judge-python:latest" in argv

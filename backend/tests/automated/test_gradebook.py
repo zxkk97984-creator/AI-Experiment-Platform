@@ -502,8 +502,11 @@ def test_teacher_entered_export_headers_remain_text_in_excel_and_csv(client, cas
     assert headers[2] == "'" + title
 
 
-def test_makeup_and_binding_business_rules(client, db_session_factory, case):
+@pytest.mark.parametrize('use_cache', [True, False])
+def test_makeup_and_binding_business_rules(client, db_session_factory, case, monkeypatch, use_cache):
     from app.models import ExamAudienceStudent
+    if not use_cache:
+        monkeypatch.setattr('app.services.gradebook_service.preload_sources', lambda *a, **kw: None)
     first, submission = exam_source(db_session_factory, case)
     retake, attempt = exam_source(db_session_factory, case)
     with db_session_factory() as db:

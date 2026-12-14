@@ -1,5 +1,7 @@
 """Validate Lab and School migrations against their actual historical phases."""
 
+import shutil
+
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy import create_engine, inspect, text
@@ -59,13 +61,21 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
 
     # 历史阶段手动应用完成后，用 Alembic 自身收敛到当前 head：后续新增迁移
     # （认领代次、结果修订号等）自动纳入，不再硬编码某一个 revision 号。
-    upgrade_to_current_head(path, stamped_at='20261003_0001')
+    # Keep the historical database intact for testing the two original
+    # downgrades: those revisions predate generated exam columns.
+    head_path = tmp_path / 'head.db'
+    shutil.copy2(path, head_path)
+    upgrade_to_current_head(head_path, stamped_at='20261003_0001')
 
-    engine = create_engine(f'sqlite:///{path}')
+    engine = create_engine(f'sqlite:///{head_path}')
     with engine.begin() as conn:
         assert_head_metadata(conn)
         assert conn.execute(text('PRAGMA foreign_key_check')).all() == []
         assert conn.execute(text('SELECT password_hash FROM users WHERE id=999')).scalar() == 'unchanged'
+    engine.dispose()
+
+    engine = create_engine(f'sqlite:///{path}')
+    with engine.begin() as conn:
         monkeypatch.setenv('DAI_ALLOW_TEACHING_DOWNGRADE','1')
         monkeypatch.setenv('DAI_ALLOW_LAB_DOWNGRADE','true')
         monkeypatch.setenv('DAI_ENVIRONMENT','development')
@@ -78,5 +88,4 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
         # 由该迁移自己的 downgrade 负责，此处只断言历史表已消失。
         assert not (HISTORICAL_LAB_TABLES & set(inspect(conn).get_table_names()))
         assert conn.execute(text('SELECT username FROM users WHERE id=999')).scalar() == 'migration-user'
-    engine.dispose()
     engine.dispose()
