@@ -112,6 +112,23 @@ describe('作业管理页 AssignmentManageView', () => {
     environmentsAPI.listAvailable.mockResolvedValue({ data: envOptions })
   })
 
+  it('课程筛选与创建弹窗均能选到后续分页的课程', async () => {
+    assignmentsAPI.list.mockResolvedValue({ data: { items: [] } })
+    coursesAPI.list
+      .mockResolvedValueOnce({ data: { items: [courses[0]], total: 2, page_size: 1 } })
+      .mockResolvedValueOnce({ data: { items: [courses[1]], total: 2, page_size: 1 } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    expect(coursesAPI.list).toHaveBeenNthCalledWith(1, { page: 1, page_size: 100 })
+    expect(coursesAPI.list).toHaveBeenNthCalledWith(2, { page: 2, page_size: 1 })
+    expect(wrapper.get('select[aria-label="课程筛选"]').text()).toContain('深度学习')
+    await openCreateModal(wrapper)
+    await openCourseModal(wrapper)
+    await pickCourseItem(wrapper, 10002)
+    expect(wrapper.get('.course-picker').text()).toContain('深度学习')
+    wrapper.unmount()
+  })
+
   it('加载并展示作业列表', async () => {
     assignmentsAPI.list.mockResolvedValue({
       data: { items: [{ id: 1, title: '作业一', status: 'draft', due_at: null }] },

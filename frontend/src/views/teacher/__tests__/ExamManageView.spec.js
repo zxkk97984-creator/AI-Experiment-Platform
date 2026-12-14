@@ -98,6 +98,64 @@ describe('考试管理页 ExamManageView', () => {
     examsAPI.list.mockResolvedValue({ data: { items: [] } })
   })
 
+  it('课程筛选与创建弹窗均能选到后续分页的课程', async () => {
+    coursesAPI.list
+      .mockResolvedValueOnce({ data: { items: [courses[0]], total: 2, page_size: 1 } })
+      .mockResolvedValueOnce({ data: { items: [courses[1]], total: 2, page_size: 1 } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    expect(coursesAPI.list).toHaveBeenNthCalledWith(1, { page: 1, page_size: 100 })
+    expect(coursesAPI.list).toHaveBeenNthCalledWith(2, { page: 2, page_size: 1 })
+    expect(wrapper.get('select[aria-label="课程筛选"]').text()).toContain('深度学习')
+    await openCreateForm(wrapper)
+    await openCourseModal(wrapper)
+    await pickCourseItem(wrapper, 10002)
+    expect(wrapper.get('.course-picker').text()).toContain('深度学习')
+    wrapper.unmount()
+  })
+
+  it.each(['成功', '失败'])('旧考试查询晚到（%s）不会覆盖新结果或误报', async result => {
+    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    let finish
+    examsAPI.list
+      .mockImplementationOnce(() => new Promise((resolve, reject) => {
+        finish = () => result === '成功'
+          ? resolve({ data: { items: [{ id: 1, title: '蓝组考试' }], total: 23 } })
+          : reject(new Error('旧请求失败'))
+      }))
+      .mockResolvedValueOnce({ data: { items: [{ id: 2, title: '绿组考试' }], total: 1 } })
+    const search = wrapper.get('input[aria-label="搜索考试名称或课程"]')
+    await search.setValue('蓝组')
+    await search.setValue('绿组')
+    await flushPromises()
+    finish()
+    await flushPromises()
+    expect(wrapper.get('.exam-table').text()).toContain('绿组考试')
+    expect(wrapper.get('.exam-count').text()).toContain('共 1 场')
+    expect(showToastMock).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('当前筛选请求失败后清除旧考试及操作入口，并可重试', async () => {
+    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
+    examsAPI.list.mockResolvedValueOnce({ data: { items: [{ id: 1, title: '蓝组考试' }] } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    examsAPI.list.mockRejectedValueOnce(new Error('请求失败'))
+    await wrapper.get('input[aria-label="搜索考试名称或课程"]').setValue('绿组')
+    await flushPromises()
+    expect(wrapper.find('.exam-table').exists()).toBe(false)
+    expect(wrapper.find('.exam-count').exists()).toBe(false)
+    examsAPI.list.mockResolvedValueOnce({ data: { items: [{ id: 2, title: '绿组考试' }] } })
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ q: '绿组' }))
+    expect(wrapper.get('.exam-table').text()).toContain('绿组考试')
+    wrapper.unmount()
+  })
+
   it('加载并展示考试列表', async () => {
     examsAPI.list.mockResolvedValue({
       data: { items: [{ id: 1, title: '期中考试', status: 'draft', duration_minutes: 60 }] },
