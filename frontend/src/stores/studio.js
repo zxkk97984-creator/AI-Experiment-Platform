@@ -46,10 +46,20 @@ export const useStudioStore = defineStore('studio', () => {
     return 'cell-' + randomUuid().slice(0, 8)
   }
 
-  // 加载
+  // Pinia 在编辑页间复用；即使再次打开同一模板，旧请求也不属于新会话。
+  let session = 0
+  function invalidateSession() {
+    session += 1
+    saving.value = false
+    runningCellId.value = null
+  }
+
   async function open(id) {
-    templateId.value = id
+    invalidateSession()
+    const owner = session
     const res = await studioAPI.getTemplate(id)
+    if (owner !== session) return
+    templateId.value = id
     const d = res.data
     name.value = d.name
     description.value = d.description || ''
@@ -103,9 +113,23 @@ export const useStudioStore = defineStore('studio', () => {
     const fd = new FormData()
     fd.append('draft_revision', String(draftRevision.value))
     fd.append('file', file)
-    const res = await studioAPI.importExisting(templateId.value, fd)
-    _updateFromRead(res.data)
-    return res.data
+    if (saving.value || conflict.value || !templateId.value) return null
+    const owner = session
+    saving.value = true
+    try {
+      const res = await studioAPI.importExisting(templateId.value, fd)
+      if (owner !== session) return null
+      _updateFromRead(res.data)
+      error.value = null
+      dirty.value = false
+      saved.value = true
+      return res.data
+    } catch (cause) {
+      if (owner !== session) return null
+      throw cause
+    } finally {
+      if (owner === session) saving.value = false
+    }
   }
 
   // 更新元数据
@@ -234,35 +258,51 @@ export const useStudioStore = defineStore('studio', () => {
     return arr.map((c, i) => ({ ...c, order: i }))
   }
 
-  // 保存草稿（Phase 4：环境三件套与 cells 同一 revision 提交）
+  // 保存草稿（环境、运行参数及格子同一 revision 提交；不含预览输出等临时状态）
+  function draftPayload() {
+    return {
+      draft_revision: draftRevision.value,
+      cells: cells.value.map(c => ({
+        id: c.id,
+        type: c.type,
+        source: c.source,
+        order: c.order,
+        student_editable: c.student_editable !== false,
+        source_hidden: c.source_hidden === true,
+      })),
+      environment_version_id: environmentVersionId.value,
+      import_policy_mode: importPolicyMode.value,
+      allowed_imports: [...allowedImports.value],
+      // 后端 strict=True：必须是 number，字符串会 422
+      cell_timeout_seconds: Number(cellTimeoutSeconds.value),
+      kernel_idle_seconds: Number(kernelIdleSeconds.value),
+    }
+  }
+
   async function saveDraft() {
-    if (conflict.value) return false
+    if (conflict.value || saving.value || !templateId.value) return false
+    const owner = session
     saving.value = true
     error.value = null
     try {
-      const payload = {
-        draft_revision: draftRevision.value,
-        cells: cells.value.map(c => ({
-          id: c.id,
-          type: c.type,
-          source: c.source,
-          order: c.order,
-          student_editable: c.student_editable !== false,
-          source_hidden: c.source_hidden === true,
-        })),
-        environment_version_id: environmentVersionId.value,
-        import_policy_mode: importPolicyMode.value,
-        allowed_imports: [...allowedImports.value],
-        // 后端 strict=True：必须是 number，字符串会 422
-        cell_timeout_seconds: Number(cellTimeoutSeconds.value),
-        kernel_idle_seconds: Number(kernelIdleSeconds.value),
-      }
+      const payload = draftPayload()
       const res = await studioAPI.saveDraft(templateId.value, payload)
+      if (owner !== session) return false
+      // 保存过程中仍允许编辑。旧响应只推进已确认的版本，不能覆盖新修改，
+      // 也不能让发布、预览或向导误以为当前草稿已完整落库。
+      if (JSON.stringify(payload) !== JSON.stringify(draftPayload())) {
+        acceptRevision(res.data)
+        dirty.value = true
+        saved.value = false
+        app.showToast('保存期间有新修改，请再次保存。', 'warning')
+        return false
+      }
       _updateFromRead(res.data)
       dirty.value = false
       saved.value = true
       return true
     } catch (e) {
+      if (owner !== session) return false
       const code = e.response?.data?.detail?.code
       if (code === 'REVISION_CONFLICT') {
         conflict.value = true
@@ -273,32 +313,39 @@ export const useStudioStore = defineStore('studio', () => {
       saved.value = false
       return false
     } finally {
-      saving.value = false
+      if (owner === session) saving.value = false
     }
   }
 
   // 发布
   async function publish(base) {
+    if (saving.value || conflict.value || !templateId.value) return null
+    const owner = session
+    const targetModule = moduleId.value
+    error.value = null
     if (dirty.value) {
       const ok = await saveDraft()
-      if (!ok) return null
+      if (!ok || owner !== session) return null
     }
     saving.value = true
     try {
       const res = base == null ? await studioAPI.publish(templateId.value) : await studioAPI.publish(templateId.value, base)
+      if (owner !== session) return null
       status.value = 'published'
       currentVersionId.value = res.data.id
       // 实验模板：模板版本发布成功后，显式发布绑定的实验模块。
       // 模块状态变更只能走 /experiments/modules/{id}/publish（后端发布门禁保留），
       // 通用 studio_service.publish_template 不做模块联动。
-      if (moduleId.value == null) {
+      if (targetModule == null) {
         app.showToast(`已发布版本 ${res.data.version_number}`, 'success')
         return res.data
       }
       try {
-        await experimentsAPI.publishModule(moduleId.value)
+        await experimentsAPI.publishModule(targetModule)
+        if (owner !== session) return null
         app.showToast('实验发布成功', 'success')
       } catch (e) {
+        if (owner !== session) return null
         // 部分成功：模板版本已发布、模块仍为草稿。明确报错，避免假成功提示；
         // 模块发布可在实验列表页重试（此时模板版本已就绪，门禁可通过）。
         const detail = e.response?.data?.detail?.message || '实验发布失败'
@@ -307,10 +354,18 @@ export const useStudioStore = defineStore('studio', () => {
       }
       return res.data
     } catch (e) {
-      error.value = { code: e.response?.data?.detail?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED' ? 'LAB_ASSESSMENT_PUBLISH_REQUIRED' : 'PUBLISH_FAILED', message: e.response?.data?.detail?.message || '发布失败' }
+      if (owner !== session) return null
+      const detail = e.response?.data?.detail
+      // 导入与发布之间草稿或已发布基线可能变化；保留本地版本，待教师主动刷新核对。
+      if (detail?.code === 'REVISION_CONFLICT' || detail?.code === 'VERSION_CHANGED') {
+        conflict.value = true
+        conflictMessage.value = detail.message || '模板已被其他会话修改，请刷新后核对'
+      } else {
+        error.value = { code: detail?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED' ? detail.code : 'PUBLISH_FAILED', message: detail?.message || '发布失败' }
+      }
       return null
     } finally {
-      saving.value = false
+      if (owner === session) saving.value = false
     }
   }
 
@@ -326,18 +381,36 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   async function exportDraft() {
+    if (conflict.value || !templateId.value) return
+    const owner = session
     try {
       const res = await studioAPI.exportDraft(templateId.value)
+      if (owner !== session) return
       downloadBlob(res, `template-${templateId.value}-draft.zip`)
-    } catch {
+    } catch (e) {
+      // 下载请求使用 responseType: blob，服务端的冲突 JSON 也可能是 Blob。
+      let body = e.response?.data
+      if (e.response?.status === 409 && body instanceof Blob) {
+        try { body = JSON.parse(await body.text()) } catch { body = null }
+      }
+      if (owner !== session) return
+      if (body?.detail?.code === 'REVISION_CONFLICT') {
+        conflict.value = true
+        conflictMessage.value = body.detail.message || '草稿已被其他会话修改，请刷新后核对'
+        return
+      }
       app.showToast('导出失败', 'error')
     }
   }
 
   async function exportVersion(versionId) {
     try {
-      const res = await studioAPI.exportVersion(templateId.value, versionId)
-      downloadBlob(res, `template-${templateId.value}-v${versionId}.zip`)
+      const id = templateId.value
+      const res = await studioAPI.exportVersion(id, versionId)
+      // 版本记录 ID 跨模板递增，不是教师所见的版本号。采用服务端导出的本模板版本号。
+      const match = res.headers?.['content-disposition']?.match(/filename="template-(\d+)-v(\d+)\.zip"/i)
+      const suffix = match?.[1] === String(id) ? `v${match[2]}` : `record-${versionId}`
+      downloadBlob(res, `template-${id}-${suffix}.zip`)
     } catch {
       app.showToast('导出失败', 'error')
     }
@@ -345,11 +418,13 @@ export const useStudioStore = defineStore('studio', () => {
 
   // 预览运行
   async function previewRun(cellId) {
+    if (saving.value || !templateId.value) return null
+    const owner = session
     // 后端 preview_run 只查数据库中的 draft_cells：未保存的本地 cell 后端不可见，
     // 直接运行必然 404。因此有未保存修改时先保存草稿，再按 id 发起运行。
     if (dirty.value) {
       const ok = await saveDraft()
-      if (!ok) return null
+      if (!ok || owner !== session) return null
     }
     if (!cellId) {
       app.showToast('请先运行某个代码 Cell', 'error')
@@ -358,6 +433,7 @@ export const useStudioStore = defineStore('studio', () => {
     runningCellId.value = cellId
     try {
       const res = await studioAPI.previewRun(templateId.value, { cell_id: cellId })
+      if (owner !== session) return null
       const cell = cells.value.find(c => c.id === cellId)
       if (cell) {
         cell._previewOutputs = {
@@ -367,6 +443,7 @@ export const useStudioStore = defineStore('studio', () => {
       }
       return res.data
     } catch (e) {
+      if (owner !== session) return null
       const code = e.response?.data?.detail?.code
       if (code === 'KERNEL_INIT_FAILED') {
         app.showToast('隐藏 Cell 初始化失败，Kernel 已销毁', 'error')
@@ -374,7 +451,7 @@ export const useStudioStore = defineStore('studio', () => {
         app.showToast('预览执行失败', 'error')
       }
     } finally {
-      runningCellId.value = null
+      if (owner === session) runningCellId.value = null
     }
   }
 
@@ -385,16 +462,22 @@ export const useStudioStore = defineStore('studio', () => {
 
   async function previewReset() {
     try {
+      const owner = session
       await studioAPI.previewReset(templateId.value)
+      if (owner !== session) return
       cells.value.forEach(c => { c._previewOutputs = null })
     } catch { /* ignore */ }
   }
 
-  function _updateFromRead(data) {
+  function acceptRevision(data) {
     if (data.draft_revision != null) {
       draftRevision.value = data.draft_revision
       draftRevisionSaved.value = data.draft_revision
     }
+  }
+
+  function _updateFromRead(data) {
+    acceptRevision(data)
     if (data.draft_cells) cells.value = data.draft_cells.map(c => ({ ...c })).sort((a, b) => a.order - b.order)
     if (data.current_version_id != null) currentVersionId.value = data.current_version_id
     status.value = data.status || 'draft'
@@ -434,6 +517,7 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   function destroy() {
+    invalidateSession()
     cells.value.forEach(c => { c._previewOutputs = null })
   }
 

@@ -22,8 +22,13 @@ const router = useRouter()
 const store = useStudioStore()
 const app = useAppStore()
 const loading = ref(true)
+const loadFailed = ref(false)
 const history = ref([])
 const showHistory = ref(false)
+const historyLoading = ref(false)
+const historyFailed = ref(false)
+const confirmExport = ref(false)
+const exporting = ref(false)
 const showLabPanel = ref(false)
 
 watch(showLabPanel, (show) => { if (show) {
@@ -71,6 +76,7 @@ const historicalEnvLoads = new Map()
 const showEnvPanel = ref(false)
 const showPublishDialog = ref(false)
 const publishBusy = ref(false)
+const publishError = ref('')
 const envDraftId = ref(null)          // 面板中待应用的草稿环境（确认后写 store）
 const envDraftPolicy = ref('unrestricted')
 const envDraftAllowed = ref([])
@@ -194,13 +200,15 @@ function confirmPublish() {
   openPublishDialog()
 }
 function openPublishDialog() {
+  publishError.value = ''
   publishTimeout.value = store.cellTimeoutSeconds ?? 120
   publishIdleMinutes.value = Math.round((store.kernelIdleSeconds ?? 900) / 60)
   showPublishDialog.value = true
 }
 
 async function doPublish() {
-  if (publishConfigError.value) return
+  if (publishBusy.value || store.saving || store.conflict || publishConfigError.value) return
+  publishError.value = ''
   // 与 cells、环境同一草稿 revision 保存；publish() 会先保存草稿再发布，因此发布即冻结
   store.setKernelConfig({
     cellTimeoutSeconds: Number(publishTimeout.value),
@@ -209,11 +217,17 @@ async function doPublish() {
   publishBusy.value = true
   try {
     const version = await store.publish(manualBase.value)
-    if (version) { showPublishDialog.value = false; await clearProgress?.(true) }
-    if (store.error?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED') {
+    if (version) {
+      showPublishDialog.value = false
+      await clearProgress?.(true)
+    } else if (store.conflict) {
+      showPublishDialog.value = false
+    } else if (store.error?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED') {
       showPublishDialog.value = false
       labConfigured.value = true
       showLabPublishing()
+    } else {
+      publishError.value = store.error?.message || '未能完成发布，请核对当前草稿后重试'
     }
   } finally {
     publishBusy.value = false
@@ -544,10 +558,11 @@ onBeforeUnmount(() => {
 
 async function init() {
   loading.value = true
+  loadFailed.value = false
   try {
     await Promise.all([store.open(props.templateId), fetchEnvOptions()])
   }
-  catch { app.showToast('加载模板失败', 'error') }
+  catch { loadFailed.value = true }
   finally { loading.value = false }
 }
 init()
@@ -557,10 +572,52 @@ async function handleSave() {
   return await store.saveDraft()
 }
 
+// 导出接口读取数据库中的草稿，不能默默用上一次保存内容替掉当前编辑。
+async function exportDraft(saveFirst = false) {
+  if (exporting.value || store.saving || store.conflict) return
+  if (store.dirty && !saveFirst) {
+    confirmExport.value = true
+    return
+  }
+  confirmExport.value = false
+  exporting.value = true
+  try {
+    if (store.dirty && !await handleSave()) {
+      if (store.error?.message) app.showToast(store.error.message + '，未导出草稿', 'error')
+      return
+    }
+    await store.exportDraft()
+  } finally {
+    exporting.value = false
+  }
+}
+
+const pendingImport = ref(null)
+const importing = ref(false)
+
 function onFileChange(e) {
-  const f = e.target.files[0]
-  if (!f) return
-  store.importExisting(f).then(() => app.showToast('导入成功', 'success')).catch(e => app.showToast(e.response?.data?.detail?.message || '导入失败', 'error'))
+  const file = e.target.files[0]
+  e.target.value = ''
+  if (!file || importing.value || store.saving || store.conflict) return
+  pendingImport.value = file
+  if (!store.dirty) importFile()
+}
+
+async function importFile() {
+  const file = pendingImport.value
+  pendingImport.value = null
+  if (!file || importing.value) return
+  importing.value = true
+  try {
+    if (await store.importExisting(file)) {
+      editingMarkdownCell.value = null
+      app.showToast('导入成功', 'success')
+    }
+  } catch (e) {
+    app.showToast(e.response?.data?.detail?.message || '导入失败', 'error')
+  } finally {
+    importing.value = false
+  }
 }
 
 function envName(versionId) {
@@ -569,12 +626,20 @@ function envName(versionId) {
 }
 
 async function loadHistory() {
+  showHistory.value = true
+  if (historyLoading.value) return
+  historyLoading.value = true
+  historyFailed.value = false
+  history.value = []
   try {
     const { studioAPI } = await import('../../api/studio.js')
     const res = await studioAPI.getVersions(props.templateId)
     history.value = res.data || []
-  } catch { /* 历史加载失败不阻塞查看 */ }
-  showHistory.value = true
+  } catch {
+    historyFailed.value = true
+  } finally {
+    historyLoading.value = false
+  }
 }
 
 function replaceWithStarter(cells) {
@@ -601,7 +666,12 @@ function handleMarkdownEdit(cellId) {
   <div v-if="loading" class="studio-loading">
     <div class="skeleton-bar" v-for="i in 3" :key="i" :style="{ width: (60 + i * 15) + '%' }"></div>
   </div>
-  <div v-else class="studio-editor">
+  <div v-else-if="loadFailed" class="studio-load-error" role="alert">
+    <p>模板加载失败，请检查网络或确认模板是否仍可访问。</p>
+    <button type="button" class="tb-btn tb-btn-accent" @click="init">重新加载模板</button>
+    <button type="button" class="tb-btn" @click="goBack">返回</button>
+  </div>
+  <div v-else class="studio-editor" :inert="importing">
     <div class="studio-toolbar">
       <div class="toolbar-left">
         <button class="tb-btn" type="button" @click="goBack">
@@ -617,9 +687,9 @@ function handleMarkdownEdit(cellId) {
         </button>
         <span class="save-state" :class="{ dirty: store.dirty, conflict: store.conflict }">{{ store.conflict ? '冲突' : store.dirty ? '未保存' : store.saving ? '保存中…' : '已保存' }}</span>
         <button class="tb-btn" @click="handleSave" :disabled="store.saving || store.conflict">保存</button>
-        <button class="tb-btn tb-btn-accent" @click="confirmPublish" :disabled="store.saving">{{ labConfigured ? '实验发布' : '发布' }}</button>
-        <label class="tb-btn">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" @change="onFileChange" /></label>
-        <button class="tb-btn" @click="store.exportDraft()">导出</button>
+        <button class="tb-btn tb-btn-accent" @click="confirmPublish" :disabled="store.saving || store.conflict">{{ labConfigured ? '实验发布' : '发布' }}</button>
+        <label class="tb-btn">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" :disabled="store.saving || store.conflict" @change="onFileChange" /></label>
+        <button class="tb-btn" @click="exportDraft()" :disabled="exporting || store.saving || store.conflict">导出</button>
         <button class="tb-btn" @click="loadHistory">历史</button>
         <button class="tb-btn" :class="{ active: store.studentPreview }" @click="store.studentPreview = !store.studentPreview">预览</button>
       </div>
@@ -681,7 +751,7 @@ function handleMarkdownEdit(cellId) {
         <button class="tb-btn tb-btn-accent" @click="applyEnvSettings">应用（保存后生效）</button>
       </div>
     </div>
-    <div v-if="store.conflict" class="conflict-banner">
+    <div v-if="store.conflict" class="conflict-banner" role="alert">
       <span>{{ store.conflictMessage }}</span>
       <button class="conflict-reload" @click="init">刷新</button>
     </div>
@@ -750,7 +820,12 @@ function handleMarkdownEdit(cellId) {
       <div v-dialog-focus class="modal-content history-modal" role="dialog" aria-modal="true" aria-label="版本历史" @keydown.esc="showHistory = false">
         <div class="modal-header"><h3>版本历史</h3><button class="modal-close" aria-label="关闭版本历史" @click="showHistory = false">✕</button></div>
         <div class="modal-body">
-          <p v-if="history.length === 0" class="text-secondary">暂无已发布版本</p>
+          <p v-if="historyLoading" role="status">正在加载版本历史…</p>
+          <div v-else-if="historyFailed" role="alert">
+            版本历史加载失败。
+            <button class="tb-btn" type="button" @click="loadHistory">重新加载历史</button>
+          </div>
+          <p v-else-if="history.length === 0" class="text-secondary">暂无已发布版本</p>
           <div v-for="v in history" :key="v.id" class="history-item">
             <span class="version-num">v{{ v.version_number }}</span>
             <span class="version-env">{{ envName(v.environment_version_id) }}</span>
@@ -789,6 +864,7 @@ function handleMarkdownEdit(cellId) {
               />
             </label>
             <p v-if="publishConfigError" class="rc-error" role="alert">{{ publishConfigError }}</p>
+            <p v-else-if="publishError" class="rc-error" role="alert">{{ publishError }}</p>
             <p class="rc-hint">发布后锁定，调整需发布新版本；已有实验继续使用原版本配置。</p>
           </div>
         </div>
@@ -801,19 +877,40 @@ function handleMarkdownEdit(cellId) {
       </div>
     </div>
 
-    <!-- 未保存离开确认（替代原 window.confirm，四页统一） -->
-    <ConfirmDialog
-      v-if="showLeaveDialog"
-      title="有未保存的修改"
-      message="确定离开吗？未保存的内容将丢失。"
-      confirm-text="离开"
-      cancel-text="取消"
-      @confirm="onConfirmLeave"
-      @cancel="onCancelLeave"
-    />
   </div>
+
+  <div v-if="importing" class="modal-overlay" role="status">
+    <p class="modal-content">正在导入模板，请稍候…</p>
+  </div>
+  <ConfirmDialog
+    v-if="confirmExport && !showLeaveDialog"
+    title="保存最新修改后导出？"
+    message="当前草稿有未保存的修改。导出前需要先保存到服务器。"
+    confirm-text="保存并导出"
+    @confirm="exportDraft(true)"
+    @cancel="confirmExport = false"
+  />
+  <ConfirmDialog
+    v-if="pendingImport && !showLeaveDialog"
+    title="替换当前草稿？"
+    message="导入会替换当前草稿，未保存的修改将丢失。"
+    confirm-text="替换草稿"
+    danger
+    @confirm="importFile"
+    @cancel="pendingImport = null"
+  />
+  <ConfirmDialog
+    v-if="showLeaveDialog"
+    title="有未保存的修改"
+    message="确定离开吗？未保存的内容将丢失。"
+    confirm-text="离开"
+    cancel-text="取消"
+    @confirm="onConfirmLeave"
+    @cancel="onCancelLeave"
+  />
 </template>
 <style scoped>
+.studio-load-error { padding: var(--space-6); text-align: center; }
 .studio-loading { padding: var(--space-6); }
 .skeleton-bar { height: 16px; margin-bottom: var(--space-3); background: var(--border); border-radius: var(--radius-sm); animation: pulse 1.2s infinite; }
 @keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.8; } }
