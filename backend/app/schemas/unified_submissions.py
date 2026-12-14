@@ -1,6 +1,7 @@
 """统一提交中心契约——实验 / 作业 / 考试提交合并列表。"""
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -39,9 +40,13 @@ class UnifiedSubmissionFilterOption(BaseModel):
     kind: str | None = None
 
 
+class UnifiedSubmissionEntryOption(UnifiedSubmissionFilterOption):
+    entry_type: Literal["lesson", "module"] | None = None
+
+
 class UnifiedSubmissionFilterOptions(BaseModel):
     courses: list[UnifiedSubmissionFilterOption] = Field(default_factory=list)
-    entries: list[UnifiedSubmissionFilterOption] = Field(default_factory=list)
+    entries: list[UnifiedSubmissionEntryOption] = Field(default_factory=list)
 
 
 class UnifiedSubmissionListRead(PaginatedResponse):

@@ -1291,6 +1291,8 @@ class ExperimentSubmissionRead(BaseModel):
     lab_enabled: bool = False
     lab_status: str | None = None
     record_id: int
+    # 以提交所属的实验记录为准；仅未确认归属的历史记录为空。
+    offering_id: int | None = None
     attempt_number: int
     client_request_id: str | None = None
     cells_snapshot: dict = Field(default_factory=dict)
@@ -1320,9 +1322,13 @@ class ExperimentSubmissionFilterOption(BaseModel):
     name: str
 
 
+class ExperimentSubmissionEntryOption(ExperimentSubmissionFilterOption):
+    entry_type: Literal["lesson", "module"]
+
+
 class ExperimentSubmissionFilterOptions(BaseModel):
     courses: list[ExperimentSubmissionFilterOption] = Field(default_factory=list)
-    entries: list[ExperimentSubmissionFilterOption] = Field(default_factory=list)
+    entries: list[ExperimentSubmissionEntryOption] = Field(default_factory=list)
 
 
 class ExperimentSubmissionListRead(BaseModel):
