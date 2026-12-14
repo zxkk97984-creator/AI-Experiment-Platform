@@ -226,12 +226,13 @@ def import_existing_template(
 )
 def publish_template(
     template_id: int,
+    manual_base: int | None = None,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(studio_user),
 ):
     version = studio_service.publish_template(
-        db, settings, template_id, current_user
+        db, settings, template_id, current_user, manual_base=manual_base
     )
     return studio_service.version_read(db, settings, version)
 

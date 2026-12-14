@@ -3,8 +3,8 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = "20261214_0001"
-down_revision = "20261213_0002"
+revision = "20261214_0002"
+down_revision = "20261214_0001"
 branch_labels = None
 depends_on = None
 
@@ -25,6 +25,13 @@ def _present(table: str, name: str) -> bool:
 
 
 def upgrade() -> None:
+    # An unpublished preview used the same revision ID as the wizard migration.
+    # Never silently advance an ambiguous database or rewrite its version.
+    if not sa.inspect(op.get_bind()).has_table("lab_wizard_drafts"):
+        raise RuntimeError(
+            "20261214_0001 is missing lab_wizard_drafts; check for an older "
+            "recovery-index preview before upgrading."
+        )
     for table, name in _INDEXES:
         if not _present(table, name):
             op.create_index(name, table, ["stage"])

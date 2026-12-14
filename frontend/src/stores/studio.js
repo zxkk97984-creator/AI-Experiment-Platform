@@ -278,14 +278,14 @@ export const useStudioStore = defineStore('studio', () => {
   }
 
   // 发布
-  async function publish() {
+  async function publish(base) {
     if (dirty.value) {
       const ok = await saveDraft()
       if (!ok) return null
     }
     saving.value = true
     try {
-      const res = await studioAPI.publish(templateId.value)
+      const res = base == null ? await studioAPI.publish(templateId.value) : await studioAPI.publish(templateId.value, base)
       status.value = 'published'
       currentVersionId.value = res.data.id
       // 实验模板：模板版本发布成功后，显式发布绑定的实验模块。

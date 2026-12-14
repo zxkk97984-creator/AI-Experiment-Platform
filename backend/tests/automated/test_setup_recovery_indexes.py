@@ -1,5 +1,7 @@
 """Check the durable setup worker's actual recovery queries and index lifecycle."""
 
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -8,7 +10,7 @@ from app.database import create_engine_from_url
 from app.models import User
 from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
 from app.services.ai_grading_setup_service import recover_durable_setup_work
-from migration_stage_support import historical_schema, migrate_file
+from migration_stage_support import historical_schema, load_revision, migrate_file
 
 pytestmark = pytest.mark.no_auto_env_seed
 INDEXES = {
@@ -60,20 +62,28 @@ def test_idle_worker_does_not_scan_completed_history(sqlite_db_path, redis_clien
 
 def test_recovery_indexes_round_trip_on_migrated_database(tmp_path):
     path = tmp_path / "setup-indexes.db"
-    historical_schema(path, "20261213_0002")
+    historical_schema(path, "20261214_0001")
     # Simulate the first successful DDL of an interrupted MySQL upgrade.
     engine = create_engine_from_url(f"sqlite:///{path}")
     try:
         with engine.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT INTO lab_wizard_drafts (owner_id, entry_key, revision, state) "
+                "VALUES (7, 'draft', 3, '{}')"
+            )
             conn.exec_driver_sql("CREATE INDEX ix_ai_setup_jobs_stage ON ai_grading_setup_jobs (stage)")
     finally:
         engine.dispose()
 
-    for direction, target in (("upgrade", "20261214_0001"), ("downgrade", "20261213_0002"),
-                              ("upgrade", "20261214_0001")):
+    for direction, target in (("upgrade", "20261214_0002"), ("downgrade", "20261214_0001"),
+                              ("upgrade", "20261214_0002")):
         migrate_file(path, direction, target)
         engine = create_engine_from_url(f"sqlite:///{path}")
         try:
+            with engine.connect() as conn:
+                assert conn.exec_driver_sql(
+                    "SELECT owner_id, entry_key, revision, state FROM lab_wizard_drafts"
+                ).one() == (7, "draft", 3, "{}")
             inspector = sa.inspect(engine)
             for table, name in INDEXES.items():
                 indexes = {index["name"]: index["column_names"] for index in inspector.get_indexes(table)}
@@ -83,3 +93,19 @@ def test_recovery_indexes_round_trip_on_migrated_database(tmp_path):
                     assert name not in indexes
         finally:
             engine.dispose()
+
+
+def test_recovery_indexes_reject_ambiguous_pre_wizard_schema(tmp_path):
+    path = tmp_path / "pre-wizard.db"
+    historical_schema(path, "20261213_0002")
+    engine = create_engine_from_url(f"sqlite:///{path}")
+    try:
+        with engine.begin() as conn:
+            revision = load_revision("20261214_0002")
+            with Operations.context(MigrationContext.configure(conn)):
+                with pytest.raises(RuntimeError, match="20261214_0001 is missing lab_wizard_drafts"):
+                    revision.upgrade()
+            for table, name in INDEXES.items():
+                assert name not in {index["name"] for index in sa.inspect(conn).get_indexes(table)}
+    finally:
+        engine.dispose()

@@ -27,3 +27,49 @@
 .lab-panel .lab-files button { overflow-wrap: anywhere; white-space: normal; }
 .lab-panel :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 640px) { .lab-panel { padding: var(--space-3); } }
+
+.lab-panel.wizard {
+  display:grid; grid-template-columns: 200px minmax(0,1fr);
+  grid-template-rows:auto minmax(0,1fr) auto;
+  height:min(800px,90vh); padding:0; margin:0; overflow:hidden;
+  border-radius:16px; box-shadow:0 24px 84px #102b2333; position:relative;
+}
+.wizard > header,.wizard > footer {
+  grid-column:1/-1;display:flex;align-items:center;gap:14px;padding:16px 24px;
+  border-bottom:1px solid var(--border);
+}
+.wizard > header h2 {margin:0 auto 0 0;font-size:20px}
+.wizard > header button {font-size:22px}
+.wizard > footer {grid-row:3;border-top:1px solid var(--border);border-bottom:none}
+.wizard > footer span {margin-right:auto}
+.wizard > header span,.wizard > footer span,.wizard small {color:var(--muted);font-size:13px}
+.wizard-nav {grid-row:2;background:var(--surface-subtle);padding:22px 12px;border-right:1px solid var(--border)}
+.wizard-nav button {display:flex; align-items:center;gap:12px;padding:14px;width:100%;background:transparent;border:0;border-radius:9px;color:inherit;cursor:pointer;margin-bottom:8px;font:inherit}
+.wizard-nav b {border:1px solid var(--border);border-radius:50%;width:26px;line-height:24px;background:var(--surface)}
+.wizard-nav [aria-current],.wizard-intro .selected {background:var(--accent-soft);color:var(--accent);font-weight:600}
+.wizard-nav [aria-current] b {background:var(--accent);color:white}
+.wizard > form {grid-area:2/2;overflow:auto;padding:26px 32px;overscroll-behavior:contain}
+.wizard .lab-form > details {margin:0;padding:0;border:0}
+.wizard .lab-form > details > summary {display:none}
+.wizard-intro h2 {border-bottom:1px solid var(--border);padding-bottom:16px;margin-bottom:22px}
+.wizard-intro label {padding:20px;border:1px solid var(--border);border-radius:10px;cursor:pointer}
+.wizard-intro label.selected {border-color:var(--accent)}
+.wizard-intro small {display:block;margin:8px 0 0 20px;font-weight:400}
+.wizard .lab-field {margin-top:10px}
+.wizard details details {padding:18px;border-radius:10px;background:var(--surface-subtle)}
+.wizard > .lab-error {position:absolute;top:72px;left:10%;right:10%;z-index:3;max-height:65%;overflow:auto;box-shadow:0 10px 40px #0002;background:var(--surface)}
+@media(max-width:760px){
+  .lab-panel.wizard {grid-template-columns:1fr;grid-template-rows:auto auto minmax(0,1fr) auto}
+  .wizard-nav {display:flex;overflow:auto;padding:4px}
+  .wizard-nav button {white-space:nowrap;margin:0;padding:8px}
+  .wizard > form {grid-area:3/1;padding:14px}
+  .wizard > footer {grid-row:4;padding:8px;gap:5px}
+  .wizard > footer span {display:none}
+}
+
+.wizard .section-divider {margin:24px 0;border:0;border-top:1px solid var(--border)}
+.wizard > header small {display:inline-block;max-width:38vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle;margin-left:12px;font-weight:400}
+.wizard input {accent-color:var(--accent)}
+.wizard .wizard-nav button {justify-content:flex-start;font-size:14px}
+.wizard .wizard-intro h2 {font-size:18px}
+.wizard .lab-form {font-size:14px}

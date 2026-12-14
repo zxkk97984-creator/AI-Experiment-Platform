@@ -358,3 +358,11 @@ class LabStageFeedback(TimestampMixin, Base):
     )
     error_code: Mapped[str | None] = mapped_column(String(80))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class LabWizardDraft(Base):
+    __tablename__ = "lab_wizard_drafts"
+    owner_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    entry_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[dict] = mapped_column(JSON, nullable=False)

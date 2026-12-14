@@ -943,6 +943,7 @@ def publish_template(
     template_id: int,
     user: User,
     *,
+    manual_base: int | None = None,
     activate: bool = True,
     commit: bool = True,
 ) -> NotebookTemplateVersion:
@@ -959,7 +960,16 @@ def publish_template(
         active_lab = db.scalar(select(LabAssessment.id).join(
             NotebookTemplateVersion, NotebookTemplateVersion.id == LabAssessment.template_version_id
         ).where(NotebookTemplateVersion.template_id == template.id, LabAssessment.status == "published").limit(1))
-        if active_lab:
+        if manual_base is not None and manual_base != (template.current_version_id or 0):
+            raise api_error(409, "VERSION_CHANGED", "发布版本已变化，请刷新后核对")
+        if manual_base is not None:
+            # A staged automatic assessment cannot be promoted after switching mode.
+            db.execute(update(LabAssessment).where(
+                LabAssessment.status == "draft",
+                LabAssessment.template_version_id.in_(select(NotebookTemplateVersion.id).where(
+                    NotebookTemplateVersion.template_id == template.id))
+            ).values(validated_hash=None, validation_run_id=None, template_draft_hash=None))
+        if active_lab and manual_base is None:
             raise api_error(409, "LAB_ASSESSMENT_PUBLISH_REQUIRED", "该实验已启用自动评测，请通过实验配置试评后发布新版本")
     # The draft already owns an exact environment binding.  It may be a
     # historical version after a profile publication/rollback, so publishing
