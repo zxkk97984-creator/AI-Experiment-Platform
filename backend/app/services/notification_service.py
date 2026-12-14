@@ -6,11 +6,12 @@ AI 评分完成与教师改分结果。所有条目用 ``dedupe_key`` 幂等物�
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime
 
 from sqlalchemy import and_, func, or_, select
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, SessionTransactionOrigin
 
 from app.models import (
     CodeGrade,
@@ -44,19 +45,44 @@ def sync_user_notifications(db: Session, user: User, now: datetime | None = None
 
 def _materialize(db: Session, user: User, current: dict[str, dict], *, commit: bool = True) -> None:
     """把当前可见通知物化到库：新增/更新/隐藏，已读回执保留。"""
+    # A standalone inbox owns the transaction. SQLite SAVEPOINT before
+    # SELECT pins a read lock that cannot upgrade while another tab saves;
+    # MySQL rolls back the entire transaction on deadlock, including savepoints.
+    dialect = db.get_bind().dialect.name
+    transaction = db.get_transaction()
+    standalone = (
+        commit and not (db.new or db.dirty or db.deleted or db.in_nested_transaction())
+        and (transaction is None or transaction.origin == SessionTransactionOrigin.AUTOBEGIN)
+        and (dialect == "mysql" or (
+            dialect == "sqlite" and not db.connection().connection.driver_connection.in_transaction
+        ))
+    )
+    recipient_id = user.id
     try:
-        # A nested transaction lets business transitions include notification
-        # materialization without allowing a uniqueness race to roll them back.
-        with db.begin_nested():
+        _write_notifications(db, recipient_id, current, commit=commit, standalone=standalone)
+    except OperationalError as exc:
+        if not standalone or dialect != "mysql" or exc.orig.args[:1] != (1213,):
+            raise
+        # Two inboxes can insert the same initial set at once. InnoDB has
+        # rolled back this writer; re-read once and reuse the original keys.
+        db.rollback()
+        _write_notifications(db, recipient_id, current, commit=commit, standalone=standalone)
+
+
+def _write_notifications(db: Session, recipient_id: int, current: dict[str, dict], *,
+                         commit: bool, standalone: bool) -> None:
+    try:
+        # Preserve the caller's transaction on uniqueness races (e.g. appeals).
+        with nullcontext() if standalone else db.begin_nested():
             existing = db.scalars(
-                select(Notification).where(Notification.recipient_id == user.id)
+                select(Notification).where(Notification.recipient_id == recipient_id)
             ).all()
             by_key = {row.dedupe_key: row for row in existing}
 
             for key, payload in current.items():
                 row = by_key.get(key)
                 if row is None:
-                    db.add(Notification(recipient_id=user.id, dedupe_key=key, **payload))
+                    db.add(Notification(recipient_id=recipient_id, dedupe_key=key, **payload))
                     continue
                 changed = False
                 for field, value in payload.items():
