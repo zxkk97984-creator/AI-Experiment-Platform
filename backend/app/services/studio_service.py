@@ -947,14 +947,18 @@ def publish_template(
     activate: bool = True,
     commit: bool = True,
 ) -> NotebookTemplateVersion:
-    template = db.scalar(
-        select(NotebookTemplate)
+    locked = db.execute(
+        select(NotebookTemplate, NotebookTemplate.draft_revision)
         .where(NotebookTemplate.id == template_id)
         .with_for_update()
-    )
-    if not template:
+    ).one_or_none()
+    if not locked:
         raise api_error(404, "TEMPLATE_NOT_FOUND", "Notebook 模板不存在")
+    template, revision = locked
     require_manager(template, user)
+    # An assessment can already hold a template instance in its session.
+    if template.draft_revision != revision:
+        _revision_conflict(db, template_id)
     if activate:
         from app.models import LabAssessment
         active_lab = db.scalar(select(LabAssessment.id).join(
@@ -1011,6 +1015,13 @@ def publish_template(
         )
         db.add(version)
         db.flush()
+        # The INSERT now holds SQLite's writer lock. On MySQL the plain read
+        # uses the same repeatable-read snapshot as the manifest lookup, not
+        # the earlier locking current read. Never pair cells with other assets.
+        asset_revision = db.scalar(select(NotebookTemplate.draft_revision).where(
+            NotebookTemplate.id == template_id))
+        if asset_revision != revision:
+            _revision_conflict(db, template_id)
         asset_plan = assets_service.create_version_snapshot(
             db,
             template_id=template.id,

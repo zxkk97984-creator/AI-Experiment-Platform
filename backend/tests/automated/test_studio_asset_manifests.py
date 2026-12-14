@@ -282,3 +282,67 @@ def test_legacy_directory_assets_are_read_and_exported_without_manifest(
     assert exported.status_code == 200, exported.text
     names = _zip_names_and_contents(exported.content)
     assert names["assets/legacy.csv"] == b"legacy\n"
+
+
+def test_interleaved_studio_import_cannot_mix_cells_and_assets(client, db_session_factory, studio_context):
+    """Reimport the same lesson in a second teacher tab while the first publishes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import event
+
+    imported = _template_from_import(client, studio_context)
+    path = f"{API}/studio/templates/{imported['id']}"
+    auth = _headers(studio_context, "studio_teacher")
+    new_zip = _zip_bytes([
+        ("notebook.ipynb", _notebook_bytes().replace(b"# Intro", b"# Revision two"), None),
+        ("assets/data.csv", b"x,y\n8,9\n", None),
+    ])
+    with db_session_factory() as db:
+        engine = db.get_bind()
+    sqlite = engine.dialect.name == "sqlite"
+    paused, resume = Event(), Event()
+
+    def pause(connection, cursor, statement, params, ctx, many):
+        sql = " ".join(statement.lower().split())
+        if paused.is_set():
+            return
+        if sqlite:
+            if not sql.startswith(("insert into notebook_template_versions ", "update notebook_templates ")):
+                return
+        elif "from notebook_templates " not in sql or "for update" not in sql:
+            return
+        paused.set()
+        assert resume.wait(15)
+
+    event.listen(engine, "before_cursor_execute", pause)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(client.post, f"{path}/publish", headers=auth)
+            try:
+                assert paused.wait(10)
+                saved = client.post(
+                    f"{path}/import", headers=auth, data={"draft_revision": str(imported["draft_revision"])},
+                    files={"file": ("revised.zip", new_zip, "application/zip")},
+                )
+                assert saved.status_code == 200, saved.text
+                assert saved.json()["draft_revision"] == imported["draft_revision"] + 1
+            finally:
+                resume.set()
+            result = pending.result(timeout=15)
+    finally:
+        event.remove(engine, "before_cursor_execute", pause)
+    if result.status_code == 409:
+        assert result.json()["detail"]["code"] == "REVISION_CONFLICT"
+        assert result.json()["detail"]["fields"]["current_revision"] == saved.json()["draft_revision"]
+        assert client.get(f"{path}/versions", headers=auth).json() == []
+        result = client.post(f"{path}/publish", headers=auth)
+    assert result.status_code == 201, result.text
+    version = result.json()
+    assert version["version_number"] == 1
+    exported = client.get(f"{path}/export?version_id={version['id']}", headers=auth)
+    assert exported.status_code == 200
+    parts = _zip_names_and_contents(exported.content)
+    notebook = nbformat.reads(parts["notebook.ipynb"].decode(), as_version=4)
+    assert (notebook.cells[0].source, parts["assets/data.csv"]) == ("# Revision two", b"x,y\n8,9\n")
+    assert "assets/image.png" not in parts
