@@ -70,6 +70,26 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     expect(wrapper.text()).toContain('推导清晰')
   })
 
+  it('无后缀 UTC 评分时间与显式 UTC 显示一致，近七天按真实时间过滤', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2031, 9, 11, 12))
+    onTestFinished(() => vi.useRealTimers())
+    const [row] = feedbackData().data.recent_feedback
+    const recentDate = recent(6.9)
+    dashboardMock.student.mockResolvedValue({ data: { recent_feedback: [
+      { ...row, id: 1, graded_at: recentDate },
+      { ...row, id: 2, graded_at: recentDate.slice(0, -1) },
+      { ...row, id: 3, graded_at: recent(7.1) },
+      { ...row, id: 4, graded_at: recent(-1) },
+    ] } })
+    const wrapper = mountView()
+    await flushPromises()
+    const times = wrapper.findAll('.feedback-time')
+    expect(times[1].text()).toBe(times[0].text())
+    await wrapper.get('.filter-time').setValue('week')
+    expect(wrapper.findAll('.feedback-row')).toHaveLength(2)
+  })
+
   it('状态标签：全部/需修改/已通过/等待评分 按计算状态过滤', async () => {
     dashboardMock.student.mockResolvedValue(feedbackData())
     const wrapper = mountView()

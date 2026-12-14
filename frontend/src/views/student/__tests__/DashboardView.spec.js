@@ -375,6 +375,41 @@ describe('学生工作台（student workspace redesign）', () => {
     expect(wrapper.get('.task-row').text()).toContain('阶段测试')
   })
 
+  it('日程只预览两项，今天的安排数量按所有返回的有效日程统计', async ({ onTestFinished }) => {
+    const now = new Date(2031, 9, 11, 10)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(now)
+    onTestFinished(() => vi.useRealTimers())
+    const data = dashboardData()
+    data.schedule_items = [1, 2, 3, 24].map(id => ({
+      ...data.priority_items[0], id, title: '任务' + id, time_at: new Date(+now + id * 3600000).toISOString(),
+    }))
+    studentMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.findAll('.schedule-item')).toHaveLength(2)
+    expect(wrapper.get('.schedule-note').text()).toContain('今天有 3 项安排')
+  })
+
+  it('混用无时区 UTC 与显式时区时，日程按真实先后排序，跨日时间与待办一致', async ({ onTestFinished }) => {
+    const first = new Date(2031, 9, 11, 1, 15)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(first.getTime() - 60000)
+    onTestFinished(() => vi.useRealTimers())
+    const data = dashboardData()
+    data.priority_items = [
+      { ...data.priority_items[0], title: '第一项', time_at: first.toISOString() },
+      { ...data.priority_items[1], title: '第二项', time_at: new Date(+first + 3600000).toISOString().slice(0, -1) },
+    ]
+    studentMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.findAll('.task-row')[1].text()).toContain('02:15')
+    expect(wrapper.get('.schedule-note').text()).toContain('今天有 2 项安排')
+    expect(wrapper.get('.schedule-item').text()).toContain('第一项')
+    expect(wrapper.findAll('.schedule-time')[1].text()).toBe('10 / 11')
+  })
+
   it('学习日程仅使用带有效时间的作业和考试，并按时间排序', async () => {
     const data = dashboardData()
     data.priority_items.push({

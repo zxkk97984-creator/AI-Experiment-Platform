@@ -3,7 +3,7 @@
 // 作业与课程来自既有 API；课程加载失败时仍保留作业列表。
 // 状态、筛选、排序走 studentUi 纯函数，零伪造日期。
 
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 
 import AppLayout from '../../components/layout/AppLayout.vue'
@@ -29,7 +29,10 @@ const pageSize = 10
 const filters = reactive({ status: 'all', courseId: '', query: '', time: 'all', sort: 'due' })
 
 const timeFmt = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-const now = () => new Date()
+// 状态计数、表格与时间筛选使用同一时刻，跨截止点或从后台返回时一起更新。
+const now = ref(Date.now())
+let clock
+function refreshTime() { now.value = Date.now() }
 
 async function loadAssignments() {
   loading.value = true
@@ -41,8 +44,9 @@ async function loadAssignments() {
   const courses = cRes.status === 'fulfilled' ? cRes.value : []
   courseMap.value = Object.fromEntries(courses.map((c) => [c.id, c]))
 
+  refreshTime()
   const flat = []
-  const t = now()
+  const t = now.value
   if (aRes.status === 'fulfilled') {
     for (const item of aRes.value) {
       flat.push(normalizeAssignmentTask(item, courseMap.value, t))
@@ -56,7 +60,7 @@ async function loadAssignments() {
 
 const statusCounts = computed(() => {
   const counts = { all: tasks.value.length, pending: 0, overdue: 0, submitted: 0 }
-  const t = now()
+  const t = now.value
   for (const task of tasks.value) {
     const s = taskStatus(task, t)
     if (s === 'overdue') counts.overdue++
@@ -66,31 +70,34 @@ const statusCounts = computed(() => {
   return counts
 })
 
-/** 未提交作业中最早的未来截止（真实最近截止） */
+// 优先显示最近将截止的待办；只剩逾期时，标明最近错过的截止时间。
 const nearestDeadline = computed(() => {
-  const t = now()
-  const ts = tasks.value
-    .filter((task) => taskStatus(task, t) !== 'submitted' && task.dueAt != null)
-    .map((task) => task.dueAt)
-    .sort((a, b) => a - b)
-  return ts[0] ?? null
+  const t = now.value
+  let next = null
+  let missed = null
+  for (const task of tasks.value) {
+    if (task.submitted || task.dueAt == null) continue
+    if (task.dueAt >= t) next = Math.min(next ?? Infinity, task.dueAt)
+    else missed = Math.max(missed ?? -Infinity, task.dueAt)
+  }
+  return next ?? missed
 })
 
 const filteredTasks = computed(() => {
   let list = tasks.value
-  const t = now()
+  const t = now.value
   if (filters.status !== 'all') list = list.filter((task) => taskStatus(task, t) === filters.status)
   if (filters.courseId) list = list.filter((task) => String(task.courseId) === filters.courseId)
   const query = filters.query.trim().toLowerCase()
   if (query) list = list.filter((task) => task.title.toLowerCase().includes(query))
   if (filters.time === 'today') {
-    const start = new Date()
+    const start = new Date(t)
     start.setHours(0, 0, 0, 0)
-    list = list.filter((task) => task.dueAt != null && task.dueAt >= start.getTime() && task.dueAt < start.getTime() + DAY)
+    const end = new Date(start)
+    end.setDate(start.getDate() + 1)
+    list = list.filter((task) => task.dueAt != null && task.dueAt >= start.getTime() && task.dueAt < end.getTime())
   } else if (filters.time === 'week') {
-    const start = new Date()
-    start.setHours(0, 0, 0, 0)
-    list = list.filter((task) => task.dueAt != null && task.dueAt < start.getTime() + 7 * DAY)
+    list = list.filter((task) => task.dueAt != null && task.dueAt >= t && task.dueAt < t + 7 * DAY)
   }
   if (filters.sort === 'due') {
     list = [...list].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity))
@@ -116,14 +123,14 @@ const courseOptions = computed(() => {
 })
 
 function statusText(task) {
-  const s = taskStatus(task, now())
+  const s = taskStatus(task, now.value)
   if (s === 'submitted') return '已提交'
   if (s === 'overdue') return '已逾期'
   return '待办'
 }
 
 function statusTone(task) {
-  const s = taskStatus(task, now())
+  const s = taskStatus(task, now.value)
   if (s === 'submitted') return 'success'
   if (s === 'overdue') return 'danger'
   return 'pending'
@@ -146,7 +153,7 @@ function go(route) {
 }
 
 function formatTime(value) {
-  if (!value) return ''
+  if (value == null) return ''
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? '' : timeFmt.format(date)
 }
@@ -159,7 +166,15 @@ watch(pageCount, (count) => {
   if (page.value > count) page.value = count
 })
 
-onMounted(loadAssignments)
+onMounted(() => {
+  loadAssignments()
+  clock = window.setInterval(refreshTime, 30_000)
+  window.addEventListener('focus', refreshTime)
+})
+onBeforeUnmount(() => {
+  window.clearInterval(clock)
+  window.removeEventListener('focus', refreshTime)
+})
 </script>
 
 <template>
@@ -171,7 +186,7 @@ onMounted(loadAssignments)
           <h1>作业</h1>
           <p class="lead">
             <span class="assignment-count">{{ statusCounts.all }}</span> 项作业
-            <template v-if="nearestDeadline"> · 最近截止 <span class="nearest-deadline">{{ formatTime(nearestDeadline) }}</span></template>
+            <template v-if="nearestDeadline != null"> · {{ nearestDeadline < now ? '最近逾期' : '最近截止' }} <span class="nearest-deadline">{{ formatTime(nearestDeadline) }}</span></template>
           </p>
         </div>
       </section>
@@ -265,7 +280,7 @@ onMounted(loadAssignments)
                   <td data-label="作业名称"><span class="cell-main task-name" :title="task.title">{{ task.title }}</span></td>
                   <td data-label="所属课程" class="cell-ellipsis">{{ task.courseTitle || '—' }}</td>
                   <td data-label="状态"><UiStatusPill :tone="statusTone(task)" :label="statusText(task)" /></td>
-                  <td data-label="截止时间" class="meta">{{ task.dueAt ? formatTime(task.dueAt) : '—' }}</td>
+                  <td data-label="截止时间" class="meta">{{ task.dueAt != null ? formatTime(task.dueAt) : '—' }}</td>
                   <td data-label="操作" class="col-actions"><button type="button" class="btn btn-ghost btn-sm task-action" @click="go(task.route)">进入</button></td>
                 </tr>
               </tbody>

@@ -11,6 +11,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import AppIcon from '../../components/ui/AppIcon.vue'
 import { accountAPI } from '../../api/accountManagement.js'
 import { dashboardAPI } from '../../api/dashboard.js'
+import { parseApiDateTime } from '../../utils/format.js'
 import { feedbackStatus, filterFeedback } from '../../utils/studentUi.js'
 
 const router = useRouter()
@@ -83,10 +84,11 @@ const filteredItems = computed(() => {
     query: filters.query,
   })
   if (filters.time === 'week') {
-    const cutoff = Date.now() - 7 * DAY
+    const now = Date.now()
+    const cutoff = now - 7 * DAY
     list = list.filter((item) => {
-      const t = item.graded_at ? new Date(item.graded_at).getTime() : null
-      return t != null && !Number.isNaN(t) && t >= cutoff
+      const t = item.graded_at ? parseApiDateTime(item.graded_at).getTime() : null
+      return t != null && !Number.isNaN(t) && t >= cutoff && t <= now
     })
   }
   return list
@@ -117,7 +119,7 @@ function go(route) {
 
 function formatTime(value) {
   if (!value) return ''
-  const date = new Date(value)
+  const date = parseApiDateTime(value)
   return Number.isNaN(date.getTime()) ? '' : timeFmt.format(date)
 }
 

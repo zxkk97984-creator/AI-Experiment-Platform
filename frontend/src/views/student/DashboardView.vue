@@ -11,6 +11,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { dashboardAPI } from '../../api/dashboard.js'
 import { progressAPI } from '../../api/progress.js'
 import { accountAPI } from '../../api/accountManagement.js'
+import { parseApiDateTime } from '../../utils/format.js'
 import { courseOfferingLabel } from '../../utils/courseOffering.js'
 import { useAuthStore } from '../../stores/auth.js'
 
@@ -136,14 +137,15 @@ const filteredTasks = computed(() => {
   return items.filter((item) => item.kind === activeTaskFilter.value)
 })
 
-const scheduleItems = computed(() => (dashboard.value?.schedule_items || dashboard.value?.priority_items || [])
+const schedule = computed(() => (dashboard.value?.schedule_items || dashboard.value?.priority_items || [])
   .filter((item) => ['assignment', 'exam'].includes(item.kind) && validDate(item.time_at))
-  .sort((a, b) => Number(!!b.in_progress) - Number(!!a.in_progress) || new Date(a.time_at).getTime() - new Date(b.time_at).getTime())
-  .slice(0, 2))
+  .sort((a, b) => Number(!!b.in_progress) - Number(!!a.in_progress) || parseApiDateTime(a.time_at).getTime() - parseApiDateTime(b.time_at).getTime())
+)
+const scheduleItems = computed(() => schedule.value.slice(0, 2))
 
 const scheduleNote = computed(() => {
-  const count = scheduleItems.value.filter((item) => {
-    const date = new Date(item.time_at)
+  const count = schedule.value.filter((item) => {
+    const date = parseApiDateTime(item.time_at)
     return date.getFullYear() === now.getFullYear()
       && date.getMonth() === now.getMonth()
       && date.getDate() === now.getDate()
@@ -165,7 +167,7 @@ const visibleCourses = computed(() => {
 
 function validDate(value) {
   if (!value) return false
-  return !Number.isNaN(new Date(value).getTime())
+  return !Number.isNaN(parseApiDateTime(value).getTime())
 }
 
 function resolveCurrentTerm(terms) {
@@ -187,12 +189,12 @@ function resolveCurrentTerm(terms) {
 }
 
 function formatDateTime(value) {
-  return validDate(value) ? dateTimeFormatter.format(new Date(value)) : ''
+  return validDate(value) ? dateTimeFormatter.format(parseApiDateTime(value)) : ''
 }
 
 function formatScheduleDate(value) {
   if (!validDate(value)) return ''
-  return shortDateFormatter.format(new Date(value)).replace('/', ' / ')
+  return shortDateFormatter.format(parseApiDateTime(value)).replace('/', ' / ')
 }
 
 function taskMeta(item) {

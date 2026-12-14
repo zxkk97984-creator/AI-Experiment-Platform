@@ -6,6 +6,7 @@ import MarkdownCell from '../../components/notebook/MarkdownCell.vue'
 import LabSubmissionFeedback from '../../components/labs/LabSubmissionFeedback.vue'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
+import { formatDateTime } from '../../utils/format.js'
 const route = useRoute()
 const detail = ref(null)
 const error = ref('')
@@ -31,7 +32,7 @@ onBeforeUnmount(() => { ++generation })
     <p v-if="error" role="alert" class="account-error">{{ error }}</p><p v-if="loading" role="status">正在加载记录…</p>
     <template v-if="detail">
       <RouterLink :to="returnTarget">← 返回对应任务</RouterLink>
-      <section class="account-panel"><h2>{{ labels[detail.kind] }}提交</h2><p>{{ detail.course_title || '独立实验' }} · {{ new Date(detail.submitted_at).toLocaleString() }}</p><p>成绩：{{ detail.score_visible ? detail.score : '尚未公开' }}</p>
+      <section class="account-panel"><h2>{{ labels[detail.kind] }}提交</h2><p>{{ detail.course_title || '独立实验' }} · {{ formatDateTime(detail.submitted_at, { seconds: true }) }}</p><p>成绩：{{ detail.score_visible ? detail.score : '尚未公开' }}</p>
         <CodeBlock v-if="detail.code !== undefined" :code="detail.code || ''" filename="submission.py" />
         <article v-for="answer in detail.answers" :key="answer.question_id"><h3>题目 #{{ answer.question_id }}</h3><pre class="account-code">{{ answer.code ?? answer.selected_options ?? answer.text_answers }}</pre></article>
         <article v-for="cell in detail.cells" :key="cell.id"><h3>{{ cell.type }} · {{ cell.id }}</h3><MarkdownCell v-if="cell.type === 'markdown'" :cell="cell" /><CodeBlock v-else :code="cell.source || ''" /><pre v-if="cell.output" class="account-code">{{ JSON.stringify(cell.output, null, 2) }}</pre></article>
