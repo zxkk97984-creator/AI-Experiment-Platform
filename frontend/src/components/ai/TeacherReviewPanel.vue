@@ -36,30 +36,40 @@ const origA = computed(() => (props.detail?.algorithm_score == null ? null : saf
 const origQ = computed(() => (props.detail?.quality_score == null ? null : safeNumber(props.detail.quality_score)))
 const origFinal = computed(() => (props.detail?.final_score_100 == null ? null : safeNumber(props.detail.final_score_100)))
 
-const hasChanges = computed(() => {
-  const aChanged = a.value != null && safeNumber(a.value) !== safeNumber(origA.value)
-  const qChanged = q.value != null && safeNumber(q.value) !== safeNumber(origQ.value)
-  const fChanged = useFinal.value && final.value != null && safeNumber(final.value) !== safeNumber(origFinal.value)
-  return aChanged || qChanged || fChanged
+// v-model.number 清空后为 ''：可选分项表示保留原分，手动总分则必须明确填写。
+const changedA = computed(() => Number.isFinite(a.value) && a.value !== origA.value)
+const changedQ = computed(() => Number.isFinite(q.value) && q.value !== origQ.value)
+const changedFinal = computed(() => useFinal.value && Number.isFinite(final.value) && final.value !== origFinal.value)
+const hasChanges = computed(() => changedA.value || changedQ.value || changedFinal.value)
+
+function inRange(value, max) {
+  return Number.isFinite(value) && value >= 0 && value <= max
+}
+
+const scoreError = computed(() => {
+  if (a.value != null && a.value !== '' && !inRange(a.value, 20)) return '算法关键步骤分数应在 0–20 之间'
+  if (q.value != null && q.value !== '' && !inRange(q.value, 10)) return '代码质量分数应在 0–10 之间'
+  if (useFinal.value && !inRange(final.value, 100)) return '请填写 0–100 之间的调整后总分'
+  return ''
 })
 
 const reasonOk = computed(() => (reason.value || '').trim().length >= 3)
-const valid = computed(() => hasChanges.value && reasonOk.value)
+const valid = computed(() => !scoreError.value && hasChanges.value && reasonOk.value)
 
-// 总分预览（系统自动计算，提交后以后端合分为准）
-const preview = computed(() => autoTotal(props.detail, {
-  a: a.value, q: q.value, useFinal: useFinal.value, final: final.value,
+const preview = computed(() => scoreError.value ? { final: '—' } : autoTotal(props.detail, {
+  a: changedA.value ? a.value : null, q: changedQ.value ? q.value : null,
+  useFinal: useFinal.value, final: final.value,
 }))
 
 const changeSummary = computed(() => {
   const parts = []
-  if (a.value != null && safeNumber(a.value) !== safeNumber(origA.value)) {
+  if (changedA.value) {
     parts.push(`算法关键步骤 ${origA.value ?? '—'} → ${a.value}`)
   }
-  if (q.value != null && safeNumber(q.value) !== safeNumber(origQ.value)) {
+  if (changedQ.value) {
     parts.push(`代码质量 ${origQ.value ?? '—'} → ${q.value}`)
   }
-  if (useFinal.value && final.value != null && safeNumber(final.value) !== safeNumber(origFinal.value)) {
+  if (changedFinal.value) {
     parts.push(`最终得分 ${origFinal.value ?? '—'} → ${final.value}`)
   }
   return parts.join('、') || '—'
@@ -139,14 +149,15 @@ onMounted(() => {
 // ── 提交 ────────────────────────────────────────────────────────
 function buildPayload() {
   const payload = {}
-  if (a.value != null && safeNumber(a.value) !== safeNumber(origA.value)) payload.algorithm_score = a.value
-  if (q.value != null && safeNumber(q.value) !== safeNumber(origQ.value)) payload.quality_score = q.value
+  if (changedA.value) payload.algorithm_score = a.value
+  if (changedQ.value) payload.quality_score = q.value
   if (useFinal.value) payload.final_score_100 = final.value
   payload.reason = (reason.value || '').trim()
   return payload
 }
 
 function doConfirm() {
+  if (!valid.value || props.submitting) return
   confirmOpen.value = false
   emit('submit', buildPayload())
 }
@@ -237,7 +248,7 @@ const historyRows = computed(() => {
               <strong class="preview__value">{{ preview.final }}</strong>
             </div>
             <p class="preview__hint">
-              {{ useFinal ? '将按手动总分提交' : '系统自动计算（F+R+A+Q）' }}，提交后以后端合分为准
+              {{ useFinal ? '将按手动总分提交，不应用自动评分上限' : '系统自动计算（F+R+A+Q），提交后以后端合分为准' }}
             </p>
           </div>
 
@@ -247,7 +258,8 @@ const historyRows = computed(() => {
             <p class="field__hint">必填，将记录在评分历史中</p>
           </div>
 
-          <p v-if="!valid" class="form-error">
+          <p v-if="scoreError" class="form-error" role="alert">{{ scoreError }}</p>
+          <p v-else-if="!valid" class="form-error">
             请至少修改一个评分项，并填写调整理由（将记录在评分历史中）。
           </p>
           <p v-if="restoredTip" class="draft-tip">已恢复本机未提交的调整内容</p>

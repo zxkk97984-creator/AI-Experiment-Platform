@@ -138,6 +138,11 @@ describe('autoTotal 总分预览', () => {
     expect(autoTotal({ ...detail, score_cap: null }, {}).final).toBe(93)
   })
 
+  it.each([0, 60])('显式最终分不再套用自动评分上限 %s', cap => {
+    const result = autoTotal({ ...detail, score_cap: cap }, { useFinal: true, final: 95 })
+    expect(result).toEqual({ raw: 95, final: 95, direct: true })
+  })
+
   it('直接调整总分模式', () => {
     const r = autoTotal(detail, { useFinal: true, final: 88 })
     expect(r).toEqual({ raw: 88, final: 88, direct: true })

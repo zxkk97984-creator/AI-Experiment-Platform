@@ -290,7 +290,7 @@ const DETAIL_FIXTURE = {
   overrides: [],
 }
 
-async function mountDetail(fixture = DETAIL_FIXTURE) {
+async function mountDetail(fixture = DETAIL_FIXTURE, realReview = false) {
   aiGradingAPI.getGrade.mockResolvedValue({ data: fixture })
   const mod = await import('../AIGradingReviewDetailView.vue')
   const wrapper = mount(mod.default, {
@@ -301,7 +301,7 @@ async function mountDetail(fixture = DETAIL_FIXTURE) {
           props: ['code', 'highlightLines', 'activeLine'],
           template: '<div class="cv-stub" :data-active="activeLine">{{ code }}</div>',
         },
-        TeacherReviewPanel: { template: '<div class="review-panel-stub" />' },
+        TeacherReviewPanel: realReview ? false : { template: '<div class="review-panel-stub" />' },
       },
     },
   })
@@ -320,6 +320,47 @@ describe('AI 评分详情（评分工作台）', () => {
       isStudent: false,
       user: { id: 1, username: 'teacher', role: 'teacher' },
     })
+  })
+
+  it.each([true, false])('评分保存成功即清理草稿，不依赖详情刷新成功（刷新成功：%s）', async refreshed => {
+    const key = 'ai_grade_draft_v1_1_7'
+    localStorage.removeItem(key)
+    const wrapper = await mountDetail(DETAIL_FIXTURE, true)
+    await wrapper.get('#ov-a').setValue('11')
+    await wrapper.get('#ov-reason').setValue('按评分标准复核')
+    expect(localStorage.getItem(key)).toBeTruthy()
+    aiGradingAPI.overrideGrade.mockResolvedValueOnce({ data: { ok: true } })
+    if (refreshed) aiGradingAPI.getGrade.mockResolvedValueOnce({ data: { ...DETAIL_FIXTURE, status: 'completed' } })
+    else aiGradingAPI.getGrade.mockRejectedValueOnce(new Error('读取详情暂不可用'))
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem(key)).toBeNull()
+    if (refreshed) {
+      await wrapper.get('.review-edit-btn').trigger('click')
+      expect(wrapper.find('.draft-tip').exists()).toBe(false)
+      expect(wrapper.get('#ov-reason').element.value).toBe('')
+    } else {
+      expect(wrapper.text()).toContain('读取详情暂不可用')
+    }
+    wrapper.unmount()
+  })
+
+  it('覆盖请求失败时保留未提交草稿', async () => {
+    const key = 'ai_grade_draft_v1_1_7'
+    localStorage.removeItem(key)
+    const wrapper = await mountDetail(DETAIL_FIXTURE, true)
+    await wrapper.get('#ov-q').setValue('8')
+    await wrapper.get('#ov-reason').setValue('修改代码质量')
+    aiGradingAPI.overrideGrade.mockRejectedValueOnce(new Error('保存请求失败'))
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+    await flushPromises()
+    expect(JSON.parse(localStorage.getItem(key))).toMatchObject({ q: 8, reason: '修改代码质量' })
+    expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    localStorage.removeItem(key)
   })
 
   it('标题含作业标题，编号为辅助信息', async () => {

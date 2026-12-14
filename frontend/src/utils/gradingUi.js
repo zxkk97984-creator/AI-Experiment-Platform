@@ -91,7 +91,8 @@ export function autoTotal(detail, opts = {}) {
   const d = detail || {}
   if (opts.useFinal) {
     const f = safeNumber(opts.final)
-    return { raw: f, final: applyCap(f, d), direct: true }
+    // 显式 final_score_100 由后端直接采用；仅自动合分使用 score_cap。
+    return { raw: f, final: f, direct: true }
   }
   const a = opts.a == null ? safeNumber(d.algorithm_score) : safeNumber(opts.a)
   const q = opts.q == null ? safeNumber(d.quality_score) : safeNumber(opts.q)
