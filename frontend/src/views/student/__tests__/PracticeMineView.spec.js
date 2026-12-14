@@ -48,7 +48,7 @@ describe('PracticeMineView', () => {
   it('渲染统计与提交历史', async () => {
     api.getMine.mockResolvedValue({
       data: {
-        summary: { solved_count: 3, total_score: 270, avg_score: 90, accuracy: 75, submission_count: 5, daily_submission_cap: 20, daily_submissions_used: 4 },
+        summary: { solved_count: 3, total_score: 270, avg_score: 67.5, accuracy: 0.75, submission_count: 5, daily_submission_cap: 20, daily_submissions_used: 4 },
         items: [historyRow],
         total: 1,
       },
@@ -56,11 +56,31 @@ describe('PracticeMineView', () => {
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('已通过题目')
+    expect(wrapper.findAll('.m-value').map(node => node.text())).toEqual(['3道', '270', '67.5', '75%'])
     expect(wrapper.text()).toContain('统计列表中所有正数的和')
     expect(wrapper.text()).toContain('100 / 100')
     expect(wrapper.text()).toContain('今日已提交 4 / 20 次')
     expect(wrapper.text()).not.toContain('成长记录')
     expect(Object.keys(api)).toEqual(['getMine'])
+  })
+
+  it.each([
+    [0, '0%'],
+    [0.5, '50%'],
+    [0.3333, '33.33%'],
+    [0.07, '7%'],
+    [1, '100%'],
+    [null, '—'],
+  ])('按接口返回的比例展示正确率：%s → %s', async (accuracy, expected) => {
+    api.getMine.mockResolvedValue({
+      data: { summary: { accuracy, avg_score: accuracy === null ? null : 0 }, items: [], total: 0 },
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+    const metric = label => wrapper.findAll('.metric')
+      .find(item => item.get('.m-label').text() === label).get('.m-value').text()
+    expect(metric('正确率')).toBe(expected)
+    expect(metric('平均分')).toBe(accuracy === null ? '—' : '0')
   })
 
   it('没有记录时展示空态引导', async () => {
