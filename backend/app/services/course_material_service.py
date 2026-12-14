@@ -131,9 +131,23 @@ def remember(db, material):
         "content_type": obj.content_type if obj else None, "size_bytes": obj.size_bytes if obj else None,
         "sha256": obj.sha256 if obj else None,
     }
+    if db.get_bind().dialect.name == "sqlite":
+        from sqlalchemy import update
+
+        # SQLite ignores the earlier FOR UPDATE. Claim this exact revision
+        # before touching history, binding new bytes or retiring the old file.
+        claimed = db.execute(
+            update(CourseMaterial)
+            .where(CourseMaterial.id == material.id, CourseMaterial.version == material.version)
+            .values(version=material.version + 1)
+            .execution_options(synchronize_session="evaluate")
+        )
+        if claimed.rowcount != 1:
+            raise api_error(409, "MATERIAL_CHANGED", "资料已被更新，请刷新后重试")
+    else:
+        material.version += 1
     # Metadata history is bounded; retired file bytes and URLs are not retained.
     material.history = [*(material.history or [])[-99:], previous]
-    material.version += 1
 
 
 def check_version(material, expected):
