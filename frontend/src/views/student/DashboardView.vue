@@ -5,6 +5,7 @@ import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { academicsAPI } from '../../api/academics.js'
 import { announcementsAPI } from '../../api/announcements.js'
 import { coursesAPI } from '../../api/courses.js'
@@ -88,16 +89,11 @@ const focusSteps = computed(() => {
   if (focusLessons.value.length) {
     return focusLessons.value.map((lesson) => {
       const progressItem = focusProgress.value?.items?.find((item) => item.lesson_id === lesson.id)
-      const status = progressItem?.status || (
-        focusProgress.value?.next_lesson_id === lesson.id ? 'in_progress' : 'not_started'
-      )
-      const isCompleted = status === 'completed'
-      const isCurrent = status === 'in_progress' || (
-        !isCompleted && focusProgress.value?.next_lesson_id === lesson.id
-      )
+      const isCompleted = progressItem?.status === 'completed'
+      // 接口也把尚未访问的课时标为 in_progress；只有 next_lesson_id 表示当前一步。
+      const isCurrent = !isCompleted && focusProgress.value?.next_lesson_id === lesson.id
       return {
         ...lesson,
-        status,
         isCompleted,
         isCurrent,
         description: isCompleted
@@ -250,23 +246,25 @@ function selectFocusLessons(lessons, nextLessonId) {
 async function loadFocusDetails() {
   focusLessons.value = []
   focusProgress.value = null
-  const match = focusItem.value?.route?.match(/^\/student\/courses\/(\d+)(?:\/|$)/)
+  const route = focusItem.value?.route
+  const match = route?.match(/^\/student\/courses\/(\d+)(?:[/?#]|$)/)
   if (!match) return
 
   const courseId = Number(match[1])
+  const offeringId = Number(new URL(route, window.location.origin).searchParams.get('offering_id'))
   const [chaptersResult, progressResult] = await Promise.allSettled([
-    coursesAPI.getChapters(courseId),
-    progressAPI.getCourse(courseId),
+    fetchAllPages(params => coursesAPI.getChapters(courseId, params)),
+    Number.isSafeInteger(offeringId) && offeringId > 0
+      ? progressAPI.getCourse(courseId, offeringId)
+      : progressAPI.getCourse(courseId),
   ])
 
   if (progressResult.status === 'fulfilled') {
     focusProgress.value = progressResult.value.data || null
   }
 
-  if (chaptersResult.status === 'fulfilled') {
-    const payload = chaptersResult.value.data
-    const chapters = Array.isArray(payload) ? payload : payload?.items || []
-    const lessons = chapters
+  if (chaptersResult.status === 'fulfilled' && focusProgress.value) {
+    const lessons = chaptersResult.value
       .flatMap((chapter) => chapter?.lessons || [])
       .filter((lesson) => lesson?.id != null && lesson?.title)
     focusLessons.value = selectFocusLessons(lessons, focusProgress.value?.next_lesson_id)
