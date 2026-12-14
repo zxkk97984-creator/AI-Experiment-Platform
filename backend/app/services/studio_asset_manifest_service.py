@@ -8,6 +8,7 @@ compatibility fallback and are never exposed as host filesystem paths.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from mimetypes import guess_type
 from pathlib import PurePosixPath
@@ -22,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings
 from app.models import (
     NotebookTemplate,
+    NotebookTemplateVersion,
     StorageObject,
     StudioAssetManifest,
     StudioAssetManifestEntry,
@@ -279,23 +281,51 @@ class StudioAssetManifestService:
     def _manifest_assets(
         self, db: Session, manifest_id: int
     ) -> tuple[StudioAssetInfo, ...]:
+        return self._assets_by_manifest(db, [manifest_id])[manifest_id]
+
+    def _assets_by_manifest(
+        self, db: Session, manifest_ids: list[int]
+    ) -> dict[int, tuple[StudioAssetInfo, ...]]:
+        if not manifest_ids:
+            return {}
+        grouped: dict[int, list[StudioAssetInfo]] = {key: [] for key in manifest_ids}
         rows = db.execute(
             select(StudioAssetManifestEntry, StorageObject)
             .join(StorageObject, StorageObject.id == StudioAssetManifestEntry.storage_object_id)
-            .where(StudioAssetManifestEntry.manifest_id == manifest_id)
-            .order_by(StudioAssetManifestEntry.relative_path)
-        ).all()
-        return tuple(
-            StudioAssetInfo(
+            .where(StudioAssetManifestEntry.manifest_id.in_(manifest_ids))
+            .order_by(StudioAssetManifestEntry.manifest_id, StudioAssetManifestEntry.relative_path)
+        )
+        for entry, obj in rows:
+            grouped[entry.manifest_id].append(StudioAssetInfo(
                 relative_path=entry.relative_path,
                 storage_object_id=obj.id,
                 content_type=obj.content_type,
                 size_bytes=obj.size_bytes,
                 sha256=obj.sha256,
                 object_key=obj.object_key,
-            )
-            for entry, obj in rows
-        )
+            ))
+        return {key: tuple(items) for key, items in grouped.items()}
+
+    def history_assets(
+        self, db: Session, versions: Sequence[NotebookTemplateVersion]
+    ) -> Iterator[tuple[NotebookTemplateVersion, int | None, tuple[StudioAssetInfo, ...]]]:
+        # Bound each IN list and keep the order of the caller's version history.
+        batch_size = 500
+        for start in range(0, len(versions), batch_size):
+            page = versions[start:start + batch_size]
+            ids = [v.id for v in page]
+            manifests = dict(db.execute(
+                select(StudioAssetManifest.version_id, StudioAssetManifest.id)
+                .where(StudioAssetManifest.version_id.in_(ids))
+            ).all())
+            assets = self._assets_by_manifest(db, list(manifests.values()))
+            for version in page:
+                manifest_id = manifests.get(version.id)
+                # An empty manifest supersedes any legacy directory.
+                if manifest_id is None:
+                    yield version, None, self._legacy_assets(version.assets_dir)
+                else:
+                    yield version, manifest_id, assets[manifest_id]
 
     def _legacy_assets(self, prefix: str | None) -> tuple[StudioAssetInfo, ...]:
         prefix = self.public_legacy_prefix(prefix)
