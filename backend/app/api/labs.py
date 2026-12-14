@@ -11,7 +11,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from app.models.lab import LabWizardDraft
 from app.models import NotebookTemplate
-from sqlalchemy import func, select
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -70,6 +71,10 @@ def read_wizard(kind: EntryType, ident: int, db: Session=Depends(get_db),
                 current=template.current_version_id if template else None)
 
 
+def _wizard_conflict():
+    return api_error(409, 'WIZARD_CONFLICT', '另一台设备已更新草稿，请核对后再保存')
+
+
 @router.put('/entries/{kind}/{ident}/wizard')
 def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=Depends(get_db),
                  user: User=Depends(require_roles('teacher','admin'))):
@@ -80,16 +85,28 @@ def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=
                   or not isinstance(state.get('config'), dict)
                   or len(json.dumps(state, ensure_ascii=False).encode()) > 2000000):
         raise api_error(422, 'INVALID_PROGRESS', '向导内容格式或大小不符合要求')
-    db.execute(select(type(entry)).where(type(entry).id == ident).with_for_update())
-    row = db.scalar(select(LabWizardDraft).where(
-        LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key).with_for_update())
-    if (row.revision if row else 0) != payload.revision:
-        raise api_error(409, 'WIZARD_CONFLICT', '另一台设备已更新草稿，请核对后再保存')
-    if not row:
-        row = LabWizardDraft(owner_id=user.id, entry_key=key)
-        db.add(row)
-    row.revision = payload.revision + 1
-    row.state = state
+    authoring.lock_authoring_entry(db, entry)
+    identity = (LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key)
+    current = db.scalar(select(LabWizardDraft.revision).where(*identity).with_for_update())
+    if (current if current is not None else 0) != payload.revision:
+        raise _wizard_conflict()
+
+    # SQLite ignores FOR UPDATE. Check the expected version in the write
+    # itself, including the race where neither window saw an existing row.
+    if current is None:
+        if db.get_bind().dialect.name == "sqlite":
+            statement = sqlite_insert(LabWizardDraft).on_conflict_do_nothing(
+                index_elements=[LabWizardDraft.owner_id, LabWizardDraft.entry_key])
+        else:
+            statement = insert(LabWizardDraft)
+        statement = statement.values(owner_id=user.id, entry_key=key)
+    else:
+        statement = update(LabWizardDraft).where(*identity, LabWizardDraft.revision == current)
+    written = db.execute(statement.values(revision=payload.revision + 1, state=state))
+    if written.rowcount != 1:
+        raise _wizard_conflict()
+    if db.get_bind().dialect.name == "sqlite":
+        authoring.lock_authoring_entry(db, entry)
     db.commit()
     return {'revision': payload.revision + 1}
 
