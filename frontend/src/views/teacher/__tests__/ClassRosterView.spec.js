@@ -56,6 +56,9 @@ describe('教师课程教学班名单', () => {
     api.students.mockResolvedValueOnce({ data: { items: names } })
     nav.route.query = { offering_id: '200', student_id: '22', tab: 'search' }
     const wrapper = mountPage(); await flushPromises()
+    // A focused search shows one learner; the class count covers every active member.
+    expect(wrapper.findAll('.metric-strip .m-value')[1].text()).toBe('23')
+    expect(wrapper.get('.class-row.active .class-meta').text()).toContain('23 人')
     expect(api.students.mock.calls).toEqual([[200]])
     expect(wrapper.get('.class-row.active').text()).toContain('PY-100')
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
@@ -221,9 +224,17 @@ describe('教师课程教学班名单', () => {
     expect(submit.element.disabled).toBe(true)
     await labelWith(dialog, '行政班').get('select').setValue('5')
     expect(submit.element.disabled).toBe(false)
+    api.students.mockResolvedValueOnce({ data: { items: [
+      ...students,
+      { id: 99, real_name: '丙同学', student_no: '20240003', status: 'active' },
+      { id: 100, real_name: '丁同学', student_no: '20240004', status: 'transferred' },
+    ] } })
     await dialog.get('form').trigger('submit'); await flushPromises()
     expect(users.create).toHaveBeenCalledWith({ student_no: '20240003', real_name: '丙同学', role: 'student', administrative_class_id: 5, offering_id: 11, reason: '本学期补录', department: '计算机学院' })
     expect(api.students).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.metric-strip .m-value')[1].text()).toBe('3')
+    expect(wrapper.get('.class-row.active .class-meta').text()).toContain('3 人')
+    expect(wrapper.findAll('.class-row .class-meta')[1].text()).toContain('1 人')
     expect(wrapper.find('.roster-dialog--credential').text()).toContain('学生临时凭据')
     expect(wrapper.find('.credential-panel-stub').exists()).toBe(true)
     expect(toast).toHaveBeenCalled()

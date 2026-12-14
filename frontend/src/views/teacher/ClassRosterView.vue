@@ -83,7 +83,15 @@ async function loadRoster(id) {
   try {
     const response = await offeringsAPI.students(Number(id))
     if (!rosterRequest.isLatest(request)) return
-    roster.value = response.data.items || []
+    const members = response.data.items
+    roster.value = Array.isArray(members) ? members : []
+    // The directory predates roster changes. Count all active members, not
+    // just the focused learner or the search results, after a complete read.
+    if (Array.isArray(members)) {
+      classes.value = classes.value.map(item => String(item.id) === String(id)
+        ? { ...item, student_count: activeStudents.value }
+        : item)
+    }
   } catch {
     if (rosterRequest.isLatest(request)) rosterFailed.value = true
   } finally {
