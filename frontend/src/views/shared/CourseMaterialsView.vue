@@ -16,7 +16,10 @@ const courses = ref([]), selectedCourseId = ref(''), offerings = ref([]), select
 const chapters = ref([]), materials = ref([]), activities = ref([]), canEdit = ref(false)
 const ordinaryMaxBytes = ref(null), largeMaxBytes = ref(null)
 const loading = ref(true), error = ref(''), editorError = ref(''), actionError = ref('')
+const editor = ref(null)
+const checkCreateUrl = ref('')
 const editing = ref(false), editorMaterial = ref(null), busy = ref(false), progress = ref(null), preview = ref(null), removing = ref(null)
+const pageSize = 50
 const page = ref(1), total = ref(0), chapterFilter = ref(''), search = ref('')
 const activityOptions = ref([])
 const linkForm = ref({ chapter_id: '', target_type: 'assignment', target_id: '' })
@@ -55,13 +58,21 @@ async function load() {
       throw { response: { data: { detail: { message: '指定班级不属于当前课程或无权访问。' } } } }
     }
     if (!selectedOfferingId.value) selectedOfferingId.value = String(offerings.value[0]?.id || '')
-    const params = { page: page.value, page_size: 50, q: search.value || undefined,
+    const params = { page: page.value, page_size: pageSize, q: search.value || undefined,
       chapter_id: chapterFilter.value || undefined, offering_id: selectedOfferingId.value || undefined }
-    const results = await Promise.all([api.list(id, params), allChapters(id)])
+    const [listing, sections] = await Promise.all([api.list(id, params), allChapters(id)])
     if (serial !== requestSerial) return
-    materials.value = results[0].data.items; canEdit.value = results[0].data.can_edit; total.value = results[0].data.total
-    ordinaryMaxBytes.value = results[0].data.ordinary_max_bytes; largeMaxBytes.value = results[0].data.large_max_bytes
-    chapters.value = results[1]
+    let dataPage = listing.data
+    // 移除或移出当前筛选范围的最后一份资料后，原页可能已不存在。
+    const lastPage = Math.max(1, Math.ceil(dataPage.total / pageSize))
+    if (params.page > lastPage) {
+      dataPage = (await api.list(id, { ...params, page: lastPage })).data
+      if (serial !== requestSerial) return
+      page.value = lastPage
+    }
+    materials.value = dataPage.items; canEdit.value = dataPage.can_edit; total.value = dataPage.total
+    ordinaryMaxBytes.value = dataPage.ordinary_max_bytes; largeMaxBytes.value = dataPage.large_max_bytes
+    chapters.value = sections
     const activityResults = await Promise.all([
       selectedOfferingId.value ? api.activities(selectedOfferingId.value) : Promise.resolve({ data: [] }),
       canLink.value ? api.activityOptions(selectedOfferingId.value) : Promise.resolve({ data: [] }),
@@ -109,27 +120,59 @@ function offeringChanged() {
   } else filterChanged()
 }
 function courseChanged() { selectedOfferingId.value = ''; chapterFilter.value = ''; filterChanged() }
-function edit(row = null) { editorMaterial.value = row; editorError.value = ''; editing.value = true }
+function clearCreateCheck() { checkCreateUrl.value = ''; editorError.value = '' }
+function edit(row = null) { editorMaterial.value = row; clearCreateCheck(); editing.value = true }
+function cancelEdit() {
+  if (busy.value) return
+  editing.value = false
+  // 失败前可能已创建草稿或替换了文件；关闭后按服务器记录更新列表。
+  if (editorError.value) load()
+}
 async function save(form) {
+  if (busy.value || checkCreateUrl.value) return
+  const serial = requestSerial
   busy.value = true; editorError.value = ''; progress.value = null
   try {
     let row = editorMaterial.value
-    const metadata = { title: form.title, description: form.description || null, chapter_id: form.chapter_id,
+    const metadata = { title: form.title.trim(), description: form.description || null, chapter_id: form.chapter_id,
       category: form.category, order_index: form.order_index }
     if (!row) row = (await api.create(selectedCourseId.value, { ...metadata, source: form.source,
       external_url: form.source === 'external' ? form.external_url : null })).data
-    else row = (await api.update(row.id, { ...metadata, version: row.version,
-      ...(row.source === 'external' ? { external_url: form.external_url } : {}) })).data
+    else {
+      // 失败重试时复用已确认的版本；只有内容真的变化才再次写入元数据。
+      if (row.source === 'external') metadata.external_url = form.external_url
+      if (Object.keys(metadata).some(key => metadata[key] !== row[key])) {
+        row = (await api.update(row.id, { ...metadata, version: row.version })).data
+      }
+    }
+    if (serial !== requestSerial) return
     editorMaterial.value = row
     if (form.file) {
       controller = new AbortController(); progress.value = 0
       row = (await api.upload(row.id, form.file, row.version, { signal: controller.signal,
         onUploadProgress: event => { progress.value = event.total ? Math.round(event.loaded / event.total * 100) : 0 } })).data
+      if (serial !== requestSerial) return
       editorMaterial.value = row
+      editor.value?.clearFile()
+      controller = null; progress.value = null
     }
     if (row.status !== form.status) row = (await api.update(row.id, { version: row.version, status: form.status })).data
+    if (serial !== requestSerial) return
     editing.value = false; await load()
-  } catch (err) { editorError.value = err.code === 'ERR_CANCELED' ? '上传请求已取消，请刷新确认资料状态。' : message(err) }
+  } catch (err) {
+    if (serial !== requestSerial) return
+    const status = err.response?.status
+    // Only the initial POST lacks a confirmed material ID. A lost response
+    // cannot be safely retried or matched by a non-unique title.
+    if (!editorMaterial.value && (!status || status === 408 || status >= 500)) {
+      const query = new URLSearchParams({ tab: 'materials' })
+      if (selectedOfferingId.value) query.set('offering_id', selectedOfferingId.value)
+      checkCreateUrl.value = `/${auth.role === 'admin' ? 'admin' : 'teacher'}/courses/${selectedCourseId.value}/manage?${query}`
+      editorError.value = '未收到确认，可能已创建草稿。请先核对资料列表。若找到草稿，请在列表中编辑该草稿，不要重复新建。'
+    } else {
+      editorError.value = err.code === 'ERR_CANCELED' ? '上传请求已取消，请刷新确认资料状态。' : message(err)
+    }
+  }
   finally { busy.value = false; progress.value = null; controller = null }
 }
 async function access(row, inline = false) {
@@ -193,7 +236,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
           </ul>
           <ul class="activities"><li v-for="row in group.activities" :key="row.id"><button type="button" class="btn-outline" @click="goActivity(row)">{{ row.title }} <span v-if="row.status !== 'published'">（草稿）</span></button><button v-if="canLink" type="button" class="btn-ghost" :aria-label="`移除 ${row.title} 的关联`" @click="unlink(row)">移除关联</button></li></ul>
         </section>
-        <div v-if="total > 50" class="pagination"><button type="button" class="btn-outline" :disabled="page === 1" @click="page--; load()">上一页</button><span>第 {{ page }} 页 · {{ total }} 份资料</span><button type="button" class="btn-outline" :disabled="page * 50 >= total" @click="page++; load()">下一页</button></div>
+        <div v-if="total > pageSize" class="pagination"><button type="button" class="btn-outline" :disabled="page === 1" @click="page--; load()">上一页</button><span>第 {{ page }} 页 · {{ total }} 份资料</span><button type="button" class="btn-outline" :disabled="page * pageSize >= total" @click="page++; load()">下一页</button></div>
         <section v-if="canLink" class="chapter-section">
           <h2>关联本班学习活动</h2>
           <p class="notice link-description">将已有的本班作业、考试或实验放到对应章节，方便学生在课程资料中找到。学生只能看到已发布且对自己开放的活动。</p>
@@ -202,7 +245,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
         </section>
       </template>
     </div>
-    <MaterialEditor v-if="editing" :material="editorMaterial" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" @save="save" @cancel="editing = false" @abort="controller?.abort()" />
+    <MaterialEditor v-if="editing" ref="editor" :material="editorMaterial" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" :check-create-url="checkCreateUrl" @checked-empty="clearCreateCheck" @save="save" @cancel="cancelEdit" @abort="controller?.abort()" />
     <ConfirmDialog v-if="removing" title="移除课程资料" message="资料将对所有授课班级不可见，文件不再提供下载。保留版本信息。" confirm-text="移除" danger :busy="busy" @confirm="archive" @cancel="removing = null" />
     <div v-if="preview" class="modal-backdrop" @click.self="preview = null" @keydown.esc="preview = null"><section v-dialog-focus class="modal preview-modal" role="dialog" aria-modal="true" :aria-label="preview.title"><header class="modal-head"><h2>{{ preview.title }}</h2><button type="button" class="btn-ghost" @click="preview = null">关闭预览</button></header><video v-if="preview.content_type?.startsWith('video/')" :src="preview.url" controls preload="metadata"></video><iframe v-else :src="preview.url" :title="`${preview.title} PDF 预览`"></iframe><p class="notice">预览地址有效期 15 分钟；失效后请关闭并重新打开。</p></section></div>
   </component>
