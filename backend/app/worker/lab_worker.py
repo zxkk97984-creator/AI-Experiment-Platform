@@ -66,6 +66,7 @@ def main():
     futures = set()
     scan = ClaimScanState()
     recovery_scan = RecoveryScanState()
+    batch_scan = RecoveryScanState()
     # 分关自动检查的数据库可恢复游标：Kernel worker 只负责写证据与终态，
     # lab worker 每轮扫描「已成功的关卡执行」补建检查任务，不依赖内联回调。
     stage_scan = StageCheckScanState()
@@ -87,8 +88,10 @@ def main():
                 with SessionLocal() as db:
                     scan_runtime_state(db, settings)
                 with SessionLocal() as db:
-                    batches = list(db.scalars(select(LabRegradeBatch.id).where(LabRegradeBatch.status == "running").order_by(LabRegradeBatch.id).limit(20)))
-                for batch_id in batches:
+                    # A long-running first page must not hide completed batches.
+                    pending = select(LabRegradeBatch.id).where(LabRegradeBatch.status == "running")
+                    batches = batch_scan.page(db, pending, LabRegradeBatch.id, page_size=20)
+                for batch_id, in batches:
                     from app.services.lab_grading import refresh_regrade_batch
                     with SessionLocal() as db:
                         refresh_regrade_batch(db, batch_id)

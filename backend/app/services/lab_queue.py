@@ -270,6 +270,20 @@ class RecoveryScanState:
     after_id: int = 0
     high_water: int = 0
 
+    def page(self, db, query, id_column, page_size):
+        """Read one bounded page from a query whose first column is its unique ID."""
+        if self.high_water:
+            query = query.where(id_column > self.after_id, id_column <= self.high_water)
+        rows = db.execute(query.order_by(id_column).limit(page_size)).all()
+        if len(rows) == page_size:
+            last = rows[-1][0]
+            high = self.high_water or db.scalar(select(func.max(id_column))) or last
+            if last < high:
+                self.after_id, self.high_water = last, high
+                return rows
+        self.after_id = self.high_water = 0
+        return rows
+
 
 def recover_runs(db, settings, scan: RecoveryScanState | None = None):
     """Fence expired owners, stop their exact containers, then requeue or fail.
@@ -290,18 +304,10 @@ def recover_runs(db, settings, scan: RecoveryScanState | None = None):
         ((LabRun.status == "running") & (LabRun.lease_until <= now)) |
         (LabRun.status == "recovering"),
     )
-    if scan is not None and scan.high_water:
-        query = query.where(LabRun.id > scan.after_id, LabRun.id <= scan.high_water)
-    stale = db.execute(query.order_by(LabRun.id).limit(page_size)).all()
-    if scan is not None:
-        if len(stale) == page_size:
-            high = scan.high_water or db.scalar(select(func.max(LabRun.id))) or stale[-1].id
-            if stale[-1].id < high:
-                scan.after_id, scan.high_water = stale[-1].id, high
-            else:
-                scan.after_id = scan.high_water = 0
-        else:
-            scan.after_id = scan.high_water = 0
+    if scan is None:
+        stale = db.execute(query.order_by(LabRun.id).limit(page_size)).all()
+    else:
+        stale = scan.page(db, query, LabRun.id, page_size)
     db.rollback()
     recovered = 0
     from app.services.lab_node import is_benchmark, matches_worker
