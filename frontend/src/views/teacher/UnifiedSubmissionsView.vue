@@ -244,7 +244,7 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
                   <th>课程</th>
                   <th>状态</th>
                   <th class="cell-num">测试</th>
-                  <th class="cell-num">AI 得分</th>
+                  <th class="cell-num">得分</th>
                   <th>提交时间</th>
                   <th class="col-actions">操作</th>
                 </tr>
@@ -264,7 +264,11 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
                     </span>
                   </td>
                   <td class="cell-num">{{ row.tests_total != null ? `${row.tests_passed ?? 0} / ${row.tests_total}` : '—' }}</td>
-                  <td class="cell-num score-cell">{{ row.ai_score != null ? Number(row.ai_score).toFixed(1) : row.score != null ? Number(row.score).toFixed(1) : '—' }}</td>
+                  <td class="cell-num score-cell">
+                    <template v-if="row.score != null">{{ Number(row.score).toFixed(1) }}</template>
+                    <template v-else-if="row.ai_score != null">AI {{ Number(row.ai_score).toFixed(1) }}</template>
+                    <template v-else>—</template>
+                  </td>
                   <td class="meta">{{ formatDateTime(row.submitted_at) }}</td>
                   <td class="col-actions">
                     <button type="button" class="btn row-action" :class="row.status === 'pending_grading' ? 'btn-primary btn-sm' : 'btn-ghost btn-sm'" @click.stop="openRow(row)">

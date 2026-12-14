@@ -35,9 +35,10 @@ function openManual() {
 
 async function submitManual() {
   manualError.value = ''
-  const score = Number(manualScore.value)
-  if (!Number.isFinite(score) || score < 0) {
-    manualError.value = '请填写不小于 0 的分数'
+  const input = String(manualScore.value ?? '').trim()
+  const score = Number(input)
+  if (!input || !Number.isFinite(score) || score < 0 || score > 100) {
+    manualError.value = '请填写 0 到 100 之间的分数'
     return
   }
   if (!manualReason.value.trim()) {
@@ -79,6 +80,8 @@ const statusMap = {
   completed: { label: '已完成', tone: 'badge-success' },
   system_error: { label: '系统错误', tone: 'badge-danger' },
   accepted: { label: '通过', tone: 'badge-success' },
+  review_required: { label: '需复核', tone: 'badge-warning' },
+  graded: { label: '已评分', tone: 'badge-success' },
   wrong_answer: { label: '答案错误', tone: 'badge-danger' },
   runtime_error: { label: '运行错误', tone: 'badge-danger' },
   time_limit_exceeded: { label: '超时', tone: 'badge-warning' },
@@ -124,7 +127,10 @@ onMounted(load)
           <div class="metric"><span class="m-value">{{ detail.student_name || '—' }}</span><span class="m-label">学生</span></div>
           <div class="metric"><span class="m-value">{{ detail.student_no || '—' }}</span><span class="m-label">学号</span></div>
           <div class="metric"><span class="m-value">{{ detail.tests_total != null ? `${detail.tests_passed ?? 0} / ${detail.tests_total}` : '—' }}</span><span class="m-label">测试通过</span></div>
-          <div class="metric em"><span class="m-value">{{ detail.ai_score != null ? detail.ai_score.toFixed(1) : detail.score != null ? detail.score.toFixed(1) : '—' }}</span><span class="m-label">AI 得分 / 总分</span></div>
+          <div class="metric em">
+            <span class="m-value">{{ detail.score?.toFixed(1) ?? '—' }}</span>
+            <span class="m-label">最终分</span>
+          </div>
         </section>
 
         <section v-if="manualOpen" class="panel" data-testid="manual-score-form">
@@ -132,7 +138,7 @@ onMounted(load)
           <div class="panel-body stack">
             <p class="muted">人工分独立于自动判题与 AI：会写入新的结果版本与 append-only 审计记录；判题或 AI 在途时将被拒绝。</p>
             <label>最终分
-              <input v-model="manualScore" type="number" min="0" step="0.5" data-testid="manual-score-input" />
+              <input v-model="manualScore" type="number" min="0" max="100" step="0.5" data-testid="manual-score-input" />
             </label>
             <label>评分理由（必填）
               <textarea v-model="manualReason" rows="3" data-testid="manual-score-reason"></textarea>
@@ -165,7 +171,7 @@ onMounted(load)
               </div>
               <div class="detail-row"><span>课程</span><span>{{ detail.course_title || '—' }}</span></div>
               <div v-if="detail.ai_grade_id" class="detail-row">
-                <span>AI 评分</span>
+                <span>AI 评分<span v-if="detail.ai_score != null"> {{ detail.ai_score.toFixed(1) }}</span></span>
                 <span>
                   <span class="badge" :class="detail.ai_needs_review ? 'badge-warning' : 'badge-success'"><span class="dot"></span>{{ detail.ai_needs_review ? '需复核' : '已评分' }}</span>
                   <button type="button" class="btn btn-ghost btn-sm" @click="router.push(area(`/ai-grading/${detail.ai_grade_id}`))">查看 AI 评分详情</button>

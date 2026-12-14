@@ -110,3 +110,42 @@ describe('JudgeSubmissionDetailView 人工评分', () => {
     expect(wrapper2.get('[data-testid="manual-score-open"]').text()).toContain('人工给分')
   })
 })
+
+describe('人工分与 AI 分的区分', () => {
+  it.each([null, 60])('未填写或清空分数时不提交 0（原分 %s）', async (score) => {
+    const wrapper = await mountDetail({ ...DETAIL, score })
+    await wrapper.get('[data-testid="manual-score-open"]').trigger('click')
+    if (score != null) await wrapper.get('[data-testid="manual-score-input"]').setValue('')
+    await wrapper.get('[data-testid="manual-score-reason"]').setValue('尚未打分')
+    await wrapper.get('[data-testid="manual-score-submit"]').trigger('click')
+    expect(judgeAPI.manualScore).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="manual-score-error"]').text()).toContain('分数')
+  })
+
+  it('误填超过满分的分数时不提交', async () => {
+    const wrapper = await mountDetail()
+    await wrapper.get('[data-testid="manual-score-open"]').trigger('click')
+    await wrapper.get('[data-testid="manual-score-input"]').setValue('100.5')
+    await wrapper.get('[data-testid="manual-score-reason"]').setValue('复核')
+    await wrapper.get('[data-testid="manual-score-submit"]').trigger('click')
+    expect(judgeAPI.manualScore).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="manual-score-error"]').text()).toContain('100')
+  })
+
+  it('明确输入的 0 分可提交且展示为最终分，AI 证据保留', async () => {
+    const detail = { ...DETAIL, ai_grade_id: 8, ai_score: 72 }
+    judgeAPI.manualScore.mockResolvedValue({ data: { ...detail, score: 0, result_revision: 4 } })
+    const wrapper = await mountDetail(detail)
+    await wrapper.get('[data-testid="manual-score-open"]').trigger('click')
+    await wrapper.get('[data-testid="manual-score-input"]').setValue('0')
+    await wrapper.get('[data-testid="manual-score-reason"]').setValue('未按题意作答')
+    await wrapper.get('[data-testid="manual-score-submit"]').trigger('click')
+    await flushPromises()
+    expect(judgeAPI.manualScore).toHaveBeenCalledWith('11', {
+      score: 0, reason: '未按题意作答', expectedResultRevision: 3,
+    })
+    expect(wrapper.get('.metric.em .m-value').text()).toBe('0.0')
+    expect(wrapper.get('.metric.em .m-label').text()).toBe('最终分')
+    expect(wrapper.text()).toContain('72.0')
+  })
+})
