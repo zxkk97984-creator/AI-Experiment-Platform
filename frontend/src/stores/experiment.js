@@ -76,9 +76,11 @@ export const useExperimentStore = defineStore('experiment', () => {
   const submitting = ref(false)
   const lastSubmitTime = ref(null)
   const submitAttemptCount = ref(0)
+  const submissionTotal = ref(0)
   const submissions = ref([])
   const currentClientRequestId = ref(null)
   let currentSubmissionKey = null
+  let historyRequest = 0
 
   const dirtySources = ref({})
 
@@ -136,6 +138,7 @@ export const useExperimentStore = defineStore('experiment', () => {
     // 重置提交相关状态，避免串页
     submissions.value = []
     submitAttemptCount.value = 0
+    submissionTotal.value = 0
     lastSubmitTime.value = null
     currentClientRequestId.value = null
     submitting.value = false
@@ -628,6 +631,14 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   // ── 提交 ──
+  function showSubmissions(rows, total) {
+    const ordered = [...rows].sort((a, b) => b.attempt_number - a.attempt_number)
+    submissions.value = ordered
+    submissionTotal.value = total ?? ordered.length
+    submitAttemptCount.value = ordered[0]?.attempt_number ?? 0
+    lastSubmitTime.value = ordered[0]?.submitted_at ?? null
+  }
+
   async function submitExperiment(options) {
     if (!recordId.value || submitting.value || conflict.value) return false
     const generation = recordGeneration
@@ -648,7 +659,8 @@ export const useExperimentStore = defineStore('experiment', () => {
     const submissionKey = JSON.stringify([recordId.value, recordRevision.value, payload])
     if (currentSubmissionKey !== submissionKey) { currentClientRequestId.value = null; currentSubmissionKey = submissionKey }
     // 生成/复用 client_request_id
-    if (!currentClientRequestId.value) {
+    const recovering = Boolean(currentClientRequestId.value)
+    if (!recovering) {
       currentClientRequestId.value = randomUuid()
     }
 
@@ -662,20 +674,25 @@ export const useExperimentStore = defineStore('experiment', () => {
       if (generation !== recordGeneration) return false
       const sub = res.data
       recordRevision.value = Math.max(recordRevision.value, payload.expected_record_revision + 1)
-      lastSubmitTime.value = new Date().toISOString()
-      submitAttemptCount.value = sub.attempt_number
-
-      // 添加/更新提交列表
-      const existing = submissions.value.findIndex(s => s.id === sub.id)
-      if (existing >= 0) {
-        submissions.value[existing] = sub
-      } else {
-        submissions.value.unshift(sub)
-      }
-
-      // 提交成功后清除 request_id，下次提交生成新的
+      // 旧的历史查询不能覆盖刚受理的结果。回执时间以服务器为准，而非重试时的本地时间。
+      historyRequest++
+      const total = submitAttemptCount.value
+        ? submissionTotal.value + Number(sub.attempt_number > submitAttemptCount.value)
+        : sub.attempt_number
+      showSubmissions([sub, ...submissions.value.filter(row => row.id !== sub.id)], total)
       currentClientRequestId.value = null
-      app.showToast(`提交成功（第 ${sub.attempt_number} 次提交）`, 'success')
+
+      // 补领同一回执时，另一个窗口可能已经提交了更新的版本。只刷新历史，
+      // 不覆盖当前窗口的编辑内容或乐观锁版本；刷新失败也不再重复提交。
+      if (recovering) {
+        await loadSubmissions()
+        if (generation !== recordGeneration) return false
+      }
+      if (submitAttemptCount.value > sub.attempt_number) {
+        app.showToast(`已确认第 ${sub.attempt_number} 次提交，最新为第 ${submitAttemptCount.value} 次`, 'info')
+      } else {
+        app.showToast(`提交成功（第 ${sub.attempt_number} 次提交）`, 'success')
+      }
       return true
     } catch (e) {
       if (generation !== recordGeneration) return false
@@ -700,16 +717,13 @@ export const useExperimentStore = defineStore('experiment', () => {
   async function loadSubmissions() {
     if (!recordId.value) return
     const generation = recordGeneration
+    const request = ++historyRequest
     try {
       const res = await experimentsAPI.listSubmissions({ record_id: recordId.value })
-      if (generation !== recordGeneration) return
-      submissions.value = res.data?.items || []
-      submitAttemptCount.value = 0
-      lastSubmitTime.value = null
-      if (submissions.value.length > 0) {
-        submitAttemptCount.value = submissions.value[0].attempt_number
-        lastSubmitTime.value = submissions.value[0].submitted_at
-      }
+      if (generation !== recordGeneration || request !== historyRequest) return
+      const rows = res.data?.items || []
+      if (submitAttemptCount.value && !rows.some(row => row.attempt_number >= submitAttemptCount.value)) return
+      showSubmissions(rows, res.data?.total)
     } catch {
       // 静默失败
     }
@@ -733,7 +747,7 @@ export const useExperimentStore = defineStore('experiment', () => {
     environmentSummary, labEnabled, progressionEnabled, cellCheckTargets, cellCheckResults,
     dirty, saving, saved, error, conflict, executingCellId,
     executionNotices, activeExecutionId, kernelStateLost, executionPollingPaused,
-    submitting, lastSubmitTime, submitAttemptCount, submissions, currentClientRequestId,
+    submitting, lastSubmitTime, submitAttemptCount, submissionTotal, submissions, currentClientRequestId,
     openLesson, openModule,
     syncServerRevisions,
     updateCellSource, flushSave, canNavigate,
