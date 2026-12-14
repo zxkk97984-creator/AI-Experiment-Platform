@@ -24,8 +24,12 @@ def _post_while_paused(app, factory, headers, path, other_action, *, payload=Non
     def pause(conn, cursor, statement, params, context, many):
         if get_ident() == caller or entered.is_set():
             return
-        if (statement.startswith(("UPDATE judge_questions", "UPDATE judge_grading_versions"))
-                or ("FOR UPDATE" in statement and "FROM judge_questions" in statement)):
+        write = statement.startswith(("UPDATE judge_questions", "UPDATE exam_questions",
+                                      "UPDATE judge_grading_versions"))
+        lock = "FOR UPDATE" in statement and (
+            "FROM judge_questions" in statement or "FROM exam_questions" in statement
+        )
+        if write or lock:
             entered.set()
             assert resume.wait(15)
 
