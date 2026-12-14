@@ -78,10 +78,20 @@ export function queuePositionText(submission) {
   return `排队中（第 ${position} 位）`
 }
 
+// 服务端按 UTC 日期结算；本地时钟只用于显示和恢复手动重试，额度仍由服务端判定。
+export function nextPracticeReset(now = Date.now()) {
+  const next = new Date(now)
+  return next.setUTCHours(24, 0, 0, 0)
+}
+
+export function practiceResetTime(at) {
+  return new Date(at ?? nextPracticeReset()).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+}
+
 export function isQuotaError(error) {
   const detail = error?.response?.data?.detail
   const code = typeof detail === 'string' ? detail : detail?.code
-  return error?.response?.status === 429 || code === 'QUOTA_EXHAUSTED'
+  return code === 'QUOTA_EXHAUSTED'
 }
 
 export function isPermissionError(error) {

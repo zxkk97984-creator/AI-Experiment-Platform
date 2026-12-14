@@ -14,7 +14,7 @@ import PracticeSubmissionFeedback from '../../components/practice/PracticeSubmis
 import { usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
 import {
   difficultyMeta, gradingModeMeta, isActiveStatus, newClientRequestId,
-  practiceErrorMessage,
+  isQuotaError, nextPracticeReset, practiceErrorMessage, practiceResetTime,
 } from '../../components/practice/practiceHelpers.js'
 import { practiceAPI } from '../../api/practice.js'
 import { useAppStore } from '../../stores/app.js'
@@ -47,7 +47,19 @@ const feedbackId = ref(null)
 const code = ref('')
 const submitting = ref(false)
 const submitError = ref('')
-const quotaBlocked = ref(false)
+const quotaUntil = ref(null)
+let quotaTimer
+function clearQuotaBlock() {
+  window.clearTimeout(quotaTimer)
+  quotaUntil.value = null
+}
+function blockUntilReset(response) {
+  clearQuotaBlock()
+  const serverTime = Date.parse(response.headers?.date)
+  const now = Number.isFinite(serverTime) ? serverTime : Date.now()
+  quotaUntil.value = nextPracticeReset(now)
+  quotaTimer = window.setTimeout(clearQuotaBlock, quotaUntil.value - now)
+}
 const lastPayload = ref(null)
 let pollTimer = null
 let pollCount = 0
@@ -69,7 +81,7 @@ const difficulty = computed(() => difficultyMeta(problem.value?.difficulty))
 const mode = computed(() => gradingModeMeta(problem.value?.grading_mode))
 const archived = computed(() => problem.value?.status === 'archived')
 const canSubmit = computed(() =>
-  Boolean(problem.value) && !archived.value && !submitting.value && !forbidden.value && !quotaBlocked.value && code.value.trim().length > 0)
+  Boolean(problem.value) && !archived.value && !submitting.value && !forbidden.value && !quotaUntil.value && code.value.trim().length > 0)
 
 function stopPolling() {
   if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null }
@@ -130,8 +142,8 @@ async function submit() {
     await loadSubmission(res.data.id)
   } catch (e) {
     if (expected !== generation) return
-    if (e.response?.status === 429 || e.response?.data?.detail?.code === 'QUOTA_EXHAUSTED') {
-      quotaBlocked.value = true
+    if (isQuotaError(e)) {
+      blockUntilReset(e.response)
       app.showToast('今日额度已用完', 'error')
     } else {
       submitError.value = practiceErrorMessage(e, '提交失败，请稍后重试')
@@ -158,10 +170,10 @@ watch(problemId, async () => {
   generation++; stopPolling(); pollCount = 0
   feedbackId.value = null; feedbackError.value = ''; mobilePane.value = 'code'
   problem.value = null; submission.value = null; code.value = ''; baseline.value = ''
-  submitError.value = ''; quotaBlocked.value = false; submitting.value = false; lastPayload.value = null
+  submitError.value = ''; clearQuotaBlock(); submitting.value = false; lastPayload.value = null
   await loadProblem()
 }, { immediate: true })
-onBeforeUnmount(() => { finishConfirmation(false); generation++; stopPolling(); window.removeEventListener('beforeunload', beforeUnload) })
+onBeforeUnmount(() => { finishConfirmation(false); generation++; stopPolling(); clearQuotaBlock(); window.removeEventListener('beforeunload', beforeUnload) })
 </script>
 
 <template>
@@ -177,8 +189,8 @@ onBeforeUnmount(() => { finishConfirmation(false); generation++; stopPolling(); 
         仅学生账号可以作答自主练习题目。
       </PracticeNotice>
 
-      <PracticeNotice v-else-if="quotaExhausted || quotaBlocked" tone="danger" title="今日额度已用完" assertive>
-        今日提交额度或 AI 预算已用尽，明天 0 点后恢复；已完成的成绩与排名不受影响。
+      <PracticeNotice v-else-if="quotaExhausted || quotaUntil" tone="danger" title="今日额度已用完" assertive>
+        今日提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime(quotaUntil) }} 重置后可重试；已完成的成绩与排名不受影响。
       </PracticeNotice>
 
       <DashboardAsyncState

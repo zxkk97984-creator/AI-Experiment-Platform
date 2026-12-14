@@ -12,7 +12,7 @@ import PracticeAppealPanel from './PracticeAppealPanel.vue'
 import PracticeCodeEditor from './PracticeCodeEditor.vue'
 import {
   aiIncomplete, aiStatusText, gradingModeMeta, gradingStatusMeta,
-  isActiveStatus, queuePositionText, scoreText, testSummary,
+  isActiveStatus, queuePositionText, scoreText, testSummary, practiceResetTime,
 } from './practiceHelpers.js'
 import { formatDateTime } from '../../utils/format.js'
 
@@ -85,7 +85,7 @@ function onAppealChanged() {
       title="今日额度已用完"
       assertive
     >
-      今日练习提交额度或 AI 预算已用尽，明天 0 点后恢复；已完成的成绩不受影响。
+      今日练习提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime() }} 重置后可重试；已完成的成绩不受影响。
     </PracticeNotice>
 
     <PracticeNotice
