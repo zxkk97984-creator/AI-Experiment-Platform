@@ -1,3 +1,4 @@
+import { createLatestRequestGuard } from '../utils/latestRequest.js'
 import { randomUuid } from '../utils/randomUuid.js'
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
@@ -38,6 +39,7 @@ export const useProgressionStore = defineStore('progression', () => {
   const runningStageId = ref(null)
   const runningAll = ref(false)
   const checkingStageId = ref(null)
+  const recovering = ref(false)
   const cancelRequested = ref(false)
   const waitToken = ref(0)
   const pendingRequests = new Map()
@@ -45,6 +47,9 @@ export const useProgressionStore = defineStore('progression', () => {
   let waitTimer = null
   let waitResolver = null
   let disposed = false
+  // 同一个 recordId 退出再打开也是新会话。旧操作的 finally 不能解开新会话的运行锁。
+  let session = 0
+  const reads = createLatestRequestGuard()
 
   // ── 派生状态 ────────────────────────────────────────────
   const stages = computed(() => data.value?.stages || [])
@@ -61,7 +66,7 @@ export const useProgressionStore = defineStore('progression', () => {
   const canSubmit = computed(() => Boolean(data.value?.can_submit))
   // D15/§5.6：执行、排队、恢复、检查期间整份作答只读；AI 反馈生成中允许编辑。
   const notebookReadonly = computed(() => Boolean(enabled.value && (!canEdit.value || hasActiveTask.value)))
-  const busy = computed(() => Boolean(runningStageId.value || runningAll.value || checkingStageId.value || hasActiveTask.value))
+  const busy = computed(() => Boolean(runningStageId.value || runningAll.value || checkingStageId.value || recovering.value || hasActiveTask.value))
   const requiredStages = computed(() => stages.value.filter((stage) => stage.required !== false))
   const passedRequiredCount = computed(() => requiredStages.value.filter((stage) => PASSED_STAGE_STATES.includes(stage.state)).length)
   const allRequiredPassed = computed(() => requiredStages.value.every((stage) => PASSED_STAGE_STATES.includes(stage.state)))
@@ -165,15 +170,16 @@ export const useProgressionStore = defineStore('progression', () => {
   async function load({ silent = false } = {}) {
     const requestRecordId = recordId.value
     if (!requestRecordId) return null
+    const read = reads.begin()
     if (!silent && !data.value) loading.value = true
     if (silent) refreshing.value = true
     try {
       const response = await labProgressionAPI.getProgression(requestRecordId)
-      if (disposed || recordId.value !== requestRecordId) return null
+      if (!reads.isLatest(read)) return null
       apply(response.data)
       return data.value
     } catch (cause) {
-      if (disposed || recordId.value !== requestRecordId) return null
+      if (!reads.isLatest(read)) return null
       const status = cause?.response?.status
       const code = cause?.response?.data?.detail?.code
       if (status === 404 || code === 'NOT_FOUND') {
@@ -186,8 +192,8 @@ export const useProgressionStore = defineStore('progression', () => {
       if (!silent) error.value = progressionErrorMessage(cause, '分关学习状态加载失败，请刷新重试')
       return null
     } finally {
-      if (!disposed && recordId.value === requestRecordId) {
-        if (!silent) loading.value = false
+      if (reads.isLatest(read)) {
+        loading.value = false
         refreshing.value = false
       }
     }
@@ -210,16 +216,9 @@ export const useProgressionStore = defineStore('progression', () => {
     pollTimer = null
   }
   async function open(id) {
+    destroy()
     disposed = false
     recordId.value = id
-    enabled.value = false
-    data.value = null
-    error.value = ''
-    note.value = ''
-    attemptsByStage.value = {}
-    runningStageId.value = null
-    runningAll.value = false
-    checkingStageId.value = null
     cancelRequested.value = false
     await load()
   }
@@ -302,6 +301,7 @@ export const useProgressionStore = defineStore('progression', () => {
       await sleep(POLL_INTERVAL_MS)
       if (isCancelRequested(token)) break
       const loaded = await load({ silent: true })
+      if (isCancelRequested(token)) return null
       if (loaded == null) {
         failures += 1
         if (failures >= POLL_FAILURE_LIMIT) {
@@ -326,13 +326,16 @@ export const useProgressionStore = defineStore('progression', () => {
     return stageById(stageId)
   }
   async function runStageInternal(stage, token) {
-    await ensureSaved()
-    const previous = snapshotStage(stage)
+    const owner = session
     runningStageId.value = stage.id
     error.value = ''
     note.value = ''
     try {
+      await ensureSaved()
+      if (isCancelRequested(token)) return false
+      const previous = snapshotStage(stage)
       const execution = await executeStageCells(stage, token)
+      if (owner !== session) return false
       if (execution.cancelled) {
         note.value = '已取消本次运行'
         await refreshQuiet()
@@ -353,6 +356,7 @@ export const useProgressionStore = defineStore('progression', () => {
       checkingStageId.value = stage.id
       app.showToast('本关代码已运行成功，正在等待程序检查…', 'info')
       const settled = await waitForStageSettled(stage.id, previous, { token })
+      if (isCancelRequested(token)) return false
       if (settled && isStagePassed(settled)) {
         app.showToast(settled.state === 'teacher_confirmed' ? '本关已由教师确认通过' : '本关检查通过，已解锁后续内容', 'success')
         return true
@@ -362,8 +366,10 @@ export const useProgressionStore = defineStore('progression', () => {
       app.showToast(error.value, 'error')
       return false
     } finally {
-      runningStageId.value = null
-      checkingStageId.value = null
+      if (owner === session) {
+        runningStageId.value = null
+        checkingStageId.value = null
+      }
     }
   }
   async function refreshQuiet() {
@@ -386,18 +392,19 @@ export const useProgressionStore = defineStore('progression', () => {
       else if (hasActiveTask.value) app.showToast('有执行、检查或恢复任务正在进行，请稍候', 'warning')
       return false
     }
+    const owner = session
     cancelRequested.value = false
-    const token = waitToken.value + 1
-    waitToken.value = token
+    const token = ++waitToken.value
     try {
       return await runStageInternal(stage, token)
     } catch (cause) {
+      if (owner !== session) return false
       error.value = progressionErrorMessage(cause, '运行关卡失败，请稍后重试')
       app.showToast(error.value, 'error')
       await refreshAfterActionableError(cause)
       return false
     } finally {
-      if (recordId.value) await refreshQuiet()
+      if (owner === session) await refreshQuiet()
     }
   }
   async function runAll() {
@@ -409,9 +416,9 @@ export const useProgressionStore = defineStore('progression', () => {
     if (!canExecute.value) { app.showToast('当前不允许执行，请检查关卡状态', 'warning'); return false }
     if (!runnableStages.value.length) { app.showToast('没有可运行的关卡，请先完成前面必做关或查看检查结果', 'warning'); return false }
     runningAll.value = true
+    const owner = session
     cancelRequested.value = false
-    const token = waitToken.value + 1
-    waitToken.value = token
+    const token = ++waitToken.value
     let completed = 0
     const attempted = new Set()
     try {
@@ -427,16 +434,20 @@ export const useProgressionStore = defineStore('progression', () => {
         if (!isStagePassed(settled)) break
         completed += 1
       }
+      if (owner !== session) return false
       if (completed) app.showToast(`已按关卡顺序完成 ${completed} 个关卡`, 'success')
       return completed > 0
     } catch (cause) {
+      if (owner !== session) return false
       error.value = progressionErrorMessage(cause, '批量运行失败，请稍后重试')
       app.showToast(error.value, 'error')
       await refreshAfterActionableError(cause)
       return false
     } finally {
-      runningAll.value = false
-      if (recordId.value) await refreshQuiet()
+      if (owner === session) {
+        runningAll.value = false
+        await refreshQuiet()
+      }
     }
   }
 
@@ -444,25 +455,30 @@ export const useProgressionStore = defineStore('progression', () => {
   async function retryCheck(stageId) {
     const stage = stageById(stageId)
     if (!stage || !canRetryCheck(stage)) return false
-    const key = `check-${recordId.value}-${stageId}-${recordRevision.value}`
+    const owner = session
+    cancelRequested.value = false
+    const token = ++waitToken.value
+    checkingStageId.value = stageId
+    let key
     error.value = ''
     note.value = ''
     try {
       await ensureSaved()
+      if (isCancelRequested(token)) return false
+      // flushSave 可能推进版本；按真正发送的版本保留断线重试请求号。
+      key = `check-${recordId.value}-${stageId}-${recordRevision.value}`
       const payload = {
         expected_record_revision: experiment.recordRevision,
         expected_progression_revision: progressionRevision.value ?? 0,
         client_request_id: requestIdFor(key),
       }
       await labProgressionAPI.retryStageCheck(recordId.value, stageId, payload)
+      if (isCancelRequested(token)) return false
       releaseRequest(key)
-      checkingStageId.value = stageId
-      cancelRequested.value = false
-      waitToken.value += 1
-      const token = waitToken.value
       app.showToast('已使用当前有效证据重试检查', 'success')
       const previous = snapshotStage(stage)
       const settled = await waitForStageSettled(stageId, previous, { token })
+      if (isCancelRequested(token)) return false
       if (settled && isStagePassed(settled)) app.showToast('检查通过，已更新关卡进度', 'success')
       else if (settled) {
         const failed = (settled.checks || []).find((check) => check.status === 'failed')
@@ -472,13 +488,14 @@ export const useProgressionStore = defineStore('progression', () => {
       return Boolean(settled && isStagePassed(settled))
     } catch (cause) {
       // 网络失败保留 client_request_id，重试不会创建重复检查。
-      if (cause?.response) releaseRequest(key)
+      if (isCancelRequested(token)) return false
+      if (key && cause?.response) releaseRequest(key)
       error.value = progressionErrorMessage(cause, '重试检查失败，请稍后重试')
       app.showToast(error.value, 'error')
       await refreshAfterActionableError(cause)
       return false
     } finally {
-      checkingStageId.value = null
+      if (owner === session) checkingStageId.value = null
     }
   }
 
@@ -494,6 +511,7 @@ export const useProgressionStore = defineStore('progression', () => {
       await sleep(POLL_INTERVAL_MS)
       if (isCancelRequested(token)) return false
       const loaded = await load({ silent: true })
+      if (isCancelRequested(token)) return false
       if (loaded == null) {
         failures += 1
         if (failures >= POLL_FAILURE_LIMIT) {
@@ -528,11 +546,18 @@ export const useProgressionStore = defineStore('progression', () => {
   async function recover() {
     if (!enabled.value || !recordId.value) return false
     if (busy.value) { app.showToast('有任务正在进行，请稍候', 'warning'); return false }
-    const key = `recovery-${recordId.value}-${recordRevision.value}`
+    const owner = session
+    cancelRequested.value = false
+    const token = ++waitToken.value
+    recovering.value = true
+    let key
     error.value = ''
     note.value = ''
     try {
       await ensureSaved()
+      if (isCancelRequested(token)) return false
+      // flushSave 可能推进版本；按真正发送的版本保留断线重试请求号。
+      key = `recovery-${recordId.value}-${recordRevision.value}`
       const payload = {
         expected_record_revision: experiment.recordRevision,
         expected_progression_revision: progressionRevision.value ?? 0,
@@ -541,32 +566,36 @@ export const useProgressionStore = defineStore('progression', () => {
       // 后端 RecoveryCreateRequest：恢复目标字段为 target_stage_id。
       if (currentStage.value?.id) payload.target_stage_id = currentStage.value.id
       await labProgressionAPI.createRecovery(recordId.value, payload)
+      if (isCancelRequested(token)) return false
       releaseRequest(key)
       app.showToast('已创建前置状态恢复任务，将按顺序逐格重跑并在错误处停止', 'success')
-      cancelRequested.value = false
-      waitToken.value += 1
-      const token = waitToken.value
       const result = await waitForRecovery(token)
+      if (isCancelRequested(token)) return false
       if (!result) {
         error.value = '恢复未完成或运行环境不可用，请查看状态后重试'
         app.showToast(error.value, 'error')
         return false
       }
       await refreshQuiet()
+      if (isCancelRequested(token)) return false
       note.value = '前置运行状态已恢复，可以继续完成本关。'
       return true
     } catch (cause) {
-      if (cause?.response) releaseRequest(key)
+      if (isCancelRequested(token)) return false
+      if (key && cause?.response) releaseRequest(key)
       error.value = progressionErrorMessage(cause, '创建恢复任务失败')
       app.showToast(error.value, 'error')
       await refreshAfterActionableError(cause)
       return false
+    } finally {
+      if (owner === session) recovering.value = false
     }
   }
 
   // ── 取消 ────────────────────────────────────────────────
   async function cancelActive() {
     if (!enabled.value || !recordId.value) return false
+    const owner = session
     cancelRequested.value = true
     wakeWait()
     stopPoll()
@@ -574,12 +603,14 @@ export const useProgressionStore = defineStore('progression', () => {
     try {
       if (task?.kind === 'recovery' && task.id != null) {
         await labProgressionAPI.cancelRecovery(recordId.value, task.id)
+        if (owner !== session) return false
         note.value = '已请求取消恢复任务；确认停止后即可继续编辑。'
         app.showToast(note.value, 'success')
       } else if (task?.kind === 'execution') {
         if (experiment.activeExecutionId != null) await experiment.cancelExecution()
         else if (task.id != null) {
           await experimentsAPI.cancelExecution(recordId.value, task.id)
+          if (owner !== session) return false
           note.value = '已请求取消执行；确认停止后即可继续编辑，取消不撤销代码已经产生的修改。'
           app.showToast(note.value, 'success')
         }
@@ -589,9 +620,11 @@ export const useProgressionStore = defineStore('progression', () => {
         app.showToast(note.value, 'info')
         return true
       }
+      if (owner !== session) return false
       await refreshQuiet()
       return true
     } catch (cause) {
+      if (owner !== session) return false
       error.value = progressionErrorMessage(cause, '取消失败，请稍后重试')
       app.showToast(error.value, 'error')
       return false
@@ -604,20 +637,30 @@ export const useProgressionStore = defineStore('progression', () => {
   }
 
   // ── 尝试历史 ────────────────────────────────────────────
-  async function loadAttempts(stageId) {
-    if (!enabled.value || !recordId.value) return []
+  async function loadAttempts(stageId, page = 1) {
+    const record = recordId.value
+    if (!enabled.value || !record) return []
     const current = attemptsByStage.value[stageId]
-    if (current?.loading) return current.items || []
-    attemptsByStage.value = { ...attemptsByStage.value, [stageId]: { loading: true, items: current?.items || [], total: current?.total || 0 } }
+    if (current?.loading) return current.items
+    const pageSize = 20
+    attemptsByStage.value[stageId] = { loading: true, items: [], total: 0, page, pageCount: 1, error: '' }
+    // 同一关卡编号可跨实验复用，清除、重新打开或换记录后，原请求对象不再有效。
+    const pending = attemptsByStage.value[stageId]
+    const isCurrent = () => recordId.value === record && attemptsByStage.value[stageId] === pending
     try {
-      const response = await labProgressionAPI.listAttempts(recordId.value, stageId, { page: 1, page_size: 20 })
-      const items = response.data?.items || []
-      attemptsByStage.value = { ...attemptsByStage.value, [stageId]: { loading: false, items, total: response.data?.total ?? items.length } }
+      const { data } = await labProgressionAPI.listAttempts(record, stageId, { page, page_size: pageSize })
+      if (!isCurrent()) return []
+      const items = data?.items || []
+      const total = data?.total ?? items.length
+      pending.items = items
+      pending.total = total
+      pending.pageCount = Math.max(1, Math.ceil(total / (data?.page_size || pageSize)))
       return items
     } catch (cause) {
-      attemptsByStage.value = { ...attemptsByStage.value, [stageId]: { loading: false, items: current?.items || [], total: current?.total || 0 } }
-      app.showToast(progressionErrorMessage(cause, '尝试历史加载失败'), 'error')
+      if (isCurrent()) pending.error = progressionErrorMessage(cause, '尝试历史加载失败')
       return []
+    } finally {
+      if (isCurrent()) pending.loading = false
     }
   }
   function clearAttempts(stageId) {
@@ -629,10 +672,13 @@ export const useProgressionStore = defineStore('progression', () => {
 
   function destroy() {
     disposed = true
+    session += 1
+    reads.invalidate()
     stopPoll()
     wakeWait()
-    clearTimeout(pollTimer)
-    pollTimer = null
+    loading.value = false
+    refreshing.value = false
+    recovering.value = false
     recordId.value = null
     enabled.value = false
     data.value = null
