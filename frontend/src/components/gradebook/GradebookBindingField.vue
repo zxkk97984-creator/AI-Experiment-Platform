@@ -83,6 +83,13 @@ async function load() {
   selectPreferred(props.modelValue?.category_key || props.defaultKey)
 }
 
+function enableBinding() {
+  // 重新计入时沿用预选规则；默认分类可能已被教师删除。
+  const preferred = selected.value || (mustChoose.value ? null : props.defaultKey)
+  const fallback = mustChoose.value ? null : categories.value[0]?.key || null
+  publishValue(categories.value.some(item => item.key === preferred) ? preferred : fallback)
+}
+
 function selectPreferred(preferred) {
   if (props.requireChoice && !categories.value.some(item => item.key === preferred)) return
   const key = categories.value.some(item => item.key === preferred) ? preferred : categories.value[0]?.key || null
@@ -113,7 +120,7 @@ onBeforeUnmount(() => { ++ticket })
     <legend>课程总评</legend>
     <label class="binding-toggle">
       <input type="checkbox" :checked="enabled" :disabled="disabled"
-             @change="enabled ? emit('update:modelValue', { enabled: false, category_key: null }) : publishValue(selected || (mustChoose ? null : defaultKey) || null)" />
+             @change="enabled ? emit('update:modelValue', { enabled: false, category_key: null }) : enableBinding()" />
       计入课程总评
     </label>
     <label v-if="enabled" class="binding-category">计入分类
