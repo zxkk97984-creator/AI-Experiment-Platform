@@ -1,23 +1,18 @@
 <script setup>
 // 学生通知中心（批次 2 / G-14）：AI 评分完成、教师改分、成绩异议进度与结果。
-import { computed, onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
-import { notificationsAPI } from '../../api/notifications.js'
+import { useNotificationCenter } from '../../composables/useNotificationCenter.js'
 import { appealsAPI } from '../../api/appeals.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
 
 const router = useRouter()
 const app = useAppStore()
-const items = ref([])
-const unreadCount = ref(0)
-const loading = ref(true)
-const failed = ref(false)
-const unreadOnly = ref(false)
-const marking = ref(false)
+const { items, unreadCount, unreadOnly, loading, failed, marking, load, markRead, markAllRead } = useNotificationCenter()
 
 // 「我的成绩异议」：查看进度、补充说明、撤回，以及发起新申请
 const tab = ref('notifications')
@@ -44,51 +39,14 @@ const typeMeta = {
   announcement: { label: '公告', icon: 'notification' },
 }
 
-const visibleItems = computed(() => items.value)
-const hasItems = computed(() => visibleItems.value.length > 0)
-
-async function load() {
-  loading.value = true
-  failed.value = false
-  try {
-    const res = await notificationsAPI.list(unreadOnly.value ? { unread_only: true } : {})
-    items.value = res.data.items || []
-    unreadCount.value = res.data.unread_count || 0
-  } catch {
-    failed.value = true
-  } finally {
-    loading.value = false
-  }
-}
-
 async function openItem(item) {
-  if (!item.is_read) {
-    try {
-      await notificationsAPI.markRead(item.id)
-      item.is_read = true
-      unreadCount.value = Math.max(0, unreadCount.value - 1)
-    } catch {
-      app.showToast('标记已读失败，请稍后重试', 'error')
-    }
-  }
+  if (marking.value) return
+  if (!item.is_read) await markRead(item)
   if (item.route) router.push(item.route)
 }
 
-async function markAllRead() {
-  if (marking.value || unreadCount.value === 0) return
-  marking.value = true
-  try {
-    await notificationsAPI.markAllRead()
-    app.showToast('已全部标记为已读', 'success')
-    await load()
-  } catch {
-    app.showToast('操作失败，请稍后重试', 'error')
-  } finally {
-    marking.value = false
-  }
-}
-
 function toggleUnreadOnly() {
+  if (marking.value) return
   unreadOnly.value = !unreadOnly.value
   load()
 }
@@ -159,7 +117,7 @@ async function submitApply() {
   }
 }
 
-onMounted(() => { load(); loadAppeals() })
+onMounted(loadAppeals)
 </script>
 
 <template>
@@ -176,7 +134,7 @@ onMounted(() => { load(); loadAppeals() })
             <span class="hero-dot" aria-hidden="true"></span>
             <span><strong>{{ unreadCount }}</strong> 条未读</span>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="marking || unreadCount === 0" @click="markAllRead">
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="marking || loading || failed || unreadCount === 0" @click="markAllRead">
             <AppIcon name="check" :size="14" />全部已读
           </button>
         </div>
@@ -194,8 +152,8 @@ onMounted(() => { load(); loadAppeals() })
           </button>
         </nav>
         <div v-if="tab === 'notifications'" class="filter-segment" role="group" aria-label="通知筛选">
-          <button type="button" class="seg-btn" :class="{ active: !unreadOnly }" :aria-pressed="!unreadOnly" @click="unreadOnly && toggleUnreadOnly()">全部通知</button>
-          <button type="button" class="seg-btn" :class="{ active: unreadOnly }" :aria-pressed="unreadOnly" @click="!unreadOnly && toggleUnreadOnly()">
+          <button type="button" class="seg-btn" :disabled="marking" :class="{ active: !unreadOnly }" :aria-pressed="!unreadOnly" @click="unreadOnly && toggleUnreadOnly()">全部通知</button>
+          <button type="button" class="seg-btn" :disabled="marking" :class="{ active: unreadOnly }" :aria-pressed="unreadOnly" @click="!unreadOnly && toggleUnreadOnly()">
             仅未读
             <span v-if="unreadCount" class="seg-count">{{ unreadCount }}</span>
           </button>
@@ -209,19 +167,19 @@ onMounted(() => { load(); loadAppeals() })
               <h2>最新通知</h2>
               <p>{{ unreadOnly ? '只显示尚未读取的通知' : '评分、异议与教师处理结果会实时汇总到这里' }}</p>
             </div>
-            <span class="list-count">{{ visibleItems.length }} 条</span>
+            <span class="list-count">{{ items.length }} 条</span>
           </header>
           <DashboardAsyncState
             :loading="loading"
             :error="failed"
-            :empty="!hasItems"
+            :empty="!items.length"
             :empty-title="unreadOnly ? '没有未读通知' : '暂无通知'"
             :empty-body="unreadOnly ? '切换「全部通知」可以查看历史消息' : '评分或异议处理产生结果后会显示在这里'"
             @retry="load"
           >
             <div class="notice-list">
               <article
-                v-for="item in visibleItems"
+                v-for="item in items"
                 :key="item.id"
                 class="notice-card"
                 :class="{ unread: !item.is_read }"
@@ -240,10 +198,10 @@ onMounted(() => { load(); loadAppeals() })
                   <p v-if="item.content" class="notice-content">{{ item.content }}</p>
                   <footer class="notice-foot">
                     <span class="notice-time"><AppIcon name="clock" :size="13" />{{ formatDateTime(item.created_at) }}</span>
-                    <button v-if="item.route" type="button" class="text-btn notice-link" @click="openItem(item)">
+                    <button v-if="item.route" type="button" class="text-btn notice-link" :disabled="marking" @click="openItem(item)">
                       查看详情<AppIcon name="arrow-right" :size="13" />
                     </button>
-                    <button v-else-if="!item.is_read" type="button" class="text-btn notice-link" @click="openItem(item)">标记已读</button>
+                    <button v-else-if="!item.is_read" type="button" class="text-btn notice-link" :disabled="marking" @click="openItem(item)">标记已读</button>
                   </footer>
                 </div>
               </article>
