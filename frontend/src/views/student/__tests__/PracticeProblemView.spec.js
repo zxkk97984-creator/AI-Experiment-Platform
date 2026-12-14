@@ -103,6 +103,86 @@ describe('PracticeProblemView', () => {
     expect(wrapper.text()).toContain('排队中（第 2 位）')
   })
 
+  it('新作答已受理时立即替换旧分数和异议入口，刷新失败只重读新作答', async () => {
+    const previous = { id: 20, grading_mode: 'ai', grading_status: 'completed', ai_status: 'completed', can_appeal: true, score: 80, max_score: 100 }
+    const accepted = { id: 21, grading_mode: 'ai', grading_status: 'queued', queue_position: 2 }
+    let failRead
+    api.getProblem.mockResolvedValue({ data: { ...problemDetail, grading_mode: 'ai', latest_submission_id: 20 } })
+    api.getSubmission
+      .mockResolvedValueOnce({ data: previous })
+      .mockImplementationOnce(() => new Promise((_, reject) => { failRead = reject }))
+      .mockResolvedValueOnce({ data: { ...previous, id: 21, score: 95 } })
+    api.submit.mockResolvedValue({ data: accepted })
+    const wrapper = await mountView()
+    await flushPromises()
+    const feedback = wrapper.get('.feedback-wrap')
+    expect(feedback.get('.score-value').text()).toBe('80 / 100')
+    await feedback.findAll('button').find(button => button.text() === 'AI 反馈').trigger('click')
+    expect(feedback.find('.appeal-panel textarea').exists()).toBe(true)
+
+    await wrapper.get('form.answer-form').trigger('submit')
+    await flushPromises()
+    expect(feedback.find('.score-value').exists()).toBe(false)
+    expect(feedback.find('.appeal-panel').exists()).toBe(false)
+    expect(feedback.text()).toContain('排队中（第 2 位）')
+
+    failRead({ response: { status: 503 } })
+    await flushPromises()
+    expect(feedback.text()).toContain('排队中（第 2 位）')
+    expect(feedback.find('.score-value').exists()).toBe(false)
+    await feedback.findAll('button').find(button => button.text() === '刷新结果').trigger('click')
+    await flushPromises()
+    expect(feedback.get('.score-value').text()).toBe('95 / 100')
+    expect(api.getSubmission.mock.calls.map(([id]) => id)).toEqual([20, 21, 21])
+    expect(api.submit).toHaveBeenCalledTimes(1)
+  })
+
+  it('新作答未被受理时，上次仍在排队的作答继续自动刷新', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      api.getProblem.mockResolvedValue({ data: { ...problemDetail, latest_submission_id: 20 } })
+      api.getSubmission
+        .mockResolvedValueOnce({ data: { id: 20, grading_status: 'queued', queue_position: 2 } })
+        .mockResolvedValueOnce({ data: { id: 20, grading_status: 'completed', score: 70, max_score: 100 } })
+      api.submit.mockRejectedValue({ response: { status: 503 } })
+      const wrapper = await mountView()
+      await flushPromises()
+      expect(wrapper.get('.feedback-wrap').text()).toContain('排队中')
+      await wrapper.get('form.answer-form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.get('.submit-error').text()).toBeTruthy()
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(wrapper.get('.feedback-wrap .score-value').text()).toBe('70 / 100')
+      expect(api.getSubmission.mock.calls.map(([id]) => id)).toEqual([20, 20])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('新作答受理后，旧轮询的迟到结果不覆盖本次作答', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      let finishOldRead
+      api.getProblem.mockResolvedValue({ data: { ...problemDetail, latest_submission_id: 20 } })
+      api.getSubmission
+        .mockResolvedValueOnce({ data: { id: 20, grading_status: 'queued' } })
+        .mockImplementationOnce(() => new Promise(resolve => { finishOldRead = resolve }))
+        .mockResolvedValueOnce({ data: { id: 21, grading_status: 'completed', score: 95, max_score: 100 } })
+      api.submit.mockResolvedValue({ data: { id: 21, grading_status: 'queued' } })
+      const wrapper = await mountView()
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(3000)
+      await wrapper.get('form.answer-form').trigger('submit')
+      await flushPromises()
+      finishOldRead({ data: { id: 20, grading_status: 'completed', score: 70, max_score: 100 } })
+      await flushPromises()
+      expect(api.getSubmission.mock.calls.map(([id]) => id)).toEqual([20, 20, 21])
+      expect(wrapper.get('.feedback-wrap .score-value').text()).toBe('95 / 100')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('额度耗尽时展示「今日额度已用完」', async () => {
     api.submit.mockRejectedValue({ response: { status: 429, data: { detail: { code: 'QUOTA_EXHAUSTED', message: '今日额度已用完' } } } })
     const wrapper = await mountView()
