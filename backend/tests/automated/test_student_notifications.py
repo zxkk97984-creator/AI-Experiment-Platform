@@ -155,23 +155,6 @@ def test_appeal_lifecycle_notifications_reach_the_student(client, db_session_fac
         assert db.get(GradeAppeal, appeal_id).status == "adjusted"
 
 
-def test_upheld_appeal_notification_reports_original_score(client, db_session_factory, world):
-    student_headers = _headers(client, "student")
-    appeal_id = client.post(APPEALS, headers=student_headers,
-                            json={"target_kind": "submission",
-                                  "target_id": world["submission_id"], "reason": REASON}).json()["id"]
-    teacher_headers = _headers(client, "teacher")
-    comment = "已复核，原分无误。" * 100
-    assert client.post(f"{APPEALS}/{appeal_id}/handle", headers=teacher_headers,
-                       json={"action": "uphold", "comment": comment}).status_code == 200
-    items = client.get(API, headers=student_headers).json()["items"]
-    notice = next(item for item in items if item["title"] == "成绩异议维持原分")
-    assert len(notice["content"]) == 500
-    assert notice["content"].startswith("原分 60 → 60")
-    appeal = client.get(f"{APPEALS}/mine", headers=student_headers).json()["items"][0]
-    assert appeal["handler_comment"] == comment
-
-
 def _add_override(db, grade_id):
     db.add(GradeOverride(
         code_grade_id=grade_id,
@@ -254,3 +237,20 @@ def test_exam_notices_follow_release_and_frozen_question_scale(client, db_sessio
     with db_session_factory.begin() as db:
         db.get(Exam, chain["exam_id"]).show_score_after_grading = False
     assert notices() == {}
+
+
+def test_upheld_appeal_notification_reports_original_score(client, db_session_factory, world):
+    student_headers = _headers(client, "student")
+    appeal_id = client.post(APPEALS, headers=student_headers,
+                            json={"target_kind": "submission",
+                                  "target_id": world["submission_id"], "reason": REASON}).json()["id"]
+    teacher_headers = _headers(client, "teacher")
+    comment = "已复核，原分无误。" * 100
+    assert client.post(f"{APPEALS}/{appeal_id}/handle", headers=teacher_headers,
+                       json={"action": "uphold", "comment": comment}).status_code == 200
+    items = client.get(API, headers=student_headers).json()["items"]
+    notice = next(item for item in items if item["title"] == "成绩异议维持原分")
+    assert len(notice["content"]) == 500
+    assert notice["content"].startswith("原分 60 → 60")
+    appeal = client.get(f"{APPEALS}/mine", headers=student_headers).json()["items"][0]
+    assert appeal["handler_comment"] == comment
