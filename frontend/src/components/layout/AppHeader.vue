@@ -4,12 +4,13 @@
 // 用户菜单键盘可访问性保持不变：打开后焦点移入菜单；
 // Escape / 外部点击关闭后焦点恢复；退出登录仍为唯一状态改变动作。
 
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../ui/AppIcon.vue'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { searchAPI } from '../../api/search.js'
+import { notificationCenterKey } from '../../composables/useNotificationCenter.js'
 import { notificationsAPI } from '../../api/notifications.js'
 import { ROLE_MAP, statusBadge } from '../../utils/status.js'
 
@@ -35,7 +36,8 @@ const searchOpen = ref(false)
 const searchLoading = ref(false)
 const searchResults = ref(null)
 const searchEl = ref(null)
-const unreadCount = ref(0)
+const center = inject(notificationCenterKey, null)
+const unreadCount = center?.unreadCount ?? ref(0)
 let notificationsTimer = null
 const wrapEl = ref(null)
 const triggerEl = ref(null)
@@ -246,6 +248,7 @@ function handleLogout() {
 
 async function loadUnreadNotifications() {
   if (auth.role !== 'teacher') return
+  if (center) return center.refresh()
   try {
     const { data } = await notificationsAPI.list({ unread_only: true })
     unreadCount.value = data?.unread_count || 0
@@ -257,7 +260,7 @@ async function loadUnreadNotifications() {
 onMounted(() => {
   document.addEventListener('pointerdown', onDocPointerDown)
   document.addEventListener('keydown', onGlobalKeydown)
-  loadUnreadNotifications()
+  if (!center) loadUnreadNotifications()
   notificationsTimer = window.setInterval(loadUnreadNotifications, 60000)
 })
 onBeforeUnmount(() => {
