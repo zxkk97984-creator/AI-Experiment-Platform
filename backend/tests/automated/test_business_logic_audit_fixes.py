@@ -600,6 +600,10 @@ def test_f09_teacher_dashboard_includes_module_experiment_and_lab_review(client,
         item["kind"] == "experiment_review" and "独立模块实验" in item["title"]
         for item in dash["work_items"]
     )
+    recent = [row for row in dash["recent_submissions"] if row["kind"] == "experiment"]
+    assert {row["status"]: row["id"] for row in recent} == expected
+    assert {row["id"] for row in dash["recent_activity"]} == set(expected.values())
+    assert all(row["course_id"] == course_id and row["entry_title"] == "独立模块实验" for row in recent)
     queue = [item for item in dash["work_items"] if item["kind"] == "experiment_review"]
     assert len(queue) == 2
     assert {item["status"] for item in queue} == set(expected)

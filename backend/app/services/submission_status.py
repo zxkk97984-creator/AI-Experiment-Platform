@@ -19,7 +19,17 @@ TONES = {
 }
 
 
-def experiment_display(sub: ExperimentSubmission) -> tuple[str, str]:
+def experiment_display(
+    sub: ExperimentSubmission, *, review_requested: bool | None = None, run_status: str | None = None,
+) -> tuple[str, str]:
+    # Match the priority used by the unified submission list, including
+    # a review or regrade that starts after a previous grade was published.
+    if review_requested or run_status == "needs_review":
+        return REVIEW, "warning"
+    if run_status == "failed":
+        return FAILED, "warning"
+    if run_status in ("queued", "running", "recovering"):
+        return PENDING, TONES[PENDING]
     if sub.score is not None:
         return GRADED, TONES[GRADED]
     return PENDING, TONES[PENDING]
