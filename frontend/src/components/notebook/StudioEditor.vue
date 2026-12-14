@@ -1,4 +1,5 @@
 <script setup>
+import { parseApiDateTime } from '../../utils/format.js'
 import { vDialogFocus } from '../../directives/dialogFocus.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
@@ -754,7 +755,7 @@ function handleMarkdownEdit(cellId) {
             <span class="version-num">v{{ v.version_number }}</span>
             <span class="version-env">{{ envName(v.environment_version_id) }}</span>
             <span class="version-sha">{{ v.sha256.slice(0, 12) }}</span>
-            <span class="version-date">{{ new Date(v.published_at).toLocaleString() }}</span>
+            <span class="version-date">{{ parseApiDateTime(v.published_at).toLocaleString() }}</span>
             <button class="tb-btn tb-btn-sm" @click="store.exportVersion(v.id)">导出</button>
           </div>
         </div>

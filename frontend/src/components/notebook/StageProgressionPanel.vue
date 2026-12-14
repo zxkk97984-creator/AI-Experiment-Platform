@@ -1,4 +1,5 @@
 <script setup>
+import { parseApiDateTime } from '../../utils/format.js'
 import { computed, ref, watch } from 'vue'
 import { useProgressionStore } from '../../stores/progression.js'
 import { useExperimentStore } from '../../stores/experiment.js'
@@ -228,7 +229,7 @@ defineExpose({ submitStages, selectedOptionalStageIds })
           <ul v-else class="stage-attempt-list">
             <li v-for="attempt in attemptOf(stage.id).items" :key="attempt.id" class="stage-attempt-item">
               <span>第 {{ attempt.attempt_number || attempt.id }} 次 · {{ statusLabel(attempt.status) }}</span>
-              <span v-if="attempt.created_at" class="stage-attempt-time">{{ new Date(attempt.created_at).toLocaleString('zh-CN') }}</span>
+              <span v-if="attempt.created_at" class="stage-attempt-time">{{ parseApiDateTime(attempt.created_at).toLocaleString('zh-CN') }}</span>
               <ul v-if="attemptChecks(attempt).length">
                 <li v-for="check in attemptChecks(attempt)" :key="check.id" :class="checkTone(check)">{{ check.status === 'passed' ? '通过' : '未通过' }} · {{ check.id }}{{ check.message ? `：${check.message}` : '' }}</li>
               </ul>

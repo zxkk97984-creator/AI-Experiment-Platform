@@ -77,6 +77,9 @@ vi.mock('../../../api/environments.js', () => ({
   environmentsAPI: environmentsState,
 }))
 
+const versions = vi.hoisted(() => vi.fn())
+vi.mock('../../../api/studio.js', () => ({ studioAPI: { getVersions: versions } }))
+
 const CellStubs = {
   CodeCell: { name: 'CodeCell', template: '<div class="code-cell-stub" />' },
   MarkdownCell: { name: 'MarkdownCell', template: '<div class="md-cell-stub" />' },
@@ -113,6 +116,16 @@ describe('StudioEditor', () => {
     for (const wrapper of mountedWrappers.splice(0)) {
       wrapper.unmount()
     }
+  })
+
+  it('版本历史中无时区的发布时间使用与显式 UTC 相同的本地时间', async () => {
+    versions.mockResolvedValueOnce({ data: [
+      { id: 1, version_number: 1, sha256: '1234567890abcdef', published_at: '2026-11-02T17:04:05' },
+    ] })
+    const wrapper = await mountEditor()
+    await wrapper.findAll('button').find(item => item.text() === '历史').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.version-date').text()).toBe(new Date('2026-11-02T17:04:05Z').toLocaleString())
   })
 
   describe('未保存离开守卫', () => {
