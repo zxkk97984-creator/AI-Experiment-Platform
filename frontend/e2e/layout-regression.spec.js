@@ -167,7 +167,8 @@ test('教务选择班级后名单位于主栏且确认弹窗可取消', async ({
 test('评分长题干可完整展开但不成为页面大标题', async ({ page }, testInfo) => {
   await layoutFixture(page, 'teacher')
   await page.goto('/teacher/ai-grading/1')
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('提交 #1 · 评分详情')
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('作业提交 #42 · 评分详情')
+  await expect(page.locator('.grading-head .eyebrow')).toHaveText('评分记录 #1')
   await page.getByText('查看完整题目', { exact: true }).click()
   await expect(page.locator('.question-context p')).toContainText('验证所有边界条件')
   await noOverflow(page)

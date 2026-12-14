@@ -48,6 +48,11 @@ const DETAIL_FIXTURE = {
 }
 
 test.describe('教师 AI 评分列表与详情', () => {
+  test.beforeEach(async ({ page }) => {
+    // 仅隔离第三方字体样式；保留应用请求及所有控制台错误检查。
+    await page.route('https://fonts.googleapis.com/**', route => route.fulfill({ contentType: 'text/css', body: '' }))
+  })
+
   test('列表烟雾：真实列表零 404/500/console error', async ({ page }) => {
     const errors = []
     page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`))
@@ -105,7 +110,8 @@ test.describe('教师 AI 评分列表与详情', () => {
     await expect(page).toHaveURL(/\/teacher\/ai-grading\/\d+$/)
 
     // 需复核记录默认打开复核弹窗；先取消本地编辑，再检查页面证据区域。
-    await expect(page.locator('.page-head h1')).toContainText('评分详情')
+    await expect(page.locator('.page-head h1')).toHaveText('作业提交 #5 · 评分详情')
+    await expect(page.locator('.grading-head .eyebrow')).toContainText('评分记录 #7')
     await page.locator('.review-dialog').getByRole('button', { name: '取消', exact: true }).click()
     const questionContext = page.locator('details.question-context')
     await questionContext.locator('summary').click()
