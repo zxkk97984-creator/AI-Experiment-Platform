@@ -629,3 +629,53 @@ def test_dashboard_role_isolation(client, db_session_factory):
         client.get("/api/v1/dashboard/student", headers=auth_header(teacher_token)).status_code
         == 403
     )
+
+
+def test_recent_assignment_feedback_tracks_manual_revision_without_retiming_submission(client, db_session_factory):
+    from sqlalchemy import select
+
+    from app.models import JudgeQuestion, Submission
+    from app.services.time_utils import as_utc, utc_now
+
+    graph = _build_graph(db_session_factory)
+    with db_session_factory() as db:
+        old = db.scalar(select(Submission).join(JudgeQuestion)
+                        .where(JudgeQuestion.assignment_id == graph["done"].id))
+        old.finished_at = utc_now().replace(microsecond=0) - timedelta(days=10)
+        old.result_revision = 1
+        # Five newer submissions would normally push the old feedback off the dashboard.
+        for days in range(1, 6):
+            db.add(Submission(question_id=old.question_id, student_id=old.student_id, code="pass",
+                              status="completed", grading_status="completed", score=75.0,
+                              finished_at=utc_now() - timedelta(days=days)))
+        old_id, finished = old.id, old.finished_at
+        db.commit()
+    student = auth_header(login(client, "dash-student")[0])
+    teacher = auth_header(login(client, "dash-teacher-a")[0])
+
+    def feedback():
+        result = client.get("/api/v1/dashboard/student", headers=student)
+        assert result.status_code == 200, result.text
+        return result.json()["recent_feedback"]
+
+    assert not any(row["kind"] == "assignment" and row["id"] == old_id for row in feedback())
+    revised = client.patch(f"/api/v1/judge/submissions/{old_id}/manual-score", headers=teacher,
+                           json={"score": 0, "reason": "Teacher review", "expected_result_revision": 1})
+    assert revised.status_code == 200, revised.text
+    row = feedback()[0]
+    assert (row["kind"], row["id"], row["score"]) == ("assignment", old_id, 0.0)
+    with db_session_factory() as db:
+        old = db.get(Submission, old_id)
+        review_at = datetime.fromisoformat(old.result_details["manual_review"]["at"])
+        assert as_utc(old.finished_at) == finished
+    assert as_utc(datetime.fromisoformat(row["graded_at"])) == review_at
+    assert row["feedback"] is None
+
+
+def test_assignment_feedback_legacy_review_time_falls_back_to_judge_completion():
+    from app.models import Submission
+    from app.services.dashboard_service import _assignment_feedback_time
+
+    for review in (None, {"required": True, "at": NOW.isoformat()}, {"score": 88}, {"score": 88, "at": "unknown"}):
+        sub = Submission(finished_at=NOW - timedelta(days=1), result_details={"manual_review": review})
+        assert _assignment_feedback_time(sub) == sub.finished_at

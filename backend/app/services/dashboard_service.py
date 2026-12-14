@@ -82,6 +82,18 @@ def _desc_sort_key(value: datetime | None):
 # ── 学生首页 ───────────────────────────────────────────────────
 
 
+def _assignment_feedback_time(submission: Submission) -> datetime | None:
+    """A manual final score is new feedback, not a new judge completion."""
+    details = submission.result_details
+    review = details.get("manual_review") if isinstance(details, dict) else None
+    if isinstance(review, dict) and review.get("score") is not None:
+        try:
+            return datetime.fromisoformat(review.get("at"))
+        except (TypeError, ValueError):
+            pass  # Older records may not have a usable review timestamp.
+    return submission.finished_at
+
+
 def build_student_dashboard(db: Session, user: User, now: datetime | None = None,
                             *, scope_course=None, scope_offering=None):
     from app.services.exam_service import _frozen_exam_max_score
@@ -294,7 +306,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                     course_id=task.course_id, offering_id=task.offering_id,
                     kind="assignment", id=sub.id, title=task.title,
                     course_title=course_title, score=sub.score, feedback=None,
-                    graded_at=sub.finished_at, route=feedback_route(
+                    graded_at=_assignment_feedback_time(sub), route=feedback_route(
                         'assignment', sub.id, task.offering_id, f"/student/submissions/{sub.id}"),
                 )
             )
