@@ -6,6 +6,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import CodeBlock from '../../components/common/CodeBlock.vue'
 import { submissionsAPI } from '../../api/submissions.js'
 import { judgeAPI } from '../../api/judge.js'
+import { formatSubmissionScore } from '../../utils/submissionScore.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
 import { areaPathForRole } from '../../router/roleHome.js'
@@ -128,7 +129,7 @@ onMounted(load)
           <div class="metric"><span class="m-value">{{ detail.student_no || '—' }}</span><span class="m-label">学号</span></div>
           <div class="metric"><span class="m-value">{{ detail.tests_total != null ? `${detail.tests_passed ?? 0} / ${detail.tests_total}` : '—' }}</span><span class="m-label">测试通过</span></div>
           <div class="metric em">
-            <span class="m-value">{{ detail.score?.toFixed(1) ?? '—' }}</span>
+            <span class="m-value">{{ formatSubmissionScore(detail.score) }}</span>
             <span class="m-label">最终分</span>
           </div>
         </section>
@@ -138,7 +139,7 @@ onMounted(load)
           <div class="panel-body stack">
             <p class="muted">人工分独立于自动判题与 AI：会写入新的结果版本与 append-only 审计记录；判题或 AI 在途时将被拒绝。</p>
             <label>最终分
-              <input v-model="manualScore" type="number" min="0" max="100" step="0.5" data-testid="manual-score-input" />
+              <input v-model="manualScore" type="number" min="0" max="100" step="0.01" data-testid="manual-score-input" />
             </label>
             <label>评分理由（必填）
               <textarea v-model="manualReason" rows="3" data-testid="manual-score-reason"></textarea>
@@ -171,7 +172,7 @@ onMounted(load)
               </div>
               <div class="detail-row"><span>课程</span><span>{{ detail.course_title || '—' }}</span></div>
               <div v-if="detail.ai_grade_id" class="detail-row">
-                <span>AI 评分<span v-if="detail.ai_score != null"> {{ detail.ai_score.toFixed(1) }}</span></span>
+                <span>AI 评分<span v-if="detail.ai_score != null"> {{ formatSubmissionScore(detail.ai_score) }}</span></span>
                 <span>
                   <span class="badge" :class="detail.ai_needs_review ? 'badge-warning' : 'badge-success'"><span class="dot"></span>{{ detail.ai_needs_review ? '需复核' : '已评分' }}</span>
                   <button type="button" class="btn btn-ghost btn-sm" @click="router.push(area(`/ai-grading/${detail.ai_grade_id}`))">查看 AI 评分详情</button>

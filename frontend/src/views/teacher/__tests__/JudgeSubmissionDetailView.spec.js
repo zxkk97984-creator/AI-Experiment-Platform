@@ -122,6 +122,16 @@ describe('人工分与 AI 分的区分', () => {
     expect(wrapper.get('[data-testid="manual-score-error"]').text()).toContain('分数')
   })
 
+  it('59.99 分在详情和复核输入框中均保留百分位，不能显示成 60.0', async () => {
+    const wrapper = await mountDetail({ ...DETAIL, score: 59.99 })
+    expect(wrapper.get('.metric.em .m-value').text()).toBe('59.99')
+    await wrapper.get('[data-testid="manual-score-open"]').trigger('click')
+    const input = wrapper.get('[data-testid="manual-score-input"]')
+    expect(input.element.value).toBe('59.99')
+    expect(input.element.validity.stepMismatch).toBe(false)
+    wrapper.unmount()
+  })
+
   it('误填超过满分的分数时不提交', async () => {
     const wrapper = await mountDetail()
     await wrapper.get('[data-testid="manual-score-open"]').trigger('click')

@@ -8,6 +8,7 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { submissionsAPI } from '../../api/submissions.js'
+import { formatSubmissionScore } from '../../utils/submissionScore.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
@@ -265,8 +266,8 @@ onBeforeUnmount(() => { window.clearTimeout(searchTimer); requestGuard.invalidat
                   </td>
                   <td class="cell-num">{{ row.tests_total != null ? `${row.tests_passed ?? 0} / ${row.tests_total}` : '—' }}</td>
                   <td class="cell-num score-cell">
-                    <template v-if="row.score != null">{{ Number(row.score).toFixed(1) }}</template>
-                    <template v-else-if="row.ai_score != null">AI {{ Number(row.ai_score).toFixed(1) }}</template>
+                    <template v-if="row.score != null">{{ formatSubmissionScore(row.score) }}</template>
+                    <template v-else-if="row.ai_score != null">AI {{ formatSubmissionScore(row.ai_score) }}</template>
                     <template v-else>—</template>
                   </td>
                   <td class="meta">{{ formatDateTime(row.submitted_at) }}</td>
