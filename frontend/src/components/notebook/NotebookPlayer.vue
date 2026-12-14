@@ -233,6 +233,20 @@ function handleUpdateSource(cellId, source) {
     </button>
   </div>
 
+  <!-- 明确启用了分关的记录不能因临时断线退回普通编辑器。旧记录仍可探测，
+       且进度接口明确回答 enabled: false 时，保留普通实验流程。 -->
+  <div v-else-if="store.progressionEnabled && !progression.data" class="player-error" role="alert">
+    <h2 class="error-title">暂时无法读取分关进度</h2>
+    <p class="error-hint">需要先确认哪些关卡已解锁，才能继续编辑和运行。</p>
+    <button
+      type="button" class="btn btn-primary btn-sm retry-progression"
+      :disabled="progression.loading" @click="progression.refresh()"
+    >{{ progression.loading ? '正在加载…' : '重新加载分关进度' }}</button>
+    <button type="button" class="btn btn-secondary btn-sm player-error-back" @click="goBack">
+      <AppIcon name="back" :size="14" />返回课程
+    </button>
+  </div>
+
   <div v-else class="notebook-player">
     <div class="player-topbar">
       <button class="btn-back" @click="goBack" title="返回">
