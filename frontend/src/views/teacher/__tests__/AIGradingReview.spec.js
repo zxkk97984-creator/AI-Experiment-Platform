@@ -53,6 +53,28 @@ describe('AI 评分复核列表', () => {
     })
   })
 
+  it('作业人工零分在最终分列生效，保留原记录，未人工评分的记录不变', async () => {
+    aiGradingAPI.listGrades.mockResolvedValue({
+      data: {
+        items: [
+          { id: 1, submission_id: 5, status: 'completed', final_score_100: 55, assignment_manual_score_100: 0 },
+          { id: 2, submission_id: 6, status: 'completed', final_score_100: 76 },
+          { id: 3, exam_answer_id: 8, status: 'completed', final_score_100: 94 },
+        ],
+        total: 3, page: 1, page_size: 10,
+      },
+    })
+    const mod = await import('../AIGradingReviewView.vue')
+    const wrapper = mount(mod.default, {
+      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
+    })
+    await flushPromises()
+    const cells = wrapper.findAll('.final-score')
+    expect(cells[0].get('strong').text()).toBe('0')
+    expect(cells[0].get('.cell-sub').text()).toBe('人工评分 · AI 记录 55')
+    expect(cells.slice(1).map(cell => cell.text())).toEqual(['76', '94'])
+  })
+
   it('加载并展示评分列表', async () => {
     aiGradingAPI.listGrades.mockResolvedValue({
       data: {

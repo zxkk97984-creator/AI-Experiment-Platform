@@ -752,15 +752,19 @@ def list_grades(
     exam_answer_ids = [cg.exam_answer_id for cg in grades if cg.exam_answer_id]
     students_by_submission = {}
     students_by_exam_answer = {}
+    assignment_manual_scores = {}
     if submission_ids:
-        students_by_submission = {
-            submission_id: (student_id, student_name, student_username)
-            for submission_id, student_id, student_name, student_username in db.execute(
-                select(Submission.id, User.id, User.real_name, User.username)
-                .join(User, Submission.student_id == User.id)
-                .where(Submission.id.in_(submission_ids))
-            ).all()
-        }
+        # Keep the existing page-sized lookup. Never fetch the review reason
+        # or full judge output just to distinguish a manual zero from no mark.
+        for sid, uid, name, score, has_manual in db.execute(
+            select(Submission.id, User.id, User.real_name, Submission.score,
+                   Submission.result_details["manual_review"]["score"].as_float().is_not(None))
+            .join(User, Submission.student_id == User.id)
+            .where(Submission.id.in_(submission_ids))
+        ):
+            students_by_submission[sid] = (uid, name)
+            if has_manual:
+                assignment_manual_scores[sid] = score
     if exam_answer_ids:
         students_by_exam_answer = {
             exam_answer_id: (student_id, student_name, student_username)
@@ -785,6 +789,7 @@ def list_grades(
             "functional_score": cg.functional_score, "algorithm_score": cg.algorithm_score,
             "robustness_score": cg.robustness_score, "quality_score": cg.quality_score,
             "raw_total": cg.raw_total, "score_cap": cg.score_cap,
+            "assignment_manual_score_100": assignment_manual_scores.get(cg.submission_id),
             "final_score_100": cg.final_score_100,
             "needs_teacher_review": cg.needs_teacher_review,
             "attempt_count": cg.attempt_count,

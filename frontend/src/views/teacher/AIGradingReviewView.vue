@@ -107,7 +107,13 @@
                     <span class="raw-score">{{ displayScore(item.raw_total) }}</span>
                     <div v-if="item.score_cap != null" class="cell-sub">上限 {{ item.score_cap }}</div>
                   </td>
-                  <td class="cell-num final-score">{{ displayScore(item.final_score_100) }}</td>
+                  <td class="cell-num final-score">
+                    <template v-if="item.assignment_manual_score_100 != null">
+                      <strong>{{ displayScore(item.assignment_manual_score_100) }}</strong>
+                      <div class="cell-sub">人工评分 · AI 记录 {{ displayScore(item.final_score_100) }}</div>
+                    </template>
+                    <template v-else>{{ displayScore(item.final_score_100) }}</template>
+                  </td>
                   <td><span class="badge" :class="statusBadgeClass(item.status)"><span class="dot"></span>{{ statusMap[item.status] || item.status }}</span></td>
                   <td><span class="badge" :class="item.needs_teacher_review ? 'badge-warning' : 'badge-neutral'"><span class="dot"></span>{{ item.needs_teacher_review ? '需复核' : '无需复核' }}</span></td>
                   <td class="col-actions"><router-link class="btn btn-ghost btn-sm row-action" :to="`${basePath}/${item.id}`">查看详情</router-link></td>

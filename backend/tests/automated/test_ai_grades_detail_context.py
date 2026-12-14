@@ -142,7 +142,15 @@ class TestDetailContextAssignment:
             submission_id, revision = sub.id, sub.result_revision
         headers = auth_header(login(client, teacher.username)[0])
         url = f"/api/v1/ai-grading/grades/{grade_id}"
+        def listed():
+            page = client.get("/api/v1/ai-grading/grades", headers=headers,
+                              params={"kind": "assignment", "student_id": student.id}).json()
+            assert page["total"] == 1
+            assert page["items"][0]["id"] == grade_id
+            return page["items"][0]
+
         before = client.get(url, headers=headers).json()
+        assert listed().get("assignment_manual_score_100") is None
         assert before.get("assignment_manual_score_100") is None
         assert before["final_score_100"] == 93
         patched = client.patch(
@@ -155,6 +163,10 @@ class TestDetailContextAssignment:
         assert after["assignment_manual_score_100"] == 0
         assert after["final_score_100"] == before["final_score_100"]
         assert after["overrides"] == before["overrides"]
+        row = listed()
+        assert row["assignment_manual_score_100"] == 0
+        assert row["final_score_100"] == before["final_score_100"]
+        assert "result_details" not in row and "教师人工复核为零分" not in str(row)
 
     def test_returns_context_fields(self, client, db_session_factory):
         teacher = create_user(db_session_factory, "dca_t", "teacher", real_name="王老师")
