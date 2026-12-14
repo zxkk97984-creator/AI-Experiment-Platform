@@ -973,6 +973,14 @@ def publish_template(
                 LabAssessment.template_version_id.in_(select(NotebookTemplateVersion.id).where(
                     NotebookTemplateVersion.template_id == template.id))
             ).values(validated_hash=None, validation_run_id=None, template_draft_hash=None))
+            if db.get_bind().dialect.name == "sqlite":
+                # FOR UPDATE is ignored here. The UPDATE above acquired the
+                # writer lock, so recheck before allocating a newer version.
+                base = db.scalar(select(func.coalesce(NotebookTemplate.current_version_id, 0))
+                                 .where(NotebookTemplate.id == template_id))
+                if base != manual_base:
+                    db.rollback()
+                    raise api_error(409, "VERSION_CHANGED", "发布版本已变化，请刷新后核对")
         if active_lab and manual_base is None:
             raise api_error(409, "LAB_ASSESSMENT_PUBLISH_REQUIRED", "该实验已启用自动评测，请通过实验配置试评后发布新版本")
     # The draft already owns an exact environment binding.  It may be a
