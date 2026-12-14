@@ -482,6 +482,71 @@ describe('课程管理页 ChapterManageView', () => {
     expect(coursesAPI.updateChapter).toHaveBeenCalledWith(11, { title: '第一章改名' })
   })
 
+
+  async function editSettings() {
+    const draft = { ...courseData, description: '旧内容', visibility: 'class', start_time: '2026-07-01T12:34:56', default_score: 0 }
+    coursesAPI.get.mockResolvedValue({ data: draft })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData()] })
+    coursesAPI.update.mockImplementation((id, patch) => Promise.resolve({ data: { ...draft, ...patch } }))
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text().includes('课程设置')).trigger('click')
+    return wrapper
+  }
+
+  it('仅改标题不回写其他窗口的可见范围、发布状态、开课秒数或空学期', async () => {
+    const wrapper = await editSettings()
+    await wrapper.get('.course-settings-content input').setValue('标题修订')
+    await wrapper.get('form.side-panel').trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).toHaveBeenCalledWith('1', { title: '标题修订' })
+    wrapper.unmount()
+  })
+
+  it('封面回包刷新课程后仍以打开表单时的快照识别本人改动', async () => {
+    const wrapper = await editSettings()
+    await wrapper.get('.course-settings-content textarea').setValue('我写的内容')
+    wrapper.getComponent(CourseCoverUploader).vm.$emit('updated', {
+      ...courseData, description: '旧内容', cover: 'new-cover.png', title: '另一位教师修订', visibility: 'private',
+    })
+    await flushPromises()
+    await wrapper.get('form.side-panel').trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).toHaveBeenCalledWith('1', { description: '我写的内容' })
+    wrapper.unmount()
+  })
+
+  it('恢复原值后关闭设置不发送更新，不重复提交独立保存的封面', async () => {
+    const wrapper = await editSettings()
+    const name = wrapper.get('.course-settings-content input')
+    await name.setValue('临时')
+    await name.setValue(courseData.title)
+    await wrapper.get('form.side-panel').trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).not.toHaveBeenCalled()
+    expect(wrapper.find('form.side-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('保存期间的重复提交与 Esc 不应丢弃尚未收到回执的编辑', async () => {
+    const wrapper = await editSettings()
+    let finish
+    const pending = new Promise(resolve => { finish = resolve })
+    coursesAPI.update.mockReturnValue(pending)
+    await wrapper.get('input[type="number"]').setValue('95')
+    await wrapper.get('form.side-panel').trigger('submit')
+    await wrapper.get('form.side-panel').trigger('submit')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    const during = wrapper.find('form.side-panel').exists()
+    finish({ data: { ...courseData, default_score: 95 } })
+    await flushPromises()
+    expect(coursesAPI.update).toHaveBeenCalledTimes(1)
+    expect(coursesAPI.update).toHaveBeenCalledWith('1', { default_score: 95 })
+    expect(during).toBe(true)
+    expect(wrapper.find('form.side-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('课程设置保存时提交开课时间、可见范围与默认评分，payload 不含 cover', async () => {
     coursesAPI.get.mockResolvedValue({
       data: {
@@ -504,7 +569,8 @@ describe('课程管理页 ChapterManageView', () => {
     // 后端字段应回填（datetime-local 截取前 16 位）
     expect(wrapper.find('input[type="datetime-local"]').element.value).toBe('2026-09-01T09:00')
 
-    // 修改开课时间、默认评分后保存
+    // 显式修改可见范围、开课时间和默认评分后保存
+    await wrapper.get('[data-testid="visibility-select"]').setValue('class')
     await wrapper.find('input[type="datetime-local"]').setValue('2026-10-01T10:30')
     await wrapper.find('input[type="number"]').setValue('95')
     await wrapper.find('form.side-panel').trigger('submit')
@@ -514,7 +580,7 @@ describe('课程管理页 ChapterManageView', () => {
       '1',
       expect.objectContaining({
         start_time: '2026-10-01T10:30',
-        visibility: 'private',
+        visibility: 'class',
         default_score: 95,
       }),
     )
