@@ -17,6 +17,11 @@ const client = axios.create({
 
 // Request interceptor: attach access token from memory
 client.interceptors.request.use((config) => {
+  // Axios 在进入浏览器适配器前会把带默认 JSON 头的 FormData 转为 {"file":{}}。
+  // 只移除该默认值，交给浏览器生成带 boundary 的 multipart 请求头。
+  if (config.data instanceof FormData && config.headers.getContentType() === 'application/json') {
+    config.headers.setContentType(undefined)
+  }
   const auth = useAuthStore()
   if (auth.accessToken) {
     config.headers.Authorization = `Bearer ${auth.accessToken}`
