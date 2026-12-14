@@ -2,7 +2,7 @@
 // 课程管理（V2）：Page Head + Metric Strip + Toolbar + Dense Table + Modal。
 // 业务逻辑与 API 不变：真实课程列表、搜索/筛选/排序/分页、发布与创建。
 
-import { ref, computed, onMounted, watch } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -12,6 +12,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { academicsAPI } from '../../api/academics.js'
 import { useAppStore } from '../../stores/app.js'
 import { coursePublishMissingMessage } from '../../utils/coursePublish.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { formatDateTime } from '../../utils/format.js'
 
 const router = useRouter()
@@ -25,6 +26,11 @@ const serverSummary = ref({ total: 0, published: 0, draft: 0, archived: 0 })
 const loading = ref(true)
 const loadError = ref('')
 const showCreate = ref(false)
+const requests = createLatestRequestGuard()
+const publishing = ref(new Set())
+let queryTimer
+let disposed = false
+
 function courseOfferingText(course) {
   const term = course.academic_term?.name || ''
   const names = (course.course_offerings || [])
@@ -50,6 +56,8 @@ function resetPage() { page.value = 1; fetchCourses() }
 function goToPage(next) { page.value = next; fetchCourses() }
 
 async function fetchCourses() {
+  clearTimeout(queryTimer)
+  const token = requests.begin()
   loading.value = true
   loadError.value = ''
   try {
@@ -60,14 +68,21 @@ async function fetchCourses() {
       academic_term_id: termFilter.value === 'all' ? undefined : Number(termFilter.value),
       sort_by: sortOrder.value,
     })
-    courses.value = res.data.items || []
+    if (!requests.isLatest(token)) return
     total.value = res.data.total || 0
+    // 筛选草稿时，发布可能移走末页最后一项。
+    if (page.value > pageCount.value) {
+      page.value = pageCount.value
+      return fetchCourses()
+    }
+    courses.value = res.data.items || []
     serverSummary.value = res.data.summary || serverSummary.value
   } catch {
+    if (!requests.isLatest(token)) return
     loadError.value = '课程暂时无法加载，请稍后重试。'
     app.showToast('加载失败', 'error')
   } finally {
-    loading.value = false
+    if (requests.isLatest(token)) loading.value = false
   }
 }
 
@@ -82,28 +97,46 @@ function handleCourseCreated(course) {
 }
 
 async function handlePublish(course) {
+  if (publishing.value.has(course.id)) return
   const missingMessage = coursePublishMissingMessage(course)
   if (missingMessage) {
     app.showToast(missingMessage, 'error')
     return
   }
+  publishing.value.add(course.id)
   try {
     await coursesAPI.update(course.id, { status: 'published' })
+    if (disposed) return
     app.showToast('已发布', 'success')
     fetchCourses()
   } catch (err) {
-    app.showToast(err.response?.data?.detail?.message || '操作失败', 'error')
+    if (!disposed) app.showToast(err.response?.data?.detail?.message || '操作失败', 'error')
+  } finally {
+    publishing.value.delete(course.id)
   }
 }
 
-let queryTimer
-watch(query, () => { clearTimeout(queryTimer); queryTimer = setTimeout(resetPage, 250) })
+watch(query, () => {
+  // 输入即失效：防抖等待期间也不能显示上一条搜索结果的操作入口。
+  requests.invalidate()
+  loading.value = true
+  page.value = 1
+  clearTimeout(queryTimer)
+  queryTimer = setTimeout(fetchCourses, 250)
+}, { flush: 'sync' })
+
 onMounted(async () => {
+  fetchCourses()
   try {
     const res = await academicsAPI.listTerms({ page_size: 100 })
-    terms.value = res.data.items || []
+    if (!disposed) terms.value = res.data.items || []
   } catch { terms.value = [] }
-  fetchCourses()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(queryTimer)
+  requests.invalidate()
 })
 </script>
 
@@ -196,6 +229,7 @@ onMounted(async () => {
                 <tr v-for="course in courses" :key="course.id">
                   <td>
                     <button type="button" class="cell-main course-link" @click="router.push(managePath(course))">{{ course.title }}</button>
+                    <div v-if="course.code" class="cell-sub" :title="course.code">{{ course.code }}</div>
                     <div class="cell-sub" :title="course.description">{{ course.description || '课程教学内容与安排' }}</div>
                   </td>
                   <td class="term-cell">{{ course.academic_term?.name || '未设置学期' }}</td>
@@ -206,7 +240,7 @@ onMounted(async () => {
                   <td class="meta">{{ formatDateTime(courseUpdated(course)) }}</td>
                   <td class="col-actions course-actions">
                     <button type="button" class="btn btn-ghost btn-sm" @click="router.push(managePath(course))">设置</button>
-                    <button v-if="course.status === 'draft'" type="button" class="btn btn-secondary btn-sm" @click="handlePublish(course)">发布</button>
+                    <button v-if="course.status === 'draft'" type="button" class="btn btn-secondary btn-sm" :disabled="publishing.has(course.id)" @click="handlePublish(course)">{{ publishing.has(course.id) ? '发布中…' : '发布' }}</button>
                   </td>
                 </tr>
               </tbody>
