@@ -244,7 +244,11 @@ describe('作业请求上下文与串行轮询', () => {
     expect(mocks.showToast).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(1000)
     expect(wrapper.get('.btn-submit-code').element.disabled).toBe(false)
-    if (finalStatus === 'running') expect(mocks.showToast).toHaveBeenCalledExactlyOnceWith('判题超时，请重试', 'error')
+    if (finalStatus === 'running') {
+      expect(wrapper.get('.submit-tab [role="alert"]').text()).toContain('重新查询结果')
+      expect(wrapper.text()).not.toContain('判题超时，请重试')
+      expect(mocks.submit).toHaveBeenCalledTimes(1)
+    }
     else expect(mocks.showToast).not.toHaveBeenCalled()
     await vi.advanceTimersByTimeAsync(5000)
     expect(count).toBe(120)
@@ -309,5 +313,73 @@ describe('作业请求上下文与串行轮询', () => {
       await flushPromises()
       expect(wrapper.get('h1').text()).toBe('聚焦更新的作业')
     }
+  })
+
+  it('历史结果暂不可用，已完成题可只重查原 ID 并恢复人工零分，不显示原 AI 分', async () => {
+    mocks.myProgress.mockResolvedValue({ data: { items: [{ question_id: 10, latest_submission_id: 96, completed: true }] } })
+    mocks.getResult.mockRejectedValueOnce({ response: { status: 503 } }).mockResolvedValue({ data: {
+      id: 96, status: 'graded', processing_terminal: true, grading_source: 'manual', score_finalized: true,
+      score: 0, code: 'restored', grading_breakdown: { final_score_100: 90 },
+    } })
+    await open()
+    expect(wrapper.get('.completed-badge').text()).toContain('已完成')
+    expect(wrapper.get('.submit-tab [role="alert"]').text()).toContain('重新查询结果')
+    await wrapper.get('.submit-tab [role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(mocks.getResult.mock.calls).toEqual([[96], [96]])
+    expect(mocks.submit).not.toHaveBeenCalled()
+    expect(wrapper.get('#code-editor').element.value).toBe('restored')
+    expect(wrapper.get('.submit-result-card').text()).toContain('教师已人工评定')
+    expect(wrapper.get('.submit-result-card').text()).toContain('得分：0')
+    expect(wrapper.text()).not.toContain('AI 评分完成')
+    expect(wrapper.find('.ai-score').exists()).toBe(false)
+  })
+
+  it.each([[403, 1], [404, 1], [503, 5]])('轮询失败 %i 后停止，重查不会重发或覆盖之后的草稿', async (status, calls) => {
+    mocks.getResult.mockRejectedValue({ response: { status } })
+    await open()
+    await submit()
+    await vi.advanceTimersByTimeAsync(60000)
+    expect(mocks.getResult).toHaveBeenCalledTimes(calls)
+    expect(wrapper.find('.submit-hint:not([role="alert"])').exists()).toBe(false)
+    await wrapper.get('#code-editor').setValue('after_ack')
+    mocks.getResult.mockResolvedValue(result(301))
+    await wrapper.get('.submit-tab [role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(mocks.getResult).toHaveBeenLastCalledWith(301)
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('#code-editor').element.value).toBe('after_ack')
+    expect(wrapper.text()).toContain('result_301')
+  })
+
+  it('重查过程中切题，旧题错误和重查入口不会污染新题', async () => {
+    const older = deferred()
+    mocks.getResult.mockRejectedValueOnce({ response: { status: 403 } }).mockReturnValueOnce(older.promise)
+    await open()
+    await submit()
+    await vi.advanceTimersByTimeAsync(1000)
+    await wrapper.get('.submit-tab [role="alert"] button').trigger('click')
+    await choose(1)
+    older.reject(new Error('stale'))
+    await flushPromises()
+    await submit()
+    expect(wrapper.find('.submit-tab [role="alert"]').exists()).toBe(false)
+  })
+
+  it('processing_terminal=false 覆盖旧状态；复核不把暂定分或 AI 结果认作最终分', async () => {
+    const raw = { id: 301, status: 'graded', score_finalized: false, score: 90, grading_breakdown: { final_score_100: 90 } }
+    mocks.getResult.mockResolvedValueOnce({ data: { ...raw, processing_terminal: false } })
+      .mockResolvedValue({ data: { ...raw, processing_terminal: true } })
+    await open()
+    await submit()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.text()).toContain('判题中...')
+    expect(wrapper.find('.ai-score').exists()).toBe(false)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(mocks.getResult).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('.submit-result-card').text()).toContain('待教师复核')
+    expect(wrapper.text()).not.toContain('AI 评分完成')
+    expect(wrapper.text()).not.toContain('得分：90')
+    expect(wrapper.find('.ai-score').exists()).toBe(false)
   })
 })

@@ -2,11 +2,12 @@
 // 学生提交结果（V2）：页头 + 提交面板 + 轮询状态 + AI 评分 + 终端输出。
 // 串行轮询，永久错误停止，短暂故障有限退避。
 
-import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
 import { useRoute } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import StudentAIGradingResult from '../../components/ai/StudentAIGradingResult.vue'
 import { judgeAPI } from '../../api/judge.js'
+import { hasPublishedScore, isSubmissionComplete, resultStatus, showGradingBreakdown } from '../../utils/submissionResult.js'
 import { statusBadge, JUDGE_STATUS_MAP } from '../../utils/status.js'
 import { formatDateTime } from '../../utils/format.js'
 
@@ -15,24 +16,19 @@ const submission = ref(null)
 const polling = ref(true)
 let timer = null
 
-const TERMINAL_STATUSES = ['accepted', 'wrong_answer', 'runtime_error', 'time_limit_exceeded', 'system_error']
-
-function isResultComplete(result) {
-  // 后端给出的终态优先：人工定分/进入复核后必须停止轮询（A06），
-  // 否则学生会一直刷新到"判题超时"。
-  if (result.processing_terminal) return true
-  if (TERMINAL_STATUSES.includes(result.status)) return true
-  return result.status === 'graded' && Boolean(result.grading_breakdown)
-}
+const badge = computed(() => {
+  const status = resultStatus(submission.value)
+  return status === 'manual' ? { label: '教师已定分', color: 'success' } : statusBadge(JUDGE_STATUS_MAP, status)
+})
 
 /** 人工定分 / 等待复核 / AI 定分的可读说明（无则返回空串）。 */
 function gradingStateText(result) {
   if (!result) return ''
-  if (result.grading_source === 'manual') return '教师已人工评定最终分，无需等待自动判题'
-  if (result.processing_terminal && !result.score_finalized) {
+  if (resultStatus(result) === 'manual') return '教师已人工评定最终分，无需等待自动判题'
+  if (resultStatus(result) === 'review_required') {
     return '已进入人工复核，教师处理后会更新结果，本页无需继续等待'
   }
-  if (result.grading_source === 'ai' && result.score_finalized) return 'AI 评分已完成'
+  if (result.grading_source === 'ai' && hasPublishedScore(result)) return 'AI 评分已完成'
   return ''
 }
 
@@ -61,7 +57,7 @@ async function fetchResult() {
     submission.value = res.data
     failures = 0
     error.value = ''
-    polling.value = !isResultComplete(res.data)
+    polling.value = !isSubmissionComplete(res.data)
   } catch (e) {
     if (!active || current !== generation) return
     const status = e.response?.status
@@ -134,8 +130,8 @@ onUnmounted(() => {
         <section class="panel submission-panel">
           <div class="panel-head">
             <div class="ph-label"><p class="eyebrow">Submission</p><h3>提交 #{{ submission.id }}</h3></div>
-            <span class="badge" :class="'badge-' + statusBadge(JUDGE_STATUS_MAP, submission.status).color">
-              <span class="dot"></span>{{ statusBadge(JUDGE_STATUS_MAP, submission.status).label }}
+            <span class="badge" :class="'badge-' + badge.color">
+              <span class="dot"></span>{{ badge.label }}
             </span>
           </div>
           <div class="panel-body">
@@ -143,8 +139,8 @@ onUnmounted(() => {
               <span class="meta">{{ gradingStateText(submission) }}</span>
             </div>
             <div class="row-wrap">
-              <span class="meta">状态：{{ submission.status }}</span>
-              <span v-if="submission.score != null" class="meta">得分：<strong>{{ submission.score }}</strong></span>
+              <span class="meta">状态：{{ badge.label }}</span>
+              <span v-if="hasPublishedScore(submission) && submission.score != null" class="meta">得分：<strong>{{ submission.score }}</strong></span>
               <span v-if="submission.execution_time_ms != null" class="meta">执行时间：<strong>{{ submission.execution_time_ms }}ms</strong></span>
               <span class="meta">提交时间：{{ formatDateTime(submission.created_at) }}</span>
             </div>
@@ -161,7 +157,7 @@ onUnmounted(() => {
         </div>
 
         <StudentAIGradingResult
-          v-if="submission.grading_breakdown"
+          v-if="showGradingBreakdown(submission)"
           :breakdown="submission.grading_breakdown"
         />
 
