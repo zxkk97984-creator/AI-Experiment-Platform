@@ -123,8 +123,36 @@ def lock_authority(db, offering_id, actor, *, write=True):
     return require_offering(db, offering_id, current, write=write)
 
 
+def _claim_initial_book(db, offering_id):
+    # The teaching-offering lock already protects this write. Don't lock
+    # a missing InnoDB key: unrelated classes may share its index gap.
+    if db.get_bind().dialect.name != 'mysql':
+        return None
+    if db.scalar(select(Gradebook.id).where(Gradebook.offering_id == offering_id)) is not None:
+        return None
+
+    from sqlalchemy.exc import IntegrityError
+    try:
+        with db.begin_nested():
+            book = Gradebook(offering_id=offering_id, revision=1)
+            db.add(book)
+            db.flush()
+    except IntegrityError as exc:
+        # An older authentication snapshot may not see an existing book.
+        # Fall through to the original locking read, including revision checks.
+        if not db.is_active or exc.orig.args[:1] != (1062,) or 'uq_gradebook_offering' not in str(exc.orig):
+            raise
+        return None
+    seed_book(db, book)
+    return book
+
+
 def lock_book(db, offering_id, actor, expected_revision, *, write=True, create=False):
     lock_authority(db, offering_id, actor, write=write)
+    if create and expected_revision == 0:
+        initial = _claim_initial_book(db, offering_id)
+        if initial is not None:
+            return initial
     book = book_for(db, offering_id, lock=True)
     if book is None:
         if not create or expected_revision != 0:
@@ -216,7 +244,6 @@ def save_config(db, offering_id, actor, payload):
         db.execute(update(GradebookColumn).where(GradebookColumn.id.in_([c.id for c in reassigned]))
                    .values(source_kind='manual', source_id=None))
         db.flush()
-    keep_categories = set()
     for pos, cfg in enumerate(payload.categories):
         category = category_map.get(cfg.key)
         if not category:
@@ -224,7 +251,7 @@ def save_config(db, offering_id, actor, payload):
             db.add(category)
         category.title, category.weight, category.position = cfg.title, cfg.weight, pos
         category.weight_mode = cfg.weight_mode
-        db.flush(); keep_categories.add(category.id)
+        db.flush()
         for index, col_cfg in enumerate(cfg.columns):
             column = column_map.get(col_cfg.key)
             is_new = column is None
@@ -243,8 +270,12 @@ def save_config(db, offering_id, actor, payload):
             column.source_kind, column.source_id = col_cfg.source_kind, col_cfg.source_id
             column.selection, column.position = col_cfg.selection, index
             db.flush()
-    db.execute(delete(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                               GradebookCategory.id.not_in(keep_categories)))
+    # Only delete locked categories from this book. A negative range DELETE
+    # can scan and lock a concurrent teacher's newly seeded categories.
+    for category in old_categories:
+        if category.key not in keep_category_keys:
+            db.delete(category)
+    db.flush()
     audit(db, actor.id, 'gradebook.configure', 'offering', offering_id,
           changes={'revision': book.revision, 'categories': sorted(keep_category_keys)})
     return book
@@ -294,6 +325,8 @@ def _require_category_space(db, category_id):
 
 
 def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
+    if (binding is None or binding.enabled) and ((binding and binding.category_key) or default_key):
+        _claim_initial_book(db, offering_id)
     book = book_for(db, offering_id, lock=True)
     # A concurrent first binding may have created the book, category and column
     # together. Resolve all three from the state protected by the offering lock.
