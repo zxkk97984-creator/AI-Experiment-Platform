@@ -342,6 +342,8 @@ def recover_stale_ai_grades(db: Session, redis_client: Redis) -> dict[str, int]:
                 CodeGrade.id == grade.id,
                 CodeGrade.status == "queued",
                 CodeGrade.queued_at == grade.queued_at,
+                # A previous row can expire this object; recheck the cutoff on the current row.
+                CodeGrade.queued_at < queued_threshold,
             )
             .values(queued_at=now)
         )
