@@ -1060,13 +1060,10 @@ def list_versions(
         .order_by(NotebookTemplateVersion.version_number)
     ).all()
     assets_service = StudioAssetManifestService.from_settings(settings or Settings())
-    result: list[StudioVersionRead] = []
-    for version in versions:
-        manifest_id, assets = assets_service.version_assets(
-            db, version.id, version.assets_dir
-        )
-        result.append(_version_read(version, manifest_id=manifest_id, assets=assets))
-    return result
+    return [
+        _version_read(version, manifest_id=manifest_id, assets=assets)
+        for version, manifest_id, assets in assets_service.history_assets(db, versions)
+    ]
 
 
 def get_version(
