@@ -349,8 +349,12 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             updated_at=first.last_activity_at, route=first.route,
         )
 
-    announcements = list_visible_announcements(db, user, now, limit=PRIORITY_CAP)
-    summary.unread_announcement_count = unread_announcement_count(db, user, now)
+    announcements = list_visible_announcements(
+        db, user, now, limit=PRIORITY_CAP, course_id=scope_course, offering_id=scope_offering,
+    )
+    summary.unread_announcement_count = unread_announcement_count(
+        db, user, now, course_id=scope_course, offering_id=scope_offering,
+    )
     priority_items = sorted(filter(in_scope, priority_items),
                             key=lambda item: (not item.in_progress, _asc_sort_key(item.time_at),
                                               item.kind != 'exam', item.id))
