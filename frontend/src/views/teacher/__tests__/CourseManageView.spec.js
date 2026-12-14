@@ -170,4 +170,70 @@ describe('课程管理页 CourseManageView', () => {
 
     expect(pushMock).toHaveBeenCalledWith('/teacher/courses/13/manage')
   })
+
+  it.each(['resolve', 'reject'])('较早的筛选响应（%s）不能覆盖后来的列表、统计或打开目标', async mode => {
+    let resolve, reject
+    coursesAPI.list.mockReturnValueOnce(new Promise((ok, fail) => { resolve = ok; reject = fail }))
+    const wrapper = await mountPage()
+    await flushPromises()
+    const row = { ...makeCourses(1)[0], id: 88, title: '同名课', code: 'B-0088' }
+    coursesAPI.list.mockResolvedValueOnce({ data: { items: [row], total: 1, summary: { total: 35 } } })
+    await wrapper.get('[aria-label="状态筛选"]').setValue('published')
+    await flushPromises()
+    if (mode === 'resolve') resolve({ data: { items: makeCourses(2), total: 2, summary: { total: 2 } } })
+    else reject(new Error('旧请求失败'))
+    await flushPromises()
+    expect(wrapper.get('.m-value').text()).toBe('35')
+    expect(showToastMock).not.toHaveBeenCalled()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('tbody tr').text()).toContain('B-0088')
+    await wrapper.get('.course-link').trigger('click')
+    expect(pushMock).toHaveBeenCalledWith('/teacher/courses/88/manage')
+  })
+
+  it('搜索防抖期间不允许操作旧行，立即更改筛选也不重复请求', async () => {
+    coursesAPI.list.mockResolvedValue({ data: { items: makeCourses(1), total: 1 } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    vi.useFakeTimers()
+    try {
+      await wrapper.get('input[type="search"]').setValue('B-0088')
+      expect(wrapper.find('.course-link').exists()).toBe(false)
+      await wrapper.get('[aria-label="排序"]').setValue('title')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(coursesAPI.list).toHaveBeenCalledTimes(2)
+      expect(coursesAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'B-0088', sort_by: 'title' }))
+      await wrapper.get('input[type="search"]').setValue('A')
+      wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(300)
+      expect(coursesAPI.list).toHaveBeenCalledTimes(2)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('在末页发布最后一门草稿后回到有效页，双击不会重复发布', async () => {
+    const draft = {
+      ...makeCourses(1)[0], id: 11, status: 'draft', cover: '/cover.png', start_time: '2026-12-01',
+      academic_term_id: 1, course_offerings: [{ status: 'active' }], visibility: 'class', default_score: 0,
+    }
+    let done
+    coursesAPI.update.mockReturnValueOnce(new Promise(resolve => { done = resolve }))
+    let total = 11
+    coursesAPI.list.mockImplementation(async ({ page }) => ({
+      data: { items: page === 1 ? makeCourses(10) : total > 10 ? [draft] : [], total },
+    }))
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="状态筛选"]').setValue('draft')
+    await wrapper.get('[aria-label="第 2 页"]').trigger('click')
+    const publish = wrapper.get('.course-actions .btn-secondary')
+    await publish.trigger('click')
+    await publish.trigger('click')
+    expect(coursesAPI.update).toHaveBeenCalledTimes(1)
+    expect(coursesAPI.update).toHaveBeenCalledWith(11, { status: 'published' })
+    total = 10
+    done()
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(10)
+    expect(coursesAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, status_filter: 'draft' }))
+  })
 })
