@@ -1,7 +1,7 @@
 <script setup>
 // 我的课程（参考图 02）：标题 + 状态标签页 + 搜索 + 横向课程行。
 // 选课状态以后端 is_enrolled 为准，只对已选课程抓取章节；
-// 进度与下一步全部来自本地真实学习记录，失败降级为 0 而不是隐藏课程。
+// 进度与下一步来自各教学班的服务端记录，失败时保留课程入口。
 
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -65,36 +65,25 @@ async function fetchCourses() {
 }
 
 async function loadRows() {
-  // 选课状态以后端 is_enrolled 为准：只对已选课程抓取章节与服务端进度，
-  // 不再用章节 403 猜测是否已选课；进度以服务端为事实（TASK-018）。
-  const results = await Promise.allSettled(
-    courses.value.map((c) =>
-      c.is_enrolled
-        ? Promise.all([coursesAPI.getChapters(c.id), progressAPI.getCourse(c.id)])
-        : Promise.resolve([{ data: { items: [] } }, { data: null }]),
-    ),
-  )
-  rows.value = courses.value.map((course, i) => {
-    const res = results[i]
-    const enrolled = course.is_enrolled === true
-    const chapters = enrolled ? (res.value?.[0]?.data?.items || []) : []
-    const serverProgress = enrolled ? (res.value?.[1]?.data || null) : null
-    const nextLessonId = serverProgress?.next_lesson_id
-    let nextLesson = null
-    for (const ch of chapters) {
-      for (const l of ch?.lessons || []) {
-        if (l.id === nextLessonId) nextLesson = l
-      }
-    }
-    return {
-      course,
-      enrolled,
-      chapters,
-      progress: serverProgress?.percent ?? 0,
-      nextLesson,
-      chapterTitle: chapters[0]?.title || '',
-    }
-  })
+  // 章节属于课程，只加载一次；进度属于教学班，同课不同班必须分别查。
+  const groups = await Promise.all(courses.value.map(async course => {
+    if (!course.is_enrolled) return [{ course, enrolled: false }]
+    const offerings = course.course_offerings?.length ? course.course_offerings : [null]
+    const [chapters, ...progressResults] = await Promise.allSettled([
+      coursesAPI.getChapters(course.id),
+      ...offerings.map(item => progressAPI.getCourse(course.id, item?.id)),
+    ])
+    const lessons = (chapters.value?.data?.items || []).flatMap(chapter => chapter.lessons || [])
+    return offerings.map((offering, index) => {
+      const progress = progressResults[index].value?.data
+      const nextId = progress?.next_lesson_id
+      // 下一课可能在章节列表的下一页；章节请求失败也不应吞掉已知的课时 ID。
+      const nextTitle = nextId == null ? null : lessons.find(lesson => lesson.id === nextId)?.title
+      const done = progress?.total > 0 && progress.completed === progress.total && nextId == null
+      return { course, enrolled: true, offering, progress, nextId, nextTitle, done }
+    })
+  }))
+  rows.value = groups.flat()
 }
 
 const filteredRows = computed(() => {
@@ -102,28 +91,25 @@ const filteredRows = computed(() => {
   const q = query.value.trim().toLowerCase()
   if (q) {
     list = list.filter((r) =>
-      [r.course.title, r.course.description || ''].join(' ').toLowerCase().includes(q),
+      [r.course.title, r.course.description || '', courseOfferingLabel(r.offering)].join(' ').toLowerCase().includes(q),
     )
   }
-  if (activeTab.value === 'active') return list.filter((r) => r.progress > 0 && r.progress < 100)
-  if (activeTab.value === 'done') return list.filter((r) => r.progress === 100)
+  if (activeTab.value === 'active') return list.filter((r) => r.progress?.completed > 0 && !r.done)
+  if (activeTab.value === 'done') return list.filter((r) => r.done)
   return list
 })
 
-function goDetail(id) { router.push(`/student/courses/${id}`) }
-function goLesson(id, lesson) { router.push(`/student/courses/${id}/lessons/${lesson.id}`) }
-
-function metaText(row) {
-  const list = row.course.course_offerings || []
-  if (!list.length) return '课程教学班待管理员安排'
-  const label = courseOfferingLabel(list[0])
-  return list.length > 1 ? `${label} 等 ${list.length} 个教学班` : label
+function openCourse(row, lessonId) {
+  const path = `/student/courses/${row.course.id}` + (lessonId == null ? '' : `/lessons/${lessonId}`)
+  router.push(row.offering?.id ? { path, query: { offering_id: String(row.offering.id) } } : path)
 }
 
 function nextText(row) {
   if (!row.enrolled) return '加入课程后开始学习'
-  if (row.nextLesson) return `下一步：${row.nextLesson.title}`
-  return '本课程已全部完成'
+  if (!row.progress) return '进入课程查看学习安排'
+  if (row.nextId != null) return row.nextTitle ? `下一步：${row.nextTitle}` : '继续下一课时'
+  if (row.done) return '本课程已全部完成'
+  return row.progress.total === 0 ? '暂无已发布课时' : '进入课程查看学习安排'
 }
 
 onMounted(() => { fetchCourses(); fetchGradeOfferings() })
@@ -140,7 +126,7 @@ onBeforeUnmount(() => { ++gradeGeneration })
           <h1 class="page-title">我的课程</h1>
           <p class="lead page-sub">查看课程进度，继续你的学习旅程</p>
         </div>
-        <div class="ph-actions"><span class="page-count">{{ rows.length }} 门课程</span></div>
+        <div class="ph-actions"><span class="page-count">{{ courses.length }} 门课程</span></div>
       </section>
 
       <p v-if="route.query?.notice === 'invalid-course-context'" role="alert" class="account-error">旧链接指定的课程或班级不可访问，请从课程列表重新选择。</p>
@@ -190,20 +176,27 @@ onBeforeUnmount(() => { ++gradeGeneration })
       >
         <!-- 课程行列表 -->
         <div class="course-list">
-          <article v-for="row in filteredRows" :key="row.course.id" class="course-row">
+          <article v-for="row in filteredRows" :key="[row.course.id, row.offering?.id].join(':')" class="course-row">
             <!-- 身份（约 34%） -->
-            <button type="button" class="course-row-link" @click="goDetail(row.course.id)">
+            <button type="button" class="course-row-link" @click="openCourse(row)">
               <CourseIdentity
                 :title="row.course.title"
-                :meta="metaText(row)"
+                :meta="courseOfferingLabel(row.offering) || '课程教学班待管理员安排'"
                 :cover-url="getCourseCoverUrl(row.course)"
               />
             </button>
 
             <!-- 进度（约 22%） -->
             <div class="course-row-progress">
-              <span class="progress-text">{{ row.enrolled ? `已学 ${row.progress}%` : '尚未加入' }}</span>
-              <UiProgress :value="row.progress" />
+              <span v-if="!row.enrolled" class="progress-text">尚未加入</span>
+              <span v-else-if="!row.progress" class="progress-text">进度暂不可用</span>
+              <span v-else-if="!row.done && row.progress.percent === 100" class="progress-text">
+                已学 {{ row.progress.completed }} / {{ row.progress.total }} 课时
+              </span>
+              <template v-else>
+                <span class="progress-text">已学 {{ row.progress.percent }}%</span>
+                <UiProgress :value="row.progress.percent" />
+              </template>
             </div>
 
             <!-- 下一步 + 动作 -->
@@ -214,12 +207,12 @@ onBeforeUnmount(() => { ++gradeGeneration })
                   v-if="row.enrolled"
                   type="button"
                   class="btn-primary continue-btn"
-                  @click="row.nextLesson ? goLesson(row.course.id, row.nextLesson) : goDetail(row.course.id)"
+                  @click="openCourse(row, row.nextId)"
                 >
-                  {{ row.nextLesson ? '继续学习' : '查看课程' }}
+                  {{ row.nextId != null ? '继续学习' : '查看课程' }}
                 </button>
                 <span v-else class="class-enrolled">等待管理员安排教学班</span>
-                <button type="button" class="btn-outline detail-btn" @click="goDetail(row.course.id)">
+                <button type="button" class="btn-outline detail-btn" @click="openCourse(row)">
                   课程详情
                 </button>
               </div>
