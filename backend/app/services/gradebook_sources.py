@@ -9,6 +9,36 @@ from app.models import (CodeGrade, Exam, ExamQuestion, ExamSubmission, Experimen
                         LabRun, LabSubmission, Submission)
 
 
+def _plain_audiences(db, columns, targets, offering_id, student_ids, makeup):
+    # Reuse the already loaded active roster only for ordinary whole-class
+    # previews. Overrides and narrowed audiences go through the policy service.
+    from app.models import AssignmentAudienceStudent, ExamAudienceStudent
+    from app.models.teaching import CourseOffering
+    from app.services.audience_service import ALL_ENROLLED
+
+    by_kind = defaultdict(set)
+    for col in columns:
+        task = targets.get(col.id)
+        if (col.source_kind in ('assignment', 'exam') and task is not None
+                and task.audience_mode == ALL_ENROLLED):
+            by_kind[col.source_kind].add(task.id)
+    by_kind['exam'].update(task.id for task in makeup if task.audience_mode == ALL_ENROLLED)
+    if not any(by_kind.values()):
+        return {}
+    offering = db.get(CourseOffering, offering_id)
+    if not offering or offering.status != 'active':
+        return {}
+    roster = frozenset(student_ids)
+    audiences = {}
+    for kind, key in (('assignment', AssignmentAudienceStudent.assignment_id),
+                      ('exam', ExamAudienceStudent.exam_id)):
+        ids = by_kind[kind]
+        if ids:
+            custom = set(db.scalars(select(key).where(key.in_(ids)).distinct()))
+            audiences.update(((kind, ident), roster) for ident in ids - custom)
+    return audiences
+
+
 def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=False):
     cache = {}
 
@@ -45,9 +75,13 @@ def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=Fals
                   'id offering_id course_id makeup_for_id makeup_rule audience_mode end_at show_score_after_grading') if kinds['exam'] else []
     cache['makeup'] = {e.makeup_for_id: e for e in makeup}
     kinds['exam'].update(e.id for e in makeup)
-    cache['audience'] = {(kind, ident): effective_student_ids(
-        db, task_type=kind, task_id=ident, course=None, current=lock)
-        for kind in ('assignment', 'exam') for ident in kinds[kind]}
+    audiences = {} if lock else _plain_audiences(db, columns, targets, offering_id, student_ids, makeup)
+    for kind in ('assignment', 'exam'):
+        for ident in kinds[kind]:
+            if (kind, ident) not in audiences:
+                audiences[kind, ident] = effective_student_ids(
+                    db, task_type=kind, task_id=ident, course=None, current=lock)
+    cache['audience'] = audiences
     exam_questions = read(ExamQuestion, ExamQuestion.exam_id.in_(kinds['exam']),
                           'id exam_id points') if kinds['exam'] and student_ids else []
     group('exam_questions', exam_questions, lambda row: row.exam_id)

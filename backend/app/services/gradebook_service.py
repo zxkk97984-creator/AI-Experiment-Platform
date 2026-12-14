@@ -148,12 +148,30 @@ def config_read(db, book, *, lock=False):
          'allocation_status': col.allocation_status} for col in columns if col.category_id == c.id]} for c in groups]
 
 
+_SOURCE_MODELS = {'assignment': Assignment, 'exam': Exam, 'experiment': OfferingExperiment}
+
+
+def _draft_target_rows(db, columns, offering_id):
+    # Only the non-locking preview uses this map. A publication still follows
+    # the established ordering for acquiring each source and delivery lock.
+    rows = {}
+    for kind, model in _SOURCE_MODELS.items():
+        ids = {col.source_id for col in columns if col.source_kind == kind}
+        if ids:
+            query = select(model).where(model.offering_id == offering_id, model.id.in_(ids))
+            rows.update(((kind, task.id), task) for task in db.scalars(query))
+    return rows
+
+
 def source_target(db, kind, ident, offering_id, *, lock=False):
-    model = {'assignment': Assignment, 'exam': Exam, 'experiment': OfferingExperiment}.get(kind)
+    model = _SOURCE_MODELS.get(kind)
     if not model: return None
     query = select(model).where(model.id == ident)
     if lock: query = query.with_for_update().execution_options(populate_existing=True)
-    source = db.scalar(query)
+    return _checked_source(db.scalar(query), kind, offering_id)
+
+
+def _checked_source(source, kind, offering_id):
     if not source or source.offering_id != offering_id:
         raise api_error(422, 'GRADE_SOURCE_SCOPE', '成绩来源必须属于当前授课实例')
     if kind == 'exam' and source.makeup_for_id:
@@ -675,9 +693,15 @@ def calculate(db, book, *, lock=False):
     # before the record would deadlock with a student's formal submission.
     students = roster(db, book.offering_id, lock=lock)
     targets = {}
+    loaded = None if lock else _draft_target_rows(db, columns, book.offering_id)
     for col in columns:
         if col.source_kind == 'manual': continue
-        try: targets[col.id] = source_target(db, col.source_kind, col.source_id, book.offering_id, lock=False)
+        try:
+            if loaded is None:
+                targets[col.id] = source_target(db, col.source_kind, col.source_id, book.offering_id)
+            else:
+                task = loaded.get((col.source_kind, col.source_id))
+                targets[col.id] = _checked_source(task, col.source_kind, book.offering_id)
         except HTTPException as exc:
             if exc.detail['code'] not in ('GRADE_SOURCE_SCOPE', 'GRADE_SOURCE_UNPUBLISHED'): raise
             targets[col.id] = None
