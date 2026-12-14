@@ -414,13 +414,30 @@ def require_student(db, offering_id, student_id, *, lock=False):
     if found is None: raise api_error(422, 'GRADEBOOK_STUDENT_SCOPE', '学生不在当前授课实例')
 
 
+def _try_grade_insert(db, constraint, write, *args):
+    # A repeatable-read snapshot can miss an already committed grade. Roll
+    # back only this batch, then let the caller re-read the actual cells
+    # under the original book lock. Never retry a different integrity error.
+    from sqlalchemy.exc import IntegrityError
+    try:
+        with db.begin_nested():
+            write(db, *args)
+        return True
+    except IntegrityError as exc:
+        if not db.is_active or exc.orig.args[:1] != (1062,) or constraint not in str(exc.orig):
+            raise
+        return False
+
+
 def update_entries(db, offering_id, actor, payload):
     book = lock_book(db, offering_id, actor, payload.expected_revision)
     columns = {c.key: c for c in categories(db, book, lock=True)[1]}
     from app.services.audience_service import effective_student_ids
-    audiences = {}
+    audiences, members, edits = {}, set(), []
     for change in payload.entries:
-        require_student(db, offering_id, change.student_id, lock=True)
+        if change.student_id not in members:
+            require_student(db, offering_id, change.student_id, lock=True)
+            members.add(change.student_id)
         column = columns.get(change.column_key)
         if not column: raise api_error(422, 'GRADEBOOK_COLUMN_NOT_FOUND', '成绩栏目不存在')
         if column.source_kind in ('exam', 'assignment') and change.state != 'auto':
@@ -433,9 +450,33 @@ def update_entries(db, offering_id, actor, payload):
             raise api_error(422, 'GRADEBOOK_SOURCE_REQUIRED', '人工栏目不能自动取分')
         if change.state == 'scored' and column.source_kind != 'manual' and not (change.reason and change.reason.strip()):
             raise api_error(422, 'GRADEBOOK_REASON_REQUIRED', '覆盖来源成绩必须填写调分原因')
-        entry = db.scalar(select(GradebookEntry).where(GradebookEntry.column_id == column.id,
-                                                       GradebookEntry.student_id == change.student_id)
-                          .with_for_update().execution_options(populate_existing=True))
+        edits.append((column, change))
+
+    # InnoDB locks gaps even for a point FOR UPDATE that found nothing.
+    # On a new gradebook two unrelated classes can then block each other's
+    # very first INSERT. Use a snapshot only to skip *absent* keys; existing
+    # cells still need a current read for the before-value in the audit.
+    if db.get_bind().dialect.name == 'mysql':
+        students_by_column = {}
+        for column, change in edits:
+            students_by_column.setdefault(column.id, []).append(change.student_id)
+        known = {(column_id, student_id) for column_id, students in students_by_column.items()
+                 for student_id in db.scalars(select(GradebookEntry.student_id).where(
+                     GradebookEntry.column_id == column_id, GradebookEntry.student_id.in_(students)))}
+        if len(known) < len(edits) and _try_grade_insert(
+                db, 'uq_gradebook_entry', _write_entries, book, actor, edits, known):
+            return book
+    _write_entries(db, book, actor, edits)
+    return book
+
+
+def _write_entries(db, book, actor, edits, known=None):
+    for column, change in edits:
+        entry = None
+        if known is None or (column.id, change.student_id) in known:
+            entry = db.scalar(select(GradebookEntry).where(GradebookEntry.column_id == column.id,
+                                                           GradebookEntry.student_id == change.student_id)
+                              .with_for_update().execution_options(populate_existing=True))
         if entry is None:
             entry = GradebookEntry(column_id=column.id, student_id=change.student_id)
             db.add(entry)
@@ -446,15 +487,23 @@ def update_entries(db, offering_id, actor, payload):
               changes={'student_id': change.student_id, 'column': column.key, 'before': before,
                        'state': change.state, 'score': score_text(change.score), 'revision': book.revision})
     db.flush()
-    return book
 
 
 def adjust(db, offering_id, actor, payload):
     book = lock_book(db, offering_id, actor, payload.expected_revision)
     require_student(db, offering_id, payload.student_id, lock=True)
-    current = db.scalar(select(GradebookAdjustment).where(GradebookAdjustment.gradebook_id == book.id,
-                                                         GradebookAdjustment.student_id == payload.student_id)
-                            .with_for_update().execution_options(populate_existing=True))
+    query = select(GradebookAdjustment).where(GradebookAdjustment.gradebook_id == book.id,
+                                              GradebookAdjustment.student_id == payload.student_id)
+    if (payload.score is not None and db.get_bind().dialect.name == 'mysql'
+            and db.scalar(query.with_only_columns(GradebookAdjustment.id)) is None
+            and _try_grade_insert(db, 'uq_gradebook_adjustment', _write_adjustment, book, actor, payload, None)):
+        return book
+    current = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+    _write_adjustment(db, book, actor, payload, current)
+    return book
+
+
+def _write_adjustment(db, book, actor, payload, current):
     previous = score_text(current.score) if current else None
     if payload.score is None:
         if current: db.delete(current)
@@ -466,7 +515,6 @@ def adjust(db, offering_id, actor, payload):
     audit(db, actor.id, 'gradebook.adjust', 'gradebook', book.id, reason=payload.reason,
           changes={'student_id': payload.student_id, 'before': previous, 'after': score_text(payload.score), 'revision': book.revision})
     db.flush()
-    return book
 
 
 def pending(message, state='pending'):
