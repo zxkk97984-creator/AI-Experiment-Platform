@@ -604,20 +604,30 @@ export const useProgressionStore = defineStore('progression', () => {
   }
 
   // ── 尝试历史 ────────────────────────────────────────────
-  async function loadAttempts(stageId) {
-    if (!enabled.value || !recordId.value) return []
+  async function loadAttempts(stageId, page = 1) {
+    const record = recordId.value
+    if (!enabled.value || !record) return []
     const current = attemptsByStage.value[stageId]
-    if (current?.loading) return current.items || []
-    attemptsByStage.value = { ...attemptsByStage.value, [stageId]: { loading: true, items: current?.items || [], total: current?.total || 0 } }
+    if (current?.loading) return current.items
+    const pageSize = 20
+    attemptsByStage.value[stageId] = { loading: true, items: [], total: 0, page, pageCount: 1, error: '' }
+    // 同一关卡编号可跨实验复用，清除、重新打开或换记录后，原请求对象不再有效。
+    const pending = attemptsByStage.value[stageId]
+    const isCurrent = () => recordId.value === record && attemptsByStage.value[stageId] === pending
     try {
-      const response = await labProgressionAPI.listAttempts(recordId.value, stageId, { page: 1, page_size: 20 })
-      const items = response.data?.items || []
-      attemptsByStage.value = { ...attemptsByStage.value, [stageId]: { loading: false, items, total: response.data?.total ?? items.length } }
+      const { data } = await labProgressionAPI.listAttempts(record, stageId, { page, page_size: pageSize })
+      if (!isCurrent()) return []
+      const items = data?.items || []
+      const total = data?.total ?? items.length
+      pending.items = items
+      pending.total = total
+      pending.pageCount = Math.max(1, Math.ceil(total / (data?.page_size || pageSize)))
       return items
     } catch (cause) {
-      attemptsByStage.value = { ...attemptsByStage.value, [stageId]: { loading: false, items: current?.items || [], total: current?.total || 0 } }
-      app.showToast(progressionErrorMessage(cause, '尝试历史加载失败'), 'error')
+      if (isCurrent()) pending.error = progressionErrorMessage(cause, '尝试历史加载失败')
       return []
+    } finally {
+      if (isCurrent()) pending.loading = false
     }
   }
   function clearAttempts(stageId) {

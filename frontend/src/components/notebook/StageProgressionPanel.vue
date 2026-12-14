@@ -86,8 +86,23 @@ function stageTaskLabel(stageId) {
 }
 async function toggleAttempts(stageId) {
   expandedAttempts.value = { ...expandedAttempts.value, [stageId]: !expandedAttempts.value[stageId] }
-  if (expandedAttempts.value[stageId] && !attemptOf(stageId).items.length) await progression.loadAttempts(stageId)
+  if (expandedAttempts.value[stageId]) await progression.loadAttempts(stageId)
+  else progression.clearAttempts(stageId)
 }
+
+watch(() => progression.recordId, () => { expandedAttempts.value = {} })
+watch(() => progression.stages, (stages, previous) => {
+  // 服务端按新到旧分页；新增尝试后页边界已变，应回到最新记录。
+  for (const stage of stages) {
+    if (!expandedAttempts.value[stage.id]) continue
+    const before = previous.find(item => item.id === stage.id)
+    if (before?.attempt_count !== stage.attempt_count) {
+      progression.clearAttempts(stage.id)
+      progression.loadAttempts(stage.id)
+    }
+  }
+})
+
 function attemptChecks(attempt) {
   return attempt.checks || []
 }
@@ -224,6 +239,10 @@ defineExpose({ submitStages, selectedOptionalStageIds })
 
         <div v-if="expandedAttempts[stage.id]" class="stage-attempts" aria-label="尝试历史">
           <p v-if="attemptOf(stage.id).loading" class="stage-status" role="status">正在加载尝试记录…</p>
+          <div v-else-if="attemptOf(stage.id).error" role="alert" class="stage-actions">
+            {{ attemptOf(stage.id).error }}
+            <button type="button" class="btn btn-ghost btn-sm" @click="progression.loadAttempts(stage.id, attemptOf(stage.id).page)">重试</button>
+          </div>
           <p v-else-if="!attemptOf(stage.id).items.length" class="stage-status">暂无尝试记录。</p>
           <ul v-else class="stage-attempt-list">
             <li v-for="attempt in attemptOf(stage.id).items" :key="attempt.id" class="stage-attempt-item">
@@ -237,6 +256,13 @@ defineExpose({ submitStages, selectedOptionalStageIds })
               </p>
             </li>
           </ul>
+          <nav v-if="attemptOf(stage.id).pageCount > 1" class="stage-actions" :aria-label="stage.title + '尝试记录分页'">
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="attemptOf(stage.id).page === 1"
+              @click="progression.loadAttempts(stage.id, attemptOf(stage.id).page - 1)">上一页</button>
+            <span class="stage-status" aria-live="polite">{{ attemptOf(stage.id).page }} / {{ attemptOf(stage.id).pageCount }} · 共 {{ attemptOf(stage.id).total }} 条</span>
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="attemptOf(stage.id).page >= attemptOf(stage.id).pageCount"
+              @click="progression.loadAttempts(stage.id, attemptOf(stage.id).page + 1)">下一页</button>
+          </nav>
         </div>
       </li>
     </ol>

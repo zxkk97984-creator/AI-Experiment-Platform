@@ -348,6 +348,38 @@ describe('学生端分关学习状态机', () => {
     expect(progression.attemptsByStage['stage-1'].items).toHaveLength(1)
   })
 
+  it.each(['resolve', 'reject'])('切换实验后同名关卡不接受上一份尝试记录的 %s', async mode => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { progression } = setupStores()
+    await progression.open(101)
+    let resolve, reject
+    labProgressionAPI.listAttempts.mockReturnValueOnce(new Promise((ok, fail) => { resolve = ok; reject = fail }))
+    const stale = progression.loadAttempts('stage-1')
+    await progression.open(102)
+    labProgressionAPI.listAttempts.mockResolvedValueOnce({ data: { items: [{ id: 202 }], total: 1 } })
+    await progression.loadAttempts('stage-1')
+    if (mode === 'resolve') resolve({ data: { items: [{ id: 101 }], total: 1 } })
+    else reject(new Error('上个实验已关闭'))
+    await stale
+    expect(progression.attemptsByStage['stage-1'].items).toEqual([{ id: 202 }])
+    expect(toast).not.toHaveBeenCalled()
+  })
+
+  it('清除或退出后，不让迟到的尝试历史重新出现', async () => {
+    labProgressionAPI.getProgression.mockResolvedValue({ data: payload() })
+    const { progression } = setupStores()
+    await progression.open(101)
+    for (const close of [() => progression.clearAttempts('stage-1'), () => progression.destroy()]) {
+      let resolve
+      labProgressionAPI.listAttempts.mockReturnValueOnce(new Promise(ok => { resolve = ok }))
+      const stale = progression.loadAttempts('stage-1')
+      close()
+      resolve({ data: { items: [{ id: 1 }], total: 1 } })
+      await stale
+      expect(progression.attemptsByStage).toEqual({})
+    }
+  })
+
   it('passes the configured stage timeout to the execution poll deadline', async () => {
     const stageWithTimeout = { ...payload().stages[0], timeout_seconds: 7200 }
     labProgressionAPI.getProgression.mockResolvedValue({ data: payload({ stages: [stageWithTimeout, payload().stages[1]] }) })
