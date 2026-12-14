@@ -7,7 +7,7 @@ from sqlalchemy.orm import defer
 from app.api.courses import ensure_course_manager, lock_course_for_write
 from app.dependencies import get_current_user, get_db, require_roles
 from app.errors import api_error
-from app.models import AcademicTerm, Course, TeachingClass
+from app.models import AcademicTerm, Course, Exam, TeachingClass
 from app.models.gradebook import GradebookSnapshot
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.schemas.gradebook import GradebookBinding, AdjustmentUpdate, ConfigUpdate, CourseTemplateUpdate, EntriesUpdate, RevisionAction
@@ -131,6 +131,12 @@ def binding_options(offering_id: int, db=Depends(get_db), user=Depends(require_r
     sources = grades.source_options(db, offering_id)
     exams = [s for s in sources if s['kind'] == 'exam' and any(
         b['kind'] == 'exam' and b['id'] == s['id'] and b['enabled'] for b in bindings)]
+    if exams:
+        # Draft retakes reserve an original too. Do not expose other drafts' details.
+        reserved = set(db.scalars(select(Exam.makeup_for_id).where(
+            Exam.offering_id == offering_id, Exam.makeup_for_id.is_not(None))))
+        for original in exams:
+            original['has_makeup'] = original['id'] in reserved
     return {'exams': exams, 'bindings': bindings, 'book_revision': book.revision if book else 0,
             'categories': [{'key': row['key'], 'title': row['title'], 'weight_mode': row['weight_mode']}
                            for row in config]}
@@ -182,7 +188,14 @@ def snapshots(offering_id: int, db=Depends(get_db), user=Depends(get_current_use
     rows = db.scalars(query.where(GradebookSnapshot.gradebook_id == book.id)
                       .order_by(GradebookSnapshot.revision.desc())).all() if book else []
     if user.role == 'student': rows = [r for r in rows if any(x['student_id'] == user.id for x in r.payload['rows'])]
-    return {'items': [{'id': r.id, 'revision': r.revision, 'kind': r.kind, 'created_at': r.created_at, 'reason': r.reason} for r in rows]}
+    items = []
+    for row in rows:
+        item = {'id': row.id, 'revision': row.revision, 'kind': row.kind,
+                'created_at': row.created_at, 'reason': row.reason}
+        if user.role in ('teacher', 'admin') and row.kind == 'archive':
+            item['source_snapshot_id'] = row.source_snapshot_id
+        items.append(item)
+    return {'items': items}
 
 
 @router.get('/snapshots/{snapshot_id}')

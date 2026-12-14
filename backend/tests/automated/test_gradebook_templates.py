@@ -568,3 +568,26 @@ def test_publish_makeup_reuses_original_and_rejects_duplicate(client, book):
     assert not any(c['source_id'] == retake for group in read(client, book)['config'] for c in group['columns'])
     duplicate = create_exam(client, book, exam_kind='midterm', title='重复补考')
     assert release(duplicate, makeup_for_id=original, makeup_rule='highest').status_code == 409
+
+
+def test_binding_options_track_reserved_makeup_and_release_it(client, book):
+    def patch(exam_id, **changes):
+        response = client.patch(f'/api/v1/exams/{exam_id}', headers=book.headers, json=changes)
+        assert response.status_code == 200, response.text
+
+    def options():
+        response = client.get(f'{API}/offerings/{book.offering}/binding-options', headers=book.headers)
+        assert response.status_code == 200, response.text
+        return {row['id']: row['has_makeup'] for row in response.json()['exams']}
+
+    first, second, retake = [create_exam(client, book, exam_kind='midterm', title=title)
+                             for title in ('正考一', '正考二', '补考')]
+    patch(first, status='published')
+    patch(second, status='published')
+    assert options() == {first: False, second: False}
+    patch(retake, makeup_for_id=first, makeup_rule='highest')
+    assert options() == {first: True, second: False}
+    patch(retake, makeup_for_id=None, makeup_rule=None)
+    assert options() == {first: False, second: False}
+    patch(retake, status='published', makeup_for_id=second, makeup_rule='capped')
+    assert options() == {first: False, second: True}
