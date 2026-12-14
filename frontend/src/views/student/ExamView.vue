@@ -76,7 +76,7 @@ const timingNote = computed(() => {
   const end = exam.value?.end_at
   if (!end) return `开始后可获得完整 ${minutes} 分钟作答时间。`
   if (timingMode.value === 'per_student') return `进入后可获得完整 ${minutes} 分钟作答时间，最晚须在 ${formatDateTime(end)} 前开考。`
-  return `作答最多 ${minutes} 分钟，最迟 ${formatDateTime(end)} 交卷。晚入场可能不足 ${minutes} 分钟。`
+  return `作答最多 ${minutes} 分钟，最迟 ${formatDateTime(end)} 统一收卷。晚入场可能不足 ${minutes} 分钟。`
 })
 const startNote = computed(() => `${timingNote.value}确认开始后立即计时，退出或刷新不会暂停倒计时。`)
 const saveLabel = computed(() => ({
