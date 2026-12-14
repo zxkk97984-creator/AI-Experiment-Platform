@@ -112,7 +112,7 @@ function payloadFor() {
 
 async function submit() {
   if (!canSubmit.value) return
-  stopPolling(); submissionSequence++
+  // 仅在新作答受理后由 loadSubmission 接管轮询，提交失败不应打断上一次判题。
   submitting.value = true
   submitError.value = ''
   const payload = payloadFor()
@@ -123,6 +123,8 @@ async function submit() {
     baseline.value = payload.code
     mobilePane.value = 'results'
     lastPayload.value = null
+    submission.value = res.data
+    feedbackError.value = ''
     pollCount = 0
     app.showToast('已提交，正在排队判题', 'success')
     await loadSubmission(res.data.id)
