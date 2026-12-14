@@ -410,7 +410,10 @@ def usage(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
 ):
-    on_date = date_cls.fromisoformat(date) if date else None
+    try:
+        on_date = date_cls.fromisoformat(date) if date else None
+    except ValueError as exc:
+        raise api_error(422, "PRACTICE_USAGE_DATE_INVALID", "请选择有效的查询日期") from exc
     return practice_service.usage_summary(db, on_date=on_date)
 
 
