@@ -75,10 +75,8 @@ def exam_score_percentage(totals):
     )
 
 
-def expected_exam_counts(db: Session, exam_ids: list[int]) -> dict[int, int]:
-    """应考人数 = 当前有效发布范围与已有答卷学生的去重并集（仅用于统计）。"""
-    if not exam_ids:
-        return {}
+def expected_exam_roster(exam_ids: list[int]):
+    """应考名单 = 当前有效发布范围与已有答卷学生的去重并集（仅用于统计）。"""
 
     student_id = OfferingEnrollment.student_id
     in_class = exists(
@@ -111,7 +109,13 @@ def expected_exam_counts(db: Session, exam_ids: list[int]) -> dict[int, int]:
     attempts = select(ExamSubmission.exam_id, ExamSubmission.student_id).where(
         ExamSubmission.exam_id.in_(exam_ids)
     )
-    roster = current.union(attempts).subquery()
+    return current.union(attempts).subquery()
+
+
+def expected_exam_counts(db: Session, exam_ids: list[int]) -> dict[int, int]:
+    if not exam_ids:
+        return {}
+    roster = expected_exam_roster(exam_ids)
     return dict(db.execute(
         select(roster.c.exam_id, func.count()).group_by(roster.c.exam_id)
     ).all())

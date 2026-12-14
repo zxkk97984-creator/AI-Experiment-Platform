@@ -1,4 +1,5 @@
 """Expected counts on grade summaries include both current and historical students."""
+import pytest
 from sqlalchemy import event
 
 from app.models import Exam, ExamAudienceClass, ExamAudienceStudent, ExamSubmission
@@ -108,3 +109,48 @@ def test_exam_summary_keeps_separate_whitelist_and_empty_rosters(client, db_sess
         assert response.status_code == 200, response.text
         counts = {row["id"]: row["expected_count"] for row in response.json()[key]}
         assert counts == {ctx["exam"].id: 3, selected: 1, empty: 0}
+
+
+@pytest.mark.parametrize(("mode", "archive"), [
+    ("all_enrolled", True),
+    ("whitelist_only", False),
+    ("selected_classes", False),
+])
+def test_roster_changes_do_not_add_absent_students(
+    client, db_session_factory, school, mode, archive,  # noqa: F811
+):
+    source, destination = school["offerings"]
+    departing = school["users"]["a"].id
+    graded = create_user(db_session_factory, "exam-graded", "student")
+    admin, teacher = school["headers"]["admin"], school["headers"]["owner"]
+    url = f"/api/v1/offerings/{source}"
+    added = client.post(f"{url}/students", headers=admin, json={"student_ids": [graded.id], "reason": "补选"})
+    assert added.status_code == 200, added.text
+    with db_session_factory.begin() as db:
+        exam = Exam(course_id=school["course"], offering_id=source, title="期末考",
+                    status="published", audience_mode=mode)
+        db.add(exam)
+        db.flush()
+        if mode == "selected_classes":
+            db.add(ExamAudienceClass(exam_id=exam.id, teaching_class_id=school["classes"][0]))
+        if mode == "whitelist_only":
+            db.add(ExamAudienceStudent(exam_id=exam.id, student_id=departing, kind="include"))
+        if mode != "all_enrolled":
+            db.add(ExamAudienceStudent(exam_id=exam.id, student_id=graded.id, kind="include"))
+        db.add(ExamSubmission(exam_id=exam.id, student_id=graded.id, status="graded",
+                              score=80, grading_version_map={"1": {"points": 100}}))
+    grades = f"/api/v1/exams/{exam.id}/grades"
+    assert client.get(grades, headers=teacher).json()["total"] == 2
+    if archive:
+        changed = client.patch(url, headers=admin, json={"status": "archived", "reason": "结课"})
+    else:
+        changed = client.post(f"{url}/students/{departing}/transfer", headers=admin, json={
+            "destination_offering_id": destination, "reason": "转班",
+        })
+    assert changed.status_code == 200, changed.text
+    detail = client.get(grades, headers=teacher).json()
+    overview = client.get("/api/v1/teacher/grade-statistics", headers=teacher).json()["exams"][0]
+    listing = client.get("/api/v1/exams", headers=teacher).json()["items"][0]
+    assert overview["expected_count"] == listing["expected_count"] == 1
+    assert detail["total"] == detail["summary"]["expected_count"] == 1
+    assert [row["student_id"] for row in detail["items"]] == [graded.id]

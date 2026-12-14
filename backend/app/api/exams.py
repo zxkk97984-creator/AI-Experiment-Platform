@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.courses import can_access_course_content, ensure_course_manager, require_course
@@ -15,15 +15,13 @@ from app.config import Settings, get_settings
 from app.dependencies import get_current_user, get_db, get_redis_client, require_roles, PaginationParams, pagination
 from app.errors import api_error
 from app.models import (
-    CodeGrade, Course, Exam, ExamAnswer, ExamAudienceClass,
-    ExamAudienceStudent, ExamGrade, ExamQuestion, ExamSubmission,
-    ManualScoreAudit, QuestionRubric, TeachingClassStudent, User,
+    CodeGrade, Course, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission,
+    ManualScoreAudit, QuestionRubric, User,
 )
-from app.models.teaching import OfferingEnrollment
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
 from app.schemas.gradebook import ExamUpdateWithGradebook
 from app.services.exam_service import build_proctor_overview, build_student_exam_session, build_student_exam_summary, create_question, delete_question, exam_max_score, extend_exam_submission, force_submit_exam_submission, get_my_grade, get_question, hash_client_identity, list_questions, record_exam_events, release_exam_review, require_exam_editable, retry_exam_submission as retry_exam_submission_service, save_answer, start_exam as svc_start_exam, student_exam_status, submit_exam as svc_submit_exam, takeover_exam_session, update_question, validate_publish
-from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, frozen_exam_totals
+from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, expected_exam_roster, frozen_exam_totals
 from app.services.time_utils import as_utc, utc_now
 from app.services.audience_service import (
     effective_student_ids, exam_visible_condition, import_audience_students,
@@ -955,54 +953,8 @@ def exam_grades(
         ExamSubmission.student_id == User.id,
     )
 
-    offering_member = exists(
-        select(OfferingEnrollment.id).where(
-            OfferingEnrollment.offering_id == Exam.offering_id,
-            OfferingEnrollment.student_id == User.id,
-            OfferingEnrollment.status == "active",
-        )
-    )
-    selected_class_member = exists(
-        select(ExamAudienceClass.id)
-        .join(
-            TeachingClassStudent,
-            TeachingClassStudent.teaching_class_id == ExamAudienceClass.teaching_class_id,
-        )
-        .where(
-            ExamAudienceClass.exam_id == Exam.id,
-            TeachingClassStudent.student_id == User.id,
-            TeachingClassStudent.status == "active",
-        )
-    )
-    include_student = exists(
-        select(ExamAudienceStudent.id).where(
-            ExamAudienceStudent.exam_id == Exam.id,
-            ExamAudienceStudent.student_id == User.id,
-            ExamAudienceStudent.kind == "include",
-        )
-    )
-    exclude_student = exists(
-        select(ExamAudienceStudent.id).where(
-            ExamAudienceStudent.exam_id == Exam.id,
-            ExamAudienceStudent.student_id == User.id,
-            ExamAudienceStudent.kind == "exclude",
-        )
-    )
-    audience_condition = and_(
-        or_(
-            and_(Exam.audience_mode == "all_enrolled", offering_member),
-            and_(Exam.audience_mode == "selected_classes", selected_class_member),
-            include_student,
-        ),
-        or_(~exclude_student, include_student),
-    )
-    has_submission = exists(
-        select(ExamSubmission.id).where(
-            ExamSubmission.exam_id == exam_id,
-            ExamSubmission.student_id == User.id,
-        ).correlate(User, Exam)
-    )
-    student_scope = or_(audience_condition, has_submission)
+    roster = expected_exam_roster([exam_id])
+    student_scope = User.id.in_(select(roster.c.student_id))
 
     frozen_totals = frozen_exam_totals(db, exam_ids=[exam_id])
     percentage = exam_score_percentage(frozen_totals)
