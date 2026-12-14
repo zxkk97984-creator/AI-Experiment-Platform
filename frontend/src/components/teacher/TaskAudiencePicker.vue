@@ -3,8 +3,6 @@ import { computed, ref, watch } from 'vue'
 import TeachingClassMultiSelect from './TeachingClassMultiSelect.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { usersAPI } from '../../api/users.js'
-import { assignmentsAPI } from '../../api/assignments.js'
-import { examsAPI } from '../../api/exams.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useAppStore } from '../../stores/app.js'
@@ -19,11 +17,11 @@ const props = defineProps({
   whitelistIds: { type: Array, default: () => [] },
   excludedIds: { type: Array, default: () => [] },
   disabled: { type: Boolean, default: false },
+  csv: { type: Object, default: null },
 })
 
 const emit = defineEmits([
   'update:audienceMode', 'update:classIds', 'update:whitelistIds', 'update:excludedIds',
-  'imported',
 ])
 const app = useAppStore()
 const courseClasses = ref([])
@@ -31,7 +29,6 @@ const classesLoading = ref(false)
 const search = ref('')
 const candidates = ref([])
 const studentMap = ref(new Map())
-const importing = ref('')
 const offeringStudents = ref([])
 const offeringLegacyClassId = ref(null)
 const scopeError = ref('')
@@ -40,7 +37,7 @@ const scopeGuard = createLatestRequestGuard()
 const searchGuard = createLatestRequestGuard()
 const isScoped = computed(() => Boolean(props.offeringId))
 const canUseLegacyClasses = computed(() => !isScoped.value || Boolean(offeringLegacyClassId.value))
-const controlsDisabled = computed(() => props.disabled || (isScoped.value && !scopeReady.value))
+const controlsDisabled = computed(() => props.disabled || props.csv?.blocked || (isScoped.value && !scopeReady.value))
 
 const mode = computed({
   get: () => props.audienceMode,
@@ -68,6 +65,11 @@ function studentNo(id) {
 
 function addStudent(kind, student) {
   if (controlsDisabled.value || (isScoped.value && !offeringStudents.value.some(row => Number(row.id) === Number(student.id)))) return
+  const opposite = kind === 'include' ? excludedIds.value : whitelistIds.value
+  if (opposite.some(id => Number(id) === Number(student.id))) {
+    app.showToast('同一学生不能同时加入白名单与排除名单，请先从另一份名单移除', 'warning')
+    return
+  }
   if (kind === 'include') {
     if (whitelistIds.value.some((id) => Number(id) === Number(student.id))) return
     whitelistIds.value = [...whitelistIds.value, Number(student.id)]
@@ -175,25 +177,10 @@ async function loadOptions() {
   }
 }
 
-async function importCsv(kind) {
-  if (controlsDisabled.value) return
-  const input = document.getElementById(`audience-csv-${props.taskKind}-${props.taskId}-${kind}`)
-  const file = input?.files?.[0]
-  if (!file) return
-  importing.value = kind
-  try {
-    const api = props.taskKind === 'assignment' ? assignmentsAPI : examsAPI
-    const res = await api.importAudienceStudents(props.taskId, kind, file)
-    const data = res.data || {}
-    app.showToast(`导入完成：新增 ${data.created || 0}，更新 ${data.updated || 0}，跳过 ${data.skipped || 0}`, 'success')
-    emit('imported')
-    await loadOptions()
-  } catch (error) {
-    app.showToast(error.response?.data?.detail?.message || '导入失败', 'error')
-  } finally {
-    importing.value = ''
-    if (input) input.value = ''
-  }
+function importCsv(kind, input) {
+  const file = input.files?.[0]
+  input.value = ''
+  if (file && !controlsDisabled.value) props.csv?.upload(kind, file)
 }
 
 watch(() => [props.courseId, props.offeringId, props.taskId, props.taskKind], loadOptions, { immediate: true })
@@ -236,15 +223,15 @@ watch(() => [props.courseId, props.offeringId, props.taskId, props.taskKind], lo
       <div v-if="whitelistIds.length" class="student-tags">
         <span v-for="id in whitelistIds" :key="'w' + id" class="student-tag">
           {{ studentName(id) }} · {{ studentNo(id) }}
-          <button type="button" :disabled="disabled" @click="removeStudent('include', id)">×</button>
+          <button type="button" :disabled="controlsDisabled" @click="removeStudent('include', id)">×</button>
         </span>
       </div>
       <div class="student-add">
         <input v-model="search" type="search" :disabled="controlsDisabled" placeholder="搜索姓名、学号或账号" @keyup.enter.prevent="searchStudents" />
         <button type="button" class="btn btn-secondary btn-sm" :disabled="controlsDisabled" @click="searchStudents">搜索</button>
-        <label class="btn btn-ghost btn-sm">
-          {{ importing === 'include' ? '导入中…' : '导入 CSV' }}
-          <input :id="`audience-csv-${taskKind}-${taskId}-include`" type="file" accept=".csv,text/csv" hidden :disabled="controlsDisabled" @change="importCsv('include')" />
+        <label v-if="csv" class="btn btn-ghost btn-sm" :class="{ muted: controlsDisabled || csv.dirty }">
+          {{ csv.importing === 'include' ? '导入中…' : '导入 CSV' }}
+          <input :id="`audience-csv-${taskKind}-${taskId}-include`" type="file" accept=".csv,text/csv" hidden :disabled="controlsDisabled || csv.dirty" @change="importCsv('include', $event.target)" />
         </label>
       </div>
       <div v-if="candidates.length" class="student-candidates">
@@ -257,20 +244,20 @@ watch(() => [props.courseId, props.offeringId, props.taskId, props.taskKind], lo
     <div class="audience-block">
       <div class="audience-head">
         <strong>排除名单</strong>
-        <span class="audience-tip">从基础范围内排除；白名单优先于排除名单</span>
+        <span class="audience-tip">从基础范围内排除；不能与白名单重复</span>
       </div>
       <div v-if="excludedIds.length" class="student-tags">
         <span v-for="id in excludedIds" :key="'e' + id" class="student-tag">
           {{ studentName(id) }} · {{ studentNo(id) }}
-          <button type="button" :disabled="disabled" @click="removeStudent('exclude', id)">×</button>
+          <button type="button" :disabled="controlsDisabled" @click="removeStudent('exclude', id)">×</button>
         </span>
       </div>
       <div class="student-add">
         <input v-model="search" type="search" :disabled="controlsDisabled" placeholder="搜索要排除的学生" @keyup.enter.prevent="searchStudents" />
         <button type="button" class="btn btn-secondary btn-sm" :disabled="controlsDisabled" @click="searchStudents">搜索</button>
-        <label class="btn btn-ghost btn-sm">
-          {{ importing === 'exclude' ? '导入中…' : '导入 CSV' }}
-          <input :id="`audience-csv-${taskKind}-${taskId}-exclude`" type="file" accept=".csv,text/csv" hidden :disabled="controlsDisabled" @change="importCsv('exclude')" />
+        <label v-if="csv" class="btn btn-ghost btn-sm" :class="{ muted: controlsDisabled || csv.dirty }">
+          {{ csv.importing === 'exclude' ? '导入中…' : '导入 CSV' }}
+          <input :id="`audience-csv-${taskKind}-${taskId}-exclude`" type="file" accept=".csv,text/csv" hidden :disabled="controlsDisabled || csv.dirty" @change="importCsv('exclude', $event.target)" />
         </label>
       </div>
       <div v-if="candidates.length" class="student-candidates">
@@ -278,6 +265,17 @@ watch(() => [props.courseId, props.offeringId, props.taskId, props.taskKind], lo
           {{ student.real_name }} · {{ student.student_no || student.username }} <b>排除</b>
         </button>
       </div>
+    </div>
+    <p v-if="csv?.dirty && !disabled" class="audience-tip">名单有未保存的修改，请先保存后再导入 CSV。</p>
+    <div v-if="csv?.report" class="import-report" :role="csv.report.type === 'error' ? 'alert' : 'status'">
+      <strong>{{ csv.report.summary }}</strong>
+      <ul v-if="csv.report.errors.length">
+        <li v-for="row in csv.report.errors" :key="row.row">数据第 {{ row.row }} 行：{{ row.message }}</li>
+      </ul>
+    </div>
+    <div v-if="csv?.refreshFailed" role="alert">
+      名单刷新失败，请先刷新名单再保存或发布，无需重新上传。
+      <button type="button" class="btn btn-secondary btn-sm" @click="csv.refresh()">重试刷新</button>
     </div>
   </section>
 </template>
@@ -298,4 +296,7 @@ watch(() => [props.courseId, props.offeringId, props.taskId, props.taskKind], lo
 .student-candidates { display: flex; flex-wrap: wrap; gap: 6px; }
 .student-candidates button { display: inline-flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); cursor: pointer; }
 .student-candidates b { color: var(--accent); }
+.import-report { font-size: var(--text-sm); overflow-wrap: anywhere; }
+.import-report ul { max-height: 10rem; overflow: auto; padding-inline-start: 1.25rem; }
+.student-add .muted { opacity: .55; cursor: not-allowed; }
 </style>

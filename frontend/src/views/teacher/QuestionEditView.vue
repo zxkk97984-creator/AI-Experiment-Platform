@@ -15,6 +15,7 @@ import AiConfigForm from '../../components/ai/AiConfigForm.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
 import EnvironmentProfilePicker from '../../components/common/EnvironmentProfilePicker.vue'
+import { useTaskAudienceImport } from '../../composables/useTaskAudienceImport.js'
 import TaskAudiencePicker from '../../components/teacher/TaskAudiencePicker.vue'
 import QeMarkdownEditor from '../../components/teacher/question-editor/QeMarkdownEditor.vue'
 import QeCodeEditor from '../../components/teacher/question-editor/QeCodeEditor.vue'
@@ -151,6 +152,7 @@ const audienceMode = ref('all_enrolled')
 const audienceClassIds = ref([])
 const audienceWhitelistIds = ref([])
 const audienceExcludedIds = ref([])
+const csv = useTaskAudienceImport(assignment, assignmentsAPI, audienceWhitelistIds, audienceExcludedIds)
 const audienceSaving = ref(false)
 const assignmentDraft = computed(() => assignment.value?.status === 'draft')
 // TASK-020：AI 服务状态（enabled/ready）——禁用时显示治理门提示，AI 动作被服务端拒绝前先行禁用
@@ -335,6 +337,7 @@ async function saveSchedule(nextDue = pendingScheduleDue.value) {
 }
 
 async function saveAssignmentAudience() {
+  if (csv.blocked || audienceSaving.value) return
   audienceSaving.value = true
   try {
     const res = await assignmentsAPI.update(route.params.id, {
@@ -351,8 +354,6 @@ async function saveAssignmentAudience() {
     audienceSaving.value = false
   }
 }
-
-function onAudienceImported() { fetch() }
 
 // 保存作业默认环境与白名单（发布后绑定不可变，后端 409）
 async function saveAssignmentEnv() {
@@ -518,7 +519,7 @@ async function submitQuestion(fromPublish = false) {
 // 流程：先保存当前题目（草稿，失败即停）→ 调用发布接口 → 刷新作业状态。
 // 发布失败时明确区分「题目已保存」与「发布失败」两段。
 async function publishAssignment() {
- if (publishing.value) return
+ if (publishing.value || csv.blocked) return
  publishing.value = true
  let saved = false
  try {
@@ -674,7 +675,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-sm btn-primary qe-topbar-publish"
-            :disabled="!assignmentDraft || publishing"
+            :disabled="!assignmentDraft || publishing || csv.blocked"
             @click="openPublishConfirm"
           >
             <AppIcon name="arrow-right" :size="14" />
@@ -825,14 +826,14 @@ onBeforeUnmount(() => {
                 :class-ids="audienceClassIds"
                 :whitelist-ids="audienceWhitelistIds"
                 :excluded-ids="audienceExcludedIds"
-                :disabled="!assignmentDraft"
+                :disabled="!assignmentDraft || publishing || audienceSaving || loading"
                 @update:audience-mode="audienceMode = $event"
                 @update:class-ids="audienceClassIds = $event"
                 @update:whitelist-ids="audienceWhitelistIds = $event"
                 @update:excluded-ids="audienceExcludedIds = $event"
-                @imported="onAudienceImported"
+                :csv="csv"
               />
-              <button v-if="assignmentDraft" class="btn-primary btn-sm" :disabled="audienceSaving" @click="saveAssignmentAudience">保存发布范围</button>
+              <button v-if="assignmentDraft" class="btn-primary btn-sm" :disabled="audienceSaving || csv.blocked" @click="saveAssignmentAudience">保存发布范围</button>
             </div>
           </div>
         </div>

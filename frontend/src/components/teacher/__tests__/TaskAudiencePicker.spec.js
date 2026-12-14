@@ -108,6 +108,16 @@ describe('TaskAudiencePicker class authority', () => {
     wrapper.unmount()
   })
 
+  it.each(['include', 'exclude'])('手动加入 %s 时不能与另一份名单重复', async kind => {
+    const including = kind === 'include'
+    const wrapper = mountPicker(including ? { excludedIds: [3] } : { whitelistIds: [3] })
+    await flushPromises()
+    await wrapper.findAll('input[type="search"]')[0].trigger('keyup', { key: 'Enter' })
+    await wrapper.findAll('.student-candidates button')[including ? 0 : 1].trigger('click')
+    expect(wrapper.emitted(including ? 'update:whitelistIds' : 'update:excludedIds')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('共享模板保留原课程班级与学生候选行为', async () => {
     const wrapper = mountPicker({ offeringId: null, audienceMode: 'selected_classes' })
     await flushPromises()
