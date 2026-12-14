@@ -4,10 +4,11 @@ import { vDialogFocus } from '../../directives/dialogFocus.js'
 
 const props = defineProps({
   material: { type: Object, default: null }, chapters: { type: Array, default: () => [] },
+  checkCreateUrl: { type: String, default: '' },
   busy: Boolean, progress: { type: Number, default: null }, error: { type: String, default: '' },
   ordinaryMaxBytes: { type: Number, default: null }, largeMaxBytes: { type: Number, default: null },
 })
-const emit = defineEmits(['save', 'cancel', 'abort'])
+const emit = defineEmits(['save', 'cancel', 'abort', 'checked-empty'])
 // 编辑器由 v-if 为每次编辑创建；中间回执只提供版本和已上传文件，不能重置本次表单。
 const initial = props.material
 const form = ref({
@@ -38,7 +39,7 @@ const fileError = computed(() => {
   return file.value.size > maximum ? `文件大小超过 ${limitLabel(maximum)} 限制，请选择较小文件。` : ''
 })
 function save() {
-  if (props.busy || fileError.value) return
+  if (props.busy || props.checkCreateUrl || fileError.value) return
   emit('save', { ...form.value, file: form.value.source === 'file' ? file.value : null })
 }
 </script>
@@ -63,15 +64,20 @@ function save() {
           <label>发布状态<select v-model="form.status" :disabled="busy"><option value="draft">草稿</option><option value="published">发布给学生</option></select></label>
           <p v-if="busy" role="status">{{ progress === null ? '正在保存…' : `正在上传 ${progress}%` }}<button v-if="progress !== null" type="button" class="btn-ghost" @click="emit('abort')">取消上传</button></p>
           <p v-if="error" role="alert" class="error">{{ error }}</p>
+          <div v-if="checkCreateUrl" class="check-create">
+            <a class="btn-outline" :href="checkCreateUrl" target="_blank" rel="noopener noreferrer">核对资料列表（新窗口）</a>
+            <button type="button" class="btn-ghost" @click="emit('checked-empty')">已核对，没有草稿，允许重试</button>
+          </div>
           <p v-if="fileError" role="alert" class="error">{{ fileError }}</p>
         </div>
-        <footer class="modal-foot"><button type="button" class="btn-ghost" :disabled="busy" @click="emit('cancel')">取消</button><button type="submit" class="btn-primary" :disabled="busy || !form.title.trim() || !!fileError">{{ busy ? '保存中…' : '保存资料' }}</button></footer>
+        <footer class="modal-foot"><button type="button" class="btn-ghost" :disabled="busy" @click="emit('cancel')">取消</button><button type="submit" class="btn-primary" :disabled="busy || !!checkCreateUrl || !form.title.trim() || !!fileError">{{ busy ? '保存中…' : '保存资料' }}</button></footer>
       </form>
     </section>
   </div>
 </template>
 
 <style scoped>
+.check-create { display: flex; gap: var(--space-2); align-items: center; flex-wrap: wrap; }
 .material-editor { max-width: 600px; max-height: 90vh; overflow-y: auto; }
 .fields { display: flex; flex-direction: column; gap: var(--space-3); }
 label { display: flex; flex-direction: column; gap: var(--space-1); font-weight: 600; }

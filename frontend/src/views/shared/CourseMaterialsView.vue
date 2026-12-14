@@ -17,6 +17,7 @@ const chapters = ref([]), materials = ref([]), activities = ref([]), canEdit = r
 const ordinaryMaxBytes = ref(null), largeMaxBytes = ref(null)
 const loading = ref(true), error = ref(''), editorError = ref(''), actionError = ref('')
 const editor = ref(null)
+const checkCreateUrl = ref('')
 const editing = ref(false), editorMaterial = ref(null), busy = ref(false), progress = ref(null), preview = ref(null), removing = ref(null)
 const pageSize = 50
 const page = ref(1), total = ref(0), chapterFilter = ref(''), search = ref('')
@@ -119,7 +120,8 @@ function offeringChanged() {
   } else filterChanged()
 }
 function courseChanged() { selectedOfferingId.value = ''; chapterFilter.value = ''; filterChanged() }
-function edit(row = null) { editorMaterial.value = row; editorError.value = ''; editing.value = true }
+function clearCreateCheck() { checkCreateUrl.value = ''; editorError.value = '' }
+function edit(row = null) { editorMaterial.value = row; clearCreateCheck(); editing.value = true }
 function cancelEdit() {
   if (busy.value) return
   editing.value = false
@@ -127,7 +129,7 @@ function cancelEdit() {
   if (editorError.value) load()
 }
 async function save(form) {
-  if (busy.value) return
+  if (busy.value || checkCreateUrl.value) return
   const serial = requestSerial
   busy.value = true; editorError.value = ''; progress.value = null
   try {
@@ -157,7 +159,20 @@ async function save(form) {
     if (row.status !== form.status) row = (await api.update(row.id, { version: row.version, status: form.status })).data
     if (serial !== requestSerial) return
     editing.value = false; await load()
-  } catch (err) { editorError.value = err.code === 'ERR_CANCELED' ? '上传请求已取消，请刷新确认资料状态。' : message(err) }
+  } catch (err) {
+    if (serial !== requestSerial) return
+    const status = err.response?.status
+    // Only the initial POST lacks a confirmed material ID. A lost response
+    // cannot be safely retried or matched by a non-unique title.
+    if (!editorMaterial.value && (!status || status === 408 || status >= 500)) {
+      const query = new URLSearchParams({ tab: 'materials' })
+      if (selectedOfferingId.value) query.set('offering_id', selectedOfferingId.value)
+      checkCreateUrl.value = `/${auth.role === 'admin' ? 'admin' : 'teacher'}/courses/${selectedCourseId.value}/manage?${query}`
+      editorError.value = '未收到确认，可能已创建草稿。请先核对资料列表。若找到草稿，请在列表中编辑该草稿，不要重复新建。'
+    } else {
+      editorError.value = err.code === 'ERR_CANCELED' ? '上传请求已取消，请刷新确认资料状态。' : message(err)
+    }
+  }
   finally { busy.value = false; progress.value = null; controller = null }
 }
 async function access(row, inline = false) {
@@ -230,7 +245,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
         </section>
       </template>
     </div>
-    <MaterialEditor v-if="editing" ref="editor" :material="editorMaterial" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" @save="save" @cancel="cancelEdit" @abort="controller?.abort()" />
+    <MaterialEditor v-if="editing" ref="editor" :material="editorMaterial" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" :check-create-url="checkCreateUrl" @checked-empty="clearCreateCheck" @save="save" @cancel="cancelEdit" @abort="controller?.abort()" />
     <ConfirmDialog v-if="removing" title="移除课程资料" message="资料将对所有授课班级不可见，文件不再提供下载。保留版本信息。" confirm-text="移除" danger :busy="busy" @confirm="archive" @cancel="removing = null" />
     <div v-if="preview" class="modal-backdrop" @click.self="preview = null" @keydown.esc="preview = null"><section v-dialog-focus class="modal preview-modal" role="dialog" aria-modal="true" :aria-label="preview.title"><header class="modal-head"><h2>{{ preview.title }}</h2><button type="button" class="btn-ghost" @click="preview = null">关闭预览</button></header><video v-if="preview.content_type?.startsWith('video/')" :src="preview.url" controls preload="metadata"></video><iframe v-else :src="preview.url" :title="`${preview.title} PDF 预览`"></iframe><p class="notice">预览地址有效期 15 分钟；失效后请关闭并重新打开。</p></section></div>
   </component>

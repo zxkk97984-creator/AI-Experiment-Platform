@@ -219,6 +219,38 @@ describe('course material page', () => {
       await flushPromises()
     }
 
+    it.each([undefined, 408, 503])('新建回执不明时保留表单，核对前不能重发 (%s)', async status => {
+      const view = await openEditor()
+      api.create.mockRejectedValueOnce(status ? { response: { status } } : new Error('offline'))
+      await save(view)
+      const dialog = view.get('[role="dialog"]')
+      expect(dialog.get('[role="alert"]').text()).toContain('可能已创建草稿')
+      expect(dialog.get('a[target="_blank"]').attributes('href')).toBe('/teacher/courses/1/manage?tab=materials&offering_id=9')
+      expect(dialog.get('button[type="submit"]').element.disabled).toBe(true)
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(1)
+      expect(api.upload).not.toHaveBeenCalled()
+      expect(dialog.get('input[maxlength="200"]').element.value).toBe('新讲义')
+      expect(dialog.findAll('select').at(-1).element.value).toBe('published')
+      await dialog.get('.check-create button').trigger('click')
+      expect(api.create).toHaveBeenCalledTimes(1)
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(2)
+      expect(api.upload.mock.calls[0].slice(0, 3)).toEqual([12, file, 1])
+      expect(view.find('[role="dialog"]').exists()).toBe(false)
+    })
+
+    it('明确拒绝的新建可直接修正后重试', async () => {
+      const view = await openEditor()
+      api.create.mockRejectedValueOnce({ response: { status: 422, data: { detail: { message: '标题无效' } } } })
+      await save(view)
+      expect(view.get('[role="dialog"] [role="alert"]').text()).toContain('标题无效')
+      expect(view.find('.check-create').exists()).toBe(false)
+      await save(view)
+      expect(api.create).toHaveBeenCalledTimes(2)
+      expect(api.upload).toHaveBeenCalledTimes(1)
+    })
+
     it('上传失败后原文件仍可重试，不重复建草稿或改版本，沿用发布选择', async () => {
       const view = await openEditor()
       api.upload.mockRejectedValueOnce(new Error('offline'))
