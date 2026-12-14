@@ -85,7 +85,7 @@ def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=
                   or not isinstance(state.get('config'), dict)
                   or len(json.dumps(state, ensure_ascii=False).encode()) > 2000000):
         raise api_error(422, 'INVALID_PROGRESS', '向导内容格式或大小不符合要求')
-    db.execute(select(type(entry)).where(type(entry).id == ident).with_for_update())
+    authoring.lock_authoring_entry(db, entry)
     identity = (LabWizardDraft.owner_id == user.id, LabWizardDraft.entry_key == key)
     current = db.scalar(select(LabWizardDraft.revision).where(*identity).with_for_update())
     if (current if current is not None else 0) != payload.revision:
@@ -105,6 +105,8 @@ def write_wizard(kind: EntryType, ident: int, payload: WizardWrite, db: Session=
     written = db.execute(statement.values(revision=payload.revision + 1, state=state))
     if written.rowcount != 1:
         raise _wizard_conflict()
+    if db.get_bind().dialect.name == "sqlite":
+        authoring.lock_authoring_entry(db, entry)
     db.commit()
     return {'revision': payload.revision + 1}
 

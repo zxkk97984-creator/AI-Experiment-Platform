@@ -84,10 +84,17 @@ def template_hash(db, template):
                    'assets': [template.draft_assets_dir, manifest.revision if manifest else None]})
 
 
+def lock_authoring_entry(db, entry):
+    """Check the locking read itself: another editor may have deleted the entry."""
+    model = type(entry)
+    if db.scalar(select(model.id).where(model.id == entry.id).with_for_update()) is None:
+        raise api_error(404, 'LAB_ENTRY_NOT_FOUND', '实验入口不存在')
+
+
 def save_draft(db, kind, ident, user, payload: LabAssessmentConfig, settings):
     entry = managed_entry(db, kind, ident, user)
     # Serialize version allocation on the durable entry, including empty drafts.
-    db.execute(select(type(entry)).where(type(entry).id == ident).with_for_update())
+    lock_authoring_entry(db, entry)
     draft, published = get_assessments(db, kind, ident)
     if draft is None:
         version = (db.scalar(select(func.max(LabAssessment.version)).where(
@@ -123,6 +130,9 @@ def save_draft(db, kind, ident, user, payload: LabAssessmentConfig, settings):
         draft.validated_hash = None
         draft.validation_run_id = None
     db.flush()
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite only serializes with deletion once we have actually written.
+        lock_authoring_entry(db, entry)
     return draft
 
 
