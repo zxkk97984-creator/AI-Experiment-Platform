@@ -50,7 +50,7 @@ async function loadSummary() {
     if (generation === summaryGeneration) loading.value = false
   }
 }
-async function loadRecord() {
+async function loadRecord(decidedStage) {
   const generation = ++progressGeneration
   const id = activeRecord.value
   if (!id) { loadingRecord.value = false; return }
@@ -58,9 +58,20 @@ async function loadRecord() {
   recordError.value = ''
   try {
     const { data } = await labProgressionAPI.getProgression(id)
-    if (generation === progressGeneration) progress.value = data
+    if (generation !== progressGeneration) return
+    progress.value = data
+    // A decision is itself a new attempt. Never let a pending history response predate the fresh state.
+    const previous = attempts.value
+    attemptGeneration++
+    attempts.value = {}
+    for (const stage of data.stages || []) {
+      if (!opened.value[stage.id]) continue
+      loadAttempts(stage.id, stage.id === decidedStage ? 1 : previous[stage.id]?.page)
+    }
   } catch (error) {
-    if (generation === progressGeneration && error.response?.status !== 404) recordError.value = errorMessage(error, '学生分关进度加载失败。')
+    if (generation !== progressGeneration) return
+    progress.value = null
+    if (error.response?.status !== 404) recordError.value = errorMessage(error, '学生分关进度加载失败。')
   } finally {
     if (generation === progressGeneration) loadingRecord.value = false
   }
@@ -95,7 +106,7 @@ async function loadAttempts(stageId, page = 1) {
     if (generation !== attemptGeneration) return
     attempts.value[stageId] = { ...data, loading: false }
   } catch (error) {
-    if (generation === attemptGeneration) attempts.value[stageId] = { ...old, loading: false, error: errorMessage(error, '尝试记录加载失败。') }
+    if (generation === attemptGeneration) attempts.value[stageId] = { ...old, loading: false, retryPage: page, error: errorMessage(error, '尝试记录加载失败。') }
   }
 }
 function toggle(stageId) {
@@ -118,7 +129,7 @@ const decisionLabel = computed(() => decision.value?.action === 'revoke' ? '撤�
 async function submitDecision() {
   const current = decision.value
   const text = reason.value.trim()
-  if (!text || !current || deciding.value) return
+  if (!text || !current || current.expired || deciding.value) return
   const key = JSON.stringify([current.record, current.stage.id, current.action, text])
   if (requestKey !== key) { requestKey = key; requestId = randomUuid() }
   deciding.value = true
@@ -131,29 +142,23 @@ async function submitDecision() {
       expected_progression_revision: current.progressionRevision,
       client_request_id: requestId,
     })
-    if (decision.value === current) decision.value = null
-    if (activeRecord.value === current.record) {
-      await loadRecord()
-      if (opened.value[current.stage.id]) await loadAttempts(current.stage.id)
-    }
-    if (classMode.value) await loadSummary()
+    if (decision.value !== current) return
+    decision.value = null
+    await Promise.all([loadRecord(current.stage.id), loadSummary()])
   } catch (error) {
+    if (decision.value !== current) return
     decisionError.value = errorMessage(error, '保存决定失败。')
-    if (error.response?.status === 409 && activeRecord.value === current.record) {
-      await loadRecord()
-      if (progress.value?.enabled) decision.value = {
-        ...current,
-        recordRevision: progress.value.record_revision,
-        progressionRevision: progress.value.progression_revision,
-      }
-      requestKey = ''
+    if (error.response?.status === 409) {
+      // Replacing the expected revisions would turn a stale click into a new decision.
+      current.expired = true
+      await Promise.all([loadRecord(current.stage.id), loadSummary()])
     }
   } finally { deciding.value = false }
 }
 </script>
 
 <template>
-  <section v-if="loading || loadingRecord || loadError || recordError || summary?.enabled || progress?.enabled" class="lab-record" aria-label="教师分关进度">
+  <section v-if="decision || loading || loadingRecord || loadError || recordError || summary?.enabled || progress?.enabled" class="lab-record" aria-label="教师分关进度">
     <div class="lab-heading"><h3>{{ classMode ? '班级分关进度' : '学生分关进度' }}</h3>
       <button class="btn btn-ghost btn-sm" type="button" :disabled="loading || loadingRecord || deciding" @click="loadSummary(); loadRecord()">刷新</button>
     </div>
@@ -189,12 +194,12 @@ async function submitDecision() {
         <ul v-if="stage.checks?.length"><li v-for="check in stage.checks" :key="check.id">{{ statusLabel(check.status) }} · {{ check.message || check.id }}</li></ul>
         <div class="lab-actions">
           <button class="btn btn-ghost btn-sm" type="button" @click="toggle(stage.id)">{{ opened[stage.id] ? '收起历史' : '查看尝试历史' }}</button>
-          <button v-if="stage.state === 'teacher_confirmed'" class="btn btn-secondary btn-sm" type="button" :disabled="deciding || Boolean(decision)" @click="beginDecision(stage, 'revoke')">撤销确认</button>
-          <button v-else-if="!['locked', 'program_passed'].includes(stage.state)" class="btn btn-secondary btn-sm" type="button" :disabled="deciding || Boolean(decision)" @click="beginDecision(stage, 'confirm')">确认通过</button>
+          <button v-if="stage.state === 'teacher_confirmed'" class="btn btn-secondary btn-sm" type="button" :disabled="deciding || loadingRecord || Boolean(decision)" @click="beginDecision(stage, 'revoke')">撤销确认</button>
+          <button v-else-if="!['locked', 'program_passed'].includes(stage.state)" class="btn btn-secondary btn-sm" type="button" :disabled="deciding || loadingRecord || Boolean(decision)" @click="beginDecision(stage, 'confirm')">确认通过</button>
         </div>
         <div v-if="opened[stage.id]">
           <p v-if="attempts[stage.id]?.loading" role="status">正在加载尝试记录…</p>
-          <p v-else-if="attempts[stage.id]?.error" role="alert">{{ attempts[stage.id].error }} <button type="button" class="btn btn-ghost btn-sm" @click="loadAttempts(stage.id)">重试</button></p>
+          <p v-else-if="attempts[stage.id]?.error" role="alert">{{ attempts[stage.id].error }} <button type="button" class="btn btn-ghost btn-sm" @click="loadAttempts(stage.id, attempts[stage.id].retryPage)">重试</button></p>
           <p v-else-if="!attempts[stage.id]?.items?.length" class="lab-muted">暂无尝试记录。</p>
           <ul v-else>
             <li v-for="attempt in attempts[stage.id].items" :key="attempt.id">
@@ -215,11 +220,12 @@ async function submitDecision() {
         <form class="stage-dialog lab-record" role="dialog" aria-modal="true" aria-label="教师关卡决定" @submit.prevent="submitDecision">
           <h4>{{ decisionLabel }}：{{ decision.stage.title }}</h4>
           <p v-if="decision.action === 'revoke'" class="lab-muted">撤销后，受影响的后续关卡可能需要重新验证。</p>
-          <label class="lab-field">原因<textarea v-model="reason" rows="3" maxlength="2000" required autofocus /></label>
+          <label class="lab-field">原因<textarea v-model="reason" :readonly="decision.expired || deciding" rows="3" maxlength="2000" required autofocus /></label>
           <p v-if="decisionError" class="lab-error" role="alert">{{ decisionError }}</p>
+          <p v-if="decision.expired">请关闭此窗口，查看最新进度后重新选择操作。可先复制上方原因。</p>
           <div class="lab-actions">
-            <button type="button" class="btn btn-ghost btn-sm" :disabled="deciding" @click="decision = null">取消</button>
-            <button type="submit" class="btn btn-primary btn-sm" :disabled="deciding || !reason.trim()">{{ decisionLabel }}</button>
+            <button type="button" class="btn btn-ghost btn-sm" :disabled="deciding" @click="decision = null">{{ decision.expired ? '关闭' : '取消' }}</button>
+            <button v-if="!decision.expired" type="submit" class="btn btn-primary btn-sm" :disabled="deciding || !reason.trim()">{{ decisionLabel }}</button>
           </div>
         </form>
       </div>
