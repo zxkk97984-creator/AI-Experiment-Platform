@@ -28,7 +28,7 @@ const replyTarget = ref(null)
 const replyText = ref('')
 const applying = ref(false)
 const applyForm = reactive({ target_kind: 'submission', target_id: null, reason: '' })
-const appealStatusText = { pending: '待处理', regrading: '重评中', adjusted: '已改分', upheld: '维持原分', rejected: '未受理', withdrawn: '已撤回' }
+const appealStatusText = { pending: '待处理', regrading: '重评中', adjusted: '已改分', upheld: '维持当前成绩', rejected: '未受理', withdrawn: '已撤回' }
 const appealKindLabels = {
   submission: '作业提交',
   exam_answer: '考试编程题',

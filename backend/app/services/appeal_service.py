@@ -383,10 +383,13 @@ def handle_appeal(
 ) -> dict:
     """处理异议：维持 / 改分（走既有 override 通道）/ 重评（走既有 retry）/ 拒绝。"""
     require_appeal_permission(db, appeal, actor)
-    lock_result_for_write(db, actor, appeal.target_kind, appeal.target_id)
+    target = lock_result_for_write(db, actor, appeal.target_kind, appeal.target_id)
+    grade = None
     if appeal.code_grade_id is not None:
-        db.scalar(select(CodeGrade).where(CodeGrade.id == appeal.code_grade_id).with_for_update()
-                  .execution_options(populate_existing=True))
+        grade = db.scalar(
+            select(CodeGrade).where(CodeGrade.id == appeal.code_grade_id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
     appeal = db.scalar(select(GradeAppeal).where(GradeAppeal.id == appeal.id).with_for_update()
                        .execution_options(populate_existing=True))
     if appeal is None:
@@ -395,11 +398,19 @@ def handle_appeal(
         raise api_error(409, "APPEAL_CLOSED", "该异议已处理完成")
     comment = (comment or "").strip()
 
+    # 待处理异议绑定申请时的评分版本。正在重评的异议会主动推进版本，仍走原收尾流程。
+    pending_grade = appeal.status == "pending" and grade is not None
+    if (pending_grade and action in ("adjust", "regrade")
+            and (grade.result_revision or 0) != appeal.result_revision_snapshot):
+        raise api_error(409, "APPEAL_RESULT_CHANGED",
+                        "申请后成绩已有更新，不能按旧异议改分或重评。请核对最新成绩，确认后可选择维持。")
+
     if action in ("uphold", "reject"):
         if not comment:
             raise api_error(422, "APPEAL_COMMENT_REQUIRED", "维持或拒绝必须填写处理说明")
         appeal.status = "upheld" if action == "uphold" else "rejected"
-        appeal.score_after = appeal.score_before
+        # 人工定分不改写旧 AI 记录；考试题也要读取折算并舍入后的实际得分。
+        appeal.score_after = target.score if pending_grade and target.score is not None else appeal.score_before
         appeal.handler_comment = comment
         appeal.resolved_by_id = actor.id
         appeal.resolved_at = datetime.now(timezone.utc)
@@ -447,7 +458,7 @@ def _adjust_appeal(
 
     if appeal.target_kind in ("submission", "exam_answer", "practice_submission"):
         from app.api.ai_grading import _apply_grade_override
-        from app.schemas.ai_grading import GradeOverrideCreate
+        from app.schemas.appeals import AppealScoreOverride
 
         grade = db.get(CodeGrade, appeal.code_grade_id) if appeal.code_grade_id else None
         if grade is None:
@@ -466,7 +477,7 @@ def _adjust_appeal(
                                 f"得分必须在 0 到本任务满分 {maximum:g} 分之间",
                                 fields={"score": [f"得分必须在 0 到 {maximum:g} 之间"]})
             effective_final = float(score) / maximum * 100.0
-        payload = GradeOverrideCreate(
+        payload = AppealScoreOverride(
             algorithm_score=algorithm_score, quality_score=quality_score,
             functional_score=functional_score, robustness_score=robustness_score,
             final_score_100=effective_final,
@@ -506,9 +517,10 @@ def _adjust_appeal(
     appeal.resolved_at = datetime.now(timezone.utc)
     db.add(AuditEvent(
         actor_id=actor.id, action="appeal.adjusted", target_type="grade_appeal",
-        target_id=str(appeal.id), reason=comment,
+        target_id=str(appeal.id), reason=comment[:500],
         changes={"score_before": appeal.score_before, "score_after": appeal.score_after,
-                 "target_kind": appeal.target_kind, "target_id": appeal.target_id},
+                 "target_kind": appeal.target_kind, "target_id": appeal.target_id,
+                 "handler_comment": comment},
     ))
     sync_appeal_notification(db, appeal.student_id)
     db.commit()
@@ -531,8 +543,9 @@ def _regrade_appeal(
     appeal.resolved_at = None
     db.add(AuditEvent(
         actor_id=actor.id, action="appeal.regrade_requested", target_type="grade_appeal",
-        target_id=str(appeal.id), reason=comment,
-        changes={"target_kind": appeal.target_kind, "target_id": appeal.target_id},
+        target_id=str(appeal.id), reason=comment[:500],
+        changes={"target_kind": appeal.target_kind, "target_id": appeal.target_id,
+                 "handler_comment": comment},
     ))
     db.flush()
 

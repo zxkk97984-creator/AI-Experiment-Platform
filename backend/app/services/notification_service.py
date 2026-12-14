@@ -156,6 +156,9 @@ def sync_student_notifications(db: Session, user: User, now: datetime | None = N
                      "rejected": "成绩异议未受理"}[appeal.status]
             content = "教师已完成处理"
             if show_score:
+                if (appeal.status == "upheld" and appeal.score_before is not None
+                        and appeal.score_after is not None and appeal.score_before != appeal.score_after):
+                    title = "成绩异议维持最新成绩"
                 comment = appeal.handler_comment or content
                 content = f"原分 {_score_text(appeal.score_before)} → {_score_text(appeal.score_after)}；{comment}"
             current[f"appeal:{appeal.id}:resolved"] = {
