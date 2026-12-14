@@ -1,6 +1,6 @@
 <script setup>
 import { vDialogFocus } from '../../directives/dialogFocus.js'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -9,6 +9,7 @@ import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
 import { formatDateTime } from '../../utils/format.js'
 import { EXAM_GRADE_STATUS_MAP, statusBadge } from '../../utils/status.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useServerClock } from '../../composables/useServerClock.js'
 import { areaPathForRole } from '../../router/roleHome.js'
 
@@ -22,6 +23,9 @@ const exam = ref({})
 const summary = ref({ expected_count: 0, submitted_count: 0, graded_count: 0, average_score: null, average_percentage: null, classified_count: 0, unclassified_count: 0, pass_count: 0, highest_score: null, pass_rate: 0, excellent_rate: 0 })
 const distribution = ref([])
 const loading = ref(true)
+const loadError = ref(false)
+const gradeRequests = createLatestRequestGuard()
+let disposed = false
 const query = ref('')
 const statusFilter = ref('all')
 const scoreFilter = ref('all')
@@ -34,11 +38,7 @@ const actionBusy = ref(false)
 const exportBusy = ref(false)
 const extensionMinutes = ref(10)
 
-const { nowMs, calibrate } = useServerClock(async () => {
-  const res = await examsAPI.getGrades(route.params.id, gradeQuery())
-  applyGradeData(res.data)
-  return res.data.exam?.server_now
-})
+const { nowMs, calibrate } = useServerClock(() => load({ background: true }))
 
 const filteredGrades = computed(() => grades.value)
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
@@ -70,7 +70,7 @@ const statusCards = computed(() => {
   ]
 })
 const canReleaseReview = computed(() => Boolean(
-  exam.value.end_at
+  !loading.value && !loadError.value && exam.value.end_at
   && nowMs.value >= new Date(exam.value.end_at).getTime()
   && !(summary.value.status_counts?.in_progress),
 ))
@@ -95,14 +95,25 @@ function gradeQuery(overrides = {}) {
   return params
 }
 
-async function load() {
-  loading.value = true
+async function load({ background = false } = {}) {
+  // 校时和手动筛选写入同一张表，不让后台请求抢占用户刚发起的查询。
+  if (disposed || (background && loading.value)) return
+  const token = gradeRequests.begin()
+  if (!background) loading.value = true
   try {
     const res = await examsAPI.getGrades(route.params.id, gradeQuery())
+    if (!gradeRequests.isLatest(token)) return
+    loadError.value = false
     applyGradeData(res.data)
     calibrate(res.data.exam?.server_now)
-  } catch { app.showToast('加载成绩失败', 'error') }
-  finally { loading.value = false }
+  } catch {
+    if (background || !gradeRequests.isLatest(token)) return
+    grades.value = []
+    total.value = 0
+    loadError.value = true
+  } finally {
+    if (gradeRequests.isLatest(token)) loading.value = false
+  }
 }
 function resetPage() { page.value = 1; load() }
 function changePage(nextPage) { page.value = nextPage; load() }
@@ -135,20 +146,28 @@ async function confirmAction() {
   } finally { actionBusy.value = false }
 }
 async function exportGrades() {
+  if (loading.value || exportBusy.value || !grades.value.length) return
   exportBusy.value = true
+  // 固定点击时的考试和筛选条件，避免后续页混入新搜索结果。
+  const examId = route.params.id
+  const params = gradeQuery({ page: 1, page_size: 100 })
   try {
-    // The table is server-paginated.  Fetch every matching page so export is
-    // complete while retaining the active search, filters and sort order.
-    const exportPageSize = 100
-    const first = await examsAPI.getGrades(route.params.id, gradeQuery({ page: 1, page_size: exportPageSize }))
+    const first = await examsAPI.getGrades(examId, params)
+    if (disposed) return
     const data = first.data || {}
     const allItems = [...(data.items || [])]
     const exportTotal = Number(data.total ?? allItems.length)
-    const pageCount = Math.ceil(exportTotal / exportPageSize)
-    for (let exportPage = 2; exportPage <= pageCount; exportPage += 1) {
-      const response = await examsAPI.getGrades(route.params.id, gradeQuery({ page: exportPage, page_size: exportPageSize }))
-      allItems.push(...(response.data?.items || []))
+    const pageCount = Math.ceil(exportTotal / params.page_size)
+    const changed = () => app.showToast('导出期间成绩列表发生变化，请重新导出', 'error')
+    for (let page = 2; page <= pageCount; page += 1) {
+      const response = await examsAPI.getGrades(examId, { ...params, page })
+      if (disposed) return
+      if (Number(response.data.total) !== exportTotal) return changed()
+      allItems.push(...(response.data.items || []))
     }
+    // 评分进度变化时，分页排序可能漂移；不交付漏行或重复学生的成绩单。
+    const students = new Set(allItems.map(item => item.student_id ?? item.id))
+    if (allItems.length !== exportTotal || students.size !== exportTotal) return changed()
 
     const rows = [['学生姓名', '学号', '状态', '得分', '提交时间'], ...allItems.map((item) => [item.student_name, item.student_number, statusBadge(EXAM_GRADE_STATUS_MAP, item.status).label, item.score ?? '', formatDateTime(item.submitted_at, { seconds: true })])]
     const csv = `\ufeff${rows.map((row) => row.map((cell) => `"${String(cell ?? '').replaceAll('"', '""')}"`).join(',')).join('\n')}`
@@ -159,20 +178,24 @@ async function exportGrades() {
     link.click()
     URL.revokeObjectURL(url)
   } catch {
-    app.showToast('导出成绩失败', 'error')
+    if (!disposed) app.showToast('导出成绩失败', 'error')
   } finally {
     exportBusy.value = false
   }
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  disposed = true
+  gradeRequests.invalidate()
+})
 </script>
 
 <template>
   <AppLayout content-mode="list">
     <section class="grades-page">
       <button class="back-link" @click="router.push(area('/exams'))"><AppIcon name="back" :size="17" />返回考试管理</button>
-      <header class="page-head"><div><h1>{{ exam.title || '考试成绩' }} · 成绩总览</h1><p>查看本场考试成绩、统计与学生表现</p></div><button class="btn-primary export-button" :disabled="!grades.length || exportBusy" @click="exportGrades"><AppIcon name="download" :size="18" />{{ exportBusy ? '导出中…' : '导出成绩' }}</button></header>
+      <header class="page-head"><div><h1>{{ exam.title || '考试成绩' }} · 成绩总览</h1><p>查看本场考试成绩、统计与学生表现</p></div><button class="btn-primary export-button" :disabled="loading || !grades.length || exportBusy" @click="exportGrades"><AppIcon name="download" :size="18" />{{ exportBusy ? '导出中…' : '导出成绩' }}</button></header>
 
       <section class="review-control">
         <div><p class="control-kicker">讲评与公开</p><h2>{{ exam.review_released_at ? '讲评已发布' : '讲评尚未发布' }}</h2><p>成绩：{{ exam.show_score_after_grading ? '评分后公开' : '隐藏' }} · 题目：{{ exam.show_questions_after_review ? '讲评后公开' : '隐藏' }} · 答案：{{ exam.show_answers_after_review ? '讲评后公开' : '隐藏' }}</p></div>
@@ -194,6 +217,9 @@ onMounted(load)
       <section class="results-panel">
         <div class="filter-bar"><label class="search-control"><AppIcon name="search" :size="18" /><input v-model="query" placeholder="搜索学生姓名或学号" @input="resetPage" /></label><DsSelect v-model="statusFilter" @change="resetPage"><option value="all">状态：全部</option><option value="scheduled">未开始</option><option value="ready">可开始</option><option value="in_progress">进行中</option><option value="submitted">已交卷</option><option value="graded">已评分</option><option value="review_required">待复核</option><option value="grading">评分中</option><option value="missed">缺考</option></DsSelect><DsSelect v-model="scoreFilter" @change="resetPage"><option value="all">百分制分段：全部</option><option value="excellent">90–100</option><option value="good">80–89</option><option value="pass">60–79</option><option value="fail">0–59</option></DsSelect><DsSelect v-model="sortOrder" @change="resetPage"><option value="score-desc">排序：分数从高到低</option><option value="score-asc">排序：分数从低到高</option><option value="time">排序：最近提交</option><option value="name">排序：学生姓名</option></DsSelect></div>
         <div v-if="loading" class="loading-list"><span v-for="i in 5" :key="i" class="skeleton"></span></div>
+        <div v-else-if="loadError" class="empty-state" role="alert">
+          <strong>成绩加载失败</strong><button class="btn-ghost" type="button" @click="load()">重试</button>
+        </div>
         <div v-else-if="!filteredGrades.length" class="empty-state"><AppIcon name="chart" :size="34" /><strong>暂无符合条件的成绩</strong></div>
         <div v-else class="table-scroll"><table class="grade-table"><thead><tr><th>学生</th><th>学号</th><th>状态</th><th>剩余时间 / 最后保存</th><th>得分</th><th>提交时间</th><th>操作</th></tr></thead><tbody><tr v-for="item in pagedGrades" :key="item.id"><td data-label="学生"><span class="student-cell"><i>{{ item.student_name?.slice(0, 1) || '学' }}</i><strong>{{ item.student_name }}</strong></span></td><td data-label="学号">{{ item.student_number }}</td><td data-label="状态"><span class="status-pill" :class="item.status">{{ statusBadge(EXAM_GRADE_STATUS_MAP, item.status).label }}</span></td><td data-label="剩余时间 / 最后保存" class="muted-cell"><strong v-if="item.status === 'in_progress'">剩余 {{ remainingTime(item) }}</strong><span v-else>{{ item.last_saved_at ? formatDateTime(item.last_saved_at, { seconds: true }) : '—' }}</span></td><td data-label="得分"><strong v-if="item.score != null" class="score">{{ item.score }}</strong><span v-else>—</span></td><td data-label="提交时间" class="muted-cell">{{ formatDateTime(item.submitted_at, { seconds: true }) }}</td><td data-label="操作"><div class="row-actions"><button class="detail-action" :disabled="!item.submission_id" @click="viewDetail(item)">查看详情</button><template v-if="item.status === 'in_progress'"><button class="extend-action" @click="extensionMinutes = 10; actionDialog = { kind: 'extend', item }">延时</button><button class="force-action" @click="actionDialog = { kind: 'force', item }">强制交卷</button></template></div></td></tr></tbody></table></div>
         <footer v-if="!loading && total" class="pagination-bar"><span>共 {{ total }} 条</span><div class="pagination"><button aria-label="上一页" :disabled="page === 1" @click="changePage(page - 1)">‹</button><template v-for="item in paginationItems" :key="item"><span v-if="typeof item === 'string'" class="pagination-ellipsis">…</span><button v-else :aria-label="`第 ${item} 页`" :class="{ active: page === item }" @click="changePage(item)">{{ item }}</button></template><button aria-label="下一页" :disabled="page === pageCount" @click="changePage(page + 1)">›</button></div><span>{{ pageSize }} 条/页</span></footer>
