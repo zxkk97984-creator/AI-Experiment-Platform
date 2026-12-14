@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from redis import Redis
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.errors import api_error
@@ -280,15 +280,30 @@ def create_appeal(
     return appeal
 
 
+def _update_open_appeal(db: Session, appeal: GradeAppeal, student: User, *,
+                        closed_message: str, **changes) -> None:
+    # 学生读到的状态可能早于教师结案；条件写将检查与修改合为一次操作，
+    # 也适用于不支持 SELECT FOR UPDATE 的 SQLite。
+    result = db.execute(
+        update(GradeAppeal)
+        .where(GradeAppeal.id == appeal.id, GradeAppeal.student_id == student.id,
+               GradeAppeal.status.in_(APPEAL_OPEN_STATUSES))
+        .values(**changes)
+        .execution_options(synchronize_session=False)
+    )
+    if result.rowcount != 1:
+        raise api_error(409, "APPEAL_NOT_OPEN", closed_message)
+    db.refresh(appeal)  # 同一事务内派生通知需要最新状态
+
+
 def withdraw_appeal(db: Session, *, appeal: GradeAppeal, student: User) -> GradeAppeal:
     if appeal.student_id != student.id:
         raise api_error(403, "FORBIDDEN", "只能撤回自己的异议申请")
-    if appeal.status not in APPEAL_OPEN_STATUSES:
-        raise api_error(409, "APPEAL_NOT_OPEN", "该异议已处理完成，不能撤回")
-    appeal.status = "withdrawn"
-    appeal.withdrawn_at = datetime.now(timezone.utc)
-    # 清空唯一键：撤回后允许对同一结果版本重新申请
-    appeal.dedupe_key = None
+    # 只有成功撤回才能清空唯一键、允许同一结果版本重新申请。
+    _update_open_appeal(
+        db, appeal, student, closed_message="该异议已处理完成，不能撤回",
+        status="withdrawn", withdrawn_at=datetime.now(timezone.utc), dedupe_key=None,
+    )
     db.add(AuditEvent(
         actor_id=student.id, action="appeal.withdrawn", target_type="grade_appeal",
         target_id=str(appeal.id), reason="学生撤回成绩异议",
@@ -307,7 +322,10 @@ def reply_appeal(db: Session, *, appeal: GradeAppeal, student: User, message: st
     message = (message or "").strip()
     if not message or len(message) > APPEAL_MAX_REASON:
         raise api_error(422, "APPEAL_REPLY_INVALID", f"补充说明需 1-{APPEAL_MAX_REASON} 字")
-    appeal.student_reply = message
+    _update_open_appeal(
+        db, appeal, student, closed_message="该异议已处理完成，不能补充说明",
+        student_reply=message,
+    )
     db.add(AuditEvent(
         actor_id=student.id, action="appeal.replied", target_type="grade_appeal",
         target_id=str(appeal.id), reason="学生补充异议说明",
