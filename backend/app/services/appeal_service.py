@@ -46,6 +46,7 @@ from app.models import (
 )
 from app.services.offering_service import teacher_course_condition
 from app.services.grading_mutation import lock_result_for_write
+from app.services.submission_status import has_manual_final
 
 logger = logging.getLogger("dai.appeal")
 
@@ -71,6 +72,7 @@ class AppealTarget:
     visible_at: datetime
     code_grade: CodeGrade | None
     scorable: bool
+    manual_final: bool = False
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -117,6 +119,7 @@ def resolve_appeal_target(
             result_revision=(grade.result_revision or 0) if grade is not None else 0,
             visible_at=visible, code_grade=grade,
             scorable=bool(grade is not None and grade.mode == "active"),
+            manual_final=has_manual_final(submission),
         )
 
     if target_kind == "exam_answer":
@@ -152,6 +155,7 @@ def resolve_appeal_target(
             result_revision=(grade.result_revision or 0) if grade is not None else (answer.result_revision or 0),
             visible_at=visible, code_grade=grade,
             scorable=bool(grade is not None and grade.mode == "active"),
+            manual_final=answer.manual_score_at is not None or answer.manual_score_reason is not None,
         )
 
     if target_kind == "lab_submission":
@@ -233,6 +237,9 @@ def create_appeal(
                                    student_id=student.id)
     if not target.scorable:
         raise api_error(409, "APPEAL_NOT_SCORED", "该结果尚未产生正式 AI 成绩，不能申请异议")
+    # 人工定分后保留旧 AI 记录供查阅，但它已不参与计分，也无法通过 AI 通道改分或重评。
+    if target.manual_final:
+        raise api_error(409, "MANUAL_SCORE_FINAL", "教师已人工定分，原 AI 成绩不再计分，如有疑问请联系教师")
     if target.code_grade is not None and target.code_grade.status in ("pending", "queued", "running"):
         raise api_error(409, "GRADING_IN_PROGRESS", "评分仍在进行，请等成绩公布后再申请")
     if target.code_grade is not None and target.code_grade.needs_teacher_review:

@@ -511,7 +511,7 @@ def _visible_exam_chain(db_session_factory):
     return chain
 
 
-def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory, student_headers):
+def _active_exam_grade(db_session_factory):
     make_teacher(db_session_factory)
     chain = _visible_exam_chain(db_session_factory)
     with db_session_factory() as db:
@@ -533,6 +533,47 @@ def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory
         db.commit()
         grade_id = grade.id
 
+    return chain, grade_id
+
+
+@pytest.mark.parametrize("source", ["submission", "exam_timestamp", "exam_reason"])
+def test_manual_final_excludes_stale_active_ai_grade(client, db_session_factory, student_headers, source):
+    if source == "submission":
+        kind = "submission"
+        _, target_id = _simple_grade(db_session_factory, extra_result_details={"manual_review": {"score": 0}})
+        with db_session_factory() as db:
+            db.get(Submission, target_id).score = 0
+            db.commit()
+    else:
+        kind = "exam_answer"
+        chain, _ = _active_exam_grade(db_session_factory)
+        target_id = chain["answer_id"]
+        with db_session_factory() as db:
+            answer = db.get(ExamAnswer, target_id)
+            answer.score = 0
+            if source == "exam_timestamp":
+                answer.manual_score_at = datetime.now(timezone.utc)
+            else:
+                answer.manual_score_reason = "复核后人工定分"
+            db.commit()
+    response = client.post(API, headers=student_headers,
+                           json={"target_kind": kind, "target_id": target_id, "reason": REASON})
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "MANUAL_SCORE_FINAL"
+    with db_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(GradeAppeal)) == 0
+
+
+def test_active_ai_without_manual_score_remains_appealable(client, db_session_factory, student_headers):
+    _, target_id = _simple_grade(db_session_factory, extra_result_details={"manual_review": {"score": None}})
+    response = client.post(API, headers=student_headers,
+                           json={"target_kind": "submission", "target_id": target_id, "reason": REASON})
+    assert response.status_code == 201, response.text
+    assert response.json()["score_before"] == 55
+
+
+def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory, student_headers):
+    chain, grade_id = _active_exam_grade(db_session_factory)
     created = client.post(API, headers=student_headers,
                           json={"target_kind": "exam_answer", "target_id": chain["answer_id"],
                                 "reason": REASON})
