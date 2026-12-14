@@ -875,10 +875,10 @@ class ExamRead(BaseModel):
     max_score: float = 0
     server_now: datetime | None = None
     student_status: str | None = None
+    attempt_expires_at: UTCDateTime | None = None
     is_completed: bool = False
     can_start: bool = False
-    # 当前学生对考试的已交状态：存在 submitted/grading/graded 任一状态的提交记录即视为已考
-    # （与 dashboard 待办语义一致）。仅学生考试列表接口计算该值；教师/管理员视图与详情接口保持默认 False。
+    # 学生列表和详情复用考试摘要的已交状态；教师/管理员视图默认 False。
     is_submitted: bool = False
     audience_mode: str = "all_enrolled"
     audience_class_ids: list[int] = Field(default_factory=list)

@@ -857,7 +857,7 @@ def build_student_exam_summary(
     max_scores: dict[int, float] | None = None,
 ) -> dict:
     """max_scores 提供批量预聚合的最高分（TASK-022），避免逐考试查询；未提供时回退单查。"""
-    from app.services.time_utils import utc_now
+    from app.services.time_utils import as_utc, utc_now
     now = now or utc_now()
     status, is_completed, can_start = student_exam_status(exam, submission, now)
     if max_scores is not None:
@@ -869,6 +869,7 @@ def build_student_exam_summary(
     return {
         "id": exam.id,
         "course_id": exam.course_id,
+        "offering_id": exam.offering_id,
         "title": exam.title,
         "status": exam.status,
         "duration_minutes": exam.duration_minutes,
@@ -876,16 +877,16 @@ def build_student_exam_summary(
         "timing_mode": exam.timing_mode or "unified",
         "shuffle_questions": bool(exam.shuffle_questions),
         "shuffle_options": bool(exam.shuffle_options),
-        "start_at": exam.start_at,
-        "end_at": exam.end_at,
+        "start_at": as_utc(exam.start_at),
+        "end_at": as_utc(exam.end_at),
         "student_status": status,
         "is_completed": is_completed,
         "is_submitted": is_completed,
         "can_start": can_start,
         "max_score": max_score,
         "server_now": now,
-        "attempt_expires_at": submission.expires_at if submission and submission.status == "started" else None,
-        "review_released_at": exam.review_released_at,
+        "attempt_expires_at": as_utc(submission.expires_at) if submission and status == "in_progress" else None,
+        "review_released_at": as_utc(exam.review_released_at),
     }
 
 
