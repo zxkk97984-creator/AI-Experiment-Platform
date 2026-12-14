@@ -86,6 +86,7 @@ const previewVideoError = ref('')
 const settingsOpen = ref(false)
 const savingSettings = ref(false)
 const settings = ref({})
+let settingsBaseline = {}
 const academicTerms = ref([])
 const publishMissingFields = ref([])
 // 封面上传/移除期间禁用保存按钮，避免与普通设置提交互相覆盖
@@ -143,7 +144,7 @@ async function loadPage() {
     ])
     course.value = courseResponse.data
     chapters.value = chapterItems
-    settings.value = settingsFromCourse(course.value)
+    resetSettingsDraft()
     restoreExpandedState()
   } catch {
     app.showToast('课程内容加载失败', 'error')
@@ -608,19 +609,35 @@ async function confirmMoveLesson() {
 }
 
 // ── 课程设置 ──────────────────────────────────────────────────────────
+function resetSettingsDraft() {
+  // Compare against what the editor opened, not a later cover-upload response.
+  settingsBaseline = settingsFromCourse(course.value)
+  settings.value = { ...settingsBaseline }
+}
+
+function changedSettings() {
+  // Only the fields that belong to this form may be patched. In particular,
+  // don't replay an unchanged term, visibility, status or truncated timestamp.
+  const payload = {}
+  for (const key of Object.keys(settingsBaseline)) {
+    const current = settings.value[key]
+    if (current === settingsBaseline[key]) continue
+    if (key === 'start_time') payload[key] = current ? current.slice(0, 16) : null
+    else if (key === 'default_score') payload[key] = current === '' || current == null ? 100 : Number(current)
+    else payload[key] = current
+  }
+  return payload
+}
+
 async function saveSettings() {
+  if (savingSettings.value || coverBusy.value) return
+  const payload = changedSettings()
+  if (!Object.keys(payload).length) {
+    closeCourseSettings()
+    return
+  }
   savingSettings.value = true
   try {
-    // 归一化：空值语义对齐后端（start_time 可空清空；default_score 回退满分）
-    // 封面由上传组件独立提交，即使误入 settings 也在此显式排除，
-    // 避免保存普通设置时覆盖已上传的封面
-    const { cover: _ignoredCover, ...payload } = settings.value
-    void _ignoredCover
-    payload.start_time = payload.start_time ? payload.start_time.slice(0, 16) : null
-    payload.default_score =
-      payload.default_score === '' || payload.default_score == null
-        ? 100
-        : Number(payload.default_score)
     if (payload.status === 'published' && course.value?.status !== 'published') {
       publishMissingFields.value = getCoursePublishMissingFields({
         ...course.value,
@@ -629,19 +646,12 @@ async function saveSettings() {
       })
       if (publishMissingFields.value.length) {
         app.showToast(`发布前请完善：${publishMissingFields.value.join('、')}`, 'error')
-        savingSettings.value = false
         return
       }
     }
     const res = await coursesAPI.update(courseId.value, payload)
-    // 以 API 响应更新课程，接收规范化字段（含 visibility）
     course.value = res.data
-    settings.value = {
-      ...settings.value,
-      ...payload,
-      visibility: res.data.visibility ?? payload.visibility,
-      default_score: res.data.default_score ?? payload.default_score,
-    }
+    resetSettingsDraft()
     settingsOpen.value = false
     publishMissingFields.value = []
     app.showToast('课程设置已保存', 'success')
@@ -654,12 +664,13 @@ async function saveSettings() {
 
 function openCourseSettings() {
   publishMissingFields.value = []
-  settings.value = settingsFromCourse(course.value)
+  resetSettingsDraft()
   settingsOpen.value = true
 }
 
 function closeCourseSettings() {
-  settings.value = settingsFromCourse(course.value)
+  if (savingSettings.value || coverBusy.value) return
+  resetSettingsDraft()
   publishMissingFields.value = []
   settingsOpen.value = false
 }
@@ -668,7 +679,7 @@ async function publishCourse() {
   if (!course.value || publishingCourse.value || !canPublishCourse.value) return
   const missing = getCoursePublishMissingFields(course.value)
   if (missing.length) {
-    settings.value = settingsFromCourse(course.value)
+    resetSettingsDraft()
     publishMissingFields.value = missing
     settingsOpen.value = true
     app.showToast(`发布前请完善：${missing.join('、')}`, 'error')
@@ -966,7 +977,7 @@ onBeforeUnmount(() => {
       @close="closeCourseSettings"
       @submit="saveSettings"
     >
-        <div class="course-settings-content">
+        <div class="course-settings-content" :inert="savingSettings">
           <label>
             课程名称
             <input v-model="settings.title" />
