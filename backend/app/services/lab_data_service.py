@@ -1314,7 +1314,34 @@ def artifact_files(db, artifact_id, *, page=1, page_size=50):
 
 
 def artifact_projection(db, artifact: LabArtifact) -> dict:
-    files = artifact_files(db, artifact.id)
+    return _artifact_summary(artifact, artifact_files(db, artifact.id))
+
+
+def artifact_summaries(db, artifacts):
+    """First page per artifact, not 20 individual count/list pairs."""
+    if not artifacts:
+        return []
+    previews = {a.id: {"total": 0, "items": []} for a in artifacts}
+    ranked = select(
+        LabFile.id, LabFile.artifact_id, LabFile.path, LabFile.role, LabFile.object_id,
+        func.count().over(partition_by=LabFile.artifact_id).label("file_count"),
+        func.row_number().over(partition_by=LabFile.artifact_id,
+                               order_by=LabFile.path).label("position"),
+    ).where(LabFile.artifact_id.in_(previews.keys())).subquery()
+    rows = db.execute(
+        select(ranked, StorageObject.size_bytes, StorageObject.sha256)
+        .join(StorageObject, StorageObject.id == ranked.c.object_id)
+        .where(ranked.c.position <= 50)
+        .order_by(ranked.c.artifact_id, ranked.c.position)
+    ).mappings()
+    for row in rows:
+        preview = previews[row["artifact_id"]]
+        preview["total"] = row["file_count"]
+        preview["items"].append({k: row[k] for k in ("id", "path", "size_bytes", "sha256", "role")})
+    return [_artifact_summary(a, previews[a.id]) for a in artifacts]
+
+
+def _artifact_summary(artifact, files):
     return {"id": artifact.id, "record_id": artifact.record_id, "assessment_id": artifact.assessment_id,
             "run_id": artifact.run_id, "source": artifact.source, "status": artifact.status,
             "manifest_hash": artifact.manifest_hash, "error": artifact.error, "files": files["items"],
