@@ -272,13 +272,18 @@ def _append_exam_events(db, submission, rows, *, ip_hash=None, ua_hash=None) -> 
     now = utc_now()
     keys = {row["dedupe_key"] for row in rows if row.get("dedupe_key")}
 
-    def existing_keys():
+    def existing_keys(*, after_conflict=False):
         if not keys:
             return set()
-        return set(db.scalars(select(ExamEvent.dedupe_key).where(
+        query = select(ExamEvent.dedupe_key).where(
             ExamEvent.submission_id == submission.id,
             ExamEvent.dedupe_key.in_(keys),
-        ).with_for_update()))
+        )
+        # 首次预读不得锁住尚不存在的键：不同学生同时写第一条事件时会互锁。
+        # 若旧快照确实漏读，唯一约束会触发保存点回滚，此时再读已提交的键。
+        if after_conflict:
+            query = query.with_for_update(read=True)
+        return set(db.scalars(query))
 
     # begin_nested() 在创建存档点前会先 flush；调用方已有变更不属于本次去重。
     db.flush()
@@ -306,7 +311,7 @@ def _append_exam_events(db, submission, rows, *, ip_hash=None, ua_hash=None) -> 
             break
         except IntegrityError:
             # 整批已回滚，只移除确认已写入的键。每次重试都严格缩小批次，否则原样抛出。
-            committed = existing_keys()
+            committed = existing_keys(after_conflict=True)
             remaining = [row for row in pending if row.get("dedupe_key") not in committed]
             if len(remaining) == len(pending):
                 raise
@@ -1204,7 +1209,7 @@ def takeover_exam_session(db, exam: Exam, student: User, *, expected_write_gener
         db.rollback()
         current = db.get(ExamSubmission, sub.id)
         reject_superseded_write(db, current, source="takeover")
-    db.commit()
+    # 保持答卷行锁直到换机事件和计数一起提交；并发请求不能在此间先写拒绝事件。
     db.refresh(sub)
     generation = int(sub.write_generation)
     _append_exam_events(db, sub, [{

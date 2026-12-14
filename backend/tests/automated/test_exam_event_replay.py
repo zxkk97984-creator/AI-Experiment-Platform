@@ -1,13 +1,16 @@
 """重连批次中的迟到重复：唯一约束生效后仍须保留其余事件和答案。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from threading import Barrier
 
 import pytest
 from sqlalchemy import false, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import ExamAnswer, ExamEvent, ExamSubmission
+from app.models import Exam, ExamAnswer, ExamEvent, ExamSubmission, User
+from app.services import exam_service
 from app.services.exam_service import record_exam_events
 from app.services.time_utils import utc_now
 from test_exam_integrity import _event, _generation, _publish, _save_batch, _seed, _start
@@ -95,3 +98,67 @@ def test_replay_after_another_session_commits(client, db_session_factory):
         reader.commit()
     with db_session_factory() as db:
         assert sorted(db.scalars(select(ExamEvent.kind))) == ["blur", "focus"]
+
+
+def test_device_switch_and_its_event_roll_back_together(client, db_session_factory, monkeypatch):
+    """换机事件落库中断后仍可由原设备状态重新发起，不能提前提交新代次。"""
+    ctx = _seed(client, db_session_factory, tag="switch_rollback")
+    _publish(client, ctx)
+    generation = _generation(_start(client, ctx, ctx["student"]))
+    original = exam_service._append_exam_events
+
+    def interrupted(*args, **kwargs):
+        original(*args, **kwargs)
+        raise RuntimeError("event write interrupted")
+
+    def switch(db):
+        sub = db.scalar(select(ExamSubmission).where(ExamSubmission.exam_id == ctx["exam_id"]))
+        return exam_service.takeover_exam_session(
+            db, db.get(Exam, sub.exam_id), db.get(User, sub.student_id),
+            expected_write_generation=generation, device_id="second-device",
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(exam_service, "_append_exam_events", interrupted)
+        with pytest.raises(RuntimeError, match="event write interrupted"), db_session_factory() as db:
+            switch(db)
+
+    with db_session_factory() as db:
+        sub = db.scalar(select(ExamSubmission).where(ExamSubmission.exam_id == ctx["exam_id"]))
+        assert sub.write_generation == generation
+        assert sub.device_switch_count == 0
+        assert db.scalar(select(ExamEvent.id).where(ExamEvent.kind == "device_switch")) is None
+        assert switch(db)["submission"]["write_generation"] == generation + 1
+
+
+def test_ordinary_device_switches_on_distinct_submissions(client, db_session_factory):
+    """同场考试两名学生同时换机，首次事件都应写入，不能锁住对方的空键范围。"""
+    ctx = _seed(client, db_session_factory, tag="parallel_switch")
+    _publish(client, ctx)
+    for key in ("student", "student2"):
+        _start(client, ctx, ctx[key])
+    with db_session_factory() as db:
+        student_ids = db.scalars(select(ExamSubmission.student_id).where(
+            ExamSubmission.exam_id == ctx["exam_id"],
+        )).all()
+    assert len(student_ids) == 2
+
+    gate = Barrier(2, timeout=20)
+
+    def switch(student_id):
+        with db_session_factory() as db:
+            exam = db.get(Exam, ctx["exam_id"])
+            student = db.get(User, student_id)
+            gate.wait()
+            result = exam_service.takeover_exam_session(
+                db, exam, student, expected_write_generation=1, device_id="new-device",
+            )
+            return result["submission"]["write_generation"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(switch, student_ids)) == [2, 2]
+    with db_session_factory() as db:
+        counts = db.scalars(select(ExamSubmission.device_switch_count).where(
+            ExamSubmission.exam_id == ctx["exam_id"],
+        )).all()
+        assert counts == [1, 1]
