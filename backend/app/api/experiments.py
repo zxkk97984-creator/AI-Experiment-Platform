@@ -1204,23 +1204,32 @@ def submit_record(
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
     _require_owner(record, current_user)
 
-    # 2. 快速幂等检查（无锁）：同一 client_request_id 已存在 → 直接返回既有回执
-    existing = db.scalar(
-        select(ExperimentSubmission).where(
-            ExperimentSubmission.record_id == record_id,
-            ExperimentSubmission.client_request_id == client_request_id,
-        )
+    # Keep the fast replay independent of today's delivery/deadline. A single
+    # query also returns the run state from the same view as the receipt.
+    receipt_query = (
+        select(ExperimentSubmission, LabSubmission.submission_id, LabRun.status)
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
+        .where(ExperimentSubmission.record_id == record_id,
+               ExperimentSubmission.client_request_id == client_request_id)
     )
-    if existing:
-        response = _submission_read(existing, record)
-        lab = db.get(LabSubmission, existing.id)
-        response.lab_enabled = lab is not None
-        run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
-        response.lab_status = run.status if run else None
-        return response
+    receipt = db.execute(receipt_query).one_or_none()
+    if receipt is None:
+        revision = record.record_revision
+        _require_record_accessible(record, current_user, db)
+        # The write guard locks and refreshes this record. A concurrent submit
+        # can advance its revision without becoming visible in MySQL's earlier
+        # consistent read. Do not take gap locks on a normal new request.
+        if record.record_revision != revision:
+            receipt = db.execute(receipt_query.with_for_update(read=True)
+                                 .execution_options(populate_existing=True)).one_or_none()
 
-    # 仅新提交执行当前授课可写与截止时间校验
-    _require_record_accessible(record, current_user, db)
+    if receipt is not None:
+        existing, lab_id, run_status = receipt
+        response = _submission_read(existing, record)
+        response.lab_enabled = lab_id is not None
+        response.lab_status = run_status
+        return response
 
     if db.get(LabRecord, record.id):
         from app.services.lab_submission_service import submit_lab
