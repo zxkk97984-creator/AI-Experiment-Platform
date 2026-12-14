@@ -5,6 +5,7 @@ import { experimentsAPI } from '../../api/experiments.js'
 import { useAppStore } from '../../stores/app.js'
 import { errorMessage } from './labHelpers.js'
 const props = defineProps({ kind: { type: String, required: true }, entryId: { type: [Number, String], required: true }, version: { type: Number, required: true }, offeringId: { type: [Number, String], default: null } })
+const emit = defineEmits(['applied'])
 const app = useAppStore()
 const rows = ref([])
 const selected = ref([])
@@ -71,6 +72,7 @@ async function pollBatch() {
     const { data } = await labsAPI.getRegradeBatch(batch.value.id)
     if (disposed) return
     batch.value = data
+    if (props.offeringId && data.status === 'succeeded') emit('applied')
     if (data.status === 'running' && polls++ < 1440) timer = setTimeout(pollBatch, 5000)
   } catch (e) { error.value = errorMessage(e) }
 }
