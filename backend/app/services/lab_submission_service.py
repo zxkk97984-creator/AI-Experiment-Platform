@@ -4,11 +4,13 @@ from __future__ import annotations
 import base64
 import copy
 import json
+from collections import defaultdict
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import defer, load_only
 
 from app.errors import api_error
 from app.models import (ExperimentRecord, ExperimentSubmission, LabArtifact,
@@ -361,17 +363,76 @@ def submission_lab_read(db, submission, *, teacher=False):
     history = db.scalars(select(LabGradeRevision).where(
         LabGradeRevision.submission_id == submission.id, LabGradeRevision.published_at.is_not(None))
         .order_by(LabGradeRevision.id.desc())).all()
+    run = db.get(LabRun, state.current_run_id) if state.current_run_id else None
+    return _submission_details(submission, state, assessment, run, grade, history, teacher=teacher)
+
+
+def _submission_details(submission, state, assessment, run, grade, history, *, teacher):
     return {'enabled': True, 'record_id': submission.record_id, 'assessment': assessments.assessment_read(assessment, teacher=teacher),
-        'run': assessments.run_read(db.get(LabRun,state.current_run_id) if state.current_run_id else None, teacher=teacher),
+        'run': assessments.run_read(run, teacher=teacher),
         'grade': grade_read(grade), 'history': [grade_read(g) for g in history],
         'review_requested': state.review_requested, 'review_reason': state.review_reason}
 
 
+def _overview_attempts(db, binding, assessment, *, teacher):
+    """Fetch the record's attempts, current runs and published grades in bulk."""
+    query = (
+        select(ExperimentSubmission, LabSubmission, LabRun)
+        .outerjoin_from(ExperimentSubmission, LabSubmission,
+                        LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
+        .where(ExperimentSubmission.record_id == binding.record_id)
+        .options(load_only(ExperimentSubmission.record_id, ExperimentSubmission.attempt_number,
+                           ExperimentSubmission.submitted_at, ExperimentSubmission.score),
+                 defer(LabRun.snapshot))
+        .order_by(ExperimentSubmission.id.desc())
+    )
+    if not teacher:
+        query = query.options(defer(LabRun.logs))
+    rows = db.execute(query).all()
+    versions = {assessment.id: assessment}
+    other_ids = {state.assessment_id for _, state, _ in rows if state} - versions.keys()
+    if other_ids:
+        versions.update((a.id, a) for a in db.scalars(
+            select(LabAssessment).where(LabAssessment.id.in_(other_ids))))
+
+    history = defaultdict(list)
+    published = {}
+    if rows:
+        revisions = db.scalars(
+            select(LabGradeRevision)
+            .join(ExperimentSubmission, ExperimentSubmission.id == LabGradeRevision.submission_id)
+            .where(ExperimentSubmission.record_id == binding.record_id,
+                   LabGradeRevision.published_at.is_not(None))
+            .order_by(LabGradeRevision.id.desc())
+        )
+        for grade in revisions:
+            history[grade.submission_id].append(grade)
+            published[grade.submission_id, grade.id] = grade
+
+    attempts, score, submissions = 0, None, []
+    for sub, state, run in rows:
+        if sub.id == binding.selected_submission_id:
+            score = sub.score
+        details = {"enabled": False}
+        if state:
+            attempts += int(state.quota_charged)
+            details = _submission_details(
+                sub, state, versions.get(state.assessment_id), run,
+                published.get((sub.id, state.published_grade_id)), history[sub.id], teacher=teacher,
+            )
+        submissions.append({"id": sub.id, "attempt_number": sub.attempt_number,
+                            "submitted_at": sub.submitted_at, **details})
+    return submissions, attempts, score
+
+
 def record_overview(db, record, *, teacher=False):
-    assessment = assessments.record_assessment(db, record.id)
+    binding = db.get(LabRecord, record.id)
+    assessment = db.get(LabAssessment, binding.assessment_id) if binding else None
     if not assessment:
         return {'enabled': False}
-    artifacts = db.scalars(select(LabArtifact).where(LabArtifact.record_id == record.id, LabArtifact.status != 'deleted')
+    artifacts = db.scalars(select(LabArtifact).options(defer(LabArtifact.code_snapshot))
+                          .where(LabArtifact.record_id == record.id, LabArtifact.status != 'deleted')
                           .order_by(LabArtifact.id.desc()).limit(20)).all()
     run_rows = db.execute(select(LabRun.id, LabRun.kind, LabRun.status, LabRun.device,
         LabRun.created_at, LabRun.started_at, LabRun.finished_at, LabRun.error_code, LabRun.error_message,
@@ -384,13 +445,7 @@ def record_overview(db, record, *, teacher=False):
         public_result = {k: row[k] for k in ('metrics','artifact_id','elapsed_seconds') if row[k] is not None}
         summary.update(logs='', result=public_result if teacher or row['kind'] not in ('evaluate','baseline') else {})
         run_summaries.append(summary)
-    submissions = db.scalars(select(ExperimentSubmission).where(ExperimentSubmission.record_id == record.id)
-                            .order_by(ExperimentSubmission.id.desc())).all()
-    attempts = db.scalar(select(func.count()).select_from(LabSubmission).join(ExperimentSubmission,
-        ExperimentSubmission.id == LabSubmission.submission_id).where(
-        ExperimentSubmission.record_id == record.id, LabSubmission.quota_charged.is_(True))) or 0
-    binding = db.get(LabRecord,record.id)
-    selected = db.get(ExperimentSubmission,binding.selected_submission_id) if binding.selected_submission_id else None
+    submissions, attempts, score = _overview_attempts(db, binding, assessment, teacher=teacher)
     dataset = None
     if assessment.config.get('dataset_id'):
         from app.models import LabDatasetVersion
@@ -404,11 +459,11 @@ def record_overview(db, record, *, teacher=False):
             dataset['files'].append({'id':file.id,'path':file.path,'role':file.role,'size_bytes':stored.size_bytes})
     return {'enabled': True, 'assessment': assessments.assessment_read(assessment,teacher=teacher),
         'attempts_used': attempts, 'max_submissions':assessment.config['max_submissions'],
-        'selected_submission_id': binding.selected_submission_id, 'score': selected.score if selected else None,
-        'runs':run_summaries,
-        'artifacts':[{**data.artifact_projection(db,a), 'compatible': a.assessment_id == assessment.id} for a in artifacts], 'dataset':dataset,
-        'submissions':[{'id':s.id,'attempt_number':s.attempt_number,'submitted_at':s.submitted_at,
-                        **submission_lab_read(db,s,teacher=teacher)} for s in submissions]}
+        'selected_submission_id': binding.selected_submission_id, 'score': score,
+        'runs': run_summaries,
+        'artifacts': [{**item, 'compatible': item['assessment_id'] == assessment.id}
+                      for item in data.artifact_summaries(db, artifacts)],
+        'dataset': dataset, 'submissions': submissions}
 
 
 def enqueue_regrade(db, submission, user, *, reason, assessment=None, batch_id=None):
