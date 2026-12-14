@@ -58,10 +58,5 @@ def recalc_after_problem_change(db: Session, *, problem_id: int) -> dict:
         select(PracticeSubmission.student_id)
         .where(PracticeSubmission.problem_id == problem_id).distinct()
     ).all()))
-    recomputed = 0
-    for student_id in student_ids:
-        practice_stats_service.recompute_student_stats(db, student_id=student_id,
-                                                       commit=False)
-        recomputed += 1
-    db.commit()
-    return {"problem_id": problem_id, "students": recomputed}
+    result = practice_stats_service.recompute_students(db, student_ids)
+    return {"problem_id": problem_id, "students": result["students"]}

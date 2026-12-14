@@ -49,20 +49,35 @@ def _today(now: datetime | None = None) -> date_cls:
 
 def active_offering_ids(db: Session, student_id: int) -> list[int]:
     """学生当前在读的教学班（班内榜统计行按这些班级展开）。"""
-    return sorted(set(int(oid) for oid in db.scalars(
-        select(OfferingEnrollment.offering_id).where(
-            OfferingEnrollment.student_id == student_id,
-            OfferingEnrollment.status == "active",
-        )
-    ).all()))
+    return sorted(_active_offerings(db, [student_id])[student_id])
+
+
+def _active_offerings(db: Session, student_ids: list[int]) -> dict[int, set[int]]:
+    offerings: dict[int, set[int]] = {ident: set() for ident in student_ids}
+    for ident, offering in db.execute(select(
+        OfferingEnrollment.student_id, OfferingEnrollment.offering_id,
+    ).where(
+        OfferingEnrollment.student_id.in_(student_ids),
+        OfferingEnrollment.status == "active",
+    )):
+        offerings[ident].add(offering)
+    return offerings
 
 
 def counted_rows(db: Session, *, student_id: int) -> list[dict]:
     """该学生当前口径下计入榜单的提交（每题每个榜可多条，取最高分在调用方）。"""
-    eligible = {board: practice_service.eligible_version_map(db, board=board)
-                for board in BOARD_KINDS}
+    return _counted_by_student(db, [student_id], _eligible_versions(db))[student_id]
+
+
+def _eligible_versions(db: Session) -> dict[str, dict[int, int]]:
+    return {board: practice_service.eligible_version_map(db, board=board) for board in BOARD_KINDS}
+
+
+def _counted_by_student(db: Session, student_ids: list[int],
+                        eligible: dict[str, dict[int, int]]) -> dict[int, list[dict]]:
     rows = db.execute(
         select(
+            PracticeSubmission.student_id,
             PracticeSubmission.id,
             PracticeSubmission.problem_id,
             PracticeSubmission.grading_mode,
@@ -71,18 +86,18 @@ def counted_rows(db: Session, *, student_id: int) -> list[dict]:
             PracticeSubmission.grading_version_id,
         )
         .where(
-            PracticeSubmission.student_id == student_id,
+            PracticeSubmission.student_id.in_(student_ids),
             PracticeSubmission.score.is_not(None),
             PracticeSubmission.counted_for_rank.is_(True),
         )
         .order_by(PracticeSubmission.id)
-    ).all()
-    counted: list[dict] = []
-    for submission_id, problem_id, board, score, finished, version_id in rows:
+    )
+    counted: dict[int, list[dict]] = {ident: [] for ident in student_ids}
+    for student_id, submission_id, problem_id, board, score, finished, version_id in rows:
         board_map = eligible.get(board)
         if not board_map or board_map.get(int(problem_id)) != version_id:
             continue
-        counted.append({
+        counted[student_id].append({
             "submission_id": int(submission_id),
             "problem_id": int(problem_id),
             "board": board,
@@ -157,7 +172,10 @@ def activity_state(rows: list[dict], *, today: date_cls | None = None) -> dict:
 def compute_student_snapshot(db: Session, *, student_id: int,
                              today: date_cls | None = None) -> dict:
     """一次算全：两个榜的指标 + 打卡状态（重算与终态结算共用同一实现）。"""
-    rows = counted_rows(db, student_id=student_id)
+    return _snapshot(counted_rows(db, student_id=student_id), today)
+
+
+def _snapshot(rows: list[dict], today: date_cls | None) -> dict:
     snapshot = {board: board_metrics(rows, board) for board in BOARD_KINDS}
     snapshot["boards"] = {board: snapshot[board] for board in BOARD_KINDS}
     snapshot["activity"] = activity_state(rows, today=today)
@@ -166,19 +184,12 @@ def compute_student_snapshot(db: Session, *, student_id: int,
 
 
 def _write_scope_rows(db: Session, *, student_id: int, scope_kind: str, scope_id: int,
-                      snapshot: dict) -> int:
+                      snapshot: dict, existing: dict) -> int:
     activity = snapshot["activity"]
     written = 0
     for board in BOARD_KINDS:
         metrics = snapshot[board]
-        stat = db.scalar(
-            select(PracticeStudentStat).where(
-                PracticeStudentStat.student_id == student_id,
-                PracticeStudentStat.scope_kind == scope_kind,
-                PracticeStudentStat.scope_id == scope_id,
-                PracticeStudentStat.board_kind == board,
-            )
-        )
+        stat = existing.get((student_id, scope_kind, scope_id, board))
         if stat is None:
             stat = PracticeStudentStat(student_id=student_id, scope_kind=scope_kind,
                                        scope_id=scope_id, board_kind=board)
@@ -202,13 +213,9 @@ def recompute_student_stats(db: Session, *, student_id: int, commit: bool = Fals
     （徽章与提交终态同生共死）。
     """
     snapshot = compute_student_snapshot(db, student_id=student_id, today=today)
-    platform_rows = _write_scope_rows(db, student_id=student_id, scope_kind="platform",
-                                      scope_id=PLATFORM_SCOPE_ID, snapshot=snapshot)
-    offering_rows = 0
-    for offering_id in active_offering_ids(db, student_id):
-        offering_rows += _write_scope_rows(db, student_id=student_id,
-                                           scope_kind="offering", scope_id=offering_id,
-                                           snapshot=snapshot)
+    platform_rows, offering_rows = _apply_snapshot(
+        db, student_id, snapshot, active_offering_ids(db, student_id), _existing_stats(db, [student_id]),
+    )
     if commit:
         db.commit()
     return {
@@ -221,6 +228,24 @@ def recompute_student_stats(db: Session, *, student_id: int, commit: bool = Fals
         "last_active_date": snapshot["activity"]["last_active_date"],
         "active_dates": snapshot["activity"]["active_dates"],
     }
+
+
+def _existing_stats(db: Session, student_ids: list[int]) -> dict:
+    return {(row.student_id, row.scope_kind, row.scope_id, row.board_kind): row
+            for row in db.scalars(select(PracticeStudentStat).where(
+                PracticeStudentStat.student_id.in_(student_ids)))}
+
+
+def _apply_snapshot(db: Session, student_id: int, snapshot: dict,
+                    offering_ids: list[int], existing: dict) -> tuple[int, int]:
+    platform_rows = _write_scope_rows(db, student_id=student_id, scope_kind="platform",
+                                      scope_id=PLATFORM_SCOPE_ID, snapshot=snapshot, existing=existing)
+    offering_rows = 0
+    for offering_id in offering_ids:
+        offering_rows += _write_scope_rows(db, student_id=student_id,
+                                           scope_kind="offering", scope_id=offering_id,
+                                           snapshot=snapshot, existing=existing)
+    return platform_rows, offering_rows
 
 
 def _known_student_ids(db: Session) -> list[int]:
@@ -237,13 +262,27 @@ def _known_student_ids(db: Session) -> list[int]:
 def recompute_all(db: Session, *, commit: bool = True,
                   today: date_cls | None = None) -> dict:
     """全量重算（定时任务入口）：幂等——跑两次得到完全一致的统计行内容。"""
-    student_ids = _known_student_ids(db)
+    return recompute_students(db, _known_student_ids(db), commit=commit, today=today)
+
+
+def recompute_students(db: Session, student_ids: list[int], *, commit: bool = True,
+                       today: date_cls | None = None) -> dict:
+    """共用本次重算的题库版本，按批读取在读名单、快照、提交；不持久缓存，不分批提交。"""
+    student_ids = sorted(set(student_ids))
+    eligible = _eligible_versions(db) if student_ids else {}
     platform_rows = offering_rows = 0
-    for student_id in student_ids:
-        result = recompute_student_stats(db, student_id=student_id, commit=False,
-                                         today=today)
-        platform_rows += result["platform_rows"]
-        offering_rows += result["offering_rows"]
+    batch_size = 64
+    for start in range(0, len(student_ids), batch_size):
+        batch = student_ids[start:start + batch_size]
+        counted = _counted_by_student(db, batch, eligible)
+        existing = _existing_stats(db, batch)
+        offerings = _active_offerings(db, batch)
+        for ident in batch:
+            platform, offering_count = _apply_snapshot(
+                db, ident, _snapshot(counted[ident], today), sorted(offerings[ident]), existing,
+            )
+            platform_rows += platform
+            offering_rows += offering_count
     if commit:
         db.commit()
     return {
