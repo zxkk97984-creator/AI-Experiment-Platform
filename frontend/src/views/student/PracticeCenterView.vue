@@ -10,7 +10,7 @@ import UiStatusPill from '../../components/ui/UiStatusPill.vue'
 import StudentPagination from '../../components/student/StudentPagination.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
 import { listErrorVisible, usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
-import { COMPLETION_OPTIONS, DIFFICULTY_OPTIONS, difficultyMeta, listOf, queuePositionText } from '../../components/practice/practiceHelpers.js'
+import { COMPLETION_OPTIONS, DIFFICULTY_OPTIONS, difficultyMeta, listOf, queuePositionText, practiceResetTime } from '../../components/practice/practiceHelpers.js'
 import { practiceCatalogQuery } from '../../components/practice/practiceNavigation.js'
 import { practiceAPI } from '../../api/practice.js'
 
@@ -71,7 +71,7 @@ onBeforeUnmount(() => clearTimeout(searchTimer))
         <span class="catalog-count">共 <strong>{{ total }}</strong> 道题</span>
       </PracticePageHeader>
       <PracticeNotice v-if="forbidden" tone="danger" title="权限不足" assertive>仅学生账号可以使用自主练习，请联系管理员确认账号角色。</PracticeNotice>
-      <PracticeNotice v-else-if="quotaExhausted" tone="warning" title="今日额度已用完" assertive>今日提交额度或 AI 预算已用尽，明天 0 点后恢复；你仍可浏览题目与历史反馈。</PracticeNotice>
+      <PracticeNotice v-else-if="quotaExhausted" tone="warning" title="今日额度已用完" assertive>今日提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime() }} 重置后可重试；你仍可浏览题目与历史反馈。</PracticeNotice>
       <PracticeNotice v-for="item in activeSubmissions" :key="item.id" :tone="item.grading_status === 'queued' ? 'warning' : 'info'"
         :title="`《${item.problem_title}》${item.grading_status === 'queued' ? queuePositionText(item) : '判题中'}`">
         <RouterLink :to="{ path: `/student/practice/submissions/${item.id}`, query: { ...practiceCatalogQuery(route.query), from: 'catalog' } }">查看进度</RouterLink>

@@ -11,7 +11,7 @@ import StudentPagination from '../../components/student/StudentPagination.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
 import { listErrorVisible, usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
 import {
-  difficultyMeta, formatScore, gradingModeMeta, gradingStatusMeta, listOf, queuePositionText,
+  difficultyMeta, formatScore, gradingModeMeta, gradingStatusMeta, listOf, queuePositionText, practiceResetTime,
 } from '../../components/practice/practiceHelpers.js'
 import { practiceAPI } from '../../api/practice.js'
 import { formatDateTime } from '../../utils/format.js'
@@ -81,7 +81,7 @@ watch(() => route.query.page, value => {
       </PracticeNotice>
 
       <PracticeNotice v-else-if="quotaExhausted" tone="danger" title="今日额度已用完" assertive>
-        今日提交额度或 AI 预算已用尽，明天 0 点后恢复；历史成绩与排名不受影响。
+        今日提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime() }} 重置后可重试；历史成绩与排名不受影响。
       </PracticeNotice>
 
       <PracticeNotice

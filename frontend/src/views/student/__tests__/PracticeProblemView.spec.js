@@ -61,6 +61,49 @@ describe('PracticeProblemView', () => {
     api.getProblem.mockResolvedValue({ data: problemDetail })
   })
 
+  it('按服务端 UTC 换日解除提交限制，保留已填代码且不自动提交', async () => {
+    const wrapper = await mountView()
+    await flushPromises()
+    const editor = wrapper.get('textarea')
+    const submit = wrapper.get('.answer-form button[type=submit]')
+    await editor.setValue('print(123)')
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      vi.setSystemTime(new Date(Date.now() + 60000))
+      const date = 'Tue, 15 Sep 2026 23:59:58 GMT'
+      api.submit.mockRejectedValueOnce({ response: { status: 429, headers: { date },
+        data: { detail: { code: 'QUOTA_EXHAUSTED' } } } })
+      await wrapper.get('.answer-form').trigger('submit')
+      await flushPromises()
+      const local = new Date('2026-09-16T00:00:00Z').toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+      expect(wrapper.text()).toContain(local)
+      expect(wrapper.text()).not.toContain('明天 0 点')
+      await vi.advanceTimersByTimeAsync(1999)
+      expect(submit.element.disabled).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(submit.element.disabled).toBe(false)
+      expect(wrapper.text()).not.toContain('今日额度已用完')
+      expect(editor.element.value).toBe('print(123)')
+      expect(api.submit).toHaveBeenCalledTimes(1)
+    } finally { vi.useRealTimers() }
+  })
+
+  it('短时限流不应锁定整天，可自行重试同一份作答', async () => {
+    api.submit.mockRejectedValueOnce({ response: { status: 429, data: { detail: { code: 'RATE_LIMITED' } } } })
+    const wrapper = await mountView()
+    await flushPromises()
+    const form = wrapper.get('.answer-form')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('操作过于频繁')
+    expect(form.get('button[type=submit]').element.disabled).toBe(false)
+    api.submit.mockResolvedValueOnce({ data: { id: 27, grading_status: 'completed' } })
+    api.getSubmission.mockResolvedValueOnce({ data: { id: 27, grading_status: 'completed', score: 100 } })
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.submit.mock.calls[1]).toEqual(api.submit.mock.calls[0])
+  })
+
   it('渲染题目、初始代码与我的最高分', async () => {
     const wrapper = await mountView()
     await flushPromises()
