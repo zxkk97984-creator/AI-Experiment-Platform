@@ -405,12 +405,28 @@ describe('AI 评分详情（评分工作台）', () => {
     expect(wrapper.text()).toContain('圈复杂度 3')
   })
 
-  it('无上下文字段时回退"提交 #id"', async () => {
+  it('作业提交编号与评分记录编号分别来自各自的实体', async () => {
     const wrapper = await mountDetail({
       ...DETAIL_FIXTURE, question_title: null, course_title: null, student_name: null,
       student_username: null, submitted_at: null,
     })
-    expect(wrapper.text()).toContain('提交 #7')
+    expect(wrapper.get('.ph-title h1').text()).toContain('作业提交 #5')
+    expect(wrapper.get('.ph-title .eyebrow').text()).toBe('评分记录 #7')
+    expect(wrapper.text()).not.toContain('提交 #7')
+  })
+
+  it('考试展示答案编号，保留评分记录和提交时间', async () => {
+    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, submission_id: null, exam_answer_id: 63 })
+    expect(wrapper.get('.ph-title h1').text()).toContain('考试答案 #63')
+    expect(wrapper.get('.ph-title .eyebrow').text()).toContain('评分记录 #7 · 提交时间')
+    expect(wrapper.text()).not.toContain('提交 #7')
+  })
+
+  it('没有关联实体编号时不将评分记录误称为提交', async () => {
+    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, submission_id: null, exam_answer_id: null })
+    expect(wrapper.get('.ph-title h1').text()).toBe('评分详情')
+    expect(wrapper.get('.ph-title .eyebrow').text()).toContain('评分记录 #7')
+    expect(wrapper.text()).not.toContain('提交 #7')
   })
 
   it('加载中与错误状态', async () => {

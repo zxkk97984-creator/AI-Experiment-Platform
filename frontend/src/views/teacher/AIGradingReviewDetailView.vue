@@ -34,7 +34,12 @@ const state = computed(() => reviewState(detail.value))
 const blocks = computed(() => feedbackBlocks(detail.value?.ai_result?.student_feedback))
 const summary = computed(() => testSummary(detail.value?.deterministic_details?.groups))
 
-const pageTitle = computed(() => `提交 #${gradeId} · 评分详情`)
+const pageTitle = computed(() => {
+  const { submission_id, exam_answer_id } = detail.value || {}
+  if (submission_id != null) return `作业提交 #${submission_id} · 评分详情`
+  if (exam_answer_id != null) return `考试答案 #${exam_answer_id} · 评分详情`
+  return '评分详情'
+})
 
 const testScore = computed(() => {
   const groups = detail.value?.deterministic_details?.groups || []
@@ -166,7 +171,7 @@ onMounted(fetchDetail)
       <template v-else-if="detail">
         <section class="page-head grading-head">
           <div class="ph-title">
-            <p class="eyebrow">提交 #{{ gradeId }} · {{ submittedLabel }}</p>
+            <p class="eyebrow">评分记录 #{{ gradeId }}<template v-if="submittedLabel"> · {{ submittedLabel }}</template></p>
             <h1>{{ pageTitle }}</h1>
             <div class="row-wrap grading-context">
               <UiStatusPill :tone="state.tone" :label="state.label" />
