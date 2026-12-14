@@ -70,6 +70,39 @@ describe('LessonMarkdownEditor', () => {
     expect(appState.showToast).toHaveBeenCalledWith('课时已保存', 'success')
   })
 
+  it('清空正文时明确提交空串，不能让 PATCH 沿用旧内容', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
+    coursesAPI.updateLesson.mockResolvedValue({})
+    const wrapper = await mountEditor()
+    await wrapper.find('.content-textarea').setValue('')
+    await wrapper.find('.save-btn').trigger('click')
+    await flushPromises()
+    expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', { title: '讲义一课', content: '' })
+    expect(wrapper.find('.save-state').text()).toBe('已保存')
+  })
+
+  it.each(['.save-btn', '.publish-btn'])('%s 只确认发出的内容，等待期间的新输入仍需保存', async (button) => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
+    let finish
+    coursesAPI.updateLesson.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountEditor()
+    const body = wrapper.find('.content-textarea')
+    await body.setValue('发出时正文')
+    await wrapper.find(button).trigger('click')
+    expect(wrapper.find('.save-btn').element.disabled).toBe(true)
+    expect(wrapper.find('.publish-btn').element.disabled).toBe(true)
+    await body.setValue('后续输入')
+    finish({})
+    await flushPromises()
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+    const leaving = routerState.leaveHook({}, {})
+    await flushPromises()
+    await wrapper.find('.confirm-panel .btn-ghost').trigger('click')
+    expect(await leaving).toBe(false)
+    await body.setValue('发出时正文')
+    expect(wrapper.find('.save-state').text()).toBe('已保存')
+  })
+
   it('标题为空时保存按钮禁用', async () => {
     coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
     const wrapper = await mountEditor()
