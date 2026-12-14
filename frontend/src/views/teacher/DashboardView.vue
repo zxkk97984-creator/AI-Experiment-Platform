@@ -35,6 +35,10 @@ const timeFmt = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 })
 
+const scoreFmt = new Intl.NumberFormat('zh-CN', {
+  useGrouping: false, minimumFractionDigits: 1, maximumFractionDigits: 2,
+})
+
 const workStatusMap = {
   pending_grading: { label: '待评分', tone: 'badge-warning' },
   review_required: { label: '待复核', tone: 'badge-info' },
@@ -162,8 +166,8 @@ function submissionStatus(row) {
   return workStatusMap[row.status] || { label: row.status || '—', tone: 'badge-neutral' }
 }
 function submissionScore(row) {
-  if (row.ai_score != null) return Number(row.ai_score).toFixed(1)
-  if (row.score != null) return Number(row.score).toFixed(1)
+  if (row.score != null) return scoreFmt.format(row.score)
+  if (row.ai_score != null) return `AI ${scoreFmt.format(row.ai_score)}`
   return '—'
 }
 function testsText(row) {
@@ -308,14 +312,14 @@ onMounted(loadDashboard)
           <DashboardAsyncState :loading="loading" :error="error" :empty="!recentSubmissions.length" empty-title="暂无提交" empty-body="学生提交实验、作业或考试后，记录会出现在这里" @retry="loadDashboard">
             <div class="table-scroll">
               <table class="recent-table">
-                <thead><tr><th>学生</th><th>实验 / 作业</th><th>状态</th><th>测试</th><th>AI 得分</th><th>提交时间</th></tr></thead>
+                <thead><tr><th>学生</th><th>实验 / 作业</th><th>状态</th><th>测试</th><th>得分</th><th>提交时间</th></tr></thead>
                 <tbody>
                   <tr v-for="row in recentSubmissions" :key="row.kind + '-' + row.id" @click="go(row.route)">
                     <td data-label="学生"><strong>{{ row.student_name || '未命名学生' }}</strong><small>{{ row.student_no || '—' }}</small></td>
                     <td data-label="实验 / 作业"><strong>{{ row.entry_title || '未命名任务' }}</strong><small>{{ row.course_title || '—' }}</small></td>
                     <td data-label="状态"><span class="badge" :class="submissionStatus(row).tone"><span class="dot"></span>{{ submissionStatus(row).label }}</span></td>
                     <td data-label="测试" class="numeric">{{ testsText(row) }}</td>
-                    <td data-label="AI 得分" class="numeric score-cell">{{ submissionScore(row) }}</td>
+                    <td data-label="得分" class="numeric score-cell">{{ submissionScore(row) }}</td>
                     <td data-label="提交时间" class="submission-time">{{ formatTime(row.submitted_at) }}</td>
                   </tr>
                 </tbody>

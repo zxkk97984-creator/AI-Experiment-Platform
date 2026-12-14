@@ -253,6 +253,26 @@ describe('教师首页 DashboardView', () => {
     }
   })
 
+  it.each([
+    [0, 60, '0.0'],
+    [84, 75, '84.0'],
+    [59.99, 70, '59.99'],
+    [null, 59.99, 'AI 59.99'],
+    [66, null, '66.0'],
+    [null, 78, 'AI 78.0'],
+    [null, 0, 'AI 0.0'],
+    [null, null, '—'],
+  ])('最近提交优先展示有效成绩，只有 AI 建议时明示来源：score=%s, ai=%s', async (score, ai_score, expected) => {
+    const recent = { ...dashboardData().recent_submissions[0], kind: 'assignment', score, ai_score }
+    teacherMock.teacher.mockResolvedValue({ data: dashboardData({ recent_submissions: [recent] }) })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.get('.recent-table .score-cell')
+    expect(cell.text()).toBe(expected)
+    expect(cell.attributes('data-label')).toBe('得分')
+    expect(wrapper.get('.recent-table thead').text()).not.toContain('AI 得分')
+  })
+
   it('课程概览展示分母式提交数与跳转', async () => {
     teacherMock.teacher.mockResolvedValue({ data: dashboardData() })
     const wrapper = mountView()
