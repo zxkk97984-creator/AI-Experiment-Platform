@@ -76,6 +76,63 @@ describe('useExperimentStore', () => {
     await store.openLesson(10, 5)
   }
 
+  const first = { id: 31, attempt_number: 1, submitted_at: '2026-12-14T04:20:10' }
+  const second = { id: 32, attempt_number: 2, submitted_at: '2026-12-14T04:21:02' }
+
+  it('uses the server total across pages and counts a new receipt only once', async () => {
+    await openLesson()
+    const page = Array.from({ length: 20 }, (_, i) => ({ id: 21 - i, attempt_number: 21 - i }))
+    experimentsAPI.listSubmissions.mockResolvedValueOnce({ data: { items: page, total: 21 } })
+    await store.loadSubmissions()
+    expect(store.submissions).toHaveLength(20)
+    expect(store.submissionTotal).toBe(21)
+    experimentsAPI.submitRecord.mockResolvedValueOnce({ data: { id: 22, attempt_number: 22 } })
+    expect(await store.submitExperiment()).toBe(true)
+    expect(store.submissionTotal).toBe(22)
+    await store.openLesson(11, 5)
+    expect(store.submissionTotal).toBe(0)
+  })
+
+  it('recovers the original receipt without hiding a newer attempt from another tab', async () => {
+    await openLesson()
+    experimentsAPI.submitRecord.mockRejectedValueOnce(new Error('lost reply')).mockResolvedValueOnce({ data: first })
+    experimentsAPI.listSubmissions.mockResolvedValueOnce({ data: { items: [second, first] } })
+    expect(await store.submitExperiment()).toBe(false)
+    expect(await store.submitExperiment()).toBe(true)
+    const [original, retry] = experimentsAPI.submitRecord.mock.calls
+    expect(retry[1]).toBe(original[1])
+    expect(store.submissions).toEqual([second, first])
+    expect(store.submitAttemptCount).toBe(2)
+    expect(store.lastSubmitTime).toBe(second.submitted_at)
+    // A receipt must not adopt another device's editor revision.
+    expect(store.recordRevision).toBe(4)
+  })
+
+  it('keeps the accepted receipt if history is unavailable during recovery', async () => {
+    await openLesson()
+    experimentsAPI.submitRecord.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce({ data: first })
+    experimentsAPI.listSubmissions.mockRejectedValueOnce(new Error('offline'))
+    await store.submitExperiment()
+    expect(await store.submitExperiment()).toBe(true)
+    expect(store.submissions).toEqual([first])
+    expect(store.lastSubmitTime).toBe(first.submitted_at)
+    expect(store.currentClientRequestId).toBeNull()
+  })
+
+  it('ignores an old same-record history response after a newer submission was accepted', async () => {
+    await openLesson()
+    let resolveHistory
+    experimentsAPI.listSubmissions.mockReturnValueOnce(new Promise(resolve => { resolveHistory = resolve }))
+    const loading = store.loadSubmissions()
+    experimentsAPI.submitRecord.mockResolvedValueOnce({ data: second })
+    expect(await store.submitExperiment()).toBe(true)
+    resolveHistory({ data: { items: [first] } })
+    await loading
+    expect(experimentsAPI.listSubmissions).toHaveBeenCalledTimes(1)
+    expect(store.submitAttemptCount).toBe(2)
+    expect(store.lastSubmitTime).toBe(second.submitted_at)
+  })
+
   it('opens lesson and module contexts through the shared API and sorts cells', async () => {
     await openLesson()
     expect(experimentsAPI.ensureForLesson).toHaveBeenCalledWith(10)

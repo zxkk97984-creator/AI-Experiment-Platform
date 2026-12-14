@@ -319,11 +319,11 @@ function handleUpdateSource(cellId, source) {
       <span v-else class="submit-status submitted">
         ✅ 最近提交：第 {{ store.submitAttemptCount }} 次
         <span v-if="store.lastSubmitTime">
-          （{{ new Date(store.lastSubmitTime).toLocaleString('zh-CN') }}）
+          （{{ formatDateTime(store.lastSubmitTime, { seconds: true }) }}）
         </span>
       </span>
-      <span v-if="store.submissions.length > 1" class="submit-history-hint">
-        | 共 {{ store.submissions.length }} 次提交记录
+      <span v-if="store.submissionTotal > 1" class="submit-history-hint">
+        | 共 {{ store.submissionTotal }} 次提交记录
       </span>
     </div>
 
