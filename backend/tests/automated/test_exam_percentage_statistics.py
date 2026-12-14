@@ -93,6 +93,28 @@ def test_exact_boundaries_survive_frozen_point_summation(client, db_session_fact
         assert sorted(item["score"] for item in rows["items"]) == pytest.approx(values)
 
 
+def test_equal_weight_papers_keep_exact_pass_and_just_below_separate(client, db_session_factory):
+    # Non-binary scaling can turn 10 * 7 into 70.00000000000001 in MySQL.
+    papers = [(10, 7, 42), (20, 1, 12), (25, 1, 15), (50, 0.1, 3)]
+    attempts = [
+        (score, _snapshot([points] * count))
+        for count, points, passing in papers
+        for score in (passing, passing - 0.01)
+    ]
+    eid, headers = _seed(client, db_session_factory, attempts=attempts)
+    path = f"/api/v1/exams/{eid}/grades"
+    report = client.get(path, headers=headers).json()
+    dashboard = client.get("/api/v1/teacher/grade-statistics", headers=headers).json()
+    for summary in (report["summary"], dashboard, dashboard["exams"][0]):
+        assert summary["classified_count"] == 8
+        assert summary["pass_count"] == 4
+        assert summary["pass_rate"] == 50
+    for band, expected in (("pass", [3, 12, 15, 42]), ("fail", [2.99, 11.99, 14.99, 41.99])):
+        page = client.get(path, headers=headers, params={"score": band}).json()
+        assert page["total"] == 4
+        assert sorted(row["score"] for row in page["items"]) == pytest.approx(expected)
+
+
 def test_cross_exam_statistics_weight_attempt_percentages_not_raw_points(client, db_session_factory):
     _eid, headers = _seed(client, db_session_factory)
     response = client.get("/api/v1/teacher/grade-statistics", headers=headers)

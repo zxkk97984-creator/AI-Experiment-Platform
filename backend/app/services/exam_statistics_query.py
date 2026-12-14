@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.models import ExamSubmission
 
-# IEEE-754's largest finite double. Dividing each point by the entry count
+# IEEE-754's largest finite double. Scaling each point down by a power of two
 # before summation prevents MySQL from overflowing while rejecting bad totals.
 _MAX_FLOAT = "1.7976931348623157e308"
 
@@ -36,9 +36,13 @@ def frozen_exam_totals(db: Session, *, exam_ids: list[int] | None = None):
             FROM exam_submissions AS s JOIN json_each({safe_map}) AS e ON 1=1
         """
     elif dialect == "mysql":
+        # Choose a power of two >= the number of points so even huge totals
+        # can be checked without overflowing. Unlike dividing by the exact
+        # count (e.g. 7 / 10), this scale preserves binary significands.
         safe_map = "CASE WHEN JSON_TYPE(s.grading_version_map) = 'OBJECT' THEN s.grading_version_map ELSE JSON_OBJECT() END"
         entries = f"""
-            SELECT s.id AS submission_id, JSON_LENGTH({safe_map}) AS sum_scale,
+            SELECT s.id AS submission_id,
+                   POW(2, CEIL(LOG2(GREATEST(1, JSON_LENGTH({safe_map}))))) AS sum_scale,
                    CASE WHEN JSON_TYPE(e.point_json) IN ('INTEGER', 'DOUBLE', 'DECIMAL')
                              AND e.points > 0 AND e.points <= {_MAX_FLOAT}
                         THEN 1 ELSE 0 END AS valid_point,
