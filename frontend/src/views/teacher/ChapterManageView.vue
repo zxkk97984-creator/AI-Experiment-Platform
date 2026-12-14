@@ -75,6 +75,8 @@ const savingMove = ref(false)
 // 删除确认：{ kind: 'chapter' | 'lesson', title, lessonCount? }
 const deleteTarget = ref(null)
 const deleting = ref(false)
+const unpublishing = ref(false)
+const chapterResult = ref('')
 
 const previewLesson = ref(null)
 const previewHtml = ref('')
@@ -197,7 +199,7 @@ function onKeydown(event) {
   previewLesson.value = null
   editingChapter.value = null
   movingLesson.value = null
-  deleteTarget.value = null
+  if (!deleting.value) deleteTarget.value = null
   closeCourseSettings()
 }
 
@@ -495,20 +497,24 @@ function askDeleteLesson(lesson) {
 }
 
 async function confirmDelete() {
-  if (!deleteTarget.value || deleting.value) return
+  const target = deleteTarget.value
+  if (!target || deleting.value || target.blocked) return
+  target.error = ''
   deleting.value = true
-  const kind = deleteTarget.value.kind
+  const { kind, id } = target
   try {
     if (kind === 'chapter') {
-      await coursesAPI.deleteChapter(deleteTarget.value.id)
+      await coursesAPI.deleteChapter(id)
     } else {
-      await coursesAPI.deleteLesson(deleteTarget.value.id)
+      await coursesAPI.deleteLesson(id)
     }
     deleteTarget.value = null
     await loadPage()
     app.showToast(kind === 'chapter' ? '章节已删除' : '课时已删除', 'success')
-  } catch {
-    app.showToast('删除失败', 'error')
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    target.blocked = ['LESSON_HAS_HISTORY', 'LESSON_IN_USE'].includes(detail?.code)
+    target.error = detail?.message || '删除结果未确认，请先刷新课程目录再核对。'
   } finally {
     deleting.value = false
   }
@@ -557,15 +563,54 @@ async function moveChapter(chapter, direction) {
 
 // ── 取消发布章节：章节内全部课时设为草稿 ─────────────────────────────
 async function unpublishChapter(chapter) {
+  if (unpublishing.value) return
   closeMenus()
-  const pending = chapterLessons(chapter)
+  chapterResult.value = ''
+  const pending = chapterLessons(chapter).filter(lesson => lesson.status !== 'draft')
   if (!pending.length) return
+  const id = courseId.value
+  unpublishing.value = true
   try {
-    await Promise.all(pending.map((lesson) => coursesAPI.updateLesson(lesson.id, { status: 'draft' })))
-    await loadPage()
-    app.showToast('章节已取消发布', 'success')
-  } catch {
-    app.showToast('取消发布失败', 'error')
+    // Each PATCH commits separately. Wait for every response before reconciling,
+    // and keep each confirmed result even when reloading the catalog fails.
+    const uncertain = []
+    const batchSize = 5
+    for (let offset = 0; offset < pending.length; offset += batchSize) {
+      const group = pending.slice(offset, offset + batchSize)
+      const results = await Promise.allSettled(group.map(lesson => coursesAPI.updateLesson(lesson.id, { status: 'draft' })))
+      results.forEach((result, index) => {
+        const lesson = group[index]
+        if (result.status === 'fulfilled') {
+          lesson.status = 'draft'
+          lesson.published = false
+        } else {
+          uncertain.push(lesson)
+        }
+      })
+    }
+    let remaining = uncertain
+    let refreshError = ''
+    try {
+      const items = await fetchAllPages(params => coursesAPI.getChapters(id, params))
+      if (courseId.value !== id) return
+      chapters.value = items
+      const current = items.find(item => item.id === chapter.id)
+      const drafts = new Set((current?.lessons || []).filter(item => item.status === 'draft').map(item => item.id))
+      remaining = pending.filter(lesson => !drafts.has(lesson.id))
+    } catch {
+      refreshError = '目录刷新失败，请重新加载后核对。'
+    }
+    if (courseId.value !== id) return
+    if (remaining.length) {
+      const names = remaining.slice(0, 3).map(lesson => lesson.title).join('、')
+      chapterResult.value = `“${chapter.title}”还有 ${remaining.length} 个课时未确认转为草稿：${names}${remaining.length > 3 ? '…' : ''}。${refreshError || '请核对后重试。'}`
+    } else if (refreshError) {
+      chapterResult.value = `“${chapter.title}”已取消发布。${refreshError}`
+    } else {
+      app.showToast('章节已取消发布', 'success')
+    }
+  } finally {
+    unpublishing.value = false
   }
 }
 
@@ -808,6 +853,8 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </header>
+        <p v-if="unpublishing" role="status">正在逐一取消发布课时…</p>
+        <p v-else-if="chapterResult" class="chapter-result" role="alert">{{ chapterResult }}</p>
         <section v-if="chapters.length === 0" class="empty-card">
           <h3>尚未创建课程章节</h3>
           <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
@@ -840,6 +887,7 @@ onBeforeUnmount(() => {
                   class="icon-button"
                   type="button"
                   aria-label="章节更多操作"
+                  :disabled="unpublishing"
                   :aria-expanded="openMenu === `chapter:${chapter.id}`"
                   @click.stop="toggleMenu(`chapter:${chapter.id}`)"
                 >
@@ -862,7 +910,7 @@ onBeforeUnmount(() => {
                   </template>
                   <template v-if="API_CAPS.lessonPublish && chapterLessons(chapter).length">
                     <div class="menu-divider"></div>
-                    <button type="button" @click="unpublishChapter(chapter)">
+                    <button type="button" :disabled="chapterLessons(chapter).every(lesson => lesson.status === 'draft')" @click="unpublishChapter(chapter)">
                       <AppIcon name="eye-off" :size="15" /> 取消发布章节
                     </button>
                   </template>
@@ -908,6 +956,7 @@ onBeforeUnmount(() => {
                       class="row-action more"
                       type="button"
                       aria-label="更多操作"
+                      :disabled="unpublishing"
                       :aria-expanded="openMenu === `lesson:${lesson.id}`"
                       @click="toggleMenu(`lesson:${lesson.id}`)"
                     >
@@ -1202,7 +1251,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 删除确认弹窗 -->
-    <div v-if="deleteTarget" class="modal-backdrop confirm-backdrop" @click.self="deleteTarget = null">
+    <div v-if="deleteTarget" class="modal-backdrop confirm-backdrop" @click.self="!deleting && (deleteTarget = null)">
       <div class="confirm-panel" v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="delete-confirm-title">
         <h2 id="delete-confirm-title">确认删除{{ deleteTarget.kind === 'chapter' ? '章节' : '课时' }}？</h2>
         <p>
@@ -1212,9 +1261,10 @@ onBeforeUnmount(() => {
           </template>
           如果已有学生学习记录，不建议直接删除。
         </p>
+        <p v-if="deleteTarget.error" role="alert">{{ deleteTarget.error }}</p>
         <div class="confirm-actions">
-          <button class="button button-secondary" type="button" @click="deleteTarget = null">取消</button>
-          <button class="button button-danger" type="button" :disabled="deleting" @click="confirmDelete">
+          <button class="button button-secondary" type="button" :disabled="deleting" @click="deleteTarget = null">取消</button>
+          <button class="button button-danger" type="button" :disabled="deleting || deleteTarget.blocked" @click="confirmDelete">
             {{ deleting ? '删除中…' : '确认删除' }}
           </button>
         </div>
@@ -1811,6 +1861,7 @@ onBeforeUnmount(() => {
 }
 .confirm-panel h2 { margin: 0 0 10px; font-size: 17px; color: var(--fg); }
 .confirm-panel p { margin: 0 0 20px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.confirm-panel [role="alert"], .chapter-result { color: var(--danger); overflow-wrap: anywhere; }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* ── 响应式 ───────────────────────────────────────────────────────── */

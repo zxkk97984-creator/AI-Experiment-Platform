@@ -303,6 +303,85 @@ describe('课程管理页 ChapterManageView', () => {
     expect(coursesAPI.updateLesson).toHaveBeenCalledWith(111, { status: 'draft' })
   })
 
+  it('删除请求进行中不会切换目标，课时或章节已有记录时在对话框说明保留办法', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData([lessonData(111, '第一课')])] })
+    let fail
+    coursesAPI.deleteLesson.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject }))
+    coursesAPI.deleteChapter.mockRejectedValueOnce({ response: { status: 409, data: {
+      detail: { code: 'LESSON_IN_USE', message: '已关联授课班级，请改为草稿' },
+    } } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    await wrapper.get('[aria-label="更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '删除课时')
+    await wrapper.get('.confirm-actions .button-danger').trigger('click')
+    expect(wrapper.get('.confirm-actions .button-secondary').element.disabled).toBe(true)
+    await wrapper.get('.confirm-backdrop').trigger('click')
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(wrapper.get('.confirm-panel').text()).toContain('第一课')
+    fail({ response: { status: 409, data: { detail: { code: 'LESSON_HAS_HISTORY', message: '请改为草稿以保留历史' } } } })
+    await flushPromises()
+    expect(wrapper.get('.confirm-panel [role="alert"]').text()).toContain('请改为草稿以保留历史')
+    expect(wrapper.get('.confirm-actions .button-danger').element.disabled).toBe(true)
+    await wrapper.get('.confirm-actions .button-secondary').trigger('click')
+    await wrapper.get('[aria-label="章节更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '删除章节')
+    expect(wrapper.find('.confirm-panel [role="alert"]').exists()).toBe(false)
+    await wrapper.get('.confirm-actions .button-danger').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.confirm-panel [role="alert"]').text()).toContain('已关联授课班级')
+    wrapper.unmount()
+  })
+
+  it('取消发布等所有课时结束再刷新，部分失败和重试只处理非草稿项', async () => {
+    const original = [lessonData(111, '课一'), lessonData(112, '课二', 'pending'), lessonData(113, '课三', 'draft')]
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData(original)] })
+    let complete
+    coursesAPI.updateLesson.mockImplementationOnce(() => new Promise(resolve => { complete = resolve })).mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountPage()
+    await flushPromises()
+    const withdraw = async () => {
+      await wrapper.get('[aria-label="章节更多操作"]').trigger('click')
+      await clickMenuButton(wrapper, '取消发布章节')
+      await flushPromises()
+    }
+    await withdraw()
+    expect(coursesAPI.updateLesson).toHaveBeenCalledTimes(2)
+    expect(coursesAPI.getChapters).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[aria-label="章节更多操作"]').element.disabled).toBe(true)
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData([lessonData(111, '课一', 'draft'), ...original.slice(1)])] })
+    complete({ data: { id: 111, status: 'draft' } })
+    await flushPromises()
+    expect(coursesAPI.getChapters).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAll('.publish-status.draft')).toHaveLength(2)
+    expect(wrapper.get('.chapter-result').text()).toContain('课二')
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData(original.map(x => ({ ...x, status: 'draft' })))] })
+    await withdraw()
+    expect(coursesAPI.updateLesson.mock.calls.map(([id]) => id)).toEqual([111, 112, 112])
+    expect(wrapper.findAll('.publish-status.draft')).toHaveLength(3)
+    expect(wrapper.find('.chapter-result').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('批量撤下后刷新出错，保留已确认状态并提示核对，不把失败当全成功', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [chapterData([lessonData(111, '课一'), lessonData(112, '课二')])] })
+    const wrapper = await mountPage()
+    await flushPromises()
+    coursesAPI.updateLesson.mockResolvedValueOnce({ data: { id: 111, status: 'draft' } }).mockRejectedValueOnce(new Error('timeout'))
+    coursesAPI.getChapters.mockRejectedValue(new Error('offline'))
+    await wrapper.get('[aria-label="章节更多操作"]').trigger('click')
+    await clickMenuButton(wrapper, '取消发布章节')
+    await flushPromises()
+    expect(wrapper.findAll('.publish-status.draft')).toHaveLength(1)
+    expect(wrapper.get('.chapter-result').text()).toContain('刷新失败')
+    expect(wrapper.get('.chapter-result').text()).toContain('课二')
+    wrapper.unmount()
+  })
+
   it('删除章节弹出确认框（含课时数提示），确认后调用删除接口', async () => {
     coursesAPI.get.mockResolvedValue({ data: courseData })
     coursesAPI.getChapters.mockResolvedValue({
