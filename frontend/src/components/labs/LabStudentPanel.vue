@@ -1,4 +1,5 @@
 <script setup>
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { randomUuid } from '../../utils/randomUuid.js'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { labsAPI } from '../../api/labs.js'
@@ -19,48 +20,75 @@ const app = useAppStore()
 const overview = ref(null)
 const loading = ref(true)
 const error = ref('')
+const overviewError = ref('')
+const overviewGuard = createLatestRequestGuard()
 const busy = ref(false)
 const selectedArtifact = ref(null)
 const device = ref('cpu')
 const detailId = ref(null)
+const feedbackPanel = ref(null)
+const selectedGrade = data => data?.submissions?.find(item => item.id === detailId.value)?.grade?.id
 const deleteTarget = ref(null)
 const config = computed(() => overview.value?.assessment?.config || {})
 const artifacts = computed(() => overview.value?.artifacts || [])
 const activeTraining = computed(() => (overview.value?.runs || []).some(r => ['train', 'training'].includes(r.kind) && isActive(r.status)))
 const activeEvaluation = computed(() => (overview.value?.runs || []).some(r => r.kind === 'evaluate' && isActive(r.status)))
 const activeValidation = computed(() => (overview.value?.runs || []).some(r => r.kind === 'public_validate' && isActive(r.status)))
-const canSubmit = computed(() => !activeEvaluation.value && !busy.value && !store.submitting && overview.value?.attempts_used < overview.value?.max_submissions && (config.value.task_type === 'notebook' || artifacts.value.some(a => a.id === selectedArtifact.value && a.status === 'ready' && a.compatible !== false)))
+const canSubmit = computed(() => (
+  isCurrentRecord() && overview.value?.enabled === true && !overviewError.value
+  && !activeEvaluation.value && !busy.value && !store.submitting
+  && overview.value.attempts_used < overview.value.max_submissions
+  && (config.value.task_type === 'notebook'
+    || artifacts.value.some(a => a.id === selectedArtifact.value && a.status === 'ready' && a.compatible !== false))
+))
 let timer
 let disposed = false
 let polls = 0
 let requestId = null
 let requestKey = null
-let lastRecordId = store.recordId
+// NotebookPlayer 按 recordId 重建面板。等待保存或网络响应时，store 可能已经切到别的记录。
+const recordId = store.recordId
+const isCurrentRecord = () => !disposed && store.recordId === recordId
 async function load({ silent = false } = {}) {
-  if (disposed) return
+  if (!isCurrentRecord()) return
+  const token = overviewGuard.begin()
+  const current = () => isCurrentRecord() && overviewGuard.isLatest(token)
+  clearTimeout(timer)
   if (!silent) error.value = ''
-  const recordId = store.recordId
   try {
     const { data } = await labsAPI.getOverview(recordId)
-    if (disposed || recordId !== store.recordId) return
+    if (!current()) return
+    overviewError.value = ''
+    const gradeChanged = selectedGrade(overview.value) !== selectedGrade(data)
     overview.value = data
+    // Refresh the open panel in place: a new component would discard an unsent reason.
+    if (data.enabled && (!silent || gradeChanged)) feedbackPanel.value?.reload()
     store.cellCheckTargets = [...new Set((data.assessment?.config?.cell_checks || []).map(c => c.cell_id))]
     emit('enabled', Boolean(data.enabled))
     if (!data.enabled) return
     if (!selectedArtifact.value || !data.artifacts?.some(a => a.id === selectedArtifact.value && a.compatible !== false)) selectedArtifact.value = data.artifacts?.find(a => a.status === 'ready' && a.compatible !== false)?.id || null
-    clearTimeout(timer)
     if ((data.runs?.some(r => isActive(r.status)) || data.artifacts?.some(a => isActive(a.status))) && polls++ < 1440) timer = setTimeout(() => load({ silent: true }), 5000)
   } catch (e) {
-    // A legacy installation may not have the lab module enabled yet.
-    if (e.response?.status !== 404) error.value = errorMessage(e, '实验任务状态加载失败，请重试')
-  } finally { loading.value = false }
+    if (!current()) return
+    // 仅初次 404 兼容没有实验模块的旧部署。已有状态刷新失败时，不允许用旧次数再次提交。
+    if (e.response?.status === 404 && !overview.value) return
+    overviewError.value = overview.value
+      ? '任务状态未更新，显示的是上次结果。请刷新后再正式提交。'
+      : errorMessage(e, '实验任务状态加载失败，请重试')
+  } finally {
+    if (current()) loading.value = false
+  }
 }
 async function action(fn) {
-  if (busy.value) return
+  if (busy.value || !isCurrentRecord()) return
   busy.value = true
   error.value = ''
   try { await fn() }
-  catch (e) { error.value = errorMessage(e); app.showToast(error.value, 'error') }
+  catch (e) {
+    if (!isCurrentRecord()) return
+    error.value = errorMessage(e)
+    app.showToast(error.value, 'error')
+  }
   finally { busy.value = false }
 }
 async function saveNotebook() {
@@ -73,11 +101,12 @@ function requestFor(key) {
 async function train() {
   await action(async () => {
     await saveNotebook()
-    await labsAPI.train(store.recordId, { expected_record_revision: store.recordRevision, device: device.value, client_request_id: requestFor(`train-${store.recordId}-${store.recordRevision}-${device.value}`) })
+    if (!isCurrentRecord()) return
+    await labsAPI.train(recordId, { expected_record_revision: store.recordRevision, device: device.value, client_request_id: requestFor(`train-${recordId}-${store.recordRevision}-${device.value}`) })
     requestId = null
     polls = 0
     await load()
-    app.showToast('训练已加入队列，离开页面后任务仍会继续', 'success')
+    if (isCurrentRecord()) app.showToast('训练已加入队列，离开页面后任务仍会继续', 'success')
   })
 }
 async function upload(event) {
@@ -85,21 +114,22 @@ async function upload(event) {
   if (!file) return
   await action(async () => {
     await saveNotebook()
-    const { data } = await labsAPI.uploadArtifact(store.recordId, file, store.recordRevision)
+    if (!isCurrentRecord()) return
+    const { data } = await labsAPI.uploadArtifact(recordId, file, store.recordRevision)
     selectedArtifact.value = data.id
     polls = 0
     await load()
-    app.showToast('成果已上传，正在校验', 'success')
+    if (isCurrentRecord()) app.showToast('成果已上传，正在校验', 'success')
   })
   event.target.value = ''
 }
 async function validate() {
   await action(async () => {
-    await labsAPI.validate(store.recordId, { artifact_id: selectedArtifact.value, client_request_id: requestFor(`validate-${store.recordId}-${selectedArtifact.value}`) })
+    await labsAPI.validate(recordId, { artifact_id: selectedArtifact.value, client_request_id: requestFor(`validate-${recordId}-${selectedArtifact.value}`) })
     requestId = null
     polls = 0
     await load()
-    app.showToast('公开验证已加入队列，不计入正式提交次数', 'success')
+    if (isCurrentRecord()) app.showToast('公开验证已加入队列，不计入正式提交次数', 'success')
   })
 }
 async function submit() {
@@ -117,7 +147,7 @@ async function deleteArtifact() {
     await labsAPI.deleteArtifact(deleteTarget.value.id)
     deleteTarget.value = null
     await load()
-    app.showToast('成果已删除，存储额度已释放', 'success')
+    if (isCurrentRecord()) app.showToast('成果已删除，存储额度已释放', 'success')
   })
 }
 async function moreFiles(artifact) {
@@ -129,13 +159,13 @@ async function moreFiles(artifact) {
   })
 }
 async function download(file) { await action(() => downloadLabFile(labsAPI, file)) }
-onMounted(() => { lastRecordId = store.recordId; load() })
-onBeforeUnmount(() => { disposed = true; clearTimeout(timer); if (lastRecordId === store.recordId) emit('enabled', false) })
+onMounted(load)
+onBeforeUnmount(() => { disposed = true; clearTimeout(timer); if (recordId === store.recordId) emit('enabled', false) })
 defineExpose({ submit, canSubmit, load })
 </script>
 <template>
-  <section v-if="overview?.enabled || error" class="lab-panel" aria-label="实验训练与评测" :aria-busy="loading">
-    <div v-if="error" class="lab-error" role="alert">{{ error }} <button class="btn btn-ghost btn-sm" @click="polls = 0; load()">重试加载</button></div>
+  <section v-if="overview?.enabled || overviewError || error" class="lab-panel" aria-label="实验训练与评测" :aria-busy="loading">
+    <div v-if="overviewError || error" class="lab-error" role="alert">{{ error || overviewError }} <button class="btn btn-ghost btn-sm" @click="polls = 0; load()">重试加载</button></div>
     <template v-if="overview?.enabled">
       <div class="lab-heading"><h2>训练与评测</h2><span class="lab-pill">{{ taskLabels[config.task_type] }} · 第 {{ overview.assessment.version }} 版</span></div>
       <p v-if="config.requirements">{{ config.requirements }}</p>
@@ -161,7 +191,7 @@ defineExpose({ submit, canSubmit, load })
       <LabLeaderboard :record-id="store.recordId" />
       <details v-if="overview.runs?.length"><summary>训练与评测记录（{{ overview.runs.length }}）</summary><p class="lab-muted">可比较各次任务的结果、损失曲线与日志。修改代码后请重新训练并选择对应成果。</p><LabRunCard v-for="run in overview.runs" :key="run.id" :run="run" cancellable @cancel="cancel" /></details>
       <details v-if="overview.submissions?.length" open><summary>提交与反馈</summary><div class="lab-actions"><button v-for="s in overview.submissions" :key="s.id" class="btn btn-secondary btn-sm" :disabled="busy" @click="showSubmission(s.id)">第 {{ s.attempt_number }} 次 · {{ (s.grade?.total ?? s.score) == null ? '查看进度' : `${s.grade?.total ?? s.score} 分` }}</button></div>
-        <LabSubmissionFeedback v-if="detailId" :key="detailId" :submission-id="detailId" />
+        <LabSubmissionFeedback v-if="detailId" ref="feedbackPanel" :key="detailId" :submission-id="detailId" />
       </details>
       <button class="btn btn-ghost btn-sm" :disabled="busy" @click="polls = 0; load()">刷新任务与成绩</button>
     </template>
