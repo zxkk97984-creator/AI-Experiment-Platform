@@ -321,3 +321,74 @@ def test_shared_material_content_is_editable_after_legacy_term_closes(client, co
     response = request(client, context, "post", f"/offerings/{context['offering']}/chapter-activities", who="material-teacher",
         json={"chapter_id": context["chapter"], "target_type": "assignment", "target_id": 999})
     assert response.status_code == 409
+
+
+@pytest.mark.parametrize("operation", ["rename", "archive", "replace"])
+def test_concurrent_material_edit_preserves_the_committed_file(
+    client, context, db_session_factory, test_settings, operation,
+):
+    """A second teaching window commits after the first one has read the material."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import event
+
+    row = create_file(client, context)
+    path = f"/materials/{row['id']}"
+    version = row["version"]
+    with db_session_factory() as db:
+        engine = db.get_bind()
+        old_id = db.get(CourseMaterial, row["id"]).storage_object_id
+        old_key = db.get(models.StorageObject, old_id).object_key
+
+    # On SQLite FOR UPDATE is ignored: interleave just before the first
+    # write. On MySQL the equivalent open window ends at the locking read.
+    sqlite = engine.dialect.name == "sqlite"
+    entered, release = Event(), Event()
+
+    def pause(connection, cursor, statement, params, ctx, many):
+        sql = " ".join(statement.lower().split())
+        if entered.is_set():
+            return
+        if sqlite:
+            if not sql.startswith((
+                "update course_materials ", "insert into storage_objects ", "insert into audit_events ",
+            )):
+                return
+        elif "from course_materials " not in sql or "for update" in sql:
+            return
+        entered.set()
+        assert release.wait(timeout=15)
+
+    def late_action():
+        if operation == "archive":
+            return request(client, context, "delete", path, params={"version": version})
+        if operation == "replace":
+            return request(client, context, "put", path + "/file", data={"version": version},
+                           files={"file": ("新版.pdf", PDF, "application/pdf")})
+        return request(client, context, "patch", path, json={"title": "迟到改名", "version": version})
+
+    timing = "before_cursor_execute" if sqlite else "after_cursor_execute"
+    event.listen(engine, timing, pause)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(late_action)
+            try:
+                assert entered.wait(timeout=10)
+                updated = request(client, context, "patch", path, who="material-teacher",
+                                  json={"title": "已经确认的标题", "version": version})
+                assert updated.status_code == 200, updated.text
+            finally:
+                release.set()
+            late = pending.result(timeout=15)
+    finally:
+        event.remove(engine, timing, pause)
+    assert late.status_code == 409, late.text
+    assert "MATERIAL_CHANGED" in late.text
+    with db_session_factory() as db:
+        current = db.get(CourseMaterial, row["id"])
+        assert (current.title, current.version) == ("已经确认的标题", version + 1)
+        assert current.history == updated.json()["history"]
+        assert current.storage_object_id == old_id
+        assert db.query(models.StorageObject).filter_by(namespace="course-materials").count() == 1
+    assert StorageService.from_settings(test_settings).read(StorageArea.MATERIALS, old_key) == PDF
