@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     Assignment, Chapter, Course, Exam, ExperimentModule,
-    ExperimentRecord, ExperimentSubmission, JudgeQuestion, Lesson, Submission, User,
+    ExperimentRecord, ExperimentSubmission, JudgeQuestion, Lesson, Submission, TeachingClass, User,
 )
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.schemas.search import SearchResultItem, SearchResponse
@@ -143,12 +143,25 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
 
     # ── 学生：教师只查自己课程在册学生；学生不查其他学生 ──
     if user.role in ("teacher", "admin"):
+        # One enrolled learner can appear in many courses. Pick an in-scope
+        # active class first, then the newest archived class, before limiting.
         student_stmt = (
-            select(User, Course.title)
+            select(
+                User.id, User.real_name, User.username, User.student_no,
+                Course.title.label("course_title"), CourseOffering.id.label("offering_id"),
+                func.coalesce(TeachingClass.name, CourseOffering.name, CourseOffering.code).label("class_name"),
+                func.row_number().over(
+                    partition_by=User.id,
+                    order_by=((CourseOffering.status == "active").desc(), CourseOffering.id.desc()),
+                ).label("position"),
+            )
+            .select_from(User)
             .join(OfferingEnrollment, OfferingEnrollment.student_id == User.id)
             .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
             .join(Course, Course.id == CourseOffering.course_id)
+            .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
             .where(
+                User.role == "student",
                 OfferingEnrollment.status == "active",
                 CourseOffering.status.in_(["active", "archived"]),
                 or_(
@@ -157,18 +170,19 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
                     _prefix_search(User.student_no, q, mysql),
                 ),
             )
-            .distinct()
-            .order_by(User.real_name)
-            .limit(SEARCH_LIMIT)
         )
         if user.role == "teacher":
             student_stmt = student_stmt.where(CourseOffering.teacher_id == user.id)
-        for student, course_title in db.execute(student_stmt).all():
+        ranked = student_stmt.subquery()
+        students = (select(ranked).where(ranked.c.position == 1)
+                    .order_by(ranked.c.real_name, ranked.c.id).limit(SEARCH_LIMIT))
+        for student in db.execute(students):
+            route = (f"/admin/users/{student.id}/edit" if user.role == "admin" else
+                     f"/teacher/classes?offering_id={student.offering_id}&student_id={student.id}")
             response.students.append(SearchResultItem(
                 id=student.id, title=student.real_name or student.username,
                 subtitle=student.student_no or student.username,
-                route=f"{_teacher_prefix(user)}/classes?q={student.real_name or student.username}",
-                meta=course_title,
+                route=route, meta=" · ".join(filter(None, [student.course_title, student.class_name])),
             ))
 
     # ── 提交：按角色范围查实验与作业提交 ──
@@ -223,29 +237,50 @@ def search_all(db: Session, user: User, q: str) -> SearchResponse:
             ))
 
     if user.role == "student":
+        # Match the current student's submission titles before truncating the
+        # list. These queries deliberately project no source, outputs or scores.
+        entry = func.coalesce(Lesson.title, ExperimentModule.name)
         exp_stmt = (
-            select(ExperimentSubmission, ExperimentRecord.student_id)
+            select(ExperimentSubmission.id, entry, Course.title)
             .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
-            .where(ExperimentRecord.student_id == user.id)
-            .order_by(ExperimentSubmission.submitted_at.desc())
+            .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
+            .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
+            .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
+            .outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
+            .outerjoin(Course, Course.id == func.coalesce(CourseOffering.course_id, Chapter.course_id))
+            .where(
+                ExperimentRecord.student_id == user.id,
+                or_(entry.icontains(q, autoescape=True), Course.title.icontains(q, autoescape=True)),
+            )
+            .order_by(ExperimentSubmission.submitted_at.desc(), ExperimentSubmission.id.desc())
             .limit(SEARCH_LIMIT)
         )
-        # 学生搜索主要查自己的作业提交
         assign_stmt = (
-            select(Submission)
-            .where(Submission.student_id == user.id)
-            .order_by(Submission.created_at.desc())
+            select(Submission.id, JudgeQuestion.title, Assignment.title)
+            .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+            .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+            .join(Course, Course.id == Assignment.course_id)
+            .where(
+                Submission.student_id == user.id,
+                or_(
+                    JudgeQuestion.title.icontains(q, autoescape=True),
+                    Assignment.title.icontains(q, autoescape=True),
+                    Course.title.icontains(q, autoescape=True),
+                ),
+            )
+            .order_by(Submission.created_at.desc(), Submission.id.desc())
             .limit(SEARCH_LIMIT)
         )
-        for sub, _sid in db.execute(exp_stmt).all():
+        for ident, title, course_title in db.execute(exp_stmt):
             response.submissions.append(SearchResultItem(
-                id=sub.id, title="我的实验提交", subtitle=None,
-                route=f"/student/courses",
+                id=ident, title=title or "我的实验提交",
+                subtitle=f"实验提交 #{ident} · {course_title or '独立实验'}",
+                route=f"/student/history/experiment/{ident}",
             ))
-        for sub in db.scalars(assign_stmt).all():
+        for ident, title, assignment_title in db.execute(assign_stmt):
             response.submissions.append(SearchResultItem(
-                id=sub.id, title="我的作业提交", subtitle=None,
-                route=f"/student/submissions/{sub.id}",
+                id=ident, title=title, subtitle=f"作业提交 #{ident} · {assignment_title}",
+                route=f"/student/submissions/{ident}",
             ))
 
     return response
