@@ -22,13 +22,13 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased, load_only
 
 from app.errors import api_error
 from app.models import ExperimentRecord, NotebookTemplateVersion
-from app.models.kernel_exec import KernelExecution
+from app.models.kernel_exec import ACTIVE_EXECUTION_STATUSES, KernelExecution
 from app.models.lab import (
     LAB_RUN_STAGE_CHECK,
     LabAssessment,
@@ -59,9 +59,37 @@ class StageCheckScanState:
     """Worker 本地 keyset 游标；进程重启后从 0 重扫，靠数据库去重保证幂等。"""
 
     after_id: int = 0
+    high_water: int | None = None
+    resume_after: int = 0
 
     def reset(self) -> None:
         self.after_id = 0
+        self.high_water = None
+        self.resume_after = 0
+
+    def bounds(self, db: Session):
+        # 多学生可以倒序完成。冻结本轮上界，持续入队也不妨碍下一轮回看低 ID。
+        if self.high_water is None:
+            self.high_water = db.scalar(select(func.max(KernelExecution.id))) or 0
+            self.resume_after = self.high_water
+            if self.high_water > self.after_id:
+                pending = db.scalar(select(KernelExecution.id).where(
+                    KernelExecution.id > self.after_id,
+                    KernelExecution.id <= self.high_water,
+                    KernelExecution.stage_id.is_not(None),
+                    KernelExecution.status.in_(ACTIVE_EXECUTION_STATUSES),
+                ).order_by(KernelExecution.id).limit(1))
+                if pending is not None:
+                    self.resume_after = pending - 1
+        return (KernelExecution.id > self.after_id) & (KernelExecution.id <= self.high_water)
+
+    def advance(self, rows) -> None:
+        if len(rows) < 20 or rows[-1].id >= self.high_water:
+            # 仅回看扫描时尚未完成的区间，不在每个空闲轮次重扫全表。
+            self.after_id = self.resume_after
+            self.high_water = None
+        else:
+            self.after_id = rows[-1].id
 
 
 # ── 读取与去重辅助 ─────────────────────────────────────────────────────────
@@ -297,16 +325,22 @@ def scan_stage_checks(db: Session, settings=None,
     - release/后续执行只按 `succeeded` 处理；失败/超时执行不产生过关检查。
     """
     state = scan if scan is not None else StageCheckScanState()
-    candidates = list(db.scalars(select(KernelExecution).where(
+    attempted = select(LabStageAttempt.id).where(
+        LabStageAttempt.execution_id == KernelExecution.id,
+        LabStageAttempt.source == STAGE_CHECK_SOURCE_AUTO,
+    ).exists()
+    candidates = list(db.scalars(select(KernelExecution).options(load_only(
+        KernelExecution.record_id, KernelExecution.cell_id, KernelExecution.stage_id,
+        KernelExecution.context, KernelExecution.evidence, KernelExecution.evidence_digest,
+    )).where(
         KernelExecution.status == "succeeded",
         KernelExecution.stage_id.is_not(None),
-        KernelExecution.id > state.after_id,
+        state.bounds(db),
+        ~attempted,
     ).order_by(KernelExecution.id).limit(20)))
+    state.advance(candidates)
     handled = 0
     for execution in candidates:
-        state.after_id = max(state.after_id, execution.id)
-        if _attempt_for_execution(db, execution.id) is not None:
-            continue
         record = db.get(ExperimentRecord, execution.record_id)
         if record is None:
             continue
@@ -327,31 +361,53 @@ def scan_stage_checks(db: Session, settings=None,
     return handled
 
 
-def scan_runtime_state(db: Session, settings=None) -> int:
-    """扫描「内核丢失」类失败执行，把记录运行环境标记为需要恢复（§3.4 / §5.5）。"""
-    rows = db.execute(select(KernelExecution, ExperimentRecord).join(
-        ExperimentRecord, ExperimentRecord.id == KernelExecution.record_id).where(
+def _succeeded_later(record_id, execution_id):
+    later = aliased(KernelExecution)
+    return select(later.id).where(
+        later.record_id == record_id, later.id > execution_id,
+        later.stage_id.is_not(None), later.status == "succeeded",
+    ).exists()
+
+
+def scan_runtime_state(db: Session, settings=None,
+                       scan: StageCheckScanState | None = None) -> int:
+    """仅应用尚未被同一记录后续成功执行取代的内核丢失事件。"""
+    from app.models.lab import LabRecord
+
+    state = scan if scan is not None else StageCheckScanState()
+    rows = db.execute(select(
+        KernelExecution.id, KernelExecution.record_id, KernelExecution.evidence,
+        LabRecord.kernel_generation, LabRecord.runtime_state,
+    ).join(LabRecord, LabRecord.record_id == KernelExecution.record_id).where(
         KernelExecution.stage_id.is_not(None),
         KernelExecution.status.in_(("failed", "timeout", "cancelled")),
         KernelExecution.state_lost.is_(True),
-    ).order_by(KernelExecution.id.desc()).limit(20)).all()
+        state.bounds(db),
+        ~_succeeded_later(KernelExecution.record_id, KernelExecution.id),
+    ).order_by(KernelExecution.id).limit(20)).all()
     changed = 0
-    from app.models.lab import LabRecord
-
-    for execution, record in rows:
-        binding = db.get(LabRecord, record.id)
-        if binding is not None and getattr(binding, "runtime_state", None) != "restore_required":
-            binding.runtime_state = "restore_required"
-            changed += 1
-        evidence = _evidence_for_execution(execution) or {}
-        generation = evidence.get("kernel_generation")
-        if isinstance(generation, int) and not isinstance(generation, bool):
-            if binding is not None and generation > int(getattr(binding, "kernel_generation", 0) or 0):
-                binding.kernel_generation = generation
+    for execution_id, record_id, evidence, current, runtime_state in reversed(rows):
+        generation = evidence.get("kernel_generation") if isinstance(evidence, dict) else None
+        if not isinstance(generation, int) or isinstance(generation, bool):
+            generation = current
+        if (generation < current or runtime_state == "unavailable"
+                or (generation == current and runtime_state == "restore_required")):
+            continue
+        # 恢复计划的每一步也是一条分关执行。按 ID 复核，不依赖秒级时间，
+        # 并在写入时检查状态和代次，避免旧轮询结果覆盖并发完成的恢复。
+        changed += db.execute(update(LabRecord).where(
+            LabRecord.record_id == record_id,
+            LabRecord.kernel_generation == current,
+            LabRecord.runtime_state == runtime_state,
+            ~_succeeded_later(record_id, execution_id),
+        ).values(runtime_state="restore_required", kernel_generation=generation)
+            .execution_options(synchronize_session=False)).rowcount
     if changed:
         db.commit()
     else:
         db.rollback()
+    # 轮询有界且必须回绕：旧 ID 的在途执行也可能晚于新任务结束。
+    state.advance(rows)
     return changed
 
 
