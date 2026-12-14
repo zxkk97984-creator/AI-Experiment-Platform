@@ -83,7 +83,9 @@ const groups = computed(() => {
     ...group,
     number: CHINESE_NUMBERS[index] || index + 1,
     score: group.rows.reduce((sum, row) => sum + Number(row.answer?.score || 0), 0),
-    total: group.rows.reduce((sum, row) => sum + Number(row.question.points || 0), 0),
+    total: group.rows.some(row => row.question.points == null)
+      ? null
+      : group.rows.reduce((sum, row) => sum + Number(row.question.points), 0),
   }))
 })
 
@@ -92,6 +94,7 @@ function typeLabel(type) {
 }
 
 function fmtScore(value) {
+  if (value == null) return '—'
   const number = Number(value)
   if (!Number.isFinite(number)) return '—'
   return String(Number(number.toFixed(2)))
@@ -102,7 +105,15 @@ function currentScore(row) {
   return fmtScore(row.answer.score)
 }
 
+function canEdit(row) {
+  const inProgress = ['pending', 'queued', 'running']
+  return props.editable && !savingActive.value && row.question.points != null
+    && !inProgress.includes(row.answer?.grading_status)
+    && !inProgress.includes(row.answer?.ai_grading?.status)
+}
+
 function answerState(row) {
+  if (row.question.points == null) return { label: '待核对', tone: 'pending' }
   if (!row.answer || row.answer.score == null) return { label: '待评分', tone: 'pending' }
   const score = Number(row.answer.score)
   const points = Number(row.question.points)
@@ -255,7 +266,7 @@ function scoreKey(row) {
 function commitScore(row, event) {
   const input = event.target
   const original = currentScore(row)
-  if (!props.editable) {
+  if (!canEdit(row)) {
     input.value = original
     return
   }
@@ -274,7 +285,7 @@ function commitScore(row, event) {
     input.value = original
     return
   }
-  emit('save-score', { answerId: row.answer?.id ?? null, questionId: row.question.id, score })
+  emit('save-score', { answerId: row.answer?.id ?? null, questionId: row.question.id, questionNumber: row.number, score })
 }
 </script>
 
@@ -306,7 +317,7 @@ function commitScore(row, event) {
                 type="text"
                 inputmode="decimal"
                 autocomplete="off"
-                :disabled="!editable || savingActive"
+                :disabled="!canEdit(row)"
                 :aria-label="`第 ${row.number} 题得分（满分 ${fmtScore(row.question.points)} 分）`"
                 @change="commitScore(row, $event)"
                 @keydown.enter.prevent="$event.target.blur()"

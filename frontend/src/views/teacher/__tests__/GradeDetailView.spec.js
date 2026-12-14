@@ -41,9 +41,108 @@ async function openDialogFor(wrapper, value = '7.5') {
 
 describe('学生成绩详情', () => {
   beforeEach(() => {
-    detailMock.mockResolvedValue({ data: detailPayload() })
+    detailMock.mockReset().mockResolvedValue({ data: detailPayload() })
     updateScoreMock.mockReset()
     updateQuestionScoreMock.mockReset()
+  })
+
+  async function showReport(payload) {
+    if (payload) detailMock.mockResolvedValueOnce({ data: payload })
+    const wrapper = mount(GradeDetailView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('首次读取失败不展示虚假的完成结论，重试后恢复', async () => {
+    detailMock.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await showReport()
+    expect(wrapper.find('.detail-page').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('已完成')
+    await wrapper.get('.detail-error .retry-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('爱丽丝')
+  })
+
+  it.each([[0, '0%'], [10, '100%'], [5.99, '59.9%']])('已完成且得分 %s：按实际满分显示得分率，不生成排名', async (score, rate) => {
+    const data = detailPayload()
+    data.submission.score = score
+    const wrapper = await showReport(data)
+    const analysis = wrapper.get('.analysis-grid').text()
+    expect(analysis).not.toContain('超过参考')
+    expect(analysis).toContain('得分率' + rate)
+    if (score < 6) expect(analysis).toContain('待提升')
+  })
+
+  it.each([['started', '进行中'], ['submitted', '已交卷'], ['grading', '评分中'], ['review_required', '待复核']])(
+    '%s 保留真实状态，未出分不评价成绩水平', async (status, label) => {
+      const data = detailPayload()
+      data.submission = { status, score: null }
+      const wrapper = await showReport(data)
+      expect(wrapper.get('.complete-pill').text()).toBe(label)
+      expect(wrapper.text()).not.toContain('待提升')
+      expect(wrapper.text()).not.toContain('系统已完成')
+      expect(wrapper.get('.score-edit input').element.disabled).toBe(status !== 'review_required')
+    },
+  )
+
+  it('快照缺失时不把满分当零或把零分判正确', async () => {
+    const data = detailPayload()
+    data.submission.points_snapshot_complete = false
+    data.questions[0].points = null
+    data.answers[0].score = 0
+    const wrapper = await showReport(data)
+    expect(wrapper.get('.question-points').text()).not.toContain('满分 0 分')
+    expect(wrapper.get('.answer-state').text()).toBe('待核对')
+    expect(wrapper.get('.score-edit input').element.disabled).toBe(true)
+    expect(wrapper.find('.analysis-grid').exists()).toBe(false)
+  })
+
+  it('改分弹窗引用试卷中的显示题号，而非不连续的排序键', async () => {
+    const data = detailPayload()
+    data.questions[0].order_index = 12
+    const wrapper = await showReport(data)
+    await openDialogFor(wrapper)
+    expect(wrapper.get('.question-index').text()).toBe('01')
+    expect(wrapper.get('.score-dialog__summary').text()).toContain('第 1 题')
+  })
+
+  it.each([
+    { response: { status: 409, data: { detail: { code: 'RESULT_REVISION_CONFLICT', message: '答案结果已更新' } } } },
+    new Error('network'),
+  ])('版本冲突或回执中断后只重读，用户再次确认才提交最新版本', async (error) => {
+    const wrapper = await showReport()
+    const latest = detailPayload()
+    latest.answers[0].score = 6
+    latest.answers[0].result_revision = 4
+    detailMock.mockResolvedValueOnce({ data: latest })
+    updateScoreMock.mockRejectedValueOnce(error).mockResolvedValueOnce({ data: latest })
+    await openDialogFor(wrapper)
+    await wrapper.get('textarea').setValue('人工确认改分理由')
+    await wrapper.get('.score-dialog__actions .btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateScoreMock).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('.score-edit input').element.value).toBe('6')
+    expect(wrapper.get('.score-notice').text()).toContain('核对')
+    await openDialogFor(wrapper, '9')
+    await wrapper.get('textarea').setValue('按最新记录复核')
+    await wrapper.get('.score-dialog__actions .btn-primary').trigger('click')
+    await flushPromises()
+    expect(updateScoreMock).toHaveBeenLastCalledWith('5', '7', 1, 9, '按最新记录复核', 4)
+  })
+
+  it('不确定改分结果且刷新失败时隐藏旧试卷，不能重发旧版本', async () => {
+    const wrapper = await showReport()
+    detailMock.mockRejectedValueOnce(new Error('offline'))
+    updateScoreMock.mockRejectedValueOnce(new Error('offline'))
+    await openDialogFor(wrapper)
+    await wrapper.get('textarea').setValue('核对失联响应')
+    await wrapper.get('.score-dialog__actions .btn-primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.score-edit input').exists()).toBe(false)
+    await wrapper.get('.retry-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.score-notice').text()).toContain('核对')
+    expect(updateScoreMock).toHaveBeenCalledTimes(1)
   })
 
   it('按试卷讲评版式展示题目、标准答案与学生作答', async () => {
