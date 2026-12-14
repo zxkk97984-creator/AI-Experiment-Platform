@@ -704,20 +704,31 @@ def leaderboard(db: Session, *, board: str, scope_kind: str, scope_id: int | Non
 
 def student_summary(db: Session, *, student_id: int, settings: PracticeSettings) -> dict:
     """个人统计：已解决/总分/平均分/提交数/打卡天数/今日额度。"""
+    summary, _ = student_summary_with_activity(db, student_id=student_id, settings=settings)
+    return summary
+
+
+def student_summary_with_activity(db: Session, *, student_id: int,
+                                  settings: PracticeSettings) -> tuple[dict, dict]:
+    """个人成绩保留全部有效分数；打卡仅用计榜记录的首次通关时间。"""
+    from app.services.practice_stats_service import activity_state
+
     eligible = {
         board: eligible_version_map(db, board=board)
         for board in ("deterministic", "ai")
     }
-    rows = db.scalars(
-        select(PracticeSubmission).where(PracticeSubmission.student_id == student_id)
-    ).all()
+    rows = db.execute(
+        select(
+            PracticeSubmission.problem_id, PracticeSubmission.grading_mode,
+            PracticeSubmission.score, PracticeSubmission.grading_version_id,
+            PracticeSubmission.counted_for_rank, PracticeSubmission.finished_at,
+        ).where(PracticeSubmission.student_id == student_id)
+    )
     best: dict[tuple[int, str], float] = {}
     submission_count = 0
-    per_day: set[date_cls] = set()
+    counted = []
     for row in rows:
         submission_count += 1
-        if row.created_at is not None:
-            per_day.add(row.created_at.date() if hasattr(row.created_at, "date") else row.created_at)
         if row.score is None or row.grading_version_id is None:
             continue
         board = row.grading_mode
@@ -726,6 +737,14 @@ def student_summary(db: Session, *, student_id: int, settings: PracticeSettings)
             continue
         key = (row.problem_id, board)
         best[key] = max(best.get(key, 0.0), float(row.score))
+        if row.counted_for_rank:
+            counted.append({
+                "problem_id": row.problem_id,
+                "score": row.score,
+                "finished_at": _as_utc(row.finished_at),
+            })
+    # 无新提交时也会断签，不能直接沿用上一次结算存下来的天数。
+    activity = activity_state(counted)
     solved = sum(1 for value in best.values() if value >= PRACTICE_SOLVED_SCORE)
     total_score = round(sum(best.values()), 4)
     attempted = len(best)
@@ -736,23 +755,16 @@ def student_summary(db: Session, *, student_id: int, settings: PracticeSettings)
             PracticeUsageLog.scope == "student", PracticeUsageLog.student_id == student_id,
         )
     ) or 0.0
-    stat = db.scalar(
-        select(PracticeStudentStat).where(
-            PracticeStudentStat.student_id == student_id,
-            PracticeStudentStat.scope_kind == "platform",
-            PracticeStudentStat.board_kind == "deterministic",
-        )
-    )
     return {
         "solved_count": solved,
         "total_score": total_score,
         "avg_score": round(total_score / attempted, 4) if attempted else None,
         "accuracy": round(solved / attempted, 4) if attempted else None,
         "submission_count": submission_count,
-        "streak_days": int(stat.streak_days if stat is not None else len(per_day)),
+        "streak_days": activity["streak_days"],
         "daily_submissions_used": float(used_today),
         "daily_submission_cap": int(settings.daily_submission_cap_per_student or 0),
-    }
+    }, activity
 
 
 def recompute_student_stat(db: Session, *, student_id: int) -> None:
