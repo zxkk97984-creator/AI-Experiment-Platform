@@ -69,3 +69,69 @@ def test_interleaved_recovery_only_repushed_stale_jobs_once(db_session_factory, 
     assert count + other[0] == len(ids)
     with db_session_factory() as final:
         assert recover(final) == 0
+
+
+@pytest.mark.parametrize("timing", ["before", "between"])
+def test_running_practice_heartbeat_survives_recovery(db_session_factory, timing):
+    live, expired = _stale_jobs(db_session_factory, "practice")
+    past = datetime.now(timezone.utc) - timedelta(seconds=practice_queue.STALE_RUNNING_SECONDS + 60)
+    redis = Mock()
+    with db_session_factory() as worker, db_session_factory() as scan:
+        claim = practice_queue.claim_submission(worker, live)
+        assert claim and practice_queue.claim_submission(worker, expired)
+        # Only advance elapsed time. Both submissions use the real claim and
+        # heartbeat paths; the second worker never renews its old lease.
+        with db_session_factory() as db:
+            for ident in (live, expired):
+                row = db.get(PracticeSubmission, ident)
+                row.started_at = row.lease_until = past
+            db.commit()
+
+        renewed = False
+
+        def renew(step=None):
+            nonlocal renewed
+            if renewed or (step is not None and not step.is_update):
+                return
+            assert practice_queue.heartbeat_submission(worker, live)
+            renewed = True
+
+        if timing == "before":
+            renew()
+        event.listen(scan, "do_orm_execute", renew)
+        try:
+            result = practice_queue.recover_stale_submissions(scan, redis)
+        finally:
+            event.remove(scan, "do_orm_execute", renew)
+        assert renewed
+        assert result == {"queued_repushed": 0, "running_reset": 1}
+        assert [json.loads(call.args[1])["id"] for call in redis.rpush.call_args_list] == [expired]
+        with db_session_factory() as check:
+            active = check.get(PracticeSubmission, live)
+            assert active.grading_status == "running" and active.claim_token == claim
+            assert check.get(PracticeSubmission, expired).grading_status == "queued"
+
+        final = {"grading_status": "completed", "score": 86.0, "deterministic_score": 86.0}
+        assert practice_queue.finish_submission(worker, live, final)
+        assert not practice_queue.finish_submission(worker, expired, final)
+        with db_session_factory() as db:
+            assert db.get(PracticeSubmission, live).score == 86.0
+            assert db.get(PracticeSubmission, expired).score is None
+
+
+def test_practice_recovery_still_requires_age_and_accepts_missing_lease(db_session_factory):
+    old, recent = _stale_jobs(db_session_factory, "practice")
+    past = datetime.now(timezone.utc) - timedelta(seconds=practice_queue.STALE_RUNNING_SECONDS + 60)
+    with db_session_factory() as worker:
+        assert practice_queue.claim_submission(worker, old)
+        assert practice_queue.claim_submission(worker, recent)
+    with db_session_factory() as db:
+        db.get(PracticeSubmission, old).started_at = past
+        db.get(PracticeSubmission, recent).lease_until = past
+        db.commit()
+    redis = Mock()
+    with db_session_factory() as scan:
+        result = practice_queue.recover_stale_submissions(scan, redis)
+        assert result["running_reset"] == 1
+        assert [json.loads(call.args[1])["id"] for call in redis.rpush.call_args_list] == [old]
+        assert scan.get(PracticeSubmission, recent).grading_status == "running"
