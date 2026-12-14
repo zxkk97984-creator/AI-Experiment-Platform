@@ -284,8 +284,9 @@ def test_legacy_directory_assets_are_read_and_exported_without_manifest(
     assert names["assets/legacy.csv"] == b"legacy\n"
 
 
-def test_interleaved_studio_import_cannot_mix_cells_and_assets(client, db_session_factory, studio_context):
-    """Reimport the same lesson in a second teacher tab while the first publishes."""
+@pytest.mark.parametrize("action", ["publish", "export"])
+def test_interleaved_studio_import_cannot_mix_cells_and_assets(client, db_session_factory, studio_context, action):
+    """Reimport the same lesson while another teacher tab publishes or downloads it."""
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -307,7 +308,10 @@ def test_interleaved_studio_import_cannot_mix_cells_and_assets(client, db_sessio
         sql = " ".join(statement.lower().split())
         if paused.is_set():
             return
-        if sqlite:
+        if action == "export":
+            if "from studio_asset_manifests " not in sql:
+                return
+        elif sqlite:
             if not sql.startswith(("insert into notebook_template_versions ", "update notebook_templates ")):
                 return
         elif "from notebook_templates " not in sql or "for update" not in sql:
@@ -315,10 +319,12 @@ def test_interleaved_studio_import_cannot_mix_cells_and_assets(client, db_sessio
         paused.set()
         assert resume.wait(15)
 
+    request = client.post if action == "publish" else client.get
+    url = f"{path}/{action}"
     event.listen(engine, "before_cursor_execute", pause)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
-            pending = pool.submit(client.post, f"{path}/publish", headers=auth)
+            pending = pool.submit(request, url, headers=auth)
             try:
                 assert paused.wait(10)
                 saved = client.post(
@@ -336,13 +342,37 @@ def test_interleaved_studio_import_cannot_mix_cells_and_assets(client, db_sessio
         assert result.json()["detail"]["code"] == "REVISION_CONFLICT"
         assert result.json()["detail"]["fields"]["current_revision"] == saved.json()["draft_revision"]
         assert client.get(f"{path}/versions", headers=auth).json() == []
-        result = client.post(f"{path}/publish", headers=auth)
-    assert result.status_code == 201, result.text
-    version = result.json()
-    assert version["version_number"] == 1
-    exported = client.get(f"{path}/export?version_id={version['id']}", headers=auth)
-    assert exported.status_code == 200
+        result = request(url, headers=auth)
+    if action == "publish":
+        assert result.status_code == 201, result.text
+        version = result.json()
+        assert version["version_number"] == 1
+        exported = client.get(f"{path}/export?version_id={version['id']}", headers=auth)
+    else:
+        exported = result
+    assert exported.status_code == 200, exported.text
     parts = _zip_names_and_contents(exported.content)
     notebook = nbformat.reads(parts["notebook.ipynb"].decode(), as_version=4)
     assert (notebook.cells[0].source, parts["assets/data.csv"]) == ("# Revision two", b"x,y\n8,9\n")
     assert "assets/image.png" not in parts
+
+
+def test_missing_asset_without_reimport_still_reports_storage_error(
+    client, studio_context, monkeypatch
+):
+    from app.storage import StorageNotFound
+
+    imported = _template_from_import(client, studio_context)
+    path = f"{API}/studio/templates/{imported['id']}"
+    auth = _headers(studio_context, "studio_teacher")
+    version = client.post(f"{path}/publish", headers=auth)
+    assert version.status_code == 201, version.text
+
+    def missing(self, area, key):
+        raise StorageNotFound("unavailable test asset")
+
+    monkeypatch.setattr(StorageService, "read", missing)
+    for params in ({"scope": "draft"}, {"version_id": version.json()["id"]}):
+        response = client.get(f"{path}/export", headers=auth, params=params)
+        assert response.status_code == 500
+        assert response.json()["detail"]["code"] == "ASSET_MISSING"

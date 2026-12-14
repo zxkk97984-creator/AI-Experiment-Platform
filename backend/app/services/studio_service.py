@@ -1130,6 +1130,18 @@ def export_notebook(cells: list[dict], metadata: dict) -> bytes:
     return nbformat.writes(notebook).encode("utf-8")
 
 
+def _verify_export_revision(db: Session, template: NotebookTemplate) -> None:
+    # A reimport can retire the old files after the notebook was read. Check
+    # the current revision only after I/O; never hold a row lock while zipping.
+    current = db.scalar(
+        select(NotebookTemplate.draft_revision)
+        .where(NotebookTemplate.id == template.id)
+        .with_for_update(read=True)
+    )
+    if current != template.draft_revision:
+        _revision_conflict(db, template.id)
+
+
 def export_template_zip(
     db: Session,
     settings: Settings,
@@ -1155,7 +1167,15 @@ def export_template_zip(
     else:
         raise api_error(422, "VERSION_REQUIRED", "请选择要导出的模板版本")
     notebook = export_notebook(cells, metadata)
-    return assets_service.export_zip(notebook, assets), suffix
+    if version_id is not None:
+        return assets_service.export_zip(notebook, assets), suffix
+    try:
+        archive = assets_service.export_zip(notebook, assets)
+    except StorageNotFound:
+        _verify_export_revision(db, template)
+        raise
+    _verify_export_revision(db, template)
+    return archive, suffix
 
 
 def preview_run(template: NotebookTemplate, user: User, cell_id: str, manager,
