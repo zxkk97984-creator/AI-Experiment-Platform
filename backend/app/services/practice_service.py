@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.errors import api_error
 from app.models import JudgeGradingVersion, QuestionRubric, User
@@ -116,7 +116,8 @@ def effective_grading_mode(problem: PracticeProblem, settings: PracticeSettings)
 
 
 def latest_version_for_mode(db: Session, *, problem_id: int, mode: str,
-                            statuses: tuple[str, ...] | None = None) -> JudgeGradingVersion | None:
+                            statuses: tuple[str, ...] | None = None,
+                            current: bool = False) -> JudgeGradingVersion | None:
     """取该题该口径下版本号最大的评分版本（不按 status 过滤，保证改题后旧版本退役仍可比对）。"""
     query = select(JudgeGradingVersion).where(
         JudgeGradingVersion.practice_problem_id == problem_id,
@@ -124,6 +125,10 @@ def latest_version_for_mode(db: Session, *, problem_id: int, mode: str,
     )
     if statuses:
         query = query.where(JudgeGradingVersion.status.in_(statuses))
+    if current:
+        # A new submission only needs the id. Read the current version rather
+        # than the pre-lock snapshot, without locking ordinary history reads.
+        query = query.with_for_update(read=True).options(load_only(JudgeGradingVersion.id))
     return db.scalars(query.order_by(JudgeGradingVersion.version.desc()).limit(1)).first()
 
 
@@ -156,7 +161,7 @@ def version_for_new_submission(db: Session, *, problem: PracticeProblem,
                                mode: str) -> JudgeGradingVersion | None:
     """新提交绑定该口径下**最新且可评分**的版本（active/confirmed）。"""
     return latest_version_for_mode(
-        db, problem_id=problem.id, mode=mode, statuses=("active", "confirmed"),
+        db, problem_id=problem.id, mode=mode, statuses=("active", "confirmed"), current=True,
     )
 
 
@@ -322,14 +327,15 @@ def _ledger_consume(db: Session, *, today: date_cls, metric: str, scope: str,
 
 def consume_quota(db: Session, redis_client, *, student_id: int,
                   settings: PracticeSettings, want_ai: bool, token_estimate: int,
-                  amount_price_per_1k: float | None = None) -> dict:
+                  amount_price_per_1k: float | None = None,
+                  on_date: date_cls | None = None) -> dict:
     """提交额度扣减（幂等调用点：只有"新建提交"这一条路径）。
 
     先锁 ``practice_settings`` 单行：这是所有额度决策的唯一串行化点，
     50 个并发提交在这里排队，因此恰好只有预算内的那些能受理。
     """
     settings = settings_row(db, for_update=True)
-    today = utcnow().date()
+    today = on_date or utcnow().date()
     price = (settings.ai_amount_per_1k_tokens if amount_price_per_1k is None
              else amount_price_per_1k)
     consumed = {"submissions": 0.0, "ai_tokens": 0.0, "ai_amount": 0.0}
@@ -355,18 +361,17 @@ def consume_quota(db: Session, redis_client, *, student_id: int,
 
 
 def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
-                    price_per_1k: float | None = None) -> None:
+                    on_date: date_cls, price_per_1k: float | None = None) -> None:
     """AI 结束后按**实际** token 用量结算：多退少补，日台账反映真实用量。"""
     if actual_tokens <= 0 or actual_tokens == reserved_tokens:
         return
     settings = settings_row(db, for_update=True)
-    today = utcnow().date()
     price = float(settings.ai_amount_per_1k_tokens if price_per_1k is None
                   else price_per_1k)
     delta_tokens = float(actual_tokens - reserved_tokens)
     row = db.scalar(
         select(PracticeUsageLog)
-        .where(PracticeUsageLog.date == today, PracticeUsageLog.scope == "platform",
+        .where(PracticeUsageLog.date == on_date, PracticeUsageLog.scope == "platform",
                PracticeUsageLog.student_id == 0, PracticeUsageLog.metric == "ai_tokens")
         .with_for_update()
     )
@@ -375,7 +380,7 @@ def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
     delta_amount = round(delta_tokens / 1000.0 * price, 6)
     amount_row = db.scalar(
         select(PracticeUsageLog)
-        .where(PracticeUsageLog.date == today, PracticeUsageLog.scope == "platform",
+        .where(PracticeUsageLog.date == on_date, PracticeUsageLog.scope == "platform",
                PracticeUsageLog.student_id == 0, PracticeUsageLog.metric == "ai_amount")
         .with_for_update()
     )
@@ -458,12 +463,25 @@ def create_submission(db: Session, redis_client, *, student: User, problem: Prac
         return existing, False
 
     settings = settings_row(db, for_update=True)
-    # The settings row lock serializes new admissions. Recheck the idempotency
-    # key after acquiring it so concurrent retries neither double-charge nor
-    # turn a committed request into a unique-key error.
-    existing = find_idempotent_submission(
-        db, problem_id=problem.id, student_id=student.id,
-        client_request_id=client_request_id)
+    # MySQL REPEATABLE READ retains the snapshot from the first lookup. Use a
+    # current read after the admission lock for both the request and the problem
+    # whose counter we update. Only fetch the three admission fields from it.
+    row = db.execute(
+        select(PracticeProblem, PracticeSubmission)
+        .outerjoin(PracticeSubmission, (
+            (PracticeSubmission.problem_id == PracticeProblem.id)
+            & (PracticeSubmission.student_id == student.id)
+            & (PracticeSubmission.client_request_id == client_request_id)
+        ))
+        .where(PracticeProblem.id == problem.id)
+        .options(load_only(PracticeProblem.status, PracticeProblem.grading_mode,
+                           PracticeProblem.total_attempts))
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if row is None or row[0].status != "published":
+        raise api_error(404, "NOT_FOUND", "练习题不存在")
+    problem, existing = row
     if existing is not None:
         if existing.request_digest != digest:
             raise api_error(409, "PRACTICE_IDEMPOTENCY_CONFLICT",
@@ -474,7 +492,11 @@ def create_submission(db: Session, redis_client, *, student: User, problem: Prac
     if version is None:
         raise api_error(409, "PRACTICE_NOT_READY", "本题评分标准尚未就绪，暂时不能提交")
 
+    # Capture a single UTC timestamp after admission. queued_at can move on
+    # recovery, so the worker uses the immutable created_at for settlement.
+    admitted_at = utcnow()
     consume_quota(db, redis_client, student_id=student.id, settings=settings,
+                  on_date=admitted_at.date(),
                   want_ai=(mode == "ai"), token_estimate=token_estimate)
 
     submission = PracticeSubmission(
@@ -487,7 +509,8 @@ def create_submission(db: Session, redis_client, *, student: User, problem: Prac
         grading_version_id=version.id,
         grading_status="queued",
         max_score=100.0,
-        queued_at=utcnow(),
+        created_at=admitted_at,
+        queued_at=admitted_at,
     )
     db.add(submission)
     problem.total_attempts = int(problem.total_attempts or 0) + 1
