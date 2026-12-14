@@ -7,7 +7,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
-import { formatDateTime } from '../../utils/format.js'
+import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 import { EXAM_GRADE_STATUS_MAP, statusBadge } from '../../utils/status.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useServerClock } from '../../composables/useServerClock.js'
@@ -71,7 +71,7 @@ const statusCards = computed(() => {
 })
 const canReleaseReview = computed(() => Boolean(
   !loading.value && !loadError.value && exam.value.end_at
-  && nowMs.value >= new Date(exam.value.end_at).getTime()
+  && nowMs.value >= parseApiDateTime(exam.value.end_at).getTime()
   && !(summary.value.status_counts?.in_progress),
 ))
 
@@ -120,7 +120,7 @@ function changePage(nextPage) { page.value = nextPage; load() }
 function viewDetail(item) { if (item.submission_id) router.push(area(`/exams/${route.params.id}/grades/${item.submission_id}`)) }
 function remainingTime(item) {
   if (item.status !== 'in_progress' || !item.expires_at || !nowMs.value) return '—'
-  const total = Math.max(0, Math.ceil((new Date(item.expires_at).getTime() - nowMs.value) / 1000))
+  const total = Math.max(0, Math.ceil((parseApiDateTime(item.expires_at).getTime() - nowMs.value) / 1000))
   return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
 }
 

@@ -55,6 +55,34 @@ describe('考试成绩总览', () => {
     vi.unstubAllGlobals()
   })
 
+  it.each([
+    ['2026-12-14T05:59:59Z', true],
+    ['2026-12-14T06:00:00Z', false],
+  ])('按 UTC 判断无时区的入场截止点，服务器当前时间 %s', async (now, disabled) => {
+    vi.spyOn(performance, 'now').mockReturnValue(1000)
+    getGradesMock.mockResolvedValue({ data: {
+      exam: { server_now: now, end_at: '2026-12-14T06:00:00' },
+      summary: { status_counts: { in_progress: 0 } }, items: [],
+    } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.review-actions .btn-primary').element.disabled).toBe(disabled)
+  })
+
+  it('教师端和学生端一样按 UTC 解析无时区的倒计时，讲评仍等所有答卷交卷', async () => {
+    vi.spyOn(performance, 'now').mockReturnValue(1000)
+    getGradesMock.mockResolvedValue({ data: {
+      exam: { server_now: '2026-12-14T06:00:00Z', end_at: '2026-12-14T05:55:00Z' },
+      summary: { status_counts: { in_progress: 1 } },
+      items: [{ id: 1, submission_id: 7, student_name: '考生', status: 'in_progress', expires_at: '2026-12-14T06:10:00' }],
+      total: 1,
+    } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.grade-table').text()).toContain('剩余 10:00')
+    expect(wrapper.get('.review-actions .btn-primary').element.disabled).toBe(true)
+  })
+
   it('展示统计、分布、缺考状态并进入成绩详情', async () => {
     const wrapper = mountView()
     await flushPromises()
