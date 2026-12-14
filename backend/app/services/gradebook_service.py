@@ -172,6 +172,13 @@ def source_target(db, kind, ident, offering_id, *, lock=False):
     return source
 
 
+def _has_makeup(db, original_ids):
+    # The offering lock serializes these writers, but authentication can have
+    # opened an older InnoDB snapshot. Check the indexed link with a current read.
+    return db.scalar(select(Exam.id).where(Exam.makeup_for_id.in_(original_ids))
+                     .limit(1).with_for_update(read=True)) is not None
+
+
 def save_config(db, offering_id, actor, payload):
     book = lock_book(db, offering_id, actor, payload.expected_revision, create=True)
     for category in payload.categories:
@@ -191,7 +198,7 @@ def save_config(db, offering_id, actor, payload):
             raise api_error(409, 'COLUMN_DISABLED', '此栏目含停用分项，请先恢复并移动该分项')
     retained = {c.source_id for group in payload.categories for c in group.columns if c.source_kind == 'exam'}
     removed = {c.source_id for c in old_columns if c.source_kind == 'exam'} - retained
-    if removed and db.scalar(select(Exam.id).where(Exam.makeup_for_id.in_(removed))):
+    if removed and _has_makeup(db, removed):
         raise api_error(409, 'MAKEUP_BOUND', '不能移除已关联补考的正考')
     removed_columns = [c for c in old_columns if c.key not in keep_column_keys]
     if removed_columns:
@@ -252,18 +259,23 @@ def free_column_key(db, gradebook_id, base):
     return key
 
 
-def bound_column(db, offering_id, source_kind, source_id):
-    book = book_for(db, offering_id)
-    if book is None: return None
-    return db.scalar(select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id,
-        GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
+def bound_column(db, offering_id, source_kind, source_id, *, current=False):
+    # Read both sides together: the gradebook itself may also have been created
+    # after this request's snapshot, before it acquired the offering lock.
+    query = select(GradebookColumn).join(Gradebook, Gradebook.id == GradebookColumn.gradebook_id).where(
+        Gradebook.offering_id == offering_id, GradebookColumn.source_kind == source_kind,
+        GradebookColumn.source_id == source_id)
+    if current:
+        query = query.with_for_update(read=True).execution_options(populate_existing=True)
+    return db.scalar(query)
 
 
 def validate_makeup(db, exam, parent_id):
-    if not exam.offering_id or parent_id == exam.id or bound_column(db, exam.offering_id, 'exam', exam.id):
+    if (not exam.offering_id or parent_id == exam.id
+            or bound_column(db, exam.offering_id, 'exam', exam.id, current=True)):
         raise api_error(422, 'MAKEUP_INVALID', '请使用独立的班级试卷作为补考')
     parent = source_target(db, 'exam', parent_id, exam.offering_id, lock=True)
-    column = bound_column(db, exam.offering_id, 'exam', parent_id)
+    column = bound_column(db, exam.offering_id, 'exam', parent_id, current=True)
     if not column or column.inactive or parent.makeup_for_id:
         raise api_error(422, 'MAKEUP_INVALID', '请选择同班已计入总评的正考')
     if db.scalar(select(Exam.id).where(Exam.makeup_for_id == parent_id, Exam.id != exam.id).with_for_update()):
@@ -283,7 +295,9 @@ def _require_category_space(db, category_id):
 
 def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
     book = book_for(db, offering_id, lock=True)
-    column = bound_column(db, offering_id, kind, ident)
+    # A concurrent first binding may have created the book, category and column
+    # together. Resolve all three from the state protected by the offering lock.
+    column = bound_column(db, offering_id, kind, ident, current=True)
     enabled = binding is None or binding.enabled
     key = (binding and binding.category_key) or default_key
     if not column:
@@ -295,18 +309,20 @@ def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default
                                 source_id=ident, title=title, category_key=key)
     if binding is None:
         return
-    old = db.get(GradebookCategory, column.category_id)
+    old = db.get(GradebookCategory, column.category_id, with_for_update={'read': True},
+                 populate_existing=True)
     dest = old
     if enabled and binding.category_key:
-        dest = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                                        GradebookCategory.key == key))
+        dest = db.scalar(select(GradebookCategory).where(
+            GradebookCategory.gradebook_id == book.id, GradebookCategory.key == key)
+            .with_for_update(read=True).execution_options(populate_existing=True))
         if dest is None:
             raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '分类不存在，请刷新')
     if column.inactive == (not enabled) and dest.id == old.id:
         return
     if enabled:
         _require_category_space(db, dest.id)
-    if not enabled and kind == 'exam' and db.scalar(select(Exam.id).where(Exam.makeup_for_id == ident)):
+    if not enabled and kind == 'exam' and _has_makeup(db, [ident]):
         raise api_error(409, 'MAKEUP_BOUND', '正考已关联补考，不能取消计入')
     draft = calculate(db, book, lock=True)
     entries = query_rows(db, select(GradebookEntry).where(GradebookEntry.column_id == column.id), True)
@@ -344,13 +360,16 @@ def bind_task_column(db, offering_id, actor_id, *, source_kind, source_id, title
     existing = db.scalar(select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id,
         GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
     if existing: return existing
-    category = db.scalar(select(GradebookCategory).where(GradebookCategory.gradebook_id == book.id,
-                                                        GradebookCategory.key == category_key))
+    # The preceding writer may have seeded this category or just appended a
+    # different task. Read both the category and the column tail under the book lock.
+    category = db.scalar(select(GradebookCategory).where(
+        GradebookCategory.gradebook_id == book.id, GradebookCategory.key == category_key)
+        .with_for_update(read=True).execution_options(populate_existing=True))
     if category is None:
         raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '成绩册没有该分类，请先在成绩册栏目中补充分类')
     _require_category_space(db, category.id)
-    position = db.scalar(select(func.max(GradebookColumn.position))
-                         .where(GradebookColumn.gradebook_id == book.id)) or 0
+    position = db.scalar(select(GradebookColumn.position).where(GradebookColumn.gradebook_id == book.id)
+                         .order_by(GradebookColumn.position.desc()).limit(1).with_for_update(read=True)) or 0
     column = GradebookColumn(gradebook_id=book.id, category_id=category.id,
         key=free_column_key(db, book.id, f'{source_kind}-{source_id}'), title=(title or '自动分项').strip()[:120],
         weight=None, source_kind=source_kind, source_id=source_id, selection='highest', position=position + 1,
