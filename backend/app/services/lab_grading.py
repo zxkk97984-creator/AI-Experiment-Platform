@@ -429,26 +429,41 @@ def grade_read(grade):
 
 
 def refresh_selected(db, record_id):
-    binding = db.get(LabRecord, record_id)
-    if not binding:
+    # The parent is already write-locked. Flush a staged batch switch before
+    # reloading its binding; authentication may predate another review's commit.
+    db.flush()
+    current = db.execute(select(LabRecord, LabAssessment.config["grade_selection"].as_string())
+        .join(LabAssessment, LabAssessment.id == LabRecord.assessment_id)
+        .where(LabRecord.record_id == record_id).with_for_update(read=True)
+        .execution_options(populate_existing=True)).one_or_none()
+    if not current:
         return
-    config = db.get(LabAssessment, binding.assessment_id).config
-    candidates = db.execute(select(ExperimentSubmission, LabGradeRevision)
-        .join(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
-        .join(LabGradeRevision, LabGradeRevision.id == LabSubmission.published_grade_id)
-        .where(ExperimentSubmission.record_id == record_id,
-               LabGradeRevision.assessment_id == binding.assessment_id,
-               LabGradeRevision.published_at.is_not(None))).all()
+    binding, selection = current
+    # Read the *current* pointers/scores, not the REPEATABLE READ snapshot.
+    # Drive from this record's attempts; don't load frozen notebooks or lock a
+    # whole assessment's revisions when only one learner is being reviewed.
+    rows = db.execute(select(ExperimentSubmission.id, ExperimentSubmission.attempt_number,
+                             LabGradeRevision.total)
+        .select_from(ExperimentSubmission)
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabGradeRevision, (LabGradeRevision.id == LabSubmission.published_grade_id)
+                   & (LabGradeRevision.assessment_id == binding.assessment_id)
+                   & LabGradeRevision.published_at.is_not(None))
+        .where(ExperimentSubmission.record_id == record_id).with_for_update(read=True))
+    candidates = [row for row in rows if row.total is not None]
     if candidates:
-        if config['grade_selection'] == 'highest':
-            chosen = max(candidates, key=lambda pair: (pair[1].total, pair[0].attempt_number))[0]
+        if selection == 'highest':
+            chosen = max(candidates, key=lambda row: (row.total, row.attempt_number))
         else:
-            chosen = max(candidates, key=lambda pair: pair[0].attempt_number)[0]
+            chosen = max(candidates, key=lambda row: row.attempt_number)
         binding.selected_submission_id = chosen.id
 
 
 def _activate_grade(db, state, grade):
-    submission = db.get(ExperimentSubmission, state.submission_id)
+    # A restored score can equal this session's old value but differ from the
+    # current row. Compare against the locked projection before dirty tracking.
+    submission = db.get(ExperimentSubmission, state.submission_id,
+                        with_for_update=True, populate_existing=True)
     state.published_grade_id = grade.id
     state.assessment_id = grade.assessment_id
     state.review_requested = False
