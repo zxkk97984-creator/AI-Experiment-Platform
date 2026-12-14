@@ -50,6 +50,27 @@ describe('LessonExperimentEditor', () => {
     routerState.leaveHook = null
   })
 
+  it('接口返回 null 正文时仍能编辑并跟踪更改', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterWith(null) })
+    const wrapper = await mountEditor()
+    await wrapper.find('#experiment-task').setValue('新任务')
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+  })
+
+  it('发布期间继续编辑提交要求，成功后仍提示未保存', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterWith('实验一') })
+    let finish
+    coursesAPI.updateLesson.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountEditor()
+    await wrapper.find('.publish-btn').trigger('click')
+    await wrapper.find('#experiment-submission').setValue('新要求')
+    finish({})
+    await flushPromises()
+    expect(wrapper.find('.save-state').text()).toBe('未保存')
+    await wrapper.find('#experiment-submission').setValue('')
+    expect(wrapper.find('.save-state').text()).toBe('已保存')
+  })
+
   it('无标题头的老数据全文归实验任务描述框', async () => {
     coursesAPI.getChapters.mockResolvedValue({ data: chapterWith('老数据正文\n第二行') })
     const wrapper = await mountEditor()

@@ -14,7 +14,7 @@ import { useAppStore } from '../stores/app.js'
  *     useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPayload })
  *
  * 组件负责：表单双向绑定 lesson 字段、isDirty 快照对比、
- * 保存成功后重置快照（await save() 返回后）、渲染 ConfirmDialog。
+ * 保存成功后用发出请求时的表单重置快照、渲染 ConfirmDialog。
  *
  * @param {object} opts
  * @param {string|number} opts.courseId 课程 id
@@ -36,7 +36,7 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
 
   // 保存状态文字：保存中… / 未保存 / 已保存（加载完成前固定"已保存"占位，不闪动）
   const saveState = computed(() => {
-    if (saving.value) return '保存中…'
+    if (saving.value || publishing.value) return '保存中…'
     if (lesson.value && isDirty()) return '未保存'
     return '已保存'
   })
@@ -100,7 +100,7 @@ export function useLessonEditor({ courseId, lessonId, backPath, isDirty, buildPa
 
   /** @returns {Promise<boolean>} 保存是否成功（组件据此决定是否重置 dirty 快照） */
   async function save() {
-    if (!lesson.value || saving.value) return false
+    if (!lesson.value || saving.value || publishing.value) return false
     saving.value = true
     try {
       await coursesAPI.updateLesson(lessonId, buildPayload(lesson.value))
