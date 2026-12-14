@@ -103,7 +103,12 @@ def _enqueue_step(db: Session, record: ExperimentRecord, ctx: ProgressionContext
         "offline_recovery": True,
         "recovery_id": recovery.id,
         "recovery_step": step_index,
+        # 恢复执行与正常点击执行使用同一 worker 的终态归属/版本复核。
         "record_revision": record.record_revision,
+        "student_id": record.student_id,
+        "offering_id": record.offering_id,
+        "template_version_id": record.template_version_id,
+        "environment_version_id": record.environment_version_id,
         "stage_id": stage_id,
         "stage_input_digest": (ctx.digests.get(stage_id) if
                                ctx.trigger_by_stage.get(stage_id or "") == cell_id else None),
@@ -120,6 +125,7 @@ def _enqueue_step(db: Session, record: ExperimentRecord, ctx: ProgressionContext
         context=context,
         observations=progression.observations_for_execution(ctx, cell_id),
         stage_id=stage_id,
+        commit=False,
     )
     recovery.current_execution_id = execution.id
     recovery.cursor = {"step_index": step_index, "stage_id": stage_id,
@@ -206,11 +212,11 @@ def create_recovery(db: Session, record: ExperimentRecord, user,
     record.active_recovery_id = recovery.id
     progression.set_runtime_state(db.get(LabRecord, record.id), "restore_required")
     _enqueue_step(db, record, ctx, recovery, 0, settings)
+    db.commit()
     if settings is not None:
         from app.services import kernel_queue
 
         kernel_queue.publish_wakeup(settings, recovery.current_execution_id)
-    db.commit()
     return recovery_read(recovery)
 
 
@@ -306,26 +312,35 @@ def advance_recovery(db: Session, recovery: LabRecovery,
                        error_message="分关配置已变化，请刷新后重新发起恢复")
         return True
     _enqueue_step(db, record, ctx, recovery, next_index, settings)
-    if settings is not None:
-        from app.services import kernel_queue
-
-        kernel_queue.publish_wakeup(settings, recovery.current_execution_id)
     return True
 
 
 def scan_recoveries(db: Session, settings=None) -> int:
     """可恢复扫描：推进所有活动恢复批次（页面关闭/刷新后仍继续）。"""
-    rows = list(db.scalars(select(LabRecovery).where(
+    from app.services import kernel_queue
+
+    # 先过滤仍在执行且无需干预的步骤，再限制单轮工作量。否则前 20 名
+    # 学生都在等待内核时，后续已完成的恢复也无法更新状态。
+    rows = list(db.scalars(select(LabRecovery).outerjoin(
+        KernelExecution, KernelExecution.id == LabRecovery.current_execution_id,
+    ).where(
         LabRecovery.status.in_(RECOVERY_ACTIVE_STATUSES),
+        KernelExecution.id.is_(None)
+        | KernelExecution.status.in_(kernel_queue.TERMINAL_STATUSES)
+        | (LabRecovery.cancel_requested.is_(True)
+           & KernelExecution.cancel_requested.is_(False)
+           & KernelExecution.status.in_(("queued", "running"))),
     ).order_by(LabRecovery.id).limit(20)))
     advanced = 0
     for recovery in rows:
         try:
-            if advance_recovery(db, recovery, settings):
+            progressed = advance_recovery(db, recovery, settings)
+            wakeup = recovery.current_execution_id if progressed and recovery.status == "running" else None
+            db.commit()
+            if progressed:
                 advanced += 1
-                db.commit()
-            else:
-                db.commit()
+            if settings is not None and wakeup is not None:
+                kernel_queue.publish_wakeup(settings, wakeup)
         except Exception:
             db.rollback()
     return advanced
