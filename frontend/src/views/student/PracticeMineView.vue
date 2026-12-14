@@ -35,11 +35,16 @@ const { loading, error, forbidden, quotaExhausted, load } = usePracticeLoad(asyn
 }, { fallbackMessage: '练习统计加载失败，请稍后重试' })
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
+// /practice/me 返回四位小数比例；尚无有效判题时为 null，不等同答错全部题。
+const accuracyPercent = computed(() => {
+  const ratio = summary.value.accuracy
+  return Number.isFinite(ratio) ? Math.round(ratio * 10000) / 100 : null
+})
 const metrics = computed(() => [
   { label: '已通过题目', value: summary.value.solved_count ?? 0, unit: '道' },
   { label: '累计总分', value: formatScore(summary.value.total_score ?? 0), unit: '' },
-  { label: '平均分', value: formatScore(summary.value.avg_score ?? 0), unit: '' },
-  { label: '正确率', value: summary.value.accuracy ?? 0, unit: '%' },
+  { label: '平均分', value: summary.value.avg_score == null ? '—' : formatScore(summary.value.avg_score), unit: '' },
+  { label: '正确率', value: accuracyPercent.value ?? '—', unit: accuracyPercent.value == null ? '' : '%' },
 ])
 const cap = computed(() => Number(summary.value.daily_submission_cap))
 const used = computed(() => Number(summary.value.daily_submissions_used))

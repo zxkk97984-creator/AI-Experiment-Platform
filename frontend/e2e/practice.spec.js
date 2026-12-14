@@ -181,6 +181,7 @@ test.describe('学生：作答与反馈', () => {
     await page.goto('/student/practice/mine')
     await expect(page.getByRole('heading', { name: '练习记录' })).toBeVisible()
     await expect(page.getByText('已通过题目')).toBeVisible()
+    await expect(page.locator('.metric').filter({ hasText: '正确率' }).locator('.m-value')).toHaveText('75%')
     await expect(page.getByText('今日已提交 4 / 20 次')).toBeVisible()
     await expect(page.getByText('100 / 100')).toBeVisible()
     await shot(page, 'student-practice-mine-desktop-1542')
