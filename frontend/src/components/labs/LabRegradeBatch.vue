@@ -19,6 +19,7 @@ const auth = useAuthStore()
 const canRegrade = computed(() => Boolean(props.offeringId) || auth.isAdmin)
 const rows = ref([])
 const selected = ref([])
+const emit = defineEmits(['applied'])
 const query = ref('')
 const reason = ref('')
 const busy = ref(false)
@@ -129,6 +130,7 @@ async function pollBatch() {
     if (scope !== generation || id !== batch.value?.id) return
     error.value = ''
     batch.value = data
+    if (props.offeringId && data.status === 'succeeded') emit('applied')
     if (data.status === 'running' && polls++ < 1440) timer = setTimeout(pollBatch, 5000)
   } catch (e) {
     if (scope === generation && id === batch.value?.id) error.value = errorMessage(e)

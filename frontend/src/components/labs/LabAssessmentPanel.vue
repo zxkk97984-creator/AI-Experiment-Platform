@@ -59,6 +59,35 @@ async function manual() {
 defineExpose({ close })
 const assessment = ref(null)
 const published = ref(null)
+// Publishing a class standard and switching existing records to it are separate events.
+const bindingState = ref('legacy')
+let bindingRequest = 0
+function readBinding(data) {
+  if (!props.offeringId) return
+  bindingRequest++
+  if (data.pending_assessment_id === undefined) {
+    bindingState.value = 'legacy' // Older servers do not expose class bindings.
+  } else if (data.pending_assessment_id != null) {
+    bindingState.value = data.pending_assessment_id === published.value?.id ? 'pending' : 'mismatch'
+  } else {
+    bindingState.value = data.assessment_id === published.value?.id ? 'active' : 'mismatch'
+  }
+}
+
+async function refreshBinding() {
+  if (!props.offeringId || !published.value) return
+  const request = ++bindingRequest
+  bindingState.value = 'loading'
+  try {
+    const { data } = await labsAPI.getAssessment(...entryArgs())
+    if (disposed || request !== bindingRequest) return
+    // Refresh the binding only: the teacher may already be editing a new draft.
+    readBinding(data)
+  } catch {
+    if (!disposed && request === bindingRequest) bindingState.value = 'unknown'
+  }
+}
+
 const baseline = ref(null)
 const referenceRun = ref(null)
 let referenceTimer
@@ -99,7 +128,7 @@ watch(() => [props.focusProgression, loading.value], async ([signal, loading]) =
 }, { immediate: true })
 const dirty = computed(() => savedConfig.value !== JSON.stringify(config.value))
 const errors = computed(() => rubricErrors(config.value))
-const validated = computed(() => (!props.wizard || assessment.value?.status === 'draft') && assessment.value?.validated && !dirty.value && !props.templateDirty && props.templateSignature === savedTemplateSignature.value)
+const validated = computed(() => assessment.value?.status === 'draft' && assessment.value.validated && !dirty.value && !props.templateDirty && props.templateSignature === savedTemplateSignature.value)
 // 分关配置的映射/规则错误阻止发布（草稿仍可保存，规格 §4.1）。
 const canPublish = computed(() => (!props.wizard || (assessment.value?.status === "draft" && !conflict.value)) && validated.value && config.value.confirmed && progressionIssues.value.length === 0)
 const baselineStages = computed(() => baseline.value?.result?.stages || [])
@@ -125,6 +154,7 @@ async function load() {
       if (data.published?.template_version_id !== progress.current) data.published = null
     }
     published.value = data.published
+    readBinding(data)
     assessment.value = data.draft || data.published
     emit('configured', Boolean(assessment.value))
     config.value = assessment.value ? { ...defaultConfig(), ...clone(assessment.value.config) } : { ...defaultConfig(), environment_version_id: props.environmentId }
@@ -159,6 +189,7 @@ async function pollBaseline() {
       const { data } = await labsAPI.getAssessment(...entryArgs())
       assessment.value = data.draft || data.published
       published.value = data.published
+      readBinding(data)
     }
   } catch (e) { error.value = errorMessage(e, '参考试跑状态加载失败，请手动刷新') }
 }
@@ -218,6 +249,7 @@ async function runBaseline() {
   })
 }
 async function publish() {
+  if (!canPublish.value) return
   await action(async () => {
     if (progressionIssues.value.length) throw new Error('分关配置存在需要修复的映射或规则问题，修复前不能发布')
     if (dirty.value) await save()
@@ -230,7 +262,9 @@ async function publish() {
       if (await flush(true)) emit('finished')
     }
     savedConfig.value = JSON.stringify(config.value)
-    app.showToast(`实验评测第 ${assessment.value.version} 版已发布`, 'success')
+    if (props.offeringId) await refreshBinding()
+    const notice = bindingState.value === 'pending' ? '，待重评后生效' : ''
+    app.showToast(`实验评测第 ${assessment.value.version} 版已发布${notice}`, 'success')
   })
 }
 async function pollReference() {
@@ -289,6 +323,15 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
     </div>
     <div v-if="!wizard" class="lab-heading"><h2>实验备课与评测</h2><span v-if="published" class="lab-pill">已发布第 {{ published.version }} 版</span></div>
     <p v-if="offeringId" class="lab-notice">本班评分配置；Notebook、软件环境及数据沿用已发布的共享版本。调整评分后请试评并发布，历史成绩通过整组重评更新。</p>
+    <div v-if="offeringId && published" class="lab-muted" role="status">
+      <span v-if="bindingState === 'active'">第 {{ published.version }} 版在本班已生效，无需整班重评。</span>
+      <span v-else-if="bindingState === 'pending'">第 {{ published.version }} 版待重评后生效。请在下方重评本班全部正式提交。</span>
+      <span v-else-if="bindingState === 'loading'">正在核对本班生效状态…</span>
+      <span v-else-if="bindingState === 'unknown'">本班生效状态未确认，请先刷新状态。</span>
+      <span v-else-if="bindingState === 'mismatch'">本班绑定与显示版本不一致，请保存草稿后重新加载页面核对。</span>
+      <span v-else>当前服务未返回本班生效状态，重评前请确认目标版本。</span>
+      <button v-if="['unknown', 'mismatch'].includes(bindingState)" class="btn btn-ghost btn-sm" type="button" :disabled="busy" @click="refreshBinding">刷新生效状态</button>
+    </div>
     <p v-if="!wizard" class="lab-muted">准备教学数据与评分标准，参考试跑通过后启用自动评测。未启用的实验继续使用人工评分。</p>
     <p v-if="loading" role="status">正在加载实验设置…</p>
     <div v-if="error" role="alert" class="lab-error">{{ error }} <button v-if="!assessment" class="btn btn-ghost btn-sm" @click="load">重新加载</button></div>
@@ -382,7 +425,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
           <details><summary>高级：自定义检查脚本</summary><p class="lab-muted">脚本接收 --evidence-dir 和 --output-dir；从证据目录的 evidence.json 读取 cells 与 metrics。在输出目录生成 checks.json，内容为每个检查项编号对应 {"passed": true/false, "message": "检查说明"}，所有检查项必须有结果。</p><label class="lab-field">Python 检查脚本<textarea v-model="config.check_script" rows="8" maxlength="20000" placeholder="仅用于配置检查脚本评分项的教师" /></label></details>
           <div class="lab-actions"><button class="btn btn-secondary" type="button" :disabled="errors.length > 0 || progressionIssues.length > 0 || !config.confirmed || isActive(baseline?.status) || (config.reference_artifact_id && referenceRun && referenceRun.status !== 'succeeded')" @click="runBaseline">保存并参考试跑</button><button class="btn btn-primary" type="button" :disabled="!canPublish" @click="publish">发布实验评测</button></div>
           <p v-if="progressionIssues.length" class="lab-error">分关配置有 {{ progressionIssues.length }} 项需要修复的问题，修复前不能参考试跑或发布；草稿仍可保存。</p>
-          <p v-if="!validated && assessment?.validated" class="lab-muted">配置有修改，保存后需要重新试跑。</p>
+          <p v-if="!validated && assessment?.validated && (assessment.status === 'draft' || dirty)" class="lab-muted">配置有修改，保存后需要重新试跑。</p>
           <p v-if="validated" class="lab-notice">参考试跑通过，可发布本版标准。</p>
           <LabRunCard v-if="baseline" :run="baseline" />
           <button v-if="baseline" class="btn btn-ghost btn-sm" type="button" @click="pollBaseline">刷新试跑结果</button>
@@ -418,7 +461,12 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
       <button v-if="step<steps.length-1" class="btn btn-primary" :disabled="busy" @click="step++">下一步 →</button>
       <button v-else class="btn btn-secondary" @click="emit('close')">返回正文</button>
     </footer>
-    <LabRegradeBatch v-if="!wizard && published" :kind="kind" :entry-id="entryId" :version="published.version" :offering-id="offeringId" />
+    <LabRegradeBatch
+      v-if="!wizard && published && (!offeringId || ['legacy', 'pending'].includes(bindingState))"
+      :key="published.id" :kind="kind" :entry-id="entryId" :version="published.version"
+      :offering-id="offeringId" :expected-assessment-id="bindingState === 'pending' ? published.id : null"
+      :refresh-binding="refreshBinding" @applied="refreshBinding"
+    />
     <ConfirmDialog v-if="showDiscard" title="仍有未保存的输入" message="关闭会丢失当前设备尚未保存的更改，服务器草稿保持不变。" confirm-text="放弃本页修改" cancel-text="继续编辑" danger @cancel="showDiscard=false" @confirm="discard(); emit('finished')" />
     <ConfirmDialog v-if="replaceRubric" title="替换评分标准" message="现有评分项和等级判据将被替换，是否继续？" confirm-text="替换" @cancel="replaceRubric=null" @confirm="applyRubric(replaceRubric)" />
     <ConfirmDialog v-if="showImport" title="载入教学模板" message="将替换当前 Notebook 内容和评分草稿。已有内容可先导出备份。" confirm-text="载入模板" :busy="busy" @cancel="showImport = false" @confirm="importStarter" />
