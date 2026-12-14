@@ -815,3 +815,88 @@ def test_trial_respects_explicitly_cleared_teacher_constraints(
         )
         candidate, _ = setup.build_trial_candidate(db, job, test_settings)
         assert candidate['teacher_constraints'] == {}, candidate['teacher_constraints']
+
+
+@pytest.mark.parametrize("late_action,winner", [
+    ("save", "save"), ("enable", "save"), ("enable_stored", "save"), ("save", "enable"),
+])
+def test_draft_revision_is_still_current_at_first_write(
+    client, db_session_factory, test_settings, redis_client, world, monkeypatch, late_action, winner,
+):
+    """Two ordinary teacher windows edit the same generated draft."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import event
+
+    _patch_ai(monkeypatch)
+    headers = _headers(client)
+    job_id = _create_job(client, headers, world)["id"]
+    _run_job(db_session_factory, test_settings, redis_client, job_id)
+    url = f"{API}/setup-jobs/{job_id}"
+    current = client.get(url, headers=headers).json()
+    assert current["draft_revision"] == 1
+    with db_session_factory() as db:
+        engine = db.get_bind()
+    sqlite = engine.dialect.name == "sqlite"
+    paused, resume = Event(), Event()
+
+    def submit(action, description):
+        if action == "enable_stored":
+            return client.post(url + "/enable", headers=headers, json={})
+        rubric = copy.deepcopy(current["draft_rubric"])
+        rubric["algorithm_criteria"][0]["description"] = description
+        data = {"expected_revision": 1, "rubric": rubric}
+        if action == "enable":
+            return client.post(url + "/enable", headers=headers, json=data)
+        data.update({
+            "test_groups": current["draft_test_groups"], "entry_function": "solve",
+            "teacher_constraints": current["draft_teacher_constraints"] or {},
+            "compare_rules": current["draft_compare_rules"] or {},
+            "score_cap_rules": current["draft_score_cap_rules"] or [],
+        })
+        return client.patch(url + "/draft", headers=headers, json=data)
+
+    def pause(connection, cursor, statement, params, ctx, many):
+        sql = " ".join(statement.lower().split())
+        if paused.is_set():
+            return
+        if sqlite:
+            if not sql.startswith(("update ", "insert ")):
+                return
+        elif "from ai_grading_setup_jobs " not in sql or "for update" in sql:
+            return
+        paused.set()
+        assert resume.wait(15)
+
+    timing = "before_cursor_execute" if sqlite else "after_cursor_execute"
+    event.listen(engine, timing, pause)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(submit, late_action, "迟到的编辑")
+            try:
+                assert paused.wait(10)
+                confirmed = submit(winner, "已确认的编辑")
+                assert confirmed.status_code == 200, confirmed.text
+            finally:
+                resume.set()
+            stale = future.result(timeout=15)
+    finally:
+        event.remove(engine, timing, pause)
+
+    # The empty legacy request does not promise an exact revision.
+    legacy = late_action == "enable_stored"
+    assert stale.status_code == (200 if legacy else 409), stale.text
+    if winner == "save" and not legacy:
+        assert stale.json()["detail"]["code"] == "DRAFT_REVISION_CONFLICT"
+        assert stale.json()["detail"]["fields"]["current_revision"] == 2
+    enabled = winner == "enable" or legacy
+    with db_session_factory() as db:
+        job = db.get(AiGradingSetupJob, job_id)
+        rubric = db.get(QuestionRubric, job.draft_rubric_id)
+        assert rubric.rubric_json["algorithm_criteria"][0]["description"] == "已确认的编辑"
+        assert rubric.status == ("locked" if enabled else "draft")
+        active = versions.active_version_for(db, question_kind="assignment", question_id=world.question_id)
+        assert (active is not None) == enabled
+        assert job.stage == ("enabled" if enabled else "draft_ready")
+        assert job.draft_revision == (1 if winner == "enable" else 2)
