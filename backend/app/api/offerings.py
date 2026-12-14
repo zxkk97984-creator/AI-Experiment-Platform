@@ -784,23 +784,19 @@ def save_offering_assessment(offering_id: int, kind: Literal['lesson', 'module']
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/baseline', status_code=202)
 def offering_baseline(offering_id: int, kind: Literal['lesson', 'module'], entry_id: int, db=Depends(get_db), user=Depends(require_roles('teacher', 'admin')), settings=Depends(get_settings)):
-    from app.models import LabAssessment, LabRun
+    from app.models import LabAssessment
     from app.services import lab_assessment_service as authoring
-    scope.require_offering(db, offering_id, user, write=True)
-    delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
-    if not delivery:
-        raise api_error(404, 'EXPERIMENT_RELEASE_REQUIRED', '实验尚未向本班发布')
-    draft = db.scalar(select(LabAssessment).where(LabAssessment.entry_key == f'offering:{offering_id}:{kind}:{entry_id}', LabAssessment.status == 'draft').with_for_update())
-    if not draft:
-        raise api_error(404, 'LAB_DRAFT_REQUIRED', '请先保存本班评分配置')
-    authoring.validate_configuration(db, draft, settings)
-    old = db.get(LabRun, draft.validation_run_id) if draft.validation_run_id else None
-    if old and old.status in ('queued', 'running', 'recovering') and old.snapshot.get('assessment_hash') == draft.config_hash:
-        return authoring.run_read(old, teacher=True)
-    run = authoring.create_run(db, owner_id=user.id, kind='baseline', assessment=draft, artifact_id=draft.config.get('reference_artifact_id'), snapshot={'cells': draft.config.get('reference_cells', [])})
-    draft.validation_run_id = run.id
-    db.commit()
-    return authoring.run_read(run, teacher=True)
+    def load_draft():
+        scope.require_offering(db, offering_id, user, write=True)
+        delivery = db.scalar(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.entry_kind == kind, OfferingExperiment.entry_id == entry_id).with_for_update().execution_options(populate_existing=True))
+        if not delivery:
+            raise api_error(404, 'EXPERIMENT_RELEASE_REQUIRED', '实验尚未向本班发布')
+        draft = db.scalar(select(LabAssessment).where(LabAssessment.entry_key == f'offering:{offering_id}:{kind}:{entry_id}', LabAssessment.status == 'draft').with_for_update())
+        if not draft:
+            raise api_error(404, 'LAB_DRAFT_REQUIRED', '请先保存本班评分配置')
+        return draft
+
+    return authoring.request_baseline(db, load_draft, user, settings)
 
 
 @router.post('/offerings/{offering_id}/experiments/{kind}/{entry_id}/assessment/publish')
