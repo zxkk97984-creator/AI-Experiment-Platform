@@ -292,3 +292,60 @@ def test_unpublish_then_republish_legacy(client, db_session_factory):
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "published"
+
+
+def test_republish_checks_new_question_before_making_assignment_visible(client, db_session_factory):
+    teacher, student, course_id, _ = _setup(client, db_session_factory)
+    assignment_id = _create_assignment(client, db_session_factory, teacher, course_id, status="published")
+    path = f"/api/v1/assignments/{assignment_id}"
+    headers = auth_header(teacher)
+    first_published_at = client.get(path, headers=headers).json()["published_at"]
+    assert first_published_at
+    assert client.post(f"{path}/unpublish", headers=headers).status_code == 200
+    added_id = _create_question(client, teacher, assignment_id, title="追加题目")
+
+    rejected = client.post(f"{path}/publish", headers=headers)
+    assert rejected.status_code == 422, rejected.text
+    assert rejected.json()["detail"]["code"] == "GRADING_VERSION_REQUIRED"
+    assert str(added_id) in rejected.json()["detail"]["message"]
+    assert client.get(path, headers=headers).json()["status"] == "draft"
+    assert client.get("/api/v1/assignments", headers=auth_header(student)).json()["total"] == 0
+
+    activate_legacy_assignment_versions(db_session_factory, assignment_id)
+    published = client.post(f"{path}/publish", headers=headers)
+    assert published.status_code == 200, published.text
+    assert published.json()["published_at"] == first_published_at
+    questions = client.get(f"{path}/questions", headers=auth_header(student))
+    assert questions.status_code == 200, questions.text
+    assert questions.json()["total"] == 2
+
+
+def test_published_assignment_requires_nonempty_audience_after_edit(client, db_session_factory):
+    teacher, student, course_id, student_id = _setup(client, db_session_factory)
+    assignment_id = _create_assignment(client, db_session_factory, teacher, course_id, status="published")
+    path = f"/api/v1/assignments/{assignment_id}"
+    headers = auth_header(teacher)
+    original = client.get(path, headers=headers).json()
+
+    for change, code in (
+        ({"excluded_student_ids": [student_id]}, "AUDIENCE_EMPTY"),
+        ({"audience_mode": "whitelist_only"}, "AUDIENCE_WHITELIST_REQUIRED"),
+        ({"audience_mode": "selected_classes"}, "AUDIENCE_CLASS_REQUIRED"),
+    ):
+        response = client.patch(path, headers=headers, json={"title": "范围调整", **change})
+        assert response.status_code == 422, response.text
+        assert response.json()["detail"]["code"] == code
+        saved = client.get(path, headers=headers).json()
+        for key in ("title", "status", "audience_mode", "excluded_student_ids"):
+            assert saved[key] == original[key]
+        assert client.get(path, headers=auth_header(student)).status_code == 200
+
+    valid = client.patch(path, headers=headers, json={
+        "audience_mode": "whitelist_only", "whitelist_student_ids": [student_id],
+    })
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["whitelist_student_ids"] == [student_id]
+    assert client.post(f"{path}/unpublish", headers=headers).status_code == 200
+    draft = client.patch(path, headers=headers, json={"whitelist_student_ids": []})
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["whitelist_student_ids"] == []
