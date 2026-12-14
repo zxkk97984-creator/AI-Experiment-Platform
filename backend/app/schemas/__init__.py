@@ -1321,9 +1321,13 @@ class ExperimentSubmissionFilterOption(BaseModel):
     name: str
 
 
+class ExperimentSubmissionEntryOption(ExperimentSubmissionFilterOption):
+    entry_type: Literal["lesson", "module"]
+
+
 class ExperimentSubmissionFilterOptions(BaseModel):
     courses: list[ExperimentSubmissionFilterOption] = Field(default_factory=list)
-    entries: list[ExperimentSubmissionFilterOption] = Field(default_factory=list)
+    entries: list[ExperimentSubmissionEntryOption] = Field(default_factory=list)
 
 
 class ExperimentSubmissionListRead(BaseModel):

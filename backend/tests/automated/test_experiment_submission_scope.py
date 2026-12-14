@@ -42,7 +42,7 @@ def test_teacher_filters_and_submission_receipts_share_the_selected_offering(cli
     scoped = listing.json()
     assert scoped["filter_options"] == {
         "courses": [{"id": ctx["cid"], "name": "RVC"}],
-        "entries": [{"id": lesson_id, "name": "L1"}],
+        "entries": [{"id": lesson_id, "name": "L1", "entry_type": "lesson"}],
     }
     assert scoped["summary"]["total"] == scoped["total"] == 1
     assert scoped["items"][0]["offering_id"] == first
@@ -122,3 +122,47 @@ def test_lab_summaries_keep_review_priority_with_constant_queries(client, db_ses
     assert states[3] == (True, "needs_review")
     assert states[9] == (True, "succeeded")
     assert many == one, (one, many)
+
+def test_same_numeric_entry_ids_filter_lesson_and_module_separately(client, db_session_factory):
+    from app.models import ExperimentModule
+
+    ctx = _setup_submission(client, db_session_factory)
+    student = auth_header(ctx["s_tok"])
+    teacher = auth_header(ctx["t_tok"])
+    # Separate auto-increment sequences can legitimately produce the same ID.
+    with db_session_factory() as db:
+        record = db.get(ExperimentRecord, ctx["rid"])
+        lesson = db.get(Lesson, record.lesson_id)
+        ident = lesson.id
+        db.add(ExperimentModule(id=ident, name="独立入口", owner_id=record.template_version.published_by_id,
+                                template_id=lesson.template_id, status="published"))
+        db.commit()
+    offering = grant_experiment(db_session_factory, "module", ident, ["erv_s"], course_id=ctx["cid"])
+    created = client.post(f"/api/v1/experiments/records/ensure-for-module/{ident}",
+                          params={"offering_id": offering}, headers=student)
+    assert created.status_code == 200, created.text
+    receipt = client.post(f"/api/v1/experiments/records/{created.json()['id']}/submit",
+                          json={"client_request_id": str(uuid4())}, headers=student)
+    assert receipt.status_code == 201, receipt.text
+    expected = {"lesson": ctx["sub_id"], "module": receipt.json()["id"]}
+    unified = "/api/v1/submissions/unified"
+
+    def get(path, **params):
+        response = client.get(path, params=params, headers=teacher)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    for path, params in ((URL, {}), (unified, {"kind": "experiment"})):
+        legacy = get(path, entry_id=ident, **params)
+        assert legacy["total"] == 2
+        for entry_type, submission_id in expected.items():
+            scoped = get(path, entry_id=ident, entry_type=entry_type, **params)
+            assert scoped["total"] == 1
+            assert [row["id"] for row in scoped["items"]] == [submission_id]
+            assert scoped["summary"]["total"] == (1 if path == unified else 2)
+        assert client.get(path, params={"entry_type": "unsupported"}, headers=teacher).status_code == 422
+
+    for options in (get(URL)["filter_options"], get(f"{unified}/options")):
+        entries = {(e["entry_type"], e["id"], e["name"]) for e in options["entries"]
+                   if e.get("kind", "experiment") == "experiment"}
+        assert entries == {("lesson", ident, "L1"), ("module", ident, "独立入口")}

@@ -39,6 +39,7 @@ from app.schemas import (
     ExperimentRecordRead,
     ExperimentReviewUpdate,
     ExperimentSubmissionDetailRead,
+    ExperimentSubmissionEntryOption,
     ExperimentSubmissionFilterOption,
     ExperimentSubmissionFilterOptions,
     ExperimentSubmissionListRead,
@@ -1381,6 +1382,7 @@ def list_submissions(
     q: str | None = None,
     course_id: int | None = None,
     entry_id: int | None = None,
+    entry_type: Literal["lesson", "module"] | None = None,
     review_status: Literal["pending", "graded"] | None = None,
     sort: Literal["submitted_desc", "submitted_asc"] = "submitted_desc",
     pagination: PaginationParams = Depends(pagination),
@@ -1431,13 +1433,17 @@ def list_submissions(
         if course_row_id is not None:
             course_options[course_row_id] = course_title
         if lesson_id is not None:
-            entry_options[lesson_id] = lesson_title
+            entry_options[("lesson", lesson_id)] = lesson_title
         elif module_id is not None:
-            entry_options[module_id] = module_name
+            entry_options[("module", module_id)] = module_name
 
     visible_ids = scope_ids
     if course_id is not None:
         visible_ids = visible_ids.where(Course.id == course_id)
+    if entry_type == "lesson":
+        visible_ids = visible_ids.where(ExperimentRecord.lesson_id.is_not(None))
+    elif entry_type == "module":
+        visible_ids = visible_ids.where(ExperimentRecord.module_id.is_not(None))
     if entry_id is not None:
         visible_ids = visible_ids.where(or_(
             ExperimentRecord.lesson_id == entry_id,
@@ -1568,8 +1574,8 @@ def list_submissions(
                 for option_id, name in sorted(course_options.items(), key=lambda item: item[1])
             ],
             entries=[
-                ExperimentSubmissionFilterOption(id=option_id, name=name)
-                for option_id, name in sorted(entry_options.items(), key=lambda item: item[1])
+                ExperimentSubmissionEntryOption(id=option_id, name=name, entry_type=kind)
+                for (kind, option_id), name in sorted(entry_options.items(), key=lambda item: (item[1], item[0]))
             ],
         ),
     )

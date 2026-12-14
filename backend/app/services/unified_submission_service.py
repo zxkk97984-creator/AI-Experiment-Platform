@@ -14,7 +14,7 @@ from app.models import (
     Lesson, Submission, User, LabSubmission, LabRun,
 )
 from app.schemas.unified_submissions import (
-    UnifiedSubmissionFilterOption, UnifiedSubmissionFilterOptions,
+    UnifiedSubmissionEntryOption, UnifiedSubmissionFilterOption, UnifiedSubmissionFilterOptions,
     UnifiedSubmissionRead, UnifiedSubmissionSummary,
 )
 
@@ -79,6 +79,7 @@ def _experiment_stmt(db: Session, user: User):
             ExperimentSubmission.score.label("score"),
             ExperimentSubmission.submitted_at.label("submitted_at"),
             func.coalesce(Lesson.id, ExperimentModule.id).label("entry_id"),
+            case((Lesson.id.is_not(None), "lesson"), (ExperimentModule.id.is_not(None), "module")).label("entry_type"),
             literal_column("NULL").label("context_id"),
         )
         .select_from(ExperimentSubmission)
@@ -158,6 +159,7 @@ def _assignment_stmt(db: Session, user: User):
             Submission.score.label("score"),
             Submission.created_at.label("submitted_at"),
             Assignment.id.label("entry_id"),
+            literal_column("NULL").label("entry_type"),
             literal_column("NULL").label("context_id"),
         )
         .select_from(Submission)
@@ -205,6 +207,7 @@ def _exam_stmt(db: Session, user: User):
             ExamSubmission.score.label("score"),
             func.coalesce(ExamSubmission.submitted_at, ExamSubmission.last_saved_at).label("submitted_at"),
             Exam.id.label("entry_id"),
+            literal_column("NULL").label("entry_type"),
             Exam.id.label("context_id"),
         )
         .select_from(ExamSubmission)
@@ -247,7 +250,7 @@ def _course_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOpti
     ]
 
 
-def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOption]:
+def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionEntryOption]:
     course_ids = _course_scope(db, user)
 
     lesson_stmt = (
@@ -255,6 +258,7 @@ def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOptio
             Lesson.id.label("id"),
             Lesson.title.label("name"),
             literal("experiment").label("kind"),
+            literal("lesson").label("entry_type"),
         )
         .join(Chapter, Chapter.id == Lesson.chapter_id)
         .join(Course, Course.id == Chapter.course_id)
@@ -263,12 +267,14 @@ def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOptio
         ExperimentModule.id.label("id"),
         ExperimentModule.name.label("name"),
         literal("experiment").label("kind"),
+        literal("module").label("entry_type"),
     )
     assignment_stmt = (
         select(
             Assignment.id.label("id"),
             Assignment.title.label("name"),
             literal("assignment").label("kind"),
+            literal_column("NULL").label("entry_type"),
         )
         .join(Course, Course.id == Assignment.course_id)
     )
@@ -277,6 +283,7 @@ def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOptio
             Exam.id.label("id"),
             Exam.title.label("name"),
             literal("exam").label("kind"),
+            literal_column("NULL").label("entry_type"),
         )
         .join(Course, Course.id == Exam.course_id)
     )
@@ -291,12 +298,12 @@ def _entry_options(db: Session, user: User) -> list[UnifiedSubmissionFilterOptio
         lesson_stmt, module_stmt, assignment_stmt, exam_stmt
     ).subquery()
     rows = db.execute(
-        select(entries.c.id, entries.c.name, entries.c.kind)
-        .order_by(entries.c.name)
+        select(entries.c.id, entries.c.name, entries.c.kind, entries.c.entry_type)
+        .order_by(entries.c.name, entries.c.kind, entries.c.entry_type, entries.c.id)
     ).all()
     return [
-        UnifiedSubmissionFilterOption(id=row_id, name=name, kind=kind)
-        for row_id, name, kind in rows
+        UnifiedSubmissionEntryOption(id=row_id, name=name, kind=kind, entry_type=entry_type)
+        for row_id, name, kind, entry_type in rows
     ]
 
 
@@ -309,6 +316,7 @@ def list_unified_submissions(
     kind: str | None = None,
     status: str | None = None,
     entry_id: int | None = None,
+    entry_type: str | None = None,
     sort: str = "submitted_desc",
     page: int = 1,
     page_size: int = 20,
@@ -336,6 +344,8 @@ def list_unified_submissions(
         filters.append(sub.c.kind == kind)
     if entry_id is not None:
         filters.append(sub.c.entry_id == entry_id)
+    if entry_type is not None:
+        filters.append(sub.c.entry_type == entry_type)
     status_filter = sub.c.status == status if status and status != "all" else None
 
     # Status tabs are a view over the same query: summary windows are computed
