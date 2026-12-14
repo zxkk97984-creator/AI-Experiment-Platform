@@ -113,12 +113,14 @@ def create_submission(
 ):
     if current_user.role != "student":
         raise api_error(403, "FORBIDDEN", "只有学生可以提交代码")
-    question = db.get(JudgeQuestion, payload.question_id)
-    if not question:
+    pair = db.execute(
+        select(JudgeQuestion, Assignment)
+        .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+        .where(JudgeQuestion.id == payload.question_id)
+    ).one_or_none()
+    if pair is None:
         raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在")
-    assignment = db.get(Assignment, question.assignment_id)
-    if not assignment:
-        raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在")
+    question, assignment = pair
     # Preserve the submission endpoint's established unpublished-task response.
     if assignment.status != "published":
         raise api_error(400, "ASSIGNMENT_NOT_AVAILABLE", "作业不可提交")

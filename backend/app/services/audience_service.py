@@ -338,6 +338,43 @@ def exam_visible_condition(student_id: int):
 
 def student_in_assignment_audience(db: Session, assignment: Assignment, student_id: int,
                                    *, current: bool = False) -> bool:
+    if current:
+        # The write guard has already refreshed and locked the task. Read only
+        # the requesting student's current membership and overrides, never a
+        # pre-lock RR snapshot (including inside an unlocked EXISTS subquery).
+        from app.models.teaching import CourseOffering, OfferingEnrollment
+
+        overrides = db.scalars(
+            select(AssignmentAudienceStudent.kind)
+            .select_from(CourseOffering)
+            .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
+            .outerjoin(AssignmentAudienceStudent, and_(
+                AssignmentAudienceStudent.assignment_id == assignment.id,
+                AssignmentAudienceStudent.student_id == OfferingEnrollment.student_id,
+            ))
+            .where(CourseOffering.id == assignment.offering_id, CourseOffering.status == "active",
+                   CourseOffering.course_id == assignment.course_id,
+                   OfferingEnrollment.student_id == student_id, OfferingEnrollment.status == "active")
+            .with_for_update(read=True)
+        ).all()
+        # No result means no current membership. An enrolled student without
+        # overrides has the NULL row from the outer join, not an empty result.
+        if not overrides:
+            return False
+        if "include" in overrides:
+            return True
+        if "exclude" in overrides:
+            return False
+        if assignment.audience_mode == SELECTED_CLASSES:
+            return db.scalar(
+                select(AssignmentAudienceClass.id)
+                .join(TeachingClassStudent, TeachingClassStudent.teaching_class_id == AssignmentAudienceClass.teaching_class_id)
+                .where(AssignmentAudienceClass.assignment_id == assignment.id,
+                       TeachingClassStudent.student_id == student_id, TeachingClassStudent.status == "active")
+                .with_for_update(read=True).limit(1)
+            ) is not None
+        return (assignment.audience_mode or ALL_ENROLLED) == ALL_ENROLLED
+
     return student_id in effective_student_ids(
         db, task_type="assignment", task_id=assignment.id,
         course=assignment.course if assignment.course else None, current=current, shared=True,
