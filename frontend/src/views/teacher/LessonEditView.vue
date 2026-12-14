@@ -12,7 +12,7 @@ import EnvironmentProfilePicker from '../../components/common/EnvironmentProfile
 import LessonMarkdownEditor from './LessonMarkdownEditor.vue'
 import LessonExperimentEditor from './LessonExperimentEditor.vue'
 import LessonVideoEditor from './LessonVideoEditor.vue'
-import { coursesAPI } from '../../api/courses.js'
+import { findCourseLesson } from '../../composables/useLessonEditor.js'
 import { studioAPI } from '../../api/studio.js'
 import { useAppStore } from '../../stores/app.js'
 
@@ -81,12 +81,7 @@ async function loadLesson() {
   templateId.value = null
   noTemplate.value = false
   try {
-    const response = await coursesAPI.getChapters(courseId.value)
-    const raw = response.data
-    const list = Array.isArray(raw) ? raw : (raw.items || [])
-    const found = list
-      .flatMap((chapter) => chapter.lessons || [])
-      .find((item) => String(item.id) === String(lessonId.value))
+    const found = await findCourseLesson(courseId.value, lessonId.value)
     if (!found) {
       loadError.value = '课时不存在或已被删除'
       return
@@ -229,18 +224,21 @@ onMounted(loadLesson)
         v-else-if="lesson?.content_type === 'markdown'"
         :course-id="courseId"
         :lesson-id="lessonId"
+        :initial-lesson="lesson"
         :back-path="managePath"
       />
       <LessonExperimentEditor
         v-else-if="lesson?.content_type === 'experiment'"
         :course-id="courseId"
         :lesson-id="lessonId"
+        :initial-lesson="lesson"
         :back-path="managePath"
       />
       <LessonVideoEditor
         v-else-if="lesson?.content_type === 'video'"
         :course-id="courseId"
         :lesson-id="lessonId"
+        :initial-lesson="lesson"
         :back-path="managePath"
       />
       <StudioEditor

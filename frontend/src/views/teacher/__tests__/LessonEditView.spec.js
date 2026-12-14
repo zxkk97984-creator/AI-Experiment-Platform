@@ -62,17 +62,17 @@ import { studioAPI } from '../../../api/studio.js'
 const EditorStubs = {
   LessonMarkdownEditor: {
     name: 'LessonMarkdownEditor',
-    props: ['courseId', 'lessonId', 'backPath'],
+    props: ['courseId', 'lessonId', 'backPath', 'initialLesson'],
     template: '<div class="md-editor-stub" />',
   },
   LessonExperimentEditor: {
     name: 'LessonExperimentEditor',
-    props: ['courseId', 'lessonId', 'backPath'],
+    props: ['courseId', 'lessonId', 'backPath', 'initialLesson'],
     template: '<div class="exp-editor-stub" />',
   },
   LessonVideoEditor: {
     name: 'LessonVideoEditor',
-    props: ['courseId', 'lessonId', 'backPath'],
+    props: ['courseId', 'lessonId', 'backPath', 'initialLesson'],
     template: '<div class="video-editor-stub" />',
   },
   StudioEditor: {
@@ -97,6 +97,7 @@ describe('LessonEditView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    coursesAPI.getChapters.mockReset()
     routeState.params = { courseId: '1', lessonId: '2' }
     routeState.query = {}
     environmentsState.listAvailable.mockResolvedValue({ data: [] })
@@ -112,6 +113,33 @@ describe('LessonEditView', () => {
     expect(editor.props('courseId')).toBe('1')
     expect(editor.props('lessonId')).toBe('2')
     expect(editor.props('backPath')).toBe('/teacher/courses/1/manage')
+  })
+
+  it.each([
+    ['markdown', 'LessonMarkdownEditor'],
+    ['experiment', 'LessonExperimentEditor'],
+    ['video', 'LessonVideoEditor'],
+    ['notebook', 'StudioEditor'],
+  ])('%s 支持后续页课时并把同一份内容交给编辑器', async (content_type, name) => {
+    const lesson = { id: 2, title: '第 101 章', content_type, template_id: 43 }
+    coursesAPI.getChapters
+      .mockResolvedValueOnce({ data: { items: [{ id: 1 }], total: 2, page_size: 1 } })
+      .mockResolvedValueOnce({ data: { items: chapterWith(lesson), total: 2, page_size: 1 } })
+    const wrapper = await mountPage()
+    const editor = wrapper.findComponent({ name })
+    expect(editor.exists()).toBe(true)
+    if (content_type === 'notebook') expect(editor.props('templateId')).toBe(43)
+    else expect(editor.props('initialLesson')).toEqual(lesson)
+    expect(coursesAPI.getChapters).toHaveBeenCalledTimes(2)
+  })
+
+  it('后续页读取失败不误报课时被删除', async () => {
+    coursesAPI.getChapters
+      .mockResolvedValueOnce({ data: { items: [{ id: 1 }], total: 2, page_size: 1 } })
+      .mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountPage()
+    expect(wrapper.text()).toContain('课时加载失败，请稍后重试')
+    expect(wrapper.text()).not.toContain('课时不存在或已被删除')
   })
 
   it('experiment / video 分别分派对应编辑器', async () => {
