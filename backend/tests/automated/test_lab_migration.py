@@ -95,4 +95,3 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
         assert not (HISTORICAL_LAB_TABLES & set(inspect(conn).get_table_names()))
         assert conn.execute(text('SELECT username FROM users WHERE id=999')).scalar() == 'migration-user'
     engine.dispose()
-    engine.dispose()

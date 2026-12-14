@@ -37,9 +37,10 @@ def _link_models(task_type: str):
     raise ValueError(f"unknown task_type: {task_type}")
 
 
-def _task_model(db: Session, task_type: str, task_id: int, *, current: bool = False):
+def _task_model(db: Session, task_type: str, task_id: int, *, current: bool = False,
+                shared: bool = False):
     model = Assignment if task_type == "assignment" else Exam
-    task = (db.scalar(select(model).where(model.id == task_id).with_for_update()
+    task = (db.scalar(select(model).where(model.id == task_id).with_for_update(read=shared)
                       .execution_options(populate_existing=True)) if current else db.get(model, task_id))
     if task is None:
         raise api_error(404, "TASK_NOT_FOUND", "任务不存在")
@@ -185,22 +186,21 @@ def save_audience(
 
 
 def effective_student_ids(db: Session, *, task_type: str, task_id: int, course: Course,
-                          current: bool = False) -> set[int]:
-    # Write admission calls this while holding the policy lock. FOR UPDATE is
-    # required on every membership read: the lock alone does not reset an
-    # InnoDB snapshot established earlier by authentication or task lookup.
+                          current: bool = False, shared: bool = False) -> set[int]:
+    # A locking read observes current state even after an earlier snapshot.
+    # Student admission only reads audience state and must not promote locks.
     def rows(query):
         if current:
-            query = query.with_for_update().execution_options(populate_existing=True)
+            query = query.with_for_update(read=shared).execution_options(populate_existing=True)
         return db.scalars(query).all()
 
-    task = _task_model(db, task_type, task_id, current=current)
+    task = _task_model(db, task_type, task_id, current=current, shared=shared)
     mode = task.audience_mode or ALL_ENROLLED
     from app.models.teaching import CourseOffering, OfferingEnrollment
     if task.offering_id is None:
         return set()
     offering = (db.scalar(select(CourseOffering).where(CourseOffering.id == task.offering_id)
-                          .with_for_update().execution_options(populate_existing=True))
+                          .with_for_update(read=shared).execution_options(populate_existing=True))
                 if current else db.get(CourseOffering, task.offering_id))
     if not offering or offering.status != "active":
         return set()
@@ -338,9 +338,46 @@ def exam_visible_condition(student_id: int):
 
 def student_in_assignment_audience(db: Session, assignment: Assignment, student_id: int,
                                    *, current: bool = False) -> bool:
+    if current:
+        # The write guard has already refreshed and locked the task. Read only
+        # the requesting student's current membership and overrides, never a
+        # pre-lock RR snapshot (including inside an unlocked EXISTS subquery).
+        from app.models.teaching import CourseOffering, OfferingEnrollment
+
+        overrides = db.scalars(
+            select(AssignmentAudienceStudent.kind)
+            .select_from(CourseOffering)
+            .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
+            .outerjoin(AssignmentAudienceStudent, and_(
+                AssignmentAudienceStudent.assignment_id == assignment.id,
+                AssignmentAudienceStudent.student_id == OfferingEnrollment.student_id,
+            ))
+            .where(CourseOffering.id == assignment.offering_id, CourseOffering.status == "active",
+                   CourseOffering.course_id == assignment.course_id,
+                   OfferingEnrollment.student_id == student_id, OfferingEnrollment.status == "active")
+            .with_for_update(read=True)
+        ).all()
+        # No result means no current membership. An enrolled student without
+        # overrides has the NULL row from the outer join, not an empty result.
+        if not overrides:
+            return False
+        if "include" in overrides:
+            return True
+        if "exclude" in overrides:
+            return False
+        if assignment.audience_mode == SELECTED_CLASSES:
+            return db.scalar(
+                select(AssignmentAudienceClass.id)
+                .join(TeachingClassStudent, TeachingClassStudent.teaching_class_id == AssignmentAudienceClass.teaching_class_id)
+                .where(AssignmentAudienceClass.assignment_id == assignment.id,
+                       TeachingClassStudent.student_id == student_id, TeachingClassStudent.status == "active")
+                .with_for_update(read=True).limit(1)
+            ) is not None
+        return (assignment.audience_mode or ALL_ENROLLED) == ALL_ENROLLED
+
     return student_id in effective_student_ids(
         db, task_type="assignment", task_id=assignment.id,
-        course=assignment.course if assignment.course else None, current=current,
+        course=assignment.course if assignment.course else None, current=current, shared=True,
     ) if assignment.course else False
 
 
@@ -353,7 +390,7 @@ def require_student_assignment_access(db: Session, assignment: Assignment, stude
     """
     if student.role != 'student':
         raise api_error(403, 'FORBIDDEN', '仅学生可以访问作业作答入口')
-    course = (db.scalar(select(Course).where(Course.id == assignment.course_id).with_for_update()
+    course = (db.scalar(select(Course).where(Course.id == assignment.course_id).with_for_update(read=True)
                         .execution_options(populate_existing=True)) if current else db.get(Course, assignment.course_id))
     if not course or course.status != 'published':
         raise api_error(403, 'COURSE_NOT_AVAILABLE', '课程未发布')

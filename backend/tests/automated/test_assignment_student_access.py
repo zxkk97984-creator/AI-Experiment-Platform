@@ -4,8 +4,10 @@ from sqlalchemy import func, select
 
 from app.api import judge
 from app.models import (Assignment, AssignmentAudienceClass, AssignmentAudienceStudent,
-                        Course, JudgeQuestion, Submission)
+                        Course, JudgeQuestion, Submission, TeachingClassStudent)
+from app.models.teaching import OfferingEnrollment
 from app.services import judge_queue
+from app.services.audience_service import student_in_assignment_audience
 from test_school_offerings import school  # noqa: F401
 
 
@@ -90,3 +92,32 @@ def test_assignment_audience_members_can_read_test_and_submit(client, db_session
     assert case['executions'] == ['sample']
     with db_session_factory() as db:
         assert db.scalar(select(func.count()).select_from(Submission)) == 1
+
+
+def test_current_assignment_audience_tracks_roster_changes(assignment_case, db_session_factory):
+    case = assignment_case
+    student = case['users']['a'].id
+    group = case['classes'][0]
+    with db_session_factory() as db:
+        task = db.get(Assignment, case['assignment'])
+        task.audience_mode = 'selected_classes'
+        db.add(AssignmentAudienceClass(assignment_id=task.id, teaching_class_id=group))
+
+        def check(expected):
+            db.flush()
+            assert student_in_assignment_audience(db, task, student, current=True) is expected
+            assert student_in_assignment_audience(db, task, student) is expected
+
+        check(True)
+        db.scalar(select(TeachingClassStudent).where(
+            TeachingClassStudent.teaching_class_id == group, TeachingClassStudent.student_id == student,
+        )).status = 'removed'
+        check(False)
+        # An explicit include may restore access to a selected class task,
+        # but never substitutes for enrollment in the offering.
+        db.add(AssignmentAudienceStudent(assignment_id=task.id, student_id=student, kind='include'))
+        check(True)
+        db.scalar(select(OfferingEnrollment).where(
+            OfferingEnrollment.offering_id == task.offering_id, OfferingEnrollment.student_id == student,
+        )).status = 'removed'
+        check(False)

@@ -3,6 +3,8 @@ publish 需模板就绪、unpublish 专用端点、角色可见性。"""
 
 from datetime import datetime, timezone
 
+from sqlalchemy import select
+
 from app import models
 from teaching_test_support import grant_experiment
 from conftest import auth_header, create_user, login, seed_basic_environment
@@ -10,11 +12,12 @@ from conftest import auth_header, create_user, login, seed_basic_environment
 API = "/api/v1"
 
 
-def _create_template_with_version(db_session_factory, name="模板"):
+def _create_template_with_version(db_session_factory, name="模板", *, owner_username="teacher"):
     """DB 领域 fixture：模板 + 已发布版本（current_version_id 就绪）"""
     seed_basic_environment(db_session_factory)
     with db_session_factory() as db:
-        tmpl = models.NotebookTemplate(name=name, status="published", draft_cells=[], owner_id=1)
+        owner_id = db.execute(select(models.User.id).where(models.User.username == owner_username)).scalar_one()
+        tmpl = models.NotebookTemplate(name=name, status="published", draft_cells=[], owner_id=owner_id)
         db.add(tmpl)
         db.flush()
         ver = models.NotebookTemplateVersion(
@@ -23,7 +26,7 @@ def _create_template_with_version(db_session_factory, name="模板"):
             sha256="a" * 64,
             cells=[],
             cell_order=[],
-            published_by_id=1,
+            published_by_id=owner_id,
         )
         db.add(ver)
         db.flush()
@@ -32,10 +35,11 @@ def _create_template_with_version(db_session_factory, name="模板"):
         return tmpl.id
 
 
-def _create_template_without_version(db_session_factory, name="无版本模板"):
+def _create_template_without_version(db_session_factory, name="无版本模板", *, owner_username="teacher"):
     seed_basic_environment(db_session_factory)
     with db_session_factory() as db:
-        tmpl = models.NotebookTemplate(name=name, status="draft", draft_cells=[], owner_id=1)
+        owner_id = db.execute(select(models.User.id).where(models.User.username == owner_username)).scalar_one()
+        tmpl = models.NotebookTemplate(name=name, status="draft", draft_cells=[], owner_id=owner_id)
         db.add(tmpl)
         db.commit()
         return tmpl.id
@@ -227,7 +231,7 @@ def test_unpublish_returns_to_draft(client, db_session_factory):
 def test_non_owner_teacher_cannot_publish_or_unpublish(client, db_session_factory):
     owner_token = _module_owner(client, db_session_factory, "owner_teacher")
     teacher_token = _teacher(client, db_session_factory, "teacher_other")
-    tid = _create_template_with_version(db_session_factory)
+    tid = _create_template_with_version(db_session_factory, owner_username="owner_teacher")
     module = _create_module(client, owner_token, name="他人模块")
     with db_session_factory() as db:
         db.get(models.ExperimentModule, module["id"]).template_id = tid
@@ -247,7 +251,7 @@ def test_student_only_sees_published_and_teacher_lists_own_modules(client, db_se
     teacher_a_tok, _ = login(client, "teacher_a")
     teacher_b_tok, _ = login(client, "teacher_b")
     stu_tok, _ = login(client, "stu")
-    tid = _create_template_with_version(db_session_factory)
+    tid = _create_template_with_version(db_session_factory, owner_username="teacher_a")
 
     draft = _create_module(client, teacher_a_tok, name="A 的草稿")
     published = _create_module(client, teacher_a_tok, name="A 的已发布")

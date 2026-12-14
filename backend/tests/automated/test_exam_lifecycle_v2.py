@@ -431,13 +431,24 @@ def test_active_exam_blocks_account_disable_and_csv_and_pins_dashboard(client, d
         exam.end_at = utc_now() - timedelta(minutes=1)
         attempt = db.scalar(select(ExamSubmission).where(ExamSubmission.exam_id == exam.id))
         sid = attempt.student_id
+        # MySQL DATETIME(0) 可能把半秒后的时间舍入到下一秒。用同一个可精确存储的锚点，
+        # 让 i=0 在每种数据库中都表示刚好截止，而非偶尔尚未截止。
+        boundary = utc_now().replace(microsecond=0)
         for i in range(-1, 11):
             task = Assignment(course_id=exam.course_id, offering_id=exam.offering_id,
-                              title=f'A{i}', status='published', due_at=utc_now() + timedelta(minutes=i))
+                              title=f'A{i}', status='published', due_at=boundary + timedelta(minutes=i))
             db.add(task)
             db.flush()
             db.add(JudgeQuestion(assignment_id=task.id, title='Q', function_name='f', hidden_tests=''))
         db.commit()
+    with db_session_factory() as db:
+        from app.services.dashboard_service import build_student_dashboard
+
+        actor = db.get(User, sid)
+        before = build_student_dashboard(db, actor, now=boundary - timedelta(seconds=1))
+        at_cutoff = build_student_dashboard(db, actor, now=boundary)
+        assert before.summary.pending_assignment_count == 11
+        assert at_cutoff.summary.pending_assignment_count == 10
     body = client.get(f'{API}/dashboard/student', headers=student).json()
     assert body['priority_items'][0]['in_progress'] and body['priority_items'][0]['kind'] == 'exam'
     assert body['summary']['pending_assignment_count'] == 10

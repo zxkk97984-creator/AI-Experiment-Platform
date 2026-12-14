@@ -104,6 +104,15 @@ def _scope_queries(state):
         if state.session.info.get(COURSE_EXAM_GUARD_READ):
             rules = [(model, predicate) for model, predicate in rules if model not in (Exam, ExamSubmission)]
     else:
+        # Reuse only the immutable SQL expressions within this session, never
+        # the result or a membership decision. Every SELECT still evaluates
+        # its own scope against the database (including locking reads).
+        history = state.execution_options.get('teaching_history') is True
+        cache_key = (role, ident, history)
+        cached = state.session.info.get('_student_scope_options')
+        if cached is not None and cached[0] == cache_key:
+            state.statement = state.statement.options(*cached[1])
+            return
         scopes = select(CourseOffering.id).join(OfferingEnrollment).where(
             OfferingEnrollment.student_id == ident, OfferingEnrollment.status == 'active', CourseOffering.status == 'active')
         rules = [(Assignment, Assignment.offering_id.in_(scopes)), (Exam, Exam.offering_id.in_(scopes)),
@@ -115,12 +124,13 @@ def _scope_queries(state):
         # Only the explicitly marked, student-owned history projection may read
         # task metadata after a transfer/archive. Submission/record ownership
         # filters remain in force; ordinary task routes never set this option.
-        if state.execution_options.get('teaching_history') is True:
+        if history:
             rules = [(model, predicate) for model, predicate in rules if model not in (Assignment, Exam)]
-    statement = state.statement
-    for model, predicate in rules:
-        statement = statement.options(with_loader_criteria(model, predicate, include_aliases=True))
-    state.statement = statement
+    options = tuple(with_loader_criteria(model, predicate, include_aliases=True)
+                    for model, predicate in rules)
+    if role != 'teacher':
+        state.session.info['_student_scope_options'] = (cache_key, options)
+    state.statement = state.statement.options(*options)
 
 
 def install_request_scope(db, user):

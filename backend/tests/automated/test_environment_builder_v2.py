@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import timedelta
 import json
 from pathlib import Path
 import tempfile
@@ -445,9 +446,12 @@ def test_old_worker_cannot_finalize_after_lease_reclaimed(
 
         with db_session_factory() as db_b:
             stale = db_b.get(EnvironmentBuildJob, job.id)
-            stale.lease_until = worker.utc_now()
+            recovery_time = worker.utc_now()
+            # MySQL DATETIME can round fractional seconds. Make the lease
+            # unambiguously expired under both database backends.
+            stale.lease_until = recovery_time - timedelta(seconds=5)
             db_b.commit()
-            stats = worker.recover_stale_builds(db_b, settings, worker.utc_now())
+            stats = worker.recover_stale_builds(db_b, settings, recovery_time)
             assert stats["requeued"] == 1
             assert worker.claim_build_job(db_b, job.id, "worker-b", worker.utc_now()) is True
             db_b.refresh(stale)

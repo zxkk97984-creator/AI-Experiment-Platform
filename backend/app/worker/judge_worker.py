@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import secrets
+import shutil
 import subprocess
 import threading
 import tempfile
@@ -37,11 +38,10 @@ EXAM_JUDGE_QUEUE = "judge:exam:queue"
 # ═══════════════════════════════════════════════════════════════
 
 def _make_work_dir(root: Path, prefix: str):
-    import shutil as _shutil
     suffix = secrets.token_hex(8)
     workdir = root / f"{prefix}{suffix}"
     workdir.mkdir(parents=True, exist_ok=True)
-    return workdir, lambda: _shutil.rmtree(workdir, ignore_errors=True)
+    return workdir, lambda: shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _settings_path_or_none(value):
@@ -147,7 +147,6 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
     不传 HMAC 密钥，也不使用结果前缀推进输入流。结果帧只携带当前用例的实际值；
     宿主逐帧校验 ID/唯一性后按冻结 expected 比较。
     """
-    import shutil
 
     from app.services.data_grading import RUNNER_FILENAME
     from app.services.grading_runner import (
@@ -320,6 +319,25 @@ def _run_docker_pytest(workdir: Path, settings: Settings, timeout_seconds: int,
     if extra_args:
         argv.extend(extra_args)
     argv.append(test_filename)
+    # A private 0700 TemporaryDirectory is not traversable by Docker's UID 1000.
+    # Keep the host parent private. Bind only the disposable pytest inputs,
+    # never widen permissions on the caller's directory or original files.
+    if os.name == "posix" and workdir.stat().st_mode & 0o077 == 0:
+        with tempfile.TemporaryDirectory(prefix="pytest-", dir=workdir) as temp:
+            inputs = Path(temp)
+            for src in workdir.iterdir():
+                if src.name not in {test_filename, "user_code.py", "dai_result_plugin.py"}:
+                    continue
+                if src.is_symlink() or not src.is_file():
+                    raise ValueError("Judge input must be a regular file")
+                dest = inputs / src.name
+                shutil.copyfile(src, dest)
+                dest.chmod(0o644)
+            inputs.chmod(0o755)
+            return _run_docker_argv(inputs, settings, timeout_seconds, argv,
+                                    memory_limit_mb=memory_limit_mb,
+                                    host_workdir=(host_workdir or workdir) / inputs.name,
+                                    image_ref=image_ref)
     return _run_docker_argv(workdir, settings, timeout_seconds, argv,
                             memory_limit_mb=memory_limit_mb,
                             host_workdir=host_workdir, image_ref=image_ref)

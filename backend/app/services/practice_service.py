@@ -20,7 +20,7 @@ from collections import defaultdict
 from datetime import date as date_cls
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -275,19 +275,27 @@ def _quota_error(metric: str, limit: float, used: float) -> Exception:
     )
 
 
-def _sync_quota_cache(db: Session, redis_client, today: date_cls) -> None:
-    """Refresh the Redis usage cache only after the authoritative DB commit."""
+def _sync_quota_cache(db: Session, redis_client, today: date_cls, *,
+                      student_id: int, include_ai: bool) -> None:
+    """Refresh only this submission's counters from committed ledger rows."""
     if redis_client is None:
         return
+    # The (date, scope, student_id, metric) key is unique. Never scan/rewrite
+    # every student's cache while a request holds a pooled DB connection.
+    affected = and_(PracticeUsageLog.scope == "student",
+                    PracticeUsageLog.student_id == student_id,
+                    PracticeUsageLog.metric == "submissions")
+    if include_ai:
+        affected = or_(affected, and_(PracticeUsageLog.scope == "platform",
+                                      PracticeUsageLog.student_id == 0,
+                                      PracticeUsageLog.metric.in_(("ai_tokens", "ai_amount"))))
     rows = db.execute(
         select(PracticeUsageLog.scope, PracticeUsageLog.student_id,
-               PracticeUsageLog.metric, func.sum(PracticeUsageLog.amount))
-        .where(PracticeUsageLog.date == today)
-        .group_by(PracticeUsageLog.scope, PracticeUsageLog.student_id,
-                  PracticeUsageLog.metric)
+               PracticeUsageLog.metric, PracticeUsageLog.amount)
+        .where(PracticeUsageLog.date == today, affected)
     ).all()
-    for scope, student_id, metric, amount in rows:
-        scope_id = int(student_id) if scope == "student" else 0
+    for scope, owner_id, metric, amount in rows:
+        scope_id = int(owner_id) if scope == "student" else 0
         key = f"practice:quota:{today.isoformat()}:{metric}:{scope_id}"
         try:
             redis_client.setex(key, 48 * 3600, float(amount or 0.0))
@@ -492,7 +500,8 @@ def create_submission(db: Session, redis_client, *, student: User, problem: Prac
     db.add(submission)
     problem.total_attempts = int(problem.total_attempts or 0) + 1
     db.commit()
-    _sync_quota_cache(db, redis_client, utcnow().date())
+    _sync_quota_cache(db, redis_client, utcnow().date(), student_id=student.id,
+                      include_ai=mode == "ai")
     db.refresh(submission)
     return submission, True
 

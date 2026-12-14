@@ -114,6 +114,12 @@ def kernel(tmp_path):
     settings = _settings(tmp_path)
     manager = KernelManager(settings)
     record_id = 970_000_000 + secrets.randbelow(19_000_000)
+    # The fixed image runs as student (UID 1000); hosted runners use a different UID.
+    # Grant that UID access only to this disposable student /work bind mount.
+    if os.name == "posix" and os.getuid() != 1000:
+        workdir = Path(settings.judge_work_dir) / "workspaces" / f"student_{record_id}"
+        workdir.mkdir(parents=True, mode=0o700)
+        subprocess.run(["setfacl", "-m", "u:1000:rwx", str(workdir)], check=True, timeout=10)
     state = SimpleNamespace(manager=manager, record_id=record_id, settings=settings,
                             container_name=f"dai-kernel-rec-{record_id}",
                             session=None, started=False)

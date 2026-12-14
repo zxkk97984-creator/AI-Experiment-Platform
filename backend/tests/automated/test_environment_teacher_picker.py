@@ -45,9 +45,9 @@ STUDIO_API = "/api/v1/studio"
 # ═══════════════════════════════════════════════════════════════
 
 def _login_teacher(client, db_session_factory, username="teach4"):
-    create_user(db_session_factory, username, "teacher")
+    teacher = create_user(db_session_factory, username, "teacher")
     tok, _ = login(client, username)
-    return tok
+    return tok, teacher.id
 
 
 def _seed(db_session_factory, test_settings, *, basic_available=True):
@@ -147,8 +147,8 @@ def _make_course_with_lesson(db_session_factory, teacher_id, title="教师课程
 def test_teacher_creates_assignment_with_environment(client, db_session_factory, test_settings):
     """创建作业显式传 available 环境 → 201 且保存环境与 import 策略（plan 8.1）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{ASSIGN_API}",
@@ -171,8 +171,8 @@ def test_teacher_creates_assignment_with_environment(client, db_session_factory,
 def test_create_assignment_rejects_unavailable_environment(client, db_session_factory, test_settings):
     """教师只能选择 available 版本——draft 版本 → 409 VERSION_NOT_AVAILABLE"""
     basic_id = _seed(db_session_factory, test_settings, basic_available=False)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{ASSIGN_API}",
@@ -186,8 +186,8 @@ def test_create_assignment_rejects_unavailable_environment(client, db_session_fa
 def test_create_assignment_defaults_to_basic_available(client, db_session_factory, test_settings):
     """省略环境字段 → 服务层解析 basic 当前可用版本（Phase 4 服务层接管创建路径）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(f"{ASSIGN_API}", headers=auth_header(tok), json={"course_id": course_id, "title": "A"})
     assert r.status_code == 201, r.text
@@ -197,8 +197,8 @@ def test_create_assignment_defaults_to_basic_available(client, db_session_factor
 def test_assignment_allowed_imports_normalized(client, db_session_factory, test_settings):
     """白名单 import 名归一化去重（sklearn.metrics → sklearn）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{ASSIGN_API}",
@@ -222,8 +222,8 @@ def test_assignment_allowed_imports_normalized(client, db_session_factory, test_
 def test_publish_gate_blocks_unavailable_environment(client, db_session_factory, test_settings):
     """作业默认环境未构建（draft）→ 发布 409（plan 8.1 发布门禁）"""
     basic_id = _seed(db_session_factory, test_settings, basic_available=False)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
     with db_session_factory() as db:
         assignment = Assignment(
             course_id=course_id, title="A", status="draft",
@@ -241,8 +241,8 @@ def test_publish_gate_blocks_unavailable_environment(client, db_session_factory,
 def test_publish_gate_blocks_insufficient_memory(client, db_session_factory, test_settings):
     """题目内存低于环境最低内存 → 409 MEMORY_BELOW_ENV_MIN（plan 3 内存门禁）"""
     basic_id = _seed(db_session_factory, test_settings)  # basic minimum_memory_mb=256
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
     with db_session_factory() as db:
         assignment = Assignment(
             course_id=course_id, title="A", status="draft",
@@ -284,8 +284,8 @@ def test_published_assignment_environment_immutable(client, db_session_factory, 
     """已发布作业环境字段不可直接改 → 409 ASSIGNMENT_NOT_EDITABLE；draft 可改（plan 8.1）"""
     basic_id = _seed(db_session_factory, test_settings)
     data_id = _make_data_available(db_session_factory)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     with db_session_factory() as db:
         assignment = Assignment(
@@ -343,8 +343,8 @@ def test_question_override_environment(client, db_session_factory, test_settings
     """题目可覆盖作业默认环境；默认 inherit（environment_version_id=None）（plan 8.1）"""
     _seed(db_session_factory, test_settings)
     data_id = _make_data_available(db_session_factory)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
     assignment_id = _create_draft_assignment(client, tok, course_id)
 
     base = {
@@ -386,8 +386,8 @@ def test_update_question_environment(client, db_session_factory, test_settings):
     """draft 作业内更新题目环境字段生效；切回继承可置 None（plan 8.1）"""
     basic_id = _seed(db_session_factory, test_settings)
     data_id = _make_data_available(db_session_factory)
-    tok = _login_teacher(client, db_session_factory)
-    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    course_id, _ = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
     assignment_id = _create_draft_assignment(client, tok, course_id)
 
     r = client.post(
@@ -423,7 +423,7 @@ def test_teacher_available_option_shape(client, db_session_factory, test_setting
     """available 选项含 picker 所需字段（包摘要/内存），不含 digest/tag（plan 6.2）"""
     basic_id = _seed(db_session_factory, test_settings)
     data_id = _make_data_available(db_session_factory)
-    tok = _login_teacher(client, db_session_factory)
+    tok, _ = _login_teacher(client, db_session_factory)
 
     r = client.get(f"{API}/available", headers=auth_header(tok))
     assert r.status_code == 200, r.text
@@ -446,8 +446,7 @@ def test_teacher_available_option_shape(client, db_session_factory, test_setting
 def test_studio_create_template_with_environment(client, db_session_factory, test_settings):
     """教师创建 Notebook 模板显式带环境（plan 9.1）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    teacher_id = 1
+    tok, teacher_id = _login_teacher(client, db_session_factory)
     _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id)
 
     r = client.post(
@@ -472,8 +471,8 @@ def test_studio_create_template_with_environment(client, db_session_factory, tes
 def test_studio_create_template_defaults_to_basic(client, db_session_factory, test_settings):
     """省略环境 → 服务层解析 basic 当前可用版本（兼容既有创建入口）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{STUDIO_API}/templates",
@@ -487,8 +486,8 @@ def test_studio_create_template_defaults_to_basic(client, db_session_factory, te
 def test_studio_create_template_rejects_unavailable(client, db_session_factory, test_settings):
     """模板创建绑定 draft 版本 → 409 VERSION_NOT_AVAILABLE"""
     basic_id = _seed(db_session_factory, test_settings, basic_available=False)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{STUDIO_API}/templates",
@@ -507,8 +506,8 @@ def test_studio_save_draft_updates_environment_same_revision(client, db_session_
     """草稿保存：环境与 cells 同一 revision 更新（plan 9.1）"""
     basic_id = _seed(db_session_factory, test_settings)
     data_id = _make_data_available(db_session_factory)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{STUDIO_API}/templates",
@@ -550,8 +549,8 @@ def test_studio_save_draft_updates_environment_same_revision(client, db_session_
 def test_studio_publish_copies_environment_to_version(client, db_session_factory, test_settings):
     """发布把草稿环境复制到新模板版本，版本环境不可变（plan 9.1）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{STUDIO_API}/templates",
@@ -585,13 +584,13 @@ def test_studio_publish_copies_environment_to_version(client, db_session_factory
 def test_studio_publish_blocks_unavailable_draft_environment(client, db_session_factory, test_settings):
     """发布门禁：草稿环境不可用 → 409 VERSION_NOT_AVAILABLE（plan 9.1）"""
     basic_id = _seed(db_session_factory, test_settings, basic_available=False)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     # 直接 ORM 创建绑定 draft 环境的模板（API 创建路径会拒绝 draft 版本）
     with db_session_factory() as db:
         template = NotebookTemplate(
-            name="T", owner_id=1, status="draft",
+            name="T", owner_id=teacher_id, status="draft",
             draft_cells=[], draft_revision=1, draft_metadata={},
             draft_environment_version_id=basic_id,
         )
@@ -607,8 +606,8 @@ def test_studio_publish_blocks_unavailable_draft_environment(client, db_session_
 def test_studio_import_create_with_environment(client, db_session_factory, test_settings):
     """导入创建模板同样绑定环境（multipart form，plan 9.1 兼容路径）"""
     basic_id = _seed(db_session_factory, test_settings)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     notebook = json.dumps({
         "cells": [
@@ -642,8 +641,8 @@ def test_studio_draft_save_rejects_unavailable_environment(client, db_session_fa
     """草稿保存绑定不可用环境 → 409 VERSION_NOT_AVAILABLE"""
     basic_id = _seed(db_session_factory, test_settings)
     bad_id = _make_draft_version(db_session_factory)
-    tok = _login_teacher(client, db_session_factory)
-    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=1)
+    tok, teacher_id = _login_teacher(client, db_session_factory)
+    _, lesson_id = _make_course_with_lesson(db_session_factory, teacher_id=teacher_id)
 
     r = client.post(
         f"{STUDIO_API}/templates",

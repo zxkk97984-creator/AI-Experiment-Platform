@@ -4,6 +4,8 @@
 complete_job，两者之间没有任何代次校验；恢复机制把超时的 running 打回 pending 后
 由新 Worker 接管，旧 Worker 继续执行即可覆盖新结果。
 """
+from datetime import timedelta
+
 import pytest
 from unittest.mock import patch
 
@@ -16,6 +18,7 @@ from app.services.judge_queue import (
     fail_job,
     requeue_stale_jobs,
 )
+from app.services.time_utils import utc_now
 
 
 @pytest.fixture(autouse=True)
@@ -138,8 +141,11 @@ def _reclaim_cycle(db_session_factory, sid, job_type="assignment"):
     with db_session_factory() as db:
         old_token = claim_job(db, job_type=job_type, object_id=sid)
         assert old_token
-        # 阈值 0 ⇒ 立刻视为超时（心跳回退 started_at，均已过期）
-        stats = requeue_stale_jobs(db, job_type=job_type, stale_running_seconds=0)
+        # Use a genuinely stale lease, independent of database timestamp precision.
+        row = db.get(Submission if job_type == "assignment" else ExamAnswer, sid)
+        row.heartbeat_at = utc_now() - timedelta(minutes=10)
+        db.commit()
+        stats = requeue_stale_jobs(db, job_type=job_type, stale_running_seconds=300)
         assert stats["running_reset"] == 1
         assert enqueue_job(db, job_type=job_type, object_id=sid) is True
     with db_session_factory() as db:
