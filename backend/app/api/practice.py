@@ -208,24 +208,27 @@ def my_practice(
     settings_row = practice_service.settings_row(db)
     summary = practice_service.student_summary(db, student_id=current_user.id,
                                                settings=settings_row)
-    query = select(PracticeSubmission).where(
-        PracticeSubmission.student_id == current_user.id)
-    total = db.scalar(
-        select(func.count()).select_from(PracticeSubmission)
+    total = summary["submission_count"]
+    rows = db.execute(
+        select(
+            PracticeSubmission.id, PracticeSubmission.problem_id,
+            PracticeProblem.title.label("problem_title"), PracticeProblem.difficulty,
+            PracticeSubmission.score, PracticeSubmission.deterministic_score,
+            PracticeSubmission.max_score, PracticeSubmission.grading_status,
+            PracticeSubmission.grading_mode, PracticeSubmission.created_at,
+        )
+        .outerjoin(PracticeProblem, PracticeProblem.id == PracticeSubmission.problem_id)
         .where(PracticeSubmission.student_id == current_user.id)
-    ) or 0
-    rows = db.scalars(
-        query.order_by(PracticeSubmission.id.desc())
+        .order_by(PracticeSubmission.id.desc())
         .offset((page.page - 1) * page.page_size).limit(page.page_size)
     ).all()
     items = []
     for submission in rows:
-        problem = db.get(PracticeProblem, submission.problem_id)
         items.append({
             "id": submission.id,
             "problem_id": submission.problem_id,
-            "problem_title": problem.title if problem is not None else None,
-            "difficulty": problem.difficulty if problem is not None else None,
+            "problem_title": submission.problem_title,
+            "difficulty": submission.difficulty,
             "score": submission.score,
             "deterministic_score": submission.deterministic_score,
             "max_score": submission.max_score,

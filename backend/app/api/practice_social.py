@@ -121,7 +121,7 @@ def my_overview(
 ):
     """学生个人面板：统计卡 + 打卡日历 + 徽章墙 + 近 30 天成长曲线。"""
     settings_row = practice_service.settings_row(db)
-    summary = practice_service.student_summary(
+    summary, activity = practice_service.student_summary_with_activity(
         db, student_id=current_user.id, settings=settings_row)
     snapshot = practice_stats_service.stats_snapshot(db, student_id=current_user.id)
     platform = snapshot["platform"]
@@ -137,23 +137,12 @@ def my_overview(
                 "avg_score": computed[board]["avg_score"],
                 "accuracy": computed[board]["accuracy"],
                 "achieved_at": computed[board]["achieved_at"],
-                "streak_days": computed["activity"]["streak_days"],
-                "last_active_date": computed["activity"]["last_active_date"],
             }
             for board in practice_stats_service.BOARD_KINDS
         }
-    activity = practice_stats_service.activity_state(
-        practice_stats_service.counted_rows(db, student_id=current_user.id))
     deterministic = platform.get("deterministic") or {}
-    streak_days = int(deterministic.get("streak_days") or activity["streak_days"] or 0)
-    summary = {
-        **summary,
-        # 统计卡与徽章用同一口径的连续天数（快照优先，快照缺失时用即时值）
-        "streak_days": streak_days,
-        "last_active_date": (
-            deterministic.get("last_active_date") or activity["last_active_date"]
-        ),
-    }
+    streak_days = activity["streak_days"]
+    summary["last_active_date"] = activity["last_active_date"]
     return {
         "summary": summary,
         "boards": {
