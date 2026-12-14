@@ -1,7 +1,7 @@
 <script setup>
 // 任务发布时的「计入课程总评 + 分类」控件：默认勾选并预选分类，教师可以取消或改分类。
-// 分类列表来自班级成绩册（含课程模板回落）；取不到时退回内置四类，保证发布流程不被网络问题挡住。
-import { computed, onMounted, ref, watch } from 'vue'
+// 分类列表来自班级成绩册；作业和考试保留内置分类兜底，实验重发必须确认当前班级的实际绑定。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { gradebookAPI } from '../../api/gradebook.js'
 
 const props = defineProps({
@@ -15,7 +15,7 @@ const props = defineProps({
   published: Boolean,
   disabled: { type: Boolean, default: false },
 })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'ready', 'load-error', 'saving'])
 
 const FALLBACK = [
   { key: 'regular', title: '平时成绩' },
@@ -26,6 +26,9 @@ const FALLBACK = [
 const categories = ref(FALLBACK)
 const enabled = computed(() => props.modelValue?.enabled !== false)
 const selected = computed(() => props.modelValue?.category_key || '')
+const mustChoose = computed(() => props.requireChoice || (
+  props.kind === 'experiment' && !categories.value.some(item => item.key === props.defaultKey)
+))
 
 function publishValue(key) {
   emit('update:modelValue', { enabled: true, category_key: key })
@@ -36,12 +39,14 @@ const notice = ref('')
 const bindingId = ref(null)
 let ticket = 0
 async function saveBinding() {
+  if (saving.value || props.disabled) return
   saving.value = true
+  emit('saving', true)
   try {
     await gradebookAPI.changeBinding(props.offeringId, props.kind, bindingId.value, props.modelValue)
     notice.value = '已更新成绩簿草稿，请核对栏目比例'
   } catch (e) { notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试' }
-  finally { saving.value = false }
+  finally { saving.value = false; emit('saving', false) }
 }
 async function load() {
   const current = ++ticket
@@ -51,15 +56,26 @@ async function load() {
     try {
       const result = await gradebookAPI.bindingOptions(props.offeringId)
       if (current !== ticket) return
+      if (props.kind === 'experiment' && (!Array.isArray(result.data?.bindings) || !Array.isArray(result.data?.categories))) {
+        emit('load-error')
+        return
+      }
       const bound = result.data?.bindings?.find(b => b.kind === props.kind &&
         (b.kind === 'experiment' ? b.entry === props.source : b.id === Number(props.source)))
       bindingId.value = bound?.id || (props.kind !== 'experiment' ? Number(props.source) : null)
-      if (bound || props.published) {
-        emit('update:modelValue', { enabled: !!bound?.enabled, category_key: bound?.category_key || props.defaultKey || null })
-      } else if (props.kind === 'experiment') publishValue(props.defaultKey)
       categories.value = result.data?.categories?.length ? result.data.categories : FALLBACK
+      if (bound || props.published) {
+        const category = bound?.category_key || (mustChoose.value ? null : props.defaultKey) || null
+        emit('update:modelValue', { enabled: !!bound?.enabled, category_key: category })
+      } else if (props.kind === 'experiment') publishValue(mustChoose.value ? null : props.defaultKey)
+      if (props.kind === 'experiment') emit('ready')
       if (bound || props.published || props.kind === 'experiment') return
-    } catch { if (current !== ticket) return; categories.value = FALLBACK }
+    } catch {
+      if (current !== ticket) return
+      // 实验重发会一并写入计分归属，不能把加载失败误认为未绑定。
+      if (props.kind === 'experiment') { emit('load-error'); return }
+      categories.value = FALLBACK
+    }
   } else {
     categories.value = FALLBACK
   }
@@ -89,6 +105,7 @@ watch(() => props.requireChoice, () => selectPreferred(props.modelValue?.categor
 
 watch(() => [props.offeringId, props.source, props.published], load)
 onMounted(load)
+onBeforeUnmount(() => { ++ticket })
 </script>
 
 <template>
@@ -96,13 +113,13 @@ onMounted(load)
     <legend>课程总评</legend>
     <label class="binding-toggle">
       <input type="checkbox" :checked="enabled" :disabled="disabled"
-             @change="enabled ? emit('update:modelValue', { enabled: false, category_key: null }) : publishValue(selected || (requireChoice ? null : defaultKey) || null)" />
+             @change="enabled ? emit('update:modelValue', { enabled: false, category_key: null }) : publishValue(selected || (mustChoose ? null : defaultKey) || null)" />
       计入课程总评
     </label>
     <label v-if="enabled" class="binding-category">计入分类
       <DsSelect :model-value="selected" :disabled="disabled" aria-label="计入课程总评的分类"
                 @update:model-value="publishValue($event)">
-        <option v-if="requireChoice" value="" disabled>请选择分类</option>
+        <option v-if="mustChoose" value="" disabled>请选择分类</option>
         <option v-for="item in categories" :key="item.key" :value="item.key">{{ item.title }}</option>
       </DsSelect>
     </label>

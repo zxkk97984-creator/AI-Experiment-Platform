@@ -1,7 +1,7 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { formatDateTime } from '../../utils/format.js'
+import { formatDateTime, fromDateTimeLocal, parseApiDateTime, toDateTimeLocal } from '../../utils/format.js'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import LabAssessmentPanel from '../../components/labs/LabAssessmentPanel.vue'
@@ -31,10 +31,18 @@ const removal = ref(null), removalReason = ref('')
 const taskKey = ref(''), experimentKey = ref(''), opensAt = ref(''), deadline = ref(''), assessmentId = ref('')
 const assessmentEditor = ref('')
 const experimentBinding = ref({ enabled: true, category_key: 'labs' })
+const delivery = ref(null)
+const deliveryLoading = ref(false), deliveryError = ref(false)
+const bindingReady = ref(false), bindingSaving = ref(false)
+const deliveryGuard = createLatestRequestGuard()
 const selectionGuard = createLatestRequestGuard(), rosterGuard = createLatestRequestGuard()
 
 const prefix = computed(() => `/${auth.role}`)
 const rosterWritable = computed(() => selected.value?.status === 'active' && !selected.value?.read_only)
+const releaseLocked = computed(() => !rosterWritable.value || busy.value || !experimentKey.value
+  || deliveryLoading.value || deliveryError.value || !bindingReady.value || bindingSaving.value)
+const canRelease = computed(() => !releaseLocked.value
+  && (!experimentBinding.value.enabled || !!experimentBinding.value.category_key))
 const otherClasses = computed(() => offeringOptions.value.filter(row => selected.value && row.id !== selected.value.id && row.course_id === selected.value.course_id && row.academic_term_id === selected.value.academic_term_id && row.status === 'active' && !row.read_only))
 const filteredMembers = computed(() => {
   const query = memberQuery.value.trim().toLowerCase()
@@ -42,7 +50,9 @@ const filteredMembers = computed(() => {
   return members.value.filter(member => [member.student_no, member.real_name, member.username].some(value => String(value || '').toLowerCase().includes(query)))
 })
 const activeMemberCount = computed(() => members.value.filter(member => member.status === 'active').length)
-const sharedDeadline = computed(() => templates.value.experiments.find(entry => `${entry.kind}:${entry.id}` === experimentKey.value)?.due_at)
+const releaseTemplate = computed(() => templates.value.experiments.find(entry => `${entry.kind}:${entry.id}` === experimentKey.value))
+const sharedDeadline = computed(() => releaseTemplate.value?.due_at)
+const assessmentOptions = computed(() => releaseTemplate.value?.assessments || [])
 const selectedExperiment = computed(() => templates.value.experiments.find(entry => `${entry.kind}:${entry.id}` === assessmentEditor.value))
 const saveSharedTemplate = async () => true
 
@@ -205,15 +215,65 @@ async function transfer(student) {
 async function copyTask() {
   await run(async () => { const [kind, id] = taskKey.value.split(':'); const result = await offeringsAPI.copyTask(selected.value.id, { kind, source_id: Number(id) }); notice.value = '班级任务已生成草稿，可继续设置并发布'; router.push(`${prefix.value}/${kind === 'exam' ? 'exams' : 'assignments'}/${result.data.id}/edit`) })
 }
+async function loadDelivery() {
+  const ticket = deliveryGuard.begin()
+  const key = experimentKey.value
+  delivery.value = null
+  deliveryError.value = false
+  bindingReady.value = false
+  experimentBinding.value = { enabled: true, category_key: null }
+  assessmentId.value = ''
+  opensAt.value = ''
+  deadline.value = ''
+  deliveryLoading.value = !!key
+  if (!key) return
+  try {
+    const { data } = await offeringsAPI.experiments(selected.value.id)
+    if (!deliveryGuard.isLatest(ticket)) return
+    const previous = data.items.find(row => `${row.entry_kind}:${row.entry_id}` === key)
+    delivery.value = previous || null
+    assessmentId.value = previous?.assessment_id || ''
+    opensAt.value = toDateTimeLocal(previous?.opens_at)
+    deadline.value = toDateTimeLocal(previous?.deadline)
+  } catch {
+    if (deliveryGuard.isLatest(ticket)) deliveryError.value = true
+  } finally {
+    if (deliveryGuard.isLatest(ticket)) deliveryLoading.value = false
+  }
+}
+watch(experimentKey, loadDelivery)
+
+// datetime-local 只编辑到分钟，未修改时保留原来的秒数。
+function releaseTime(local, original) {
+  if (original && local === toDateTimeLocal(original)) return parseApiDateTime(original).toISOString()
+  return fromDateTimeLocal(local)
+}
+
 async function release() {
-  await run(async () => { const [entry_kind, id] = experimentKey.value.split(':'); await offeringsAPI.release(selected.value.id, { entry_kind, entry_id: Number(id), assessment_id: assessmentId.value ? Number(assessmentId.value) : null, opens_at: opensAt.value ? new Date(opensAt.value).toISOString() : null, deadline: deadline.value ? new Date(deadline.value).toISOString() : null, gradebook_binding: experimentBinding.value }); notice.value = '实验已按所选模板与评测版本向本班发布'; assessmentEditor.value = experimentKey.value })
+  if (!canRelease.value) return
+  const key = experimentKey.value
+  const offering = selected.value.id
+  const [entry_kind, id] = key.split(':')
+  await run(async () => {
+    await offeringsAPI.release(offering, {
+      entry_kind, entry_id: Number(id),
+      assessment_id: assessmentId.value ? Number(assessmentId.value) : null,
+      opens_at: releaseTime(opensAt.value, delivery.value?.opens_at),
+      deadline: releaseTime(deadline.value, delivery.value?.deadline),
+      gradebook_binding: experimentBinding.value,
+    })
+    if (selected.value?.id !== offering || key !== experimentKey.value) return
+    notice.value = '实验已按所选模板与评测版本向本班发布'
+    assessmentEditor.value = key
+    await loadDelivery()
+  })
 }
 function goBack() {
   router.push(`${prefix.value}/offerings`)
 }
 
 watch(() => route.params.id, load, { immediate: true })
-onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
+onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); deliveryGuard.invalidate() })
 </script>
 
 <template>
@@ -287,12 +347,29 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate() })
             <section class="management-block">
               <header class="block-head"><div><h3>发布本班实验</h3><p>选择实验模板、评测版本与开放时间，发布后可继续配置评分。</p></div><span class="block-icon"><AppIcon name="experiment" :size="17" /></span></header>
               <div class="task-form-grid">
-                <label class="task-template">实验模板<select v-model="experimentKey" @change="assessmentId = ''"><option value="">请选择实验模板</option><option v-for="e in templates.experiments" :key="`${e.kind}:${e.id}`" :value="`${e.kind}:${e.id}`">{{ e.title }}</option></select></label>
-                <label>评测版本<select v-model="assessmentId"><option value="">人工评分</option><option v-for="a in templates.experiments.find(e => `${e.kind}:${e.id}` === experimentKey)?.assessments || []" :key="a.id" :value="a.id">评测 v{{ a.version }}</option></select></label>
-                <label>开放时间<input v-model="opensAt" class="input" type="datetime-local"></label><label>截止时间<input v-model="deadline" class="input" type="datetime-local"></label>
-                <small v-if="experimentKey">提交截止 {{ deadline ? formatDateTime(new Date(deadline).toISOString()) + '（本班设置）' : sharedDeadline ? formatDateTime(sharedDeadline) + '（共享实验设置）' : '未设置' }}</small>
-                <GradebookBindingField kind="experiment" :source="experimentKey" v-model="experimentBinding" class="task-binding" :offering-id="selected.id" default-key="labs" :disabled="busy" />
-                <div class="task-submit"><button type="button" class="btn btn-primary" :disabled="busy || !experimentKey" @click="release"><AppIcon name="send" :size="14" />发布本班实验</button></div>
+                <label class="task-template">实验模板<select v-model="experimentKey" :disabled="busy || bindingSaving"><option value="">请选择实验模板</option><option v-for="e in templates.experiments" :key="`${e.kind}:${e.id}`" :value="`${e.kind}:${e.id}`">{{ e.title }}</option></select></label>
+                <label>评测版本
+                  <select v-model="assessmentId" :disabled="releaseLocked">
+                    <option value="">人工评分</option>
+                    <option v-if="assessmentId && !assessmentOptions.some(a => a.id === assessmentId)" :value="assessmentId" disabled>原评测版本（已不可选）</option>
+                    <option v-for="a in assessmentOptions" :key="a.id" :value="a.id">评测 v{{ a.version }}</option>
+                  </select>
+                </label>
+                <label>开放时间<input v-model="opensAt" class="input" type="datetime-local" :disabled="releaseLocked"></label>
+                <label>截止时间<input v-model="deadline" class="input" type="datetime-local" :disabled="releaseLocked"></label>
+                <p v-if="deliveryError" role="alert" class="task-binding">
+                  读取本班实验设置失败，请重新加载后再发布。
+                  <button type="button" class="btn btn-secondary btn-sm" @click="loadDelivery">重试</button>
+                </p>
+                <p v-else-if="deliveryLoading" role="status">正在读取本班实验设置…</p>
+                <template v-else-if="experimentKey">
+                  <small>提交截止 {{ deadline ? formatDateTime(new Date(deadline).toISOString()) + '（本班设置）' : sharedDeadline ? formatDateTime(sharedDeadline) + '（共享实验设置）' : '未设置' }}</small>
+                  <p v-if="!bindingReady" role="status">正在读取本班计分归属…</p>
+                  <GradebookBindingField v-show="bindingReady" :key="experimentKey" kind="experiment" :source="experimentKey" v-model="experimentBinding"
+                    class="task-binding" :offering-id="selected.id" default-key="labs" :published="delivery?.status === 'published'"
+                    :disabled="busy || !bindingReady" @ready="bindingReady = true" @load-error="deliveryError = true" @saving="bindingSaving = $event" />
+                </template>
+                <div class="task-submit"><button type="button" class="btn btn-primary" :disabled="!canRelease" @click="release"><AppIcon name="send" :size="14" />发布本班实验</button></div>
               </div>
             </section>
             <section class="management-block">
