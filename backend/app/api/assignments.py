@@ -301,6 +301,7 @@ def update_assignment(
     for key, value in updates.items():
         setattr(assignment, key, value)
     if audience_updates:
+        course = assignment.course or db.get(Course, assignment.course_id)
         previous_mode = assignment.audience_mode
         has_submissions = db.scalar(
             select(Submission.id)
@@ -314,7 +315,7 @@ def update_assignment(
             from app.services.audience_service import effective_student_ids
             current_ids = effective_student_ids(
                 db, task_type="assignment", task_id=assignment.id,
-                course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
+                course=course,
             )
         current = {
             "audience_mode": previous_mode,
@@ -325,7 +326,7 @@ def update_assignment(
         current.update(audience_updates)
         save_audience(
             db, task_type="assignment", task_id=assignment.id,
-            course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
+            course=course,
             actor_id=current_user.id, **current,
         )
         if assignment.status == "published" and has_submissions:
@@ -337,10 +338,13 @@ def update_assignment(
             from app.services.audience_service import effective_student_ids as _effective_ids
             new_ids = _effective_ids(
                 db, task_type="assignment", task_id=assignment.id,
-                course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
+                course=course,
             )
             if (current_ids - new_ids) & started_ids:
                 raise api_error(409, "ASSIGNMENT_AUDIENCE_STUDENT_SUBMITTED", "不能移除已经提交作业的学生")
+        if assignment.status == "published":
+            # 已交学生的冲突仍优先返回 409；随后按首次发布规则校验本次完整范围。
+            require_effective_audience(db, task_type="assignment", task_id=assignment.id, course=course)
     db.commit()
     db.refresh(assignment)
     return assignment
@@ -403,7 +407,8 @@ def publish_assignment(
         course=assignment.course if assignment.course else db.get(Course, assignment.course_id),
     )
 
-    if assignment.status != "published" and assignment.published_at is None:
+    # published_at 只记录首次发布。撤回后可增删题目，重新发布也须验证当前题集。
+    if assignment.status != "published":
         from app.services.grading_version_service import require_task_grading_versions_for_publish
 
         require_task_grading_versions_for_publish(db, question_kind="assignment", questions=all_questions)
