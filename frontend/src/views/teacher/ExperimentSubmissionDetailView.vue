@@ -70,20 +70,25 @@ async function load() {
 }
 
 async function submitReview({ score, feedback }) {
+  if (saving.value || !submission.value || labEnabled.value) return
   if (score != null && (!Number.isFinite(score) || score < 0 || score > 100)) {
     app.showToast('评分必须在 0-100 之间', 'error')
     return
   }
-  if (score == null && !feedback) {
-    app.showToast('请填写评分或反馈', 'error')
+  // PATCH only the teacher's edits. A stale tab must not roll back a score
+  // when changing feedback, or roll back feedback when changing the score.
+  const original = submission.value
+  const payload = {}
+  if (score != null && score !== original.score) payload.score = score
+  if (feedback !== (original.feedback || '').trim()) payload.feedback = feedback
+  if (!Object.keys(payload).length) {
+    app.showToast(score == null && !feedback ? '请填写评分或反馈' : '评分和反馈没有修改', 'info')
     return
   }
 
   saving.value = true
   try {
-    const payload = { feedback }
-    if (score != null) payload.score = score
-    await experimentsAPI.updateReview(submission.value.id, payload)
+    await experimentsAPI.updateReview(original.id, payload)
     app.showToast('评分已保存', 'success')
     await load()
   } catch (error) {

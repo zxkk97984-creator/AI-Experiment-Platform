@@ -72,6 +72,7 @@ function applyQuickScore(value) {
 }
 
 function submit() {
+  if (props.saving) return
   const rawScore = String(reviewScore.value).trim()
   emit('submit', {
     score: rawScore === '' ? null : Number(rawScore),
@@ -118,6 +119,7 @@ function submit() {
       <div class="score-input">
         <input
           id="review-score"
+          :disabled="saving"
           v-model="reviewScore"
           type="number"
           min="0"
@@ -137,6 +139,7 @@ function submit() {
           :key="value"
           type="button"
           class="score-chip"
+          :disabled="saving"
           :class="{ active: parsedScore === value }"
           @click="applyQuickScore(value)"
         >
@@ -153,6 +156,7 @@ function submit() {
       </header>
       <textarea
         id="review-feedback"
+        :disabled="saving"
         v-model="reviewFeedback"
         maxlength="500"
         placeholder="请输入对学生提交内容的评价与建议…"

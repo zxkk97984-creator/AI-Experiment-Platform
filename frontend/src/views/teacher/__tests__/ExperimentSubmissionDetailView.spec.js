@@ -130,6 +130,54 @@ describe('实验提交评分工作台', () => {
     expect(experimentsAPI.updateReview).not.toHaveBeenCalled()
   })
 
+  it('两个旧标签页分别只改分数、只改评语时，不带回另一项旧值', async () => {
+    const existing = { ...DETAIL, score: 70, feedback: '初次评语' }
+    experimentsAPI.getSubmission.mockResolvedValue({ data: existing })
+    const scoreTab = mountPage()
+    const feedbackTab = mountPage()
+    await flushPromises()
+    await scoreTab.get('#review-score').setValue('0')
+    await feedbackTab.get('#review-feedback').setValue('补充说明')
+    await scoreTab.get('.save-button').trigger('click')
+    await flushPromises()
+    await feedbackTab.get('.save-button').trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.updateReview.mock.calls).toEqual([[21, { score: 0 }], [21, { feedback: '补充说明' }]])
+  })
+
+  it('未修改时不重发原评分；明确清空已有评语时只发空评语', async () => {
+    experimentsAPI.getSubmission.mockResolvedValue({ data: { ...DETAIL, score: 0, feedback: '旧反馈' } })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.updateReview).not.toHaveBeenCalled()
+    await wrapper.get('#review-feedback').setValue('')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.updateReview).toHaveBeenCalledWith(21, { feedback: '' })
+  })
+
+  it('慢保存锁定评分、快捷分和评语，失败后保留草稿并可重试', async () => {
+    let reject
+    experimentsAPI.updateReview.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('#review-score').setValue('89')
+    const button = wrapper.get('.save-button')
+    await Promise.all([button.trigger('click'), button.trigger('click')])
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
+    for (const control of wrapper.findAll('#review-feedback, #review-score, .score-chip')) expect(control.element.disabled).toBe(true)
+    reject(new Error('offline'))
+    await flushPromises()
+    expect(wrapper.get('#review-score').element.value).toBe('89')
+    expect(wrapper.get('#review-feedback').element.disabled).toBe(false)
+    await button.trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(2)
+    expect(experimentsAPI.updateReview).toHaveBeenLastCalledWith(21, { score: 89 })
+  })
+
   it('返回提交列表并处理加载失败', async () => {
     const wrapper = mountPage()
     await flushPromises()
