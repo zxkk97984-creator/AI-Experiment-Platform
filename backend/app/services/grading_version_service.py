@@ -394,6 +394,27 @@ def confirm_version(db: Session, version: JudgeGradingVersion, *, actor_id: int 
     return version
 
 
+def _lock_assignment_switch(db: Session, version: JudgeGradingVersion) -> None:
+    """同题的切换按题目行串行，再核对窗口先前读到的版本状态。"""
+    question_id = version.judge_question_id
+    if question_id is None:
+        return
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite 忽略 FOR UPDATE。先取得写锁，不改变题目内容或更新时间。
+        db.execute(update(JudgeQuestion).where(JudgeQuestion.id == question_id)
+                   .values(updated_at=JudgeQuestion.updated_at)
+                   .execution_options(synchronize_session=False))
+    else:
+        db.scalar(select(JudgeQuestion.id).where(
+            JudgeQuestion.id == question_id).with_for_update())
+    status = db.scalar(select(JudgeGradingVersion.status).where(
+        JudgeGradingVersion.id == version.id,
+        JudgeGradingVersion.judge_question_id == question_id,
+    ).with_for_update())
+    if status != version.status:
+        raise GradingVersionError("评分版本状态已变化，请刷新后重试")
+
+
 def activate_version(db: Session, version: JudgeGradingVersion, *,
                      actor_id: int | None = None,
                      commit: bool = False) -> JudgeGradingVersion:
@@ -403,6 +424,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
     """
     if version.status not in ("confirmed", "retired"):
         raise GradingVersionError("只有 confirmed 版本可以启用")
+    _lock_assignment_switch(db, version)
     _validate_activation_strategy(db, version)
     query = select(JudgeGradingVersion).where(JudgeGradingVersion.status == "active")
     if version.practice_problem_id is not None:
@@ -413,7 +435,9 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
             JudgeGradingVersion.grading_mode_snapshot == version.grading_mode_snapshot,
         )
     elif version.judge_question_id is not None:
+        # InnoDB 的普通读可能仍在使用鉴权时的旧快照；锁后要重新读当前 active。
         query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
+        query = query.with_for_update().execution_options(populate_existing=True)
     else:
         query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
     for previous in db.scalars(query).all():
@@ -434,6 +458,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
 def retire_version(db: Session, version: JudgeGradingVersion) -> JudgeGradingVersion:
     if version.status != "active":
         raise GradingVersionError("只有 active 版本可以退役")
+    _lock_assignment_switch(db, version)
     version.status = "retired"
     db.flush()
     return version
