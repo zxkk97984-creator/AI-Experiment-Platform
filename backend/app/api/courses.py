@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session, selectinload
 from app.config import Settings, get_settings
 from app.dependencies import PaginationParams, get_current_user, get_db, pagination, require_roles
 from app.errors import api_error
-from app.services.course_access_service import student_visible_course_predicate
+from app.services.course_access_service import active_course_roster_predicate, student_visible_course_predicate
 from app.services.course_cover_service import cover_media_url
 from app.models import (
     AcademicTerm, Chapter, Course, CourseEnrollment, CourseTeachingClass,
@@ -178,8 +178,7 @@ def list_courses(
         student_counts = dict(db.execute(
             select(CourseOffering.course_id, func.count(func.distinct(OfferingEnrollment.student_id)))
             .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
-            .where(CourseOffering.course_id.in_(course_ids), CourseOffering.status == "active",
-                   OfferingEnrollment.status == "active")
+            .where(CourseOffering.course_id.in_(course_ids), active_course_roster_predicate(current_user))
             .group_by(CourseOffering.course_id)).all())
     class_ids = [link.teaching_class_id for course in courses for link in course.teaching_class_links]
     class_counts = dict(db.execute(select(TeachingClassStudent.teaching_class_id, func.count(func.distinct(TeachingClassStudent.student_id))).where(
@@ -324,8 +323,7 @@ def _course_detail(course_id: int, db: Session, current_user: User, settings: Se
         "student_count": db.scalar(
             select(func.count(func.distinct(OfferingEnrollment.student_id)))
             .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
-            .where(CourseOffering.course_id == course.id, CourseOffering.status == "active",
-                   OfferingEnrollment.status == "active")) or 0,
+            .where(CourseOffering.course_id == course.id, active_course_roster_predicate(current_user))) or 0,
     }
     return serialize_course(course, is_enrolled, can_enroll, origin, counts,
                             course_offerings=offerings, settings=settings)
