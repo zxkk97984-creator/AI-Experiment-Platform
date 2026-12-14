@@ -271,35 +271,48 @@ def _append_exam_events(db, submission, rows, *, ip_hash=None, ua_hash=None) -> 
     from app.services.time_utils import utc_now
     now = utc_now()
     keys = {row["dedupe_key"] for row in rows if row.get("dedupe_key")}
-    existing = set()
-    if keys:
-        existing = set(db.scalars(select(ExamEvent.dedupe_key).where(
+
+    def existing_keys():
+        if not keys:
+            return set()
+        return set(db.scalars(select(ExamEvent.dedupe_key).where(
             ExamEvent.submission_id == submission.id,
             ExamEvent.dedupe_key.in_(keys),
-        )).all())
-    recorded = 0
-    seen = set()
+        ).with_for_update()))
+
+    # begin_nested() 在创建存档点前会先 flush；调用方已有变更不属于本次去重。
+    db.flush()
+    seen = existing_keys()
+    pending = []
     for row in rows:
         key = row.get("dedupe_key")
-        if key and (key in existing or key in seen):
+        if key and key in seen:
             continue
         if key:
             seen.add(key)
-        db.add(ExamEvent(
-            exam_id=submission.exam_id, submission_id=submission.id, kind=row["kind"],
-            payload=row.get("payload") or {}, client_ts=row.get("client_ts"), server_ts=now,
-            duration_ms=row.get("duration_ms"), ip_hash=ip_hash, ua_hash=ua_hash, dedupe_key=key,
-        ))
-        recorded += 1
-    if recorded:
+        pending.append(row)
+
+    while pending:
         try:
             with db.begin_nested():
+                for row in pending:
+                    db.add(ExamEvent(
+                        exam_id=submission.exam_id, submission_id=submission.id, kind=row["kind"],
+                        payload=row.get("payload") or {}, client_ts=row.get("client_ts"), server_ts=now,
+                        duration_ms=row.get("duration_ms"), ip_hash=ip_hash, ua_hash=ua_hash,
+                        dedupe_key=row.get("dedupe_key"),
+                    ))
                 db.flush()
+            break
         except IntegrityError:
-            # 并发补报同一 client_ts：唯一约束兜底；计数仍按事件表重算，不会多算。
-            recorded = 0
+            # 整批已回滚，只移除确认已写入的键。每次重试都严格缩小批次，否则原样抛出。
+            committed = existing_keys()
+            remaining = [row for row in pending if row.get("dedupe_key") not in committed]
+            if len(remaining) == len(pending):
+                raise
+            pending = remaining
     _recompute_integrity_counters(db, submission)
-    return recorded
+    return len(pending)
 
 
 def _recompute_integrity_counters(db, submission) -> None:
@@ -308,6 +321,7 @@ def _recompute_integrity_counters(db, submission) -> None:
         select(ExamEvent.kind, func.count(ExamEvent.id), func.coalesce(func.sum(ExamEvent.duration_ms), 0))
         .where(ExamEvent.submission_id == submission.id)
         .group_by(ExamEvent.kind)
+        .with_for_update()  # InnoDB 当前读，避免旧快照漏算已确认的重复事件。
     ).all()
     stats = {kind: (int(count), int(total or 0)) for kind, count, total in rows}
     submission.blur_count = stats.get("blur", (0, 0))[0]
