@@ -79,6 +79,38 @@ describe('按教学班和评分版本隔离实验批量重评', () => {
     expect(wrapper.text()).toContain('已全部完成并发布')
   })
 
+  it('班级重评携带评测 ID 而非版号；目标已变时保留原因、禁止重发并引导刷新', async () => {
+    const refreshBinding = vi.fn()
+    labsAPI.regradeBatch.mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'LAB_TARGET_CHANGED' } } } })
+    open()
+    await wrapper.setProps({ expectedAssessmentId: 45, refreshBinding })
+    await load()
+    await start()
+    expect(labsAPI.regradeBatch).toHaveBeenCalledWith('module', 3, { submission_ids: [10], reason: '按更新后的评分标准重评' }, 5, 45)
+    expect(wrapper.get('[role="alert"]').text()).toContain('目标评分版本已变化')
+    expect(wrapper.get('textarea').element.value).toBe('按更新后的评分标准重评')
+    expect(wrapper.findAll('button').at(-1).element.disabled).toBe(true)
+    await wrapper.findAll('button').at(-1).trigger('click')
+    expect(refreshBinding).not.toHaveBeenCalled()
+    await wrapper.get('[role="alert"] button').trigger('click')
+    expect(refreshBinding).toHaveBeenCalledOnce()
+    expect(labsAPI.regradeBatch).toHaveBeenCalledOnce()
+    expect(labsAPI.getRegradeBatch).not.toHaveBeenCalled()
+    await wrapper.setProps({ expectedAssessmentId: 46 })
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+  })
+
+  it('其他 409 冲突保留服务端提示和人工重试入口', async () => {
+    labsAPI.regradeBatch.mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'LAB_REGRADE_RUNNING', message: '本班已有重评正在执行' } } } })
+    open()
+    await wrapper.setProps({ expectedAssessmentId: 45 })
+    await load()
+    await start()
+    expect(wrapper.get('[role="alert"]').text()).toBe('本班已有重评正在执行')
+    expect(wrapper.findAll('button').at(-1).element.disabled).toBe(false)
+  })
+
   it('管理员在共享实验只保留未分班记录，旧接口未提供班级时明确提示核验', async () => {
     useAuthStore().user = { role: 'admin' }
     experimentsAPI.listSubmissions.mockResolvedValue({ data: { total: 3, items: [

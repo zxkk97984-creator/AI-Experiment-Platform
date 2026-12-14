@@ -24,7 +24,12 @@ export const labsAPI = {
     const url = `${entry(kind, id, offeringId)}/publish`
     return params ? client.post(url, undefined, { params }) : client.post(url)
   },
-  regradeBatch: (kind, id, payload, offeringId) => client.post(`${entry(kind, id, offeringId)}/regrade`, payload),
+  regradeBatch(kind, id, payload, offeringId, expectedAssessmentId) {
+    const url = `${entry(kind, id, offeringId)}/regrade`
+    return offeringId && expectedAssessmentId != null
+      ? client.post(url, payload, { params: { expected_assessment_id: expectedAssessmentId } })
+      : client.post(url, payload)
+  },
   listDatasets: (params) => client.get('/labs/datasets', { params }),
   uploadDataset(file, name, taskType, config) {
     const form = new FormData()
