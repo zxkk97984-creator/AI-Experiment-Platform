@@ -20,7 +20,9 @@ const dateFmt = new Intl.DateTimeFormat('zh-CN', {
 })
 
 function sourceText(notice) {
-  return notice.scope === 'course' ? (notice.course_title || '课程公告') : '全局公告'
+  if (notice.scope === 'offering') return notice.course_title ? notice.course_title + ' · 班级公告' : '班级公告'
+  if (notice.scope === 'course') return notice.course_title || '课程公告'
+  return notice.scope === 'global' ? '全局公告' : '公告'
 }
 
 function formatDate(value) {

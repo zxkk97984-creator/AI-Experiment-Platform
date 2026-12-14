@@ -157,6 +157,22 @@ describe('教师首页 DashboardView', () => {
     expect(wrapper.find('.current-term select').exists()).toBe(false)
   })
 
+  it.each(['2026-08-01T21:40:00', '2026-08-01T21:40:00Z'])('工作台使用同一 UTC 时间显示截止和提交：%s', async (time) => {
+    const data = dashboardData()
+    Object.assign(data.work_items[0], { kind: 'deadline', time_at: time })
+    data.recent_submissions[0].submitted_at = time
+    teacherMock.teacher.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    const expected = new Intl.DateTimeFormat('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }).format(new Date('2026-08-01T21:40:00Z'))
+    for (const selector of ['.review-stat', '.queue-main', '.submission-time']) {
+      expect(wrapper.get(selector).text()).toContain(expected)
+    }
+    wrapper.unmount()
+  })
+
   it('展示真实摘要与工作队列，旧硬编码时间线消失', async () => {
     teacherMock.teacher.mockResolvedValue({ data: dashboardData() })
     const wrapper = mountView()

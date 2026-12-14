@@ -56,6 +56,16 @@ describe('AnnouncementPanel', () => {
     expect(wrapper.text()).toContain('王老师')
   })
 
+  it.each(['机器学习导论', null])('班级公告不会被标成全局：%s', (courseTitle) => {
+    const wrapper = mount(AnnouncementPanel, {
+      props: { ...baseProps, announcements: [notice({ scope: 'offering', course_title: courseTitle })] },
+    })
+    const source = wrapper.get('.notice-meta').text()
+    expect(source).toContain('班级公告')
+    if (courseTitle) expect(source).toContain(courseTitle)
+    expect(source).not.toContain('全局')
+  })
+
   it('全局公告展示全局来源', () => {
     const wrapper = mount(AnnouncementPanel, {
       props: { ...baseProps, announcements: [notice({ scope: 'global', course_title: null })] },
