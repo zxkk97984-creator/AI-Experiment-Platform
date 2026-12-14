@@ -46,16 +46,22 @@ function syncOptions() {
     index,
     label: option.textContent.trim(),
     rawValue: Object.prototype.hasOwnProperty.call(option, '_value') ? option._value : option.value,
-    disabled: option.disabled,
+    disabled: option.disabled || option.parentElement?.tagName === 'OPTGROUP' && option.parentElement.disabled,
   }))
   const unchanged = nextOptions.length === options.value.length && nextOptions.every((option, index) => {
     const current = options.value[index]
     return current?.label === option.label && current?.disabled === option.disabled && Object.is(current?.rawValue, option.rawValue)
   })
   if (unchanged) return
+  const previous = options.value[activeIndex.value]
   options.value = nextOptions
-  activeIndex.value = selectedIndex.value
   nextTick(syncNativeValue)
+  if (!open.value) return
+  // 候选异步更新时跟随原值，不把焦点留在已禁用或移除的选项。
+  const retained = nextOptions.findIndex(option => previous && Object.is(option.rawValue, previous.rawValue))
+  activeIndex.value = enabledIndex(retained)
+  if (activeIndex.value < 0) closeMenu({ restoreFocus: true })
+  else focusActive()
 }
 
 function syncNativeValue() {
@@ -93,10 +99,18 @@ function updatePosition() {
   }
 }
 
-async function showMenu() {
-  if (props.disabled) return
+function enabledIndex(preferred, fromEnd = false) {
+  const option = options.value[preferred]
+  if (option && !option.disabled) return preferred
+  if (fromEnd) return options.value.findLastIndex(item => !item.disabled)
+  return options.value.findIndex(item => !item.disabled)
+}
+
+async function showMenu(fromEnd = false) {
+  if (props.disabled || trigger.value?.matches(':disabled')) return
   syncOptions()
-  activeIndex.value = selectedIndex.value
+  activeIndex.value = enabledIndex(selectedIndex.value, fromEnd)
+  if (activeIndex.value < 0) return
   open.value = true
   await nextTick()
   updatePosition()
@@ -105,15 +119,20 @@ async function showMenu() {
 
 function closeMenu({ restoreFocus = false } = {}) {
   open.value = false
+  clearTimeout(typeaheadTimer)
+  typeahead = ''
   if (restoreFocus) nextTick(() => trigger.value?.focus())
 }
 
 function moveActive(delta) {
-  if (!options.value.length) return
-  let next = activeIndex.value
-  do next = (next + delta + options.value.length) % options.value.length
-  while (options.value[next]?.disabled && next !== activeIndex.value)
-  activeIndex.value = next
+  const count = options.value.length
+  for (let i = 1; i <= count; i++) {
+    const next = (activeIndex.value + i * delta + count) % count
+    if (!options.value[next].disabled) {
+      activeIndex.value = next
+      return
+    }
+  }
 }
 
 function focusActive() {
@@ -121,6 +140,7 @@ function focusActive() {
 }
 
 function selectOption(option) {
+  if (props.disabled || trigger.value?.matches(':disabled')) { closeMenu(); return }
   if (!option || option.disabled) return
   const value = props.modelModifiers.number ? Number(option.rawValue) : option.rawValue
   invalid.value = false
@@ -132,7 +152,7 @@ function selectOption(option) {
 function onTriggerKeydown(event) {
   if (['ArrowDown', 'ArrowUp'].includes(event.key)) {
     event.preventDefault()
-    showMenu()
+    showMenu(event.key === 'ArrowUp')
   } else if (['Enter', ' '].includes(event.key)) {
     event.preventDefault()
     showMenu()
@@ -144,11 +164,12 @@ function onMenuKeydown(event) {
     event.preventDefault()
     closeMenu({ restoreFocus: true })
   } else if (event.key === 'Tab') {
+    // 浮层 Teleport 到 body，先回到触发器，再由浏览器按表单原顺序执行 Tab。
+    trigger.value?.focus()
     closeMenu()
   } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
     event.preventDefault()
-    if (event.key === 'Home') activeIndex.value = 0
-    else if (event.key === 'End') activeIndex.value = options.value.length - 1
+    if (event.key === 'Home' || event.key === 'End') activeIndex.value = enabledIndex(-1, event.key === 'End')
     else moveActive(event.key === 'ArrowDown' ? 1 : -1)
     focusActive()
   } else if (['Enter', ' '].includes(event.key)) {
@@ -183,6 +204,7 @@ onMounted(() => {
   window.addEventListener('scroll', updatePosition, true)
 })
 watch(effectiveValue, () => nextTick(syncNativeValue))
+watch(() => props.disabled, disabled => { if (disabled) closeMenu() })
 onUpdated(syncOptions)
 onBeforeUnmount(() => {
   observer?.disconnect()
