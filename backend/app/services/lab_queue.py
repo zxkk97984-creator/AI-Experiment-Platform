@@ -50,6 +50,17 @@ def _settle_unpublished_regrade(db, run_id, status, reason=None):
         "重评任务已取消" if status == "cancelled" else "重评运行失败或需人工复核，成绩未发布"))
 
 
+def refund_ungraded_attempt(db, run):
+    """A regrade reuses a submission, not a second student attempt."""
+    from app.models.lab import LabSubmission
+
+    db.execute(update(LabSubmission).where(
+        LabSubmission.submission_id == run.submission_id,
+        LabSubmission.current_run_id == run.id,
+        LabSubmission.published_grade_id.is_(None),
+    ).values(quota_charged=False))
+
+
 def request_cancel(db, run_id):
     """Cancel queued work atomically; running work retains its cleanup lease."""
     run = db.get(LabRun, run_id)
@@ -184,11 +195,8 @@ def _claim_run(db, settings, scan):
                 run.active_student_id = None
                 run.finished_at = now
                 if run.submission_id:
-                    from app.models.lab import LabSubmission
-                    db.execute(update(LabSubmission).where(
-                        LabSubmission.submission_id == run.submission_id,
-                        LabSubmission.current_run_id == run.id,
-                    ).values(quota_charged=False))
+                    refund_ungraded_attempt(db, run)
+                    _settle_unpublished_regrade(db, run.id, "failed", run.error_message)
                 continue
             if reservation is None:
                 continue
@@ -256,7 +264,14 @@ def finish_run(db, run_id, token, status, result=None, error_code=None, error_me
     return changed == 1
 
 
-def recover_runs(db, settings):
+@dataclass
+class RecoveryScanState:
+    """Per-worker id cursor. New arrivals cannot extend an existing pass."""
+    after_id: int = 0
+    high_water: int = 0
+
+
+def recover_runs(db, settings, scan: RecoveryScanState | None = None):
     """Fence expired owners, stop their exact containers, then requeue or fail.
 
     Unreachable Docker means no capacity is released. Retrying recovery remains
@@ -268,10 +283,25 @@ def recover_runs(db, settings):
         return 0
 
     now = db.scalar(select(func.now()))
-    stale = list(db.execute(select(LabRun.id, LabRun.lease_token, LabRun.kind, LabRun.snapshot).where(
+    # Page before worker matching to keep snapshots bounded. A fixed prefix
+    # of another node's jobs must not hide this node's expired work forever.
+    page_size = 100
+    query = select(LabRun.id, LabRun.lease_token, LabRun.kind, LabRun.snapshot).where(
         ((LabRun.status == "running") & (LabRun.lease_until <= now)) |
         (LabRun.status == "recovering"),
-    ).limit(100)))
+    )
+    if scan is not None and scan.high_water:
+        query = query.where(LabRun.id > scan.after_id, LabRun.id <= scan.high_water)
+    stale = db.execute(query.order_by(LabRun.id).limit(page_size)).all()
+    if scan is not None:
+        if len(stale) == page_size:
+            high = scan.high_water or db.scalar(select(func.max(LabRun.id))) or stale[-1].id
+            if stale[-1].id < high:
+                scan.after_id, scan.high_water = stale[-1].id, high
+            else:
+                scan.after_id = scan.high_water = 0
+        else:
+            scan.after_id = scan.high_water = 0
     db.rollback()
     recovered = 0
     from app.services.lab_node import is_benchmark, matches_worker
@@ -318,13 +348,8 @@ def recover_runs(db, settings):
             release_resources(db, f"run:{run_id}", token)
             if terminal:
                 _settle_unpublished_regrade(db, run_id, status, values["error_message"])
-            # A failed infrastructure attempt never consumes the student's quota.
             if terminal and run.submission_id:
-                from app.models.lab import LabSubmission
-                db.execute(update(LabSubmission).where(
-                    LabSubmission.submission_id == run.submission_id,
-                    LabSubmission.current_run_id == run_id,
-                ).values(quota_charged=False))
+                refund_ungraded_attempt(db, run)
             if terminal and (run.snapshot or {}).get("batch_id"):
                 from app.services.lab_grading import refresh_regrade_batch
                 # Make the terminal transition visible before inspecting the batch.
