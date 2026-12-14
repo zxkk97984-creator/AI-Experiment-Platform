@@ -262,7 +262,7 @@ const reviewVisibility = computed({
 })
 
 async function saveSettings({ publish = false, unpublish = false } = {}) {
-  if (csv.blocked || settingsSaving.value) return
+  if (csv.blocked || settingsSaving.value || loadingCandidates.value) return
   settingsSaving.value = true
   try {
     const payload = {
@@ -509,7 +509,7 @@ onMounted(load)
             </div>
 
             <div class="rail-actions">
-              <button class="btn-accent save-settings" :disabled="settingsSaving || csv.blocked || !settingsReady" @click="saveSettings()">
+              <button class="btn-accent save-settings" :disabled="settingsSaving || loadingCandidates || csv.blocked || !settingsReady" @click="saveSettings()">
                 <AppIcon name="save" :size="16" />
                 {{ settingsSaving ? '正在保存…' : '保存设置' }}
               </button>
@@ -533,13 +533,13 @@ onMounted(load)
             </div>
             <div v-if="exam?.offering_id" class="rail-form">
               <label>关联正考
-                <select v-model="makeupFor" :disabled="isPublishedLocked || loadingCandidates || csv.blocked" @change="suggestCandidates">
+                <select v-model="makeupFor" :disabled="isPublishedLocked || settingsSaving || loadingCandidates || csv.blocked" @change="suggestCandidates">
                   <option :value="null">独立考试</option>
                   <option v-for="item in originals" :key="item.id" :value="item.id">补考 · {{ item.title }}</option>
                 </select>
               </label>
               <label v-if="makeupFor">全场补考计分
-                <select v-model="makeupRule" :disabled="isPublishedLocked">
+                <select v-model="makeupRule" :disabled="isPublishedLocked || settingsSaving">
                   <option value="highest">取两次最高分</option>
                   <option value="replace">补考替代正考</option>
                   <option value="capped">及格计 60 分，未及格取高分</option>
