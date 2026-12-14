@@ -6,6 +6,7 @@ from sqlalchemy import case, func, literal, select, union_all
 from sqlalchemy.orm import Session
 
 from app.models.teaching import CourseOffering
+from app.services.offering_service import student_offering_ids
 from app.dependencies import get_db, pagination, PaginationParams, require_roles
 from app.errors import api_error
 from app.models import (Assignment, Chapter, Course, Exam, ExamAnswer, ExamSubmission, ExperimentModule,
@@ -89,9 +90,14 @@ def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission
     else:
         submission = db.get(ExperimentSubmission, submission_id)
         record = submission.record
-        context = f'?offering_id={record.offering_id}' if record.offering_id else ''
-        result['task_route'] = (f'/student/courses/{row["course_id"]}/notebook/{record.lesson_id}{context}'
-                                if record.lesson_id else f'/student/experiments/{record.module_id}{context}')
+        # Historical submissions remain readable even when the notebook can no longer open.
+        if record.offering_id and record.offering_id not in student_offering_ids(
+                db, user.id, row['course_id'], current_only=True):
+            result['task_route'] = '/student/feedback'
+        else:
+            context = f'?offering_id={record.offering_id}' if record.offering_id else ''
+            result['task_route'] = (f'/student/courses/{row["course_id"]}/notebook/{record.lesson_id}{context}'
+                                    if record.lesson_id else f'/student/experiments/{record.module_id}{context}')
         snapshot = submission.cells_snapshot or {}
         if isinstance(snapshot.get('cells'), dict):
             snapshot = snapshot['cells']
