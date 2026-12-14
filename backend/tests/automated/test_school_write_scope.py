@@ -205,3 +205,32 @@ def test_artifact_copy_releases_policy_then_rechecks_scope_revision_and_quota(cl
         assert len(db.scalars(select(LabRun).where(LabRun.kind == 'artifact_validate')).all()) == (1 if mutation is None else 0)
     storage = StorageService.from_settings(test_settings)
     assert bool(list(storage.list_objects(StorageArea.ARTIFACTS, 'artifacts'))) is (mutation is None)
+
+
+def test_student_scope_reuse_preserves_history_actor_and_membership_boundaries(db_session_factory):
+    """Reusing SQL criteria must not cache enrollment results or history access."""
+    from app.models import Assignment
+    from conftest import seed_basic_environment
+
+    case = make_scope_case(db_session_factory)
+    seed_basic_environment(db_session_factory)
+    with db_session_factory() as db:
+        other = User(username='scope-other-student', real_name='Other', role='student',
+                     status='active', password_hash='not-login')
+        task = Assignment(course_id=case.course, offering_id=case.offering,
+                          title='Scoped assignment', status='published')
+        db.add_all([other, task])
+        db.commit()
+        student = db.get(User, case.student)
+        query = select(Assignment.id).where(Assignment.id == task.id)
+        install_request_scope(db, student)
+        assert db.scalar(query) == task.id
+        install_request_scope(db, other)
+        assert db.scalar(query) is None
+        assert db.scalar(query.execution_options(teaching_history=True)) == task.id
+        assert db.scalar(query) is None
+        install_request_scope(db, student)
+        assert db.scalar(query) == task.id
+        db.get(OfferingEnrollment, case.member).status = 'transferred'
+        db.commit()
+        assert db.scalar(query) is None

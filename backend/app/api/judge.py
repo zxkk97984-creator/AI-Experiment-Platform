@@ -122,7 +122,9 @@ def create_submission(
     # Preserve the submission endpoint's established unpublished-task response.
     if assignment.status != "published":
         raise api_error(400, "ASSIGNMENT_NOT_AVAILABLE", "作业不可提交")
-    assignment = require_student_task_write(db, assignment, current_user)
+    assignment = require_student_task_write(
+        db, assignment, current_user, share_task=question.max_attempts is None,
+    )
     require_student_assignment_access(db, assignment, current_user, current=True)
 
     # 幂等查询**先于**次数与截止限制：重放一个已接收的请求不应因"之后到点/用完次数"而失败。
@@ -194,8 +196,9 @@ def create_submission(
             raise api_error(409, "IDEMPOTENCY_KEY_REUSED",
                             "同一请求键已用于不同的提交内容，请使用新的请求键")
         raise
-    db.refresh(submission)
 
+    # The INSERT already populated the id. enqueue_job reloads the row after
+    # its conditional update; refreshing here would only read stale queue state.
     # 使用统一入队入口：条件 UPDATE pending→queued + Redis 推送
     from app.services.judge_queue import enqueue_job
     enqueue_job(db, job_type="assignment", object_id=submission.id)
@@ -544,7 +547,7 @@ def sample_run(
 
     is_student = current_user.role == "student"
     if is_student:
-        assignment = require_student_task_write(db, assignment, current_user)
+        assignment = require_student_task_write(db, assignment, current_user, share_task=True)
         require_student_assignment_access(db, assignment, current_user, current=True)
     else:
         # 教师/管理员用同一端点验证公开样例；仍受课程/学期只读状态约束。

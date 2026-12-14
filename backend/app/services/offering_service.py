@@ -204,22 +204,27 @@ def require_no_started_exams(db, *, term_id=None, class_id=None, offering_id=Non
         raise api_error(409, 'EXAMS_IN_PROGRESS', '仍有考试未收卷，请先完成收卷后再关闭或归档')
 
 
-def require_student_task_write(db, task, student):
-    """Refresh teaching authority before the task row on student writes."""
+def require_student_task_write(db, task, student, *, share_task=False):
+    """Refresh teaching authority before the task row on student writes.
+
+    An unlimited submission inserts its own row and only reads the assignment.
+    Its shared current read still excludes edits to publication and scope.
+    Exams and read-modify-write operations keep the exclusive guard by default.
+    """
     from app.services.teaching_query_policy import lock_current_actor
 
     student = lock_current_actor(db, student)
     if student.role != 'student':
         raise api_error(403, 'FORBIDDEN', '仅学生可以提交教学任务')
     model = type(task)
-    offering_id = db.scalar(select(model.offering_id).where(model.id == task.id))
-    exists_query = select(model.id).where(model.id == task.id)
-    if db.scalar(exists_query) is None:
+    scope = db.execute(select(model.offering_id).where(model.id == task.id)).one_or_none()
+    if scope is None:
         raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')
+    offering_id = scope.offering_id
     if offering_id is None:
         raise api_error(403, 'TASK_SCOPE_REQUIRED', '历史任务尚未确认授课归属')
     require_offering(db, offering_id, student, write=True)
-    current = db.scalar(select(model).where(model.id == task.id).with_for_update()
+    current = db.scalar(select(model).where(model.id == task.id).with_for_update(read=share_task)
                         .execution_options(populate_existing=True))
     if not current:
         raise api_error(404, 'TASK_NOT_FOUND', '教学任务不存在或无权访问')

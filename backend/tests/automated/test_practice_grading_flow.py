@@ -506,6 +506,7 @@ def test_quota_still_enforced_when_redis_is_broken(client, db_session_factory,
     # 只打掉额度计数（认证等其它 Redis 读仍可用），模拟"计数服务不可用"
     monkeypatch.setattr(redis_client, "incrbyfloat", _boom)
     monkeypatch.setattr(redis_client, "expire", _boom)
+    monkeypatch.setattr(redis_client, "setex", _boom)
 
     first = client.post(f"/api/v1/practice/problems/{problem['id']}/submissions",
                         json={"code": CODE, "client_request_id": "rb-1"},
@@ -516,6 +517,41 @@ def test_quota_still_enforced_when_redis_is_broken(client, db_session_factory,
                          headers=student)
     assert second.status_code == 429, second.text
     assert second.json()["detail"]["code"] == "QUOTA_EXHAUSTED"
+
+
+@pytest.mark.parametrize("include_ai", [False, True])
+def test_quota_cache_refresh_is_scoped_to_committed_charges(
+    db_session_factory, redis_client, include_ai,
+):
+    from app.services.practice_service import _sync_quota_cache
+
+    today = datetime.now(timezone.utc).date()
+    prefix = f"practice:quota:{today.isoformat()}:"
+    with db_session_factory() as db:
+        for scope, student, metric, amount in [
+            ("student", 11, "submissions", 3),
+            ("student", 12, "submissions", 4),
+            ("platform", 0, "ai_tokens", 600),
+            ("platform", 0, "ai_amount", 2),
+        ]:
+            db.add(PracticeUsageLog(date=today, scope=scope, student_id=student,
+                                    metric=metric, amount=amount))
+        db.commit()
+        # A new commit never refreshes unrelated students or extends their TTL.
+        redis_client.setex(prefix + "submissions:12", 90, 4)
+        redis_client.setex(prefix + "submissions:11", 90, 99)
+        _sync_quota_cache(db, redis_client, today, student_id=11, include_ai=include_ai)
+
+    assert float(redis_client.get(prefix + "submissions:11")) == 3
+    assert 47 * 3600 < redis_client.ttl(prefix + "submissions:11") <= 48 * 3600
+    assert 0 < redis_client.ttl(prefix + "submissions:12") <= 90
+    for metric, amount in [("ai_tokens", 600), ("ai_amount", 2)]:
+        key = prefix + metric + ":0"
+        if include_ai:
+            assert float(redis_client.get(key)) == amount
+            assert 47 * 3600 < redis_client.ttl(key) <= 48 * 3600
+        else:
+            assert redis_client.get(key) is None
 
 
 def test_ai_budget_rollback_does_not_poison_submission_admission_cache(

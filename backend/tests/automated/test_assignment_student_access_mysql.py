@@ -174,3 +174,41 @@ def test_mysql_class_archive_and_student_submit_serialize_without_deadlock(
     with factory() as db:
         assert db.get(TeachingClass, case.klass).status == "archived"
         assert db.scalar(select(func.count()).select_from(Submission)) in (0, 1)
+
+
+@pytest.mark.parametrize("same_key", [False, True])
+def test_mysql_unlimited_submissions_share_admission_and_queue_once_per_key(
+    mysql_readonly_factory, test_settings, redis_client, monkeypatch, same_key,  # noqa: F811
+):
+    """Both readers must reach the insert before either releases its task lock."""
+    from uuid import uuid4
+
+    from app.services import grading_version_service
+
+    factory = mysql_readonly_factory
+    case = _make_assignment_case(factory, "exclude")
+    admitted = Barrier(2)
+    original_bind = grading_version_service.bind_submission_version
+
+    def rendezvous(db, submission):
+        version_id = original_bind(db, submission)
+        admitted.wait(timeout=10)
+        return version_id
+
+    monkeypatch.setattr(grading_version_service, "bind_submission_version", rendezvous)
+
+    def submit(key):
+        with factory() as db:
+            actor, _ = cache_scope(db, case, case.student)
+            payload = SubmissionCreate(question_id=case.question, code="def f(): return 1",
+                                       client_request_id=key)
+            return judge.create_submission(payload, db, test_settings, actor, redis_client).id
+
+    key = str(uuid4())
+    keys = [key, key if same_key else str(uuid4())]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        submitted = set(pool.map(submit, keys, timeout=20))
+    assert len(submitted) == len(set(keys))
+    with factory() as db:
+        assert set(db.scalars(select(Submission.id))) == submitted
+    assert redis_client.llen(test_settings.judge_queue_name) == len(submitted)

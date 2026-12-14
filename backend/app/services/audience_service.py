@@ -37,9 +37,10 @@ def _link_models(task_type: str):
     raise ValueError(f"unknown task_type: {task_type}")
 
 
-def _task_model(db: Session, task_type: str, task_id: int, *, current: bool = False):
+def _task_model(db: Session, task_type: str, task_id: int, *, current: bool = False,
+                shared: bool = False):
     model = Assignment if task_type == "assignment" else Exam
-    task = (db.scalar(select(model).where(model.id == task_id).with_for_update()
+    task = (db.scalar(select(model).where(model.id == task_id).with_for_update(read=shared)
                       .execution_options(populate_existing=True)) if current else db.get(model, task_id))
     if task is None:
         raise api_error(404, "TASK_NOT_FOUND", "任务不存在")
@@ -193,7 +194,7 @@ def effective_student_ids(db: Session, *, task_type: str, task_id: int, course: 
             query = query.with_for_update(read=shared).execution_options(populate_existing=True)
         return db.scalars(query).all()
 
-    task = _task_model(db, task_type, task_id, current=current)
+    task = _task_model(db, task_type, task_id, current=current, shared=shared)
     mode = task.audience_mode or ALL_ENROLLED
     from app.models.teaching import CourseOffering, OfferingEnrollment
     if task.offering_id is None:
