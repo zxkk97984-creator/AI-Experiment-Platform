@@ -257,9 +257,17 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await expect.poll(() => state.settingsPatches.at(-1)).toMatchObject({ grading_mode: 'ai' })
     await shot(page, 'admin-practice-settings-preflight-blocked')
 
-    // 额度与并发保存
-    await page.getByRole('button', { name: '保存配置' }).click()
-    await expect.poll(() => state.settingsPatches.at(-1)).toMatchObject({ max_concurrent_practice_jobs: 4 })
+    // 只提交已修改字段，空白不是不限额。
+    const save = page.getByRole('button', { name: '保存配置' })
+    await expect(save).toBeDisabled()
+    await page.getByLabel('练习队列并发上限').fill('8')
+    await page.getByLabel('每日 AI 预算（tokens）').fill('')
+    await expect(save).toBeDisabled()
+    await page.getByLabel('每日 AI 预算（tokens）').fill('0')
+    await save.click()
+    await expect.poll(() => state.settingsPatches.at(-1)).toEqual({
+      max_concurrent_practice_jobs: 8, daily_ai_budget_tokens: 0,
+    })
   })
 
   test('用量页：预算耗尽与队列占用', async ({ page }) => {
