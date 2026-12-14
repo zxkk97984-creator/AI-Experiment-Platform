@@ -390,32 +390,35 @@ def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
 
 
 def usage_summary(db: Session, *, on_date: date_cls | None = None) -> dict:
-    settings = settings_row(db)
-    today = on_date or utcnow().date()
-
-    def _sum(metric: str, day: date_cls) -> float:
-        return float(db.scalar(
-            select(func.coalesce(func.sum(PracticeUsageLog.amount), 0.0))
-            .where(PracticeUsageLog.date == day, PracticeUsageLog.metric == metric)
-        ) or 0.0)
-
     from app.services import practice_queue
 
+    today = on_date or utcnow().date()
+    if today.toordinal() < 7:
+        raise api_error(422, "PRACTICE_USAGE_DATE_INVALID", "查询日期必须能覆盖连续七天")
+    settings = settings_row(db)
+    first = today - timedelta(days=6)
+    metrics = ("submissions", "ai_tokens", "ai_amount")
+    # 一次读取同一账本快照。选中日的卡片与趋势末项共用同一份聚合结果。
+    rows = db.execute(select(
+        PracticeUsageLog.date, PracticeUsageLog.metric, func.sum(PracticeUsageLog.amount),
+    ).where(
+        PracticeUsageLog.date.between(first, today),
+        PracticeUsageLog.metric.in_(metrics),
+    ).group_by(PracticeUsageLog.date, PracticeUsageLog.metric))
+    totals = {(day, metric): float(amount or 0.0) for day, metric, amount in rows}
     daily = []
-    for offset in range(6, -1, -1):
-        day = today - timedelta(days=offset)
+    for offset in range(7):
+        day = first + timedelta(days=offset)
         daily.append({
             "date": day.isoformat(),
-            "submissions": _sum("submissions", day),
-            "ai_tokens": _sum("ai_tokens", day),
-            "ai_amount": _sum("ai_amount", day),
+            **{metric: totals.get((day, metric), 0.0) for metric in metrics},
         })
     return {
         "date": today.isoformat(),
-        "submissions_today": _sum("submissions", today),
-        "ai_tokens_used": _sum("ai_tokens", today),
+        "submissions_today": daily[-1]["submissions"],
+        "ai_tokens_used": daily[-1]["ai_tokens"],
         "ai_budget_tokens": int(settings.daily_ai_budget_tokens or 0),
-        "ai_amount_used": _sum("ai_amount", today),
+        "ai_amount_used": daily[-1]["ai_amount"],
         "ai_budget_amount": float(settings.daily_ai_budget_amount or 0.0),
         "queue": {
             "queued": practice_queue.queued_count(db),
