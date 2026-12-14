@@ -119,8 +119,9 @@ async function handleOverride(payload) {
   error.value = ''
   try {
     await aiGradingAPI.overrideGrade(gradeId, payload)
-    await fetchDetail()
+    // 重新加载会卸载并重建复核面板；先清理已保存草稿，避免被恢复为下一次调整。
     reviewPanelRef.value?.clearDraft()
+    await fetchDetail()
     reviewPanelRef.value?.closeEditor()
   } catch (e) {
     error.value = e.response?.data?.detail?.message || e.message || '覆盖失败'
