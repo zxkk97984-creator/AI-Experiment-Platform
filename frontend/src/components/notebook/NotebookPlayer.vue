@@ -29,7 +29,8 @@ const showMenu = ref(false)
 const labEnabled = ref(false)
 const labPanel = ref(null)
 const stagePanel = ref(null)
-let leaving = false
+const navigation = createLatestRequestGuard()
+let pendingNavigation = null
 const notebookRequest = createLatestRequestGuard()
 
 const statusClass = computed(() => {
@@ -149,21 +150,28 @@ async function loadNotebook(mode, entryId, courseId, query) {
 onMounted(() => loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query))
 
 // ── 路由保护 ──
-onBeforeRouteLeave(async (_to, _from) => {
-  if (leaving) return true
-  leaving = true
-  const ok = await store.canNavigate()
-  if (!ok) { leaving = false; return false }
-  return true
-})
+// 连续点击只触发一次保存和离开确认，后一次导航也必须等待同一结果。
+// 放行只对当前目标生效，不能让后续跳转沿用本次的许可。
+async function mayNavigate() {
+  const token = navigation.begin()
+  const check = pendingNavigation ??= store.canNavigate()
+  try {
+    return (await check) && navigation.isLatest(token)
+  } finally {
+    if (pendingNavigation === check) pendingNavigation = null
+  }
+}
+
+onBeforeRouteLeave(mayNavigate)
 
 // 同一路由切换 lesson/module 时重新 load
 onBeforeRouteUpdate(async (to, from) => {
-  if (leaving) return
   if (to.params.id === from.params?.id && to.params.lid === from.params?.lid
-      && positiveRouteId(to.query?.offering_id) === positiveRouteId(from.query?.offering_id)) return
-  const ok = await store.canNavigate()
-  if (!ok) return false
+      && positiveRouteId(to.query?.offering_id) === positiveRouteId(from.query?.offering_id)) {
+    navigation.invalidate()
+    return
+  }
+  if (!(await mayNavigate())) return false
   progression.destroy()
   store.destroy()
   if (to.params.lid) await loadNotebook('lesson', to.params.lid, to.params.id, to.query)
@@ -190,6 +198,7 @@ if (typeof window !== 'undefined') {
 }
 
 onBeforeUnmount(() => {
+  navigation.invalidate()
   notebookRequest.invalidate()
   progression.destroy()
   store.destroy()

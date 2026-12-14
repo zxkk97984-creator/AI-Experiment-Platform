@@ -224,6 +224,60 @@ describe('NotebookPlayer', () => {
     expect(wrapper.text()).not.toContain('加载失败')
   })
 
+  it.each([false, true])('连续返回共享同一次保存判定，只放行最后一次导航（允许=%s）', async allowed => {
+    const view = await mountPlayer()
+    let decide
+    const check = vi.spyOn(useExperimentStore(), 'canNavigate').mockReturnValue(
+      new Promise(resolve => { decide = resolve }),
+    )
+    const first = routerState.leaveHook({}, {})
+    const second = routerState.leaveHook({}, {})
+    const settled = vi.fn()
+    second.then(settled)
+    await flushPromises()
+    expect(settled).not.toHaveBeenCalled()
+    decide(allowed)
+    await expect(Promise.all([first, second])).resolves.toEqual([false, allowed])
+    expect(check).toHaveBeenCalledOnce()
+    view.unmount()
+  })
+
+  it('离开被其他守卫取消后，下次返回仍需检查新修改', async () => {
+    const view = await mountPlayer()
+    const check = vi.spyOn(useExperimentStore(), 'canNavigate').mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+    await expect(routerState.leaveHook({}, {})).resolves.toBe(true)
+    await expect(routerState.leaveHook({}, {})).resolves.toBe(false)
+    expect(check).toHaveBeenCalledTimes(2)
+    view.unmount()
+  })
+
+  it('返回与原地切换实验交错时，取消离开不会切换记录', async () => {
+    const view = await mountPlayer()
+    const store = useExperimentStore()
+    const check = vi.spyOn(store, 'canNavigate').mockResolvedValue(false)
+    const destroy = vi.spyOn(store, 'destroy')
+    experimentsAPI.ensureForModule.mockClear()
+    const leave = routerState.leaveHook({}, {})
+    const update = routerState.updateHook({ params: { id: 8 } }, { params: { id: 7 } })
+    await expect(Promise.all([leave, update])).resolves.toEqual([false, false])
+    expect(check).toHaveBeenCalledOnce()
+    expect(destroy).not.toHaveBeenCalled()
+    expect(experimentsAPI.ensureForModule).not.toHaveBeenCalled()
+    view.unmount()
+  })
+
+  it('保存期间连续切换实验只加载最后一个目标', async () => {
+    const view = await mountPlayer()
+    const check = vi.spyOn(useExperimentStore(), 'canNavigate').mockResolvedValue(true)
+    experimentsAPI.ensureForModule.mockClear()
+    const first = routerState.updateHook({ params: { id: 8 } }, { params: { id: 7 } })
+    const second = routerState.updateHook({ params: { id: 9 } }, { params: { id: 7 } })
+    await Promise.all([first, second])
+    expect(check).toHaveBeenCalledOnce()
+    expect(experimentsAPI.ensureForModule.mock.calls).toEqual([[9]])
+    view.unmount()
+  })
+
   it('blocks route leave when the store cannot safely save', async () => {
     const wrapper = await mountPlayer()
     const store = useExperimentStore()
