@@ -34,6 +34,14 @@ def create_engine_from_url(database_url: str, *, settings=None):
             cursor.execute("PRAGMA foreign_keys=ON")
             cursor.close()
 
+        # sqlite3 的旧式事务控制会延迟 BEGIN 到首条 DML。若首条写入在
+        # SAVEPOINT 内，RELEASE 就会提前提交，外层 rollback 无法再撤销。
+        # 只在缺少真实外层事务时补 BEGIN，不改变普通 SELECT 的锁行为。
+        @event.listens_for(engine, "savepoint")
+        def _ensure_sqlite_outer_transaction(connection, _name):
+            if not connection.connection.driver_connection.in_transaction:
+                connection.exec_driver_sql("BEGIN")
+
     return engine
 
 
