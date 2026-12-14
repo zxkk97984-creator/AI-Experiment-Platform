@@ -114,12 +114,19 @@ def binding_options(offering_id: int, db=Depends(get_db), user=Depends(require_r
     config = grades.config_read(db, book) if book else grades.book_config_for(db, offering_id)
     bindings = []
     if book:
-        for col in db.scalars(select(grades.GradebookColumn).where(
-                grades.GradebookColumn.gradebook_id == book.id, grades.GradebookColumn.source_id.is_not(None))):
-            source = db.get(grades.OfferingExperiment, col.source_id) if col.source_kind == 'experiment' else None
-            bindings.append({'kind': col.source_kind, 'id': col.source_id, 'enabled': not col.inactive,
-                             'entry': f'{source.entry_kind}:{source.entry_id}' if source else None,
-                             'category_key': db.get(grades.GradebookCategory, col.category_id).key})
+        column, category, lab = grades.GradebookColumn, grades.GradebookCategory, grades.OfferingExperiment
+        # Include disabled bindings; only experiments have a lesson/module key.
+        linked = (select(column.source_kind, column.source_id, column.inactive, category.key,
+                         lab.entry_kind, lab.entry_id)
+                  .select_from(column)
+                  .join(category, category.id == column.category_id)
+                  .outerjoin(lab, (column.source_kind == 'experiment') & (column.source_id == lab.id)
+                             & (lab.offering_id == offering_id))
+                  .where(column.gradebook_id == book.id, column.source_id.is_not(None)))
+        for kind, ident, inactive, key, entry_kind, entry_id in db.execute(linked):
+            bindings.append({'kind': kind, 'id': ident, 'enabled': not inactive,
+                             'entry': f'{entry_kind}:{entry_id}' if entry_kind else None,
+                             'category_key': key})
     sources = grades.source_options(db, offering_id)
     exams = [s for s in sources if s['kind'] == 'exam' and any(
         b['kind'] == 'exam' and b['id'] == s['id'] and b['enabled'] for b in bindings)]
