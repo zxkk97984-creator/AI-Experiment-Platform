@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
@@ -7,6 +7,7 @@ import CredentialExportPanel from '../../components/admin/CredentialExportPanel.
 import { administrativeAPI } from '../../api/administrative.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { usersAPI } from '../../api/users.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useAppStore } from '../../stores/app.js'
 
 const app = useAppStore()
@@ -17,6 +18,9 @@ const classPage = ref(1)
 const studentPage = ref(1)
 const loading = ref(true)
 const rosterLoading = ref(false)
+const classesFailed = ref(false)
+const rosterFailed = ref(false)
+const rosterRequest = createLatestRequestGuard()
 const query = ref('')
 const pageSize = 20
 const createOpen = ref(false)
@@ -65,17 +69,19 @@ function administrativeClassLabel(item) {
   return item.code ? `${base}（${item.code}）` : base
 }
 async function loadRoster(id) {
+  const request = rosterRequest.begin()
+  rosterFailed.value = false
   rosterLoading.value = true
   roster.value = []
   studentPage.value = 1
   try {
     const response = await offeringsAPI.students(Number(id))
-    if (String(selectedClassId.value) !== String(id)) return
+    if (!rosterRequest.isLatest(request)) return
     roster.value = response.data.items || []
   } catch {
-    if (String(selectedClassId.value) === String(id)) app.showToast('加载授课名单失败，请重试', 'error')
+    if (rosterRequest.isLatest(request)) rosterFailed.value = true
   } finally {
-    if (String(selectedClassId.value) === String(id)) rosterLoading.value = false
+    if (rosterRequest.isLatest(request)) rosterLoading.value = false
   }
 }
 async function selectClass(item) {
@@ -88,6 +94,7 @@ async function selectClass(item) {
   await loadRoster(item.id)
 }
 async function load() {
+  classesFailed.value = false
   loading.value = true
   try {
     const first = await offeringsAPI.list({ page: 1, page_size: 100 })
@@ -105,14 +112,14 @@ async function load() {
   } catch {
     classes.value = []
     roster.value = []
-    app.showToast('加载课程教学班失败，请重试', 'error')
+    classesFailed.value = true
   } finally {
     loading.value = false
   }
 }
 async function changeClassPage(nextPage) {
   classPage.value = nextPage
-  studentPage.value = 1
+  if (visibleClasses.value.length) await selectClass(visibleClasses.value[0])
 }
 function searchStudents() { studentPage.value = 1 }
 function clearSearch() { query.value = ''; studentPage.value = 1 }
@@ -220,7 +227,9 @@ function openCredentials(student) {
   credentialStudent.value = student
 }
 
+watch(query, searchStudents)
 onMounted(load)
+onBeforeUnmount(() => rosterRequest.invalidate())
 </script>
 
 <template>
@@ -245,6 +254,10 @@ onMounted(load)
           <div class="panel-head"><div class="ph-label"><p class="eyebrow">Offerings</p><h3>课程教学班</h3></div></div>
           <div class="panel-body">
             <div v-if="loading" class="loading-text">加载中…</div>
+            <div v-else-if="classesFailed" role="alert" class="empty">
+              <p>课程教学班加载失败。</p>
+              <button type="button" class="button button-secondary" @click="load">重新加载教学班</button>
+            </div>
             <div v-else-if="classes.length === 0" class="empty">
               <div class="empty-mark"><AppIcon name="user" :size="20" /></div>
               <h3>暂无课程教学班</h3>
@@ -288,7 +301,12 @@ onMounted(load)
               </button>
             </label>
             <button type="button" class="button button-secondary roster-search-button" @click="searchStudents">搜索</button>
-            <div v-if="rosterLoading" class="loading-text">正在加载授课名单…</div>
+            <div v-if="loading || rosterLoading" class="loading-text">正在加载授课名单…</div>
+            <div v-else-if="!selectedClass" class="empty">请先选择课程教学班。</div>
+            <div v-else-if="rosterFailed" role="alert" class="empty">
+              <p>授课名单加载失败。</p>
+              <button type="button" class="button button-secondary" @click="loadRoster(selectedClass.id)">重新加载名单</button>
+            </div>
             <div v-else-if="filteredStudents.length === 0" class="empty">
               <div class="empty-mark"><AppIcon name="user" :size="20" /></div>
               <h3>{{ roster.length ? '没有匹配学员' : '暂无学员' }}</h3>

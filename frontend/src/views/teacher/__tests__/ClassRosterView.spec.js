@@ -65,6 +65,70 @@ describe('教师课程教学班名单', () => {
     expect(api.students).toHaveBeenCalledTimes(1)
   })
 
+  it('在名单第二页输入搜索词时立即返回第一页，不出现无分页器的空表', async () => {
+    const items = Array.from({ length: 21 }, (_, i) => ({ id: i + 1, real_name: '同学' + i, status: 'active' }))
+    api.students.mockResolvedValueOnce({ data: { items } })
+    const wrapper = mountPage(); await flushPromises()
+    await wrapper.get('nav[aria-label="授课名单分页"] button[aria-label="下一页"]').trigger('click')
+    expect(wrapper.get('tbody').text()).toContain('同学20')
+    await wrapper.get('input[type="search"]').setValue('同学0')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    expect(wrapper.get('tbody').text()).toContain('同学0')
+    expect(api.students).toHaveBeenCalledTimes(1)
+  })
+
+  it('教学班翻页时管理链接和名单跟随当前页首项，不保留隐藏班级的操作', async () => {
+    const items = Array.from({ length: 21 }, (_, i) => ({ ...offerings[0], id: 11 + i, code: 'PY-' + i }))
+    api.list.mockResolvedValueOnce({ data: { items } })
+    const wrapper = mountPage(); await flushPromises()
+    await wrapper.get('input[type="search"]').setValue('乙同学')
+    await wrapper.get('nav[aria-label="课程教学班列表分页"] button[aria-label="下一页"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.class-row.active').text()).toContain('PY-20')
+    expect(wrapper.find('a[href="/teacher/offerings/31"]').exists()).toBe(true)
+    expect(wrapper.get('input[type="search"]').element.value).toBe('')
+    expect(api.students).toHaveBeenLastCalledWith(31)
+    expect(wrapper.get('tbody').text()).toContain('甲同学')
+  })
+
+  it('切换 A → B → A → B 后，第一次 B 的迟到响应不会覆盖再次打开的 B', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    let resolveFirst
+    api.students.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    const [a, b] = wrapper.findAll('.class-row')
+    await b.trigger('click')
+    await a.trigger('click')
+    await b.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('tbody').text()).toContain('甲同学')
+    resolveFirst({ data: { items: [students[1]] } })
+    await flushPromises()
+    expect(wrapper.get('tbody').text()).toContain('甲同学')
+    expect(wrapper.get('tbody').text()).not.toContain('乙同学')
+  })
+
+  it('加载名单失败时不误报班级为空，重试只读取当前教学班', async () => {
+    api.students.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountPage(); await flushPromises()
+    expect(wrapper.text()).not.toContain('暂无学员')
+    await buttonByText(wrapper, '重新加载名单').trigger('click')
+    await flushPromises()
+    expect(api.students).toHaveBeenLastCalledWith(11)
+    expect(wrapper.get('tbody').text()).toContain('乙同学')
+    expect(api.list).toHaveBeenCalledTimes(1)
+  })
+
+  it('教学班列表请求失败不会引导教师联系管理员分班，重试恢复首班', async () => {
+    api.list.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountPage(); await flushPromises()
+    expect(wrapper.text()).not.toContain('暂无课程教学班')
+    expect(wrapper.text()).not.toContain('暂无学员')
+    await buttonByText(wrapper, '重新加载教学班').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.class-row.active').text()).toContain('PY-A')
+    expect(wrapper.get('tbody').text()).toContain('甲同学')
+  })
+
   it('提供课程名单管理与逐行重置、凭据入口', async () => {
     const wrapper = mountPage(); await flushPromises()
     expect(wrapper.get('a[href="/teacher/offerings/11"]').text()).toBe('管理课程名单')
