@@ -4,6 +4,7 @@ import AppIcon from '../ui/AppIcon.vue'
 import CourseFormModal from './CourseFormModal.vue'
 import CourseWhitelistManager from './CourseWhitelistManager.vue'
 import { coursesAPI } from '../../api/courses.js'
+import { useAuthStore } from '../../stores/auth.js'
 import { useAppStore } from '../../stores/app.js'
 
 const props = defineProps({
@@ -12,6 +13,7 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'created'])
 const app = useAppStore()
+const auth = useAuthStore()
 
 const titleInput = ref(null)
 const form = reactive({
@@ -41,7 +43,9 @@ const ALLOWED_COVER_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif
 
 const isBusy = computed(() => ['creating', 'syncing-whitelist', 'uploading'].includes(phase.value))
 const canSubmit = computed(() => form.title.trim().length > 0 && !isBusy.value && phase.value === 'idle')
-const hasPostCreateFailure = computed(() => phase.value === 'created' && Boolean(createError.value || coverError.value))
+const fieldsLocked = computed(() => isBusy.value || createdCourseId.value !== null)
+const needsFollowUp = computed(() => phase.value === 'created')
+const canRetry = computed(() => needsFollowUp.value && (!coverError.value || selectedCoverFile.value !== null))
 const submitLabel = computed(() => {
   if (phase.value === 'creating') return '创建中…'
   if (phase.value === 'syncing-whitelist') return '保存白名单中…'
@@ -83,8 +87,11 @@ function resetForm() {
 
 function closeModal() {
   if (isBusy.value) return
+  const refreshList = createdCourseId.value !== null
   resetForm()
-  emit('close')
+  // A saved draft remains even if the user dismisses the follow-up step.
+  if (refreshList) emit('created')
+  else emit('close')
 }
 
 function handleEscape(event) {
@@ -100,7 +107,7 @@ function validateCoverFile(file) {
 }
 
 function selectCoverFile(file) {
-  if (!file) return
+  if (isBusy.value || !file) return
   const validationError = validateCoverFile(file)
   if (validationError) {
     coverError.value = validationError
@@ -139,7 +146,7 @@ function buildPayload() {
     academic_term_id: form.academic_term_id || null,
     start_time: form.start_time ? form.start_time.slice(0, 16) : null,
     visibility: form.visibility,
-    default_score: Number(form.default_score || 100),
+    default_score: form.default_score === '' || form.default_score == null ? 100 : Number(form.default_score),
   }
 }
 
@@ -174,7 +181,7 @@ async function uploadCover(courseId) {
 }
 
 async function syncWhitelist(courseId) {
-  if (form.visibility !== 'whitelist' || !form.whitelist_students.length) return true
+  if (!auth.isAdmin || form.visibility !== 'whitelist' || !form.whitelist_students.length) return true
 
   phase.value = 'syncing-whitelist'
   createError.value = ''
@@ -182,7 +189,13 @@ async function syncWhitelist(courseId) {
     for (const student of form.whitelist_students) {
       const studentId = Number(student.id)
       if (syncedWhitelistStudentIds.has(studentId)) continue
-      await coursesAPI.addWhitelistStudent(courseId, studentId)
+      try {
+        await coursesAPI.addWhitelistStudent(courseId, studentId)
+      } catch (error) {
+        // The previous POST may have succeeded even if its response was lost.
+        const response = error.response
+        if (response?.status !== 409 || response.data?.detail?.code !== 'WHITELIST_ENTRY_EXISTS') throw error
+      }
       syncedWhitelistStudentIds.add(studentId)
     }
     return true
@@ -207,6 +220,7 @@ function completeCreation() {
 }
 
 async function handleSubmit() {
+  if (fieldsLocked.value) return
   titleError.value = ''
   createError.value = ''
   if (!form.title.trim()) {
@@ -229,13 +243,14 @@ async function handleSubmit() {
 }
 
 async function retryPostCreate() {
-  if (!createdCourseId.value || isBusy.value) return
+  if (!createdCourseId.value || !canRetry.value) return
   await completePostCreate()
 }
 
 function continueWithoutPostCreate() {
   if (!createdCourse.value || isBusy.value) return
-  completeCreation()
+  app.showToast('草稿已创建，请到课程设置处理未完成的步骤', 'info')
+  emit('created', createdCourse.value)
 }
 
 onMounted(() => {
@@ -265,23 +280,23 @@ onBeforeUnmount(() => {
           <div class="course-create-grid">
             <label class="course-create-field course-create-field-full">
               <span>课程名称 <em>*</em></span>
-              <input ref="titleInput" v-model="form.title" placeholder="输入课程名称" :disabled="isBusy" />
+              <input ref="titleInput" v-model="form.title" placeholder="输入课程名称" :disabled="fieldsLocked" />
               <small v-if="titleError" class="course-create-error">{{ titleError }}</small>
             </label>
 
             <label class="course-create-field course-create-field-full">
               <span>课程编号 <small>可选</small></span>
-              <input v-model="form.code" placeholder="例如：CS101" :disabled="isBusy" />
+              <input v-model="form.code" placeholder="例如：CS101" maxlength="50" :disabled="fieldsLocked" />
             </label>
 
             <label class="course-create-field course-create-field-full">
               <span>课程简介 <small>可选</small></span>
-              <textarea v-model="form.description" rows="3" placeholder="输入课程简介" :disabled="isBusy"></textarea>
+              <textarea v-model="form.description" rows="3" placeholder="输入课程简介" :disabled="fieldsLocked"></textarea>
             </label>
 
             <label class="course-create-field">
               <span>所属学期 <small>可选</small></span>
-              <DsSelect v-model="form.academic_term_id" :disabled="isBusy">
+              <DsSelect v-model="form.academic_term_id" :disabled="fieldsLocked">
                 <option :value="null">暂不设置</option>
                 <option v-for="term in props.terms" :key="term.id" :value="term.id" :disabled="term.status === 'closed'">
                   {{ term.name }}{{ term.status === 'closed' ? '（已关闭）' : '' }}
@@ -291,7 +306,7 @@ onBeforeUnmount(() => {
 
             <label class="course-create-field">
               <span>开课时间 <small>可选</small></span>
-              <input v-model="form.start_time" type="datetime-local" :disabled="isBusy" />
+              <input v-model="form.start_time" type="datetime-local" :disabled="fieldsLocked" />
             </label>
 
             <div class="course-create-field course-create-field-full">
@@ -301,7 +316,7 @@ onBeforeUnmount(() => {
 
             <label class="course-create-field">
               <span>课程可见范围</span>
-              <DsSelect v-model="form.visibility" data-testid="course-create-visibility" :disabled="isBusy">
+              <DsSelect v-model="form.visibility" data-testid="course-create-visibility" :disabled="fieldsLocked">
                 <option value="private">仅自己可见</option>
                 <option value="class">教学班可见</option>
                 <option value="whitelist">指定学生可见</option>
@@ -310,15 +325,21 @@ onBeforeUnmount(() => {
 
             <label class="course-create-field">
               <span>默认评分</span>
-              <input v-model.number="form.default_score" type="number" min="0" step="1" :disabled="isBusy" />
+              <input v-model.number="form.default_score" type="number" min="0" step="1" :disabled="fieldsLocked" />
             </label>
           </div>
 
-          <CourseWhitelistManager
-            v-if="form.visibility === 'whitelist'"
-            v-model="form.whitelist_students"
-            class="course-create-whitelist"
-          />
+          <template v-if="form.visibility === 'whitelist'">
+            <CourseWhitelistManager
+              v-if="auth.isAdmin"
+              v-model="form.whitelist_students"
+              :inert="fieldsLocked"
+              class="course-create-whitelist"
+            />
+            <p v-else class="course-create-hint">
+              已选择指定学生可见。请先创建草稿，待管理员安排本课程的教学班和学生后，再到「课程设置」添加本人授课班级的学生。
+            </p>
+          </template>
 
           <section class="course-cover-create-field" aria-label="课程图片上传">
             <div class="course-create-field-label">
@@ -360,16 +381,16 @@ onBeforeUnmount(() => {
           </section>
 
           <p v-if="createError" class="course-create-error course-create-form-error" role="alert">{{ createError }}</p>
-          <p v-if="hasPostCreateFailure" class="course-create-upload-warning" role="status">
-            课程已创建，但{{ createError || `封面${coverError}` }}。可以重试，也可以稍后到课程设置中处理。
+          <p v-if="needsFollowUp" class="course-create-upload-warning" role="status">
+            课程已创建，但{{ createError || (coverError ? `封面${coverError}` : '新封面尚未上传') }}。可以重试，也可以稍后到课程设置中处理。
           </p>
 
         <template #actions>
-          <button class="btn-ghost" type="button" :disabled="isBusy" @click="closeModal">取消</button>
-          <template v-if="hasPostCreateFailure">
+          <button class="btn-ghost" type="button" :disabled="isBusy" @click="closeModal">{{ needsFollowUp ? '返回列表' : '取消' }}</button>
+          <template v-if="needsFollowUp">
             <button class="btn-ghost" type="button" @click="continueWithoutPostCreate">稍后处理</button>
-            <button class="btn-primary" type="button" :disabled="isBusy" @click="retryPostCreate">
-              {{ coverError && !createError ? '重试上传' : '重试保存' }}
+            <button class="btn-primary" type="button" :disabled="!canRetry" @click="retryPostCreate">
+              {{ createError ? '重试保存' : '重试上传' }}
             </button>
           </template>
           <button v-else class="btn-primary" type="submit" :disabled="!canSubmit">{{ submitLabel }}</button>

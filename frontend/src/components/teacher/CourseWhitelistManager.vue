@@ -10,6 +10,7 @@ import AppIcon from '../ui/AppIcon.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { usersAPI } from '../../api/users.js'
 import { useAppStore } from '../../stores/app.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const props = defineProps({
   courseId: { type: [String, Number], default: null },
@@ -26,6 +27,9 @@ const page = ref(1)
 const pageSize = 20
 const loading = ref(true)
 const loadingMore = ref(false)
+const listFailed = ref(false)
+const listRequests = createLatestRequestGuard()
+const searchRequests = createLatestRequestGuard()
 
 const searchQuery = ref('')
 const candidates = ref([])
@@ -47,52 +51,64 @@ const visibleEntries = computed(() => (
 const visibleTotal = computed(() => (isDraftMode.value ? props.modelValue.length : total.value))
 
 async function loadWhitelist(reset = true) {
+  const request = listRequests.begin()
+  const nextPage = reset ? 1 : page.value + 1
   if (reset) {
-    page.value = 1
+    listFailed.value = false
+    loadingMore.value = false
     loading.value = true
   } else {
     loadingMore.value = true
   }
   try {
     const res = await coursesAPI.listWhitelist(props.courseId, {
-      page: page.value,
+      page: nextPage,
       page_size: pageSize,
     })
+    if (!listRequests.isLatest(request)) return
+    page.value = nextPage
     const items = res.data.items || []
     if (reset) entries.value = items
     else entries.value = [...entries.value, ...items]
     total.value = res.data.total ?? entries.value.length
   } catch (e) {
+    if (!listRequests.isLatest(request)) return
+    if (reset) listFailed.value = true
     app.showToast(e.response?.data?.detail?.message || '白名单加载失败', 'error')
   } finally {
-    loading.value = false
-    loadingMore.value = false
+    if (listRequests.isLatest(request)) {
+      loading.value = false
+      loadingMore.value = false
+    }
   }
 }
 
 function loadMore() {
-  if (!hasMore.value || loadingMore.value) return
-  page.value += 1
+  if (!hasMore.value || loading.value || loadingMore.value || listFailed.value) return
   loadWhitelist(false)
 }
 
 async function searchStudents() {
+  const request = searchRequests.begin()
+  searching.value = true
   try {
     const res = await usersAPI.listStudents({
       q: searchQuery.value.trim(),
       page: 1,
       page_size: 20,
     })
-    candidates.value = res.data.items || []
+    if (searchRequests.isLatest(request)) candidates.value = res.data.items || []
   } catch (e) {
+    if (!searchRequests.isLatest(request)) return
     app.showToast(e.response?.data?.detail?.message || '学生查询失败', 'error')
     candidates.value = []
   } finally {
-    searching.value = false
+    if (searchRequests.isLatest(request)) searching.value = false
   }
 }
 
 function onSearchInput() {
+  searchRequests.invalidate()
   searching.value = true
   clearTimeout(debounceTimer)
   debounceTimer = setTimeout(searchStudents, 300)
@@ -152,14 +168,18 @@ onMounted(() => {
   searchStudents()
 })
 
-onBeforeUnmount(() => clearTimeout(debounceTimer))
+onBeforeUnmount(() => {
+  clearTimeout(debounceTimer)
+  listRequests.invalidate()
+  searchRequests.invalidate()
+})
 </script>
 
 <template>
   <section class="whitelist-manager" aria-label="可见学生白名单">
     <div class="wl-heading">
       <h3>可见学生白名单</h3>
-      <span class="wl-count">{{ visibleTotal }} 名学生</span>
+      <span v-if="!loading && !listFailed" class="wl-count">{{ visibleTotal }} 名学生</span>
     </div>
     <p class="wl-tip">
       <AppIcon name="info" :size="14" />
@@ -168,6 +188,10 @@ onBeforeUnmount(() => clearTimeout(debounceTimer))
 
     <!-- 已加入列表 -->
     <div v-if="loading" class="wl-loading">正在加载名单…</div>
+    <p v-else-if="listFailed" role="alert">
+      名单暂时无法加载。
+      <button type="button" class="btn btn-secondary btn-sm wl-retry" @click="loadWhitelist()">重试</button>
+    </p>
     <template v-else>
       <div v-if="visibleEntries.length === 0" class="wl-empty">
         当前未添加学生，保存为白名单后将没有学生可以看到该课程。
@@ -229,7 +253,7 @@ onBeforeUnmount(() => clearTimeout(debounceTimer))
           v-else
           type="button"
           class="wl-add"
-          :disabled="mutationIds.has(student.id)"
+          :disabled="loading || listFailed || mutationIds.has(student.id)"
           @click="addStudent(student)"
         >
           添加

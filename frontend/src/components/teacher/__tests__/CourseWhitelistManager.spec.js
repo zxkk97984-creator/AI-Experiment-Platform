@@ -181,4 +181,77 @@ describe('CourseWhitelistManager 白名单管理', () => {
     expect(wrapper.findAll('.wl-item').length).toBe(2)
     expect(wrapper.text()).toContain('stu_b')
   })
+
+  it('加载第二页失败后重试仍读第二页，不能跳过名单', async () => {
+    const first = Array.from({ length: 20 }, (_, i) => entry(student(i + 1, 'student-' + i)))
+    coursesMock.listWhitelist.mockResolvedValueOnce({ data: { items: first, total: 21 } })
+      .mockRejectedValueOnce(new Error('网络断开'))
+      .mockResolvedValueOnce({ data: { items: [entry(student(21, '末名学生'))], total: 21 } })
+    usersMock.listStudents.mockResolvedValue({ data: listData([]) })
+    const wrapper = mountManager()
+    await flushPromises()
+    for (let i = 0; i < 2; i++) {
+      await wrapper.get('.wl-more').trigger('click')
+      await flushPromises()
+    }
+    expect(coursesMock.listWhitelist.mock.calls.map(([, params]) => params.page)).toEqual([1, 2, 2])
+    expect(wrapper.findAll('.wl-selected-list li')).toHaveLength(21)
+    expect(wrapper.text()).toContain('末名学生')
+    wrapper.unmount()
+  })
+
+  it('首屏请求失败不能误报空名单，提供重试', async () => {
+    coursesMock.listWhitelist.mockRejectedValueOnce(new Error('断网'))
+      .mockResolvedValueOnce({ data: listData([entry(student(2, '重读结果'))]) })
+    usersMock.listStudents.mockResolvedValue({ data: listData([]) })
+    const wrapper = mountManager()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('当前未添加学生')
+    await wrapper.get('.wl-retry').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('重读结果')
+    wrapper.unmount()
+  })
+
+  it('添加学生触发刷新后，迟到的旧分页不能污染新名单', async () => {
+    let finish
+    coursesMock.listWhitelist.mockResolvedValueOnce({ data: { items: [entry(student(1, '原名单'))], total: 21 } })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ data: listData([entry(student(2, '更新名单'))]) })
+    usersMock.listStudents.mockResolvedValue({ data: listData([student(2, '更新名单')]) })
+    coursesMock.addWhitelistStudent.mockResolvedValue({})
+    const wrapper = mountManager()
+    await flushPromises()
+    await wrapper.get('.wl-more').trigger('click')
+    await wrapper.get('.wl-add').trigger('click')
+    await flushPromises()
+    finish({ data: { items: [entry(student(3, '失效学生'))], total: 21 } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('更新名单')
+    expect(wrapper.text()).not.toContain('失效学生')
+    expect(wrapper.text()).toContain('1 名学生')
+    wrapper.unmount()
+  })
+
+  it('候选搜索按当前输入词隔离，迟到的结果不能替换新选择', async () => {
+    vi.useFakeTimers()
+    let finish
+    coursesMock.listWhitelist.mockResolvedValue({ data: listData([]) })
+    usersMock.listStudents.mockResolvedValueOnce({ data: listData([]) })
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ data: listData([student(2, '学生乙')]) })
+    const wrapper = mountManager()
+    await flushPromises()
+    for (const q of ['甲', '乙']) {
+      await wrapper.get('input[type="search"]').setValue(q)
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+    }
+    finish({ data: listData([student(1, '学生甲')]) })
+    await flushPromises()
+    expect(wrapper.text()).toContain('学生乙')
+    expect(wrapper.text()).not.toContain('学生甲')
+    wrapper.unmount()
+    vi.useRealTimers()
+  })
 })
