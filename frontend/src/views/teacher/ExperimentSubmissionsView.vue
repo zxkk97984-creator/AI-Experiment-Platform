@@ -12,7 +12,8 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { formatDateTime } from '../../utils/format.js'
-import { submissionOptions } from '../../utils/submissionEntryFilter.js'
+import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
+import { submissionEntry, submissionOptions } from '../../utils/submissionEntryFilter.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const route = useRoute()
@@ -29,10 +30,13 @@ const pageSize = 10
 const total = ref(0)
 const summary = reactive({ total: 0, pending: 0, graded: 0 })
 const filterOptions = reactive({ courses: [], entries: [] })
+const initialEntryId = positiveRouteId(route.query.entry_id)
 const filters = reactive({
   q: typeof route.query.q === 'string' ? route.query.q : '',
   courseId: '',
-  entry: null,
+  entry: initialEntryId && ['lesson', 'module'].includes(route.query.entry_type)
+    ? submissionEntry({ id: initialEntryId, entry_type: route.query.entry_type })
+    : null,
   reviewStatus: '',
   sort: 'submitted_desc',
 })
@@ -40,7 +44,17 @@ const filters = reactive({
 let searchTimer = null
 const requestGuard = createLatestRequestGuard()
 
-const entryOptions = computed(() => submissionOptions(filterOptions.entries))
+const entryOptions = computed(() => {
+  const options = submissionOptions(filterOptions.entries)
+  const selected = filters.entry
+  // 深链指向尚无提交的实验或旧后端没有来源标识时，不能误显示为“全部实验”。
+  if (selected && !options.some(option => option.key === selected.key)) {
+    const unknownSource = options.some(option => option.id === selected.id && !option.entryType)
+    const label = unknownSource || !selected.entryType ? '未区分来源' : selected.entryType === 'module' ? '独立实验' : '课时实验'
+    options.unshift({ ...selected, label: label + ' · 编号 ' + selected.id })
+  }
+  return options
+})
 const selectedEntry = computed({
   get: () => filters.entry?.key || '',
   set(key) { filters.entry = entryOptions.value.find(entry => entry.key === key) || null },

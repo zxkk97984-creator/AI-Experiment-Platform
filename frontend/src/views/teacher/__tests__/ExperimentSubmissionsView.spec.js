@@ -10,9 +10,9 @@ vi.mock('../../../stores/auth.js', () => ({
   useAuthStore: () => ({ isAdmin: false, isTeacher: true }),
 }))
 
-const { routerPush } = vi.hoisted(() => ({ routerPush: vi.fn() }))
+const { routerPush, route } = vi.hoisted(() => ({ routerPush: vi.fn(), route: { query: {}, path: '/teacher/submissions' } }))
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ query: {}, path: '/teacher/submissions' }),
+  useRoute: () => route,
   useRouter: () => ({ push: routerPush }),
 }))
 
@@ -73,6 +73,7 @@ describe('实验提交与评分列表', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    route.query = {}
     experimentsAPI.listSubmissions.mockResolvedValue({ data: LIST_RESPONSE })
   })
 
@@ -194,5 +195,37 @@ describe('实验提交与评分列表', () => {
 
     expect(wrapper.text()).toContain('提交记录暂时无法加载')
     expect(wrapper.text()).toContain('重新加载')
+  })
+
+  it('从实验管理深链进入，首个请求和下拉选中项均区分同号课时，清除筛选可恢复全部', async () => {
+    route.query = { entry_id: '8', entry_type: 'module' }
+    experimentsAPI.listSubmissions.mockResolvedValue({ data: {
+      ...LIST_RESPONSE,
+      filter_options: { entries: [
+        { id: 8, name: '实验甲', entry_type: 'lesson' },
+        { id: 8, name: '实验乙', entry_type: 'module' },
+      ] },
+    } })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(experimentsAPI.listSubmissions.mock.calls[0][0]).toMatchObject({ entry_id: 8, entry_type: 'module' })
+    expect(wrapper.get('select[aria-label="按实验筛选"]').element.selectedOptions[0].textContent).toContain('实验乙')
+    await wrapper.findAll('button').find(button => button.text() === '清除筛选').trigger('click')
+    await flushPromises()
+    const latest = experimentsAPI.listSubmissions.mock.calls.at(-1)[0]
+    expect(latest).not.toHaveProperty('entry_id')
+    expect(latest).not.toHaveProperty('entry_type')
+    wrapper.unmount()
+  })
+
+  it('旧接口未提供来源时，避免把同号选项当作指定独立实验', async () => {
+    route.query = { entry_id: '8', entry_type: 'module' }
+    const wrapper = mountPage()
+    await flushPromises()
+    const selected = wrapper.get('select[aria-label="按实验筛选"]').element.selectedOptions[0].textContent
+    expect(selected).toContain('编号 8')
+    expect(selected).toContain('未区分来源')
+    expect(selected).not.toContain('数据分析入门')
+    wrapper.unmount()
   })
 })
