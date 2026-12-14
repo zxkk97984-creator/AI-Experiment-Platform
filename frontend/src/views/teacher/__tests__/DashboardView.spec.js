@@ -177,6 +177,102 @@ describe('教师首页 DashboardView', () => {
     expect(routerState.push).toHaveBeenCalledWith('/teacher/submissions/21')
   })
 
+  it('实验复核与人工待评分按状态分开，同号项切换后保持正确的队列按钮与目标', async () => {
+    const base = dashboardData().work_items[0]
+    const path = '/teacher/submissions/unified?kind=experiment&entry_id=21&entry_type=module&status='
+    const pending = { ...base, title: '人工评分', route: path + 'pending_grading' }
+    const review = { ...base, title: '教师复核', status: 'review_required', route: path + 'review_required' }
+    teacherMock.teacher.mockResolvedValue({ data: dashboardData({ work_items: [pending, review] }) })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.focus-kicker').text()).toContain('实验复核')
+    expect(wrapper.get('.focus-card').text()).not.toContain('AI 评分复核')
+    const reviewNode = wrapper.findAll('.queue-item')[1].element
+    const filter = label => wrapper.findAll('.segment').find(b => b.text() === label).trigger('click')
+    await filter('待复核')
+    expect(wrapper.findAll('.queue-item')).toHaveLength(1)
+    expect(wrapper.get('.queue-item').element).toBe(reviewNode)
+    await wrapper.get('.queue-item').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith(review.route)
+    await filter('全部')
+    expect(wrapper.findAll('.queue-item')[0].element).not.toBe(reviewNode)
+    await filter('待评分')
+    await wrapper.get('.queue-item').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith(pending.route)
+  })
+
+  it('按当前重点所列的评分批次汇总，不只取第一份且不把临近截止当成评分', async () => {
+    const base = dashboardData().work_items[0]
+    const grading = { ...base, kind: 'assignment_grading', route: '/teacher/submissions/unified?kind=assignment', count: 3 }
+    const deadline = { kind: 'deadline', id: 7, title: '作业即将截止', route: '/teacher/assignments/7/edit' }
+    teacherMock.teacher.mockResolvedValue({ data: dashboardData({ work_items: [base, deadline, grading] }) })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.focus-card h2').text()).toContain('4 份')
+    expect(wrapper.findAll('.review-stat')).toHaveLength(2)
+    await wrapper.get('.work-queue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith(base.route)
+  })
+
+  it('更紧急的截止提醒排在待评分之前时，不替换后台排序与首选操作', async () => {
+    const deadline = { kind: 'deadline', id: 7, title: '即将截止', route: '/teacher/assignments/7/edit' }
+    const work_items = [deadline, ...dashboardData().work_items]
+    teacherMock.teacher.mockResolvedValue({ data: dashboardData({ work_items }) })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.focus-card h2').text()).toBe('1 项教学提醒待处理')
+    expect(wrapper.findAll('.queue-item')).toHaveLength(2)
+    await wrapper.get('.work-queue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith(deadline.route)
+  })
+
+  it('只有截止和发布提醒时不声称有零份评分待确认', async () => {
+    const work_items = [
+      { kind: 'deadline', id: 3, title: '作业截止', route: '/teacher/assignments/3/edit' },
+      { kind: 'exam_release', id: 4, title: '考试待发布', route: '/teacher/exams/4/grades', status: 'pending_release' },
+    ]
+    teacherMock.teacher.mockResolvedValue({ data: dashboardData({ work_items, summary: { pending_grading_count: 0 } }) })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.focus-card h2').text()).toBe('2 项教学提醒待处理')
+    expect(wrapper.get('.focus-card').text()).not.toContain('待评分')
+    await wrapper.get('.work-queue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith(work_items[0].route)
+  })
+
+  it('仅 AI 复核仍显示原本类型，混合人工复核则用通用文案', async () => {
+    const base = { ...dashboardData().work_items[0], status: 'review_required' }
+    const ai = { ...base, kind: 'ai_review', route: '/teacher/ai-grading?kind=assignment', count: 4 }
+    for (const [work_items, label, count] of [[[ai], 'AI 评分复核', 4], [[base, ai], '评分复核', 5]]) {
+      teacherMock.teacher.mockResolvedValue({ data: dashboardData({ work_items }) })
+      const wrapper = mountView()
+      await flushPromises()
+      expect(wrapper.get('.focus-kicker').text()).toBe('今日重点 · ' + label)
+      expect(wrapper.get('.focus-card h2').text()).toContain(count + ' 份')
+      wrapper.unmount()
+    }
+  })
+
+  it.each([
+    [0, 60, '0.0'],
+    [84, 75, '84.0'],
+    [59.99, 70, '59.99'],
+    [null, 59.99, 'AI 59.99'],
+    [66, null, '66.0'],
+    [null, 78, 'AI 78.0'],
+    [null, 0, 'AI 0.0'],
+    [null, null, '—'],
+  ])('最近提交优先展示有效成绩，只有 AI 建议时明示来源：score=%s, ai=%s', async (score, ai_score, expected) => {
+    const recent = { ...dashboardData().recent_submissions[0], kind: 'assignment', score, ai_score }
+    teacherMock.teacher.mockResolvedValue({ data: dashboardData({ recent_submissions: [recent] }) })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.get('.recent-table .score-cell')
+    expect(cell.text()).toBe(expected)
+    expect(cell.attributes('data-label')).toBe('得分')
+    expect(wrapper.get('.recent-table thead').text()).not.toContain('AI 得分')
+  })
+
   it('课程概览展示分母式提交数与跳转', async () => {
     teacherMock.teacher.mockResolvedValue({ data: dashboardData() })
     const wrapper = mountView()
