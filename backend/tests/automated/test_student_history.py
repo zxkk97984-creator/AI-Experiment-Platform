@@ -154,3 +154,55 @@ def test_experiment_history_uses_snapshot_and_removes_hidden_cells_and_outputs(c
     body = client.get(f'{API}/experiment/{submission_id}', headers=headers).json()
     assert body['score'] == 99
     assert body['feedback'] == 'Published feedback'
+
+
+@pytest.mark.parametrize('closed', ['offering', 'term', 'class'])
+def test_closed_experiment_history_returns_to_feedback_until_reopened(
+        client, db_session_factory, history_owner, closed):
+    from app.models import AcademicTerm, Course, TeachingClass
+    from app.models.teaching import CourseOffering, OfferingExperiment
+    from conftest import grant_teaching_fixture
+
+    owner, headers, _ = history_owner
+    course_id = make_course(db_session_factory)
+    module_id = make_experiment_module(db_session_factory)
+    version_id = make_template_version(db_session_factory)
+    with db_session_factory() as db:
+        offering = grant_teaching_fixture(db, db.get(Course, course_id), [owner.id])
+        offering_id, term_id, class_id = offering.id, offering.academic_term_id, offering.teaching_class_id
+        db.add(OfferingExperiment(offering_id=offering_id, entry_kind='module', entry_id=module_id,
+                                  template_version_id=version_id, status='published'))
+        record = ExperimentRecord(module_id=module_id, student_id=owner.id, template_version_id=version_id,
+                                  offering_id=offering_id, scope_key=f'offering:{offering_id}')
+        db.add(record)
+        db.flush()
+        submission = ExperimentSubmission(record_id=record.id, cells_snapshot={}, score=0,
+                                          feedback='Initial review', reviewed_at=utc_now())
+        db.add(submission)
+        db.flush()
+        submission_id = submission.id
+        db.commit()
+
+    def verify(route):
+        response = client.get(f'{API}/experiment/{submission_id}', headers=headers)
+        assert response.status_code == 200
+        data = response.json()
+        assert data['score'] == 0 and data['feedback'] == 'Initial review'
+        assert data['task_route'] == route
+        assert data['read_only'] is (route == '/student/feedback')
+
+    notebook = f'/student/experiments/{module_id}?offering_id={offering_id}'
+    verify(notebook)
+    model, ident, status = {
+        'offering': (CourseOffering, offering_id, 'archived'),
+        'class': (TeachingClass, class_id, 'archived'),
+        'term': (AcademicTerm, term_id, 'closed'),
+    }[closed]
+    with db_session_factory() as db:
+        db.get(model, ident).status = status
+        db.commit()
+    verify('/student/feedback')
+    with db_session_factory() as db:
+        db.get(model, ident).status = 'active'
+        db.commit()
+    verify(notebook)
