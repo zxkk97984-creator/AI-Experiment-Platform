@@ -31,9 +31,10 @@ const props = defineProps({
   baselineStages: { type: Array, default: () => [] },
   requirements: { type: String, default: '' },
   saveConfig: { type: Function, default: null },
+  syncReference: { type: Function, default: null },
   disabled: Boolean,
 })
-const emit = defineEmits(['issues', 'reference-cells', 'reload', 'convert-report-cell'])
+const emit = defineEmits(['issues', 'reference-cells', 'reload', 'convert-report-cell', 'working'])
 const app = useAppStore()
 
 const busyAction = ref('')
@@ -152,7 +153,8 @@ function removeStage(stage) {
   const stageId = stage.id
   const removedCheckIds = new Set(checksOf(stage).map((check) => check.id))
   progression.value.checks = progression.value.checks.filter((check) => !removedCheckIds.has(check.id))
-  progression.value.reference.cell_map = progression.value.reference.cell_map.filter((entry) => entry.stage_id !== stageId)
+  const reference = progression.value.reference
+  if (reference) reference.cell_map = reference.cell_map.filter(entry => entry.stage_id !== stageId)
   progression.value.stages = progression.value.stages.filter((item) => item.id !== stageId)
   if (removedCheckIds.has(editingCheckId.value)) editingCheckId.value = null
 }
@@ -168,7 +170,7 @@ function mergeWithNext(index) {
   current.required = current.required !== false || next.required !== false
   current.title = current.title?.trim() ? current.title : next.title
   for (const check of nextChecks) check.stage_id = current.id
-  const nextMap = progression.value.reference.cell_map.find((entry) => entry.stage_id === next.id)
+  const nextMap = progression.value.reference?.cell_map.find((entry) => entry.stage_id === next.id)
   if (nextMap) {
     const currentMap = progression.value.reference.cell_map.find((entry) => entry.stage_id === current.id)
     if (currentMap) currentMap.reference_cell_ids = [...new Set([...currentMap.reference_cell_ids, ...nextMap.reference_cell_ids])]
@@ -271,6 +273,7 @@ function referenceCellIds(stageId) {
 }
 function setReferenceCellIds(stageId, text) {
   const ids = String(text || '').split(/[,，\s]+/).map((value) => value.trim()).filter(Boolean)
+  progression.value.reference ??= defaultProgression().reference
   const map = progression.value.reference.cell_map
   const index = map.findIndex((entry) => entry.stage_id === stageId)
   if (!ids.length) {
@@ -294,12 +297,14 @@ function confirmCandidate(candidate) {
   candidateStageSelection.value = { ...candidateStageSelection.value, [candidate.cell_id]: stageId }
 }
 function syncReferenceStatus() {
+  if (!progression.value.reference) return
   const mapped = new Set(progression.value.reference.cell_map.map((entry) => entry.stage_id))
   progression.value.reference.status = stages.value.length && stages.value.every((stage) => mapped.has(stage.id)) ? 'matched' : 'needs_review'
 }
 async function runTeacherRequest(action, label) {
   if (busyAction.value) return
   busyAction.value = action
+  emit('working', true)
   error.value = ''
   notice.value = ''
   try {
@@ -313,6 +318,7 @@ async function runTeacherRequest(action, label) {
     app.showToast(error.value, 'error')
   } finally {
     busyAction.value = ''
+    emit('working', false)
   }
 }
 async function importReference(event) {
@@ -329,7 +335,8 @@ async function importReference(event) {
     const stageIds = new Set(stages.value.map((stage) => stage.id))
     // 后端契约（lab_progression.py）：返回 {saved, matched_*, reference}，
     // reference 为 LabStageReference；参考 cells 已由服务端写入 config.reference_cells。
-    const reference = data.reference || {}
+    const reference = props.syncReference ? await props.syncReference() : data.reference || {}
+    if (!reference) return
     const candidates = []
     for (const candidate of reference.candidates || []) {
       if (!candidate?.cell_id || candidates.some((item) => item.cell_id === candidate.cell_id)) continue
@@ -340,7 +347,7 @@ async function importReference(event) {
       .filter((entry) => entry.stage_id && stageIds.has(entry.stage_id))
     const hints = {}
     for (const entry of cellMap) for (const cellId of entry.reference_cell_ids) hints[cellId] = entry.stage_id
-    progression.value.reference = {
+    if (!props.syncReference) progression.value.reference = {
       status: reference.status || (candidates.length ? 'needs_review' : 'matched'),
       cell_map: cellMap,
       candidates,
@@ -355,8 +362,7 @@ async function importReference(event) {
     notice.value = candidates.length
       ? `参考 Notebook 已导入：自动配对 ${matchedStages} 个关卡 / ${matchedCells} 个单元格，请为 ${candidates.length} 条候选选择关卡并确认配对。`
       : `参考 Notebook 已导入：自动配对 ${matchedStages} 个关卡 / ${matchedCells} 个单元格。`
-    // 参考 cells 与配对结果已保存到服务端草稿，通知父组件重新读取评测草稿（避免覆盖 reference_cells）。
-    emit('reload')
+    if (!props.syncReference) emit('reload')
     app.showToast(notice.value, 'success')
   })
   event.target.value = ''

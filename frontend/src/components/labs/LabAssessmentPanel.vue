@@ -43,6 +43,10 @@ async function close() {
     replaceRubric.value = null
     return false
   }
+  if (referenceError.value && !readingReference.value) {
+    showDiscard.value = true
+    return false
+  }
   if (busy.value) return false
   if (!loaded.value) return true
   if (conflict.value || status.value.includes('失败')) {
@@ -66,7 +70,11 @@ let referencePolls = 0
 const loading = ref(true)
 const loaded = ref(false)
 const disabledLab = ref(false)
-const busy = ref(false)
+const actionBusy = ref(false)
+const stageBusy = ref(false)
+const readingReference = ref(false)
+const referenceError = ref('')
+const busy = computed(() => actionBusy.value || stageBusy.value || readingReference.value || Boolean(referenceError.value))
 const error = ref('')
 const savedConfig = ref('')
 const savedTemplateSignature = ref('')
@@ -164,11 +172,11 @@ async function pollBaseline() {
 }
 async function action(fn) {
   if (busy.value) return
-  busy.value = true
+  actionBusy.value = true
   error.value = ''
   try { await fn() }
   catch (e) { error.value = errorMessage(e); app.showToast(error.value, 'error') }
-  finally { busy.value = false }
+  finally { actionBusy.value = false }
 }
 async function save() {
   if (errors.value.length) throw new Error(errors.value[0])
@@ -187,6 +195,34 @@ async function save() {
 async function saveFromStageEditor() {
   await save()
   return true
+}
+// The import endpoint writes the assessment, not the wizard. Restoring the old wizard
+// here would erase the newly imported code on the very next save.
+async function syncImportedReference() {
+  if (readingReference.value) return
+  readingReference.value = true
+  referenceError.value = ''
+  try {
+    const { data } = await labsAPI.getAssessment(...entryArgs())
+    if (disposed) return
+    const draft = data.draft
+    const reference = normalizeProgression(draft?.config?.progression)?.reference
+    if (!draft || draft.id !== assessment.value?.id || !draft.config.reference_cells?.length || !reference) {
+      throw new Error('评测草稿已变化，请核对参考实现。')
+    }
+    assessment.value = draft
+    config.value.reference_cells = clone(draft.config.reference_cells)
+    config.value.progression.reference = reference
+    clearTimeout(timer)
+    baseline.value = null
+    savedConfig.value = JSON.stringify(config.value)
+    if (props.wizard && !await flush()) return
+    return reference
+  } catch (cause) {
+    if (!disposed) referenceError.value = errorMessage(cause, '参考实现读取失败')
+  } finally {
+    readingReference.value = false
+  }
 }
 function changeTask() {
   if (config.value.task_type !== 'notebook') config.value.progression = null
@@ -292,6 +328,10 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
     <p v-if="!wizard" class="lab-muted">准备教学数据与评分标准，参考试跑通过后启用自动评测。未启用的实验继续使用人工评分。</p>
     <p v-if="loading" role="status">正在加载实验设置…</p>
     <div v-if="error" role="alert" class="lab-error">{{ error }} <button v-if="!assessment" class="btn btn-ghost btn-sm" @click="load">重新加载</button></div>
+    <div v-if="referenceError" role="alert" class="lab-error">
+      参考 Notebook 已导入，但未能同步到当前向导：{{ referenceError }}
+      <button type="button" class="btn btn-ghost btn-sm" @click="syncImportedReference">重新读取参考实现</button>
+    </div>
     <div v-if="wizard && loaded" class="wizard-nav">
       <button v-for="(label,i) in steps" :key="label" :aria-current="step===i?'step':undefined" :disabled="busy" @click="step=i"><b>{{ i+1 }}</b>{{ label }}</button>
     </div>
@@ -403,7 +443,8 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
             @issues="progressionIssues = $event"
             @reference-cells="config.reference_cells = $event"
             @convert-report-cell="emit('convert-report-cell', $event)"
-            @reload="load"
+            :sync-reference="syncImportedReference"
+            @working="stageBusy = $event"
           />
           <p v-else class="lab-muted">分关学习用于 Notebook 代码实验；其他实验类型继续使用现有评分与提交流程。</p>
         </details>
@@ -412,7 +453,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
       <LabRegradeBatch v-if="wizard && published && step===4" :kind="kind" :entry-id="entryId" :version="published.version" />
     </form>
     <footer v-if="wizard && loaded">
-      <button class="btn" @click="flush()">保存草稿</button>
+      <button class="btn" :disabled="busy" @click="flush()">保存草稿</button>
       <span>第 {{ step+1 }} 步，共 {{ steps.length }} 步</span>
       <button class="btn btn-secondary" :disabled="busy || !step" @click="step--">上一步</button>
       <button v-if="step<steps.length-1" class="btn btn-primary" :disabled="busy" @click="step++">下一步 →</button>
