@@ -184,19 +184,14 @@ def generate_rubric(kind: EntryType, ident: int, payload: LabAssessmentConfig, d
 @router.post('/entries/{kind}/{ident}/assessment/baseline', status_code=202)
 def baseline(kind: EntryType, ident: int, db: Session=Depends(get_db),
              user: User=Depends(require_roles('teacher','admin')),settings: Settings=Depends(get_settings)):
-    authoring.managed_entry(db,kind,ident,user)
-    draft,_ = authoring.get_assessments(db,kind,ident)
-    if not draft:
-        raise api_error(404,'LAB_DRAFT_NOT_FOUND','请先保存实验配置')
-    authoring.validate_configuration(db,draft,settings)
-    old = db.get(LabRun,draft.validation_run_id) if draft.validation_run_id else None
-    if old and old.status in ('queued','running','recovering') and old.snapshot.get('assessment_hash') == draft.config_hash:
-        return authoring.run_read(old,teacher=True)
-    run = authoring.create_run(db,owner_id=user.id,kind='baseline',assessment=draft,
-        artifact_id=draft.config.get('reference_artifact_id'),snapshot={'cells':draft.config.get('reference_cells',[])})
-    draft.validation_run_id = run.id
-    db.commit()
-    return authoring.run_read(run,teacher=True)
+    def load_draft():
+        authoring.managed_entry(db,kind,ident,user)
+        draft,_ = authoring.get_assessments(db,kind,ident)
+        if not draft:
+            raise api_error(404,'LAB_DRAFT_NOT_FOUND','请先保存实验配置')
+        return draft
+
+    return authoring.request_baseline(db, load_draft, user, settings)
 
 
 @router.post('/entries/{kind}/{ident}/assessment/publish')

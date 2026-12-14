@@ -435,6 +435,50 @@ def record_snapshot(db, record):
             'environment_version_id': record.environment_version_id}
 
 
+def _active_baseline(run, draft):
+    return (run and run.kind == 'baseline' and run.assessment_id == draft.id
+            and run.status in ('queued', 'running', 'recovering')
+            and run.snapshot.get('assessment_hash') == draft.config_hash)
+
+
+def request_baseline(db, load_draft, user, settings):
+    """Reuse a live trial, or reserve this exact draft before queuing another."""
+    from sqlalchemy import update
+
+    draft = load_draft()
+    validate_configuration(db, draft, settings)
+    previous = db.get(LabRun, draft.validation_run_id, populate_existing=True) if draft.validation_run_id else None
+    if _active_baseline(previous, draft):
+        return run_read(previous, teacher=True)
+
+    # Reserve before inserting: SQLite ignores FOR UPDATE and concurrent
+    # inserts can already hold shared foreign-key locks on the same draft.
+    # A locking draft read can also see an id newer than MySQL's run snapshot.
+    claimed = False
+    if draft.validation_run_id is None or previous is not None:
+        claimed = db.execute(update(LabAssessment).where(
+            LabAssessment.id == draft.id, LabAssessment.status == 'draft',
+            LabAssessment.config_hash == draft.config_hash,
+            LabAssessment.validation_run_id == draft.validation_run_id,
+        ).values(validation_run_id=None)).rowcount == 1
+    if not claimed:
+        expected = draft.id, draft.config_hash
+        db.rollback()  # release locks and discard the old REPEATABLE READ view
+        current = load_draft()  # recheck the caller's scope in the new transaction
+        if (current.id, current.config_hash) == expected and current.validation_run_id:
+            existing = db.get(LabRun, current.validation_run_id)
+            if _active_baseline(existing, current):
+                return run_read(existing, teacher=True)
+        raise api_error(409, 'LAB_VERSION_CHANGED', '实验版本已更新，请重新核对后试评')
+
+    run = create_run(db, owner_id=user.id, kind='baseline', assessment=draft,
+                     artifact_id=draft.config.get('reference_artifact_id'),
+                     snapshot={'cells': draft.config.get('reference_cells', [])})
+    draft.validation_run_id = run.id
+    db.commit()
+    return run_read(run, teacher=True)
+
+
 def create_run(db, *, owner_id, kind, assessment=None, record=None, snapshot=None,
                artifact_id=None, dataset_id=None, submission_id=None, request_key=None, device='cpu'):
     run = LabRun(owner_id=owner_id, kind=kind, status='queued',
