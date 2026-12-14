@@ -8,9 +8,8 @@ from sqlalchemy.orm import Session
 from app.models import Course, Exam, ExamSubmission, User
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.services.offering_service import teacher_course_condition
-from app.services.audience_service import effective_student_ids
 from app.schemas.statistics import ExamStatisticsRead, TeacherGradeStatisticsRead
-from app.services.exam_statistics_query import exam_score_percentage, frozen_exam_totals
+from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, frozen_exam_totals
 
 
 def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStatisticsRead:
@@ -43,12 +42,13 @@ def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStati
     ).all()
     result.exam_count = len(exam_rows)
 
-    totals = frozen_exam_totals(db, exam_ids=[exam.id for exam, _title in exam_rows])
+    exam_ids = [exam.id for exam, _title in exam_rows]
+    expected_by_exam = expected_exam_counts(db, exam_ids)
+    totals = frozen_exam_totals(db, exam_ids=exam_ids)
     percentage = exam_score_percentage(totals)
     aggregates = db.execute(
         select(
             ExamSubmission.exam_id,
-            func.count().label("attempt_count"),
             func.count(ExamSubmission.score).label("graded_count"),
             func.sum(ExamSubmission.score).label("score_sum"),
             func.count(percentage).label("classified_count"),
@@ -56,7 +56,7 @@ def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStati
             func.sum(case((percentage >= 60, 1), else_=0)).label("pass_count"),
         )
         .outerjoin(totals, totals.c.submission_id == ExamSubmission.id)
-        .where(ExamSubmission.exam_id.in_([exam.id for exam, _title in exam_rows]))
+        .where(ExamSubmission.exam_id.in_(exam_ids))
         .group_by(ExamSubmission.exam_id)
     ).mappings().all() if exam_rows else []
     by_exam = {row["exam_id"]: row for row in aggregates}
@@ -66,10 +66,7 @@ def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStati
         graded_count = row.get("graded_count", 0)
         classified_count = row.get("classified_count", 0)
         pass_count = int(row.get("pass_count", 0) or 0)
-        audience_ids = effective_student_ids(
-            db, task_type="exam", task_id=exam.id, course=exam.course,
-        )
-        expected = max(len(audience_ids), row.get("attempt_count", 0))
+        expected = expected_by_exam.get(exam.id, 0)
         exam_score_sum = row.get("score_sum", 0) or 0
         exam_percentage_sum = row.get("percentage_sum", 0) or 0
         result.exams.append(

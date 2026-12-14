@@ -1,13 +1,14 @@
-"""SQL-only frozen maxima, one row per attempt before joining grade queries.
+"""SQL aggregates for exam rosters and frozen grading maxima.
 
 A partial, empty or malformed snapshot is unknown.  In particular, current
 questions are never a source of historical full marks.
 """
 
-from sqlalchemy import Float, Integer, bindparam, case, text
+from sqlalchemy import Float, Integer, and_, bindparam, case, exists, func, or_, select, text
 from sqlalchemy.orm import Session
 
-from app.models import ExamSubmission
+from app.models import Exam, ExamAudienceClass, ExamAudienceStudent, ExamSubmission, TeachingClassStudent
+from app.models.teaching import CourseOffering, OfferingEnrollment
 
 # IEEE-754's largest finite double. Dividing each point by the entry count
 # before summation prevents MySQL from overflowing while rejecting bad totals.
@@ -72,3 +73,45 @@ def exam_score_percentage(totals):
         (totals.c.max_score > 0, (ExamSubmission.score / totals.c.max_score) * 100.0),
         else_=None,
     )
+
+
+def expected_exam_counts(db: Session, exam_ids: list[int]) -> dict[int, int]:
+    """应考人数 = 当前有效发布范围与已有答卷学生的去重并集（仅用于统计）。"""
+    if not exam_ids:
+        return {}
+
+    student_id = OfferingEnrollment.student_id
+    in_class = exists(
+        select(ExamAudienceClass.id)
+        .join(TeachingClassStudent, TeachingClassStudent.teaching_class_id == ExamAudienceClass.teaching_class_id)
+        .where(ExamAudienceClass.exam_id == Exam.id, TeachingClassStudent.student_id == student_id,
+               TeachingClassStudent.status == "active")
+    )
+    # 只有本班在册成员能进入当前名单；显式加入优先于排除。
+    current = (
+        select(Exam.id.label("exam_id"), student_id.label("student_id"))
+        .select_from(Exam)
+        .join(CourseOffering, CourseOffering.id == Exam.offering_id)
+        .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
+        .outerjoin(ExamAudienceStudent, and_(
+            ExamAudienceStudent.exam_id == Exam.id, ExamAudienceStudent.student_id == student_id,
+        ))
+        .where(
+            Exam.id.in_(exam_ids), CourseOffering.status == "active", OfferingEnrollment.status == "active",
+            or_(
+                ExamAudienceStudent.kind == "include",
+                and_(ExamAudienceStudent.id.is_(None), or_(
+                    Exam.audience_mode == "all_enrolled",
+                    and_(Exam.audience_mode == "selected_classes", in_class),
+                )),
+            ),
+        )
+    )
+    # 转班后原班仍保留答卷；仅取两个集合的较大人数会遗漏部分已转出学生。
+    attempts = select(ExamSubmission.exam_id, ExamSubmission.student_id).where(
+        ExamSubmission.exam_id.in_(exam_ids)
+    )
+    roster = current.union(attempts).subquery()
+    return dict(db.execute(
+        select(roster.c.exam_id, func.count()).group_by(roster.c.exam_id)
+    ).all())

@@ -23,7 +23,7 @@ from app.models.teaching import OfferingEnrollment
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
 from app.schemas.gradebook import ExamUpdateWithGradebook
 from app.services.exam_service import build_proctor_overview, build_student_exam_session, build_student_exam_summary, create_question, delete_question, exam_max_score, extend_exam_submission, force_submit_exam_submission, get_my_grade, get_question, hash_client_identity, list_questions, record_exam_events, release_exam_review, require_exam_editable, retry_exam_submission as retry_exam_submission_service, save_answer, start_exam as svc_start_exam, student_exam_status, submit_exam as svc_submit_exam, takeover_exam_session, update_question, validate_publish
-from app.services.exam_statistics_query import exam_score_percentage, frozen_exam_totals
+from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, frozen_exam_totals
 from app.services.time_utils import as_utc, utc_now
 from app.services.audience_service import (
     effective_student_ids, exam_visible_condition, import_audience_students,
@@ -327,19 +327,7 @@ def list_exams(
             .group_by(ExamSubmission.exam_id)
         ).all()
         agg_maps["participant"] = dict(participant_rows)
-        offering_ids = [exam.offering_id for exam in exams if exam.offering_id]
-        offering_counts = dict(db.execute(
-            select(OfferingEnrollment.offering_id, func.count(func.distinct(OfferingEnrollment.student_id)))
-            .where(OfferingEnrollment.offering_id.in_(offering_ids), OfferingEnrollment.status == "active")
-            .group_by(OfferingEnrollment.offering_id)
-        ).all()) if offering_ids else {}
-        agg_maps["expected_by_exam"] = {}
-        for exam in exams:
-            custom = (exam.audience_mode != "all_enrolled" or bool(exam.whitelist_student_ids)
-                      or bool(exam.excluded_student_ids))
-            agg_maps["expected_by_exam"][exam.id] = (
-                len(effective_student_ids(db, task_type="exam", task_id=exam.id, course=exam.course))
-                if custom else offering_counts.get(exam.offering_id, 0))
+        agg_maps["expected_by_exam"] = expected_exam_counts(db, exam_ids)
 
     items = []
     for exam in exams:
