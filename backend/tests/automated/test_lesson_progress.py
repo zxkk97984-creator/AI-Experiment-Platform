@@ -6,6 +6,7 @@
 """
 from datetime import date, timedelta
 
+import pytest
 from conftest import auth_header, create_user, grant_teaching_fixture, login
 from sqlalchemy import select
 
@@ -16,6 +17,7 @@ from app.models import (
     CourseEnrollment,
     Lesson,
     LessonProgress,
+    User,
 )
 from app.models.teaching import CourseOffering
 from app.services.offering_service import enroll_student
@@ -185,6 +187,62 @@ def test_cross_device_consistency(client, db_session_factory):
     progress = client.get(f"{API}/courses/{course_id}/progress", headers=auth_header(token2)).json()
     assert progress["completed"] == 1
     assert progress["percent"] == 33
+
+
+@pytest.mark.parametrize(("initial", "other", "action", "expected"), [
+    (None, "complete", "start", "completed"),
+    ("start", "complete", "revert", "in_progress"),
+    ("complete", "revert", "complete", "completed"),
+])
+def test_cross_device_write_uses_current_progress(
+    client, db_session_factory, initial, other, action, expected,
+):
+    """A second device commits between the initial read and the requested write."""
+    from app.api import lesson_progress
+
+    course_id, lessons = _setup_course(db_session_factory)
+    student_id = _enroll(db_session_factory, course_id, "lp-sync")
+    token, _ = login(client, "lp-sync")
+    url = f"{API}/lessons/{lessons[0]}/progress"
+    if initial:
+        assert client.post(f"{url}/{initial}", headers=auth_header(token)).status_code == 200
+
+    with db_session_factory() as db:
+        student = db.get(User, student_id)
+        before = db.scalar(select(LessonProgress).where(
+            LessonProgress.student_id == student_id, LessonProgress.lesson_id == lessons[0],
+        ))
+        assert (before is None) == (initial is None)
+        changed = client.post(f"{url}/{other}", headers=auth_header(token))
+        assert changed.status_code == 200, changed.text
+        endpoint = {
+            "start": lesson_progress.start_lesson_progress,
+            "complete": lesson_progress.complete_lesson_progress,
+            "revert": lesson_progress.revert_lesson_progress,
+        }[action]
+        saved = endpoint(lessons[0], offering_id=None, db=db, current_user=student)
+        assert saved.status == expected
+
+    rows = _rows(db_session_factory, lessons[0], student_id)
+    assert len(rows) == 1 and rows[0].status == expected
+    assert rows[0].scope_key == f"offering:{rows[0].offering_id}"
+
+
+def test_start_preserves_existing_offering_progress_with_legacy_key(client, db_session_factory):
+    course_id, lessons = _setup_course(db_session_factory)
+    student_id = _enroll(db_session_factory, course_id, "lp-legacy")
+    with db_session_factory.begin() as db:
+        offering_id = db.scalar(select(CourseOffering.id).where(CourseOffering.course_id == course_id))
+        old = LessonProgress(offering_id=offering_id, lesson_id=lessons[0],
+                             student_id=student_id, status="completed", scope_key="legacy")
+        db.add(old)
+        db.flush()
+        existing_id = old.id
+    token, _ = login(client, "lp-legacy")
+    result = client.post(f"{API}/lessons/{lessons[0]}/progress/start", headers=auth_header(token))
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "completed"
+    assert [row.id for row in _rows(db_session_factory, lessons[0], student_id)] == [existing_id]
 
 
 def test_enrollment_required(client, db_session_factory):
