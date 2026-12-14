@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import uuid
+from urllib.parse import parse_qs, urlsplit
 
 from app.models import (
     AcademicTerm,
@@ -557,9 +558,19 @@ def test_f09_teacher_dashboard_includes_module_experiment_and_lab_review(client,
         )
         db.add(rec)
         db.flush()
-        exp_sub = ExperimentSubmission(
+        # The ordinary submission is pending manual grading. A later Lab
+        # submission for the same entry has explicitly requested review.
+        ordinary = ExperimentSubmission(
             record_id=rec.id,
             attempt_number=1,
+            cells_snapshot={"c1": "x = 0"},
+            submitted_at=_utc_now(),
+            client_request_id="req-f09-ordinary",
+        )
+        db.add(ordinary)
+        exp_sub = ExperimentSubmission(
+            record_id=rec.id,
+            attempt_number=2,
             cells_snapshot={"c1": "x = 1"},
             submitted_at=_utc_now(),
             client_request_id="req-f09-1",
@@ -575,6 +586,9 @@ def test_f09_teacher_dashboard_includes_module_experiment_and_lab_review(client,
                 review_reason="AI 复核触发",
             )
         )
+        db.flush()
+        expected = {"pending_grading": ordinary.id, "review_required": exp_sub.id}
+        course_id, module_id = course.id, module.id
         db.commit()
 
     tea_token, _ = login(client, teacher.username)
@@ -586,6 +600,28 @@ def test_f09_teacher_dashboard_includes_module_experiment_and_lab_review(client,
         item["kind"] == "experiment_review" and "独立模块实验" in item["title"]
         for item in dash["work_items"]
     )
+    recent = [row for row in dash["recent_submissions"] if row["kind"] == "experiment"]
+    assert {row["status"]: row["id"] for row in recent} == expected
+    assert {row["id"] for row in dash["recent_activity"]} == set(expected.values())
+    assert all(row["course_id"] == course_id and row["entry_title"] == "独立模块实验" for row in recent)
+    queue = [item for item in dash["work_items"] if item["kind"] == "experiment_review"]
+    assert len(queue) == 2
+    assert {item["status"] for item in queue} == set(expected)
+    for item in queue:
+        link = urlsplit(item["route"])
+        assert link.path == "/teacher/submissions/unified"
+        assert parse_qs(link.query) == {
+            "kind": ["experiment"], "course_id": [str(course_id)],
+            "entry_type": ["module"], "entry_id": [str(module_id)],
+            "status": [item["status"]],
+        }
+        response = client.get(f"/api/v1/submissions/unified?{link.query}", headers=auth_header(tea_token))
+        assert response.status_code == 200
+        result = response.json()
+        assert result["total"] == item["count"] == 1
+        assert [(row["status"], row["id"]) for row in result["items"]] == [
+            (item["status"], expected[item["status"]])
+        ]
 
 
 def test_f10_and_b01_idempotent_retry_after_deadline_and_offering_deadline_override(

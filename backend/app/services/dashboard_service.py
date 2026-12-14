@@ -385,6 +385,7 @@ def _teacher_pending_review_rows(db: Session, owned_ids: list[int]):
             Lesson.id, Lesson.title, Lesson.due_at,
             ExperimentModule.id, ExperimentModule.name, ExperimentModule.due_at,
             Course.id, Course.title,
+            LabSubmission.submission_id.is_not(None).label("lab_review"),
         )
         .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
         .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
@@ -562,12 +563,13 @@ def _task_urgency(now: datetime, due_at: datetime | None, oldest_at: datetime | 
     return "normal"
 
 
-def _exp_entry_route(lesson_id, module_id):
+def _exp_entry_route(lesson_id, module_id, course_id, status):
+    route = f"/teacher/submissions/unified?kind=experiment&course_id={course_id}&status={status}"
     if lesson_id is not None:
-        return f"/teacher/submissions/unified?kind=experiment&entry_id={lesson_id}&status=pending_grading"
+        return f"{route}&entry_type=lesson&entry_id={lesson_id}"
     if module_id is not None:
-        return f"/teacher/submissions/unified?kind=experiment&entry_id={module_id}&status=pending_grading"
-    return "/teacher/submissions/unified?kind=experiment&status=pending_grading"
+        return f"{route}&entry_type=module&entry_id={module_id}"
+    return route
 
 
 def _teacher_pending_assignment_rows(db: Session, owned_ids: list[int]):
@@ -596,30 +598,40 @@ def _teacher_pending_exam_release_rows(db: Session, owned_ids: list[int], now: d
     ).all()
 
 
-def _teacher_recent_submissions(db: Session, owned_ids: list[int]):
-    """最近实验/作业/考试提交摘要；各源取最近 8 条后在 Python 中合并排序。"""
-    rows: list[tuple] = []
+def _teacher_recent_experiments(db: Session, owned_ids: list[int]):
+    """同一个范围和时间截点供最近动态、最近提交使用；不加载 Notebook 快照。"""
+    from sqlalchemy.orm import load_only
 
-    exp_rows = db.execute(
+    return db.execute(
         select(
             ExperimentSubmission, User.real_name, User.student_no,
-            Lesson.title, ExperimentModule.name, Course.id, Course.title,
+            func.coalesce(Lesson.title, ExperimentModule.name), Course.id, Course.title,
+            LabSubmission.review_requested, LabRun.status,
         )
+        .options(load_only(ExperimentSubmission.id, ExperimentSubmission.score, ExperimentSubmission.submitted_at))
+        .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
+        .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
         .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
+        .outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
         .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
         .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
         .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
-        .outerjoin(Course, Course.id == Chapter.course_id)
+        .join(Course, Course.id == func.coalesce(CourseOffering.course_id, Chapter.course_id))
         .join(User, User.id == ExperimentRecord.student_id)
         .where(Course.id.in_(owned_ids))
         .order_by(ExperimentSubmission.submitted_at.desc(), ExperimentSubmission.id.desc())
-        .limit(RECENT_SUBMISSION_CAP)
+        .limit(max(ACTIVITY_CAP, RECENT_SUBMISSION_CAP))
     ).all()
-    for sub, name, student_no, lesson_title, module_name, course_id, course_title in exp_rows:
-        status, tone = experiment_display(sub)
+
+
+def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows):
+    """最近实验/作业/考试提交摘要；各源取最近 8 条后在 Python 中合并排序。"""
+    rows: list[tuple] = []
+    for sub, name, student_no, title, course_id, course_title, review, run_status in exp_rows[:RECENT_SUBMISSION_CAP]:
+        status, tone = experiment_display(sub, review_requested=review, run_status=run_status)
         rows.append((
             sub.submitted_at,
-            "experiment", sub.id, name, student_no, lesson_title or module_name,
+            "experiment", sub.id, name, student_no, title,
             course_id, course_title, status, tone, None, None, None, sub.score,
             sub.submitted_at, f"/teacher/submissions/{sub.id}",
         ))
@@ -775,10 +787,11 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         ).all()
         summary.upcoming_deadline_count = len(deadline_rows)
 
-        # ── 工作队列：实验待评分按课程+入口聚合 ──
+        # Lab 复核与普通人工评分在统一提交中心使用不同状态，不能共用队列入口。
         exp_groups: dict[tuple, dict] = {}
-        for sub, record, student_name, student_no, lesson_id, lesson_title, lesson_due, module_id, module_name, module_due, course_id, course_title in exp_rows:
-            key = (course_id or 0, lesson_id, module_id)
+        for sub, record, student_name, student_no, lesson_id, lesson_title, lesson_due, module_id, module_name, module_due, course_id, course_title, lab_review in exp_rows:
+            status = "review_required" if lab_review else "pending_grading"
+            key = (course_id, lesson_id, module_id, status)
             bucket = exp_groups.setdefault(key, {
                 "count": 0, "oldest": sub.submitted_at, "last": sub.submitted_at,
                 "title": lesson_title or module_name,
@@ -794,19 +807,20 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                 bucket["last"] is None or sub.submitted_at > bucket["last"]
             ):
                 bucket["last"] = sub.submitted_at
-        for (course_id, lesson_id, module_id), bucket in exp_groups.items():
+        for (course_id, lesson_id, module_id, status), bucket in exp_groups.items():
+            action = "待复核" if status == "review_required" else "待评分"
             work_items.append(
                 WorkItem(
                     kind="experiment_review",
                     id=lesson_id or module_id or course_id,
-                    title=f"{bucket['title']} · {bucket['count']} 份提交待评分",
+                    title=f"{bucket['title']} · {bucket['count']} 份提交{action}",
                     course_id=course_id or None,
                     course_title=bucket["course_title"],
                     detail=f"共 {bucket['count']} 份等待教师反馈",
-                    count=bucket["count"], status="pending_grading",
+                    count=bucket["count"], status=status,
                     time_at=bucket["due_at"] or bucket["oldest"],
                     urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
-                    route=_exp_entry_route(lesson_id, module_id),
+                    route=_exp_entry_route(lesson_id, module_id, course_id, status),
                 )
             )
 
@@ -920,7 +934,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         # ── 课程概览：按课程聚合待复核与截止数 ──
         exp_by_course: dict[int, int] = {}
         ai_by_course: dict[int, int] = {}
-        for sub, record, _n, _no, _lid, _lt, _ld, _mid, _mn, _md, course_id, _ct in exp_rows:
+        for sub, record, _n, _no, _lid, _lt, _ld, _mid, _mn, _md, course_id, _ct, _lab_review in exp_rows:
             exp_by_course[course_id] = exp_by_course.get(course_id, 0) + 1
         for cg, _s, _a, course_id, _ct, _n in ai_rows:
             ai_by_course[course_id] = ai_by_course.get(course_id, 0) + 1
@@ -971,23 +985,8 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         )
 
         # ── 最近动态：真实实验提交（兼容旧客户端） ──
-        activity_rows = db.execute(
-            select(
-                ExperimentSubmission, User.real_name,
-                Lesson.title, ExperimentModule.name, Course.id, Course.title,
-            )
-            .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
-            .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
-            .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
-            .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
-            .outerjoin(Course, Course.id == Chapter.course_id)
-            .join(User, User.id == ExperimentRecord.student_id)
-            .where(Course.id.in_(owned_ids))
-            .order_by(ExperimentSubmission.submitted_at.desc())
-            .limit(ACTIVITY_CAP)
-        ).all()
-        for sub, student_name, lesson_title, module_name, course_id, course_title in activity_rows:
-            item_title = lesson_title or module_name
+        activity_rows = _teacher_recent_experiments(db, owned_ids)
+        for sub, student_name, _, item_title, _, course_title, _, _ in activity_rows[:ACTIVITY_CAP]:
             activity.append(
                 TeacherActivity(
                     kind="experiment_submission", id=sub.id,
@@ -998,7 +997,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
             )
 
         # ── 最近提交表格（混合实验/作业/考试） ──
-        for row in _teacher_recent_submissions(db, owned_ids):
+        for row in _teacher_recent_submissions(db, owned_ids, activity_rows):
             (
                 _submitted_at, kind, item_id, student_name, student_no, entry_title,
                 course_id, course_title, status, status_tone,
