@@ -153,6 +153,31 @@ describe('实验提交与评分列表', () => {
     }))
   })
 
+  it('同号实验在不同来源间切换，即使编号相同也重新查询', async () => {
+    experimentsAPI.listSubmissions.mockResolvedValue({ data: {
+      ...LIST_RESPONSE,
+      filter_options: { entries: [
+        { id: 8, name: '实验甲', entry_type: 'lesson' },
+        { id: 8, name: '实验乙', entry_type: 'module' },
+      ] },
+    } })
+    const wrapper = mountPage()
+    await flushPromises()
+    const task = wrapper.get('select[aria-label="按实验筛选"]')
+    for (const [index, type] of [[1, 'lesson'], [2, 'module']]) {
+      await task.setValue(task.element.options[index].value)
+      await flushPromises()
+      expect(experimentsAPI.listSubmissions.mock.lastCall[0]).toMatchObject({
+        entry_id: 8, entry_type: type, page: 1,
+      })
+    }
+    await task.setValue('')
+    await flushPromises()
+    const params = experimentsAPI.listSubmissions.mock.lastCall[0]
+    expect(params).not.toHaveProperty('entry_id')
+    expect(params).not.toHaveProperty('entry_type')
+  })
+
   it('点击待评分操作进入教师详情页', async () => {
     const wrapper = mountPage()
     await flushPromises()
