@@ -880,11 +880,19 @@ def source_options(db, offering_id):
         options.extend({'kind': kind, 'id': r.id, 'title': r.title,
                         'created_at': str(r.created_at) if r.created_at else None}
                        for r in db.scalars(select(model).where(model.offering_id == offering_id, model.status == 'published')) if not getattr(r, 'makeup_for_id', None))
-    for r in db.scalars(select(OfferingExperiment).where(OfferingExperiment.offering_id == offering_id, OfferingExperiment.status == 'published')):
-        entry = db.get(Lesson if r.entry_kind == 'lesson' else ExperimentModule, r.entry_id)
-        if entry: options.append({'kind': 'experiment', 'id': r.id,
-                                  'title': entry.title if r.entry_kind == 'lesson' else entry.name,
-                                  'created_at': str(r.created_at) if r.created_at else None})
+    # Lesson and module IDs can coincide. Keep the type in the join and
+    # project only the title, not the entire lesson body for every option.
+    delivery = OfferingExperiment
+    lesson = delivery.entry_kind == 'lesson'
+    query = (select(delivery.id, delivery.created_at, func.coalesce(Lesson.title, ExperimentModule.name))
+             .select_from(delivery)
+             .outerjoin(Lesson, lesson & (Lesson.id == delivery.entry_id))
+             .outerjoin(ExperimentModule, ~lesson & (ExperimentModule.id == delivery.entry_id))
+             .where(delivery.offering_id == offering_id, delivery.status == 'published'))
+    for ident, created_at, title in db.execute(query):
+        if title is not None:
+            options.append({'kind': 'experiment', 'id': ident, 'title': title,
+                            'created_at': str(created_at) if created_at else None})
     return options
 
 
