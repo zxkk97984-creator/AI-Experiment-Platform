@@ -8,6 +8,7 @@ import TeacherMetricGrid from '../../components/teacher/TeacherMetricGrid.vue'
 import TeacherPageHeader from '../../components/teacher/TeacherPageHeader.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { assignmentsAPI } from '../../api/assignments.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { coursesAPI } from '../../api/courses.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import EnvironmentProfilePicker from '../../components/common/EnvironmentProfilePicker.vue'
@@ -94,8 +95,7 @@ async function fetch() {
 
 async function fetchCourses() {
   try {
-    const res = await coursesAPI.list()
-    courses.value = res.data.items || res.data
+    courses.value = await fetchAllPages(params => coursesAPI.list(params))
   } catch { /* 课程列表加载失败不阻塞创建，仍可手动输入课程 ID */ }
 }
 

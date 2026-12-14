@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -8,6 +8,8 @@ import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import ExamCreateDialog from '../../components/teacher/exam/ExamCreateDialog.vue'
 import { examsAPI } from '../../api/exams.js'
 import { offeringsAPI } from '../../api/offerings.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { coursesAPI } from '../../api/courses.js'
 import { useAppStore } from '../../stores/app.js'
 import { areaPathForRole } from '../../router/roleHome.js'
@@ -38,6 +40,8 @@ async function fetchOfferings() {
   catch { app.showToast('授课班级加载失败，请刷新后选择班级', 'error') }
 }
 const loading = ref(true)
+const loadError = ref(false)
+const examRequests = createLatestRequestGuard()
 const createOpen = ref(false)
 const query = ref('')
 const statusFilter = ref('all')
@@ -61,6 +65,8 @@ const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.va
 const pagedExams = computed(() => exams.value)
 
 async function fetchExams() {
+  const token = examRequests.begin()
+  loadError.value = false
   loading.value = true
   try {
     const params = {
@@ -72,15 +78,21 @@ async function fetchExams() {
     if (statusFilter.value !== 'all') params.status = statusFilter.value
     if (courseFilter.value !== 'all') params.course_id = Number(courseFilter.value)
     const res = await examsAPI.list(params)
+    if (!examRequests.isLatest(token)) return
     exams.value = res.data.items || res.data || []
     total.value = Number(res.data.total ?? exams.value.length)
-  } catch { app.showToast('加载失败', 'error') }
-  finally { loading.value = false }
+  } catch {
+    if (!examRequests.isLatest(token)) return
+    exams.value = []
+    total.value = 0
+    loadError.value = true
+  } finally {
+    if (examRequests.isLatest(token)) loading.value = false
+  }
 }
 async function fetchCourses() {
   try {
-    const res = await coursesAPI.list()
-    courses.value = res.data.items || res.data || []
+    courses.value = await fetchAllPages(params => coursesAPI.list(params))
   } catch { courses.value = [] }
 }
 function resetPage() { page.value = 1; fetchExams() }
@@ -102,6 +114,7 @@ async function handleSave(payload) {
   } catch (error) { app.showToast(error.response?.data?.detail?.message || '创建失败', 'error') }
 }
 onMounted(() => { fetchExams(); fetchCourses(); fetchOfferings() })
+onBeforeUnmount(() => examRequests.invalidate())
 </script>
 
 <template>
@@ -109,7 +122,7 @@ onMounted(() => { fetchExams(); fetchCourses(); fetchOfferings() })
     <section class="exam-page teacher-management-page">
       <TeacherPageHeader title="考试管理" subtitle="创建考试、配置题目、查看成绩与统计" action-label="创建考试" @action="openCreateModal" />
 
-      <p class="exam-count" role="status">共 {{ summary.total }} 场考试符合筛选</p>
+      <p v-if="!loading && !loadError" class="exam-count" role="status">共 {{ summary.total }} 场考试符合筛选</p>
 
       <section class="table-wrap data-panel">
         <div class="toolbar filter-bar">
@@ -120,6 +133,9 @@ onMounted(() => { fetchExams(); fetchCourses(); fetchOfferings() })
         </div>
 
         <div v-if="loading" class="loading-list"><span v-for="i in 6" :key="i" class="skeleton"></span></div>
+        <div v-else-if="loadError" class="empty-state" role="alert">
+          <strong>考试加载失败</strong><button class="btn-ghost" type="button" @click="fetchExams">重试</button>
+        </div>
         <div v-else-if="filteredExams.length === 0" class="empty-state"><AppIcon name="exam" :size="34" /><strong>暂无符合条件的考试</strong><p>调整筛选条件，或创建一场新考试。</p></div>
         <div v-else class="table-scroll">
           <table class="exam-table">
@@ -142,7 +158,7 @@ onMounted(() => { fetchExams(); fetchCourses(); fetchOfferings() })
           </table>
         </div>
 
-        <TeacherPagination v-if="!loading" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="考试列表分页" @change="changePage" />
+        <TeacherPagination v-if="!loading && !loadError" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="考试列表分页" @change="changePage" />
       </section>
     </section>
 
