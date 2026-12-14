@@ -19,7 +19,9 @@ const busy = ref(false)
 const error = ref('')
 
 const appeal = computed(() => props.submission.appeal || null)
-const canAppeal = computed(() => props.submission.can_appeal === true && !appeal.value)
+const canAppeal = computed(() =>
+  props.submission.can_appeal === true && (!appeal.value || appeal.value.status === 'withdrawn')
+)
 const statusMeta = {
   pending: { label: '处理中', tone: 'warning' },
   withdrawn: { label: '已撤回', tone: 'neutral' },
@@ -108,7 +110,7 @@ async function reply() {
       </form>
     </div>
 
-    <form v-else-if="canAppeal" class="appeal-form" @submit.prevent="submit">
+    <form v-if="canAppeal" class="appeal-form" @submit.prevent="submit">
       <label class="field">
         <span class="field-label">对本次 AI 评分有异议？说明理由后提交，由管理员复核</span>
         <textarea

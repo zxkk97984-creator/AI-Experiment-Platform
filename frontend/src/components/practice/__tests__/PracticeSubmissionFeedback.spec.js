@@ -99,4 +99,22 @@ describe('PracticeSubmissionFeedback', () => {
     const wrapper = mountFeedback({ ...baseSubmission, grading_version_stale: true })
     expect(wrapper.text()).toContain('本题评分标准已更新')
   })
+
+  it('保留撤回记录，同时允许在有效期内重新申请；关闭后只读', async () => {
+    const submission = {
+      ...baseSubmission, grading_mode: 'ai', ai_status: 'completed', can_appeal: true,
+      appeal: { id: 7, status: 'withdrawn', reason: '原说明', score_before: 0 },
+    }
+    const wrapper = mountFeedback(submission)
+    await wrapper.findAll('.feedback-tabs button').find(button => button.text() === 'AI 反馈').trigger('click')
+    expect(wrapper.text()).toContain('已撤回')
+    expect(wrapper.text()).toContain('原说明')
+    const reason = '请再次核对本次练习的函数返回值与代码规范评分依据。'
+    await wrapper.get('.appeal-form textarea').setValue(reason)
+    await wrapper.get('.appeal-form').trigger('submit')
+    expect(appeals.create).toHaveBeenCalledWith({ target_kind: 'practice_submission', target_id: 11, reason })
+    await wrapper.setProps({ submission: { ...submission, can_appeal: false } })
+    expect(wrapper.find('.appeal-form').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已撤回')
+  })
 })

@@ -4,7 +4,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -285,6 +285,7 @@ def test_deterministic_grading_scores_and_board(client, db_session_factory,
     assert body["grading_status"] == "completed"
     assert body["score"] == 100.0
     assert body["ai_status"] == "skipped" and body["ai_result"] is None
+    assert body["can_appeal"] is False
     assert body["deterministic"]["passed_count"] == 2
     assert body["deterministic"]["total_count"] == 2
 
@@ -724,6 +725,7 @@ def test_ai_failure_keeps_deterministic_score_and_never_zero(
 
     body = client.get(f"/api/v1/practice/submissions/{submission_id}", headers=student).json()
     assert body["ai_status"] == "failed"
+    assert body["can_appeal"] is False
     assert body["ai_result"] is None, "未完成的 AI 评分绝不冒充完整成绩"
     assert body["score"] == 70.0
     assert body["deterministic"]["passed_count"] == 2
@@ -731,9 +733,7 @@ def test_ai_failure_keeps_deterministic_score_and_never_zero(
                       headers=student).json()["distinct_solvers"] == 0
 
 
-def test_ai_success_merges_four_dimensions(client, db_session_factory, test_settings,
-                                           redis_client, monkeypatch):
-    """对照组：AI 正常完成时四维合分 100，ai_result 有内容且 ai_status=completed。"""
+def _completed_ai_submission(client, db_session_factory, test_settings, redis_client, monkeypatch):
     _, admin_header = as_admin(client, db_session_factory)
     admin, _ = as_admin(client, db_session_factory, "practice-admin-4")
     problem, _ = create_and_publish(client, admin_header)
@@ -754,6 +754,14 @@ def test_ai_success_merges_four_dimensions(client, db_session_factory, test_sett
     assert fake.calls == 1
     assert fake.closed
 
+    return submission_id, code_grade_id, problem, student, admin_header
+
+
+def test_ai_success_merges_four_dimensions(client, db_session_factory, test_settings,
+                                           redis_client, monkeypatch):
+    """对照组：AI 正常完成时四维合分 100，ai_result 有内容且 ai_status=completed。"""
+    submission_id, _, problem, student, _ = _completed_ai_submission(
+        client, db_session_factory, test_settings, redis_client, monkeypatch)
     body = client.get(f"/api/v1/practice/submissions/{submission_id}", headers=student).json()
     assert body["grading_status"] == "completed"
     assert body["score"] == 100.0
@@ -764,6 +772,55 @@ def test_ai_success_merges_four_dimensions(client, db_session_factory, test_sett
     assert body["can_appeal"] is True
     assert client.get(f"/api/v1/practice/problems/{problem['id']}",
                       headers=student).json()["distinct_solvers"] == 1
+
+
+def test_practice_appeal_eligibility_follows_window_and_withdrawal(
+        client, db_session_factory, test_settings, redis_client, monkeypatch):
+    sid, gid, _, student, admin = _completed_ai_submission(
+        client, db_session_factory, test_settings, redis_client, monkeypatch)
+
+    monkeypatch.setattr(test_settings, "appeal_window_days", 2)
+
+    def detail():
+        return client.get(f"/api/v1/practice/submissions/{sid}", headers=student).json()
+
+    def apply():
+        response = client.post("/api/v1/appeals", headers=student, json={
+            "target_kind": "practice_submission", "target_id": sid,
+            "reason": "请再次核对本次练习的函数返回值与代码规范评分依据。",
+        })
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    with db_session_factory() as db:
+        grade = db.get(CodeGrade, gid)
+        grade.finished_at = datetime.now(timezone.utc) - timedelta(days=test_settings.appeal_window_days + 1)
+        db.commit()
+    assert detail()["can_appeal"] is False
+
+    with db_session_factory() as db:
+        grade = db.get(CodeGrade, gid)
+        grade.finished_at = datetime.now(timezone.utc)
+        grade.final_score_100 = db.get(PracticeSubmission, sid).score = 0
+        grade.needs_teacher_review = True
+        db.commit()
+    assert detail()["can_appeal"] is False
+    with db_session_factory() as db:
+        db.get(CodeGrade, gid).needs_teacher_review = False
+        db.commit()
+    assert detail()["can_appeal"] is True
+    first = apply()
+    assert detail()["can_appeal"] is False
+    assert client.post(f"/api/v1/appeals/{first}/withdraw", headers=student).status_code == 200
+    withdrawn = detail()
+    assert withdrawn["appeal"]["status"] == "withdrawn" and withdrawn["can_appeal"] is True
+    second = apply()
+    assert second != first
+    handled = client.post(f"/api/v1/admin/practice/appeals/{second}/handle", headers=admin,
+                          json={"action": "reject", "comment": "已核对结果，不予受理"})
+    assert handled.status_code == 200, handled.text
+    rejected = detail()
+    assert rejected["appeal"]["status"] == "rejected" and rejected["can_appeal"] is False
 
 
 # ─────────────────────────────────────────────────────────────

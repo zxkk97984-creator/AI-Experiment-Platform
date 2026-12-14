@@ -1005,10 +1005,16 @@ def submission_read(db: Session, submission: PracticeSubmission, *, settings) ->
             "created_at": (appeal_row.created_at.isoformat()
                            if appeal_row.created_at else None),
         }
+    # 与练习异议写入端使用同一成绩公布时间和窗口。仅撤回会释放本次申请；
+    # 驳回不是撤回，AI 失败时展示的确定性分也不是正式 AI 成绩。
+    visible_at = _as_utc((grade.finished_at if grade else None) or submission.finished_at or submission.created_at)
     can_appeal = bool(
-        submission.grading_status in ("completed", "review_required")
+        submission.grading_mode == "ai" and submission.grading_status == "completed"
         and submission.score is not None
-        and (appeal_row is None or appeal_row.status in ("withdrawn", "rejected"))
+        and grade is not None and grade.mode == "active" and grade.status == "completed"
+        and grade.final_score_100 is not None and not grade.needs_teacher_review
+        and (appeal_row is None or appeal_row.status == "withdrawn")
+        and visible_at is not None and utcnow() <= visible_at + timedelta(days=settings.appeal_window_days)
     )
     return {
         "id": submission.id,
