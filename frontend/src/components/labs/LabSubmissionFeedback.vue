@@ -6,7 +6,7 @@ import LabRunCard from './LabRunCard.vue'
 import LabGradeResult from './LabGradeResult.vue'
 import { errorMessage, isActive } from './labHelpers.js'
 import './labs.css'
-const props = defineProps({ submissionId: { type: [Number, String], required: true } })
+const props = defineProps({ submissionId: { type: [Number, String], required: true }, readOnly: Boolean })
 const app = useAppStore()
 const detail = ref(null)
 const reason = ref('')
@@ -27,7 +27,7 @@ async function load() {
   } catch (e) { error.value = errorMessage(e, '评测反馈加载失败') }
 }
 async function appeal() {
-  if (busy.value || !reason.value.trim()) return
+  if (busy.value || props.readOnly || !reason.value.trim()) return
   busy.value = true
   try {
     await labsAPI.appeal(props.submissionId, reason.value.trim())
@@ -46,6 +46,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer) })
       <LabRunCard v-if="detail.run && !detail.grade" :run="detail.run" />
       <LabGradeResult v-if="detail.grade" :grade="detail.grade" />
       <p v-if="detail.review_requested" class="lab-notice">已申请教师复核：{{ detail.review_reason }}</p>
+      <p v-else-if="readOnly && detail.grade" class="lab-muted">当前教学班只读，可查看已发布的成绩和反馈。</p>
       <form v-else-if="detail.grade" @submit.prevent="appeal"><label class="lab-field">申请复核的原因<textarea v-model="reason" rows="2" maxlength="2000" placeholder="说明存在疑问的评分项及依据" required /></label><button class="btn btn-secondary btn-sm" :disabled="busy || !reason.trim()">申请教师复核</button></form>
       <details v-if="detail.history?.length"><summary>此前评分记录</summary><div v-for="grade in detail.history" :key="grade.id" class="lab-record"><LabGradeResult :grade="grade" /></div></details>
     </template>

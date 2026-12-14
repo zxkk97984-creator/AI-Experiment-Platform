@@ -36,7 +36,7 @@ onBeforeUnmount(() => { ++generation })
         <article v-for="answer in detail.answers" :key="answer.question_id"><h3>题目 #{{ answer.question_id }}</h3><pre class="account-code">{{ answer.code ?? answer.selected_options ?? answer.text_answers }}</pre></article>
         <article v-for="cell in detail.cells" :key="cell.id"><h3>{{ cell.type }} · {{ cell.id }}</h3><MarkdownCell v-if="cell.type === 'markdown'" :cell="cell" /><CodeBlock v-else :code="cell.source || ''" /><pre v-if="cell.output" class="account-code">{{ JSON.stringify(cell.output, null, 2) }}</pre></article>
         <p v-if="detail.feedback">教师反馈：{{ detail.feedback }}</p>
-        <LabSubmissionFeedback v-if="detail.kind === 'experiment' && detail.lab_enabled" :key="route.params.id" :submission-id="route.params.id" />
+        <LabSubmissionFeedback v-if="detail.kind === 'experiment' && detail.lab_enabled" :key="route.params.id" :submission-id="route.params.id" :read-only="detail.read_only" />
       </section>
     </template>
 

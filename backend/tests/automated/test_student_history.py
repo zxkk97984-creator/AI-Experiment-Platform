@@ -156,10 +156,10 @@ def test_experiment_history_uses_snapshot_and_removes_hidden_cells_and_outputs(c
     assert body['feedback'] == 'Published feedback'
 
 
-@pytest.mark.parametrize('closed', ['offering', 'term'])
+@pytest.mark.parametrize('closed', ['offering', 'term', 'class'])
 def test_closed_experiment_history_returns_to_feedback_until_reopened(
         client, db_session_factory, history_owner, closed):
-    from app.models import AcademicTerm, Course
+    from app.models import AcademicTerm, Course, TeachingClass
     from app.models.teaching import CourseOffering, OfferingExperiment
     from conftest import grant_teaching_fixture
 
@@ -169,7 +169,7 @@ def test_closed_experiment_history_returns_to_feedback_until_reopened(
     version_id = make_template_version(db_session_factory)
     with db_session_factory() as db:
         offering = grant_teaching_fixture(db, db.get(Course, course_id), [owner.id])
-        offering_id, term_id = offering.id, offering.academic_term_id
+        offering_id, term_id, class_id = offering.id, offering.academic_term_id, offering.teaching_class_id
         db.add(OfferingExperiment(offering_id=offering_id, entry_kind='module', entry_id=module_id,
                                   template_version_id=version_id, status='published'))
         record = ExperimentRecord(module_id=module_id, student_id=owner.id, template_version_id=version_id,
@@ -189,11 +189,15 @@ def test_closed_experiment_history_returns_to_feedback_until_reopened(
         data = response.json()
         assert data['score'] == 0 and data['feedback'] == 'Initial review'
         assert data['task_route'] == route
+        assert data['read_only'] is (route == '/student/feedback')
 
     notebook = f'/student/experiments/{module_id}?offering_id={offering_id}'
     verify(notebook)
-    model, ident, status = ((CourseOffering, offering_id, 'archived') if closed == 'offering'
-                            else (AcademicTerm, term_id, 'closed'))
+    model, ident, status = {
+        'offering': (CourseOffering, offering_id, 'archived'),
+        'class': (TeachingClass, class_id, 'archived'),
+        'term': (AcademicTerm, term_id, 'closed'),
+    }[closed]
     with db_session_factory() as db:
         db.get(model, ident).status = status
         db.commit()
