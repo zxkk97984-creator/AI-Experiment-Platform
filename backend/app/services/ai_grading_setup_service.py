@@ -320,7 +320,7 @@ def recover_durable_setup_work(
 
 
 def claim_setup_job(db: Session, job_id: int) -> str | None:
-    """条件认领：仅 queued/生成中且租约空闲的任务可被认领，铸造新的租约令牌。"""
+    """只认领尚未开始生成的任务。生成中断须先结案，再由教师手动重试。"""
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(32)
     result = db.execute(
@@ -328,7 +328,7 @@ def claim_setup_job(db: Session, job_id: int) -> str | None:
         .execution_options(synchronize_session=False)
         .where(
             AiGradingSetupJob.id == job_id,
-            AiGradingSetupJob.stage.in_(("queued",) + GENERATING_STAGES),
+            AiGradingSetupJob.stage == "queued",
             or_(AiGradingSetupJob.lease_until.is_(None), AiGradingSetupJob.lease_until < now),
         )
         .values(
@@ -366,8 +366,11 @@ def _update_job(db: Session, job_id: int, token: str, **values) -> bool:
         .where(*conditions)
         .values(**values)
     )
-    matched = result.rowcount == 1
-    if matched and renew_lease:
+    if result.rowcount != 1:
+        # generate_rubric 已在本事务 flush 草稿；失去租约时不能将它留在教师的标准列表中。
+        db.rollback()
+        return False
+    if renew_lease:
         db.execute(
             update(AiGradingSetupJob)
             .execution_options(synchronize_session=False)
@@ -377,7 +380,7 @@ def _update_job(db: Session, job_id: int, token: str, **values) -> bool:
         )
     db.commit()
     db.expire_all()
-    return matched
+    return True
 
 
 def _fresh_job(db: Session, job_id: int) -> AiGradingSetupJob | None:
