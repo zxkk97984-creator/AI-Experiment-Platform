@@ -638,3 +638,58 @@ def test_teacher_extension_is_capped_and_audited(client, db_session_factory):
         event = db.scalar(select(ExamEvent).where(ExamEvent.kind == "warning"))
         assert event is not None
         assert event.payload["action"] == "extend" and event.payload["minutes"] == 60
+
+
+def test_teacher_submission_views_do_not_count_autosaved_attempts(client, db_session_factory):
+    ctx = _seed(client, db_session_factory, tag="inbox")
+    _publish(client, ctx)
+    generation = _generation(_start(client, ctx, ctx["student"]))
+    saved = _save_batch(client, ctx, ctx["student"], generation, answers=[{
+        "question_id": ctx["question_ids"][0], "selected_options": ["A"], "expected_version": 0,
+    }])
+    assert saved.json()["results"][0]["ok"]
+    headers = auth_header(ctx["teacher"])
+
+    def read_submissions():
+        response = client.get(f"{API}/submissions/unified", headers=headers, params={"kind": "exam"})
+        assert response.status_code == 200, response.text
+        dashboard = client.get(f"{API}/dashboard/teacher", headers=headers)
+        assert dashboard.status_code == 200, dashboard.text
+        return response.json(), dashboard.json()["recent_submissions"]
+
+    listing, recent = read_submissions()
+    assert listing["items"] == recent == []
+    assert listing["summary"]["pending"] == listing["total"] == 0
+
+    submitted = _submit(client, ctx, ctx["student"], generation)
+    assert submitted.status_code == 201, submitted.text
+    listing, recent = read_submissions()
+    assert listing["total"] == listing["summary"]["graded"] == 1
+    assert len(recent) == 1
+    assert listing["items"][0]["id"] == recent[0]["id"] == submitted.json()["id"]
+
+
+def test_teacher_release_queue_waits_for_last_personal_attempt(client, db_session_factory):
+    ctx = _seed(client, db_session_factory, tag="release_queue", timing_mode="per_student")
+    _publish(client, ctx)
+    first = _generation(_start(client, ctx, ctx["student"]))
+    assert _submit(client, ctx, ctx["student"], first).status_code == 201
+    second = _generation(_start(client, ctx, ctx["student2"]))
+
+    # 入场窗口已结束，但第二位学生的个人时长还没到。
+    with db_session_factory() as db:
+        db.get(Exam, ctx["exam_id"]).end_at = utc_now() - timedelta(minutes=1)
+        db.commit()
+    headers = auth_header(ctx["teacher"])
+
+    def assert_queue(expected):
+        counts = client.get(f"{API}/dashboard/teacher/counts", headers=headers).json()
+        dashboard = client.get(f"{API}/dashboard/teacher", headers=headers).json()
+        releases = [row["id"] for row in dashboard["work_items"] if row["kind"] == "exam_release"]
+        assert counts["pending_release_count"] == dashboard["summary"]["pending_release_count"] == len(expected)
+        assert releases == expected
+
+    assert_queue([])
+    submitted = _submit(client, ctx, ctx["student2"], second)
+    assert submitted.status_code == 201, submitted.text
+    assert_queue([ctx["exam_id"]])

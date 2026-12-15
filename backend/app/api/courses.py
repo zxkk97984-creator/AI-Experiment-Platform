@@ -345,6 +345,8 @@ def _ensure_no_active_exams_for_course(db: Session, course_id: int) -> None:
                 ExamSubmission.status == "started",
             )
             .limit(1)
+            # 已持有课程写锁。使用当前读，避免把认证时的旧快照当作最新开卷/交卷状态。
+            .with_for_update(read=True)
         )
     if active_id is not None:
         raise api_error(

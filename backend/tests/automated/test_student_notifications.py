@@ -6,10 +6,13 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import func, select
 
-from app.models import CodeGrade, GradeAppeal, GradeOverride, Notification, Submission
+from app.models import (CodeGrade, Course, Exam, ExamAnswer, ExamQuestion, ExamSubmission, GradeAppeal,
+                        GradeOverride, Notification, Submission, User)
 from tests.automated.conftest import (
     auth_header,
+    grant_teaching_fixture,
     login,
+    make_exam_chain,
     make_rubric,
     make_student,
     make_submission,
@@ -142,6 +145,9 @@ def test_appeal_lifecycle_notifications_reach_the_student(client, db_session_fac
     assert "82" in adjusted["content"]
     assert any(item["title"] == "教师已复核你的成绩" for item in after["items"]), \
         "改分结果要同时派生教师改分通知"
+    review = next(item for item in after["items"] if item["title"] == "教师已复核你的成绩")
+    assert review["route"] == f"/student/submissions/{world['submission_id']}"
+    assert "60 → 82" in review["content"]
     # 处理完成后异议"已提交"通知自动隐藏
     assert "成绩异议已提交" not in titles
     with db_session_factory() as db:
@@ -164,3 +170,87 @@ def test_upheld_appeal_notification_reports_original_score(client, db_session_fa
     assert notice["content"].startswith("原分 60 → 60")
     appeal = client.get(f"{APPEALS}/mine", headers=student_headers).json()["items"][0]
     assert appeal["handler_comment"] == comment
+
+
+def _add_override(db, grade_id):
+    db.add(GradeOverride(
+        code_grade_id=grade_id,
+        original_snapshot={"final_score_100": 60.0},
+        replacement_snapshot={"final_score_100": 90.0},
+        reason="评分复核",
+        reviewer_id=db.scalar(select(User.id).where(User.username == "teacher")),
+    ))
+
+
+def _graded_exam(db_session_factory, *, mode):
+    chain = make_exam_chain(db_session_factory)
+    rubric_id = make_rubric(db_session_factory, exam_question_id=chain["question_id"], status="locked")
+    with db_session_factory.begin() as db:
+        parent = db.get(ExamSubmission, chain["submission_id"])
+        exam = db.get(Exam, chain["exam_id"])
+        grant_teaching_fixture(db, db.get(Course, exam.course_id), [parent.student_id])
+        parent.status = "graded"
+        parent.grading_version_map = {str(chain["question_id"]): {"points": 10.0}}
+        answer = db.get(ExamAnswer, chain["answer_id"])
+        answer.grading_status = "completed"
+        answer.score = 9.0
+        grade = CodeGrade(exam_answer_id=answer.id, rubric_id=rubric_id, mode=mode,
+                          status="completed", final_score_100=90.0, scaled_score=9.0)
+        db.add(grade)
+        db.flush()
+        _add_override(db, grade.id)
+    return chain
+
+
+def test_shadow_grades_and_overrides_are_not_official_notices(client, db_session_factory, world):
+    chain = _graded_exam(db_session_factory, mode="shadow")
+    with db_session_factory.begin() as db:
+        db.get(CodeGrade, world["grade_id"]).mode = "shadow"
+        _add_override(db, world["grade_id"])
+        exam = db.get(Exam, chain["exam_id"])
+        exam.show_score_after_grading = True
+        exam.review_released_at = datetime.now(timezone.utc)
+        exam.show_questions_after_review = exam.show_answers_after_review = True
+
+    response = client.get(API, headers=_headers(client, "student"))
+    assert response.status_code == 200, response.text
+    assert not any(item["type"] == "grading" for item in response.json()["items"])
+    assert response.json()["unread_count"] == 0
+
+
+def test_exam_notices_follow_release_and_frozen_question_scale(client, db_session_factory):
+    make_teacher(db_session_factory)
+    make_student(db_session_factory)
+    chain = _graded_exam(db_session_factory, mode="active")
+    headers = _headers(client, "student")
+
+    def notices():
+        response = client.get(API, headers=headers)
+        assert response.status_code == 200, response.text
+        rows = response.json()["items"]
+        assert all(row["route"] == f"/student/exams/{chain['exam_id']}" for row in rows)
+        return {row["title"]: row["content"] for row in rows}
+
+    assert notices() == {}
+    with db_session_factory.begin() as db:
+        db.get(Exam, chain["exam_id"]).show_score_after_grading = True
+    # 只公开总分，尚未开放逐题讲评：保留状态通知，不显示本题得分。
+    summaries = notices()
+    assert set(summaries) == {"AI 评分已完成", "教师已复核你的成绩"}
+    assert not any(ch.isdigit() for text in summaries.values() for ch in text)
+    with db_session_factory.begin() as db:
+        exam = db.get(Exam, chain["exam_id"])
+        exam.review_released_at = datetime.now(timezone.utc)
+        exam.show_questions_after_review = exam.show_answers_after_review = True
+        db.get(ExamQuestion, chain["question_id"]).points = 20.0
+    detailed = notices()
+    assert "9 分" in detailed["AI 评分已完成"]
+    assert "6 → 9" in detailed["教师已复核你的成绩"]
+    with db_session_factory.begin() as db:
+        db.get(ExamSubmission, chain["submission_id"]).grading_version_map = {
+            str(chain["question_id"]): {"points": "unavailable"},
+        }
+    assert notices()["教师已复核你的成绩"] == "教师已复核你的考试编程题"
+    with db_session_factory.begin() as db:
+        db.get(Exam, chain["exam_id"]).show_score_after_grading = False
+    assert notices() == {}
