@@ -113,6 +113,9 @@ def _assert_old_facts(connection):
     assert tuple(row) == (OLD_HASH, 17, 4, 0)
     assert connection.scalar(sa.text('SELECT COUNT(*) FROM users WHERE password_hash=:hash AND session_version=17 AND credential_version=4'), {'hash': OLD_HASH}) == 3
     assert connection.execute(sa.text('SELECT id,record_id,score,reviewed_by_id FROM experiment_submissions')).one() == (1002, 1001, 77.5, 10)
+    snapshot = sa.text('SELECT attempt_number,cells_snapshot FROM experiment_submissions').columns(
+        attempt_number=sa.Integer, cells_snapshot=sa.JSON)
+    assert connection.execute(snapshot).one() == (1, {'old-cell': 'print(1)'})
     assert connection.execute(sa.text('SELECT id,submission_id,total,feedback FROM lab_grade_revisions')).one() == (1003, 1002, 77.5, 'Old published grade')
     assert connection.execute(sa.text('SELECT record_id,selected_submission_id,generation FROM lab_records')).one() == (1001, 1002, 2)
     assert connection.execute(sa.text('SELECT submission_id,published_grade_id FROM lab_submissions')).one() == (1002, 1003)
@@ -265,13 +268,41 @@ def test_explicit_disposable_downgrade_restores_prior_keys_and_keeps_old_facts(s
     engine.dispose()
 
 
-def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch):
-    """Opt-in fixture: create and delete only this exact isolated schema."""
-    from migration_stage_support import migrate_url, seed_environment
+def _ci_gradebook_url(raw):
+    url = sa.engine.make_url(raw)
+    if (url.drivername != 'mysql+pymysql' or url.host != '127.0.0.1' or url.port != 3306
+            or url.database != 'dai_school_gradebook_verify' or url.username != 'dai' or url.query):
+        raise ValueError('Expected the reserved local CI gradebook schema')
+    return url
 
+
+def test_ci_migration_refuses_application_schema():
+    with pytest.raises(ValueError, match='reserved local CI'):
+        _ci_gradebook_url('mysql+pymysql://dai@127.0.0.1:3306/dai_platform')
+
+
+@pytest.fixture
+def historical_mysql_url():
+    """Keep local opt-in separate from the ephemeral GitHub Actions service."""
     configured = os.environ.get('DAI_TEACHING_MIGRATION_MYSQL_URL')
     if not configured:
-        pytest.skip('Dedicated disposable MySQL migration URL not supplied')
+        if not (os.environ.get('GITHUB_ACTIONS') == 'true'
+                and os.environ.get('DAI_MIGRATION_MODE') == 'disposable'
+                and os.environ.get('DAI_DATABASE_URL')):
+            pytest.skip('Dedicated disposable MySQL migration URL not supplied')
+        # CI runs the gradebook concurrency suite first, then excludes it from
+        # the full suite. Its empty schema is now unused until service teardown.
+        raw = os.environ['DAI_TEST_GRADEBOOK_MYSQL_URL']
+        engine = sa.create_engine(_ci_gradebook_url(raw))
+        try:
+            inspector = sa.inspect(engine)
+            if inspector.get_table_names() or inspector.get_view_names():
+                pytest.fail('Refusing to reuse a populated CI gradebook schema')
+        finally:
+            engine.dispose()
+        yield raw
+        return  # Never create or drop the CI-owned database.
+
     url = sa.engine.make_url(configured)
     assert url.drivername == 'mysql+pymysql'
     assert url.host in {'127.0.0.1', 'localhost'} and url.port == 13310
@@ -286,7 +317,19 @@ def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch
             assert connection.scalar(sa.text('SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=:name'), {'name': url.database}) == 0, 'Refusing to reuse a populated schema'
         else:
             connection.exec_driver_sql('CREATE DATABASE dai_school_migration_verify CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci')
-    engine = sa.create_engine(url)
+    try:
+        yield configured
+    finally:
+        with server.begin() as connection:
+            connection.exec_driver_sql('DROP DATABASE dai_school_migration_verify')
+        server.dispose()
+
+
+def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch, historical_mysql_url):
+    from migration_stage_support import migrate_url, seed_environment
+
+    configured = historical_mysql_url
+    engine = sa.create_engine(configured)
     try:
         migrate_url(configured, 'upgrade', 'b4c5d6e7f890')
         with engine.begin() as connection:
@@ -313,6 +356,3 @@ def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch
             _assert_old_facts(connection)
     finally:
         engine.dispose()
-        with server.begin() as connection:
-            connection.exec_driver_sql('DROP DATABASE dai_school_migration_verify')
-        server.dispose()
