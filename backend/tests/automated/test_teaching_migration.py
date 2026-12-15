@@ -150,13 +150,19 @@ def legacy_schema(tmp_path_factory):
 
 
 @pytest.fixture
-def migrated_engine(legacy_schema, tmp_path):
+def school_schema(legacy_schema, tmp_path):
     path = tmp_path / 'school.db'
     shutil.copy2(legacy_schema, path)
     engine = sa.create_engine(f'sqlite:///{path}')
     with engine.begin() as connection:
         _migrate(connection, 'upgrade')
     engine.dispose()
+    return path
+
+
+@pytest.fixture
+def migrated_engine(school_schema):
+    path = school_schema
     # 历史阶段手动应用完成后，用 Alembic 自身收敛到当前 head：后续新增迁移
     # （认领代次、结果修订号等）自动纳入，不再硬编码某一个 revision 号。
     upgrade_to_current_head(path, stamped_at='20261003_0001')
@@ -241,10 +247,12 @@ def test_destructive_downgrade_is_rejected_before_any_ddl(migrated_engine, monke
         _assert_old_facts(connection)
 
 
-def test_explicit_disposable_downgrade_restores_prior_keys_and_keeps_old_facts(migrated_engine, monkeypatch):
+def test_explicit_disposable_downgrade_restores_prior_keys_and_keeps_old_facts(school_schema, monkeypatch):
+    # Exercise this revision at its own schema boundary, before later DDL.
+    engine = sa.create_engine(f'sqlite:///{school_schema}')
     monkeypatch.setenv('DAI_ENVIRONMENT', 'development')
     monkeypatch.setenv('DAI_ALLOW_TEACHING_DOWNGRADE', '1')
-    with migrated_engine.begin() as connection:
+    with engine.begin() as connection:
         _migrate(connection, 'downgrade')
         _assert_old_facts(connection)
         inspector = sa.inspect(connection)
@@ -254,6 +262,7 @@ def test_explicit_disposable_downgrade_restores_prior_keys_and_keeps_old_facts(m
         assert keys['uq_record_lesson_student'] == ['lesson_id', 'student_id']
         assert keys['uq_record_module_student'] == ['module_id', 'student_id']
         assert connection.execute(sa.text('PRAGMA foreign_key_check')).all() == []
+    engine.dispose()
 
 
 def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch):
