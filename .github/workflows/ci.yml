@@ -78,6 +78,7 @@ jobs:
       DAI_ENVIRONMENT: development
       DAI_MIGRATION_MODE: disposable
       DAI_DATABASE_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_platform
+      DAI_ALLOW_TEST_DB_RESET: "1"
       DAI_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_SECRET_KEY: ci-test-key
       DAI_TEST_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_test_account_review

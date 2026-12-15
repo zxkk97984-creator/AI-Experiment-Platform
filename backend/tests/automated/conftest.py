@@ -165,10 +165,24 @@ def _reset_external_schema(engine, tables):
             conn.execute(text("SET FOREIGN_KEY_CHECKS=1"))
 
 
+def _external_test_url():
+    url = os.environ.get("DAI_DATABASE_URL", "")
+    if url and not (
+        os.environ.get("DAI_ENVIRONMENT") == "development"
+        and os.environ.get("DAI_MIGRATION_MODE") == "disposable"
+        and os.environ.get("DAI_ALLOW_TEST_DB_RESET") == "1"
+    ):
+        raise pytest.UsageError(
+            "Tests reset the external database. Unset DAI_DATABASE_URL for isolated SQLite, "
+            "or explicitly allow a disposable development test database with DAI_ALLOW_TEST_DB_RESET=1."
+        )
+    return url
+
+
 @pytest.fixture(scope="session")
 def external_schema():
     """Build the external (MySQL) schema once; each test truncates it."""
-    url = os.environ.get("DAI_DATABASE_URL", "")
+    url = _external_test_url()
     if not url:
         yield None
         return
@@ -187,7 +201,7 @@ def external_schema():
 def test_settings(tmp_path, request):
     # 可通过 DAI_DATABASE_URL 环境变量切换到 MySQL（CI job 设置此变量）
     # 仅在未设置环境变量时复制 session 级 schema 模板，避免每个用例重建全部表。
-    db_url = os.environ.get("DAI_DATABASE_URL", "")
+    db_url = _external_test_url()
     if not db_url:
         db_path = request.getfixturevalue("sqlite_db_path")
         db_url = f"sqlite:///{db_path}"
