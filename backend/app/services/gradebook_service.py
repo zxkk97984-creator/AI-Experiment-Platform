@@ -331,26 +331,32 @@ def validate_makeup(db, exam, parent_id):
         raise api_error(409, 'MAKEUP_EXISTS', '该正考已关联补考')
 
 
-def _require_category_space(db, category_id):
-    # 调用方已锁住成绩册。对第 30 个有效分项做当前读，避免 MySQL 复用旧快照；
+def _require_category_space(db, category_id, *, current=True):
+    # 已有册须对第 30 个有效分项做当前读；仅本事务刚创建的册可直接读自己的写入。
     # 停用项不出现在可编辑配置中，不占名额。
-    last_slot = db.scalar(select(GradebookColumn.id).where(
+    query = (select(GradebookColumn.id).where(
         GradebookColumn.category_id == category_id, GradebookColumn.inactive.is_(False))
-        .order_by(GradebookColumn.id).offset(MAX_COLUMNS_PER_CATEGORY - 1).limit(1).with_for_update())
+        .order_by(GradebookColumn.id).offset(MAX_COLUMNS_PER_CATEGORY - 1).limit(1))
+    last_slot = db.scalar(query.with_for_update() if current else query)
     if last_slot is not None:
         raise api_error(409, 'GRADEBOOK_CATEGORY_FULL',
                         f'该成绩分类最多计入 {MAX_COLUMNS_PER_CATEGORY} 个分项，请改选其他分类或取消计入总评')
 
 
 def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default_key):
-    if (binding is None or binding.enabled) and ((binding and binding.category_key) or default_key):
-        _claim_initial_book(db, offering_id)
+    enabled = binding is None or binding.enabled
+    key = (binding and binding.category_key) or default_key
+    if enabled and key:
+        initial = _claim_initial_book(db, offering_id)
+        if initial is not None:
+            # Only the successful INSERT owns this uncommitted book. Its seed
+            # contains manual columns only. Locking absent sources or scanning
+            # the tail can lock index gaps shared with an unrelated first writer.
+            return _append_task_column(db, initial, actor_id, kind, ident, title, key, fresh=True)
     book = book_for(db, offering_id, lock=True)
     # A concurrent first binding may have created the book, category and column
     # together. Resolve all three from the state protected by the offering lock.
     column = bound_column(db, offering_id, kind, ident, current=True)
-    enabled = binding is None or binding.enabled
-    key = (binding and binding.category_key) or default_key
     if not column:
         if not enabled:
             return
@@ -411,16 +417,24 @@ def bind_task_column(db, offering_id, actor_id, *, source_kind, source_id, title
     existing = db.scalar(select(GradebookColumn).where(GradebookColumn.gradebook_id == book.id,
         GradebookColumn.source_kind == source_kind, GradebookColumn.source_id == source_id))
     if existing: return existing
-    # The preceding writer may have seeded this category or just appended a
-    # different task. Read both the category and the column tail under the book lock.
-    category = db.scalar(select(GradebookCategory).where(
+    return _append_task_column(db, book, actor_id, source_kind, source_id, title, category_key)
+
+
+def _append_task_column(db, book, actor_id, source_kind, source_id, title, category_key, *, fresh=False):
+    category_query = select(GradebookCategory).where(
         GradebookCategory.gradebook_id == book.id, GradebookCategory.key == category_key)
-        .with_for_update(read=True).execution_options(populate_existing=True))
+    tail = (select(GradebookColumn.position).where(GradebookColumn.gradebook_id == book.id)
+            .order_by(GradebookColumn.position.desc()).limit(1))
+    if not fresh:
+        # A prior writer may have committed after this transaction's snapshot.
+        # This includes losing the initial INSERT to the offering's unique key.
+        category_query = category_query.with_for_update(read=True).execution_options(populate_existing=True)
+        tail = tail.with_for_update(read=True)
+    category = db.scalar(category_query)
     if category is None:
         raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '成绩册没有该分类，请先在成绩册栏目中补充分类')
-    _require_category_space(db, category.id)
-    position = db.scalar(select(GradebookColumn.position).where(GradebookColumn.gradebook_id == book.id)
-                         .order_by(GradebookColumn.position.desc()).limit(1).with_for_update(read=True)) or 0
+    _require_category_space(db, category.id, current=not fresh)
+    position = db.scalar(tail) or 0
     column = GradebookColumn(gradebook_id=book.id, category_id=category.id,
         key=free_column_key(db, book.id, f'{source_kind}-{source_id}'), title=(title or '自动分项').strip()[:120],
         weight=None, source_kind=source_kind, source_id=source_id, selection='highest', position=position + 1,
