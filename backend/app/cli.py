@@ -8,6 +8,9 @@ from app.security import hash_password, validate_password_rules
 
 
 def create_admin(username: str, password: str, real_name: str):
+    username, real_name = username.strip(), real_name.strip()
+    if not username or len(username) > 80 or not real_name or len(real_name) > 120:
+        raise SystemExit("请检查管理员账号及姓名长度")
     try:
         validate_password_rules(password, username)
     except ValueError as exc:
@@ -16,6 +19,8 @@ def create_admin(username: str, password: str, real_name: str):
     with SessionLocal() as db:
         existing = db.scalar(select(User).where(User.username == username).with_for_update())
         if existing:
+            if existing.role != "admin":
+                raise SystemExit("该用户名已被非管理员账号占用，请选择其他用户名")
             from app.services.account_service import change_credentials, audit
             change_credentials(db, existing, hash_password(password))
             audit(db, existing.id, 'password.cli_reset', 'user', existing.id)
