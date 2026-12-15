@@ -53,12 +53,18 @@ def test_initialize_independent_gradebooks(app, client, db_session_factory, case
     engine = db_session_factory.kw["bind"]
     start = Barrier(2, timeout=15)
     inserting = Barrier(2, timeout=15)
+    column_locks = []
 
     def coordinate(conn, cursor, sql, params, ctx, many):
         # Reproduce overlapping first inserts. SQLite has a single writer, so
         # wait only at request start there, not while holding its write lock.
-        if engine.dialect.name == "mysql" and sql.lower().startswith("insert into gradebooks "):
-            inserting.wait()
+        if engine.dialect.name == "mysql":
+            statement = sql.lower()
+            if statement.startswith("insert into gradebooks "):
+                inserting.wait()
+            if (mode == "exam" and "gradebook_columns" in statement
+                    and any(lock in statement for lock in ("for update", "lock in share mode", "for share"))):
+                column_locks.append(statement)
 
     def submit(teacher):
         with SynchronousASGIClient(app) as tab:
@@ -79,6 +85,9 @@ def test_initialize_independent_gradebooks(app, client, db_session_factory, case
     for reply in replies:
         assert reply.status_code == 200, reply.text
 
+    # A scheduling difference can hide a deadlock. Check the actual MySQL
+    # statements as well as both responses for the two freshly created books.
+    assert not column_locks
     with db_session_factory() as db:
         books = db.scalars(select(Gradebook)).all()
         assert {book.offering_id for book in books} == {teacher.offering for teacher in teachers}
@@ -91,6 +100,8 @@ def test_initialize_independent_gradebooks(app, client, db_session_factory, case
             assert len(cols) == {"manual": 1, "default": 4, "exam": 5}[mode]
             if mode == "exam":
                 assert [col.source_id for col in cols if col.source_kind == "exam"] == [teacher.exam]
+                auto, = [col for col in cols if col.auto_bound]
+                assert (auto.source_id, auto.position, auto.allocation_status) == (teacher.exam, 1, "allocated")
 
 
 @pytest.mark.parametrize("enabled, expected", [(False, 200), (True, 422)])
