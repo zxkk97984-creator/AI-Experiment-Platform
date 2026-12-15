@@ -181,9 +181,11 @@ BASE_URL=http://localhost:8080 ./scripts/check_security_headers.sh
 ./scripts/verify_host_isolation.sh
 ```
 
-ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单元执行、正式提交、自主练习、实验、账号批次与成绩发布。管理员通过受控终端的 `app.cli create-admin` 创建；同名账号会被更新。不要向生产播种固定密码的 Demo / E2E 账号。
+ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单元执行、正式提交、自主练习、实验、账号批次与成绩发布。在受控终端使用 `app.cli create-admin` 创建管理员。同名管理员将被启用、更新姓名并重置密码，同名学生或教师会阻止操作。不要向生产播种固定密码的 Demo / E2E 账号。
 
 ## 5. 升级、备份与回滚
+
+API 与 Worker 通过 `create_engine_from_url` 建立 MySQL 连接时设置会话时区为 UTC。此设置不修改数据库全局时区，也不转换现有 DATETIME 数据。如果旧环境使用本地时间，升级前先完成在途账号批次，核对历史时间字段和任务租约。外部 SQL 工具与独立迁移连接需要单独确认时区，不能给全部历史记录统一加减固定小时数。
 
 1. 固定待发布 commit / 镜像引用，备份数据库、Redis、Storage、对应凭据密钥和镜像证据。
 2. 在隔离副本演练迁移和恢复，核对行政班、授课名单、提交、评分版本和正式成绩快照。
