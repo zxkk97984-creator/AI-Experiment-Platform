@@ -5,6 +5,7 @@ import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import CredentialExportPanel from '../../components/admin/CredentialExportPanel.vue'
 import { administrativeAPI } from '../../api/administrative.js'
+import { fetchDirectory } from '../../utils/pagination.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { usersAPI } from '../../api/users.js'
 import { useAppStore } from '../../stores/app.js'
@@ -120,8 +121,7 @@ function clearSearch() { query.value = ''; studentPage.value = 1 }
 async function loadAdministrativeClasses() {
   if (administrativeClasses.value.length) return
   try {
-    const { data } = await administrativeAPI.listClasses({ status: 'active', page: 1, page_size: 100 })
-    administrativeClasses.value = data.items || []
+    administrativeClasses.value = await fetchDirectory(administrativeAPI.listClasses, { status: 'active' })
   } catch (e) {
     createError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
   }
@@ -129,7 +129,7 @@ async function loadAdministrativeClasses() {
 async function loadMajors() {
   if (majors.value.length || majorsLoading.value) return
   majorsLoading.value = true; classDialogError.value = ''
-  try { const { data } = await administrativeAPI.listMajors({ status: 'active', page: 1, page_size: 100 }); majors.value = data.items || [] }
+  try { majors.value = await fetchDirectory(administrativeAPI.listMajors, { status: 'active' }) }
   catch (e) { classDialogError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
   finally { majorsLoading.value = false }
 }
@@ -146,6 +146,7 @@ async function createAdministrativeClass() {
   try {
     const { data } = await administrativeAPI.createClass({
       code: form.code.trim(), name: form.name.trim(), entry_year: Number(form.entry_year), major_id: Number(form.major_id),
+      reason: form.reason.trim(),
     })
     administrativeClasses.value = [data, ...administrativeClasses.value]
     createForm.value.administrative_class_id = data.id

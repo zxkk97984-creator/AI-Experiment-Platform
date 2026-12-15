@@ -5,6 +5,7 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import { administrativeAPI } from '../../api/administrative.js'
+import { fetchDirectory } from '../../utils/pagination.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { usersAPI } from '../../api/users.js'
 import { accountAPI, batchKinds, batchStatuses, downloadBlob, errorMessage } from '../../api/accountManagement.js'
@@ -83,10 +84,6 @@ function classLabel(item) {
   const base = [item.major?.name, item.entry_year ? `${item.entry_year}级` : '', item.name].filter(Boolean).join(' · ')
   return item.code ? `${base}（${item.code}）` : base
 }
-async function allPages(fetcher) {
-  const rows = []; let current = 1
-  while (true) { const { data } = await fetcher({ page: current++, page_size: 100 }); rows.push(...data.items); if (rows.length >= data.total || !data.items.length) return rows }
-}
 async function loadBatches() {
   try { const { data } = await accountAPI.batches({ page: page.value }); batches.value = data.items; total.value = data.total }
   catch (e) { error.value = errorMessage(e) }
@@ -97,8 +94,8 @@ async function loadAudit() {
 }
 async function loadAll() {
   // 教师账号操作记录只需要本人教学班；管理员仍使用行政班与学生筛选。
-  const tasks = [loadBatches(), loadAudit(), allPages(administrativeAPI.listClasses).then(rows => { classes.value = rows }),
-    administrativeAPI.listClasses({ status: 'active', page: 1, page_size: 100 }).then(({ data }) => { activeClasses.value = data.items || [] })]
+  const tasks = [loadBatches(), loadAudit(), fetchDirectory(administrativeAPI.listClasses).then(rows => { classes.value = rows }),
+    fetchDirectory(administrativeAPI.listClasses, { status: 'active' }).then(rows => { activeClasses.value = rows })]
   if (isTeacher.value) tasks.push(offeringsAPI.options().then(({ data }) => { offerings.value = data.items || [] }))
   try { await Promise.all(tasks) } catch (e) { error.value = errorMessage(e) }
 }
@@ -106,7 +103,7 @@ onMounted(loadAll)
 async function loadMajors() {
   if (majors.value.length || majorsLoading.value) return
   majorsLoading.value = true; classDialogError.value = ''
-  try { const { data } = await administrativeAPI.listMajors({ status: 'active', page: 1, page_size: 100 }); majors.value = data.items || [] }
+  try { majors.value = await fetchDirectory(administrativeAPI.listMajors, { status: 'active' }) }
   catch (e) { classDialogError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
   finally { majorsLoading.value = false }
 }

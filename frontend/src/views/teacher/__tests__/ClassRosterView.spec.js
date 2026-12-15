@@ -107,7 +107,7 @@ describe('教师课程教学班名单', () => {
     await classDialog.get('input[placeholder="如 2026级1班"]').setValue(' 计科2班 ')
     await classDialog.get('input[placeholder="如：新生分班"]').setValue('新生分班')
     await classDialog.get('form').trigger('submit'); await flushPromises()
-    expect(admin.createClass).toHaveBeenCalledWith({ code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1 })
+    expect(admin.createClass).toHaveBeenCalledWith({ code: 'CS-02', name: '计科2班', entry_year: 2026, major_id: 1, reason: '新生分班' })
     expect(wrapper.find('.roster-dialog--class').exists()).toBe(false)
     // 创建学生对话框保留，新班已自动选中。
     const createDialog = wrapper.get('.roster-dialog--create')
