@@ -192,7 +192,7 @@ ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单
 
 Judge 消息 `RPUSH` 入队、`BLPOP` 消费，升级不能与旧 `BRPOP` 消费者混跑，也不能清空现有消息。成绩与任务结果依赖认领栅栏和修订号，不能只升级 API 而长期保留旧 Worker。
 
-学期关闭、旧班归档或授课实例停用遇到 `409 EXAMS_IN_PROGRESS` 时，应先完成收卷；超时但仍 `started` 的考试也会阻止关闭。共享课程下架 / 归档尚缺相同保护，见[问题 F02](business-logic-audit-2026-10-28.md#f02)，不得在有人考试时使用这些入口。关闭后的历史读取与已受理评分不应被误当成新学生写入。
+学期关闭、旧班归档或授课实例停用遇到 `409 EXAMS_IN_PROGRESS` 时，应先完成收卷；超时但仍 `started` 的考试也会阻止关闭。共享课程仍有在考答卷时，下架或归档返回 `409 COURSE_HAS_ACTIVE_EXAMS`。关闭后的历史读取与已受理评分不应被误当成新学生写入。
 
 生产以 forward migration 为默认；不要把 `downgrade` 当业务回滚。具体依赖[备份恢复](backup-restore.md)、[环境回滚约束](environment-profiles.md)和[教学操作与迁移](teaching-guide.md)。不得递归删除业务目录、执行全局镜像 prune 或删除持久卷来“重置发布”。
 

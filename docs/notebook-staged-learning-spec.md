@@ -1,38 +1,8 @@
 # Notebook 分关学习与实验数据管理实施规格
 
-> 状态：**已接手，进入实施**。本文是后续实现、测试与验收的唯一规格依据，完整替换此前的分关计划。
-> 落盘日期：2026-11-02。实施分支 `master`，接手基线提交 `95aa3c5`（工作树干净；交接材料中记录的 `daa0586` 是接手前版本）。
-
-## 1. 目标与基线
+## 1. 目标
 
 **目标**：让教师在现有 Notebook 编辑器中划分学习关卡、准备数据与参考解答，学生按顺序完成关卡，运行后自动接受程序检查，通过后继续学习，同时支持连续变量、长训练、进度恢复和独立最终评分。
-
-### 1.1 当前工程基线
-
-- 项目位于 `/path/to/dai-experiment-platform`。
-- 本轮查看时，分支为 `master`，HEAD 为 `95aa3c5`，工作树干净（接手前为 `daa0586` 加未提交修改，已由交接提交处理）。
-- 实施 agent 开始工作时重新检查 AGENTS.md（本仓库无该文件）、Git 状态、迁移 head（当前 `20261102_0001`）和相关代码。
-- 本轮完成了源码与附件检查。功能运行结果、实际训练耗时和部署机能力由实施阶段取证。
-
-现有代码提供了可复用的 Notebook 版本、持久内核、单格执行队列、单元格检查、实验评分、数据版本及资源租约。
-
-三个需要重点处理的现状：
-
-| 现状 | 对实施的要求 |
-|---|---|
-| 当前单元格检查会重跑前置代码 | 分关过程检查需要增加“使用本次执行证据”的路径，避免重复长训练 |
-| 当前交互内核明确拒绝 GPU | GPU 分关需要补齐持久内核的设备准入、创建、续租、接管和释放 |
-| 当前 runner 有 1800 秒等待边界，执行结果主要来自 IOPub | 长训练需要统一截止时间、正确关联消息，并补充结构化运行证据 |
-
-对应源码入口：`backend/app/services/lab_submission_service.py`、`backend/app/services/lab_resources.py`、`backend/docker/kernel/kernel_runner.py`。
-
-### 1.2 实施工作约定
-
-- 使用现有 Vue、Pinia、FastAPI、SQLAlchemy、存储服务和执行队列完成扩展。
-- 按本规格的纵向批次交付，每批具备可观察的业务结果和回归证据。
-- 工作区已有修改逐项识别，补丁和提交只包含本任务相关内容。
-- 将批次进度、实际命令、测试结果和待验收项记录到 `tasks/notebook-staged-learning-plan.md`。
-- 提交、合并、业务数据调整和部署操作按照后续明确授权执行。
 
 ## 2. 已锁定的产品决策
 
@@ -512,29 +482,11 @@ runner 必须正确处理请求与响应关联：
 
 Notebook、数据、关卡、规则、参考解答、环境或运行配置变化后，参考验证摘要随之失效。教学班复制实验时，复制关卡与规则配置并重新关联资源，目标进入教师可审查的草稿流程。已开始学生继续绑定其原版本。
 
-## 8. 附件验收实验与实施切片
+## 8. Iris 验收实验
 
 ### 8.1 输入材料
 
-交接材料给出的源目录（原机器绝对路径）：
-
-```text
-[private acceptance handoff]
-```
-
-本机实际文件位于：
-
-```text
-[private course materials handoff]
-```
-
-包含：
-
-- `实验二 数据降维与Kmeans聚类实践.ipynb`
-- `实验二 数据降维与Kmeans聚类实践 - 代码参考.ipynb`
-- `iris.csv`
-
-实施时保留原始材料，建立可重复使用的测试副本，并记录来源及必要的教师确认修改。
+使用[仓库验收夹具](../backend/tests/fixtures/notebook_staged/README.md)，按清单核对原始数据与参考解答。
 
 ### 8.2 Iris 验收划分
 
@@ -547,22 +499,6 @@ Notebook、数据、关卡、规则、参考解答、环境或运行配置变化
 | K 值选择 | 选做 | K=2…10 的结果数量、惯性和轮廓系数数据有效、曲线输出存在 | 不同选 K 方法的差异 |
 
 数值预期由固定数据、实际发布环境和教师确认的参考试跑生成。聚类标签比较处理编号置换。
-
-### 8.3 纵向实施批次
-
-| 批次 | 交付内容 | 本批通过条件 |
-|---|---|---|
-| P0 基线与契约 | 保存规格、检查工作树与迁移、定义 schema 和失败用例 | 明确所有改动入口和测试隔离配置 |
-| P1 普通数据闭环 | Notebook 数据上传、校验、版本选择、挂载和读取路径 | 教师预览与学生运行读取同一份 Iris 数据 |
-| P2 单关完整闭环 | 一个关卡的编辑、保存、当前内核证据、自动检查和进度 | 两个连续关卡能真实执行并按结果解锁 |
-| P3 多关与失效 | 多关编辑、后端访问控制、修改失效、运行锁和幂等 | 绕过前端、旧结果晚到和多标签页回归通过 |
-| P4 教师备课 | 参考配对、AI 草稿、反例验证、发布试跑和人工放行 | 附件实验可完成备课到学生学习的完整路径 |
-| P5 长训练与恢复 | 长时限、持久恢复批次、取消、Worker 故障处理 | 长任务刷新接续，内核丢失后可逐格恢复 |
-| P6 设备能力 | GPU 持久内核准入、排队、续租、接管和释放 | CPU 实测通过，GPU 在具备条件的机器上完成实测 |
-| P7 正式评分 | 提交快照、必做评分、选做加分和历史版本 | 选做故障隔离、最终成绩与旧版本兼容通过 |
-| P8 综合验收 | 真实角色路径、数据库并发、文档和交付清单 | 验收矩阵逐项给出证据及结论 |
-
-P2 必须通过真实持久内核证据完成过关，后续批次以此扩展长训练能力。
 
 ## 9. 验收矩阵与执行命令
 
@@ -616,74 +552,10 @@ P2 必须通过真实持久内核证据完成过关，后续批次以此扩展�
 
 ### 9.3 基础回归命令
 
-后端（隔离测试配置）：
+先按[开发指南](development.md#测试与质量检查)配置隔离环境。在 backend 的 Python 虚拟环境执行以下命令。
 
 ```bash
-cd /path/to/dai-experiment-platform/backend
-
-env -u DAI_DATABASE_URL -u DAI_REDIS_URL \
-  DAI_ENV_FILE= \
-  DAI_ENVIRONMENT=development \
-  DAI_MIGRATION_MODE=disposable \
-  DAI_AI_ENABLED=false \
-  .venv/bin/python -m pytest -q \
-  tests/automated/test_lab_cell_checks.py \
-  tests/automated/test_lab_cell_api.py \
-  tests/automated/test_lab_processing.py \
-  tests/automated/test_lab_grading.py \
-  tests/automated/test_lab_workspace_kernel.py \
-  tests/automated/test_lab_data_service.py \
-  tests/automated/test_studio.py \
-  tests/automated/test_kernel_runner.py \
-  tests/automated/test_kernel_execution_api.py \
-  tests/automated/test_kernel_async_queue.py
-
-.venv/bin/ruff check app/
+python -m pytest -q tests/automated/test_lab_stage_api.py tests/automated/test_lab_stage_progression.py tests/automated/test_notebook_staged_acceptance.py tests/automated/test_notebook_staged_closure.py
 ```
 
-前端：
-
-```bash
-cd /path/to/dai-experiment-platform/frontend
-npm run check
-```
-
-MySQL 专项使用现有 `DAI_TEST_LAB_LOCK_MYSQL_URL` 隔离库约定，并在现有并发测试组中补充分关场景。真实浏览器测试使用专用可丢弃环境和专用账号，报告记录实际 API、数据库、Redis、Worker 和执行镜像信息。最终执行一次完整回归，汇总通过、失败、跳过及原因，并核对 `git diff --check`。
-
-## 10. 完成标准与交付格式
-
-### 10.1 功能完成标准
-
-- 教师能够用附件完成数据上传、关卡配置、参考答案配对、规则确认和发布。
-- 学生能够逐关运行、自动检查、解锁、修改重验及正式提交。
-- 程序检查和 AI 学习反馈分别显示且按各自契约运行。
-- 过程检查复用当前内核证据，长训练执行次数有日志或测试证据。
-- 内核丢失后的恢复任务可重连、取消，并在错误位置停止。
-- 教师能够查看班级关卡进度、失败项和尝试历史，并执行带原因的人工放行。
-- 必做评分、选做加分和总分封顶正确，评分修订可追溯。
-- 旧实验、新旧版本和两种实验入口完成兼容回归。
-- 数据、答案、检查规则和学生作答的权限边界通过 API 测试。
-
-### 10.2 验收状态分别报告
-
-| 状态 | 需要的证据 |
-|---|---|
-| 代码完成 | schema、迁移、接口、Worker、前端和回归测试齐全 |
-| 本地业务验收完成 | 真实数据库、Docker、浏览器角色流程通过 |
-| AI 实测完成 | 已配置服务生成规则、反馈和评分的证据 |
-| CPU 长训练实测完成 | 长时执行、刷新、取消和恢复记录 |
-| GPU 实测完成 | 实际 GPU 环境、排队、续租和释放记录 |
-| 部署验收完成 | 目标服务器资源、镜像、存储、代理和容量验证记录 |
-
-硬件或外部服务条件尚未具备时，将相关项标为待验收，并说明准备条件、运行命令和预期结果。
-
-### 10.3 最终交付报告
-
-1. 已实现功能与对应决策编号。
-2. 实际变更范围和迁移版本。
-3. 教师、学生、管理员的使用步骤。
-4. Iris 实验完整验收结果和页面证据。
-5. 自动化测试、MySQL、Docker、真实 AI、CPU/GPU 的分项结果。
-6. 采用的默认参数及管理员配置位置。
-7. 仍待验证的项目、具体原因和验证方法。
-8. 当前分支、提交情况及与其他工作区修改的边界。
+MySQL 并发验证单独配置可丢弃的 `DAI_TEST_LAB_LOCK_MYSQL_URL`，运行 `python -m pytest -q tests/automated/test_notebook_staged_mysql.py`。前端在 frontend 执行 `npm run check`。准备独立服务、账号和运行镜像后，执行 `npm run e2e -- notebook-staged-closure.spec.js`。记录实际镜像 digest、数据库版本、Worker、耗时与跳过原因，分别确认真实内核、GPU 与外部 AI 的可用性。
