@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-vi.mock('../../../api/labs.js', () => ({ labsAPI: { getAssessment: vi.fn(), saveAssessment: vi.fn(), baseline: vi.fn(), publish: vi.fn(), getRun: vi.fn(), generateRubric: vi.fn(), regradeBatch: vi.fn(), getRegradeBatch: vi.fn() } }))
+vi.mock('../../../api/labs.js', () => ({ labsAPI: { wizard: vi.fn(), saveWizard: vi.fn(), getAssessment: vi.fn(), saveAssessment: vi.fn(), baseline: vi.fn(), publish: vi.fn(), getRun: vi.fn(), generateRubric: vi.fn(), regradeBatch: vi.fn(), getRegradeBatch: vi.fn() } }))
 vi.mock('../../../api/experiments.js', () => ({ experimentsAPI: { listSubmissions: vi.fn() } }))
 import { experimentsAPI } from '../../../api/experiments.js'
 import { labsAPI } from '../../../api/labs.js'
 import LabAssessmentPanel from '../LabAssessmentPanel.vue'
 import { defaultConfig, rubricErrors } from '../labHelpers.js'
+import { normalizeProgression } from '../labProgressionHelpers.js'
 let wrapper
 let saveTemplate
 const button = text => wrapper.findAll('button').find(b => b.text() === text)
@@ -70,6 +71,26 @@ describe('实验备课发布门禁', () => {
     await flushPromises()
     expect(labsAPI.baseline).not.toHaveBeenCalled()
     expect(labsAPI.saveAssessment).not.toHaveBeenCalled()
+  })
+  it('keeps validated wizard drafts eligible after JSON key reordering but not a change of checks', async () => {
+    const config = { ...defaultConfig(), confirmed: true, progression: normalizeProgression(progressionFixture()) }
+    const restored = JSON.parse(JSON.stringify(config, (_, value) =>
+      value && typeof value === 'object' && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).reverse()) : value))
+    labsAPI.getAssessment.mockResolvedValue({ data: { draft: { config, status: 'draft', validated: true } } })
+    const state = { mode: 'auto', base: 0, step: 4, config: restored }
+    labsAPI.wizard.mockResolvedValue({ data: { revision: 1, current: null, state } })
+    labsAPI.saveWizard.mockResolvedValue({ data: { revision: 2 } })
+    wrapper = mount(LabAssessmentPanel, {
+      props: { kind: 'lesson', entryId: 7, wizard: true, saveTemplate: vi.fn(), cells: stageCells },
+      global: { stubs: { EnvironmentProfilePicker: true } },
+    })
+    await flushPromises()
+    expect(button('发布实验评测').element.disabled).toBe(false)
+    wrapper.findComponent({ name: 'StageProgressionEditor' }).vm.$emit('update:progression',
+      progressionFixture({ checks: [{ ...progressionFixture().checks[0], minimum: 149 }] }))
+    await flushPromises()
+    expect(button('发布实验评测').element.disabled).toBe(true)
   })
   it('invalidates publication eligibility when teacher edits a validated rubric', async () => {
     await setup({ validated: true })

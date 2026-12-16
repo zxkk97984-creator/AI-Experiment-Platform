@@ -543,11 +543,11 @@ class KernelManager:
             # Without an exclusive device lease we cannot prove the GPU is ours;
             # release nothing yet (nothing was reserved) and fail closed.
             raise RuntimeError("GPU 交互内核需要排他设备租约，当前无法确认可用 GPU")
-        if dataset_files and not dataset_dir:
-            dataset_dir, dataset_digest = self._prepare_dataset_course(
-                record_id, dataset_files, lesson_storage_dir, dataset_digest)
-        generation = self._next_kernel_generation(record_id)
         try:
+            if dataset_files and not dataset_dir:
+                dataset_dir, dataset_digest = self._prepare_dataset_course(
+                    record_id, dataset_files, lesson_storage_dir, dataset_digest)
+            generation = self._next_kernel_generation(record_id)
             session = self._launch_session(record_id, lesson_storage_dir, image_ref=image_ref,
                 environment_version_id=environment_version_id, memory_mb=memory_mb,
                 cpus=cpus, resource_token=token, device=device, gpu=gpu,
@@ -1388,12 +1388,16 @@ class KernelManager:
                                    dataset_dir=dataset_dir,
                                    dataset_digest=dataset_digest)
 
-    def destroy(self, record_id: int):
+    def destroy(self, record_id: int, *, resource_factory=None):
+        if resource_factory is not None:
+            # After an API restart, Studio can invalidate a preview before
+            # this process has adopted its session or lease.
+            self._restore_resource_token(record_id, resource_factory)
         self._stop_lease_keeper(record_id)
         session = self._sessions.get(record_id) or self._read_session_redis(record_id)
         container_name = session.container_name if session else self._make_container_name(record_id)
         self._remove_container(container_name)
-        factory = self._resource_factories.get(record_id)
+        factory = resource_factory or self._resource_factories.get(record_id)
         token = (session.resource_token if session else None) or self._resource_tokens.get(record_id)
         if factory is not None and token:
             from app.services.lab_resources import release_resources

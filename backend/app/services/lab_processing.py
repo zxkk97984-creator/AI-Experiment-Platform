@@ -157,14 +157,16 @@ def _load_context(session_factory, run_id, token, settings):
 
 
 def _training(session_factory, run, config, cells, root, settings, guard, on_log, gpu, *, extra_observations=None):
-    from app.services.lab_workspace import prepare_course_workspace
+    from app.services.lab_workspace import _notebook_dataset_files, prepare_course_workspace
     with session_factory() as db:
+        # Replay the dataset frozen on the job even if the teacher edits the draft.
+        files = _notebook_dataset_files(db, {"dataset_id": run.dataset_id})
         version_id = run.snapshot.get("template_version_id")
         version = db.get(NotebookTemplateVersion, version_id) if version_id else None
         if version is not None:
             course = prepare_course_workspace(db, settings, version=version, dataset_id=run.dataset_id)
         else:
-            course = _public_course(db, run.dataset_id, root / "course", settings)
+            course = _public_course(db, None if files else run.dataset_id, root / "course", settings)
     guard.assert_owned()
     obs_list = list(observation_requests(config.get('cell_checks', [])))
     seen_obs = {(item["id"], item["cell_id"]) for item in obs_list}
@@ -177,7 +179,7 @@ def _training(session_factory, run, config, cells, root, settings, guard, on_log
         cells=normalise_cells(cells), course_dir=course, work_dir=root / "trained",
         resources=run.resources or config.get("resources", {}), settings=settings,
         device=run.device, gpu=gpu, should_continue=guard.assert_owned, on_log=on_log,
-        observations=obs_list)
+        observations=obs_list, dataset_files=files)
     _require_success(result)
     return result
 

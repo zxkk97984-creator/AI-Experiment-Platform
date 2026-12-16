@@ -19,6 +19,7 @@ import tarfile
 import tempfile
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from queue import Empty, Full, Queue
@@ -260,7 +261,7 @@ def materialize_dataset_files(files, destination, *, settings, storage=None):
         target.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         try:
-            with service.open_read(StorageArea.DATASETS, object_key) as source, \
+            with closing(service.open_read(StorageArea.DATASETS, object_key)) as source, \
                     target.open("xb") as output:
                 while chunk := source.read(1024 * 1024):
                     total += len(chunk)
@@ -307,6 +308,9 @@ def prepare_notebook_course(files, *, settings, assets_dir=None, storage=None):
         raise RuntimeFailure("数据集文件清单为空。", "INVALID_DATASET_MANIFEST")
     fingerprint_payload = {"files": rows}
     if assets_dir and Path(assets_dir).is_dir():
+        # Prepared workspaces are immutable. Equal file sizes across different
+        # template versions do not imply identical teaching materials.
+        fingerprint_payload["workspace"] = str(Path(assets_dir).resolve())
         fingerprint_payload["assets"] = _assets_fingerprint(assets_dir)
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_payload, ensure_ascii=False, sort_keys=True).encode()

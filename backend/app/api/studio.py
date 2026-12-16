@@ -14,7 +14,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings, get_settings
 from app.dependencies import get_db, require_roles
@@ -32,7 +32,7 @@ from app.schemas.studio import (
     StudioTemplateRead,
     StudioVersionRead,
 )
-from app.services.kernel_manager import get_kernel_manager
+from app.services.kernel_manager import KernelManager, get_kernel_manager
 from app.services import studio_service
 from app.storage import StorageError, StorageNotFound
 
@@ -42,10 +42,18 @@ studio_user = require_roles("admin", "teacher")
 logger = logging.getLogger(__name__)
 
 
-def _invalidate_preview(template_id: int, user_id: int) -> None:
+def _stop_preview(db: Session, session_id: int) -> None:
+    manager = get_kernel_manager()
+    if isinstance(manager, KernelManager):
+        manager.destroy(session_id, resource_factory=sessionmaker(bind=db.get_bind()))
+    else:
+        manager.destroy(session_id)
+
+
+def _invalidate_preview(db: Session, template_id: int, user_id: int) -> None:
     session_id = studio_service.preview_session_key(template_id, user_id)
     try:
-        get_kernel_manager().destroy(session_id)
+        _stop_preview(db, session_id)
     except RuntimeError:
         # The draft is already committed. The next preview requires the new workspace.
         logger.warning("草稿预览内核暂未停止，session_id=%s", session_id, exc_info=True)
@@ -189,7 +197,7 @@ def put_draft(
 ):
     template = studio_service.get_managed_template(db, template_id, current_user)
     template = studio_service.save_draft(db, template, payload, settings)
-    _invalidate_preview(template.id, current_user.id)
+    _invalidate_preview(db, template.id, current_user.id)
     return studio_service.template_read(db, template, settings)
 
 
@@ -215,7 +223,7 @@ def import_existing_template(
         expected_revision=payload.draft_revision,
         imported=imported,
     )
-    _invalidate_preview(template.id, current_user.id)
+    _invalidate_preview(db, template.id, current_user.id)
     return studio_service.template_read(db, template, settings)
 
 
@@ -337,7 +345,5 @@ def reset_preview(
     current_user: User = Depends(studio_user),
 ):
     template = studio_service.get_managed_template(db, template_id, current_user)
-    get_kernel_manager().destroy(
-        studio_service.preview_session_key(template.id, current_user.id)
-    )
+    _stop_preview(db, studio_service.preview_session_key(template.id, current_user.id))
     return {"status": "reset"}

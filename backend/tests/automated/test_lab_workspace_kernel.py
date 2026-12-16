@@ -278,3 +278,85 @@ def test_restart_api_after_manager_process_replacement_binds_request_database(cl
         assert lease is not None and lease.token != old.resource_token
     assert record_id in replacement._resource_factories
     replacement.destroy(record_id)
+
+
+def test_notebook_preview_and_training_mount_same_uploaded_csv(
+        db_session_factory, kernel_settings, docker, monkeypatch, tmp_path):
+    from app.services import lab_processing, lab_runtime
+    from app.models.lab import LabWizardDraft
+
+    owner = create_user(db_session_factory, "csv-owner", "teacher")
+    manager = KernelManager(kernel_settings)
+    content = b"length,width,species\n5.1,3.5,0\n4.9,3.0,0\n"
+    with db_session_factory() as db:
+        template, version = _template(db, owner.id)
+        module = ExperimentModule(name="Iris", owner_id=owner.id, status="draft", template_id=template.id)
+        db.add(module)
+        db.flush()
+        data = register_dataset_upload(db, owner.id, "Iris", "notebook", {}, "iris.csv", BytesIO(content), kernel_settings)
+        validate_dataset(db, data.id, kernel_settings)
+        assert data.status == "ready", data.error
+        key = f"module:{module.id}"
+        config = {"task_type": "notebook", "dataset_id": data.id}
+        db.add(LabAssessment(entry_key=key, owner_id=owner.id, status="draft", version=1,
+                             config=config, template_version_id=version.id))
+        db.commit()
+        env = db.get(EnvironmentVersion, version.environment_version_id)
+        args = dict(image_ref=env.image_digest, environment_version_id=env.id)
+        preview = ensure_preview_kernel(manager, template, -35, db, **args)
+        assert preview.dataset_dir
+        assert (Path(preview.dataset_dir) / "iris.csv").read_bytes() == content
+        assert any(arg.endswith(":/course:ro") and "/notebook-course/" in arg
+                   for arg in docker.containers[preview.container_name])
+        # Unbinding in the wizard must not leave the previous dataset mounted.
+        db.add(LabWizardDraft(owner_id=owner.id, entry_key=key, revision=1,
+                              state={"mode": "auto", "config": {"task_type": "notebook", "dataset_id": None}}))
+        db.commit()
+        replaced = ensure_preview_kernel(manager, template, -35, db, **args)
+        assert replaced is not preview and not replaced.dataset_dir
+        manager.destroy(-35)
+        run = SimpleNamespace(id=1, lease_token="lease", device="cpu", resources={}, dataset_id=data.id,
+                              snapshot={"image_ref": env.image_digest, "template_version_id": version.id})
+
+    def train(**kwargs):
+        path = lab_runtime.prepare_notebook_course(kwargs["dataset_files"], settings=kernel_settings,
+                                                   assets_dir=kwargs["course_dir"])
+        assert (path / "iris.csv").read_bytes() == content
+        return SimpleNamespace(exit_code=0)
+
+    monkeypatch.setattr(lab_processing, "execute_training", train)
+    guard = SimpleNamespace(assert_owned=lambda: None)
+    lab_processing._training(db_session_factory, run, config, [], tmp_path, kernel_settings, guard, None, None)
+
+
+def test_reset_preview_after_api_restart_releases_lease(db_session_factory, kernel_settings, docker, monkeypatch):
+    from app.api import studio
+    from app.services.studio_service import preview_session_key
+
+    owner = create_user(db_session_factory, "restart-owner", "teacher")
+    original = KernelManager(kernel_settings)
+    replacement = KernelManager(kernel_settings)
+    monkeypatch.setattr(studio, "get_kernel_manager", lambda: replacement)
+    with db_session_factory() as db:
+        template, version = _template(db, owner.id)
+        db.commit()
+        key = preview_session_key(template.id, owner.id)
+        args = dict(environment_version_id=version.environment_version_id)
+        ensure_preview_kernel(original, template, key, db, **args)
+        assert docker.containers
+        studio.reset_preview(template.id, db, owner)
+        assert not docker.containers
+        with db_session_factory() as leases:
+            assert leases.get(LabResourceLease, f"kernel:{key}") is None
+        ensure_preview_kernel(replacement, template, key, db, **args)
+        replacement.destroy(key)
+
+
+def test_invalid_mount_releases_kernel_lease(db_session_factory, kernel_settings, docker):
+    from app.services.lab_runtime import RuntimeFailure
+
+    manager = KernelManager(kernel_settings)
+    with pytest.raises(RuntimeFailure):
+        manager.create_session(-39, resource_factory=db_session_factory, dataset_files=[("../bad", "k", "")])
+    with db_session_factory() as db:
+        assert db.get(LabResourceLease, "kernel:-39") is None

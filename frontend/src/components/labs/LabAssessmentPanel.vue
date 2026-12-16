@@ -105,6 +105,13 @@ const readingReference = ref(false)
 const referenceError = ref('')
 const busy = computed(() => actionBusy.value || stageBusy.value || readingReference.value || Boolean(referenceError.value))
 const error = ref('')
+// MySQL JSON 可能重排对象键。关卡、评分项等数组仍须按原顺序比较。
+function configSignature(value) {
+  return JSON.stringify(value, (_, item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]))
+  })
+}
 const savedConfig = ref('')
 const savedTemplateSignature = ref('')
 const showDiscard = ref(false)
@@ -134,7 +141,7 @@ watch(() => [props.focusProgression, loading.value], async ([signal, loading]) =
   await nextTick()
   if (progressionSection.value) { progressionSection.value.open = true; progressionSection.value.scrollIntoView?.({ block: 'start', behavior: 'smooth' }) }
 }, { immediate: true })
-const dirty = computed(() => savedConfig.value !== JSON.stringify(config.value))
+const dirty = computed(() => savedConfig.value !== configSignature(config.value))
 const errors = computed(() => rubricErrors(config.value))
 const validated = computed(() => assessment.value?.status === 'draft' && assessment.value.validated && !dirty.value && !props.templateDirty && props.templateSignature === savedTemplateSignature.value)
 // 分关配置的映射/规则错误阻止发布（草稿仍可保存，规格 §4.1）。
@@ -167,7 +174,7 @@ async function load() {
     emit('configured', Boolean(assessment.value))
     config.value = assessment.value ? { ...defaultConfig(), ...clone(assessment.value.config) } : { ...defaultConfig(), environment_version_id: props.environmentId }
     if (config.value.progression) config.value.progression = normalizeProgression(config.value.progression)
-    savedConfig.value = JSON.stringify(config.value)
+    savedConfig.value = configSignature(config.value)
     savedTemplateSignature.value = props.templateSignature
     if (progress) {
       if (!progress.state.config) config.value.environment_version_id = props.environmentId
@@ -219,7 +226,7 @@ async function save() {
   config.value = clone(assessment.value.config)
   if (config.value.progression) config.value.progression = normalizeProgression(config.value.progression)
   emit('configured', true)
-  savedConfig.value = JSON.stringify(config.value)
+  savedConfig.value = configSignature(config.value)
   savedTemplateSignature.value = props.templateSignature
 }
 // 分关编辑器在导入参考 Notebook / 生成规则前先保存草稿与 Notebook 模板。
@@ -246,7 +253,7 @@ async function syncImportedReference() {
     config.value.progression.reference = reference
     clearTimeout(timer)
     baseline.value = null
-    savedConfig.value = JSON.stringify(config.value)
+    savedConfig.value = configSignature(config.value)
     if (props.wizard && !await flush()) return
     return reference
   } catch (cause) {
@@ -297,7 +304,7 @@ async function publish() {
       base.value = assessment.value.template_version_id
       if (await flush(true)) emit('finished')
     }
-    savedConfig.value = JSON.stringify(config.value)
+    savedConfig.value = configSignature(config.value)
     if (props.offeringId) await refreshBinding()
     const notice = bindingState.value === 'pending' ? '，待重评后生效' : ''
     app.showToast(`实验评测第 ${assessment.value.version} 版已发布${notice}`, 'success')
@@ -338,7 +345,7 @@ async function importStarter() {
     app.showToast('教学模板已载入，请完善任务标准并保存', 'success')
   })
 }
-watch(() => JSON.stringify(config.value.criteria), () => {
+watch(() => configSignature(config.value.criteria), () => {
   if (props.wizard && loaded.value && !busy.value && !loading.value) config.value.confirmed = false
 }, { flush: 'sync' })
 onMounted(load)

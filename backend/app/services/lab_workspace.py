@@ -15,7 +15,7 @@ from tempfile import mkdtemp
 from sqlalchemy.orm import sessionmaker
 
 from app.models import EnvironmentVersion, LabDatasetVersion, LabFile, StorageObject
-from app.services.lab_data_service import materialize_dataset
+from app.services.lab_data_service import dataset_files, materialize_dataset
 from app.services.studio_asset_manifest_service import StudioAssetManifestService, validate_relative_asset_path
 from app.storage import StorageArea, StorageService
 
@@ -152,12 +152,7 @@ def _runtime_device(config) -> str:
 
 
 def _notebook_dataset_files(db, config):
-    """Read the frozen Notebook dataset manifest from the data-pipeline service.
-
-    The interface is ``dataset_files(db, dataset_id) -> [(path, object_key, sha256)]``;
-    it is imported lazily so the kernel runtime keeps working for environments
-    where the Notebook dataset feature is not deployed yet.
-    """
+    """Read the frozen Notebook dataset manifest from the data-pipeline service."""
     dataset_id = (config or {}).get("dataset_id")
     if not dataset_id:
         return None
@@ -165,16 +160,49 @@ def _notebook_dataset_files(db, config):
     if dataset is None or dataset.task_type != "notebook":
         # 模型类数据集仍走 train/validation 物化路径，不使用原始文件清单挂载。
         return None
-    try:
-        from app.services.lab_data_service import dataset_files
-    except ImportError:
-        return None
     from app.services.lab_archive import LabDataError
     try:
-        files = dataset_files(db, dataset_id)
+        return dataset_files(db, dataset_id)
     except LabDataError as exc:
         raise RuntimeError(f"实验数据集暂不可用：{exc}") from exc
-    return list(files or []) or None
+
+
+def _preview_dataset_id(db, template):
+    """Resolve the bound entry, preferring the owner's saved wizard selection."""
+    from app.models import NotebookTemplateVersion
+    from app.models.lab import LabWizardDraft
+    from app.services.lab_assessment_service import entry_key, get_assessments
+    from app.services.studio_service import _binding_ids
+
+    lesson_id, module_id = _binding_ids(db, template.id)
+    if not (lesson_id or module_id):
+        return None
+    kind, ident = ("lesson", lesson_id) if lesson_id else ("module", module_id)
+    wizard = db.get(LabWizardDraft, (template.owner_id, entry_key(kind, ident)))
+    state = wizard.state if wizard else {}
+    if state and state.get("base", 0) == (template.current_version_id or 0):
+        if state.get("mode") != "auto":
+            return None
+        config = state.get("config") or {}
+    else:
+        draft, published = get_assessments(db, kind, ident)
+        row = draft or published
+        if not row or not row.template_version_id:
+            return None
+        version = db.get(NotebookTemplateVersion, row.template_version_id)
+        if not version or version.template_id != template.id:
+            return None
+        if not draft and version.id != template.current_version_id:
+            return None
+        config = row.config
+    ident = config.get("dataset_id")
+    if ident is None or config.get("task_type", "notebook") != "notebook":
+        return None
+    # Wizard state is unvalidated JSON. Never mount another owner's private files.
+    dataset = db.get(LabDatasetVersion, ident) if type(ident) is int and ident > 0 else None
+    if not dataset or dataset.owner_id != template.owner_id or dataset.task_type != "notebook":
+        raise RuntimeError("Notebook 数据集不存在或无权使用")
+    return ident
 
 
 def ensure_preview_kernel(manager, template, session_id, db, *, image_ref=None, environment_version_id=None):
@@ -184,7 +212,11 @@ def ensure_preview_kernel(manager, template, session_id, db, *, image_ref=None, 
               if image_ref is not None or environment_version_id is not None else {})
     if isinstance(manager, KernelManager) and db is not None:
         kwargs.update(_kernel_context(manager, db, environment_version_id, {}))
-        kwargs["lesson_storage_dir"] = str(prepare_course_workspace(db, manager.settings, template=template))
+        dataset_id = _preview_dataset_id(db, template)
+        if dataset_id:
+            kwargs["dataset_files"] = dataset_files(db, dataset_id)
+        kwargs["lesson_storage_dir"] = str(prepare_course_workspace(
+            db, manager.settings, template=template, dataset_id=dataset_id))
     return manager.get_or_create_session(session_id, **kwargs)
 
 
