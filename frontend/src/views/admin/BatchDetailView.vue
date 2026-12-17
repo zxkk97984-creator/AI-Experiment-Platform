@@ -24,7 +24,15 @@ let disposed = false
 let generation = 0
 const batchErrors = { PREVIEW_CHANGED: '名单或班级发生变化，请重新上传预检', ACTOR_UNAVAILABLE: '操作人的权限已变化，任务已停止', DATABASE_CONFLICT: '数据发生并发冲突，请核对结果后重新预检', RETRY_EXHAUSTED: '后台任务多次重试未成功，请联系管理员检查服务', ACCOUNT_SECRET_INVALID: '账号加密配置不可用，请联系系统维护人员' }
 const names = { new_accounts: '新账号', new_classes: '新建行政班', reused_accounts: '复用账号', memberships: '班级关系', filled_departments: '补全院系', enrolled: '已入班', already_enrolled: '已在班', unchanged: '无变化', errors: '错误行', selected: '已选择', eligible: '可重置', skipped: '跳过', succeeded: '成功', create_class: '新教学班' }
-const summary = computed(() => Object.entries(batch.value?.summary || {}).filter(([k]) => names[k]))
+const summary = computed(() => {
+  const values = { ...batch.value?.summary }
+  if (batch.value?.progress) {
+    delete values.eligible
+    values.succeeded = batch.value.progress.succeeded ?? 0
+    values.skipped = batch.value.progress.skipped ?? 0
+  }
+  return Object.entries(values).filter(([k]) => names[k])
+})
 // §7 复核矩阵：密码重置、绑定教学班的导入与教师导入都必须复核操作人密码并填写原因；
 // 管理员无 offering 的旧导入保持仅勾选确认。
 const needsReview = computed(() => batch.value?.kind === 'password_reset'
@@ -46,6 +54,7 @@ async function load() {
     const { data } = await accountAPI.batch(route.params.id, { page: page.value })
     if (request !== generation || disposed) return
     batch.value = data
+    if (!busy.value) error.value = ''
     reviewOpen.value = false
   }
   catch (e) { if (request === generation && !disposed) error.value = errorMessage(e) }
@@ -86,6 +95,9 @@ function explanation(row) {
       <header><h1>{{ batchKinds[batch.kind] }}</h1><p role="status">{{ batchStatuses[batch.status] }} <span v-if="batch.status === 'preparing'"> · 已准备 {{ batch.prepared }} 份凭据，尚未代表账号已创建</span></p></header>
       <p v-if="batch.offering" class="account-muted">目标教学班：{{ batch.offering.name }}<span v-if="batch.offering.code">（{{ batch.offering.code }}）</span><span v-if="batch.offering.read_only"> · 只读</span></p>
       <div class="account-tags"><span v-for="[key, value] in summary" :key="key">{{ key === 'selected' && batch.scope?.selection === 'excel' ? '名单行' : names[key] }}：{{ value }}</span></div>
+      <p v-if="batch.progress?.pending" class="account-muted" role="status">
+        {{ ['failed', 'partially_succeeded'].includes(batch.status) ? '未执行' : '待执行' }}：{{ batch.progress.pending }}
+      </p>
       <p v-if="batch.error_code" class="account-error">{{ batchErrors[batch.error_code] || '任务未完成，请核对结果并联系系统维护人员' }}。</p>
       <CredentialExportPanel v-if="['succeeded', 'partially_succeeded'].includes(batch.status) && batch.kind !== 'classes'" :batch-id="batch.id" :deliveries="batch.credentials || []" />
       <section v-if="batch.status === 'preview' && batch.actor_id === auth.user?.id" class="account-panel">

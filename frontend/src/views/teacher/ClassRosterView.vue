@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
-import { fetchAllPages } from '../../utils/pagination.js'
+import { fetchDirectory } from '../../utils/pagination.js'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import CredentialExportPanel from '../../components/admin/CredentialExportPanel.vue'
 import { administrativeAPI } from '../../api/administrative.js'
@@ -172,24 +172,12 @@ async function changeClassPage(nextPage) {
 function searchStudents() { clearTarget(); studentPage.value = 1 }
 function clearSearch() { query.value = ''; studentPage.value = 1 }
 
-async function activeDirectory(fetchPage) {
-  let expected
-  const rows = await fetchAllPages(async params => {
-    const result = await fetchPage({ ...params, status: 'active' })
-    expected ??= result.data.total
-    return result
-  })
-  const unique = new Map(rows.map(row => [row.id, row]))
-  // A page can disappear when someone archives a class during loading.
-  if (unique.size < expected) throw new Error('候选列表已变化')
-  return [...unique.values()]
-}
 async function loadAdministrativeClasses() {
   if (administrativeClasses.value.length || classesLoading.value) return
   classesLoading.value = true
   classesError.value = ''
   try {
-    administrativeClasses.value = await activeDirectory(administrativeAPI.listClasses)
+    administrativeClasses.value = await fetchDirectory(administrativeAPI.listClasses, { status: 'active' })
   } catch (e) {
     classesError.value = e.response?.data?.detail?.message || '行政班列表加载失败，请重试'
   } finally { classesLoading.value = false }
@@ -198,7 +186,7 @@ async function loadMajors() {
   if (majors.value.length || majorsLoading.value) return
   majorsLoading.value = true
   majorsError.value = ''
-  try { majors.value = await activeDirectory(administrativeAPI.listMajors) }
+  try { majors.value = await fetchDirectory(administrativeAPI.listMajors, { status: 'active' }) }
   catch (e) { majorsError.value = e.response?.data?.detail?.message || '专业列表加载失败，请重试' }
   finally { majorsLoading.value = false }
 }

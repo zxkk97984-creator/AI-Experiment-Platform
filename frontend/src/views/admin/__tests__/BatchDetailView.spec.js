@@ -23,6 +23,14 @@ describe('管理批次确认', () => {
   beforeEach(() => { vi.resetAllMocks(); mocks.role = 'admin'; mocks.confirm.mockResolvedValue({}) })
   afterEach(() => wrapper?.unmount())
 
+  it('批量重置按已提交结果显示进度，不把预检人数当作实际结果', async () => {
+    await mountBatch({ ...preview, status: 'applying', progress: { pending: 10, succeeded: 31, skipped: 4 } })
+    expect(wrapper.text()).toContain('成功：31')
+    expect(wrapper.text()).toContain('跳过：4')
+    expect(wrapper.text()).toContain('待执行：10')
+    expect(wrapper.text()).not.toContain('可重置：43')
+  })
+
   it('显示固定目标总数与可执行数，必须核对影响后才能确认', async () => {
     await mountBatch()
     expect(wrapper.text()).toContain('已选择：45')

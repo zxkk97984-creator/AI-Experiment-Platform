@@ -84,7 +84,9 @@ def test_lab_summaries_keep_review_priority_with_constant_queries(client, db_ses
         db.add(assessment)
         db.flush()
         for attempt in range(2, 10):
-            row = ExperimentSubmission(record_id=record.id, attempt_number=attempt)
+            row = ExperimentSubmission(record_id=record.id, attempt_number=attempt, client_request_id=str(uuid4()))
+            if attempt == 3:
+                review_key = row.client_request_id
             db.add(row)
             db.flush()
             run = LabRun(
@@ -122,6 +124,13 @@ def test_lab_summaries_keep_review_priority_with_constant_queries(client, db_ses
     assert states[3] == (True, "needs_review")
     assert states[9] == (True, "succeeded")
     assert many == one, (one, many)
+
+    replay = client.post(
+        f"/api/v1/experiments/records/{ctx['rid']}/submit",
+        json={"client_request_id": review_key}, headers=auth_header(ctx["s_tok"]),
+    )
+    assert replay.status_code == 201, replay.text
+    assert replay.json()["lab_status"] == states[3][1]
 
 def test_same_numeric_entry_ids_filter_lesson_and_module_separately(client, db_session_factory):
     from app.models import ExperimentModule

@@ -164,7 +164,8 @@ def offering_read(db, row, *, courses=None, terms=None, classes=None, teachers=N
 
 
 def _teacher(db, ident):
-    teacher = db.get(User, ident)
+    teacher = db.scalar(select(User).where(User.id == ident).with_for_update(read=True)
+                        .execution_options(populate_existing=True))
     if not teacher or teacher.role != 'teacher' or teacher.status != 'active':
         raise api_error(422, 'INVALID_TEACHER', '授课教师不存在或不可用')
     return teacher

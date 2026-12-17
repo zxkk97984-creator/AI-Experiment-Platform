@@ -14,6 +14,7 @@ from app.schemas import PaginatedResponse, PasswordUpdate, StatusUpdate, UserCre
 from app.security import hash_password, validate_password_rules
 from app.services import account_service as accounts
 from app.services import credential_delivery_service as credentials
+from app.services.teaching_query_policy import lock_current_actor
 from app.services.time_utils import utc_now
 from datetime import timedelta
 
@@ -75,13 +76,14 @@ def create_user(
     student_no = payload.student_no.strip() if payload.student_no else None
     if payload.role == "student" and not student_no:
         raise api_error(422, "STUDENT_NO_REQUIRED", "新建学生必须填写学号")
+    actor = lock_current_actor(db, actor)
     if payload.administrative_class_id is not None or payload.offering_id is not None:
+        if payload.status != 'active':
+            raise api_error(422, 'USER_NOT_ACTIVE', '禁用账号不能同时加入班级')
         from app.services import administrative_service
         from app.services.offering_service import require_offering
-        from app.services.teaching_query_policy import lock_current_actor
 
         # Lock order: actor -> offering (term/class/course) -> administrative class.
-        actor = lock_current_actor(db, actor)
         offering = None
         if payload.offering_id is not None:
             offering = require_offering(db, payload.offering_id, actor, write=True)
@@ -236,16 +238,15 @@ def reset_password(user_id: int, payload: ResetRequest, request: Request, db: Se
         raise api_error(422, 'USE_SELF_PASSWORD', '请通过本人改密修改自己的密码')
     from app.api.account_management import verify_reauth
     verify_reauth(request, actor, payload.current_password, redis, settings, db)
-    target = db.scalar(select(User).where(User.id == user_id).with_for_update())
+    target = db.scalar(select(User).where(User.id == user_id).with_for_update()
+                       .execution_options(populate_existing=True))
     if not target:
         raise api_error(404, 'USER_NOT_FOUND', '用户不存在')
     if actor.role == 'teacher' and target.role != 'student':
         raise api_error(403, 'TARGET_ROLE_FORBIDDEN', '教师只能重置学生账号密码')
     if target.status != 'active':
         raise api_error(409, 'USER_NOT_ACTIVE', '不能重置禁用账号')
-    from app.models import ExamSubmission
-    if db.scalar(select(ExamSubmission.id).where(ExamSubmission.student_id == target.id,
-                                                 ExamSubmission.status == 'started').limit(1)):
+    if accounts.in_exam(db, target.id):
         raise api_error(409, 'EXAM_IN_PROGRESS', '学生正在考试，暂不重置')
     _legacy_password, days, _version = accounts.temporary_policy(db, settings)
     delivery = None

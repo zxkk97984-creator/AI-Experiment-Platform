@@ -40,7 +40,7 @@ jobs:
           pip install pip-audit
           python ../scripts/check_sca.py
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --durations=20 --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py
+        run: python -m pytest -q --durations=20
 
   backend-test-mysql:
     name: 后端 pytest (MySQL)
@@ -78,6 +78,7 @@ jobs:
       DAI_ENVIRONMENT: development
       DAI_MIGRATION_MODE: disposable
       DAI_DATABASE_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_platform
+      DAI_ALLOW_TEST_DB_RESET: "1"
       DAI_REDIS_URL: redis://127.0.0.1:6379/0
       DAI_SECRET_KEY: ci-test-key
       DAI_TEST_MYSQL_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_test_account_review
@@ -165,7 +166,7 @@ jobs:
           python ../scripts/bootstrap_database.py
           alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -v --tb=short --durations=30 --junitxml=mysql-suite-junit.xml --ignore=tests/kernel_connect_test.py --ignore=tests/kernel_ipykernel_test.py --ignore=tests/kernel_test.py --ignore=tests/debug_kernel.py --ignore=tests/diag_execute.py --ignore=tests/test_kernel_prototype.py --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
+        run: python -m pytest -v --tb=short --durations=30 --junitxml=mysql-suite-junit.xml --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

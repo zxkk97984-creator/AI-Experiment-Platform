@@ -7,7 +7,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.errors import api_error
-from app.models import AccountSecurityPolicy, AuditEvent, User
+from app.models import AccountSecurityPolicy, AuditEvent, ExamSubmission, User
 from app.security import hash_password, validate_password_rules, verify_password
 from app.services.time_utils import utc_now, as_utc
 
@@ -32,7 +32,7 @@ def audit(db, actor_id, action, target_type, target_id, *, reason=None, changes=
 
 
 def lock_policy(db):
-    # Singleton also serializes administrator-count checks, including SQLite.
+    # SQLite needs an actual write to serialize administrator-count checks.
     if db.get(AccountSecurityPolicy, 1) is None:
         try:
             with db.begin_nested():
@@ -94,6 +94,20 @@ def ensure_full_account(user):
 def verify_current(user, password):
     if not password or not verify_password(password, user.password_hash):
         raise api_error(422, 'CURRENT_PASSWORD_INVALID', '当前密码不正确')
+
+
+def active_exam_students(student_ids):
+    # Account eligibility spans all offerings. Do not expose papers or exam
+    # metadata through this guard, even for delegated account managers.
+    attempts = ExamSubmission.__table__.c
+    return select(attempts.student_id).where(
+        attempts.student_id.in_(student_ids), attempts.status == 'started')
+
+
+def in_exam(db, user_id):
+    # Callers hold the target user lock. Read the current attempt even if
+    # authentication already opened an older MySQL repeatable-read snapshot.
+    return db.scalar(active_exam_students([user_id]).limit(1).with_for_update(read=True)) is not None
 
 
 def change_credentials(db, user, password_hash, *, temporary=False, days=7):
@@ -181,7 +195,21 @@ def create_student_account(db, actor, *, student_no, real_name, department, reas
 def update_identity(db, user_id, updates, actor, *, request_id=None):
     if actor.role != 'admin':
         raise api_error(403, 'FORBIDDEN', '教务身份只能由管理员修改')
-    lock_policy(db)
+    # Do not lock policy -> actor on MySQL: batch confirmations take actor
+    # -> policy. Lock active administrators in a stable order before a removal
+    # so two concurrent requests cannot both remove the last administrator.
+    if db.get_bind().dialect.name == 'sqlite':
+        lock_policy(db)
+    removing_admin = updates.get('status') == 'disabled' or (
+        'role' in updates and updates['role'] != 'admin')
+    if removing_admin:
+        active_admins = list(db.scalars(select(User.id).where(
+            User.role == 'admin', User.status == 'active'
+        ).order_by(User.id).with_for_update()))
+        if active_admins == [user_id]:
+            raise api_error(409, 'LAST_ADMIN', '不能禁用或降级最后一个有效管理员')
+    from app.services.teaching_query_policy import lock_current_actor
+    lock_current_actor(db, actor)
     user = db.scalar(select(User).where(User.id == user_id).with_for_update()
                      .execution_options(populate_existing=True))
     if not user:
@@ -197,13 +225,10 @@ def update_identity(db, user_id, updates, actor, *, request_id=None):
         raise api_error(422, 'INVALID_ROLE', '角色无效')
     if updates.get('status', user.status) not in {'active', 'disabled'}:
         raise api_error(422, 'INVALID_STATUS', '状态无效')
-    if updates.get('status') == 'disabled' and user.status != 'disabled':
-        from app.models import ExamSubmission
-        active = db.scalar(select(ExamSubmission.id).where(
-            ExamSubmission.student_id == user.id, ExamSubmission.status == 'started'
-        ).limit(1).with_for_update())
-        if active is not None:
-            raise api_error(409, 'EXAM_IN_PROGRESS', '学生有尚未收卷的考试，交卷后才能禁用账号')
+    leaving_student = user.role == 'student' and updates.get('role', user.role) != 'student'
+    disabling = updates.get('status') == 'disabled' and user.status != 'disabled'
+    if (disabling or leaving_student) and in_exam(db, user.id):
+        raise api_error(409, 'EXAM_IN_PROGRESS', '学生有尚未收卷的考试，交卷后才能禁用或变更角色')
     student_no = updates.get('student_no', user.student_no)
     student_no = student_no.strip() if student_no else None
     if updates.get('role', user.role) == 'student' and not student_no and ('role' in updates or 'student_no' in updates):
@@ -212,13 +237,14 @@ def update_identity(db, user_id, updates, actor, *, request_id=None):
         updates['student_no'] = student_no
         if user.student_no and user.username == user.student_no and student_no:
             updates['username'] = student_no
-    if user.role == 'student' and updates.get('role', user.role) != 'student':
+    if leaving_student:
+        from app.models import AdministrativeClassMembership
         from app.models.teaching import OfferingEnrollment
         active_enrollment_id = db.scalar(
             select(OfferingEnrollment.id).where(
                 OfferingEnrollment.student_id == user.id,
                 OfferingEnrollment.status == 'active',
-            ).limit(1)
+            ).limit(1).with_for_update(read=True)
         )
         if active_enrollment_id is not None:
             raise api_error(
@@ -226,12 +252,12 @@ def update_identity(db, user_id, updates, actor, *, request_id=None):
                 'STUDENT_HAS_ACTIVE_ENROLLMENTS',
                 '该学生仍有有效课程教学班选课记录，请先移出相关课程名单后再变更角色',
             )
-    if user.role == 'admin' and user.status == 'active' and (
-        updates.get('role', user.role) != 'admin' or updates.get('status', user.status) != 'active'
-    ):
-        count = len(db.scalars(select(User.id).where(User.role == 'admin', User.status == 'active').with_for_update()).all())
-        if count <= 1:
-            raise api_error(409, 'LAST_ADMIN', '不能禁用或降级最后一个有效管理员')
+        if db.scalar(select(AdministrativeClassMembership.id).where(
+                AdministrativeClassMembership.active_student_id == user.id
+        ).with_for_update(read=True)) is not None:
+            raise api_error(409, 'STUDENT_HAS_ADMINISTRATIVE_CLASS', '请先将学生移出行政班再变更角色')
+        if user.must_change_password:
+            raise api_error(409, 'PASSWORD_CHANGE_REQUIRED', '学生须先完成个人改密，再变更角色')
     changes = {key: {'before': getattr(user, key), 'after': value}
                for key, value in updates.items() if getattr(user, key) != value}
     for key, value in updates.items():

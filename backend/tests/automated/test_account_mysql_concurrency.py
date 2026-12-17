@@ -50,6 +50,69 @@ def db_session_factory():
         engine.dispose()
 
 
+def test_mysql_account_clock_uses_utc(db_session_factory):
+    from app.services.time_utils import as_utc
+    with db_session_factory() as db:
+        current = batches.now_db(db)
+        utc = as_utc(db.scalar(text('SELECT UTC_TIMESTAMP()')))
+        assert abs((current - utc).total_seconds()) < 5
+
+
+def test_mysql_role_change_rechecks_enrollment_after_authentication(db_session_factory):
+    admin = create_user(db_session_factory, 'admin-identity', 'admin')
+    teacher = create_user(db_session_factory, 'teacher-identity', 'teacher')
+    student = create_user(db_session_factory, 'student-identity', 'student')
+    offering_id, _ = _offering(db_session_factory, teacher, code='RACE')
+    with db_session_factory() as db:
+        actor = db.get(User, admin.id)
+        assert db.scalar(select(OfferingEnrollment.id)) is None
+        with db_session_factory.begin() as other:
+            other.add(OfferingEnrollment(offering_id=offering_id, student_id=student.id, status='active'))
+        with pytest.raises(HTTPException) as exc:
+            accounts.update_identity(db, student.id, {'role': 'teacher'}, actor)
+        assert exc.value.detail['code'] == 'STUDENT_HAS_ACTIVE_ENROLLMENTS'
+        db.rollback()
+    with db_session_factory() as db:
+        assert db.get(User, student.id).role == 'student'
+        assert db.scalar(select(OfferingEnrollment.student_id)) == student.id
+
+
+def test_mysql_reset_rechecks_new_exam_after_old_snapshot(db_session_factory, test_settings):
+    from app.api.account_management import ResetSelection
+    from app.models import AdminBatchItem
+    from conftest import make_exam_submission
+    test_settings.account_security_keys = Fernet.generate_key().decode()
+    admin = create_user(db_session_factory, 'admin-reset', 'admin')
+    student = create_user(db_session_factory, 'student', 'student')
+    with db_session_factory() as db:
+        batch = batches.create_reset_preview(db, admin, ResetSelection(student_ids=[student.id]), test_settings)
+        actor = db.get(User, admin.id)
+        make_exam_submission(db_session_factory, status='started')
+        batches.confirm_batch(db, batch.id, actor, BatchConfirm(
+            preview_digest=batch.preview_digest, current_password='Passw0rd!', reason='重置'), test_settings)
+    with db_session_factory() as db:
+        assert db.scalar(select(AdminBatchItem.status).where(AdminBatchItem.batch_id == batch.id)) == 'skipped'
+        assert db.get(User, student.id).credential_version == student.credential_version
+
+
+def test_mysql_enrollment_rechecks_changed_student_before_writing(db_session_factory):
+    from app.services.offering_service import enroll_student
+    teacher = create_user(db_session_factory, 'teacher-roster', 'teacher')
+    student = create_user(db_session_factory, 'student-roster', 'student')
+    offering_id, _ = _offering(db_session_factory, teacher, code='ROSTER')
+    with db_session_factory() as db:
+        offering = db.get(CourseOffering, offering_id)
+        cached = db.get(User, student.id)
+        with db_session_factory.begin() as other:
+            other.get(User, student.id).status = 'disabled'
+        with pytest.raises(HTTPException) as exc:
+            enroll_student(db, offering, cached.id, origin='manual')
+        assert exc.value.detail['code'] == 'INVALID_STUDENT'
+        db.rollback()
+    with db_session_factory() as db:
+        assert db.scalar(select(OfferingEnrollment.id)) is None
+
+
 def test_mysql_simultaneous_admin_disables_preserve_one_active_admin(db_session_factory):
     first = create_user(db_session_factory, 'parallel-admin-a', 'admin')
     second = create_user(db_session_factory, 'parallel-admin-b', 'admin')

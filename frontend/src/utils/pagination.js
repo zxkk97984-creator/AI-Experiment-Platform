@@ -1,3 +1,17 @@
+// Administrative choices are shared by account creation and teacher rosters.
+// A partial directory would silently make some valid classes unselectable.
+export async function fetchDirectory(fetchPage, filters = {}) {
+  let expected
+  const rows = await fetchAllPages(async params => {
+    const result = await fetchPage({ ...params, ...filters })
+    expected ??= result.data.total
+    return result
+  }, { maxPages: Infinity })
+  const unique = new Map(rows.map(row => [row.id, row]))
+  if (unique.size < expected) throw new Error('候选列表已变化，请刷新后重试')
+  return [...unique.values()]
+}
+
 /**
  * 翻页拉取全量列表（兼容 `{ items, total, page, page_size }` 与裸数组响应）。
  * 若后端或单测 mock 未返回有效 `total`，或首屏已覆盖全部，则只发起 1 次请求。

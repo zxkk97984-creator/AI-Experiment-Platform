@@ -218,7 +218,7 @@ def confirm(batch_id: str, payload: BatchConfirm, request: Request, db: Session 
     # Review matrix: password resets and every teacher import always require the
     # caller's current password plus a reason. Legacy admin imports without an
     # offering keep the old (reason only, no reauthentication) contract.
-    bound = (batch.kind == 'password_reset'
+    bound = (actor.role == 'teacher' or batch.kind == 'password_reset'
              or bool(batch.scope.get('offering_id'))
              or batch.scope.get('class_policy') == 'required')
     if bound and batch.status == 'preview':
@@ -227,6 +227,9 @@ def confirm(batch_id: str, payload: BatchConfirm, request: Request, db: Session 
         if not payload.reason or not payload.reason.strip():
             raise api_error(422, 'REASON_REQUIRED', '请填写操作原因')
         verify_reauth(request, actor, payload.current_password, redis, settings, db)
+    elif batch.status == 'preview':
+        from app.services.teaching_query_policy import lock_current_actor
+        actor = lock_current_actor(db, actor)
     result = batches.confirm_batch(db, batch_id, actor, payload, settings)
     try:
         redis.publish('account-batches', batch_id)
@@ -251,14 +254,19 @@ def get_batch(batch_id: str, page: PaginationParams = Depends(pagination), db: S
               actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
     batch = require_batch(db, batch_id, actor)
     query = select(AdminBatchItem).where(AdminBatchItem.batch_id == batch.id)
-    total = db.scalar(select(func.count()).select_from(AdminBatchItem).where(AdminBatchItem.batch_id == batch.id))
+    # A reset commits per student. Count durable outcomes across all pages,
+    # independently of the preview totals and prepared password hashes.
+    counts = db.execute(select(AdminBatchItem.status, func.count(), func.count(AdminBatchItem.prepared_hash))
+                        .where(AdminBatchItem.batch_id == batch.id).group_by(AdminBatchItem.status)).all()
+    total = sum(count for _, count, _ in counts)
     rows = db.scalars(query.order_by(AdminBatchItem.row_number).offset((page.page - 1) * page.page_size).limit(page.page_size)).all()
-    prepared = db.scalar(select(func.count()).select_from(AdminBatchItem).where(
-        AdminBatchItem.batch_id == batch.id, AdminBatchItem.prepared_hash.is_not(None)))
+    prepared = sum(ready for _, _, ready in counts)
     result = {**batch_read(batch), 'credentials': credentials.metadata(db, batch_id=batch.id),
               'prepared': prepared, 'total': total, 'page': page.page, 'page_size': page.page_size,
               'items': [{'row_number': i.row_number, 'status': i.status, 'data': {k: v for k, v in i.data.items() if not k.startswith('_')},
                          'result': i.result} for i in rows]}
+    if batch.kind == 'password_reset' and batch.status not in ('preview', 'expired'):
+        result['progress'] = {state: count for state, count, _ in counts}
     offering = _offering_brief(db, batch.scope.get('offering_id')) if batch.scope.get('offering_id') else None
     if offering is not None:
         result['offering'] = offering
