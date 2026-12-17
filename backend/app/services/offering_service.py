@@ -335,10 +335,12 @@ def offering_student_predicate(offering_id, student_id):
 
 
 def enroll_student(db, offering, student_id, origin="class"):
-    # Never lock the subject's User row: membership rows are per offering and
-    # already serialize concurrent roster writes for the same student.
-    student = db.get(User, student_id)
-    if not student or student.role != 'student' or student.status != 'active':
+    # A shared current read is compatible with student activity and protects
+    # the eligibility check against concurrent role/status changes. Reading
+    # columns also avoids reusing a previously cached User from the preview.
+    identity = db.execute(select(User.role, User.status).where(User.id == student_id)
+                          .with_for_update(read=True)).one_or_none()
+    if identity != ('student', 'active'):
         raise api_error(422, 'INVALID_STUDENT', '学生不存在或不可用')
     from app.services.teaching_query_policy import roster_projection_write
     with roster_projection_write(db):

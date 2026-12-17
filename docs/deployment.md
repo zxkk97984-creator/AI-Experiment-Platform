@@ -181,9 +181,11 @@ BASE_URL=http://localhost:8080 ./scripts/check_security_headers.sh
 ./scripts/verify_host_isolation.sh
 ```
 
-ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单元执行、正式提交、自主练习、实验、账号批次与成绩发布。管理员通过受控终端的 `app.cli create-admin` 创建；同名账号会被更新。不要向生产播种固定密码的 Demo / E2E 账号。
+ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单元执行、正式提交、自主练习、实验、账号批次与成绩发布。在受控终端使用 `app.cli create-admin` 创建管理员。同名管理员将被启用、更新姓名并重置密码，同名学生或教师会阻止操作。不要向生产播种固定密码的 Demo / E2E 账号。
 
 ## 5. 升级、备份与回滚
+
+API 与 Worker 通过 `create_engine_from_url` 建立 MySQL 连接时设置会话时区为 UTC。此设置不修改数据库全局时区，也不转换现有 DATETIME 数据。如果旧环境使用本地时间，升级前先完成在途账号批次，核对历史时间字段和任务租约。外部 SQL 工具与独立迁移连接需要单独确认时区，不能给全部历史记录统一加减固定小时数。
 
 1. 固定待发布 commit / 镜像引用，备份数据库、Redis、Storage、对应凭据密钥和镜像证据。
 2. 在隔离副本演练迁移和恢复，核对行政班、授课名单、提交、评分版本和正式成绩快照。
@@ -192,7 +194,7 @@ ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单
 
 Judge 消息 `RPUSH` 入队、`BLPOP` 消费，升级不能与旧 `BRPOP` 消费者混跑，也不能清空现有消息。成绩与任务结果依赖认领栅栏和修订号，不能只升级 API 而长期保留旧 Worker。
 
-学期关闭、旧班归档或授课实例停用遇到 `409 EXAMS_IN_PROGRESS` 时，应先完成收卷；超时但仍 `started` 的考试也会阻止关闭。共享课程下架 / 归档尚缺相同保护，见[问题 F02](business-logic-audit-2026-10-28.md#f02)，不得在有人考试时使用这些入口。关闭后的历史读取与已受理评分不应被误当成新学生写入。
+学期关闭、旧班归档或授课实例停用遇到 `409 EXAMS_IN_PROGRESS` 时，应先完成收卷；超时但仍 `started` 的考试也会阻止关闭。共享课程仍有在考答卷时，下架或归档返回 `409 COURSE_HAS_ACTIVE_EXAMS`。关闭后的历史读取与已受理评分不应被误当成新学生写入。
 
 生产以 forward migration 为默认；不要把 `downgrade` 当业务回滚。具体依赖[备份恢复](backup-restore.md)、[环境回滚约束](environment-profiles.md)和[教学操作与迁移](teaching-guide.md)。不得递归删除业务目录、执行全局镜像 prune 或删除持久卷来“重置发布”。
 

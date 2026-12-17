@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.models import AdminBatch, AdminBatchItem, ExamSubmission, User
+from app.models import AdminBatch, AdminBatchItem, User
 from app.services import account_service as accounts
 from app.services.time_utils import utc_now
 
@@ -15,8 +15,8 @@ def create_preview(db, actor, inputs, settings):
     users = defaultdict(list)
     for user in db.scalars(select(User).where(User.student_no.in_(numbers)).order_by(User.id)):
         users[user.student_no].append(user)
-    exam_students = set(db.scalars(select(ExamSubmission.student_id)
-                                  .where(ExamSubmission.status == 'started')))
+    matched_ids = [user.id for matches in users.values() for user in matches]
+    exam_students = set(db.scalars(accounts.active_exam_students(matched_ids)))
     _, _, version = accounts.temporary_policy(db, settings)
     batch = AdminBatch(id=str(uuid4()), actor_id=actor.id, kind='password_reset',
                        scope={'selection': 'excel'}, summary={}, preview_digest=str(uuid4()),

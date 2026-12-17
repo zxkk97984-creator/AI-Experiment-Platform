@@ -136,6 +136,21 @@ describe('新建学生与新建行政班', () => {
     expect(mocks.audit).toHaveBeenCalledTimes(2)
   })
 
+  it('新建账号和建班可以选择后续页的行政班和专业', async () => {
+    mocks.listClasses.mockImplementation(async ({ page }) => ({
+      data: { total: 2, page_size: 1, items: [page === 1 ? activeClass : { ...activeClass, id: 6, name: '第二页行政班' }] },
+    }))
+    mocks.listMajors.mockImplementation(async ({ page }) => ({
+      data: { total: 2, page_size: 1, items: [{ id: page, name: '专业' + page }] },
+    }))
+    await open()
+    const form = await fillStudentForm(wrapper, { classId: '6' })
+    expect(labelWith(form, '行政班').get('select').element.value).toBe('6')
+    await form.findAll('button').find(button => button.text() === '新建行政班').trigger('click')
+    await flushPromises()
+    expect(labelWith(wrapper.get('.class-dialog'), '专业').text()).toContain('专业2')
+  })
+
   it('管理员可创建未分班学生（行政班留空仍可提交）', async () => {
     await open()
     const form = await fillStudentForm(wrapper, { classId: '' })

@@ -4,7 +4,7 @@
 
 **Accepted**。决定日期为 2026-11-02。本文固定[Notebook 分关学习与实验数据管理实施规格](../notebook-staged-learning-spec.md)（下称「规格」）§3、§6、§7 在 P0 批次的代码契约：配置 schema、持久化对象、状态常量、证据结构与数据库迁移。
 
-本文是**契约文档**，不证明 P1～P8 的业务验收、真实内核执行、MySQL 并发或部署环境通过。实现进度与实测证据记录在 `tasks/notebook-staged-learning-plan.md`。
+分关约束及验证入口见[验收矩阵](../notebook-staged-learning-spec.md#9-验收矩阵与执行命令)。真实内核、MySQL 并发及部署环境须独立验证。
 
 ## 背景
 

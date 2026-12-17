@@ -37,13 +37,19 @@ onMounted(async () => {
 })
 
 async function handleSave() {
+  if (saving.value || (!isNew.value && !user.value)) return
   if (form.value.role !== 'student' && !form.value.username) { app.showToast('请输入用户名', 'error'); return }
   if (form.value.role === 'student' && !form.value.student_no.trim()) { app.showToast('学生必须填写学号', 'error'); return }
   saving.value = true
   try {
     if (isNew.value) {
       if (form.value.role !== 'student' && !form.value.password) { app.showToast('请输入密码', 'error'); saving.value = false; return }
-      const result = await usersAPI.create({ ...form.value, password: form.value.role === 'student' ? undefined : form.value.password })
+      const student = form.value.role === 'student'
+      const result = await usersAPI.create({
+        ...form.value,
+        student_no: student ? form.value.student_no.trim() : undefined,
+        password: student ? undefined : form.value.password,
+      })
       app.showToast('用户已创建', 'success')
       if (result.data.role === 'student') {
         user.value = result.data; isNew.value = false
@@ -52,13 +58,22 @@ async function handleSave() {
         return
       }
     } else {
-      await usersAPI.update(route.params.id, {
-        real_name: form.value.real_name,
-        student_no: form.value.role === 'student' ? form.value.student_no : null,
-        role: form.value.role,
-        department: form.value.department || null,
-        reason: form.value.reason || null,
-      })
+      // Do not restore a role or login ID changed by another administrator
+      // while this form was open for a name/department correction.
+      const patch = {}
+      for (const key of ['role', 'real_name', 'department']) {
+        if (form.value[key] !== (user.value[key] ?? '')) patch[key] = form.value[key] || null
+      }
+      if (form.value.role === 'student' && (patch.role || form.value.student_no !== user.value.student_no)) {
+        patch.student_no = form.value.student_no.trim()
+      } else if (patch.role && user.value.role === 'student') {
+        patch.student_no = null
+      }
+      if (!Object.keys(patch).length) {
+        app.showToast('没有需要保存的更改', 'info')
+        return
+      }
+      await usersAPI.update(user.value.id, { ...patch, reason: form.value.reason.trim() || null })
 
       app.showToast('用户已更新', 'success')
     }
@@ -114,7 +129,7 @@ async function resetOther() {
           <input id="user-password" v-model="form.password" type="password" :placeholder="isNew ? '设置密码' : '留空则不修改密码'" />
         </div>
         <div class="form-actions">
-          <button class="btn-primary" :disabled="saving" type="submit">
+          <button class="btn-primary" :disabled="saving || (!isNew && !user)" type="submit">
             {{ saving ? '保存中...' : '保存' }}
           </button>
           <button type="button" class="btn-ghost" @click="router.push('/admin/users')">取消</button>

@@ -227,13 +227,17 @@ env -u DAI_DATABASE_URL -u DAI_REDIS_URL DAI_ENV_FILE= DAI_ENVIRONMENT=developme
 .venv/bin/ruff check app/
 ```
 
-原生 HTTP 组必须显式运行，先启动专用 Redis；不使用业务 Redis。下方 `6381` 是示例测试端口，须替换成实际专用实例：
+Windows CMD 中 `set "DAI_ENV_FILE="` 会移除变量，从而恢复默认读取 .env。README 中等号后的空格会被 Settings 去除，达到禁用自动读取的效果。
+
+原生 HTTP 组显式启动独立 Uvicorn 和临时 SQLite。默认使用 TCP fakeredis。要接入真实 Redis，先启动独立测试实例，再用下方命令指定实际地址。
 
 ```bash
-DAI_ENV_FILE= DAI_ENVIRONMENT=development DAI_MIGRATION_MODE=disposable DAI_DATABASE_URL= DAI_REDIS_URL=redis://127.0.0.1:6381/0 DAI_AI_ENABLED=false .venv/bin/python -m pytest -q tests/native_http
+DAI_ENV_FILE= DAI_ENVIRONMENT=development DAI_MIGRATION_MODE=disposable DAI_DATABASE_URL= DAI_NATIVE_HTTP_REDIS_URL=redis://127.0.0.1:6381/0 DAI_AI_ENABLED=false .venv/bin/python -m pytest -q tests/native_http
 ```
 
-MySQL 并发测试需各自的专用空库，变量、授权和零跳过检查以 CI 为准。SQLite / fakeredis 的结果不能替代 MySQL 锁、真实 Redis 或 Docker 执行证据。`alembic check` 需要已迁移的专用数据库，不要拿业务库做自动化测试。
+自动化组的共享夹具会清表并在退出时删除测试表。仅对可丢弃的外部测试库同时设置 `DAI_ENVIRONMENT=development`、`DAI_MIGRATION_MODE=disposable`、`DAI_ALLOW_TEST_DB_RESET=1` 和 `DAI_DATABASE_URL`。不要在通用终端配置或开发 .env 中长期启用重置授权。
+
+独立的 MySQL 并发测试使用各自的 `DAI_TEST_*MYSQL_URL`，不受共享夹具的重置开关保护。每项需独立空库，变量、授权和零跳过检查以 CI 为准。SQLite / fakeredis 的结果不能替代 MySQL 锁、真实 Redis 或 Docker 执行证据。`alembic check` 需要已迁移的专用数据库，不要拿业务库做自动化测试。
 
 安全工具另外执行：
 
@@ -331,4 +335,10 @@ def two_sum(nums, target):
 
 考试测试可包含单选 10 + 单选 10 + 多选 15 + 填空 15 + 代码 50，共 100 分；代码题同样先启用可信版本。填空题 `____` 数量和 blank ID 必须与配置匹配。先使用当前可入场的时间窗口，再单独验证未开始 / 已结束拒绝，而不是把所有考试时间改为过去绕过检查。
 
-当前仍有成绩泄露、分页、在考归档、多学期上下文与截止后幂等重试等[已知问题](business-logic-audit-2026-10-28.md)。以上是验收目标，不是全部通过声明。网络断连后先核对原提交，不盲目生成新请求重复计次；截止后重放仍可能遇到现有缺陷。
+### 教学规则回归
+
+在隔离环境运行 `python -m pytest -q tests/automated/test_business_logic_audit_fixes.py`。该组检查考试成绩隐藏和延迟公开后的申诉期限、在考保护、分页外课时、学生在籍保护、开班模板、跨学期重修、模块待办和截止后的同键回执。
+
+- 通知与教师队列另跑 `test_student_notifications.py`、`test_exam_integrity.py`。总分公开后还要验证逐题讲评开关、隐藏后再次读取和旁路通知。
+- 在 `frontend` 运行 `npm test -- CourseDetailView ChapterManageView experiment.spec`，检查翻页、切换教学班、考试开始时间和重复提交。浏览器验收需另外核对数据库中的提交行、扣次和任务数。
+- 在 `backend` 运行 `python -m pytest -q tests/automated/test_lab_migration.py tests/automated/test_teaching_migration.py tests/automated/test_assignment_schedule_migration.py`，检查历史数据升级、外键和发布时刻。旧版本的降级仅在隔离副本的对应历史节点验证。

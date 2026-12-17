@@ -28,7 +28,7 @@
 - 学期关闭或授课实例归档后，教学数据只读；已有提交和已发布成绩快照保留。
 - 教师可在已建档专业下创建行政班，为学生建号（行政班必填，可选同事务加入本人教学班）、批量导入并自动创建缺失行政班，维护本人可写教学班名单、重置密码并发放凭据，还可为本人负责的课程创建教学班。专业创建 / 修改、行政班修改 / 归档、行政成员直连、教师账号与角色、学生身份字段修改、环境档位、题库和旧数据迁移仍仅管理员。生产可在完成一次性初始化后无管理员值守。
 
-操作入口见[教学指南](docs/teaching-guide.md)，规则与迁移依据见[教学身份与权限](docs/架构设计总览.md#教学身份权限与历史数据)和[架构决策](docs/decisions/0001-administrative-class-course-separation.md)、[教师账号委派决策](docs/decisions/0002-teacher-account-delegation.md)、[教师教学与账号管理包决策](docs/decisions/0003-teacher-teaching-admin-delegation.md)。当前实现偏差见[业务问题清单](docs/business-logic-audit-2026-10-28.md)。
+操作入口见[教学指南](docs/teaching-guide.md)，规则与迁移依据见[教学身份与权限](docs/架构设计总览.md#教学身份权限与历史数据)和[架构决策](docs/decisions/0001-administrative-class-course-separation.md)、[教师账号委派决策](docs/decisions/0002-teacher-account-delegation.md)、[教师教学与账号管理包决策](docs/decisions/0003-teacher-teaching-admin-delegation.md)。
 
 ### 评测与实验
 
@@ -66,7 +66,7 @@
 
 ## 快速开始
 
-以下开发路径需要 Python 3.12、Node.js 20、Docker Engine / Desktop 和 Docker Compose v2；当前用户必须能直接执行 `docker info`。
+以下开发路径需要 Python 3.12、Node.js 20.19+、22.13+ 或 24+、Docker Engine / Desktop 和 Docker Compose v2；当前用户必须能直接执行 `docker info`。
 
 - **原生 Windows（推荐）**：使用根目录 `start.ps1`（或 `start.bat`），不依赖 bash / setsid / /proc。
 - **Linux / WSL2**：使用 `start.sh`，另需 `curl`、`setsid`、`ps` 和 Linux `/proc`。
@@ -83,7 +83,7 @@ cd AI-Experiment-Platform
 python3.12 -m venv backend/.venv
 backend/.venv/bin/python -m pip install --upgrade pip
 backend/.venv/bin/python -m pip install -r backend/requirements-dev.txt
-cp backend/.env.example backend/.env
+test -f backend/.env || cp backend/.env.example backend/.env
 cd frontend
 npm ci
 cd ..
@@ -95,7 +95,7 @@ Windows PowerShell（在仓库根目录）：
 python -m venv backend\.venv
 backend\.venv\Scripts\python.exe -m pip install --upgrade pip
 backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-dev.txt
-Copy-Item backend\.env.example backend\.env
+if (-not (Test-Path backend\.env)) { Copy-Item backend\.env.example backend\.env }
 cd frontend
 npm.cmd ci
 cd ..
@@ -160,6 +160,21 @@ Demo 默认密码为 `Demo1234!`，可用 `DAI_DEMO_PASSWORD` 覆盖；仅供隔
 
 ## 开发与测试
 
+默认后端测试从进程读取数据库变量。运行前清除 `DAI_DATABASE_URL` 和全部 `DAI_TEST_*MYSQL_URL`，避免测试夹具清空已有数据库。使用独立开发环境，关闭外部 AI。Windows CMD 可在新终端从仓库根目录执行以下 SQLite 回归（先确认没有设置 MySQL 专项变量）。
+
+```bat
+cd backend
+set "DAI_DATABASE_URL="
+set "DAI_ENV_FILE= "
+set "DAI_ENVIRONMENT=development"
+set "DAI_AI_ENABLED=false"
+.venv\Scripts\python.exe -m pytest -q
+cd ..\frontend
+npm.cmd run check
+```
+
+默认 pytest 只收集 `tests/automated`。真实 HTTP、MySQL 并发、Docker 和浏览器测试另见[开发指南](docs/development.md#测试与质量检查)。
+
 开发栈管理命令在仓库根目录执行：
 
 ```bash
@@ -176,7 +191,7 @@ Demo 默认密码为 `Demo1234!`，可用 `DAI_DEMO_PASSWORD` 覆盖；仅供隔
 | `frontend/` | `npm run check` | ESLint、单元测试和生产构建 |
 | `frontend/` | `npm run e2e` | Playwright；默认连接 `http://localhost:8080`，需先准备测试服务和数据 |
 | `backend/` | `.venv/bin/python -m pytest -q` | 默认自动化组；只在隔离测试配置中运行 |
-| `backend/` | `.venv/bin/python -m pytest -q tests/native_http` | 独立原生 HTTP 集成组，需专用 Redis |
+| `backend/` | `.venv/bin/python -m pytest -q tests/native_http` | 真实 Uvicorn，默认使用隔离的 TCP fakeredis，可指定专用 Redis |
 | `backend/` | `.venv/bin/ruff check app/` | 后端高信号静态检查 |
 
 隔离配置、MySQL / Docker 测试和连接 Vite 的 E2E 命令见[开发与测试指南](docs/development.md#测试与质量检查)。CI 定义见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)。

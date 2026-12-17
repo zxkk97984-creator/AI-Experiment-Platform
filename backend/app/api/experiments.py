@@ -1207,7 +1207,7 @@ def submit_record(
     # Keep the fast replay independent of today's delivery/deadline. A single
     # query also returns the run state from the same view as the receipt.
     receipt_query = (
-        select(ExperimentSubmission, LabSubmission.submission_id, LabRun.status)
+        select(ExperimentSubmission, LabSubmission.submission_id, LabSubmission.review_requested, LabRun.status)
         .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
         .outerjoin(LabRun, LabRun.id == LabSubmission.current_run_id)
         .where(ExperimentSubmission.record_id == record_id,
@@ -1225,10 +1225,10 @@ def submit_record(
                                  .execution_options(populate_existing=True)).one_or_none()
 
     if receipt is not None:
-        existing, lab_id, run_status = receipt
+        existing, lab_id, review_requested, run_status = receipt
         response = _submission_read(existing, record)
         response.lab_enabled = lab_id is not None
-        response.lab_status = run_status
+        response.lab_status = "needs_review" if review_requested else run_status
         return response
 
     if db.get(LabRecord, record.id):

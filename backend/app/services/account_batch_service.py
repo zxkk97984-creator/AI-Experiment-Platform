@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 from app.errors import api_error
 from app.models import (AdminBatch, AdminBatchItem, AuditEvent, User,
-                        TeachingClass, TeachingClassStudent, ExamSubmission)
+                        TeachingClass, TeachingClassStudent)
 from app.roles import ACCOUNT_MANAGER_ROLES
 from app.security import hash_password
 from app.services import account_service as accounts
@@ -27,9 +27,13 @@ def now_db(db):
     return as_utc(db.scalar(select(func.current_timestamp())))
 
 
-def in_exam(db, user_id):
-    return db.scalar(select(ExamSubmission.id).where(ExamSubmission.student_id == user_id,
-                                                    ExamSubmission.status == 'started').limit(1)) is not None
+def _check_import_authority(batch, actor):
+    if actor.role != 'teacher' or batch.kind == 'password_reset':
+        return
+    if batch.kind == 'administrative_classes':
+        raise api_error(403, 'ADMINISTRATIVE_ARCHIVE_ADMIN_ONLY', '行政班档案导入仅管理员可执行')
+    if batch.scope.get('class_policy') == 'optional':
+        raise api_error(409, 'ACTOR_UNAVAILABLE', '操作权限已变化，请按教师权限重新预检')
 
 
 def _lock_batch_actor(db, batch_id):
@@ -104,7 +108,7 @@ def create_reset_preview(db, actor, payload, settings):
     db.add(batch)
     db.flush()
     skipped = 0
-    exam_students = set(db.scalars(select(ExamSubmission.student_id).where(ExamSubmission.status == 'started')).all())
+    exam_students = set(db.scalars(accounts.active_exam_students([user.id for user in users])))
     for number, user in enumerate(users, 1):
         reason = 'disabled' if user.status != 'active' else 'exam_in_progress' if user.id in exam_students else None
         skipped += bool(reason)
@@ -118,6 +122,19 @@ def create_reset_preview(db, actor, payload, settings):
     return batch
 
 
+def _reset_skip_reason(db, item, user):
+    if not user or user.role != 'student' or user.status != 'active':
+        return '账号状态改变，未重置'
+    if (item.data.get('student_no') != user.student_no
+            or item.data.get('real_name') != user.real_name):
+        return '学号或姓名已变化，请重新预览'
+    if user.credential_version != item.expected_version:
+        return '凭据已变化，请重新预览'
+    if accounts.in_exam(db, user.id):
+        return '学生正在考试，跳过'
+    return None
+
+
 def confirm_batch(db, batch_id, actor, payload, settings):
     # API reauthentication already locked the actor row; policy must follow it.
     accounts.lock_policy(db)
@@ -125,8 +142,7 @@ def confirm_batch(db, batch_id, actor, payload, settings):
                       .execution_options(populate_existing=True))
     if not batch or batch.actor_id != actor.id:
         raise api_error(404, 'BATCH_NOT_FOUND', '批次不存在或不属于当前操作人')
-    if actor.role == 'teacher' and batch.kind == 'administrative_classes':
-        raise api_error(403, 'ADMINISTRATIVE_ARCHIVE_ADMIN_ONLY', '行政班档案导入仅管理员可执行')
+    _check_import_authority(batch, actor)
     if batch.preview_digest != payload.preview_digest:
         raise api_error(409, 'PREVIEW_CHANGED', '预览已变化，请重新预检')
     if batch.kind != 'password_reset':
@@ -164,10 +180,9 @@ def confirm_batch(db, batch_id, actor, payload, settings):
         for item in rows:
             user = db.scalar(select(User).where(User.id == item.user_id).with_for_update()
                              .execution_options(populate_existing=True))
-            if not user or user.role != 'student' or user.status != 'active' or in_exam(db, user.id):
-                item.status, item.result = 'skipped', {'message': '账号状态改变或正在考试'}
-            elif user.credential_version != item.expected_version:
-                item.status, item.result = 'skipped', {'message': '凭据已变化，请重新预览'}
+            skip = _reset_skip_reason(db, item, user)
+            if skip:
+                item.status, item.result = 'skipped', {'message': skip}
             else:
                 user.credential_version += 1
                 credentials.invalidate(db, user.id)
@@ -276,8 +291,7 @@ def apply_import(factory, batch_id, token, settings):
         batch = owned_batch(db, batch_id, token)
         if batch.actor_id != actor.id:
             raise api_error(409, 'LEASE_LOST', '任务已由其他执行进程接管')
-        if actor.role == 'teacher' and batch.kind == 'administrative_classes':
-            raise api_error(409, 'ACTOR_UNAVAILABLE', '操作人不再具有执行权限')
+        _check_import_authority(batch, actor)
         offering = _batch_offering(db, batch, actor)
         items = list(db.scalars(select(AdminBatchItem).where(AdminBatchItem.batch_id == batch_id)
                                 .order_by(AdminBatchItem.row_number)))
@@ -387,8 +401,11 @@ def apply_import(factory, batch_id, token, settings):
 
 def apply_resets(factory, batch_id, token, settings):
     with factory() as db:
+        batch = owned_batch(db, batch_id, token)
+        batch.status = 'applying'
         ids = list(db.scalars(select(AdminBatchItem.id).where(AdminBatchItem.batch_id == batch_id,
                                                             AdminBatchItem.status == 'pending').order_by(AdminBatchItem.id)))
+        db.commit()
     for item_id in ids:
         with factory() as db:
             # Actor before batch row, matching confirmation's reauth order.
@@ -400,9 +417,9 @@ def apply_resets(factory, batch_id, token, settings):
             if item.status != 'pending':
                 continue
             user = db.scalar(select(User).where(User.id == item.user_id).with_for_update())
-            if (not user or user.status != 'active' or user.role != 'student'
-                    or user.credential_version != item.expected_version or in_exam(db, user.id)):
-                item.status, item.result = 'skipped', {'message': '凭据/账号状态改变或正在考试，未覆盖'}
+            skip = _reset_skip_reason(db, item, user)
+            if skip:
+                item.status, item.result = 'skipped', {'message': skip}
             else:
                 accounts.change_credentials(db, user, item.prepared_hash, temporary=True,
                                             days=batch.scope['temporary_days'])
