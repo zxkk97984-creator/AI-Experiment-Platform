@@ -306,6 +306,16 @@ class EnvironmentOptionRead(BaseModel):
     packages: list[PackageSummary] = Field(default_factory=list)
     system_packages: list[SystemPackageSummary] = Field(default_factory=list)
     minimum_memory_mb: int
+    # ── 只读能力/版本/可用性读模型（追加字段；不开放任何构建权限） ──
+    read_only: bool = True
+    installed: bool = True
+    availability: str = "available"  # available | not_installed
+    python_version: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    packages_status: str = "unknown"  # provided | none | unknown(信息缺失)
+    metadata_complete: bool = True
+    missing_fields: list[str] = Field(default_factory=list)
+    effective_scope: str = "teacher_selectable"  # teacher_selectable | bound_history
 
 
 class EnvironmentSummaryRead(BaseModel):

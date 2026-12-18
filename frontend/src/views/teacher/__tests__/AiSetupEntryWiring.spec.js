@@ -128,7 +128,6 @@ describe('作业题/考试题的【AI 判题】一键入口', () => {
     expect(wrapper.find('.ai-setup-trigger').exists()).toBe(true)
     // 高级入口保持不变
     expect(wrapper.findComponent({ name: 'AIQuestionConfig' }).exists()).toBe(true)
-
     await submitSetupDialog(wrapper)
     expect(aiApi.createSetupJob).toHaveBeenCalledTimes(1)
     expect(aiApi.createSetupJob.mock.calls[0][0]).toMatchObject({

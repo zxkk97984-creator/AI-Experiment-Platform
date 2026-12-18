@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import AppSidebar from './AppSidebar.vue'
 import AppHeader from './AppHeader.vue'
+import TeacherLayout from '../teacher/layout/TeacherLayout.vue'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
 
@@ -22,15 +23,24 @@ const props = defineProps({
     type: Object,
     default: () => ({}),
   },
+  hideSidebar: {
+    type: Boolean,
+    default: false,
+  },
 })
 
 const isStudentWorkspace = computed(() => props.variant === 'student-workspace')
 const isTeacherWorkspace = computed(() => props.variant === 'teacher-workspace')
 const isWorkspace = computed(() => isStudentWorkspace.value || isTeacherWorkspace.value)
+const useTeacherShell = computed(() => auth.isTeacher)
 </script>
 
 <template>
+  <TeacherLayout v-if="useTeacherShell" :content-mode="contentMode" :hide-sidebar="hideSidebar">
+    <slot />
+  </TeacherLayout>
   <div
+    v-else
     class="shell"
     :data-content-mode="contentMode"
     :data-role="auth.role"

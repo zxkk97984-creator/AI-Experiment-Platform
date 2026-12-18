@@ -1,17 +1,19 @@
 <script setup>
 import { parseApiDateTime } from '../../utils/format.js'
-import { vDialogFocus } from '../../directives/dialogFocus.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import CodeCell from './CodeCell.vue'
 import MarkdownCell from './MarkdownCell.vue'
-import LabAssessmentPanel from '../labs/LabAssessmentPanel.vue'
 import AppIcon from '../ui/AppIcon.vue'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
-import EnvironmentProfilePicker from '../common/EnvironmentProfilePicker.vue'
+import TeacherActionMenu from '../teacher/ui/TeacherActionMenu.vue'
+import ExperimentSettingsWizard from '../teacher/experiment/ExperimentSettingsWizard.vue'
+import NotebookDatasetPanel from '../labs/NotebookDatasetPanel.vue'
 import { environmentsAPI } from '../../api/environments.js'
 import { useStudioStore } from '../../stores/studio.js'
 import { useAppStore } from '../../stores/app.js'
+import { cellDisplayTitle, formatClock } from '../teacher/experiment/experimentHelpers.js'
+import '../teacher/experiment/experimentA01.css'
 
 const props = defineProps({
   templateId: { type: [Number, String], required: true },
@@ -23,6 +25,8 @@ const store = useStudioStore()
 const app = useAppStore()
 const loading = ref(true)
 const loadFailed = ref(false)
+const rootEl = ref(null)
+const hideOwnSidebar = ref(false)
 const history = ref([])
 const showHistory = ref(false)
 const historyLoading = ref(false)
@@ -30,21 +34,52 @@ const historyFailed = ref(false)
 const confirmExport = ref(false)
 const exporting = ref(false)
 const showLabPanel = ref(false)
+const sideOpen = ref(false)
+const activeCellId = ref(null)
+const savedAt = ref(null)
+const activeTab = ref('content')
+const referenceCells = ref(null)
+const referenceLoading = ref(false)
+const referenceError = ref('')
+const dataConfig = ref(null)
+const dataDraftId = ref(null)
+const dataLoading = ref(false)
+const dataError = ref('')
+const dataSaving = ref(false)
+const dataDirty = ref(false)
+const dataBaseStatus = ref('')
+const notebookDataOpened = ref(true)
+const lastDeleted = ref(null)
+let undoTimer = null
+let autoSaveTimer = null
+let disposed = false
 
-watch(showLabPanel, (show) => { if (show) {
-    envDraftPolicy.value = store.importPolicyMode
-    envDraftAllowed.value = [...store.allowedImports]
-    envDraftId.value = store.environmentVersionId
-  } else focusLabPublishing.value = 0 })
+watch(() => (store.sortedCells || []).map((cell) => cell.id).join('|'), () => {
+  const cells = store.sortedCells || []
+  if (!cells.some((cell) => cell.id === activeCellId.value)) activeCellId.value = cells[0]?.id ?? null
+}, { immediate: true })
+
+watch(sideOpen, (open) => { if (open) document.body.classList.add('exp-side-open'); else document.body.classList.remove('exp-side-open') })
+
+function resetWizardDraftState() {
+  envDraftId.value = store.environmentVersionId
+  envDraftPolicy.value = store.importPolicyMode
+  envDraftAllowed.value = [...store.allowedImports]
+}
+watch(showLabPanel, (show) => {
+  if (show) resetWizardDraftState()
+  else { focusLabPublishing.value = 0; labDirty.value = false }
+})
 const labDirty = ref(false)
 const labConfigured = ref(false)
 const focusLabPublishing = ref(0)
+const wizardInitialStep = ref(null)
 const wizard = ref(null)
 const manualBase = ref(null)
 function restoreSettings(state) {
   envDraftPolicy.value = state.policy || 'unrestricted'
   envDraftAllowed.value = state.allowed || []
-  envDraftId.value = state.config.environment_version_id
+  envDraftId.value = state.config?.environment_version_id ?? envDraftId.value
 }
 function syncEnvironment(id) {
   envDraftId.value = id
@@ -62,6 +97,38 @@ function publishManual(base, flush) {
   showLabPanel.value = false
   openPublishDialog()
 }
+function openSettings(focus = '', initialStep = null) {
+  if (!store.lessonId && !store.moduleId) return
+  wizardInitialStep.value = initialStep
+  showLabPanel.value = true
+  sideOpen.value = false
+  if (focus === 'publishing') focusLabPublishing.value += 1
+}
+function onAssessmentPublished() {
+  try { store.status = 'published' } catch { /* store may be read-only in tests */ }
+  savedAt.value = new Date()
+}
+function onWizardNavigate(path) {
+  if (!path) return
+  Promise.resolve(router.push(path)).catch(() => {})
+}
+function locateCell(cellId) {
+  if (!cellId) return
+  activeCellId.value = cellId
+  showLabPanel.value = false
+  nextTick(() => {
+    const root = document.querySelector(`.studio-editor [data-cell-id="${String(cellId).replace(/"/g, '')}"]`)
+    root?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
+  })
+}
+async function onWizardFinished() {
+  showLabPanel.value = false
+  labDirty.value = false
+  if (store.moduleId && props.templateId) {
+    try { await store.open(props.templateId); savedAt.value = new Date() } catch { /* keep current draft visible */ }
+  }
+}
+
 const hasUnsavedChanges = computed(() => store.dirty || labDirty.value)
 const templateSignature = computed(() => JSON.stringify({
   cells: store.sortedCells.map(({ id, type, source, order, student_editable, source_hidden }) => ({ id, type, source, order, student_editable, source_hidden })),
@@ -69,15 +136,22 @@ const templateSignature = computed(() => JSON.stringify({
 }))
 const editingMarkdownCell = ref(null)
 const markdownEditSource = ref('')
+const saveTimeText = computed(() => savedAt.value ? formatClock(savedAt.value) : '')
+const saveText = computed(() => {
+  if (store.conflict) return '保存冲突，请刷新核对'
+  if (store.saving) return '保存中…'
+  if (store.dirty) return '有未保存修改'
+  return saveTimeText.value ? `${saveTimeText.value} 已保存` : '已保存'
+})
 
-// ── Phase 4：环境面板与发布确认 ──────────────────────────────────
+// ── 环境面板与发布确认 ─────────────────────────────────────────
 const envOptions = ref([])
 const historicalEnvLoads = new Map()
 const showEnvPanel = ref(false)
 const showPublishDialog = ref(false)
 const publishBusy = ref(false)
 const publishError = ref('')
-const envDraftId = ref(null)          // 面板中待应用的草稿环境（确认后写 store）
+const envDraftId = ref(null)
 const envDraftPolicy = ref('unrestricted')
 const envDraftAllowed = ref([])
 
@@ -100,7 +174,6 @@ const envMismatch = computed(() => {
   const missing = envDraftAllowed.value.filter((name) => !installed.has(name))
   return missing.length ? `注意：${missing.join('、')} 未在当前环境安装` : ''
 })
-// 发布确认信息：实验标题为主，环境与包摘要作为辅助信息
 const publishSummary = computed(() => {
   const env = envOptions.value.find((o) => o.environment_version_id === store.environmentVersionId) || null
   return {
@@ -124,16 +197,13 @@ async function appendHistoricalEnvironment(versionId) {
 }
 
 async function fetchEnvOptions() {
- try {
+  try {
     const res = await environmentsAPI.listAvailable()
     envOptions.value = res.data || []
     await appendHistoricalEnvironment(store.environmentVersionId)
- } catch { /* 环境列表加载失败不阻塞编辑 */ }
+  } catch { /* 环境列表加载失败不阻塞编辑 */ }
 }
 
-// The template and environment list load in parallel.  Re-check after either
-// one completes so an already-bound historical version is never replaced by
-// the current-only picker response.
 watch(
   () => [store.environmentVersionId, envOptions.value.length],
   () => {
@@ -147,27 +217,20 @@ function openEnvPanel() {
   envDraftAllowed.value = [...store.allowedImports]
   showEnvPanel.value = true
 }
-
 function toggleEnvDraftImport(name) {
   const idx = envDraftAllowed.value.indexOf(name)
   if (idx >= 0) envDraftAllowed.value.splice(idx, 1)
   else envDraftAllowed.value.push(name)
 }
-
-// 应用环境设置：写入 store 并纳入 dirty，随下一次保存提交（同 revision）
 function applyEnvSettings() {
   store.setEnvironment(envDraftId.value, envDraftPolicy.value, envDraftPolicy.value === 'restricted' ? [...envDraftAllowed.value] : [])
   showEnvPanel.value = false
   app.showToast('环境设置已修改，保存后生效', 'success')
 }
-
-// 发布前确认（计划 11.2：显示本次将发布的环境版本与包摘要）
 function showLabPublishing() {
   showLabPanel.value = true
   focusLabPublishing.value += 1
 }
-
-// Notebook 数据面板的旧路径修改建议：教师确认后写入对应单元格源码（纳入 dirty）。
 function handleConvertReportCell(cellId) {
   if (store.convertReportCell(cellId)) app.showToast('已转换为可填写报告格，保存后生效', 'success')
 }
@@ -177,16 +240,13 @@ function handleApplyCellSource(payload) {
   if (payload.message) app.showToast(`${payload.message}（已修改，保存后生效）`, 'success')
 }
 
-// ── 运行配置（Q1）：发布表单里的两个数字输入，发布后锁定 ──────────
 const publishTimeout = ref(120)
 const publishIdleMinutes = ref(15)
-
 const publishMessage = computed(() => (
   `本次将发布：${publishSummary.value.title}`
   + `${publishSummary.value.environment ? `；运行环境：${publishSummary.value.environment}` : ''}`
   + `${publishSummary.value.packages.length ? `；可用库：${publishSummary.value.packages.join(' · ')}` : ''}`
 ))
-
 const publishConfigError = computed(() => {
   const timeout = Number(publishTimeout.value)
   const idleMinutes = Number(publishIdleMinutes.value)
@@ -194,9 +254,7 @@ const publishConfigError = computed(() => {
   if (!Number.isFinite(idleMinutes) || idleMinutes < 5 || idleMinutes > 120) return '内核空闲回收需在 5–120 分钟之间'
   return ''
 })
-
 function confirmPublish() {
-  if (store.lessonId || store.moduleId) { showLabPublishing(); return }
   openPublishDialog()
 }
 function openPublishDialog() {
@@ -205,11 +263,9 @@ function openPublishDialog() {
   publishIdleMinutes.value = Math.round((store.kernelIdleSeconds ?? 900) / 60)
   showPublishDialog.value = true
 }
-
 async function doPublish() {
   if (publishBusy.value || store.saving || store.conflict || publishConfigError.value) return
   publishError.value = ''
-  // 与 cells、环境同一草稿 revision 保存；publish() 会先保存草稿再发布，因此发布即冻结
   store.setKernelConfig({
     cellTimeoutSeconds: Number(publishTimeout.value),
     kernelIdleSeconds: Math.round(Number(publishIdleMinutes.value) * 60),
@@ -219,7 +275,11 @@ async function doPublish() {
     const version = await store.publish(manualBase.value)
     if (version) {
       showPublishDialog.value = false
+      savedAt.value = new Date()
+      if (version.version_number != null) app.showToast(`实验模板第 ${version.version_number} 版已发布`, 'success')
       await clearProgress?.(true)
+      clearProgress = undefined
+      manualBase.value = null
     } else if (store.conflict) {
       showPublishDialog.value = false
     } else if (store.error?.code === 'LAB_ASSESSMENT_PUBLISH_REQUIRED') {
@@ -233,11 +293,11 @@ async function doPublish() {
     publishBusy.value = false
   }
 }
-// 未保存离开守卫：自定义确认弹窗（替代原 window.confirm）
+
+// 未保存离开守卫：自定义确认弹窗
 const showLeaveDialog = ref(false)
 let confirmedLeave = false
 let leaveResolver = null
-
 const visibleCells = computed(() => store.studentPreview ? store.sortedCells.filter(c => !c.source_hidden) : store.sortedCells)
 
 function checkUnsavedTemplate() {
@@ -250,14 +310,9 @@ function checkUnsavedTemplate() {
     showLeaveDialog.value = true
   })
 }
-
 onBeforeRouteLeave(checkUnsavedTemplate)
 onBeforeRouteUpdate((to, from) => to.path === from.path || checkUnsavedTemplate())
-
-// goBack 路径的确认标志：router.back() 是原生历史导航，不经过路由守卫，
-// dirty 时需在按钮内手动弹确认框，确认后再 back
 let pendingBack = false
-
 function onConfirmLeave() {
   const resolve = leaveResolver
   leaveResolver = null
@@ -275,7 +330,6 @@ function onConfirmLeave() {
   store.destroy()
   resolve(true)
 }
-
 function onCancelLeave() {
   const resolve = leaveResolver
   leaveResolver = null
@@ -283,16 +337,11 @@ function onCancelLeave() {
   showLeaveDialog.value = false
   if (resolve) resolve(false)
 }
-
-// 浏览器刷新/关闭兜底：dirty 时触发系统级离开确认。
-// 注意：router.back() 走原生历史导航会触发 beforeunload ——
-// 已确认离开（confirmedLeave）后必须放行，避免自定义弹窗确认后再次弹浏览器对话框
 function onBeforeUnload(e) {
   if (!confirmedLeave && hasUnsavedChanges.value && !store.conflict) e.preventDefault()
 }
 onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
 onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
-
 function goBack() {
   if (props.backTo) {
     router.push(props.backTo)
@@ -306,33 +355,23 @@ function goBack() {
   router.back()
 }
 
-// ── 拖拽排序（按下立即预备，移动 5px 激活；模块跟随指针、其余实时让位，Esc 取消）──
-// 交互约定：
-// 1. pointerdown 手柄 → 立即进入预备态（armed：手柄高亮、模块浮起），即时反馈「可拖」；
-// 2. 纵向移动超过阈值 → 正式激活：被拖模块半透明带阴影 transform 跟随指针，
-//    其余模块以 CSS transition 实时让位（上移/下移一格），dropIndex 实时更新；
-// 3. 松手 → 调用 store.moveCellTo 落位，下一帧（store 重排渲染后）清除 transform，
-//    被拖模块从指针位置平滑过渡到新位置；Esc / pointercancel / 失焦 → 取消并平滑归位。
+// ── 拖拽排序 ──────────────────────────────────────────────────
 const DRAG_THRESHOLD_PX = 5
-// 拖拽自动滚动：指针进入滚动容器上下边缘触发带后，每帧向该方向滚动一段。
-// 触发带高度与单帧最大步长（像素），步长随距边缘距离加速（贴边最快）
 const AUTO_SCROLL_ZONE_PX = 60
 const AUTO_SCROLL_MAX_STEP_PX = 16
 const cellElMap = new Map()
 const armedCellId = ref(null)
 const draggingCellId = ref(null)
-/** 拖拽会话。拖动期间高频更新直接操作 DOM，不经过响应式，避免每帧触发渲染 */
 let dragSession = null
 
 function setCellEl(el, cellId) {
   if (el) cellElMap.set(cellId, el)
   else cellElMap.delete(cellId)
 }
-
 function onDragPointerDown(e, cellId) {
   if (store.studentPreview) return
   e.preventDefault()
-  if (dragSession) finishDrag(false) // 兜底：上一会话残留（如指针在窗口外松手），先清场
+  if (dragSession) finishDrag(false)
   dragSession = {
     cellId,
     pointerId: e.pointerId,
@@ -351,10 +390,8 @@ function onDragPointerDown(e, cellId) {
   window.addEventListener('pointercancel', onDragPointerCancel)
   window.addEventListener('keydown', onDragKeydown)
   window.addEventListener('blur', onDragWindowBlur)
-  // 捕获阶段兜底：拖拽中在页面任意处再次按下 → 取消当前会话，防止状态残留
   window.addEventListener('pointerdown', onGlobalPointerDown, true)
 }
-
 function onDragPointerMove(e) {
   const s = dragSession
   if (!s || e.pointerId !== s.pointerId) return
@@ -364,23 +401,16 @@ function onDragPointerMove(e) {
   }
   updateDrag(e.clientY)
 }
-
-/** 超过阈值正式激活：记录各模块静态位置（此刻均无 transform），开始跟随与让位 */
 function activateDrag() {
   const s = dragSession
-  if (s.fromIndex < 0) {
-    finishDrag(false)
-    return
-  }
+  if (s.fromIndex < 0) { finishDrag(false); return }
   s.active = true
   s.els = visibleCells.value.map((c) => cellElMap.get(c.id)).filter(Boolean)
   s.staticTops = s.els.map((el) => el.getBoundingClientRect().top)
   s.staticHeights = s.els.map((el) => el.getBoundingClientRect().height)
   s.draggedEl = cellElMap.get(s.cellId)
   s.dropIndex = s.fromIndex
-  // 滚动容器：页面滚动容器 .content → 编辑器自身 → 文档根（jsdom 下无 .content，走后两者兜底）
-  s.scroller = s.draggedEl.closest('.content') || s.draggedEl.closest('.studio-editor') || document.scrollingElement
-  // 自动滚动状态：scrollDelta 累计滚动增量，静态坐标一律按 staticTop - scrollDelta 参与计算
+  s.scroller = s.draggedEl?.closest('.content') || s.draggedEl?.closest('.studio-editor') || s.draggedEl?.closest('.studio-main') || document.scrollingElement
   s.scrollDelta = 0
   s.lastClientY = s.startY
   s.autoScrollRaf = null
@@ -390,36 +420,22 @@ function activateDrag() {
   document.body.classList.add('dragging-cells')
   updateDrag(s.startY)
 }
-
 function updateDrag(clientY) {
   const s = dragSession
   s.lastClientY = clientY
   applyDragVisual(s, clientY)
   updateAutoScroll(s, clientY)
 }
-
-/**
- * 计算 dropIndex 并应用全部位移。滚动增量 scrollDelta 只用于兄弟模块中心的
- * 内容坐标（staticTop - scrollDelta，随滚动上移），被拖模块的 transform 需
- * 加回滚动补偿，使其视口位置 = 静态位置 - scrollDelta + (指针位移 + scrollDelta)
- * = 静态位置 + 指针位移，滚动前后始终贴在指针下方不漂移
- */
 function applyDragVisual(s, clientY) {
   const from = s.fromIndex
-  // 被拖模块视觉中心 = 静态中心 + 跟随位移（transform 已含滚动补偿）；越过谁的中心就插到谁前面（不含自己）
   const draggedCenter = s.staticTops[from] + s.staticHeights[from] / 2 + (clientY - s.startY)
   let dropIndex = s.els.length
   for (let i = 0; i < s.els.length; i++) {
     if (i === from) continue
-    if (draggedCenter < s.staticTops[i] - s.scrollDelta + s.staticHeights[i] / 2) {
-      dropIndex = i
-      break
-    }
+    if (draggedCenter < s.staticTops[i] - s.scrollDelta + s.staticHeights[i] / 2) { dropIndex = i; break }
   }
   s.dropIndex = dropIndex
-  // 被拖模块跟随指针：位移 = 指针位移 + 滚动补偿（容器滚动时模块仍贴着指针）
   s.draggedEl.style.transform = `translate3d(0px, ${clientY - s.startY + s.scrollDelta}px, 0px)`
-  // 其余模块实时让位：向下拖 → 下方模块逐格上移；向上拖 → 上方模块逐格下移
   for (let i = 0; i < s.els.length; i++) {
     if (i === from) continue
     const el = s.els[i]
@@ -429,46 +445,36 @@ function applyDragVisual(s, clientY) {
     el.style.transform = shift ? `translate3d(0px, ${shift}px, 0px)` : ''
   }
 }
-
-/** 指针进入滚动容器上下边缘触发带（各 60px）时启动对应方向滚动，否则停止 */
 function updateAutoScroll(s, clientY) {
   const scroller = s.scroller
   if (!scroller) return
   const rect = scroller.getBoundingClientRect()
   let dir = 0
   if (clientY <= rect.top + AUTO_SCROLL_ZONE_PX) {
-    if (scroller.scrollTop > 0) dir = -1 // 顶部触发带：内容向上滚（scrollTop 减小）
+    if (scroller.scrollTop > 0) dir = -1
   } else if (clientY >= rect.bottom - AUTO_SCROLL_ZONE_PX) {
-    if (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight) dir = 1 // 底部触发带：向下滚
+    if (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight) dir = 1
   }
   if (dir) startAutoScroll(s, dir)
   else stopAutoScroll(s)
 }
-
-/**
- * 启动/维持 rAF 滚动循环：每帧至多滚一步（帧级节流，避免高频 pointermove
- * 重复设置 scrollTop 抖动），指针停在触发带内也持续滚动
- */
 function startAutoScroll(s, dir) {
   if (s.autoScrollDir === dir) return
   stopAutoScroll(s)
   s.autoScrollDir = dir
   const tick = () => {
     const cur = dragSession
-    if (!cur || cur.autoScrollDir !== dir) return // 会话结束或方向变更：终止循环
+    if (!cur || cur.autoScrollDir !== dir) return
     stepAutoScroll(cur, dir)
     cur.autoScrollRaf = requestAnimationFrame(tick)
   }
   s.autoScrollRaf = requestAnimationFrame(tick)
 }
-
 function stopAutoScroll(s) {
   if (s.autoScrollRaf) cancelAnimationFrame(s.autoScrollRaf)
   s.autoScrollRaf = null
   s.autoScrollDir = 0
 }
-
-/** 滚动一步：步长按距边缘距离加速（贴边最快），并累计 scrollDelta 校准静态坐标 */
 function stepAutoScroll(s, dir) {
   const scroller = s.scroller
   let distance
@@ -483,34 +489,19 @@ function stepAutoScroll(s, dir) {
   scroller.scrollTop += dir * step
   s.scrollDelta += dir * step
 }
-
 function onDragPointerUp(e) {
   const s = dragSession
   if (!s || e.pointerId !== s.pointerId) return
   finishDrag(true)
 }
-
-function onDragPointerCancel() {
-  finishDrag(false)
-}
-
-/** 窗口失焦（Alt-Tab 等）：指针事件会丢失，按取消处理避免意外落位与状态残留 */
-function onDragWindowBlur() {
-  if (dragSession) finishDrag(false)
-}
-
-function onGlobalPointerDown() {
-  if (dragSession) finishDrag(false)
-}
-
-function onDragKeydown(e) {
-  if (e.key === 'Escape') finishDrag(false)
-}
-
+function onDragPointerCancel() { finishDrag(false) }
+function onDragWindowBlur() { if (dragSession) finishDrag(false) }
+function onGlobalPointerDown() { if (dragSession) finishDrag(false) }
+function onDragKeydown(e) { if (e.key === 'Escape') finishDrag(false) }
 function finishDrag(commit) {
   const s = dragSession
   if (!s) return
-  stopAutoScroll(s) // 终止滚动循环，避免会话结束后仍在滚动
+  stopAutoScroll(s)
   dragSession = null
   armedCellId.value = null
   window.removeEventListener('pointermove', onDragPointerMove)
@@ -520,28 +511,22 @@ function finishDrag(commit) {
   window.removeEventListener('blur', onDragWindowBlur)
   window.removeEventListener('pointerdown', onGlobalPointerDown, true)
   document.body.classList.remove('dragging-cells')
-  if (!s.active) return // 预备态直接松手：无任何动作
+  if (!s.active) return
   if (commit) {
     store.moveCellTo(s.cellId, s.dropIndex)
-    // 等 store 重排渲染完成后清除残留 transform。注意：清除必须放在 nextTick
-    // （Vue patch 之后）—— 先移除 .dragging 恢复 transition，再清 transform，
-    // 被拖模块才能从指针位置平滑过渡到新位置，而不是瞬跳
     requestAnimationFrame(() => {
       draggingCellId.value = null
       void nextTick(clearDragTransforms)
     })
   } else {
-    draggingCellId.value = null // 同上：先恢复 transition 再清 transform → 所有模块平滑归位
+    draggingCellId.value = null
     void nextTick(clearDragTransforms)
   }
 }
-
 function clearDragTransforms() {
   for (const el of cellElMap.values()) el.style.transform = ''
 }
-
 onBeforeUnmount(() => {
-  // 卸载时兜底清场：不提交（组件已销毁），仅移除监听与残留样式
   if (dragSession) {
     stopAutoScroll(dragSession)
     dragSession = null
@@ -556,23 +541,143 @@ onBeforeUnmount(() => {
   }
 })
 
+// ── load / save ───────────────────────────────────────────────
 async function init() {
   loading.value = true
   loadFailed.value = false
+  disposed = false
   try {
     await Promise.all([store.open(props.templateId), fetchEnvOptions()])
-  }
-  catch { loadFailed.value = true }
-  finally { loading.value = false }
+    if (disposed) return
+    savedAt.value = new Date()
+    activeTab.value = 'content'
+    referenceCells.value = null
+    dataConfig.value = null
+    lastDeleted.value = null
+    // LessonEditView already renders the A01 shell sidebar; keep its Notebook editor single-column.
+    await nextTick()
+    hideOwnSidebar.value = Boolean(rootEl.value?.closest?.('.lesson-edit-page, .shell'))
+  } catch { loadFailed.value = true } finally { loading.value = false }
 }
 init()
 
 async function handleSave() {
   if (editingMarkdownCell.value) handleMarkdownEdit(editingMarkdownCell.value)
-  return await store.saveDraft()
+  if (store.conflict || store.saving) return false
+  // Browsing/preview must never write back an identical draft: that would bump
+  // the backend revision/manifest and invalidate a matched reference trial.
+  if (!store.dirty) return true
+  const ok = await store.saveDraft()
+  if (ok) {
+    savedAt.value = new Date()
+    if (activeTab.value === 'reference' && referenceCells.value !== null) void loadReference()
+  }
+  return ok
+}
+async function handleSaveClicked() {
+  if (store.conflict || store.saving) return
+  if (!store.dirty) { app.showToast('草稿已是最新', 'success'); return }
+  const ok = await handleSave()
+  if (ok) app.showToast('草稿已保存', 'success')
+}
+function scheduleAutoSave() {
+  clearTimeout(autoSaveTimer)
+  autoSaveTimer = null
+  if (!store.dirty || store.saving || store.conflict || store.error || store.studentPreview || showLabPanel.value || loadFailed.value) return
+  autoSaveTimer = setTimeout(async () => {
+    autoSaveTimer = null
+    if (!store.dirty || store.saving || store.conflict || store.error || store.studentPreview || showLabPanel.value || loadFailed.value) return
+    const ok = await store.saveDraft()
+    if (ok) savedAt.value = new Date()
+  }, 1800)
+}
+watch(() => [store.dirty, store.saving, store.conflict], () => {
+  if (!store.dirty) { clearTimeout(autoSaveTimer); autoSaveTimer = null; return }
+  if (!store.saving) scheduleAutoSave()
+})
+
+// ── tabs / reference / data ───────────────────────────────────
+function selectTab(tab) {
+  activeTab.value = tab
+  if (tab === 'reference' && referenceCells.value === null) void loadReference()
+  if (tab === 'data' && dataConfig.value === null && !dataLoading.value) void loadDataConfig()
+}
+async function loadReference() {
+  if (referenceLoading.value) return
+  referenceLoading.value = true
+  referenceError.value = ''
+  try {
+    const kind = store.lessonId ? 'lesson' : (store.moduleId ? 'module' : null)
+    const entryId = store.lessonId || store.moduleId
+    if (!kind || !entryId) { referenceCells.value = []; return }
+    const { labsAPI } = await import('../../api/labs.js')
+    const { data } = await labsAPI.getAssessment(kind, entryId)
+    const current = data?.draft || data?.published || null
+    referenceCells.value = Array.isArray(current?.config?.reference_cells) ? current.config.reference_cells : []
+  } catch (cause) {
+    referenceError.value = cause?.response?.data?.detail?.message || '参考解答读取失败，请重试'
+    referenceCells.value = []
+  } finally { referenceLoading.value = false }
+}
+async function loadDataConfig() {
+  if (dataLoading.value) return
+  dataLoading.value = true
+  dataError.value = ''
+  try {
+    const kind = store.lessonId ? 'lesson' : (store.moduleId ? 'module' : null)
+    const entryId = store.lessonId || store.moduleId
+    if (!kind || !entryId) { dataConfig.value = null; dataDraftId.value = null; return }
+    const { labsAPI } = await import('../../api/labs.js')
+    const { data } = await labsAPI.getAssessment(kind, entryId)
+    const base = data?.draft || data?.published || null
+    dataConfig.value = base ? JSON.parse(JSON.stringify(base.config || {})) : null
+    dataBaseStatus.value = base?.status || ''
+    dataDraftId.value = base?.config?.dataset_id ?? null
+    dataDirty.value = false
+  } catch (cause) {
+    dataError.value = cause?.response?.data?.detail?.message || '教学数据读取失败，请重试'
+  } finally { dataLoading.value = false }
+}
+watch(dataDraftId, (value) => {
+  if (dataConfig.value) dataDirty.value = (value ?? null) !== (dataConfig.value.dataset_id ?? null)
+})
+function handleDataApplySource(payload) {
+  if (!payload?.cell_id || typeof payload.source !== 'string') return
+  const cell = store.cells.find((item) => item.id === payload.cell_id)
+  if (!cell || cell.source === payload.source) return
+  store.updateCellSource(payload.cell_id, payload.source)
+  if (payload.message) app.showToast(`${payload.message}（已修改，保存后生效）`, 'success')
+}
+async function saveDataConfig() {
+  if (dataSaving.value || !dataConfig.value || dataConfig.value.task_type !== 'notebook') return
+  dataSaving.value = true
+  dataError.value = ''
+  try {
+    const kind = store.lessonId ? 'lesson' : 'module'
+    const entryId = store.lessonId || store.moduleId
+    const { labsAPI } = await import('../../api/labs.js')
+    const next = { ...dataConfig.value, dataset_id: dataDraftId.value ?? null }
+    const { data } = await labsAPI.saveAssessment(kind, entryId, next)
+    dataConfig.value = JSON.parse(JSON.stringify(data.config || next))
+    dataBaseStatus.value = data.status || dataBaseStatus.value
+    dataDirty.value = false
+    // Keep an unsaved wizard progress draft from restoring an older dataset id.
+    try {
+      const progress = (await labsAPI.wizard(kind, entryId)).data
+      if (progress?.state?.config) {
+        await labsAPI.saveWizard(kind, entryId, {
+          revision: progress.revision,
+          state: { ...progress.state, config: { ...progress.state.config, dataset_id: next.dataset_id } },
+        })
+      }
+    } catch { /* the saved assessment remains authoritative */ }
+    app.showToast('教学数据已保存', 'success')
+  } catch (cause) {
+    dataError.value = cause?.response?.data?.detail?.message || '教学数据保存失败，请重试'
+  } finally { dataSaving.value = false }
 }
 
-// 导出接口读取数据库中的草稿，不能默默用上一次保存内容替掉当前编辑。
+// ── history / export / import ─────────────────────────────────
 async function exportDraft(saveFirst = false) {
   if (exporting.value || store.saving || store.conflict) return
   if (store.dirty && !saveFirst) {
@@ -591,10 +696,8 @@ async function exportDraft(saveFirst = false) {
     exporting.value = false
   }
 }
-
 const pendingImport = ref(null)
 const importing = ref(false)
-
 function onFileChange(e) {
   const file = e.target.files[0]
   e.target.value = ''
@@ -602,7 +705,6 @@ function onFileChange(e) {
   pendingImport.value = file
   if (!store.dirty) importFile()
 }
-
 async function importFile() {
   const file = pendingImport.value
   pendingImport.value = null
@@ -611,6 +713,11 @@ async function importFile() {
   try {
     if (await store.importExisting(file)) {
       editingMarkdownCell.value = null
+      savedAt.value = new Date()
+      referenceCells.value = null
+      dataConfig.value = null
+      if (activeTab.value === 'reference') void loadReference()
+      if (activeTab.value === 'data') void loadDataConfig()
       app.showToast('导入成功', 'success')
     }
   } catch (e) {
@@ -619,12 +726,10 @@ async function importFile() {
     importing.value = false
   }
 }
-
 function envName(versionId) {
   const env = envOptions.value.find((o) => o.environment_version_id === versionId)
   return env ? `${env.display_name} v${env.version_number}` : ''
 }
-
 async function loadHistory() {
   showHistory.value = true
   if (historyLoading.value) return
@@ -641,184 +746,486 @@ async function loadHistory() {
     historyLoading.value = false
   }
 }
-
 function replaceWithStarter(cells) {
   store.cells = cells.map((cell, index) => ({ ...cell, order: index }))
   store.dirty = true
   store.saved = false
+  clearTimeout(autoSaveTimer)
 }
 
-function handleRun(cellId) { store.previewRun(cellId) }
-function handleUpdateSource(cellId, source) { store.updateCellSource(cellId, source) }
+// ── cell actions & menus ──────────────────────────────────────
+function cellIndex(cell) {
+  const idx = store.sortedCells.findIndex((item) => item.id === cell.id)
+  return String(idx + 1).padStart(2, '0')
+}
+function cellTitle(cell) {
+  const idx = store.sortedCells.findIndex((item) => item.id === cell.id)
+  return cellDisplayTitle(cell, idx < 0 ? 0 : idx)
+}
+function handleRun(cellId) {
+  if (store.runningCellId !== null) return
+  store.previewRun(cellId)
+}
+function handleUpdateSource(cellId, source) {
+  const cell = store.cells.find((item) => item.id === cellId)
+  if (!cell || cell.source === source) return
+  store.updateCellSource(cellId, source)
+}
 function handleMarkdownEdit(cellId) {
   if (editingMarkdownCell.value === cellId) {
     const cell = store.cells.find(c => c.id === cellId)
-    if (cell) store.updateCellSource(cell.id, markdownEditSource.value)
+    if (cell && markdownEditSource.value !== (cell.source || '')) store.updateCellSource(cell.id, markdownEditSource.value)
     editingMarkdownCell.value = null
   } else {
+    if (editingMarkdownCell.value) handleMarkdownEdit(editingMarkdownCell.value)
     const cell = store.cells.find(c => c.id === cellId)
     markdownEditSource.value = cell?.source || ''
     editingMarkdownCell.value = cellId
   }
 }
+function togglePreview() {
+  if (showLabPanel.value) return
+  if (activeTab.value !== 'content') activeTab.value = 'content'
+  store.studentPreview = !store.studentPreview
+  sideOpen.value = false
+}
+const insertItems = [
+  { key: 'markdown', label: '+ 讲解', hint: '在下方插入 Markdown 内容块' },
+  { key: 'code', label: '+ 代码', hint: '在下方插入 Python 代码格' },
+]
+function onInsertSelect(cell, item) {
+  if (!item?.key) return
+  store.addCell(item.key, cell.id)
+}
+function onFooterInsert(item) {
+  if (!item?.key) return
+  store.addCell(item.key, -1)
+}
+function cellMenuItems(cell) {
+  const sorted = store.sortedCells
+  const index = sorted.findIndex((item) => item.id === cell.id)
+  const items = []
+  if (cell.type === 'code') {
+    items.push({ key: 'editable', label: cell.student_editable === true ? '设为学生只读' : '设为学生可编辑' })
+    items.push({ key: 'hidden', label: cell.source_hidden ? '取消隐藏格' : '设为隐藏初始化格', hint: cell.source_hidden ? '隐藏格不对学生显示，不参与学生运行' : '学生不可见；仅用于参考/环境准备' })
+    items.push({ key: 'copy', label: '复制代码格' })
+  } else {
+    items.push({ key: 'editable', label: cell.student_editable === true ? '设为只读讲解' : '设为可填写（实验报告）' })
+    items.push({ key: 'copy', label: '复制讲解' })
+  }
+  items.push({ key: 'up', label: '上移', disabled: index <= 0 })
+  items.push({ key: 'down', label: '下移', disabled: index < 0 || index >= sorted.length - 1 })
+  items.push({ key: 'delete', label: '删除内容块', danger: true, dividerBefore: true })
+  return items
+}
+function onCellMenuSelect(cell, item) {
+  if (!item?.key) return
+  switch (item.key) {
+    case 'editable':
+      store.setCellEditable(cell.id, cell.student_editable !== true)
+      break
+    case 'hidden':
+      store.setCellHidden(cell.id, !cell.source_hidden)
+      if (!cell.source_hidden && editingMarkdownCell.value === cell.id) editingMarkdownCell.value = null
+      break
+    case 'copy':
+      store.duplicateCell(cell.id)
+      break
+    case 'up':
+      store.moveCell(cell.id, 'up')
+      break
+    case 'down':
+      store.moveCell(cell.id, 'down')
+      break
+    case 'delete':
+      deleteCellWithUndo(cell)
+      break
+    default:
+      break
+  }
+}
+function deleteCellWithUndo(cell) {
+  const snapshot = store.cells.map((item) => ({ ...item }))
+  const index = store.sortedCells.findIndex((item) => item.id === cell.id)
+  store.deleteCell(cell.id)
+  lastDeleted.value = { cell: { ...cell }, index, cells: snapshot }
+  clearTimeout(undoTimer)
+  undoTimer = setTimeout(() => { lastDeleted.value = null }, 10000)
+}
+function undoDelete() {
+  if (!lastDeleted.value) return
+  store.cells = lastDeleted.value.cells.map((item) => ({ ...item }))
+  store.dirty = true
+  store.saved = false
+  app.showToast(`已恢复「${cellDisplayTitle(lastDeleted.value.cell, 0)}」`, 'success')
+  lastDeleted.value = null
+  clearTimeout(undoTimer)
+}
+function addCell(type) { store.addCell(type, -1) }
+function onMoreSelect(item) {
+  if (item?.key === 'save') void handleSaveClicked()
+  else if (item?.key === 'history') void loadHistory()
+}
+onBeforeUnmount(() => {
+  disposed = true
+  clearTimeout(autoSaveTimer)
+  clearTimeout(undoTimer)
+  document.body.classList.remove('exp-side-open')
+})
 </script>
 <template>
-  <div v-if="loading" class="studio-loading">
+  <div v-if="loading" ref="rootEl" class="exp-studio exam-a01 studio-loading">
     <div class="skeleton-bar" v-for="i in 3" :key="i" :style="{ width: (60 + i * 15) + '%' }"></div>
   </div>
-  <div v-else-if="loadFailed" class="studio-load-error" role="alert">
+  <div v-else-if="loadFailed" class="exp-studio exam-a01 studio-load-error" role="alert">
     <p>模板加载失败，请检查网络或确认模板是否仍可访问。</p>
     <button type="button" class="tb-btn tb-btn-accent" @click="init">重新加载模板</button>
     <button type="button" class="tb-btn" @click="goBack">返回</button>
   </div>
-  <div v-else class="studio-editor" :inert="importing">
-    <div class="studio-toolbar">
-      <div class="toolbar-left">
-        <button class="tb-btn" type="button" @click="goBack">
-          <AppIcon name="back" :size="14" /> 返回
-        </button>
-        <h2 class="studio-name">{{ store.name || '未命名模板' }}</h2>
-        <span class="revision-badge">rev {{ store.draftRevision }}</span>
-      </div>
-      <div class="toolbar-right">
-        <button v-if="store.lessonId || store.moduleId" class="tb-btn" :class="{ active: showLabPanel }" :aria-expanded="showLabPanel" @click="showLabPanel = !showLabPanel">实验设置{{ labDirty ? ' · 未保存' : '' }}</button>
-        <button v-else class="tb-btn" :class="{ active: showEnvPanel }" @click="showEnvPanel ? (showEnvPanel = false) : openEnvPanel()" title="运行环境与导入规则">
-          环境{{ selectedEnv ? `：${selectedEnv.display_name} v${selectedEnv.version_number}` : '' }}
-        </button>
-        <span class="save-state" :class="{ dirty: store.dirty, conflict: store.conflict }">{{ store.conflict ? '冲突' : store.dirty ? '未保存' : store.saving ? '保存中…' : '已保存' }}</span>
-        <button class="tb-btn" @click="handleSave" :disabled="store.saving || store.conflict">保存</button>
-        <button class="tb-btn tb-btn-accent" @click="confirmPublish" :disabled="store.saving || store.conflict">{{ labConfigured ? '实验发布' : '发布' }}</button>
-        <label class="tb-btn">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" :disabled="store.saving || store.conflict" @change="onFileChange" /></label>
-        <button class="tb-btn" @click="exportDraft()" :disabled="exporting || store.saving || store.conflict">导出</button>
-        <button class="tb-btn" @click="loadHistory">历史</button>
-        <button class="tb-btn" :class="{ active: store.studentPreview }" @click="store.studentPreview = !store.studentPreview">预览</button>
-      </div>
-    </div>
-
-    <Teleport to="body">
-      <div v-if="showLabPanel" class="modal-overlay" @keydown.esc.stop="closeWizard">
-        <div v-dialog-focus role="dialog" aria-modal="true" aria-label="实验设置" style="width:min(1120px,96vw)">
-          <LabAssessmentPanel ref="wizard" wizard :title="store.name" :kind="store.lessonId ? 'lesson' : 'module'" :entry-id="store.lessonId || store.moduleId" :environment-id="store.environmentVersionId" :cells="store.sortedCells" :template-dirty="store.dirty" :template-signature="templateSignature" :focus-publishing="focusLabPublishing" :policy="envDraftPolicy" :allowed="envDraftAllowed" @restore="restoreSettings" @pending="labDirty = $event" @preview-env="envDraftId = $event" @finished="showLabPanel = false" @manual="publishManual" @close="closeWizard" :save-template="handleSave" @configured="labConfigured = $event" @environment="syncEnvironment" @import-starter="replaceWithStarter" @apply-cell-source="handleApplyCellSource" @convert-report-cell="handleConvertReportCell" >
-            <template #imports>
-              <div class="lab-field">
-          <label class="env-panel-label">导入规则</label>
-          <DsSelect v-model="envDraftPolicy" class="env-panel-select">
-            <option value="unrestricted">不限制（学生可导入任何库）</option>
-            <option value="restricted">限定白名单（教学规则）</option>
-          </DsSelect>
-
-      <div v-if="envDraftPolicy === 'restricted'" class="env-panel-chips">
-        <label v-for="name in envImportCandidates" :key="name" class="env-panel-chip">
-          <input type="checkbox" :checked="envDraftAllowed.includes(name)" @change="toggleEnvDraftImport(name)" />
-          {{ name }}
-        </label>
-        <p v-if="!envImportCandidates.length" class="env-panel-hint">当前环境未提供教学库，可留空白名单（仅标准库）</p>
-      </div>
-      <p v-if="envMismatch" class="env-panel-hint warn">{{ envMismatch }}</p>
-
-              </div>
-            </template>
-          </LabAssessmentPanel>
-        </div>
-      </div>
-    </Teleport>
-
-    <!-- ── 环境设置面板（Phase 4：教师选择，纳入 dirty 随草稿保存） ── -->
-    <div v-if="showEnvPanel" class="env-panel">
-      <div class="env-panel-grid">
-        <div>
-          <EnvironmentProfilePicker v-model="envDraftId" show-memory label="运行环境" />
-          <p v-if="!envOptions.length" class="env-panel-hint warn">暂无可用环境，请联系管理员</p>
-        </div>
-        <div>
-          <label class="env-panel-label">导入规则</label>
-          <DsSelect v-model="envDraftPolicy" class="env-panel-select">
-            <option value="unrestricted">不限制（学生可导入任何库）</option>
-            <option value="restricted">限定白名单（教学规则）</option>
-          </DsSelect>
-        </div>
-      </div>
-      <div v-if="envDraftPolicy === 'restricted'" class="env-panel-chips">
-        <label v-for="name in envImportCandidates" :key="name" class="env-panel-chip">
-          <input type="checkbox" :checked="envDraftAllowed.includes(name)" @change="toggleEnvDraftImport(name)" />
-          {{ name }}
-        </label>
-        <p v-if="!envImportCandidates.length" class="env-panel-hint">当前环境未提供教学库，可留空白名单（仅标准库）</p>
-      </div>
-      <p v-if="envMismatch" class="env-panel-hint warn">{{ envMismatch }}</p>
-      <div class="env-panel-actions">
-        <button class="tb-btn" @click="showEnvPanel = false">取消</button>
-        <button class="tb-btn tb-btn-accent" @click="applyEnvSettings">应用（保存后生效）</button>
-      </div>
-    </div>
-    <div v-if="store.conflict" class="conflict-banner" role="alert">
-      <span>{{ store.conflictMessage }}</span>
-      <button class="conflict-reload" @click="init">刷新</button>
-    </div>
-    <p v-if="store.description" class="studio-desc">{{ store.description }}</p>
-    <div v-if="store.studentPreview" class="preview-notice">学生视角 — 隐藏 Cell 不显示，不可编辑</div>
-    <div
-      v-for="cell in visibleCells"
-      :key="cell.id"
-      class="cell-editor-wrapper"
-      :class="{ armed: armedCellId === cell.id, dragging: draggingCellId === cell.id }"
-      :data-cell-id="cell.id"
-      :ref="(el) => setCellEl(el, cell.id)"
+  <div v-else class="exp-studio exam-a01 studio-editor" :inert="importing" ref="rootEl">
+    <ExperimentSettingsWizard
+      v-if="showLabPanel"
+      ref="wizard"
+      wizard
+      :title="store.name || '未命名模板'"
+      :kind="store.lessonId ? 'lesson' : 'module'"
+      :entry-id="store.lessonId || store.moduleId"
+      :environment-id="store.environmentVersionId"
+      :cells="store.sortedCells"
+      :template-dirty="store.dirty"
+      :template-signature="templateSignature"
+      :draft-revision="store.draftRevision"
+      :focus-publishing="focusLabPublishing"
+      :initial-step="wizardInitialStep"
+      :policy="envDraftPolicy"
+      :allowed="envDraftAllowed"
+      :save-template="handleSave"
+      @restore="restoreSettings"
+      @pending="labDirty = $event"
+      @preview-env="envDraftId = $event"
+      @finished="onWizardFinished"
+      @manual="publishManual"
+      @close="closeWizard"
+      @configured="labConfigured = $event"
+      @environment="syncEnvironment"
+      @import-starter="replaceWithStarter"
+      @apply-cell-source="handleApplyCellSource"
+      @convert-report-cell="handleConvertReportCell"
+      @locate-cell="locateCell"
+      @published="onAssessmentPublished"
+      @navigate="onWizardNavigate"
     >
-      <div v-if="!store.studentPreview" class="cell-toolbar">
-        <button
-          class="cell-drag-handle"
-          :class="{ armed: armedCellId === cell.id || draggingCellId === cell.id }"
-          type="button"
-          aria-label="按住拖动排序"
-          title="按住拖动排序"
-          @pointerdown="onDragPointerDown($event, cell.id)"
-        >
-          <AppIcon name="drag" :size="14" />
-        </button>
-        <span class="cell-type-badge" :class="cell.type">{{ cell.type === 'code' ? 'Python' : 'MD' }}</span>
-        <div class="cell-actions">
-          <button class="cell-action-btn" :class="{ on: cell.student_editable === true }" :aria-pressed="cell.student_editable === true" @click="store.setCellEditable(cell.id, cell.student_editable !== true)">{{ cell.type === 'markdown' ? '学生填写' : '编辑' }}</button>
-          <button v-if="cell.type === 'code'" class="cell-action-btn" :class="{ on: cell.source_hidden }" @click="store.setCellHidden(cell.id, !cell.source_hidden)">隐藏</button>
-          <button class="cell-action-btn" @click="store.addCell('markdown', cell.id)">+讲解</button>
-          <button class="cell-action-btn" @click="store.addCell('code', cell.id)">+代码</button>
-          <button class="cell-action-btn" @click="store.duplicateCell(cell.id)">复制</button>
-          <button class="cell-action-btn" @click="store.moveCell(cell.id, 'up')">上移</button>
-          <button class="cell-action-btn" @click="store.moveCell(cell.id, 'down')">下移</button>
-          <button class="cell-action-btn cell-action-del" @click="store.deleteCell(cell.id)">删除</button>
-        </div>
-      </div>
-      <template v-if="cell.type === 'markdown'">
-        <div v-if="editingMarkdownCell === cell.id && !store.studentPreview" class="md-editor-wrap">
-          <textarea v-model="markdownEditSource" @input="store.updateCellSource(cell.id, $event.target.value)" class="md-textarea" placeholder="Markdown 内容…" rows="6"></textarea>
-          <div class="md-editor-bar"><button class="tb-btn tb-btn-sm" @click="handleMarkdownEdit(cell.id)">完成</button></div>
-        </div>
-        <div v-else class="md-show-wrap" @dblclick="!store.studentPreview && handleMarkdownEdit(cell.id)">
-          <MarkdownCell :cell="{ ...cell, source: cell.source || '', rendered_html: '' }" />
-          <button v-if="!store.studentPreview" class="md-edit-hint" @click="handleMarkdownEdit(cell.id)">双击编辑</button>
+      <template #imports>
+        <div class="wizard-field">
+          <label class="field-label" for="studio-import-policy">导入规则</label>
+          <DsSelect id="studio-import-policy" v-model="envDraftPolicy" class="wizard-select">
+            <option value="unrestricted">不限制（学生可导入任何库）</option>
+            <option value="restricted">限定白名单（教学规则）</option>
+          </DsSelect>
+          <div v-if="envDraftPolicy === 'restricted'" class="wizard-pills">
+            <label v-for="name in envImportCandidates" :key="name" class="wizard-check">
+              <input type="checkbox" :checked="envDraftAllowed.includes(name)" @change="toggleEnvDraftImport(name)" />
+              <span>{{ name }}</span>
+            </label>
+            <p v-if="!envImportCandidates.length" class="wizard-help">当前环境未提供教学库，可留空白名单（仅标准库）</p>
+          </div>
+          <p v-if="envMismatch" class="wizard-error">{{ envMismatch }}</p>
         </div>
       </template>
-      <CodeCell
-        v-else
-        :cell="{ id: cell.id, type: 'code', source: cell.source, outputs: cell._previewOutputs || null, student_editable: cell.student_editable !== false }"
-        :execution-count="cell._previewOutputs?.execution_count ?? null"
-        :disabled="cell.source_hidden || (store.runningCellId !== null && store.runningCellId !== cell.id)"
-        :readonly="store.studentPreview && cell.student_editable === false"
-        :is-executing="store.runningCellId === cell.id"
-        @execute="handleRun"
-        @update:source="handleUpdateSource"
-      />
-    </div>
-    <div v-if="visibleCells.length === 0 && !loading" class="studio-empty">
-      <p>暂无 Cell</p>
-      <div class="empty-actions">
-        <button class="tb-btn" @click="store.addCell('markdown', -1)">+ 添加讲解</button>
-        <button class="tb-btn" @click="store.addCell('code', -1)">+ 添加代码</button>
+    </ExperimentSettingsWizard>
+
+    <div v-else class="studio-workspace" :class="{ 'is-side-open': sideOpen, 'is-embedded': hideOwnSidebar }">
+      <button v-if="sideOpen && !hideOwnSidebar" type="button" class="studio-side-scrim" aria-label="关闭实验目录" @click="sideOpen = false"></button>
+      <aside v-if="!hideOwnSidebar" class="studio-side" aria-label="实验内容目录">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+          <h2 style="margin:0 0 0 2px;font-size:16px;font-weight:600">实验内容</h2>
+          <button type="button" class="studio-side-close" aria-label="收起实验目录" @click="sideOpen = false">✕</button>
+        </div>
+        <div class="studio-side-group">Notebook 目录</div>
+        <ul class="studio-side-list">
+          <li v-for="cell in store.sortedCells" :key="cell.id">
+            <button type="button" class="studio-side-link" :class="{ 'is-active': activeCellId === cell.id }" :aria-current="activeCellId === cell.id ? 'true' : undefined" :data-cell-id-link="cell.id" @click="locateCell(cell.id); sideOpen = false">
+              <span class="side-index">{{ cellIndex(cell) }}</span>
+              <span class="side-label">{{ cellTitle(cell) }}</span>
+            </button>
+          </li>
+        </ul>
+        <template v-if="store.lessonId || store.moduleId">
+          <div class="studio-side-rule"></div>
+          <div class="studio-side-group">实验设置</div>
+          <ul class="studio-side-list">
+            <li><button type="button" class="studio-side-link" @click="openSettings('', 1)"><span class="side-label">环境与数据</span></button></li>
+            <li><button type="button" class="studio-side-link" @click="openSettings('', 2)"><span class="side-label">评分与分关</span></button></li>
+            <li><button type="button" class="studio-side-link" @click="openSettings('publishing')"><span class="side-label">试跑与发布</span></button></li>
+          </ul>
+        </template>
+        <TeacherActionMenu
+          :items="insertItems"
+          label="插入内容块"
+          trigger-text="插入内容块"
+          icon="plus"
+          trigger-class="ta-side-action"
+          align="left"
+          :disabled="store.studentPreview"
+          @select="onFooterInsert"
+        />
+      </aside>
+
+      <div class="studio-main">
+        <header class="studio-toolbar">
+          <div class="toolbar-left">
+            <button v-if="!hideOwnSidebar" type="button" class="studio-mobile-bar" @click="sideOpen = true">☰ 实验目录</button>
+            <button type="button" class="studio-back" @click="goBack"><AppIcon name="back" :size="14" /> 返回</button>
+            <h1 class="studio-name">{{ store.name || '未命名模板' }}</h1>
+            <p class="studio-crumbs">
+              <span>实验模板</span><span class="sep">/</span>
+              <span>草稿 r{{ store.draftRevision }}</span><span class="sep">/</span>
+              <span class="save-state" :class="{ dirty: store.dirty, conflict: store.conflict }" role="status" aria-live="polite">{{ saveText }}</span>
+            </p>
+          </div>
+          <div class="toolbar-right">
+            <button type="button" class="tb-btn" @click="loadHistory">历史版本</button>
+            <button
+              v-if="store.lessonId || store.moduleId"
+              type="button" class="tb-btn" data-action="open-settings" :aria-expanded="showLabPanel"
+              @click="openSettings()"
+            >实验设置{{ labDirty ? ' · 未保存' : '' }}</button>
+            <button v-else type="button" class="tb-btn" :class="{ active: showEnvPanel }" :aria-expanded="showEnvPanel" @click="showEnvPanel ? (showEnvPanel = false) : openEnvPanel()" title="运行环境与导入规则">环境{{ selectedEnv ? `：${selectedEnv.display_name} v${selectedEnv.version_number}` : '' }}</button>
+            <button type="button" class="tb-btn tb-btn-accent" :class="{ active: store.studentPreview }" :aria-pressed="store.studentPreview" @click="togglePreview">{{ store.studentPreview ? '退出学生预览' : '学生预览' }}</button>
+          </div>
+        </header>
+
+        <div class="studio-tabs" role="tablist" aria-label="实验编辑视图">
+          <button type="button" class="studio-tab" role="tab" :aria-selected="activeTab === 'content'" :class="{ 'is-active': activeTab === 'content' }" @click="selectTab('content')">编辑内容</button>
+          <button type="button" class="studio-tab" role="tab" :aria-selected="activeTab === 'reference'" :class="{ 'is-active': activeTab === 'reference' }" @click="selectTab('reference')">参考解答</button>
+          <button type="button" class="studio-tab" role="tab" :aria-selected="activeTab === 'data'" :class="{ 'is-active': activeTab === 'data' }" @click="selectTab('data')">教学数据</button>
+          <div class="studio-tools">
+            <label class="studio-tool-link">导入<input type="file" accept=".ipynb,.zip" class="hidden-input" aria-label="导入 Notebook" :disabled="store.saving || store.conflict" @change="onFileChange" /></label>
+            <button type="button" class="studio-tool-link" :disabled="exporting || store.saving || store.conflict" @click="exportDraft()">导出</button>
+            <TeacherActionMenu
+              :items="[{ key: 'save', label: '保存草稿', disabled: store.saving || store.conflict }, { key: 'history', label: '查看历史版本' }]"
+              label="更多操作"
+              trigger-text="更多"
+              icon="more"
+              trigger-class="studio-tool-link"
+              @select="onMoreSelect"
+            />
+          </div>
+        </div>
+
+        <div v-if="showEnvPanel" class="wizard-side-summary" style="margin-top:14px">
+          <h3 style="margin:0 0 10px;font:600 17px/1.4 var(--ta-title-font)">环境设置</h3>
+          <div class="wizard-grid">
+            <div>
+              <label class="wizard-field"><span>运行环境</span><select v-model="envDraftId" class="wizard-select" aria-label="运行环境"><option :value="null">未选择</option><option v-for="option in envOptions" :key="option.environment_version_id" :value="option.environment_version_id">{{ option.display_name }} v{{ option.version_number }}（最低内存 {{ option.minimum_memory_mb || '—' }} MB）</option></select></label>
+              <p v-if="!envOptions.length" class="wizard-error">暂无可用环境，请联系管理员</p>
+            </div>
+            <label class="wizard-field">
+              <span>导入规则</span>
+              <select v-model="envDraftPolicy" class="wizard-select" aria-label="导入规则">
+                <option value="unrestricted">不限制（学生可导入任何库）</option>
+                <option value="restricted">限定白名单（教学规则）</option>
+              </select>
+            </label>
+          </div>
+          <div v-if="envDraftPolicy === 'restricted'" class="wizard-pills" style="margin-top:10px">
+            <label v-for="name in envImportCandidates" :key="name" class="wizard-check"><input type="checkbox" :checked="envDraftAllowed.includes(name)" @change="toggleEnvDraftImport(name)" /><span>{{ name }}</span></label>
+            <p v-if="!envImportCandidates.length" class="wizard-help">当前环境未提供教学库，可留空白名单（仅标准库）</p>
+          </div>
+          <p v-if="envMismatch" class="wizard-error">{{ envMismatch }}</p>
+          <div class="wizard-inline-actions" style="margin-top:12px;justify-content:flex-end">
+            <button type="button" class="tb-btn" @click="showEnvPanel = false">取消</button>
+            <button type="button" class="tb-btn tb-btn-accent" @click="applyEnvSettings">应用（保存后生效）</button>
+          </div>
+        </div>
+
+        <div v-if="store.conflict" class="conflict-banner" role="alert">
+          <span>{{ store.conflictMessage }}</span>
+          <button type="button" class="conflict-reload" @click="init">刷新</button>
+        </div>
+
+        <template v-if="activeTab === 'content'">
+          <div v-if="store.studentPreview" class="preview-notice" role="status">学生预览视角 — 隐藏格不显示，学生只读的单元格不可编辑；这是学生将会看到的起始内容，不会发布模板。</div>
+          <div v-else-if="store.lessonId || store.moduleId" class="wizard-help" style="margin-top:14px">编辑内容（草稿）— 教师可编辑模板；点击“运行”只会在当前草稿中试运行，不是正式参考试跑。</div>
+          <div v-if="store.description" class="wizard-help" style="margin-top:6px">{{ store.description }}</div>
+
+          <div
+            v-for="cell in visibleCells"
+            :key="cell.id"
+            class="cell-editor-wrapper"
+            :class="{ armed: armedCellId === cell.id, dragging: draggingCellId === cell.id }"
+            :data-cell-id="cell.id"
+            :ref="(el) => setCellEl(el, cell.id)"
+          >
+            <div v-if="!store.studentPreview" class="cell-toolbar cell-heading">
+              <button
+                class="cell-drag-handle"
+                :class="{ armed: armedCellId === cell.id || draggingCellId === cell.id }"
+                type="button"
+                aria-label="按住拖动排序"
+                title="按住拖动排序"
+                @pointerdown="onDragPointerDown($event, cell.id)"
+              ><AppIcon name="drag" :size="14" /></button>
+              <span class="cell-index">{{ cellIndex(cell) }}</span>
+              <h2 class="cell-heading-title">{{ cellTitle(cell) }}</h2>
+              <span class="cell-flags">
+                <span v-if="cell.type === 'code' && cell.source_hidden" class="cell-flag is-hidden">隐藏格</span>
+                <span v-if="cell.type === 'markdown' && cell.student_editable === true" class="cell-flag is-editable">实验报告 · 学生填写</span>
+                <span v-if="cell.type === 'markdown' && cell.student_editable !== true" class="cell-flag">讲解</span>
+              </span>
+              <div class="cell-actions">
+                <button
+                  v-if="cell.type === 'markdown'"
+                  type="button" class="cell-action-btn is-plain-text"
+                  @click="handleMarkdownEdit(cell.id)"
+                >{{ editingMarkdownCell === cell.id ? '完成编辑' : '编辑讲解' }}</button>
+                <template v-else>
+                  <button
+                    type="button" class="cell-action-btn cell-run-btn"
+                    :disabled="cell.source_hidden || store.runningCellId !== null || store.conflict"
+                    :title="cell.source_hidden ? '隐藏格不参与试运行' : '运行当前草稿（教师预览，不是正式参考试跑）'"
+                    @click="handleRun(cell.id)"
+                  >{{ store.runningCellId === cell.id ? '运行中…' : '运行' }}</button>
+                </template>
+                <TeacherActionMenu
+                  :items="insertItems"
+                  label="插入内容块"
+                  trigger-text="插入"
+                  icon="chevron-down"
+                  trigger-class="cell-action-btn"
+                  :disabled="store.saving || store.conflict"
+                  @select="onInsertSelect(cell, $event)"
+                />
+                <TeacherActionMenu
+                  :items="cellMenuItems(cell)"
+                  :label="`更多操作：${cellTitle(cell)}`"
+                  trigger-text="更多"
+                  icon="more"
+                  trigger-class="cell-action-btn"
+                  :disabled="store.saving || store.conflict"
+                  @select="onCellMenuSelect(cell, $event)"
+                />
+              </div>
+            </div>
+
+            <template v-if="cell.type === 'markdown'">
+              <div v-if="editingMarkdownCell === cell.id && !store.studentPreview" class="md-editor-wrap">
+                <textarea :value="markdownEditSource" class="md-textarea" placeholder="Markdown 内容…" rows="6" aria-label="Markdown 内容" @input="markdownEditSource = $event.target.value; handleUpdateSource(cell.id, $event.target.value)"></textarea>
+                <div class="md-editor-bar">
+                  <span class="wizard-help" style="margin-right:auto">支持 Markdown；带“学生填写”的块会作为实验报告展示给学生。</span>
+                  <button type="button" class="tb-btn tb-btn-sm" @click="handleMarkdownEdit(cell.id)">完成</button>
+                </div>
+              </div>
+              <div v-else class="md-show-wrap" @dblclick="!store.studentPreview && handleMarkdownEdit(cell.id)">
+                <MarkdownCell :cell="{ ...cell, source: cell.source || '', rendered_html: '' }" :chrome="false" />
+                <button v-if="!store.studentPreview && cell.id !== editingMarkdownCell" type="button" class="md-edit-hint" @click="handleMarkdownEdit(cell.id)">双击或点击编辑</button>
+              </div>
+            </template>
+            <div v-else class="cell-code-shell">
+              <div class="cell-code-meta">
+                <span>Python</span><span>/</span>
+                <span class="meta-flag" :class="{ 'is-hidden': cell.source_hidden }">{{ cell.source_hidden ? '隐藏初始化格 · 学生不可见' : (cell.student_editable === false ? '学生只读' : '学生可编辑') }}</span>
+                <span v-if="cell.student_editable === false && !cell.source_hidden" class="meta-flag">只读</span>
+              </div>
+              <CodeCell
+                :cell="{ id: cell.id, type: 'code', source: cell.source, outputs: cell._previewOutputs || null, student_editable: cell.student_editable !== false }"
+                :execution-count="cell._previewOutputs?.execution_count ?? null"
+                :disabled="cell.source_hidden || store.studentPreview || (store.runningCellId !== null && store.runningCellId !== cell.id)"
+                :readonly="store.studentPreview && cell.student_editable === false"
+                :is-executing="store.runningCellId === cell.id"
+                :chrome="false"
+                @execute="handleRun"
+                @update:source="handleUpdateSource"
+              />
+            </div>
+          </div>
+
+          <div v-if="visibleCells.length === 0 && !loading" class="studio-empty">
+            <p>暂无内容块。可以添加讲解或代码格，或导入 .ipynb / .zip。</p>
+            <div class="empty-actions">
+              <button type="button" class="tb-btn" @click="addCell('markdown')">+ 添加讲解</button>
+              <button type="button" class="tb-btn" @click="addCell('code')">+ 添加代码</button>
+            </div>
+          </div>
+
+          <div v-if="lastDeleted" class="undo-bar" role="status" aria-live="polite">
+            <span>已删除内容块「{{ cellDisplayTitle(lastDeleted.cell, lastDeleted.index) }}」</span>
+            <button type="button" class="tb-btn tb-btn-sm" @click="undoDelete">撤销</button>
+          </div>
+
+          <footer v-if="!store.studentPreview" class="studio-footer">
+            <div class="studio-footer-left">
+              <button type="button" class="wizard-btn-text" @click="addCell('markdown')">＋ 添加内容块（讲解）</button>
+              <button type="button" class="wizard-btn-text" @click="addCell('code')">＋ 添加代码格</button>
+            </div>
+            <div class="studio-footer-right">
+              <button type="button" class="tb-btn" :disabled="store.saving || store.conflict" @click="handleSaveClicked">保存草稿</button>
+              <button type="button" class="tb-btn tb-btn-accent" :disabled="store.saving || store.conflict" @click="confirmPublish">发布模板</button>
+            </div>
+          </footer>
+          <footer v-else class="studio-footer">
+            <div class="studio-footer-left"><span class="wizard-help">正在学生预览；退出预览后可继续编辑并保存草稿。</span></div>
+            <div class="studio-footer-right"><button type="button" class="tb-btn" @click="togglePreview">退出学生预览</button></div>
+          </footer>
+        </template>
+
+        <section v-else-if="activeTab === 'reference'" class="studio-panel" aria-label="参考解答">
+          <h2 class="studio-panel-title">参考解答 <span class="ta-badge is-warn">教师可见</span></h2>
+          <p class="studio-panel-note">参考解答用于参考试跑与分关配对，不会显示给学生，也不会作为学生起始代码；修改参考解答后需要重新参考试跑。</p>
+          <p v-if="referenceLoading" role="status" class="wizard-help">正在读取参考解答…</p>
+          <div v-else-if="referenceError" class="wizard-alert is-danger" role="alert">
+            {{ referenceError }}
+            <div class="wizard-banner-actions"><button type="button" class="wizard-btn wizard-btn-sm" @click="loadReference">重新加载</button></div>
+          </div>
+          <template v-else-if="referenceCells && referenceCells.length">
+            <div v-for="(cell, index) in referenceCells" :key="cell.id || index" class="reference-block">
+              <div class="reference-block-head"><strong>{{ cell.id || `参考代码格 ${index + 1}` }}</strong><span class="wizard-help">{{ cell.type === 'markdown' ? '讲解' : 'Python 参考实现' }}</span></div>
+              <pre>{{ cell.source || '' }}</pre>
+            </div>
+          </template>
+          <div v-else class="studio-empty" style="margin-top:12px">
+            <p>尚未设置参考解答。</p>
+            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn" @click="openSettings('publishing')">去实验设置配置参考实现</button>
+          </div>
+          <div class="wizard-inline-actions" style="margin-top:14px">
+            <button type="button" class="tb-btn" @click="loadReference">刷新参考解答</button>
+            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn tb-btn-accent" @click="openSettings('publishing')">实验设置 · 确认与试跑</button>
+          </div>
+        </section>
+
+        <section v-else class="studio-panel" aria-label="教学数据">
+          <h2 class="studio-panel-title">教学数据</h2>
+          <p class="studio-panel-note">Notebook 数据通过只读 /course 路径提供；学生生成的模型与文件请写入 /work。数据变更需保存并重新参考试跑。</p>
+          <p v-if="dataLoading" role="status" class="wizard-help">正在读取教学数据设置…</p>
+          <div v-else-if="dataError" class="wizard-alert is-danger" role="alert">
+            {{ dataError }}
+            <div class="wizard-banner-actions"><button type="button" class="wizard-btn wizard-btn-sm" @click="loadDataConfig">重试</button></div>
+          </div>
+          <template v-else-if="dataConfig && dataConfig.task_type === 'notebook'">
+            <p class="wizard-help" style="margin-bottom:10px">{{ dataDraftId ? `当前数据集 #${dataDraftId}` : '当前使用 Notebook 内置数据' }}{{ dataBaseStatus === 'published' ? ' · 来自已发布评测配置，保存会创建新的评测草稿' : '' }}</p>
+            <NotebookDatasetPanel v-if="notebookDataOpened" v-model="dataDraftId" :cells="store.sortedCells" :disabled="dataSaving" @apply-source="handleDataApplySource" />
+            <div class="data-panel-actions">
+              <span class="ta-help">保存教学数据只会更新数据集配置；Notebook 的路径建议修改仍需保存草稿。</span>
+              <button type="button" class="tb-btn" :disabled="dataSaving || !dataDirty" @click="dataDraftId = dataConfig.dataset_id ?? null; dataDirty = false">重置</button>
+              <button type="button" class="tb-btn tb-btn-accent" :disabled="dataSaving || !dataDirty" @click="saveDataConfig">{{ dataSaving ? '保存中…' : '保存教学数据' }}</button>
+            </div>
+          </template>
+          <div v-else-if="dataConfig" class="studio-empty" style="margin-top:12px">
+            <p>当前实验类型为模型实验，请在“实验设置 → 实验任务”中管理数据集。</p>
+            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn" @click="openSettings()">去实验设置</button>
+          </div>
+          <div v-else class="studio-empty" style="margin-top:12px">
+            <p>尚未保存自动评测配置，暂无教学数据集。你仍可使用 Notebook 内置数据。</p>
+            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn" @click="openSettings()">去实验设置</button>
+          </div>
+        </section>
       </div>
     </div>
+
+    <!-- 版本历史 -->
     <div v-if="showHistory" class="modal-overlay" @click.self="showHistory = false">
-      <div v-dialog-focus class="modal-content history-modal" role="dialog" aria-modal="true" aria-label="版本历史" @keydown.esc="showHistory = false">
-        <div class="modal-header"><h3>版本历史</h3><button class="modal-close" aria-label="关闭版本历史" @click="showHistory = false">✕</button></div>
+      <div class="modal-content history-modal" role="dialog" aria-modal="true" aria-label="版本历史" @keydown.esc="showHistory = false">
+        <div class="modal-header"><h3>版本历史</h3><button type="button" class="modal-close" aria-label="关闭版本历史" @click="showHistory = false">✕</button></div>
         <div class="modal-body">
           <p v-if="historyLoading" role="status">正在加载版本历史…</p>
           <div v-else-if="historyFailed" role="alert">
@@ -829,58 +1236,47 @@ function handleMarkdownEdit(cellId) {
           <div v-for="v in history" :key="v.id" class="history-item">
             <span class="version-num">v{{ v.version_number }}</span>
             <span class="version-env">{{ envName(v.environment_version_id) }}</span>
-            <span class="version-sha">{{ v.sha256.slice(0, 12) }}</span>
+            <span class="version-sha">{{ (v.sha256 || '').slice(0, 12) }}</span>
             <span class="version-date">{{ parseApiDateTime(v.published_at).toLocaleString() }}</span>
-            <button class="tb-btn tb-btn-sm" @click="store.exportVersion(v.id)">导出</button>
+            <button type="button" class="tb-btn tb-btn-sm" @click="store.exportVersion(v.id)">导出</button>
           </div>
         </div>
       </div>
     </div>
 
-    <!-- 发布表单：显示实验标题/环境摘要，并配置单格超时与空闲回收（发布后锁定） -->
+    <!-- 发布模板确认：与“发布实验评测”是两个独立动作 -->
     <div v-if="showPublishDialog" class="modal-overlay" @click.self="showPublishDialog = false">
-      <div v-dialog-focus class="modal-content publish-modal" role="dialog" aria-modal="true" aria-label="发布实验版本" @keydown.esc="showPublishDialog = false">
+      <div class="modal-content publish-modal" role="dialog" aria-modal="true" aria-label="发布实验模板" @keydown.esc="showPublishDialog = false">
         <div class="modal-header">
-          <h3>确认发布？</h3>
-          <button class="modal-close" aria-label="关闭发布" @click="showPublishDialog = false">✕</button>
+          <h3>发布实验模板？</h3>
+          <button type="button" class="modal-close" aria-label="关闭发布" :disabled="publishBusy" @click="showPublishDialog = false">✕</button>
         </div>
         <div class="modal-body">
           <p class="publish-summary">{{ publishMessage }}</p>
           <div class="run-config">
             <label class="rc-field">
               <span class="rc-label">单格执行超时（秒）</span>
-              <input
-                v-model.number="publishTimeout"
-                type="number" min="10" max="1800" step="10"
-                aria-label="单格执行超时秒数"
-              />
+              <input v-model.number="publishTimeout" type="number" min="10" max="1800" step="10" aria-label="单格执行超时秒数" />
             </label>
             <label class="rc-field">
               <span class="rc-label">内核空闲回收（分钟）</span>
-              <input
-                v-model.number="publishIdleMinutes"
-                type="number" min="5" max="120" step="1"
-                aria-label="内核空闲回收分钟数"
-              />
+              <input v-model.number="publishIdleMinutes" type="number" min="5" max="120" step="1" aria-label="内核空闲回收分钟数" />
             </label>
             <p v-if="publishConfigError" class="rc-error" role="alert">{{ publishConfigError }}</p>
             <p v-else-if="publishError" class="rc-error" role="alert">{{ publishError }}</p>
-            <p class="rc-hint">发布后锁定，调整需发布新版本；已有实验继续使用原版本配置。</p>
+            <p class="rc-hint">发布后锁定本次 Notebook 模板版本，调整需发布新版本；已有实验继续使用原版本配置。此操作只发布模板，不会自动发布新的自动评测版本或整班重评——自动评测请在“实验设置”中完成参考试跑并单独发布。</p>
           </div>
         </div>
         <div class="modal-footer">
-          <button class="tb-btn" :disabled="publishBusy" @click="showPublishDialog = false">取消</button>
-          <button class="tb-btn tb-btn-accent" :disabled="publishBusy || !!publishConfigError" @click="doPublish">
-            {{ publishBusy ? '处理中…' : '发布' }}
-          </button>
+          <button type="button" class="tb-btn" :disabled="publishBusy" @click="showPublishDialog = false">取消</button>
+          <button type="button" class="tb-btn tb-btn-accent" :disabled="publishBusy || !!publishConfigError" @click="doPublish">{{ publishBusy ? '处理中…' : '发布模板' }}</button>
         </div>
       </div>
     </div>
-
   </div>
 
-  <div v-if="importing" class="modal-overlay" role="status">
-    <p class="modal-content">正在导入模板，请稍候…</p>
+  <div v-if="importing" class="modal-overlay exp-studio exam-a01" role="status">
+    <p class="modal-content" style="padding:20px">正在导入模板，请稍候…</p>
   </div>
   <ConfirmDialog
     v-if="confirmExport && !showLeaveDialog"
@@ -909,130 +1305,13 @@ function handleMarkdownEdit(cellId) {
     @cancel="onCancelLeave"
   />
 </template>
-<style scoped>
-.studio-load-error { padding: var(--space-6); text-align: center; }
-.studio-loading { padding: var(--space-6); }
-.skeleton-bar { height: 16px; margin-bottom: var(--space-3); background: var(--border); border-radius: var(--radius-sm); animation: pulse 1.2s infinite; }
-@keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.8; } }
-.studio-editor { max-width: 1280px; margin: 0 auto; }
-.studio-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-3) 0; margin-bottom: var(--space-3); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
-.toolbar-left { display: flex; align-items: center; gap: var(--space-2); }
-.studio-name { font-size: var(--text-lg); font-weight: 600; margin: 0; }
-.revision-badge { font-size: var(--text-xs); color: var(--muted); background: var(--surface-subtle); padding: 2px 6px; border-radius: var(--radius-sm); }
-.toolbar-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.save-state { font-size: var(--text-xs); color: var(--muted); white-space: nowrap; }
-.save-state.dirty { color: var(--accent); }
-.save-state.conflict { color: var(--error); }
-.tb-btn { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; font-size: var(--text-xs); font-weight: 500; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--fg); cursor: pointer; transition: all var(--duration-fast); white-space: nowrap; position: relative; }
-.tb-btn:hover { border-color: var(--border-strong); background: var(--surface-subtle); }
-.tb-btn:disabled { opacity: .5; cursor: not-allowed; }
-.tb-btn.active { border-color: var(--accent); color: var(--accent); }
-.tb-btn-accent { background: var(--accent); color: var(--surface); border-color: var(--accent); }
-.tb-btn-accent:hover { background: var(--accent-hover); }
-.tb-btn-sm { padding: 3px 8px; font-size: 11px; }
-.hidden-input { position: absolute; inset: 0; opacity: 0; cursor: pointer; }
-.conflict-banner { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); margin-bottom: var(--space-3); background: oklch(0.54 0.20 25 / 0.08); border: 1px solid oklch(0.54 0.20 25 / 0.3); border-radius: var(--radius-md); color: var(--error); font-size: var(--text-sm); }
-.conflict-reload { margin-left: auto; background: var(--error); color: var(--surface); border: none; padding: 4px 12px; border-radius: var(--radius-sm); cursor: pointer; font-size: var(--text-xs); }
-.studio-desc { font-size: var(--text-sm); color: var(--muted); margin-bottom: var(--space-3); }
-.preview-notice { padding: var(--space-2) var(--space-4); margin-bottom: var(--space-3); background: var(--accent-soft); border-left: 3px solid var(--accent); border-radius: 0 var(--radius-sm) var(--radius-sm) 0; font-size: var(--text-xs); color: var(--accent-hover); }
-.cell-editor-wrapper { position: relative; margin-bottom: var(--space-3); transition: transform 150ms ease; }
-.cell-toolbar { display: flex; align-items: center; gap: 4px; padding: 4px 8px; background: var(--surface-subtle); border: 1px solid var(--border); border-bottom: none; border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
-.cell-editor-wrapper.armed { box-shadow: var(--shadow-md); }
-/* 被拖模块：半透明 + 阴影 + 置顶，跟随期间必须关闭 transition 避免拖影 */
-.cell-editor-wrapper.dragging { opacity: .45; z-index: 5; box-shadow: var(--shadow-lg); transition: none; }
-.cell-drag-handle {
-  display: inline-flex; align-items: center; justify-content: center;
-  border: 1px solid transparent; border-radius: var(--radius-sm);
-  padding: 2px 4px; font-size: 12px; cursor: grab; color: var(--faint);
-  background: none; touch-action: none; user-select: none; -webkit-user-select: none;
-}
-.cell-drag-handle:hover { border-color: var(--border); color: var(--muted); }
-.cell-drag-handle.armed { cursor: grabbing; color: var(--accent); border-color: var(--accent); background: var(--surface); }
-body.dragging-cells { user-select: none; -webkit-user-select: none; cursor: grabbing; }
-.cell-type-badge { font-size: 10px; font-weight: 600; text-transform: uppercase; padding: 1px 6px; border-radius: var(--radius-sm); }
-.cell-type-badge.code { background: oklch(0.52 0.095 158 / 0.1); color: var(--accent); }
-.cell-type-badge.markdown { background: oklch(0.52 0.095 158 / 0.1); color: var(--accent); }
-.cell-actions { margin-left: auto; display: flex; gap: 2px; }
-.cell-action-btn { background: none; border: 1px solid transparent; border-radius: var(--radius-sm); padding: 1px 5px; font-size: 12px; cursor: pointer; color: var(--muted); }
-.cell-action-btn:hover { border-color: var(--border); background: var(--surface); }
-.cell-action-btn.on { color: var(--accent); }
-.cell-action-del:hover { color: var(--error); border-color: oklch(0.54 0.20 25 / 0.3); }
-.md-editor-wrap { border: 1px solid var(--border); border-top: none; }
-.md-textarea { width: 100%; padding: var(--space-3) var(--space-4); border: none; outline: none; font-family: var(--font-mono); font-size: 13px; line-height: 1.6; resize: vertical; background: var(--surface); color: var(--fg); }
-.md-editor-bar { padding: var(--space-2) var(--space-3); border-top: 1px solid var(--border); background: var(--surface-subtle); }
-.md-show-wrap { position: relative; cursor: default; }
-.md-edit-hint { position: absolute; top: 4px; right: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 1px 6px; font-size: 10px; color: var(--faint); cursor: pointer; }
-.studio-empty { text-align: center; padding: var(--space-12); color: var(--muted); }
-.empty-actions { display: flex; gap: var(--space-2); justify-content: center; margin-top: var(--space-3); }
-.modal-overlay { position: fixed; inset: 0 0 0 var(--modal-left, 0); z-index: 100; background: oklch(0 0 0 / 0.3); display: flex; align-items: center; justify-content: center; }
-.modal-content { background: var(--surface); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); max-width: 560px; width: 90vw; max-height: 80vh; overflow-y: auto; }
-.modal-header { display: flex; align-items: center; justify-content: space-between; padding: var(--space-4); border-bottom: 1px solid var(--border); }
-.modal-header h3 { margin: 0; font-size: var(--text-md); }
-.modal-close { background: none; border: none; cursor: pointer; font-size: 16px; color: var(--muted); }
-.modal-body { padding: var(--space-4); }
-.publish-summary { margin: 0 0 var(--space-3); font-size: var(--text-sm); color: var(--muted); }
-.run-config { display: grid; gap: var(--space-2); padding: var(--space-3); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); }
-.rc-field { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font-size: var(--text-sm); }
-.rc-label { color: var(--fg); }
-.rc-field input { width: 120px; padding: 4px 8px; font-size: var(--text-sm); color: var(--fg); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-.rc-field input:focus { outline: none; border-color: var(--accent); }
-.rc-error { margin: 0; font-size: var(--text-xs); color: var(--danger); }
-.rc-hint { margin: 0; font-size: var(--text-xs); color: var(--muted); }
-.modal-footer { display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); }
-.history-item { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--border); font-size: var(--text-sm); }
-.history-item:last-child { border-bottom: none; }
-.version-num { font-weight: 600; min-width: 36px; }
-.version-env { color: var(--muted); font-size: var(--text-xs, 12px); }
-/* ── Phase 4：环境面板 ─────────────────────────────────────────── */
-.env-panel {
-  padding: var(--space-3) var(--space-4);
-  margin-bottom: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-raised, var(--surface-subtle));
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.env-panel-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.env-panel-label { display: block; font-size: var(--text-sm, 13px); font-weight: 600; color: var(--muted); margin-bottom: 6px; }
-.env-panel-select {
-  width: 100%;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control, 7px);
-  background: var(--surface, var(--surface));
-  color: var(--fg);
-  font-family: inherit;
-  font-size: var(--text-sm, 13px);
-}
-.env-panel-chips { display: flex; flex-wrap: wrap; gap: 8px; }
-.env-panel-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  background: var(--surface, var(--surface));
-  font-size: var(--text-sm, 13px);
-  cursor: pointer;
-}
-.env-panel-chip input { margin: 0; }
-.env-panel-hint { margin: 0; font-size: var(--text-xs, 12px); color: var(--faint); }
-.env-panel-hint.warn { color: var(--warning, var(--warning)); }
-.env-panel-actions { display: flex; justify-content: flex-end; gap: 6px; }
-@media (max-width: 768px) { .env-panel-grid { grid-template-columns: 1fr; } }
-.version-sha { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
-.version-date { color: var(--muted); flex: 1; }
 
-.studio-toolbar { position: sticky; top: var(--header-height); z-index: 15; background: var(--bg); padding-block: 12px; }
-.toolbar-left { min-width: 0; flex: 1 1 280px; }
-.studio-name { overflow-wrap: anywhere; }
-.toolbar-right { border-left: 1px solid var(--border); padding-left: 12px; }
-.cell-actions { flex-wrap: wrap; justify-content: flex-end; }
-.cell-toolbar { gap: 8px; }
-.modal-content { display: flex; flex-direction: column; overflow: hidden; }
-.modal-body { overflow: auto; }
-.modal-header { flex: none; }
+<style scoped>
+/* Layout and A01 vocabulary live in experimentA01.css; only local layout glue here. */
+.exp-studio .cell-editor-wrapper { min-width: 0; }
+.exp-studio .studio-editor { min-width: 0; }
+.exp-studio .studio-tools :deep(.ta-action-menu-anchor) { display: inline-flex; }
+.exp-studio .cell-actions :deep(.ta-action-menu-anchor) { display: inline-flex; }
+.exp-studio .studio-side :deep(.ta-action-menu-anchor) { display: inline-flex; }
+.exp-studio .md-show-wrap :deep(.markdown-cell) { border: 0; padding: 0; background: transparent; }
 </style>

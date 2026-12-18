@@ -1,4 +1,4 @@
-import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // vi.mock 的工厂会被提升到 import 之前，因此用 vi.hoisted 声明 mock 对象
@@ -17,10 +17,15 @@ const api = vi.hoisted(() => ({
   decodeLiteral: vi.fn(),
   aiGenerate: vi.fn(),
 }))
+const gateway = vi.hoisted(() => ({ activateGradingVersion: vi.fn() }))
 
 vi.mock('../../../api/gradingVersions.js', () => ({
   gradingVersionsAPI: api,
   default: api,
+}))
+vi.mock('../gradingVersionGateway.js', () => ({
+  activateGradingVersion: gateway.activateGradingVersion,
+  default: gateway,
 }))
 
 import GradingVersionPanel from '../GradingVersionPanel.vue'
@@ -32,9 +37,18 @@ function version(overrides = {}) {
   }
 }
 
+const wrappers = []
 function mountPanel(props = {}) {
-  return mount(GradingVersionPanel, { props: { questionId: 42, ...props } })
+  const wrapper = mount(GradingVersionPanel, {
+    props: { questionId: 42, ...props },
+    global: { stubs: { Teleport: true } },
+  })
+  wrappers.push(wrapper)
+  return wrapper
 }
+afterEach(() => {
+  for (const wrapper of wrappers.splice(0)) wrapper.unmount()
+})
 
 const READY_PREFLIGHT = {
   in_flight: 0, unbound_legacy: 0, started_exams: 0, ready: true, blocking: [], warnings: [],
@@ -42,6 +56,8 @@ const READY_PREFLIGHT = {
 
 beforeEach(() => {
   Object.values(api).forEach((fn) => fn.mockReset())
+  gateway.activateGradingVersion.mockReset()
+  gateway.activateGradingVersion.mockResolvedValue({ data: version({ status: 'active' }) })
   api.list.mockResolvedValue({ data: { items: [], current_grading_version_id: null } })
   api.preflight.mockResolvedValue({ data: { ...READY_PREFLIGHT } })
 })
@@ -61,7 +77,9 @@ describe('GradingVersionPanel', () => {
     await flushPromises()
 
     expect(api.list).toHaveBeenCalledWith(42, 'assignment')
-    expect(wrapper.get('[data-testid="gv-current"]').text()).toContain('#9')
+    // 当前启用显示业务版本序号「第2版」，绝不把记录 ID 9 当版本序号展示
+    expect(wrapper.get('[data-testid="gv-current"]').text()).toContain('第2版')
+    expect(wrapper.get('[data-testid="gv-current"]').text()).not.toContain('9')
     expect(wrapper.get('[data-testid="gv-row-9"]').text()).toContain('启用中')
     expect(wrapper.get('[data-testid="gv-row-8"]').text()).toContain('已退役')
     expect(wrapper.get('[data-testid="gv-row-8"]').text()).toContain('历史版本可读')
@@ -129,12 +147,12 @@ describe('GradingVersionPanel', () => {
     await wrapper.get('[data-testid="gv-apply"]').trigger('click')
     expect(api.convertApply).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('每个测试用例会在独立容器中运行')
-    await wrapper.get('.confirm-actions .btn-primary').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
 
     expect(api.convertApply).toHaveBeenCalledWith(
       42, { confirm_isolated_case_v2: true }, 'assignment')
-    expect(wrapper.get('[data-testid="gv-notice"]').text()).toContain('#3')
+    expect(wrapper.get('[data-testid="gv-notice"]').text()).toContain('第3版')
     expect(wrapper.get('[data-testid="gv-row-11"]').exists()).toBe(true)
   })
 
@@ -150,9 +168,9 @@ describe('GradingVersionPanel', () => {
 
     await wrapper.get('[data-testid="gv-confirm-7"]').trigger('click')
     expect(api.confirm).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('确认评分版本 #1')
+    expect(wrapper.text()).toContain('确认并冻结第1版')
     api.confirm.mockResolvedValue({ data: version({ status: 'confirmed' }) })
-    await wrapper.get('.confirm-actions .btn-primary').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
     expect(api.confirm).toHaveBeenCalledWith(7, 'a'.repeat(64), 'assignment', true)
   })
@@ -161,13 +179,16 @@ describe('GradingVersionPanel', () => {
     api.list.mockResolvedValue({
       data: { items: [version({ id: 8, version: 2, status: 'confirmed' })], current_grading_version_id: null },
     })
-    api.activate.mockResolvedValue({ data: version({ id: 8, status: 'active' }) })
     const wrapper = mountPanel()
     await flushPromises()
     await wrapper.get('[data-testid="gv-activate-8"]').trigger('click')
-    await wrapper.get('.confirm-actions .btn-primary').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
-    expect(api.activate).toHaveBeenCalledWith(8, { acknowledgeInFlight: false, kind: 'assignment' })
+    expect(gateway.activateGradingVersion).toHaveBeenCalledWith(
+      8,
+      expect.objectContaining({ expected_version_id: 8, expected_spec_digest: version().spec_digest }),
+      { kind: 'assignment', acknowledgeInFlight: false },
+    )
     expect(wrapper.get('[data-testid="gv-notice"]').text()).toContain('已启用')
   })
 
@@ -205,22 +226,25 @@ describe('GradingVersionPanel 启用前核查', () => {
     expect(text).toContain('在途任务 2')
     expect(text).toContain('无基线历史 5')
     expect(text).toContain('进行中考试 1')
-    expect(text).toContain('启用需显式确认')
+    expect(text).toContain('有在途任务')
   })
 
   it('无在途任务时直接启用（不带 acknowledge 参数）', async () => {
     api.list.mockResolvedValue({
       data: { items: [version({ id: 8, status: 'confirmed' })], current_grading_version_id: null },
     })
-    api.activate.mockResolvedValue({ data: version({ id: 8, status: 'active' }) })
     const wrapper = mountPanel()
     await flushPromises()
     await wrapper.get('[data-testid="gv-activate-8"]').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('启用后新提交绑定该版本')
-    await wrapper.get('.confirm-actions .btn-primary').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
-    expect(api.activate).toHaveBeenCalledWith(8, { acknowledgeInFlight: false, kind: 'assignment' })
+    expect(gateway.activateGradingVersion).toHaveBeenCalledWith(
+      8,
+      expect.objectContaining({ expected_version_id: 8, expected_spec_digest: version().spec_digest }),
+      { kind: 'assignment', acknowledgeInFlight: false },
+    )
   })
 
   it('有在途任务时确认框给出原因并要求显式确认', async () => {
@@ -239,10 +263,13 @@ describe('GradingVersionPanel 启用前核查', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('影响面核查未通过')
     expect(wrapper.text()).toContain('仍然启用')
-    // 危险样式下确认按钮是 btn-danger-solid，因此按位置取最后一个按钮
-    await wrapper.get('.confirm-actions button:last-child').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
-    expect(api.activate).toHaveBeenCalledWith(8, { acknowledgeInFlight: true, kind: 'assignment' })
+    expect(gateway.activateGradingVersion).toHaveBeenCalledWith(
+      8,
+      expect.objectContaining({ expected_version_id: 8, acknowledge_in_flight: true }),
+      { kind: 'assignment', acknowledgeInFlight: true },
+    )
   })
 
   it('预检失败不阻断版本列表', async () => {
@@ -277,7 +304,7 @@ describe('GradingVersionPanel 考试题（kind=exam）', () => {
 
     api.confirm.mockResolvedValue({ data: version({ status: 'confirmed' }) })
     await wrapper.get('[data-testid="gv-confirm-5"]').trigger('click')
-    await wrapper.get('.confirm-actions button:last-child').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
     expect(api.confirm).toHaveBeenCalledWith(5, 'a'.repeat(64), 'exam', true)
   })
@@ -286,14 +313,17 @@ describe('GradingVersionPanel 考试题（kind=exam）', () => {
     api.list.mockResolvedValue({
       data: { items: [version({ id: 6, status: 'confirmed' })], current_grading_version_id: null },
     })
-    api.activate.mockResolvedValue({ data: version({ id: 6, status: 'active' }) })
     const wrapper = mountPanel({ kind: 'exam' })
     await flushPromises()
     await wrapper.get('[data-testid="gv-activate-6"]').trigger('click')
     await flushPromises()
-    await wrapper.get('.confirm-actions button:last-child').trigger('click')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
     await flushPromises()
-    expect(api.activate).toHaveBeenCalledWith(6, { acknowledgeInFlight: false, kind: 'exam' })
+    expect(gateway.activateGradingVersion).toHaveBeenCalledWith(
+      6,
+      expect.objectContaining({ expected_version_id: 6 }),
+      { kind: 'exam', acknowledgeInFlight: false },
+    )
   })
 })
 
@@ -310,8 +340,8 @@ describe('GradingVersionPanel 未确认草稿与用例明细', () => {
     const wrapper = mountPanel()
     await flushPromises()
     const hint = wrapper.get('[data-testid="gv-draft-hint"]').text()
-    expect(hint).toContain('#3')
-    expect(hint).toContain('需先「确认」再「启用」')
+    expect(hint).toContain('第3版')
+    expect(hint).toContain('需先「确认并冻结」再「启用」')
   })
 
   it('没有更新的草稿时不提示（已启用版本是最新的）', async () => {
@@ -419,7 +449,7 @@ describe('GradingVersionPanel 逐例表单', () => {
       id: 'F1-1', input: { t: 'tuple', v: [{ t: 'int', v: 1 }] },
       expected: { t: 'int', v: 2 }, compare: { kind: 'literal' },
     })
-    expect(wrapper.get('[data-testid="gv-notice"]').text()).toContain('#4')
+    expect(wrapper.get('[data-testid="gv-notice"]').text()).toContain('第4版')
   })
 
   it('缺少入口函数或必填列时给出错误且不提交', async () => {
@@ -499,8 +529,8 @@ describe('GradingVersionPanel AI 生成入口', () => {
 
     expect(api.aiGenerate).toHaveBeenCalledWith(42, { entry_function: undefined })
     const notice = wrapper.get('[data-testid="gv-notice"]').text()
-    expect(notice).toContain('#6')
-    expect(notice).toContain('需确认后启用')
+    expect(notice).toContain('第6版')
+    expect(notice).toContain('需确认并冻结后启用')
     expect(wrapper.get('[data-testid="gv-row-31"]').exists()).toBe(true)
   })
 
@@ -535,14 +565,14 @@ describe('GradingVersionPanel 切题（A05）', () => {
 
     // 打开一个确认框，切题后必须消失
     await wrapper.get('[data-testid="gv-confirm-7"]').trigger('click')
-    expect(wrapper.find('.confirm-actions').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="gv-confirm"]').exists()).toBe(true)
 
     await wrapper.setProps({ questionId: 99 })
     await flushPromises()
 
     expect(api.list).toHaveBeenLastCalledWith(99, 'assignment')
     expect(wrapper.find('[data-testid="gv-row-7"]').exists()).toBe(false), '不得残留上一题的版本'
-    expect(wrapper.find('.confirm-actions').exists()).toBe(false), '切题必须关闭确认框'
+    expect(wrapper.find('[data-testid="gv-confirm"]').exists()).toBe(false), '切题必须关闭确认框'
     expect(wrapper.get('[data-testid="gv-empty"]').exists()).toBe(true)
   })
 
@@ -572,5 +602,257 @@ describe('GradingVersionPanel 切题（A05）', () => {
     await wrapper.setProps({ kind: 'exam' })
     await flushPromises()
     expect(api.list).toHaveBeenLastCalledWith(42, 'exam')
+  })
+})
+
+describe('GradingVersionPanel 业务版本序号、确认冻结与阻塞直达（C04）', () => {
+  it('用例明细、审计详情与操作提示统一显示业务版本序号，不把记录 ID 当版本号', async () => {
+    api.list.mockResolvedValue({
+      data: {
+        items: [version({ id: 91, version: 13, status: 'draft' }), version({ id: 90, version: 12, status: 'active' })],
+        current_grading_version_id: 90,
+      },
+    })
+    api.detail.mockResolvedValue({
+      data: {
+        ...version({ id: 91, version: 13, status: 'draft' }),
+        payload: { groups: [{ id: 'F1', dimension: 'F', cases: [{ id: 'F1-1', compare: { kind: 'literal' }, expected: { t: 'int' } }] }] },
+      },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="gv-current"]').text()).toContain('第12版')
+    expect(wrapper.get('[data-testid="gv-row-91"]').text()).toContain('第13版')
+    expect(wrapper.get('[data-testid="gv-row-91"]').text()).not.toContain('#91')
+    await wrapper.get('[data-testid="gv-cases-91"]').trigger('click')
+    await flushPromises()
+    const casesTitle = wrapper.get('[data-testid="gv-cases"]').text()
+    expect(casesTitle).toContain('用例明细（第13版）')
+    expect(casesTitle).not.toContain('版本 #')
+    // 记录 ID 只允许出现在默认折叠的审计详情中
+    const audit = wrapper.get('[data-testid="gv-audit-details"]')
+    expect(audit.attributes('open')).toBeUndefined()
+    expect(audit.text()).toContain('记录 ID 91')
+    // 草稿行第一步是「确认并冻结」，不是直接启用
+    const draftRow = wrapper.get('[data-testid="gv-row-91"]')
+    expect(draftRow.text()).toContain('确认并冻结')
+    expect(draftRow.find('[data-testid="gv-activate-91"]').exists()).toBe(false)
+  })
+
+  it('确认并冻结弹窗展示内容指纹与影响预览，确认请求携带 expected digest', async () => {
+    const digest = 'b'.repeat(64)
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 7, version: 1, status: 'draft', spec_digest: digest })], current_grading_version_id: null },
+    })
+    api.preflight.mockResolvedValue({
+      data: { in_flight: 0, unbound_legacy: 2, started_exams: 1, ready: true, blocking: [], warnings: ['有 2 条历史记录没有评分版本基线'] },
+    })
+    api.confirm.mockResolvedValue({ data: version({ id: 7, version: 1, status: 'confirmed', spec_digest: digest }) })
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-testid="gv-confirm-7"]').trigger('click')
+    await flushPromises()
+    const confirm = wrapper.get('[data-testid="gv-confirm"]').text()
+    expect(wrapper.text()).toContain('确认并冻结第1版')
+    expect(confirm).toContain('内容指纹')
+    expect(confirm).toContain('b'.repeat(12))
+    expect(confirm).toContain('无基线历史 2')
+    expect(confirm).toContain('进行中考试 1')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
+    await flushPromises()
+    expect(api.confirm).toHaveBeenCalledWith(7, digest, 'assignment', true)
+  })
+
+  it('服务端返回结构化阻塞项时逐条显示，不以原始题号 ID 充当教师可读标题', async () => {
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 8, version: 2, status: 'confirmed' })], current_grading_version_id: null },
+    })
+    api.preflight.mockResolvedValue({
+      data: {
+        in_flight: 1, unbound_legacy: 0, started_exams: 0, ready: false,
+        blocking_items: [{ code: 'IN_FLIGHT', message: '有 1 个在途任务尚未结束' }],
+        blocking: [],
+      },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    const blocking = wrapper.get('[data-testid="gv-blocking"]').text()
+    expect(blocking).toContain('有 1 个在途任务尚未结束')
+    await wrapper.get('[data-testid="gv-activate-8"]').trigger('click')
+    await flushPromises()
+    const confirm = wrapper.get('[data-testid="gv-confirm"]').text()
+    expect(confirm).toContain('影响面核查未通过')
+    expect(confirm).toContain('有 1 个在途任务尚未结束')
+    expect(confirm).toContain('内容指纹')
+  })
+
+  it('挂载时向父级广播规则状态（用于全作业检查项）', async () => {
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 11, version: 3, status: 'active' })], current_grading_version_id: 11 },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    const emitted = wrapper.emitted('state')?.at(-1)?.[0]
+    expect(emitted).toMatchObject({ questionId: 42, hasActive: true })
+    expect(emitted.activeVersion).toMatchObject({ id: 11, version: 3 })
+    expect(emitted.versions[0]).toMatchObject({ version: 3, status: 'active' })
+  })
+
+  it('启用携带锁内复核字段（期望版本/摘要/当前活动版本记录 ID）', async () => {
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 8, version: 2, status: 'confirmed', spec_digest: 'c'.repeat(64) })], current_grading_version_id: null },
+    })
+    api.preflight.mockResolvedValue({
+      data: { ...READY_PREFLIGHT, expected_active_version_id: 5, active_version: { id: 5, version: 1 } },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-testid="gv-activate-8"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
+    await flushPromises()
+    expect(gateway.activateGradingVersion).toHaveBeenCalledWith(
+      8,
+      expect.objectContaining({ expected_version_id: 8, expected_spec_digest: 'c'.repeat(64), expected_active_version_id: 5 }),
+      { kind: 'assignment', acknowledgeInFlight: false },
+    )
+  })
+
+  it('存在在途任务之外的阻塞项时不提供绕过启用，直接解释原因', async () => {
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 8, version: 2, status: 'confirmed' })], current_grading_version_id: null },
+    })
+    api.preflight.mockResolvedValue({
+      data: {
+        in_flight: 0, unbound_legacy: 0, started_exams: 0, ready: false,
+        blocking: ['该评分模式必须绑定有效的 Rubric 后才能启用'],
+        blockers: [{ code: 'GRADING_VERSION_RUBRIC_REQUIRED', message: '该评分模式必须绑定有效的 Rubric 后才能启用', step: 'activate' }],
+        warnings: [],
+      },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-testid="gv-activate-8"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="gv-error"]').text()).toContain('暂不能启用')
+    expect(wrapper.get('[data-testid="gv-error"]').text()).toContain('Rubric')
+    expect(wrapper.find('[data-testid="gv-confirm"]').exists()).toBe(false)
+    expect(gateway.activateGradingVersion).not.toHaveBeenCalled()
+  })
+
+  it('新后端预检对已冻结候选返回「尚未启用」预期门禁时仍可按步骤启用（不误判为硬阻塞）', async () => {
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 8, version: 2, status: 'confirmed', spec_digest: 'c'.repeat(64) })], current_grading_version_id: 90 },
+    })
+    api.preflight.mockResolvedValue({
+      data: {
+        in_flight: 0, unbound_legacy: 0, started_exams: 0, ready: false,
+        blocking: ['第2版尚未启用'],
+        blockers: [{ code: 'GRADING_VERSION_NOT_ACTIVE', step: 'activate', reason: 'status_confirmed_not_active', message: '第2版尚未启用' }],
+        warnings: [], warnings_detail: [], expected_active_version_id: 90,
+        candidate_version: { version_id: 8, version_number: 2, status: 'confirmed', spec_digest: 'c'.repeat(64) },
+        steps: [
+          { key: 'save_draft', label: '保存评分版本草稿', status: 'done', done: true, issues: [] },
+          { key: 'confirm', label: '确认并冻结逐例独立执行规则', status: 'done', done: true, issues: [] },
+          { key: 'activate', label: '启用版本', status: 'pending', done: false, issues: [{ code: 'GRADING_VERSION_NOT_ACTIVE' }] },
+        ],
+      },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    const steps = wrapper.get('[data-testid="gv-steps"]').text()
+    expect(steps).toContain('保存评分版本草稿')
+    expect(steps).toContain('启用版本')
+    await wrapper.get('[data-testid="gv-activate-8"]').trigger('click')
+    await flushPromises()
+    const confirm = wrapper.get('[data-testid="gv-confirm"]').text()
+    expect(wrapper.text()).toContain('启用第2版')
+    expect(confirm).toContain('启用后新提交绑定该版本')
+    expect(wrapper.find('[data-testid="gv-error"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
+    await flushPromises()
+    expect(gateway.activateGradingVersion).toHaveBeenCalledWith(
+      8,
+      expect.objectContaining({ expected_version_id: 8, expected_spec_digest: 'c'.repeat(64), expected_active_version_id: 90 }),
+      { kind: 'assignment', acknowledgeInFlight: false },
+    )
+  })
+
+  it('阻塞/警告/错误业务文案剥离「（记录 ID n）」等内部主键，记录 ID 仅保留在折叠的审计详情', async () => {
+    api.list.mockResolvedValue({
+      data: { items: [version({ id: 9104, version: 1, status: 'draft' })], current_grading_version_id: null },
+    })
+    api.preflight.mockResolvedValue({
+      data: {
+        in_flight: 0, unbound_legacy: 0, started_exams: 0, ready: false,
+        blocking: [
+          '第 1 版（记录 ID 9104）仍是草稿，需教师核对后确认并冻结逐例独立执行规则',
+          '第 2 版（记录 ID 9105）已确认但尚未启用',
+        ],
+        warnings: ['已有启用版本第 3 版（记录 ID 9106），但题目尚未绑定当前启用版本', '历史记录 ID 9107 未关联（记录ID: 9108）'],
+        blockers: [
+          { code: 'GRADING_VERSION_DRAFT_NOT_CONFIRMED', message: '第 1 版（记录 ID 9104）仍是草稿，需教师核对后确认并冻结逐例独立执行规则' },
+          { code: 'GRADING_VERSION_NOT_ACTIVE', message: '第 2 版（记录 ID 9105）已确认但尚未启用' },
+        ],
+      },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    const blocking = wrapper.get('[data-testid="gv-blocking"]').text()
+    expect(blocking).toContain('第 1 版仍是草稿')
+    expect(blocking).toContain('第 2 版已确认但尚未启用')
+    expect(blocking).not.toContain('记录 ID')
+    expect(blocking).not.toContain('记录ID')
+    expect(blocking).not.toContain('9104')
+    expect(blocking).not.toContain('9105')
+    const warnings = wrapper.get('[data-testid="gv-warnings"]').text()
+    expect(warnings).toContain('已有启用版本第 3 版')
+    expect(warnings).toContain('未关联')
+    expect(warnings).not.toContain('记录 ID')
+    expect(warnings).not.toContain('记录ID')
+    expect(warnings).not.toContain('9106')
+    expect(warnings).not.toContain('9107')
+    expect(warnings).not.toContain('9108')
+    // 记录 ID 只能出现在默认折叠的审计详情中
+    const audit = wrapper.get('[data-testid="gv-audit-details"]')
+    expect(audit.attributes('open')).toBeUndefined()
+    expect(audit.text()).toContain('第1版 → 记录 ID 9104')
+
+    // 接口错误（确认冲突等）同样只展示业务文案
+    api.confirm.mockRejectedValue({
+      response: { data: { detail: { message: '第 1 版（记录 ID 9104）已被其他页面修改，请刷新后核对' } } },
+    })
+    await wrapper.get('[data-testid="gv-confirm-9104"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('确认并冻结第1版')
+    await wrapper.get('[data-testid="gv-confirm-primary"]').trigger('click')
+    await flushPromises()
+    const errorText = wrapper.get('[data-testid="gv-error"]').text()
+    expect(errorText).toContain('第 1 版已被其他页面修改')
+    expect(errorText).not.toContain('记录 ID')
+    expect(errorText).not.toContain('9104')
+  })
+
+  it('转换预检返回的技术原因/备注也剥离内部记录 ID 后再展示', async () => {
+    api.convertPreview.mockResolvedValue({
+      data: {
+        summary: {
+          convertible_count: 1, unsupported_count: 1, fully_convertible: false,
+          reasons: ['第 1 版（记录 ID 9104）包含无法静态证明等价的语句'],
+          notes: ['记录 ID 9105 仅用于审计；请人工核对第 2 版（记录 ID 9106）'],
+        },
+      },
+    })
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.get('[data-testid="gv-preview"]').trigger('click')
+    await flushPromises()
+    const result = wrapper.get('[data-testid="gv-preview-result"]').text()
+    expect(result).toContain('第 1 版包含无法静态证明等价的语句')
+    expect(result).toContain('请人工核对第 2 版')
+    expect(result).not.toContain('记录 ID')
+    expect(result).not.toContain('9104')
+    expect(result).not.toContain('9105')
+    expect(result).not.toContain('9106')
   })
 })

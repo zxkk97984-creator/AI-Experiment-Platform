@@ -1,543 +1,634 @@
-/** 教师 AI 评分复核：列表 + 详情（评分工作台）测试 */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+/** F06 AI 复核列表 + F07/F08 复核详情（证据、分项、单层生效确认、草稿与失败恢复）测试 */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
 const { mockedAuth } = vi.hoisted(() => ({
-  mockedAuth: {
-    isAdmin: false,
-    isTeacher: true,
-    isStudent: false,
-    user: { id: 1, username: 'teacher', role: 'teacher' },
-  },
+  mockedAuth: { isAdmin: false, isTeacher: true, isStudent: false, user: { id: 1, username: 'teacher', role: 'teacher' } },
 }))
+vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => mockedAuth }))
 
 vi.mock('../../../api/aiGrading.js', () => ({
-  aiGradingAPI: {
-    listGrades: vi.fn(),
-    getGrade: vi.fn(),
-    retryGrade: vi.fn(),
-    overrideGrade: vi.fn(),
-  },
+  aiGradingAPI: { listGrades: vi.fn(), getGrade: vi.fn(), retryGrade: vi.fn(), overrideGrade: vi.fn(), confirmGrade: vi.fn() },
 }))
+vi.mock('../../../api/courses.js', () => ({ coursesAPI: { list: vi.fn() } }))
+vi.mock('../../../api/appeals.js', () => ({ appealsAPI: { list: vi.fn(), handle: vi.fn() } }))
 
-vi.mock('../../../stores/auth.js', () => ({
-  useAuthStore: () => mockedAuth,
-}))
-
-const routeQuery = {}
-const { routerPush } = vi.hoisted(() => ({ routerPush: vi.fn() }))
+const routeState = vi.hoisted(() => ({ params: { id: '7' }, query: {}, path: '/teacher/ai-grading/7', meta: { role: 'teacher' } }))
+const { routerPush, routerReplace } = vi.hoisted(() => ({ routerPush: vi.fn(), routerReplace: vi.fn(() => Promise.resolve()) }))
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { id: '7' }, query: routeQuery, path: '/teacher/ai-grading/7' }),
-  useRouter: () => ({ push: routerPush, replace: vi.fn() }),
-  createRouter: vi.fn(() => ({
-    beforeResolve: vi.fn(), push: vi.fn(), replace: vi.fn(),
-    currentRoute: { value: { path: '/teacher/ai-grading' } },
-  })),
-  createWebHistory: vi.fn(() => ({})),
+  useRoute: () => routeState,
+  useRouter: () => ({ push: routerPush, replace: routerReplace }),
 }))
 
 import { aiGradingAPI } from '../../../api/aiGrading.js'
+import { coursesAPI } from '../../../api/courses.js'
+import AIGradingReviewView from '../AIGradingReviewView.vue'
+import AIGradingReviewDetailView from '../AIGradingReviewDetailView.vue'
 
-// ── 列表测试（保持既有断言语义） ─────────────────────────────────
+function listItem(overrides = {}) {
+  return {
+    id: 7, kind: 'assignment', submission_id: 5, student_id: 42, student_name: '林书瑶', student_no: '2462160101',
+    task_title: '缺失成绩填充', question_id: 17, question_title: '缺失成绩填充', course_id: 3, course_title: 'Python 与 AI 实验全流程',
+    mode: 'active', status: 'review_required', functional_score: 20.0033, algorithm_score: 14.68,
+    robustness_score: 3.33, quality_score: 6.54, raw_total: 44.55, score_cap: null, final_score_100: 44.5533,
+    needs_teacher_review: true, attempt_count: 1, created_at: '2026-12-17T10:00:00Z', ...overrides,
+  }
+}
+function installListGrades(overrides = {}) {
+  const config = {
+    total: 20, review: 13, completed: 5, reviewItems: [listItem()],
+    completedItems: [listItem({ id: 8, status: 'completed', needs_teacher_review: false, student_name: '已完成同学' })],
+    allItems: [listItem(), listItem({ id: 8, status: 'completed', needs_teacher_review: false })],
+    queueItems: [{ id: 6, status: 'review_required' }, { id: 7, status: 'review_required' }, { id: 8, status: 'review_required' }],
+    ...overrides,
+  }
+  aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
+    if (params.page_size === 1) {
+      if (params.status === 'review_required') return { data: { items: [], total: config.review } }
+      if (params.status === 'completed') return { data: { items: [], total: config.completed } }
+      return { data: { items: [], total: config.total } }
+    }
+    if (params.page_size === 100) return { data: { items: config.queueItems, total: config.queueItems.length } }
+    if (params.status === 'completed') return { data: { items: config.completedItems, total: config.completedItems.length } }
+    if (params.status === 'review_required' || !params.status) return { data: { items: config.reviewItems, total: config.reviewItems.length } }
+    return { data: { items: config.allItems, total: config.allItems.length } }
+  })
+}
+const RouterLinkStub = { props: ['to'], template: '<a :href="JSON.stringify(to)"><slot /></a>' }
+function mountList(options = {}) {
+  return mount(AIGradingReviewView, {
+    ...options,
+    global: { stubs: { AppLayout: { template: '<main><slot /></main>' }, AppIcon: true, RouterLink: RouterLinkStub } },
+  })
+}
+function mountDetail() {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  return mount(AIGradingReviewDetailView, {
+    global: {
+      plugins: [pinia],
+      stubs: { AppLayout: { template: '<main><slot /></main>' }, AppIcon: true, Teleport: true },
+    },
+  })
+}
 
-describe('AI 评分复核列表', () => {
-  beforeEach(() => {
-    setActivePinia(createPinia())
-    vi.clearAllMocks()
-    Object.assign(mockedAuth, {
-      isAdmin: false,
-      isTeacher: true,
-      isStudent: false,
-      user: { id: 1, username: 'teacher', role: 'teacher' },
-    })
+beforeEach(() => {
+  vi.clearAllMocks()
+  localStorage.clear(); sessionStorage.clear()
+  setActivePinia(createPinia())
+  Object.assign(mockedAuth, { isAdmin: false, isTeacher: true, user: { id: 1, username: 'teacher', role: 'teacher' } })
+  routeState.params = { id: '7' }; routeState.path = '/teacher/ai-grading/7'; routeState.query = {}
+  coursesAPI.list.mockResolvedValue({ data: { items: [{ id: 3, title: 'Python 与 AI 实验全流程', code: 'PY101' }] } })
+  installListGrades()
+})
+afterEach(() => localStorage.clear())
+
+// ── F06 列表 ────────────────────────────────────────────────────
+describe('F06 AI 评分复核列表', () => {
+  it('默认仍需复核 + 类型全部；三张页签来自服务器汇总，行展示学生/任务/来源/分数并可进入详情', async () => {
+    const wrapper = mountList()
+    await flushPromises()
+    expect(aiGradingAPI.listGrades.mock.calls.find(([params]) => params.page_size === 10)[0]).toEqual({ page: 1, page_size: 10, status: 'review_required' })
+    const summaryCalls = aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 1)
+    expect(summaryCalls).toHaveLength(3)
+    const tabs = wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))
+    expect(tabs).toEqual(['需复核 13', '已完成 5', '全部记录 20'])
+    const text = wrapper.text()
+    expect(text).toContain('林书瑶')
+    expect(text).toContain('2462160101')
+    expect(text).toContain('缺失成绩填充')
+    expect(text).toContain('Python 与 AI 实验全流程')
+    expect(text).toContain('作业')
+    expect(text).toContain('需教师复核')
+    const link = JSON.parse(wrapper.get('.grade-table a').attributes('href'))
+    expect(link.path).toBe('/teacher/ai-grading/7')
+    expect(link.query.return_to).toBe('/teacher/ai-grading?status=review_required')
   })
 
-  it('作业人工零分在最终分列生效，保留原记录，未人工评分的记录不变', async () => {
-    aiGradingAPI.listGrades.mockResolvedValue({
-      data: {
-        items: [
-          { id: 1, submission_id: 5, status: 'completed', final_score_100: 55, assignment_manual_score_100: 0 },
-          { id: 2, submission_id: 6, status: 'completed', final_score_100: 76 },
-          { id: 3, exam_answer_id: 8, status: 'completed', final_score_100: 94 },
-        ],
-        total: 3, page: 1, page_size: 10,
-      },
+  it('状态页签写 URL 并重置页码；已完成/全部记录可查历史', async () => {
+    routeState.query = { page: '2' }
+    const wrapper = mountList()
+    await flushPromises()
+    expect(aiGradingAPI.listGrades.mock.calls.find(([p]) => p.page_size === 10)[0]).toMatchObject({ page: 2, status: 'review_required' })
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('已完成')).trigger('click')
+    await flushPromises()
+    let params = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10).at(-1)[0]
+    expect(params).toMatchObject({ page: 1, status: 'completed' })
+    expect(routerReplace).toHaveBeenLastCalledWith({ path: '/teacher/ai-grading', query: { status: 'completed' } })
+    expect(wrapper.text()).toContain('已完成同学')
+
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('全部记录')).trigger('click')
+    await flushPromises()
+    params = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10).at(-1)[0]
+    expect(params).not.toHaveProperty('status')
+    expect(routerReplace.mock.lastCall[0].query).toEqual({ status: 'all' })
+    const countListCalls = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10).length
+    expect(countListCalls).toBe(3)
+    expect(aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 1)).toHaveLength(3)
+  })
+
+  it('kind/course/question/student 从 URL 恢复并传给服务端；详情链接带完整筛选与页码', async () => {
+    routeState.query = { status: 'review_required', kind: 'exam', course_id: '3', question_id: '17', student: '林', page: '2' }
+    const wrapper = mountList()
+    await flushPromises()
+    const params = aiGradingAPI.listGrades.mock.calls.find(([p]) => p.page_size === 10)[0]
+    expect(params).toEqual({ page: 2, page_size: 10, status: 'review_required', kind: 'exam', course_id: 3, question_id: 17, student_name: '林' })
+    expect(wrapper.get('select[aria-label="评分类型"]').element.value).toBe('exam')
+    expect(wrapper.get('select[aria-label="按课程筛选"]').element.value).toBe('3')
+    expect(wrapper.get('input[aria-label="按题目筛选"]').element.value).toBe('17')
+    expect(wrapper.get('input[aria-label="搜索学生姓名或学号"]').element.value).toBe('林')
+    const link = JSON.parse(wrapper.get('.grade-table a').attributes('href'))
+    expect(link.query.return_to).toBe('/teacher/ai-grading?status=review_required&kind=exam&course_id=3&question_id=17&student=%E6%9E%97&page=2')
+  })
+
+  it('更改课程/题目/数字学号重置 page=1 并写回 URL；数字学号作为 student_id 发送', async () => {
+    routeState.query = { page: '3' }
+    const wrapper = mountList()
+    await flushPromises()
+    await wrapper.get('select[aria-label="按课程筛选"]').setValue('3')
+    await flushPromises()
+    let listCalls = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10)
+    expect(listCalls.at(-1)[0]).toMatchObject({ page: 1, course_id: 3, status: 'review_required' })
+    expect(routerReplace.mock.lastCall[0].query).toMatchObject({ course_id: '3' })
+    expect(routerReplace.mock.lastCall[0].query).not.toHaveProperty('page')
+
+    const student = wrapper.get('input[aria-label="搜索学生姓名或学号"]')
+    await student.setValue('2462160101')
+    await wrapper.get('form.filter-bar').trigger('submit')
+    await flushPromises()
+    listCalls = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10)
+    expect(listCalls.at(-1)[0]).toMatchObject({ page: 1, student_id: 2462160101 })
+    expect(listCalls.at(-1)[0]).not.toHaveProperty('student_name')
+    expect(routerReplace.mock.lastCall[0].query.student).toBe('2462160101')
+
+    await wrapper.get('input[aria-label="按题目筛选"]').setValue('19')
+    await wrapper.get('input[aria-label="按题目筛选"]').trigger('change')
+    await flushPromises()
+    listCalls = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10)
+    expect(listCalls.at(-1)[0]).toMatchObject({ question_id: 19, page: 1 })
+  })
+
+  it('旧请求晚返回不会覆盖新结果；切换课程同步收窄三个汇总计数', async () => {
+    let resolveFirst
+    let resolveSecond
+    let listCallCount = 0
+    aiGradingAPI.listGrades.mockImplementation((params = {}) => {
+      if (params.page_size === 1) return Promise.resolve({ data: { items: [], total: 0 } })
+      listCallCount += 1
+      if (listCallCount === 1) return new Promise((resolve) => { resolveFirst = resolve })
+      if (listCallCount === 2) return new Promise((resolve) => { resolveSecond = resolve })
+      return Promise.resolve({ data: { items: [], total: 0 } })
     })
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
+    const wrapper = mountList()
+    await flushPromises()
+    await wrapper.get('select[aria-label="按课程筛选"]').setValue('3')
+    await flushPromises()
+    resolveSecond({ data: { items: [listItem({ id: 2, student_name: '新结果' })], total: 1 } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('新结果')
+    resolveFirst({ data: { items: [listItem({ id: 1, student_name: '旧结果' })], total: 1 } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('新结果')
+    expect(wrapper.text()).not.toContain('旧结果')
+    const summaries = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 1)
+    expect(summaries).toHaveLength(6)
+    expect(summaries.slice(3).map(([p]) => p.course_id)).toEqual([3, 3, 3])
+  })
+
+  it('空列表、筛选无结果、加载失败重试分别设计；筛选无结果可清除', async () => {
+    installListGrades({ total: 0, review: 0, completed: 0, reviewItems: [] })
+    const empty = mountList()
+    await flushPromises()
+    expect(empty.text()).toContain('暂无 AI 评分记录')
+    empty.unmount()
+
+    installListGrades({ total: 5, review: 0, completed: 5, reviewItems: [] })
+    const noReview = mountList()
+    await flushPromises()
+    expect(noReview.text()).toContain('当前没有需复核的记录')
+    expect(noReview.text()).toContain('查看已完成')
+    await noReview.findAll('button').find((button) => button.text() === '查看已完成').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10).at(-1)[0]).toMatchObject({ status: 'completed' })
+    noReview.unmount()
+
+    routeState.query = {}
+    aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
+      if (params.page_size === 1) return { data: { items: [], total: 20 } }
+      throw Object.assign(new Error('network down'), { response: { status: 503, data: { detail: { message: '复核服务暂不可用' } } } })
     })
+    const failed = mountList()
+    await flushPromises()
+    expect(failed.text()).toContain('评分记录加载失败')
+    expect(failed.text()).toContain('复核服务暂不可用')
+    installListGrades()
+    await failed.findAll('button').find((button) => button.text() === '重新加载').trigger('click')
+    await flushPromises()
+    expect(failed.text()).toContain('林书瑶')
+    failed.unmount()
+
+    installListGrades({ total: 20, review: 13, reviewItems: [] })
+    routeState.query = { student: '无人' }
+    const noResult = mountList()
+    await flushPromises()
+    expect(noResult.text()).toContain('没有符合筛选条件的记录')
+    expect(noResult.text()).toContain('清除筛选')
+  })
+
+  it('汇总失败回退到列表总数；管理员详情链接使用管理员路由', async () => {
+    mockedAuth.isAdmin = true
+    aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
+      if (params.page_size === 1) throw new Error('summary failed')
+      return { data: { items: [listItem({ id: 9, student_name: '爱丽丝' })], total: 7 } }
+    })
+    const wrapper = mountList()
+    await flushPromises()
+    expect(wrapper.findAll('[role="tab"]').at(-1).text()).toContain('全部记录 7')
+    const link = JSON.parse(wrapper.get('.row-action').attributes('href'))
+    expect(link.path).toBe('/admin/ai-grading/9')
+    expect(link.query.return_to).toBe('/admin/ai-grading?status=review_required')
+  })
+
+  it('列表与汇总同时失败后，点“重新加载”会同时刷新列表与页签计数，不再停在 0', async () => {
+    let failing = true
+    aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
+      if (failing) {
+        throw Object.assign(new Error('network down'), { response: { status: 503, data: { detail: { message: '复核服务暂不可用' } } } })
+      }
+      if (params.page_size === 1) {
+        if (params.status === 'review_required') return { data: { items: [], total: 13 } }
+        if (params.status === 'completed') return { data: { items: [], total: 5 } }
+        return { data: { items: [], total: 20 } }
+      }
+      return { data: { items: [listItem()], total: 1 } }
+    })
+    const wrapper = mountList()
+    await flushPromises()
+    expect(wrapper.text()).toContain('评分记录加载失败')
+    expect(aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 1)).toHaveLength(3)
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 0', '已完成 0', '全部记录 0'])
+
+    failing = false
+    await wrapper.findAll('button').find((button) => button.text() === '重新加载').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('林书瑶')
+    expect(wrapper.text()).not.toContain('评分记录加载失败')
+    expect(aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 1)).toHaveLength(6)
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 13', '已完成 5', '全部记录 20'])
+  })
+
+  it('人工零分在最终得分列生效并保留 AI 记录；0 与未评分不混淆', async () => {
+    installListGrades({ reviewItems: [
+      listItem({ id: 1, status: 'completed', final_score_100: 55, assignment_manual_score_100: 0 }),
+      listItem({ id: 2, status: 'completed', final_score_100: 76 }),
+      listItem({ id: 3, kind: 'exam', exam_answer_id: 8, status: 'completed', final_score_100: 94 }),
+    ] })
+    const wrapper = mountList()
     await flushPromises()
     const cells = wrapper.findAll('.final-score')
     expect(cells[0].get('strong').text()).toBe('0')
-    expect(cells[0].get('.cell-sub').text()).toBe('人工评分 · AI 记录 55')
-    expect(cells.slice(1).map(cell => cell.text())).toEqual(['76', '94'])
-  })
-
-  it('加载并展示评分列表', async () => {
-    aiGradingAPI.listGrades.mockResolvedValue({
-      data: {
-        items: [
-          { id: 1, submission_id: 5, mode: 'shadow', status: 'completed',
-            functional_score: 54, algorithm_score: 13, robustness_score: 7, quality_score: 5,
-            raw_total: 79, score_cap: null, final_score_100: 79, needs_teacher_review: false,
-            attempt_count: 1, created_at: '2026-01-01T00:00:00' },
-        ],
-        total: 1, page: 1, page_size: 20,
-      },
-    })
-
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
-    })
-    await flushPromises()
-
-    expect(aiGradingAPI.listGrades).toHaveBeenCalled()
-    const text = wrapper.text()
-    expect(text).toContain('79')
-    expect(text).toContain('影子评分')
-    expect(text).toContain('全部评分')
-    expect(text).toContain('已完成')
-  })
-
-  it('快速筛选时旧响应晚返回不会覆盖新结果', async () => {
-    let resolveFirst
-    let resolveSecond
-    aiGradingAPI.listGrades
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
-      .mockImplementationOnce(() => Promise.resolve({ data: { items: [], total: 0 } }))
-      .mockImplementationOnce(() => Promise.resolve({ data: { items: [], total: 0 } }))
-      .mockImplementationOnce(() => Promise.resolve({ data: { items: [], total: 0 } }))
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve }))
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
-    })
-    await flushPromises()
-
-    // 切换评分状态筛选 → 发出新请求
-    await wrapper.findAll('select')[1].setValue('completed')
-    await flushPromises()
-
-    // 新请求先返回：显示 60 分记录
-    resolveSecond({
-      data: {
-        items: [{ id: 2, submission_id: 6, mode: 'active', status: 'completed',
-          functional_score: 60, algorithm_score: 0, robustness_score: 0, quality_score: 0,
-          raw_total: 60, score_cap: null, final_score_100: 60, needs_teacher_review: false,
-          attempt_count: 1, created_at: '2026-01-02T00:00:00' }],
-        total: 1, page: 1, page_size: 20,
-      },
-    })
-    await flushPromises()
-    expect(wrapper.text()).toContain('60')
-
-    // 旧请求后返回 79 分记录——不得覆盖新结果
-    resolveFirst({
-      data: {
-        items: [{ id: 1, submission_id: 5, mode: 'shadow', status: 'completed',
-          functional_score: 54, algorithm_score: 13, robustness_score: 7, quality_score: 5,
-          raw_total: 79, score_cap: null, final_score_100: 79, needs_teacher_review: false,
-          attempt_count: 1, created_at: '2026-01-01T00:00:00' }],
-        total: 1, page: 1, page_size: 20,
-      },
-    })
-    await flushPromises()
-    expect(wrapper.text()).toContain('60')
-    expect(wrapper.text()).not.toContain('79')
-  })
-
-  it('汇总并行请求三次且独立于筛选变化', async () => {
-    aiGradingAPI.listGrades.mockResolvedValue({ data: { items: [], total: 0 } })
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
-    })
-    await flushPromises()
-
-    expect(aiGradingAPI.listGrades).toHaveBeenCalledTimes(4)
-    const summaryCalls = aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page === 1 && params.page_size === 1)
-    expect(summaryCalls).toHaveLength(3)
-
-    // 切换筛选只重新请求列表，汇总请求次数不变
-    await wrapper.findAll('select')[1].setValue('completed')
-    await flushPromises()
-    expect(aiGradingAPI.listGrades).toHaveBeenCalledTimes(5)
-    const summaryCallsAfter = aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page === 1 && params.page_size === 1)
-    expect(summaryCallsAfter).toHaveLength(3)
-  })
-
-  it('汇总请求失败时回退为列表总数', async () => {
-    aiGradingAPI.listGrades
-      .mockResolvedValueOnce({ data: { items: [], total: 7 } })
-      .mockRejectedValueOnce(new Error('汇总失败'))
-      .mockRejectedValueOnce(new Error('汇总失败'))
-      .mockRejectedValueOnce(new Error('汇总失败'))
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
-    })
-    await flushPromises()
-
-    expect(wrapper.find('.review-strip .metric:first-child').text()).toContain('7')
-    expect(wrapper.find('.review-strip .metric:first-child').text()).toContain('全部评分')
-  })
-
-  it('按学生姓名查询并显示学生信息', async () => {
-    aiGradingAPI.listGrades.mockResolvedValue({
-      data: {
-        items: [
-          { id: 3, submission_id: 8, student_id: 42, student_name: '张三', mode: 'active', status: 'completed',
-            functional_score: 60, algorithm_score: 20, robustness_score: 10, quality_score: 10,
-            raw_total: 100, score_cap: null, final_score_100: 100, needs_teacher_review: false,
-            attempt_count: 1, created_at: '2026-01-03T00:00:00' },
-        ],
-        total: 1, page: 1, page_size: 20,
-      },
-    })
-
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
-    })
-    await flushPromises()
-
-    await wrapper.find('.filter-bar input').setValue('张三')
-    await wrapper.find('.filter-bar').trigger('submit')
-    await flushPromises()
-
-    expect(aiGradingAPI.listGrades).toHaveBeenCalledWith(expect.objectContaining({ student_name: '张三' }))
-    expect(wrapper.text()).toContain('学生 ID')
-    expect(wrapper.text()).toContain('学生信息')
-    expect(wrapper.text()).toContain('42')
-    expect(wrapper.text()).toContain('张三')
-  })
-
-  it('状态 badge 正确映射', async () => {
-    aiGradingAPI.listGrades.mockResolvedValue({
-      data: {
-        items: [
-          { id: 2, submission_id: 6, mode: 'active', status: 'review_required',
-            functional_score: 60, algorithm_score: null, robustness_score: 10, quality_score: null,
-            raw_total: null, score_cap: null, final_score_100: null, needs_teacher_review: true,
-            attempt_count: 3, created_at: '2026-01-02T00:00:00' },
-        ],
-        total: 1, page: 1, page_size: 20,
-      },
-    })
-
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { 'router-link': { template: '<a><slot /></a>' } } },
-    })
-    await flushPromises()
-
-    const text = wrapper.text()
-    expect(text).toContain('需复核')
-    expect(text).toContain('复核状态')
-  })
-
-  it('管理员列表使用管理员详情路由', async () => {
-    Object.assign(mockedAuth, {
-      isAdmin: true,
-      isTeacher: false,
-      user: { id: 2, username: 'admin', role: 'admin' },
-    })
-    aiGradingAPI.listGrades.mockResolvedValue({
-      data: {
-        items: [{
-          id: 9, submission_id: 5, student_id: 17, student_name: '爱丽丝',
-          mode: 'active', status: 'completed', functional_score: 60,
-          algorithm_score: 20, robustness_score: 10, quality_score: 10,
-          raw_total: 100, score_cap: null, final_score_100: 100,
-          needs_teacher_review: false, created_at: '2026-01-03T00:00:00',
-        }],
-        total: 1, page: 1, page_size: 10,
-      },
-    })
-
-    const mod = await import('../AIGradingReviewView.vue')
-    const wrapper = mount(mod.default, {
-      global: {
-        stubs: {
-          'router-link': {
-            props: ['to'],
-            template: '<a :href="to"><slot /></a>',
-          },
-        },
-      },
-    })
-    await flushPromises()
-
-    expect(wrapper.get('.row-action').attributes('href')).toBe('/admin/ai-grading/9')
+    expect(cells[0].get('.ai-cell-sub').text()).toBe('人工评分 · AI 记录 55')
+    expect(cells.slice(1).map((cell) => cell.text())).toEqual(['76', '94'])
+    expect(wrapper.text()).toContain('考试')
   })
 })
 
-// ── 详情（评分工作台）测试 ───────────────────────────────────────
-
+// ── F07/F08 详情 ────────────────────────────────────────────────
 const DETAIL_FIXTURE = {
-  id: 7, submission_id: 5, rubric_id: 3, mode: 'active', status: 'review_required',
-  functional_score: 54, algorithm_score: 13, robustness_score: 7, quality_score: 5,
-  raw_total: 79, score_cap: null, final_score_100: 79, scaled_score: 79,
-  student_name: '李同学', student_username: 'student_alice',
-  question_title: '有效括号', course_title: 'Python 编程与算法实践',
-  submitted_at: '2026-08-02T11:32:00', finished_at: '2026-08-02T11:35:00',
-  execution_time_ms: 42,
-  student_code: 'def is_valid(s):\n    return True\n',
-  needs_teacher_review: true, review_reason: '测试警告',
-  attempt_count: 1, last_error: null,
+  id: 7, submission_id: 5, task_title: '缺失成绩填充', rubric_id: 3, mode: 'active', status: 'review_required', result_revision: 3,
+  functional_score: 20.0033, algorithm_score: 14.68, robustness_score: 3.33, quality_score: 6.54,
+  raw_total: 44.5533, score_cap: null, final_score_100: 44.5533, scaled_score: 44.5533,
+  student_name: '林书瑶', student_username: '2462160101', question_title: '缺失成绩填充', course_title: 'Python 与 AI 实验全流程',
+  submitted_at: '2026-12-17T10:00:00Z', finished_at: '2026-12-17T10:01:00Z', execution_time_ms: 42,
+  student_code: 'def fill_scores(values):\n    valid = [x for x in values if x is not None]\n    mean = sum(valid) / len(valid)\n    return [mean if x is None else x for x in values]\n',
+  needs_teacher_review: true, review_reason: '部分用例未通过，需人工核对计算步骤', attempt_count: 1, last_error: null,
   deterministic_details: {
     groups: [
-      { id: 'F1', name: '基础用例', dimension: 'F', max_score: 40, score: 34,
-        counts: { passed: 8, failed: 1, errors: 0 } },
-      { id: 'R1', name: '性能', dimension: 'R', max_score: 10, score: 7,
-        counts: { passed: 3, failed: 0, errors: 0 } },
+      { id: 'F1', name: '基础用例', dimension: 'F', max_score: 60, score: 20.0033, counts: { passed: 20, failed: 5, errors: 0 } },
+      { id: 'R1', name: '边界检查', dimension: 'R', max_score: 10, score: 3.33, counts: { passed: 2, failed: 1, errors: 0 } },
     ],
     system_errors: [],
   },
-  static_analysis: { parse_error: null, metrics: { lines: 12, functions: 2, complexity: 3 }, diagnostics: [] },
+  static_analysis: { parse_error: null, metrics: { lines: 4, functions: 1, complexity: 2 }, diagnostics: [] },
   ai_result: {
     rubric_version: 3,
-    algorithm: {
-      dimension_score: 13, dimension_max: 20,
-      items: [{ criterion_id: 'A1', criterion: '搜索区间', level: 'complete',
-                score: 10, max_score: 10, code_lines: [1, 2], evidence: '正确检查了栈顶' }],
-    },
-    code_quality: { dimension_score: 5, dimension_max: 10, items: [] },
+    algorithm: { dimension_score: 14.68, dimension_max: 20, items: [{ criterion_id: 'A1', criterion: '核对均值计算步骤', level: 'partial', score: 14.68, max_score: 20, code_lines: [3], evidence: '使用了 sum(valid) / len(valid)' }] },
+    code_quality: { dimension_score: 6.54, dimension_max: 10, items: [{ criterion_id: 'Q1', criterion: '函数逻辑清晰', level: 'complete', score: 6.54, max_score: 10, code_lines: [4], evidence: '函数逻辑清晰' }] },
     student_feedback: { strengths: ['结构清晰'], issues: [], suggestions: ['补充类型注解'] },
   },
-  raw_response: '{"algorithm":{...}}',
-  overrides: [],
+  raw_response: '{"algorithm":{"dimension_score":14.68}}',
+  overrides: [], confirmations: [],
+}
+function installDetailQueue(queueItems = [{ id: 6, status: 'review_required' }, { id: 7, status: 'review_required' }, { id: 8, status: 'review_required' }], remaining = 12) {
+  aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
+    if (params.page_size === 100) return { data: { items: queueItems, total: queueItems.length } }
+    if (params.page_size === 1) return { data: { items: [], total: remaining } }
+    return { data: { items: [], total: 0 } }
+  })
 }
 
-async function mountDetail(fixture = DETAIL_FIXTURE, realReview = false) {
-  aiGradingAPI.getGrade.mockResolvedValue({ data: fixture })
-  const mod = await import('../AIGradingReviewDetailView.vue')
-  const wrapper = mount(mod.default, {
-    global: {
-      stubs: {
-        'router-link': { template: '<a><slot /></a>' },
-        CodeViewer: {
-          props: ['code', 'highlightLines', 'activeLine'],
-          template: '<div class="cv-stub" :data-active="activeLine">{{ code }}</div>',
-        },
-        TeacherReviewPanel: realReview ? false : { template: '<div class="review-panel-stub" />' },
-      },
-    },
-  })
-  await flushPromises()
-  return wrapper
-}
-
-describe('AI 评分详情（评分工作台）', () => {
-  beforeEach(() => {
-    setActivePinia(createPinia())
-    vi.clearAllMocks()
-    Object.keys(routeQuery).forEach((k) => delete routeQuery[k])
-    Object.assign(mockedAuth, {
-      isAdmin: false,
-      isTeacher: true,
-      isStudent: false,
-      user: { id: 1, username: 'teacher', role: 'teacher' },
+describe('T09 复核返回列表的相邻记录焦点恢复', () => {
+  it('从详情回到同一筛选第 2 页时，聚焦最后查看的相邻未处理记录并消费提示', async () => {
+    const listPath = '/teacher/ai-grading?status=review_required&kind=assignment&course_id=1&page=2'
+    sessionStorage.setItem(`dai.teacher.focusHint.v1:${listPath}`, '6')
+    routeState.query = { status: 'review_required', kind: 'assignment', course_id: '1', page: '2' }
+    installListGrades({
+      reviewItems: [
+        listItem({ id: 6, student_name: '顾清禾', student_no: '20260106' }),
+        listItem({ id: 5, student_name: '钱思远', student_no: '20260105' }),
+      ],
     })
+    const wrapper = mountList({ attachTo: document.body })
+    await flushPromises()
+    const target = wrapper.get('tr[data-grade-id="6"] .ai-row-action')
+    expect(document.activeElement).toBe(target.element)
+    expect(sessionStorage.getItem(`dai.teacher.focusHint.v1:${listPath}`)).toBeNull()
+    wrapper.unmount()
+    document.body.innerHTML = ''
   })
 
-  it.each([true, false])('评分保存成功即清理草稿，不依赖详情刷新成功（刷新成功：%s）', async refreshed => {
-    const key = 'ai_grade_draft_v1_1_7'
-    localStorage.removeItem(key)
-    const wrapper = await mountDetail(DETAIL_FIXTURE, true)
-    await wrapper.get('#ov-a').setValue('11')
-    await wrapper.get('#ov-reason').setValue('按评分标准复核')
-    expect(localStorage.getItem(key)).toBeTruthy()
-    aiGradingAPI.overrideGrade.mockResolvedValueOnce({ data: { ok: true } })
-    if (refreshed) aiGradingAPI.getGrade.mockResolvedValueOnce({ data: { ...DETAIL_FIXTURE, status: 'completed' } })
-    else aiGradingAPI.getGrade.mockRejectedValueOnce(new Error('读取详情暂不可用'))
-    await wrapper.get('.review-submit').trigger('click')
-    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+  it('详情记住当前自动进入的记录 id，供使用同一 return_to 的列表恢复焦点', async () => {
+    const listPath = '/teacher/ai-grading?status=review_required&kind=assignment&course_id=1&page=2'
+    routeState.params = { id: '6' }
+    routeState.path = '/teacher/ai-grading/6'
+    routeState.query = { return_to: listPath }
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    installDetailQueue()
+    const wrapper = mountDetail()
     await flushPromises()
-    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
-    expect(localStorage.getItem(key)).toBeNull()
-    if (refreshed) {
-      await wrapper.get('.review-edit-btn').trigger('click')
-      expect(wrapper.find('.draft-tip').exists()).toBe(false)
-      expect(wrapper.get('#ov-reason').element.value).toBe('')
-    } else {
-      expect(wrapper.text()).toContain('读取详情暂不可用')
-    }
+    expect(sessionStorage.getItem(`dai.teacher.focusHint.v1:${listPath}`)).toBe('6')
     wrapper.unmount()
   })
+})
 
-  it('覆盖请求失败时保留未提交草稿', async () => {
-    const key = 'ai_grade_draft_v1_1_7'
-    localStorage.removeItem(key)
-    const wrapper = await mountDetail(DETAIL_FIXTURE, true)
-    await wrapper.get('#ov-q').setValue('8')
-    await wrapper.get('#ov-reason').setValue('修改代码质量')
-    aiGradingAPI.overrideGrade.mockRejectedValueOnce(new Error('保存请求失败'))
-    await wrapper.get('.review-submit').trigger('click')
-    await wrapper.get('.confirm-dialog .btn-danger').trigger('click')
+describe('F07/F08 AI 复核详情与生效确认', () => {
+  it('默认先看依据、无弹窗遮挡；证据行可定位代码，分项中英文名/两位小数/精确值均保留', async () => {
+    routeState.params = { id: '7' }; routeState.path = '/teacher/ai-grading/7'; routeState.query = {}
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    installDetailQueue()
+    const wrapper = mountDetail()
     await flushPromises()
-    expect(JSON.parse(localStorage.getItem(key))).toMatchObject({ q: 8, reason: '修改代码质量' })
-    expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(1)
-    wrapper.unmount()
-    localStorage.removeItem(key)
-  })
-
-  it('标题含作业标题，编号为辅助信息', async () => {
-    const wrapper = await mountDetail()
-    expect(wrapper.text()).toContain('有效括号')
-    expect(wrapper.text()).toContain('#7')
-    expect(aiGradingAPI.getGrade).toHaveBeenCalledWith('7')
-  })
-
-  it('展示学生、课程、提交时间上下文', async () => {
-    const wrapper = await mountDetail()
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(0)
+    expect(wrapper.get('.ph-title h1').text()).toBe('缺失成绩填充 · 评分复核')
+    expect(wrapper.get('.eyebrow').text()).toContain('评分记录 #7')
     const text = wrapper.text()
-    expect(text).toContain('李同学')
-    expect(text).toContain('student_alice')
-    expect(text).toContain('Python 编程与算法实践')
-    expect(text).toContain('提交时间')
-  })
+    expect(text).toContain('林书瑶')
+    expect(text).toContain('2462160101')
+    expect(text).toContain('需复核原因')
+    expect(text).toContain('部分用例未通过，需人工核对计算步骤')
+    expect(text).toContain('影响范围')
+    expect(text).toContain('功能')
+    expect(text).toContain('算法')
+    expect(text).toContain('稳健性')
+    expect(text).toContain('质量')
+    expect(text).toContain('44.5533')
+    expect(wrapper.get('.ai-position').text()).toBe('2 / 3')
 
-  it.each([0, 59.99])('人工作业分 %s 为当前分，原 AI 结果仅作参考', async score => {
-    const wrapper = await mountDetail({
-      ...DETAIL_FIXTURE, submission_id: 42, assignment_manual_score_100: score,
-      status: 'completed', mode: 'active', final_score_100: 55,
-      ai_result: { ...DETAIL_FIXTURE.ai_result, final_score_100: 55 },
-    })
-    const summary = wrapper.get('.score-strip')
-    expect(summary.get('.metric.em .m-value').text()).toBe(`${score} / 100`)
-    expect(summary.text()).toContain('55 / 100')
-    expect(wrapper.text()).toContain('人工评分已生效')
-    expect(wrapper.text()).not.toContain('待确认后对学生可见')
-    expect(wrapper.text()).not.toContain('AI 评分已生效')
-  })
-
-  it('没有原始 AI 明细时保留历史记录，不冒充当前分或 AI 建议', async () => {
-    const wrapper = await mountDetail({
-      ...DETAIL_FIXTURE, submission_id: 42, assignment_manual_score_100: 0,
-      status: 'completed', ai_result: null, final_score_100: 55,
-    })
-    const summary = wrapper.get('.score-strip')
-    expect(summary.text()).toContain('原评分记录')
-    expect(summary.text()).toContain('55 / 100')
-    expect(summary.text()).not.toContain('AI 建议分')
-    expect(summary.get('.metric.em .m-value').text()).toBe('0 / 100')
-  })
-
-  it('状态徽章：review_required 显示等待教师复核', async () => {
-    const wrapper = await mountDetail()
-    expect(wrapper.text()).toContain('等待教师复核')
-  })
-
-  it('测试摘要：通过数/总数与运行时间', async () => {
-    const wrapper = await mountDetail()
-    const text = wrapper.text()
-    expect(text).toContain('11 / 12') // 8+3 通过 / 8+1+0+3+0+0 总
-    expect(text).toContain('42')
-  })
-
-  it('测试组表格与系统错误（不重复计入摘要）', async () => {
-    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, deterministic_details: {
-      groups: [{ id: 'F1', name: '基础用例', dimension: 'F', max_score: 40, score: 0,
-                 counts: { passed: 0, failed: 1, errors: 0 } }],
-      system_errors: ['测试组 F1 执行异常'],
-    } })
-    expect(wrapper.text()).toContain('基础用例')
-    expect(wrapper.text()).toContain('失败 1')
-    expect(wrapper.text()).toContain('测试组 F1 执行异常')
-    expect(wrapper.text()).toContain('0 / 1') // 摘要 total 不含系统错误
-  })
-
-  it('AI 评分依据条目与行号引用', async () => {
-    const wrapper = await mountDetail()
-    expect(wrapper.text()).toContain('搜索区间')
-    expect(wrapper.text()).toContain('正确检查了栈顶')
-    // 每行一个定位按钮
-    expect(wrapper.findAll('.evidence-lines .line-chip')).toHaveLength(2)
-    expect(wrapper.find('.evidence-lines .line-chip').text()).toContain('第 1 行')
-  })
-
-  it('点击行号更新 CodeViewer activeLine', async () => {
-    const wrapper = await mountDetail()
-    await wrapper.findAll('.evidence-lines button').find((b) => b.text().includes('1')).trigger('click')
+    const rows = wrapper.findAll('.ai-evidence-table tbody tr')
+    expect(rows).toHaveLength(4)
+    expect(rows[0].text()).toContain('F')
+    expect(rows[0].text()).toContain('功能')
+    expect(rows[0].text()).toContain('20.00 / 60')
+    expect(rows[0].text()).toContain('20.0033')
+    expect(rows[1].text()).toContain('14.68 / 20')
+    expect(rows[1].text()).toContain('核对均值计算步骤')
+    expect(wrapper.findAll('.ai-evidence-table .line-chip').map((b) => b.text())).toEqual(['第 3 行', '第 4 行'])
+    expect(wrapper.find('.ec-line.is-active').exists()).toBe(false)
+    await wrapper.findAll('.ai-evidence-table .line-chip').find((button) => button.text() === '第 3 行').trigger('click')
     await flushPromises()
-    expect(wrapper.find('.cv-stub').attributes('data-active')).toBe('1')
+    expect(wrapper.get('.ec-line.is-active').text()).toContain('mean = sum(valid)')
+    expect(wrapper.get('.ec-line.is-active').attributes('data-code-line')).toBe('3')
+
+    await wrapper.get('.ai-evidence-toggle').trigger('click')
+    expect(wrapper.get('.ai-evidence-all').text()).toContain('使用了 sum(valid) / len(valid)')
+
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '题目与评分标准').trigger('click')
+    const taskText = wrapper.text()
+    expect(taskText).toContain('给学生的反馈')
+    expect(taskText).toContain('结构清晰')
+    expect(taskText).toContain('评分规则版本')
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '修改历史').trigger('click')
+    expect(wrapper.text()).toContain('暂无修改记录')
   })
 
-  it('学生反馈三区块', async () => {
-    const wrapper = await mountDetail()
-    const text = wrapper.text()
-    expect(text).toContain('做得较好的部分')
-    expect(text).toContain('结构清晰')
-    expect(text).toContain('需要改进')
-    expect(text).toContain('本次提交未发现需要修改的核心问题。')
-    expect(text).toContain('后续建议')
-  })
-
-  it('高级信息默认折叠：原始 JSON 与技术字段', async () => {
-    const wrapper = await mountDetail()
-    const advanced = wrapper.find('.advanced-info')
-    expect(advanced.exists()).toBe(true)
+  it('高级信息与 raw JSON 默认折叠；已有进行中的异议走专属流程并锁定普通复核', async () => {
+    const wrapper = mountDetailWith({ ...DETAIL_FIXTURE })
+    await flushPromises()
+    const advanced = wrapper.get('.advanced-info')
     expect(advanced.attributes('open')).toBeUndefined()
     expect(advanced.text()).toContain('AI 原始响应')
     expect(advanced.text()).toContain('评分尝试')
     expect(advanced.text()).toContain('1 次')
     expect(advanced.text()).toContain('评分规则版本 3')
+    wrapper.unmount()
+
+    const appealed = mountDetailWith({ ...DETAIL_FIXTURE, appeal_status: 'regrading' })
+    await flushPromises()
+    expect(appealed.text()).toContain('已有进行中的成绩异议')
+    expect(appealed.text()).toContain('前往成绩异议')
+    expect(appealed.find('.review-submit').exists()).toBe(false)
+    expect(appealed.find('.review-edit-btn').exists()).toBe(false)
+    expect(appealed.find('.ai-nochange-open').exists()).toBe(false)
   })
 
-  it('静态分析摘要展示', async () => {
-    const wrapper = await mountDetail()
-    expect(wrapper.text()).toContain('12 行')
-    expect(wrapper.text()).toContain('圈复杂度 3')
-  })
+  it('调整评分只开一层“让本次复核生效？”：显示变化/影响版本/学生反馈/内部理由；成功后清草稿并进入下一份', async () => {
+    routeState.query = {}
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    aiGradingAPI.overrideGrade.mockResolvedValue({ data: { ok: true, grade_id: 7, result_revision: 4 } })
+    installDetailQueue()
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('#ov-a').setValue('15')
+    await wrapper.get('#ov-reason').setValue('人工复核计算步骤，补计分支说明。')
+    expect(localStorage.getItem('ai_grade_draft_v1_1_7')).toContain('人工复核计算步骤')
+    await wrapper.get('.review-submit').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(wrapper.get('.ta-dialog-head h2').text()).toBe('让本次复核生效？')
+    const dialogText = wrapper.get('[role="dialog"]').text()
+    expect(dialogText).toContain('林书瑶')
+    expect(dialogText).toContain('缺失成绩填充')
+    expect(dialogText).toContain('算法')
+    expect(dialogText).toContain('14.68 → 15')
+    expect(dialogText).toContain('44.5533 → 44.8733')
+    expect(dialogText).toContain('结果修订 r3 → r4')
+    expect(dialogText).toContain('已发布的课程总评快照仍保留原版本')
+    expect(dialogText).toContain('做得较好的部分：结构清晰')
+    expect(dialogText).toContain('内部理由')
+    expect(dialogText).toContain('人工复核计算步骤，补计分支说明。')
+    expect(aiGradingAPI.overrideGrade).not.toHaveBeenCalled()
 
-  it('作业提交编号与评分记录编号分别来自各自的实体', async () => {
-    const wrapper = await mountDetail({
-      ...DETAIL_FIXTURE, question_title: null, course_title: null, student_name: null,
-      student_username: null, submitted_at: null,
-    })
-    expect(wrapper.get('.ph-title h1').text()).toContain('作业提交 #5')
-    expect(wrapper.get('.ph-title .eyebrow').text()).toBe('评分记录 #7')
-    expect(wrapper.text()).not.toContain('提交 #7')
-  })
-
-  it('考试展示答案编号，保留评分记录和提交时间', async () => {
-    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, submission_id: null, exam_answer_id: 63 })
-    expect(wrapper.get('.ph-title h1').text()).toContain('考试答案 #63')
-    expect(wrapper.get('.ph-title .eyebrow').text()).toContain('评分记录 #7 · 提交时间')
-    expect(wrapper.text()).not.toContain('提交 #7')
-  })
-
-  it('没有关联实体编号时不将评分记录误称为提交', async () => {
-    const wrapper = await mountDetail({ ...DETAIL_FIXTURE, submission_id: null, exam_answer_id: null })
-    expect(wrapper.get('.ph-title h1').text()).toBe('评分详情')
-    expect(wrapper.get('.ph-title .eyebrow').text()).toContain('评分记录 #7')
-    expect(wrapper.text()).not.toContain('提交 #7')
-  })
-
-  it('加载中与错误状态', async () => {
-    aiGradingAPI.getGrade.mockRejectedValueOnce({ response: { data: { detail: { message: '加载失败' } } } })
-    const mod = await import('../AIGradingReviewDetailView.vue')
-    const wrapper = mount(mod.default, {
-      global: { stubs: { CodeViewer: { template: '<div />' }, TeacherReviewPanel: { template: '<div />' } } },
+    const confirm = wrapper.get('.ac-confirm-submit')
+    await confirm.trigger('click')
+    await confirm.trigger('click')
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledWith('7', {
+      reason: '人工复核计算步骤，补计分支说明。', expected_result_revision: 3, algorithm_score: '15',
     })
     await flushPromises()
+    expect(localStorage.getItem('ai_grade_draft_v1_1_7')).toBeNull()
+    expect(routerPush).toHaveBeenCalledWith({ path: '/teacher/ai-grading/8', query: {} })
+    expect(aiGradingAPI.listGrades).toHaveBeenCalledWith({ page: 1, page_size: 1, status: 'review_required' })
+  })
+
+  it('成功后无下一份：更新历史与剩余数，停留本份并显示成功；草稿不残留', async () => {
+    aiGradingAPI.getGrade
+      .mockResolvedValueOnce({ data: DETAIL_FIXTURE })
+      .mockResolvedValueOnce({ data: {
+        ...DETAIL_FIXTURE, status: 'completed', needs_teacher_review: false, result_revision: 4,
+        overrides: [{ id: 11, original_snapshot: { algorithm_score: 14.68, final_score_100: 44.5533 }, replacement_snapshot: { algorithm_score: 15, final_score_100: 44.8733 }, reason: '人工复核计算步骤，补计分支说明。', created_at: '2026-12-17T12:00:00Z' }],
+      } })
+    aiGradingAPI.overrideGrade.mockResolvedValue({ data: { ok: true } })
+    installDetailQueue([{ id: 7, status: 'review_required' }], 12)
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('#ov-a').setValue('15')
+    await wrapper.get('#ov-reason').setValue('人工复核计算步骤，补计分支说明。')
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(routerPush).not.toHaveBeenCalled()
+    expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.get('.ai-success-banner').text()).toContain('复核已生效，已记录历史。剩余待复核 12 份')
+    expect(wrapper.text()).toContain('教师已调整并生效')
+    const history = wrapper.get('.ai-prose-card[aria-label="修改历史"]').text()
+    expect(history).toContain('调整评分')
+    expect(history).toContain('算法 14.68 → 15')
+    expect(history).toContain('人工复核计算步骤，补计分支说明。')
+    expect(localStorage.getItem('ai_grade_draft_v1_1_7')).toBeNull()
+  })
+
+  it('核对无误走独立确认接口，不改分也不生成 override；旧后端缺少 /confirm 时优雅告知并保留草稿', async () => {
+    aiGradingAPI.getGrade
+      .mockResolvedValueOnce({ data: DETAIL_FIXTURE })
+      .mockResolvedValueOnce({ data: { ...DETAIL_FIXTURE, status: 'completed', result_revision: 4, confirmations: [{ id: 3, reason: '已逐项核对，无需改分', created_at: '2026-12-17T12:00:00Z' }] } })
+    aiGradingAPI.confirmGrade.mockResolvedValueOnce({ data: { ok: true, action: 'confirmed_no_change', changed: false, result_revision: 4 } })
+    installDetailQueue([{ id: 7, status: 'review_required' }], 12)
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('.ai-switch-mode').trigger('click')
+    await wrapper.get('#ov-confirm-reason').setValue('已逐项核对，无需改分')
+    await wrapper.get('.review-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.ta-dialog-head h2').text()).toBe('让本次复核生效？')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('核对无误 · 不改分')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('最终成绩保持 44.5533 分')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.confirmGrade).toHaveBeenCalledWith('7', { reason: '已逐项核对，无需改分', expected_result_revision: 3 })
+    expect(aiGradingAPI.overrideGrade).not.toHaveBeenCalled()
+    expect(localStorage.getItem('ai_grade_draft_v1_1_7')).toBeNull()
+    expect(wrapper.get('.ai-success-banner').text()).toContain('剩余待复核 12 份')
+    expect(wrapper.text()).toContain('核对无误（未改分）')
+    wrapper.unmount()
+
+    localStorage.clear()
+    vi.clearAllMocks()
+    routeState.query = {}
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    aiGradingAPI.confirmGrade.mockRejectedValueOnce({ response: { status: 404, data: { detail: 'Not Found' } } })
+    installDetailQueue([{ id: 7, status: 'review_required' }], 12)
+    const legacy = mountDetail()
+    await flushPromises()
+    await legacy.get('.ai-switch-mode').trigger('click')
+    await legacy.get('#ov-confirm-reason').setValue('逐项核对，无需改分')
+    await legacy.get('.review-confirm-submit').trigger('click')
+    await legacy.get('.ac-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(legacy.find('[role="dialog"]').exists()).toBe(true)
+    const alert = legacy.get('[role="dialog"] [role="alert"]').text()
+    expect(alert).toContain('尚未提供')
+    expect(alert).toContain('不会用同分覆盖')
+    expect(legacy.text()).not.toContain('复核已生效，已记录历史')
+    expect(aiGradingAPI.overrideGrade).not.toHaveBeenCalled()
+    expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(1)
+    expect(localStorage.getItem('ai_grade_draft_v1_1_7')).toContain('逐项核对，无需改分')
+  })
+
+  it('生效失败/409 冲突：不跳转、不刷新覆盖草稿，停在当前学生并可重试', async () => {
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    aiGradingAPI.overrideGrade.mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'RESULT_REVISION_CONFLICT', message: '评分结果已被更新' } } } })
+    installDetailQueue()
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('#ov-a').setValue('15')
+    await wrapper.get('#ov-reason').setValue('人工复核计算步骤，补计分支说明。')
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
+    expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(1)
+    expect(routerPush).not.toHaveBeenCalled()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    const errorText = wrapper.get('[role="dialog"] [role="alert"]').text()
+    expect(errorText).toContain('其他人更新')
+    expect(errorText).toContain('草稿已保留')
+    expect(JSON.parse(localStorage.getItem('ai_grade_draft_v1_1_7'))).toMatchObject({ a: 15, reason: '人工复核计算步骤，补计分支说明。' })
+    expect(wrapper.get('.ac-confirm-submit').attributes('disabled')).toBeUndefined()
+  })
+
+  it('调整评分只提交最终分（直接总分）；失败恢复原草稿内容', async () => {
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    aiGradingAPI.overrideGrade.mockRejectedValueOnce(new Error('offline'))
+    installDetailQueue([{ id: 7, status: 'review_required' }], 12)
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.get('#ov-final').setValue('45.12')
+    await wrapper.get('#ov-reason').setValue('按总分标准复核')
+    await wrapper.get('.review-submit').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain('44.5533 → 45.12')
+    expect(wrapper.get('[role="dialog"]').text()).not.toContain('44.5533 → 44.8733')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledWith('7', { reason: '按总分标准复核', expected_result_revision: 3, final_score_100: '45.12' })
+    expect(wrapper.get('[role="dialog"] [role="alert"]').text()).toContain('offline')
+    expect(wrapper.get('.ac-confirm-submit').attributes('disabled')).toBeUndefined()
+    expect(JSON.parse(localStorage.getItem('ai_grade_draft_v1_1_7'))).toMatchObject({ useFinal: true, reason: '按总分标准复核' })
+  })
+
+  it('返回列表回传筛选上下文；return_to 存在时沿来源返回，next 也保留来源', async () => {
+    routeState.params = { id: '7' }; routeState.path = '/teacher/ai-grading/7'
+    routeState.query = { kind: 'assignment', status: 'review_required', page: '2' }
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    installDetailQueue()
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('.ai-back-link').trigger('click')
+    expect(routerPush).toHaveBeenLastCalledWith({ path: '/teacher/ai-grading', query: { kind: 'assignment', status: 'review_required', page: '2' } })
+    await wrapper.findAll('button').find((button) => button.text() === '下一份').trigger('click')
+    expect(routerPush).toHaveBeenLastCalledWith({ path: '/teacher/ai-grading/8', query: { kind: 'assignment', status: 'review_required', page: '2' } })
+    wrapper.unmount()
+
+    routerPush.mockClear()
+    routeState.query = { return_to: '/teacher/ai-grading?status=review_required&kind=exam&page=2' }
+    const fromReturn = mountDetail()
+    await flushPromises()
+    await fromReturn.get('.ai-back-link').trigger('click')
+    expect(routerPush).toHaveBeenLastCalledWith('/teacher/ai-grading?status=review_required&kind=exam&page=2')
+    await fromReturn.findAll('button').find((button) => button.text() === '下一份').trigger('click')
+    expect(routerPush).toHaveBeenLastCalledWith({ path: '/teacher/ai-grading/8', query: { return_to: '/teacher/ai-grading?status=review_required&kind=exam&page=2' } })
+  })
+
+  it('加载失败显示错误并可重试', async () => {
+    routeState.query = {}
+    aiGradingAPI.getGrade.mockRejectedValueOnce({ response: { status: 500, data: { detail: { message: '加载失败' } } } })
+    aiGradingAPI.getGrade.mockResolvedValueOnce({ data: DETAIL_FIXTURE })
+    const wrapper = mountDetail()
+    await flushPromises()
+    expect(wrapper.text()).toContain('评分详情加载失败')
     expect(wrapper.text()).toContain('加载失败')
-  })
-
-  it('返回列表按钮回传筛选上下文', async () => {
-    routeQuery.kind = 'assignment'
-    routeQuery.status = 'review_required'
-    routeQuery.page = '2'
-    const wrapper = await mountDetail()
-    await wrapper.findAll('button').find((b) => b.text().includes('返回')).trigger('click')
+    await wrapper.findAll('button').find((button) => button.text() === '重试').trigger('click')
     await flushPromises()
-    expect(routerPush).toHaveBeenCalledWith({
-      path: '/teacher/ai-grading',
-      query: { kind: 'assignment', status: 'review_required', page: '2' },
-    })
+    expect(wrapper.text()).toContain('缺失成绩填充 · 评分复核')
   })
 })
+
+function mountDetailWith(fixture) {
+  aiGradingAPI.getGrade.mockResolvedValue({ data: fixture })
+  installDetailQueue()
+  return mountDetail()
+}

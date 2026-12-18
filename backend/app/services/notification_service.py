@@ -7,25 +7,32 @@ AI 评分完成与教师改分结果。所有条目用 ``dedupe_key`` 幂等物�
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import datetime
+from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session, SessionTransactionOrigin
 
 from app.models import (
+    Announcement,
+    Assignment,
     CodeGrade,
+    Course,
     Exam,
     ExamAnswer,
     ExamSubmission,
     GradeAppeal,
     GradeOverride,
+    JudgeQuestion,
     Notification,
     NotificationRead,
     Submission,
     User,
 )
 from app.schemas.notifications import NotificationListRead, NotificationRead as NotificationReadSchema
+from app.services.announcement_service import effective_visible_conditions
+from app.services.grading_source_service import offering_contexts
 
 NOTIFICATION_LIMIT = 50
 STUDENT_GRADE_LIMIT = 20
@@ -304,46 +311,254 @@ def _score_text(value) -> str:
         return str(value)
 
 
-def list_notifications(db: Session, user: User, unread_only: bool = False) -> NotificationListRead:
-    sync_user_notifications(db, user)
+NOTIFICATION_PAGE_SIZE_MAX = 100
 
-    query = select(Notification).where(
+
+def _announcement_notification_valid_ids(db: Session, user: User, announcement_ids, now: datetime) -> set[int]:
+    ids = {int(value) for value in announcement_ids if value is not None}
+    if not ids:
+        return set()
+    return set(db.scalars(
+        select(Announcement.id).where(
+            Announcement.id.in_(ids),
+            # 已持久化通知读取时必须重新核对原公告的生效窗口与受众。
+            effective_visible_conditions(user, now),
+        )
+    ).all())
+
+
+def revalidate_persisted_announcement_notifications(
+    db: Session, user: User, now: datetime | None = None,
+) -> int:
+    """隐藏来源公告尚未生效/已过期/已失权的持久化通知，返回隐藏条数。"""
+    now = now or datetime.now(timezone.utc)
+    rows = db.scalars(
+        select(Notification).where(
+            Notification.recipient_id == user.id,
+            Notification.visible.is_(True),
+            Notification.type == "announcement",
+        )
+    ).all()
+    if not rows:
+        return 0
+    valid = _announcement_notification_valid_ids(
+        db, user, [row.entity_id for row in rows], now,
+    )
+    hidden = 0
+    for row in rows:
+        if row.entity_id is None or row.entity_id not in valid:
+            row.visible = False
+            hidden += 1
+    if hidden:
+        db.commit()
+    return hidden
+
+
+def _work_contexts(db: Session, rows) -> dict[int, dict]:
+    """为持久化通知派生课程/教学班上下文；查不到的来源返回空上下文，不编造。"""
+    contexts: dict[int, dict] = {row.id: {} for row in rows}
+    by_kind: dict[str, list] = {}
+    for row in rows:
+        by_kind.setdefault(row.entity_kind or "", []).append(row)
+
+    def fill(selected_rows, context_by_entity):
+        for row in selected_rows:
+            context = context_by_entity.get(row.entity_id)
+            if context:
+                contexts[row.id].update(context)
+
+    def course_context(course, offering=None):
+        data = {
+            "course_id": course.id if course is not None else None,
+            "course_title": course.title if course is not None else None,
+        }
+        if offering is not None:
+            data.update(offering)
+        return data
+
+    offering_ids: set[int] = set()
+
+    ann_rows = by_kind.get("announcement", [])
+    if ann_rows:
+        ann_ids = {row.entity_id for row in ann_rows if row.entity_id is not None}
+        from app.models.teaching import CourseOffering
+        selected = db.execute(
+            select(Announcement, Course, CourseOffering)
+            .outerjoin(Course, Course.id == Announcement.course_id)
+            .outerjoin(CourseOffering, CourseOffering.id == Announcement.offering_id)
+            .where(Announcement.id.in_(ann_ids))
+        ).all() if ann_ids else []
+        announcement_ctx = {}
+        for notice, course, offering in selected:
+            ctx = course_context(course)
+            ctx.update({
+                "offering_id": notice.offering_id,
+                "offering_code": offering.code if offering is not None else None,
+                "offering_name": (offering.name if offering is not None else None),
+            })
+            if notice.offering_id:
+                offering_ids.add(notice.offering_id)
+            announcement_ctx[notice.id] = ctx
+        fill(ann_rows, announcement_ctx)
+
+    assignment_rows = by_kind.get("assignment_grading", []) + by_kind.get("deadline", [])
+    if assignment_rows:
+        ids = {row.entity_id for row in assignment_rows if row.entity_id is not None}
+        selected = db.execute(
+            select(Assignment, Course).join(Course, Course.id == Assignment.course_id)
+            .where(Assignment.id.in_(ids))
+        ).all() if ids else []
+        assignment_ctx = {}
+        for assignment, course in selected:
+            ctx = course_context(course)
+            ctx.update({"offering_id": assignment.offering_id})
+            if assignment.offering_id:
+                offering_ids.add(assignment.offering_id)
+            assignment_ctx[assignment.id] = ctx
+        fill(assignment_rows, assignment_ctx)
+
+    exam_rows = by_kind.get("exam_release", [])
+    if exam_rows:
+        ids = {row.entity_id for row in exam_rows if row.entity_id is not None}
+        selected = db.execute(
+            select(Exam, Course).join(Course, Course.id == Exam.course_id)
+            .where(Exam.id.in_(ids))
+        ).all() if ids else []
+        exam_ctx = {}
+        for exam, course in selected:
+            ctx = course_context(course)
+            ctx.update({"offering_id": exam.offering_id})
+            if exam.offering_id:
+                offering_ids.add(exam.offering_id)
+            exam_ctx[exam.id] = ctx
+        fill(exam_rows, exam_ctx)
+
+    grade_rows = by_kind.get("code_grade", [])
+    ai_rows = by_kind.get("ai_review", [])
+    if grade_rows or ai_rows:
+        grade_ids = {row.entity_id for row in grade_rows + ai_rows if row.entity_id is not None}
+        selected = db.execute(
+            select(CodeGrade, Submission, Assignment, Course)
+            .outerjoin(Submission, Submission.id == CodeGrade.submission_id)
+            .outerjoin(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+            .outerjoin(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+            .outerjoin(Course, Course.id == Assignment.course_id)
+            .where(CodeGrade.id.in_(grade_ids))
+        ).all() if grade_ids else []
+        grade_ctx = {}
+        for grade, submission, assignment, course in selected:
+            if course is not None:
+                ctx = course_context(course)
+                ctx["offering_id"] = assignment.offering_id if assignment is not None else None
+                if ctx["offering_id"]:
+                    offering_ids.add(ctx["offering_id"])
+                grade_ctx[grade.id] = ctx
+        fill(grade_rows + ai_rows, grade_ctx)
+        # 考试 AI 复核与考试改分通知：entity_id 是 CodeGrade，转考试课程上下文。
+        unresolved = [row for row in grade_rows + ai_rows if not contexts.get(row.id)]
+        if unresolved:
+            exam_selected = db.execute(
+                select(CodeGrade, Exam, Course)
+                .join(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
+                .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
+                .join(Exam, Exam.id == ExamSubmission.exam_id)
+                .join(Course, Course.id == Exam.course_id)
+                .where(CodeGrade.id.in_({row.entity_id for row in unresolved if row.entity_id is not None}))
+            ).all()
+            exam_grade_ctx = {}
+            for grade, exam, course in exam_selected:
+                ctx = course_context(course)
+                ctx["offering_id"] = exam.offering_id
+                if exam.offering_id:
+                    offering_ids.add(exam.offering_id)
+                exam_grade_ctx[grade.id] = ctx
+            fill(unresolved, exam_grade_ctx)
+
+    exp_rows = by_kind.get("experiment_review", [])
+    if exp_rows:
+        route_course: dict[int, int] = {}
+        for row in exp_rows:
+            query = parse_qs(urlsplit(row.route or "").query)
+            values = query.get("course_id") or []
+            if values and values[0].isdigit():
+                route_course[row.id] = int(values[0])
+        course_ctx = {}
+        if route_course:
+            for course in db.scalars(select(Course).where(Course.id.in_(set(route_course.values())))).all():
+                course_ctx[course.id] = course_context(course)
+        for row in exp_rows:
+            course_id = route_course.get(row.id)
+            if course_id is not None and course_id in course_ctx:
+                contexts[row.id].update(course_ctx[course_id])
+
+    if offering_ids:
+        offerings = offering_contexts(db, offering_ids)
+        for row in rows:
+            offering_id = contexts[row.id].get("offering_id")
+            offering = offerings.get(offering_id) if offering_id else None
+            if offering:
+                contexts[row.id]["offering_code"] = offering.get("offering_code")
+                contexts[row.id]["offering_name"] = offering.get("offering_name")
+                contexts[row.id]["class_name"] = offering.get("class_name")
+                if contexts[row.id].get("course_id") is None:
+                    contexts[row.id]["course_id"] = offering.get("course_id")
+                    contexts[row.id]["course_title"] = offering.get("course_title")
+            elif offering_id:
+                contexts[row.id].setdefault("class_name", None)
+    return contexts
+
+
+def list_notifications(
+    db: Session, user: User, unread_only: bool = False,
+    page: int = 1, page_size: int = 20,
+) -> NotificationListRead:
+    sync_user_notifications(db, user)
+    # 列表复核：即便物化/同步过程未覆盖，也按原公告的生效窗口与受众再过滤一次。
+    revalidate_persisted_announcement_notifications(db, user)
+
+    page = max(int(page or 1), 1)
+    page_size = min(max(int(page_size or 20), 1), NOTIFICATION_PAGE_SIZE_MAX)
+    read_ids_subquery = select(NotificationRead.notification_id).where(
+        NotificationRead.user_id == user.id
+    )
+    base_filters = [
         Notification.recipient_id == user.id,
         Notification.visible.is_(True),
-    )
+    ]
     if unread_only:
-        read_ids = select(NotificationRead.notification_id).where(
-            NotificationRead.user_id == user.id
-        )
-        query = query.where(~Notification.id.in_(read_ids))
+        base_filters.append(~Notification.id.in_(read_ids_subquery))
 
+    total = db.scalar(select(func.count(Notification.id)).where(*base_filters)) or 0
     rows = db.scalars(
-        query.order_by(Notification.created_at.desc(), Notification.id.desc()).limit(NOTIFICATION_LIMIT)
+        select(Notification).where(*base_filters)
+        .order_by(Notification.created_at.desc(), Notification.id.desc())
+        .offset((page - 1) * page_size).limit(page_size)
     ).all()
-    read_ids = set(
-        db.scalars(
-            select(NotificationRead.notification_id).where(
+    receipts = {
+        notification_id: read_at
+        for notification_id, read_at in db.execute(
+            select(NotificationRead.notification_id, NotificationRead.read_at).where(
                 NotificationRead.user_id == user.id,
                 NotificationRead.notification_id.in_([row.id for row in rows]),
             )
         ).all()
-    )
+    } if rows else {}
     unread_count = (
         db.scalar(
             select(func.count(Notification.id)).where(
                 Notification.recipient_id == user.id,
                 Notification.visible.is_(True),
-                ~Notification.id.in_(
-                    select(NotificationRead.notification_id).where(
-                        NotificationRead.user_id == user.id
-                    )
-                ),
+                ~Notification.id.in_(read_ids_subquery),
             )
         )
         or 0
     )
-    items = [
-        NotificationReadSchema(
+    contexts = _work_contexts(db, rows)
+    items = []
+    for row in rows:
+        context = contexts.get(row.id) or {}
+        read_at = receipts.get(row.id)
+        items.append(NotificationReadSchema(
             id=row.id,
             type=row.type,
             title=row.title,
@@ -353,11 +568,19 @@ def list_notifications(db: Session, user: User, unread_only: bool = False) -> No
             route=row.route or None,
             priority=row.priority,
             created_at=row.created_at,
-            is_read=row.id in read_ids,
-        )
-        for row in rows
-    ]
-    return NotificationListRead(items=items, unread_count=unread_count, total=len(items))
+            is_read=read_at is not None,
+            read_at=read_at,
+            course_id=context.get("course_id"),
+            course_title=context.get("course_title"),
+            offering_id=context.get("offering_id"),
+            offering_name=context.get("offering_name"),
+            offering_code=context.get("offering_code"),
+            class_name=context.get("class_name"),
+        ))
+    return NotificationListRead(
+        items=items, unread_count=unread_count, total=total,
+        page=page, page_size=page_size, has_more=page * page_size < total,
+    )
 
 
 def mark_notification_read(db: Session, user: User, notification_id: int) -> bool:
@@ -370,6 +593,14 @@ def mark_notification_read(db: Session, user: User, notification_id: int) -> boo
     )
     if row is None:
         return False
+    if row.type == "announcement":
+        now = datetime.now(timezone.utc)
+        valid = _announcement_notification_valid_ids(db, user, [row.entity_id], now)
+        if row.entity_id is None or row.entity_id not in valid:
+            # 已持久化通知的来源公告尚未生效/已过期/不可见：不可标为已读。
+            row.visible = False
+            db.commit()
+            return False
     existing = db.scalar(
         select(NotificationRead).where(
             NotificationRead.notification_id == notification_id,
@@ -386,6 +617,9 @@ def mark_notification_read(db: Session, user: User, notification_id: int) -> boo
 
 
 def mark_all_notifications_read(db: Session, user: User) -> int:
+    # 全部已读同样复核原公告生效窗口；不合规的公告通知先隐藏再排除。
+    now = datetime.now(timezone.utc)
+    revalidate_persisted_announcement_notifications(db, user, now)
     read = select(NotificationRead.notification_id).where(NotificationRead.user_id == user.id)
     ids = db.scalars(select(Notification.id).where(
         Notification.recipient_id == user.id, Notification.visible.is_(True),

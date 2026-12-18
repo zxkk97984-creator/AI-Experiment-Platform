@@ -11,7 +11,7 @@ import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.config import get_settings
@@ -21,6 +21,16 @@ from app.models import (AuditEvent, CodeGrade, Exam, ExamAnswer, ExamEvent, Exam
                         User)
 from app.services.student_ai_results import build_student_grading_breakdown
 from app.services.offering_service import require_student_task_write
+from app.services.exam_roster_service import (
+    build_status_groups,
+    classify_exam_status,
+    exam_roster_summary,
+    expected_exam_roster,
+    eligible_exam_roster,
+    normalize_status_filter,
+    roster_payload,
+    status_filter_matches,
+)
 
 logger = logging.getLogger("dai.exam_service")
 
@@ -838,34 +848,14 @@ def _frozen_exam_max_score(submission: ExamSubmission | None) -> float | None:
 
 def student_exam_status(exam: Exam, submission: ExamSubmission | None, now=None) -> tuple[str, bool, bool]:
     """返回 (student_status, is_completed, can_start)，只依赖服务器时间。"""
-    from app.services.time_utils import as_utc, utc_now
+    from app.services.time_utils import utc_now
     now = now or utc_now()
-    if submission:
-        # 防御异常数据（如 Demo 种子曾把未来考试写成 started）：作答尚未真正开始
-        # 前，不得暴露为 in_progress，否则倒计时会按 expires_at 显示 817:xx:xx。
-        if submission.status == "started":
-            started_at = as_utc(submission.started_at)
-            # MySQL 的 DATETIME(0) 会把微秒四舍五入到下一秒（.7 → 下一秒），刚开考的
-            # started_at 回读后可能比 now 晚不到 1 秒。留出存储精度容差，否则开考瞬间
-            # 会被误判成「尚未开始」而不下发题目；真正的未来考试（Demo 种子）仍被拦下。
-            if started_at is not None and now < started_at - timedelta(seconds=1):
-                return "scheduled", False, False
-        mapping = {
-            "started": "in_progress",
-            "submitted": "submitted",
-            "grading": "grading",
-            "graded": "graded",
-            "review_required": "review_required",
-        }
-        status = mapping.get(submission.status, submission.status)
+    # 与列表/监考/成绩/统计共用同一个状态分类：防御异常数据（如 Demo 种子曾把
+    # 未来考试写成 started）及 MySQL DATETIME(0) 的 1 秒取整容差都在这里。
+    status = classify_exam_status(exam, submission, now)
+    if submission is not None:
         return status, submission.status in _COMPLETED_SUBMISSION_STATUSES, False
-    start_at = as_utc(exam.start_at)
-    latest_start_at = as_utc(exam.end_at)
-    if start_at and now < start_at:
-        return "scheduled", False, False
-    if latest_start_at and now >= latest_start_at:
-        return "missed", False, False
-    return "ready", False, exam.status == "published"
+    return status, False, status == "ready" and exam.status == "published"
 
 
 def build_student_exam_summary(
@@ -1249,37 +1239,74 @@ def force_submit_exam_submission(submission: ExamSubmission, actor: User, db: Se
 
 
 def build_proctor_overview(exam: Exam, db: Session, *, limit: int = 200,
-                           student_id: int | None = None) -> dict:
-    """教师只读监考视图：切屏次数、累计离开时长、换机次数、最后保存时间与事件时间线。
+                           student_id: int | None = None, q: str | None = None,
+                           status: str | None = None) -> dict:
+    """教师只读监考视图：完整名单 + 统一状态 + 过程事件。
 
-    只读：不做任何写操作，既不自动交卷也不扣分——异常记录只供教师了解考试过程。
+    * ``students`` 返回「应考名单 ∪ 名单外有答卷者」的全量去重人员，不按
+      ``limit`` 截断；仅 ``events`` 仍受 ``limit`` 限制。
+    * 每个学生带统一派生状态（与列表/成绩/统计同一快照时刻）以及原始
+      ``submission_status``、``in_roster`` 标记；无答卷的应考学生也会出现。
+    * ``q``/``status`` 只过滤 ``students``；``totals`` 与 ``summary`` 始终是
+      未过滤的完整快照，卡片与名册严格同口径。
+    * 只读：不做任何写操作，既不自动交卷也不扣分。
     """
     from app.services.time_utils import utc_now
     limit = max(1, min(int(limit), 500))
+    now = utc_now()
+    normalized_status = normalize_status_filter(status, error_code="INVALID_PROCTOR_STATUS_FILTER")
+    eligible = eligible_exam_roster([exam.id])
+    eligible_ids = set(db.scalars(select(eligible.c.student_id).where(eligible.c.exam_id == exam.id)).all())
+    people = expected_exam_roster([exam.id])
     rows = db.execute(
-        select(ExamSubmission, User)
-        .join(User, User.id == ExamSubmission.student_id)
-        .where(ExamSubmission.exam_id == exam.id)
-        .order_by(ExamSubmission.id)
+        select(User, ExamSubmission)
+        .select_from(people)
+        .join(User, User.id == people.c.student_id)
+        .outerjoin(
+            ExamSubmission,
+            and_(
+                ExamSubmission.exam_id == people.c.exam_id,
+                ExamSubmission.student_id == people.c.student_id,
+            ),
+        )
+        .where(people.c.exam_id == exam.id)
+        .order_by(User.id)
     ).all()
-    students = []
-    for submission, user in rows:
-        students.append({
-            "submission_id": submission.id,
-            "student_id": submission.student_id,
+    all_students: list[dict] = []
+    for user, submission in rows:
+        in_roster = user.id in eligible_ids
+        derived_status = classify_exam_status(exam, submission, now)
+        all_students.append({
+            "submission_id": submission.id if submission else None,
+            "student_id": user.id,
             "username": user.username,
             "display_name": user.real_name or user.username,
-            "status": submission.status,
-            "started_at": submission.started_at,
-            "expires_at": submission.expires_at,
-            "submitted_at": submission.submitted_at,
-            "last_saved_at": submission.last_saved_at,
-            "blur_count": int(submission.blur_count or 0),
-            "away_total_ms": int(submission.away_total_ms or 0),
-            "device_switch_count": int(submission.device_switch_count or 0),
-            "write_generation": int(submission.write_generation or 1),
-            "score": submission.score,
+            "student_number": user.student_no or user.username,
+            "in_roster": in_roster,
+            "out_of_roster": not in_roster,
+            "status": derived_status,
+            "submission_status": submission.status if submission else None,
+            "started_at": submission.started_at if submission else None,
+            "expires_at": submission.expires_at if submission else None,
+            "submitted_at": submission.submitted_at if submission else None,
+            "last_saved_at": submission.last_saved_at if submission else None,
+            "blur_count": int(submission.blur_count or 0) if submission else 0,
+            "away_total_ms": int(submission.away_total_ms or 0) if submission else 0,
+            "device_switch_count": int(submission.device_switch_count or 0) if submission else 0,
+            "write_generation": int(submission.write_generation or 1) if submission else 0,
+            "score": submission.score if submission else None,
         })
+    keyword = (q or "").strip().lower()
+    students = [
+        row for row in all_students
+        if status_filter_matches(row["status"], row["in_roster"], normalized_status)
+        and (
+            not keyword
+            or keyword in (row["display_name"] or "").lower()
+            or keyword in (row["username"] or "").lower()
+            or keyword in (row["student_number"] or "").lower()
+        )
+    ]
     event_query = select(ExamEvent).where(ExamEvent.exam_id == exam.id)
     if student_id is not None:
         event_query = event_query.join(
@@ -1288,7 +1315,24 @@ def build_proctor_overview(exam: Exam, db: Session, *, limit: int = 200,
     events = db.scalars(
         event_query.order_by(ExamEvent.server_ts.desc(), ExamEvent.id.desc()).limit(limit)
     ).all()
-    student_by_submission = {row["submission_id"]: row["student_id"] for row in students}
+    student_by_submission = {
+        row["submission_id"]: row["student_id"] for row in all_students if row["submission_id"] is not None
+    }
+    snapshot = exam_roster_summary(db, exam.id, now=now)
+    summary = roster_payload(snapshot)
+    totals = {
+        # 兼容旧键：students 过去是答卷记录行数，现在是去重后的完整人员数。
+        "students": summary["total_people_count"],
+        "in_progress": summary["in_progress_count"],
+        "blur_count": sum(row["blur_count"] for row in all_students),
+        "away_total_ms": sum(row["away_total_ms"] for row in all_students),
+        "device_switch_count": sum(row["device_switch_count"] for row in all_students),
+        "eligible_count": summary["eligible_count"],
+        "out_of_roster_count": summary["out_of_roster_count"],
+        "not_entered_count": summary["not_entered_count"],
+        "submitted_total": summary["submitted_total"],
+        "missed_count": summary["missed_count"],
+    }
     return {
         "exam": {
             "id": exam.id, "title": exam.title, "status": exam.status,
@@ -1304,14 +1348,15 @@ def build_proctor_overview(exam: Exam, db: Session, *, limit: int = 200,
             "kind": event.kind, "payload": event.payload or {}, "client_ts": event.client_ts,
             "server_ts": event.server_ts, "duration_ms": event.duration_ms,
         } for event in events],
-        "totals": {
-            "students": len(students),
-            "in_progress": sum(1 for row in students if row["status"] == "started"),
-            "blur_count": sum(row["blur_count"] for row in students),
-            "away_total_ms": sum(row["away_total_ms"] for row in students),
-            "device_switch_count": sum(row["device_switch_count"] for row in students),
-        },
-        "server_now": utc_now(),
+        "totals": totals,
+        "summary": summary,
+        "groups": build_status_groups(snapshot),
+        "as_of": now,
+        "server_now": now,
+        "refreshed_at": now,
+        "filtered_count": len(students),
+        "total_people_count": summary["total_people_count"],
+        "status_filter": normalized_status,
     }
 
 

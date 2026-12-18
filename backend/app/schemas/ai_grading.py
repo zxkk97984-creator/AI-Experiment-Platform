@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 # ── 测试组配置 ──
@@ -249,22 +250,50 @@ class AIGradeResponse(BaseModel):
 
 
 class GradeOverrideCreate(BaseModel):
-    """教师覆盖评分请求"""
+    """教师覆盖评分请求（带结果修订锁与十进制定点分项）。"""
 
-    algorithm_score: float | None = Field(default=None, ge=0, le=20)
-    quality_score: float | None = Field(default=None, ge=0, le=10)
-    final_score_100: float | None = Field(default=None, ge=0, le=100)
+    model_config = ConfigDict(extra="forbid")
+
+    expected_result_revision: int = Field(ge=0)
+    algorithm_score: Decimal | None = Field(default=None, ge=0, le=20, decimal_places=4)
+    quality_score: Decimal | None = Field(default=None, ge=0, le=10, decimal_places=4)
+    final_score_100: Decimal | None = Field(default=None, ge=0, le=100, decimal_places=4)
     # 确定性分（功能/边界）：仅在评分记录里缺失时才需要教师显式给出——
     # 不允许把"缺失"当成 0 参与合分（会把 60 分权重凭空抹掉）。
-    functional_score: float | None = Field(default=None, ge=0, le=60)
-    robustness_score: float | None = Field(default=None, ge=0, le=10)
+    functional_score: Decimal | None = Field(default=None, ge=0, le=60, decimal_places=4)
+    robustness_score: Decimal | None = Field(default=None, ge=0, le=10, decimal_places=4)
     reason: str = Field(min_length=3, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def reason_nonblank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("必须填写复核理由")
+        return value
 
     @model_validator(mode="after")
     def validate_at_least_one(self) -> GradeOverrideCreate:
         if self.algorithm_score is None and self.quality_score is None and self.final_score_100 is None:
             raise ValueError("至少需要指定 algorithm_score、quality_score 或 final_score_100 之一")
         return self
+
+
+class GradeReviewConfirm(BaseModel):
+    """核对无误：确认既有 AI 分数，不提交任何分数或伪造覆盖分。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_result_revision: int = Field(ge=0)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @field_validator("reason")
+    @classmethod
+    def reason_nonblank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("核对无误必须填写理由")
+        return value
 
 
 # ── 安全导出（学生可见） ──

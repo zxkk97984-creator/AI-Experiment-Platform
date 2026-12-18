@@ -1,6 +1,6 @@
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import defer
 
@@ -14,6 +14,7 @@ from app.schemas.gradebook import GradebookBinding, AdjustmentUpdate, ConfigUpda
 from app.services import gradebook_service as grades
 from app.services.account_service import audit
 from app.services.offering_service import require_offering
+from app.services.time_utils import utc_now
 
 router = APIRouter(prefix='/gradebooks', tags=['gradebooks'])
 
@@ -73,8 +74,13 @@ def list_offerings(db=Depends(get_db), user=Depends(get_current_user)):
 
 
 @router.get('/offerings/{offering_id}')
-def read(offering_id: int, include_draft: bool = False, db=Depends(get_db), user=Depends(get_current_user)):
-    return grades.read_book(db, offering_id, user, include_draft=include_draft)
+def read(offering_id: int, include_draft: bool = False,
+         blocker_offset: int = Query(0, ge=0), blocker_limit: int = Query(100, ge=1, le=500),
+         db=Depends(get_db), user=Depends(get_current_user)):
+    result = grades.read_book(db, offering_id, user, include_draft=include_draft)
+    if result.get('draft') is not None:
+        grades.paginate_draft_blockers(result['draft'], blocker_offset, blocker_limit)
+    return result
 
 
 @router.put('/offerings/{offering_id}/config')
@@ -82,6 +88,18 @@ def configure(offering_id: int, payload: ConfigUpdate, db=Depends(get_db), user=
     grades.save_config(db, offering_id, user, payload)
     db.commit()
     return grades.read_book(db, offering_id, user, include_draft=True)
+
+
+@router.post('/offerings/{offering_id}/config/preflight')
+def preflight_config(offering_id: int, payload: ConfigUpdate, db=Depends(get_db),
+                     user=Depends(require_roles('teacher', 'admin'))):
+    return grades.preflight_config(db, offering_id, user, payload)
+
+
+@router.post('/offerings/{offering_id}/config/restore-default/preflight')
+def preflight_restore_default(offering_id: int, payload: RevisionAction, db=Depends(get_db),
+                              user=Depends(require_roles('teacher', 'admin'))):
+    return grades.preflight_restore_default(db, offering_id, user, payload)
 
 
 @router.post('/offerings/{offering_id}/config/restore-default')
@@ -105,6 +123,13 @@ def change_binding(offering_id: int, kind: Literal['assignment', 'exam', 'experi
     grades.sync_binding(db, offering_id, user.id, kind, ident, title, payload, None)
     db.commit()
     return {'ok': True}
+
+
+@router.post('/offerings/{offering_id}/binding/{kind}/{ident}/preflight')
+def preflight_binding(offering_id: int, kind: Literal['assignment', 'exam', 'experiment'], ident: int,
+                      payload: GradebookBinding, db=Depends(get_db),
+                      user=Depends(require_roles('teacher', 'admin'))):
+    return grades.preflight_binding(db, offering_id, user, kind, ident, payload)
 
 
 @router.get('/offerings/{offering_id}/binding-options')
@@ -205,8 +230,26 @@ def snapshot(snapshot_id: str, db=Depends(get_db), user=Depends(get_current_user
 
 @router.get('/snapshots/{snapshot_id}/export')
 def export(snapshot_id: str, format: Literal['xlsx', 'csv'] = 'xlsx', db=Depends(get_db), user=Depends(get_current_user)):
-    result = grades.export_snapshot(db, require_snapshot(db, snapshot_id), user, format)
+    frozen = require_snapshot(db, snapshot_id)
+    result = grades.export_snapshot(db, frozen, user, format)
     db.commit()
+    generated_at = utc_now().isoformat()
     media = 'text/csv; charset=utf-8' if format == 'csv' else 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-    return Response(result, media_type=media, headers={'Content-Disposition': f'attachment; filename="course-grades.{format}"',
-                    'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'})
+    headers = {
+        'Content-Disposition': f'attachment; filename="course-grades-v{frozen.revision}-{frozen.id}.{format}"',
+        'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+        'X-Gradebook-Version': str(frozen.revision),
+        'X-Gradebook-Snapshot-Id': frozen.id,
+        'X-Gradebook-Generated-At': generated_at,
+        'X-Gradebook-Kind': frozen.kind,
+        'X-Gradebook-Payload-Hash': frozen.payload_hash,
+        # 通用别名便于下载客户端/网关直接读取，不改变上面的主契约。
+        'X-Snapshot-Id': frozen.id,
+        'X-Snapshot-Revision': str(frozen.revision),
+        'X-Generated-At': generated_at,
+        'ETag': f'"{frozen.payload_hash}"',
+        'Access-Control-Expose-Headers': ('Content-Disposition, X-Gradebook-Version, X-Gradebook-Snapshot-Id, '
+                                          'X-Gradebook-Generated-At, X-Gradebook-Kind, X-Gradebook-Payload-Hash, '
+                                          'X-Snapshot-Id, X-Snapshot-Revision, X-Generated-At, ETag'),
+    }
+    return Response(result, media_type=media, headers=headers)

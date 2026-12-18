@@ -101,4 +101,53 @@ describe('分页候选确认窗口', () => {
     await wrapper.get('input[type="search"]').trigger('keydown.esc')
     expect(wrapper.emitted('close')).toHaveLength(1)
   })
+
+  it('H03 第二行辨识信息在候选项与已选项中保留，确认仍返回完整行对象', async () => {
+    const rows = [
+      { id: 1, name: 'Python 与 AI 实验全流程', code: '课程 1', owner: '张明远', role: '负责人' },
+      { id: 2, name: 'Python 与 AI 实验全流程', code: 'DEMO-PARALLEL', owner: '李老师', role: '任课教师' },
+    ]
+    const fetchPage = paginate(rows)
+    const wrapper = await open({
+      fetchPage,
+      label: row => row.name,
+      meta: row => [`课程编号 ${row.code}`, row.owner, row.role],
+      selected: [rows[0]],
+    })
+    expect(wrapper.get('[aria-label="已选项目"]').text()).toContain('课程编号 课程 1')
+    expect(wrapper.get('[aria-label="已选项目"]').text()).toContain('张明远')
+    expect(wrapper.findAll('.candidate-row')[0].text()).toContain('课程编号 课程 1')
+    expect(wrapper.findAll('.candidate-row')[1].text()).toContain('课程编号 DEMO-PARALLEL')
+    expect(wrapper.findAll('.candidate-row')[1].text()).toContain('任课教师')
+    await wrapper.findAll('.candidate-row')[1].get('input').setValue(true)
+    await button(wrapper, '确认选择').trigger('click')
+    expect(wrapper.emitted('confirm')[0][0]).toEqual([rows[1]])
+  })
+
+  it('H03 中文组词期间不发起搜索，组词结束后按 250ms 防抖查询', async () => {
+    vi.useFakeTimers()
+    const fetchPage = paginate(dataSet(30, '课程'))
+    const wrapper = await open({ fetchPage })
+    const initialCalls = fetchPage.mock.calls.length
+    const search = wrapper.get('input[type="search"]')
+    await search.trigger('compositionstart')
+    await search.setValue('课程1')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(fetchPage).toHaveBeenCalledTimes(initialCalls)
+    await search.trigger('compositionend')
+    await vi.advanceTimersByTimeAsync(249)
+    expect(fetchPage).toHaveBeenCalledTimes(initialCalls)
+    await vi.advanceTimersByTimeAsync(1); await flushPromises()
+    expect(fetchPage).toHaveBeenLastCalledWith({ page: 1, page_size: 20, q: '课程1' })
+    expect(wrapper.findAll('.candidate-row')).toHaveLength(11)
+  })
+
+  it('无匹配候选时展示空态，仍保留已选项', async () => {
+    const wrapper = await open({ selected: [dataSet(1)[0]] })
+    await wrapper.get('input[type="search"]').setValue('不存在的名字')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    await flushPromises()
+    expect(wrapper.get('.candidate-results').text()).toContain('没有匹配的候选')
+    expect(wrapper.get('[aria-label="已选项目"]').text()).toContain('候选1')
+  })
 })

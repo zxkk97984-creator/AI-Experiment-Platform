@@ -57,6 +57,18 @@ describe('LessonExperimentEditor', () => {
     expect(wrapper.find('.save-state').text()).toBe('未保存')
   })
 
+  it('A01 结构：H1 标题、类型页签与左右实时预览双栏', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterWith('已有任务') })
+    const wrapper = await mountEditor()
+    expect(wrapper.find('h1.lesson-title-heading input.title-input').exists()).toBe(true)
+    expect(wrapper.findAll('.type-tabs .type-tab').map((tab) => tab.text())).toEqual(['讲义', '视频', 'Notebook实验', '普通实验', '课时设置'])
+    expect(wrapper.get('.type-tab.is-active').text()).toBe('普通实验')
+    expect(wrapper.find('.lesson-split .pane-edit #experiment-task').exists()).toBe(true)
+    expect(wrapper.find('.lesson-split .pane-preview .lesson-content').exists()).toBe(true)
+    await wrapper.find('#experiment-task').setValue('实时任务标题')
+    expect(wrapper.get('.pane-preview .lesson-content').text()).toContain('实时任务标题')
+  })
+
   it('发布期间继续编辑提交要求，成功后仍提示未保存', async () => {
     coursesAPI.getChapters.mockResolvedValue({ data: chapterWith('实验一') })
     let finish
@@ -130,7 +142,7 @@ describe('LessonExperimentEditor', () => {
     const wrapper = await mountEditor()
     const publishBtn = wrapper.find('.publish-btn')
     expect(publishBtn.exists()).toBe(true)
-    expect(publishBtn.text()).toBe('发布')
+    expect(publishBtn.text()).toBe('发布课时')
     await publishBtn.trigger('click')
     await flushPromises()
     expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', {
@@ -186,6 +198,6 @@ describe('LessonExperimentEditor', () => {
     await flushPromises()
     expect(appState.showToast).toHaveBeenCalledWith('发布失败，请重试', 'error')
     expect(wrapper.find('.save-state').text()).toBe('未保存')
-    expect(wrapper.find('.publish-btn').text()).toBe('发布')
+    expect(wrapper.find('.publish-btn').text()).toBe('发布课时')
   })
 })

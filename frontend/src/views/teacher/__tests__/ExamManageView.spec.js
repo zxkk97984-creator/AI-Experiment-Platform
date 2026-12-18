@@ -1,366 +1,419 @@
-/** 考试管理页 ExamManageView 组件测试：列表加载、创建弹窗、课程选择弹窗（点选/手输回填）、提交 payload 携带数字 course_id */
-/** 课程选择交互与作业管理页一致：单一课程展示框触发弹窗，弹窗内列表点选或手输 ID，未选择显示「选择课程」 */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+/**
+ * E01 考试管理：A01 版式 + 当前班上下文 + 服务端筛选/分页/URL 恢复 + 防抖/IME 搜索；
+ * 统一计数分列（未入场/作答中/累计已交/应考），旧字段兼容；创建考试集成（防重入/失败保留/成功跳转）。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 const pushMock = vi.hoisted(() => vi.fn())
+const replaceMock = vi.hoisted(() => vi.fn())
 const showToastMock = vi.hoisted(() => vi.fn())
+const navigation = vi.hoisted(() => ({ route: { path: '/teacher/exams', params: {}, query: {} } }))
 
 vi.mock('vue-router', () => ({
-  useRouter: () => ({ push: pushMock }),
-  // 页面按当前已鉴权路由计算 teacher/admin 链接前缀
-  useRoute: () => ({ path: '/teacher/exams', params: {} }),
-  createRouter: vi.fn(() => ({
-    beforeEach: vi.fn(),
-    afterEach: vi.fn(),
-    beforeResolve: vi.fn(),
-    push: pushMock,
-    replace: vi.fn(),
-    currentRoute: { value: { path: '/teacher/exams' } },
-  })),
+  useRouter: () => ({ push: pushMock, replace: replaceMock }),
+  useRoute: () => navigation.route,
+  createRouter: vi.fn(() => ({ beforeEach: vi.fn(), afterEach: vi.fn(), beforeResolve: vi.fn(), push: pushMock, replace: replaceMock, currentRoute: { value: { path: '/teacher/exams' } } })),
   createWebHistory: vi.fn(() => ({})),
 }))
-
-vi.mock('../../../api/exams', () => ({
-  examsAPI: { list: vi.fn(), create: vi.fn(), update: vi.fn() },
-}))
-
+vi.mock('../../../api/exams', () => ({ examsAPI: { list: vi.fn(), create: vi.fn() } }))
 vi.mock('../../../api/offerings', () => ({ offeringsAPI: { list: vi.fn(), options: vi.fn() } }))
-
-vi.mock('../../../api/courses', () => ({
-  coursesAPI: { list: vi.fn() },
-}))
-
-vi.mock('../../../stores/app', () => ({
-  useAppStore: () => ({ showToast: showToastMock }),
-}))
+vi.mock('../../../api/courses', () => ({ coursesAPI: { list: vi.fn() } }))
+vi.mock('../../../api/academics', () => ({ academicsAPI: { listTerms: vi.fn() } }))
+vi.mock('../../../stores/app', () => ({ useAppStore: () => ({ showToast: showToastMock }) }))
 
 import { examsAPI } from '../../../api/exams.js'
 import { offeringsAPI } from '../../../api/offerings.js'
 import { coursesAPI } from '../../../api/courses.js'
+import { academicsAPI } from '../../../api/academics.js'
+import { resetTeacherContext, useTeacherContext } from '../../../stores/teacherContext.js'
 
-const courses = [
-  { id: 10001, title: '机器学习' },
-  { id: 10002, title: '深度学习' },
+const courses = [{ id: 10001, title: '机器学习', code: 'CS101' }, { id: 10002, title: '深度学习', code: 'CS102' }]
+const offerings = [
+  { id: 501, course_id: 10001, status: 'active', term_name: '2026 秋季', class_name: '大数据合班', code: 'DEMO-1' },
+  { id: 502, course_id: 10002, status: 'active', term_name: '2026 秋季', class_name: '平行班 B', code: 'DEMO-2' },
 ]
 
 async function mountPage() {
   const mod = await import('../ExamManageView.vue')
-  return mount(mod.default, {
-    global: {
-      stubs: { AppLayout: { template: '<div><slot /></div>' } },
-    },
+  const wrapper = mount(mod.default, {
+    attachTo: document.body,
+    global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true } },
   })
+  await flushPromises()
+  return wrapper
 }
-
-/** 点击页头「创建考试」打开创建弹窗 */
-async function openCreateForm(wrapper) {
-  const btn = wrapper.findAll('button').find((b) => b.text().includes('创建考试'))
-  expect(btn, '页面应有「创建考试」按钮').toBeDefined()
-  await btn.trigger('click')
-}
-
-/** 点击课程展示框打开课程选择弹窗 */
-async function openCourseModal(wrapper) {
-  const picker = wrapper.find('.course-picker')
-  expect(picker, '创建表单内应有课程展示框').toBeDefined()
-  await picker.trigger('click')
-}
-
-/** 在课程选择弹窗中点击指定 ID 的课程项 */
-async function pickCourseItem(wrapper, id) {
-  const item = wrapper.findAll('.course-item').find((b) => b.text().includes(`ID: ${id}`))
-  expect(item, '课程弹窗应有对应课程项').toBeDefined()
-  await item.trigger('click')
-}
-
-/** 在课程选择弹窗中手输课程 ID 并点「确定」 */
-async function confirmManualCourse(wrapper, id) {
-  await wrapper.find('.course-id-input').setValue(id)
-  await wrapper.find('.manual-confirm').trigger('click')
-}
-
-/** 在创建弹窗内点「确定」提交 */
-async function submitCreate(wrapper) {
-  const btn = wrapper.findAll('.create-form button').find((b) => b.text().trim() === '确定')
-  expect(btn, '创建弹窗应有「确定」按钮').toBeDefined()
-  await btn.trigger('click')
+async function searchEnter(wrapper, value) {
+  const input = wrapper.get('input[aria-label="搜索考试名称或课程"]')
+  await input.setValue(value)
+  await input.trigger('keydown', { key: 'Enter' })
   await flushPromises()
 }
+async function pickCourse(wrapper, text) {
+  const trigger = wrapper.get('[data-testid="exam-course"] button.ta-input')
+  trigger.element.click()
+  await nextTick()
+  await flushPromises()
+  const option = wrapper.findAll('.ta-select-option').find(node => node.text().includes(text))
+  expect(option, `应找到选项 ${text}`).toBeTruthy()
+  await option.trigger('click')
+  await nextTick()
+  await flushPromises()
+}
+function rowByTitle(wrapper, title) {
+  return wrapper.findAll('.exam-manage-table tbody tr').find(row => row.text().includes(title))
+}
 
-describe('考试管理页 ExamManageView', () => {
+describe('考试管理页 ExamManageView（E01）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
-    vi.clearAllMocks()
-    offeringsAPI.options.mockResolvedValue({ data: { items: [] } })
-    pushMock.mockClear()
-    examsAPI.list.mockResolvedValue({ data: { items: [] } })
+    vi.resetAllMocks()
+    resetTeacherContext()
+    sessionStorage.clear()
+    navigation.route = { path: '/teacher/exams', params: {}, query: {} }
+    academicsAPI.listTerms.mockResolvedValue({ data: { items: [{ id: 1, name: '2026 秋季', status: 'active' }] } })
+    offeringsAPI.list.mockResolvedValue({ data: { items: offerings, total: offerings.length, page: 1, page_size: 200 } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: offerings } })
+    coursesAPI.list.mockResolvedValue({ data: { items: courses, total: courses.length, page_size: 100 } })
+    examsAPI.list.mockResolvedValue({ data: { items: [], total: 0, page: 1, page_size: 10 } })
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    document.body.innerHTML = ''
   })
 
-  it('课程筛选与创建弹窗均能选到后续分页的课程', async () => {
+  it('从后续分页加载全部课程，并用当前教学班上下文过滤；可切换查看全部教学班', async () => {
     coursesAPI.list
       .mockResolvedValueOnce({ data: { items: [courses[0]], total: 2, page_size: 1 } })
       .mockResolvedValueOnce({ data: { items: [courses[1]], total: 2, page_size: 1 } })
+    useTeacherContext().setOffering(501)
     const wrapper = await mountPage()
-    await flushPromises()
     expect(coursesAPI.list).toHaveBeenNthCalledWith(1, { page: 1, page_size: 100 })
     expect(coursesAPI.list).toHaveBeenNthCalledWith(2, { page: 2, page_size: 1 })
-    expect(wrapper.get('select[aria-label="课程筛选"]').text()).toContain('深度学习')
-    await openCreateForm(wrapper)
-    await openCourseModal(wrapper)
-    await pickCourseItem(wrapper, 10002)
-    expect(wrapper.get('.course-picker').text()).toContain('深度学习')
+    expect(examsAPI.list).toHaveBeenCalledWith({ page: 1, page_size: 10, sort: 'updated_desc', offering_id: 501 })
+    expect(wrapper.get('.exam-manage').text()).toContain('当前教学班 #501')
+    const toggle = wrapper.findAll('button').find(node => node.text() === '查看全部教学班')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 10, sort: 'updated_desc' })
+    expect(replaceMock).toHaveBeenLastCalledWith(expect.objectContaining({ query: expect.objectContaining({ offering_id: '501', scope: 'all' }) }))
+    expect(wrapper.findAll('button').some(node => node.text() === '仅看当前班')).toBe(true)
     wrapper.unmount()
   })
 
-  it.each(['成功', '失败'])('旧考试查询晚到（%s）不会覆盖新结果或误报', async result => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
+  it('从 URL 恢复页签/类型/排序/搜索/分页，并在变更时写回 URL（重置页码）', async () => {
+    navigation.route = {
+      path: '/teacher/exams', params: {},
+      query: { tab: 'draft', kind: 'midterm', sort: 'title_asc', q: '期中', page: '2', size: '20' },
+    }
     const wrapper = await mountPage()
+    expect(examsAPI.list).toHaveBeenCalledWith({ page: 2, page_size: 20, sort: 'title_asc', status: 'draft', exam_kind: 'midterm', q: '期中' })
+    expect(wrapper.get('input[aria-label="搜索考试名称或课程"]').element.value).toBe('期中')
+    expect(wrapper.get('.exam-tab.is-active').text()).toBe('草稿')
+    expect(wrapper.get('select[aria-label="考试类型筛选"]').element.value).toBe('midterm')
+    expect(wrapper.get('select[aria-label="排序"]').element.value).toBe('title_asc')
+
+    const activeTab = wrapper.findAll('.exam-tab').find(node => node.text() === '进行中')
+    await activeTab.trigger('click')
     await flushPromises()
-    let finish
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 20, sort: 'title_asc', status: 'published', phase: 'active', exam_kind: 'midterm', q: '期中' })
+    expect(replaceMock).toHaveBeenLastCalledWith({
+      path: '/teacher/exams',
+      query: { tab: 'active', kind: 'midterm', sort: 'title_asc', q: '期中', size: '20' },
+    })
+
+    await wrapper.get('select[aria-label="考试类型筛选"]').setValue('all')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 20, sort: 'title_asc', status: 'published', phase: 'active', q: '期中' })
+
+    const upcoming = wrapper.findAll('.exam-tab').find(node => node.text() === '未开始')
+    await upcoming.trigger('click')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 1, status: 'published', phase: 'upcoming' }))
+
+    await wrapper.get('select[aria-label="排序"]').setValue('updated_desc')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ sort: 'updated_desc', phase: 'upcoming' }))
+    wrapper.unmount()
+  })
+
+  it('新会话深链 page=2 无 offering_id：教学班上下文自动补全时保留原 page/filter 并写入 URL', async () => {
+    navigation.route = {
+      path: '/teacher/exams', params: {},
+      query: { page: '2', tab: 'active', kind: 'midterm', q: '期中', sort: 'title_asc', size: '20' },
+    }
+    const wrapper = await mountPage()
+    // 上下文尚未加载：先按原深链条件请求，没有 offering_id
+    expect(examsAPI.list).toHaveBeenNthCalledWith(1, {
+      page: 2, page_size: 20, sort: 'title_asc', status: 'published', phase: 'active', exam_kind: 'midterm', q: '期中',
+    })
+    examsAPI.list.mockClear()
+    replaceMock.mockClear()
+    // AppLayout 中 TeacherSidebar 的 onMounted 会调用 context.load() 自动选中第一个教学班
+    await useTeacherContext().load()
+    await flushPromises()
+    await nextTick()
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenCalledTimes(1)
+    expect(examsAPI.list).toHaveBeenCalledWith({
+      page: 2, page_size: 20, sort: 'title_asc', status: 'published', phase: 'active', exam_kind: 'midterm', q: '期中', offering_id: 501,
+    })
+    expect(replaceMock).toHaveBeenLastCalledWith({
+      path: '/teacher/exams',
+      query: expect.objectContaining({
+        offering_id: '501', page: '2', size: '20', tab: 'active', kind: 'midterm', q: '期中', sort: 'title_asc',
+      }),
+    })
+    expect(replaceMock.mock.calls.at(-1)[0].query).not.toHaveProperty('scope')
+    const crumbs = wrapper.get('.exam-crumbs').text()
+    expect(crumbs).toContain('当前教学班')
+    expect(crumbs).toContain('大数据合班 · DEMO-1')
+
+    // 之后用户主动在侧栏切换教学班：仍应重置到第一页并按新教学班过滤
+    examsAPI.list.mockClear()
+    useTeacherContext().setOffering(502)
+    await nextTick()
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({
+      page: 1, page_size: 20, sort: 'title_asc', status: 'published', phase: 'active', exam_kind: 'midterm', q: '期中', offering_id: 502,
+    })
+    wrapper.unmount()
+  })
+
+  it('搜索输入约 250ms 防抖，中文 IME 组词期间不查询，组词结束后才查询', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const wrapper = await mountPage()
+    examsAPI.list.mockClear()
+    const input = wrapper.get('input[aria-label="搜索考试名称或课程"]')
+    await input.setValue('期中')
+    await input.trigger('input')
+    expect(examsAPI.list).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(200)
+    expect(examsAPI.list).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(60)
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenCalledTimes(1)
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ q: '期中', page: 1 }))
+
+    examsAPI.list.mockClear()
+    await input.trigger('compositionstart')
+    await input.setValue('期中测试')
+    await input.trigger('input')
+    await vi.advanceTimersByTimeAsync(400)
+    expect(examsAPI.list).not.toHaveBeenCalled()
+    await input.trigger('compositionend')
+    await vi.advanceTimersByTimeAsync(250)
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenCalledTimes(1)
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ q: '期中测试' }))
+    wrapper.unmount()
+  })
+
+  it('旧搜索响应晚到不会覆盖新结果；当前筛选失败时清空列表并可重试', async () => {
+    const wrapper = await mountPage()
+    let finishOld
     examsAPI.list
-      .mockImplementationOnce(() => new Promise((resolve, reject) => {
-        finish = () => result === '成功'
-          ? resolve({ data: { items: [{ id: 1, title: '蓝组考试' }], total: 23 } })
-          : reject(new Error('旧请求失败'))
-      }))
-      .mockResolvedValueOnce({ data: { items: [{ id: 2, title: '绿组考试' }], total: 1 } })
-    const search = wrapper.get('input[aria-label="搜索考试名称或课程"]')
-    await search.setValue('蓝组')
-    await search.setValue('绿组')
-    await flushPromises()
-    finish()
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockResolvedValueOnce({ data: { items: [{ id: 2, title: '绿组考试', status: 'draft' }], total: 1 } })
+    await searchEnter(wrapper, '蓝组')
+    await searchEnter(wrapper, '绿组')
+    expect(wrapper.get('.exam-table').text()).toContain('绿组考试')
+    finishOld({ data: { items: [{ id: 1, title: '蓝组考试', status: 'draft' }], total: 23 } })
     await flushPromises()
     expect(wrapper.get('.exam-table').text()).toContain('绿组考试')
-    expect(wrapper.get('.exam-count').text()).toContain('共 1 场')
+    expect(wrapper.text()).not.toContain('蓝组考试')
     expect(showToastMock).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
 
-  it('当前筛选请求失败后清除旧考试及操作入口，并可重试', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    examsAPI.list.mockResolvedValueOnce({ data: { items: [{ id: 1, title: '蓝组考试' }] } })
-    const wrapper = await mountPage()
-    await flushPromises()
-    examsAPI.list.mockRejectedValueOnce(new Error('请求失败'))
-    await wrapper.get('input[aria-label="搜索考试名称或课程"]').setValue('绿组')
-    await flushPromises()
+    examsAPI.list.mockRejectedValueOnce(new Error('offline'))
+    await searchEnter(wrapper, '失败')
     expect(wrapper.find('.exam-table').exists()).toBe(false)
-    expect(wrapper.find('.exam-count').exists()).toBe(false)
-    examsAPI.list.mockResolvedValueOnce({ data: { items: [{ id: 2, title: '绿组考试' }] } })
+    expect(wrapper.get('[role="alert"]').text()).toContain('考试加载失败')
+    examsAPI.list.mockResolvedValueOnce({ data: { items: [{ id: 3, title: '恢复考试', status: 'draft' }], total: 1 } })
     await wrapper.get('[role="alert"] button').trigger('click')
     await flushPromises()
-    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ q: '绿组' }))
-    expect(wrapper.get('.exam-table').text()).toContain('绿组考试')
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ q: '失败' }))
+    expect(wrapper.get('.exam-table').text()).toContain('恢复考试')
     wrapper.unmount()
   })
 
-  it('加载并展示考试列表', async () => {
-    examsAPI.list.mockResolvedValue({
-      data: { items: [{ id: 1, title: '期中考试', status: 'draft', duration_minutes: 60 }] },
-    })
+  it('服务端分页使用 total；URL 指向的页尾已被删空时自动回退上一页并重读', async () => {
+    navigation.route = { path: '/teacher/exams', params: {}, query: { page: '3', size: '10' } }
+    examsAPI.list
+      .mockResolvedValueOnce({ data: { items: [], total: 20, page: 3, page_size: 10 } })
+      .mockResolvedValueOnce({ data: { items: [{ id: 20, title: '最后一页考试', status: 'draft' }], total: 20, page: 2, page_size: 10 } })
     const wrapper = await mountPage()
-    await flushPromises()
-    expect(wrapper.text()).toContain('期中考试')
+    // 第 3 页已空：自动回退到第 2 页并重读，不展示空页
+    expect(examsAPI.list).toHaveBeenLastCalledWith(expect.objectContaining({ page: 2 }))
+    expect(wrapper.get('.exam-table').text()).toContain('最后一页考试')
+    expect(wrapper.get('.exam-pagination-total').text()).toBe('共 20 场考试')
+    expect(wrapper.get('[aria-label="考试列表分页"] .is-active').text()).toBe('2')
+    wrapper.unmount()
   })
 
-  it('按 UTC 比较服务器当前时间和未带后缀的考试截止时间', async () => {
-    examsAPI.list.mockResolvedValue({ data: { items: [{
-      id: 1, title: '期中考试', status: 'published', duration_minutes: 60,
-      end_at: '2026-12-31T15:00:00', server_now: '2026-12-31T14:45:00Z',
-    }] } })
+  it('服务端分页使用 total 与 URL 页码；点击下一页按新页码请求', async () => {
+    examsAPI.list
+      .mockResolvedValueOnce({ data: { items: [{ id: 1, title: '第一页考试', status: 'draft' }], total: 25, page: 1, page_size: 10 } })
+      .mockResolvedValueOnce({ data: { items: [{ id: 11, title: '第二页考试', status: 'draft' }], total: 25, page: 2, page_size: 10 } })
     const wrapper = await mountPage()
+    expect(wrapper.get('.exam-pagination-total').text()).toBe('共 25 场考试')
+    await wrapper.get('[aria-label="考试列表分页"] button[aria-label="下一页"]').trigger('click')
     await flushPromises()
-    expect(wrapper.get('.status-pill').classes()).toContain('published')
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 2, page_size: 10, sort: 'updated_desc' })
+    expect(wrapper.get('.exam-table').text()).toContain('第二页考试')
+    expect(replaceMock).toHaveBeenLastCalledWith({ path: '/teacher/exams', query: { page: '2' } })
+    wrapper.unmount()
   })
 
-  it('把筛选和排序交给服务端，并按 total 分页', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    examsAPI.list.mockResolvedValue({
-      data: {
-        items: [{ id: 1, title: '目标考试', status: 'draft', course_id: 10001, duration_minutes: 60 }],
-        page: 1,
-        page_size: 10,
-        total: 25,
+  it('分列展示未入场/作答中/累计已交/应考（新字段），不同状态动作不同，旧字段仅回退为已交与应考', async () => {
+    const base = { status: 'published', duration_minutes: 60, server_now: '2026-12-17T12:00:00Z' }
+    examsAPI.list.mockResolvedValue({ data: { total: 5, items: [
+      {
+        ...base, id: 1, title: '进行中考试', exam_kind: 'quiz', start_at: '2026-12-17T11:00:00Z', end_at: '2026-12-17T13:00:00Z',
+        eligible_count: 60, expected_count: 60, not_entered_count: 58, in_progress_count: 1, submitted_total: 1,
+        submitted_breakdown: { submitted: 0, grading: 0, review_required: 0, graded: 1 }, total_people_count: 60,
       },
-    })
+      { ...base, id: 2, title: '草稿考试', status: 'draft', expected_count: 0 },
+      { ...base, id: 3, title: '未开始考试', start_at: '2026-12-18T01:00:00Z', end_at: '2026-12-18T03:00:00Z', eligible_count: 30, expected_count: 30, not_entered_count: 30, in_progress_count: 0, submitted_total: 0, submitted_breakdown: { submitted: 0, grading: 0, review_required: 0, graded: 0 } },
+      { ...base, id: 4, title: '已结束考试', start_at: '2026-12-10T01:00:00Z', end_at: '2026-12-10T03:00:00Z', eligible_count: 20, expected_count: 20, not_entered_count: 1, in_progress_count: 0, submitted_total: 19, missed_count: 1, submitted_breakdown: { submitted: 0, grading: 0, review_required: 0, graded: 19 } },
+      { ...base, id: 5, title: '旧字段考试', expected_count: 60, participant_count: 2 },
+    ] } })
     const wrapper = await mountPage()
-    await flushPromises()
+    const activeRow = rowByTitle(wrapper, '进行中考试')
+    expect(activeRow.findAll('td')[1].text()).toBe('进行中')
+    expect(activeRow.findAll('td')[3].text()).toBe('58')
+    expect(activeRow.findAll('td')[4].text()).toBe('1')
+    expect(activeRow.findAll('td')[5].text()).toContain('已评分 1')
+    expect(activeRow.findAll('td')[6].text()).toBe('60')
+    expect(activeRow.get('.exam-state').text()).toContain('进行中')
+    expect(activeRow.findAll('.exam-row-action').map(node => node.text())).toEqual(['进入监考'])
 
-    expect(examsAPI.list).toHaveBeenCalledWith({
-      page: 1,
-      page_size: 10,
-      sort: 'updated_desc',
-    })
-    const next = wrapper.find('[aria-label="考试列表分页"] button[aria-label="下一页"]')
-    expect(next.exists()).toBe(true)
-    await next.trigger('click')
-    await flushPromises()
-    expect(examsAPI.list).toHaveBeenLastCalledWith({
-      page: 2,
-      page_size: 10,
-      sort: 'updated_desc',
-    })
+    const draftRow = rowByTitle(wrapper, '草稿考试')
+    expect(draftRow.findAll('td')[1].text()).toBe('草稿')
+    expect(draftRow.findAll('td').slice(3, 6).map(cell => cell.text())).toEqual(['—', '—', '—'])
+    expect(draftRow.findAll('td')[6].text()).toBe('未发布')
+    expect(draftRow.findAll('.exam-row-action').map(node => node.text())).toEqual(['编辑试卷'])
 
-    await wrapper.find('input[aria-label="搜索考试名称或课程"]').setValue('目标')
-    await wrapper.find('input[aria-label="搜索考试名称或课程"]').trigger('input')
-    await wrapper.find('select[aria-label="状态筛选"]').setValue('draft')
-    await wrapper.find('select[aria-label="课程筛选"]').setValue('10001')
-    await wrapper.find('select[aria-label="排序"]').setValue('title_asc')
-    await flushPromises()
+    const upcomingRow = rowByTitle(wrapper, '未开始考试')
+    expect(upcomingRow.findAll('td')[1].text()).toBe('未开始')
+    expect(upcomingRow.findAll('.exam-row-action').map(node => node.text())).toEqual(['查看设置'])
 
-    expect(examsAPI.list).toHaveBeenLastCalledWith({
-      page: 1,
-      page_size: 10,
-      q: '目标',
-      status: 'draft',
-      course_id: 10001,
-      sort: 'title_asc',
-    })
+    const endedRow = rowByTitle(wrapper, '已结束考试')
+    expect(endedRow.findAll('td')[1].text()).toBe('已结束')
+    expect(endedRow.findAll('td')[3].text()).toBe('1')
+    expect(endedRow.findAll('td')[4].text()).toBe('0')
+    expect(endedRow.findAll('td')[5].text()).toContain('已评分 19')
+    expect(endedRow.findAll('td')[6].text()).toBe('20')
+    expect(endedRow.findAll('.exam-row-action').map(node => node.text())).toEqual(['成绩分析'])
+
+    const legacyRow = rowByTitle(wrapper, '旧字段考试')
+    // 新字段缺失时不伪造作答中/未入场人数，只回退展示已交与应考
+    expect(legacyRow.findAll('td').slice(3, 7).map(cell => cell.text())).toEqual(['—', '—', '2', '60'])
+
+    // 数字列可带条件跳转成绩页同页筛选
+    await activeRow.get('button[aria-label*="未入场"]').trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith({ path: '/teacher/exams/1/grades', query: { status: 'not_entered' } })
+    await activeRow.findAll('.exam-row-action')[0].trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/teacher/exams/1/proctor')
+    wrapper.unmount()
   })
 
-  it('点击「创建考试」打开信息弹窗，确认后跳转题目编辑页', async () => {
-    examsAPI.create.mockResolvedValue({ data: { id: 23 } })
+  it('行操作菜单按状态保留编辑/成绩/监考/发布检查，管理员路由前缀正确且不出现监考入口', async () => {
+    navigation.route = { path: '/teacher/exams', params: {}, query: {} }
+    examsAPI.list.mockResolvedValue({ data: { total: 1, items: [{ id: 9, title: '草稿考试', status: 'draft', exam_kind: 'other' }] } })
+    let wrapper = await mountPage()
+    const row = rowByTitle(wrapper, '草稿考试')
+    const menuTrigger = row.findAll('button').find(node => (node.attributes('aria-label') || '').includes('更多操作'))
+    menuTrigger.element.click()
+    await nextTick()
+    const labels = wrapper.findAll('[role="menuitem"]').map(node => node.text())
+    expect(labels).toContain('查看成绩')
+    expect(labels).toContain('发布检查')
+    const gradesItem = wrapper.findAll('[role="menuitem"]').find(node => node.text() === '查看成绩')
+    await gradesItem.trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/teacher/exams/9/grades')
+    wrapper.unmount()
+
+    resetTeacherContext()
+    navigation.route = { path: '/admin/exams', params: {}, query: {} }
+    examsAPI.list.mockResolvedValue({ data: { total: 1, items: [{
+      id: 10, title: '管理员视图考试', status: 'published', duration_minutes: 60, server_now: '2026-12-17T12:00:00Z',
+      start_at: '2026-12-17T11:00:00Z', end_at: '2026-12-17T13:00:00Z', eligible_count: 2, expected_count: 2,
+      not_entered_count: 0, in_progress_count: 2, submitted_total: 0, submitted_breakdown: { submitted: 0, grading: 0, review_required: 0, graded: 0 },
+    }] } })
+    wrapper = await mountPage()
+    const adminRow = rowByTitle(wrapper, '管理员视图考试')
+    expect(adminRow.findAll('.exam-row-action').map(node => node.text())).toEqual(['查看成绩'])
+    const adminMenuTrigger = adminRow.findAll('button').find(node => (node.attributes('aria-label') || '').includes('更多操作'))
+    adminMenuTrigger.element.click()
+    await nextTick()
+    expect(wrapper.findAll('[role="menuitem"]').some(node => node.text().includes('监考'))).toBe(false)
+    await adminRow.get('button[aria-label*="作答中"]').trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith({ path: '/admin/exams/10/grades', query: { status: 'in_progress' } })
+    wrapper.unmount()
+  })
+
+  it('创建考试：单层弹窗提交防重入，失败保留表单与原因，成功关闭并跳转编题', async () => {
     const wrapper = await mountPage()
+    const createButton = wrapper.findAll('button').find(node => node.text().includes('创建考试'))
+    await createButton.trigger('click')
+    await nextTick()
+    expect(wrapper.find('.ta-dialog[role="dialog"]').exists()).toBe(true)
+    expect(wrapper.findAll('.ta-dialog').length).toBe(1)
+    await wrapper.get('#exam-create-title').setValue('期中考试')
+    await pickCourse(wrapper, '大数据合班')
+
+    let finish
+    examsAPI.create.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const saveButton = wrapper.get('[data-action="save-exam"]')
+    await saveButton.trigger('click')
+    await nextTick()
+    expect(wrapper.get('[data-action="save-exam"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-action="save-exam"]').text()).toContain('正在创建')
+    await wrapper.get('[data-action="save-exam"]').trigger('click')
+    expect(examsAPI.create).toHaveBeenCalledTimes(1)
+    expect(examsAPI.create).toHaveBeenCalledWith(expect.objectContaining({ title: '期中考试', course_id: 10001, offering_id: 501 }))
+
+    // 失败：保留表单与原因，按钮恢复可重试
+    const rejectError = { response: { data: { detail: { message: '考试窗口无效，请核对时间' } } } }
+    finish(Promise.reject(rejectError))
     await flushPromises()
+    expect(wrapper.find('.ta-dialog').exists()).toBe(true)
+    expect(wrapper.get('#exam-create-title').element.value).toBe('期中考试')
+    expect(wrapper.get('.ta-dialog [role="alert"]').text()).toContain('考试窗口无效')
+    expect(wrapper.get('[data-action="save-exam"]').attributes('disabled')).toBeUndefined()
 
-    await openCreateForm(wrapper)
-    expect(wrapper.find('[role="dialog"][aria-label="创建考试"]').exists()).toBe(true)
-    await wrapper.find('input[placeholder="输入考试名称"]').setValue('期中考试')
-    await openCourseModal(wrapper)
-    await confirmManualCourse(wrapper, '10001')
-    await submitCreate(wrapper)
-
+    examsAPI.create.mockResolvedValueOnce({ data: { id: 23 } })
+    await wrapper.get('[data-action="save-exam"]').trigger('click')
+    await flushPromises()
+    expect(examsAPI.create).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.ta-dialog').exists()).toBe(false)
     expect(pushMock).toHaveBeenCalledWith('/teacher/exams/23/edit')
+    expect(showToastMock).toHaveBeenCalledWith(expect.stringContaining('考试草稿已创建'), 'success')
+    wrapper.unmount()
   })
 
-  it('创建表单中课程选择器未选择时显示「选择课程」占位', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
+  it('?create=1 自动打开创建考试；标题为空失焦不插入错误，首次点击课程与教学班即打开选项', async () => {
+    navigation.route = { path: '/teacher/exams', params: {}, query: { create: '1' } }
     const wrapper = await mountPage()
+    await nextTick()
+    expect(wrapper.find('.ta-dialog').exists()).toBe(true)
+    expect(wrapper.get('.ta-dialog h2').text()).toBe('创建考试')
+    const title = wrapper.get('#exam-create-title')
+    await title.trigger('focus')
+    await title.trigger('blur')
     await flushPromises()
-    await openCreateForm(wrapper)
-
-    const picker = wrapper.find('.course-picker')
-    expect(picker.exists()).toBe(true)
-    expect(picker.text()).toContain('选择课程')
-  })
-
-  it('点击课程展示框打开课程选择弹窗，弹窗展示课程名与 ID', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    const wrapper = await mountPage()
+    expect(wrapper.find('.ta-error').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('请输入考试名称')
+    // 首次点击（不先填标题）直接打开 TeacherSelect 菜单，且未因错误文本插入而下移
+    wrapper.get('[data-testid="exam-course"] button.ta-input').element.click()
+    await nextTick()
     await flushPromises()
-    await openCreateForm(wrapper)
-
-    expect(wrapper.find('.course-picker-panel').exists()).toBe(false)
-    await openCourseModal(wrapper)
-    expect(wrapper.find('.course-picker-panel').exists()).toBe(true)
-    expect(wrapper.find('.course-picker-panel').text()).toContain('选择课程')
-    // 手输输入框存在
-    expect(wrapper.find('.course-id-input').exists()).toBe(true)
-    // 课程列表展示「课程名（ID: xxx）」
-    const items = wrapper.findAll('.course-item').map((b) => b.text())
-    expect(items).toEqual(['机器学习（ID: 10001）', '深度学习（ID: 10002）'])
-  })
-
-  it('点击课程项选中后关闭课程弹窗，展示框回填课程名与 ID', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-    await openCourseModal(wrapper)
-
-    await pickCourseItem(wrapper, 10001)
-    expect(wrapper.find('.course-picker-panel').exists()).toBe(false)
-    const pickerText = wrapper.find('.course-picker').text()
-    expect(pickerText).toContain('机器学习')
-    expect(pickerText).toContain('ID: 10001')
-  })
-
-  it('课程弹窗内手输课程 ID 并确认后关闭课程弹窗，展示框显示「课程 ID: n」', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-    await openCourseModal(wrapper)
-
-    await confirmManualCourse(wrapper, '20002')
-    expect(wrapper.find('.course-picker-panel').exists()).toBe(false)
-    expect(wrapper.find('.course-picker').text()).toContain('课程 ID: 20002')
-  })
-
-  it('点选课程后提交，payload 携带数字 course_id', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    examsAPI.create.mockResolvedValue({})
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-
-    await wrapper.find('input[placeholder="输入考试名称"]').setValue('期中考试')
-    await openCourseModal(wrapper)
-    await pickCourseItem(wrapper, 10001)
-    await submitCreate(wrapper)
-
-    expect(examsAPI.create).toHaveBeenCalledWith(expect.objectContaining({ course_id: 10001 }))
-  })
-
-  it('手输课程 ID 后提交，payload 携带数字 course_id', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: [] } })
-    examsAPI.create.mockResolvedValue({})
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-
-    await wrapper.find('input[placeholder="输入考试名称"]').setValue('期末考')
-    await openCourseModal(wrapper)
-    await confirmManualCourse(wrapper, '30003')
-    await submitCreate(wrapper)
-
-    expect(examsAPI.create).toHaveBeenCalledWith(expect.objectContaining({ course_id: 30003 }))
-  })
-
-  it('课程列表为空时弹窗显示「暂无课程」提示，仍可手输 ID 提交', async () => {
-    coursesAPI.list.mockResolvedValue({ data: [] })
-    examsAPI.create.mockResolvedValue({})
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-
-    await openCourseModal(wrapper)
-    expect(wrapper.find('.course-picker-panel').text()).toContain('暂无课程')
-    await wrapper.find('input[placeholder="输入考试名称"]').setValue('空课程考试')
-    await confirmManualCourse(wrapper, '40004')
-    await submitCreate(wrapper)
-
-    expect(examsAPI.create).toHaveBeenCalledWith(expect.objectContaining({ course_id: 40004 }))
-  })
-
-  it('课程列表接口失败时不阻塞创建，仍可手输 ID 提交', async () => {
-    coursesAPI.list.mockRejectedValue(new Error('network'))
-    examsAPI.create.mockResolvedValue({})
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-
-    await wrapper.find('input[placeholder="输入考试名称"]').setValue('容错考试')
-    await openCourseModal(wrapper)
-    await confirmManualCourse(wrapper, '50005')
-    await submitCreate(wrapper)
-
-    expect(examsAPI.create).toHaveBeenCalledWith(expect.objectContaining({ course_id: 50005 }))
-  })
-
-  it('未选课程时确定按钮禁用，无法提交', async () => {
-    coursesAPI.list.mockResolvedValue({ data: { items: courses } })
-    examsAPI.create.mockResolvedValue({})
-    const wrapper = await mountPage()
-    await flushPromises()
-    await openCreateForm(wrapper)
-
-    await wrapper.find('input[placeholder="输入考试名称"]').setValue('无课程考试')
-    const confirmButton = wrapper.find('.create-form button.btn-primary')
-    expect(confirmButton.attributes('disabled')).toBeDefined()
-    await confirmButton.trigger('click')
-    expect(examsAPI.create).not.toHaveBeenCalled()
+    const options = wrapper.findAll('.ta-select-option')
+    expect(options.length).toBeGreaterThan(0)
+    expect(options.some(node => node.text().includes('大数据合班'))).toBe(true)
+    expect(wrapper.find('.ta-error').exists()).toBe(false)
+    wrapper.unmount()
   })
 })

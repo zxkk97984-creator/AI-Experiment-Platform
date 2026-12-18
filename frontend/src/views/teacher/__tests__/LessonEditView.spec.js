@@ -80,7 +80,7 @@ const EditorStubs = {
     props: ['templateId', 'backTo'],
     template: '<div class="studio-stub" />',
   },
-  AppLayout: { name: 'AppLayout', template: '<div><slot /></div>' },
+  AppLayout: { name: 'AppLayout', props: { contentMode: String, hideSidebar: Boolean }, template: '<div><slot /></div>' },
 }
 
 function chapterWith(lesson) {
@@ -238,5 +238,57 @@ describe('LessonEditView', () => {
     expect(wrapper.text()).toContain('课时不存在或已被删除')
     await wrapper.findAll('button').find((b) => b.text() === '返回').trigger('click')
     expect(routerState.push).toHaveBeenCalledWith('/teacher/courses/1/manage')
+  })
+
+  it('A01 外壳：隐藏教学班侧栏并展示课程目录（章节/课时，当前课时高亮）', async () => {
+    coursesAPI.getChapters.mockResolvedValue({
+      data: [
+        { id: 11, title: 'Python 基础', lessons: [
+          { id: 2, title: '概念导读', content_type: 'markdown' },
+          { id: 3, title: '课堂讲解', content_type: 'video' },
+        ] },
+        { id: 12, title: '数据结构', lessons: [
+          { id: 4, title: '列表练习', content_type: 'experiment' },
+        ] },
+      ],
+    })
+    const wrapper = await mountPage()
+    expect(wrapper.findComponent({ name: 'AppLayout' }).props('hideSidebar')).toBe(true)
+    const catalog = wrapper.get('.lesson-catalog')
+    expect(catalog.text()).toContain('课程目录')
+    expect(catalog.findAll('.catalog-chapter')).toHaveLength(2)
+    expect(catalog.get('.catalog-chapter-no').text()).toBe('第 1 章')
+    expect(catalog.get('.catalog-chapter-title').text()).toBe('Python 基础')
+    const lessons = catalog.findAll('.catalog-lesson')
+    expect(lessons.map(item => item.find('.catalog-lesson-title').text())).toEqual(['概念导读', '课堂讲解', '列表练习'])
+    expect(lessons[0].classes()).toContain('is-active')
+    expect(lessons[0].attributes('aria-current')).toBe('page')
+    expect(lessons[2].get('.catalog-lesson-type').text()).toBe('普通实验')
+  })
+
+  it('A01 课程目录：点击其他课时跳转到对应课时编辑地址，当前课时不跳转', async () => {
+    coursesAPI.getChapters.mockResolvedValue({
+      data: [{ id: 11, title: 'Python 基础', lessons: [
+        { id: 2, title: '概念导读', content_type: 'markdown' },
+        { id: 5, title: '动手实验', content_type: 'notebook', template_id: 9 },
+      ] }],
+    })
+    const wrapper = await mountPage()
+    const lessons = wrapper.findAll('.catalog-lesson')
+    await lessons[0].trigger('click')
+    expect(routerState.push).not.toHaveBeenCalled()
+    await lessons[1].trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/teacher/courses/1/lessons/5/edit')
+  })
+
+  it('加载中或加载失败时不渲染空目录，仅展示主舞台', async () => {
+    let resolve
+    coursesAPI.getChapters.mockReturnValueOnce(new Promise(ok => { resolve = ok }))
+    const wrapper = await mountPage()
+    expect(wrapper.find('.lesson-catalog').exists()).toBe(false)
+    expect(wrapper.find('.lesson-edit-page').classes()).not.toContain('has-catalog')
+    resolve({ data: chapterWith({ id: 2, title: '讲义', content_type: 'markdown' }) })
+    await flushPromises()
+    expect(wrapper.find('.lesson-catalog').exists()).toBe(true)
   })
 })

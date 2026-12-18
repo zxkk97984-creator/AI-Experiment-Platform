@@ -284,11 +284,16 @@ def test_teacher_grades_summary_aggregates_without_materializing_all_students(
     summary = body["summary"]
     assert summary["expected_count"] == 9
     assert summary["submitted_count"] == 3
-    assert summary["graded_count"] == 3
-    assert summary["average_score"] == 78.3
+    # 只有 status=graded 的已评分答卷进入成绩统计；submitted 里的临时分不算已评分。
+    assert summary["graded_count"] == 2
+    assert summary["average_score"] == 90.0
     assert summary["highest_score"] == 95.0
-    assert summary["pass_rate"] == 66.7
-    assert summary["excellent_rate"] == 33.3
+    assert summary["pass_rate"] == 100.0
+    assert summary["excellent_rate"] == 50.0
+    assert summary["calculable"] is True
+    assert summary["reason"] is None
+    assert summary["valid_count"] == summary["classified_count"] == 2
+    assert summary["missing_baseline_count"] == summary["unclassified_count"] == 0
     assert summary["status_counts"] == {
         "scheduled": 0,
         "ready": 6,
@@ -299,11 +304,13 @@ def test_teacher_grades_summary_aggregates_without_materializing_all_students(
         "review_required": 0,
         "missed": 0,
     }
-    assert [bucket["count"] for bucket in body["distribution"]] == [1, 1, 0, 0, 1]
+    assert [bucket["count"] for bucket in body["distribution"]] == [1, 1, 0, 0, 0]
     assert len(body["items"]) == 1
     assert any(
-        statement.lstrip().startswith("select count(")
-        and "avg(" in statement
+        statement.lstrip().startswith("select")
+        and "count(" in statement
+        and "group by" in statement
+        and "exam_submissions" in statement
         for statement in statements
     ), "成绩摘要必须由 SQL 聚合查询返回"
     unbounded_student_selects = [

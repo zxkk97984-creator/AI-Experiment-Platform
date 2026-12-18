@@ -10,7 +10,7 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, Response
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -18,7 +18,7 @@ from app.dependencies import get_current_user, get_db, require_roles
 from app.errors import api_error
 from app.models import Announcement, AnnouncementRead, Course, User
 from app.schemas.announcements import AnnouncementCreate, AnnouncementRead as AnnouncementReadSchema
-from app.services.announcement_service import visible_conditions
+from app.services.announcement_service import effective_visible_conditions
 
 router = APIRouter(prefix="/announcements", tags=["公告"])
 
@@ -73,6 +73,14 @@ def publish_announcement(
     if notice.course_id is not None:
         course = db.get(Course, notice.course_id)
         course_title = course.title if course else None
+    offering_name = None
+    if notice.offering_id is not None:
+        from app.models import TeachingClass
+        from app.models.teaching import CourseOffering
+        offering = db.get(CourseOffering, notice.offering_id)
+        if offering is not None:
+            klass = db.get(TeachingClass, offering.teaching_class_id) if offering.teaching_class_id else None
+            offering_name = offering.name or offering.code or (klass.name if klass else None)
     return AnnouncementReadSchema(
         id=notice.id,
         title=notice.title,
@@ -81,6 +89,8 @@ def publish_announcement(
         scope=notice.scope,
         course_id=notice.course_id,
         course_title=course_title,
+        offering_id=notice.offering_id,
+        offering_name=offering_name,
         author_name=current_user.real_name,
         published_at=notice.published_at,
         expires_at=notice.expires_at,
@@ -100,9 +110,8 @@ def mark_announcement_read(
         select(Announcement)
         .where(
             Announcement.id == announcement_id,
-            Announcement.archived_at.is_(None),
-            or_(Announcement.expires_at.is_(None), Announcement.expires_at > now),
-            visible_conditions(current_user),
+            # 未来公告、已过期或已归档公告均不可写入已读，与列表/未读共用同一谓词。
+            effective_visible_conditions(current_user, now),
         )
     ).first()
     if visible is None:

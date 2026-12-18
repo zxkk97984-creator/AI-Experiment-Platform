@@ -46,6 +46,9 @@ class AnnouncementRead(BaseModel):
     scope: str
     course_id: int | None
     course_title: str | None
+    # 班级公告的授课背景（追加字段；课程/全局公告为空）
+    offering_id: int | None = None
+    offering_name: str | None = None
     author_name: str
     published_at: datetime
     expires_at: datetime | None

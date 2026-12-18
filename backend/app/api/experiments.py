@@ -1,6 +1,7 @@
 """统一实验 API — 模块管理 + 记录管理 + Cell 操作 + 提交（v5 统一模型）"""
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, status
@@ -12,10 +13,12 @@ from app.dependencies import get_current_user, get_db, require_roles, Pagination
 from app.errors import api_error
 from app.models import (
     AcademicTerm,
+    AuditEvent,
     Chapter,
     Course,
     ExperimentModule,
     ExperimentRecord,
+    ExperimentReviewHistory,
     ExperimentSubmission,
     Lesson,
     LabAssessment, LabRecord, LabSubmission, LabRun,
@@ -32,11 +35,14 @@ from app.schemas import (
     ExperimentCellMetadata,
     ExperimentCellOut,
     ExperimentCellsSaveRequest,
+    ExperimentModuleDetailRead,
     ExperimentModuleCreate,
+    ExperimentModuleOfferingRead,
     ExperimentModuleRead,
     ExperimentModuleUpdate,
     ExperimentRecordDetailResponse,
     ExperimentRecordRead,
+    ExperimentReviewHistoryRead,
     ExperimentReviewUpdate,
     ExperimentSubmissionDetailRead,
     ExperimentSubmissionEntryOption,
@@ -53,6 +59,7 @@ from app.schemas import (
 )
 from app.schemas.studio import StudioTemplateCreate
 from app.services.kernel_manager import get_kernel_manager
+from app.services.time_utils import as_utc, utc_now
 from app.services import studio_service
 
 from app.models.teaching import CourseOffering, OfferingExperiment
@@ -171,20 +178,179 @@ def _managed_module_for_write(db, module_id, current_user):
     return module
 
 
+def _module_content_meta(db: Session, modules: list[ExperimentModule]) -> dict[int, dict]:
+    """聚合模块最近内容更新时间及各来源。
+
+    覆盖：模块自身元数据时间（created_at/updated_at）、Notebook 模板时间
+    （created_at/updated_at；草稿保存会显式刷新模板 updated_at）以及该模板
+    所有已发布版本的 published_at。返回的时间统一为 UTC-aware。
+    """
+    template_ids = sorted({m.template_id for m in modules if m.template_id is not None})
+    templates: dict[int, NotebookTemplate] = {}
+    latest_version_published: dict[int, datetime] = {}
+    if template_ids:
+        templates = {
+            template.id: template
+            for template in db.scalars(
+                select(NotebookTemplate).where(NotebookTemplate.id.in_(template_ids))
+            )
+        }
+        version_rows = db.execute(
+            select(NotebookTemplateVersion.template_id, NotebookTemplateVersion.published_at)
+            .where(NotebookTemplateVersion.template_id.in_(template_ids))
+        ).all()
+        for template_id, published_at in version_rows:
+            if published_at is None:
+                continue
+            published = as_utc(published_at)
+            previous = latest_version_published.get(template_id)
+            if previous is None or published > previous:
+                latest_version_published[template_id] = published
+
+    meta: dict[int, dict] = {}
+    for module in modules:
+        template = templates.get(module.template_id) if module.template_id is not None else None
+        latest_published = (
+            latest_version_published.get(module.template_id)
+            if module.template_id is not None else None
+        )
+        candidates = [module.created_at, module.updated_at]
+        if template is not None:
+            candidates.extend([template.created_at, template.updated_at])
+        if latest_published is not None:
+            candidates.append(latest_published)
+        aware = [as_utc(value) for value in candidates if value is not None]
+        meta[module.id] = {
+            "effective": max(aware) if aware else None,
+            "latest_version_published_at": latest_published,
+        }
+    return meta
+
+
+def _module_reads(
+    db: Session, modules: list[ExperimentModule]
+) -> dict[int, ExperimentModuleRead]:
+    meta = _module_content_meta(db, modules)
+    reads: dict[int, ExperimentModuleRead] = {}
+    for module in modules:
+        item = ExperimentModuleRead.model_validate(module)
+        item.created_at = as_utc(module.created_at)
+        item.updated_at = meta[module.id]["effective"]
+        item.last_content_updated_at = meta[module.id]["effective"]
+        item.latest_version_published_at = meta[module.id]["latest_version_published_at"]
+        reads[module.id] = item
+    return reads
+
+
+def _module_offerings_for_detail(
+    db: Session, module: ExperimentModule, current_user: User
+) -> list[ExperimentModuleOfferingRead]:
+    """返回已安排到班的课程/教学班背景，并按当前用户可见范围过滤。"""
+    rows = db.execute(
+        select(OfferingExperiment, CourseOffering.course_id, Course.title)
+        .join(CourseOffering, CourseOffering.id == OfferingExperiment.offering_id)
+        .join(Course, Course.id == CourseOffering.course_id)
+        .where(
+            OfferingExperiment.entry_kind == "module",
+            OfferingExperiment.entry_id == module.id,
+        )
+        .order_by(OfferingExperiment.offering_id.asc(), OfferingExperiment.id.asc())
+    ).all()
+    if not rows:
+        return []
+    course_ids = sorted({row[1] for row in rows})
+    summaries = offering_scope.course_offering_summaries(db, course_ids, current_user)
+    by_offering = {
+        summary["id"]: summary
+        for entries in summaries.values()
+        for summary in entries
+    }
+    items: list[ExperimentModuleOfferingRead] = []
+    for release, course_id, course_title in rows:
+        summary = by_offering.get(release.offering_id)
+        if summary is None:
+            continue
+        if current_user.role == "student" and release.status != "published":
+            continue
+        items.append(ExperimentModuleOfferingRead(
+            offering_id=release.offering_id,
+            course_id=course_id,
+            course_title=course_title,
+            offering_name=summary["name"],
+            class_name=summary["class_name"],
+            term_name=summary["term_name"],
+            term_status=summary["term_status"],
+            offering_status=summary["status"],
+            release_status=release.status,
+            read_only=summary["read_only"],
+            opens_at=release.opens_at,
+            deadline=release.deadline,
+            template_version_id=release.template_version_id,
+            assessment_id=release.assessment_id,
+        ))
+    return items
+
+
 @router.get("/modules", response_model=PaginatedResponse)
 def list_modules(
+    q: str | None = None,
+    status_filter: Literal["draft", "published", "offline", "archived"] | None = Query(
+        default=None, alias="status"
+    ),
+    sort: Literal["recent_desc", "name_asc", "id_asc"] = "recent_desc",
+    page: int | None = Query(default=None, ge=1),
+    page_size: int | None = Query(default=None, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
+    """实验列表：默认按最近内容更新降序、同时间按 ID 降序。
+
+    不传分页参数时保持历史契约返回全部；传 page/page_size 时按同一排序分页。
+    """
     query = select(ExperimentModule)
     if current_user.role == "student":
         query = query.where(ExperimentModule.status == "published", ExperimentModule.id.in_(select(OfferingExperiment.entry_id).where(OfferingExperiment.entry_kind == "module", OfferingExperiment.status == "published", OfferingExperiment.offering_id.in_(offering_scope.student_offering_ids(db, current_user.id)))))
     elif current_user.role == "teacher":
         query = query.where(ExperimentModule.owner_id == current_user.id)
-    modules = db.scalars(query.order_by(ExperimentModule.id)).all()
+    normalized_q = (q or "").strip()
+    if normalized_q:
+        pattern = f"%{normalized_q}%"
+        query = query.where(or_(
+            ExperimentModule.name.ilike(pattern),
+            ExperimentModule.description.ilike(pattern),
+        ))
+    if status_filter is not None:
+        query = query.where(ExperimentModule.status == status_filter)
+    modules = list(db.scalars(query))
+    meta = _module_content_meta(db, modules)
+
+    if sort == "name_asc":
+        ordered = sorted(modules, key=lambda m: (m.name or "", m.id))
+    elif sort == "id_asc":
+        ordered = sorted(modules, key=lambda m: m.id)
+    else:
+        # 先按 ID 降序稳定排序，再按聚合时间降序；无时间的历史行沉底。
+        ordered = sorted(modules, key=lambda m: m.id, reverse=True)
+        ordered.sort(
+            key=lambda m: meta[m.id]["effective"]
+            or datetime.min.replace(tzinfo=timezone.utc),
+            reverse=True,
+        )
+
+    total = len(ordered)
+    if page is None and page_size is None:
+        # 兼容旧调用方：不带分页参数仍一次返回全部。
+        response_page, response_page_size, paged = 1, max(total, 1), ordered
+    else:
+        response_page = page or 1
+        response_page_size = page_size or 20
+        start = (response_page - 1) * response_page_size
+        paged = ordered[start:start + response_page_size]
+
+    reads = _module_reads(db, modules)
     return PaginatedResponse(
-        items=[ExperimentModuleRead.model_validate(m) for m in modules],
-        page=1, page_size=max(len(modules), 1), total=len(modules),
+        items=[reads[m.id] for m in paged],
+        page=response_page, page_size=response_page_size, total=total,
     )
 
 
@@ -367,7 +533,7 @@ def ensure_module_template(
     return module
 
 
-@router.get("/modules/{module_id}", response_model=ExperimentModuleRead)
+@router.get("/modules/{module_id}", response_model=ExperimentModuleDetailRead)
 def get_module(
     module_id: int,
     db: Session = Depends(get_db),
@@ -380,7 +546,11 @@ def get_module(
         delivery = db.scalar(select(OfferingExperiment.id).where(OfferingExperiment.entry_kind == "module", OfferingExperiment.entry_id == module.id, OfferingExperiment.status == "published", OfferingExperiment.offering_id.in_(offering_scope.student_offering_ids(db, current_user.id))))
         if module.status != "published" or not delivery:
             raise api_error(403, "FORBIDDEN", "无权查看未分配本班的实验模块")
-    return module
+    item = _module_reads(db, [module])[module.id]
+    return ExperimentModuleDetailRead(
+        **item.model_dump(),
+        offerings=_module_offerings_for_detail(db, module, current_user),
+    )
 
 
 @router.patch("/modules/{module_id}", response_model=ExperimentModuleRead)
@@ -1175,11 +1345,72 @@ def restart_kernel(
 # ── 实验提交（快照）─────────────────────────────────────────────
 
 
-def _submission_read(submission: ExperimentSubmission, record: ExperimentRecord | None) -> ExperimentSubmissionRead:
+def _submission_read(
+    submission: ExperimentSubmission,
+    record: ExperimentRecord | None,
+    *,
+    reviewer_name: str | None = None,
+) -> ExperimentSubmissionRead:
     """学生转班后，历史提交的归属仍以原实验记录为准。"""
     item = ExperimentSubmissionRead.model_validate(submission)
     item.offering_id = record.offering_id if record else None
+    item.review_revision = submission.review_revision or 1
+    item.reviewed_by_name = reviewer_name
+    item.reviewed_at = as_utc(submission.reviewed_at)
     return item
+
+
+def _user_display_name(db: Session, user_id: int | None) -> str | None:
+    if user_id is None:
+        return None
+    user = db.get(User, user_id)
+    if user is None:
+        return None
+    return user.real_name or user.username
+
+
+def _submission_offering_context(
+    db: Session, offering_ids: list[int | None]
+) -> dict[int, dict]:
+    """批量读取授课实例的课程/教学班背景（独立模板提交补齐“所属课程”）。"""
+    ids = sorted({int(value) for value in offering_ids if value is not None})
+    if not ids:
+        return {}
+    rows = db.execute(
+        select(
+            CourseOffering.id,
+            CourseOffering.course_id,
+            Course.title,
+            CourseOffering.name,
+            CourseOffering.teaching_class_id,
+            AcademicTerm.name.label("term_name"),
+            TeachingClass.name.label("teaching_class_name"),
+        )
+        .join(Course, Course.id == CourseOffering.course_id)
+        .join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .where(CourseOffering.id.in_(ids))
+    ).all()
+    context: dict[int, dict] = {}
+    for (
+        offering_id,
+        course_id,
+        course_title,
+        offering_label,
+        teaching_class_id,
+        term_name,
+        teaching_class_name,
+    ) in rows:
+        display_name = offering_label or teaching_class_name or "课程教学班"
+        context[offering_id] = {
+            "course_id": course_id,
+            "course_title": course_title,
+            "term_name": term_name,
+            "offering_name": display_name,
+            "class_name": display_name,
+            "teaching_class_id": teaching_class_id,
+        }
+    return context
 
 
 @router.post("/records/{record_id}/submit", response_model=ExperimentSubmissionRead, status_code=status.HTTP_201_CREATED)
@@ -1519,6 +1750,17 @@ def list_submissions(
         ).all()
         students_map = {u.id: u for u in students}
 
+    reviewer_ids = {
+        s.reviewed_by_id for s, *_ in submissions if s.reviewed_by_id is not None
+    }
+    reviewers_map = {}
+    if reviewer_ids:
+        reviewers = db.scalars(select(User).where(User.id.in_(reviewer_ids))).all()
+        reviewers_map = {u.id: (u.real_name or u.username) for u in reviewers}
+    offering_context = _submission_offering_context(
+        db, [r.offering_id for r in records_map.values()]
+    )
+
     lesson_ids = [r.lesson_id for r in records_map.values() if r.lesson_id]
     module_ids = [r.module_id for r in records_map.values() if r.module_id]
     lesson_map = {}
@@ -1545,10 +1787,19 @@ def list_submissions(
     items = []
     for submission, lab_id, review_requested, run_status in submissions:
         record = records_map.get(submission.record_id)
-        item = _submission_read(submission, record)
+        item = _submission_read(
+            submission, record,
+            reviewer_name=reviewers_map.get(submission.reviewed_by_id),
+        )
         item.lab_enabled = lab_id is not None
         item.lab_status = "needs_review" if review_requested else run_status
         if record:
+            context = offering_context.get(record.offering_id) if record.offering_id else None
+            if context:
+                item.term_name = context["term_name"]
+                item.offering_name = context["offering_name"]
+                item.class_name = context["class_name"]
+                item.teaching_class_id = context["teaching_class_id"]
             student = students_map.get(record.student_id)
             if student:
                 item.student_name = student.real_name or student.username
@@ -1563,11 +1814,18 @@ def list_submissions(
                 if course:
                     item.course_id = course.id
                     item.course_name = course.title
+                elif context:
+                    item.course_id = context["course_id"]
+                    item.course_name = context["course_title"]
             elif record.module_id and record.module_id in module_map:
                 module = module_map[record.module_id]
                 item.entry_name = module.name
                 item.entry_id = module.id
                 item.entry_type = "module"
+                # 已安排到班的独立模板/模块：补齐所属课程与授课班背景。
+                if context:
+                    item.course_id = context["course_id"]
+                    item.course_name = context["course_title"]
         items.append(item)
 
     return ExperimentSubmissionListRead(
@@ -1641,6 +1899,9 @@ def get_submission(
 
     detail = ExperimentSubmissionDetailRead.model_validate(submission)
     detail.offering_id = record.offering_id
+    detail.review_revision = submission.review_revision or 1
+    detail.reviewed_by_name = _user_display_name(db, submission.reviewed_by_id)
+    detail.reviewed_at = as_utc(submission.reviewed_at)
     lab = db.get(LabSubmission, submission.id)
     detail.lab_enabled = lab is not None
     run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
@@ -1652,6 +1913,15 @@ def get_submission(
     if student:
         detail.student_name = student.real_name or student.username
         detail.student_username = student.username
+    context = (
+        _submission_offering_context(db, [record.offering_id]).get(record.offering_id)
+        if record.offering_id else None
+    )
+    if context:
+        detail.term_name = context["term_name"]
+        detail.offering_name = context["offering_name"]
+        detail.class_name = context["class_name"]
+        detail.teaching_class_id = context["teaching_class_id"]
     if record.lesson_id:
         lesson = db.get(Lesson, record.lesson_id)
         if lesson:
@@ -1663,13 +1933,83 @@ def get_submission(
             if course:
                 detail.course_id = course.id
                 detail.course_name = course.title
+            elif context:
+                detail.course_id = context["course_id"]
+                detail.course_name = context["course_title"]
     elif record.module_id:
         module = db.get(ExperimentModule, record.module_id)
         if module:
             detail.entry_id = module.id
             detail.entry_type = "module"
             detail.entry_name = module.name
+            # 独立模板/模块已安排到班时补齐所属课程与授课班背景。
+            if context:
+                detail.course_id = context["course_id"]
+                detail.course_name = context["course_title"]
     return detail
+
+
+def _review_replay(
+    db: Session,
+    submission: ExperimentSubmission,
+    record: ExperimentRecord,
+    history: ExperimentReviewHistory,
+) -> ExperimentSubmissionRead:
+    """重复 operation_id：返回首次操作的原回执，不重复追加历史。"""
+    item = _submission_read(
+        submission, record,
+        reviewer_name=_user_display_name(db, history.reviewed_by_id),
+    )
+    item.score = history.score_after
+    item.feedback = history.feedback_after
+    item.reviewed_by_id = history.reviewed_by_id
+    item.reviewed_at = as_utc(history.reviewed_at)
+    item.review_revision = history.revision
+    return item
+
+
+@router.get(
+    "/submissions/{submission_id}/review-history",
+    response_model=list[ExperimentReviewHistoryRead],
+)
+def list_review_history(
+    submission_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """普通实验评分追加式历史（首次给分/改分/仅反馈分开记录）。"""
+    submission = db.get(ExperimentSubmission, submission_id)
+    if not submission:
+        raise api_error(404, "SUBMISSION_NOT_FOUND", "提交记录不存在")
+    record = db.get(ExperimentRecord, submission.record_id)
+    if not record:
+        raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
+    # 评分历史包含改分原因与审计信息，仅对可管理该记录的教师/管理员开放。
+    if current_user.role == "teacher":
+        if not _teacher_owns_record(db, record, current_user):
+            raise api_error(403, "FORBIDDEN", "无权查看该提交")
+    elif current_user.role != "admin":
+        raise api_error(403, "FORBIDDEN", "无权查看该提交")
+    rows = list(db.scalars(
+        select(ExperimentReviewHistory)
+        .where(ExperimentReviewHistory.submission_id == submission_id)
+        .order_by(ExperimentReviewHistory.revision.desc(), ExperimentReviewHistory.id.desc())
+    ))
+    actor_ids = {row.actor_id for row in rows if row.actor_id is not None}
+    actors = {}
+    if actor_ids:
+        actors = {
+            user.id: (user.real_name or user.username)
+            for user in db.scalars(select(User).where(User.id.in_(actor_ids)))
+        }
+    result: list[ExperimentReviewHistoryRead] = []
+    for row in rows:
+        item = ExperimentReviewHistoryRead.model_validate(row)
+        item.actor_name = actors.get(row.actor_id)
+        item.reviewed_at = as_utc(row.reviewed_at)
+        item.created_at = as_utc(row.created_at)
+        result.append(item)
+    return result
 
 
 @router.patch("/submissions/{submission_id}/review", response_model=ExperimentSubmissionRead)
@@ -1679,17 +2019,27 @@ def review_submission(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """教师/管理员对实验提交评分和反馈"""
-    # 校验：至少提供 score 或 feedback 之一
-    if payload.score is None and payload.feedback is None:
+    """教师/管理员对普通实验提交评分和反馈（修订保护 + 幂等 + 追加历史）。
+
+    与 LabSubmission 专用复核路径严格隔离：存在实验评测绑定时必须走
+    ``/labs/submissions/{id}/review``，普通入口不放松。
+    """
+    score_provided = "score" in payload.model_fields_set
+    feedback_provided = "feedback" in payload.model_fields_set
+    # 0 分是合法分数：用 model_fields_set 严格区分“显式提供”与“未提供”。
+    if not score_provided and not feedback_provided:
         raise api_error(422, "EMPTY_REVIEW", "至少需要提供评分或反馈")
-    if payload.score is not None and not (0 <= payload.score <= 100):
-        raise api_error(422, "INVALID_SCORE", "评分必须在 0-100 之间")
+    if score_provided and payload.score is None:
+        raise api_error(422, "INVALID_SCORE", "评分不能为空值")
+    if feedback_provided and payload.feedback is None:
+        raise api_error(422, "INVALID_FEEDBACK", "评语不能为空值")
+    operation_id = payload.operation_id.strip() if payload.operation_id is not None else None
+    if operation_id is not None and not operation_id:
+        raise api_error(422, "INVALID_OPERATION_ID", "操作 ID 不能为空")
 
     submission = db.get(ExperimentSubmission, submission_id)
     if not submission:
         raise api_error(404, "SUBMISSION_NOT_FOUND", "提交记录不存在")
-
     record = db.get(ExperimentRecord, submission.record_id)
     if not record:
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
@@ -1701,27 +2051,146 @@ def review_submission(
     elif current_user.role not in ("admin",):
         raise api_error(403, "FORBIDDEN", "无权评分")
 
+    # 角色 → 教学班可写状态（关闭学期/归档班级/非 active 授课实例在此拒绝）
     offering_scope.record_teaching_access(db, record, current_user, write=True)
-    submission = db.scalar(select(ExperimentSubmission).where(ExperimentSubmission.id == submission_id)
-                           .with_for_update().execution_options(populate_existing=True))
+
+    # 同一事务内锁定提交行后再核对幂等回执/修订号/应用变更。
+    submission = db.scalar(
+        select(ExperimentSubmission).where(ExperimentSubmission.id == submission_id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
     if not submission:
         raise api_error(404, "SUBMISSION_NOT_FOUND", "提交记录不存在")
 
+    # LabSubmission 必须继续走独立复核路径（在修订检查与幂等回放之前拒绝）。
     if db.get(LabSubmission, submission.id):
         raise api_error(409, "LAB_REVIEW_REQUIRED", "请使用实验评测复核入口并填写改分原因")
 
-    from datetime import datetime, timezone
-    if payload.score is not None:
-        submission.score = payload.score
-    if payload.feedback is not None:
-        submission.feedback = payload.feedback
-    submission.reviewed_by_id = current_user.id
-    submission.reviewed_at = datetime.now(timezone.utc)
+    if operation_id is not None:
+        previous = db.scalar(
+            select(ExperimentReviewHistory)
+            .where(
+                ExperimentReviewHistory.submission_id == submission.id,
+                ExperimentReviewHistory.operation_id == operation_id,
+            )
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        if previous is not None:
+            return _review_replay(db, submission, record, previous)
 
-    # 评分后更新 record 状态为 graded
-    if payload.score is not None:
+    current_revision = submission.review_revision or 1
+    if payload.expected_revision != current_revision:
+        current_view = _submission_read(
+            submission, record,
+            reviewer_name=_user_display_name(db, submission.reviewed_by_id),
+        )
+        raise api_error(
+            409,
+            "REVIEW_CONFLICT",
+            "提交评分已在其他页面更新，请刷新后重新提交",
+            fields={
+                "expected_revision": payload.expected_revision,
+                "current_revision": current_revision,
+                "current": current_view.model_dump(mode="json"),
+            },
+        )
+
+    old_score = submission.score
+    old_feedback = submission.feedback
+    old_score_dec: Decimal | None = (
+        Decimal(str(old_score)) if old_score is not None else None
+    )
+    score_changed = False
+    new_score = old_score
+    if score_provided:
+        try:
+            requested = Decimal(str(payload.score))
+        except (InvalidOperation, ValueError):
+            raise api_error(422, "INVALID_SCORE", "评分必须是有效数字")
+        if not requested.is_finite():
+            raise api_error(422, "INVALID_SCORE", "评分必须是有效数字")
+        if old_score_dec is None or requested != old_score_dec:
+            # 仅新填或改分时执行 0.5 步长与范围校验；历史 88.3 等原值不重算。
+            if requested < 0 or requested > 100:
+                raise api_error(422, "INVALID_SCORE", "评分必须在 0-100 之间")
+            if (requested * 2) != (requested * 2).to_integral_value():
+                raise api_error(422, "INVALID_SCORE", "评分必须以 0.5 为步长")
+            score_changed = True
+            new_score = float(requested)
+        else:
+            new_score = old_score
+
+    feedback_changed = False
+    new_feedback = old_feedback
+    if feedback_provided:
+        if (payload.feedback or "") != (old_feedback or ""):
+            feedback_changed = True
+            new_feedback = payload.feedback
+
+    reason = payload.reason.strip() if payload.reason is not None else None
+    reason = reason or None
+    if score_changed and old_score is not None and not reason:
+        raise api_error(422, "REASON_REQUIRED", "已有分数后改分必须填写改分原因")
+
+    if not score_changed and not feedback_changed:
+        # 无实际变化：不改修订、不写历史、不改评分人/时间/状态。
+        return _submission_read(
+            submission, record,
+            reviewer_name=_user_display_name(db, submission.reviewed_by_id),
+        )
+
+    new_revision = current_revision + 1
+    now = utc_now()
+    # “最近评分人/时间”记录最近一次有效评审活动（给分、改分或仅反馈）；
+    # 仅改评语时不修改 score 与 record.status 的语义。
+    submission.reviewed_by_id = current_user.id
+    submission.reviewed_at = now
+    if score_changed:
+        submission.score = new_score
         record.status = "graded"
+    if feedback_changed:
+        submission.feedback = new_feedback
+    submission.review_revision = new_revision
+
+    if score_changed:
+        action = "first_score" if old_score is None else "score_changed"
+    else:
+        action = "feedback_only"
+    history = ExperimentReviewHistory(
+        submission_id=submission.id,
+        revision=new_revision,
+        action=action,
+        score_before=old_score,
+        score_after=submission.score,
+        feedback_before=old_feedback,
+        feedback_after=submission.feedback,
+        reason=reason,
+        actor_id=current_user.id,
+        actor_role=current_user.role,
+        reviewed_by_id=submission.reviewed_by_id,
+        reviewed_at=submission.reviewed_at,
+        operation_id=operation_id,
+    )
+    db.add(history)
+    db.add(AuditEvent(
+        actor_id=current_user.id,
+        action=f"experiment.review.{action}",
+        target_type="experiment_submission",
+        target_id=str(submission.id),
+        reason=reason,
+        changes={
+            "revision": new_revision,
+            "action": action,
+            "score_before": old_score,
+            "score_after": submission.score,
+            "feedback_changed": feedback_changed,
+            "operation_id": operation_id,
+        },
+    ))
 
     db.commit()
     db.refresh(submission)
-    return _submission_read(submission, record)
+    return _submission_read(
+        submission, record,
+        reviewer_name=_user_display_name(db, submission.reviewed_by_id),
+    )

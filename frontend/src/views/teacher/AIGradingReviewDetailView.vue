@@ -1,474 +1,749 @@
 <script setup>
-// AIGradingReviewDetailView（V2）：AI 评分复核工作台。
-// 证据链 = 确定性测试（实线） + AI 判断（虚线） + 教师终审（accent 实线）。
-// 业务逻辑与 API 不变：加载、定位证据行、覆盖提交、原始 JSON 复制、高级信息审计。
-
-import { computed, onMounted, ref } from 'vue'
+// F07 AI 分项与人工复核 + F08 单层生效确认。
+// - 默认先展示学生代码与评分依据；点击证据行号定位代码行。
+// - 右栏按需复核原因/影响、功能/算法/稳健性/质量分项，再选择“核对无误”或
+//   “调整评分”。不改分不强迫改数值；已有进行中的异议走专属流程并锁定入口。
+// - 生效只用一个 TeacherDialog（标题“让本次复核生效？”）；提交中防重入，
+//   失败保留草稿在当前学生，成功后清理草稿、刷新历史/剩余并前往下一份。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
-import UiStatusPill from '../../components/ui/UiStatusPill.vue'
-import CodeViewer from '../../components/ai/CodeViewer.vue'
-import TeacherReviewPanel from '../../components/ai/TeacherReviewPanel.vue'
+import AppIcon from '../../components/ui/AppIcon.vue'
+import AiEvidenceCode from '../../components/ai-grading/AiEvidenceCode.vue'
+import AiReviewPanel from '../../components/ai-grading/AiReviewPanel.vue'
+import AiReviewConfirmDialog from '../../components/ai-grading/AiReviewConfirmDialog.vue'
 import { aiGradingAPI } from '../../api/aiGrading.js'
+import client from '../../api/client.js'
 import { useAuthStore } from '../../stores/auth.js'
+import { useAppStore } from '../../stores/app.js'
+import { formatDateTime } from '../../utils/format.js'
 import {
-  fmtDateTime, feedbackBlocks, modeText, reviewState, safeNumber, statusText, testSummary,
-} from '../../utils/gradingUi.js'
+  aiResultState, collectedEvidenceLines, exactText, hasHiddenPrecision, openAppeal,
+  resultRevision, reviewDimensions, reviewHistoryRows, statusText, modeText,
+} from '../../components/ai-grading/aiReview.js'
+import { parseApiError } from '../../components/submission/experimentReview.js'
+import { readString, rememberFocusHint, safeReturnTo } from '../../components/submission/queryState.js'
 
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const app = useAppStore()
 
-const gradeId = route.params.id
+const area = computed(() => (auth.isAdmin ? 'admin' : 'teacher'))
+const prefix = computed(() => `/${area.value}`)
+const basePath = computed(() => `${prefix.value}/ai-grading`)
+const gradeId = computed(() => route.params?.id)
+
 const detail = ref(null)
 const loading = ref(true)
 const error = ref('')
-
-const submitting = ref(false)
+const forbidden = ref(false)
+const notFound = ref(false)
+const activeTab = ref('code')
 const activeLine = ref(null)
 const codeViewerRef = ref(null)
-const reviewPanelRef = ref(null)
+const panelRef = ref(null)
+const showAllEvidence = ref(false)
 
-const basePath = computed(() => (auth.isAdmin ? '/admin/ai-grading' : '/teacher/ai-grading'))
-const manualScore = computed(() => detail.value?.assignment_manual_score_100)
-const finalScore = computed(() => manualScore.value ?? detail.value?.final_score_100)
-const originalRecord = computed(() => manualScore.value != null && !detail.value?.ai_result)
-const state = computed(() => manualScore.value != null
-  ? { label: '人工评分已生效', tone: 'success' }
-  : reviewState(detail.value))
+const submitting = ref(false)
+const confirmOpen = ref(false)
+const confirmError = ref('')
+const panelError = ref('')
+const accessLost = ref(false)
+const pendingReview = ref(null)
+const successNotice = ref('')
+const remainingCount = ref(null)
+const queueItems = ref([])
+const queueError = ref(false)
 
-function openManualScore() {
-  const role = auth.isAdmin ? 'admin' : 'teacher'
-  router.push(`/${role}/judge-submissions/${detail.value.submission_id}`)
-}
+const CONTEXT_KEYS = ['kind', 'status', 'course_id', 'offering_id', 'entry_id', 'question_id', 'student', 'page']
 
-const blocks = computed(() => feedbackBlocks(detail.value?.ai_result?.student_feedback))
-const summary = computed(() => testSummary(detail.value?.deterministic_details?.groups))
+const rawReturnTo = computed(() => readString(route.query?.return_to, ''))
+const validatedReturnTo = computed(() => safeReturnTo(rawReturnTo.value))
+const preservedContextQuery = computed(() => {
+  const query = {}
+  for (const key of CONTEXT_KEYS) {
+    const value = route.query?.[key]
+    if (typeof value === 'string' && value.trim()) query[key] = value
+  }
+  return query
+})
+const backLinkLabel = computed(() => {
+  if (rawReturnTo.value || route.query?.status === 'review_required' || !route.query?.status) return '返回复核列表'
+  return '返回评分列表'
+})
 
+const state = computed(() => aiResultState(detail.value))
+const dimensions = computed(() => reviewDimensions(detail.value))
+const evidenceLines = computed(() => collectedEvidenceLines(detail.value))
+const historyRows = computed(() => reviewHistoryRows(detail.value))
+const appealOpen = computed(() => openAppeal(detail.value))
+const blockedReason = computed(() => {
+  if (accessLost.value) return '你已无权继续复核该评分；草稿仍保留在本机。'
+  if (appealOpen.value) return '该评分已有成绩异议正在处理或重评中，请前往“成绩异议”专属流程处理；不能在这里核对无误或调整评分来顺带关闭。'
+  if (detail.value?.read_only || detail.value?.readonly) return '当前成绩为只读，不能调整评分。'
+  return ''
+})
+const codeLanguageLabel = computed(() => {
+  const d = detail.value || {}
+  return d.runtime_label || (d.python_version ? `Python ${d.python_version}` : 'Python')
+})
+const codeRole = computed(() => `第 ${detail.value?.attempt_number || 1} 次提交`)
 const pageTitle = computed(() => {
-  const { submission_id, exam_answer_id } = detail.value || {}
-  if (submission_id != null) return `作业提交 #${submission_id} · 评分详情`
-  if (exam_answer_id != null) return `考试答案 #${exam_answer_id} · 评分详情`
+  const d = detail.value || {}
+  const base = d.task_title || d.question_title || d.entry_title
+  if (base) return `${base} · 评分复核`
+  if (d.submission_id != null) return `作业提交 #${d.submission_id} · 评分详情`
+  if (d.exam_answer_id != null) return `考试答案 #${d.exam_answer_id} · 评分详情`
   return '评分详情'
 })
-
-const testScore = computed(() => {
-  const groups = detail.value?.deterministic_details?.groups || []
-  const score = groups.reduce((sum, g) => sum + (Number(g.score) || 0), 0)
-  const max = groups.reduce((sum, g) => sum + (Number(g.max_score) || 0), 0)
-  return max > 0 ? `${score} / ${max}` : '—'
-})
-
-const aiDimensions = computed(() => {
-  const r = detail.value?.ai_result
-  if (!r) return []
+const submittedLabel = computed(() => (detail.value?.submitted_at ? formatDateTime(detail.value.submitted_at) : ''))
+const feedbackBlocks = computed(() => {
+  const feedback = detail.value?.ai_result?.student_feedback || {}
   return [
-    { key: 'algorithm', title: '算法关键步骤', items: r.algorithm?.items || [] },
-    { key: 'quality', title: '代码质量', items: r.code_quality?.items || [] },
+    { key: 'strengths', title: '做得较好的部分', items: feedback.strengths || [], emptyText: '本次提交没有特别突出的亮点。' },
+    { key: 'issues', title: '需要改进', items: feedback.issues || [], emptyText: '本次提交未发现需要修改的核心问题。' },
+    { key: 'suggestions', title: '后续建议', items: feedback.suggestions || [], emptyText: '可以保持当前的实现方式，无需额外调整。' },
   ]
 })
-
-const evidenceLines = computed(() => {
-  const seen = new Set()
-  for (const dim of aiDimensions.value) {
-    for (const item of dim.items) {
-      for (const n of item.code_lines || []) {
-        if (Number.isInteger(n) && n > 0) seen.add(n)
-      }
-    }
-  }
-  return [...seen].sort((a, b) => a - b)
-})
-
-function levelText(level) {
-  const map = { complete: '完成', partial: '部分完成', missing: '未得分' }
-  return map[level] || level || ''
-}
-
-function copyRaw() {
-  const text = detail.value?.raw_response || ''
-  if (!text) return
-  if (navigator.clipboard?.writeText) {
-    navigator.clipboard.writeText(text).catch(() => fallbackCopy(text))
-  } else {
-    fallbackCopy(text)
-  }
-}
-
-function fallbackCopy(text) {
-  try {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.style.position = 'fixed'
-    ta.style.opacity = '0'
-    document.body.appendChild(ta)
-    ta.select()
-    document.execCommand('copy')
-    ta.remove()
-  } catch {
-    /* 静默失败 */
-  }
-}
-
-const submittedLabel = computed(() => {
-  const v = detail.value?.submitted_at
-  return v ? `提交时间 ${fmtDateTime(v)}` : ''
-})
-
 const summaryLine = computed(() => {
   const d = detail.value
-  if (!d || !d.deterministic_details?.groups?.length) return ''
-  const parts = [`测试通过 ${summary.value.passed} / ${summary.value.total}`]
-  if (summary.value.failed > 0) parts.push(`失败 ${summary.value.failed}`)
-  if (summary.value.errors > 0) parts.push(`错误 ${summary.value.errors}`)
-  if (d.execution_time_ms != null) parts.push(`运行时间 ${safeNumber(d.execution_time_ms)} ms`)
+  const groups = d?.deterministic_details?.groups || []
+  if (!groups.length) return ''
+  let passed = 0
+  let failed = 0
+  let errors = 0
+  for (const group of groups) {
+    passed += Number(group.counts?.passed || 0)
+    failed += Number(group.counts?.failed || 0)
+    errors += Number(group.counts?.errors || 0)
+  }
+  const parts = [`测试通过 ${passed} / ${passed + failed + errors}`]
+  if (failed) parts.push(`失败 ${failed}`)
+  if (errors) parts.push(`错误 ${errors}`)
+  if (d.execution_time_ms != null) parts.push(`运行时间 ${d.execution_time_ms} ms`)
   return parts.join(' · ')
 })
-
-function focusLine(line) {
-  activeLine.value = line
-  codeViewerRef.value?.focusLine?.(line)
+const currentIndex = computed(() => queueItems.value.findIndex((item) => String(item.id) === String(gradeId.value)))
+const prevItem = computed(() => (currentIndex.value > 0 ? queueItems.value[currentIndex.value - 1] : null))
+const nextItem = computed(() => (currentIndex.value >= 0 ? queueItems.value[currentIndex.value + 1] || null : null))
+const positionText = computed(() => (currentIndex.value >= 0 ? `${currentIndex.value + 1} / ${queueItems.value.length}` : ''))
+function parseReturnContext() {
+  if (validatedReturnTo.value) {
+    try {
+      const url = new URL(validatedReturnTo.value, 'http://dai.internal')
+      if (url.pathname.endsWith('/ai-grading')) return { pathname: url.pathname, search: new URLSearchParams(url.search) }
+    } catch { /* fall through */ }
+  }
+  const query = preservedContextQuery.value
+  const hasContext = Object.keys(query).length > 0
+  if (!hasContext) return { pathname: basePath.value, search: new URLSearchParams({ status: 'review_required' }) }
+  return { pathname: basePath.value, search: new URLSearchParams(query) }
 }
 
-async function handleOverride(payload) {
-  submitting.value = true
+// Remember which record the reviewer last saw in this exact filtered list.
+// Returning after a successful review (auto-advanced to the adjacent record)
+// lets the list restore keyboard focus to that row instead of dropping it on body.
+const focusHintListPath = computed(() => {
+  const ctx = parseReturnContext()
+  const query = ctx?.search?.toString?.() || ''
+  return `${ctx?.pathname || basePath.value}${query ? `?${query}` : ''}`
+})
+watch([gradeId, focusHintListPath], ([id, listPath]) => {
+  if (id != null && listPath) rememberFocusHint(listPath, id)
+}, { immediate: true })
+
+function contextQueryForLink() {
+  if (rawReturnTo.value && validatedReturnTo.value) return { return_to: rawReturnTo.value }
+  return { ...preservedContextQuery.value }
+}
+
+function detailRouteFor(item) {
+  return { path: `${basePath.value}/${item.id}`, query: contextQueryForLink() }
+}
+
+function goBack() {
+  if (validatedReturnTo.value) {
+    router.push(validatedReturnTo.value)
+    return
+  }
+  router.push({ path: basePath.value, query: preservedContextQuery.value })
+}
+
+function goSibling(item) {
+  if (!item || submitting.value) return
+  router.push(detailRouteFor(item))
+}
+
+function openManualScore() {
+  if (!detail.value?.submission_id) return
+  router.push(`/${area.value}/judge-submissions/${detail.value.submission_id}`)
+}
+
+function focusLine(line) {
+  const number = Number(line)
+  if (!Number.isInteger(number) || number < 1) return
+  activeLine.value = number
+  codeViewerRef.value?.focusLine?.(number)
+}
+
+async function fetchDetail({ silent = false } = {}) {
+  if (!silent) loading.value = true
   error.value = ''
+  forbidden.value = false
+  notFound.value = false
   try {
-    await aiGradingAPI.overrideGrade(gradeId, payload)
-    // 重新加载会卸载并重建复核面板；先清理已保存草稿，避免被恢复为下一次调整。
-    reviewPanelRef.value?.clearDraft()
-    await fetchDetail()
-    reviewPanelRef.value?.closeEditor()
+    const res = await aiGradingAPI.getGrade(gradeId.value)
+    detail.value = res.data
+    return res.data
   } catch (e) {
-    error.value = e.response?.data?.detail?.message || e.message || '覆盖失败'
+    const parsed = parseApiError(e)
+    if (silent) throw e
+    if (parsed.status === 403 || parsed.code === 'FORBIDDEN') forbidden.value = true
+    else if (parsed.status === 404 || parsed.code === 'NOT_FOUND') notFound.value = true
+    else error.value = parsed.message || '加载失败'
+    return null
+  } finally {
+    if (!silent) loading.value = false
+  }
+}
+
+async function loadQueue() {
+  queueItems.value = []
+  queueError.value = false
+  if (typeof aiGradingAPI.listGrades !== 'function') return
+  const ctx = parseReturnContext()
+  if (!ctx) return
+  const params = { ...queueScope(ctx.search), page: 1, page_size: 100 }
+  const status = ctx.search.get('status')
+  if (!status || status === 'review_required') params.status = 'review_required'
+  else if (status !== 'all' && status !== '') params.status = status
+  try {
+    const res = await aiGradingAPI.listGrades(params)
+    const rows = Array.isArray(res.data?.items) ? res.data.items : []
+    queueItems.value = rows.map((item) => ({
+      id: item.id, studentName: item.student_name, taskTitle: item.task_title || item.question_title || item.entry_title,
+      status: item.status,
+    }))
+  } catch {
+    queueError.value = true
+    queueItems.value = []
+  }
+}
+
+function queueScope(search) {
+  const params = {}
+  if (!search) return params
+  if (search.get('kind')) params.kind = search.get('kind')
+  for (const key of ['course_id', 'offering_id', 'entry_id', 'question_id']) {
+    if (search.get(key)) params[key] = Number(search.get(key))
+  }
+  const student = search.get('student')
+  if (student && /^\d+$/.test(student)) params.student_id = Number(student)
+  else if (student) params.student_name = student
+  return params
+}
+
+async function refreshRemaining() {
+  if (typeof aiGradingAPI.listGrades !== 'function') return null
+  try {
+    const res = await aiGradingAPI.listGrades({ ...queueScope(parseReturnContext()?.search), page: 1, page_size: 1, status: 'review_required' })
+    const total = Number(res.data?.total)
+    if (Number.isFinite(total)) remainingCount.value = total
+    return remainingCount.value
+  } catch {
+    return remainingCount.value
+  }
+}
+
+async function confirmNoChange(payload) {
+  if (typeof aiGradingAPI.confirmGrade === 'function') return aiGradingAPI.confirmGrade(gradeId.value, payload)
+  // The shared API file is owned by another workstream; use the existing axios
+  // client so the new endpoint can be exercised as soon as the backend lands.
+  return client.post(`/ai-grading/grades/${gradeId.value}/confirm`, payload)
+}
+
+function onReviewSubmit(submission) {
+  if (submitting.value || confirmOpen.value || blockedReason.value) return
+  confirmError.value = ''
+  panelError.value = ''
+  pendingReview.value = submission
+  confirmOpen.value = true
+}
+
+function onConfirmModelValue(value) {
+  if (!value) {
+    if (submitting.value) return
+    confirmOpen.value = false
+    confirmError.value = ''
+    pendingReview.value = null
+  }
+}
+
+function onDialogCancel() {
+  if (submitting.value) return
+  confirmError.value = ''
+  panelError.value = ''
+}
+
+async function submitConfirmedReview() {
+  if (submitting.value || !pendingReview.value) return
+  const pending = pendingReview.value
+  submitting.value = true
+  confirmError.value = ''
+  panelError.value = ''
+  try {
+    if (pending.kind === 'confirm') {
+      await confirmNoChange(pending.payload)
+    } else {
+      await aiGradingAPI.overrideGrade(gradeId.value, pending.payload)
+    }
+    panelRef.value?.clearDraft()
+    panelRef.value?.closeEditor()
+    confirmOpen.value = false
+    pendingReview.value = null
+    accessLost.value = false
+    const remaining = await refreshRemaining()
+    const next = nextItem.value
+    if (next && String(next.id) !== String(gradeId.value)) {
+      try { app.showToast(`复核已生效，剩余待复核 ${remaining ?? '—'} 份，正在进入下一份`, 'success') } catch { /* optional */ }
+      router.push(detailRouteFor(next))
+      return
+    }
+    successNotice.value = remaining != null
+      ? `复核已生效，已记录历史。剩余待复核 ${remaining} 份，本批已处理到最后一份。`
+      : '复核已生效，已记录历史。本批已处理到最后一份。'
+    try { app.showToast('复核已生效，已记录历史', 'success') } catch { /* optional */ }
+    try {
+      await fetchDetail({ silent: true })
+      activeTab.value = 'history'
+    } catch { /* detail refresh is optional; draft was already cleared on server success */ }
+  } catch (e) {
+    const parsed = parseApiError(e)
+    let message = parsed.message || '生效失败，草稿已保留在当前学生，可核对后重试。'
+    if (pending.kind === 'confirm' && [404, 405, 501].includes(parsed.status)) {
+      message = '当前评分服务尚未提供“核对无误（不改分）”确认接口（/ai-grading/grades/{id}/confirm）。你的核对理由与草稿已保留；不会用同分覆盖来伪造成功，请等待服务更新或改用“调整评分”。'
+    } else if (parsed.status === 409 && (parsed.code === 'RESULT_REVISION_CONFLICT' || parsed.code === 'REVIEW_CONFLICT')) {
+      message = '评分结果已被其他人更新，请返回核对最新依据后再提交；你的草稿已保留。系统不会静默覆盖。'
+    } else if (parsed.status === 409 && ['AI_GRADING_IN_PROGRESS', 'GRADING_IN_PROGRESS'].includes(parsed.code)) {
+      message = '评分仍在进行，请稍后重试；你的草稿已保留。'
+    } else if (parsed.status === 409 && parsed.code === 'REVIEW_NOT_PENDING') {
+      message = '该评分已不再处于待复核状态，请刷新详情查看最新记录；你的草稿已保留。'
+    } else if (parsed.status === 409 && parsed.code === 'GRADE_SCORE_MISSING') {
+      message = '该记录没有可确认的正式分数，不能执行“核对无误”；请先复核或调整评分。'
+    } else if (parsed.status === 403 || parsed.code === 'FORBIDDEN') {
+      accessLost.value = true
+      message = '你已无权复核该评分；草稿仍保留在本机，不会上传。'
+    }
+    confirmError.value = message
+    panelError.value = message
   } finally {
     submitting.value = false
   }
 }
 
-function goBack() {
-  const query = {}
-  for (const key of ['kind', 'status', 'page']) {
-    if (route.query[key] != null) query[key] = route.query[key]
-  }
-  router.push({ path: basePath.value, query })
-}
-
-async function fetchDetail() {
-  loading.value = true
+function resetForRoute() {
+  detail.value = null
   error.value = ''
-  try {
-    const res = await aiGradingAPI.getGrade(gradeId)
-    detail.value = res.data
-  } catch (e) {
-    error.value = e.response?.data?.detail?.message || e.message || '加载失败'
-  } finally {
-    loading.value = false
-  }
+  forbidden.value = false
+  notFound.value = false
+  activeTab.value = 'code'
+  activeLine.value = null
+  showAllEvidence.value = false
+  confirmOpen.value = false
+  confirmError.value = ''
+  panelError.value = ''
+  pendingReview.value = null
+  accessLost.value = false
+  successNotice.value = ''
+  remainingCount.value = null
+  queueItems.value = []
 }
 
-onMounted(fetchDetail)
+watch(() => route.params?.id, (next, previous) => {
+  if (next == null || String(next) === String(previous)) return
+  resetForRoute()
+  fetchDetail()
+  loadQueue()
+})
+watch(() => route.query?.return_to, (next, previous) => {
+  if (next === previous) return
+  loadQueue()
+})
+
+onMounted(() => {
+  fetchDetail()
+  loadQueue()
+})
+onBeforeUnmount(() => { /* late responses are harmless for this read-only page */ })
 </script>
 
 <template>
   <AppLayout content-mode="workspace">
-    <div class="grading-workspace">
-      <div v-if="loading" class="empty"><div class="empty-mark"><span class="skeleton" style="width: 20px; height: 20px;"></span></div><h3>正在加载评分详情</h3></div>
-
-      <div v-else-if="error" class="error-panel">
-        <div class="grow"><div class="e-title">评分详情加载失败</div><div class="e-body">{{ error }}</div></div>
-        <button type="button" class="btn btn-secondary btn-sm" @click="fetchDetail">重试</button>
+    <div class="ta-page ai-detail">
+      <div v-if="loading" class="ai-detail-skeleton" aria-label="正在加载评分详情" aria-busy="true">
+        <div class="sk-title"></div>
+        <div class="sk-sub"></div>
+        <div class="sk-grid"><div class="sk-block"></div><div class="sk-block"></div></div>
       </div>
 
+      <template v-else-if="forbidden">
+        <div class="ai-state" role="alert">
+          <AppIcon name="warning" :size="26" />
+          <h2>无权查看这份评分记录</h2>
+          <p>你已不在此课程或教学班的权限范围内，无法查看评分依据与学生代码。</p>
+          <button type="button" class="ta-btn ta-btn-ghost" @click="goBack">{{ backLinkLabel }}</button>
+        </div>
+      </template>
+
+      <template v-else-if="notFound">
+        <div class="ai-state">
+          <AppIcon name="assignment" :size="26" />
+          <h2>评分记录不存在或已不可见</h2>
+          <p>该评分记录可能已被删除，或不在当前账号可见的范围内。</p>
+          <button type="button" class="ta-btn ta-btn-ghost" @click="goBack">{{ backLinkLabel }}</button>
+        </div>
+      </template>
+
+      <template v-else-if="error">
+        <div class="ai-state" role="alert">
+          <AppIcon name="warning" :size="26" />
+          <h2>评分详情加载失败</h2>
+          <p>{{ error }}</p>
+          <div class="ai-state-actions">
+            <button type="button" class="ta-btn ta-btn-ghost" @click="fetchDetail()">重试</button>
+            <button type="button" class="ta-btn ta-btn-ghost" @click="goBack">{{ backLinkLabel }}</button>
+          </div>
+        </div>
+      </template>
+
       <template v-else-if="detail">
-        <section class="page-head grading-head">
+        <header class="ai-detail-head">
           <div class="ph-title">
-            <p class="eyebrow">评分记录 #{{ gradeId }}<template v-if="submittedLabel"> · {{ submittedLabel }}</template></p>
+            <p class="eyebrow">评分记录 #{{ gradeId }}<template v-if="submittedLabel"> · 提交时间 {{ submittedLabel }}</template></p>
             <h1>{{ pageTitle }}</h1>
-            <div class="row-wrap grading-context">
-              <UiStatusPill :tone="state.tone" :label="state.label" />
-              <span v-if="detail.student_name" class="meta">{{ detail.student_name }}</span>
-              <span v-if="detail.student_username" class="meta">{{ detail.student_username }}</span>
-              <span v-if="detail.course_title" class="meta">{{ detail.course_title }}</span>
+            <div class="grading-context ai-detail-context">
+              <span class="ta-badge" :class="state.tone === 'warning' ? 'is-warn' : state.tone === 'danger' ? 'is-danger' : state.tone === 'neutral' ? '' : 'is-green'">{{ state.label }}</span>
+              <span v-if="detail.student_name" class="ai-context-item">{{ detail.student_name }}</span>
+              <span v-if="detail.student_username" class="ai-context-item">{{ detail.student_username }}</span>
+              <span v-if="detail.course_title" class="ai-context-item">{{ detail.course_title }}</span>
             </div>
           </div>
-          <div class="ph-actions">
-            <button type="button" class="btn btn-ghost btn-sm" @click="goBack">返回列表</button>
-            <button v-if="detail.raw_response" type="button" class="btn btn-secondary btn-sm" @click="copyRaw">复制原始 JSON</button>
+          <div class="ai-detail-nav-wrap">
+            <div class="ai-detail-nav">
+              <button type="button" class="ta-btn ta-btn-ghost" :disabled="submitting || !prevItem" @click="goSibling(prevItem)">上一份</button>
+              <span class="ai-position" aria-live="polite">{{ positionText }}</span>
+              <button type="button" class="ta-btn ta-btn-ghost" :disabled="submitting || !nextItem" @click="goSibling(nextItem)">下一份</button>
+            </div>
+            <button type="button" class="ta-link ai-back-link" @click="goBack">← {{ backLinkLabel }}</button>
           </div>
-        </section>
+        </header>
 
-        <details v-if="detail.question_title" class="question-context"><summary>查看完整题目</summary><p>{{ detail.question_title }}</p></details>
+        <div v-if="successNotice" class="ta-alert ai-success-banner" role="status">
+          <span>{{ successNotice }}</span>
+          <button type="button" class="ta-link" @click="goBack">{{ backLinkLabel }}</button>
+        </div>
+        <div v-if="appealOpen" class="ta-alert is-warning ai-appeal-banner" role="status">
+          <span>该评分已有进行中的成绩异议，请走专属异议流程；本页不会顺带关闭异议。</span>
+          <button type="button" class="ta-link" @click="router.push({ path: basePath, query: { appeal: '1' } })">前往成绩异议</button>
+        </div>
+        <div v-if="accessLost" class="ta-alert is-danger" role="alert">你已无权继续复核该评分，草稿仍保留在本机。</div>
 
-        <section class="row-wrap evidence-legend" aria-label="评分证据图例">
-          <span class="evidence-tag deterministic">▣ 确定性证据 · 测试结果</span>
-          <span class="evidence-tag ai">◈ AI 判断 · 模型分析</span>
-          <span class="evidence-tag teacher">● 教师决策 · 最终结果</span>
-          <span class="muted legend-text">实线 = 可复核事实 · 虚线 = 模型建议 · 绿实线 = 教师终审</span>
-        </section>
+        <div class="ai-detail-grid">
+          <section class="ai-left">
+            <nav class="ta-tabs ai-detail-tabs" role="tablist" aria-label="评分复核依据">
+              <button type="button" role="tab" class="ta-tab" :class="{ 'is-active': activeTab === 'code' }" :aria-selected="activeTab === 'code'" @click="activeTab = 'code'">学生代码</button>
+              <button type="button" role="tab" class="ta-tab" :class="{ 'is-active': activeTab === 'task' }" :aria-selected="activeTab === 'task'" @click="activeTab = 'task'">题目与评分标准</button>
+              <button type="button" role="tab" class="ta-tab" :class="{ 'is-active': activeTab === 'history' }" :aria-selected="activeTab === 'history'" @click="activeTab = 'history'">修改历史</button>
+            </nav>
 
-        <section class="metric-strip score-strip" aria-label="评分总览">
-          <div class="metric">
-            <span class="m-label" style="color: var(--success);">测试结果 · 确定性</span>
-            <span class="m-value" style="font-size: 26px;">{{ testScore }}</span>
-            <span class="m-sub">{{ summaryLine || '暂无测试摘要' }}</span>
-          </div>
-          <div class="metric">
-            <span class="m-label" style="color: var(--info);">{{ originalRecord ? '原评分记录' : 'AI 建议分' }}</span>
-            <span v-if="originalRecord" class="m-value" style="font-size: 26px;">{{ detail.final_score_100 ?? '—' }} / 100</span>
-            <span v-else class="m-value" style="font-size: 26px;">{{ detail.ai_result ? safeNumber(detail.ai_result.final_score_100 ?? detail.final_score_100) : '—' }} / 100</span>
-            <span class="m-sub">{{ detail.ai_result?.rubric_version ? `rubric v${detail.ai_result.rubric_version}` : 'rubric 未记录' }}</span>
-          </div>
-          <div class="metric em">
-            <span class="m-label" style="color: var(--accent);">教师最终得分</span>
-            <span class="m-value" style="font-size: 26px;">{{ finalScore != null ? safeNumber(finalScore) : '—' }} / 100</span>
-            <span v-if="manualScore != null" class="m-sub">以作业提交中的人工评分为准</span>
-            <span v-else class="m-sub">{{ detail.overrides?.length ? '已由教师调整' : '待确认后对学生可见' }}</span>
-          </div>
-        </section>
-
-        <div class="workbench">
-          <div class="wb-col stack wb-col--left">
-            <div class="code-panel">
-              <div class="code-panel-head">
-                <span class="fname">submission.py</span>
-                <span class="lang">Python · 已定位 {{ evidenceLines.length }} 处证据</span>
-              </div>
-              <CodeViewer
+            <template v-if="activeTab === 'code'">
+              <AiEvidenceCode
                 ref="codeViewerRef"
                 :code="detail.student_code || ''"
-                filename="submission"
+                :language-label="codeLanguageLabel"
+                :role="codeRole"
                 :highlight-lines="evidenceLines"
                 :active-line="activeLine"
               />
-            </div>
-
-            <div v-if="detail.deterministic_details" class="evidence-block deterministic">
-              <div class="row-between">
-                <span class="eyebrow" style="color: var(--success);">测试结果 · 确定性证据</span>
-                <span class="status-dot"><span class="dot" style="background: var(--success);"></span>通过 {{ summary.passed }} / {{ summary.total }}</span>
-              </div>
-              <div class="stack test-groups">
-                <div v-for="g in detail.deterministic_details.groups" :key="g.id" class="test-group">
-                  <div class="row-between"><span>{{ g.name || g.id }} · {{ g.dimension === 'F' ? '功能正确性' : '鲁棒性与性能' }}</span><span class="num">{{ safeNumber(g.score) }}/{{ safeNumber(g.max_score) }}</span></div>
-                  <div class="score-bar"><i :class="safeNumber(g.counts?.failed) + safeNumber(g.counts?.errors) > 0 ? 'warn' : 'ok'" :style="{ width: (safeNumber(g.max_score) > 0 ? (safeNumber(g.score) / safeNumber(g.max_score)) * 100 : 0) + '%' }"></i></div>
-                  <p class="muted test-meta">
-                    通过 {{ safeNumber(g.counts?.passed) }} · 失败 {{ safeNumber(g.counts?.failed) }} · 错误 {{ safeNumber(g.counts?.errors) }}
-                    <template v-if="detail.execution_time_ms != null"> · {{ safeNumber(detail.execution_time_ms) }} ms</template>
-                  </p>
+              <section class="ai-evidence" aria-label="评分依据">
+                <div class="ai-evidence-head">
+                  <h2>评分依据</h2>
+                  <button type="button" class="ta-link ai-evidence-toggle" :aria-expanded="showAllEvidence" @click="showAllEvidence = !showAllEvidence">
+                    {{ showAllEvidence ? '收起分项明细' : '查看全部证据' }}
+                  </button>
                 </div>
-              </div>
-              <ul v-if="detail.deterministic_details.system_errors?.length" class="sys-errors">
-                <li v-for="(e, ei) in detail.deterministic_details.system_errors" :key="ei">{{ e }}</li>
-              </ul>
-            </div>
-
-            <div v-if="detail.ai_result?.student_feedback" class="panel">
-              <div class="panel-head"><div class="ph-label"><p class="eyebrow">Student feedback</p><h3>给学生的反馈</h3></div></div>
-              <div class="panel-body stack feedback-blocks">
-                <div v-for="block in blocks" :key="block.key" class="feedback-block">
-                  <h4 class="feedback-block__title">{{ block.title }}</h4>
-                  <ul v-if="block.items.length" class="feedback-block__list">
-                    <li v-for="(item, i) in block.items" :key="i">{{ item }}</li>
-                  </ul>
-                  <p v-else class="feedback-block__empty">{{ block.emptyText }}</p>
+                <div class="ta-table-wrap">
+                  <table class="ta-table ai-evidence-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">分项</th>
+                        <th scope="col">当前分值</th>
+                        <th scope="col">说明</th>
+                        <th scope="col">位置</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="dim in dimensions" :key="dim.key" :data-dimension="dim.key">
+                        <td>
+                          <span class="ai-dim-cell"><span class="ai-letter">{{ dim.letter }}</span><span>{{ dim.name }}<small>{{ dim.fullName }}</small></span></span>
+                        </td>
+                        <td class="ai-evidence-score">
+                          <span>{{ dim.display }} / {{ dim.max }}</span>
+                          <details v-if="hasHiddenPrecision(dim.score)" class="ai-exact"><summary>精确值</summary><span class="ai-exact-value">{{ dim.exact }}</span></details>
+                        </td>
+                        <td>{{ dim.explanation }}</td>
+                        <td>
+                          <span v-if="dim.key === 'functional' || dim.key === 'robustness'" class="ai-loc-text">测试组</span>
+                          <template v-else>
+                            <template v-for="item in dim.items" :key="item.criterion">
+                              <button
+                                v-for="line in item.lines"
+                                :key="`${item.criterion}-${line}`"
+                                type="button"
+                                class="ai-line-chip ev-chip line-chip"
+                                @click="focusLine(line)"
+                              >第 {{ line }} 行</button>
+                            </template>
+                            <span v-if="!dim.items.some((item) => item.lines.length)" class="ai-loc-text">{{ dim.locations[0] || '—' }}</span>
+                          </template>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
-              </div>
-            </div>
 
-            <div class="panel">
-              <div class="panel-head"><div class="ph-label"><p class="eyebrow">Rubric</p><h3>评分标准 · 过程分</h3></div></div>
-              <div class="panel-body stack rubric-body">
-                <div v-for="dim in aiDimensions" :key="'rubric-' + dim.key" class="rubric-row">
-                  <div class="row-between"><span>{{ dim.title }}</span><span class="num">{{ dim.items.reduce((sum, item) => sum + (Number(item.score) || 0), 0) }} / {{ dim.items.reduce((sum, item) => sum + (Number(item.max_score) || 0), 0) }}</span></div>
-                  <div class="score-bar"><i :style="{ width: (dim.items.reduce((sum, item) => sum + (Number(item.max_score) || 0), 0) > 0 ? (dim.items.reduce((sum, item) => sum + (Number(item.score) || 0), 0) / dim.items.reduce((sum, item) => sum + (Number(item.max_score) || 0), 0)) * 100 : 0) + '%' }"></i></div>
-                </div>
-                <div v-if="detail.ai_result?.rubric" class="rubric-row">
-                  <div class="row-between"><span>总分</span><span class="num">{{ safeNumber(detail.ai_result.final_score_100) }} / 100</span></div>
-                  <div class="score-bar"><i :style="{ width: safeNumber(detail.ai_result.final_score_100) + '%' }"></i></div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="wb-col stack wb-col--right">
-            <div v-if="detail.ai_result" class="evidence-block ai">
-              <div class="row-between">
-                <span class="eyebrow" style="color: var(--info);">AI 评分依据 · 模型判断</span>
-                <span class="meta">{{ detail.ai_result.rubric_version ? `rubric v${detail.ai_result.rubric_version}` : 'rubric' }}</span>
-              </div>
-              <div v-for="dim in aiDimensions" :key="dim.key" class="ai-dim">
-                <h4 class="ai-dim-title">{{ dim.title }}</h4>
-                <div v-if="dim.items.length" class="stack">
-                  <div v-for="item in dim.items" :key="item.criterion_id" class="evidence-item">
-                    <div class="row-between">
-                      <span>{{ item.criterion }}</span>
-                      <span class="num">{{ safeNumber(item.score) }}/{{ safeNumber(item.max_score) }}</span>
-                    </div>
-                    <div class="row-wrap evidence-lines">
-                      <span class="badge" :class="item.level === 'complete' ? 'badge-success' : item.level === 'partial' ? 'badge-warning' : 'badge-danger'"><span class="dot"></span>{{ levelText(item.level) }}</span>
-                      <button
-                        v-for="n in item.code_lines"
-                        :key="n"
-                        type="button"
-                        class="line-chip"
-                        @click="focusLine(n)"
-                      >第 {{ n }} 行</button>
-                    </div>
-                    <p v-if="item.evidence" class="muted evidence-text">{{ item.evidence }}</p>
+                <div v-if="showAllEvidence" class="ai-evidence-all" aria-label="全部分项证据">
+                  <div v-for="dim in dimensions" :key="`all-${dim.key}`" class="ai-evidence-dim">
+                    <h3><span class="ai-letter">{{ dim.letter }}</span>{{ dim.fullName }} <small>{{ dim.display }} / {{ dim.max }}</small></h3>
+                    <ul v-if="dim.items.length" class="ai-evidence-items">
+                      <li v-for="item in dim.items" :key="item.criterion" class="ai-evidence-item">
+                        <div class="ai-evidence-item-head">
+                          <span>{{ item.criterion }}</span>
+                          <span class="ai-mono">{{ exactText(item.score) }} / {{ exactText(item.max) }}</span>
+                        </div>
+                        <p v-if="item.evidence" class="ai-evidence-item-text">{{ item.evidence }}</p>
+                        <div v-if="item.lines.length" class="ai-evidence-item-lines">
+                          <button v-for="line in item.lines" :key="line" type="button" class="ai-line-chip ev-chip" @click="focusLine(line)">第 {{ line }} 行</button>
+                        </div>
+                      </li>
+                    </ul>
+                    <p v-else class="ta-help">该维度暂无更细的分项证据。</p>
                   </div>
                 </div>
-                <p v-else class="muted evidence-empty">该维度无评分项</p>
+              </section>
+            </template>
+
+            <template v-else-if="activeTab === 'task'">
+              <div class="ai-prose-card">
+                <h2>题目与评分标准</h2>
+                <p v-if="detail.question_title" class="ai-prose">{{ detail.question_title }}</p>
+                <p v-else class="ta-help">本次评分详情未返回题目文本。</p>
+                <dl class="ai-task-facts">
+                  <div><dt>评分模式</dt><dd>{{ modeText(detail.mode) }}（{{ detail.mode || '—' }}）</dd></div>
+                  <div><dt>评分状态</dt><dd>{{ statusText(detail.status) }}</dd></div>
+                  <div v-if="detail.ai_result?.rubric_version != null"><dt>评分规则版本</dt><dd>v{{ detail.ai_result.rubric_version }}</dd></div>
+                  <div v-if="summaryLine"><dt>测试摘要</dt><dd>{{ summaryLine }}</dd></div>
+                </dl>
+                <h3>分项标准</h3>
+                <ul class="ai-rubric-list">
+                  <li v-for="dim in dimensions" :key="`rubric-${dim.key}`">
+                    <strong>{{ dim.letter }} · {{ dim.fullName }}</strong>
+                    <span>{{ dim.display }} / {{ dim.max }}</span>
+                    <p v-if="dim.explanation">{{ dim.explanation }}</p>
+                  </li>
+                </ul>
+                <h3>给学生的反馈</h3>
+                <div class="ai-feedback-blocks">
+                  <div v-for="block in feedbackBlocks" :key="block.key" class="ai-feedback-block">
+                    <h4>{{ block.title }}</h4>
+                    <ul v-if="block.items.length"><li v-for="(item, index) in block.items" :key="index">{{ item }}</li></ul>
+                    <p v-else class="ta-help">{{ block.emptyText }}</p>
+                  </div>
+                </div>
               </div>
-            </div>
+            </template>
+
+            <template v-else>
+              <div class="ai-prose-card" aria-label="修改历史">
+                <h2>修改历史</h2>
+                <ol v-if="historyRows.length" class="ai-history-list">
+                  <li v-for="row in historyRows" :key="row.key" class="ai-history-item">
+                    <div class="ai-history-line">
+                      <strong>{{ row.title }}</strong>
+                      <span>{{ row.reviewer || '教师' }}<template v-if="row.createdAt"> · {{ formatDateTime(row.createdAt) }}</template></span>
+                    </div>
+                    <p v-if="row.diff.length" class="ai-history-diff">{{ row.diff.join('；') }}</p>
+                    <p v-if="row.reason" class="ai-history-reason">理由：{{ row.reason }}</p>
+                  </li>
+                </ol>
+                <p v-else class="ta-help">暂无修改记录。调整评分与“核对无误”会分别记录在这里，原始结果与精度始终保留。</p>
+              </div>
+            </template>
+          </section>
+
+          <div class="ai-right">
+            <AiReviewPanel
+              ref="panelRef"
+              :key="'ai-panel-' + gradeId"
+              :detail="detail"
+              :teacher-id="auth.user?.id ?? auth.user?.username ?? 'anon'"
+              :submitting="submitting"
+              :error="panelError"
+              :blocked-reason="blockedReason"
+              @submit="onReviewSubmit"
+              @open-manual="openManualScore"
+            />
           </div>
         </div>
 
-        <TeacherReviewPanel
-          ref="reviewPanelRef"
-          :detail="detail"
-          :teacher-id="auth.user?.id"
-          :submitting="submitting"
-          @open-manual="openManualScore"
-          @submit="handleOverride"
-        />
-
-        <details class="advanced-info">
+        <details class="advanced-info ai-advanced-info">
           <summary>高级信息（开发与审计）</summary>
-          <div class="advanced-info__body">
-            <div class="advanced-info__grid">
-              <dl class="kv-list">
-                <div class="kv-row"><dt>评分模式</dt><dd>{{ modeText(detail.mode) }}（{{ detail.mode }}）</dd></div>
-                <div class="kv-row"><dt>评分状态</dt><dd>{{ statusText(detail.status) }}（{{ detail.status }}）</dd></div>
-                <div class="kv-row"><dt>评分尝试</dt><dd>{{ detail.attempt_count }} 次</dd></div>
-                <div v-if="detail.ai_result?.rubric_version != null" class="kv-row"><dt>评分规则版本</dt><dd>评分规则版本 {{ detail.ai_result.rubric_version }}</dd></div>
-                <div v-if="detail.rubric_id" class="kv-row"><dt>Rubric ID</dt><dd>{{ detail.rubric_id }}</dd></div>
-                <div v-if="detail.last_error" class="kv-row"><dt>最近错误</dt><dd class="danger-text">{{ detail.last_error }}</dd></div>
-              </dl>
-
-              <div v-if="detail.static_analysis?.metrics" class="static-summary">
-                <h4>静态分析</h4>
-                <p v-if="detail.static_analysis.parse_error" class="danger-text">语法错误：{{ detail.static_analysis.parse_error }}</p>
-                <p v-else>{{ detail.static_analysis.metrics.lines }} 行 · 函数 {{ detail.static_analysis.metrics.functions }} 个 · 圈复杂度 {{ detail.static_analysis.metrics.complexity }}</p>
-                <ul v-if="detail.static_analysis.diagnostics?.length" class="diag-list">
-                  <li v-for="(d, i) in detail.static_analysis.diagnostics.slice(0, 20)" :key="i">{{ d }}</li>
-                </ul>
-              </div>
+          <div class="ai-advanced-body">
+            <dl class="ai-advanced-grid">
+              <div><dt>评分模式</dt><dd>{{ modeText(detail.mode) }}（{{ detail.mode }}）</dd></div>
+              <div><dt>评分状态</dt><dd>{{ statusText(detail.status) }}（{{ detail.status }}）</dd></div>
+              <div><dt>结果修订号</dt><dd>{{ resultRevision(detail) ?? '未提供' }}</dd></div>
+              <div><dt>评分尝试</dt><dd>{{ detail.attempt_count ?? '—' }} 次</dd></div>
+              <div v-if="detail.ai_result?.rubric_version != null"><dt>评分规则版本</dt><dd>评分规则版本 {{ detail.ai_result.rubric_version }}</dd></div>
+              <div v-if="detail.rubric_id"><dt>Rubric ID</dt><dd>{{ detail.rubric_id }}</dd></div>
+              <div v-if="detail.last_error"><dt>最近错误</dt><dd class="ai-danger-text">{{ detail.last_error }}</dd></div>
+            </dl>
+            <div v-if="detail.static_analysis?.metrics" class="ai-static-summary">
+              <h4>静态分析</h4>
+              <p v-if="detail.static_analysis.parse_error" class="ai-danger-text">语法错误：{{ detail.static_analysis.parse_error }}</p>
+              <p v-else>{{ detail.static_analysis.metrics.lines }} 行 · 函数 {{ detail.static_analysis.metrics.functions }} 个 · 圈复杂度 {{ detail.static_analysis.metrics.complexity }}</p>
+              <ul v-if="detail.static_analysis.diagnostics?.length" class="ai-diag-list">
+                <li v-for="(diag, index) in detail.static_analysis.diagnostics.slice(0, 20)" :key="index">{{ diag }}</li>
+              </ul>
             </div>
-
-            <div v-if="detail.raw_response" class="raw-json code-panel">
-              <div class="raw-json__head">
-                <span>AI 原始响应</span>
-                <button type="button" class="btn btn-ghost btn-sm" @click="copyRaw">复制 JSON</button>
-              </div>
-              <pre class="raw-json__body"><code>{{ detail.raw_response }}</code></pre>
+            <div v-if="detail.raw_response" class="ai-raw-json">
+              <div class="ai-raw-head"><span>AI 原始响应（仅供授权教师与审计核对）</span></div>
+              <pre class="ai-raw-body"><code>{{ detail.raw_response }}</code></pre>
             </div>
           </div>
         </details>
+
+        <AiReviewConfirmDialog
+          :model-value="confirmOpen"
+          :summary="pendingReview?.summary || {}"
+          :submitting="submitting"
+          :error="confirmError"
+          @update:model-value="onConfirmModelValue"
+          @confirm="submitConfirmedReview"
+          @close="onDialogCancel"
+        />
       </template>
     </div>
   </AppLayout>
 </template>
 
 <style scoped>
-.grading-workspace { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
-.grading-head { margin-bottom: 0; }
-.grading-context { gap: var(--space-3); }
-.evidence-legend { margin-bottom: var(--space-2); }
-.legend-text { font-size: var(--text-sm); }
-.score-strip { grid-template-columns: repeat(3, 1fr); }
-
-/* 双栏工作台：左列 = 代码/测试/反馈/评分标准，右列 = AI 评分依据。
-   桌面端两栏固定等高、各自内部滚动，内容多寡不再造成单侧留白。 */
-.workbench {
-  display: grid;
-  grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
-  gap: var(--space-4);
-  align-items: start;
-  min-width: 0;
+.ai-detail { display: flex; flex-direction: column; gap: 15px; min-width: 0; }
+.ai-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.ph-title { min-width: 0; }
+.ai-detail-head .eyebrow { margin: 0 0 6px; color: var(--ta-muted, #66706c); font-size: 12px; }
+.ai-detail-head h1 { margin: 0; font: 600 31px/1.22 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); letter-spacing: -.01em; color: #202827; overflow-wrap: anywhere; }
+.grading-context { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; margin-top: 10px; font-size: 13px; color: var(--ta-muted, #66706c); }
+.ai-context-item { overflow-wrap: anywhere; }
+.ai-detail-nav-wrap { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; flex: none; }
+.ai-detail-nav { display: flex; align-items: center; gap: 10px; }
+.ai-detail-nav .ta-btn { min-width: 74px; }
+.ai-position { min-width: 42px; text-align: center; font-size: 13px; color: #2e3835; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ai-back-link { font-size: 13px; }
+.ai-success-banner, .ai-appeal-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.ai-detail-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(310px, 350px); gap: 34px; align-items: start; }
+.ai-left { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.ai-right { min-width: 0; }
+.ai-detail-tabs { margin-bottom: -1px; }
+.ai-evidence { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ai-evidence-head { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; }
+.ai-evidence-head h2 { margin: 8px 0 0; font: 600 20px/1.35 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); color: #202827; }
+.ai-evidence-toggle { font-size: 13px; }
+.ai-evidence-table { min-width: 620px; border-top: 1px solid var(--ta-line, #e1e4df); }
+.ai-evidence-table th { height: 42px; padding: 0 13px; }
+.ai-evidence-table td { height: 56px; padding: 10px 13px; vertical-align: middle; }
+.ai-dim-cell { display: inline-flex; align-items: center; gap: 8px; color: #22302b; font-weight: 500; }
+.ai-dim-cell small { display: block; margin-top: 1px; color: var(--ta-muted, #66706c); font-size: 11px; font-weight: 400; }
+.ai-letter { display: inline-grid; place-items: center; width: 21px; height: 21px; border-radius: 3px; background: #eef4ef; color: var(--ta-green, #136548); font-family: var(--ta-mono, Consolas, monospace); font-size: 11px; font-weight: 700; flex: none; }
+.ai-evidence-score { white-space: nowrap; font-family: var(--ta-mono, Consolas, monospace); font-variant-numeric: tabular-nums; color: #22302b; }
+.ai-exact { display: inline-block; margin-left: 5px; font-family: var(--ta-body-font, "Noto Sans SC", sans-serif); font-size: 11px; color: var(--ta-muted, #66706c); }
+.ai-exact summary { cursor: pointer; color: var(--ta-green, #136548); }
+.ai-exact-value { display: block; margin-top: 2px; color: #3f4d48; font-family: var(--ta-mono, Consolas, monospace); }
+.ai-loc-text { color: #3e5a4d; font-size: 12px; }
+.ai-line-chip { display: inline-flex; align-items: center; min-height: 26px; padding: 0 8px; margin: 2px 4px 2px 0; border: 1px solid #cbd9d0; border-radius: 4px; background: #f4f8f5; color: var(--ta-green, #136548); font-size: 12px; font-weight: 500; white-space: nowrap; }
+.ai-line-chip:hover, .ai-line-chip:focus-visible { background: #e1ebe3; border-color: #8fb09e; }
+.ai-evidence-all { display: grid; gap: 12px; margin-top: 4px; padding: 14px 16px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; }
+.ai-evidence-dim h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #22302b; }
+.ai-evidence-dim h3 small { margin-left: auto; color: var(--ta-muted, #66706c); font-family: var(--ta-mono, Consolas, monospace); font-weight: 400; }
+.ai-evidence-items { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.ai-evidence-item { padding: 9px 11px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fff; }
+.ai-evidence-item-head { display: flex; justify-content: space-between; gap: 12px; color: #22302b; font-size: 12.5px; font-weight: 500; }
+.ai-mono { font-family: var(--ta-mono, Consolas, monospace); font-weight: 400; }
+.ai-evidence-item-text { margin: 5px 0 0; color: #4d5a55; font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-evidence-item-lines { margin-top: 6px; }
+.ai-prose-card { display: flex; flex-direction: column; gap: 11px; padding: 20px 22px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fff; }
+.ai-prose-card h2 { margin: 0; font: 600 20px/1.35 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); color: #202827; }
+.ai-prose-card h3 { margin: 8px 0 0; color: #22302b; font-size: 14px; font-weight: 600; }
+.ai-prose { margin: 0; color: #2e3835; font-size: 14px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-task-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 20px; margin: 2px 0 0; padding: 11px 0; border-top: 1px solid var(--ta-line, #e1e4df); border-bottom: 1px solid var(--ta-line, #e1e4df); }
+.ai-task-facts > div { display: flex; gap: 8px; font-size: 12.5px; }
+.ai-task-facts dt { color: var(--ta-muted, #66706c); white-space: nowrap; }
+.ai-task-facts dd { margin: 0; color: #26322e; }
+.ai-rubric-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ai-rubric-list li { padding: 10px 12px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; font-size: 13px; }
+.ai-rubric-list li > span { float: right; font-family: var(--ta-mono, Consolas, monospace); color: #2e3835; }
+.ai-rubric-list p { margin: 5px 0 0; color: var(--ta-muted, #66706c); font-size: 12.5px; line-height: 1.6; }
+.ai-feedback-blocks { display: grid; gap: 8px; }
+.ai-feedback-block { padding: 10px 12px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; }
+.ai-feedback-block h4 { margin: 0 0 4px; color: #26322e; font-size: 12.5px; font-weight: 600; }
+.ai-feedback-block ul { margin: 0; padding-left: 18px; color: #3f4d48; font-size: 13px; line-height: 1.75; }
+.ai-history-list { display: grid; gap: 9px; margin: 0; padding: 0; list-style: none; }
+.ai-history-item { padding: 11px 13px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; }
+.ai-history-line { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; color: var(--ta-muted, #66706c); font-size: 12px; }
+.ai-history-line strong { color: #22302b; font-size: 13px; }
+.ai-history-diff, .ai-history-reason { margin: 6px 0 0; color: #3f4d48; font-size: 12.5px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.ai-advanced-info { margin-top: 6px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; }
+.ai-advanced-info summary { min-height: 44px; padding: 12px 16px; cursor: pointer; color: var(--ta-muted, #66706c); font-size: 13px; font-weight: 500; list-style: none; }
+.ai-advanced-info summary::after { content: '展开'; float: right; color: #78827e; font-weight: 400; }
+.ai-advanced-info[open] summary::after { content: '收起'; }
+.ai-advanced-body { display: flex; flex-direction: column; gap: 14px; padding: 0 16px 16px; min-width: 0; }
+.ai-advanced-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 22px; margin: 0; }
+.ai-advanced-grid > div { display: flex; gap: 10px; font-size: 12.5px; line-height: 1.6; }
+.ai-advanced-grid dt { min-width: 86px; color: var(--ta-muted, #66706c); }
+.ai-advanced-grid dd { margin: 0; color: #3f4d48; overflow-wrap: anywhere; }
+.ai-danger-text { color: #a23e33; }
+.ai-static-summary h4 { margin: 0 0 4px; color: #3f4d48; font-size: 12.5px; }
+.ai-static-summary p { margin: 0; color: var(--ta-muted, #66706c); font-size: 12.5px; }
+.ai-diag-list { margin: 6px 0 0; padding-left: 18px; color: var(--ta-muted, #66706c); font-size: 12px; line-height: 1.65; }
+.ai-raw-json { overflow: hidden; border: 1px solid #d9ded8; border-radius: 4px; background: #fff; }
+.ai-raw-head { padding: 8px 13px; border-bottom: 1px solid var(--ta-line, #e1e4df); color: #3f4d48; font-size: 12px; font-weight: 500; }
+.ai-raw-body { margin: 0; max-height: 320px; overflow: auto; padding: 12px 14px; color: #2e3835; font-family: var(--ta-mono, Consolas, monospace); font-size: 12px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
+.ai-state { display: grid; place-items: center; gap: 9px; min-height: 420px; padding: 38px 20px; color: var(--ta-muted, #66706c); text-align: center; }
+.ai-state h2 { margin: 4px 0 0; color: #202827; font: 600 23px/1.4 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); }
+.ai-state p { margin: 0; max-width: 560px; font-size: 13px; line-height: 1.75; }
+.ai-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 6px; }
+.ai-detail-skeleton { display: flex; flex-direction: column; gap: 16px; }
+.ai-detail-skeleton .sk-title { width: 360px; max-width: 85%; height: 34px; border-radius: 4px; background: #eef0eb; }
+.ai-detail-skeleton .sk-sub { width: 460px; max-width: 92%; height: 16px; border-radius: 4px; background: #f0f2ed; }
+.ai-detail-skeleton .sk-grid { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 34px; }
+.ai-detail-skeleton .sk-block { height: 380px; border-radius: 4px; background: linear-gradient(90deg, #eef0eb, #f6f7f4, #eef0eb); background-size: 200% 100%; animation: ai-shimmer 1.4s linear infinite; }
+@keyframes ai-shimmer { to { background-position: -200% 0; } }
+@media (max-width: 1100px) {
+  .ai-detail-grid { grid-template-columns: minmax(0, 1fr) 310px; gap: 24px; }
 }
-.wb-col.stack { min-width: 0; min-height: 0; }
-
-@media (min-width: 1025px) {
-  .workbench {
-    height: calc(100vh - var(--header-height) - 2 * var(--page-pad));
-    align-items: stretch;
-  }
-  .wb-col.stack {
-    overflow-y: auto;
-  }
-  /* 保持各面板自然高度，由所在栏内部滚动，不挤压代码卡片 */
-  .wb-col.stack > * { flex: 0 0 auto; }
-}
-
-.test-groups { gap: 12px; }
-.test-groups > * { margin-top: 0; }
-.test-group { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
-.test-meta { margin: 6px 0 0; font-size: var(--text-sm); }
-.sys-errors { margin: 10px 0 0; padding: 0; list-style: none; color: var(--danger); font-size: var(--text-sm); line-height: 1.6; }
-
-.ai-dim { display: flex; flex-direction: column; gap: 10px; }
-.ai-dim + .ai-dim { margin-top: 4px; }
-.ai-dim-title { margin: 0; font-size: var(--text-md); font-weight: 600; color: var(--fg); }
-.evidence-item { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
-.evidence-meta { margin-top: 6px; }
-.ev-chip {
-  display: inline-flex; align-items: center; justify-content: center;
-  height: 22px; padding: 0 8px; border: 1px solid var(--border);
-  border-radius: var(--radius-sm); background: var(--surface);
-  color: var(--info); font-family: var(--font-mono); font-size: 11px; cursor: pointer;
-}
-.ev-chip:hover { border-color: var(--info); background: var(--info-bg); }
-.evidence-text { margin: 8px 0 0; font-size: var(--text-base); line-height: 1.6; }
-.evidence-empty { margin: 0; font-size: var(--text-xs); color: var(--faint); }
-
-.feedback-blocks { gap: 12px; }
-.feedback-blocks > * { margin-top: 0; }
-.feedback-block { padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); }
-.feedback-block__title { margin: 0 0 6px; font-size: var(--text-md); font-weight: 600; color: var(--fg); }
-.feedback-block__list { margin: 0; padding: 0; list-style: none; font-size: var(--text-base); color: var(--muted); line-height: 1.7; }
-.feedback-block__list li { padding-left: 14px; position: relative; }
-.feedback-block__list li::before { content: '·'; position: absolute; left: 2px; color: var(--faint); }
-.feedback-block__empty { margin: 0; font-size: var(--text-base); color: var(--faint); }
-.rubric-body { gap: 12px; }
-.rubric-body > * { margin-top: 0; }
-.rubric-row { display: flex; flex-direction: column; gap: 6px; }
-
-.advanced-info { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
-.advanced-info summary { cursor: pointer; padding: 12px 16px; font-size: var(--text-md); font-weight: 600; color: var(--muted); list-style: none; }
-.advanced-info summary::after { content: '展开'; float: right; color: var(--faint); font-weight: 500; }
-.advanced-info[open] summary::after { content: '收起'; }
-.advanced-info__body { display: flex; flex-direction: column; gap: 16px; padding: 0 16px 16px; min-width: 0; }
-.advanced-info__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-.kv-list { margin: 0; display: flex; flex-direction: column; gap: 6px; }
-.kv-row { display: flex; gap: 12px; font-size: var(--text-md); }
-.kv-row dt { color: var(--faint); min-width: 90px; }
-.kv-row dd { margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
-.danger-text { color: var(--danger); }
-.static-summary h4 { margin: 0 0 6px; font-size: var(--text-md); font-weight: 600; color: var(--muted); }
-.static-summary p { margin: 0; font-size: var(--text-md); color: var(--muted); }
-.diag-list { margin: 8px 0 0; padding: 0 0 0 18px; font-size: var(--text-xs); color: var(--faint); line-height: 1.6; }
-.raw-json { overflow: hidden; }
-.raw-json__head {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 8px 14px; border-bottom: 1px solid oklch(0.32 0.02 155);
-  font-size: var(--text-xs); font-weight: 600; color: oklch(0.78 0.015 155);
-}
-.raw-json__body {
-  margin: 0; max-height: 320px; overflow: auto; padding: 12px 14px;
-  color: oklch(0.84 0.01 155); font-family: var(--font-mono);
-  font-size: var(--text-base); line-height: 1.6;
-}
-
 @media (max-width: 1024px) {
-  .workbench { grid-template-columns: 1fr; }
-  .score-strip { grid-template-columns: 1fr; }
+  .ai-detail-grid { grid-template-columns: 1fr; }
+  .ai-detail-skeleton .sk-grid { grid-template-columns: 1fr; }
 }
-@media (max-width: 820px) {
-  .advanced-info__grid { grid-template-columns: 1fr; }
+@media (max-width: 720px) {
+  .ai-detail-head { flex-direction: column; gap: 12px; }
+  .ai-detail-head h1 { font-size: 25px; }
+  .ai-detail-nav-wrap { width: 100%; flex-direction: row; align-items: center; justify-content: space-between; }
+  .ai-task-facts { grid-template-columns: 1fr; }
+  .ai-advanced-grid { grid-template-columns: 1fr; }
 }
-
-.question-context { margin-block: 8px 16px; padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-md); }
-.question-context summary { cursor: pointer; color: var(--muted); }
-.question-context p { margin: 12px 0 0; max-width: 85ch; line-height: 1.7; }
+@media (prefers-reduced-motion: reduce) {
+  .ai-detail-skeleton .sk-block { animation: none; }
+}
 </style>

@@ -554,10 +554,24 @@ def test_reconnect_event_replay_does_not_double_count_and_proctor_is_read_only(
     proctor = client.get(f"{API}/exams/{ctx['exam_id']}/proctor", headers=teacher_headers)
     assert proctor.status_code == 200, proctor.text
     overview = proctor.json()
-    assert overview["totals"] == {"students": 1, "in_progress": 1, "blur_count": 2,
-                                  "away_total_ms": 12000, "device_switch_count": 0}
-    row = overview["students"][0]
-    assert (row["blur_count"], row["away_total_ms"], row["status"]) == (2, 12000, "started")
+    # 监考返回完整应考名单（该夹具两名学生），不是只返回有答卷的行；计数与名单同口径。
+    totals = overview["totals"]
+    assert totals["students"] == 2
+    assert totals["in_progress"] == 1
+    assert totals["eligible_count"] == 2
+    assert totals["blur_count"] == 2
+    assert totals["away_total_ms"] == 12000
+    assert totals["device_switch_count"] == 0
+    assert overview["summary"]["not_entered_count"] == 1
+    assert overview["summary"]["in_progress_count"] == 1
+    assert len(overview["students"]) == 2
+    row = next(item for item in overview["students"] if item["submission_id"] is not None)
+    assert (row["blur_count"], row["away_total_ms"], row["status"], row["submission_status"]) == (
+        2, 12000, "in_progress", "started",
+    )
+    waiting = next(item for item in overview["students"] if item["submission_id"] is None)
+    assert waiting["status"] == "ready" and waiting["in_roster"] is True
+    assert overview["as_of"] == overview["refreshed_at"] == overview["server_now"]
     assert {event["kind"] for event in overview["events"]} >= {"blur", "focus", "reconnect"}
     assert all("ip" not in event or event.get("ip") is None for event in overview["events"])
     with db_session_factory() as db:

@@ -1,94 +1,423 @@
 <script setup>
-import { vDialogFocus } from '../../directives/dialogFocus.js'
-import { reactive, ref, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
-import TeacherMetricGrid from '../../components/teacher/TeacherMetricGrid.vue'
-import TeacherPageHeader from '../../components/teacher/TeacherPageHeader.vue'
-import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
+import TeacherDialog from '../../components/teacher/ui/TeacherDialog.vue'
+import TeacherDateTimeField from '../../components/teacher/ui/TeacherDateTimeField.vue'
+import TeacherActionMenu from '../../components/teacher/ui/TeacherActionMenu.vue'
+import ExamPagination from '../../components/teacher/exam/ExamPagination.vue'
 import { experimentsAPI } from '../../api/experiments.js'
+import { studioAPI } from '../../api/studio.js'
+import { labsAPI } from '../../api/labs.js'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
-import { formatDateTime, fromDateTimeLocal, toDateTimeLocal } from '../../utils/format.js'
-import { useClientPagination } from '../../composables/useClientPagination.js'
+import { useExamSearch } from '../../components/teacher/exam/useExamSearch.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import {
+  evaluationInfo, formatFullClock, formatRecentUpdate, moduleStatusOf, moduleUpdatedAt,
+  moduleVersionInfo, placementInfo,
+} from '../../components/teacher/experiment/experimentHelpers.js'
+import '../../components/teacher/experiment/experimentA01.css'
 
+const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
 const auth = useAuthStore()
-const modules = ref([])
-const loading = ref(true)
-const query = ref('')
-const statusFilter = ref('all')
-const sortOrder = ref('updated')
-const moduleStatus = (module) => module.status || 'draft'
-const moduleUpdated = (module) => module.updated_at || module.created_at || ''
-const prefix = computed(() => (auth.isAdmin ? '/admin' : '/teacher'))
-const summary = computed(() => ({ total: modules.value.length, published: modules.value.filter((item) => moduleStatus(item) === 'published').length, draft: modules.value.filter((item) => moduleStatus(item) === 'draft').length, offline: modules.value.filter((item) => moduleStatus(item) === 'offline' || moduleStatus(item) === 'archived').length }))
-const filteredModules = computed(() => {
-  const keyword = query.value.trim().toLowerCase()
-  const result = modules.value.filter((item) => (!keyword || `${item.name || ''} ${item.description || ''}`.toLowerCase().includes(keyword)) && (statusFilter.value === 'all' || moduleStatus(item) === statusFilter.value))
-  return [...result].sort((a, b) => sortOrder.value === 'name' ? String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN') : new Date(moduleUpdated(b) || 0) - new Date(moduleUpdated(a) || 0))
-})
-const { page, pageSize, pageCount, pagedItems, goToPage, resetPage } = useClientPagination(filteredModules)
+const prefix = computed(() => (auth?.isAdmin ? '/admin' : '/teacher'))
 
-// ── 实验基本信息弹窗（创建 / 编辑）─────────────────────────────────
+const STATUS_KEYS = ['all', 'draft', 'published', 'offline', 'archived']
+const SORT_KEYS = ['recent_desc', 'name_asc', 'id_asc']
+const PAGE_SIZES = [10, 20, 50]
+const STATUS_OPTIONS = [
+  { value: 'all', label: '全部状态' },
+  { value: 'draft', label: '草稿' },
+  { value: 'published', label: '已发布' },
+  { value: 'offline', label: '已下架' },
+  { value: 'archived', label: '已归档' },
+]
+const SORT_OPTIONS = [
+  { value: 'recent_desc', label: '最近更新' },
+  { value: 'name_asc', label: '按名称排序' },
+  { value: 'id_asc', label: '按编号升序' },
+]
+
+function normalizeQuery(query = {}) {
+  const rawQ = Array.isArray(query.q) ? query.q[0] : query.q
+  const rawStatus = Array.isArray(query.status) ? query.status[0] : query.status
+  const rawSort = Array.isArray(query.sort) ? query.sort[0] : query.sort
+  const rawPage = Array.isArray(query.page) ? query.page[0] : query.page
+  const rawSize = Array.isArray(query.page_size) ? query.page_size[0] : query.page_size
+  const pageNumber = Number.parseInt(rawPage, 10)
+  const sizeNumber = Number.parseInt(rawSize, 10)
+  return {
+    q: rawQ == null ? '' : String(rawQ).trim(),
+    status: STATUS_KEYS.includes(rawStatus) ? rawStatus : 'all',
+    sort: SORT_KEYS.includes(rawSort) ? rawSort : 'recent_desc',
+    page: Number.isFinite(pageNumber) && pageNumber >= 1 ? pageNumber : 1,
+    pageSize: PAGE_SIZES.includes(sizeNumber) ? sizeNumber : 10,
+  }
+}
+const initialQuery = normalizeQuery(route.query || {})
+const q = ref(initialQuery.q)
+const status = ref(initialQuery.status)
+const sort = ref(initialQuery.sort)
+const page = ref(initialQuery.page)
+const pageSize = ref(initialQuery.pageSize)
+
+const modules = ref([])
+const total = ref(0)
+const loading = ref(true)
+const loadError = ref('')
+const rowMeta = reactive({})
+const now = ref(new Date())
+const requests = createLatestRequestGuard()
+let disposed = false
+let nowTimer = null
+
+const search = useExamSearch({
+  initial: q.value,
+  delay: 250,
+  onSearch(next) {
+    q.value = next
+    page.value = 1
+    commitQuery()
+    void fetchList()
+  },
+})
+
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const hasFilter = computed(() => Boolean(q.value.trim()) || status.value !== 'all')
+
+function buildQuery() {
+  const base = {}
+  for (const [key, value] of Object.entries(route.query || {})) {
+    if (!['q', 'status', 'sort', 'page', 'page_size'].includes(key)) base[key] = value
+  }
+  if (q.value.trim()) base.q = q.value.trim()
+  if (status.value !== 'all') base.status = status.value
+  if (sort.value !== 'recent_desc') base.sort = sort.value
+  if (page.value > 1) base.page = String(page.value)
+  if (pageSize.value !== 10) base.page_size = String(pageSize.value)
+  return base
+}
+function commitQuery() {
+  if (typeof router.replace !== 'function') return
+  try {
+    const result = router.replace({ path: route.path || '/teacher/experiments', query: buildQuery() })
+    if (result?.catch) result.catch(() => {})
+  } catch { /* URL restoration still works on next load via API state */ }
+}
+function applyRouteQuery(query) {
+  const next = normalizeQuery(query || {})
+  let changed = false
+  if (next.q !== q.value) { q.value = next.q; changed = true }
+  if (next.q !== search.applied.value) search.reset(next.q)
+  if (next.status !== status.value) { status.value = next.status; changed = true }
+  if (next.sort !== sort.value) { sort.value = next.sort; changed = true }
+  if (next.page !== page.value) { page.value = next.page; changed = true }
+  if (next.pageSize !== pageSize.value) { pageSize.value = next.pageSize; changed = true }
+  return changed
+}
+function fetchParams() {
+  const params = { page: page.value, page_size: pageSize.value, sort: sort.value }
+  if (q.value.trim()) params.q = q.value.trim()
+  if (status.value !== 'all') params.status = status.value
+  return params
+}
+async function enrichRow(item, token) {
+  const id = item.id
+  if (!rowMeta[id]) rowMeta[id] = {}
+  const meta = rowMeta[id]
+  meta.loading = true
+  const tasks = []
+  if (item.template_id && typeof studioAPI?.getTemplate === 'function') {
+    tasks.push(studioAPI.getTemplate(item.template_id).then((res) => {
+      if (!requests.isLatest(token) || disposed) return
+      meta.template = res?.data || null
+    }).catch(() => { if (requests.isLatest(token) && !disposed) meta.template = null }))
+  }
+  if (typeof labsAPI?.getAssessment === 'function') {
+    tasks.push(labsAPI.getAssessment('module', id).then((res) => {
+      if (!requests.isLatest(token) || disposed) return
+      meta.assessment = res?.data || null
+      meta.assessmentError = false
+    }).catch((cause) => {
+      if (!requests.isLatest(token) || disposed) return
+      meta.assessmentError = true
+      meta.assessmentDisabled = cause?.response?.status === 503 && JSON.stringify(cause?.response?.data || '').includes('LAB_DISABLED')
+    }))
+  }
+  if (typeof experimentsAPI.getModule === 'function') {
+    tasks.push(experimentsAPI.getModule(id).then((res) => {
+      if (!requests.isLatest(token) || disposed) return
+      meta.detail = res?.data || null
+      meta.detailError = false
+    }).catch(() => { if (requests.isLatest(token) && !disposed) meta.detailError = true }))
+  }
+  await Promise.all(tasks)
+  if (requests.isLatest(token) && !disposed) meta.loading = false
+}
+
+async function fetchList() {
+  if (disposed) return
+  const token = requests.begin()
+  loadError.value = ''
+  loading.value = true
+  try {
+    const res = await experimentsAPI.listModules(fetchParams())
+    if (!requests.isLatest(token) || disposed) return
+    const data = res.data ?? {}
+    const items = Array.isArray(data) ? data : (Array.isArray(data.items) ? data.items : [])
+    modules.value = items
+    total.value = Number(data.total ?? items.length)
+    for (const key of Object.keys(rowMeta)) {
+      if (!items.some((item) => String(item.id) === key)) delete rowMeta[key]
+    }
+    for (const item of items) {
+      rowMeta[item.id] = { loading: true, template: undefined, assessment: undefined, detail: undefined, assessmentError: false, detailError: false, assessmentDisabled: false }
+    }
+    loading.value = false
+    if (!items.length && page.value > 1 && total.value > 0) {
+      const lastPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+      if (page.value > lastPage) {
+        page.value = lastPage
+        commitQuery()
+        await fetchList()
+        return
+      }
+    }
+    for (const item of items) void enrichRow(item, token)
+  } catch {
+    if (!requests.isLatest(token) || disposed) return
+    modules.value = []
+    total.value = 0
+    loadError.value = '加载实验列表失败，请检查网络后重试。'
+  } finally {
+    if (requests.isLatest(token) && !disposed) loading.value = false
+  }
+}
+
+function versionInfo(module) {
+  const meta = rowMeta[module.id] || {}
+  return moduleVersionInfo(module, meta.template || null)
+}
+function evalInfo(module) {
+  const meta = rowMeta[module.id] || {}
+  if (meta.assessment !== undefined) return evaluationInfo(meta.assessment)
+  if (meta.assessmentError) {
+    if (meta.assessmentDisabled) return evaluationInfo(null)
+    return { text: '—', tone: 'unknown' }
+  }
+  return { text: '…', tone: 'muted' }
+}
+function placeInfo(module) {
+  const meta = rowMeta[module.id] || {}
+  if (meta.detail !== undefined) return placementInfo(meta.detail, meta.assessment)
+  if (meta.detailError) return { text: '—', hint: '班级读取失败', detailText: '', tone: 'unknown', count: 0 }
+  return { text: '…', hint: '', detailText: '', tone: 'unknown', count: 0 }
+}
+function editingLabel(module) {
+  return moduleStatusOf(module) === 'published' ? '编辑模板' : '继续编辑'
+}
+function updatedOf(module) { return moduleUpdatedAt(module) }
+function recentText(module) { return formatRecentUpdate(updatedOf(module), now.value) }
+function shortDescription(module) {
+  const text = String(module.description || '').trim()
+  return text.length > 48 ? `${text.slice(0, 48)}…` : text
+}
+function rowMenuItems(module) {
+  const published = moduleStatusOf(module) === 'published'
+  return [
+    { key: 'info', label: '编辑实验信息' },
+    { key: 'publish', label: published ? '下架实验' : '发布模板', danger: published, dividerBefore: true },
+    { key: 'submissions', label: '查看提交' },
+  ]
+}
+function onRowMenuSelect(module, item) {
+  if (!item?.key) return
+  if (item.key === 'info') openInfoModal(module)
+  else if (item.key === 'publish') requestToggle(module)
+  else if (item.key === 'submissions') goToSubmissions(module)
+}
+
+// ── filters / pagination ───────────────────────────────────────
+function onStatusChange(event) {
+  status.value = event.target.value
+  page.value = 1
+  commitQuery()
+  void fetchList()
+}
+function onSortChange(event) {
+  sort.value = event.target.value
+  page.value = 1
+  commitQuery()
+  void fetchList()
+}
+function clearSearch() {
+  search.clear()
+}
+function clearAllFilters() {
+  search.reset('')
+  q.value = ''
+  status.value = 'all'
+  page.value = 1
+  commitQuery()
+  void fetchList()
+}
+function onPageChange(next) {
+  page.value = next
+  commitQuery()
+  void fetchList()
+  if (typeof window !== 'undefined') window.scrollTo?.({ top: 0, behavior: 'smooth' })
+}
+function onPageSizeChange(size) {
+  if (!PAGE_SIZES.includes(Number(size))) return
+  pageSize.value = Number(size)
+  page.value = 1
+  commitQuery()
+  void fetchList()
+}
+function refresh() {
+  void fetchList()
+}
+
+// ── create / edit dialog ───────────────────────────────────────
 const showModuleModal = ref(false)
 const modalMode = ref('create')
 const modalBusy = ref(false)
 const editorBusyModuleId = ref(null)
 const editingModuleId = ref(null)
-let originalDueLocal = ''
-const form = reactive({ name: '', description: '', due_at: '' })
-
+const originalDue = ref(null)
+const formError = ref('')
+const dateError = ref('')
+const form = reactive({ name: '', description: '', due_at: null })
 const modalTitle = computed(() => (modalMode.value === 'create' ? '创建实验' : '编辑实验信息'))
-
-async function fetch() {
-  loading.value = true
-  try {
-    const res = await experimentsAPI.listModules()
-    modules.value = res.data.items || res.data
-  } catch {
-    app.showToast('加载实验模块失败', 'error')
-  } finally {
-    loading.value = false
-  }
-}
 
 function openCreateModal() {
   modalMode.value = 'create'
   editingModuleId.value = null
+  originalDue.value = null
   form.name = ''
   form.description = ''
-  form.due_at = ''
+  form.due_at = null
+  formError.value = ''
+  dateError.value = ''
   showModuleModal.value = true
 }
-
 function openInfoModal(module) {
   modalMode.value = 'edit'
   editingModuleId.value = module.id
   form.name = module.name || ''
   form.description = module.description || ''
-  originalDueLocal = toDateTimeLocal(module.due_at)
-  form.due_at = originalDueLocal
+  originalDue.value = module.due_at || null
+  form.due_at = module.due_at || null
+  formError.value = ''
+  dateError.value = ''
   showModuleModal.value = true
 }
-
 function closeModuleModal() {
   if (!modalBusy.value) showModuleModal.value = false
 }
-
 function buildModulePayload() {
-  const payload = {
-    name: form.name.trim(),
-    description: form.description.trim() || null,
-  }
-  if (modalMode.value === 'create' || form.due_at !== originalDueLocal) {
-    payload.due_at = fromDateTimeLocal(form.due_at)
+  const payload = { name: form.name.trim(), description: form.description.trim() || null }
+  if (modalMode.value === 'create' || (form.due_at || null) !== (originalDue.value || null)) {
+    payload.due_at = form.due_at || null
   }
   return payload
 }
+function validateCreateForm() {
+  if (!form.name.trim()) { formError.value = '请输入实验名称'; app.showToast('请输入实验名称', 'error'); return false }
+  if (!form.description.trim()) { formError.value = '请输入实验描述'; app.showToast('请输入实验描述', 'error'); return false }
+  if (dateError.value) { formError.value = dateError.value; return false }
+  formError.value = ''
+  return true
+}
+function validateEditForm() {
+  if (!form.name.trim()) { formError.value = '请输入实验名称'; app.showToast('请输入实验名称', 'error'); return false }
+  if (dateError.value) { formError.value = dateError.value; return false }
+  formError.value = ''
+  return true
+}
+async function submitCreateModal() {
+  if (modalBusy.value || !validateCreateForm()) return
+  modalBusy.value = true
+  formError.value = ''
+  try {
+    const payload = buildModulePayload()
+    const moduleRes = await experimentsAPI.createModule(payload)
+    const moduleId = moduleRes.data?.id ?? moduleRes.id
+    const templateId = moduleRes.data?.template_id ?? moduleRes.template_id
+    if (!templateId) throw new Error('实验编辑器尚未初始化，请重试')
+    showModuleModal.value = false
+    app.showToast('创建成功，正在进入实验编辑', 'success')
+    router.push(`${prefix.value}/experiments/${moduleId}/studio/${templateId}`)
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    formError.value = (typeof detail === 'string' ? detail : detail?.message) || error.message || '创建失败'
+    app.showToast(formError.value, 'error')
+    await fetchList()
+  } finally {
+    modalBusy.value = false
+  }
+}
+async function saveEditModal() {
+  if (modalBusy.value || !validateEditForm()) return
+  modalBusy.value = true
+  formError.value = ''
+  try {
+    const payload = buildModulePayload()
+    await experimentsAPI.updateModule(editingModuleId.value, payload)
+    showModuleModal.value = false
+    app.showToast('保存成功', 'success')
+    await fetchList()
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    formError.value = (typeof detail === 'string' ? detail : detail?.message) || '保存失败'
+    app.showToast(formError.value, 'error')
+  } finally {
+    modalBusy.value = false
+  }
+}
 
+// ── publish / unpublish / confirm ─────────────────────────────
+const confirmState = ref(null)
+const confirmBusy = ref(false)
+const confirmTitle = computed(() => (confirmState.value?.type === 'unpublish' ? '下架实验？' : '发布实验模板？'))
+const confirmMessage = computed(() => {
+  const state = confirmState.value
+  if (!state) return ''
+  const name = state.module?.name || '该实验'
+  if (state.type === 'unpublish') return `下架「${name}」后，学生端将立即不可见，也无法再从已安排的教学班进入；已有提交与成绩记录会保留。`
+  return `发布「${name}」后，已安排的教学班可看到该实验。发布模板不会自动发布新的自动评测版本，也不会自动重评已有班级。`
+})
+const confirmButtonText = computed(() => (confirmState.value?.type === 'unpublish' ? '确认下架' : '确认发布'))
+function requestToggle(module) {
+  confirmState.value = { type: moduleStatusOf(module) === 'published' ? 'unpublish' : 'publish', module }
+}
+async function performConfirmedAction() {
+  const state = confirmState.value
+  if (!state || confirmBusy.value) return
+  confirmBusy.value = true
+  try {
+    if (state.type === 'unpublish') {
+      await experimentsAPI.unpublishModule(state.module.id)
+      app.showToast('已下架', 'success')
+    } else {
+      await experimentsAPI.publishModule(state.module.id)
+      app.showToast('已发布', 'success')
+    }
+    confirmState.value = null
+    await fetchList()
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    app.showToast((typeof detail === 'string' ? detail : detail?.message) || '操作失败', 'error')
+  } finally {
+    confirmBusy.value = false
+  }
+}
+
+// ── navigation / editor ───────────────────────────────────────
 async function openModuleEditor(module) {
   if (editorBusyModuleId.value) return
   editorBusyModuleId.value = module.id
@@ -102,343 +431,216 @@ async function openModuleEditor(module) {
     if (!templateId) throw new Error('实验编辑器尚未初始化')
     router.push(`${prefix.value}/experiments/${module.id}/studio/${templateId}`)
   } catch (error) {
-    app.showToast(error.response?.data?.detail?.message || error.message || '无法打开实验编辑器', 'error')
+    const detail = error.response?.data?.detail
+    app.showToast((typeof detail === 'string' ? detail : detail?.message) || error.message || '无法打开实验编辑器', 'error')
   } finally {
     editorBusyModuleId.value = null
   }
 }
-
-function validateCreateForm() {
-  if (!form.name.trim()) {
-    app.showToast('请输入实验名称', 'error')
-    return false
-  }
-  if (!form.description.trim()) {
-    app.showToast('请输入实验描述', 'error')
-    return false
-  }
-  return true
-}
-
-function validateEditForm() {
-  if (!form.name.trim()) {
-    app.showToast('请输入实验名称', 'error')
-    return false
-  }
-  return true
-}
-
-async function submitCreateModal() {
-  if (!validateCreateForm()) return
-  modalBusy.value = true
-  try {
-    const payload = buildModulePayload()
-    const moduleRes = await experimentsAPI.createModule(payload)
-    const moduleId = moduleRes.data?.id ?? moduleRes.id
-    const templateId = moduleRes.data?.template_id ?? moduleRes.template_id
-    if (!templateId) throw new Error('实验编辑器尚未初始化，请重试')
-    showModuleModal.value = false
-    app.showToast('创建成功，正在进入实验编辑', 'success')
-    router.push(`${prefix.value}/experiments/${moduleId}/studio/${templateId}`)
-  } catch (error) {
-    app.showToast(error.response?.data?.detail?.message || '创建失败', 'error')
-    await fetch()
-  } finally {
-    modalBusy.value = false
-  }
-}
-
-async function saveEditModal() {
-  if (!validateEditForm()) return
-  modalBusy.value = true
-  try {
-    const payload = buildModulePayload()
-    await experimentsAPI.updateModule(editingModuleId.value, payload)
-    showModuleModal.value = false
-    app.showToast('保存成功', 'success')
-    await fetch()
-  } catch (error) {
-    app.showToast(error.response?.data?.detail?.message || '保存失败', 'error')
-  } finally {
-    modalBusy.value = false
-  }
-}
-
-async function toggleStatus(m) {
-  try {
-    if (m.status === 'published') {
-      await experimentsAPI.unpublishModule(m.id)
-      app.showToast('已下架', 'success')
-    } else {
-      await experimentsAPI.publishModule(m.id)
-      app.showToast('已发布', 'success')
-    }
-    fetch()
-  } catch (e) {
-    app.showToast(e.response?.data?.detail?.message || '操作失败', 'error')
-  }
-}
-
 function goToSubmissions(module) {
   const path = `${prefix.value}/submissions`
   router.push(module ? { path, query: { entry_id: String(module.id), entry_type: 'module' } } : path)
 }
+function goToOfferings() {
+  router.push(`${prefix.value}/offerings`)
+}
 
-onMounted(fetch)
+watch(() => route.query, (query) => {
+  const changed = applyRouteQuery(query)
+  if (changed) void fetchList()
+}, { deep: true })
+onMounted(() => {
+  nowTimer = setInterval(() => { now.value = new Date() }, 60000)
+  void fetchList()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  requests.invalidate()
+  clearInterval(nowTimer)
+})
 </script>
 
 <template>
   <AppLayout content-mode="list">
-    <div class="page teacher-management-page">
-      <!-- ── Page Head ─────────────────────────────────────────────────── -->
-      <TeacherPageHeader title="实验模块管理" subtitle="创建与维护实验模块，配置 JupyterLab 环境与入口">
-        <template #actions>
-          <button class="btn-ghost teacher-page-action" @click="goToSubmissions()"><AppIcon name="clipboard" :size="18" />查看提交</button>
-          <button class="btn-primary teacher-page-action" @click="openCreateModal"><AppIcon name="plus" :size="18" />创建实验</button>
-        </template>
-      </TeacherPageHeader>
+    <div class="exp-manage exam-a01 ta-page">
+      <header class="ta-page-head page-head">
+        <div>
+          <h1 class="ta-page-title">实验管理</h1>
+          <p class="ta-page-sub">编辑模板后，选择评测版本并安排到教学班。</p>
+        </div>
+        <div class="exp-head-actions ta-page-actions">
+          <button type="button" class="ta-icon-button" aria-label="刷新实验列表" title="刷新实验列表" :disabled="loading" @click="refresh"><AppIcon name="refresh" :size="18" /></button>
+          <button type="button" class="ta-btn" data-action="view-submissions" @click="goToSubmissions()">查看提交</button>
+          <button type="button" class="ta-btn ta-btn-ghost" data-action="arrange" @click="goToOfferings">安排已有</button>
+          <button type="button" class="ta-btn ta-btn-primary" data-action="create-module" @click="openCreateModal"><AppIcon name="plus" :size="16" /> 创建实验</button>
+        </div>
+      </header>
 
-      <TeacherMetricGrid aria-label="实验统计" :items="[{ key: 'total', label: '全部实验', icon: 'experiment', tone: 'blue', value: summary.total, unit: '个' }, { key: 'published', label: '已发布', icon: 'send', tone: 'green', value: summary.published, unit: '个' }, { key: 'draft', label: '草稿', icon: 'draft', tone: 'orange', value: summary.draft, unit: '个' }, { key: 'offline', label: '已下架', icon: 'clock', tone: 'purple', value: summary.offline, unit: '个' }]" />
-      <section class="table-wrap data-panel"><div class="toolbar filter-bar"><label class="searchbox" :class="{ 'has-value': query }" style="width: 260px;"><AppIcon name="search" :size="15" /><input v-model="query" type="search" class="input" placeholder="搜索实验名称" aria-label="搜索实验名称" @input="resetPage" /><button v-if="query" type="button" class="clear" aria-label="清空搜索" @click="query = ''; resetPage()"><AppIcon name="close" :size="13" /></button></label><DsSelect v-model="statusFilter" @change="resetPage"><option value="all">状态：全部</option><option value="published">已发布</option><option value="draft">草稿</option><option value="offline">已下架</option></DsSelect><DsSelect v-model="sortOrder" @change="resetPage"><option value="updated">排序：最近更新</option><option value="name">排序：实验名称</option></DsSelect></div><div v-if="loading" class="loading-list"><span v-for="i in 6" :key="i" class="skeleton"></span></div><div v-else-if="filteredModules.length === 0" class="empty-state"><AppIcon name="experiment" :size="32" /><strong>暂无符合条件的实验</strong><p>调整筛选条件，或创建一个新实验。</p></div><div v-else class="table-scroll"><table class="ds-table"><thead><tr><th>实验名称</th><th>描述</th><th>状态</th><th>最近更新</th><th>操作</th></tr></thead><tbody><tr v-for="module in pagedItems" :key="module.id" class="module-row" data-action="open-module" @click="openModuleEditor(module)"><td class="title-cell">{{ module.name }}</td><td>{{ module.description || '暂无实验描述' }}</td><td><span class="status-pill" :class="moduleStatus(module)">{{ moduleStatus(module) === 'published' ? '已发布' : moduleStatus(module) === 'draft' ? '草稿' : '已下架' }}</span></td><td class="muted-cell">{{ formatDateTime(moduleUpdated(module)) }}</td><td class="actions-cell"><button class="text-action" data-action="edit-module" @click.stop="openModuleEditor(module)">编辑模块</button><button class="text-action" data-action="edit-info" @click.stop="openInfoModal(module)">编辑信息</button><button class="text-action" @click.stop="goToSubmissions(module)">查看提交</button><button class="publish-action" @click.stop="toggleStatus(module)">{{ module.status === 'published' ? '下架' : '发布' }}</button></td></tr></tbody></table></div><TeacherPagination v-if="!loading" :current-page="page" :page-count="pageCount" :total="filteredModules.length" :page-size="pageSize" aria-label="实验列表分页" @change="goToPage" /></section>
-      <!-- ── 实验基本信息弹窗（创建 / 编辑）──────────────────────────── -->
-      <div v-if="showModuleModal" class="modal-backdrop create-backdrop" @click.self="closeModuleModal">
-        <form
-          class="create-panel create-modal"
-          v-dialog-focus role="dialog"
-          aria-modal="true"
-          :aria-label="modalTitle"
-          @submit.prevent="modalMode === 'create' ? submitCreateModal() : saveEditModal()"
-        >
-          <header class="create-heading">
-            <strong>{{ modalTitle }}</strong>
-            <button class="create-close" type="button" aria-label="关闭" :disabled="modalBusy" @click="closeModuleModal">
-              <AppIcon name="close" :size="18" />
-            </button>
-          </header>
-
-          <div class="create-modal-body">
-            <div class="form-group">
-              <label for="experiment-name">实验名称</label>
-              <input id="experiment-name" v-model="form.name" type="text" placeholder="例如：Python 数据分析实验" />
-            </div>
-
-            <div class="form-group">
-              <label for="experiment-description">实验描述</label>
-              <textarea id="experiment-description" v-model="form.description" rows="2" placeholder="实验目标和步骤说明"></textarea>
-            </div>
-
-            <div class="form-group">
-              <label for="experiment-due-at">截止时间（可选）</label>
-              <input id="experiment-due-at" v-model="form.due_at" type="datetime-local" />
-            </div>
-
-            <p class="form-hint">创建后会生成实验 Notebook 草稿并进入编辑器，之后可在编辑器内发布模板。</p>
-          </div>
-
-          <footer class="create-actions">
-            <button class="btn-ghost" type="button" :disabled="modalBusy" @click="closeModuleModal">取消</button>
-            <template v-if="modalMode === 'edit'">
-              <button class="btn-primary" type="button" :disabled="modalBusy" @click="saveEditModal">保存信息</button>
-            </template>
-            <button v-else class="btn-primary" type="submit" :disabled="modalBusy">创建并进入编辑器</button>
-          </footer>
-        </form>
+      <div class="exp-toolbar" role="search">
+        <select class="exam-filter-select" :value="status" aria-label="按状态筛选" @change="onStatusChange">
+          <option v-for="option in STATUS_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+        <select class="exam-filter-select" :value="sort" aria-label="排序方式" @change="onSortChange">
+          <option v-for="option in SORT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+        <label class="exam-search">
+          <AppIcon name="search" :size="17" />
+          <input
+            :value="search.text.value"
+            type="search"
+            placeholder="按实验名称查找"
+            aria-label="搜索实验名称"
+            autocomplete="off"
+            @input="search.onInput"
+            @compositionstart="search.onCompositionStart"
+            @compositionend="search.onCompositionEnd"
+            @keydown="search.onKeydown"
+          />
+          <button v-if="search.text.value" type="button" class="exam-search-clear" aria-label="清空搜索" @click="clearSearch"><AppIcon name="close" :size="14" /></button>
+        </label>
       </div>
+
+      <section class="ta-panel exp-list-panel" aria-label="实验列表">
+        <div v-if="loading" class="exp-skeleton" aria-label="正在加载实验列表"><span v-for="i in 6" :key="i"></span></div>
+        <div v-else-if="loadError" class="exam-empty exp-state-panel" role="alert">
+          <AppIcon name="warning" :size="28" />
+          <strong>实验列表加载失败</strong>
+          <p>{{ loadError }}</p>
+          <button type="button" class="ta-btn" data-action="retry" @click="refresh">重试</button>
+        </div>
+        <div v-else-if="modules.length === 0" class="exam-empty exp-state-panel">
+          <AppIcon name="experiment" :size="30" />
+          <template v-if="hasFilter">
+            <strong>没有符合条件的实验</strong>
+            <p>调整搜索名称或状态筛选后再试。</p>
+            <button type="button" class="ta-btn" @click="clearAllFilters">清空筛选</button>
+          </template>
+          <template v-else>
+            <strong>还没有实验</strong>
+            <p>创建第一个实验模板，或到教学班安排已有实验。</p>
+            <button type="button" class="ta-btn ta-btn-primary" @click="openCreateModal">＋ 创建实验</button>
+          </template>
+        </div>
+        <template v-else>
+          <div class="exp-table-scroll">
+            <table class="exp-table">
+              <thead>
+                <tr>
+                  <th scope="col">实验名称</th>
+                  <th scope="col">内容版本</th>
+                  <th scope="col">评测方式</th>
+                  <th scope="col">已安排</th>
+                  <th scope="col">最近更新</th>
+                  <th scope="col" style="text-align:right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="module in modules" :key="module.id" class="module-row" @click="openModuleEditor(module)">
+                  <td>
+                    <button type="button" class="exp-name-btn" data-action="open-module" @click.stop="openModuleEditor(module)">{{ module.name }}</button>
+                    <span v-if="module.description" class="exp-cell-sub" :title="module.description">{{ shortDescription(module) }}</span>
+                  </td>
+                  <td>
+                    <span class="exp-version" :class="`is-${versionInfo(module).tone}`">{{ versionInfo(module).text }}</span>
+                  </td>
+                  <td>
+                    <span class="exp-eval" :class="`exp-eval-${evalInfo(module).tone}`">{{ evalInfo(module).text }}</span>
+                  </td>
+                  <td>
+                    <span>{{ placeInfo(module).text }}</span>
+                    <span v-if="placeInfo(module).hint" class="exp-sync-hint" :class="`is-${placeInfo(module).tone}`" :title="placeInfo(module).detailText">{{ placeInfo(module).hint }}</span>
+                  </td>
+                  <td>
+                    <time class="exp-time" :datetime="updatedOf(module) || undefined" :title="updatedOf(module) ? formatFullClock(updatedOf(module)) : ''">{{ recentText(module) }}</time>
+                  </td>
+                  <td>
+                    <div class="exp-actions">
+                      <button type="button" class="exp-link-btn" data-action="edit-module" :disabled="editorBusyModuleId === module.id" @click.stop="openModuleEditor(module)">{{ editorBusyModuleId === module.id ? '正在打开…' : editingLabel(module) }}</button>
+                      <span @click.stop><TeacherActionMenu :items="rowMenuItems(module)" :label="`更多操作：${module.name}`" @select="onRowMenuSelect(module, $event)" /></span>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="exp-mobile-cards">
+            <article v-for="module in modules" :key="`m-${module.id}`" class="exp-card">
+              <div class="exp-card-head">
+                <button type="button" class="exp-name-btn" @click="openModuleEditor(module)">{{ module.name }}</button>
+                <span class="exp-version" :class="`is-${versionInfo(module).tone}`">{{ versionInfo(module).text }}</span>
+              </div>
+              <div class="exp-card-meta">
+                <span>{{ evalInfo(module).text }}</span>
+                <span>{{ placeInfo(module).text }}{{ placeInfo(module).hint ? ` · ${placeInfo(module).hint}` : '' }}</span>
+                <span>{{ recentText(module) }}</span>
+              </div>
+              <div class="exp-card-actions">
+                <button type="button" class="exp-link-btn" :disabled="editorBusyModuleId === module.id" @click="openModuleEditor(module)">{{ editingLabel(module) }}</button>
+                <span @click.stop><TeacherActionMenu :items="rowMenuItems(module)" :label="`更多操作：${module.name}`" @select="onRowMenuSelect(module, $event)" /></span>
+              </div>
+            </article>
+          </div>
+          <ExamPagination
+            :page="page" :page-count="pageCount" :total="total" :page-size="pageSize"
+            unit-suffix="个实验" aria-label="实验列表分页"
+            @change="onPageChange" @update:page-size="onPageSizeChange"
+          />
+        </template>
+      </section>
+
+      <section class="exp-note" aria-label="版本说明">
+        <h2>版本说明</h2>
+        <p>发布新模板后，已经开课的教学班仍使用原版本。到教学任务中检查各班的版本；发布新评测版本与整班重评是两个独立动作。</p>
+      </section>
+
+      <!-- 创建 / 编辑实验信息 -->
+      <TeacherDialog :model-value="showModuleModal" :title="modalTitle" size="form" :busy="modalBusy" @update:model-value="(value) => { if (!value) closeModuleModal() }">
+        <div class="exp-wizard">
+        <form id="experiment-module-form" class="wizard-form" novalidate @submit.prevent="modalMode === 'create' ? submitCreateModal() : saveEditModal()">
+          <p v-if="formError" class="exp-form-error" role="alert">{{ formError }}</p>
+          <label class="wizard-field" for="experiment-name">
+            <span>实验名称</span>
+            <input id="experiment-name" v-model="form.name" type="text" maxlength="200" placeholder="例如：拟合直线与预测" :aria-invalid="formError === '请输入实验名称' || undefined" />
+          </label>
+          <label class="wizard-field" for="experiment-description">
+            <span>实验描述</span>
+            <textarea id="experiment-description" v-model="form.description" rows="3" placeholder="说明实验目标和步骤，可留空于编辑时"></textarea>
+          </label>
+          <div class="wizard-field">
+            <label for="experiment-due-at">截止时间（可选）</label>
+            <TeacherDateTimeField id="experiment-due-at" v-model="form.due_at" optional clearable :disabled="modalBusy" :invalid="Boolean(dateError)" aria-label="截止时间（可选）" @error="dateError = $event" />
+          </div>
+          <p class="ta-help">{{ modalMode === 'create' ? '创建后会生成实验 Notebook 草稿并进入编辑器，之后可在编辑器内发布模板。' : '修改名称或描述会刷新列表的最近内容更新时间；不会产生新的评测版本。' }}</p>
+        </form>
+        </div>
+        <template #footer>
+          <button type="button" class="ta-btn ta-btn-ghost" data-cancel :disabled="modalBusy" @click="closeModuleModal">取消</button>
+          <button type="button" class="ta-btn ta-btn-primary" :disabled="modalBusy" @click="modalMode === 'create' ? submitCreateModal() : saveEditModal()">
+            {{ modalBusy ? '处理中…' : (modalMode === 'edit' ? '保存信息' : '创建并进入编辑器') }}
+          </button>
+        </template>
+      </TeacherDialog>
+
+      <!-- 危险/发布确认 -->
+      <TeacherDialog :model-value="Boolean(confirmState)" :title="confirmTitle" size="confirm" :busy="confirmBusy" @update:model-value="(value) => { if (!value && !confirmBusy) confirmState = null }">
+        <p class="exp-confirm-copy">{{ confirmMessage }}</p>
+        <p class="ta-help">此操作需明确确认，提交期间不会重复执行。</p>
+        <template #footer>
+          <button type="button" class="ta-btn ta-btn-ghost" data-cancel :disabled="confirmBusy" @click="confirmState = null">取消</button>
+          <button
+            type="button" class="ta-btn" :class="confirmState?.type === 'unpublish' ? 'ta-btn-danger' : 'ta-btn-primary'"
+            :disabled="confirmBusy" @click="performConfirmedAction"
+          >{{ confirmBusy ? '处理中…' : confirmButtonText }}</button>
+        </template>
+      </TeacherDialog>
     </div>
   </AppLayout>
 </template>
 
 <style scoped>
-/* ═══════════════════════════════════════════════════════════════════════
-   Teacher Experiment Manage — Code Studio
-   page-head + create modal + skeleton table + data table
-   ═══════════════════════════════════════════════════════════════════════ */
-.page { display: flex; flex-direction: column; gap: 22px; }
-.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px}.metric-card{display:flex;align-items:center;gap:18px;min-height:106px;padding:20px;border:1px solid var(--border);border-radius: var(--radius-lg);background:var(--surface);box-shadow:none}.metric-icon{display:grid;place-items:center;width:54px;height:54px;border-radius:15px}.metric-icon.blue{color:var(--accent);background:var(--accent-soft)}.metric-icon.green{color:var(--success);background:var(--success-bg)}.metric-icon.orange{color:var(--warning);background:var(--warning-bg)}.metric-icon.purple{color:var(--info);background:var(--info-bg)}.metric-card span:last-child{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap}.metric-card small{width:100%;color:var(--muted);font-size:14px}.metric-card strong{color:var(--fg);font-size:27px;line-height:1}.metric-card em{color:var(--muted);font-size:13px;font-style:normal}body .teacher-management-page .filter-bar{display:grid}.data-panel{overflow:hidden;border:1px solid var(--border);border-radius: var(--radius-lg);background:var(--surface);box-shadow:none}.filter-bar{display:grid;grid-template-columns:minmax(220px,1.4fr) repeat(2,minmax(150px,.8fr));gap:14px;padding:18px;border-bottom:1px solid var(--border)}.search-control{display:flex;align-items:center;gap:9px;padding:0 13px;border:1px solid var(--border);border-radius: var(--radius-md);color:var(--faint)}.search-control input{flex:1 1 0;width:100%;min-width:0;padding:0;border:0;box-shadow:none!important}.filter-bar .ds-select{height:44px;min-width:0;width:100%}.table-scroll{overflow-x:auto}.table-scroll table{width:100%;min-width:900px;margin:0}.table-scroll th{height:44px;background:var(--surface-subtle)}.table-scroll td{height:68px;padding:10px 16px}.table-scroll td small{display:block;color:var(--faint);font-size:12px}.status-pill{display:inline-flex;padding:4px 11px;border-radius: var(--radius-full);font-size:12px;font-weight:600}.status-pill.published{color:var(--success);background:var(--success-bg)}.status-pill.draft{color:var(--warning);background:var(--warning-bg)}.status-pill.offline{color:var(--info);background:var(--info-bg)}.muted-cell{color:var(--muted);font-size:13px}.module-row{cursor:pointer}.module-row:hover td{background:var(--surface-subtle)}.actions-cell{display:table-cell;vertical-align:middle;white-space:nowrap}.actions-cell button{display:inline-flex;align-items:center}.actions-cell button+button{margin-left:2px}.text-action,.publish-action{padding:5px 7px;border:0;background:transparent;color:var(--accent);font-size:13px}.publish-action{color:var(--warning)}.pagination-bar{display:flex;justify-content:space-between;padding:14px 18px;border-top:1px solid var(--border);color:var(--muted);font-size:13px}.active-page{display:inline-grid;place-items:center;width:30px;height:30px;border-radius: var(--radius-md);color:var(--surface);background:var(--accent)}.loading-list{display:grid;gap:1px;background:var(--border)}.loading-list .skeleton{height:68px}@media(max-width:1100px){.metric-grid{grid-template-columns:repeat(2,1fr)}.filter-bar{grid-template-columns:1fr 1fr}}@media(max-width:700px){.page-head{flex-direction:column}.metric-grid{grid-template-columns:1fr 1fr;gap:10px}.filter-bar{grid-template-columns:1fr}.table-scroll table{min-width:820px}}
-
-/* ── Page Head ─────────────────────────────────────────────────────── */
-.page-head {
-  display: flex; justify-content: space-between; align-items: flex-start;
-  gap: 16px;
-}
-.page-title {
-  font-size: 28px; font-weight: 700;
-  color: var(--fg); letter-spacing: -0.02em; line-height: 1.15;
-  margin: 0 0 6px;
-}
-.page-sub {
-  font-size: var(--text-sm); color: var(--muted); margin: 0;
-}
-
-/* ── Create Form ───────────────────────────────────────────────────── */
-.create-form {
-  padding: 24px;
-  display: flex; flex-direction: column; gap: 4px;
-}
-.create-form input:not([type='checkbox']):not([type='radio']),
-.create-form textarea {
-  width: 100%;
-  min-width: 0;
-}
-.create-modal {
-  display: flex;
-  flex-direction: column;
-  width: min(680px, 100%);
-  max-height: calc(100vh - 48px);
-  padding: 0;
-  overflow: hidden;
-}
-.create-modal-body {
-  display: flex; flex-direction: column; gap: 0;
-  flex: 1; min-height: 0; overflow-y: auto;
-  padding: 18px 24px 20px;
-}
-.create-modal-body .form-group { margin-bottom: 14px; min-width: 0; }
-.create-modal-body input:not([type='checkbox']):not([type='radio']),
-.create-modal-body textarea { width: 100%; min-width: 0; }
-.create-modal-body textarea { min-height: 64px; height: 64px; }
-.form-hint {
-  margin: 6px 0 0;
-  font-size: var(--text-sm);
-  color: var(--muted);
-}
-.modal-hint { margin-top: 2px; }
-
-/* ── Modal ────────────────────────────────────────────────────────── */
-.modal-backdrop {
-  position: fixed;
-  z-index: 60;
-  inset: 0 0 0 var(--modal-left, 0);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  overflow-y: auto;
-  background: oklch(0.2 0.01 150 / 0.25);
-}
-.modal-backdrop.create-backdrop {
-  justify-content: center;
-  align-items: center;
-}
-.create-panel {
-  width: min(480px, 100%);
-  max-height: calc(100vh - 48px);
-  overflow-y: auto;
-  padding: 24px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-lg);
-}
-.create-panel.create-modal {
-  flex: none;
-  width: min(680px, 100%);
-  padding: 0;
-  overflow: hidden;
-}
-.create-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin: 0;
-  padding: 16px 24px;
-  border-bottom: 1px solid var(--border);
-}
-.create-heading strong { font-size: 17px; color: var(--fg); }
-.create-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  border-radius: var(--radius-md);
-  cursor: pointer;
-}
-.create-close:hover { background: var(--hover-bg, var(--surface-subtle)); color: var(--fg); }
-.create-actions {
-  flex: none;
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin: 0;
-  padding: 12px 24px;
-  border-top: 1px solid var(--border);
-  background: var(--surface);
-}
-
-/* ── Table card ────────────────────────────────────────────────────── */
-.table-card {
-  padding: 0; overflow: hidden;
-}
-.table-card table { margin: 0; }
-
-/* ── Skeleton ──────────────────────────────────────────────────────── */
-.skeleton-row {
-  display: flex; gap: 16px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--border);
-}
-.skeleton-row:last-child { border-bottom: none; }
-.skel-cell { height: 16px; border-radius: var(--radius-sm); }
-.w-15 { width: 15%; }
-.w-30 { width: 30%; }
-.w-35 { width: 35%; }
-
-/* ── Cells ─────────────────────────────────────────────────────────── */
-.title-cell { font-weight: 500; color: var(--fg); }
-.entry-code {
-  font-family: var(--font-mono); font-size: 11px;
-  background: var(--surface-sunken);
-  padding: 2px 6px; border-radius: var(--radius-sm);
-}
-
-@media (max-width: 768px) {
-  .page-head { flex-direction: column; }
-  .page-title { font-size: 24px; }
-}
-
-/* 实验列表列宽固定，状态标签和时间等紧凑字段不能被拆成竖排。 */
-.table-scroll table {
-  width: 100%;
-  min-width: 0;
-  table-layout: fixed;
-}
-.table-scroll th {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-  white-space: nowrap;
-}
-.table-scroll td {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  vertical-align: middle;
-}
-.table-scroll th:nth-child(1) { width: 22%; }
-.table-scroll th:nth-child(2) { width: 28%; }
-.table-scroll th:nth-child(3) { width: 12%; }
-.table-scroll th:nth-child(4) { width: 12%; }
-.table-scroll th:nth-child(5) { width: 26%; }
-.table-scroll td:nth-child(3),
-.table-scroll td:nth-child(4) { white-space: nowrap; }
-.table-scroll .status-pill {
-  display: inline-flex;
-  min-width: max-content;
-  white-space: nowrap;
-  word-break: keep-all;
-}
-.table-scroll td:last-child {
-  display: table-cell;
-  white-space: nowrap;
-}
-.table-scroll td:last-child button {
-  display: inline-flex;
-  align-items: center;
-  white-space: nowrap;
-}
+.exp-list-panel { overflow: hidden; }
+.exp-mobile-cards { border-top: 1px solid var(--ta-line); }
+.exp-manage .exp-sync-hint { display: block; }
+.exp-manage .exp-actions :deep(.ta-action-menu-anchor) { display: inline-flex; }
+.exp-manage .ta-icon-button:disabled { opacity: .45; }
 </style>

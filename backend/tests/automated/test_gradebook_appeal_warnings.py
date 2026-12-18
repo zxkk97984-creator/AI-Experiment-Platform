@@ -162,7 +162,7 @@ def test_pending_appeal_only_warns_and_publish_still_succeeds(client, db_session
     handled = client.post(f"{APPEALS}/{appeal_id}/handle",
                           headers=book_case["teacher_headers"],
                           json={"action": "adjust", "comment": "复核后改分",
-                                "final_score_100": 90.0})
+                                "final_score_100": 90.0, "expected_result_revision": 0})
     assert handled.status_code == 200, handled.text
     with db_session_factory() as db:
         assert db.get(Submission, book_case["submission_id"]).score == 90.0

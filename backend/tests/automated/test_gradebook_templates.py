@@ -84,9 +84,18 @@ def read(client, book):
     return response.json()
 
 
-def save(client, book, config, revision):
+def save(client, book, config, revision, confirmation=None):
+    body = {'expected_revision': revision, 'categories': config}
+    if confirmation:
+        body['confirmation'] = confirmation
     response = client.put(f'{API}/offerings/{book.offering}/config', headers=book.headers,
-                          json={'expected_revision': revision, 'categories': config})
+                          json=body)
+    if (confirmation is None and response.status_code == 409
+            and response.json().get('detail', {}).get('code') == 'GRADEBOOK_CONFIG_CONFIRM'):
+        # 模板/容量场景由辅助函数完成确认；专用契约用例仍断言无令牌时 409。
+        token = response.json()['detail']['fields']['confirmation'][0]
+        response = client.put(f'{API}/offerings/{book.offering}/config', headers=book.headers,
+                              json={**body, 'confirmation': token})
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -270,8 +279,21 @@ def test_restore_course_default_endpoint_rebuilds_class_categories(client, book)
     saved = save(client, book, [{'key': 'main', 'title': '临时栏目', 'weight': '100', 'weight_mode': 'equal',
                                  'columns': [{'key': 'main', 'title': '临时', 'weight': None,
                                               'source_kind': 'manual'}]}], 0)
+    restore_plan = client.post(f'{API}/offerings/{book.offering}/config/restore-default/preflight',
+                               headers=book.headers,
+                               json={'expected_revision': saved['revision'], 'reason': '改用课程模板重新配置'})
+    assert restore_plan.status_code == 200, restore_plan.text
+    plan = restore_plan.json()
+    assert plan['requires_confirmation'] is True
+    assert [row['column_key'] for row in plan['affected_columns']] == ['main']
+    without_token = client.post(f'{API}/offerings/{book.offering}/config/restore-default',
+                                headers=book.headers,
+                                json={'expected_revision': saved['revision'], 'reason': '改用课程模板重新配置'})
+    assert without_token.status_code == 409
+    assert without_token.json()['detail']['code'] == 'GRADEBOOK_CONFIG_CONFIRM'
     response = client.post(f'{API}/offerings/{book.offering}/config/restore-default', headers=book.headers,
-                           json={'expected_revision': saved['revision'], 'reason': '改用课程模板重新配置'})
+                           json={'expected_revision': saved['revision'], 'reason': '改用课程模板重新配置',
+                                 'confirmation': plan['confirmation_token']})
     assert response.status_code == 200, response.text
     assert [(row['key'], Decimal(row['weight'])) for row in response.json()['config']] == \
            [('regular', Decimal(60)), ('final', Decimal(40))]
@@ -458,9 +480,27 @@ def test_equal_category_splits_columns_evenly_and_snapshot_hash_is_immutable(cli
     first = publish(client, book, edited['revision'])
     assert first.status_code == 201, first.text
     snapshot = first.json()
-    save(client, book, [{'key': 'labs', 'title': '实验', 'weight': '100', 'weight_mode': 'custom',
-                         'columns': [{'key': 'a', 'title': '实验一', 'weight': '100',
-                                      'source_kind': 'manual'}]}], read(client, book)['revision'])
+    destructive = [{'key': 'labs', 'title': '实验', 'weight': '100', 'weight_mode': 'custom',
+                    'columns': [{'key': 'a', 'title': '实验一', 'weight': '100',
+                                 'source_kind': 'manual'}]}]
+    revision = read(client, book)['revision']
+    preflight = client.post(f'{API}/offerings/{book.offering}/config/preflight', headers=book.headers,
+                            json={'expected_revision': revision, 'categories': destructive})
+    assert preflight.status_code == 200, preflight.text
+    plan = preflight.json()
+    assert plan['requires_confirmation'] is True
+    assert plan['affected_entries_total'] == 10
+    assert plan['affected_entry_state_counts'] == {'scored': 10}
+    assert plan['history_boundary']['published_snapshot_id'] == snapshot['id']
+    assert [row['action'] for row in plan['affected_entries']] == ['delete'] * 10
+    prompt = client.put(f'{API}/offerings/{book.offering}/config', headers=book.headers,
+                        json={'expected_revision': revision, 'categories': destructive})
+    assert prompt.status_code == 409
+    assert prompt.json()['detail']['code'] == 'GRADEBOOK_CONFIG_CONFIRM'
+    assert prompt.json()['detail']['fields']['impact']['affected_entries_total'] == 10
+    token = prompt.json()['detail']['fields']['confirmation'][0]
+    saved = save(client, book, destructive, revision, confirmation=token)
+    assert saved['config'][0]['columns'][0]['key'] == 'a'
     unchanged = client.get(f"{API}/snapshots/{snapshot['id']}", headers=book.headers).json()
     assert unchanged['payload_hash'] == snapshot['payload_hash']
     assert unchanged['payload']['rows'][0]['final_score'] == '60.00'
@@ -481,7 +521,13 @@ def test_swapping_two_column_sources_is_not_blocked_by_the_unique_constraint(cli
            [('one', first), ('two', second)]
     swapped = deepcopy(config)
     swapped[0]['columns'][0]['source_id'], swapped[0]['columns'][1]['source_id'] = second, first
-    updated = save(client, book, swapped, saved['revision'])
+    preflight = client.post(f'{API}/offerings/{book.offering}/config/preflight', headers=book.headers,
+                            json={'expected_revision': saved['revision'], 'categories': swapped})
+    assert preflight.status_code == 200, preflight.text
+    assert preflight.json()['requires_confirmation'] is True
+    assert [row['action'] for row in preflight.json()['affected_columns']] == ['reassign', 'reassign']
+    updated = save(client, book, swapped, saved['revision'],
+                   confirmation=preflight.json()['confirmation_token'])
     assert [(row['key'], row['source_id']) for row in updated['config'][0]['columns']] == \
            [('one', second), ('two', first)]
 

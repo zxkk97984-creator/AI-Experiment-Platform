@@ -37,9 +37,17 @@ def test_roster_after_transfer_keeps_historical_attempt_once(
     detail = client.get(f"/api/v1/exams/{exam.id}/grades", headers=teacher).json()
     overview = client.get("/api/v1/teacher/grade-statistics", headers=teacher).json()["exams"][0]
     listing = client.get("/api/v1/exams", headers=teacher).json()["items"][0]
-    assert detail["summary"]["expected_count"] == 3
-    assert overview["graded_count"] == listing["participant_count"] == 2
-    assert overview["expected_count"] == listing["expected_count"] == 3
+    # 应考名单只取当前有效范围（remaining + incoming = 2）；已转出的历史答卷
+    # 单独归入名单外历史记录，但仍是成绩统计里的真实已评分答卷。
+    assert detail["summary"]["expected_count"] == detail["summary"]["eligible_count"] == 2
+    assert detail["summary"]["out_of_roster_count"] == 1
+    assert detail["summary"]["total_people_count"] == detail["total"] == 3
+    assert detail["summary"]["status_counts"]["graded"] == 2
+    assert overview["graded_count"] == listing["graded_count"] == 2
+    assert overview["expected_count"] == listing["expected_count"] == 2
+    assert overview["out_of_roster_count"] == listing["out_of_roster_count"] == 1
+    assert listing["participant_count"] == listing["submitted_total"] == 2
+    assert overview["submitted_total"] == listing["submitted_total"] == 2
 
 
 def test_expected_queries_do_not_scale_with_custom_exams(client, db_session_factory):
@@ -151,6 +159,10 @@ def test_roster_changes_do_not_add_absent_students(
     detail = client.get(grades, headers=teacher).json()
     overview = client.get("/api/v1/teacher/grade-statistics", headers=teacher).json()["exams"][0]
     listing = client.get("/api/v1/exams", headers=teacher).json()["items"][0]
-    assert overview["expected_count"] == listing["expected_count"] == 1
-    assert detail["total"] == detail["summary"]["expected_count"] == 1
+    expected_eligible = 0 if archive else 1
+    assert overview["expected_count"] == listing["expected_count"] == detail["summary"]["expected_count"] == expected_eligible
+    assert overview["out_of_roster_count"] == listing["out_of_roster_count"] == (1 if archive else 0)
+    assert overview["graded_count"] == listing["graded_count"] == 1
+    assert detail["total"] == detail["summary"]["total_people_count"] == 1
     assert [row["student_id"] for row in detail["items"]] == [graded.id]
+    assert detail["items"][0]["in_roster"] is (not archive)

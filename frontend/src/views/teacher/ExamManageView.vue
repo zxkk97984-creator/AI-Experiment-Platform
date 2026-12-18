@@ -1,88 +1,196 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+// E01 / E02 / E10 考试管理列表：A01 版式 + 服务端筛选/分页 + URL 恢复 + 创建考试短窗口提醒。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
-import TeacherPageHeader from '../../components/teacher/TeacherPageHeader.vue'
-import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import ExamCreateDialog from '../../components/teacher/exam/ExamCreateDialog.vue'
+import ExamPagination from '../../components/teacher/exam/ExamPagination.vue'
+import TeacherActionMenu from '../../components/teacher/ui/TeacherActionMenu.vue'
 import { examsAPI } from '../../api/exams.js'
 import { offeringsAPI } from '../../api/offerings.js'
-import { createLatestRequestGuard } from '../../utils/latestRequest.js'
-import { fetchAllPages } from '../../utils/pagination.js'
 import { coursesAPI } from '../../api/courses.js'
 import { useAppStore } from '../../stores/app.js'
+import { useTeacherContext } from '../../stores/teacherContext.js'
 import { areaPathForRole } from '../../router/roleHome.js'
-import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
-import { EXAM_STATUS_MAP, statusBadge } from '../../utils/status.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { fetchAllPages } from '../../utils/pagination.js'
+import { useExamSearch } from '../../components/teacher/exam/useExamSearch.js'
+import {
+  EXAM_KIND_OPTIONS, examDisplayPhase, examKindLabel, examPhaseLabel, formatExamCompact,
+  normalizeExamCounts, timingShortLabel,
+} from '../../components/teacher/exam/examMeta.js'
+import '../../components/teacher/exam/examA01.css'
 
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
-// 教师与管理员复用同一页面：链接前缀取自当前已鉴权路由
-const area = (suffix) => areaPathForRole((route.path || '').startsWith('/admin') ? 'admin' : 'teacher', suffix)
-// 监考视图目前只登记了教师路由（/teacher/exams/:id/proctor）
-const teacherArea = computed(() => !(route.path || '').startsWith('/admin'))
-const EXAM_KIND_LABELS = { quiz: '测验', midterm: '期中', final: '期末', other: '其他' }
-const examKindLabel = (exam) => EXAM_KIND_LABELS[exam.exam_kind] || '测验'
-const timingLabel = (exam) => (exam.timing_mode === 'per_student' ? '进入后完整时长' : '统一时间交卷')
-const shuffleLabel = (exam) => {
-  const parts = []
-  if (exam.shuffle_questions) parts.push('题目乱序')
-  if (exam.shuffle_options) parts.push('选项乱序')
-  return parts.length ? parts.join(' · ') : '顺序固定'
+const teacherContext = useTeacherContext()
+
+const isAdmin = computed(() => String(route.path || '').startsWith('/admin'))
+const area = suffix => areaPathForRole(isAdmin.value ? 'admin' : 'teacher', suffix)
+
+const TABS = [
+  { key: 'all', label: '全部考试' },
+  { key: 'active', label: '进行中' },
+  { key: 'upcoming', label: '未开始' },
+  { key: 'ended', label: '已结束' },
+  { key: 'draft', label: '草稿' },
+]
+const TAB_KEYS = new Set(TABS.map(tab => tab.key))
+const KIND_KEYS = new Set(EXAM_KIND_OPTIONS.map(option => option.value))
+const SORT_OPTIONS = [
+  { value: 'updated_desc', label: '按最近更新' },
+  { value: 'title_asc', label: '按考试名称' },
+]
+const SORT_KEYS = new Set(SORT_OPTIONS.map(option => option.value))
+const PAGE_SIZES = [10, 20, 50]
+
+const initialQuery = route.query || {}
+function restoreTab(query) {
+  if (TAB_KEYS.has(query.tab)) return query.tab
+  if (query.status === 'draft') return 'draft'
+  if (query.status === 'ended') return 'ended'
+  return 'all'
 }
+const tab = ref(restoreTab(initialQuery))
+const kind = ref(KIND_KEYS.has(initialQuery.kind) ? initialQuery.kind : (KIND_KEYS.has(initialQuery.exam_kind) ? initialQuery.exam_kind : 'all'))
+const sort = ref(SORT_KEYS.has(initialQuery.sort) ? initialQuery.sort : 'updated_desc')
+const initialPage = Math.max(1, Number.parseInt(initialQuery.page, 10) || 1)
+const initialSize = Number.parseInt(initialQuery.size ?? initialQuery.page_size, 10)
+const page = ref(initialPage)
+const pageSize = ref(PAGE_SIZES.includes(initialSize) ? initialSize : 10)
+
 const exams = ref([])
 const courses = ref([])
 const offerings = ref([])
-async function fetchOfferings() {
-  try { offerings.value = (await offeringsAPI.options()).data.items || [] }
-  catch { app.showToast('授课班级加载失败，请刷新后选择班级', 'error') }
-}
 const loading = ref(true)
 const loadError = ref(false)
-const examRequests = createLatestRequestGuard()
-const createOpen = ref(false)
-const query = ref('')
-const statusFilter = ref('all')
-const courseFilter = ref('all')
-const sortOrder = ref('updated_desc')
-const page = ref(1)
-const pageSize = ref(10)
 const total = ref(0)
+const examRequests = createLatestRequestGuard()
+let disposed = false
 
-function displayStatus(exam) {
-  if (exam.status === 'draft') return 'draft'
-  if (exam.end_at && exam.server_now && parseApiDateTime(exam.end_at) < parseApiDateTime(exam.server_now)) return 'ended'
-  return 'published'
+const createOpen = ref(false)
+const createSaving = ref(false)
+const createError = ref('')
+const defaultOfferingId = (() => {
+  const value = Number(initialQuery.offering_id)
+  return Number.isSafeInteger(value) && value > 0 ? value : null
+})()
+const scopeAll = ref(initialQuery.scope === 'all')
+// Dashboard/deep links carry offering_id; keep the sidebar context in sync with it.
+if (!isAdmin.value && defaultOfferingId && typeof teacherContext.setOffering === 'function') {
+  try { teacherContext.setOffering(defaultOfferingId) } catch { /* context is optional */ }
 }
-const summary = computed(() => ({
-  total: total.value,
-}))
-const courseName = (exam) => exam.course_title || courses.value.find((course) => String(course.id) === String(exam.course_id))?.title || `课程 ${exam.course_id}`
-const filteredExams = computed(() => exams.value)
+const contextOfferingId = computed(() => {
+  const value = teacherContext.state?.offeringId
+  return Number.isSafeInteger(value) && value > 0 ? value : null
+})
+const scopeOfferingId = computed(() => {
+  if (isAdmin.value || scopeAll.value) return null
+  return contextOfferingId.value
+})
+const currentOffering = computed(() => teacherContext.currentOffering?.value || null)
+const contextTitle = computed(() => {
+  const offering = currentOffering.value
+  if (offering) return offering.title || offering.course_title || '当前教学班'
+  if (contextOfferingId.value) return `当前教学班 #${contextOfferingId.value}`
+  if (defaultOfferingId) return `当前教学班 #${defaultOfferingId}`
+  return ''
+})
+const contextLabel = computed(() => {
+  const offering = currentOffering.value
+  if (!offering) return ''
+  return [offering.class_name || offering.students_class_name, offering.code || offering.offering_code].filter(Boolean).join(' · ')
+})
+
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
-const pagedExams = computed(() => exams.value)
+const hasFilter = computed(() => tab.value !== 'all' || kind.value !== 'all' || Boolean(search.applied.value))
+
+function linkQuery(extra = {}) {
+  const query = {}
+  const offeringId = contextOfferingId.value || defaultOfferingId
+  if (offeringId) query.offering_id = String(offeringId)
+  if (route.query?.from) query.from = route.query.from
+  if (route.query?.scope === 'all') query.scope = 'all'
+  return { ...query, ...extra }
+}
+function navigate(path, extra = {}) {
+  const query = linkQuery(extra)
+  return router.push(Object.keys(query).length ? { path, query } : path)
+}
+
+const search = useExamSearch({
+  initial: typeof initialQuery.q === 'string' ? initialQuery.q : '',
+  delay: 250,
+  onSearch() { applySearch() },
+})
+function applySearch() {
+  page.value = 1
+  syncUrl()
+  fetchExams()
+}
+
+function buildUrlQuery() {
+  const base = { ...(route.query || {}) }
+  for (const key of ['tab', 'kind', 'exam_kind', 'status', 'phase', 'sort', 'q', 'page', 'size', 'page_size', 'offering_id', 'scope', 'create']) delete base[key]
+  const query = { ...base }
+  if (contextOfferingId.value || defaultOfferingId) query.offering_id = String(contextOfferingId.value || defaultOfferingId)
+  if (scopeAll.value && (contextOfferingId.value || defaultOfferingId)) query.scope = 'all'
+  if (tab.value !== 'all') query.tab = tab.value
+  if (kind.value !== 'all') query.kind = kind.value
+  if (sort.value !== 'updated_desc') query.sort = sort.value
+  if (search.applied.value) query.q = search.applied.value
+  if (page.value > 1) query.page = String(page.value)
+  if (pageSize.value !== 10) query.size = String(pageSize.value)
+  return query
+}
+function syncUrl() {
+  if (typeof router.replace !== 'function') return
+  try {
+    const result = router.replace({ path: route.path || '/teacher/exams', query: buildUrlQuery() })
+    if (result?.catch) result.catch(() => {})
+  } catch { /* URL restoration still works on next load via API state */ }
+}
+
+function fetchParams() {
+  const params = { page: page.value, page_size: pageSize.value, sort: sort.value }
+  if (tab.value === 'active' || tab.value === 'upcoming') {
+    params.status = 'published'
+    params.phase = tab.value
+  } else if (tab.value === 'ended') {
+    params.status = 'ended'
+  } else if (tab.value === 'draft') {
+    params.status = 'draft'
+  }
+  if (kind.value !== 'all') params.exam_kind = kind.value
+  if (search.applied.value) params.q = search.applied.value
+  if (scopeOfferingId.value) params.offering_id = scopeOfferingId.value
+  return params
+}
 
 async function fetchExams() {
+  if (disposed) return
   const token = examRequests.begin()
   loadError.value = false
   loading.value = true
   try {
-    const params = {
-      page: page.value,
-      page_size: pageSize.value,
-      sort: sortOrder.value,
+    const res = await examsAPI.list(fetchParams())
+    if (!examRequests.isLatest(token) || disposed) return
+    const items = res.data.items || (Array.isArray(res.data) ? res.data : [])
+    exams.value = items
+    total.value = Number(res.data.total ?? items.length)
+    // Server pagination: if deletion/filtering emptied the tail page, fall back one page.
+    if (!items.length && page.value > 1 && total.value > 0) {
+      const lastPage = Math.max(1, Math.ceil(total.value / pageSize.value))
+      if (page.value > lastPage) {
+        page.value = lastPage
+        syncUrl()
+        await fetchExams()
+      }
     }
-    if (query.value.trim()) params.q = query.value.trim()
-    if (statusFilter.value !== 'all') params.status = statusFilter.value
-    if (courseFilter.value !== 'all') params.course_id = Number(courseFilter.value)
-    const res = await examsAPI.list(params)
-    if (!examRequests.isLatest(token)) return
-    exams.value = res.data.items || res.data || []
-    total.value = Number(res.data.total ?? exams.value.length)
   } catch {
-    if (!examRequests.isLatest(token)) return
+    if (!examRequests.isLatest(token) || disposed) return
     exams.value = []
     total.value = 0
     loadError.value = true
@@ -91,90 +199,376 @@ async function fetchExams() {
   }
 }
 async function fetchCourses() {
-  try {
-    courses.value = await fetchAllPages(params => coursesAPI.list(params))
-  } catch { courses.value = [] }
+  try { courses.value = await fetchAllPages(params => coursesAPI.list(params)) } catch { courses.value = [] }
 }
-function resetPage() { page.value = 1; fetchExams() }
-function changePage(nextPage) { page.value = nextPage; fetchExams() }
-function openCreateModal() { createOpen.value = true }
-function closeCreateModal() { createOpen.value = false }
+async function fetchOfferings() {
+  try { offerings.value = (await offeringsAPI.options()).data.items || [] } catch {
+    offerings.value = []
+    app.showToast('授课班级加载失败，请刷新后选择班级', 'error')
+  }
+}
+
+function setTab(key) {
+  if (key === tab.value) return
+  tab.value = key
+  page.value = 1
+  syncUrl()
+  fetchExams()
+}
+function applyFilters() {
+  page.value = 1
+  syncUrl()
+  fetchExams()
+}
+function clearFilters() {
+  tab.value = 'all'
+  kind.value = 'all'
+  search.reset('')
+  page.value = 1
+  syncUrl()
+  fetchExams()
+}
+function changePage(nextPage) {
+  if (nextPage < 1 || nextPage > pageCount.value || nextPage === page.value) return
+  page.value = nextPage
+  syncUrl()
+  fetchExams()
+}
+function changePageSize(nextSize) {
+  if (!PAGE_SIZES.includes(nextSize) || nextSize === pageSize.value) return
+  pageSize.value = nextSize
+  page.value = 1
+  syncUrl()
+  fetchExams()
+}
+function toggleScope() {
+  scopeAll.value = !scopeAll.value
+  page.value = 1
+  syncUrl()
+}
+function clearSearch() {
+  search.clear()
+  if (!search.applied.value) applySearch()
+}
+
+function displayPhase(exam) {
+  return examDisplayPhase(exam, { now: Date.now() })
+}
+function examCounts(exam) {
+  return normalizeExamCounts(exam)
+}
+function goEdit(exam) {
+  navigate(area(`/exams/${exam.id}/edit`))
+}
+function goGrades(exam, status) {
+  navigate(area(`/exams/${exam.id}/grades`), status ? { status } : {})
+}
+function goProctor(exam) {
+  navigate(`/teacher/exams/${exam.id}/proctor`)
+}
+function primaryAction(exam) {
+  const phase = displayPhase(exam)
+  if (phase === 'active') {
+    return isAdmin.value
+      ? { key: 'grades', label: '查看成绩', handler: () => goGrades(exam) }
+      : { key: 'proctor', label: '进入监考', handler: () => goProctor(exam) }
+  }
+  if (phase === 'ended') return { key: 'grades', label: '成绩分析', handler: () => goGrades(exam) }
+  if (phase === 'upcoming') return { key: 'edit', label: '查看设置', handler: () => goEdit(exam) }
+  return { key: 'edit', label: '编辑试卷', handler: () => goEdit(exam) }
+}
+function rowMenu(exam) {
+  const phase = displayPhase(exam)
+  const primary = primaryAction(exam).key
+  const items = []
+  if (primary !== 'edit') items.push({ key: 'edit', label: phase === 'upcoming' ? '查看设置' : '编辑试卷' })
+  if (primary !== 'grades') items.push({ key: 'grades', label: phase === 'draft' ? '查看成绩' : '查看成绩' })
+  if (!isAdmin.value && primary !== 'proctor') items.push({ key: 'proctor', label: '进入监考', disabled: phase === 'draft' })
+  if (phase === 'draft') items.push({ key: 'publish-check', label: '发布检查', dividerBefore: true })
+  return items
+}
+function onMenuSelect(item, exam) {
+  if (item.key === 'edit') goEdit(exam)
+  else if (item.key === 'grades') goGrades(exam)
+  else if (item.key === 'proctor') goProctor(exam)
+  else if (item.key === 'publish-check') goEdit(exam)
+}
+function openCount(exam, status) {
+  if (displayPhase(exam) === 'draft') return
+  goGrades(exam, status)
+}
+function countText(value, exam) {
+  if (displayPhase(exam) === 'draft') return '—'
+  return value == null ? '—' : String(value)
+}
+
+function openCreateModal() {
+  createError.value = ''
+  createOpen.value = true
+}
+function closeCreateModal() {
+  if (createSaving.value) return
+  createOpen.value = false
+  createError.value = ''
+}
 async function handleSave(payload) {
-  const { title, course_id, duration_minutes, start_at, end_at } = payload
-  if (!title) return app.showToast('请输入考试名称', 'error')
-  if (!Number.isInteger(course_id) || course_id <= 0) return app.showToast('请选择课程', 'error')
-  if (!Number.isInteger(duration_minutes) || duration_minutes <= 0) return app.showToast('考试时长必须大于 0 分钟', 'error')
-  if (start_at && end_at && new Date(start_at) >= new Date(end_at)) return app.showToast('最晚进入时间必须晚于开始时间', 'error')
+  if (createSaving.value) return
+  createSaving.value = true
+  createError.value = ''
   try {
     const res = await examsAPI.create(payload)
-    app.showToast('创建成功', 'success')
+    app.showToast('考试草稿已创建，请继续编辑试卷', 'success')
     createOpen.value = false
     await fetchExams()
-    if (res?.data?.id) router.push(area(`/exams/${res.data.id}/edit`))
-  } catch (error) { app.showToast(error.response?.data?.detail?.message || '创建失败', 'error') }
+    if (res?.data?.id) navigate(area(`/exams/${res.data.id}/edit`))
+  } catch (error) {
+    createError.value = error?.response?.data?.detail?.message || error?.message || '创建失败，请检查网络后重试。表单内容已保留。'
+  } finally {
+    createSaving.value = false
+  }
 }
-onMounted(() => { fetchExams(); fetchCourses(); fetchOfferings() })
-onBeforeUnmount(() => examRequests.invalidate())
+
+// 新会话直接打开 /teacher/exams?page=2：teacherContext 稍后才会自动选中第一个教学班。
+// 这次“自动补全上下文”只追加 offering_id，不能把深链里的 page/filter 重置回第一页。
+let awaitingAutoOffering = !isAdmin.value && !scopeAll.value && !contextOfferingId.value
+watch(scopeOfferingId, (value, previous) => {
+  if (value === previous) return
+  const autoAddedOffering = awaitingAutoOffering && previous == null && value != null
+  awaitingAutoOffering = false
+  if (!autoAddedOffering) page.value = 1
+  syncUrl()
+  fetchExams()
+})
+
+onMounted(() => {
+  if (initialQuery.create === '1' || initialQuery.create === 1 || initialQuery.create === true) createOpen.value = true
+  fetchExams()
+  fetchCourses()
+  fetchOfferings()
+})
+onBeforeUnmount(() => {
+  disposed = true
+  examRequests.invalidate()
+  search.cancel()
+})
 </script>
 
 <template>
   <AppLayout content-mode="list">
-    <section class="exam-page teacher-management-page">
-      <TeacherPageHeader title="考试管理" subtitle="创建考试、配置题目、查看成绩与统计" action-label="创建考试" @action="openCreateModal" />
-
-      <p v-if="!loading && !loadError" class="exam-count" role="status">共 {{ summary.total }} 场考试符合筛选</p>
-
-      <section class="table-wrap data-panel">
-        <div class="toolbar filter-bar">
-          <label class="searchbox" :class="{ 'has-value': query }" style="width: 260px;"><AppIcon name="search" :size="15" /><input v-model="query" type="search" class="input" placeholder="搜索考试名称或课程" aria-label="搜索考试名称或课程" @input="resetPage" /><button v-if="query" type="button" class="clear" aria-label="清空搜索" @click="query = ''; resetPage()"><AppIcon name="close" :size="13" /></button></label>
-          <DsSelect v-model="statusFilter" aria-label="状态筛选" @change="resetPage"><option value="all">状态：全部</option><option value="published">已发布</option><option value="draft">草稿</option><option value="ended">已结束</option></DsSelect>
-          <DsSelect v-model="courseFilter" aria-label="课程筛选" @change="resetPage"><option value="all">课程：全部课程</option><option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ course.title }}</option></DsSelect>
-          <DsSelect v-model="sortOrder" aria-label="排序" @change="resetPage"><option value="updated_desc">排序：最近更新</option><option value="title_asc">排序：考试名称</option></DsSelect>
+    <section class="exam-a01 exam-manage">
+      <header class="ta-page-head">
+        <div class="exam-head-copy">
+          <h1>考试管理</h1>
+          <div class="exam-crumbs">
+            <template v-if="isAdmin">
+              <span>管理员视图</span><span class="exam-crumb-sep">/</span><span>全部课程与教学班</span>
+            </template>
+            <template v-else-if="contextTitle">
+              <span>{{ contextTitle }}</span>
+              <template v-if="contextLabel"><span class="exam-crumb-sep">/</span><span>{{ contextLabel }}</span></template>
+              <span class="exam-crumb-sep">/</span>
+              <button type="button" class="ta-link" @click="toggleScope">{{ scopeAll ? '仅看当前班' : '查看全部教学班' }}</button>
+            </template>
+            <template v-else>
+              <span>全部教学班</span>
+              <template v-if="!isAdmin"><span class="exam-crumb-sep">/</span><span class="ta-muted">从左侧选择教学班可限定范围</span></template>
+            </template>
+          </div>
         </div>
-
-        <div v-if="loading" class="loading-list"><span v-for="i in 6" :key="i" class="skeleton"></span></div>
-        <div v-else-if="loadError" class="empty-state" role="alert">
-          <strong>考试加载失败</strong><button class="btn-ghost" type="button" @click="fetchExams">重试</button>
+        <div class="ta-page-actions">
+          <button type="button" class="ta-btn ta-btn-primary create-button" @click="openCreateModal">
+            <AppIcon name="plus" :size="17" />创建考试
+          </button>
         </div>
-        <div v-else-if="filteredExams.length === 0" class="empty-state"><AppIcon name="exam" :size="34" /><strong>暂无符合条件的考试</strong><p>调整筛选条件，或创建一场新考试。</p></div>
-        <div v-else class="table-scroll">
-          <table class="exam-table">
-            <thead><tr><th>考试名称</th><th>所属课程</th><th>状态</th><th>题目数</th><th>时长</th><th>参与人数</th><th>最近更新</th><th>操作</th></tr></thead>
-            <tbody><tr v-for="exam in pagedExams" :key="exam.id">
-              <td data-label="考试名称"><strong>{{ exam.title }}</strong><small>{{ exam.start_at ? formatDateTime(exam.start_at) + ' 开始' : '未设置考试时间' }}</small><small>{{ examKindLabel(exam) }} · {{ timingLabel(exam) }}</small></td>
-              <td data-label="所属课程"><span>{{ courseName(exam) }}</span><small>课程 ID {{ exam.course_id }}</small></td>
-              <td data-label="状态"><span class="status-pill" :class="displayStatus(exam)">{{ statusBadge(EXAM_STATUS_MAP, displayStatus(exam)).label }}</span></td>
-              <td data-label="题目数">{{ exam.question_count ?? '—' }}</td>
-              <td data-label="时长">{{ exam.duration_minutes }} 分钟<small>{{ shuffleLabel(exam) }}</small></td>
-              <td data-label="参与人数">{{ exam.participant_count ?? 0 }}<span v-if="exam.expected_count"> / {{ exam.expected_count }}</span></td>
-              <td data-label="最近更新" class="muted-cell">{{ formatDateTime(exam.updated_at || exam.created_at) }}</td>
-              <td data-label="操作" class="row-actions">
-                <button class="text-action" @click="router.push(area(`/exams/${exam.id}/edit`))">编辑试卷</button>
-                <button class="text-action" @click="router.push(area(`/exams/${exam.id}/grades`))">成绩分析</button>
-                <button v-if="teacherArea" class="text-action" @click="router.push(`/teacher/exams/${exam.id}/proctor`)">监考</button>
-                <button v-if="displayStatus(exam) === 'draft'" class="publish-action" @click="router.push(area(`/exams/${exam.id}/edit`))">发布检查</button>
-              </td>
-            </tr></tbody>
+      </header>
+
+      <div class="exam-tabs" role="tablist" aria-label="考试状态">
+        <button
+          v-for="item in TABS"
+          :key="item.key"
+          type="button"
+          role="tab"
+          class="exam-tab"
+          :class="{ 'is-active': tab === item.key }"
+          :aria-selected="tab === item.key"
+          @click="setTab(item.key)"
+        >{{ item.label }}</button>
+      </div>
+
+      <div class="list-toolbar">
+        <select v-model="kind" class="exam-filter-select kind-filter" aria-label="考试类型筛选" @change="applyFilters">
+          <option value="all">全部类型</option>
+          <option v-for="option in EXAM_KIND_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+        <select v-model="sort" class="exam-filter-select sort-filter" aria-label="排序" @change="applyFilters">
+          <option v-for="option in SORT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+        <label class="exam-search list-search">
+          <AppIcon name="search" :size="17" />
+          <input
+            :value="search.text.value"
+            type="search"
+            placeholder="搜索考试名称或课程"
+            aria-label="搜索考试名称或课程"
+            autocomplete="off"
+            @input="search.onInput"
+            @compositionstart="search.onCompositionStart"
+            @compositionend="search.onCompositionEnd"
+            @keydown="search.onKeydown"
+          />
+          <button v-if="search.text.value" type="button" class="exam-search-clear" aria-label="清空搜索" @click="clearSearch"><AppIcon name="close" :size="14" /></button>
+        </label>
+      </div>
+
+      <div class="exam-panel exam-list-panel">
+        <div v-if="loading" class="exam-skeleton" aria-label="正在加载考试"><span v-for="i in 5" :key="i"></span></div>
+        <div v-else-if="loadError" class="exam-empty" role="alert">
+          <AppIcon name="warning" :size="28" />
+          <strong>考试加载失败</strong>
+          <p>当前筛选条件未生效，请重试。</p>
+          <button type="button" class="ta-btn" @click="fetchExams">重试</button>
+        </div>
+        <div v-else-if="!exams.length" class="exam-empty">
+          <AppIcon name="exam" :size="30" />
+          <strong>暂无符合条件的考试</strong>
+          <p>{{ hasFilter ? '调整筛选条件，或清空筛选查看全部考试。' : '还没有考试记录，创建第一场考试开始编题。' }}</p>
+          <button v-if="hasFilter" type="button" class="ta-btn" @click="clearFilters">清空筛选</button>
+          <button v-else type="button" class="ta-btn ta-btn-primary" @click="openCreateModal">创建考试</button>
+        </div>
+        <div v-else class="exam-table-scroll">
+          <table class="exam-table exam-manage-table">
+            <thead>
+              <tr>
+                <th>考试名称</th>
+                <th>状态</th>
+                <th>开考时间</th>
+                <th class="count-col">未入场</th>
+                <th class="count-col">作答中</th>
+                <th class="count-col">累计已交</th>
+                <th class="count-col">应考</th>
+                <th class="is-actions">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="exam in exams" :key="exam.id" :data-exam-id="exam.id">
+                <td>
+                  <strong class="exam-cell-title">{{ exam.title }}</strong>
+                  <span class="exam-cell-sub">
+                    {{ exam.makeup_for_id ? '补考' : examKindLabel(exam.exam_kind) }} · {{ timingShortLabel(exam.timing_mode) }}
+                    <template v-if="exam.makeup_for_id"> · 关联正考 #{{ exam.makeup_for_id }}</template>
+                  </span>
+                </td>
+                <td>
+                  <span class="exam-state" :class="`is-${displayPhase(exam)}`">
+                    <span class="state-mark" aria-hidden="true"></span>{{ examPhaseLabel(displayPhase(exam)) }}
+                  </span>
+                </td>
+                <td class="start-cell">
+                  <template v-if="exam.start_at">{{ formatExamCompact(exam.start_at, { now: exam.server_now || exam.as_of }) }}</template>
+                  <span v-else class="ta-muted">未设置</span>
+                </td>
+                <td class="is-numeric count-cell">
+                  <button
+                    v-if="displayPhase(exam) !== 'draft' && examCounts(exam).notEntered != null"
+                    type="button"
+                    class="exam-count-link"
+                    :aria-label="`${exam.title}：未入场 ${examCounts(exam).notEntered} 人，查看未入场名单`"
+                    @click="openCount(exam, 'not_entered')"
+                  >{{ countText(examCounts(exam).notEntered, exam) }}</button>
+                  <span v-else>{{ countText(examCounts(exam).notEntered, exam) }}</span>
+                </td>
+                <td class="is-numeric count-cell">
+                  <button
+                    v-if="displayPhase(exam) !== 'draft' && examCounts(exam).inProgress != null"
+                    type="button"
+                    class="exam-count-link"
+                    :aria-label="`${exam.title}：作答中 ${examCounts(exam).inProgress} 人，查看作答中名单`"
+                    @click="openCount(exam, 'in_progress')"
+                  >{{ countText(examCounts(exam).inProgress, exam) }}</button>
+                  <span v-else>{{ countText(examCounts(exam).inProgress, exam) }}</span>
+                </td>
+                <td class="is-numeric count-cell">
+                  <button
+                    v-if="displayPhase(exam) !== 'draft' && examCounts(exam).submittedTotal != null"
+                    type="button"
+                    class="exam-count-link"
+                    :aria-label="`${exam.title}：累计已交 ${examCounts(exam).submittedTotal} 人，查看已交卷名单`"
+                    @click="openCount(exam, 'submitted_total')"
+                  >{{ countText(examCounts(exam).submittedTotal, exam) }}</button>
+                  <span v-else>{{ countText(examCounts(exam).submittedTotal, exam) }}</span>
+                  <span v-if="displayPhase(exam) !== 'draft' && examCounts(exam).graded != null" class="exam-cell-sub count-sub">已评分 {{ examCounts(exam).graded }}</span>
+                </td>
+                <td class="is-numeric count-cell">
+                  <span v-if="displayPhase(exam) === 'draft'" class="ta-muted">未发布</span>
+                  <span v-else>{{ examCounts(exam).expected }}</span>
+                </td>
+                <td class="is-actions">
+                  <span class="exam-row-actions">
+                    <button type="button" class="exam-row-action" @click="primaryAction(exam).handler()">{{ primaryAction(exam).label }}</button>
+                    <TeacherActionMenu
+                      :items="rowMenu(exam)"
+                      :label="`${exam.title} 更多操作`"
+                      @select="item => onMenuSelect(item, exam)"
+                    />
+                  </span>
+                </td>
+              </tr>
+            </tbody>
           </table>
         </div>
-
-        <TeacherPagination v-if="!loading && !loadError" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="考试列表分页" @change="changePage" />
-      </section>
+        <div v-if="!loading && !loadError && exams.length" class="list-foot">
+          <ExamPagination
+            :page="page"
+            :page-count="pageCount"
+            :total="total"
+            :page-size="pageSize"
+            unit-suffix="场考试"
+            aria-label="考试列表分页"
+            @change="changePage"
+            @update:page-size="changePageSize"
+          />
+        </div>
+      </div>
     </section>
 
-    <ExamCreateDialog :open="createOpen" :courses="courses" :offerings="offerings" @save="handleSave" @close="closeCreateModal" />
+    <ExamCreateDialog
+      :open="createOpen"
+      :courses="courses"
+      :offerings="offerings"
+      :saving="createSaving"
+      :error="createError"
+      @save="handleSave"
+      @close="closeCreateModal"
+    />
   </AppLayout>
 </template>
 
 <style scoped>
-.exam-page{display:flex;min-width:0;container-type:inline-size;flex-direction:column;gap:22px}.page-head{display:flex;align-items:flex-start;justify-content:space-between;gap:20px}.page-head h1{margin:0 0 5px;color:var(--fg);font-size:30px;line-height:1.15;letter-spacing:-.025em}.page-head p{margin:0;color:var(--muted);font-size:14px}.create-button{min-height:48px;padding:0 20px;font-size:15px}
-.metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px}.metric-card{display:flex;align-items:center;gap:18px;min-height:106px;padding:20px;border:1px solid var(--border);border-radius: var(--radius-lg);background:var(--surface);box-shadow:none}.metric-icon{display:grid;place-items:center;width:54px;height:54px;border-radius:15px}.metric-icon.blue{color:var(--accent);background:var(--accent-soft)}.metric-icon.green{color:var(--success);background:var(--success-bg)}.metric-icon.orange{color:var(--warning);background:var(--warning-bg)}.metric-icon.purple{color:var(--info);background:var(--info-bg)}.metric-card span:last-child{display:grid;gap:3px}.metric-card small{color:var(--muted);font-size:14px}.metric-card strong{color:var(--fg);font-size:26px;line-height:1}
-body .teacher-management-page .filter-bar{display:grid}.data-panel{min-width:0;overflow:hidden;border:1px solid var(--border);border-radius: var(--radius-lg);background:var(--surface);box-shadow:none}.filter-bar{display:grid;min-width:0;grid-template-columns:minmax(240px,1.25fr) repeat(3,minmax(150px,.7fr));gap:14px;padding:18px;border-bottom:1px solid var(--border)}.filter-bar .ds-select,.search-control{height:44px;min-width:0}.search-control{display:flex;align-items:center;gap:9px;min-width:0;padding:0 13px;border:1px solid var(--border);border-radius: var(--radius-md);color:var(--faint);background:var(--surface)}.search-control:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}.search-control input{flex:1 1 0;width:100%;height:auto;min-width:0;padding:0;border:0;box-shadow:none!important}.filter-bar .ds-select{width:100%;cursor:pointer;color:var(--muted)}
-.table-scroll{min-width:0;overflow-x:hidden}.exam-table{width:100%;min-width:0;table-layout:fixed}.exam-table th{height:44px;padding:0 16px;overflow:hidden;text-transform:none;letter-spacing:0;text-overflow:ellipsis;white-space:nowrap;background:var(--surface-subtle)}.exam-table th:nth-child(1){width:22%}.exam-table th:nth-child(2){width:19%}.exam-table th:nth-child(3){width:10%}.exam-table th:nth-child(4){width:9%}.exam-table th:nth-child(5){width:11%}.exam-table th:nth-child(6){width:12%}.exam-table th:nth-child(7){width:15%}.exam-table th:nth-child(8){width:22%}.exam-table td{height:68px;min-width:0;padding:10px 16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.exam-table td:first-child{min-width:0}.exam-table td strong,.exam-table td small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.exam-table td strong{color:var(--fg);font-size:14px}.exam-table td small{margin-top:3px;color:var(--faint);font-size:12px}.muted-cell{color:var(--muted);font-size:13px}.status-pill{display:inline-flex;padding:4px 11px;border-radius: var(--radius-full);font-size:12px;font-weight:600}.status-pill.published{color:var(--success);background:var(--success-bg)}.status-pill.draft{color:var(--muted);background:var(--surface-subtle)}.status-pill.ended{color:var(--info);background:var(--info-bg)}.row-actions{display:table-cell;vertical-align:middle;white-space:nowrap}.row-actions button{display:inline-flex;align-items:center;padding:5px 7px;border:0;background:transparent;font-size:13px;white-space:nowrap}.row-actions button+button{margin-left:2px}.text-action{color:var(--accent)}.publish-action{color:var(--warning)}.row-actions button:hover{background:var(--accent-soft)}
-.pagination-bar{display:flex;justify-content:space-between;align-items:center;padding:14px 18px;border-top:1px solid var(--border);color:var(--muted);font-size:13px}.pagination{display:flex;gap:0}.pagination button{display:grid;place-items:center;width:62px;height:58px;padding:0;border:1px solid var(--border);color:var(--muted);background:var(--surface);font-size:18px}.pagination button:first-child{border-radius: var(--radius-lg) 0 0 12px}.pagination button:last-child{border-radius:0 12px 12px 0}.pagination button+button{border-left:0}.pagination button.active{border-color:var(--border);color:var(--fg);background:var(--surface)}.pagination button:disabled{color:var(--faint);background:var(--surface)}.pagination-bar>span:last-child{justify-self:end}.loading-list{display:grid;gap:1px;background:var(--border)}.loading-list .skeleton{height:68px;border-radius:0}.empty-state{display:grid;place-items:center;gap:8px}.empty-state strong{color:var(--fg)}.empty-state p{margin:0}
-@media(max-width:1200px){.metric-grid{grid-template-columns:repeat(2,1fr)}.filter-bar{grid-template-columns:1fr 1fr}}@media(max-width:720px){.exam-page{gap:16px}.page-head{align-items:stretch;flex-direction:column}.page-head h1{font-size:26px}.metric-grid{grid-template-columns:1fr 1fr;gap:10px}.metric-card{min-height:88px;padding:14px;gap:12px}.metric-icon{width:44px;height:44px}.metric-card strong{font-size:22px}.filter-bar{grid-template-columns:1fr;padding:12px}.pagination-bar{grid-template-columns:1fr auto}.pagination{grid-column:1/-1;grid-row:1;justify-content:center}.pagination-bar>span:last-child{justify-self:end}}
-@container (max-width:1050px){.filter-bar{grid-template-columns:minmax(0,1.3fr) repeat(3,minmax(0,.7fr))}.exam-table th:nth-child(1){width:27%}.exam-table th:nth-child(2){width:23%}.exam-table th:nth-child(3){width:14%}.exam-table th:nth-child(5){width:12%}.exam-table th:nth-child(8){width:24%}.exam-table th:nth-child(4),.exam-table td:nth-child(4),.exam-table th:nth-child(6),.exam-table td:nth-child(6),.exam-table th:nth-child(7),.exam-table td:nth-child(7){display:none}.exam-table td:last-child{padding-left:8px;padding-right:8px}.row-actions{gap:0}.row-actions button{padding:4px;font-size:12px}}
-@container (max-width:760px){.filter-bar{grid-template-columns:1fr;padding:12px}.table-scroll{overflow:visible;padding:12px;background:var(--surface-subtle)}.exam-table,.exam-table tbody{display:block;width:100%}.exam-table thead{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.exam-table tbody{display:grid;gap:12px}.exam-table tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));overflow:hidden;border:1px solid var(--border);border-radius: var(--radius-md);background:var(--surface)}.exam-table td,.exam-table td:nth-child(4),.exam-table td:nth-child(6),.exam-table td:nth-child(7){display:flex;width:auto;height:auto;min-height:58px;padding:10px 12px;flex-direction:column;justify-content:center;gap:5px;border-bottom:1px solid var(--border);overflow:visible;white-space:normal}.exam-table td::before{content:attr(data-label);color:var(--faint);font-size:11px;font-weight:500}.exam-table td:nth-child(1),.exam-table td:nth-child(2),.exam-table td:nth-child(8){grid-column:1/-1}.exam-table td:nth-child(7),.exam-table td:nth-last-child(-n+2){border-bottom:0}.exam-table td strong,.exam-table td small{overflow:visible;white-space:normal}.exam-table .row-actions{display:flex;flex-direction:row;align-items:center;justify-content:flex-end;gap:6px}.exam-table .row-actions::before{margin-right:auto}.row-actions button{padding:6px 8px}.exam-table .row-actions button+button{margin-left:0}}
-
-.exam-count { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+.exam-manage { display: flex; flex-direction: column; }
+.exam-head-copy { min-width: 0; }
+.list-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 18px 0 14px; }
+.kind-filter, .sort-filter { min-width: 132px; }
+.list-search { margin-left: auto; width: min(320px, 100%); }
+.exam-list-panel { min-width: 0; }
+.exam-manage-table th.count-col, .exam-manage-table td.count-cell { text-align: left; width: 92px; }
+.exam-manage-table th:first-child { min-width: 260px; }
+.exam-manage-table th:nth-child(2) { width: 96px; }
+.exam-manage-table th:nth-child(3) { width: 150px; }
+.exam-manage-table th:last-child { width: 170px; }
+.exam-state .state-mark { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .75; }
+.exam-state.is-draft .state-mark { background: transparent; border: 1px solid currentColor; }
+.count-sub { color: var(--ta-faint); font-variant-numeric: tabular-nums; }
+.list-foot { padding: 4px 16px 14px; border-top: 1px solid var(--ta-line); }
+.start-cell { white-space: nowrap; }
+@media (max-width: 1000px) {
+  .exam-manage-table th:nth-child(3), .exam-manage-table td:nth-child(3) { display: none; }
+  .exam-manage-table th.count-col, .exam-manage-table td.count-cell { width: auto; }
+}
+@media (max-width: 720px) {
+  .list-toolbar { align-items: stretch; }
+  .kind-filter, .sort-filter { flex: 1 1 140px; }
+  .list-search { margin-left: 0; width: 100%; }
+  .list-foot { padding-inline: 10px; }
+  .exam-panel { border-left: 0; border-right: 0; }
+}
 </style>

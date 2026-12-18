@@ -290,7 +290,7 @@ class TestOverrideStatusSync:
         resp = client.post(
             f"/api/v1/ai-grading/grades/{grade_id}/override",
             headers=auth_header(tok),
-            json={"reason": "教师审核通过", "final_score_100": 90},
+            json={"reason": "教师审核通过", "final_score_100": 90, "expected_result_revision": 0},
         )
         assert resp.status_code == 200, f"覆盖应成功: {resp.status_code} {resp.text}"
 

@@ -490,14 +490,16 @@ def test_a06_ai_override_requires_deterministic_scores(client, db_session_factor
     token = _teacher_token(client, db_session_factory)
     blocked = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override",
                           headers=auth_header(token),
-                          json={"algorithm_score": 18.0, "reason": "调整算法分"})
+                          json={"algorithm_score": 18.0, "reason": "调整算法分",
+                                "expected_result_revision": 0})
     assert blocked.status_code == 422, blocked.text
     assert blocked.json()["detail"]["code"] == "DETERMINISTIC_SCORES_REQUIRED"
 
     ok = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override",
                      headers=auth_header(token),
                      json={"algorithm_score": 18.0, "reason": "补齐确定性分后调整",
-                           "functional_score": 50.0, "robustness_score": 8.0})
+                           "functional_score": 50.0, "robustness_score": 8.0,
+                           "expected_result_revision": 0})
     assert ok.status_code == 200, ok.text
     with db_session_factory() as db:
         grade = db.get(CodeGrade, grade_id)

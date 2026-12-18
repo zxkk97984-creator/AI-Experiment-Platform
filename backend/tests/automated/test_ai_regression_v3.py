@@ -142,7 +142,7 @@ def test_teacher_cannot_override_other_course(client, db_session_factory):
     resp = client.post(
         f"/api/v1/ai-grading/grades/{gid}/override",
         headers=auth_header(t2_tok),
-        json={"reason": "跨课程覆盖测试", "final_score_100": 80},
+        json={"reason": "跨课程覆盖测试", "final_score_100": 80, "expected_result_revision": 0},
     )
     assert resp.status_code == 404, f"跨课程覆盖隐藏记录应 404: {resp.status_code} {resp.text}"
 

@@ -94,7 +94,7 @@ const TEST_STATUS_ICON = { queued: '⏳', running: '🔄', accepted: '✓', wron
 const TEST_STATUS_LABEL = { queued: '排队等待判题...', running: '正在判题中...', accepted: '全部测试通过', wrong_answer: '答案错误', runtime_error: '运行错误', time_limit_exceeded: '执行超时', system_error: '系统错误', no_public_cases: '无公开样例' }
 const TEST_STATUS_CLASS = { queued: 'muted', running: 'muted', accepted: 'success', wrong_answer: 'error', runtime_error: 'error', time_limit_exceeded: 'warning', system_error: 'error', no_public_cases: 'muted' }
 
-const SUBMIT_STATUS_LABEL = { queued: '⏳ 排队等待判题...', running: '🔄 正在判题中...', accepted: '✓ 全部通过', graded: '✓ AI 评分完成', manual: '✓ 教师已人工评定', review_required: '⚠ 待教师复核', wrong_answer: '✗ 答案错误', runtime_error: '✗ 运行错误', time_limit_exceeded: '⏱ 执行超时', system_error: '⚠ 系统错误' }
+const SUBMIT_STATUS_LABEL = { queued: '⏳ 排队等待判题...', running: '🔄 正在判题中...', accepted: '✓ 全部通过', manual: '✓ 教师已人工评定', review_required: '⚠ 待教师复核', wrong_answer: '✗ 答案错误', runtime_error: '✗ 运行错误', time_limit_exceeded: '⏱ 执行超时', system_error: '⚠ 系统错误' }
 
 const submitResult = ref(null)
 const submitPolling = ref(false)
@@ -104,6 +104,14 @@ const completedQuestions = ref(new Set())
 const latestSubmissionByQuestion = new Map()
 const currentGradingMode = computed(() => questions.value[activeQ.value]?.grading_mode || 'legacy')
 const displayStatus = computed(() => resultStatus(submitResult.value))
+const resultLabel = computed(() => {
+  const status = displayStatus.value
+  if (status !== 'graded') return SUBMIT_STATUS_LABEL[status] || '✗ ' + status
+  const source = submitResult.value?.grading_source
+  if (source === 'ai') return '✓ AI 评分完成'
+  if (source === 'auto') return '✓ 自动判题完成'
+  return '✓ 评分完成'
+})
 const submitSucceeded = computed(() => ['accepted', 'graded', 'manual'].includes(displayStatus.value))
 
 // ── Phase 5：学生端环境提示与 import 诊断 ────────────────────
@@ -754,7 +762,7 @@ function stopSubmitPolling() {
                 </div>
                 <template v-else>
                   <div class="result-status">
-                    <span>{{ SUBMIT_STATUS_LABEL[displayStatus] || '✗ ' + displayStatus }}</span>
+                    <span>{{ resultLabel }}</span>
                   </div>
                   <!-- Phase 5：结构化诊断优先显示安全中文文案（IMPORT_NOT_ALLOWED 等），
                        不把底层 Docker 信息或裸 traceback 作为主要提示 -->

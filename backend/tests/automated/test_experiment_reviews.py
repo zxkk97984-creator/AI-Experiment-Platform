@@ -125,7 +125,7 @@ def test_submission_list_workspace_filters_summary_and_sort(client, db_session_f
     reviewed = client.patch(
         f"{API}/experiments/submissions/{ctx['sub_id']}/review",
         headers=auth_header(ctx["t_tok"]),
-        json={"score": 88, "feedback": "已检查"},
+        json={"score": 88, "feedback": "已检查", "expected_revision": 1},
     )
     assert reviewed.status_code == 200, reviewed.text
 
@@ -179,7 +179,7 @@ def test_teacher_can_review_submission(client, db_session_factory):
 
     r = client.patch(f"{API}/experiments/submissions/{ctx['sub_id']}/review",
                      headers=auth_header(ctx["t_tok"]),
-                     json={"score": 85.0, "feedback": "做得不错"})
+                     json={"score": 85.0, "feedback": "做得不错", "expected_revision": 1})
     assert r.status_code == 200, r.text
     assert r.json()["score"] == 85.0
     assert r.json()["feedback"] == "做得不错"
@@ -203,7 +203,7 @@ def test_other_teacher_cannot_review(client, db_session_factory):
 
     r = client.patch(f"{API}/experiments/submissions/{ctx['sub_id']}/review",
                      headers=auth_header(t2_tok),
-                     json={"score": 90.0})
+                     json={"score": 90.0, "expected_revision": 1})
     assert r.status_code == 404  # Unauthorized records are hidden by scoped queries.
 
 
@@ -217,7 +217,7 @@ def test_student_cannot_review(client, db_session_factory):
 
     r = client.patch(f"{API}/experiments/submissions/{ctx['sub_id']}/review",
                      headers=auth_header(ctx["s_tok"]),
-                     json={"score": 100.0})
+                     json={"score": 100.0, "expected_revision": 1})
     assert r.status_code == 403
 
 
@@ -232,7 +232,7 @@ def test_cannot_submit_after_graded(client, db_session_factory):
     # 教师评分
     client.patch(f"{API}/experiments/submissions/{ctx['sub_id']}/review",
                  headers=auth_header(ctx["t_tok"]),
-                 json={"score": 90.0})
+                 json={"score": 90.0, "expected_revision": 1})
 
     # 学生尝试再次提交
     r = client.post(f"{API}/experiments/records/{ctx['rid']}/submit",
@@ -309,7 +309,7 @@ def test_teacher_can_view_and_review_module_submission(client, db_session_factor
     # 教师评分：200 且落库
     review = client.patch(f"{API}/experiments/submissions/{sub_id}/review",
                           headers=auth_header(t_tok),
-                          json={"score": 85.0, "feedback": "模块实验不错"})
+                          json={"score": 85.0, "feedback": "模块实验不错", "expected_revision": 1})
     assert review.status_code == 200, review.text
     assert review.json()["score"] == 85.0
 
@@ -318,7 +318,7 @@ def test_teacher_can_view_and_review_module_submission(client, db_session_factor
     assert other_detail.status_code == 404
     other_review = client.patch(f"{API}/experiments/submissions/{sub_id}/review",
                                 headers=auth_header(t2_tok),
-                                json={"score": 90.0})
+                                json={"score": 90.0, "expected_revision": 2})
     assert other_review.status_code == 404
 
 
@@ -329,16 +329,17 @@ def test_feedback_without_score_stays_pending_until_zero_score(client, db_sessio
     url = f"{API}/experiments/submissions/{ctx['sub_id']}/review"
     def pending():
         summary = client.get(f'{API}/dashboard/teacher', headers=teacher).json()['summary']
-        return summary['pending_review_count']
+        # 普通实验未评分属于“待评分”桶；待复核专指实验评测请求人工复核。
+        return summary['pending_grading_count']
     initial = pending()
     assert initial > 0
-    assert client.patch(url, headers=teacher, json={'feedback': '请补充分析'}).status_code == 200
+    assert client.patch(url, headers=teacher, json={'feedback': '请补充分析', 'expected_revision': 1}).status_code == 200
     assert pending() == initial
     history = f"{API}/users/me/history/experiment/{ctx['sub_id']}"
     item = client.get(history, headers=student).json()
     assert item['status'] == 'submitted' and item['feedback'] == '请补充分析'
-    assert client.patch(url, headers=teacher, json={'score': 0}).status_code == 200
-    assert client.patch(url, headers=teacher, json={'feedback': '已复核'}).status_code == 200
+    assert client.patch(url, headers=teacher, json={'score': 0, 'expected_revision': 2}).status_code == 200
+    assert client.patch(url, headers=teacher, json={'feedback': '已复核', 'expected_revision': 3}).status_code == 200
     assert pending() == initial - 1
     item = client.get(history, headers=student).json()
     assert item['status'] == 'graded' and item['score'] == 0 and item['feedback'] == '已复核'

@@ -858,6 +858,8 @@ def _public_option_for_version(
     db: Session,
     profile: EnvironmentProfile,
     version: EnvironmentVersion,
+    *,
+    effective_scope: str = "teacher_selectable",
 ):
     """Build the teacher-safe summary for either a current or historical image."""
 
@@ -866,7 +868,7 @@ def _public_option_for_version(
         PackageSummary,
         SystemPackageSummary,
     )
-    from app.services.environment_service import get_packages_for_version
+    from app.services.environment_service import get_packages_for_version, option_metadata
 
     resolved = version.resolved_spec if isinstance(version.resolved_spec, dict) else {}
     direct = resolved.get("direct_python_packages")
@@ -900,6 +902,8 @@ def _public_option_for_version(
         )
         if isinstance(item, dict) and item.get("name")
     ]
+    metadata = option_metadata(version, packages)
+    metadata["effective_scope"] = effective_scope
     return EnvironmentOptionRead(
         profile_id=profile.id,
         environment_version_id=version.id,
@@ -910,6 +914,7 @@ def _public_option_for_version(
         packages=packages,
         system_packages=system_packages,
         minimum_memory_mb=version.minimum_memory_mb,
+        **metadata,
     )
 
 
@@ -1006,11 +1011,16 @@ def teacher_option_for_version(
         raise api_error(404, "VERSION_NOT_AVAILABLE", "该环境版本不是已发布的历史版本")
     if published is None and version.first_published_at is None and actor_role != "admin":
         raise api_error(404, "VERSION_NOT_AVAILABLE", "该环境版本不是已发布的历史版本")
-    return _public_option_for_version(db, profile, version)
+    return _public_option_for_version(db, profile, version, effective_scope="bound_history")
 
 
-def list_current_available_options(db: Session):
-    """Teacher picker view: exactly one current published version per profile."""
+def list_current_available_options(db: Session, *, include_unavailable: bool = False):
+    """Teacher picker view: exactly one current published version per profile.
+
+    ``include_unavailable=True`` adds read-only placeholder cards for active
+    profiles whose current version exists but is not installed/built yet.
+    """
+    from app.services.environment_service import unavailable_option
 
     profiles = list(
         db.scalars(
@@ -1026,6 +1036,8 @@ def list_current_available_options(db: Session):
     for profile in profiles:
         version = db.get(EnvironmentVersion, profile.current_version_id)
         if version is None or version.status != "available" or not version.image_digest:
+            if include_unavailable and version is not None:
+                options.append(unavailable_option(profile, version))
             continue
         options.append(_public_option_for_version(db, profile, version))
     return options

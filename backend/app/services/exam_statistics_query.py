@@ -82,9 +82,13 @@ def exam_score_percentage(totals):
     )
 
 
-def expected_exam_roster(exam_ids: list[int]):
-    """应考名单 = 当前有效发布范围与已有答卷学生的去重并集（仅用于统计）。"""
+def _eligible_exam_roster_select(exam_ids: list[int]):
+    """当前应考名单：在册成员 ∩ (基础范围 - 排除 ∪ 白名单)。
 
+    白名单/排除/指定教学班与 ``audience_service.effective_student_ids``
+    使用同一套语义；已归档的授课实例不再产生当前应考名单，其历史答卷由
+    ``expected_exam_roster`` 作为名单外历史记录保留。
+    """
     student_id = OfferingEnrollment.student_id
     in_class = exists(
         select(ExamAudienceClass.id)
@@ -92,8 +96,7 @@ def expected_exam_roster(exam_ids: list[int]):
         .where(ExamAudienceClass.exam_id == Exam.id, TeachingClassStudent.student_id == student_id,
                TeachingClassStudent.status == "active")
     )
-    # 只有本班在册成员能进入当前名单；显式加入优先于排除。
-    current = (
+    return (
         select(Exam.id.label("exam_id"), student_id.label("student_id"))
         .select_from(Exam)
         .join(CourseOffering, CourseOffering.id == Exam.offering_id)
@@ -111,7 +114,22 @@ def expected_exam_roster(exam_ids: list[int]):
                 )),
             ),
         )
+        .distinct()
     )
+
+
+def eligible_exam_roster(exam_ids: list[int]):
+    """当前应考名单子查询（exam_id, student_id）。"""
+    return _eligible_exam_roster_select(exam_ids).subquery("eligible_exam_roster")
+
+
+def expected_exam_roster(exam_ids: list[int]):
+    """考试相关人员全集 = 当前应考名单 ∪ 有答卷记录的学生（去重）。
+
+    名单外历史答卷（转班/归档后仍保留的记录）仍进入全集以便单列与追溯，
+    但只有 ``eligible_exam_roster`` 计入应考人数。
+    """
+    current = _eligible_exam_roster_select(exam_ids)
     # 转班后原班仍保留答卷；仅取两个集合的较大人数会遗漏部分已转出学生。
     attempts = select(ExamSubmission.exam_id, ExamSubmission.student_id).where(
         ExamSubmission.exam_id.in_(exam_ids)
@@ -120,9 +138,10 @@ def expected_exam_roster(exam_ids: list[int]):
 
 
 def expected_exam_counts(db: Session, exam_ids: list[int]) -> dict[int, int]:
+    """按考试统计当前应考人数（仅当前有效范围，不含名单外历史答卷）。"""
     if not exam_ids:
         return {}
-    roster = expected_exam_roster(exam_ids)
+    roster = eligible_exam_roster(exam_ids)
     return dict(db.execute(
         select(roster.c.exam_id, func.count()).group_by(roster.c.exam_id)
     ).all())

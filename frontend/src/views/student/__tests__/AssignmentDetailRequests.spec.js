@@ -315,6 +315,16 @@ describe('作业请求上下文与串行轮询', () => {
     }
   })
 
+  it.each([['auto', '✓ 自动判题完成'], ['ai', '✓ AI 评分完成'], [null, '✓ 评分完成']])('已评分记录按本次评分来源 %s 展示', async (source, label) => {
+    mocks.myProgress.mockResolvedValue({ data: { items: [{ question_id: 10, latest_submission_id: 96, completed: true }] } })
+    mocks.getResult.mockResolvedValue({ data: {
+      id: 96, status: 'graded', processing_terminal: true, grading_source: source,
+      score_finalized: true, score: 100, code: 'restored',
+    } })
+    await open()
+    expect(wrapper.get('.submit-result-card').text()).toContain(label)
+  })
+
   it('历史结果暂不可用，已完成题可只重查原 ID 并恢复人工零分，不显示原 AI 分', async () => {
     mocks.myProgress.mockResolvedValue({ data: { items: [{ question_id: 10, latest_submission_id: 96, completed: true }] } })
     mocks.getResult.mockRejectedValueOnce({ response: { status: 503 } }).mockResolvedValue({ data: {

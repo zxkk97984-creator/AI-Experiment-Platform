@@ -3,190 +3,390 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('../../../api/experiments.js', () => ({
-  experimentsAPI: { getSubmission: vi.fn(), updateReview: vi.fn() },
+  experimentsAPI: { getSubmission: vi.fn(), updateReview: vi.fn(), listSubmissions: vi.fn(), getReviewHistory: vi.fn() },
+}))
+vi.mock('../../../api/submissions.js', () => ({ submissionsAPI: { unified: vi.fn() } }))
+vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ isAdmin: false, user: { id: 1, role: 'teacher' } }) }))
+
+const routerState = vi.hoisted(() => ({
+  push: vi.fn(), replace: vi.fn(),
+  route: { params: { id: '21' }, query: {}, meta: { role: 'teacher' }, path: '/teacher/submissions/21' },
+}))
+vi.mock('vue-router', () => ({
+  useRoute: () => routerState.route,
+  useRouter: () => ({ push: routerState.push, replace: routerState.replace }),
 }))
 
-const { routerPush } = vi.hoisted(() => ({ routerPush: vi.fn() }))
-vi.mock('vue-router', () => ({
-  useRoute: () => ({ params: { id: '21' }, meta: { role: 'teacher' } }),
-  useRouter: () => ({ push: routerPush }),
-  createRouter: vi.fn(() => ({
-    beforeEach: vi.fn(), push: vi.fn(), replace: vi.fn(),
-    currentRoute: { value: { path: '/teacher/submissions/21' } },
-  })),
-  createWebHistory: vi.fn(() => ({})),
+const contextState = vi.hoisted(() => ({ readonly: false, offering: null }))
+vi.mock('../../../components/submission/useSubmissionContext.js', () => ({
+  offeringDisplay: (offering) => ({
+    course: offering?.course_title || '', className: offering?.class_name || offering?.name || '',
+    code: offering?.code || '', term: offering?.term_name || '',
+  }),
+  useSubmissionContext: () => ({
+    state: {}, currentOffering: { get value() { return contextState.offering } }, currentTerm: { value: null },
+    visibleOfferings: { value: [] }, isReadonly: { get value() { return contextState.readonly } },
+    load: vi.fn(), setOffering: vi.fn(),
+  }),
 }))
 
 import { experimentsAPI } from '../../../api/experiments.js'
+import { submissionsAPI } from '../../../api/submissions.js'
 import ExperimentSubmissionDetailView from '../ExperimentSubmissionDetailView.vue'
 
-const DETAIL = {
-  id: 21,
-  attempt_number: 2,
-  student_name: '张三',
-  student_username: '20260001',
-  course_name: '机器学习实践',
-  entry_name: '数据分析入门',
-  submitted_at: '2026-08-07T01:54:33Z',
-  score: null,
-  feedback: null,
-  reviewed_at: null,
-  cells_snapshot: {
-    markdown: '# 数据分析入门',
-    code: 'print("hello")',
-    empty: '',
-  },
-  cell_metadata: {
-    markdown: { type: 'markdown', order: 0 },
-    code: { type: 'code', order: 1 },
-    empty: { type: 'code', order: 2 },
-  },
-  outputs_snapshot: {
-    code: { execution_count: 1, outputs: [{ output_type: 'stream', text: 'hello\n' }] },
-  },
+function makeDetail(overrides = {}) {
+  return {
+    id: 21, record_id: 101, attempt_number: 2, student_name: '张三', student_username: '20260001',
+    course_name: '机器学习实践', entry_name: '数据分析入门', entry_type: 'lesson', entry_id: 8,
+    offering_id: 3, class_name: '大数据合班', term_name: '2026 秋',
+    submitted_at: '2026-08-07T01:54:33Z', score: null, feedback: null, reviewed_at: null,
+    review_revision: 3, lab_enabled: false,
+    cells_snapshot: { markdown: '# 数据分析入门', code: 'print("hello")', empty: '' },
+    cell_metadata: { markdown: { type: 'markdown', order: 0 }, code: { type: 'code', order: 1 }, empty: { type: 'code', order: 2 } },
+    outputs_snapshot: { code: { execution_count: 1, outputs: [{ output_type: 'stream', text: 'hello\n' }] } },
+    ...overrides,
+  }
 }
-
-function mountPage() {
+function queueItems(ids = [20, 21, 22]) {
+  return ids.map((id) => ({ id, kind: 'experiment', entry_title: `实验 ${id}`, student_name: `学生 ${id}`, status: 'pending_grading' }))
+}
+function setupRoute({ query = {}, path = '/teacher/submissions/21', id = '21' } = {}) {
+  routerState.route = { params: { id: String(id) }, query, meta: { role: 'teacher' }, path }
+}
+function mountPage(extraStubs = {}) {
+  const pinia = createPinia()
+  setActivePinia(pinia)
   return mount(ExperimentSubmissionDetailView, {
     global: {
+      plugins: [pinia],
       stubs: {
         AppLayout: { template: '<main><slot /></main>' },
         AppIcon: { template: '<i class="icon-stub" />' },
+        Teleport: true,
+        ...extraStubs,
       },
     },
   })
 }
 
-describe('实验提交评分工作台', () => {
-  beforeEach(() => {
-    setActivePinia(createPinia())
-    vi.clearAllMocks()
-    experimentsAPI.getSubmission.mockResolvedValue({ data: DETAIL })
-    experimentsAPI.updateReview.mockResolvedValue({ data: { ...DETAIL, score: 90 } })
-  })
+beforeEach(() => {
+  vi.clearAllMocks()
+  localStorage.clear(); sessionStorage.clear()
+  contextState.readonly = false
+  contextState.offering = null
+  setupRoute()
+  experimentsAPI.getSubmission.mockResolvedValue({ data: makeDetail() })
+  experimentsAPI.updateReview.mockResolvedValue({ data: makeDetail({ score: 90 }) })
+  experimentsAPI.listSubmissions.mockResolvedValue({ data: { items: [] } })
+  experimentsAPI.getReviewHistory.mockResolvedValue({ data: [] })
+  submissionsAPI.unified.mockResolvedValue({ data: { items: [] } })
+})
 
-  it('展示学生上下文、Markdown、代码和执行输出', async () => {
+describe('F03/F04 普通实验评分工作台', () => {
+  it('展示 A01 全宽双栏上下文、Markdown/代码/输出、空单元格折叠与来源队列导航', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems() } })
     const wrapper = mountPage()
     await flushPromises()
-
     const text = wrapper.text()
-    expect(text).toContain('提交详情 / 评分工作台')
+    expect(text).toContain('数据分析入门')
+    expect(text).toContain('第 2 次提交')
     expect(text).toContain('张三')
     expect(text).toContain('20260001')
     expect(text).toContain('机器学习实践')
+    expect(text).toContain('大数据合班')
+    expect(text).toContain('返回提交与评分')
     expect(wrapper.find('.markdown-body h1').text()).toBe('数据分析入门')
     expect(text).toContain('print("hello")')
     expect(text).toContain('hello')
-  })
-
-  it('默认收起空单元格并可展开全部', async () => {
-    const wrapper = mountPage()
-    await flushPromises()
+    expect(text).toContain('2 / 3')
+    expect(wrapper.find('.ta-alert.is-info').exists()).toBe(false)
 
     expect(wrapper.findAll('.snapshot-cell')).toHaveLength(2)
     expect(wrapper.text()).toContain('1 个空单元格已收起')
-    await wrapper.find('.snapshot-footer button').trigger('click')
+    await wrapper.get('.sm-snapshot-footer button').trigger('click')
     expect(wrapper.findAll('.snapshot-cell')).toHaveLength(3)
     expect(wrapper.text()).toContain('收起空单元格')
+
+    const nextButton = wrapper.findAll('button').find((button) => button.text() === '下一份')
+    await nextButton.trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/teacher/submissions/22', query: { return_to: '/teacher/submissions/unified' } })
   })
 
-  it('允许只保存教师反馈且不提交空分数', async () => {
+  it('未运行输出给出只读提示；任务要求与评分历史来自详情/历史接口', async () => {
+    experimentsAPI.getSubmission.mockResolvedValue({ data: makeDetail({ outputs_snapshot: {}, entry_description: '实现列表长度统计，考虑空列表。' }) })
+    experimentsAPI.getReviewHistory.mockResolvedValue({ data: [
+      { id: 2, revision: 2, action: 'feedback_only', score_before: 88.3, score_after: 88.3, feedback_before: '旧', feedback_after: '新', reason: '', actor_name: '王老师', created_at: '2026-12-16T10:00:00Z' },
+      { id: 1, revision: 1, action: 'first_score', score_before: null, score_after: 88.3, feedback_before: '', feedback_after: '旧', reason: '首次给分', actor_name: '王老师', created_at: '2026-12-15T10:00:00Z' },
+    ] })
     const wrapper = mountPage()
     await flushPromises()
-
-    await wrapper.find('#review-feedback').setValue('建议补充结果解释')
-    await wrapper.find('.save-button').trigger('click')
+    expect(wrapper.text()).toContain('学生提交前没有运行代码。当前只读快照中没有输出。')
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '任务要求').trigger('click')
+    expect(wrapper.text()).toContain('实现列表长度统计，考虑空列表。')
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '历史记录').trigger('click')
     await flushPromises()
-
-    expect(experimentsAPI.updateReview).toHaveBeenCalledWith(21, {
-      feedback: '建议补充结果解释',
-    })
+    expect(experimentsAPI.getReviewHistory).toHaveBeenCalledWith(21)
+    const historyText = wrapper.get('[aria-label="评分历史"]').text()
+    expect(historyText).toContain('仅改评语')
+    expect(historyText).toContain('首次给分')
+    expect(historyText).toContain('成绩：88.3 → 88.3')
+    expect(historyText).toContain('原因：首次给分')
+    expect(historyText).toContain('王老师')
   })
 
-  it('保存有效分数和反馈后刷新详情', async () => {
+  it('历史 88.3 只改评语：不提交 score/不取整/不要求原因；成功后刷新详情与历史', async () => {
+    const existing = makeDetail({ score: 88.3, feedback: '旧评语', review_revision: 5 })
+    const updated = makeDetail({ score: 88.3, feedback: '仅更新评语', review_revision: 6 })
+    experimentsAPI.getSubmission.mockResolvedValueOnce({ data: existing }).mockResolvedValueOnce({ data: updated })
+    experimentsAPI.updateReview.mockResolvedValueOnce({ data: updated })
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([21]) } })
     const wrapper = mountPage()
     await flushPromises()
-
-    await wrapper.find('#review-score').setValue('92.5')
-    await wrapper.find('#review-feedback').setValue('完成度很好')
-    await wrapper.find('.save-button').trigger('click')
-    await flushPromises()
-
-    expect(experimentsAPI.updateReview).toHaveBeenCalledWith(21, {
-      score: 92.5,
-      feedback: '完成度很好',
-    })
-    expect(experimentsAPI.getSubmission).toHaveBeenCalledTimes(2)
-  })
-
-  it('拒绝超出范围的分数', async () => {
-    const wrapper = mountPage()
-    await flushPromises()
-
-    await wrapper.find('#review-score').setValue('101')
-    await wrapper.find('.save-button').trigger('click')
-    await flushPromises()
-
-    expect(experimentsAPI.updateReview).not.toHaveBeenCalled()
-  })
-
-  it('两个旧标签页分别只改分数、只改评语时，不带回另一项旧值', async () => {
-    const existing = { ...DETAIL, score: 70, feedback: '初次评语' }
-    experimentsAPI.getSubmission.mockResolvedValue({ data: existing })
-    const scoreTab = mountPage()
-    const feedbackTab = mountPage()
-    await flushPromises()
-    await scoreTab.get('#review-score').setValue('0')
-    await feedbackTab.get('#review-feedback').setValue('补充说明')
-    await scoreTab.get('.save-button').trigger('click')
-    await flushPromises()
-    await feedbackTab.get('.save-button').trigger('click')
-    await flushPromises()
-    expect(experimentsAPI.updateReview.mock.calls).toEqual([[21, { score: 0 }], [21, { feedback: '补充说明' }]])
-  })
-
-  it('未修改时不重发原评分；明确清空已有评语时只发空评语', async () => {
-    experimentsAPI.getSubmission.mockResolvedValue({ data: { ...DETAIL, score: 0, feedback: '旧反馈' } })
-    const wrapper = mountPage()
-    await flushPromises()
+    expect(wrapper.get('#review-score').element.value).toBe('88.3')
+    await wrapper.get('#review-feedback').setValue('仅更新评语')
     await wrapper.get('.save-button').trigger('click')
     await flushPromises()
-    expect(experimentsAPI.updateReview).not.toHaveBeenCalled()
-    await wrapper.get('#review-feedback').setValue('')
-    await wrapper.get('.save-button').trigger('click')
-    await flushPromises()
-    expect(experimentsAPI.updateReview).toHaveBeenCalledWith(21, { feedback: '' })
-  })
-
-  it('慢保存锁定评分、快捷分和评语，失败后保留草稿并可重试', async () => {
-    let reject
-    experimentsAPI.updateReview.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
-    const wrapper = mountPage()
-    await flushPromises()
-    await wrapper.get('#review-score').setValue('89')
-    const button = wrapper.get('.save-button')
-    await Promise.all([button.trigger('click'), button.trigger('click')])
     expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
-    for (const control of wrapper.findAll('#review-feedback, #review-score, .score-chip')) expect(control.element.disabled).toBe(true)
-    reject(new Error('offline'))
+    const payload = experimentsAPI.updateReview.mock.calls[0][1]
+    expect(payload).toMatchObject({ expected_revision: 5, feedback: '仅更新评语' })
+    expect(payload.operation_id).toEqual(expect.any(String))
+    expect(payload).not.toHaveProperty('score')
+    expect(payload).not.toHaveProperty('reason')
+    expect(experimentsAPI.getSubmission).toHaveBeenCalledTimes(2)
+    expect(routerState.push).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('评分已发布')
+    expect(wrapper.text()).toContain('本批已处理到最后一份')
+    expect(wrapper.get('#review-score').element.value).toBe('88.3')
+    expect(wrapper.get('#review-feedback').element.value).toBe('仅更新评语')
+    expect(wrapper.text()).not.toContain('已恢复本机保存的未发布草稿')
+  })
+
+  it('首评 0 分发布并评下一份：服务端确认前不跳转，确认后才进入下一份', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems() } })
+    let resolveSave
+    experimentsAPI.updateReview.mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve }))
+    const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.get('#review-score').element.value).toBe('89')
-    expect(wrapper.get('#review-feedback').element.disabled).toBe(false)
+    await wrapper.get('#review-score').setValue('0')
+    await wrapper.get('#review-feedback').setValue('首次给分')
+    const button = wrapper.get('.save-button')
     await button.trigger('click')
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
+    const payload = experimentsAPI.updateReview.mock.calls[0][1]
+    expect(payload).toMatchObject({ expected_revision: 3, score: 0, feedback: '首次给分' })
+    expect(payload).not.toHaveProperty('reason')
+    expect(routerState.push).not.toHaveBeenCalled()
+    expect(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
+    resolveSave({ data: makeDetail({ score: 0, feedback: '首次给分', review_revision: 4 }) })
+    await flushPromises()
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/teacher/submissions/22', query: { return_to: '/teacher/submissions/unified' } })
+  })
+
+  it('409 REVIEW_CONFLICT 不静默重试：三栏对照保留草稿，显式基于最新版本重审才用新 revision 再提交', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([21]) } })
+    const conflictError = {
+      response: { status: 409, data: { detail: { code: 'REVIEW_CONFLICT', message: '提交评分已在其他页面更新，请刷新后重新提交', fields: {
+        expected_revision: 3, current_revision: 4,
+        current: makeDetail({ score: 88.3, feedback: '请补上空输入判断，运行后再看结果。', review_revision: 4, reviewed_by_name: '李老师', reviewed_at: '2026-12-17T10:00:00Z' }),
+      } } } },
+    }
+    experimentsAPI.updateReview.mockRejectedValueOnce(conflictError)
+    experimentsAPI.getSubmission.mockResolvedValueOnce({ data: makeDetail() })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('#review-score').setValue('70')
+    await wrapper.get('#review-feedback').setValue('请补全函数，并补充空列表的处理。')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
+    expect(routerState.push).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[role="dialog"]')).toHaveLength(1)
+    expect(wrapper.text()).toContain('这份提交已有新评分')
+    const rows = wrapper.findAll('.sm-conflict-table tbody tr').map((row) => row.text())
+    expect(rows[0]).toContain('打开页面时')
+    expect(rows[0]).toContain('未评分')
+    expect(rows[1]).toContain('当前已生效')
+    expect(rows[1]).toContain('88.3')
+    expect(rows[1]).toContain('李老师')
+    expect(rows[1]).toContain('修订号 4')
+    expect(rows[1]).toContain('请补上空输入判断')
+    expect(rows[2]).toContain('本页草稿')
+    expect(rows[2]).toContain('70')
+    expect(rows[2]).toContain('请补全函数')
+    expect(wrapper.text()).toContain('本页草稿已保留')
+    expect(wrapper.get('#review-score').element.value).toBe('70')
+    expect(wrapper.get('#review-feedback').element.value).toBe('请补全函数，并补充空列表的处理。')
+
+    // 返回核对两版：草稿仍在，不写入、不自动重试
+    await wrapper.findAll('button').find((button) => button.text() === '返回核对两版').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.get('#review-score').element.value).toBe('70')
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
+
+    // 再次打开冲突，基于最新版本重新提交需要弹窗内显式确认
+    experimentsAPI.updateReview.mockRejectedValueOnce(conflictError)
+    await wrapper.get('.save-button').trigger('click')
     await flushPromises()
     expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(2)
-    expect(experimentsAPI.updateReview).toHaveBeenLastCalledWith(21, { score: 89 })
+    await wrapper.get('.sm-reconfirm-open').trigger('click')
+    expect(wrapper.text()).toContain('确认基于最新版本重新评分？')
+    expect(wrapper.text()).toContain('修订号 4')
+    expect(wrapper.text()).toContain('李老师')
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(2)
+
+    const updated = makeDetail({ score: 70, feedback: '请补全函数，并补充空列表的处理。', review_revision: 5 })
+    experimentsAPI.updateReview.mockResolvedValueOnce({ data: updated })
+    experimentsAPI.getSubmission.mockResolvedValue({ data: updated })
+    await wrapper.get('.sm-reconfirm-submit').trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(3)
+    const firstPayload = experimentsAPI.updateReview.mock.calls[0][1]
+    const reconfirmPayload = experimentsAPI.updateReview.mock.calls[2][1]
+    expect(firstPayload.expected_revision).toBe(3)
+    expect(reconfirmPayload).toMatchObject({ expected_revision: 4, score: 70, feedback: '请补全函数，并补充空列表的处理。' })
+    expect(reconfirmPayload.operation_id).toEqual(expect.any(String))
+    expect(reconfirmPayload.operation_id).not.toBe(firstPayload.operation_id)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('评分已发布')
   })
 
-  it('返回提交列表并处理加载失败', async () => {
+  it('采用当前版本后用当前 88.3 与当前 revision 作为新基线，不取整', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([21]) } })
+    const conflictError = {
+      response: { status: 409, data: { detail: { code: 'REVIEW_CONFLICT', fields: {
+        expected_revision: 3, current_revision: 4,
+        current: makeDetail({ score: 88.3, feedback: '当前生效评语', review_revision: 4, reviewed_by_name: '李老师', reviewed_at: '2026-12-17T10:00:00Z' }),
+      } } } },
+    }
+    experimentsAPI.updateReview.mockRejectedValueOnce(conflictError)
     const wrapper = mountPage()
     await flushPromises()
-    await wrapper.find('.back-button').trigger('click')
-    expect(routerPush).toHaveBeenCalledWith('/teacher/submissions')
+    await wrapper.get('#review-feedback').setValue('将被丢弃的草稿')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find((button) => button.text() === '采用当前版本').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.get('#review-score').element.value).toBe('88.3')
+    expect(wrapper.get('#review-feedback').element.value).toBe('当前生效评语')
+
+    experimentsAPI.updateReview.mockResolvedValueOnce({ data: makeDetail({ score: 88.3, feedback: '基于当前继续修改', review_revision: 5 }) })
+    experimentsAPI.getSubmission.mockResolvedValue({ data: makeDetail({ score: 88.3, feedback: '基于当前继续修改', review_revision: 5 }) })
+    await wrapper.get('#review-feedback').setValue('基于当前继续修改')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    const payload = experimentsAPI.updateReview.mock.calls[1][1]
+    expect(payload).toMatchObject({ expected_revision: 4, feedback: '基于当前继续修改' })
+    expect(payload).not.toHaveProperty('score')
+    expect(wrapper.text()).toContain('评分已发布')
+  })
+
+  it('409 未附当前版本且已失权：提示不可查看，禁用重新提交，草稿保留在本人', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([21]) } })
+    experimentsAPI.getSubmission
+      .mockResolvedValueOnce({ data: makeDetail() })
+      .mockRejectedValueOnce({ response: { status: 403, data: { detail: { code: 'FORBIDDEN', message: '无权查看' } } } })
+    experimentsAPI.updateReview.mockRejectedValueOnce({
+      response: { status: 409, data: { detail: { code: 'REVIEW_CONFLICT', fields: { expected_revision: 3, current_revision: 4 } } } },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('#review-feedback').setValue('失权前草稿')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('不可查看')
+    expect(wrapper.text()).toContain('你已无权查看这份提交的最新评分')
+    expect(wrapper.get('.sm-reconfirm-open').attributes('disabled')).toBeDefined()
+    expect(wrapper.findAll('button').find((button) => button.text().includes('采用当前版本')).attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#review-feedback').element.value).toBe('失权前草稿')
+    expect(JSON.stringify(localStorage)).toContain('失权前草稿')
+  })
+
+  it('非冲突失败保留草稿、留在当前学生且不刷新详情；只读时禁用全部评分控件', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([21]) } })
+    experimentsAPI.updateReview.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('#review-feedback').setValue('离线下仍要保留的草稿')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('offline')
+    expect(wrapper.get('#review-feedback').element.value).toBe('离线下仍要保留的草稿')
+    expect(experimentsAPI.getSubmission).toHaveBeenCalledTimes(1)
+    expect(routerState.push).not.toHaveBeenCalled()
+    expect(JSON.stringify(localStorage)).toContain('离线下仍要保留的草稿')
+    wrapper.unmount()
+
+    contextState.readonly = true
+    const readonly = mountPage()
+    await flushPromises()
+    expect(readonly.text()).toContain('当前学期已关闭或教学班只读')
+    expect(readonly.get('#review-score').attributes('disabled')).toBeDefined()
+    expect(readonly.get('#review-feedback').attributes('disabled')).toBeDefined()
+    expect(readonly.get('.save-button').attributes('disabled')).toBeDefined()
+  })
+
+  it('LabSubmission 继续走原专用复核组件，普通评分入口不出现也不发 PATCH', async () => {
+    experimentsAPI.getSubmission.mockResolvedValue({ data: makeDetail({ lab_enabled: true }) })
+    const wrapper = mountPage({
+      LabReviewPanel: { template: '<div class="lab-review-stub" />' },
+      StageClassProgressPanel: { template: '<div class="lab-progress-stub" />' },
+    })
+    await flushPromises()
+    expect(wrapper.find('.lab-review-stub').exists()).toBe(true)
+    expect(wrapper.find('.lab-progress-stub').exists()).toBe(true)
+    expect(wrapper.find('.sm-review-panel').exists()).toBe(false)
+    expect(wrapper.find('#review-score').exists()).toBe(false)
+    expect(wrapper.text()).toContain('LabSubmission')
+    expect(experimentsAPI.updateReview).not.toHaveBeenCalled()
+  })
+
+  it('初始加载无权查看、404 与网络失败分别说明；历史不可用优雅降级', async () => {
+    experimentsAPI.getSubmission.mockRejectedValueOnce({ response: { status: 403, data: { detail: { code: 'FORBIDDEN' } } } })
+    const forbidden = mountPage()
+    await flushPromises()
+    expect(forbidden.text()).toContain('无权查看这份提交')
+    forbidden.unmount()
+
+    experimentsAPI.getSubmission.mockRejectedValueOnce({ response: { status: 404, data: { detail: { code: 'SUBMISSION_NOT_FOUND' } } } })
+    const missing = mountPage()
+    await flushPromises()
+    expect(missing.text()).toContain('提交记录不存在或已不可见')
+    missing.unmount()
 
     experimentsAPI.getSubmission.mockRejectedValueOnce(new Error('network'))
-    const errorWrapper = mountPage()
+    const failed = mountPage()
     await flushPromises()
-    expect(errorWrapper.text()).toContain('提交详情暂时无法加载')
+    expect(failed.text()).toContain('提交详情暂时无法加载')
+    experimentsAPI.getSubmission.mockResolvedValueOnce({ data: makeDetail() })
+    await failed.findAll('button').find((button) => button.text() === '重新加载').trigger('click')
+    await flushPromises()
+    expect(failed.text()).toContain('数据分析入门')
+    experimentsAPI.getReviewHistory.mockRejectedValueOnce(new Error('404'))
+    await failed.findAll('[role="tab"]').find((tab) => tab.text() === '历史记录').trigger('click')
+    await flushPromises()
+    expect(failed.text()).toContain('评分历史暂时无法读取')
+  })
+
+  it('按 return_to 返回来源队列并恢复来源筛选；非法外部返回地址被忽略', async () => {
+    setupRoute({ query: { return_to: '/teacher/submissions?review_status=pending&page=2&course_id=3' } })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.text()).toContain('返回批改队列')
+    expect(submissionsAPI.unified).not.toHaveBeenCalled()
+    expect(experimentsAPI.listSubmissions).toHaveBeenCalledWith(expect.objectContaining({ page: 1, page_size: 100, review_status: 'pending', course_id: 3 }))
+    await wrapper.findAll('button').find((button) => button.text().includes('返回批改队列')).trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/teacher/submissions?review_status=pending&page=2&course_id=3')
+    wrapper.unmount()
+
+    setupRoute({ query: { return_to: 'https://evil.example/teacher/submissions' } })
+    const unsafe = mountPage()
+    await flushPromises()
+    await unsafe.findAll('button').find((button) => button.text().includes('返回提交与评分')).trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith('/teacher/submissions/unified')
   })
 })

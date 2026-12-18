@@ -1,5 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import AppIcon from '../ui/AppIcon.vue'
 import TeacherPagination from '../teacher/TeacherPagination.vue'
 import { vDialogFocus } from '../../directives/dialogFocus.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
@@ -12,6 +13,9 @@ const props = defineProps({
   label: { type: Function, required: true },
   disabledReason: { type: Function, default: () => '' },
   searchPlaceholder: { type: String, default: '输入名称搜索' },
+  // 追加的辨识信息（第二行）：课程编号、负责人、身份或班级编码等。旧调用不传时保持单行。
+  meta: { type: Function, default: null },
+  emptyText: { type: String, default: '没有匹配的候选，请调整搜索条件。' },
 })
 const emit = defineEmits(['confirm', 'close'])
 const pageSize = 20
@@ -23,6 +27,21 @@ const selectedRows = computed(() => [...chosen.value.values()])
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const guard = createLatestRequestGuard()
 let timer, pendingPage = 1
+let composing = false
+const titleId = `candidate-title-${Math.random().toString(36).slice(2, 8)}`
+const teleportTarget = typeof document !== 'undefined' && document.getElementById('teacher-overlay-root')
+  ? '#teacher-overlay-root'
+  : 'body'
+
+function metaText(row) {
+  if (typeof props.meta !== 'function') return ''
+  const value = props.meta(row)
+  if (Array.isArray(value)) return value.filter(Boolean).join(' · ')
+  return value ? String(value) : ''
+}
+function rowDisabled(row) {
+  return loading.value || !!error.value || !!props.disabledReason(row)
+}
 
 async function load(nextPage = 1) {
   clearTimeout(timer)
@@ -45,7 +64,7 @@ async function load(nextPage = 1) {
   }
 }
 function toggle(row) {
-  if (loading.value || error.value || props.disabledReason(row)) return
+  if (rowDisabled(row)) return
   const id = Number(row.id)
   if (!props.multiple) chosen.value = new Map([[id, row]])
   else if (chosen.value.has(id)) chosen.value.delete(id)
@@ -60,47 +79,147 @@ async function remove(row) {
   await nextTick()
   searchInput.value?.focus()
 }
-watch(query, () => {
+function invalidateForInput() {
   guard.invalidate(); clearTimeout(timer)
   loading.value = true; error.value = ''; pendingPage = 1
+}
+function scheduleSearch() {
+  invalidateForInput()
   timer = setTimeout(() => load(1), 250)
+}
+function onCompositionStart() {
+  composing = true
+  invalidateForInput()
+}
+function onCompositionEnd() {
+  composing = false
+  scheduleSearch()
+}
+watch(query, () => {
+  if (composing) { invalidateForInput(); return }
+  scheduleSearch()
 })
 onMounted(() => load())
 onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
 </script>
 
 <template>
-  <Teleport to="body">
-    <div class="candidate-backdrop" @click.self="emit('close')">
-      <section v-dialog-focus class="candidate-dialog" role="dialog" aria-modal="true" :aria-label="title" @keydown.esc.stop="emit('close')">
-        <header><h2>{{ title }}</h2><button type="button" aria-label="关闭选择窗口" @click="emit('close')">关闭</button></header>
-        <label class="candidate-search">搜索<input ref="searchInput" v-model="query" type="search" :aria-label="`搜索${title}`" :placeholder="searchPlaceholder" /></label>
-        <p class="candidate-hint">{{ searchPlaceholder }}</p>
-        <section class="candidate-selected" aria-label="已选项目">
-          <p>已选 {{ selectedRows.length }} 项</p>
-          <ul v-if="selectedRows.length"><li v-for="row in selectedRows" :key="row.id"><span>{{ label(row) }}</span><button type="button" :aria-label="`移除${label(row)}`" @click="remove(row)">移除</button></li></ul>
-        </section>
-        <p v-if="error" role="alert">{{ error }} <button type="button" @click="load(pendingPage)">重试</button></p>
-        <p v-if="loading" role="status">正在加载候选…</p>
-        <div class="candidate-results" :aria-busy="loading">
-          <label v-for="row in rows" :key="row.id" class="candidate-row">
-            <input :type="multiple ? 'checkbox' : 'radio'" name="candidate" :checked="chosen.has(Number(row.id))" :disabled="loading || !!error || !!disabledReason(row)" @change="toggle(row)" />
-            <span>{{ label(row) }}<small v-if="disabledReason(row)">{{ disabledReason(row) }}</small></span>
+  <Teleport :to="teleportTarget">
+    <div class="candidate-backdrop ta-overlay-root" @mousedown.self="emit('close')">
+      <section v-dialog-focus class="candidate-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId" tabindex="-1" @keydown.esc.stop="emit('close')">
+        <header class="candidate-head">
+          <div>
+            <p class="candidate-kicker">选择</p>
+            <h2 :id="titleId">{{ title }}</h2>
+          </div>
+          <button type="button" class="candidate-close" aria-label="关闭选择窗口" @click="emit('close')">×</button>
+        </header>
+        <div class="candidate-body">
+          <label class="candidate-search">
+            <AppIcon name="search" :size="17" />
+            <input ref="searchInput" v-model="query" type="search" :aria-label="`搜索${title}`" :placeholder="searchPlaceholder" autocomplete="off" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" @keydown.enter.prevent />
           </label>
-          <p v-if="!loading && !error && !rows.length">没有匹配的候选，请调整搜索条件。</p>
+          <p class="candidate-hint">{{ searchPlaceholder }}</p>
+          <section class="candidate-selected" aria-label="已选项目">
+            <p>已选 {{ selectedRows.length }} 项<small v-if="!multiple && selectedRows.length">，确认后才会带回上一步。</small></p>
+            <ul v-if="selectedRows.length">
+              <li v-for="row in selectedRows" :key="row.id">
+                <span class="candidate-selected-copy">
+                  <strong>{{ label(row) }}</strong>
+                  <small v-if="metaText(row)">{{ metaText(row) }}</small>
+                </span>
+                <button type="button" :aria-label="`移除${label(row)}`" @click="remove(row)">移除</button>
+              </li>
+            </ul>
+          </section>
+          <p v-if="error" class="candidate-error" role="alert">{{ error }} <button type="button" class="candidate-retry" @click="load(pendingPage)">重试</button></p>
+          <p v-if="loading" class="candidate-status" role="status">正在加载候选…</p>
+          <div class="candidate-columns" aria-hidden="true"><span>选择</span><span>候选（名称 / 编号与身份）</span></div>
+          <div class="candidate-results" :aria-busy="loading">
+            <label v-for="row in rows" :key="row.id" class="candidate-row" :class="{ 'is-chosen': chosen.has(Number(row.id)), 'is-disabled': rowDisabled(row) }">
+              <input :type="multiple ? 'checkbox' : 'radio'" name="candidate" :checked="chosen.has(Number(row.id))" :disabled="rowDisabled(row)" @change="toggle(row)" />
+              <span class="candidate-row-copy">
+                <strong class="candidate-row-main">{{ label(row) }}</strong>
+                <span v-if="metaText(row)" class="candidate-row-meta">{{ metaText(row) }}</span>
+                <small v-if="disabledReason(row)" class="candidate-row-reason">{{ disabledReason(row) }}</small>
+              </span>
+              <AppIcon v-if="chosen.has(Number(row.id))" name="check" :size="17" class="candidate-check" />
+            </label>
+            <p v-if="!loading && !error && !rows.length" class="candidate-empty">{{ emptyText }}</p>
+          </div>
+          <fieldset :disabled="loading || !!error" class="candidate-pagination">
+            <TeacherPagination :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" :aria-label="`${title}分页`" @change="load" />
+          </fieldset>
         </div>
-        <fieldset :disabled="loading || !!error" class="candidate-pagination"><TeacherPagination :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" :aria-label="`${title}分页`" @change="load" /></fieldset>
-        <footer><button type="button" @click="emit('close')">取消</button><button type="button" :disabled="loading || !!error || (!multiple && !selectedRows.length) || selectedRows.some(row => disabledReason(row))" @click="confirm">确认选择</button></footer>
+        <footer class="candidate-foot">
+          <span class="candidate-foot-note" role="status" aria-live="polite">
+            <template v-if="loading">正在查询候选…</template>
+            <template v-else-if="error">候选加载失败，可重试后再确认。</template>
+            <template v-else>已选 {{ selectedRows.length }} 项。取消不会改变上一步内容。</template>
+          </span>
+          <button type="button" class="candidate-btn" @click="emit('close')">取消</button>
+          <button type="button" class="candidate-btn candidate-btn-primary" :disabled="loading || !!error || (!multiple && !selectedRows.length) || selectedRows.some(row => disabledReason(row))" @click="confirm">确认选择</button>
+        </footer>
       </section>
     </div>
   </Teleport>
 </template>
 
 <style scoped>
-.candidate-backdrop{position:fixed;inset:0;z-index:1000;background:var(--overlay,rgba(0,0,0,.45));display:flex;align-items:center;justify-content:center;padding:16px}
-.candidate-dialog{width:min(720px,100%);max-height:calc(100dvh - 32px);overflow:auto;background:var(--surface);color:var(--fg);border:1px solid var(--border);border-radius:var(--radius-lg,12px);padding:24px;display:grid;gap:16px;box-sizing:border-box}
-header,footer{display:flex;justify-content:space-between;gap:16px;align-items:center}header h2{margin:0;font-size:var(--text-lg,20px)}footer{justify-content:flex-end}.candidate-dialog button{padding:8px 12px;border:1px solid var(--border);border-radius:var(--radius-md,6px);background:var(--surface);color:var(--fg);cursor:pointer}.candidate-dialog button:disabled{opacity:.5;cursor:default}
-.candidate-search{display:grid;gap:8px}.candidate-search input{width:100%;min-width:0;padding:10px;box-sizing:border-box;border:1px solid var(--border);border-radius:var(--radius-md,6px);background:var(--surface);color:var(--fg)}.candidate-hint{margin:0;color:var(--muted);font-size:var(--text-sm,13px)}.candidate-selected p{margin:0 0 8px}.candidate-selected ul{display:flex;flex-wrap:wrap;gap:8px;list-style:none;padding:0;margin:0;max-height:120px;overflow:auto}.candidate-selected li{display:flex;align-items:center;gap:8px;border:1px solid var(--border);padding:4px 8px;max-width:100%;box-sizing:border-box}.candidate-selected span{overflow-wrap:anywhere;min-width:0}.candidate-selected button{flex-shrink:0}
-.candidate-results{display:grid;gap:4px;max-height:320px;overflow:auto}.candidate-row{display:flex;align-items:start;gap:12px;padding:8px;border-bottom:1px solid var(--border)}.candidate-row input{flex-shrink:0;margin-top:4px}.candidate-row span{min-width:0;overflow-wrap:anywhere}.candidate-row small{display:block;color:var(--muted)}.candidate-pagination{border:0;padding:0;margin:0;min-width:0}[role=alert]{color:var(--danger,#b91c1c)}
-@media(max-width:480px){.candidate-backdrop{padding:8px}.candidate-dialog{padding:16px;max-height:calc(100dvh - 16px)}.candidate-dialog :deep(.teacher-pagination){padding:8px 0;gap:8px}}
+.candidate-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(23 34 30 / 42%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.candidate-dialog { display: flex; flex-direction: column; width: min(720px, calc(100vw - 32px)); max-height: 90dvh; overflow: hidden; border: 1px solid #e1e4df; border-radius: 6px; background: #fff; color: #222a29; box-shadow: 0 18px 48px rgb(23 34 30 / 20%); box-sizing: border-box; }
+.candidate-dialog *, .candidate-dialog *::before, .candidate-dialog *::after { box-sizing: border-box; }
+.candidate-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 28px 16px; border-bottom: 1px solid #eef0ec; }
+.candidate-kicker { margin: 0 0 2px; color: #66706c; font-size: 12px; letter-spacing: .08em; }
+.candidate-head h2 { margin: 0; font: 600 23px/1.3 Georgia, "Noto Serif SC", "SimSun", serif; letter-spacing: .01em; }
+.candidate-close { display: grid; place-items: center; width: 38px; height: 38px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #2a3633; font-size: 26px; line-height: 1; cursor: pointer; }
+.candidate-close:hover { background: #f4f5f1; }
+.candidate-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 20px 28px 8px; }
+.candidate-search { display: flex; align-items: center; gap: 10px; height: 44px; padding: 0 12px; border: 1px solid #136548; border-radius: 4px; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); color: #66706c; }
+.candidate-search input { flex: 1; min-width: 0; height: 40px; border: 0; outline: 0; background: transparent; color: #222a29; font: inherit; font-size: 15px; }
+.candidate-hint { margin: 8px 0 0; color: #66706c; font-size: 12px; }
+.candidate-selected { margin-top: 14px; }
+.candidate-selected p { margin: 0 0 8px; color: #37433f; font-size: 13px; }
+.candidate-selected p small { color: #66706c; }
+.candidate-selected ul { display: flex; max-height: 112px; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; overflow: auto; list-style: none; }
+.candidate-selected li { display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 5px 8px 5px 10px; border: 1px solid #cfd5cf; border-radius: 4px; background: #f7f7f3; }
+.candidate-selected-copy { display: grid; min-width: 0; gap: 1px; }
+.candidate-selected-copy strong { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.candidate-selected-copy small { color: #66706c; font-size: 12px; overflow-wrap: anywhere; }
+.candidate-selected button { flex: none; padding: 3px 8px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #136548; font-size: 12px; cursor: pointer; }
+.candidate-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 0; padding: 10px 12px; border-left: 3px solid #a23e33; background: #faeae6; color: #7a3028; font-size: 13px; }
+.candidate-retry { padding: 3px 10px; border: 1px solid #a23e33; border-radius: 4px; background: #fff; color: #a23e33; cursor: pointer; }
+.candidate-status { margin: 10px 0 0; color: #66706c; font-size: 12px; }
+.candidate-columns { display: grid; grid-template-columns: 54px minmax(0, 1fr); align-items: center; height: 38px; margin-top: 12px; padding: 0 12px; border-block: 1px solid #e1e4df; background: #f6f6f2; color: #37433f; font-size: 12px; font-weight: 500; }
+.candidate-results { display: grid; min-height: 120px; max-height: 320px; overflow: auto; align-content: start; }
+.candidate-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) 22px; align-items: center; gap: 12px; min-height: 62px; padding: 9px 12px; border-bottom: 1px solid #e1e4df; cursor: pointer; }
+.candidate-row:hover { background: #fafaf7; }
+.candidate-row.is-chosen { background: #f2f7f3; }
+.candidate-row.is-disabled { cursor: not-allowed; opacity: .62; }
+.candidate-row input { width: 16px; height: 16px; margin: 0; accent-color: #136548; }
+.candidate-row-copy { display: grid; min-width: 0; gap: 2px; }
+.candidate-row-main { color: #222a29; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
+.candidate-row-meta { color: #66706c; font-size: 12.5px; overflow-wrap: anywhere; }
+.candidate-row-reason { color: #9a5a16; font-size: 12px; }
+.candidate-check { color: #136548; }
+.candidate-empty { margin: 0; padding: 40px 16px; color: #66706c; font-size: 14px; text-align: center; }
+.candidate-pagination { min-width: 0; margin: 0; padding: 0; border: 0; }
+.candidate-pagination :deep(.teacher-pagination) { padding: 8px 0; border-top: 0; }
+.candidate-foot { display: flex; flex: none; align-items: center; justify-content: flex-end; gap: 10px; min-height: 71px; padding: 14px 28px; border-top: 1px solid #eef0ec; background: #fff; }
+.candidate-foot-note { margin-right: auto; color: #66706c; font-size: 12.5px; line-height: 1.5; }
+.candidate-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 37px; padding: 0 18px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font: inherit; font-size: 14px; font-weight: 500; cursor: pointer; }
+.candidate-btn:hover:not(:disabled) { border-color: #8f9e96; background: #f8f9f6; }
+.candidate-btn:disabled { opacity: .48; cursor: not-allowed; }
+.candidate-btn-primary { border-color: #136548; background: #136548; color: #fff; }
+.candidate-btn-primary:hover:not(:disabled) { border-color: #0e5239; background: #0e5239; }
+.candidate-dialog :focus-visible { outline: 2px solid #136548; outline-offset: 2px; }
+@media (max-width: 720px) {
+  .candidate-backdrop { padding: 0; align-items: flex-end; }
+  .candidate-dialog { width: 100vw; max-width: none; max-height: 100dvh; height: 100dvh; border: 0; border-radius: 0; }
+  .candidate-head { padding: 16px 18px; }
+  .candidate-body { padding: 16px 18px 8px; }
+  .candidate-foot { flex-wrap: wrap; padding: 12px 18px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .candidate-foot-note { flex: 1 0 100%; }
+  .candidate-btn { flex: 1; min-height: 44px; }
+}
 </style>

@@ -62,6 +62,13 @@ def test_makeup_and_original_binding_use_current_state(
     trial = create_exam(client, case, exam_kind="quiz", title="补考")
     base = f"{API}/offerings/{case.offering}"
     binding = f"{base}/binding/exam/{parent}"
+    config_body = {
+        "expected_revision": snapshot["revision"], "categories": single_config([column("manual")]),
+    }
+    config_plan = client.post(f"{base}/config/preflight", headers=case.headers, json=config_body)
+    assert config_plan.status_code == 200, config_plan.text
+    assert config_plan.json()["requires_confirmation"] is True
+    config_token = config_plan.json()["confirmation_token"]
     token = None
     if "disable" in (first, late):
         prompt = client.put(binding, headers=case.headers, json={"enabled": False})
@@ -73,7 +80,7 @@ def test_makeup_and_original_binding_use_current_state(
             return view.put(binding, headers=case.headers, json={"enabled": False, "confirmation": token})
         if action == "configure":
             return view.put(f"{base}/config", headers=case.headers, json={
-                "expected_revision": snapshot["revision"], "categories": single_config([column("manual")]),
+                **config_body, "confirmation": config_token,
             })
         return view.patch(f"/api/v1/exams/{trial}", headers=case.headers, json={
             "makeup_for_id": parent, "makeup_rule": "highest",

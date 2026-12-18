@@ -1,41 +1,113 @@
 <script setup>
-import { vDialogFocus } from '../../directives/dialogFocus.js'
-import { computed, ref, onMounted } from 'vue'
+// E03 / E04 试卷编辑与发布检查：
+// 编辑目录侧栏 + 主试卷区 + 考试设置/发布检查；保存草稿与确认发布分开；
+// 选择题/判断题/填空题使用单层 TeacherDialog 编辑，编程题与长测试配置使用整页编辑。
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import AIQuestionConfig from '../../components/ai/AIQuestionConfig.vue'
 import AISetupDialog from '../../components/ai/AISetupDialog.vue'
-import GradingVersionPanel from '../../components/grading/GradingVersionPanel.vue'
+import TeacherDialog from '../../components/teacher/ui/TeacherDialog.vue'
+import TeacherDateTimeField from '../../components/teacher/ui/TeacherDateTimeField.vue'
+import TeacherActionMenu from '../../components/teacher/ui/TeacherActionMenu.vue'
+import ExamCodeQuestionForm from '../../components/teacher/exam/ExamCodeQuestionForm.vue'
 import ChoiceOptionsEditor from '../../components/teacher/exam/ChoiceOptionsEditor.vue'
 import FillBlankEditor from '../../components/teacher/exam/FillBlankEditor.vue'
-import QeTestCases from '../../components/teacher/question-editor/QeTestCases.vue'
-import { useTaskAudienceImport } from '../../composables/useTaskAudienceImport.js'
 import TaskAudiencePicker from '../../components/teacher/TaskAudiencePicker.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
+import { useTaskAudienceImport } from '../../composables/useTaskAudienceImport.js'
+import { registerDraftSource } from '../../composables/useTeacherLeaveGuard.js'
 import { gradebookAPI } from '../../api/gradebook.js'
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
 import { taskEditorReturn } from '../../utils/taskEditorNavigation.js'
-import { fromDateTimeLocal, toDateTimeLocal } from '../../utils/format.js'
-const route = useRoute(); const router = useRouter(); const app = useAppStore()
-const examId = route.params.id; const exam = ref(null); const questions = ref([])
+import { parseStoredTime } from '../../utils/teacherTime.js'
+import {
+  EXAM_KIND_OPTIONS, analyzeExamTiming, endFieldLabel, formatExamTime, formatScore, timingShortLabel,
+} from '../../components/teacher/exam/examMeta.js'
+import '../../components/teacher/exam/examA01.css'
+
+const route = useRoute()
+const router = useRouter()
+const app = useAppStore()
+const examId = route.params.id
+const exam = ref(null)
+const questions = ref([])
+const loading = ref(true)
+const loadError = ref(false)
 const returnNavigation = computed(() => taskEditorReturn({ role: route.meta?.role, kind: 'exam', task: exam.value, query: route.query }))
-const loading = ref(true); const showForm = ref(false); const editingQ = ref(null)
-const questionSaving = ref(false)
-const creationCheck = ref(null)
-const aiConfigQid = ref(null)  // 当前展开 AI 配置的题目 ID
-const choiceEditor = ref(null)
-const testCasesKey = ref(0)
-const modalAiExpanded = ref(true)
-const settings = ref({ title: '', duration_minutes: 60, start_at: '', end_at: '', show_score_after_grading: false, show_questions_after_review: false, show_answers_after_review: false, exam_kind: 'quiz', timing_mode: 'unified', shuffle_questions: false, shuffle_options: false })
+// From the A01 dashboard row action: keep the class context on the way back.
+const editorReturn = computed(() => {
+  if (route.query?.from === 'dashboard' && route.meta?.role !== 'admin') {
+    const offeringId = route.query.offering_id
+    return {
+      destination: offeringId ? { path: '/teacher', query: { offering_id: String(offeringId) } } : '/teacher',
+      label: '返回工作台',
+    }
+  }
+  return returnNavigation.value
+})
+
+const settings = ref({
+  title: '', duration_minutes: 60, start_at: null, end_at: null,
+  show_score_after_grading: false, show_questions_after_review: false, show_answers_after_review: false,
+  exam_kind: 'quiz', timing_mode: 'unified', shuffle_questions: false, shuffle_options: false,
+})
 const settingsReady = ref(false)
 const settingsSaving = ref(false)
+const baseline = ref('')
+const shortAck = ref(false)
+const publishOpen = ref(false)
+const publishError = ref('')
+const previewOpen = ref(false)
+const QUESTION_TYPE_OPTIONS = [
+  { value: 'single_choice', label: '单选题' },
+  { value: 'multi_choice', label: '多选题' },
+  { value: 'true_false', label: '判断题' },
+  { value: 'fill_blank', label: '填空题' },
+  { value: 'code', label: '编程题' },
+]
+const QUESTION_TYPE_LABELS = Object.fromEntries(QUESTION_TYPE_OPTIONS.map(option => [option.value, option.label]))
+
 // 发布考试默认计入课程总评：分类按考试类型预选（测验→平时、期中→期中、期末→期末、其他由教师选择）。
 const EXAM_CATEGORY_BY_KIND = { quiz: 'regular', midterm: 'midterm', final: 'final' }
 const originals = ref([])
 const makeupFor = ref(null)
 const loadingCandidates = ref(false)
+const makeupRule = ref('highest')
+const gradebookBinding = ref({ enabled: true, category_key: 'regular' })
+const bindingDefaultKey = computed(() => EXAM_CATEGORY_BY_KIND[settings.value.exam_kind] || '')
+const bindingRequiresChoice = computed(() => settings.value.exam_kind === 'other')
+// 发布后锁定时间模式 / 乱序 / 时长：与后端 422 EXAM_SETTING_LOCKED 保持一致
+const isPublishedLocked = computed(() => exam.value?.status === 'published')
+const audienceMode = ref('all_enrolled')
+const audienceClassIds = ref([])
+const audienceWhitelistIds = ref([])
+const audienceExcludedIds = ref([])
+const csv = useTaskAudienceImport(exam, examsAPI, audienceWhitelistIds, audienceExcludedIds)
+
+const showForm = ref(false)
+const editingQ = ref(null)
+const questionSaving = ref(false)
+const questionError = ref('')
+const creationCheck = ref(null)
+const aiConfigQid = ref(null)
+const choiceEditor = ref(null)
+const testCasesKey = ref(0)
+const modalAiExpanded = ref(true)
+const formSnapshot = ref('')
+const discardHint = ref(false)
+const deleteTarget = ref(null)
+const deleteBusy = ref(false)
+const deleteError = ref('')
+const activeNav = ref('questions')
+
+function canonicalIso(value) {
+  if (!value) return null
+  const date = parseStoredTime(value)
+  return date && !Number.isNaN(date.getTime()) ? date.toISOString() : null
+}
 async function suggestCandidates() {
   const original = makeupFor.value
   if (!original) return
@@ -54,17 +126,6 @@ async function suggestCandidates() {
     loadingCandidates.value = false
   }
 }
-const makeupRule = ref('highest')
-const gradebookBinding = ref({ enabled: true, category_key: 'regular' })
-const bindingDefaultKey = computed(() => EXAM_CATEGORY_BY_KIND[settings.value.exam_kind] || '')
-const bindingRequiresChoice = computed(() => settings.value.exam_kind === 'other')
-// 发布后锁定时间模式 / 乱序 / 时长：与后端 422 EXAM_SETTING_LOCKED 保持一致
-const isPublishedLocked = computed(() => exam.value?.status === 'published')
-const audienceMode = ref('all_enrolled')
-const audienceClassIds = ref([])
-const audienceWhitelistIds = ref([])
-const audienceExcludedIds = ref([])
-const csv = useTaskAudienceImport(exam, examsAPI, audienceWhitelistIds, audienceExcludedIds)
 
 function blankChoice() {
   return { options: [{ key: 'A', text: '', correct: false }, { key: 'B', text: '', correct: false }], scoring_mode: 'all_or_nothing' }
@@ -77,56 +138,102 @@ function blankForm(type = 'single_choice') {
   }
 }
 const form = ref(blankForm())
+const questionDirty = computed(() => showForm.value && JSON.stringify(form.value) !== formSnapshot.value)
+const isCodeEditing = computed(() => showForm.value && form.value.question_type === 'code')
+const editingIndex = computed(() => {
+  if (!editingQ.value) return 0
+  const index = questions.value.findIndex(question => question.id === editingQ.value)
+  return index >= 0 ? index + 1 : questions.value.length + 1
+})
+
+function applyExamToSettings(data) {
+  settings.value = {
+    title: data.title || '', duration_minutes: data.duration_minutes || 60,
+    start_at: canonicalIso(data.start_at), end_at: canonicalIso(data.end_at),
+    exam_kind: data.exam_kind || 'quiz', timing_mode: data.timing_mode || 'unified',
+    shuffle_questions: Boolean(data.shuffle_questions), shuffle_options: Boolean(data.shuffle_options),
+    show_score_after_grading: Boolean(data.show_score_after_grading),
+    show_questions_after_review: Boolean(data.show_questions_after_review),
+    show_answers_after_review: Boolean(data.show_answers_after_review),
+  }
+  gradebookBinding.value = { enabled: true, category_key: bindingDefaultKey.value || null }
+  makeupFor.value = data.makeup_for_id || null
+  makeupRule.value = data.makeup_rule || 'highest'
+  audienceMode.value = data.audience_mode || 'all_enrolled'
+  audienceClassIds.value = [...(data.audience_class_ids || [])]
+  audienceWhitelistIds.value = [...(data.whitelist_student_ids || [])]
+  audienceExcludedIds.value = [...(data.excluded_student_ids || [])]
+}
+function snapshotSettings() {
+  return JSON.stringify({
+    settings: settings.value,
+    audienceMode: audienceMode.value,
+    audienceClassIds: audienceClassIds.value,
+    audienceWhitelistIds: audienceWhitelistIds.value,
+    audienceExcludedIds: audienceExcludedIds.value,
+    makeupFor: makeupFor.value,
+    makeupRule: makeupRule.value,
+    gradebookBinding: gradebookBinding.value,
+  })
+}
+const settingsDirty = computed(() => settingsReady.value && snapshotSettings() !== baseline.value)
 
 async function load() {
   loading.value = true
+  loadError.value = false
   try {
     const [eR, qR] = await Promise.all([examsAPI.get(examId), examsAPI.getQuestions(examId)])
     exam.value = eR.data
     questions.value = qR.data.items || []
     if (!settingsReady.value) {
-      settings.value = {
-        title: exam.value.title || '', duration_minutes: exam.value.duration_minutes || 60,
-        start_at: toDateTimeLocal(exam.value.start_at), end_at: toDateTimeLocal(exam.value.end_at),
-        exam_kind: exam.value.exam_kind || 'quiz', timing_mode: exam.value.timing_mode || 'unified',
-        shuffle_questions: Boolean(exam.value.shuffle_questions), shuffle_options: Boolean(exam.value.shuffle_options),
-        show_score_after_grading: Boolean(exam.value.show_score_after_grading),
-        show_questions_after_review: Boolean(exam.value.show_questions_after_review),
-        show_answers_after_review: Boolean(exam.value.show_answers_after_review),
-      }
-      gradebookBinding.value = { enabled: true, category_key: bindingDefaultKey.value || null }
-      makeupFor.value = exam.value.makeup_for_id || null
-      makeupRule.value = exam.value.makeup_rule || 'highest'
+      applyExamToSettings(exam.value)
       if (exam.value.offering_id) {
-        gradebookAPI.bindingOptions(exam.value.offering_id).then(({data}) => {
+        gradebookAPI.bindingOptions(exam.value.offering_id).then(({ data }) => {
           originals.value = (data.exams || []).filter(e =>
             e.id !== Number(examId) && (!e.has_makeup || e.id === exam.value.makeup_for_id),
           )
         }).catch(() => { originals.value = [] })
       }
-      audienceMode.value = exam.value.audience_mode || 'all_enrolled'
-      audienceClassIds.value = [...(exam.value.audience_class_ids || [])]
-      audienceWhitelistIds.value = [...(exam.value.whitelist_student_ids || [])]
-      audienceExcludedIds.value = [...(exam.value.excluded_student_ids || [])]
       settingsReady.value = true
+      baseline.value = snapshotSettings()
     }
-  } catch { app.showToast('加载失败', 'error') } finally { loading.value = false }
+  } catch {
+    if (!exam.value) loadError.value = true
+    app.showToast('加载失败', 'error')
+  } finally {
+    loading.value = false
+  }
 }
-function openAdd() {
-  if (questionSaving.value) return
-  creationCheck.value = null
-  editingQ.value = null
-  form.value = blankForm()
-  modalAiExpanded.value = true
-  testCasesKey.value++
-  showForm.value = true
+
+const timingCheck = computed(() => analyzeExamTiming({
+  timingMode: settings.value.timing_mode,
+  durationMinutes: settings.value.duration_minutes,
+  startAt: settings.value.start_at,
+  endAt: settings.value.end_at,
+}))
+const shortWindowOpen = computed(() => Boolean(timingCheck.value.valid && timingCheck.value.shortWindow && !shortAck.value))
+const extendedEndLabel = computed(() => {
+  if (!settings.value.start_at || !Number(settings.value.duration_minutes)) return ''
+  const startMs = parseStoredTime(settings.value.start_at).getTime()
+  return formatExamTime(new Date(startMs + Number(settings.value.duration_minutes) * 60000).toISOString())
+})
+watch(
+  () => [settings.value.timing_mode, settings.value.duration_minutes, settings.value.start_at, settings.value.end_at],
+  () => { shortAck.value = false },
+)
+const timingHelp = computed(() => settings.value.timing_mode === 'per_student'
+  ? `学生在最晚入场时间前开始，即可获得完整的 ${settings.value.duration_minutes || 0} 分钟；交卷时间不会被它提前。`
+  : `统一收卷：个人交卷时间 = min（开始 + ${settings.value.duration_minutes || 0} 分钟，统一收卷时间），到点统一收卷。`)
+function shortenToWindow() { settings.value.duration_minutes = timingCheck.value.windowMinutes }
+function extendEndToDuration() {
+  const startMs = parseStoredTime(settings.value.start_at).getTime()
+  settings.value.end_at = new Date(startMs + Number(settings.value.duration_minutes) * 60000).toISOString()
 }
-function openEdit(q) {
-  if (questionSaving.value) return
-  creationCheck.value = null
-  editingQ.value = q.id
+function keepShortWindow() { shortAck.value = true }
+
+function blankFormOrExisting(q) {
   const correct = new Set(q.correct_answer?.correct || [])
-  form.value = {
+  return {
     ...blankForm(q.question_type), question_type: q.question_type, prompt: q.prompt || '', points: q.points || 1,
     choice: {
       options: Object.entries(q.options || {}).map(([key, text]) => ({ key, text, correct: correct.has(key) })),
@@ -138,11 +245,55 @@ function openEdit(q) {
     time_limit_ms: q.time_limit_ms || 10000, memory_limit_mb: q.memory_limit_mb || 256,
     grading_mode: q.grading_mode || (q.question_type === 'code' ? 'active' : 'legacy'),
   }
-  if (['single_choice', 'multi_choice'].includes(q.question_type) && form.value.choice.options.length < 2) form.value.choice = blankChoice()
+}
+function openAdd() {
+  if (questionSaving.value) return
+  creationCheck.value = null
+  questionError.value = ''
+  discardHint.value = false
+  editingQ.value = null
+  form.value = blankForm()
+  formSnapshot.value = JSON.stringify(form.value)
   modalAiExpanded.value = true
-  testCasesKey.value++
+  testCasesKey.value += 1
   showForm.value = true
 }
+function openEdit(q) {
+  if (questionSaving.value) return
+  creationCheck.value = null
+  questionError.value = ''
+  discardHint.value = false
+  editingQ.value = q.id
+  form.value = blankFormOrExisting(q)
+  if (['single_choice', 'multi_choice'].includes(q.question_type) && form.value.choice.options.length < 2) form.value.choice = blankChoice()
+  formSnapshot.value = JSON.stringify(form.value)
+  modalAiExpanded.value = true
+  testCasesKey.value += 1
+  showForm.value = true
+}
+function onQuestionTypeChange() {
+  form.value.grading_mode = form.value.question_type === 'code' ? 'active' : 'legacy'
+}
+function discardQuestion() {
+  if (questionSaving.value) return
+  discardHint.value = false
+  showForm.value = false
+  creationCheck.value = null
+  editingQ.value = null
+  questionError.value = ''
+}
+function requestCloseQuestion() {
+  if (questionSaving.value) return
+  if (questionDirty.value) {
+    discardHint.value = true
+    return
+  }
+  discardQuestion()
+}
+function finishEditing() {
+  requestCloseQuestion()
+}
+watch(form, () => { if (discardHint.value) discardHint.value = false }, { deep: true })
 
 const functionName = computed(() => {
   const match = /^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/m.exec(form.value.starter_code || '')
@@ -154,14 +305,12 @@ async function onAiSetupEnabled() {
   await load()
   app.showToast('AI 判题已启用，题目已切换为正式评分', 'success')
 }
-
 function constraintsTextOf(q) {
   const constraints = q.teacher_constraints
   return constraints && typeof constraints === 'object' && typeof constraints.requirements_text === 'string'
     ? constraints.requirements_text
     : ''
 }
-
 function configStatus(q) {
   if (q.question_type !== 'code') return { ok: true, text: '' }
   if (q.grading_mode === 'legacy') return { ok: Boolean(q.hidden_tests?.trim()), text: '传统判题' }
@@ -192,7 +341,9 @@ async function reviewCreate() {
 async function save() {
   if (questionSaving.value || creationCheck.value || !showForm.value) return
   questionSaving.value = true
+  questionError.value = ''
   let pendingCreate = null
+  const questionTypeAtSave = form.value.question_type
   try {
     if (!form.value.prompt.trim()) throw new Error('请输入题目内容')
     if (!(Number(form.value.points) > 0)) throw new Error('分值必须大于 0')
@@ -200,9 +351,9 @@ async function save() {
     if (['single_choice', 'multi_choice'].includes(form.value.question_type)) {
       const validationError = choiceEditor.value?.validate()
       if (validationError) throw new Error(validationError)
-      p.options = Object.fromEntries(form.value.choice.options.map((row) => [row.key.trim(), row.text.trim()]))
+      p.options = Object.fromEntries(form.value.choice.options.map(row => [row.key.trim(), row.text.trim()]))
       p.correct_answer = {
-        correct: form.value.choice.options.filter((row) => row.correct).map((row) => row.key.trim()),
+        correct: form.value.choice.options.filter(row => row.correct).map(row => row.key.trim()),
         scoring_mode: form.value.question_type === 'multi_choice' ? form.value.choice.scoring_mode : 'all_or_nothing',
       }
       p.grading_mode = 'legacy'
@@ -239,23 +390,66 @@ async function save() {
       editingQ.value = response.data.id
       pendingCreate = null
     }
+    creationCheck.value = null
     await load()
-    app.showToast(form.value.question_type === 'code' ? '基础信息已保存，可继续配置测试与 AI 评分' : '保存成功', 'success')
-    if (form.value.question_type !== 'code') showForm.value = false
+    formSnapshot.value = JSON.stringify(form.value)
+    app.showToast(questionTypeAtSave === 'code' ? '基础信息已保存，可继续配置测试与 AI 评分' : '题目已保存', 'success')
+    if (questionTypeAtSave !== 'code') {
+      showForm.value = false
+      discardHint.value = false
+      editingQ.value = null
+    }
   } catch (e) {
     const status = e.response?.status
     if (pendingCreate && (!status || status >= 500 || status === 408)) {
       creationCheck.value = { prompt: pendingCreate, count: null, loading: false }
       await reviewCreate()
     } else {
-      app.showToast(e.response?.data?.detail?.message || e.message || '保存失败', 'error')
+      const message = e.response?.data?.detail?.message || e.message || '保存失败'
+      questionError.value = message
+      app.showToast(message, 'error')
     }
   } finally {
     questionSaving.value = false
   }
 }
-function finishEditing() { showForm.value = false; load() }
-async function remove(qId) { if(confirm('确认删除此题？')) { try { await examsAPI.deleteQuestion(examId, qId); load() } catch { app.showToast('删除失败', 'error') } } }
+
+function askRemove(q) {
+  if (questionSaving.value || deleteBusy.value) return
+  deleteError.value = ''
+  deleteTarget.value = q
+}
+function closeDelete() {
+  if (deleteBusy.value) return
+  deleteTarget.value = null
+  deleteError.value = ''
+}
+async function confirmDelete() {
+  const q = deleteTarget.value
+  if (!q || deleteBusy.value) return
+  deleteBusy.value = true
+  deleteError.value = ''
+  try {
+    await examsAPI.deleteQuestion(examId, q.id)
+    deleteTarget.value = null
+    app.showToast('题目已删除', 'success')
+    await load()
+  } catch (error) {
+    deleteError.value = error?.response?.data?.detail?.message || error?.message || '删除失败，请稍后重试。'
+  } finally {
+    deleteBusy.value = false
+  }
+}
+function questionMenu() {
+  return [
+    { key: 'edit', label: '编辑题目', disabled: exam.value?.status !== 'draft' },
+    { key: 'delete', label: '删除题目', danger: true, dividerBefore: true, disabled: exam.value?.status !== 'draft' },
+  ]
+}
+function onQuestionMenu(item, q) {
+  if (item.key === 'edit') openEdit(q)
+  else if (item.key === 'delete') askRemove(q)
+}
 
 function questionPublishOk(q) {
   if (!q || !q.prompt?.trim() || !(Number(q.points) > 0)) return false
@@ -270,16 +464,22 @@ function questionPublishOk(q) {
   if (q.question_type === 'true_false') return ['T', 'F'].includes(String(q.correct_answer?.correct?.[0] || ''))
   return false
 }
-
+const totalPoints = computed(() => questions.value.reduce((sum, item) => sum + Number(item.points || 0), 0))
 const questionChecks = computed(() => questions.value.map((q, index) => ({
-  label: `第 ${String(index + 1).padStart(2, '0')} 题 · ${({ code: '编程题', single_choice: '单选题', multi_choice: '多选题', true_false: '判断题', fill_blank: '填空题' })[q.question_type] || q.question_type}`,
+  label: `第 ${String(index + 1).padStart(2, '0')} 题 · ${QUESTION_TYPE_LABELS[q.question_type] || q.question_type}`,
   ok: questionPublishOk(q),
   hint: q.question_type === 'code' && !questionPublishOk(q) ? 'AI 配置未完成' : '',
+  questionId: q.id,
 })))
-
+const timesValid = computed(() => {
+  if (!settings.value.start_at || !settings.value.end_at) return false
+  const start = parseStoredTime(settings.value.start_at).getTime()
+  const end = parseStoredTime(settings.value.end_at).getTime()
+  return Number.isFinite(start) && Number.isFinite(end) && start < end
+})
 const publishChecks = computed(() => [
   { label: '已设置考试名称', ok: Boolean(settings.value.title.trim()) },
-  { label: '开始时间早于最晚进入时间', ok: Boolean(settings.value.start_at && settings.value.end_at && new Date(settings.value.start_at) < new Date(settings.value.end_at)) },
+  { label: '开始时间早于统一收卷 / 最晚入场时间', ok: timesValid.value },
   { label: '考试时长有效', ok: Number(settings.value.duration_minutes) > 0 },
   { label: '至少一道题且满分大于零', ok: questions.value.length > 0 && totalPoints.value > 0 },
   ...questionChecks.value,
@@ -287,8 +487,8 @@ const publishChecks = computed(() => [
   // 「其他」类型考试必须选择计入总评的分类，否则后端 422 GRADEBOOK_CATEGORY_REQUIRED。
   ...(!makeupFor.value && bindingRequiresChoice.value ? [{ label: '已为其他类型考试选择总评分类', ok: !gradebookBinding.value.enabled || Boolean(gradebookBinding.value.category_key) }] : []),
 ])
-const readyToPublish = computed(() => !loadingCandidates.value && publishChecks.value.every(check => check.ok))
-const totalPoints = computed(() => questions.value.reduce((sum, item) => sum + Number(item.points || 0), 0))
+const failedChecks = computed(() => publishChecks.value.filter(check => !check.ok))
+const readyToPublish = computed(() => !loadingCandidates.value && failedChecks.value.length === 0)
 const scoreVisibility = computed({
   get: () => settings.value.show_score_after_grading ? 'after_grading' : 'hidden',
   set: value => { settings.value.show_score_after_grading = value === 'after_grading' },
@@ -302,30 +502,39 @@ const reviewVisibility = computed({
     settings.value.show_answers_after_review = value === 'questions_and_answers'
   },
 })
+const saveLabel = computed(() => {
+  if (settingsSaving.value) return '正在保存…'
+  return exam.value?.status === 'published' ? '保存设置' : '保存草稿'
+})
+const saveAnnouncement = computed(() => {
+  if (settingsSaving.value) return '正在保存考试设置'
+  if (settingsDirty.value) return '考试设置尚未保存'
+  return settingsReady.value ? '考试设置已保存' : ''
+})
 
 async function saveSettings({ publish = false, unpublish = false } = {}) {
-  if (csv.blocked || settingsSaving.value || loadingCandidates.value) return
+  if (csv.blocked || settingsSaving.value || loadingCandidates.value) return false
   settingsSaving.value = true
+  publishError.value = ''
   try {
+    const s = settings.value
     const payload = {
-      title: settings.value.title.trim(), duration_minutes: Number(settings.value.duration_minutes),
-      exam_kind: settings.value.exam_kind, timing_mode: settings.value.timing_mode,
-      shuffle_questions: Boolean(settings.value.shuffle_questions),
-      shuffle_options: Boolean(settings.value.shuffle_options),
-      show_score_after_grading: settings.value.show_score_after_grading,
-      show_questions_after_review: settings.value.show_questions_after_review || settings.value.show_answers_after_review,
-      show_answers_after_review: settings.value.show_answers_after_review,
+      title: s.title.trim(), duration_minutes: Number(s.duration_minutes),
+      exam_kind: s.exam_kind, timing_mode: s.timing_mode,
+      shuffle_questions: Boolean(s.shuffle_questions),
+      shuffle_options: Boolean(s.shuffle_options),
+      show_score_after_grading: s.show_score_after_grading,
+      show_questions_after_review: s.show_questions_after_review || s.show_answers_after_review,
+      show_answers_after_review: s.show_answers_after_review,
       audience_mode: audienceMode.value,
       audience_class_ids: audienceClassIds.value,
       whitelist_student_ids: audienceWhitelistIds.value,
       excluded_student_ids: audienceExcludedIds.value,
     }
-    for (const field of ['start_at', 'end_at']) {
-      if (settings.value[field] !== toDateTimeLocal(exam.value[field])) {
-        payload[field] = fromDateTimeLocal(settings.value[field])
-      }
-    }
-    if (makeupFor.value || exam.value.makeup_for_id) {
+    // 日期只在语义上真正变化时回写，避免 TeacherDateTimeField 的格式/时区显示差异误提交旧时间。
+    if (canonicalIso(s.start_at) !== canonicalIso(exam.value?.start_at)) payload.start_at = s.start_at || null
+    if (canonicalIso(s.end_at) !== canonicalIso(exam.value?.end_at)) payload.end_at = s.end_at || null
+    if (makeupFor.value || exam.value?.makeup_for_id) {
       payload.makeup_for_id = makeupFor.value
       payload.makeup_rule = makeupFor.value ? makeupRule.value : null
     }
@@ -336,152 +545,339 @@ async function saveSettings({ publish = false, unpublish = false } = {}) {
     }
     if (unpublish) payload.status = 'draft'
     const response = await examsAPI.update(examId, payload)
-    exam.value = response.data
-    settings.value.show_questions_after_review = Boolean(response.data.show_questions_after_review)
-    app.showToast(publish ? '考试已发布，学生将按服务器时间看到考试' : unpublish ? '已取消发布，可以继续编辑试题' : '考试设置已保存', 'success')
+    const updated = response?.data
+    if (updated) {
+      exam.value = updated
+      if (updated.show_questions_after_review != null) settings.value.show_questions_after_review = Boolean(updated.show_questions_after_review)
+      if (updated.show_answers_after_review != null) settings.value.show_answers_after_review = Boolean(updated.show_answers_after_review)
+    }
+    if (publish && updated?.status !== 'published') {
+      publishError.value = '服务端尚未确认发布，已重新读取当前生效版本，请核对发布检查后重试。'
+      await load()
+      baseline.value = snapshotSettings()
+      return false
+    }
+    baseline.value = snapshotSettings()
     await load()
+    if (publish) {
+      app.showToast('考试已发布，学生将按服务器时间看到考试', 'success')
+    } else if (unpublish) {
+      app.showToast('已取消发布，可以继续编辑试题', 'success')
+    } else {
+      app.showToast('考试草稿已保存', 'success')
+    }
+    return true
   } catch (error) {
-    app.showToast(error.response?.data?.detail?.message || '保存考试设置失败', 'error')
-  } finally { settingsSaving.value = false }
+    const message = error?.response?.data?.detail?.message || '保存考试设置失败'
+    if (publish) {
+      publishError.value = message
+      // 保存失败停止发布；重新读取当前生效版本，同时保留未保存的本地输入供教师修正。
+      await load()
+    } else {
+      app.showToast(message, 'error')
+    }
+    return false
+  } finally {
+    settingsSaving.value = false
+  }
 }
-onMounted(load)
+function openPublishDialog() {
+  if (settingsSaving.value || csv.blocked || loadingCandidates.value) return
+  publishError.value = ''
+  publishOpen.value = true
+}
+function closePublishDialog() {
+  if (settingsSaving.value) return
+  publishOpen.value = false
+  publishError.value = ''
+}
+async function confirmPublish() {
+  if (settingsSaving.value || !readyToPublish.value) return
+  publishError.value = ''
+  const ok = await saveSettings({ publish: true })
+  if (ok) {
+    publishOpen.value = false
+  } else if (!publishError.value) {
+    publishError.value = '发布未完成，请核对阻塞项并重试。'
+  }
+}
+function focusSection(id) {
+  activeNav.value = id
+  if (typeof document === 'undefined') return
+  document.getElementById(id)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+}
+function focusQuestion(q) {
+  activeNav.value = `question-${q.id}`
+  if (exam.value?.status === 'draft') { openEdit(q); return }
+  if (typeof document === 'undefined') return
+  document.getElementById(`exam-question-row-${q.id}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+}
+
+let unregisterDraft = null
+watch([settingsDirty, questionDirty], ([settingsChanged, questionChanged]) => {
+  const dirty = Boolean(settingsChanged || questionChanged)
+  try {
+    if (dirty) sessionStorage.setItem('dai.teacher.dirty.count', '1')
+    else sessionStorage.removeItem('dai.teacher.dirty.count')
+  } catch { /* storage may be unavailable */ }
+  if (typeof window !== 'undefined') window.__daiTeacherDirty = dirty
+}, { immediate: true })
+
+onMounted(() => {
+  load()
+  unregisterDraft = registerDraftSource(`exam-editor-${examId}`, {
+    label: '考试设置或试题草稿',
+    isDirty: () => Boolean(settingsDirty.value || questionDirty.value),
+    save: async () => {
+      if (questionDirty.value) {
+        await save()
+        if (questionDirty.value) throw new Error('试题草稿尚未保存，请先在题目编辑中保存或放弃。')
+      }
+      if (settingsDirty.value) {
+        const ok = await saveSettings()
+        if (!ok || settingsDirty.value) throw new Error('考试设置保存失败，草稿已保留，请修正后重试。')
+      }
+    },
+  })
+})
+onBeforeUnmount(() => {
+  if (typeof unregisterDraft === 'function') unregisterDraft()
+  try { sessionStorage.removeItem('dai.teacher.dirty.count') } catch { /* optional */ }
+  if (typeof window !== 'undefined') window.__daiTeacherDirty = false
+})
 </script>
 
 <template>
-  <AppLayout content-mode="workspace">
-    <div class="page">
-      <!-- ── Page Head ─────────────────────────────────────────────────── -->
-      <header class="page-head">
-        <div>
-          <button class="btn-ghost btn-sm back-btn" @click="router.push(returnNavigation.destination)">
-            <AppIcon name="back" :size="15" />
-            {{ returnNavigation.label }}
+  <AppLayout content-mode="workspace" hide-sidebar>
+    <section class="exam-a01 exam-editor-page">
+      <header class="editor-top">
+        <div class="editor-top-copy">
+          <button type="button" class="ta-link back-btn" @click="router.push(editorReturn.destination)">
+            <AppIcon name="back" :size="15" />{{ editorReturn.label }}
           </button>
           <div class="title-line">
-            <h1 class="page-title">{{ exam?.title || '考试题目管理' }}</h1>
-            <span v-if="exam" class="status-badge" :class="exam.status === 'draft' ? 'is-draft' : 'is-published'">
-              {{ exam.status === 'draft' ? '草稿' : '已发布' }}
-            </span>
+            <h1>{{ exam?.title || '考试题目管理' }}</h1>
+            <span v-if="exam" class="ta-badge" :class="exam.status === 'draft' ? '' : 'is-green'">{{ exam.status === 'draft' ? '草稿' : '已发布' }}</span>
           </div>
-          <p class="page-sub">集中编辑试题，右侧完成考试时间、公开策略与发布检查</p>
+          <div class="exam-crumbs">
+            <template v-if="exam?.course_title"><span>{{ exam.course_title }}</span><span class="exam-crumb-sep">/</span></template>
+            <span>{{ exam?.offering_id ? '本班考试' : '课程考试' }}</span>
+            <span class="exam-crumb-sep">/</span>
+            <span>{{ questions.length }} 道题，满分 {{ formatScore(totalPoints) }} 分</span>
+          </div>
+        </div>
+        <div class="ta-page-actions">
+          <button type="button" class="ta-btn ta-btn-ghost preview-button" :disabled="!questions.length || loading" @click="previewOpen = true">学生预览</button>
+          <button
+            type="button"
+            class="ta-btn ta-btn-primary save-settings"
+            data-testid="save-draft"
+            :disabled="settingsSaving || loadingCandidates || csv.blocked || !settingsReady"
+            :aria-busy="settingsSaving"
+            @click="saveSettings()"
+          >{{ saveLabel }}</button>
         </div>
       </header>
+      <p v-if="settingsDirty" class="unsaved-hint" role="status">有尚未保存的考试设置更改。保存草稿只保存设置，不会发布；发布需在「发布检查」中核对并确认。</p>
+      <p class="sr-only" aria-live="polite">{{ saveAnnouncement }}</p>
 
-      <!-- ── Loading ────────────────────────────────────────────────────── -->
-      <div v-if="loading" class="card" style="padding:48px;text-align:center">
-        <div class="skeleton" style="height:18px;width:240px;margin:0 auto 12px"></div>
-        <div class="skeleton" style="height:14px;width:360px;margin:0 auto"></div>
+      <div v-if="loading && !exam" class="editor-loading exam-skeleton" aria-label="正在加载试卷"><span v-for="i in 5" :key="i"></span></div>
+      <div v-else-if="loadError && !exam" class="editor-load-error ta-alert is-danger" role="alert">
+        <strong>试卷加载失败</strong>，请检查网络后重试。
+        <button type="button" class="ta-btn ta-btn-sm" @click="load">重试</button>
       </div>
+      <div v-else-if="exam" class="editor-frame" :class="{ 'is-code': isCodeEditing }">
+        <aside v-if="!isCodeEditing" class="exam-editor-nav" aria-label="试卷编辑目录">
+          <p class="nav-context">当前教学班</p>
+          <p class="nav-context-name">{{ exam.offering_id ? `教学班 #${exam.offering_id}` : '课程考试' }}</p>
+          <p class="nav-heading">本场考试</p>
+          <button type="button" class="editor-nav-item" :class="{ 'is-active': activeNav === 'question-workspace' || activeNav === 'questions' }" @click="focusSection('question-workspace')">试卷内容<span>{{ questions.length }}</span></button>
+          <button type="button" class="editor-nav-item" :class="{ 'is-active': activeNav === 'exam-settings' }" @click="focusSection('exam-settings')">考试设置</button>
+          <button type="button" class="editor-nav-item" :class="{ 'is-active': activeNav === 'audience-section' }" @click="focusSection('audience-section')">考生范围</button>
+          <button type="button" class="editor-nav-item" :class="{ 'is-active': activeNav === 'strategy-section' }" @click="focusSection('strategy-section')">公开策略</button>
+          <button type="button" class="editor-nav-item" :class="{ 'is-active': activeNav === 'gradebook-binding' }" @click="focusSection('gradebook-binding')">计入总评</button>
+          <button type="button" class="editor-nav-item" :class="{ 'is-active': activeNav === 'publish-panel' }" @click="focusSection('publish-panel')">
+            发布检查<span class="nav-check" :class="{ 'is-ok': readyToPublish, 'is-bad': !readyToPublish }">{{ readyToPublish ? '通过' : `${failedChecks.length} 项待完善` }}</span>
+          </button>
+          <p class="nav-heading">题目导航</p>
+          <p v-if="!questions.length" class="ta-help nav-empty">暂无题目，添加题目后会显示在这里。</p>
+          <button
+            v-for="(q, index) in questions"
+            :key="q.id"
+            type="button"
+            class="editor-nav-question"
+            :class="{ 'is-active': activeNav === `question-${q.id}` }"
+            @click="focusQuestion(q)"
+          >
+            <span class="nav-q-number">{{ String(index + 1).padStart(2, '0') }}</span>
+            <span class="nav-q-label">{{ QUESTION_TYPE_LABELS[q.question_type] }} · {{ String(q.prompt || '').slice(0, 14) }}{{ String(q.prompt || '').length > 14 ? '…' : '' }}</span>
+            <span v-if="!questionPublishOk(q)" class="nav-q-warn" aria-label="待完善">!</span>
+          </button>
+        </aside>
 
-      <div v-else class="editor-shell">
-        <section class="question-workspace">
-          <section class="question-section" aria-labelledby="question-section-title">
-            <div class="section-toolbar">
+        <div class="editor-main">
+          <!-- E04：编程题 / 长测试配置整页编辑 -->
+          <section v-if="isCodeEditing" class="code-editor-page" aria-label="编程题整页编辑">
+            <div class="code-editor-head">
               <div>
-                <p class="section-kicker">试题内容</p>
-                <h2 id="question-section-title">题目列表</h2>
-                <p>共 {{ questions.length }} 道题，满分 {{ totalPoints }} 分</p>
+                <p class="kicker">编程题 · 整页编辑</p>
+                <h2>{{ editingQ ? `编辑第 ${editingIndex} 题` : '新增编程题' }}</h2>
+                <p class="ta-help">代码模板、公开样例/私有测试与 AI 评分统一在此整页配置；保存基础信息后可继续配置测试组并锁定 Rubric。</p>
               </div>
-              <button class="btn-accent add-question" @click="openAdd" :disabled="exam?.status !== 'draft'" :title="exam?.status !== 'draft' ? '已发布考试不可修改题目' : ''">
-                <AppIcon name="plus" :size="17" />
-                添加题目
-              </button>
+              <button type="button" class="ta-btn ta-btn-ghost" :disabled="questionSaving" @click="requestCloseQuestion">返回题目列表</button>
             </div>
-
-            <div v-if="questions.length === 0" class="question-empty">
-              <AppIcon name="exam" :size="30" />
-              <strong>还没有试题</strong>
-              <p>添加第一道题目后，可在右侧完成发布前检查。</p>
-              <button class="btn-accent" :disabled="exam?.status !== 'draft'" @click="openAdd">
-                <AppIcon name="plus" :size="16" />
-                添加题目
-              </button>
+            <div class="code-base-grid">
+              <div class="ta-field">
+                <label for="exam-question-type-page">题目类型</label>
+                <select id="exam-question-type-page" v-model="form.question_type" class="ta-select question-type-select" :disabled="questionSaving" @change="onQuestionTypeChange">
+                  <option v-for="option in QUESTION_TYPE_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+                </select>
+              </div>
+              <div class="ta-field">
+                <label for="exam-question-points-page">分值</label>
+                <input id="exam-question-points-page" v-model.number="form.points" class="ta-input" type="number" min="0.1" step="0.1" :disabled="questionSaving" />
+              </div>
             </div>
-
-            <div v-else class="question-list">
-              <article v-for="(q,i) in questions" :key="q.id" class="question-row">
-                <div class="question-row-main">
-                  <div class="question-meta">
-                    <strong class="question-index">{{ String(i + 1).padStart(2, '0') }}</strong>
-                    <span class="badge" :class="q.question_type === 'single_choice' ? 'badge-primary' : q.question_type === 'multi_choice' ? 'badge-info' : 'badge-neutral'">
-                      {{ { single_choice:'单选题', multi_choice:'多选题', true_false:'判断题', fill_blank:'填空题', code:'编程题' }[q.question_type] }}
-                    </span>
-                    <span class="qp">{{ q.points }} 分</span>
-                    <span v-if="q.question_type === 'code'" class="badge-mode" :class="{ incomplete: !configStatus(q).ok }">
-                      {{ configStatus(q).text }}{{ configStatus(q).ok ? '' : ' · 配置未完成' }}
-                    </span>
-                  </div>
-                  <p class="qd">{{ q.prompt }}</p>
-                </div>
-                <div class="question-actions">
-                  <button v-if="q.question_type === 'code'" class="text-action btn-ai" @click="aiConfigQid = aiConfigQid === q.id ? null : q.id">
-                    <AppIcon name="brain" :size="15" />
-                    {{ aiConfigQid === q.id ? '收起配置' : 'AI 配置' }}
-                  </button>
-                  <AISetupDialog
-                    v-if="q.question_type === 'code'"
-                    kind="exam"
-                    :question-id="q.id"
-                    :default-reference-solution="q.reference_solution || ''"
-                    :default-constraints-text="constraintsTextOf(q)"
-                    :default-grading-mode="q.grading_mode || 'active'"
-                    :disabled="exam?.status !== 'draft'"
-                    @enabled="onAiSetupEnabled"
-                  />
-                  <button class="icon-action" :disabled="exam?.status !== 'draft'" aria-label="编辑题目" title="编辑题目" @click="openEdit(q)">
-                    <AppIcon name="edit" :size="16" />
-                  </button>
-                  <button class="icon-action is-danger" :disabled="exam?.status !== 'draft'" aria-label="删除题目" title="删除题目" @click="remove(q.id)">
-                    <AppIcon name="trash" :size="16" />
-                  </button>
-                </div>
-                <AIQuestionConfig v-if="aiConfigQid === q.id && q.question_type === 'code'" class="question-ai-config" :kind="'exam'" :question-id="q.id" :expanded="true" @close="aiConfigQid = null" />
-              </article>
+            <div class="ta-field">
+              <label for="exam-question-prompt-page">题目内容</label>
+              <textarea id="exam-question-prompt-page" v-model="form.prompt" class="ta-textarea" rows="3" placeholder="输入题目内容" :disabled="questionSaving"></textarea>
+            </div>
+            <ExamCodeQuestionForm
+              :form="form"
+              :editing-id="editingQ"
+              :function-name="functionName"
+              :test-cases-key="testCasesKey"
+              :ai-expanded="modalAiExpanded"
+              :disabled="questionSaving"
+              @update:starter="form.starter_code = $event"
+              @update:time-limit="form.time_limit_ms = $event"
+              @update:memory-limit="form.memory_limit_mb = $event"
+              @update:public-cases="form.public_cases = $event"
+              @update:hidden-tests="form.hidden_tests = $event"
+              @update:ai-expanded="modalAiExpanded = $event"
+              @parse-failed="app.showToast('复杂 pytest 无法转为可视化用例，已保留高级模式内容', 'error')"
+            />
+            <div v-if="creationCheck" class="creation-check ta-alert is-warning" role="alert">
+              <span v-if="creationCheck.loading">未收到新增确认，正在核对试题列表…</span>
+              <template v-else-if="creationCheck.count === null">
+                新增结果不确定，暂时无法读取试题列表。请先核对，避免重复出题。
+                <button type="button" class="ta-btn ta-btn-sm" @click="reviewCreate">重新核对列表</button>
+              </template>
+              <template v-else>
+                新增结果不确定。列表中有 {{ creationCheck.count }} 道相同题干的题目，请先核对，避免重复出题。
+                <button type="button" class="ta-btn ta-btn-sm" @click="creationCheck = null">已核对，允许再次新增</button>
+              </template>
+            </div>
+            <p v-if="questionError" class="ta-alert is-danger question-error" role="alert">{{ questionError }}</p>
+            <div v-if="discardHint" class="discard-hint ta-alert is-warning" role="status">
+              <span>有未保存的修改。继续编辑不会丢失内容；放弃修改后将返回题目列表。</span>
+              <span class="discard-actions">
+                <button type="button" class="ta-btn ta-btn-sm ta-btn-ghost" @click="discardHint = false">继续编辑</button>
+                <button type="button" class="ta-btn ta-btn-sm" data-testid="discard-question" @click="discardQuestion">放弃修改</button>
+              </span>
+            </div>
+            <div class="code-editor-foot">
+              <button type="button" class="ta-btn ta-btn-ghost" :disabled="questionSaving" @click="requestCloseQuestion">取消</button>
+              <button v-if="editingQ" type="button" class="ta-btn ta-btn-ghost" :disabled="questionSaving" @click="finishEditing">完成</button>
+              <button type="button" class="ta-btn ta-btn-primary save-question" :disabled="questionSaving || !!creationCheck" :aria-busy="questionSaving" @click="save">
+                {{ questionSaving ? '正在保存…' : (editingQ ? '保存基础信息' : '保存并继续配置') }}
+              </button>
             </div>
           </section>
-        </section>
 
-        <aside class="control-rail" aria-label="考试设置与发布检查">
-          <section class="rail-section settings-panel" aria-labelledby="exam-settings-title">
-            <div class="rail-heading">
-              <div>
-                <p class="section-kicker">考试配置</p>
-                <h2 id="exam-settings-title">考试设置</h2>
+          <!-- E03：试卷内容主区 -->
+          <template v-else>
+            <section id="question-workspace" class="question-workspace question-section" aria-labelledby="question-section-title">
+              <div class="section-toolbar">
+                <div>
+                  <h2 id="question-section-title" class="exam-section-title">试题内容</h2>
+                  <p class="section-meta">{{ questions.length }} 道题，满分 {{ formatScore(totalPoints) }} 分</p>
+                </div>
+                <button type="button" class="ta-btn add-question" :disabled="exam?.status !== 'draft'" :title="exam?.status !== 'draft' ? '已发布考试不可修改题目' : ''" @click="openAdd">
+                  <AppIcon name="plus" :size="16" />添加题目
+                </button>
               </div>
-              <AppIcon name="settings" :size="19" />
-            </div>
 
+              <div v-if="questions.length === 0" class="exam-empty question-empty">
+                <AppIcon name="exam" :size="30" />
+                <strong>还没有试题</strong>
+                <p>添加第一道题目后，可在右侧完成发布前检查。</p>
+                <button type="button" class="ta-btn ta-btn-primary" :disabled="exam?.status !== 'draft'" @click="openAdd"><AppIcon name="plus" :size="16" />添加题目</button>
+              </div>
+              <div v-else class="question-list">
+                <article v-for="(q, i) in questions" :id="`exam-question-row-${q.id}`" :key="q.id" class="question-row">
+                  <div class="question-row-main">
+                    <div class="question-meta">
+                      <strong class="question-index">{{ String(i + 1).padStart(2, '0') }}</strong>
+                      <span class="qtype">{{ QUESTION_TYPE_LABELS[q.question_type] || q.question_type }}</span>
+                      <span class="qp">{{ q.points }} 分</span>
+                      <span v-if="q.question_type === 'code'" class="badge-mode" :class="{ incomplete: !configStatus(q).ok }">{{ configStatus(q).text }}{{ configStatus(q).ok ? '' : ' · 配置未完成' }}</span>
+                    </div>
+                    <p class="question-prompt">{{ q.prompt }}</p>
+                    <div v-if="['single_choice', 'multi_choice'].includes(q.question_type)" class="question-options-preview">
+                      <span v-for="(text, key) in (q.options || {})" :key="key"><b>{{ key }}</b>{{ text }}</span>
+                    </div>
+                  </div>
+                  <div class="question-actions">
+                    <button v-if="q.question_type === 'code'" type="button" class="exam-row-action btn-ai" @click="aiConfigQid = aiConfigQid === q.id ? null : q.id">
+                      <AppIcon name="brain" :size="14" />{{ aiConfigQid === q.id ? '收起配置' : 'AI 配置' }}
+                    </button>
+                    <AISetupDialog
+                      v-if="q.question_type === 'code'"
+                      kind="exam"
+                      :question-id="q.id"
+                      :default-reference-solution="q.reference_solution || ''"
+                      :default-constraints-text="constraintsTextOf(q)"
+                      :default-grading-mode="q.grading_mode || 'active'"
+                      :disabled="exam?.status !== 'draft'"
+                      @enabled="onAiSetupEnabled"
+                    />
+                    <button type="button" class="exam-row-action" :disabled="exam?.status !== 'draft'" aria-label="编辑题目" @click="openEdit(q)">编辑</button>
+                    <TeacherActionMenu :items="questionMenu(q)" :label="`第 ${i + 1} 题更多操作`" @select="item => onQuestionMenu(item, q)" />
+                  </div>
+                  <AIQuestionConfig v-if="aiConfigQid === q.id && q.question_type === 'code'" class="question-ai-config" kind="exam" :question-id="q.id" :expanded="true" @close="aiConfigQid = null" />
+                </article>
+              </div>
+              <button v-if="questions.length && exam?.status === 'draft'" type="button" class="ta-link add-more" @click="openAdd"><AppIcon name="plus" :size="14" />继续添加题目</button>
+            </section>
+          </template>
+        </div>
+
+        <aside v-if="!isCodeEditing" class="control-rail" aria-label="考试设置与发布检查">
+          <section id="exam-settings" class="rail-section settings-panel" aria-labelledby="exam-settings-title">
+            <div class="rail-heading">
+              <h2 id="exam-settings-title">考试设置</h2>
+              <AppIcon name="settings" :size="18" />
+            </div>
             <div class="rail-form">
               <div class="form-group">
                 <label for="exam-title">考试名称</label>
-                <input id="exam-title" v-model="settings.title" :disabled="exam?.status !== 'draft'">
+                <input id="exam-title" v-model="settings.title" class="ta-input" :disabled="exam?.status !== 'draft'">
               </div>
               <div class="form-group">
                 <label for="exam-duration">考试时长（分钟）</label>
-                <input id="exam-duration" v-model.number="settings.duration_minutes" type="number" min="1" :disabled="exam?.status !== 'draft'">
+                <input id="exam-duration" v-model.number="settings.duration_minutes" class="ta-input" type="number" min="1" :disabled="exam?.status !== 'draft'">
               </div>
               <div class="form-group">
                 <label for="exam-start">开始时间</label>
-                <input id="exam-start" v-model="settings.start_at" type="datetime-local" :disabled="exam?.status !== 'draft'">
+                <TeacherDateTimeField id="exam-start" :model-value="settings.start_at" aria-label="开始时间" placeholder="例如 2026-12-18 09:00" :disabled="exam?.status !== 'draft' || settingsSaving" @update:model-value="settings.start_at = $event" />
               </div>
               <div class="form-group">
-                <label for="exam-end">{{ settings.timing_mode === 'per_student' ? '最晚可开考时间' : '最晚进入时间（统一收卷）' }}</label>
-                <input id="exam-end" v-model="settings.end_at" type="datetime-local" :disabled="exam?.status !== 'draft'">
+                <label for="exam-end">{{ endFieldLabel(settings.timing_mode) }}</label>
+                <TeacherDateTimeField id="exam-end" :model-value="settings.end_at" :aria-label="endFieldLabel(settings.timing_mode)" placeholder="例如 2026-12-18 09:15" :invalid="!timingCheck.valid" :disabled="exam?.status !== 'draft' || settingsSaving" @update:model-value="settings.end_at = $event" />
+                <p v-if="!timingCheck.valid" class="ta-error" role="alert">{{ timingCheck.error }}</p>
               </div>
               <div class="form-group">
                 <label for="exam-kind">考试类型</label>
-                <select id="exam-kind" v-model="settings.exam_kind" :disabled="isPublishedLocked" data-testid="settings-exam-kind">
-                  <option value="quiz">测验（计入平时）</option>
-                  <option value="midterm">期中</option>
-                  <option value="final">期末</option>
-                  <option value="other">其他</option>
+                <select id="exam-kind" v-model="settings.exam_kind" class="ta-select" :disabled="isPublishedLocked" data-testid="settings-exam-kind">
+                  <option v-for="option in EXAM_KIND_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}（{{ option.description }}）</option>
                 </select>
               </div>
               <div class="form-group">
                 <label for="exam-timing">时间模式</label>
-                <select id="exam-timing" v-model="settings.timing_mode" :disabled="isPublishedLocked" data-testid="settings-timing-mode">
-                  <option value="unified">统一时间交卷</option>
-                  <option value="per_student">进入后完整时长</option>
+                <select id="exam-timing" v-model="settings.timing_mode" class="ta-select" :disabled="isPublishedLocked" data-testid="settings-timing-mode">
+                  <option value="unified">统一收卷（{{ '统一收卷时间' }}）</option>
+                  <option value="per_student">入场计时（{{ '最晚入场时间' }}）</option>
                 </select>
               </div>
               <div class="form-group">
@@ -492,19 +888,25 @@ onMounted(load)
                 </div>
               </div>
             </div>
-
             <div class="timing-note">
-              <AppIcon name="info" :size="16" />
-              <span>{{ settings.timing_mode === 'per_student'
-                ? `学生在最晚可开考时间前开始，即可获得完整的 ${settings.duration_minutes || 0} 分钟；交卷时间不会被它提前。`
-                : `统一时间交卷：个人交卷时间 = min(开始 + ${settings.duration_minutes || 0} 分钟, 最晚进入时间)，到点统一收卷。` }}</span>
+              <AppIcon name="info" :size="15" />
+              <span>{{ timingHelp }}</span>
+            </div>
+            <div v-if="shortWindowOpen" class="ta-alert is-warning short-window-rail" role="status">
+              <strong>考试窗口只有 {{ timingCheck.windowMinutes }} 分钟</strong>
+              <p>最早入场的考生最多可用 {{ timingCheck.availableMinutes }} 分钟（设定 {{ settings.duration_minutes }} 分钟），晚入场者可用时间更短。</p>
+              <div class="short-actions">
+                <button type="button" class="ta-link" @click="shortenToWindow">改为 {{ timingCheck.windowMinutes }} 分钟</button>
+                <button type="button" class="ta-link" @click="extendEndToDuration">将收卷延至 {{ extendedEndLabel }}</button>
+                <button type="button" class="ta-link" @click="keepShortWindow">保留短窗口</button>
+              </div>
             </div>
             <div v-if="isPublishedLocked" class="timing-note locked">
-              <AppIcon name="info" :size="16" />
-              <span>考试已发布：时间模式、乱序开关与考试时长已锁定。如需延长作答时间，请在学生列表中对该生使用「延时」入口（留痕）。</span>
+              <AppIcon name="info" :size="15" />
+              <span>考试已发布：时间模式、乱序开关与考试时长已锁定。如需延长作答时间，请在成绩页对学生使用「延时」入口（留痕）。</span>
             </div>
 
-            <div class="audience-section">
+            <div id="audience-section" class="audience-section">
               <div class="strategy-heading">
                 <h3>考生范围</h3>
                 <p>班级 + 白名单，白名单与排除名单不能重复。</p>
@@ -519,52 +921,41 @@ onMounted(load)
                 :whitelist-ids="audienceWhitelistIds"
                 :excluded-ids="audienceExcludedIds"
                 :disabled="exam?.status !== 'draft' || settingsSaving || loadingCandidates"
+                :csv="csv"
                 @update:audience-mode="audienceMode = $event"
                 @update:class-ids="audienceClassIds = $event"
                 @update:whitelist-ids="audienceWhitelistIds = $event"
                 @update:excluded-ids="audienceExcludedIds = $event"
-                :csv="csv"
               />
             </div>
 
-            <div class="strategy-section">
+            <div id="strategy-section" class="strategy-section">
               <div class="strategy-heading">
                 <h3>公开策略</h3>
-                <p>默认隐藏，避免成绩和答案提前泄露。</p>
+                <p>默认隐藏，避免成绩和答案提前泄露；讲评仍需手动发布。</p>
               </div>
               <div class="form-group">
                 <label for="score-visibility">成绩公开方式</label>
-                <DsSelect id="score-visibility" v-model="scoreVisibility">
+                <select id="score-visibility" v-model="scoreVisibility" class="ta-select">
                   <option value="hidden">暂不公开</option>
                   <option value="after_grading">评分完成后公开总成绩</option>
-                </DsSelect>
+                </select>
               </div>
               <div class="form-group">
                 <label for="review-visibility">讲评公开范围</label>
-                <DsSelect id="review-visibility" v-model="reviewVisibility">
+                <select id="review-visibility" v-model="reviewVisibility" class="ta-select">
                   <option value="hidden">暂不公开题目与答案</option>
                   <option value="questions_only">仅公开题目</option>
                   <option value="questions_and_answers">公开题目与标准答案</option>
-                </DsSelect>
+                </select>
               </div>
               <p class="strategy-note">讲评范围仅在教师手动发布讲评后生效。</p>
             </div>
-
-            <div class="rail-actions">
-              <button class="btn-accent save-settings" :disabled="settingsSaving || loadingCandidates || csv.blocked || !settingsReady" @click="saveSettings()">
-                <AppIcon name="save" :size="16" />
-                {{ settingsSaving ? '正在保存…' : '保存设置' }}
-              </button>
-              <button v-if="exam?.status === 'published'" class="unpublish-button" :disabled="settingsSaving" @click="saveSettings({ unpublish: true })">取消发布后编辑</button>
-            </div>
           </section>
 
-          <section class="rail-section publish-panel" aria-labelledby="publish-check-title">
+          <section id="publish-panel" class="rail-section publish-panel" aria-labelledby="publish-check-title">
             <div class="rail-heading compact">
-              <div>
-                <p class="section-kicker">发布前确认</p>
-                <h2 id="publish-check-title">发布检查</h2>
-              </div>
+              <h2 id="publish-check-title">发布检查</h2>
             </div>
             <div class="checklist">
               <div v-for="check in publishChecks" :key="check.label" class="check-row" :class="{ ok: check.ok }">
@@ -573,383 +964,337 @@ onMounted(load)
                 <small>{{ check.ok ? '通过' : '待完善' }}</small>
               </div>
             </div>
-            <div v-if="exam?.offering_id" class="rail-form">
+            <div v-if="exam?.offering_id" class="rail-form makeup-form">
               <label>关联正考
-                <select v-model="makeupFor" :disabled="isPublishedLocked || settingsSaving || loadingCandidates || csv.blocked" @change="suggestCandidates">
+                <select v-model="makeupFor" class="ta-select" :disabled="isPublishedLocked || settingsSaving || loadingCandidates || csv.blocked" @change="suggestCandidates">
                   <option :value="null">独立考试</option>
                   <option v-for="item in originals" :key="item.id" :value="item.id">补考 · {{ item.title }}</option>
                 </select>
               </label>
               <label v-if="makeupFor">全场补考计分
-                <select v-model="makeupRule" :disabled="isPublishedLocked || settingsSaving">
+                <select v-model="makeupRule" class="ta-select" :disabled="isPublishedLocked || settingsSaving">
                   <option value="highest">取两次最高分</option>
                   <option value="replace">补考替代正考</option>
                   <option value="capped">及格计 60 分，未及格取高分</option>
                 </select>
               </label>
-              <p v-if="makeupFor">仅计入正考分项，缺考保留原分。请优先选择未及格或缺考学生。</p>
+              <p v-if="makeupFor" class="ta-help">仅计入正考分项，缺考保留原分。请优先选择未及格或缺考学生。</p>
             </div>
-            <p v-if="makeupFor && makeupRule !== 'highest'" role="alert">已及格学生也会按本场规则重新计分，可能降低原分。请核对考生名单。</p>
-            <GradebookBindingField v-if="!makeupFor && (exam?.status === 'draft' || exam?.offering_id)" kind="exam" :source="examId" :published="exam?.status === 'published'" v-model="gradebookBinding"
-                                   :offering-id="exam?.offering_id" :default-key="bindingDefaultKey"
-                                   :require-choice="bindingRequiresChoice" :disabled="settingsSaving" />
+            <p v-if="makeupFor && makeupRule !== 'highest'" class="ta-alert is-warning makeup-warning" role="alert">已及格学生也会按本场规则重新计分，可能降低原分。请核对考生名单。</p>
+            <div id="gradebook-binding">
+              <GradebookBindingField v-if="!makeupFor && (exam?.status === 'draft' || exam?.offering_id)" kind="exam" :source="examId" :published="exam?.status === 'published'" v-model="gradebookBinding"
+                                     :offering-id="exam?.offering_id" :default-key="bindingDefaultKey"
+                                     :require-choice="bindingRequiresChoice" :disabled="settingsSaving" />
+            </div>
             <p class="server-check-note">发布时，服务端还会校验标准答案、填空占位符、隐藏测试和 AI 评分规则。</p>
-            <button v-if="exam?.status === 'draft'" class="btn-accent publish-button" :disabled="!readyToPublish || settingsSaving || csv.blocked" @click="saveSettings({ publish: true })">检查通过并发布考试</button>
-            <p v-else class="published-note">考试已发布；如有学生开始作答，关键考试内容将由服务端锁定。</p>
+            <button v-if="exam?.status === 'draft'" type="button" class="ta-btn ta-btn-primary publish-button" :disabled="!readyToPublish || settingsSaving || csv.blocked || loadingCandidates" @click="openPublishDialog">核对发布范围</button>
+            <template v-else>
+              <p class="published-note">考试已发布；如有学生开始作答，关键考试内容将由服务端锁定。</p>
+              <button type="button" class="ta-btn unpublish-button" :disabled="settingsSaving" @click="saveSettings({ unpublish: true })">取消发布后编辑</button>
+            </template>
           </section>
         </aside>
       </div>
+    </section>
 
-      <!-- ── Modal Form ─────────────────────────────────────────────────── -->
-      <div v-if="showForm" class="modal-overlay" @click.self="!questionSaving && (showForm = false)">
-        <div class="modal-card" :aria-busy="questionSaving" v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="exam-question-title">
-          <div class="modal-header">
-            <div>
-              <h3 id="exam-question-title" class="modal-title">{{ editingQ ? '编辑题目' : '新建题目' }}</h3>
-              <p>按题型填写内容，所有高级配置都可在保存前检查。</p>
-            </div>
-            <button class="modal-close" :disabled="questionSaving" aria-label="关闭" @click="showForm = false">×</button>
+    <!-- E04：非编程题的单层编辑弹窗 -->
+    <TeacherDialog
+      :model-value="showForm && !isCodeEditing"
+      :title="editingQ ? `编辑第 ${editingIndex} 题` : '新增试题'"
+      size="form"
+      :busy="questionSaving"
+      :close-on-backdrop="!questionDirty"
+      @update:model-value="value => { if (!value) requestCloseQuestion() }"
+    >
+      <div class="modal-body exam-a01 question-dialog-body" :inert="questionSaving || undefined">
+        <div class="exam-grid-2">
+          <div class="ta-field">
+            <label for="exam-question-type">题目类型</label>
+            <select id="exam-question-type" v-model="form.question_type" class="ta-select modal-field" :disabled="questionSaving" @change="onQuestionTypeChange">
+              <option v-for="option in QUESTION_TYPE_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
           </div>
-
-          <div class="modal-body" :inert="questionSaving || undefined">
-          <section class="editor-section">
-            <div class="section-heading"><span>1</span><div><h4>基础信息</h4><p>设置题型、题目内容和本题分值</p></div></div>
-
-          <div class="form-group">
-            <label>题目类型</label>
-            <DsSelect v-model="form.question_type" class="modal-field" @change="form.grading_mode = form.question_type === 'code' ? 'active' : 'legacy'">
-              <option value="single_choice">单选题</option>
-              <option value="multi_choice">多选题</option>
-              <option value="true_false">判断题</option>
-              <option value="fill_blank">填空题</option>
-              <option value="code">编程题</option>
-            </DsSelect>
-          </div>
-          <div v-if="form.question_type !== 'fill_blank'" class="form-group">
-            <label>题目内容</label>
-            <textarea v-model="form.prompt" rows="3" class="modal-field" placeholder="输入题目内容"></textarea>
-          </div>
-          <div class="form-group">
-            <label>分值</label>
-            <input v-model.number="form.points" type="number" class="modal-field" min="0.1" step="0.1" />
-          </div>
-          </section>
-
-          <!-- 选择题字段 -->
-          <template v-if="['single_choice', 'multi_choice'].includes(form.question_type)">
-            <ChoiceOptionsEditor ref="choiceEditor" v-model="form.choice" :question-type="form.question_type" />
-          </template>
-
-          <template v-else-if="form.question_type === 'true_false'">
-            <!-- 判断题只有 T/F 两个答案：不配置选项，答案由 ExamAnswer.selected_options 承载 -->
-            <div class="form-group">
-              <label>正确答案</label>
-              <div class="order-toggles">
-                <label class="toggle"><input v-model="form.true_false_answer" type="radio" value="T" data-testid="tf-true" /><span>正确（T）</span></label>
-                <label class="toggle"><input v-model="form.true_false_answer" type="radio" value="F" data-testid="tf-false" /><span>错误（F）</span></label>
-              </div>
-            </div>
-          </template>
-
-          <template v-else-if="form.question_type === 'fill_blank'">
-            <FillBlankEditor v-model="form.fill_blanks" :prompt="form.prompt" @update:prompt="form.prompt = $event" />
-          </template>
-
-          <!-- 编程题字段 -->
-          <template v-else>
-            <section class="editor-section">
-              <div class="section-heading"><span>2</span><div><h4>代码模板</h4><p>为学生提供起始代码并设置运行限制</p></div></div>
-            <div class="form-group">
-              <label>初始代码</label>
-              <textarea v-model="form.starter_code" rows="7" class="modal-field code-input" placeholder="def solution():&#10;    pass"></textarea>
-            </div>
-            <div class="limit-grid">
-              <div class="form-group"><label>时间限制（毫秒）</label><input v-model.number="form.time_limit_ms" type="number" class="modal-field" min="1" /></div>
-              <div class="form-group"><label>内存限制（MB）</label><input v-model.number="form.memory_limit_mb" type="number" class="modal-field" min="1" /></div>
-            </div>
-            </section>
-
-            <section class="editor-section">
-              <div class="section-heading"><span>3</span><div><h4>样例与测试</h4><p>公开样例展示给学生，私有测试用于传统或影子判题</p></div></div>
-              <div v-if="form.grading_mode === 'active'" class="active-optional-note">
-                <AppIcon name="info" :size="14" />
-                <span>当前为 <strong>AI 正式评分（active）</strong>：私有测试不参与判题，本区块均可选填——公开样例仅用于向学生展示输入输出示例，实际判题使用下方「AI 评分」中的功能/鲁棒性测试组。</span>
-              </div>
-              <QeTestCases
-                :key="testCasesKey"
-                :public-cases="form.public_cases"
-                :hidden-tests="form.hidden_tests"
-                :function-name="functionName"
-                :question-id="editingQ"
-                :show-run="false"
-                @update:public-cases="form.public_cases = $event"
-                @update:hidden-tests="form.hidden_tests = $event"
-                @parse-failed="app.showToast('复杂 pytest 无法转为可视化用例，已保留高级模式内容', 'error')"
-              />
-            </section>
-
-            <section class="editor-section ai-section">
-              <div class="section-heading"><span>4</span><div><h4>AI 评分</h4><p>默认按百分制 AI 得分折算到本题分值，例如 10 分题获得 80 分即计 8.0 分</p></div></div>
-              <div v-if="!editingQ" class="save-first-note">先保存基础信息，即可生成测试组、配置评分规则并锁定 Rubric。</div>
-              <template v-else>
-                <button v-if="!modalAiExpanded" class="btn-ghost" @click="modalAiExpanded = true">展开 AI 配置</button>
-                <AIQuestionConfig v-if="modalAiExpanded" kind="exam" :question-id="editingQ" :expanded="true" @close="modalAiExpanded = false" />
-              </template>
-            </section>
-          </template>
-
-            <!-- 可信数据判题（考试题）：转换预检 → 草稿 → 确认 → 启用；开考时冻结版本 -->
-            <section v-if="form.question_type === 'code' && editingQ" class="editor-section">
-              <div class="section-heading">
-                <span>5</span>
-                <div>
-                  <h4>可信数据判题</h4>
-                  <p>数据用例在平台侧比较；启用只影响新开考的场次，进行中的考试使用开考时冻结的版本</p>
-                </div>
-              </div>
-              <GradingVersionPanel :key="`gv-exam-${editingQ}`" :question-id="editingQ" kind="exam" />
-            </section>
-          </div>
-
-          <div v-if="creationCheck" class="creation-check" role="alert">
-            <span v-if="creationCheck.loading">未收到新增确认，正在核对试题列表…</span>
-            <template v-else-if="creationCheck.count === null">
-              新增结果不确定，暂时无法读取试题列表。请先核对，避免重复出题。
-              <button class="btn-ghost" @click="reviewCreate">重新核对列表</button>
-            </template>
-            <template v-else>
-              新增结果不确定。列表中有 {{ creationCheck.count }} 道相同题干的题目，请先核对，避免重复出题。
-              <button class="btn-ghost" @click="creationCheck = null">已核对，允许再次新增</button>
-            </template>
-          </div>
-          <div class="modal-actions">
-            <button class="btn-ghost" :disabled="questionSaving" @click="showForm = false">取消</button>
-            <button v-if="form.question_type === 'code' && editingQ" class="btn-ghost" :disabled="questionSaving" @click="finishEditing">完成</button>
-            <button class="btn-accent" :disabled="questionSaving || !!creationCheck" @click="save">
-              <template v-if="questionSaving">保存中…</template>
-              <template v-else>{{ form.question_type === 'code' ? (editingQ ? '保存基础信息' : '保存并继续配置') : '保存题目' }}</template>
-            </button>
+          <div class="ta-field">
+            <label for="exam-question-points">分值</label>
+            <input id="exam-question-points" v-model.number="form.points" class="ta-input modal-field" type="number" min="0.1" step="0.1" :disabled="questionSaving" />
           </div>
         </div>
+        <div v-if="form.question_type !== 'fill_blank'" class="ta-field">
+          <label for="exam-question-prompt">题目内容</label>
+          <textarea id="exam-question-prompt" v-model="form.prompt" rows="3" class="ta-textarea modal-field" placeholder="输入题目内容" :disabled="questionSaving"></textarea>
+        </div>
+
+        <template v-if="['single_choice', 'multi_choice'].includes(form.question_type)">
+          <ChoiceOptionsEditor ref="choiceEditor" v-model="form.choice" :question-type="form.question_type" />
+        </template>
+
+        <template v-else-if="form.question_type === 'true_false'">
+          <!-- 判断题只有 T/F 两个答案：不配置选项，答案由 ExamAnswer.selected_options 承载 -->
+          <div class="ta-field">
+            <label>正确答案</label>
+            <div class="order-toggles" role="radiogroup" aria-label="判断题正确答案">
+              <label class="toggle"><input v-model="form.true_false_answer" type="radio" name="exam-true-false-answer" value="T" data-testid="tf-true" :disabled="questionSaving" /><span>正确（T）</span></label>
+              <label class="toggle"><input v-model="form.true_false_answer" type="radio" name="exam-true-false-answer" value="F" data-testid="tf-false" :disabled="questionSaving" /><span>错误（F）</span></label>
+            </div>
+          </div>
+        </template>
+
+        <template v-else-if="form.question_type === 'fill_blank'">
+          <FillBlankEditor v-model="form.fill_blanks" :prompt="form.prompt" @update:prompt="form.prompt = $event" />
+        </template>
+
+        <div v-if="creationCheck" class="creation-check ta-alert is-warning" role="alert">
+          <span v-if="creationCheck.loading">未收到新增确认，正在核对试题列表…</span>
+          <template v-else-if="creationCheck.count === null">
+            新增结果不确定，暂时无法读取试题列表。请先核对，避免重复出题。
+            <button type="button" class="ta-btn ta-btn-sm" @click="reviewCreate">重新核对列表</button>
+          </template>
+          <template v-else>
+            新增结果不确定。列表中有 {{ creationCheck.count }} 道相同题干的题目，请先核对，避免重复出题。
+            <button type="button" class="ta-btn ta-btn-sm" @click="creationCheck = null">已核对，允许再次新增</button>
+          </template>
+        </div>
+        <p v-if="questionError" class="ta-alert is-danger question-error" role="alert">{{ questionError }}</p>
+        <p v-if="discardHint" class="ta-alert is-warning discard-hint" role="status">有未保存的修改：继续编辑会留在本题；放弃修改后关闭且不保存。</p>
       </div>
-    </div>
+      <template #footer>
+        <div class="exam-a01 overlay-actions">
+          <template v-if="discardHint">
+            <button type="button" class="ta-btn ta-btn-ghost" :disabled="questionSaving" @click="discardHint = false">继续编辑</button>
+            <button type="button" class="ta-btn" data-testid="discard-question" :disabled="questionSaving" @click="discardQuestion">放弃修改</button>
+          </template>
+          <button v-else type="button" class="ta-btn ta-btn-ghost" :disabled="questionSaving" @click="requestCloseQuestion">取消</button>
+          <button type="button" class="ta-btn ta-btn-primary save-question modal-actions-save" :disabled="questionSaving || !!creationCheck" :aria-busy="questionSaving" @click="save">
+            {{ questionSaving ? '保存中…' : '保存题目' }}
+          </button>
+        </div>
+      </template>
+    </TeacherDialog>
+
+    <!-- 发布确认：仅在发布检查全部通过后可用；确认、失败重读都在同一层弹窗内。 -->
+    <TeacherDialog
+      :model-value="publishOpen"
+      title="核对发布范围"
+      size="form"
+      :busy="settingsSaving"
+      :close-on-backdrop="false"
+      @update:model-value="value => { if (!value) closePublishDialog() }"
+    >
+      <div class="modal-body exam-a01 publish-dialog">
+        <p class="publish-exam-name">{{ settings.title || exam?.title || '未命名考试' }}</p>
+        <p class="ta-help">发布后学生将按服务器时间和当前公开策略参加考试；发布时服务端会再次校验标准答案、填空题占位符、隐藏测试与 AI 评分规则。</p>
+        <p v-if="settingsDirty" class="ta-alert is-info">将同时保存你尚未保存的考试设置更改（时间、范围、归属与策略）；保存失败时不会发布。</p>
+        <div v-if="publishError" class="ta-alert is-danger publish-error" role="alert">{{ publishError }}</div>
+        <div class="checklist publish-checklist">
+          <div v-for="check in publishChecks" :key="check.label" class="check-row" :class="{ ok: check.ok }">
+            <span class="check-icon" aria-hidden="true"><AppIcon :name="check.ok ? 'check' : 'warning'" :size="14" /></span>
+            <span>{{ check.label }}<template v-if="check.hint"> · {{ check.hint }}</template></span>
+            <small>{{ check.ok ? '通过' : '待完善' }}</small>
+          </div>
+        </div>
+        <p v-if="!readyToPublish" class="ta-alert is-warning publish-blockers" role="status">仍有 {{ failedChecks.length }} 项待完善，完成后才能发布。关闭本窗口修正后重新核对。</p>
+      </div>
+      <template #footer>
+        <div class="exam-a01 overlay-actions">
+          <button type="button" class="ta-btn ta-btn-ghost" data-cancel :disabled="settingsSaving" @click="closePublishDialog">取消</button>
+          <button type="button" class="ta-btn ta-btn-primary confirm-publish" data-testid="confirm-publish" :disabled="!readyToPublish || settingsSaving" :aria-busy="settingsSaving" @click="confirmPublish">
+            {{ settingsSaving ? '正在保存并发布…' : '确认发布考试' }}
+          </button>
+        </div>
+      </template>
+    </TeacherDialog>
+
+    <!-- 删除题目确认：替代 window.confirm，默认焦点取消。 -->
+    <TeacherDialog
+      :model-value="Boolean(deleteTarget)"
+      title="删除这道题目？"
+      size="confirm"
+      :busy="deleteBusy"
+      :close-on-backdrop="false"
+      @update:model-value="value => { if (!value) closeDelete() }"
+    >
+      <div v-if="deleteTarget" class="modal-body exam-a01 delete-dialog">
+        <p class="delete-target"><strong>第 {{ questions.findIndex(q => q.id === deleteTarget.id) + 1 }} 题 · {{ QUESTION_TYPE_LABELS[deleteTarget.question_type] || deleteTarget.question_type }}</strong></p>
+        <p class="delete-prompt">{{ deleteTarget.prompt }}</p>
+        <p class="ta-alert is-danger">删除后题目与标准答案将从试卷中移除且不可恢复；已发布或已有学生作答时服务端会拒绝删除。</p>
+        <p v-if="deleteError" class="ta-error delete-error" role="alert">{{ deleteError }}</p>
+      </div>
+      <template #footer>
+        <div class="exam-a01 overlay-actions">
+          <button type="button" class="ta-btn ta-btn-ghost" data-cancel :disabled="deleteBusy" @click="closeDelete">取消</button>
+          <button type="button" class="ta-btn ta-btn-danger" data-testid="confirm-delete" :disabled="deleteBusy" :aria-busy="deleteBusy" @click="confirmDelete">{{ deleteBusy ? '正在删除…' : '确认删除' }}</button>
+        </div>
+      </template>
+    </TeacherDialog>
+
+    <!-- 学生预览：只展示题面，不展示标准答案/私有测试。 -->
+    <TeacherDialog :model-value="previewOpen" title="学生预览" size="wide" @update:model-value="value => { previewOpen = value }">
+      <div class="exam-a01 preview-dialog">
+        <p class="publish-exam-name">{{ settings.title || exam?.title }}</p>
+        <p class="ta-help">{{ timingShortLabel(settings.timing_mode) }} · 最长答题 {{ settings.duration_minutes }} 分钟 · 共 {{ questions.length }} 题，满分 {{ formatScore(totalPoints) }} 分</p>
+        <p class="ta-alert is-info">预览仅展示题面，不包含标准答案、私有测试或任何学生作答数据。</p>
+        <ol class="preview-list">
+          <li v-for="(q, index) in questions" :key="q.id">
+            <p><strong>{{ String(index + 1).padStart(2, '0') }} · {{ QUESTION_TYPE_LABELS[q.question_type] }}（{{ q.points }} 分）</strong></p>
+            <p class="preview-prompt">{{ q.question_type === 'fill_blank' ? String(q.prompt).replace(/\[\[blank:[^\]]+\]\]/g, '____') : q.prompt }}</p>
+            <ul v-if="['single_choice', 'multi_choice'].includes(q.question_type)" class="preview-options">
+              <li v-for="(text, key) in (q.options || {})" :key="key">{{ key }}. {{ text }}</li>
+            </ul>
+            <pre v-if="q.question_type === 'code' && q.starter_code" class="preview-code">{{ q.starter_code }}</pre>
+          </li>
+        </ol>
+      </div>
+      <template #footer>
+        <div class="exam-a01 overlay-actions"><button type="button" class="ta-btn ta-btn-ghost" @click="previewOpen = false">关闭预览</button></div>
+      </template>
+    </TeacherDialog>
   </AppLayout>
 </template>
 
 <style scoped>
-/* ═══════════════════════════════════════════════════════════════════════
-   Exam Question Edit — Code Studio
-   page-head + question cards + modal form
-   ═══════════════════════════════════════════════════════════════════════ */
-.page {
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-  /* Keep this editor aligned with the platform's blue primary action color. */
-  --exam-action: var(--accent);
-  --exam-action-hover: var(--accent-hover);
+.exam-editor-page { display: flex; flex-direction: column; }
+.editor-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; }
+.editor-top-copy { min-width: 0; }
+.editor-top .back-btn { margin-bottom: 10px; }
+.title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; }
+.title-line h1 { margin: 0; font: 600 32px/1.22 var(--ta-title-font); letter-spacing: -.015em; color: #202827; overflow-wrap: anywhere; }
+.unsaved-hint { margin: 12px 0 0; padding: 10px 14px; border-left: 3px solid var(--ta-warn); background: var(--ta-warm); color: #694817; font-size: 13px; }
+.editor-loading { margin-top: 18px; }
+.exam-editor-page .editor-load-error { margin-top: 18px; }
+.editor-frame { display: grid; grid-template-columns: 196px minmax(0, 1fr) 308px; gap: 26px; align-items: start; margin-top: 20px; }
+.editor-frame.is-code { grid-template-columns: minmax(0, 1fr); }
+.exam-editor-nav { position: sticky; top: 90px; display: flex; flex-direction: column; min-width: 0; padding-right: 16px; border-right: 1px solid var(--ta-line); }
+.nav-context { margin: 0; color: var(--ta-muted); font-size: 12px; }
+.nav-context-name { margin: 2px 0 16px; color: var(--ta-ink); font-size: 13px; font-weight: 500; }
+.nav-heading { margin: 16px 0 5px; color: var(--ta-muted); font-size: 12px; }
+.editor-nav-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; padding: 8px 10px; border: 0; border-left: 3px solid transparent; border-radius: 0 3px 3px 0; background: transparent; color: #34413e; text-align: left; font-size: 13px; line-height: 1.45; }
+.editor-nav-item:hover { background: #f0f2ed; }
+.editor-nav-item.is-active { border-left-color: var(--ta-green); background: var(--ta-selected); color: var(--ta-green); font-weight: 600; }
+.editor-nav-item > span:first-child { white-space: nowrap; }
+.editor-nav-item .nav-check { font-size: 11px; font-weight: 400; white-space: nowrap; }
+.nav-check.is-ok { color: var(--ta-green); }
+.nav-check.is-bad { color: var(--ta-warn); }
+.nav-empty { padding: 4px 8px; }
+.editor-nav-question { display: flex; align-items: baseline; gap: 6px; width: 100%; padding: 6px 8px; border: 0; border-radius: 3px; background: transparent; color: #34413e; text-align: left; font-size: 12px; line-height: 1.45; }
+.editor-nav-question:hover { background: #f0f2ed; }
+.editor-nav-question.is-active { background: var(--ta-selected); color: var(--ta-green); }
+.nav-q-number { flex: none; font-variant-numeric: tabular-nums; }
+.nav-q-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-q-warn { flex: none; margin-left: auto; color: var(--ta-warn); font-weight: 700; }
+.editor-main { min-width: 0; }
+.code-editor-page { display: grid; gap: 16px; min-width: 0; padding: 22px 26px; border: 1px solid var(--ta-line); background: #fff; }
+.code-editor-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding-bottom: 14px; border-bottom: 1px solid var(--ta-line); }
+.code-editor-head .kicker { margin: 0 0 4px; color: var(--ta-green); font-size: 12px; font-weight: 600; letter-spacing: .04em; }
+.code-editor-head h2 { margin: 0 0 5px; font: 600 24px/1.3 var(--ta-title-font); color: #202827; }
+.code-base-grid { display: grid; grid-template-columns: minmax(0, 1fr) 150px; gap: 16px; }
+.code-editor-foot { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; padding-top: 14px; border-top: 1px solid var(--ta-line); }
+.discard-hint { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin: 0; }
+.discard-actions { display: inline-flex; flex-wrap: wrap; gap: 8px; }
+.question-error, .creation-check { margin: 0; }
+.question-section { min-width: 0; }
+.section-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding-bottom: 10px; border-bottom: 1px solid var(--ta-line-strong); }
+.section-meta { margin: 5px 0 0; color: var(--ta-muted); font-size: 13px; }
+.add-question { min-height: 34px; padding: 0 12px; font-size: 13px; }
+.question-list { display: grid; gap: 0; }
+.question-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 16px; padding: 18px 0; border-bottom: 1px solid var(--ta-line); }
+.question-row-main { min-width: 0; }
+.question-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.question-meta .question-index { color: var(--ta-green); font: 600 17px/1.2 var(--ta-title-font); }
+.qtype { color: #34413e; font-size: 13px; font-weight: 600; }
+.qp { color: var(--ta-muted); font-size: 13px; }
+.badge-mode { padding: 1px 6px; border-radius: 3px; background: var(--ta-selected); color: var(--ta-green); font-size: 11px; }
+.badge-mode.incomplete { background: #fcf1df; color: #8a5417; }
+.question-prompt { margin: 9px 0 0; color: #202827; font-size: 15px; font-weight: 600; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.question-options-preview { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 24px; margin-top: 10px; color: #46534f; font-size: 13px; }
+.question-options-preview b { margin-right: 8px; color: var(--ta-muted); font-weight: 500; }
+.question-actions { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: flex-end; gap: 4px 8px; }
+.question-actions .exam-row-action { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; padding: 4px 2px; }
+.question-actions .exam-row-action:disabled { color: var(--ta-faint); cursor: not-allowed; text-decoration: none; }
+.question-actions .btn-ai { color: var(--ta-green); }
+.question-actions :deep(.ai-setup-entry) { display: inline-flex; }
+.question-actions :deep(.ai-setup-trigger) { min-height: 28px; padding: 2px 8px; border: 1px solid var(--ta-line-strong); border-radius: 3px; background: #fff; color: var(--ta-ink); font-size: 12px; }
+.question-ai-config { grid-column: 1 / -1; }
+.add-more { justify-self: start; margin-top: 12px; font-size: 13px; }
+.control-rail { display: flex; flex-direction: column; gap: 22px; min-width: 0; }
+.rail-section { min-width: 0; padding-bottom: 18px; border-bottom: 1px solid var(--ta-line); }
+.rail-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.rail-heading.compact { margin-bottom: 8px; }
+.rail-heading h2 { margin: 0; font: 600 21px/1.3 var(--ta-title-font); color: #202827; }
+.rail-form { display: grid; gap: 13px; }
+.form-group { display: grid; gap: 6px; min-width: 0; }
+.form-group > label { color: var(--ta-ink); font-size: 13px; font-weight: 500; }
+.form-group .ta-select, .form-group .ta-input { min-height: 38px; padding: 6px 10px; font-size: 13px; }
+.timing-note { display: flex; align-items: flex-start; gap: 7px; margin-top: 12px; padding: 10px 12px; background: #f7f7f3; color: var(--ta-muted); font-size: 12px; line-height: 1.65; }
+.timing-note :deep(svg) { flex: none; margin-top: 2px; color: var(--ta-muted); }
+.timing-note.locked { border-left: 3px solid var(--ta-warn); background: var(--ta-warm); color: #694817; }
+.short-window-rail { margin-top: 12px; padding: 11px 12px; font-size: 12px; }
+.short-window-rail strong { display: block; font-size: 13px; }
+.short-window-rail p { margin: 3px 0 6px; }
+.short-actions { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.audience-section, .strategy-section, .publish-panel { scroll-margin-top: 90px; }
+.audience-section { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--ta-line); }
+.strategy-section { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--ta-line); }
+.strategy-heading h3 { margin: 0 0 3px; font-size: 14px; font-weight: 600; color: #202827; }
+.strategy-heading p { margin: 0 0 10px; color: var(--ta-muted); font-size: 12px; line-height: 1.55; }
+.strategy-note { margin: 8px 0 0; color: var(--ta-muted); font-size: 12px; }
+.order-toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; }
+.order-toggles .toggle { display: inline-flex; align-items: center; gap: 7px; color: var(--ta-ink); font-size: 14px; white-space: nowrap; cursor: pointer; }
+.order-toggles input[type="checkbox"], .order-toggles input[type="radio"] { flex: none; width: 16px; height: 16px; accent-color: var(--ta-green); }
+.checklist { display: grid; gap: 8px; margin-bottom: 12px; }
+.check-row { display: flex; align-items: flex-start; gap: 8px; color: var(--ta-muted); font-size: 13px; line-height: 1.5; }
+.check-row .check-icon { display: inline-grid; place-items: center; flex: none; width: 17px; height: 17px; margin-top: 1px; color: var(--ta-warn); }
+.check-row.ok { color: #34413e; }
+.check-row.ok .check-icon { color: var(--ta-green); }
+.check-row > span:nth-child(2) { min-width: 0; overflow-wrap: anywhere; }
+.check-row small { margin-left: auto; flex: none; color: var(--ta-faint); font-size: 11px; white-space: nowrap; }
+.check-row.ok small { color: var(--ta-green); }
+.makeup-form label { display: grid; gap: 4px; color: var(--ta-ink); font-size: 13px; }
+.makeup-warning { margin: 10px 0 0; padding: 9px 11px; font-size: 12px; }
+.server-check-note { margin: 10px 0; color: var(--ta-muted); font-size: 12px; line-height: 1.6; }
+.publish-panel .ta-btn { width: 100%; }
+.published-note { margin: 8px 0 10px; color: var(--ta-muted); font-size: 12px; line-height: 1.6; }
+.question-dialog-body { display: grid; gap: 15px; }
+.question-dialog-body :deep(.choice-editor) { margin-top: 0; }
+.question-dialog-body :deep(.ta-input), .question-dialog-body :deep(.ta-select) { font-size: 14px; }
+.publish-dialog { display: grid; gap: 12px; }
+.publish-exam-name { margin: 0; color: #202827; font: 600 19px/1.35 var(--ta-title-font); }
+.publish-dialog .ta-alert { margin: 0; }
+.publish-checklist { margin: 0; }
+.delete-dialog { display: grid; gap: 10px; color: #222a29; }
+.delete-target { margin: 0; color: #202827; font-size: 14px; }
+.delete-prompt { margin: 0; max-height: 96px; overflow: auto; color: #4a5753; font-size: 13px; line-height: 1.65; white-space: pre-wrap; }
+.delete-dialog .ta-alert { margin: 0; }
+.preview-dialog { display: grid; gap: 12px; }
+.preview-dialog .ta-alert { margin: 0; }
+.preview-list { display: grid; gap: 14px; margin: 0; padding: 0; list-style: none; }
+.preview-list > li { padding-bottom: 12px; border-bottom: 1px solid #e1e4df; }
+.preview-list p { margin: 0 0 5px; }
+.preview-prompt { color: #222a29; line-height: 1.7; white-space: pre-wrap; }
+.preview-options { display: grid; gap: 3px; margin: 4px 0 0; padding: 0; list-style: none; color: #4a5753; font-size: 13px; }
+.preview-code { margin: 6px 0 0; padding: 10px 12px; overflow: auto; background: #f7f7f3; color: #222a29; font: 12px/1.6 "JetBrains Mono", Consolas, monospace; white-space: pre-wrap; }
+@media (max-width: 1180px) {
+  .editor-frame { grid-template-columns: 170px minmax(0, 1fr) 280px; gap: 18px; }
 }
-
-/* The shared .btn-accent token is orange for legacy pages.  The exam editor
-   uses blue primary actions so its controls match the rest of the teacher UI. */
-.page :deep(.btn-accent) {
-  background: var(--exam-action);
-  border-color: var(--exam-action);
-  color: var(--surface);
+@media (max-width: 980px) {
+  .editor-frame { grid-template-columns: minmax(0, 1fr); }
+  .exam-editor-nav { position: static; padding: 0 0 12px; border-right: 0; border-bottom: 1px solid var(--ta-line); }
+  .exam-editor-nav .editor-nav-question { display: none; }
+  .editor-nav-item { display: inline-flex; width: auto; margin: 2px 4px 2px 0; border-left: 0; border-bottom: 2px solid transparent; }
+  .editor-nav-item.is-active { border-left-color: transparent; border-bottom-color: var(--ta-green); }
+  .nav-empty { display: none; }
+  .nav-heading:last-of-type { display: none; }
+  .editor-frame .editor-main { order: 1; }
+  .editor-frame .control-rail { order: 2; }
 }
-.page :deep(.btn-accent:hover:not(:disabled)) {
-  background: var(--exam-action-hover);
-  border-color: var(--exam-action-hover);
-  box-shadow: var(--shadow-md);
-}
-.page :deep(.btn-accent:focus-visible) {
-  outline: none;
-  box-shadow: 0 0 0 3px oklch(0.52 0.095 158 / 0.2);
-}
-
-/* ── Page Head ─────────────────────────────────────────────────────── */
-.page-head {
-  display: flex; justify-content: space-between; align-items: flex-start;
-  gap: 16px;
-}
-.back-btn { display:inline-flex; align-items:center; gap:6px; margin-bottom: 9px; color: var(--muted); }
-.title-line { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
-.page-title {
-  font-size: 27px; font-weight: 700;
-  color: var(--fg); letter-spacing: -0.02em; line-height: 1.15;
-  margin: 0;
-}
-.page-sub {
-  font-size: var(--text-sm); color: var(--muted); margin: 7px 0 0;
-}
-.status-badge { display:inline-flex; align-items:center; min-height:24px; padding:2px 9px; border-radius: var(--radius-full); font-size:11px; font-weight:650; }
-.status-badge.is-draft { background:var(--surface-subtle); color:var(--muted); }
-.status-badge.is-published { background:var(--success-bg); color:var(--success); }
-
-/* ── Two-column editor workspace ───────────────────────────────────── */
-.editor-shell { display:grid; grid-template-columns:minmax(0, 1fr) minmax(330px, 370px); gap:20px; align-items:start; }
-.question-workspace { min-width:0; }
-.question-section,.control-rail { border:1px solid var(--border); border-radius: var(--radius-lg); background:var(--surface); box-shadow:0 8px 24px oklch(0.2 0.01 150 / 0.04); }
-.question-section { overflow:hidden; }
-.section-toolbar { display:flex; align-items:flex-start; justify-content:space-between; gap:18px; padding:22px 24px; border-bottom:1px solid var(--border); }
-.section-kicker { margin:0 0 5px; color:var(--accent); font-size:10px; font-weight:750; letter-spacing:.11em; text-transform:uppercase; }
-.section-toolbar h2,.rail-heading h2 { margin:0; color:var(--fg); font-size:17px; line-height:1.3; }
-.section-toolbar > div > p:last-child { margin:5px 0 0; color:var(--muted); font-size:12px; }
-.add-question { display:inline-flex; align-items:center; gap:6px; flex:none; }
-.question-empty { display:flex; min-height:300px; flex-direction:column; align-items:center; justify-content:center; padding:40px 24px; text-align:center; color:var(--faint); }
-.question-empty strong { margin-top:12px; color:var(--fg); font-size:15px; }
-.question-empty p { margin:6px 0 18px; color:var(--muted); font-size:12px; }
-.question-empty .btn-accent { display:inline-flex; align-items:center; gap:6px; }
-.question-list { display:flex; flex-direction:column; }
-.question-row { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:18px; padding:20px 24px; border-bottom:1px solid var(--border); }
-.question-row:last-child { border-bottom:0; }
-.question-row:hover { background:var(--surface); }
-.question-meta { display:flex; align-items:center; flex-wrap:wrap; gap:9px; }
-.question-index { color:var(--faint); font-size:12px; font-variant-numeric:tabular-nums; letter-spacing:.06em; }
-.qp { font-size: var(--text-xs); color: var(--muted); }
-.qd { color:var(--muted); font-size:var(--text-sm); margin:10px 0 0; line-height:1.65; overflow-wrap:anywhere; }
-.question-actions { display:flex; align-items:flex-start; gap:4px; }
-.text-action,.icon-action { border:0; background:transparent; cursor:pointer; transition:background .16s ease,color .16s ease; }
-.text-action { display:inline-flex; align-items:center; gap:5px; min-height:32px; padding:0 8px; border-radius: var(--radius-md); color:var(--accent); font-size:12px; }
-.text-action:hover { background:var(--accent-soft); }
-.icon-action { display:grid; place-items:center; width:32px; height:32px; border-radius: var(--radius-md); color:var(--muted); }
-.icon-action:hover { background:var(--surface-subtle); color:oklch(0.32 0.02 155); }
-.icon-action.is-danger { color:var(--danger); }
-.icon-action.is-danger:hover { background:var(--danger-bg); }
-.icon-action:disabled,.text-action:disabled { opacity:.38; cursor:not-allowed; }
-.question-ai-config { grid-column:1 / -1; margin-top:18px; }
-.badge-mode {
-  display: inline-block; padding: 1px 8px; border-radius: var(--radius-md);
-  font-size: 11px; font-weight: 500;
-  background: var(--info-bg); color: var(--accent-hover);
-}
-.badge-mode.incomplete { background:var(--warning-bg); color:var(--danger); }
-
-/* ── Settings rail ─────────────────────────────────────────────────── */
-.control-rail { position:sticky; top:calc(var(--header-height) + 16px); max-height:calc(100dvh - 230px); overflow:auto; overscroll-behavior:contain; }
-.rail-section { padding:20px; }
-.rail-section + .rail-section { border-top:1px solid var(--border); }
-.rail-heading { display:flex; align-items:flex-start; justify-content:space-between; gap:12px; margin-bottom:18px; }
-.rail-heading > .app-icon { color:var(--muted); }
-.rail-heading.compact { margin-bottom:14px; }
-.rail-form { display:grid; gap:13px; }
-.rail-form .form-group,.strategy-section .form-group { margin:0; }
-.rail-form label,.strategy-section label { display:block; margin-bottom:6px; color:var(--muted); font-size:11px; font-weight:600; }
-.rail-form input,.strategy-section .ds-select { width:100%; min-height:38px; box-sizing:border-box; font-size:12px; }
-.rail-form input:disabled { background:var(--surface-subtle); color:var(--muted); }
-.timing-note { display:flex; align-items:flex-start; gap:8px; margin:15px 0 0; padding:10px 11px; border-radius: var(--radius-md); background:var(--warning-bg); color:var(--danger); font-size:10px; line-height:1.55; }
-.timing-note.locked { background:var(--surface-subtle); color:var(--muted); }
-.order-toggles { display:flex; flex-wrap:wrap; gap:14px; }
-.order-toggles .toggle { display:flex; align-items:center; gap:8px; color:var(--fg); font-size:12px; cursor:pointer; }
-.order-toggles input { accent-color:var(--accent); }
-.rail-form select { width:100%; }
-.timing-note .app-icon { flex:none; margin-top:1px; }
-.strategy-section,.audience-section { margin-top:18px; padding-top:18px; border-top:1px solid var(--border); }
-.strategy-heading { margin-bottom:13px; }
-.strategy-heading h3 { margin:0; color:var(--fg); font-size:13px; }
-.strategy-heading p { margin:4px 0 0; color:var(--muted); font-size:10px; line-height:1.5; }
-.strategy-section .form-group + .form-group { margin-top:12px; }
-.strategy-note { margin:9px 0 0; color:var(--muted); font-size:10px; line-height:1.5; }
-.rail-actions { display:grid; gap:8px; margin-top:18px; }
-.save-settings { display:flex; width:100%; align-items:center; justify-content:center; gap:6px; min-height:40px; }
-.unpublish-button { min-height:34px; border:0; background:transparent; color:var(--muted); font-size:12px; cursor:pointer; }
-.unpublish-button:hover { color:var(--accent-hover); }
-.unpublish-button:disabled { opacity:.45; cursor:not-allowed; }
-.checklist { display:grid; gap:8px; }
-.check-row { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:8px; min-height:38px; padding:7px 9px; border:1px solid var(--danger-bg); border-radius: var(--radius-md); background:var(--danger-bg); color:var(--danger); font-size:11px; }
-.check-row.ok { border-color:var(--success-bg); background:var(--success-bg); color:var(--success); }
-.check-icon { display:grid; place-items:center; width:24px; height:24px; border-radius: var(--radius-md); background:var(--danger-bg); color:var(--danger); }
-.check-row.ok .check-icon { background:var(--success-bg); color:var(--success); }
-.check-row small { color:inherit; font-size:9px; font-weight:650; }
-.server-check-note { margin:12px 0 0; color:var(--muted); font-size:10px; line-height:1.55; }
-.publish-button { width:100%; min-height:40px; margin-top:15px; }
-.published-note { margin:13px 0 0; padding:10px 11px; border-radius: var(--radius-md); background:var(--success-bg); color:var(--success); font-size:10px; line-height:1.55; }
-
-/* ── Modal ─────────────────────────────────────────────────────────── */
-.modal-overlay {
-  position: fixed; inset: 0; z-index: 100;
-  background: oklch(0.2 0.01 150 / 0.4);
-  backdrop-filter: blur(2px);
-  display: flex; align-items: flex-start; justify-content: center;
-  padding: 4vh 16px;
-}
-.modal-card {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  width: min(1040px, 96vw); max-height: 92vh; overflow: hidden;
-  box-sizing: border-box;
-  box-shadow: var(--shadow-xl);
-  display:flex; flex-direction:column;
-}
-.modal-header {
-  display:flex; align-items:flex-start; justify-content:space-between; gap:16px;
-  padding:24px 28px 18px; border-bottom:1px solid var(--border); background:var(--surface);
-}
-.modal-header p { margin:5px 0 0; color:var(--muted); font-size:13px; }
-.modal-close { border:0; background:none; color:var(--muted); font-size:26px; line-height:1; cursor:pointer; }
-.modal-body { padding:24px 28px; overflow-y:auto; }
-.modal-field { width:100%; box-sizing:border-box; }
-.editor-section { padding:0 0 22px; margin-bottom:22px; border-bottom:1px solid var(--border); }
-.editor-section:last-child { border-bottom:0; margin-bottom:0; }
-.section-heading { display:flex; align-items:center; gap:10px; margin-bottom:16px; }
-.section-heading > span { display:grid; place-items:center; width:28px; height:28px; border-radius:50%; background:var(--accent-soft); color:var(--accent); font-weight:700; font-size:13px; }
-.section-heading h4 { margin:0; font-size:16px; color:var(--fg); }
-.section-heading p { margin:3px 0 0; color:var(--muted); font-size:12px; }
-.limit-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
-.save-first-note { padding:14px 16px; border:1px solid var(--warning-bg); border-radius: var(--radius-md); background:var(--warning-bg); color:var(--danger); font-size:13px; }
-.active-optional-note { display:flex; align-items:flex-start; gap:7px; margin-bottom:14px; padding:9px 12px; border-radius: var(--radius-md); background:var(--info-bg); color:var(--accent-hover); font-size:12px; line-height:1.6; }
-.active-optional-note .app-icon { flex:none; margin-top:2px; }
-.active-optional-note strong { font-weight:650; }
-.ai-section :deep(.ai-config) { margin-top:0; }
-.ai-section :deep(.ai-config-header h4) { display:none; }
-.ai-section :deep(.ai-config-header) { justify-content:flex-end; }
-.modal-title {
-  font-size: 20px; font-weight: 650; color: var(--fg);
-  margin: 0; letter-spacing: -0.01em;
-}
-.creation-check {
-  padding: 12px 16px; border-top: 1px solid var(--border);
-  font-size: 14px; line-height: 1.6; overflow-y: auto;
-}
-.modal-actions {
-  display: flex; gap: 8px; justify-content: flex-end;
-  padding:16px 28px; border-top:1px solid var(--border); background:var(--surface);
-  box-shadow:0 -8px 22px oklch(0.2 0.01 150 / 0.04);
-}
-
-/* ── Code input (monospace textarea) ────────────────────────────────── */
-.code-input {
-  font-family: var(--font-mono); font-size: var(--text-xs);
-  background: var(--surface-sunken); line-height: 1.6;
-}
-
-@media (max-width: 1080px) {
-  .editor-shell { grid-template-columns:1fr; }
-  .control-rail { position:static; max-height:none; overflow:visible; }
-  .rail-form { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .strategy-section { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:14px; }
-  .strategy-heading,.strategy-note { grid-column:1 / -1; }
-  .strategy-section .form-group + .form-group { margin-top:0; }
-}
-
-@media (max-width: 768px) {
-  .page-head { flex-direction: column; }
-  .page-title { font-size: 24px; }
-  .section-toolbar { padding:18px; }
-  .question-row { grid-template-columns:1fr; padding:18px; }
-  .question-actions { margin-top:12px; }
-  .rail-form,.strategy-section { grid-template-columns:1fr; }
-  .strategy-heading,.strategy-note { grid-column:auto; }
-  .strategy-section .form-group + .form-group { margin-top:12px; }
-  .modal-overlay { padding:0; align-items:stretch; }
-  .modal-card { width:100vw; max-height:100vh; border-radius:0; }
-  .modal-header, .modal-body, .modal-actions { padding-left:16px; padding-right:16px; }
-  .limit-grid { grid-template-columns:1fr; gap:0; }
-}
-
-@media (max-width: 480px) {
-  .section-toolbar { align-items:stretch; flex-direction:column; }
-  .add-question { justify-content:center; width:100%; }
-  .question-meta { gap:7px; }
+@media (max-width: 720px) {
+  .editor-top { flex-direction: column; gap: 14px; }
+  .title-line h1 { font-size: 27px; }
+  .editor-frame { gap: 18px; margin-top: 14px; }
+  .question-row { grid-template-columns: 1fr; }
+  .question-actions { justify-content: flex-start; }
+  .question-options-preview { grid-template-columns: 1fr; }
+  .code-editor-page { padding: 16px; }
+  .code-editor-head { flex-direction: column; }
+  .code-base-grid { grid-template-columns: 1fr; }
 }
 </style>

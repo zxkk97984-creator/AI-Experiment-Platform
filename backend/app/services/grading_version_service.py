@@ -57,6 +57,12 @@ DEFAULT_FLOAT_RULE = {"kind": "float", "abs_tol": DEFAULT_ABS_TOL, "rel_tol": DE
 class GradingVersionError(ValueError):
     """评分版本不合法（配置问题）——调用方应转 4xx，不产生自动成绩。"""
 
+    def __init__(self, message: str, *, code: str | None = None,
+                 fields: dict | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.fields = dict(fields or {})
+
 
 def _canonical(value) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -421,9 +427,35 @@ def _lock_task_version(db: Session, version: JudgeGradingVersion) -> None:
         raise GradingVersionError("评分版本状态已变化，请刷新后重试")
 
 
+_UNSET = object()
+
+
+def _active_version_ids(db: Session, version: JudgeGradingVersion) -> set[int]:
+    query = select(JudgeGradingVersion.id).where(JudgeGradingVersion.status == "active")
+    if version.practice_problem_id is not None:
+        # 练习两种口径各自保留一个 active 版本（与启用时退役范围一致）。
+        query = query.where(
+            JudgeGradingVersion.practice_problem_id == version.practice_problem_id,
+            JudgeGradingVersion.grading_mode_snapshot == version.grading_mode_snapshot,
+        )
+    elif version.judge_question_id is not None:
+        query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
+    else:
+        query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
+    if db.get_bind().dialect.name != "sqlite":
+        # The expected-active check runs after _lock_task_version waited for the
+        # previous activator. InnoDB's plain REPEATABLE READ snapshot may still
+        # predate that commit; force a current read so stale tabs receive 409.
+        query = query.with_for_update().execution_options(populate_existing=True)
+    return set(db.scalars(query).all())
+
+
 def activate_version(db: Session, version: JudgeGradingVersion, *,
                      actor_id: int | None = None,
-                     commit: bool = False) -> JudgeGradingVersion:
+                     commit: bool = False,
+                     expected_version_id: int | None = None,
+                     expected_spec_digest: str | None = None,
+                     expected_active_version_id=_UNSET) -> JudgeGradingVersion:
     """启用版本：同题目的旧 active 自动退役（只禁止新绑定，不影响历史绑定）。
 
     ``commit`` 默认 False（与历史行为一致：只 flush）。
@@ -431,6 +463,58 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
     if version.status not in ("confirmed", "retired"):
         raise GradingVersionError("只有 confirmed 版本可以启用")
     _lock_task_version(db, version)
+    locked = db.scalar(
+        select(JudgeGradingVersion).where(JudgeGradingVersion.id == version.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    if locked is None:
+        raise GradingVersionError("评分版本不存在，请刷新后重试")
+    version = locked
+    if expected_version_id is not None and int(expected_version_id) != version.id:
+        raise GradingVersionError(
+            "请求的评分版本与当前记录不一致，请刷新后重试",
+            code="GRADING_VERSION_CONFLICT",
+            fields={"reason": "STALE_VERSION_ID",
+                    "expected_version_id": expected_version_id,
+                    "version_id": version.id, "version_number": version.version},
+        )
+    current_digest = compute_spec_digest(
+        version.payload, version.entry_function, version.compare_rules,
+        version.context_snapshot, version.rubric_id, version.score_cap_rules,
+    )
+    if version.spec_digest != current_digest:
+        raise GradingVersionError(
+            "版本内容与摘要不一致（配置已变更），请重新保存后再启用",
+            code="GRADING_VERSION_CONFLICT",
+            fields={"reason": "SPEC_DIGEST_MISMATCH", "version_id": version.id,
+                    "version_number": version.version, "spec_digest": version.spec_digest},
+        )
+    if expected_spec_digest is not None and expected_spec_digest != version.spec_digest:
+        raise GradingVersionError(
+            "候选评分版本已变化，请重新预检后再启用",
+            code="GRADING_VERSION_CONFLICT",
+            fields={"reason": "STALE_SPEC_DIGEST", "version_id": version.id,
+                    "version_number": version.version,
+                    "expected_spec_digest": expected_spec_digest,
+                    "spec_digest": version.spec_digest},
+        )
+    if expected_active_version_id is not _UNSET:
+        active_ids = _active_version_ids(db, version)
+        expected = (None if expected_active_version_id is None
+                    else int(expected_active_version_id))
+        fresh = (not active_ids) if expected is None else (active_ids == {expected})
+        if not fresh:
+            current_active = next(iter(active_ids)) if len(active_ids) == 1 else None
+            raise GradingVersionError(
+                "当前启用的评分版本已变化，请重新预检后再启用",
+                code="GRADING_VERSION_CONFLICT",
+                fields={"reason": "STALE_ACTIVE_VERSION",
+                        "expected_active_version_id": expected,
+                        "current_active_version_id": current_active,
+                        "current_active_version_ids": sorted(active_ids),
+                        "version_id": version.id, "version_number": version.version,
+                        "spec_digest": version.spec_digest},
+            )
     _validate_activation_strategy(db, version)
     query = select(JudgeGradingVersion).where(JudgeGradingVersion.status == "active")
     if version.practice_problem_id is not None:
@@ -731,6 +815,276 @@ def rubric_binding_ok(db: Session, version: JudgeGradingVersion) -> bool:
                 and context.get("rubric_version") == rubric.version)
 
 
+STEP_SAVE_DRAFT = "save_draft"
+STEP_CONFIRM = "confirm"
+STEP_ACTIVATE = "activate"
+
+
+def version_case_count(version: JudgeGradingVersion) -> int:
+    """用例总数：可信 binary_cases + 逐例隔离 groups 内用例数。"""
+    payload = version.payload if isinstance(version.payload, dict) else {}
+    binary = payload.get("binary_cases") or []
+    groups = payload.get("groups") or []
+    return len(binary) + sum(
+        len(group.get("cases") or []) for group in groups if isinstance(group, dict)
+    )
+
+
+def version_summary(version: JudgeGradingVersion | None) -> dict | None:
+    """结构化版本摘要：记录 ID 与版本序号分列，不把 ID 当序号展示。"""
+    if version is None:
+        return None
+    payload = version.payload if isinstance(version.payload, dict) else {}
+    context = version.context_snapshot if isinstance(version.context_snapshot, dict) else {}
+    return {
+        "version_id": version.id,
+        "version_number": version.version,
+        "status": version.status,
+        "execution_mode": version.execution_mode,
+        "grading_mode_snapshot": version.grading_mode_snapshot,
+        "entry_function": version.entry_function,
+        "case_count": version_case_count(version),
+        "binary_case_count": len(payload.get("binary_cases") or []),
+        "group_count": len(payload.get("groups") or []),
+        "schema_version": payload.get("schema_version"),
+        "execution_model": payload.get("execution_model"),
+        "functional_total": payload.get("functional_total"),
+        "robustness_total": payload.get("robustness_total"),
+        "spec_digest": version.spec_digest,
+        "source_digest": version.source_digest,
+        "rubric_id": version.rubric_id,
+        "confirmed_at": version.confirmed_at,
+        "activated_at": version.activated_at,
+        "isolated_case_v2_confirmed": context.get("isolated_case_v2_confirmed") is True,
+    }
+
+
+def _question_expected_grading_mode(question_kind: str, question) -> str:
+    if question_kind == "practice_problem":
+        return practice_version_mode(question)
+    return getattr(question, "grading_mode", "legacy") or "legacy"
+
+
+def _version_issue(version: JudgeGradingVersion | None, code: str, step: str,
+                   message: str, *, reason: str | None = None) -> dict:
+    summary = version_summary(version) or {}
+    return {
+        "code": code,
+        "step": step,
+        "reason_code": code,
+        "reason": reason or message,
+        "message": message,
+        "version_id": summary.get("version_id"),
+        "version_number": summary.get("version_number"),
+        "version_status": summary.get("status"),
+        "case_count": summary.get("case_count"),
+        "spec_digest": summary.get("spec_digest"),
+        "source_digest": summary.get("source_digest"),
+    }
+
+
+def _candidate_blockers(db: Session, *, question_kind: str, question,
+                        candidate: JudgeGradingVersion | None) -> list[dict]:
+    """A specific version's path to activation, as structured blockers.
+
+    Drafts only need explicit confirmation (``confirm_version`` accepts the
+    isolated-case acknowledgement in the same call), so strategy checks run
+    once a version is confirmed/retired/active.  Never relaxes the existing
+    per-case isolation, F/R weight, digest or Rubric requirements.
+    """
+    if candidate is None:
+        return [_version_issue(
+            None, "GRADING_VERSION_MISSING", STEP_SAVE_DRAFT,
+            "尚未保存评分版本草稿", reason="no_grading_version",
+        )]
+    issues: list[dict] = []
+    version_label = f"第 {candidate.version} 版（记录 ID {candidate.id}）"
+    payload = candidate.payload if isinstance(candidate.payload, dict) else {}
+    fmt_bad = (
+        payload.get("schema_version") != 2
+        or payload.get("execution_model") != "isolated_case_v2"
+        or candidate.execution_mode != "data_v1"
+    )
+    if candidate.status == "draft":
+        issues.append(_version_issue(
+            candidate, "GRADING_VERSION_DRAFT_NOT_CONFIRMED", STEP_CONFIRM,
+            f"{version_label}仍是草稿，需教师核对后确认并冻结逐例独立执行规则",
+            reason="status_draft",
+        ))
+    elif candidate.status == "active":
+        if candidate.confirmed_at is None:
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_NOT_CONFIRMED", STEP_CONFIRM,
+                f"{version_label}缺少确认记录", reason="missing_confirmed_at",
+            ))
+        if candidate.activated_at is None:
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_NOT_ACTIVATED", STEP_ACTIVATE,
+                f"{version_label}缺少启用记录", reason="missing_activated_at",
+            ))
+    elif candidate.status == "retired":
+        # Retired versions may be activated again (activate_version permits it);
+        # only real config problems block the path.
+        if candidate.confirmed_at is None:
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_NOT_CONFIRMED", STEP_CONFIRM,
+                f"{version_label}缺少确认记录，请重新确认后再启用",
+                reason="missing_confirmed_at",
+            ))
+    if fmt_bad:
+        issues.append(_version_issue(
+            candidate, "GRADING_VERSION_LEGACY_FORMAT", STEP_CONFIRM,
+            f"{version_label}不是 schema_version=2 的逐例隔离开关配置，需重新预检并保存新版本",
+            reason="legacy_execution_format",
+        ))
+    expected_mode = _question_expected_grading_mode(question_kind, question)
+    if candidate.grading_mode_snapshot != expected_mode:
+        issues.append(_version_issue(
+            candidate, "GRADING_MODE_MISMATCH", STEP_CONFIRM,
+            f"{version_label}的评分模式为 {candidate.grading_mode_snapshot}，当前题目为 {expected_mode}，请重新保存版本",
+            reason="grading_mode_snapshot_mismatch",
+        ))
+    try:
+        source_digest = compute_source_digest(candidate.payload, candidate.entry_function)
+        if candidate.source_digest != source_digest:
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_SOURCE_DIGEST_MISMATCH", STEP_CONFIRM,
+                f"{version_label}的来源摘要与内容不一致，请重新保存", reason="source_digest_mismatch",
+            ))
+    except (TypeError, ValueError):
+        issues.append(_version_issue(
+            candidate, "GRADING_VERSION_INVALID_PAYLOAD", STEP_CONFIRM,
+            f"{version_label}的用例内容无法计算来源摘要", reason="invalid_payload",
+        ))
+    try:
+        spec_digest = compute_spec_digest(
+            candidate.payload, candidate.entry_function, candidate.compare_rules,
+            candidate.context_snapshot, candidate.rubric_id, candidate.score_cap_rules,
+        )
+        if candidate.spec_digest != spec_digest:
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_SPEC_DIGEST_MISMATCH", STEP_CONFIRM,
+                f"{version_label}的内容与冻结摘要不一致，请重新保存", reason="spec_digest_mismatch",
+            ))
+    except (TypeError, ValueError):
+        issues.append(_version_issue(
+            candidate, "GRADING_VERSION_INVALID_PAYLOAD", STEP_CONFIRM,
+            f"{version_label}的配置无法计算冻结摘要", reason="invalid_spec",
+        ))
+    try:
+        validate_payload(candidate.payload)
+    except (GradingVersionError, TypeError, ValueError) as exc:
+        issues.append(_version_issue(
+            candidate, "GRADING_VERSION_INVALID_PAYLOAD", STEP_CONFIRM,
+            f"{version_label}的用例数据不合法：{exc}", reason="invalid_payload",
+        ))
+    if candidate.status in ("confirmed", "retired", "active") and not fmt_bad:
+        try:
+            _validate_activation_strategy(db, candidate)
+        except GradingVersionError as exc:
+            message = str(exc)
+            if "逐例" in message or "确认" in message:
+                code, step = "GRADING_VERSION_ISOLATION_NOT_CONFIRMED", STEP_CONFIRM
+            elif "F=60" in message:
+                code, step = "GRADING_VERSION_INVALID_WEIGHTS", STEP_ACTIVATE
+            elif "Rubric" in message or "rubric" in message:
+                code, step = "GRADING_VERSION_RUBRIC_REQUIRED", STEP_ACTIVATE
+            elif "binary_cases" in message:
+                code, step = "GRADING_VERSION_INVALID_PAYLOAD", STEP_CONFIRM
+            else:
+                code, step = "GRADING_VERSION_STRATEGY_INVALID", STEP_ACTIVATE
+            issues.append(_version_issue(
+                candidate, code, step, f"{version_label}：{message}", reason=code.lower(),
+            ))
+    return issues
+
+
+def diagnose_question_baseline(db: Session, *, question_kind: str, question,
+                               lock: bool = False) -> dict:
+    """Read-only diagnosis of whether a question has an executable current baseline.
+
+    Mirrors ``_executable_current_version`` for publish preflight without
+    returning secret payloads, and explains every gap as a structured issue
+    (record ID vs ordinal kept separate).  ``lock=True`` takes current locking
+    reads for use inside the publish confirmation transaction.
+    """
+    model = question_model_for(question_kind)
+    target = (
+        JudgeGradingVersion.judge_question_id if question_kind == "assignment"
+        else JudgeGradingVersion.exam_question_id if question_kind == "exam"
+        else JudgeGradingVersion.practice_problem_id
+    )
+    query = (
+        select(JudgeGradingVersion).where(target == question.id)
+        .order_by(JudgeGradingVersion.version.desc(), JudgeGradingVersion.id.desc())
+    )
+    if lock:
+        query = query.with_for_update().execution_options(populate_existing=True)
+    versions = db.scalars(query).all()
+    if lock:
+        refreshed = db.scalar(
+            select(model).where(model.id == question.id).with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if refreshed is not None:
+            question = refreshed
+    by_id = {row.id: row for row in versions}
+    active = next((row for row in versions if row.status == "active"), None)
+    latest = versions[0] if versions else None
+    current_id = getattr(question, "current_grading_version_id", None)
+    current = by_id.get(current_id) if current_id is not None else None
+
+    executable = None
+    issues: list[dict] = []
+    if not versions:
+        issues = _candidate_blockers(db, question_kind=question_kind, question=question,
+                                     candidate=None)
+    else:
+        candidate = current or active or latest
+        issues = _candidate_blockers(db, question_kind=question_kind, question=question,
+                                     candidate=candidate)
+        if current is None and active is not None:
+            issues.append(_version_issue(
+                active, "GRADING_VERSION_NOT_BOUND", STEP_ACTIVATE,
+                f"已有启用版本第 {active.version} 版（记录 ID {active.id}），但题目尚未绑定当前启用版本",
+                reason="current_grading_version_id_missing",
+            ))
+        if candidate.status == "confirmed":
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_NOT_ACTIVE", STEP_ACTIVATE,
+                f"第 {candidate.version} 版（记录 ID {candidate.id}）已确认但尚未启用",
+                reason="status_confirmed_not_active",
+            ))
+        elif candidate.status == "retired":
+            issues.append(_version_issue(
+                candidate, "GRADING_VERSION_RETIRED", STEP_ACTIVATE,
+                f"第 {candidate.version} 版（记录 ID {candidate.id}）已退役且当前未启用",
+                reason="status_retired",
+            ))
+        if (current is not None and active is not None and candidate is current
+                and current.id == active.id and current.status == "active" and not issues):
+            executable = current
+
+    # Dedupe while preserving order.
+    seen: set[tuple] = set()
+    unique_issues: list[dict] = []
+    for issue in issues:
+        key = (issue.get("code"), issue.get("step"), issue.get("version_id"), issue.get("message"))
+        if key not in seen:
+            seen.add(key)
+            unique_issues.append(issue)
+    return {
+        "ready": executable is not None,
+        "question_id": question.id,
+        "grading_mode": getattr(question, "grading_mode", None),
+        "current_grading_version_id": current_id,
+        "active_version": version_summary(active),
+        "latest_version": version_summary(latest),
+        "executable_version": version_summary(executable),
+        "issues": unique_issues,
+    }
+
+
 # ─────────────────────────────────────────────────────────────
 # 启用前预检（批次三 3E）：不得自行假定"没有教学影响"
 # ─────────────────────────────────────────────────────────────
@@ -738,7 +1092,26 @@ def rubric_binding_ok(db: Session, version: JudgeGradingVersion) -> bool:
 IN_FLIGHT_STATUSES = ("queued", "running")
 
 
-def enablement_preflight(db: Session, *, question_kind: str, question_id: int) -> dict:
+def _question_order_index(db: Session, question_kind: str, question_id: int) -> int | None:
+    """1-based position of the question inside its task (by question ID order)."""
+    if question_kind not in ("assignment", "exam"):
+        return None
+    model = question_model_for(question_kind)
+    scope_column = model.assignment_id if question_kind == "assignment" else model.exam_id
+    scope_id = db.scalar(select(scope_column).where(model.id == question_id))
+    if scope_id is None:
+        return None
+    ids = db.scalars(
+        select(model.id).where(scope_column == scope_id).order_by(model.id)
+    ).all()
+    try:
+        return ids.index(question_id) + 1
+    except ValueError:
+        return None
+
+
+def enablement_preflight(db: Session, *, question_kind: str, question_id: int,
+                         version_id: int | None = None) -> dict:
     """启用 data_v1 前的影响面核查。
 
     返回：
@@ -750,6 +1123,15 @@ def enablement_preflight(db: Session, *, question_kind: str, question_id: int) -
     * ``started_exams``（考试题）：仍在进行中的考试场次数——这些场次使用开考时冻结的
       版本，不受后续切换影响；
     * ``blocking`` / ``warnings``：给调用方直接展示的结论。
+
+    结构化字段（兼容原有 ``blocking`` / ``warnings`` 字符串）：
+
+    * ``blockers``：每项含 ``code`` / ``step`` / ``reason`` / ``question_id`` /
+      ``question_index`` / ``version_id`` / ``version_number`` / ``case_count`` /
+      ``spec_digest`` 等，记录 ID 与版本序号分列；
+    * ``steps``：保存草稿、确认并冻结逐例规则、启用三个独立步骤的状态与阻塞项；
+    * ``candidate_version``：本次预检针对的版本摘要（默认最新版，可用 ``version_id`` 指定）；
+    * ``expected_active_version_id``：页面调用激活接口时回传的当前活动版本记录 ID。
     """
     if question_kind not in ("assignment", "exam", "practice_problem"):
         raise GradingVersionError("question_kind 必须是 assignment 或 exam 或 practice_problem")
@@ -809,18 +1191,125 @@ def enablement_preflight(db: Session, *, question_kind: str, question_id: int) -
                                     "status": active.status}
     report["in_flight"] = int(in_flight)
     report["unbound_legacy"] = int(unbound)
+    question_model = question_model_for(question_kind)
+    question = db.get(question_model, question_id)
+    target_column = (
+        JudgeGradingVersion.judge_question_id if question_kind == "assignment"
+        else JudgeGradingVersion.exam_question_id if question_kind == "exam"
+        else JudgeGradingVersion.practice_problem_id
+    )
+    candidate = None
+    if version_id is not None:
+        candidate = db.get(JudgeGradingVersion, version_id)
+        if candidate is None or getattr(candidate, target_column.key) != question_id:
+            raise GradingVersionError("指定的评分版本不存在或不属于该题目")
+    else:
+        candidate = db.scalar(
+            select(JudgeGradingVersion).where(target_column == question_id)
+            .order_by(JudgeGradingVersion.version.desc(), JudgeGradingVersion.id.desc())
+            .limit(1)
+        )
+    index = _question_order_index(db, question_kind, question_id)
+    question_label = getattr(question, "title", None) or getattr(question, "prompt", None)
+    candidate_summary = version_summary(candidate)
+    structural_blockers: list[dict] = []
+    structural_warnings: list[dict] = []
     if in_flight:
-        report["blocking"].append(
-            f"有 {in_flight} 个任务正在排队或判题中，切换版本前必须先等它们结束")
+        message = f"有 {in_flight} 个任务正在排队或判题中，切换版本前必须先等它们结束"
+        report["blocking"].append(message)
+        structural_blockers.append({
+            "code": "IN_FLIGHT_GRADING",
+            "step": STEP_ACTIVATE,
+            "reason_code": "IN_FLIGHT_GRADING",
+            "reason": "in_flight_grading",
+            "message": message,
+            "question_id": question_id,
+            "question_index": index,
+            "question_title": question_label,
+            "version_id": candidate_summary["version_id"] if candidate_summary else None,
+            "version_number": candidate_summary["version_number"] if candidate_summary else None,
+            "case_count": candidate_summary["case_count"] if candidate_summary else None,
+            "spec_digest": candidate_summary["spec_digest"] if candidate_summary else None,
+            "source_digest": candidate_summary["source_digest"] if candidate_summary else None,
+            "in_flight": int(in_flight),
+        })
+    candidate_issues = (
+        _candidate_blockers(db, question_kind=question_kind, question=question,
+                            candidate=candidate) if question is not None else []
+    )
+    for issue in candidate_issues:
+        enriched = {
+            **issue,
+            "question_id": question_id,
+            "question_index": index,
+            "question_title": question_label,
+        }
+        structural_blockers.append(enriched)
+        message = enriched.get("message") or enriched.get("reason") or "评分版本尚未满足启用条件"
+        if message not in report["blocking"]:
+            report["blocking"].append(message)
     if unbound:
-        report["warnings"].append(
-            f"有 {unbound} 条历史记录没有评分版本基线：启用后若被重新判题将转人工复核")
+        message = f"有 {unbound} 条历史记录没有评分版本基线：启用后若被重新判题将转人工复核"
+        report["warnings"].append(message)
+        structural_warnings.append({
+            "code": "UNBOUND_LEGACY_RECORDS", "reason_code": "UNBOUND_LEGACY_RECORDS",
+            "reason": "unbound_legacy", "message": message, "count": int(unbound),
+            "question_id": question_id, "question_index": index,
+        })
     if report["started_exams"]:
-        report["warnings"].append(
-            f"有 {report['started_exams']} 场考试仍在进行：它们使用开考时冻结的版本，不受本次切换影响")
-    if not report["blocking"]:
-        report["blocking"] = []
-    report["ready"] = not report["blocking"]
+        message = f"有 {report['started_exams']} 场考试仍在进行：它们使用开考时冻结的版本，不受本次切换影响"
+        report["warnings"].append(message)
+        structural_warnings.append({
+            "code": "STARTED_EXAMS_FROZEN", "reason_code": "STARTED_EXAMS_FROZEN",
+            "reason": "started_exams", "message": message,
+            "count": int(report["started_exams"]),
+            "question_id": question_id, "question_index": index,
+        })
+    confirm_blockers = [
+        item for item in structural_blockers
+        if item.get("step") == STEP_CONFIRM
+        and item.get("code") != "GRADING_VERSION_DRAFT_NOT_CONFIRMED"
+    ]
+    activate_blockers = [
+        item for item in structural_blockers if item.get("step") == STEP_ACTIVATE
+    ]
+
+    def step(key: str, label: str, done: bool, blocked: list[dict]) -> dict:
+        status = "done" if done else ("blocked" if blocked else "pending")
+        return {"key": key, "label": label, "status": status,
+                "done": done, "issues": blocked}
+
+    confirm_done = bool(
+        candidate is not None and candidate.status in ("confirmed", "active", "retired")
+        and not confirm_blockers
+    )
+    activate_done = bool(
+        candidate is not None and candidate.status == "active" and not activate_blockers
+    )
+    steps = [
+        # 缺少草稿是“待保存”的可执行步骤，不是保存动作被阻塞。
+        step(STEP_SAVE_DRAFT, "保存评分版本草稿", candidate is not None, []),
+        step(STEP_CONFIRM, "确认并冻结逐例独立执行规则", confirm_done, confirm_blockers),
+        step(STEP_ACTIVATE, "启用版本", activate_done, activate_blockers),
+    ]
+    report.update({
+        "question": {
+            "id": question_id,
+            "index": index,
+            "title": question_label,
+            "grading_mode": getattr(question, "grading_mode", None) if question is not None else None,
+            "current_grading_version_id": getattr(question, "current_grading_version_id", None)
+            if question is not None else None,
+        },
+        "question_index": index,
+        "candidate_version": candidate_summary,
+        "active_version_detail": version_summary(active),
+        "expected_active_version_id": active.id if active is not None else None,
+        "blockers": structural_blockers,
+        "warnings_detail": structural_warnings,
+        "steps": steps,
+    })
+    report["ready"] = not structural_blockers
     return report
 
 

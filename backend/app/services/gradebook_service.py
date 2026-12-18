@@ -1,8 +1,13 @@
 """Decimal weighted grades with explicit missing/exemption decisions and frozen publications."""
+import base64
+import binascii
+from collections import Counter
 from copy import deepcopy
 import csv
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
+import hmac
 from io import BytesIO, StringIO
 import json
 from uuid import uuid4
@@ -12,6 +17,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, func, or_, select, update
 
 from app.errors import api_error
+from app.config import get_settings
 from app.models import (AcademicTerm, Assignment, AuditEvent, CodeGrade, Course, Exam, ExamQuestion, ExamSubmission,
                         ExperimentModule, ExperimentRecord, ExperimentSubmission, JudgeQuestion,
                         LabGradeRevision, LabRecord, LabRun, LabSubmission, Lesson, Submission, TeachingClass, User)
@@ -26,6 +32,31 @@ from app.services.gradebook_sources import preload_sources
 from app.services.submission_status import has_manual_final
 
 HUNDRED = Decimal(100)
+GRADEBOOK_CONFIRM_TTL_SECONDS = 15 * 60
+MAX_PREFLIGHT_ENTRIES = 500
+
+# 发布阻塞与分项状态使用独立词表：免修、未安排、已确认缺交是状态，不是阻塞，
+# 不得为了凑一个「全部问题」总数而与缺交待确认/来源未就绪相加。
+_BLOCKER_META = {
+    'MISSING_CONFIRMATION_PENDING': ('missing_confirmation_pending', '缺交待确认'),
+    'SOURCE_NOT_READY': ('source_not_ready', '来源未就绪'),
+    'MANUAL_PENDING': ('manual_pending', '人工成绩待录入或待评分'),
+    'UNALLOCATED_WEIGHTS': ('unallocated_weights', '分项比例待分配'),
+    'CATEGORY_WEIGHTS_INCOMPLETE': ('category_weights_incomplete', '栏目内比例未合计100%'),
+    'CATEGORY_UNALLOCATED': ('category_unallocated', '整栏分项比例待分配'),
+    'CATEGORY_ALL_EXEMPT': ('category_all_exempt', '整栏均免修'),
+    'CATEGORY_ALL_NOT_ASSIGNED': ('category_all_not_assigned', '整栏均未安排'),
+    'CATEGORY_NO_SCORABLE_ITEMS': ('category_no_scorable_items', '整栏无可计分项'),
+}
+_STATUS_META = {
+    'scored': ('已评分', False),
+    'manual_pending': ('人工成绩待录入或待评分', True),
+    'missing_confirmation_pending': ('缺交待确认', True),
+    'source_not_ready': ('来源未就绪', True),
+    'not_assigned': ('未安排', False),
+    'missing': ('已确认缺交', False),
+    'exempt': ('免修', False),
+}
 
 
 def decimal(value):
@@ -36,6 +67,204 @@ def decimal(value):
 
 def score_text(value):
     return str(value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)) if value is not None else None
+
+
+def _blocker(code, message, *, student_id=None, column=None, category=None, **extra):
+    group, label = _BLOCKER_META[code]
+    item = {'code': code, 'group': group, 'label': label, 'message': message}
+    if student_id is not None:
+        item['student_id'] = student_id
+    if column is not None:
+        item['column'] = column
+        item['column_key'] = column
+    if category is not None:
+        item['category'] = category
+        item['category_key'] = category
+    item.update(extra)
+    return item
+
+
+def _summarize_blockers(blockers):
+    by_code, by_group = Counter(), Counter()
+    students_by_code, students_by_group = {}, {}
+    columns_by_code = {}
+    for item in blockers:
+        code, group = item['code'], item['group']
+        by_code[code] += 1
+        by_group[group] += 1
+        if item.get('student_id') is not None:
+            students_by_code.setdefault(code, set()).add(item['student_id'])
+            students_by_group.setdefault(group, set()).add(item['student_id'])
+        if item.get('column') is not None:
+            columns_by_code.setdefault(code, set()).add(item['column'])
+    groups = []
+    for code in sorted(by_code):
+        group, label = _BLOCKER_META[code]
+        groups.append({
+            'code': code, 'group': group, 'label': label,
+            'count': by_code[code],
+            'student_count': len(students_by_code.get(code, ())),
+            'column_count': len(columns_by_code.get(code, ())),
+        })
+    all_students = {item['student_id'] for item in blockers if item.get('student_id') is not None}
+    all_columns = {item['column'] for item in blockers if item.get('column') is not None}
+    return {
+        'total': len(blockers),
+        'student_count': len(all_students),
+        'column_count': len(all_columns),
+        'groups': groups,
+        'by_code': {code: by_code[code] for code in sorted(by_code)},
+        'by_group': {group: by_group[group] for group in sorted(by_group)},
+    }
+
+
+def _summarize_status(rows):
+    by_code, students = Counter(), {}
+    for row in rows:
+        for cell in row['cells'].values():
+            code = cell['status_code']
+            by_code[code] += 1
+            students.setdefault(code, set()).add(row['student_id'])
+    groups = []
+    for code in _STATUS_META:
+        if not by_code[code]:
+            continue
+        label, may_block = _STATUS_META[code]
+        groups.append({
+            'code': code, 'label': label, 'count': by_code[code],
+            'student_count': len(students.get(code, ())), 'may_block': may_block,
+        })
+    return {
+        'total': sum(by_code.values()),
+        'groups': groups,
+        'by_code': {code: by_code[code] for code in _STATUS_META if by_code[code]},
+        # 提示调用方：这是分项状态分布，不是可发布阻塞合计。
+        'blocking_total': None,
+        'note': '状态计数与发布阻塞分别统计；未安排、已确认缺交、免修本身不是发布阻塞，不能与 blocker_summary.total 相加。',
+    }
+
+
+def paginate_draft_blockers(draft, offset=0, limit=100):
+    """Return a page of blockers without changing the full preview hash or summaries."""
+    if draft is None:
+        return draft
+    blockers = draft.get('blockers') or []
+    total = len(blockers)
+    offset = max(0, int(offset))
+    limit = max(1, min(500, int(limit)))
+    draft['blockers'] = blockers[offset:offset + limit]
+    draft['blocker_pagination'] = {
+        'offset': offset, 'limit': limit, 'total': total,
+        'returned': len(draft['blockers']),
+        'has_more': offset + len(draft['blockers']) < total,
+    }
+    return draft
+
+
+def _confirmation_secret():
+    return get_settings().secret_key.encode('utf-8')
+
+
+def _encode_token_body(payload):
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return base64.urlsafe_b64encode(raw).decode('ascii').rstrip('=')
+
+
+def _issue_confirmation_token(payload):
+    expires_at = utc_now() + timedelta(seconds=GRADEBOOK_CONFIRM_TTL_SECONDS)
+    envelope = {'v': 1, 'exp': int(expires_at.timestamp()), **payload}
+    body = _encode_token_body(envelope)
+    signature = hmac.new(_confirmation_secret(), body.encode('ascii'), hashlib.sha256).hexdigest()
+    return f'{body}.{signature}', expires_at.isoformat()
+
+
+def _verify_confirmation_token(token, *, operation, offering_id, actor_id, expected_revision, fingerprint):
+    if not isinstance(token, str) or '.' not in token or len(token) > 512:
+        return False
+    body, signature = token.rsplit('.', 1)
+    expected_signature = hmac.new(_confirmation_secret(), body.encode('ascii'), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, expected_signature):
+        return False
+    try:
+        padded = body + '=' * (-len(body) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode('ascii')).decode('utf-8'))
+    except (ValueError, UnicodeDecodeError, binascii.Error, json.JSONDecodeError):
+        return False
+    return (
+        payload.get('v') == 1
+        and payload.get('op') == operation
+        and payload.get('offering_id') == offering_id
+        and payload.get('actor_id') == actor_id
+        and payload.get('expected_revision') == expected_revision
+        and payload.get('fingerprint') == fingerprint
+        and isinstance(payload.get('exp'), int)
+        and payload['exp'] > int(utc_now().timestamp())
+    )
+
+
+def _configuration_fingerprint(offering_id, expected_revision, actor_id, categories_cfg):
+    normalized = []
+    for category in categories_cfg:
+        normalized.append({
+            'key': category.key, 'title': category.title, 'weight': str(category.weight),
+            'weight_mode': category.weight_mode, 'columns': [
+                {'key': col.key, 'title': col.title,
+                 'weight': str(col.weight) if col.weight is not None else None,
+                 'source_kind': col.source_kind, 'source_id': col.source_id,
+                 'selection': col.selection, 'allocation_status': col.allocation_status}
+                for col in category.columns
+            ],
+        })
+    raw = json.dumps({
+        'op': 'config', 'offering_id': offering_id, 'expected_revision': expected_revision,
+        'actor_id': actor_id, 'categories': normalized,
+    }, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _binding_fingerprint(offering_id, expected_revision, actor_id, column_id, kind, ident, enabled, dest_id):
+    raw = json.dumps({
+        'op': 'binding', 'offering_id': offering_id, 'expected_revision': expected_revision,
+        'actor_id': actor_id, 'column_id': column_id, 'kind': kind, 'ident': ident,
+        'enabled': bool(enabled), 'dest_id': dest_id,
+    }, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _iso(value):
+    return as_utc(value).isoformat() if value is not None else None
+
+
+def _history_boundary(db, book, *, draft_revision=None):
+    """Describe the immutable boundary without exposing any draft mutation as history."""
+    if book is None:
+        return {
+            'draft_revision': draft_revision or 0,
+            'published_snapshot_id': None, 'published_revision': None, 'published_at': None,
+            'latest_snapshot_id': None, 'latest_snapshot_kind': None,
+            'latest_snapshot_revision': None, 'history_count': 0,
+            'frozen': True, 'preserved': True,
+            'message': '当前尚无已发布历史快照；本次只影响草稿。',
+        }
+    snapshots = db.scalars(select(GradebookSnapshot).where(
+        GradebookSnapshot.gradebook_id == book.id).order_by(GradebookSnapshot.revision.desc(),
+                                                           GradebookSnapshot.created_at.desc())).all()
+    published = next((row for row in snapshots if row.id == book.published_snapshot_id), None)
+    latest = snapshots[0] if snapshots else None
+    return {
+        'draft_revision': book.revision if draft_revision is None else draft_revision,
+        'published_snapshot_id': published.id if published else None,
+        'published_revision': published.revision if published else None,
+        'published_at': _iso(published.created_at) if published else None,
+        'latest_snapshot_id': latest.id if latest else None,
+        'latest_snapshot_kind': latest.kind if latest else None,
+        'latest_snapshot_revision': latest.revision if latest else None,
+        'latest_snapshot_at': _iso(latest.created_at) if latest else None,
+        'history_count': len(snapshots),
+        'frozen': True, 'preserved': True,
+        'message': ('官方历史快照保持不变，本操作只影响未发布草稿与后续发布。'
+                    if snapshots else '当前尚无已发布历史快照；本次只影响草稿。'),
+    }
 
 
 # 新课程四类模板：平时 20 / 实验 30 / 期中 20 / 期末 30，教师可调整。
@@ -185,6 +414,268 @@ def config_read(db, book, *, lock=False):
          'allocation_status': col.allocation_status} for col in columns if col.category_id == c.id]} for c in groups]
 
 
+def _entry_impact_rows(db, entries):
+    """Serialize draft entries that a destructive configuration change would remove/reset."""
+    ids = {entry.student_id for entry in entries}
+    users = ({user.id: user for user in db.scalars(select(User).where(User.id.in_(ids)))}
+             if ids else {})
+    rows = []
+    for entry in entries:
+        student = users.get(entry.student_id)
+        rows.append({
+            'student_id': entry.student_id,
+            'student_no': student.student_no if student else None,
+            'student_name': student.real_name if student else None,
+            'state': entry.state,
+            'score': score_text(entry.score) if entry.score is not None else None,
+            'reason': entry.reason,
+            'unpublished': True,
+        })
+    return rows
+
+
+def _config_impact_data(db, book, categories_cfg, *, old_categories, old_columns,
+                        reported_revision=None, lock=False, initializing=False):
+    keep_column_keys = {col.key for cat in categories_cfg for col in cat.columns}
+    new_columns = {col.key: col for cat in categories_cfg for col in cat.columns}
+    category_by_id = {cat.id: cat for cat in old_categories}
+    removed = [col for col in old_columns if col.key not in keep_column_keys]
+    reassigned = [
+        col for col in old_columns
+        if col.key in new_columns
+        and (col.source_kind, col.source_id) != (new_columns[col.key].source_kind,
+                                                 new_columns[col.key].source_id)
+    ]
+    affected = {col.id: ('delete', col) for col in removed}
+    affected.update({col.id: ('reassign', col) for col in reassigned})
+    entries_by_column = {}
+    serialized_entries = []
+    state_counts = Counter()
+    student_ids = set()
+    if affected:
+        rows = db.execute(
+            select(GradebookEntry, User)
+            .join(User, User.id == GradebookEntry.student_id)
+            # state='auto' 只是清除人工覆盖、回到自动取分的标记，不是待保护的
+            # 手工成绩；重绑来源时它会自然归零，不计入受影响手工记录。
+            .where(GradebookEntry.column_id.in_(list(affected)), GradebookEntry.state != 'auto')
+            .order_by(GradebookEntry.column_id, User.student_no, GradebookEntry.student_id)
+        ).all()
+        for entry, student in rows:
+            action, column = affected[entry.column_id]
+            old_category = category_by_id.get(column.category_id)
+            entries_by_column[column.id] = entries_by_column.get(column.id, 0) + 1
+            state_counts[entry.state] += 1
+            student_ids.add(entry.student_id)
+            if len(serialized_entries) < MAX_PREFLIGHT_ENTRIES:
+                serialized_entries.append({
+                    'student_id': entry.student_id,
+                    'student_no': student.student_no,
+                    'student_name': student.real_name,
+                    'column_key': column.key,
+                    'column_title': column.title,
+                    'category_key': old_category.key if old_category else None,
+                    'state': entry.state,
+                    'score': score_text(entry.score) if entry.score is not None else None,
+                    'reason': entry.reason,
+                    'action': 'delete' if action == 'delete' else 'reset',
+                    'unpublished': True,
+                })
+    affected_columns = []
+    for column in old_columns:
+        if column.id not in affected:
+            continue
+        action, _ = affected[column.id]
+        old_category = category_by_id.get(column.category_id)
+        configured = new_columns.get(column.key)
+        affected_columns.append({
+            'key': column.key, 'column_key': column.key, 'title': column.title,
+            'category_key': old_category.key if old_category else None,
+            'source_kind': column.source_kind, 'source_id': column.source_id,
+            'action': action,
+            'new_source_kind': configured.source_kind if action == 'reassign' else None,
+            'new_source_id': configured.source_id if action == 'reassign' else None,
+            'entry_count': entries_by_column.get(column.id, 0),
+        })
+    history = _history_boundary(db, book, draft_revision=reported_revision)
+    total_entries = sum(entries_by_column.values())
+    return {
+        'destructive': bool(affected),
+        # 只有从未建册的首次配置（revision 0）无需确认；已有成绩册上的删栏/换来源
+        # 即使当前记录已被清空也必须先预检确认，历史边界始终随预检返回。
+        'requires_confirmation': bool(affected) and not initializing,
+        'affected_columns': affected_columns,
+        'affected_entries': serialized_entries,
+        'affected_entries_total': total_entries,
+        'affected_entries_truncated': total_entries > len(serialized_entries),
+        'affected_entry_state_counts': {state: state_counts[state] for state in sorted(state_counts)},
+        'affected_student_count': len(student_ids),
+        'history_boundary': history,
+    }
+
+
+def _confirmation_payload(impact, *, offering_id, expected_revision):
+    return {
+        'offering_id': offering_id, 'expected_revision': expected_revision,
+        **impact,
+        # 完整影响始终保留；受影响条目明细在序列化层最多列出前 500 条。
+        'affected_entries_truncated': impact['affected_entries_total'] > len(impact['affected_entries']),
+    }
+
+
+def preflight_config(db, offering_id, actor, payload):
+    """Read-only impact preflight for a proposed configuration, with a stateless HMAC token."""
+    lock_authority(db, offering_id, actor, write=True)
+    book = book_for(db, offering_id)
+    current_revision = book.revision if book else 0
+    if current_revision != payload.expected_revision:
+        raise api_error(409, 'GRADEBOOK_REVISION_CONFLICT', '成绩簿已被其他操作修改，请刷新后重试')
+    old_categories, old_columns = categories(db, book) if book else ([], [])
+    impact = _config_impact_data(
+        db, book, payload.categories, old_categories=old_categories, old_columns=old_columns,
+        reported_revision=payload.expected_revision, initializing=payload.expected_revision == 0,
+    )
+    token = expires_at = None
+    if impact['requires_confirmation']:
+        fingerprint = _configuration_fingerprint(
+            offering_id, payload.expected_revision, actor.id, payload.categories,
+        )
+        token, expires_at = _issue_confirmation_token({
+            'op': 'config', 'offering_id': offering_id, 'actor_id': actor.id,
+            'expected_revision': payload.expected_revision, 'fingerprint': fingerprint,
+        })
+    result = {
+        **_confirmation_payload(impact, offering_id=offering_id,
+                                expected_revision=payload.expected_revision),
+        'requires_confirmation': impact['requires_confirmation'],
+        'confirmation_token': token,
+        'confirmation_expires_at': expires_at,
+    }
+    result['impact'] = {key: deepcopy(value) for key, value in result.items()
+                        if key not in ('impact', 'confirmation_token', 'confirmation_expires_at')}
+    return result
+
+
+def preflight_restore_default(db, offering_id, actor, payload):
+    config = ConfigUpdate(expected_revision=payload.expected_revision,
+                          categories=book_config_for(db, offering_id))
+    return preflight_config(db, offering_id, actor, config)
+
+
+def _binding_action(column, old, dest, enabled):
+    if not enabled:
+        return 'disable'
+    actions = []
+    if column.inactive:
+        actions.append('reactivate')
+    if dest.id != old.id:
+        actions.append('move_category')
+    return '_and_'.join(actions) or 'noop'
+
+
+def _binding_impact_data(db, book, column, old, dest, *, kind, ident, enabled, draft, entries):
+    history = _history_boundary(db, book)
+    action = _binding_action(column, old, dest, enabled)
+    serialized = _entry_impact_rows(db, entries)
+    entry_action = 'deactivate' if not enabled else action
+    for row in serialized:
+        row.update({
+            'column_key': column.key, 'column_title': column.title,
+            'category_key': old.key, 'action': entry_action,
+        })
+    any_scores = any(cell.get('score') is not None
+                     for row in draft['rows'] for cell in row['cells'].values())
+    requires = bool(entries or book.published_snapshot_id or any_scores or column.inactive)
+    return {
+        'destructive': True,
+        'requires_confirmation': requires,
+        'action': action,
+        'affected_columns': [{
+            'key': column.key, 'column_key': column.key, 'title': column.title,
+            'category_key': old.key, 'source_kind': column.source_kind,
+            'source_id': column.source_id, 'action': action,
+            'from_enabled': not column.inactive, 'to_enabled': enabled,
+            'from_category': old.key, 'to_category': dest.key,
+            'entry_count': len(entries),
+        }],
+        'affected_entries': serialized,
+        'affected_entries_total': len(entries),
+        'affected_entries_truncated': False,
+        'affected_entry_state_counts': dict(Counter(entry.state for entry in entries)),
+        'affected_student_count': len({entry.student_id for entry in entries}),
+        'history_boundary': history,
+    }
+
+
+def preflight_binding(db, offering_id, actor, kind, ident, binding):
+    lock_authority(db, offering_id, actor, write=True)
+    if not binding:
+        binding = None
+    enabled = binding is None or binding.enabled
+    key = binding.category_key if binding else None
+    source_target(db, kind, ident, offering_id)
+    book = book_for(db, offering_id)
+    column = bound_column(db, offering_id, kind, ident) if book else None
+    empty_history = _history_boundary(db, book)
+    if column is None:
+        return {
+            'offering_id': offering_id, 'destructive': False, 'requires_confirmation': False,
+            'requires_creation': bool(enabled), 'confirmation_token': None,
+            'confirmation_expires_at': None, 'affected_columns': [], 'affected_entries': [],
+            'affected_entries_total': 0, 'affected_entries_truncated': False,
+            'affected_entry_state_counts': {}, 'affected_student_count': 0,
+            'history_boundary': empty_history,
+            'impact': {
+                'destructive': False, 'requires_confirmation': False,
+                'requires_creation': bool(enabled),
+                'affected_columns': [], 'affected_entries': [], 'affected_entries_total': 0,
+                'history_boundary': deepcopy(empty_history),
+            },
+        }
+    old = db.get(GradebookCategory, column.category_id)
+    dest = old
+    if enabled and key:
+        dest = db.scalar(select(GradebookCategory).where(
+            GradebookCategory.gradebook_id == book.id, GradebookCategory.key == key))
+        if dest is None:
+            raise api_error(422, 'GRADEBOOK_CATEGORY_NOT_FOUND', '分类不存在，请刷新')
+    if column.inactive == (not enabled) and dest.id == old.id:
+        return {
+            'offering_id': offering_id, 'destructive': False, 'requires_confirmation': False,
+            'confirmation_token': None, 'confirmation_expires_at': None,
+            'affected_columns': [], 'affected_entries': [], 'affected_entries_total': 0,
+            'affected_entries_truncated': False, 'affected_entry_state_counts': {},
+            'affected_student_count': 0, 'history_boundary': empty_history,
+            'impact': {
+                'destructive': False, 'requires_confirmation': False,
+                'affected_columns': [], 'affected_entries': [], 'affected_entries_total': 0,
+                'history_boundary': deepcopy(empty_history),
+            },
+        }
+    if enabled:
+        _require_category_space(db, dest.id, current=False)
+    draft = calculate(db, book)
+    entries = query_rows(db, select(GradebookEntry).where(GradebookEntry.column_id == column.id), False)
+    impact = _binding_impact_data(
+        db, book, column, old, dest, kind=kind, ident=ident, enabled=enabled,
+        draft=draft, entries=entries,
+    )
+    token = expires_at = None
+    if impact['requires_confirmation']:
+        fingerprint = _binding_fingerprint(offering_id, book.revision, actor.id, column.id,
+                                           kind, ident, enabled, dest.id)
+        token, expires_at = _issue_confirmation_token({
+            'op': 'binding', 'offering_id': offering_id, 'actor_id': actor.id,
+            'expected_revision': book.revision, 'fingerprint': fingerprint,
+        })
+    result = {
+        'offering_id': offering_id, **impact,
+        'confirmation_token': token, 'confirmation_expires_at': expires_at,
+    }
+    result['impact'] = {key: deepcopy(value) for key, value in impact.items()}
+    return result
+
+
 _SOURCE_MODELS = {'assignment': Assignment, 'exam': Exam, 'experiment': OfferingExperiment}
 
 
@@ -246,6 +737,36 @@ def save_config(db, offering_id, actor, payload):
     removed = {c.source_id for c in old_columns if c.source_kind == 'exam'} - retained
     if removed and _has_makeup(db, removed):
         raise api_error(409, 'MAKEUP_BOUND', '不能移除已关联补考的正考')
+    impact = _config_impact_data(
+        db, book, payload.categories, old_categories=old_categories, old_columns=old_columns,
+        reported_revision=payload.expected_revision,
+        # expected_revision==0 只有在本次请求首次建册时才可能成功。
+        initializing=payload.expected_revision == 0,
+    )
+    confirmed = not impact['requires_confirmation']
+    if impact['requires_confirmation']:
+        fingerprint = _configuration_fingerprint(
+            offering_id, payload.expected_revision, actor.id, payload.categories,
+        )
+        confirmed = _verify_confirmation_token(
+            payload.confirmation, operation='config', offering_id=offering_id, actor_id=actor.id,
+            expected_revision=payload.expected_revision, fingerprint=fingerprint,
+        )
+        if not confirmed:
+            token, expires_at = _issue_confirmation_token({
+                'op': 'config', 'offering_id': offering_id, 'actor_id': actor.id,
+                'expected_revision': payload.expected_revision, 'fingerprint': fingerprint,
+            })
+            message = (f'此配置将删除或换绑 {len(impact["affected_columns"])} 个分项，'
+                       f'影响 {impact["affected_entries_total"]} 条未发布草稿记录。'
+                       '官方历史快照保持不变；请核对影响后携带确认令牌重试。')
+            fields = {
+                'confirmation': [token], 'confirmation_expires_at': expires_at,
+                'impact': _confirmation_payload(
+                    impact, offering_id=offering_id, expected_revision=payload.expected_revision),
+                'history_boundary': deepcopy(impact['history_boundary']),
+            }
+            raise api_error(409, 'GRADEBOOK_CONFIG_CONFIRM', message, fields=fields)
     removed_columns = [c for c in old_columns if c.key not in keep_column_keys]
     if removed_columns:
         # 先删被移除的分项：否则把它的来源改绑给别的分项时会撞 uq_gradebook_column_source。
@@ -295,7 +816,11 @@ def save_config(db, offering_id, actor, payload):
             db.delete(category)
     db.flush()
     audit(db, actor.id, 'gradebook.configure', 'offering', offering_id,
-          changes={'revision': book.revision, 'categories': sorted(keep_category_keys)})
+          changes={'revision': book.revision, 'categories': sorted(keep_category_keys),
+                   'confirmation_used': bool(impact['requires_confirmation']),
+                   'affected_entries': impact['affected_entries_total'],
+                   'affected_columns': [item['key'] for item in impact['affected_columns']],
+                   'history_boundary': impact['history_boundary']})
     return book
 
 
@@ -385,17 +910,34 @@ def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default
     entries = query_rows(db, select(GradebookEntry).where(GradebookEntry.column_id == column.id), True)
     before = '不计入' if column.inactive else old.title
     after = dest.title if enabled else '不计入'
-    scores = [(row['student_id'], key, cell['state'], cell['score'])
-              for row in draft['rows'] for key, cell in row['cells'].items()]
-    token = hashlib.sha256(repr((scores, book.revision, column.id, enabled, dest.id,
-                                 [(e.id, str(e.updated_at), str(e.score)) for e in entries])).encode()).hexdigest()
-    if (entries or book.published_snapshot_id or any(
-            cell.get('score') is not None for row in draft['rows'] for cell in row['cells'].values())
-            or column.inactive) and binding.confirmation != token:
+    impact = _binding_impact_data(
+        db, book, column, old, dest, kind=kind, ident=ident, enabled=enabled,
+        draft=draft, entries=entries,
+    )
+    confirmed = not impact['requires_confirmation']
+    if impact['requires_confirmation']:
+        fingerprint = _binding_fingerprint(offering_id, book.revision, actor_id, column.id,
+                                           kind, ident, enabled, dest.id)
+        confirmed = _verify_confirmation_token(
+            binding.confirmation, operation='binding', offering_id=offering_id,
+            actor_id=actor_id, expected_revision=book.revision, fingerprint=fingerprint,
+        )
+    if not confirmed:
+        fingerprint = _binding_fingerprint(offering_id, book.revision, actor_id, column.id,
+                                           kind, ident, enabled, dest.id)
+        token, expires_at = _issue_confirmation_token({
+            'op': 'binding', 'offering_id': offering_id, 'actor_id': actor_id,
+            'expected_revision': book.revision, 'fingerprint': fingerprint,
+        })
         message = (f'将「{title}」从「{before}」改为「{after}」，涉及 {len(draft["rows"])} 人、'
                    f'{len(entries)} 条人工记录。等权栏目会重新分配比例，自定义栏目需核对权重。'
                    '保留原始成绩与已发布版本，确认修改草稿？')
-        raise api_error(409, 'GRADEBOOK_BINDING_CONFIRM', message, fields={'confirmation': [token]})
+        fields = {
+            'confirmation': [token], 'confirmation_expires_at': expires_at,
+            'impact': {**impact, 'confirmation_token': token},
+            'history_boundary': deepcopy(impact['history_boundary']),
+        }
+        raise api_error(409, 'GRADEBOOK_BINDING_CONFIRM', message, fields=fields)
     column.inactive = not enabled
     column.category_id = dest.id
     if enabled:
@@ -403,7 +945,10 @@ def sync_binding(db, offering_id, actor_id, kind, ident, title, binding, default
         column.allocation_status = 'pending' if dest.weight_mode == 'custom' else 'allocated'
     book.revision += 1
     audit(db, actor_id, 'gradebook.rebind', 'gradebook', book.id,
-          changes={'column': column.key, 'from': before, 'to': after, 'revision': book.revision})
+          changes={'column': column.key, 'from': before, 'to': after, 'revision': book.revision,
+                   'confirmation_used': bool(impact['requires_confirmation']),
+                   'affected_entries': impact['affected_entries_total'],
+                   'history_boundary': impact['history_boundary']})
     db.flush()
 
 
@@ -452,10 +997,12 @@ def _append_task_column(db, book, actor_id, source_kind, source_id, title, categ
 
 def restore_course_default(db, offering_id, actor, payload):
     """按课程模板重建本班栏目：模板只含分类与规则，不含任务 ID。"""
-    config = ConfigUpdate(expected_revision=payload.expected_revision, categories=book_config_for(db, offering_id))
+    config = ConfigUpdate(expected_revision=payload.expected_revision,
+                          categories=book_config_for(db, offering_id),
+                          confirmation=payload.confirmation)
     book = save_config(db, offering_id, actor, config)
     audit(db, actor.id, 'gradebook.restore_course_default', 'offering', offering_id, reason=payload.reason,
-          changes={'revision': book.revision})
+          changes={'revision': book.revision, 'confirmation_used': bool(payload.confirmation)})
     return book
 
 
@@ -893,16 +1440,20 @@ def calculate(db, book, *, lock=False):
         GradebookEntry.column_id.in_([c.id for c in columns])), lock)}
     adjustments = {a.student_id: a for a in query_rows(db, select(GradebookAdjustment).where(GradebookAdjustment.gradebook_id == book.id), lock)}
     rows, blockers = [], []
+    group_key_by_id = {group.id: group.key for group in groups}
     # 待分配比例的自动分项不参与草稿计算（不静默改动原比例），并由发布门禁拦住。
     for col in columns:
         if col.allocation_status == 'pending':
-            blockers.append({'column': col.key, 'code': 'UNALLOCATED_WEIGHTS',
-                             'message': f'自动关联分项「{col.title}」尚未分配栏目内比例，确认分配后才能发布正式总评'})
+            blockers.append(_blocker(
+                'UNALLOCATED_WEIGHTS',
+                f'自动关联分项「{col.title}」尚未分配栏目内比例，确认分配后才能发布正式总评',
+                column=col.key, category=group_key_by_id.get(col.category_id)))
     source_rows = preload_sources(db, columns, targets, book.offering_id, [s.id for s in students], lock=lock)
     for group in groups:
         active = [c for c in columns if c.category_id == group.id]
         if group.weight and group.weight_mode == 'custom' and sum(c.weight or 0 for c in active) != HUNDRED:
-            blockers.append({'category': group.key, 'message': '请重新分配栏目内比例至100%'})
+            blockers.append(_blocker('CATEGORY_WEIGHTS_INCOMPLETE', '请重新分配栏目内比例至100%',
+                                     category=group.key))
     book_times, student_times = gradebook_change_times(db, book)
     for student in students:
         cells, results, total, valid = {}, [], Decimal(0), True
@@ -939,11 +1490,39 @@ def calculate(db, book, *, lock=False):
                                         target=targets[col.id], source_rows=source_rows)
                     item['source'].update(automatic=auto, adjusted_by=entry.updated_by_id)
                     if auto['state'] == 'pending' and group.weight > 0:
-                        valid = False
-                        blockers.append({'student_id': student.id, 'column': col.key, 'message': auto['message']})
+                        item['_override_block_message'] = auto['message']
                 item['entry_state'] = entry_state
                 item['entry_score'] = score_text(entry.score) if entry and entry.state == 'scored' else None
                 item['entry_reason'] = entry.reason if entry else None
+                override_block_message = item.pop('_override_block_message', None)
+                state = item['state']
+                blocker_code = None
+                if state == 'exempt':
+                    status_code = 'exempt'
+                elif state == 'not_assigned':
+                    status_code = 'not_assigned'
+                elif state == 'missing':
+                    status_code = 'missing'
+                elif state == 'missing_pending':
+                    status_code = 'missing_confirmation_pending'
+                    blocker_code = 'MISSING_CONFIRMATION_PENDING'
+                elif state == 'pending':
+                    if col.source_kind == 'manual' or entry_state == 'pending':
+                        status_code, blocker_code = 'manual_pending', 'MANUAL_PENDING'
+                    else:
+                        status_code, blocker_code = 'source_not_ready', 'SOURCE_NOT_READY'
+                else:
+                    status_code = 'scored'
+                    if override_block_message:
+                        blocker_code = 'SOURCE_NOT_READY'
+                if override_block_message:
+                    item['blocker_message'] = override_block_message
+                if group.weight == 0 and blocker_code:
+                    blocker_code = None
+                    item.pop('blocker_message', None)
+                item['status_code'] = status_code
+                item['blocker_code'] = blocker_code
+                item['blocking'] = blocker_code is not None
                 cells[col.key] = item
             if group.weight == 0:
                 results.append({'key': group.key, 'score': None, 'weighted_points': '0.00', 'effective_weights': {}})
@@ -953,9 +1532,25 @@ def calculate(db, book, *, lock=False):
             if not included:
                 valid = False
                 all_pending = bool(children) and all(c.allocation_status == 'pending' for c in children)
-                blockers.append({'student_id': student.id, 'category': group.key,
-                                 'message': '整个一级栏目的分项都在待分配，必须确认分配后才能发布' if all_pending
-                                            else '本栏目全部免修或未安排，请添加可计分项或调整栏目配置后再发布'})
+                states = [cells[c.key]['status_code'] for c in children]
+                if all_pending:
+                    code = 'CATEGORY_UNALLOCATED'
+                    message = '整个一级栏目的分项都在待分配，必须确认分配后才能发布'
+                    extra = {}
+                elif children and all(state == 'exempt' for state in states):
+                    code = 'CATEGORY_ALL_EXEMPT'
+                    message = '本栏目全部免修，请添加可计分项或调整栏目配置后再发布'
+                    extra = {}
+                elif children and all(state == 'not_assigned' for state in states):
+                    code = 'CATEGORY_ALL_NOT_ASSIGNED'
+                    message = '本栏目全部未安排，请添加可计分项或调整栏目配置后再发布'
+                    extra = {}
+                else:
+                    code = 'CATEGORY_NO_SCORABLE_ITEMS'
+                    message = '本栏目全部免修或未安排，请添加可计分项或调整栏目配置后再发布'
+                    extra = {'state_counts': dict(sorted(Counter(states).items()))}
+                blockers.append(_blocker(code, message, student_id=student.id,
+                                         category=group.key, **extra))
                 results.append({'key': group.key, 'score': None, 'weighted_points': None, 'effective_weights': {}})
                 continue
             units = effective_units(included)
@@ -966,8 +1561,19 @@ def calculate(db, book, *, lock=False):
                 cell = cells[col.key]
                 if cell['score'] is None:
                     category_valid = valid = False
-                    blockers.append({'student_id': student.id, 'column': col.key, 'message': cell['message']})
-                else: category_score += decimal(cell['score']) * units[col.key] / denominator
+                    code = cell.get('blocker_code')
+                    if code is None:
+                        code = 'MANUAL_PENDING' if col.source_kind == 'manual' else 'SOURCE_NOT_READY'
+                    blockers.append(_blocker(
+                        code, cell.get('blocker_message') or cell['message'] or '存在待处理成绩',
+                        student_id=student.id, column=col.key, category=group.key))
+                elif cell.get('blocker_code'):
+                    valid = False
+                    blockers.append(_blocker(
+                        cell['blocker_code'], cell.get('blocker_message') or cell['message'] or '来源未就绪',
+                        student_id=student.id, column=col.key, category=group.key))
+                else:
+                    category_score += decimal(cell['score']) * units[col.key] / denominator
             weighted = category_score * group.weight / HUNDRED if category_valid else None
             if weighted is not None: total += weighted
             results.append({'key': group.key, 'score': score_text(category_score) if category_valid else None,
@@ -981,8 +1587,12 @@ def calculate(db, book, *, lock=False):
                       'final_score': score_text(adjustment.score if adjustment else total) if valid else None,
                       'last_updated_at': latest.isoformat() if latest else None,
                       'adjustment': {'score': score_text(adjustment.score), 'reason': adjustment.reason} if adjustment else None})
-    result = {'offering_id': book.offering_id, 'book_revision': book.revision, 'config': config_read(db, book, lock=lock),
-              'rows': rows, 'blockers': blockers}
+    blocker_summary = _summarize_blockers(blockers)
+    status_summary = _summarize_status(rows)
+    result = {'offering_id': book.offering_id, 'book_revision': book.revision,
+              'config': config_read(db, book, lock=lock), 'rows': rows, 'blockers': blockers,
+              'blocker_summary': blocker_summary, 'blocker_groups': blocker_summary['groups'],
+              'status_summary': status_summary, 'status_groups': status_summary['groups']}
     # 未决成绩异议只提示、不阻止发布（不进 blockers）：成绩册本身不提供异议入口，
     # 教师看到计数后到 AI 评分复核页处理。
     result['warnings'] = _appeal_warnings(db, book.offering_id)
@@ -1025,7 +1635,23 @@ def publish(db, offering_id, actor, payload):
         raise api_error(409, 'GRADEBOOK_PREVIEW_CHANGED', '学生名单或来源成绩已变化，请刷新草稿并重新审核')
     if not result['rows']: raise api_error(409, 'GRADEBOOK_EMPTY_ROSTER', '授课实例暂无学生，不能发布成绩')
     if result['blockers']:
-        raise api_error(409, 'GRADEBOOK_INCOMPLETE', '存在待评分、缺交未确认或整栏免修，不能发布', fields={'blockers': result['blockers'][:100]})
+        shown = result['blockers'][:100]
+        raise api_error(
+            409, 'GRADEBOOK_INCOMPLETE',
+            '存在缺交待确认、来源未就绪等待处理项或整栏不可计分，不能发布',
+            fields={
+                'blockers': shown,
+                # 汇总必须基于完整阻塞列表计算，不能从下面截断的列表反推组数。
+                'blockers_total': len(result['blockers']),
+                'blockers_returned': len(shown),
+                'blockers_truncated': len(result['blockers']) > len(shown),
+                'blocker_summary': result['blocker_summary'],
+                'status_summary': result['status_summary'],
+                'blocker_pagination': {
+                    'offset': 0, 'limit': 100, 'total': len(result['blockers']),
+                    'returned': len(shown), 'has_more': len(result['blockers']) > len(shown),
+                },
+            })
     digest = hashlib.sha256(json.dumps(result, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     snapshot = GradebookSnapshot(id=str(uuid4()), gradebook_id=book.id, revision=book.revision,
         kind='published', payload=result, payload_hash=digest, reason=payload.reason, actor_id=actor.id)

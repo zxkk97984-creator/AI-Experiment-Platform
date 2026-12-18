@@ -1,17 +1,25 @@
-/** 批次 4：成绩册四类模板 / 待分配门禁 / 恢复课程默认 视图行为。 */
+/** 批次 4：成绩册四类模板 / 待分配门禁 / 恢复课程默认 视图行为（A01 新 UI）。 */
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import GradebookView from '../GradebookView.vue'
 
 const mocks = vi.hoisted(() => ({
   offerings: vi.fn(), read: vi.fn(), configure: vi.fn(), restoreDefault: vi.fn(), entries: vi.fn(),
   adjustment: vi.fn(), publish: vi.fn(), archive: vi.fn(), snapshots: vi.fn(), snapshot: vi.fn(),
-  export: vi.fn(), downloadBlob: vi.fn(), routerReplace: vi.fn(), user: { role: 'teacher' },
+  export: vi.fn(), downloadBlob: vi.fn(), routerReplace: vi.fn(), preflight: vi.fn(), user: { role: 'teacher', id: 7, real_name: '张老师' },
   route: { path: '/teacher/courses/98/manage', params: {}, query: {} },
 }))
 vi.mock('../../api/gradebook.js', () => ({ gradebookAPI: mocks }))
+vi.mock('../../components/teacher/gradebook/preflight.js', async (original) => ({
+  ...(await original()), requestGradebookPreflight: mocks.preflight,
+}))
 vi.mock('../../stores/auth.js', () => ({ useAuthStore: () => ({ user: mocks.user }) }))
-vi.mock('vue-router', () => ({ useRoute: () => mocks.route, useRouter: () => ({ replace: mocks.routerReplace }) }))
+vi.mock('vue-router', () => ({
+  useRoute: () => mocks.route,
+  useRouter: () => ({ replace: mocks.routerReplace }),
+  onBeforeRouteLeave: vi.fn(),
+  onBeforeRouteUpdate: vi.fn(),
+}))
 vi.mock('../../api/accountManagement.js', async (original) => ({ ...await original(), downloadBlob: mocks.downloadBlob }))
 
 const config = [
@@ -33,21 +41,34 @@ const draftBook = {
   draft: { rows: [student], blockers: [{ column: 'assignment-5', code: 'UNALLOCATED_WEIGHTS', message: '尚未分配' }], preview_hash: 'a'.repeat(64) },
   snapshot: null,
 }
-const stubs = { AppLayout: { template: '<div><slot /></div>' } }
+const mounted = []
+function mountView() {
+  const wrapper = mount(GradebookView, { attachTo: document.body, global: { stubs: { Teleport: true } } })
+  mounted.push(wrapper)
+  return wrapper
+}
+function findButton(wrapper, text) {
+  return wrapper.findAll('button').find(button => button.text().replace(/\s+/g, ' ').trim() === text)
+}
 
 describe('成绩册模板与待分配分项', () => {
   beforeEach(() => {
     vi.resetAllMocks()
-    mocks.user.role = 'teacher'
-    mocks.offerings.mockResolvedValue({ data: { items: [{ id: 10, course_title: '课程', class_name: '一班', term_name: '秋季', read_only: false }] } })
+    mocks.user = { role: 'teacher', id: 7, real_name: '张老师' }
+    mocks.preflight.mockResolvedValue(null)
+    mocks.offerings.mockResolvedValue({ data: { items: [{ id: 10, course_id: 98, course_title: '课程', class_name: '一班', term_name: '秋季', read_only: false }] } })
     mocks.snapshots.mockResolvedValue({ data: { items: [] } })
     mocks.read.mockResolvedValue({ data: draftBook })
     mocks.configure.mockResolvedValue({})
     mocks.restoreDefault.mockResolvedValue({ data: draftBook })
   })
+  afterEach(() => {
+    for (const wrapper of mounted.splice(0)) { try { wrapper.unmount() } catch { /* already unmounted */ } }
+    document.body.innerHTML = ''
+  })
 
   async function open() {
-    const wrapper = mount(GradebookView, { global: { stubs } })
+    const wrapper = mountView()
     await flushPromises()
     return wrapper
   }
@@ -57,10 +78,9 @@ describe('成绩册模板与待分配分项', () => {
     expect(wrapper.text()).toContain('第一次作业')
     expect(wrapper.text()).toContain('待分配')
     expect(wrapper.text()).toContain('尚未分配栏目内比例')
-    const publishButton = wrapper.findAll('button').find(item => item.text() === '发布新成绩版本')
+    const publishButton = findButton(wrapper, '发布新版本')
     expect(publishButton.element.disabled).toBe(true)
     expect(mocks.publish).not.toHaveBeenCalled()
-    wrapper.unmount()
   })
 
   it('自定义比例栏目可逐项填比例，等权栏目按分项数均分', async () => {
@@ -72,48 +92,48 @@ describe('成绩册模板与待分配分项', () => {
     expect(rows[1].text()).toContain('该栏目按分项数量等权计分')
     expect(rows[1].findAll('input[type="number"]')).toHaveLength(1)  // 只有总占比
     expect(rows[1].text()).toContain('等权分项')
-    wrapper.unmount()
   })
 
   it('切到自定义比例时清掉旧的显式比例，保存时按 null 提交空输入', async () => {
     const wrapper = await open()
     const rows = wrapper.findAll('.category-editor')
     // 等权栏目切到自定义：分项比例清空为 null，避免旧的显式比例继续生效。
-    await rows[1].findAll('.ds-select-native')[0].setValue('custom')
+    await rows[1].findAll('.gb-mode-select')[0].setValue('custom')
     const form = wrapper.findAll('form').find(item => item.text().includes('保存栏目与比例'))
     await form.trigger('submit')
     await flushPromises()
+    expect(mocks.preflight).not.toHaveBeenCalled()
     const saved = mocks.configure.mock.calls[0][1]
     expect(saved.categories[1].weight_mode).toBe('custom')
     expect(saved.categories[1].columns[0].weight).toBeNull()
     expect(saved.categories[0].columns[0].weight).toBe('60')
-    wrapper.unmount()
   })
 
   it('恢复为课程默认需要原因并在确认后携带修订号提交', async () => {
     const wrapper = await open()
-    const restoreButton = wrapper.findAll('button').find(item => item.text() === '恢复为课程默认')
+    const restoreButton = wrapper.find('.gb-restore-controls button')
     expect(restoreButton.element.disabled).toBe(true)
     const reasonInput = wrapper.get('input[placeholder="说明为什么改用课程模板覆盖本班栏目"]')
     await reasonInput.setValue('本学期改用课程统一模板')
     await restoreButton.trigger('click')
     await flushPromises()
+    expect(mocks.restoreDefault).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain('恢复为课程默认？')
-    const confirm = wrapper.findAll('button').find(item => item.text() === '确认恢复')
+    expect(wrapper.text()).toContain('恢复为课程默认会用课程模板重建本班栏目')
+    expect(wrapper.find('.gb-impact').exists()).toBe(true)
+    const confirm = findButton(wrapper, '确认恢复')
     await confirm.trigger('click')
     await flushPromises()
     expect(mocks.restoreDefault).toHaveBeenCalledWith('10', { expected_revision: 3, reason: '本学期改用课程统一模板' })
     expect(wrapper.text()).toContain('已按课程默认模板重建本班栏目与比例')
-    wrapper.unmount()
   })
 
   it('学生看不到模板、待分配与恢复入口', async () => {
-    mocks.user.role = 'student'
+    mocks.user = { role: 'student', id: 9, real_name: '陈同学' }
     mocks.read.mockResolvedValue({ data: { offering_id: 10, snapshot: { id: 's1', revision: 1, kind: 'published', payload: { config, rows: [student] } } } })
     const wrapper = await open()
     expect(wrapper.find('form').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('恢复为课程默认')
     expect(wrapper.text()).not.toContain('待分配：')
-    wrapper.unmount()
   })
 })

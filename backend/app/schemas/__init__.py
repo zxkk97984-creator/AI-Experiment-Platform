@@ -1157,6 +1157,38 @@ class ExperimentModuleRead(BaseModel):
     status: str
     due_at: UTCDateTime | None = None
     origin: str = "manual"
+    # 列表/详情返回的聚合内容时间（UTC-aware）：模块元数据、Notebook 草稿/模板、
+    # 已发布版本时间三者取最大值。updated_at 与 last_content_updated_at 同值，
+    # 前者兼容现有前端读取，后者语义更明确。
+    created_at: UTCDateTime | None = None
+    updated_at: UTCDateTime | None = None
+    last_content_updated_at: UTCDateTime | None = None
+    latest_version_published_at: UTCDateTime | None = None
+
+
+class ExperimentModuleOfferingRead(BaseModel):
+    """独立实验模板（ExperimentModule）已安排到班的授课背景。"""
+
+    offering_id: int
+    course_id: int
+    course_title: str | None = None
+    offering_name: str | None = None
+    class_name: str | None = None
+    term_name: str | None = None
+    term_status: str | None = None
+    offering_status: str | None = None
+    release_status: str | None = None
+    read_only: bool = False
+    opens_at: UTCDateTime | None = None
+    deadline: UTCDateTime | None = None
+    template_version_id: int | None = None
+    assessment_id: int | None = None
+
+
+class ExperimentModuleDetailRead(ExperimentModuleRead):
+    """模块详情：在聚合时间之外补充已安排到班的课程/教学班背景。"""
+
+    offerings: list[ExperimentModuleOfferingRead] = Field(default_factory=list)
 
 
 class StudentExperimentModuleRead(BaseModel):
@@ -1300,7 +1332,10 @@ class ExperimentSubmissionRead(BaseModel):
     score: float | None = None
     feedback: str | None = None
     reviewed_by_id: int | None = None
+    reviewed_by_name: str | None = None
     reviewed_at: datetime | None = None
+    # 普通实验人工评分修订号（从 1 开始，每次真实变更 +1）。
+    review_revision: int = 1
     # 前端展示辅助字段（列表查询时填充）
     student_name: str | None = None
     student_username: str | None = None
@@ -1309,6 +1344,11 @@ class ExperimentSubmissionRead(BaseModel):
     entry_type: Literal["lesson", "module"] | None = None
     course_id: int | None = None
     course_name: str | None = None
+    # 已安排到班的课程/授课班背景（独立模板/模块提交按 offering 补齐）。
+    term_name: str | None = None
+    offering_name: str | None = None
+    class_name: str | None = None
+    teaching_class_id: int | None = None
 
 
 class ExperimentSubmissionSummary(BaseModel):
@@ -1363,9 +1403,42 @@ class ExperimentSubmitRequest(BaseModel):
 
 
 class ExperimentReviewUpdate(BaseModel):
-    """教师评分反馈"""
-    score: float | None = None
+    """普通实验评分/反馈更新。
+
+    - ``expected_revision`` 必填：页面打开时读到的 ``review_revision``；
+    - ``score`` / ``feedback`` 只有显式提供才写入；0 分是合法分数，与“未提供”不同；
+    - ``operation_id`` 可选：同一提交重复提交同一 ID 返回原回执，不重复写历史；
+    - ``reason``：已有分数后改分必填。
+    """
+
+    score: float | None = Field(default=None, allow_inf_nan=False)
     feedback: str | None = None
+    expected_revision: int = Field(ge=1)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reason: str | None = Field(default=None, max_length=2000)
+
+
+class ExperimentReviewHistoryRead(BaseModel):
+    """普通实验评分追加式历史（只读审计）。"""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    submission_id: int
+    revision: int
+    action: str
+    score_before: float | None = None
+    score_after: float | None = None
+    feedback_before: str | None = None
+    feedback_after: str | None = None
+    reason: str | None = None
+    actor_id: int | None = None
+    actor_name: str | None = None
+    actor_role: str | None = None
+    reviewed_by_id: int | None = None
+    reviewed_at: UTCDateTime | None = None
+    operation_id: str | None = None
+    created_at: UTCDateTime | None = None
 
 
 class ExperimentRecordDetailResponse(BaseModel):

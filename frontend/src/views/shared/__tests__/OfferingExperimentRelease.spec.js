@@ -9,6 +9,12 @@ const { api, grades } = vi.hoisted(() => ({
 }))
 vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: api }))
 vi.mock('../../../api/gradebook.js', () => ({ gradebookAPI: grades }))
+// GradebookBindingField 新增服务端预检（fe-gradebook 专题12）；本文件验证发布/回读规则，
+// 以旧后端 404 的降级语义（返回 null）保留「保存计分归属期间锁定发布」的原行为覆盖。
+vi.mock('../../../components/teacher/gradebook/preflight.js', async original => ({
+  ...(await original()),
+  requestGradebookPreflight: vi.fn().mockResolvedValue(null),
+}))
 vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ role: 'teacher', isTeacher: true }) }))
 vi.mock('vue-router', async (original) => ({
   ...(await original()), useRouter: () => ({}), useRoute: () => ({ params: { id: '10' } }),
@@ -131,6 +137,8 @@ describe('教学班实验发布', () => {
 
   it('单独保存总评归属时锁定发布和模板选择，不允许两条写请求竞速', async () => {
     await pick('lesson:42')
+    // GradebookBindingField 新契约：归属未变化时不发保存请求；改为另一分类以进入保存竞态。
+    await category().setValue('labs')
     let finish
     grades.changeBinding.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     await wrapper.get('.task-binding button.btn-secondary').trigger('click')

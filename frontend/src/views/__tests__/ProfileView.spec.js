@@ -54,12 +54,23 @@ describe('个人中心资料权限', () => {
     expect(wrapper.find('.growth-panel').exists()).toBe(false)
     wrapper.unmount()
   })
-  it.each(['teacher', 'admin'])('%s不显示或请求学生成长数据，非法栏目回到资料', async role => {
-    mocks.role = role
+  it('管理员不显示或请求学生成长数据，非法栏目回到资料', async () => {
+    mocks.role = 'admin'
     const { wrapper, router } = await open('?tab=growth')
     expect(router.currentRoute.value.query.tab).toBe('profile')
     expect(wrapper.findAll('.profile-tabs button')).toHaveLength(2)
     expect(wrapper.findAll('.profile-tabs button').map(button => button.text())).toEqual(['账号资料', '账号安全'])
+    expect(mocks.overview).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('教师使用统一的教师账号资料组件，不请求学生成长数据', async () => {
+    mocks.role = 'teacher'
+    const { wrapper, router } = await open('?tab=growth')
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('profile')
+    expect(wrapper.text()).toContain('个人资料')
+    expect(wrapper.text()).toContain('教务身份')
     expect(mocks.overview).not.toHaveBeenCalled()
     wrapper.unmount()
   })

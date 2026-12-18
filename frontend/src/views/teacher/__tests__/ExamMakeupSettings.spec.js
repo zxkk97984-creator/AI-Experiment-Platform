@@ -27,7 +27,7 @@ it('补考预选与保存互斥，不能抢先写入暂时清空的名单', asyn
   examsAPI.makeupCandidates.mockReturnValue(new Promise(resolve => { releaseCandidates = resolve }))
   examsAPI.update.mockReturnValue(new Promise(resolve => { releaseSave = resolve }))
   const wrapper = mount(ExamQuestionEditView, {
-    global: { stubs: { AppLayout: { template: '<main><slot /></main>' }, TaskAudiencePicker: true, GradebookBindingField: true } },
+    global: { stubs: { AppLayout: { template: '<main><slot /></main>' }, TaskAudiencePicker: true, GradebookBindingField: true, Teleport: true } },
   })
   await flushPromises()
   const original = wrapper.get('.publish-panel select')

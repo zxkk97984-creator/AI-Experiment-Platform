@@ -400,7 +400,7 @@ def test_adjust_reuses_override_path_and_fences_stale_ai_write(
     headers = _headers(client, "teacher")
     handled = client.post(f"{API}/{appeal_id}/handle", headers=headers,
                           json={"action": "adjust", "comment": "复核后调整总分",
-                                "final_score_100": 88.0})
+                                "final_score_100": 88.0, "expected_result_revision": 0})
     assert handled.status_code == 200, handled.text
     assert handled.json()["status"] == "adjusted"
     assert handled.json()["score_after"] == 88.0
@@ -441,7 +441,8 @@ def test_pending_appeal_sees_new_score_revision(client, db_session_factory, stud
 
     # 同一教师在另一个窗口先更正了成绩；旧异议页面仍显示申请时的 55 分。
     changed = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override", headers=teacher,
-                          json={"final_score_100": 81.0, "reason": "已从评分页复核并修正漏计的用例"})
+                          json={"final_score_100": 81.0, "reason": "已从评分页复核并修正漏计的用例",
+                                "expected_result_revision": 0})
     assert changed.status_code == 200, changed.text
     payload = {"action": action, "comment": "处理先前打开的成绩异议"}
     if action == "adjust":
@@ -481,6 +482,7 @@ def test_appeal_comment_contract(client, db_session_factory, student_headers, ac
     payload = {"action": action, "comment": comment}
     if action == "adjust":
         payload["score"] = 74.0
+        payload["expected_result_revision"] = 0
     result = client.post(f"{API}/{appeal_id}/handle", headers=_headers(client, "teacher"), json=payload)
     assert result.status_code == 200, result.text
     event = "appeal.adjusted" if action == "adjust" else "appeal.regrade_requested"
@@ -721,7 +723,8 @@ def test_changed_exam_appeal_records_current_rounded_points(client, db_session_f
     assert created.status_code == 201, created.text
     teacher = _headers(client, "teacher")
     changed = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override", headers=teacher,
-                          json={"final_score_100": 82.5, "reason": "按冻结满分复核本题"})
+                          json={"final_score_100": 82.5, "reason": "按冻结满分复核本题",
+                                "expected_result_revision": 0})
     assert changed.status_code == 200, changed.text
 
     handled = client.post(f"{API}/{created.json()['id']}/handle", headers=teacher,
@@ -746,7 +749,8 @@ def test_exam_answer_appeal_can_be_created_and_upheld(client, db_session_factory
 
     headers = _headers(client, "teacher")
     handled = client.post(f"{API}/{created.json()['id']}/handle", headers=headers,
-                          json={"action": "adjust", "comment": "复核考试编程题", "score": 9.0})
+                          json={"action": "adjust", "comment": "复核考试编程题", "score": 9.0,
+                                "expected_result_revision": 0})
     assert handled.status_code == 200, handled.text
     assert handled.json()["score_after"] == 9.0
     with db_session_factory() as db:
@@ -791,11 +795,13 @@ def test_exam_appeal_requires_trusted_frozen_max_and_rejects_out_of_range(client
     assert appeal.json()["score_max"] == 10.5
     headers = _headers(client, "teacher")
     over = client.post(f"{API}/{appeal.json()['id']}/handle", headers=headers,
-                       json={"action": "adjust", "comment": "超界应拒绝", "score": 10.51})
+                       json={"action": "adjust", "comment": "超界应拒绝", "score": 10.51,
+                             "expected_result_revision": 0})
     assert over.status_code == 422
     assert over.json()["detail"]["code"] == "SCORE_OUT_OF_RANGE"
     valid = client.post(f"{API}/{appeal.json()['id']}/handle", headers=headers,
-                        json={"action": "adjust", "comment": "按冻结满分改分", "score": 9.25})
+                        json={"action": "adjust", "comment": "按冻结满分改分", "score": 9.25,
+                              "expected_result_revision": 0})
     assert valid.status_code == 200, valid.text
     assert valid.json()["score_after"] == 9.3
     with db_session_factory() as db:
@@ -849,7 +855,7 @@ def test_exam_appeal_ordinary_score_supports_frozen_max_above_100(
     assert created.json()["score_max"] == 150.5
     handled = client.post(f"{API}/{created.json()['id']}/handle", headers=_headers(client, "teacher"),
                           json={"action": "adjust", "comment": "大于百分制满分的题目按冻结分值处理",
-                                "score": 110.25})
+                                "score": 110.25, "expected_result_revision": 0})
     assert handled.status_code == 200, handled.text
     assert handled.json()["score_after"] == pytest.approx(110.3)
     with db_session_factory() as db:
@@ -1071,3 +1077,152 @@ def test_regrade_queue_rolls_back_if_notification_fails(client, db_session_facto
     with db_session_factory() as db:
         assert db.get(CodeGrade, grade_id).status == "completed"
         assert db.get(GradeAppeal, appeal_id).status == "pending"
+
+
+# ── 专题13：重评中不得提前关闭、改分修订锁与状态页签分组 ───────────
+
+
+def test_regrading_appeal_rejects_all_early_teacher_actions(
+    client, db_session_factory, student_headers,
+):
+    grade_id, submission_id = _versioned_grade(db_session_factory)
+    created = client.post(API, headers=student_headers, json={
+        "target_kind": "submission", "target_id": submission_id, "reason": REASON})
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    headers = _headers(client, "teacher")
+    started = client.post(f"{API}/{appeal_id}/handle", headers=headers,
+                          json={"action": "regrade", "comment": "同意重评并进入异步处理"})
+    assert started.status_code == 200, started.text
+    assert started.json()["status"] == "regrading"
+
+    for payload in (
+        {"action": "uphold", "comment": "重评中提前维持"},
+        {"action": "reject", "comment": "重评中提前拒绝"},
+        {"action": "adjust", "comment": "重评中提前改分", "score": 60,
+         "expected_result_revision": 1},
+        {"action": "regrade", "comment": "重评中重复发起重评"},
+    ):
+        denied = client.post(f"{API}/{appeal_id}/handle", headers=headers, json=payload)
+        assert denied.status_code == 409, denied.text
+        assert denied.json()["detail"]["code"] == "APPEAL_REGRADING"
+        with db_session_factory() as db:
+            appeal = db.get(GradeAppeal, appeal_id)
+            grade = db.get(CodeGrade, grade_id)
+            assert appeal.status == "regrading"
+            assert appeal.resolved_at is None
+            assert grade.status in ("pending", "queued")
+            assert grade.result_revision == 1
+            assert db.scalar(select(func.count()).select_from(GradeOverride)) == 0
+
+    mine = client.get(f"{API}/mine", headers=student_headers).json()["items"][0]
+    assert mine["status"] == "regrading"
+
+
+def test_appeal_adjust_requires_expected_revision_decimal_and_snapshots(
+    client, db_session_factory, student_headers,
+):
+    grade_id, submission_id = _versioned_grade(db_session_factory)
+    created = client.post(API, headers=student_headers, json={
+        "target_kind": "submission", "target_id": submission_id, "reason": REASON})
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    headers = _headers(client, "teacher")
+
+    missing = client.post(f"{API}/{appeal_id}/handle", headers=headers, json={
+        "action": "adjust", "comment": "缺少结果修订号的改分", "final_score_100": "44.8733"})
+    assert missing.status_code == 422
+    assert missing.json()["detail"]["code"] == "APPEAL_EXPECTED_REVISION_REQUIRED"
+
+    precision = client.post(f"{API}/{appeal_id}/handle", headers=headers, json={
+        "action": "adjust", "comment": "小数位超过四位", "final_score_100": "44.12345",
+        "expected_result_revision": 0})
+    assert precision.status_code == 422
+    stale = client.post(f"{API}/{appeal_id}/handle", headers=headers, json={
+        "action": "adjust", "comment": "旧页面的期望修订号", "final_score_100": "60",
+        "expected_result_revision": 5})
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "RESULT_REVISION_CONFLICT"
+    with db_session_factory() as db:
+        assert db.get(CodeGrade, grade_id).final_score_100 == 55.0
+        assert db.get(GradeAppeal, appeal_id).status == "pending"
+        assert db.scalar(select(func.count()).select_from(GradeOverride)) == 0
+
+    valid = client.post(f"{API}/{appeal_id}/handle", headers=headers, json={
+        "action": "adjust", "comment": "按原始精度核对后调整总分", "final_score_100": "44.8733",
+        "expected_result_revision": 0})
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["status"] == "adjusted"
+    assert valid.json()["score_after"] == 44.8733
+    with db_session_factory() as db:
+        grade = db.get(CodeGrade, grade_id)
+        assert grade.final_score_100 == 44.8733
+        assert grade.result_revision == 1
+        assert db.get(Submission, submission_id).score == 44.8733
+        override = db.scalar(select(GradeOverride).where(GradeOverride.code_grade_id == grade_id))
+        assert override.original_snapshot["final_score_100"] == 55.0
+        assert override.original_snapshot["score_decimal"]["final_score_100"] == "55.0"
+        assert override.replacement_snapshot["final_score_100"] == 44.8733
+        assert override.replacement_snapshot["score_decimal"]["final_score_100"] == "44.8733"
+        assert override.replacement_snapshot["requested_scores"]["final_score_100"] == "44.8733"
+        assert override.replacement_snapshot["rules"]["rubric_id"] == grade.rubric_id
+        assert override.replacement_snapshot["conversion"]["base_score_max"] == 100
+
+
+def test_appeal_status_groups_and_counts_are_server_side(
+    client, db_session_factory, student_headers,
+):
+    headers = _headers(client, "teacher")
+
+    def open_appeal():
+        grade_id, submission_id = _versioned_grade(db_session_factory)
+        response = client.post(API, headers=student_headers, json={
+            "target_kind": "submission", "target_id": submission_id, "reason": REASON})
+        assert response.status_code == 201, response.text
+        return response.json()["id"]
+
+    pending_id = open_appeal()
+    upheld_id = open_appeal()
+    rejected_id = open_appeal()
+    withdrawn_id = open_appeal()
+    regrading_id = open_appeal()
+    for appeal_id, action in ((upheld_id, "uphold"), (rejected_id, "reject")):
+        handled = client.post(f"{API}/{appeal_id}/handle", headers=headers,
+                              json={"action": action, "comment": "已核对全部评分证据"})
+        assert handled.status_code == 200, handled.text
+    assert client.post(f"{API}/{withdrawn_id}/withdraw", headers=student_headers).status_code == 200
+    assert client.post(f"{API}/{regrading_id}/handle", headers=headers, json={
+        "action": "regrade", "comment": "进入重评"}).status_code == 200
+
+    expected_counts = {
+        "pending": 1, "regrading": 1, "processed": 2, "withdrawn": 1, "open": 2, "all": 5,
+    }
+    for group, count in expected_counts.items():
+        response = client.get(f"{API}?status_group={group}&page_size=1", headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["status_counts"] == expected_counts
+        assert body["status_group"] == group
+        assert body["total"] == count
+        assert len(body["items"]) == min(1, count)
+    processed_page_2 = client.get(f"{API}?status_group=processed&page=2&page_size=1",
+                                  headers=headers).json()
+    assert processed_page_2["total"] == 2 and len(processed_page_2["items"]) == 1
+    assert {item["status"] for item in client.get(
+        f"{API}?status_group=processed&page_size=10", headers=headers).json()["items"]} == {"upheld", "rejected"}
+    open_items = client.get(f"{API}?status_group=open&page_size=10", headers=headers).json()["items"]
+    assert {item["status"] for item in open_items} == {"pending", "regrading"}
+    pending_item = next(item for item in open_items if item["id"] == pending_id)
+    assert pending_item["result_revision"] == pending_item["result_revision_snapshot"] == 0
+    regrading_item = next(item for item in open_items if item["id"] == regrading_id)
+    assert regrading_item["result_revision"] == 1 and regrading_item["result_revision_snapshot"] == 0
+
+    # 原单值 status 过滤保持兼容；status_counts 不受当前状态/分页影响。
+    legacy = client.get(f"{API}?status=upheld", headers=headers).json()
+    assert legacy["total"] == 1 and legacy["items"][0]["id"] == upheld_id
+    assert legacy["status_counts"] == expected_counts
+    other_kind = client.get(f"{API}?kind=exam_answer", headers=headers).json()
+    assert other_kind["total"] == 0
+    assert other_kind["status_counts"] == {
+        "pending": 0, "regrading": 0, "processed": 0, "withdrawn": 0, "open": 0, "all": 0,
+    }

@@ -18,6 +18,8 @@ const props = defineProps({
   savingKey: { type: [Number, String], default: null },
   revertKey: { type: Number, default: 0 },
   scoreErrors: { type: Object, default: () => ({}) },
+  // E08 answer-sheet layout renders a flat question stream (no per-type group headings).
+  flat: { type: Boolean, default: false },
 })
 const emit = defineEmits(['save-score'])
 
@@ -88,6 +90,9 @@ const groups = computed(() => {
       : group.rows.reduce((sum, row) => sum + Number(row.question.points), 0),
   }))
 })
+const displayGroups = computed(() => props.flat
+  ? [{ type: '__flat', label: '', order: 0, rows: rows.value, number: '', score: 0, total: null }]
+  : groups.value)
 
 function typeLabel(type) {
   return TYPE_META[type]?.label || '其他题型'
@@ -293,13 +298,13 @@ function commitScore(row, event) {
   <div v-if="!rows.length" class="paper-empty">暂无题目与答题明细</div>
 
   <div v-else class="teacher-paper">
-    <section v-for="group in groups" :key="group.type" class="paper-group">
-      <header class="paper-group__head">
+    <section v-for="group in displayGroups" :key="group.type" class="paper-group">
+      <header v-if="!flat" class="paper-group__head">
         <strong>{{ group.number }}、{{ group.label }}（共 {{ group.rows.length }} 题，{{ fmtScore(group.total) }} 分）</strong>
         <span>得分：{{ fmtScore(group.score) }} / {{ fmtScore(group.total) }}</span>
       </header>
 
-      <article v-for="row in group.rows" :key="`${row.question.id}-${row.answer?.id || 'none'}`" class="question-card">
+      <article v-for="row in group.rows" :id="`exam-question-${row.question.id}`" :key="`${row.question.id}-${row.answer?.id || 'none'}`" class="question-card" :data-question-id="row.question.id">
         <header class="question-head">
           <div class="question-meta">
             <span class="question-index">{{ String(row.number).padStart(2, '0') }}</span>
@@ -622,5 +627,44 @@ function commitScore(row, event) {
 @media print {
   .score-edit input { border: 0; padding: 0; background: transparent; width: 52px; }
   .score-error { display: none; }
+}
+
+/* E08/A01 answer-sheet skin: flat, thin rules, serif question numbers, no card shadows. */
+.teacher-paper { gap: 0; }
+.paper-group { border: 0; border-radius: 0; overflow: visible; }
+.question-card { padding: 22px 0; border-bottom: 1px solid #e1e4df; }
+.question-card:last-child { border-bottom: 1px solid #e1e4df; }
+.question-head { margin-bottom: 10px; }
+.question-index { font: 600 17px/1.2 Georgia, "Noto Serif SC", SimSun, serif; color: #136548; }
+.type-chip { padding: 0; border-radius: 0; background: transparent; color: #66706c; font-size: 12px; font-weight: 500; }
+.question-points { color: #66706c; font-size: 12px; }
+.score-edit label > span { color: #66706c; }
+.score-edit input { border-color: #cfd5cf; border-radius: 4px; color: #222a29; }
+.score-edit input:focus { border-color: #136548; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
+.prompt, .fill-prompt { margin-bottom: 12px; color: #222a29; font-size: 15px; line-height: 1.8; font-weight: 600; }
+.fill-prompt .blank-value { border-bottom: 1px solid #136548; border-radius: 2px; background: #eef4ef; }
+.options { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 28px; margin-bottom: 12px; }
+.option-row { grid-template-columns: 24px 1fr auto; gap: 8px; padding: 5px 0; border: 0; border-radius: 0; background: transparent; color: #222a29; font-size: 14px; }
+.option-row.correct, .option-row.wrong, .option-row.missed, .option-row.selected { border: 0; background: transparent; }
+.option-row.correct b, .option-row.correct i { color: #136548; }
+.option-row.wrong b, .option-row.wrong i { color: #a23e33; }
+.option-row.missed i { color: #136548; }
+.student-answer { margin-top: 12px; padding: 11px 14px; border: 0; border-left: 3px solid #136548; border-radius: 0; background: #eef4ef; color: #28483c; font-size: 13px; }
+.student-answer > span { color: #5c6f67; }
+.student-answer strong { color: #28483c; }
+.student-answer.correct, .student-answer.partial, .student-answer.wrong { border-color: #136548; background: #eef4ef; }
+.student-answer.code-answer { display: block; background: #f7f7f3; border-left-color: #cfd5cf; }
+.student-answer.code-answer pre { background: #222a29; color: #eef0ec; }
+.standard-answer { margin-top: 10px; padding: 0; border: 0; background: transparent; }
+.standard-answer > span { margin-bottom: 4px; color: #66706c; }
+.standard-answer code { color: #136548; }
+.standard-answer pre { padding: 12px 14px; background: #f7f7f3; color: #28483c; }
+.standard-answer li { color: #136548; }
+.student-answer strong, .standard-answer code, .standard-answer pre { overflow-wrap: anywhere; }
+.ai-state { border-radius: 0; border-width: 1px 1px 1px 3px; }
+.code-meta { color: #66706c; }
+@media (max-width: 760px) {
+  .options { grid-template-columns: 1fr; }
+  .question-card { padding: 18px 0; }
 }
 </style>

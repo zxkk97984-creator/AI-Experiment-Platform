@@ -54,7 +54,10 @@ def test_teacher_filters_and_submission_receipts_share_the_selected_offering(cli
     assert replay.json()["offering_id"] == second
     detail_url = f"{URL}/{receipt.json()['id']}"
     assert client.get(detail_url, headers=teacher).json()["offering_id"] == second
-    review = client.patch(f"{detail_url}/review", headers=teacher, json={"score": 87})
+    review = client.patch(
+        f"{detail_url}/review", headers=teacher,
+        json={"score": 87, "expected_revision": 1},
+    )
     assert review.status_code == 200, review.text
     assert review.json()["offering_id"] == second
 

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { formatDateTime, fromDateTimeLocal, parseApiDateTime, toDateTimeLocal } from '../../utils/format.js'
 import AppLayout from '../../components/layout/AppLayout.vue'
@@ -8,6 +8,7 @@ import LabAssessmentPanel from '../../components/labs/LabAssessmentPanel.vue'
 import StageClassProgressPanel from '../../components/labs/StageClassProgressPanel.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
 import PagedCandidateDialog from '../../components/common/PagedCandidateDialog.vue'
+import OfferingMemberDialogs from '../../components/teacher/offering/OfferingMemberDialogs.vue'
 import { useAuthStore } from '../../stores/auth.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import client from '../../api/client.js'
@@ -28,6 +29,9 @@ const choices = ref({}), chosenStudents = ref([]), chosenClasses = ref([]), pick
 const memberIds = ref([]), rosterPreview = ref(null), transferTarget = ref('')
 const assignmentTeacher = ref(''), ownerId = ref(''), reason = ref('')
 const removal = ref(null), removalReason = ref('')
+const transferDialog = ref(null)
+const rosterAcknowledged = ref(false), memberDetail = ref(null), memberStatusFilter = ref('')
+const rosterAddRef = ref(null), copyTaskRef = ref(null)
 const taskKey = ref(''), experimentKey = ref(''), opensAt = ref(''), deadline = ref(''), assessmentId = ref('')
 const assessmentEditor = ref('')
 const experimentBinding = ref({ enabled: true, category_key: 'labs' })
@@ -46,8 +50,11 @@ const canRelease = computed(() => !releaseLocked.value
 const otherClasses = computed(() => offeringOptions.value.filter(row => selected.value && row.id !== selected.value.id && row.course_id === selected.value.course_id && row.academic_term_id === selected.value.academic_term_id && row.status === 'active' && !row.read_only))
 const filteredMembers = computed(() => {
   const query = memberQuery.value.trim().toLowerCase()
-  if (!query) return members.value
-  return members.value.filter(member => [member.student_no, member.real_name, member.username].some(value => String(value || '').toLowerCase().includes(query)))
+  return members.value.filter(member => {
+    if (memberStatusFilter.value && member.status !== memberStatusFilter.value) return false
+    if (!query) return true
+    return [member.student_no, member.real_name, member.username].some(value => String(value || '').toLowerCase().includes(query))
+  })
 })
 const activeMemberCount = computed(() => members.value.filter(member => member.status === 'active').length)
 const releaseTemplate = computed(() => templates.value.experiments.find(entry => `${entry.kind}:${entry.id}` === experimentKey.value))
@@ -61,6 +68,11 @@ function statusLabel(status) {
 }
 function statusClass(status) {
   return status === 'active' ? 'badge-success' : status === 'archived' ? 'badge-neutral' : 'badge-warning'
+}
+function readonlyText(row) {
+  if (!row) return ''
+  if (['closed', 'archived', 'ended'].includes(String(row.term_status || '').toLowerCase())) return '学期已关闭 · 只读'
+  return row.read_only ? '只读' : ''
 }
 function memberStatusLabel(status) {
   return status === 'active' ? '在班' : status === 'removed' ? '已移出' : '已转出'
@@ -79,6 +91,9 @@ async function load() {
   loading.value = true; busy.value = true; error.value = ''; notice.value = ''
   selected.value = null; activeSection.value = 'roster'; memberQuery.value = ''
   removal.value = null; picker.value = null; chosenClasses.value = []; chosenStudents.value = []
+  removalReason.value = ''
+  transferDialog.value = null
+  rosterAcknowledged.value = false; memberDetail.value = null; memberStatusFilter.value = ''
   rosterPreview.value = null; memberIds.value = []; membersReady.value = false; transferTarget.value = ''
   reason.value = ''; ownerId.value = ''; taskKey.value = ''; experimentKey.value = ''; assessmentEditor.value = ''
   members.value = []; templates.value = { tasks: [], experiments: [] }; historyReview.value = { items: [], tasks: [], total: 0 }
@@ -147,8 +162,10 @@ function confirmPicker(items) {
   if (field === 'administrative') {
     chosenClasses.value = items
     rosterPreview.value = null
+    rosterAcknowledged.value = false
   } else if (field === 'students') {
     rosterPreview.value = null
+    rosterAcknowledged.value = false
     chosenStudents.value = items
     memberIds.value = items.map(row => Number(row.id))
   } else {
@@ -175,6 +192,7 @@ async function previewMembers() {
   const id = selected.value.id
   const ticket = rosterGuard.begin()
   rosterPreview.value = null
+  rosterAcknowledged.value = false
   await run(async () => {
     const { data } = await offeringsAPI.previewStudents(id, {
       administrative_class_ids: chosenClasses.value.map(row => Number(row.id)),
@@ -185,9 +203,11 @@ async function previewMembers() {
 }
 async function addMembers() {
   if (busy.value || !rosterWritable.value || !rosterPreview.value || rosterPreview.value.summary.conflicts || !reason.value.trim()) return
+  if (auth.isTeacher && !rosterAcknowledged.value) return
   await run(async () => {
     await offeringsAPI.addStudents(selected.value.id, { preview_id: rosterPreview.value.preview_id, reason: reason.value.trim() })
     rosterPreview.value = null
+    rosterAcknowledged.value = false
     members.value = (await offeringsAPI.students(selected.value.id)).data.items
     memberIds.value = []; chosenStudents.value = []; chosenClasses.value = []
     notice.value = '课程名单已加入；后续行政班变更不会自动调整本课程名单'
@@ -197,13 +217,15 @@ function askRemove(student) {
   if (busy.value || !rosterWritable.value) return
   removal.value = student
   removalReason.value = ''
+  error.value = ''
 }
-async function removeMember() {
-  if (busy.value || !rosterWritable.value || !removal.value || !removalReason.value.trim()) return
+async function removeMember(reasonOverride) {
+  const text = (typeof reasonOverride === 'string' ? reasonOverride : removalReason.value).trim()
+  if (busy.value || !rosterWritable.value || !removal.value || !text) return
   const id = selected.value.id
   await run(async () => {
-    await offeringsAPI.removeStudent(id, removal.value.id, removalReason.value.trim())
-    removal.value = null; rosterPreview.value = null
+    await offeringsAPI.removeStudent(id, removal.value.id, text)
+    removal.value = null; removalReason.value = ''; rosterPreview.value = null
     members.value = (await offeringsAPI.students(id)).data.items
     notice.value = '已移出课程名单，历史提交和成绩保留，行政班归属不变'
   })
@@ -211,6 +233,50 @@ async function removeMember() {
 async function transfer(student) {
   if (busy.value || !rosterWritable.value) return
   await run(async () => { await offeringsAPI.transfer(selected.value.id, student.id, { destination_offering_id: Number(transferTarget.value), reason: reason.value }); members.value = (await offeringsAPI.students(selected.value.id)).data.items; notice.value = '转班完成，历史成绩保留原归属' })
+}
+function transferDisabled(member) {
+  if (busy.value || !rosterWritable.value || member.status !== 'active') return true
+  if (auth.isTeacher) return false
+  return !reason.value || !transferTarget.value
+}
+function askTransfer(student) {
+  if (transferDisabled(student)) return
+  transferDialog.value = student
+  error.value = ''
+}
+function closeTransfer() {
+  if (busy.value) return
+  transferDialog.value = null
+  error.value = ''
+}
+function cancelRemove() {
+  if (busy.value) return
+  removal.value = null
+  removalReason.value = ''
+  error.value = ''
+}
+async function confirmTransfer(payload = {}) {
+  const targetId = Number(payload.destination_offering_id ?? transferTarget.value)
+  const text = String(payload.reason ?? '').trim()
+  if (busy.value || !rosterWritable.value || !transferDialog.value || !targetId || !text) return
+  const student = transferDialog.value
+  await run(async () => {
+    await offeringsAPI.transfer(selected.value.id, student.id, { destination_offering_id: targetId, reason: text })
+    members.value = (await offeringsAPI.students(selected.value.id)).data.items
+    transferDialog.value = null
+    notice.value = '转班完成，历史成绩保留原归属'
+  })
+}
+function openMemberDetail(member) {
+  memberDetail.value = member
+}
+function focusRosterAdd() {
+  rosterAddRef.value?.scrollIntoView?.({ block: 'start' })
+  nextTick(() => rosterAddRef.value?.querySelector('button:not(:disabled)')?.focus?.())
+}
+function focusCopyTask() {
+  copyTaskRef.value?.scrollIntoView?.({ block: 'start' })
+  nextTick(() => copyTaskRef.value?.querySelector('select:not(:disabled), button:not(:disabled)')?.focus?.())
 }
 async function copyTask() {
   await run(async () => { const [kind, id] = taskKey.value.split(':'); const result = await offeringsAPI.copyTask(selected.value.id, { kind, source_id: Number(id) }); notice.value = '班级任务已生成草稿，可继续设置并发布'; router.push(`${prefix.value}/${kind === 'exam' ? 'exams' : 'assignments'}/${result.data.id}/edit`) })
@@ -278,8 +344,26 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
 
 <template>
   <AppLayout content-mode="workspace">
-    <div class="offering-detail-page">
-      <header class="page-head offering-detail-head">
+    <div class="offering-detail-page" :class="{ 'offering-detail-page--teacher ta-page': auth.isTeacher }">
+      <header v-if="auth.isTeacher" class="ta-page-head offering-detail-head">
+        <div>
+          <button type="button" class="ta-link teacher-back-link" @click="goBack"><AppIcon name="back" :size="14" />教学班</button>
+          <h1 class="ta-page-title">{{ selected?.class_name || '教学班管理' }}</h1>
+          <p v-if="selected" class="ta-page-sub">
+            <span>{{ selected.course_title }}</span><span class="ta-sep">/</span>
+            <span>{{ selected.class_name || selected.name }}</span>
+            <template v-if="selected.code"><span class="ta-sep">·</span><span class="ta-mono">{{ selected.code }}</span></template>
+            <template v-if="selected.term_name"><span class="ta-sep">/</span><span>{{ selected.term_name }}</span></template>
+            <span v-if="readonlyText(selected)" class="ta-badge is-warn">{{ readonlyText(selected) }}</span>
+          </p>
+          <p v-else class="ta-page-sub">统一维护学生名单、教学任务与课程资料。</p>
+        </div>
+        <div v-if="selected" class="ta-page-actions">
+          <button v-if="activeSection === 'roster'" type="button" class="ta-btn ta-btn-primary" :disabled="!rosterWritable || !membersReady" @click="focusRosterAdd"><AppIcon name="plus" :size="15" />添加学生</button>
+          <button v-else-if="activeSection === 'tasks' && !auth.isStudent" type="button" class="ta-btn ta-btn-primary" :disabled="busy" @click="focusCopyTask">复制共享任务</button>
+        </div>
+      </header>
+      <header v-else class="page-head offering-detail-head">
         <div class="ph-title">
           <button type="button" class="back-link" @click="goBack"><AppIcon name="back" :size="15" />返回教学班列表</button>
           <p class="eyebrow">教务管理 · 教学班工作区</p>
@@ -297,17 +381,30 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
         <div v-if="error" role="alert" class="feedback feedback-error"><AppIcon name="warning" :size="17" /><span>{{ error }}</span></div>
         <div v-if="notice" role="status" class="feedback feedback-notice"><AppIcon name="check" :size="17" /><span>{{ notice }}</span></div>
 
-        <section class="panel workspace-panel detail-workspace" aria-label="教学班管理工作区">
-          <div class="workspace-links">
+        <section :class="auth.isTeacher ? 'ta-panel teacher-workspace-panel' : 'panel workspace-panel detail-workspace'" aria-label="教学班管理工作区">
+          <div v-if="auth.isTeacher" class="teacher-workspace-top">
+            <nav class="ta-tabs teacher-workspace-tabs" :aria-label="`${selected.class_name || selected.name || '教学班'}管理分区`">
+              <button type="button" class="ta-tab" :class="{ 'is-active': activeSection === 'roster' }" @click="activeSection = 'roster'">学生名单<span class="count">{{ activeMemberCount }}</span></button>
+              <button v-if="!auth.isStudent" type="button" class="ta-tab" :class="{ 'is-active': activeSection === 'tasks' }" @click="activeSection = 'tasks'">教学任务</button>
+            </nav>
+            <div class="workspace-links teacher-workspace-links">
+              <RouterLink class="ta-link" :to="`${prefix}/materials?course_id=${selected.course_id}&offering_id=${selected.id}`">课程资料</RouterLink>
+              <RouterLink class="ta-link" :to="`${prefix}/courses/${selected.course_id}/manage?tab=grades&offering_id=${selected.id}`">成绩管理</RouterLink>
+              <span class="workspace-teacher"><AppIcon name="user" :size="14" />{{ selected.teacher_name || '待分配教师' }}</span>
+            </div>
+          </div>
+          <div v-if="!rosterWritable" :class="auth.isTeacher ? 'ta-alert is-warning readonly-banner' : 'readonly-banner'" role="status"><AppIcon name="lock" :size="16" /><div><strong>本教学班当前只读</strong><p>学期已关闭或教学班未处于教学中，历史数据仍可查看。</p></div></div>
+          <label v-if="auth.isTeacher && !auth.isStudent" class="ta-field teacher-audit-reason"><span>操作与变更原因</span><input v-model="reason" class="ta-input" placeholder="授权、转班或负责人变更原因" maxlength="500" :disabled="busy || !rosterWritable" /><small class="ta-help">名单加入、移出或转班需填写原因，作为审计依据。</small></label>
+          <div v-if="!auth.isTeacher" class="workspace-links">
             <RouterLink class="btn btn-secondary btn-sm" :to="`${prefix}/materials?course_id=${selected.course_id}&offering_id=${selected.id}`"><AppIcon name="book" :size="14" />课程资料</RouterLink>
             <RouterLink class="btn btn-secondary btn-sm" :to="`${prefix}/courses/${selected.course_id}/manage?tab=grades&offering_id=${selected.id}`"><AppIcon name="chart" :size="14" />成绩管理</RouterLink>
             <RouterLink v-if="auth.isStudent" class="btn btn-primary btn-sm" :to="`/student/courses/${selected.course_id}?offering_id=${selected.id}`">进入课程<AppIcon name="arrow-right" :size="14" /></RouterLink>
             <span class="workspace-teacher"><AppIcon name="user" :size="14" />{{ selected.teacher_name || '待分配教师' }}</span>
           </div>
-          <div v-if="!rosterWritable" class="readonly-banner" role="status"><AppIcon name="lock" :size="16" /><div><strong>本教学班当前只读</strong><p>学期已关闭或教学班未处于教学中，历史数据仍可查看。</p></div></div>
-          <label v-if="!auth.isStudent" class="audit-reason"><span><AppIcon name="clipboard" :size="15" />操作与变更原因</span><input v-model="reason" class="input" placeholder="授权、转班或负责人变更原因" maxlength="500" /><small>涉及名单、转班、授权或历史归属的操作需要填写，作为审计依据。</small></label>
+          <div v-if="!auth.isTeacher && !rosterWritable" class="readonly-banner" role="status"><AppIcon name="lock" :size="16" /><div><strong>本教学班当前只读</strong><p>学期已关闭或教学班未处于教学中，历史数据仍可查看。</p></div></div>
+          <label v-if="!auth.isTeacher && !auth.isStudent" class="audit-reason"><span><AppIcon name="clipboard" :size="15" />操作与变更原因</span><input v-model="reason" class="input" placeholder="授权、转班或负责人变更原因" maxlength="500" /><small>涉及名单、转班、授权或历史归属的操作需要填写，作为审计依据。</small></label>
 
-          <nav class="tabs workspace-tabs" :aria-label="`${selected.class_name}管理分区`">
+          <nav v-if="!auth.isTeacher" class="tabs workspace-tabs" :aria-label="`${selected.class_name}管理分区`">
             <button type="button" class="tab" :class="{ active: activeSection === 'roster' }" @click="activeSection = 'roster'"><AppIcon name="user" :size="14" />学生名单<span class="count">{{ activeMemberCount }}</span></button>
             <button v-if="!auth.isStudent" type="button" class="tab" :class="{ active: activeSection === 'tasks' }" @click="activeSection = 'tasks'"><AppIcon name="assignment" :size="14" />教学任务</button>
             <button v-if="auth.isAdmin" type="button" class="tab" :class="{ active: activeSection === 'settings' }" @click="activeSection = 'settings'"><AppIcon name="settings" :size="14" />授课设置</button>
@@ -315,7 +412,7 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
           </nav>
 
           <div v-show="activeSection === 'roster'" class="workspace-section">
-            <section v-if="!auth.isStudent" class="management-block" aria-labelledby="roster-add-title">
+            <section v-if="!auth.isStudent" ref="rosterAddRef" class="management-block roster-add-block" aria-labelledby="roster-add-title">
               <header class="block-head"><div><h3 id="roster-add-title">添加学生</h3><p>可组合选择行政班与个别学生，确认预览后才会写入名单。</p></div><span class="badge badge-accent">预览后生效</span></header>
               <div class="roster-picker-grid">
                 <div class="candidate-field"><span>从行政班导入</span><button type="button" class="picker-button" aria-label="从行政班选择学生" :disabled="busy || !membersReady || !rosterWritable" @click="openPicker('administrative')"><span>{{ chosenClasses.length ? `已选 ${chosenClasses.length} 个行政班` : '选择行政班' }}</span><AppIcon name="chevron-right" :size="14" /></button><div class="selection-tags"><span v-for="c in chosenClasses" :key="c.id">{{ c.name }} · {{ c.code }}</span></div><small>适合按入学班级批量建立课程名单</small></div>
@@ -326,21 +423,25 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
                 <div class="preview-head"><div><h3>确认本次名单变更</h3><p>请核对学生及冲突，确认后立即加入课程名单。</p></div><button type="button" class="btn btn-ghost btn-icon" aria-label="关闭名单预览" @click="rosterPreview = null"><AppIcon name="close" :size="15" /></button></div>
                 <div class="preview-stats"><span>选择 <strong>{{ rosterPreview.summary.selected }}</strong></span><span class="success-text">新增 <strong>{{ rosterPreview.summary.add }}</strong></span><span>已在班 <strong>{{ rosterPreview.summary.already_present }}</strong></span><span :class="{ 'danger-text': rosterPreview.summary.conflicts }">冲突 <strong>{{ rosterPreview.summary.conflicts }}</strong></span></div>
                 <ul><li v-for="item in rosterPreview.items" :key="item.student_id"><span class="mono">{{ item.student_no }}</span><strong>{{ item.real_name }}</strong><span>{{ item.message || (item.action === 'add' ? '将加入' : '已在班') }}</span></li></ul>
-                <div class="preview-actions"><span v-if="!reason.trim()" class="danger-text">请先在上方填写变更原因</span><button type="button" class="btn btn-primary" :disabled="busy || !reason.trim() || rosterPreview.summary.conflicts > 0" @click="addMembers">确认加入课程名单</button></div>
+                <div class="preview-actions">
+                  <span v-if="!reason.trim()" class="danger-text">请先在上方填写变更原因</span>
+                  <label v-if="auth.isTeacher" class="teacher-ack"><input v-model="rosterAcknowledged" type="checkbox" :disabled="busy" /> 我已核对以上名单、冲突与变更原因</label>
+                  <button type="button" class="btn btn-primary" :disabled="busy || !reason.trim() || rosterPreview.summary.conflicts > 0 || (auth.isTeacher && !rosterAcknowledged)" @click="addMembers">确认加入课程名单</button>
+                </div>
               </section>
             </section>
 
             <section class="members-block" aria-labelledby="members-title">
-              <header class="members-head"><div><h3 id="members-title">{{ auth.isStudent ? '我的归属' : '课程名单' }}</h3><p>共 {{ members.length }} 条记录，其中 {{ activeMemberCount }} 人在班</p></div><div class="member-tools"><label v-if="!auth.isStudent" class="transfer-field"><span>转入教学班</span><select v-model="transferTarget" :disabled="!rosterWritable"><option value="">选择同课程同学期班级</option><option v-for="o in otherClasses" :key="o.id" :value="o.id">{{ o.class_name }}</option></select></label><label class="searchbox member-search" :class="{ 'has-value': memberQuery }"><AppIcon name="search" :size="14" /><input v-model="memberQuery" class="input" type="search" placeholder="搜索学号或姓名" aria-label="搜索课程名单" /><button v-if="memberQuery" type="button" class="clear" aria-label="清空名单搜索" @click="memberQuery = ''"><AppIcon name="close" :size="12" /></button></label></div></header>
+              <header class="members-head"><div><h3 id="members-title">{{ auth.isStudent ? '我的归属' : '课程名单' }}</h3><p>共 {{ members.length }} 条记录，其中 {{ activeMemberCount }} 人在班</p></div><div class="member-tools"><label v-if="auth.isTeacher" class="teacher-member-filter"><span class="sr-only">名单状态</span><select v-model="memberStatusFilter" class="ta-select" aria-label="名单状态筛选"><option value="">全部状态</option><option value="active">在班</option><option value="removed">已移出</option><option value="transferred">已转出</option></select></label><label v-if="!auth.isStudent && !auth.isTeacher" class="transfer-field"><span>转入教学班</span><select v-model="transferTarget" :disabled="!rosterWritable"><option value="">选择同课程同学期班级</option><option v-for="o in otherClasses" :key="o.id" :value="o.id">{{ o.class_name }}</option></select></label><label class="searchbox member-search" :class="{ 'has-value': memberQuery }"><AppIcon name="search" :size="14" /><input v-model="memberQuery" class="input" type="search" placeholder="搜索学号或姓名" aria-label="搜索课程名单" /><button v-if="memberQuery" type="button" class="clear" aria-label="清空名单搜索" @click="memberQuery = ''"><AppIcon name="close" :size="12" /></button></label></div></header>
               <div class="table-scroll member-table-wrap">
-                <table class="ds-table member-table"><thead><tr><th>学号</th><th>姓名</th><th>名单状态</th><th v-if="!auth.isStudent" class="member-actions-head">操作</th></tr></thead><tbody><tr v-for="m in filteredMembers" :key="m.id"><td class="mono">{{ m.student_no || '—' }}</td><td><span class="member-name"><span class="teacher-avatar" aria-hidden="true">{{ m.real_name.slice(0, 1) }}</span><strong>{{ m.real_name }}</strong></span></td><td><span class="badge" :class="m.status === 'active' ? 'badge-success' : 'badge-neutral'">{{ memberStatusLabel(m.status) }}</span></td><td v-if="!auth.isStudent" class="member-actions"><button type="button" class="btn btn-ghost btn-sm" :disabled="busy || !rosterWritable || !reason || !transferTarget || m.status !== 'active'" @click="transfer(m)">转班</button><button type="button" class="btn btn-ghost btn-sm danger-action" :disabled="busy || !rosterWritable || m.status !== 'active'" @click="askRemove(m)">移出课程</button></td></tr><tr v-if="!filteredMembers.length"><td :colspan="!auth.isStudent ? 4 : 3" class="empty-cell">{{ memberQuery ? '没有匹配的学生' : '当前还没有课程名单记录' }}</td></tr></tbody></table>
+                <table class="ds-table member-table" :class="{ 'ta-table': auth.isTeacher }"><thead><tr><th>学号</th><th>姓名</th><th>名单状态</th><th v-if="!auth.isStudent" class="member-actions-head">操作</th></tr></thead><tbody><tr v-for="m in filteredMembers" :key="m.id"><td class="mono">{{ m.student_no || '—' }}</td><td><span class="member-name"><span class="teacher-avatar" aria-hidden="true">{{ m.real_name.slice(0, 1) }}</span><strong>{{ m.real_name }}</strong></span></td><td><span class="badge" :class="m.status === 'active' ? 'badge-success' : 'badge-neutral'">{{ memberStatusLabel(m.status) }}</span></td><td v-if="!auth.isStudent" class="member-actions"><button v-if="auth.isTeacher" type="button" class="btn btn-ghost btn-sm" :disabled="busy" @click="openMemberDetail(m)">查看</button><button type="button" class="btn btn-ghost btn-sm" :disabled="transferDisabled(m)" @click="auth.isTeacher ? askTransfer(m) : transfer(m)">转班</button><button type="button" class="btn btn-ghost btn-sm danger-action" :disabled="busy || !rosterWritable || m.status !== 'active'" @click="askRemove(m)">移出课程</button></td></tr><tr v-if="!filteredMembers.length"><td :colspan="!auth.isStudent ? 4 : 3" class="empty-cell">{{ memberQuery || memberStatusFilter ? '没有匹配的学生' : '当前还没有课程名单记录' }}</td></tr></tbody></table>
               </div>
               <p v-if="!auth.isStudent" class="member-help"><AppIcon name="info" :size="13" />转班前请选择目标教学班并填写原因；移出学生不会删除历史提交与成绩。</p>
             </section>
           </div>
 
           <div v-if="!auth.isStudent && rosterWritable" v-show="activeSection === 'tasks'" class="workspace-section task-section">
-            <section class="management-block">
+            <section ref="copyTaskRef" class="management-block">
               <header class="block-head"><div><h3>复制共享任务</h3><p>从课程共享模板生成属于本班的作业或考试草稿。</p></div><span class="block-icon"><AppIcon name="copy" :size="17" /></span></header>
               <div class="inline-form"><label class="grow">共享任务模板<select v-model="taskKey"><option value="">请选择作业或考试模板</option><option v-for="t in templates.tasks" :key="`${t.kind}:${t.id}`" :value="`${t.kind}:${t.id}`">{{ t.kind === 'exam' ? '考试' : '作业' }} · {{ t.title }}</option></select></label><button type="button" class="btn btn-secondary" :disabled="busy || !taskKey" @click="copyTask">复制为本班任务</button></div>
             </section>
@@ -365,9 +466,11 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
                 <template v-else-if="experimentKey">
                   <small>提交截止 {{ deadline ? formatDateTime(new Date(deadline).toISOString()) + '（本班设置）' : sharedDeadline ? formatDateTime(sharedDeadline) + '（共享实验设置）' : '未设置' }}</small>
                   <p v-if="!bindingReady" role="status">正在读取本班计分归属…</p>
-                  <GradebookBindingField v-show="bindingReady" :key="experimentKey" kind="experiment" :source="experimentKey" v-model="experimentBinding"
-                    class="task-binding" :offering-id="selected.id" default-key="labs" :published="delivery?.status === 'published'"
-                    :disabled="busy || !bindingReady" @ready="bindingReady = true" @load-error="deliveryError = true" @saving="bindingSaving = $event" />
+                  <div v-show="bindingReady" :key="experimentKey" class="task-binding">
+                    <GradebookBindingField kind="experiment" :source="experimentKey" v-model="experimentBinding"
+                      :offering-id="selected.id" default-key="labs" :published="delivery?.status === 'published'"
+                      :disabled="busy || !bindingReady" @ready="bindingReady = true" @load-error="deliveryError = true" @saving="bindingSaving = $event" />
+                  </div>
                 </template>
                 <div class="task-submit"><button type="button" class="btn btn-primary" :disabled="!canRelease" @click="release"><AppIcon name="send" :size="14" />发布本班实验</button></div>
               </div>
@@ -405,7 +508,23 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
       </template>
     </div>
 
-    <Teleport to="body"><div v-if="removal" class="roster-dialog-backdrop"><section v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="roster-remove-title" class="roster-dialog" @keydown.esc="!busy && (removal = null)"><header class="dialog-head"><span class="dialog-icon"><AppIcon name="warning" :size="19" /></span><div><h2 id="roster-remove-title">确认移出课程名单</h2><p>{{ removal.real_name }} · {{ removal.student_no || '无学号' }}</p></div></header><div class="dialog-body"><p>仅移出当前课程教学班。行政班归属、历史提交和成绩保留；进行中的考试会阻止移出。</p><form id="remove-member-form" @submit.prevent="removeMember"><label>移出原因<input v-model="removalReason" class="input" required maxlength="500" :disabled="busy" placeholder="请说明移出原因"></label></form><p v-if="error" role="alert" class="error">{{ error }}</p></div><footer class="dialog-actions"><button type="button" class="btn btn-secondary" :disabled="busy" @click="removal = null">取消</button><button type="submit" form="remove-member-form" class="btn btn-danger-solid" :disabled="busy || !removalReason.trim()">确认移出</button></footer></section></div></Teleport>
+    <Teleport v-if="!auth.isTeacher" to="body"><div v-if="removal" class="roster-dialog-backdrop"><section v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="roster-remove-title" class="roster-dialog" @keydown.esc="!busy && (removal = null)"><header class="dialog-head"><span class="dialog-icon"><AppIcon name="warning" :size="19" /></span><div><h2 id="roster-remove-title">确认移出课程名单</h2><p>{{ removal.real_name }} · {{ removal.student_no || '无学号' }}</p></div></header><div class="dialog-body"><p>仅移出当前课程教学班。行政班归属、历史提交和成绩保留；进行中的考试会阻止移出。</p><form id="remove-member-form" @submit.prevent="removeMember"><label>移出原因<input v-model="removalReason" class="input" required maxlength="500" :disabled="busy" placeholder="请说明移出原因"></label></form><p v-if="error" role="alert" class="error">{{ error }}</p></div><footer class="dialog-actions"><button type="button" class="btn btn-secondary" :disabled="busy" @click="removal = null">取消</button><button type="submit" form="remove-member-form" class="btn btn-danger-solid" :disabled="busy || !removalReason.trim()">确认移出</button></footer></section></div></Teleport>
+
+    <OfferingMemberDialogs
+      v-if="auth.isTeacher"
+      :remove-student="removal"
+      :transfer-student="transferDialog"
+      :detail-student="memberDetail"
+      :other-classes="otherClasses"
+      :offering="selected"
+      :busy="busy"
+      :error="error"
+      @cancel-remove="cancelRemove"
+      @confirm-remove="payload => removeMember(payload.reason)"
+      @cancel-transfer="closeTransfer"
+      @confirm-transfer="confirmTransfer"
+      @close-detail="memberDetail = null"
+    />
     <PagedCandidateDialog v-if="picker" :key="picker.field" :title="picker.title" :fetch-page="picker.fetchPage" :selected="picker.selected" :multiple="picker.multiple" :label="picker.label" :disabled-reason="picker.disabledReason" :search-placeholder="picker.searchPlaceholder" @confirm="confirmPicker" @close="picker = null" />
   </AppLayout>
 </template>
@@ -544,6 +663,101 @@ onBeforeUnmount(() => { selectionGuard.invalidate(); rosterGuard.invalidate(); d
 .dialog-body > p:first-child { margin: 0 0 var(--space-4); color: var(--muted); font-size: var(--text-base); }
 .dialog-body label { display: flex; flex-direction: column; gap: 7px; font-size: var(--text-base); font-weight: 500; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-2); padding: 14px var(--space-5); border-top: 1px solid var(--border); }
+
+/* 教师端 A01 教学班工作区（仅 .offering-detail-page--teacher 生效，管理员保持原样式）。 */
+.offering-detail-page--teacher { gap: 20px; }
+.offering-detail-page--teacher .offering-detail-head { margin-bottom: 0; }
+.teacher-back-link { width: fit-content; padding: 0; border: 0; background: transparent; font-size: 13px; cursor: pointer; }
+.offering-detail-page--teacher .ta-page-title { margin-top: 4px; }
+.teacher-workspace-panel { overflow: hidden; }
+.teacher-workspace-top { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding: 18px 28px 0; border-bottom: 1px solid #cfd5cf; }
+.teacher-workspace-tabs { flex: 1; min-width: 0; border-bottom: 0; gap: 28px; }
+.teacher-workspace-tabs .ta-tab { min-height: 46px; font-size: 15px; }
+.teacher-workspace-tabs .count { display: inline-grid; place-items: center; min-width: 22px; height: 20px; margin-left: 4px; padding: 0 5px; border-radius: 10px; background: #eef0ec; color: #495a54; font-size: 12px; font-weight: 500; }
+.teacher-workspace-links { display: flex; align-items: center; gap: 18px; padding-bottom: 13px; font-size: 13.5px; white-space: nowrap; }
+.teacher-workspace-links .workspace-teacher { margin-left: 0; color: #66706c; font-size: 13px; }
+.offering-detail-page--teacher .readonly-banner { margin: 18px 28px 0; }
+.offering-detail-page--teacher .readonly-banner strong { font-size: 14px; }
+.offering-detail-page--teacher .readonly-banner p { font-size: 13px; }
+.teacher-audit-reason { display: grid; grid-template-columns: 140px minmax(0, 1fr) auto; align-items: center; gap: 12px; margin: 16px 28px 0; padding: 12px 14px; border: 1px solid #e1e4df; background: #f7f7f3; }
+.teacher-audit-reason > span { color: #222a29; font-size: 13px; font-weight: 500; }
+.teacher-audit-reason .ta-help { font-size: 12px; white-space: nowrap; }
+.teacher-workspace-panel .workspace-section { padding: 22px 28px 28px; }
+.teacher-workspace-panel .management-block { padding: 0 0 22px; border: 0; border-radius: 0; background: transparent; }
+.teacher-workspace-panel .management-block + .management-block,
+.teacher-workspace-panel .management-block + .members-block,
+.teacher-workspace-panel .task-section > :last-child:not(.management-block) { margin-top: 22px; padding-top: 22px; border-top: 1px solid #e1e4df; }
+.teacher-workspace-panel .members-block { padding-top: 0; }
+.teacher-workspace-panel .block-head { margin-bottom: 14px; }
+.teacher-workspace-panel .block-head h3,
+.teacher-workspace-panel .members-head h3 { color: #222a29; font: 600 19px/1.35 Georgia, "Noto Serif SC", "SimSun", serif; }
+.teacher-workspace-panel .block-head p,
+.teacher-workspace-panel .members-head p { color: #66706c; font-size: 13px; }
+.teacher-workspace-panel .block-icon { display: none; }
+.teacher-workspace-panel .candidate-field > span,
+.teacher-workspace-panel .task-form-grid > label,
+.teacher-workspace-panel .management-block > label,
+.teacher-workspace-panel .inline-form > label { color: #222a29; font-size: 13px; font-weight: 500; }
+.teacher-workspace-panel .picker-button,
+.teacher-workspace-panel select,
+.teacher-workspace-panel input.input,
+.teacher-workspace-panel textarea { min-height: 40px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-size: 14px; }
+.teacher-workspace-panel .picker-button { height: 40px; padding: 0 11px; }
+.teacher-workspace-panel .picker-button:hover:not(:disabled) { border-color: #8f9e96; }
+.teacher-workspace-panel .searchbox.member-search { display: flex; align-items: center; gap: 8px; width: 236px; height: 40px; padding: 0 10px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #66706c; }
+.teacher-workspace-panel .searchbox.member-search .input { height: 38px; min-height: 38px; padding: 0; border: 0; box-shadow: none; background: transparent; }
+.teacher-workspace-panel .searchbox.member-search:focus-within { border-color: #136548; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
+.teacher-member-filter { width: 140px; }
+.teacher-member-filter .ta-select { min-height: 40px; }
+.teacher-workspace-panel .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 37px; padding: 0 14px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-size: 14px; font-weight: 500; line-height: 1.2; white-space: nowrap; }
+.teacher-workspace-panel .btn:hover:not(:disabled) { border-color: #8f9e96; background: #f8f9f6; }
+.teacher-workspace-panel .btn:disabled { opacity: .48; cursor: not-allowed; }
+.teacher-workspace-panel .btn-primary { border-color: #136548; background: #136548; color: #fff; }
+.teacher-workspace-panel .btn-primary:hover:not(:disabled) { border-color: #0e5239; background: #0e5239; }
+.teacher-workspace-panel .btn-secondary { background: #fff; }
+.teacher-workspace-panel .btn-ghost,
+.teacher-workspace-panel .btn-ghost.btn-icon { padding-inline: 8px; border-color: transparent; background: transparent; color: #136548; }
+.teacher-workspace-panel .btn-ghost:hover:not(:disabled) { border-color: transparent; background: #f2f5f0; }
+.teacher-workspace-panel .btn-sm { min-height: 32px; padding-inline: 9px; font-size: 13px; }
+.teacher-workspace-panel .btn-danger { border-color: #a23e33; background: #a23e33; color: #fff; }
+.teacher-workspace-panel .danger-action { color: #a23e33; }
+.teacher-workspace-panel .roster-picker-grid { gap: 18px; }
+.teacher-workspace-panel .selection-tags span,
+.teacher-workspace-panel .chosen-students li { border-color: #e1e4df; background: #f7f7f3; color: #495a54; }
+.teacher-workspace-panel .block-footer { margin-top: 16px; padding-top: 14px; border-top: 1px solid #eef0ec; }
+.teacher-workspace-panel .block-footer p { color: #66706c; font-size: 12px; }
+.teacher-workspace-panel .roster-preview { border: 1px solid #cfd5cf; border-left: 3px solid #136548; border-radius: 0; background: #f4f8f4; }
+.teacher-workspace-panel .roster-preview ul { border-radius: 4px; }
+.teacher-workspace-panel .preview-actions { flex-wrap: wrap; gap: 12px; }
+.teacher-ack { display: inline-flex; align-items: flex-start; gap: 8px; color: #37433f; font-size: 13px; line-height: 1.5; cursor: pointer; }
+.teacher-ack input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: #136548; }
+.teacher-workspace-panel .member-table-wrap { border-radius: 0; border: 0; border-top: 1px solid #cfd5cf; overflow-x: auto; }
+.teacher-workspace-panel .member-table.ta-table { min-width: 640px; margin: 0; border-collapse: collapse; }
+.teacher-workspace-panel .member-table.ta-table th { height: 42px; padding: 0 14px; border-bottom: 1px solid #cfd5cf; background: #f6f6f2; color: #37433f; font-size: 13px; font-weight: 500; }
+.teacher-workspace-panel .member-table.ta-table td { height: 54px; padding: 8px 14px; border-bottom: 1px solid #e1e4df; color: #222a29; font-size: 14px; }
+.teacher-workspace-panel .member-table.ta-table tbody tr:hover { background: #fafaf7; }
+.teacher-workspace-panel .member-table .teacher-avatar { border-color: #e1e4df; background: #f7f7f3; color: #66706c; }
+.teacher-workspace-panel .member-actions-head { width: 210px; }
+.teacher-workspace-panel .member-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.teacher-workspace-panel .member-actions .btn { min-height: 32px; }
+.teacher-workspace-panel .member-help { margin-top: 12px; color: #66706c; font-size: 12px; }
+.teacher-workspace-panel .task-form-grid { gap: 16px 18px; }
+.teacher-workspace-panel .task-form-grid select,
+.teacher-workspace-panel .task-form-grid input,
+.teacher-workspace-panel .management-block > label select { height: 40px; }
+.teacher-workspace-panel .task-submit .btn { min-height: 40px; padding-inline: 20px; }
+.teacher-workspace-panel .task-binding { margin: 0; }
+.confirm-identity { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border: 1px solid #e1e4df; background: #f7f7f3; }
+.confirm-label { color: #66706c; font-size: 12px; }
+.confirm-identity strong { color: #222a29; font-size: 15px; }
+.confirm-impact { margin: 14px 0 0; color: #37433f; font-size: 14px; line-height: 1.7; }
+.confirm-form { display: grid; gap: 14px; margin-top: 16px; }
+.confirm-form .ta-field > span { color: #222a29; font-size: 13px; font-weight: 500; }
+.confirm-form .ta-input, .confirm-form .ta-select { min-height: 40px; }
+.member-detail-list { display: grid; gap: 0; margin: 16px 0 0; }
+.member-detail-list > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid #eef0ec; }
+.member-detail-list dt { color: #66706c; font-size: 13px; }
+.member-detail-list dd { margin: 0; color: #222a29; font-size: 14px; }
 
 @keyframes offering-reveal { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes offering-skeleton { from { background-position: 100% 0; } to { background-position: -100% 0; } }

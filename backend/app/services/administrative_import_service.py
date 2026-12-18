@@ -12,6 +12,21 @@ from app.models import (AcademicTerm, AdministrativeClass, AdministrativeClassMe
 IMPORT_KINDS = {'administrative_classes', 'administrative_students', 'administrative_class_students'}
 SCHEMA_VERSION = 2
 
+_PARSE_FIELD_HINTS = (
+    ('学号', 'student_no'), ('姓名', 'real_name'), ('院系', 'department'),
+    ('行政班编码', 'class_code'), ('班级编码', 'class_code'),
+    ('行政班名称', 'class_name'), ('专业编码', 'major_code'),
+    ('入学年份', 'entry_year'), ('入学年级', 'entry_year'),
+    ('存在无表头数据', None), ('不允许公式', None),
+)
+
+
+def _parse_error_field(message: str):
+    for prefix, field in _PARSE_FIELD_HINTS:
+        if message.startswith(prefix):
+            return field
+    return None
+
 
 def require_schema(kind, scope):
     if kind not in IMPORT_KINDS or scope.get('schema_version') != SCHEMA_VERSION:
@@ -61,8 +76,22 @@ def preflight(db, kind, scope, inputs, *, locking=False, offering=None):
         active_enrollments = {e.student_id: e for e in enrollment_rows if e.active_scope_key}
     totals, results, seen, identities, assignments, unique_users = Counter(), [], set(), {}, {}, set()
     pending_classes = {}
+    identity_rows: dict[str, int] = {}
+    assignment_rows: dict[str, int] = {}
+    pending_class_rows: dict[str, int] = {}
     for number, data in inputs:
-        errors = list(data.get('_parse_errors', []))
+        errors: list[str] = []
+        error_details: list[dict] = []
+
+        def add_error(message, *, field=None, code=None, conflict_with_row=None):
+            errors.append(message)
+            error_details.append({
+                'row': number, 'field': field, 'code': code or 'IMPORT_ROW_INVALID',
+                'message': message, 'conflict_with_row': conflict_with_row,
+            })
+
+        for message in data.get('_parse_errors', []):
+            add_error(message, field=_parse_error_field(message), code='INVALID_CELL')
         code = target.code if target else data.get('class_code', '')
         klass = classes.get(code) if code else None
         result = {'row': number, 'class_id': klass.id if klass else None, 'class_code': code}
@@ -71,17 +100,23 @@ def preflight(db, kind, scope, inputs, *, locking=False, offering=None):
             year_text, name = str(data.get('entry_year', '')), data.get('class_name', '')
             year = int(year_text) if len(year_text) == 4 and year_text.isdecimal() else None
             if not code or not name:
-                errors.append('行政班编码和名称必填')
+                add_error('行政班编码和名称必填', field='class_code' if not code else 'class_name',
+                          code='REQUIRED_FIELD')
             if year is None or not 1900 <= year <= 9999:
-                errors.append('入学年份必须为四位年份')
+                add_error('入学年份必须为四位年份', field='entry_year', code='INVALID_ENTRY_YEAR')
             if not major or major.status != 'active':
-                errors.append('专业不存在或已归档，请先建立专业档案')
+                add_error('专业不存在或已归档，请先建立专业档案', field='major_code',
+                          code='MAJOR_UNAVAILABLE')
             identity = (name, year, major.id if major else None)
             if klass and (identity != (klass.name, klass.entry_year, klass.major_id) or klass.status != 'active'):
-                errors.append('行政班档案不一致或已归档，请在教务管理中核对')
+                add_error('行政班档案不一致或已归档，请在教务管理中核对', field='class_code',
+                          code='CLASS_ARCHIVE_MISMATCH')
             if code in identities and identities[code] != identity:
-                errors.append('同一行政班编码对应不同档案')
+                add_error('同一行政班编码对应不同档案', field='class_code',
+                          code='CLASS_DEFINITION_CONFLICT',
+                          conflict_with_row=identity_rows.get(code))
             identities[code] = identity
+            identity_rows.setdefault(code, number)
             result.update(action='unchanged' if klass else 'create_class', major_id=identity[2], entry_year=year,
                           observed=[klass.id, klass.name, klass.major_id, klass.entry_year, klass.status] if klass else None)
             duplicate = code in seen
@@ -97,64 +132,83 @@ def preflight(db, kind, scope, inputs, *, locking=False, offering=None):
                 file_year = int(year_text) if len(year_text) == 4 and year_text.isdecimal() else None
                 file_major = majors.get(major_code) if major_code else None
                 if major_code and file_major is None:
-                    errors.append('专业不存在')
+                    add_error('专业不存在', field='major_code', code='MAJOR_NOT_FOUND')
                 if year_text and file_year is None:
-                    errors.append('入学年份必须为四位年份')
+                    add_error('入学年份必须为四位年份', field='entry_year', code='INVALID_ENTRY_YEAR')
                 if klass is not None:
                     if klass.status != 'active':
                         # An archived class code can never be recreated by import.
-                        errors.append('行政班不存在或已归档，请先建立行政班')
+                        add_error('行政班不存在或已归档，请先建立行政班', field='class_code',
+                                  code='CLASS_UNAVAILABLE')
                     else:
                         class_action = 'existing'
                         if class_name and class_name != klass.name:
-                            errors.append('行政班名称与档案不一致')
+                            add_error('行政班名称与档案不一致', field='class_name',
+                                      code='CLASS_NAME_MISMATCH')
                         if major_code and file_major is not None and file_major.id != klass.major_id:
-                            errors.append('专业编码与档案不一致')
+                            add_error('专业编码与档案不一致', field='major_code',
+                                      code='CLASS_MAJOR_MISMATCH')
                         if file_year is not None and file_year != klass.entry_year:
-                            errors.append('入学年份与档案不一致')
+                            add_error('入学年份与档案不一致', field='entry_year',
+                                      code='CLASS_ENTRY_YEAR_MISMATCH')
                 elif class_name and file_year is not None and file_major is not None:
                     if file_major.status != 'active':
-                        errors.append('专业不存在或已归档，请先建立专业档案')
+                        add_error('专业不存在或已归档，请先建立专业档案', field='major_code',
+                                  code='MAJOR_UNAVAILABLE')
                     else:
                         definition = {'code': code, 'name': class_name,
                                       'entry_year': file_year, 'major_id': file_major.id}
                         existing_definition = pending_classes.get(code)
                         if existing_definition is not None and existing_definition != definition:
-                            errors.append('同一行政班编码对应不同档案')
+                            add_error('同一行政班编码对应不同档案', field='class_code',
+                                      code='CLASS_DEFINITION_CONFLICT',
+                                      conflict_with_row=pending_class_rows.get(code))
                         else:
                             pending_classes.setdefault(code, definition)
+                            pending_class_rows.setdefault(code, number)
                             class_action = 'create'
                             new_class = definition
                 else:
-                    errors.append('行政班不存在或已归档，请先建立行政班')
+                    add_error('行政班不存在或已归档，请先建立行政班', field='class_code',
+                              code='CLASS_UNAVAILABLE')
             if class_policy == 'required' and not code:
-                errors.append('行政班编码必填')
+                add_error('行政班编码必填', field='class_code', code='REQUIRED_FIELD')
             no, name, department = data.get('student_no', ''), data.get('real_name', ''), data.get('department', '')
             user = users.get(no)
             if not no or not name:
-                errors.append('学号和姓名必填')
+                add_error('学号和姓名必填', field='student_no' if not no else 'real_name',
+                          code='REQUIRED_FIELD')
             identity = identities.get(no)
             if identity and (identity[0] != name or (identity[1] and department and identity[1] != department)):
-                errors.append('同学号基础资料不一致')
+                conflict_field = 'real_name' if identity[0] != name else 'department'
+                add_error('同学号基础资料不一致', field=conflict_field,
+                          code='STUDENT_IDENTITY_CONFLICT', conflict_with_row=identity_rows.get(no))
             identities[no] = (name, department or (identity[1] if identity else ''))
+            identity_rows.setdefault(no, number)
             if user:
                 if user.role != 'student' or user.status != 'active':
-                    errors.append('账号不是有效学生')
+                    add_error('账号不是有效学生', field='student_no', code='ACCOUNT_INVALID')
                 if user.real_name != name or (user.department and department and user.department != department):
-                    errors.append('已有学生姓名或院系冲突')
+                    conflict_field = 'real_name' if user.real_name != name else 'department'
+                    add_error('已有学生姓名或院系冲突', field=conflict_field,
+                              code='EXISTING_ACCOUNT_CONFLICT')
             elif no in usernames:
-                errors.append('学号对应的登录名已被占用')
+                add_error('学号对应的登录名已被占用', field='student_no', code='USERNAME_TAKEN')
             if code and no in assignments and assignments[no] != code:
-                errors.append('同一学生不能同时导入两个行政班')
+                add_error('同一学生不能同时导入两个行政班', field='class_code',
+                          code='STUDENT_MULTIPLE_CLASSES', conflict_with_row=assignment_rows.get(no))
             if code:
                 assignments[no] = code
+                assignment_rows.setdefault(no, number)
             if target and data.get('class_code') and data['class_code'] != target.code:
-                errors.append('文件行政班与当前选择不一致')
+                add_error('文件行政班与当前选择不一致', field='class_code',
+                          code='CLASS_TARGET_MISMATCH')
             member = current.get(user.id) if user else None
             has_class_target = klass is not None or new_class is not None
             if has_class_target and member is not None and (
                     klass is None or member.administrative_class_id != klass.id):
-                errors.append('学生已有其他行政归属，请使用行政转班流程')
+                add_error('学生已有其他行政归属，请使用行政转班流程', field='class_code',
+                          code='ADMINISTRATIVE_MEMBERSHIP_CONFLICT')
             result.update(user_id=user.id if user else None, action='reuse_user' if user else 'create_user',
                           membership=('unchanged' if member is not None and klass is not None
                                       and member.administrative_class_id == klass.id
@@ -168,7 +222,8 @@ def preflight(db, kind, scope, inputs, *, locking=False, offering=None):
             if enroll_offering:
                 enrolled = active_enrollments.get(user.id) if user else None
                 if enrolled is not None and enrolled.offering_id != offering.id:
-                    errors.append('同一课程学期已在其他教学班，请先办理转班')
+                    add_error('同一课程学期已在其他教学班，请先办理转班', field='student_no',
+                              code='OFFERING_ENROLLMENT_CONFLICT')
                     result['enroll'] = 'conflict'
                 elif enrolled is not None:
                     result['enroll'] = 'already_present'
@@ -180,6 +235,13 @@ def preflight(db, kind, scope, inputs, *, locking=False, offering=None):
                 totals['reused_accounts' if user else 'new_accounts'] += 1
                 unique_users.add(no)
         result['errors'] = errors
+        result['error_details'] = error_details
+        if error_details:
+            first_conflict = next(
+                (item['conflict_with_row'] for item in error_details
+                 if item.get('conflict_with_row') is not None), None,
+            )
+            result['conflict_with_row'] = first_conflict
         if duplicate:
             result['duplicate'] = True
         if errors:

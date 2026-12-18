@@ -19,6 +19,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from redis import Redis
 from sqlalchemy import and_, func, or_, select, update
@@ -53,6 +54,14 @@ logger = logging.getLogger("dai.appeal")
 APPEAL_TARGET_KINDS = ("submission", "exam_answer", "lab_submission", "practice_submission")
 APPEAL_OPEN_STATUSES = ("pending", "regrading")
 APPEAL_TERMINAL_STATUSES = ("upheld", "adjusted", "rejected")
+APPEAL_STATUS_GROUPS = {
+    "pending": ("pending",),
+    "regrading": ("regrading",),
+    "processed": ("adjusted", "upheld", "rejected"),
+    "withdrawn": ("withdrawn",),
+    "open": ("pending", "regrading"),
+    "all": ("pending", "withdrawn", "upheld", "adjusted", "regrading", "rejected"),
+}
 APPEAL_DAILY_LIMIT = 5
 APPEAL_MIN_REASON = 20
 APPEAL_MAX_REASON = 2000
@@ -395,9 +404,13 @@ def _default_handler(actor: User) -> str:
 
 def handle_appeal(
     db: Session, redis_client: Redis, *, appeal: GradeAppeal, actor: User, action: str,
-    comment: str = "", score: float | None = None, functional_score: float | None = None,
-    robustness_score: float | None = None, algorithm_score: float | None = None,
-    quality_score: float | None = None, final_score_100: float | None = None,
+    comment: str = "", score: float | Decimal | None = None,
+    functional_score: float | Decimal | None = None,
+    robustness_score: float | Decimal | None = None,
+    algorithm_score: float | Decimal | None = None,
+    quality_score: float | Decimal | None = None,
+    final_score_100: float | Decimal | None = None,
+    expected_result_revision: int | None = None,
 ) -> dict:
     """处理异议：维持 / 改分（走既有 override 通道）/ 重评（走既有 retry）/ 拒绝。"""
     require_appeal_permission(db, appeal, actor)
@@ -415,6 +428,13 @@ def handle_appeal(
     if appeal.status not in APPEAL_OPEN_STATUSES:
         raise api_error(409, "APPEAL_CLOSED", "该异议已处理完成")
     comment = (comment or "").strip()
+    if appeal.status == "regrading":
+        # 重评中的异议只能由真实重评结果（分数变化→adjusted，未变→upheld）
+        # 或重评失败回到 pending 后按既有流程处理，不允许教师/管理员提前关闭。
+        raise api_error(
+            409, "APPEAL_REGRADING",
+            "该异议正在重评中，必须等待重评结果，不能提前维持、拒绝、改分或重复发起重评",
+        )
 
     # 待处理异议绑定申请时的评分版本。正在重评的异议会主动推进版本，仍走原收尾流程。
     pending_grade = appeal.status == "pending" and grade is not None
@@ -449,6 +469,7 @@ def handle_appeal(
             functional_score=functional_score, robustness_score=robustness_score,
             algorithm_score=algorithm_score, quality_score=quality_score,
             final_score_100=final_score_100,
+            expected_result_revision=expected_result_revision,
         )
 
     if action == "regrade":
@@ -468,8 +489,10 @@ def _handle_result(appeal: GradeAppeal) -> dict:
 
 def _adjust_appeal(
     db: Session, appeal: GradeAppeal, actor: User, *, comment: str,
-    score: float | None, functional_score: float | None, robustness_score: float | None,
-    algorithm_score: float | None, quality_score: float | None, final_score_100: float | None,
+    score: float | Decimal | None, functional_score: float | Decimal | None,
+    robustness_score: float | Decimal | None, algorithm_score: float | Decimal | None,
+    quality_score: float | Decimal | None, final_score_100: float | Decimal | None,
+    expected_result_revision: int | None,
 ) -> dict:
     """改分：作业/考试编程题与自主练习走既有 override 路径；实验走既有 lab manual_review 通道。"""
     if not comment:
@@ -488,19 +511,37 @@ def _adjust_appeal(
         if appeal.target_kind == "exam_answer" and appeal.score_max is None:
             raise api_error(409, "FROZEN_POINTS_MISSING",
                             "该异议没有可信冻结满分，不能修改考试成绩")
-        effective_final = final_score_100
+        if expected_result_revision is None:
+            raise api_error(422, "APPEAL_EXPECTED_REVISION_REQUIRED",
+                            "改分必须携带 expected_result_revision，请刷新当前结果后再提交")
+
+        def as_decimal(value, field_name):
+            try:
+                number = value if isinstance(value, Decimal) else Decimal(str(value))
+            except (InvalidOperation, ValueError, TypeError) as exc:
+                raise api_error(422, "SCORE_INVALID", f"{field_name} 必须是有限十进制数") from exc
+            if not number.is_finite():
+                raise api_error(422, "SCORE_INVALID", f"{field_name} 必须是有限十进制数")
+            return number
+
+        effective_final = as_decimal(final_score_100, "final_score_100") if final_score_100 is not None else None
         if score is not None:
-            maximum = float(appeal.score_max or 100.0)
-            if not math.isfinite(float(score)) or score < 0 or score > maximum:
+            ordinary = as_decimal(score, "score")
+            maximum = Decimal(str(appeal.score_max or 100.0))
+            if ordinary < 0 or ordinary > maximum:
                 raise api_error(422, "SCORE_OUT_OF_RANGE",
-                                f"得分必须在 0 到本任务满分 {maximum:g} 分之间",
-                                fields={"score": [f"得分必须在 0 到 {maximum:g} 之间"]})
-            effective_final = float(score) / maximum * 100.0
+                                f"得分必须在 0 到本任务满分 {float(maximum):g} 分之间",
+                                fields={"score": [f"得分必须在 0 到 {float(maximum):g} 之间"]})
+            effective_final = (ordinary / maximum * Decimal(100)).quantize(
+                Decimal("0.0001"), rounding=ROUND_HALF_UP)
+        if effective_final is not None and (effective_final < 0 or effective_final > 100):
+            raise api_error(422, "SCORE_OUT_OF_RANGE", "百分制分数必须在 0 到 100 分之间")
         payload = AppealScoreOverride(
             algorithm_score=algorithm_score, quality_score=quality_score,
             functional_score=functional_score, robustness_score=robustness_score,
             final_score_100=effective_final,
             reason=comment,
+            expected_result_revision=expected_result_revision,
         )
         # 既有 override 路径自带：target → CodeGrade 锁序 + 三类 409 + 清 claim_token
         # + 递增 CodeGrade.result_revision + 写 GradeOverride
@@ -522,12 +563,16 @@ def _adjust_appeal(
             raise api_error(404, "APPEAL_TARGET_NOT_FOUND", "实验提交不存在")
         if score is None or final_score_100 is not None:
             raise api_error(422, "APPEAL_SCORE_REQUIRED", "实验改分必须给出 0-100 的总分")
-        if not math.isfinite(float(score)) or score < 0 or score > 100:
+        try:
+            lab_score = score if isinstance(score, Decimal) else Decimal(str(score))
+        except (InvalidOperation, ValueError, TypeError) as exc:
+            raise api_error(422, "SCORE_INVALID", "实验改分必须是有限十进制数") from exc
+        if not lab_score.is_finite() or lab_score < 0 or lab_score > 100:
             raise api_error(422, "SCORE_OUT_OF_RANGE", "实验改分必须在 0 到 100 分之间")
         manual_review(db, submission, actor,
-                      LabReviewRequest(score=score, feedback=comment, reason=comment))
+                      LabReviewRequest(score=float(lab_score), feedback=comment, reason=comment))
         appeal.status = "adjusted"
-        appeal.score_after = score
+        appeal.score_after = float(lab_score)
     else:
         raise api_error(409, "APPEAL_TARGET_UNSUPPORTED", "该成绩类型暂不支持人工改分")
 

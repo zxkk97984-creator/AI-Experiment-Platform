@@ -6,9 +6,9 @@ import { marked } from 'marked'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import CourseCoverUploader from '../../components/teacher/CourseCoverUploader.vue'
-import CourseFormModal from '../../components/teacher/CourseFormModal.vue'
 import CourseWhitelistManager from '../../components/teacher/CourseWhitelistManager.vue'
 import CourseGradebookTemplateModal from '../../components/teacher/CourseGradebookTemplateModal.vue'
+import TeacherActionMenu from '../../components/teacher/ui/TeacherActionMenu.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { academicsAPI } from '../../api/academics.js'
 import { studioAPI } from '../../api/studio.js'
@@ -25,6 +25,7 @@ const app = useAppStore()
 const CourseGrades = defineAsyncComponent(() => import('../GradebookView.vue'))
 const CourseMaterials = defineAsyncComponent(() => import('../shared/CourseMaterialsView.vue'))
 const gradesActive = computed(() => route.query?.tab === 'grades')
+const settingsActive = computed(() => route.query?.tab === 'settings')
 const templateOpen = ref(false)
 
 // ── 后端 API 能力边界 ─────────────────────────────────────────────────
@@ -86,6 +87,8 @@ const previewVideoLoading = ref(false)
 const previewVideoError = ref('')
 
 const settingsOpen = ref(false)
+const archiveImpactOpen = ref(false)
+const whitelistPanel = ref(null)
 const savingSettings = ref(false)
 const settings = ref({})
 let settingsBaseline = {}
@@ -98,7 +101,13 @@ const publishingCourse = ref(false)
 const courseId = computed(() => route.params.courseId || route.params.id)
 const rolePrefix = computed(() => route.path?.startsWith('/admin') ? '/admin' : '/teacher')
 const materialsActive = computed(() => route.query?.tab === 'materials')
-const contentActive = computed(() => !gradesActive.value && !materialsActive.value)
+const settingsVisible = computed(() => settingsActive.value || settingsOpen.value)
+const contentActive = computed(() => !gradesActive.value && !materialsActive.value && !settingsVisible.value)
+const pageTitle = computed(() => {
+  if (settingsVisible.value) return '课程设置'
+  if (materialsActive.value) return '课程资料'
+  return course.value?.title || '课程管理'
+})
 const lessons = computed(() => chapters.value.flatMap((chapter) => chapter.lessons || []))
 const publishedLessonCount = computed(() => lessons.value.filter(isPublished).length)
 const experimentCount = computed(() => lessons.value.filter((lesson) => ['notebook', 'experiment'].includes(lesson.content_type)).length)
@@ -118,15 +127,10 @@ const courseStatusLabel = computed(
   () => ({ published: '已发布', draft: '草稿', archived: '已归档' })[course.value?.status] || '待发布',
 )
 const canPublishCourse = computed(() => course.value?.status === 'draft')
-const courseStatusClass = computed(() => course.value?.status === 'published' ? 'badge-success' : 'badge-neutral')
-const pageDescription = computed(() => {
-  if (gradesActive.value) return '按授课班级核对分项、调整成绩并发布官方版本。'
-  if (materialsActive.value) return '维护当前课程的课件、Notebook、软件、视频与班级活动。'
-  return '组织章节与课时，维护讲义、实验和视频内容。'
-})
 function settingsFromCourse(value) {
   return {
     title: value?.title || '',
+    code: value?.code || '',
     description: value?.description || '',
     status: value?.status || 'draft',
     // datetime-local 只需 YYYY-MM-DDTHH:mm，截掉秒与时区
@@ -157,10 +161,15 @@ async function loadPage() {
 
 function restoreExpandedState() {
   try {
-    const saved = JSON.parse(sessionStorage.getItem(`teacher-course-${courseId.value}-chapters`) || '{}')
-    expanded.value = Object.fromEntries(chapters.value.map((chapter) => [chapter.id, saved[chapter.id] !== false]))
+    const raw = sessionStorage.getItem(`teacher-course-${courseId.value}-chapters`)
+    const saved = raw ? JSON.parse(raw) : null
+    // A01：首次进入仅展开首章，其余章节折叠为一行；教师手动展开/收起后按记忆恢复。
+    expanded.value = Object.fromEntries(chapters.value.map((chapter, index) => {
+      if (saved && Object.prototype.hasOwnProperty.call(saved, chapter.id)) return [chapter.id, saved[chapter.id] !== false]
+      return [chapter.id, index === 0]
+    }))
   } catch {
-    expanded.value = Object.fromEntries(chapters.value.map((chapter) => [chapter.id, true]))
+    expanded.value = Object.fromEntries(chapters.value.map((chapter, index) => [chapter.id, index === 0]))
   }
 }
 
@@ -180,12 +189,64 @@ function persistExpandedState() {
   try { sessionStorage.setItem(`teacher-course-${courseId.value}-chapters`, JSON.stringify(expanded.value)) } catch { /* optional preference */ }
 }
 
-function toggleMenu(key) {
-  openMenu.value = openMenu.value === key ? null : key
-}
-
 function closeMenus() {
   openMenu.value = null
+}
+
+// ── TeacherActionMenu 条目（与旧内联菜单能力一致） ────────────────────
+function chapterMenuItems(chapter, index) {
+  const items = []
+  if (API_CAPS.chapterEdit) items.push({ key: 'edit', label: '编辑章节' })
+  if (API_CAPS.chapterCopy) items.push({ key: 'copy', label: '复制章节' })
+  if (API_CAPS.chapterMove) {
+    items.push({ key: 'up', label: '上移', dividerBefore: true, disabled: index === 0 })
+    items.push({ key: 'down', label: '下移', disabled: index === chapters.value.length - 1 })
+  }
+  if (API_CAPS.lessonPublish && chapterLessons(chapter).length) {
+    items.push({
+      key: 'unpublish',
+      label: '取消发布章节',
+      dividerBefore: true,
+      disabled: chapterLessons(chapter).every(lesson => lesson.status === 'draft'),
+    })
+  }
+  if (API_CAPS.chapterDelete) items.push({ key: 'delete', label: '删除章节', danger: true, dividerBefore: true })
+  return items
+}
+
+function onChapterMenu(chapter, item) {
+  if (item.disabled) return
+  switch (item.key) {
+    case 'edit': openEditChapter(chapter); break
+    case 'copy': copyChapter(chapter); break
+    case 'up': moveChapter(chapter, -1); break
+    case 'down': moveChapter(chapter, 1); break
+    case 'unpublish': unpublishChapter(chapter); break
+    case 'delete': askDeleteChapter(chapter); break
+    default: break
+  }
+}
+
+function lessonMenuItems(lesson) {
+  const items = []
+  if (API_CAPS.lessonCopy) items.push({ key: 'copy', label: '复制课时' })
+  if (API_CAPS.lessonMove) items.push({ key: 'move', label: '移动到其他章节' })
+  if (API_CAPS.lessonPublish) {
+    items.push({ key: 'publish', label: isPublished(lesson) ? '设为草稿' : '发布课时', dividerBefore: true })
+  }
+  if (API_CAPS.lessonDelete) items.push({ key: 'delete', label: '删除课时', danger: true, dividerBefore: true })
+  return items
+}
+
+function onLessonMenu(lesson, item) {
+  if (item.disabled) return
+  switch (item.key) {
+    case 'copy': copyLesson(lesson); break
+    case 'move': openMoveLesson(lesson); break
+    case 'publish': toggleLessonPublish(lesson); break
+    case 'delete': askDeleteLesson(lesson); break
+    default: break
+  }
 }
 
 function onDocumentClick(event) {
@@ -201,7 +262,6 @@ function onKeydown(event) {
   editingChapter.value = null
   movingLesson.value = null
   if (!deleting.value) deleteTarget.value = null
-  closeCourseSettings()
 }
 
 // ── 展示辅助 ──────────────────────────────────────────────────────────
@@ -669,6 +729,7 @@ function changedSettings() {
     if (current === settingsBaseline[key]) continue
     if (key === 'start_time') payload[key] = current ? current.slice(0, 16) : null
     else if (key === 'default_score') payload[key] = current === '' || current == null ? 100 : Number(current)
+    else if (key === 'code') payload[key] = String(current ?? '').trim() || null
     else payload[key] = current
   }
   return payload
@@ -696,9 +757,11 @@ async function saveSettings() {
     }
     const res = await coursesAPI.update(courseId.value, payload)
     course.value = res.data
-    resetSettingsDraft()
     settingsOpen.value = false
+    resetSettingsDraft()
     publishMissingFields.value = []
+    archiveImpactOpen.value = false
+    leaveSettingsTab()
     app.showToast('课程设置已保存', 'success')
   } catch (err) {
     app.showToast(err.response?.data?.detail?.message || '课程设置保存失败', 'error')
@@ -710,7 +773,16 @@ async function saveSettings() {
 function openCourseSettings() {
   publishMissingFields.value = []
   resetSettingsDraft()
+  archiveImpactOpen.value = false
   settingsOpen.value = true
+  if (typeof router.push === 'function') {
+    Promise.resolve(router.push(courseTabLocation('settings'))).catch(() => {})
+  }
+}
+
+function leaveSettingsTab() {
+  if (route.query?.tab !== 'settings' || typeof router.replace !== 'function') return
+  Promise.resolve(router.replace(courseTabLocation(''))).catch(() => {})
 }
 
 function closeCourseSettings() {
@@ -718,15 +790,33 @@ function closeCourseSettings() {
   resetSettingsDraft()
   publishMissingFields.value = []
   settingsOpen.value = false
+  archiveImpactOpen.value = false
+  leaveSettingsTab()
+}
+
+function focusWhitelistManager() {
+  settings.value.visibility = 'whitelist'
+  nextTick(() => {
+    whitelistPanel.value?.scrollIntoView?.({ block: 'center' })
+    whitelistPanel.value?.querySelector?.('button, input, select')?.focus?.()
+  })
+}
+
+function toggleArchiveImpact() {
+  archiveImpactOpen.value = !archiveImpactOpen.value
+}
+
+function chooseArchiveStatus() {
+  settings.value.status = 'archived'
+  archiveImpactOpen.value = false
 }
 
 async function publishCourse() {
   if (!course.value || publishingCourse.value || !canPublishCourse.value) return
   const missing = getCoursePublishMissingFields(course.value)
   if (missing.length) {
-    resetSettingsDraft()
+    openCourseSettings()
     publishMissingFields.value = missing
-    settingsOpen.value = true
     app.showToast(`发布前请完善：${missing.join('、')}`, 'error')
     return
   }
@@ -749,6 +839,13 @@ function handleCoverUpdated(updatedCourse) {
   course.value = updatedCourse
 }
 
+watch(() => route.query?.tab, (tab) => {
+  if (tab !== 'settings') {
+    settingsOpen.value = false
+    archiveImpactOpen.value = false
+  }
+})
+
 onMounted(() => {
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onKeydown)
@@ -766,66 +863,229 @@ onBeforeUnmount(() => {
 
 <template>
   <AppLayout content-mode="list">
-    <div class="catalog-page" :class="{ 'is-gradebook': gradesActive }">
-      <section class="course-overview page-head">
-        <div class="overview-heading ph-title">
-          <RouterLink class="course-back" :to="`${rolePrefix}/courses`">
+    <div class="catalog-page ta-page" :class="{ 'is-gradebook': gradesActive }">
+      <header v-if="!gradesActive" class="course-overview ta-page-head">
+        <div class="overview-heading">
+          <RouterLink class="course-back ta-link" :to="`${rolePrefix}/courses`">
             <AppIcon name="back" :size="14" />返回课程列表
           </RouterLink>
-          <div class="course-title-line">
-            <h1>{{ course?.title || '课程管理' }}</h1>
-            <span v-if="course" class="badge" :class="courseStatusClass">
-              <span class="dot" aria-hidden="true"></span>{{ courseStatusLabel }}
-            </span>
-          </div>
-          <p class="lead">{{ pageDescription }}</p>
+          <h1 class="ta-page-title course-title">{{ pageTitle }}</h1>
+          <p class="ta-page-sub course-meta">
+            <template v-if="course">
+              <template v-if="materialsActive || settingsVisible">
+                <span class="meta-course-title">{{ course.title }}</span>
+                <span class="ta-sep" aria-hidden="true">/</span>
+              </template>
+              <span>课程编号 {{ course.code || '未设置' }}</span>
+              <span class="ta-sep" aria-hidden="true">/</span>
+              <span>{{ chapters.length }} 章 · {{ lessons.length }} 课时</span>
+              <span class="ta-sep" aria-hidden="true">/</span>
+              <span class="course-status-text" :class="`is-${course.status || 'draft'}`">{{ courseStatusLabel }}</span>
+            </template>
+            <template v-else>
+              <span>课程编号 未设置</span>
+            </template>
+          </p>
         </div>
-        <div class="overview-actions ph-actions">
-          <button v-if="gradesActive" class="btn btn-secondary" type="button" :disabled="loading || !course" @click="templateOpen = true">
-            <AppIcon name="book" :size="15" />新开班默认模板
-          </button>
-          <button class="btn btn-secondary" type="button" :disabled="!course" @click="openCourseSettings">
-            <AppIcon name="settings" :size="15" />课程设置
-          </button>
+        <div class="overview-actions ta-page-actions">
           <button
             v-if="contentActive && canPublishCourse"
-            class="btn btn-primary"
+            class="ta-btn"
             type="button"
             :disabled="publishingCourse"
             @click="publishCourse"
           >
             <AppIcon name="send" :size="15" />{{ publishingCourse ? '发布中…' : '发布课程' }}
           </button>
+          <button v-if="contentActive" class="ta-btn ta-btn-primary" type="button" :disabled="loading || !course" @click="chapterDialog = true">
+            <AppIcon name="plus" :size="15" />新增章节
+          </button>
+          <button
+            v-if="settingsVisible"
+            class="ta-btn ta-btn-primary"
+            type="submit"
+            form="course-settings-form"
+            :disabled="savingSettings || coverBusy"
+          >{{ savingSettings ? '保存中…' : '保存设置' }}</button>
         </div>
-      </section>
+      </header>
 
-      <nav class="course-sections tabs" aria-label="课程管理栏目">
-        <RouterLink :to="courseTabLocation('')" :aria-current="contentActive ? 'page' : undefined" class="tab" :class="{ active: contentActive }">
-          <AppIcon name="book" :size="15" />课程内容
+      <nav v-if="!gradesActive" class="course-sections tabs ta-tabs" aria-label="课程管理栏目">
+        <RouterLink :to="courseTabLocation('')" :aria-current="contentActive ? 'page' : undefined" class="tab ta-tab" :class="{ active: contentActive, 'is-active': contentActive }">
+          课程内容
         </RouterLink>
-        <RouterLink :to="courseTabLocation('grades')" :aria-current="gradesActive ? 'page' : undefined" class="tab" :class="{ active: gradesActive }">
-          <AppIcon name="chart" :size="15" />成绩管理
+        <RouterLink :to="courseTabLocation('materials')" :aria-current="materialsActive ? 'page' : undefined" class="tab ta-tab" :class="{ active: materialsActive, 'is-active': materialsActive }">
+          课程资料
         </RouterLink>
-        <RouterLink :to="courseTabLocation('materials')" :aria-current="materialsActive ? 'page' : undefined" class="tab" :class="{ active: materialsActive }">
-          <AppIcon name="folder" :size="15" />课程资料
+        <RouterLink :to="courseTabLocation('grades')" :aria-current="gradesActive ? 'page' : undefined" class="tab ta-tab" :class="{ active: gradesActive, 'is-active': gradesActive }">
+          成绩管理
         </RouterLink>
+        <button
+          type="button"
+          class="tab ta-tab settings-tab"
+          :class="{ active: settingsVisible, 'is-active': settingsVisible }"
+          :aria-current="settingsVisible ? 'page' : undefined"
+          @click="openCourseSettings"
+        >课程设置</button>
       </nav>
+      <div v-if="gradesActive" class="gradebook-parent-actions">
+        <button class="ta-btn" type="button" :disabled="loading || !course" @click="templateOpen = true">
+          <AppIcon name="book" :size="15" />新开班默认模板
+        </button>
+      </div>
 
-      <template v-if="gradesActive">
-        <div v-if="loading" role="status" class="loading-card">正在加载课程…</div>
+      <!-- 课程设置（?tab=settings 或页签进入；原设置弹窗的全部字段与能力保留） -->
+      <template v-if="settingsVisible">
+        <form id="course-settings-form" class="side-panel course-settings-form" novalidate @submit.prevent="saveSettings">
+          <div class="settings-layout">
+            <section class="settings-main" aria-label="基本信息">
+              <h2 class="settings-section-title">基本信息</h2>
+              <div class="course-settings-content" :inert="savingSettings">
+                <label class="settings-field">
+                  <span class="settings-label">课程名称</span>
+                  <input v-model="settings.title" class="ta-input" type="text" :disabled="savingSettings || coverBusy" />
+                </label>
+                <div class="settings-grid">
+                  <label class="settings-field">
+                    <span class="settings-label">课程编号</span>
+                    <input v-model="settings.code" class="ta-input" type="text" maxlength="50" placeholder="例如：PY-AI-01" :disabled="savingSettings || coverBusy" />
+                  </label>
+                  <label class="settings-field">
+                    <span class="settings-label">课程状态</span>
+                    <DsSelect v-model="settings.status" :disabled="savingSettings || coverBusy">
+                      <option value="draft">草稿</option>
+                      <option value="published">已发布</option>
+                      <option value="archived">已归档</option>
+                    </DsSelect>
+                  </label>
+                </div>
+                <label class="settings-field">
+                  <span class="settings-label">课程简介</span>
+                  <textarea v-model="settings.description" class="ta-textarea" rows="4" placeholder="课程简介"></textarea>
+                </label>
+                <div v-if="publishMissingFields.length" class="publish-requirements ta-alert is-warning" role="alert">
+                  <strong>发布前还需完善</strong>
+                  <span>{{ publishMissingFields.join('、') }}</span>
+                </div>
+
+                <div class="settings-subsection">
+                  <h3 class="settings-subtitle">开课与封面</h3>
+                  <div class="settings-grid">
+                    <label class="settings-field">
+                      <span class="settings-label">所属学期</span>
+                      <DsSelect v-model="settings.academic_term_id">
+                        <option :value="null">未设置学期</option>
+                        <option v-for="term in academicTerms" :key="term.id" :value="term.id" :disabled="term.status === 'closed'">{{ term.name }}</option>
+                      </DsSelect>
+                    </label>
+                    <label class="settings-field">
+                      <span class="settings-label">开课时间</span>
+                      <input v-model="settings.start_time" class="ta-input" type="datetime-local" />
+                    </label>
+                  </div>
+                  <div class="settings-field-full">
+                    <strong class="settings-label">课程教学班</strong>
+                    <p class="settings-field-hint">课程内容不直接绑定学期教学班。课程负责人可在「教学班」中建立独立教学班并导入名单，教师据此开展任务与成绩管理。</p>
+                  </div>
+                  <CourseCoverUploader
+                    v-if="course"
+                    :course-id="courseId"
+                    :course="course"
+                    @updated="handleCoverUpdated"
+                    @busy-change="coverBusy = $event"
+                  />
+                </div>
+              </div>
+            </section>
+
+            <aside class="settings-side" aria-label="教学设置">
+              <h2 class="settings-section-title">教学设置</h2>
+              <div class="settings-side-item">
+                <div class="settings-side-copy">
+                  <strong>指定学生名单</strong>
+                  <p>仅「指定学生可见」范围生效</p>
+                </div>
+                <button type="button" class="ta-link" @click="focusWhitelistManager">管理</button>
+              </div>
+              <div class="settings-side-item">
+                <div class="settings-side-copy">
+                  <strong>新班计分模板</strong>
+                  <p>设置新教学班的初始比例</p>
+                </div>
+                <button type="button" class="ta-link" @click="templateOpen = true">配置</button>
+              </div>
+              <div class="settings-side-item settings-archive-item">
+                <div class="settings-side-copy">
+                  <strong>课程归档</strong>
+                  <p>已发布的成绩快照继续保留。归档前需核对进行中任务与班级。</p>
+                </div>
+                <button type="button" class="ta-btn ta-btn-sm archive-impact-btn" :aria-expanded="archiveImpactOpen" @click="toggleArchiveImpact">查看归档影响</button>
+                <div v-if="archiveImpactOpen" class="archive-impact" role="region" aria-label="归档影响">
+                  <p>归档后课程转为「已归档」，不再出现在进行中的开放范围；已有成绩快照与历史仍按原权限保留。进行中的任务与教学班请先处理。</p>
+                  <button type="button" class="ta-link" @click="chooseArchiveStatus">将状态设为已归档</button>
+                </div>
+              </div>
+              <div class="settings-actions">
+                <button class="ta-btn ta-btn-ghost button-secondary" type="button" :disabled="savingSettings || coverBusy" @click="closeCourseSettings">取消</button>
+                <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="savingSettings || coverBusy">
+                  {{ savingSettings ? '保存中…' : '保存设置' }}
+                </button>
+              </div>
+            </aside>
+          </div>
+
+          <div class="settings-visibility-panel" :class="{ 'is-open': settings.visibility === 'whitelist' }">
+            <div class="settings-subsection-title">
+              <h3 class="settings-subtitle">可见范围与默认评分</h3>
+              <p class="ta-help">课程共享权限由课程负责人维护，指定学生名单仅对「指定学生可见」生效。</p>
+            </div>
+            <div class="settings-grid">
+              <label class="settings-field">
+                <span class="settings-label">课程可见范围</span>
+                <DsSelect v-model="settings.visibility" data-testid="visibility-select">
+                  <option value="private">仅自己可见</option>
+                  <option value="class">教学班可见</option>
+                  <option value="whitelist">指定学生可见</option>
+                </DsSelect>
+              </label>
+              <label class="settings-field">
+                <span class="settings-label">默认评分设置</span>
+                <input v-model.number="settings.default_score" class="ta-input" type="number" placeholder="100" min="0" />
+              </label>
+            </div>
+            <div v-if="settings.visibility === 'private'" class="settings-note">
+              仅教师及存量已选学生访问，学生无法自行发现或选课。
+            </div>
+            <div v-else-if="settings.visibility === 'class'" class="settings-note">
+              只有绑定教学班的学生可发现并选课，学生名单会随教学班自动同步。
+            </div>
+            <div v-else class="settings-note">
+              只有指定学生可发现并选课；切换离开本范围不会删除已有名单。
+            </div>
+            <div v-if="settings.visibility === 'whitelist'" ref="whitelistPanel" class="settings-whitelist">
+              <CourseWhitelistManager :course-id="courseId" />
+            </div>
+          </div>
+        </form>
+        <CourseGradebookTemplateModal v-if="templateOpen" :course="course" @close="templateOpen = false" @saved="templateOpen = false" />
+      </template>
+
+      <template v-else-if="gradesActive">
+        <div v-if="loading" role="status" class="loading-card ta-empty">正在加载课程…</div>
         <template v-else-if="course">
           <!-- 成绩页自行同步 offering_id，切换班级时不能再靠 key 重建，否则会重复请求并丢失未保存的栏目编辑。 -->
           <CourseGrades :key="courseId" :course-id="courseId" />
           <CourseGradebookTemplateModal v-if="templateOpen" :course="course" @close="templateOpen = false" @saved="templateOpen = false" />
         </template>
-        <div v-else role="alert" class="empty-card">
+        <div v-else role="alert" class="empty-card ta-empty">
           <h2>课程加载失败</h2>
           <p>请检查网络连接后重试。</p>
-          <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
+          <button class="ta-btn ta-btn-primary" type="button" @click="loadPage">重新加载</button>
         </div>
       </template>
+
       <template v-else-if="materialsActive">
-        <div v-if="loading" role="status" class="loading-card">正在加载课程…</div>
+        <div v-if="loading" role="status" class="loading-card ta-empty">正在加载课程…</div>
         <CourseMaterials
           v-else-if="course"
           :key="`${courseId}:${route.query.offering_id || ''}`"
@@ -833,292 +1093,137 @@ onBeforeUnmount(() => {
           :course-id="courseId"
           :offering-id="route.query.offering_id || ''"
         />
-        <div v-else role="alert" class="empty-card">
+        <div v-else role="alert" class="empty-card ta-empty">
           <h2>课程加载失败</h2>
           <p>请检查网络连接后重试。</p>
-          <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
+          <button class="ta-btn ta-btn-primary" type="button" @click="loadPage">重新加载</button>
         </div>
       </template>
+
       <template v-else>
-      <div v-if="loading" class="loading-card" role="status">正在加载课程目录…</div>
-      <section v-else-if="!course" class="empty-card" role="alert">
-        <h2>课程加载失败</h2>
-        <p>请检查网络连接后重试。</p>
-        <button class="btn btn-secondary" type="button" @click="loadPage">重新加载</button>
-      </section>
-      <template v-else>
-        <header class="content-section-head">
-          <div>
-            <h2>课程目录</h2>
-            <p class="catalog-summary">
-              {{ chapters.length }} 章 · {{ lessons.length }} 课时 · {{ experimentCount }} 实验 · {{ publishedLessonCount }} / {{ lessons.length }} 已发布
-              <template v-if="lessons.length"> · 点击课时标题编辑</template>
-            </p>
-          </div>
-          <div class="catalog-actions">
-            <button v-if="chapters.length" class="text-button catalog-toggle-all" type="button" @click="toggleAllChapters">
-              {{ allChaptersExpanded ? '全部收起' : '全部展开' }}
-            </button>
-            <button class="btn btn-primary" type="button" @click="chapterDialog = true">
-              <AppIcon name="plus" :size="15" />新增章节
-            </button>
-          </div>
-        </header>
-        <p v-if="unpublishing" role="status">正在逐一取消发布课时…</p>
-        <p v-else-if="chapterResult" class="chapter-result" role="alert">{{ chapterResult }}</p>
-        <section v-if="chapters.length === 0" class="empty-card">
-          <h3>尚未创建课程章节</h3>
-          <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
-          <button class="btn btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
+        <div v-if="loading" class="loading-card ta-empty" role="status">正在加载课程目录…</div>
+        <section v-else-if="!course" class="empty-card ta-empty" role="alert">
+          <h2>课程加载失败</h2>
+          <p>请检查网络连接后重试。</p>
+          <button class="ta-btn ta-btn-primary" type="button" @click="loadPage">重新加载</button>
         </section>
-        <section v-else class="chapter-stack" aria-label="课程章节">
-        <article v-for="(chapter, index) in chapters" :key="chapter.id" class="chapter-card">
-          <header class="chapter-header" :class="{ 'is-expanded': expanded[chapter.id] }">
-            <div class="chapter-heading">
-              <h3 class="chapter-name">
-                <button
-                  class="chapter-toggle"
-                  type="button"
-                  :aria-expanded="!!expanded[chapter.id]"
-                  :aria-controls="`chapter-lessons-${chapter.id}`"
-                  @click="toggleChapter(chapter.id)"
-                >
-                  <AppIcon :name="expanded[chapter.id] ? 'chevron-down' : 'chevron-right'" :size="18" />
-                  <span>{{ chapter.title }}</span>
-                </button>
-              </h3>
-              <span class="chapter-meta">{{ chapterSummary(chapter) }}</span>
+        <template v-else>
+          <header class="content-section-head">
+            <div>
+              <h2 class="content-heading">课程目录</h2>
+              <p class="catalog-summary">
+                {{ chapters.length }} 章 · {{ lessons.length }} 课时 · {{ experimentCount }} 实验 · {{ publishedLessonCount }} / {{ lessons.length }} 已发布
+                <template v-if="lessons.length"> · 点击课时标题编辑</template>
+              </p>
             </div>
-            <div class="chapter-actions">
-              <button class="text-button" type="button" @click="openAddLesson(chapter.id)">
-                <AppIcon name="plus" :size="14" /> 添加课时
+            <div class="catalog-actions">
+              <button v-if="chapters.length" class="ta-btn ta-btn-text ta-btn-sm catalog-toggle-all" type="button" @click="toggleAllChapters">
+                {{ allChaptersExpanded ? '全部收起' : '全部展开' }}
               </button>
-              <div class="menu-wrap" data-menu>
-                <button
-                  class="icon-button"
-                  type="button"
-                  aria-label="章节更多操作"
-                  :disabled="unpublishing"
-                  :aria-expanded="openMenu === `chapter:${chapter.id}`"
-                  @click.stop="toggleMenu(`chapter:${chapter.id}`)"
-                >
-                  <AppIcon name="more" :size="18" />
-                </button>
-                <div v-if="openMenu === `chapter:${chapter.id}`" class="action-menu">
-                  <button v-if="API_CAPS.chapterEdit" type="button" @click="openEditChapter(chapter)">
-                    <AppIcon name="edit" :size="15" /> 编辑章节
-                  </button>
-                  <button v-if="API_CAPS.chapterCopy" type="button" @click="copyChapter(chapter)">
-                    <AppIcon name="copy" :size="15" /> 复制章节
-                  </button>
-                  <template v-if="API_CAPS.chapterMove">
-                    <button type="button" :disabled="index === 0" @click="moveChapter(chapter, -1)">
-                      <AppIcon name="chevron-up" :size="15" /> 上移
-                    </button>
-                    <button type="button" :disabled="index === chapters.length - 1" @click="moveChapter(chapter, 1)">
-                      <AppIcon name="chevron-down" :size="15" /> 下移
-                    </button>
-                  </template>
-                  <template v-if="API_CAPS.lessonPublish && chapterLessons(chapter).length">
-                    <div class="menu-divider"></div>
-                    <button type="button" :disabled="chapterLessons(chapter).every(lesson => lesson.status === 'draft')" @click="unpublishChapter(chapter)">
-                      <AppIcon name="eye-off" :size="15" /> 取消发布章节
-                    </button>
-                  </template>
-                  <template v-if="API_CAPS.chapterDelete">
-                    <div class="menu-divider"></div>
-                    <button class="menu-danger" type="button" @click="askDeleteChapter(chapter)">
-                      <AppIcon name="trash" :size="15" /> 删除章节
-                    </button>
-                  </template>
-                </div>
-              </div>
             </div>
           </header>
-
-          <div :id="`chapter-lessons-${chapter.id}`" v-show="expanded[chapter.id]" class="chapter-body">
-            <!-- 课时列表 -->
-            <ol v-if="chapter.lessons?.length" class="lesson-list">
-              <li
-                v-for="(lesson, lessonIndex) in chapter.lessons"
-                :key="lesson.id"
-                class="lesson-row"
-                @click="openEditLesson(lesson)"
-              >
-                <span class="lesson-index">{{ index + 1 }}.{{ lessonIndex + 1 }}</span>
-                <button class="lesson-title" type="button" :aria-label="`编辑课时：${lesson.title}`" title="点击编辑课时" @click.stop="openEditLesson(lesson)">
-                  {{ lesson.title }}
-                </button>
-                <div class="lesson-meta">
-                  <span class="type-cell">
-                    <em class="lesson-type">{{ typeLabel(lesson.content_type) }}</em>
-                    <span v-if="durationLabel(lesson)" class="duration">{{ durationLabel(lesson) }}</span>
-                  </span>
-                  <em class="publish-status" :class="statusClass(lesson)">
-                    <i class="status-dot" aria-hidden="true"></i>{{ statusLabel(lesson) }}
-                  </em>
-                </div>
-                <div class="lesson-actions" @click.stop>
-                  <button class="row-action" type="button" @click="openPreview(lesson)">
-                    <AppIcon name="eye" :size="14" /> 预览
-                  </button>
-                  <div class="menu-wrap" data-menu>
+          <p v-if="unpublishing" role="status" class="catalog-status">正在逐一取消发布课时…</p>
+          <p v-else-if="chapterResult" class="chapter-result ta-alert is-warning" role="alert">{{ chapterResult }}</p>
+          <section v-if="chapters.length === 0" class="empty-card ta-empty course-empty-card">
+            <h3>尚未创建课程章节</h3>
+            <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
+            <button class="ta-btn ta-btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
+          </section>
+          <section v-else class="chapter-stack" aria-label="课程章节">
+            <article v-for="(chapter, index) in chapters" :key="chapter.id" class="chapter-card">
+              <header class="chapter-header" :class="{ 'is-expanded': expanded[chapter.id] }">
+                <div class="chapter-heading">
+                  <h3 class="chapter-name">
                     <button
-                      class="row-action more"
+                      class="chapter-toggle"
                       type="button"
-                      aria-label="更多操作"
-                      :disabled="unpublishing"
-                      :aria-expanded="openMenu === `lesson:${lesson.id}`"
-                      @click="toggleMenu(`lesson:${lesson.id}`)"
+                      :aria-expanded="!!expanded[chapter.id]"
+                      :aria-controls="`chapter-lessons-${chapter.id}`"
+                      @click="toggleChapter(chapter.id)"
                     >
-                      <AppIcon name="more" :size="16" />
+                      <AppIcon :name="expanded[chapter.id] ? 'chevron-down' : 'chevron-right'" :size="17" />
+                      <span class="chapter-label">第 {{ index + 1 }} 章</span>
+                      <span class="chapter-title-text">{{ chapter.title }}</span>
                     </button>
-                    <div v-if="openMenu === `lesson:${lesson.id}`" class="action-menu">
-                      <button v-if="API_CAPS.lessonCopy" type="button" @click="copyLesson(lesson)">
-                        <AppIcon name="copy" :size="15" /> 复制课时
-                      </button>
-                      <button v-if="API_CAPS.lessonMove" type="button" @click="openMoveLesson(lesson)">
-                        <AppIcon name="move" :size="15" /> 移动到其他章节
-                      </button>
-                      <template v-if="API_CAPS.lessonPublish">
-                        <div class="menu-divider"></div>
-                        <button type="button" @click="toggleLessonPublish(lesson)">
-                          <AppIcon :name="isPublished(lesson) ? 'eye-off' : 'eye'" :size="15" />
-                          {{ isPublished(lesson) ? '设为草稿' : '发布课时' }}
-                        </button>
-                      </template>
-                      <template v-if="API_CAPS.lessonDelete">
-                        <div class="menu-divider"></div>
-                        <button class="menu-danger" type="button" @click="askDeleteLesson(lesson)">
-                          <AppIcon name="trash" :size="15" /> 删除课时
-                        </button>
-                      </template>
-                    </div>
-                  </div>
+                  </h3>
                 </div>
-              </li>
-            </ol>
+                <div class="chapter-actions">
+                  <span class="chapter-meta">{{ chapterSummary(chapter) }}</span>
+                  <button class="ta-btn ta-btn-text ta-btn-sm chapter-add-lesson" type="button" @click="openAddLesson(chapter.id)">
+                    <AppIcon name="plus" :size="14" />添加课时
+                  </button>
+                  <TeacherActionMenu
+                    :items="chapterMenuItems(chapter, index)"
+                    label="章节更多操作"
+                    :disabled="unpublishing"
+                    @select="onChapterMenu(chapter, $event)"
+                  />
+                </div>
+              </header>
 
-            <!-- 章节空状态 -->
-            <div v-else class="chapter-empty">
-              <h4>本章节暂无课时</h4>
-              <p>添加讲义、Notebook 或实验，开始构建课程内容。</p>
-              <button class="button button-secondary" type="button" @click="openAddLesson(chapter.id)">添加课时</button>
-            </div>
-          </div>
-
-        </article>
-        </section>
-      </template>
+              <div :id="`chapter-lessons-${chapter.id}`" v-show="expanded[chapter.id]" class="chapter-body">
+                <template v-if="chapter.lessons?.length">
+                  <div class="lesson-columns" aria-hidden="true">
+                    <span>序号</span>
+                    <span>课时名称</span>
+                    <span>形式</span>
+                    <span>可见性</span>
+                    <span>操作</span>
+                  </div>
+                  <ol class="lesson-list">
+                    <li
+                      v-for="(lesson, lessonIndex) in chapter.lessons"
+                      :key="lesson.id"
+                      class="lesson-row"
+                      @click="openEditLesson(lesson)"
+                    >
+                      <span class="lesson-index">{{ index + 1 }}.{{ lessonIndex + 1 }}</span>
+                      <button class="lesson-title" type="button" :aria-label="`编辑课时：${lesson.title}`" title="点击编辑课时" @click.stop="openEditLesson(lesson)">
+                        {{ lesson.title }}
+                      </button>
+                      <div class="lesson-meta">
+                        <span class="type-cell">
+                          <em class="lesson-type">{{ typeLabel(lesson.content_type) }}</em>
+                          <span v-if="durationLabel(lesson)" class="duration">{{ durationLabel(lesson) }}</span>
+                        </span>
+                        <em class="publish-status" :class="statusClass(lesson)">
+                          <i class="status-dot" aria-hidden="true"></i>{{ statusLabel(lesson) }}
+                        </em>
+                      </div>
+                      <div class="lesson-actions" @click.stop>
+                        <button class="ta-link row-action" type="button" @click="openPreview(lesson)">预览</button>
+                        <button class="ta-link row-edit" type="button" :aria-label="`编辑课时：${lesson.title}`" @click="openEditLesson(lesson)">编辑</button>
+                        <TeacherActionMenu
+                          :items="lessonMenuItems(lesson)"
+                          label="更多操作"
+                          :disabled="unpublishing"
+                          @select="onLessonMenu(lesson, $event)"
+                        />
+                      </div>
+                    </li>
+                  </ol>
+                </template>
+                <div v-else class="chapter-empty">
+                  <h4>本章节暂无课时</h4>
+                  <p>添加讲义、Notebook 或实验，开始构建课程内容。</p>
+                  <button class="ta-btn ta-btn-sm" type="button" @click="openAddLesson(chapter.id)">添加课时</button>
+                </div>
+              </div>
+            </article>
+          </section>
+        </template>
       </template>
     </div>
-
-    <!-- 课程设置抽屉 -->
-    <CourseFormModal
-      v-if="settingsOpen"
-      title="编辑课程"
-      description="完善课程基本信息、教学班与可见范围。"
-      title-id="course-settings-title"
-      :busy="savingSettings || coverBusy"
-      panel-class="side-panel course-settings-panel"
-      body-class="course-settings-body"
-      actions-class="form-actions"
-      @close="closeCourseSettings"
-      @submit="saveSettings"
-    >
-        <div class="course-settings-content" :inert="savingSettings">
-          <label>
-            课程名称
-            <input v-model="settings.title" />
-          </label>
-          <label>
-            课程简介
-            <textarea v-model="settings.description" rows="4"></textarea>
-          </label>
-          <label>
-            课程状态
-            <DsSelect v-model="settings.status">
-              <option value="draft">草稿</option>
-              <option value="published">已发布</option>
-              <option value="archived">已归档</option>
-            </DsSelect>
-          </label>
-          <div v-if="publishMissingFields.length" class="publish-requirements" role="alert">
-            <strong>发布前还需完善</strong>
-            <span>{{ publishMissingFields.join('、') }}</span>
-          </div>
-          <div class="settings-grid">
-            <label>
-              所属学期
-              <DsSelect v-model="settings.academic_term_id">
-                <option :value="null">未设置学期</option>
-                <option v-for="term in academicTerms" :key="term.id" :value="term.id" :disabled="term.status === 'closed'">{{ term.name }}</option>
-              </DsSelect>
-            </label>
-            <label>
-              开课时间
-              <input v-model="settings.start_time" type="datetime-local" />
-            </label>
-          </div>
-          <div class="settings-field-full">
-            <strong>课程教学班</strong>
-            <p class="settings-field-hint">课程内容不直接绑定学期教学班。管理员在「授课安排」中建立独立教学班和名单，教师据此开展任务与成绩管理。</p>
-          </div>
-          <CourseCoverUploader
-            v-if="course"
-            :course-id="courseId"
-            :course="course"
-            @updated="handleCoverUpdated"
-            @busy-change="coverBusy = $event"
-          />
-          <div class="settings-grid">
-            <label>
-              课程可见范围
-              <DsSelect v-model="settings.visibility" data-testid="visibility-select">
-                <option value="private">仅自己可见</option>
-                <option value="class">教学班可见</option>
-                <option value="whitelist">指定学生可见</option>
-              </DsSelect>
-            </label>
-            <label>
-              默认评分设置
-              <input v-model.number="settings.default_score" type="number" placeholder="100" min="0" />
-            </label>
-          </div>
-          <div
-            v-if="settings.visibility === 'private'"
-            class="settings-note"
-          >
-            仅教师及存量已选学生访问，学生无法自行发现或选课。
-          </div>
-          <div
-            v-else-if="settings.visibility === 'class'"
-            class="settings-note"
-          >
-            只有绑定教学班的学生可发现并选课，学生名单会随教学班自动同步。
-          </div>
-          <div v-else class="settings-note">
-            只有指定学生可发现并选课；切换离开本范围不会删除已有名单。
-          </div>
-          <CourseWhitelistManager
-            v-if="settings.visibility === 'whitelist'"
-            :course-id="courseId"
-          />
-          </div>
-        <template #actions>
-          <button class="button button-secondary" type="button" @click="closeCourseSettings">取消</button>
-          <button class="button button-primary" type="submit" :disabled="savingSettings || coverBusy">
-            {{ savingSettings ? '保存中…' : '保存设置' }}
-          </button>
-        </template>
-    </CourseFormModal>
 
     <!-- 添加课时两步弹窗 -->
     <div v-if="createWizard" class="modal-backdrop create-backdrop" @click.self="createWizard = null">
       <div class="create-panel" v-dialog-focus role="dialog" aria-modal="true" aria-label="添加课时">
         <header class="create-heading">
-          <strong>添加课时</strong>
-          <button class="create-close" type="button" aria-label="关闭" @click="createWizard = null">
+          <div>
+            <strong>添加课时</strong>
+            <p class="create-subtitle">{{ createWizard.step === 1 ? '选择课时形式，再填写名称与简介。' : `新建${typeLabel(createWizard.type)}课时` }}</p>
+          </div>
+          <button class="icon-button create-close" type="button" aria-label="关闭" @click="createWizard = null">
             <AppIcon name="close" :size="16" />
           </button>
         </header>
@@ -1132,21 +1237,24 @@ onBeforeUnmount(() => {
             type="button"
             @click="chooseType(item.type)"
           >
-            <AppIcon :name="TYPE_ICONS[item.type]" :size="22" />
-            <strong>{{ item.label }}</strong>
-            <span>{{ item.desc }}</span>
+            <span class="create-type-icon"><AppIcon :name="TYPE_ICONS[item.type]" :size="20" /></span>
+            <span class="create-type-copy">
+              <strong>{{ item.label }}</strong>
+              <span>{{ item.desc }}</span>
+            </span>
+            <AppIcon name="chevron-right" :size="16" />
           </button>
         </div>
 
         <!-- 第二步：课时名称 + 简介 -->
         <form v-else class="create-form" @submit.prevent="createLesson">
           <label class="create-field">
-            <span>课时名称</span>
-            <input ref="titleInput" v-model="createWizard.title" placeholder="例如：变量与数据类型" />
+            <span class="settings-label">课时名称</span>
+            <input ref="titleInput" v-model="createWizard.title" class="ta-input" type="text" placeholder="例如：变量与数据类型" />
           </label>
           <label class="create-field">
-            <span>课时简介（可选）</span>
-            <textarea v-model="createWizard.description" rows="4" placeholder="课程简介（可选）"></textarea>
+            <span class="settings-label">课时简介（可选）</span>
+            <textarea v-model="createWizard.description" class="ta-textarea" rows="4" placeholder="课程简介（可选）"></textarea>
           </label>
           <p v-if="createWizard.type === 'video'" class="create-hint create-hint-video">
             视频可在创建后进入编辑页上传。
@@ -1161,7 +1269,7 @@ onBeforeUnmount(() => {
             />
             <p v-if="!notebookEnvOptions.length" class="create-hint env-warn">暂无可用环境，请联系管理员</p>
             <label class="create-field">
-              <span>导入规则</span>
+              <span class="settings-label">导入规则</span>
               <DsSelect v-model="notebookPolicy" class="import-policy-select">
                 <option value="unrestricted">不限制</option>
                 <option value="restricted">限定白名单</option>
@@ -1177,8 +1285,8 @@ onBeforeUnmount(() => {
             <p v-if="notebookMismatch" class="create-hint env-warn">{{ notebookMismatch }}</p>
           </template>
           <div class="create-actions">
-            <button class="button button-secondary" type="button" @click="backToTypePicker">上一步</button>
-            <button class="button button-primary" type="submit" :disabled="!createWizard.title.trim() || creatingLesson">
+            <button class="ta-btn ta-btn-ghost button-secondary" type="button" @click="backToTypePicker">上一步</button>
+            <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="!createWizard.title.trim() || creatingLesson">
               {{ creatingLesson ? '创建中…' : '创建并编辑' }}
             </button>
           </div>
@@ -1190,19 +1298,22 @@ onBeforeUnmount(() => {
     <div v-if="chapterDialog" class="modal-backdrop create-backdrop" @click.self="chapterDialog = false">
       <form class="create-panel" v-dialog-focus role="dialog" aria-modal="true" aria-label="添加章节" @submit.prevent="createChapter">
         <header class="create-heading">
-          <strong>添加章节</strong>
-          <button class="create-close" type="button" aria-label="关闭" @click="chapterDialog = false">
+          <div>
+            <strong>添加章节</strong>
+            <p class="create-subtitle">章节用于组织讲义、视频与实验课时。</p>
+          </div>
+          <button class="icon-button create-close" type="button" aria-label="关闭" @click="chapterDialog = false">
             <AppIcon name="close" :size="16" />
           </button>
         </header>
         <div class="create-form">
           <label class="create-field">
-            <span>章节名称</span>
-            <input ref="chapterTitleInput" v-model="chapterTitle" placeholder="例如：Python 基础" />
+            <span class="settings-label">章节名称</span>
+            <input ref="chapterTitleInput" v-model="chapterTitle" class="ta-input" type="text" placeholder="例如：Python 基础" />
           </label>
           <div class="create-actions">
-            <button class="button button-secondary" type="button" @click="chapterDialog = false">取消</button>
-            <button class="button button-primary" type="submit" :disabled="!chapterTitle.trim()">创建章节</button>
+            <button class="ta-btn ta-btn-ghost button-secondary" type="button" @click="chapterDialog = false">取消</button>
+            <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="!chapterTitle.trim()">创建章节</button>
           </div>
         </div>
       </form>
@@ -1217,7 +1328,7 @@ onBeforeUnmount(() => {
             <h2>{{ previewLesson.title }}</h2>
             <p class="preview-meta">
               <em class="lesson-type">{{ typeLabel(previewLesson.content_type) }}</em>
-              <span>· {{ durationLabel(previewLesson) }}</span>
+              <span v-if="durationLabel(previewLesson)">· {{ durationLabel(previewLesson) }}</span>
               <em class="publish-status" :class="statusClass(previewLesson)">
                 <i class="status-dot"></i>{{ statusLabel(previewLesson) }}
               </em>
@@ -1233,7 +1344,7 @@ onBeforeUnmount(() => {
             <p v-if="previewVideoLoading" class="preview-video-state">视频加载中…</p>
             <p v-else-if="previewVideoError" class="preview-video-state preview-video-error">
               {{ previewVideoError }}
-              <button class="button button-secondary retry-btn" type="button" @click="fetchPreviewVideoUrl(previewLesson.id)">重试</button>
+              <button class="ta-btn ta-btn-sm retry-btn" type="button" @click="fetchPreviewVideoUrl(previewLesson.id)">重试</button>
             </p>
             <video
               v-else-if="previewVideoUrl"
@@ -1254,7 +1365,7 @@ onBeforeUnmount(() => {
         </div>
         <SafeHtml v-else class="preview-body lesson-content" :html="previewHtml" />
         <footer v-if="previewLesson.content_type === 'notebook' && previewLesson.template_id" class="preview-footer">
-          <button class="button button-secondary" type="button" @click="openStudioForPreview(previewLesson)">
+          <button class="ta-btn ta-btn-primary" type="button" @click="openStudioForPreview(previewLesson)">
             在 Studio 中打开
           </button>
         </footer>
@@ -1272,10 +1383,10 @@ onBeforeUnmount(() => {
           </template>
           如果已有学生学习记录，不建议直接删除。
         </p>
-        <p v-if="deleteTarget.error" role="alert">{{ deleteTarget.error }}</p>
+        <p v-if="deleteTarget.error" class="confirm-error" role="alert">{{ deleteTarget.error }}</p>
         <div class="confirm-actions">
-          <button class="button button-secondary" type="button" :disabled="deleting" @click="deleteTarget = null">取消</button>
-          <button class="button button-danger" type="button" :disabled="deleting || deleteTarget.blocked" @click="confirmDelete">
+          <button class="ta-btn ta-btn-ghost button-secondary" type="button" :disabled="deleting" @click="deleteTarget = null">取消</button>
+          <button class="ta-btn ta-btn-danger button-danger" type="button" :disabled="deleting || deleteTarget.blocked" @click="confirmDelete">
             {{ deleting ? '删除中…' : '确认删除' }}
           </button>
         </div>
@@ -1284,7 +1395,7 @@ onBeforeUnmount(() => {
 
     <!-- 编辑章节抽屉 -->
     <div v-if="editingChapter" class="modal-backdrop" @click.self="editingChapter = null">
-      <form class="side-panel" v-dialog-focus role="dialog" aria-modal="true" aria-label="编辑章节" @submit.prevent="saveEditChapter">
+      <form class="side-panel edit-chapter-panel" v-dialog-focus role="dialog" aria-modal="true" aria-label="编辑章节" @submit.prevent="saveEditChapter">
         <div class="panel-header">
           <div>
             <p class="panel-eyebrow">编辑章节</p>
@@ -1294,13 +1405,13 @@ onBeforeUnmount(() => {
             <AppIcon name="close" :size="18" />
           </button>
         </div>
-        <label>
-          章节名称
-          <input v-model="chapterEditTitle" />
+        <label class="edit-chapter-field">
+          <span class="settings-label">章节名称</span>
+          <input v-model="chapterEditTitle" class="ta-input" type="text" />
         </label>
         <div class="form-actions">
-          <button class="button button-secondary" type="button" @click="editingChapter = null">取消</button>
-          <button class="button button-primary" type="submit" :disabled="savingChapterEdit">
+          <button class="ta-btn ta-btn-ghost button-secondary" type="button" @click="editingChapter = null">取消</button>
+          <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="savingChapterEdit">
             {{ savingChapterEdit ? '保存中…' : '保存章节' }}
           </button>
         </div>
@@ -1320,8 +1431,8 @@ onBeforeUnmount(() => {
           </DsSelect>
         </label>
         <div class="confirm-actions">
-          <button class="button button-secondary" type="button" @click="movingLesson = null">取消</button>
-          <button class="button button-primary" type="submit" :disabled="savingMove || !moveTargetChapterId">
+          <button class="ta-btn ta-btn-ghost button-secondary" type="button" @click="movingLesson = null">取消</button>
+          <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="savingMove || !moveTargetChapterId">
             {{ savingMove ? '移动中…' : '确认移动' }}
           </button>
         </div>
@@ -1331,590 +1442,230 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-/* 变量定义需同时作用于页面主体与抽屉/弹窗容器（.modal-backdrop）：
-   抽屉在 DOM 中是 .catalog-page 的兄弟节点，若变量只定义在 .catalog-page 上，
-   抽屉内按钮的 var(--primary-hover) 将解析为空 → hover 时背景回退为透明导致按钮消失 */
-.catalog-page,
-.modal-backdrop {
-  --primary: var(--accent);
-  --primary-hover: var(--accent-hover);
-  --text-primary: var(--fg);
-  --text-secondary: var(--muted);
-  --text-muted: var(--muted);
-  --border-light: var(--surface-subtle);
-  --page-bg: var(--surface-subtle);
-  --card-bg: var(--surface);
-  --hover-bg: var(--surface-subtle);
-}
-.catalog-page {
-  display: grid;
-  gap: var(--space-5);
-  width: 100%;
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 0 0 var(--space-10);
-  color: var(--fg);
-}
+/* DAI 教师端 A01：课程章节课时与课程设置。白底细线、衬线标题、主绿按钮、无卡片墙。 */
+.catalog-page { min-width: 0; color: #222a29; }
+.course-overview { align-items: flex-start; gap: 24px; margin-bottom: 0; }
+.gradebook-parent-actions { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.overview-heading { min-width: 0; flex: 1; }
+.course-back { display: inline-flex; align-items: center; gap: 5px; margin-bottom: 6px; padding: 2px 0; border: 0; background: transparent; color: #136548; font-size: 13px; text-decoration: none; }
+.course-back:hover { text-decoration: underline; }
+.course-title { margin: 0; font: 600 32px/1.22 Georgia, "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, serif; letter-spacing: -0.015em; color: #202827; overflow-wrap: anywhere; }
+.course-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0 0; color: #66706c; font-size: 14px; }
+.course-meta .ta-sep { color: #a2aaa6; }
+.meta-course-title { color: #37433f; font-weight: 500; }
+.course-status-text.is-published { color: #136548; }
+.course-status-text.is-draft { color: #9a5a16; }
+.course-status-text.is-archived { color: #66706c; }
+.overview-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; flex: none; }
+.overview-actions .ta-btn { display: inline-flex; align-items: center; gap: 6px; min-height: 37px; padding: 0 16px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-size: 14px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.overview-actions .ta-btn:hover:not(:disabled) { border-color: #8f9e96; background: #f8f9f6; }
+.overview-actions .ta-btn-primary { border-color: #136548; background: #136548; color: #fff; }
+.overview-actions .ta-btn-primary:hover:not(:disabled) { border-color: #0e5239; background: #0e5239; }
+.overview-actions .ta-btn:disabled { opacity: .48; cursor: not-allowed; }
 
-.course-overview { width: 100%; margin: 0; }
-.catalog-page.is-gradebook { gap: var(--space-4); }
-.is-gradebook .course-overview { align-items: center; }
-.is-gradebook .course-back { margin-bottom: var(--space-1); }
-.overview-heading { min-width: 0; }
-.course-back {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-1);
-  margin-bottom: var(--space-2);
-  color: var(--muted);
-  font-size: var(--text-sm);
-}
-.course-back:hover { color: var(--accent); }
-.course-title-line { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; }
-.course-title-line h1 { margin: 0; }
-.course-title-line .badge { flex: none; }
-.overview-actions { flex-wrap: wrap; }
-.course-sections { width: 100%; }
-.course-sections .tab { text-decoration: none; }
-.content-section-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-3) var(--space-4); }
-.content-section-head h2 { margin: 0; font-size: var(--text-2xl); }
-.content-section-head p { margin: var(--space-1) 0 0; color: var(--muted); font-size: var(--text-sm); }
-.catalog-actions { display: flex; align-items: center; gap: var(--space-3); }
-.catalog-actions .text-button { white-space: nowrap; }
+/* Tabs */
+.course-sections { display: flex; align-items: center; gap: 30px; margin-top: 22px; border-bottom: 1px solid #cfd5cf; overflow-x: auto; }
+.course-sections .tab { position: relative; display: inline-flex; align-items: center; min-height: 44px; padding: 0 1px; border: 0; background: transparent; color: #34413e; font-size: 15px; text-decoration: none; white-space: nowrap; cursor: pointer; }
+.course-sections .tab:hover { color: #136548; }
+.course-sections .tab.active { color: #136548; font-weight: 600; }
+.course-sections .tab.active::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 3px; background: #136548; }
 
-.button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 42px;
-  padding: 0 16px;
-  border-radius: var(--radius-md);
-  font-size: 14px;
-  font-weight: 600;
-}
-.button-primary { color: var(--surface); background: var(--accent); border-color: var(--accent); }
-.button-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
-.button-outline-primary { color: var(--accent); background: var(--surface); border-color: var(--accent); }
-.button-outline-primary:hover { color: var(--accent-hover); background: var(--accent-soft); border-color: var(--accent-hover); }
-.button-secondary { color: var(--muted); background: var(--surface); border-color: var(--border); }
-.button-secondary:hover { color: var(--fg); background: var(--surface); border-color: var(--border-strong); }
-.button-danger { color: var(--surface); background: var(--danger); border-color: var(--danger); }
-.button-danger:hover { background: var(--danger); border-color: var(--danger); }
+.loading-card { margin-top: 24px; border: 0; }
+.empty-card.ta-empty { margin-top: 20px; border: 0; min-height: 240px; }
+.empty-card.ta-empty h2, .empty-card.ta-empty h3 { margin: 0; color: #202827; font: 600 20px/1.4 Georgia, "Noto Serif SC", "SimSun", serif; }
+.empty-card.ta-empty p { margin: 0; max-width: 440px; color: #66706c; font-size: 13px; }
 
-/* ── 章节卡片 ─────────────────────────────────────────────────────── */
-.chapter-stack { display: grid; gap: var(--space-3); }
-.chapter-card {
-  /* 不能用 overflow:hidden：会把课时行向下弹出的更多菜单裁掉 */
-  overflow: visible;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-}
-.chapter-header {
-  min-height: 60px;
-  padding: var(--space-3) var(--space-4);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-.chapter-header.is-expanded { border-bottom: 1px solid var(--border-light); }
-.chapter-heading { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-3); min-width: 0; }
-.chapter-name {
-  min-width: 0;
-  margin: 0;
-  font-family: var(--font-body);
-  font-size: var(--text-lg);
-  font-weight: 600;
-}
-.chapter-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  max-width: 100%;
-  padding: var(--space-1) 0;
-  border: 0;
-  background: transparent;
-  color: var(--fg);
-  font: inherit;
-  text-align: left;
-}
-.chapter-toggle .app-icon { flex: none; color: var(--muted); }
-.chapter-toggle span {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.chapter-toggle:hover { color: var(--accent); background: transparent; border-color: transparent; }
-.chapter-meta { color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
-.chapter-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+/* Settings (B06) */
+.course-settings-form { display: block; width: auto; max-width: none; margin-top: 24px; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; color: #222a29; }
+.settings-layout { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 44px; align-items: start; }
+.settings-main { min-width: 0; }
+.settings-section-title { margin: 0 0 18px; color: #202827; font: 600 19px/1.4 Georgia, "Noto Serif SC", "SimSun", serif; }
+.course-settings-content { display: flex; flex-direction: column; gap: 18px; }
+.settings-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; color: #222a29; font-size: 14px; }
+.settings-label { display: block; color: #222a29; font-size: 13px; font-weight: 500; line-height: 1.5; }
+.settings-field .ta-input, .settings-field .ta-textarea { width: 100%; min-width: 0; min-height: 42px; padding: 8px 12px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font: inherit; font-size: 14px; }
+.settings-field .ta-textarea { min-height: 104px; resize: vertical; line-height: 1.65; }
+.settings-field .ta-input:focus, .settings-field .ta-textarea:focus { border-color: #136548; outline: none; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
+.settings-field :deep(.ds-select) { width: 100%; }
+.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+.settings-subsection { display: flex; flex-direction: column; gap: 16px; padding-top: 20px; border-top: 1px solid #e1e4df; }
+.settings-subtitle { margin: 0; color: #202827; font: 600 17px/1.4 Georgia, "Noto Serif SC", "SimSun", serif; }
+.settings-field-full { display: flex; flex-direction: column; gap: 4px; }
+.settings-field-hint { margin: 0; color: #66706c; font-size: 13px; line-height: 1.65; }
+.publish-requirements { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 12px 14px; border-left: 3px solid #b67b25; background: #fff6df; color: #694817; font-size: 13px; }
+.publish-requirements strong { font-weight: 600; }
+.settings-side { min-width: 0; padding-left: 34px; border-left: 1px solid #e1e4df; }
+.settings-side-item { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 14px; padding: 16px 0; border-bottom: 1px solid #e1e4df; }
+.settings-side-copy { min-width: 0; flex: 1 1 160px; }
+.settings-side-copy strong { display: block; color: #202827; font-size: 15px; font-weight: 500; line-height: 1.45; }
+.settings-side-copy p { margin: 4px 0 0; color: #66706c; font-size: 13px; line-height: 1.6; }
+.settings-side .ta-link { padding: 2px 0; border: 0; background: transparent; color: #136548; font-size: 14px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.settings-side .ta-link:hover { text-decoration: underline; }
+.settings-archive-item .ta-btn-sm { min-height: 34px; padding: 0 12px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-size: 13px; cursor: pointer; }
+.settings-archive-item .ta-btn-sm:hover { border-color: #8f9e96; background: #f8f9f6; }
+.archive-impact { width: 100%; margin-top: 2px; padding: 10px 12px; border-left: 2px solid #b67b25; background: #fafaf8; color: #5c5a4f; font-size: 13px; line-height: 1.65; }
+.archive-impact p { margin: 0 0 8px; color: #665b45; font-size: 13px; line-height: 1.65; }
+.archive-impact .ta-link { border: 0; background: transparent; color: #136548; font-size: 13px; font-weight: 500; cursor: pointer; padding: 0; }
+.archive-impact .ta-link:hover { text-decoration: underline; }
+.settings-actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 22px; }
+.settings-visibility-panel { display: flex; flex-direction: column; gap: 14px; margin-top: 28px; padding-top: 22px; border-top: 1px solid #e1e4df; }
+.settings-subsection-title { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 16px; }
+.settings-subsection-title .ta-help { margin: 0; color: #66706c; font-size: 13px; }
+.settings-note { padding: 10px 12px; border-left: 2px solid #cfd5cf; background: #f7f7f3; color: #5f6b66; font-size: 13px; line-height: 1.65; }
+.settings-whitelist { padding: 14px; border: 1px solid #e1e4df; border-radius: 4px; background: #fff; }
 
-.text-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 8px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-}
-.text-button:hover { color: var(--accent); background: transparent; border-color: transparent; }
+/* Content tab */
+.content-section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin: 22px 0 10px; }
+.content-heading { margin: 0; color: #202827; font: 600 20px/1.4 Georgia, "Noto Serif SC", "SimSun", serif; }
+.catalog-summary { margin: 6px 0 0; color: #66706c; font-size: 13px; line-height: 1.6; }
+.catalog-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.catalog-toggle-all { border: 0; background: transparent; color: #136548; font-size: 13px; font-weight: 500; padding: 6px 4px; min-height: 34px; cursor: pointer; }
+.catalog-toggle-all:hover { text-decoration: underline; }
+.catalog-status { margin: 10px 0 0; color: #66706c; font-size: 13px; }
+.chapter-result { margin: 10px 0 0; padding: 10px 12px; border-left: 3px solid #b67b25; background: #fff6df; color: #694817; font-size: 13px; line-height: 1.65; }
+.course-empty-card { border: 1px solid #e1e4df; }
 
-.icon-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 30px;
-  height: 30px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  border-radius: var(--radius-md);
-}
-.icon-button:hover { color: var(--fg); background: var(--hover-bg); border-color: transparent; }
+.chapter-stack { margin-top: 4px; border-top: 1px solid #cfd5cf; }
+.chapter-card { margin: 0; padding: 0; border: 0; border-bottom: 1px solid #e1e4df; border-radius: 0; background: #fff; box-shadow: none; }
+.chapter-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 58px; padding: 8px 0; }
+.chapter-heading { flex: 1; min-width: 0; }
+.chapter-name { margin: 0; font-size: inherit; font-weight: inherit; }
+.chapter-toggle { display: inline-flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 6px 0; border: 0; background: transparent; color: #202827; font-family: inherit; font-size: 16px; font-weight: 600; line-height: 1.45; text-align: left; cursor: pointer; }
+.chapter-toggle:hover { color: #136548; }
+.chapter-toggle > :first-child { flex: none; color: #2f3b37; }
+.chapter-label { flex: none; }
+.chapter-title-text { min-width: 0; overflow-wrap: anywhere; }
+.chapter-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.chapter-meta { margin-right: 6px; color: #66706c; font-size: 13px; white-space: nowrap; }
+.chapter-add-lesson { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; padding: 0 8px; border: 0; background: transparent; color: #136548; font-size: 14px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.chapter-add-lesson:hover { text-decoration: underline; }
+.chapter-actions :deep(.ta-icon-button) { width: 34px; height: 34px; }
+.chapter-actions :deep(.ta-icon-button:hover) { background: #f0f2ed; color: #136548; }
+.chapter-body { padding: 0 0 12px; overflow-x: auto; }
 
-.menu-wrap { position: relative; }
-.action-menu {
-  position: absolute;
-  /* 高于相邻卡片内容，避免被后面章节卡片覆盖；低于弹窗层(40) */
-  z-index: 30;
-  top: calc(100% + 6px);
-  right: 0;
-  min-width: 150px;
-  padding: 5px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm), 0 6px 16px oklch(0.2 0.01 150 / 0.08);
-}
-.action-menu button {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  justify-content: flex-start;
-  padding: 8px 10px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 13px;
-  border-radius: var(--radius-md);
-}
-.action-menu button:hover { background: var(--hover-bg); color: var(--fg); border-color: transparent; }
-.action-menu button:disabled { color: var(--border-strong); cursor: not-allowed; }
-.action-menu button:disabled:hover { background: transparent; color: var(--border-strong); }
-/* 课时行的菜单向上弹出：避免最后一行课时向下弹出超出视口底部被裁 */
-.lesson-row .action-menu,
-.lesson-actions .action-menu {
-  top: auto;
-  bottom: calc(100% + 6px);
-}
-.menu-divider { height: 1px; margin: 5px 8px; background: var(--border-light); }
-.menu-danger { color: var(--danger) !important; }
-.menu-danger:hover { background: var(--danger-bg) !important; color: var(--danger) !important; }
-
-/* 移动课时弹窗 */
-.move-select { display: block; margin: 0 0 20px; }
-.move-select .ds-select { width: 100%; border-radius: var(--radius-md); }
-
-/* ── 课时列表 ─────────────────────────────────────────────────────── */
-.chapter-body { padding: 0 var(--space-4); }
-.lesson-list { margin: 0; padding: 0; list-style: none; }
-.lesson-row {
-  min-height: 52px;
-  padding: 0;
-  display: grid;
-  align-items: center;
-  grid-template-columns: 48px minmax(0, 1fr) 260px 100px;
-  gap: var(--space-2);
-  border-bottom: 1px solid var(--border-light);
-  background: var(--surface);
-  font-size: 13px;
-  cursor: pointer;
-  transition: background var(--duration-fast, 120ms) ease;
-}
+.lesson-columns { display: grid; grid-template-columns: 72px minmax(0, 1fr) 130px 110px 180px; align-items: center; gap: 8px; min-width: 720px; height: 42px; padding: 0 14px; border-top: 1px solid #e1e4df; border-bottom: 1px solid #cfd5cf; background: #f6f6f2; color: #37433f; font-size: 13px; font-weight: 500; }
+.lesson-columns span:last-child { text-align: right; }
+.lesson-list { list-style: none; margin: 0; padding: 0; }
+.lesson-row { display: grid; grid-template-columns: 72px minmax(0, 1fr) 130px 110px 180px; align-items: center; gap: 8px; min-width: 720px; min-height: 54px; padding: 6px 14px; border-bottom: 1px solid #e1e4df; cursor: pointer; }
 .lesson-row:last-child { border-bottom: 0; }
-.lesson-row:hover { background: var(--hover-bg); }
+.lesson-row:hover { background: #fafaf7; }
+.lesson-index { color: #37433f; font-size: 13px; font-variant-numeric: tabular-nums; }
+.lesson-title { min-width: 0; padding: 4px 0; border: 0; background: transparent; color: #202827; font-family: inherit; font-size: 15px; font-weight: 500; line-height: 1.5; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.lesson-title:hover { color: #136548; }
+.lesson-meta { display: contents; }
+.type-cell { grid-column: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; }
+.lesson-type { color: #37433f; font-size: 14px; font-style: normal; }
+.duration { color: #66706c; font-size: 12px; white-space: nowrap; }
+.publish-status { grid-column: 4; display: inline-flex; align-items: center; gap: 6px; color: #136548; font-size: 14px; font-style: normal; white-space: nowrap; }
+.publish-status.draft { color: #9a5a16; }
+.publish-status.pending { color: #8a6a28; }
+.status-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.lesson-actions { grid-column: 5; display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.lesson-actions .ta-link { padding: 4px 0; border: 0; background: transparent; color: #136548; font-size: 14px; font-weight: 500; cursor: pointer; white-space: nowrap; }
+.lesson-actions .ta-link:hover { text-decoration: underline; }
+.lesson-actions :deep(.ta-icon-button) { width: 32px; height: 32px; }
+.lesson-actions :deep(.ta-icon-button:hover) { background: #f0f2ed; color: #136548; }
+.chapter-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 22px 16px 10px; color: #66706c; text-align: center; }
+.chapter-empty h4 { margin: 0; color: #202827; font-size: 14px; font-weight: 500; }
+.chapter-empty p { margin: 0; font-size: 13px; }
+.chapter-empty .ta-btn { margin-top: 6px; min-height: 34px; padding: 0 14px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-size: 13px; cursor: pointer; }
+.chapter-empty .ta-btn:hover { border-color: #8f9e96; background: #f8f9f6; }
 
-.lesson-index {
-  color: var(--muted);
-  font-size: 14px;
-  font-variant-numeric: tabular-nums;
-}
-.lesson-title {
-  display: block;
-  min-width: 0;
-  width: 100%;
-  padding: var(--space-2) 0;
-  border: 0;
-  background: transparent;
-  font-size: 15px;
-  font-weight: 550;
-  color: var(--fg);
-  text-align: left;
-  overflow-wrap: anywhere;
-}
-.lesson-title:hover { color: var(--accent); background: transparent; border-color: transparent; }
-.lesson-meta { min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr) 86px; align-items: center; gap: var(--space-2); }
-.type-cell { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
-.duration { color: var(--muted); font-size: 13px; white-space: nowrap; }
+/* Overlay panels inside this view (A01 look; mounted within AppLayout content). */
+.modal-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(23 34 30 / 40%); }
+.create-backdrop { align-items: center; }
+.create-panel { width: min(620px, calc(100vw - 32px)); max-height: 90dvh; overflow: auto; padding: 0; border: 1px solid #e1e4df; border-radius: 9px; background: #fff; color: #222a29; box-shadow: 0 26px 80px rgb(16 33 26 / 24%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.create-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 22px 28px 16px; border-bottom: 1px solid #eef0ec; }
+.create-heading strong { display: block; color: #202827; font: 600 23px/1.3 Georgia, "Noto Serif SC", "SimSun", serif; }
+.create-subtitle { margin: 5px 0 0; color: #66706c; font-size: 13px; }
+.create-close, .icon-button { display: inline-grid; place-items: center; width: 36px; height: 36px; flex: none; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #2a3633; cursor: pointer; }
+.create-close:hover, .icon-button:hover { background: #f4f5f1; }
+.create-types { display: flex; flex-direction: column; gap: 8px; padding: 20px 28px 24px; }
+.create-type-card { display: flex; align-items: center; gap: 14px; width: 100%; padding: 13px 14px; border: 1px solid #e1e4df; border-radius: 4px; background: #fff; color: #222a29; font-family: inherit; text-align: left; cursor: pointer; }
+.create-type-card:hover { border-color: #136548; background: #f8faf7; }
+.create-type-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: none; border: 1px solid #e1e4df; border-radius: 4px; color: #136548; }
+.create-type-copy { flex: 1; min-width: 0; }
+.create-type-copy strong { display: block; color: #202827; font-size: 15px; font-weight: 500; }
+.create-type-copy span { display: block; margin-top: 2px; color: #66706c; font-size: 13px; }
+.create-form { display: flex; flex-direction: column; gap: 16px; padding: 20px 28px 24px; }
+.create-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; color: #222a29; font-size: 14px; }
+.create-field .ta-input, .create-form :deep(.ta-select) { width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font: inherit; font-size: 14px; }
+.create-field .ta-textarea { width: 100%; min-height: 96px; padding: 8px 12px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font: inherit; font-size: 14px; line-height: 1.65; resize: vertical; }
+.create-field .ta-input:focus, .create-field .ta-textarea:focus { border-color: #136548; outline: none; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
+.create-hint { margin: 0; color: #66706c; font-size: 13px; line-height: 1.6; }
+.create-hint.env-warn { color: #9a5a16; }
+.create-form :deep(.import-policy-select) { width: 100%; }
+.import-candidates { display: flex; flex-wrap: wrap; gap: 8px; }
+.import-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fafaf8; font-size: 13px; }
+.create-actions { display: flex; justify-content: flex-end; align-items: center; gap: 10px; margin-top: 6px; }
 
-.lesson-type {
-  display: inline-flex;
-  align-items: center;
-  width: fit-content;
-  padding: 3px 8px;
-  border-radius: var(--radius-md);
-  background: var(--surface-subtle);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 500;
-  font-style: normal;
-  white-space: nowrap;
-}
+.confirm-panel { width: min(540px, calc(100vw - 32px)); max-height: 90dvh; overflow: auto; padding: 26px 28px 22px; border: 1px solid #e1e4df; border-radius: 9px; background: #fff; color: #222a29; box-shadow: 0 26px 80px rgb(16 33 26 / 24%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.confirm-panel h2 { margin: 0 0 12px; color: #202827; font: 600 22px/1.35 Georgia, "Noto Serif SC", "SimSun", serif; }
+.confirm-panel p { margin: 0 0 12px; color: #37433f; font-size: 14px; line-height: 1.75; }
+.confirm-panel .confirm-error { color: #a23e33; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.move-select { display: block; margin: 4px 0 0; }
+.move-select :deep(.ds-select) { width: 100%; }
 
-.publish-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 9px;
-  border-radius: var(--radius-md);
-  font-size: 12px;
-  font-style: normal;
-  white-space: nowrap;
-  width: fit-content;
-}
-.publish-status .status-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.publish-status.published { color: var(--success); background: var(--success-bg); }
-.publish-status.draft { color: var(--muted); background: var(--surface-subtle); }
-.publish-status.pending { color: var(--danger); background: var(--warning-bg); }
+.side-panel { display: flex; flex-direction: column; gap: 16px; width: min(440px, 100vw); height: 100dvh; max-height: none; margin-left: auto; padding: 24px 26px; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #222a29; box-shadow: -18px 0 52px rgb(20 36 29 / 18%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.panel-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.panel-eyebrow { margin: 0 0 4px; color: #66706c; font-size: 12px; letter-spacing: .04em; }
+.panel-header h2 { margin: 0; color: #202827; font: 600 23px/1.3 Georgia, "Noto Serif SC", "SimSun", serif; }
+.edit-chapter-panel { align-self: stretch; }
+.edit-chapter-field { display: flex; flex-direction: column; gap: 7px; }
+.edit-chapter-field .ta-input { width: 100%; min-height: 42px; padding: 8px 12px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font: inherit; font-size: 14px; }
+.form-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 8px; }
 
-.lesson-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 2px;
-  white-space: nowrap;
-}
-.row-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 7px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 12px;
-  border-radius: var(--radius-md);
-}
-.row-action:hover { color: var(--accent); background: var(--hover-bg); border-color: transparent; }
-.row-action.more { color: var(--muted); padding: 6px 8px; }
-.row-action.more:hover { color: var(--fg); }
-
-.form-actions { display: flex; align-items: center; gap: 8px; }
-
-/* ── 添加课时两步弹窗 ─────────────────────────────────────────────── */
-/* 注意：双类选择器必须压过基础 .modal-backdrop 的 justify-content: flex-end
-   （基础样式定义在后面，单类 .create-backdrop 会被覆盖导致弹窗偏右） */
-.modal-backdrop.create-backdrop {
-  justify-content: center;
-  align-items: center;
-}
-.create-panel {
-  width: min(520px, calc(100% - 32px));
-  padding: 24px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
-}
-.create-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 16px;
-}
-.create-heading strong { font-size: 17px; color: var(--fg); }
-.create-close {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  border-radius: var(--radius-md);
-}
-.create-close:hover { background: var(--hover-bg); color: var(--fg); border-color: transparent; }
-.create-types {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-}
-.create-type-card {
-  min-height: 96px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  text-align: left;
-  font-weight: 500;
-}
-.create-type-card:hover { border-color: var(--info-bg); background: var(--accent-soft); }
-.create-type-card .app-icon { color: var(--accent); }
-/* ── Phase 4：Notebook 环境选择 ─────────────────────────────────── */
-.import-policy-select {
-  width: 100%;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control, 7px);
-  background: var(--surface, var(--surface));
-  color: var(--fg);
-  font-family: inherit;
-  font-size: var(--text-sm, 13px);
-}
-.env-warn { color: var(--warning, var(--warning)); }
-.import-candidates {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.import-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-full);
-  background: var(--surface-raised, var(--surface-subtle));
-  font-size: var(--text-sm, 13px);
-  cursor: pointer;
-}
-.import-chip input { margin: 0; }
-.create-type-card strong { color: var(--fg); font-size: 14px; }
-.create-type-card span { color: var(--muted); font-size: 12px; line-height: 1.4; }
-.create-form { display: grid; gap: 14px; }
-.create-field { display: grid; gap: 6px; }
-.create-field > span { color: var(--muted); font-size: 13px; font-weight: 600; }
-.create-field input,
-.create-field textarea { border-radius: var(--radius-md); }
-.create-hint { margin: 0; color: var(--muted); font-size: 12px; }
-.create-hint-video {
-  margin: -6px 0 12px;
-  padding: 8px 12px;
-  border-radius: var(--radius-md);
-  background: var(--surface-subtle);
-  border: 1px dashed var(--border-strong);
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.6;
-}
-.create-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-
-/* ── 章节空状态 / 折叠摘要 / 加载 / 课程空状态 ─────────────────────── */
-.chapter-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 40px 20px 44px;
-  text-align: center;
-}
-.chapter-empty h4 { margin: 0; font-size: 15px; font-weight: 600; color: var(--fg); }
-.chapter-empty p { margin: 0; color: var(--muted); font-size: 13px; }
-
-.loading-card,
-.empty-card {
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-}
-.loading-card,
-.empty-card { padding: 48px 24px; text-align: center; }
-.empty-card h2, .empty-card h3 { margin: 0 0 8px; font-size: 18px; color: var(--fg); }
-.empty-card p { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
-
-/* ── 抽屉 / 弹窗 ──────────────────────────────────────────────────── */
-.modal-backdrop {
-  position: fixed;
-  z-index: 40;
-  /* left 随侧栏宽度（--modal-left 由 AppLayout 按收起状态提供），
-     弹窗以内容区为基准居中，而不是整个视口 */
-  inset: 0 0 0 var(--modal-left, 0);
-  display: flex;
-  justify-content: flex-end;
-  background: oklch(0.2 0.01 150 / 0.25);
-}
-.side-panel {
-  width: min(460px, 100%);
-  height: 100%;
-  overflow-y: auto;
-  padding: 28px;
-  background: var(--surface);
-  box-shadow: -4px 0 16px oklch(0.2 0.01 150 / 0.08);
-}
-.panel-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 24px;
-}
-.panel-header h2 { margin: 0; font-size: 22px; line-height: 1.3; color: var(--fg); overflow-wrap: anywhere; }
-.panel-eyebrow { margin: 0 0 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
-.course-settings-content label {
-  display: grid;
-  gap: 6px;
-  margin-bottom: 16px;
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 600;
-}
-.course-settings-content input,
-.course-settings-content textarea,
-.course-settings-content .ds-select {
-  width: 100%;
-  border-radius: var(--radius-md);
-}
-.settings-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.settings-field-full { width: 100%; min-width: 0; }
-.settings-field-hint { color: var(--faint); font-size: 12px; font-weight: 400; }
-.publish-requirements {
-  display: grid;
-  gap: 4px;
-  margin: -4px 0 16px;
-  padding: 10px 12px;
-  border: 1px solid var(--danger-bg);
-  border-radius: var(--radius-md);
-  background: var(--danger-bg);
-  color: var(--danger);
-  font-size: 12px;
-  line-height: 1.5;
-}
-.settings-note {
-  margin: 4px 0 0;
-  padding: 10px 12px;
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-md);
-  background: var(--hover-bg);
-  color: var(--muted);
-  font-size: 12px;
-  line-height: 1.6;
-}
-.side-panel .form-actions { justify-content: flex-end; margin-top: 24px; }
-
-.preview-backdrop {
-  justify-content: center;
-  align-items: flex-start;
-  padding: 40px 16px;
-  overflow-y: auto;
-}
-.preview-panel {
-  width: min(760px, 100%);
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  box-shadow: var(--shadow-sm), 0 12px 32px oklch(0.2 0.01 150 / 0.1);
-  overflow: hidden;
-}
-.preview-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 20px 24px;
-  border-bottom: 1px solid var(--border-light);
-}
-.preview-header h2 { margin: 0; font-size: 20px; color: var(--fg); overflow-wrap: anywhere; }
-.preview-meta { display: flex; align-items: center; gap: 8px; margin: 8px 0 0; color: var(--muted); font-size: 13px; }
-.preview-body { padding: 24px; color: var(--muted); font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
-.preview-footer { padding: 12px 24px 20px; }
-.preview-video {
-  display: block;
-  width: 100%;
-  aspect-ratio: 16 / 9;
-  border-radius: var(--radius-md);
-  background: var(--fg);
-}
-.preview-video-state { margin: 0; color: var(--muted); font-size: 13px; }
-.preview-video-error { display: flex; align-items: center; gap: 8px; color: var(--danger, var(--danger)); }
-.retry-btn { flex: none; }
+.preview-panel { display: flex; flex-direction: column; width: min(900px, calc(100vw - 32px)); max-height: 88dvh; overflow: hidden; border: 1px solid #e1e4df; border-radius: 9px; background: #fff; color: #222a29; box-shadow: 0 26px 80px rgb(16 33 26 / 24%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.preview-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 18px 24px 16px; border-bottom: 1px solid #eef0ec; }
+.preview-header h2 { margin: 2px 0 0; color: #202827; font: 600 22px/1.35 Georgia, "Noto Serif SC", "SimSun", serif; overflow-wrap: anywhere; }
+.preview-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 8px 0 0; color: #66706c; font-size: 13px; }
+.preview-meta .publish-status { display: inline-flex; }
+.preview-body { padding: 20px 24px 24px; overflow: auto; color: #37433f; font-size: 14px; line-height: 1.75; }
+.preview-body.lesson-content { color: #222a29; }
+.preview-video { display: block; width: 100%; max-height: 60dvh; margin-bottom: 12px; background: #000; }
+.preview-video-state { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; padding: 14px 16px; border-left: 2px solid #cfd5cf; background: #f7f7f3; color: #66706c; font-size: 13px; }
+.preview-video-error { border-left-color: #a23e33; background: #faeae6; color: #8d352b; }
+.preview-footer { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 24px; border-top: 1px solid #eef0ec; }
+.lesson-content :deep(h1), .lesson-content :deep(h2), .lesson-content :deep(h3) { color: #202827; font-family: Georgia, "Noto Serif SC", "SimSun", serif; }
 .lesson-content :deep(p) { margin: 0 0 12px; }
-.lesson-content :deep(h1),
-.lesson-content :deep(h2),
-.lesson-content :deep(h3) { margin: 20px 0 10px; color: var(--fg); }
-.lesson-content :deep(pre) { padding: 12px 14px; overflow-x: auto; background: var(--surface-subtle); border-radius: var(--radius-md); }
-.lesson-content :deep(code) { background: var(--surface-subtle); border: 0; color: var(--fg); }
-.lesson-content :deep(a) { color: var(--accent); }
-.lesson-content :deep(ul),
-.lesson-content :deep(ol) { margin: 0 0 12px; padding-left: 22px; }
-.lesson-content :deep(blockquote) { margin: 0 0 12px; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
+.lesson-content :deep(pre) { overflow-x: auto; padding: 12px 14px; border-radius: 4px; background: #f7f7f3; }
+.lesson-content :deep(code) { background: #f7f7f3; color: #222a29; }
+.lesson-content :deep(a) { color: #136548; }
+.lesson-content :deep(blockquote) { margin: 0 0 12px; padding-left: 12px; border-left: 3px solid #e1e4df; color: #66706c; }
 
-.confirm-backdrop {
-  justify-content: center;
-  align-items: center;
+/* A01 buttons inside local panels (also keeps admin reuse pages consistent). */
+.create-panel .ta-btn, .confirm-panel .ta-btn, .side-panel .ta-btn, .preview-panel .ta-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 37px; padding: 0 16px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-family: inherit; font-size: 14px; font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; }
+.create-panel .ta-btn:hover:not(:disabled), .confirm-panel .ta-btn:hover:not(:disabled), .side-panel .ta-btn:hover:not(:disabled), .preview-panel .ta-btn:hover:not(:disabled) { border-color: #8f9e96; background: #f8f9f6; }
+.create-panel .ta-btn-primary, .confirm-panel .ta-btn-primary, .side-panel .ta-btn-primary, .preview-panel .ta-btn-primary { border-color: #136548; background: #136548; color: #fff; }
+.create-panel .ta-btn-primary:hover:not(:disabled), .confirm-panel .ta-btn-primary:hover:not(:disabled), .side-panel .ta-btn-primary:hover:not(:disabled), .preview-panel .ta-btn-primary:hover:not(:disabled) { border-color: #0e5239; background: #0e5239; }
+.create-panel .ta-btn-danger, .confirm-panel .ta-btn-danger, .side-panel .ta-btn-danger, .preview-panel .ta-btn-danger { border-color: #a23e33; background: #a23e33; color: #fff; }
+.create-panel .ta-btn-danger:hover:not(:disabled), .confirm-panel .ta-btn-danger:hover:not(:disabled) { border-color: #8d352b; background: #8d352b; }
+.create-panel .ta-btn:disabled, .confirm-panel .ta-btn:disabled, .side-panel .ta-btn:disabled, .preview-panel .ta-btn:disabled { opacity: .48; cursor: not-allowed; }
+
+@media (max-width: 1120px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 28px; }
+  .settings-side { padding-left: 0; padding-top: 22px; border-left: 0; border-top: 1px solid #e1e4df; }
 }
-.confirm-panel {
-  width: min(420px, calc(100% - 32px));
-  padding: 24px;
-  border-radius: var(--radius-lg);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  box-shadow: var(--shadow-lg);
+@media (max-width: 900px) {
+  .course-overview { flex-direction: column; gap: 14px; }
+  .overview-actions { justify-content: flex-start; width: 100%; }
+  .course-title { font-size: 27px; }
 }
-.confirm-panel h2 { margin: 0 0 10px; font-size: 17px; color: var(--fg); }
-.confirm-panel p { margin: 0 0 20px; color: var(--muted); font-size: 13px; line-height: 1.6; }
-.confirm-panel [role="alert"], .chapter-result { color: var(--danger); overflow-wrap: anywhere; }
-.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
-
-/* ── 响应式 ───────────────────────────────────────────────────────── */
-/* <900px：课时信息与操作移到标题下方 */
-@media (max-width: 899px) {
-  .catalog-page { padding-bottom: var(--space-8); }
-  .course-overview { align-items: flex-start; }
-  .overview-actions { width: 100%; flex-wrap: wrap; }
-
-  .content-section-head { align-items: flex-start; }
-  .chapter-header {
-    flex-wrap: wrap;
-    align-items: flex-start;
-    padding: var(--space-3);
-    gap: var(--space-2);
-  }
-  .chapter-heading { flex: 1 1 auto; min-width: 0; }
-  .chapter-actions { margin-left: auto; }
-  .chapter-body { padding-inline: var(--space-3); }
-
-  .lesson-row {
-    min-height: 0;
-    grid-template-columns: 40px minmax(0, 1fr) auto;
-    gap: var(--space-1) var(--space-2);
-    padding: var(--space-2) 0;
-  }
-  .lesson-index { grid-column: 1; grid-row: 1; align-self: start; padding-top: var(--space-2); }
-  .lesson-title { grid-column: 2 / 4; grid-row: 1; }
-  .lesson-meta { grid-column: 2; grid-row: 2; display: flex; flex-wrap: wrap; }
-  .lesson-actions { grid-column: 3; grid-row: 2; }
-
-  .create-types { grid-template-columns: 1fr; }
+@media (max-width: 720px) {
+  .course-sections { gap: 22px; }
+  .settings-grid { grid-template-columns: minmax(0, 1fr); }
+  .overview-actions .ta-btn { min-height: 44px; }
+  .course-sections .tab { min-height: 44px; }
+  .chapter-header { flex-wrap: wrap; gap: 4px 12px; }
+  .chapter-actions { width: 100%; justify-content: flex-start; flex-wrap: wrap; }
+  .chapter-meta { margin-right: auto; }
+  .create-panel, .confirm-panel { width: 100%; max-height: 90dvh; }
+  .preview-panel { width: calc(100vw - 16px); max-height: 92dvh; }
+  .modal-backdrop { padding: 8px; }
+  .settings-actions .ta-btn, .create-actions .ta-btn, .confirm-actions .ta-btn, .form-actions .ta-btn { min-height: 44px; }
 }
-
-@media (max-width: 520px) {
-  .catalog-page { gap: var(--space-4); }
-  .course-title-line { align-items: flex-start; }
-  .course-sections .tab { flex: 1 1 0; justify-content: center; min-width: 0; padding-inline: var(--space-2); white-space: nowrap; }
-  .overview-actions .btn { flex: 1 1 auto; }
-  .chapter-actions .text-button { padding-inline: var(--space-1); }
-  .chapter-actions .text-button .app-icon { display: none; }
-  .settings-grid { grid-template-columns: 1fr; }
-  .preview-body { padding: 16px; }
+@media (prefers-reduced-motion: reduce) {
+  .catalog-page * { transition-duration: .01ms !important; animation-duration: .01ms !important; }
 }
 </style>

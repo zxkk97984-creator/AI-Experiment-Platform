@@ -70,6 +70,18 @@ describe('LessonVideoEditor', () => {
     expect(wrapper.find('#video-desc').element.value).toBe('视频简介')
   })
 
+  it('A01 结构：H1 标题、类型页签与左右编辑/实时预览双栏', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
+    const wrapper = await mountEditor()
+    expect(wrapper.find('h1.lesson-title-heading input.title-input').exists()).toBe(true)
+    expect(wrapper.findAll('.type-tabs .type-tab').map((tab) => tab.text())).toEqual(['讲义', '视频', 'Notebook实验', '普通实验', '课时设置'])
+    expect(wrapper.get('.type-tab.is-active').text()).toBe('视频')
+    expect(wrapper.find('.lesson-split .pane-edit #video-url').exists()).toBe(true)
+    expect(wrapper.find('.lesson-split .pane-preview .preview-link a').exists()).toBe(true)
+    await wrapper.find('#video-url').setValue('https://example.com/live.mp4')
+    expect(wrapper.get('.pane-preview a').attributes('href')).toBe('https://example.com/live.mp4')
+  })
+
   it('保存 payload：video_url 有值原样提交', async () => {
     coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
     coursesAPI.updateLesson.mockResolvedValue({})
@@ -415,7 +427,7 @@ describe('LessonVideoEditor 发布/转为草稿', () => {
     const wrapper = await mountEditor()
     const publishBtn = wrapper.find('.publish-btn')
     expect(publishBtn.exists()).toBe(true)
-    expect(publishBtn.text()).toBe('发布')
+    expect(publishBtn.text()).toBe('发布课时')
     await publishBtn.trigger('click')
     await flushPromises()
     expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', {
@@ -474,6 +486,6 @@ describe('LessonVideoEditor 发布/转为草稿', () => {
     await flushPromises()
     expect(appState.showToast).toHaveBeenCalledWith('发布失败，请重试', 'error')
     expect(wrapper.find('.save-state').text()).toBe('未保存')
-    expect(wrapper.find('.publish-btn').text()).toBe('发布')
+    expect(wrapper.find('.publish-btn').text()).toBe('发布课时')
   })
 })

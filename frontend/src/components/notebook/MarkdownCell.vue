@@ -6,6 +6,8 @@ import SafeHtml from '../common/SafeHtml.vue'
 
 const props = defineProps({
   cell: { type: Object, required: true },
+  /** 默认显示内置“讲解”标签；外层 StudioEditor 已提供目录标题时可隐藏 */
+  chrome: { type: Boolean, default: true },
 })
 
 const bitmapTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
@@ -40,7 +42,7 @@ const rendered = computed(() => {
 
 <template>
   <div class="markdown-cell">
-    <div class="cell-indicator">
+    <div v-if="chrome" class="cell-indicator">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
         <path d="M4 4h8M4 8h6M4 12h4"/>
       </svg>

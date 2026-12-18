@@ -64,6 +64,8 @@ class CategoryConfig(StrictModel):
 class ConfigUpdate(StrictModel):
     expected_revision: int = Field(ge=0)
     categories: list[CategoryConfig] = Field(min_length=1, max_length=15)
+    # 删除栏目/来源等破坏性配置需要先预检并携带签名确认令牌；纯新增或改权重可省略。
+    confirmation: str | None = Field(default=None, max_length=512)
 
     @model_validator(mode='after')
     def unique_definitions(self):
@@ -110,6 +112,8 @@ class RevisionAction(StrictModel):
     expected_revision: int = Field(ge=1)
     expected_preview_hash: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     reason: str = Field(min_length=1, max_length=500)
+    # 恢复默认等破坏性配置预检后签发；普通发布/归档/调分不使用。
+    confirmation: str | None = Field(default=None, max_length=512)
 
     @field_validator('reason')
     @classmethod

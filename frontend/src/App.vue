@@ -30,6 +30,7 @@ const toastIcon = {
   <RouterView v-slot="{ Component, route }">
     <component :is="Component" :key="route.meta.preserveRouteView ? route.name : route.path" />
   </RouterView>
+  <div id="teacher-overlay-root" class="ta-overlay-root"></div>
 </template>
 
 <style scoped>

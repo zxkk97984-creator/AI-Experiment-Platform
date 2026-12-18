@@ -27,7 +27,8 @@ def test_override_recalculates_already_graded_exam(client, db_session_factory):
         db.commit()
     response = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override",
                            headers=auth_header(token),
-                           json={"final_score_100": 91.25, "reason": "复核后修改"})
+                           json={"final_score_100": 91.25, "reason": "复核后修改",
+                                 "expected_result_revision": 0})
     assert response.status_code == 200, response.text
     with db_session_factory() as db:
         parent = db.get(ExamSubmission, parent_id)
@@ -98,7 +99,8 @@ def test_archived_offering_rejects_score_mutations(client, db_session_factory, o
     else:
         response = client.post(f"/api/v1/ai-grading/grades/{grade_id}/{operation}",
                                headers=auth_header(teacher_token),
-                               json={"final_score_100": 95, "reason": "不可修改"} if operation == "override" else None)
+                               json={"final_score_100": 95, "reason": "不可修改",
+                                     "expected_result_revision": 0} if operation == "override" else None)
     assert response.status_code == 409, response.text
     assert response.json()["detail"]["code"] == "OFFERING_READ_ONLY"
     with db_session_factory() as db:
@@ -189,7 +191,8 @@ def test_exam_override_rolls_back_with_audit_failure(client, db_session_factory)
     try:
         with pytest.raises(RuntimeError, match="audit persistence failed"):
             client.post(f"/api/v1/ai-grading/grades/{grade_id}/override", headers=auth_header(token),
-                        json={"final_score_100": 95, "reason": "must be atomic"})
+                        json={"final_score_100": 95, "reason": "must be atomic",
+                              "expected_result_revision": 0})
     finally:
         event.remove(Session, "before_flush", refuse_audit)
     with db_session_factory() as db:

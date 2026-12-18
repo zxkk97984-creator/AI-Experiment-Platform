@@ -5,8 +5,30 @@ from datetime import datetime
 from sqlalchemy import and_, case, false as sa_false, func, or_, select
 from sqlalchemy.orm import Session
 
-from app.models import Announcement, AnnouncementRead, Course, User
+from app.models import Announcement, AnnouncementRead, Course, TeachingClass, User
 from app.schemas.announcements import AnnouncementRead as AnnouncementReadSchema
+
+
+def effective_announcement_conditions(now: datetime) -> tuple:
+    """公告生效窗口的唯一谓词：未归档且 ``published_at <= now < expires_at``。
+
+    列表、未读数、标记已读、通知同步与已持久化通知复核必须全部复用这里，
+    避免未来公告被提前读取，或过期公告仍能计数/写入已读。
+    """
+    return (
+        Announcement.archived_at.is_(None),
+        Announcement.published_at <= now,
+        or_(Announcement.expires_at.is_(None), Announcement.expires_at > now),
+    )
+
+
+def effective_visible_conditions(user: User, now: datetime, *, course_id: int | None = None,
+                                 offering_id: int | None = None):
+    """生效窗口 + 原有受众/可见权（课程、教学班、全局）的合取条件。"""
+    return and_(
+        *effective_announcement_conditions(now),
+        visible_conditions(user, course_id=course_id, offering_id=offering_id),
+    )
 
 
 def visible_conditions(user: User, *, course_id: int | None = None, offering_id: int | None = None):
@@ -41,19 +63,25 @@ def list_visible_announcements(
     db: Session, user: User, now: datetime, limit: int = 8, *,
     course_id: int | None = None, offering_id: int | None = None,
 ) -> list[AnnouncementReadSchema]:
-    """当前用户可见的公告：归档/过期已过滤，按优先级 + 发布时间倒序"""
+    """当前用户可见的公告：未归档、已到生效点且未过期，按优先级 + 发布时间倒序"""
     priority_order = case(
         (Announcement.priority == "urgent", 0),
         (Announcement.priority == "important", 1),
         else_=2,
     )
+    from app.models.teaching import CourseOffering
+
     rows = db.execute(
-        select(Announcement, Course.title, User.real_name)
+        select(
+            Announcement, Course.title, User.real_name,
+            CourseOffering.name, CourseOffering.code, TeachingClass.name,
+        )
         .outerjoin(Course, Course.id == Announcement.course_id)
+        .outerjoin(CourseOffering, CourseOffering.id == Announcement.offering_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
         .join(User, User.id == Announcement.author_id)
         .where(
-            Announcement.archived_at.is_(None),
-            or_(Announcement.expires_at.is_(None), Announcement.expires_at > now),
+            *effective_announcement_conditions(now),
             visible_conditions(user, course_id=course_id, offering_id=offering_id),
         )
         .order_by(priority_order, Announcement.published_at.desc())
@@ -69,8 +97,9 @@ def list_visible_announcements(
             )
         ).all()
     )
-    return [
-        AnnouncementReadSchema(
+    items = []
+    for notice, course_title, author_name, offering_name, offering_code, class_name in rows:
+        items.append(AnnouncementReadSchema(
             id=notice.id,
             title=notice.title,
             content=notice.content,
@@ -78,13 +107,14 @@ def list_visible_announcements(
             scope=notice.scope,
             course_id=notice.course_id,
             course_title=course_title,
+            offering_id=notice.offering_id,
+            offering_name=(offering_name or offering_code or class_name) if notice.offering_id else None,
             author_name=author_name,
             published_at=notice.published_at,
             expires_at=notice.expires_at,
             is_read=notice.id in read_ids,
-        )
-        for notice, course_title, author_name in rows
-    ]
+        ))
+    return items
 
 
 def unread_announcement_count(
@@ -98,8 +128,7 @@ def unread_announcement_count(
     return (
         db.scalar(
             select(func.count(Announcement.id)).where(
-                Announcement.archived_at.is_(None),
-                or_(Announcement.expires_at.is_(None), Announcement.expires_at > now),
+                *effective_announcement_conditions(now),
                 visible_conditions(user, course_id=course_id, offering_id=offering_id),
                 ~Announcement.id.in_(read_ids),
             )

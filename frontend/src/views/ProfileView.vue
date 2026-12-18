@@ -5,11 +5,13 @@ import PracticeGrowthPanel from '../components/practice/PracticeGrowthPanel.vue'
 import AppLayout from '../components/layout/AppLayout.vue'
 import AppIcon from '../components/ui/AppIcon.vue'
 import PasswordForm from '../components/account/PasswordForm.vue'
+import TeacherAccountPage from '../components/account/TeacherAccountPage.vue'
 import { accountAPI, errorMessage } from '../api/accountManagement.js'
 import { useAuthStore } from '../stores/auth.js'
 const auth = useAuthStore()
 const route = useRoute(), router = useRouter()
 const isStudent = computed(() => auth.role === 'student')
+const isTeacher = computed(() => auth.role === 'teacher')
 const tabs = computed(() => [
   { key: 'profile', label: '账号资料', icon: 'user' },
   ...(isStudent.value ? [{ key: 'growth', label: '成长记录', icon: 'chart' }] : []),
@@ -36,7 +38,9 @@ async function save() {
 }
 </script>
 <template>
-  <AppLayout content-mode="form"><div class="account-page profile-page">
+  <AppLayout content-mode="form">
+    <TeacherAccountPage v-if="isTeacher" />
+    <div v-else class="account-page profile-page">
     <header><h1>个人中心</h1><p class="account-muted">教务身份由管理员维护，昵称仅用于你的界面展示。</p></header>
     <p v-if="error" role="alert" class="account-error">{{ error }}</p>
     <nav class="tabs profile-tabs" role="tablist" aria-label="个人中心栏目">
@@ -51,7 +55,9 @@ async function save() {
     </section>
     <PracticeGrowthPanel v-if="isStudent && activeTab === 'growth'" />
     <section v-if="activeTab === 'security'" class="account-panel"><h2>修改密码</h2><PasswordForm /></section>
-  </div></div></AppLayout>
+    </div>
+    </div>
+  </AppLayout>
 </template>
 
 <style scoped>

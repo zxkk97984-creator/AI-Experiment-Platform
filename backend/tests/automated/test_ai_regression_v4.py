@@ -287,7 +287,7 @@ class TestOverrideScaledScore:
         tok, _ = login(client, "orp_t")
         resp = client.post(f"/api/v1/ai-grading/grades/{grade_id}/override",
                           headers=auth_header(tok),
-                          json={"reason": "调整最终分", "final_score_100": 100})
+                          json={"reason": "调整最终分", "final_score_100": 100, "expected_result_revision": 0})
         assert resp.status_code == 200, f"覆盖应成功: {resp.status_code} {resp.text}"
 
         with db_session_factory() as db:
@@ -337,7 +337,7 @@ class TestOverrideScaledScore:
         # 覆盖最终分为 100
         resp = client.post(f"/api/v1/ai-grading/grades/{gid}/override",
                           headers=auth_header(tok),
-                          json={"reason": "重算验证", "final_score_100": 100})
+                          json={"reason": "重算验证", "final_score_100": 100, "expected_result_revision": 0})
         assert resp.status_code == 200, f"覆盖应成功: {resp.status_code} {resp.text}"
 
         with db_session_factory() as db:
@@ -391,7 +391,7 @@ class TestOverrideScaledScore:
         # 改到 90%
         resp = client.post(f"/api/v1/ai-grading/grades/{gid}/override",
                           headers=auth_header(tok),
-                          json={"reason": "改到90%", "final_score_100": 90})
+                          json={"reason": "改到90%", "final_score_100": 90, "expected_result_revision": 0})
         assert resp.status_code == 200
 
         with db_session_factory() as db:

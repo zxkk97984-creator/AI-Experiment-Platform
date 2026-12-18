@@ -18,6 +18,8 @@ const props = defineProps({
   notice: { type: Object, default: null },
   /** 编辑只读：CodeMirror/textarea 不可编辑，不 emit update:source。运行仍可执行原源码 */
   readonly: { type: Boolean, default: false },
+  /** 默认显示内置标签与运行条；StudioEditor 等外层已提供工具区时可关闭 */
+  chrome: { type: Boolean, default: true },
 })
 
 const emit = defineEmits(['execute', 'update:source'])
@@ -209,9 +211,9 @@ watch(() => props.readonly, () => {
 </script>
 
 <template>
-  <div class="code-cell" :class="{ executing: isExecuting }" data-code-theme="light">
+  <div class="code-cell" :class="{ executing: isExecuting, 'code-cell--bare': !chrome }" data-code-theme="light">
     <!-- 标签 -->
-    <div class="cell-indicator">
+    <div v-if="chrome" class="cell-indicator">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
         <path d="M6 3v10l6-5z"/>
       </svg>
@@ -236,7 +238,7 @@ watch(() => props.readonly, () => {
     </div>
 
     <!-- 工具栏 -->
-    <div class="code-toolbar">
+    <div v-if="chrome" class="code-toolbar">
       <button class="btn-run" @click="handleRun" :disabled="disabled || isExecuting">
         <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <polygon points="3,1 13,7 3,13"/>
@@ -336,7 +338,12 @@ watch(() => props.readonly, () => {
 
 .editor-wrap :deep(.cm-editor .cm-scroller) {
   cursor: text;
+  overflow-x: auto;
+  max-width: 100%;
 }
+.editor-wrap { min-width: 0; max-width: 100%; }
+.code-cell--bare .code-editor { border-bottom: 0; }
+.code-cell--bare:not(.executing) .output-area { border-top: 1px solid var(--border); }
 
 /* ── Textarea fallback（浅色语义与主题一致） ── */
 .code-textarea {

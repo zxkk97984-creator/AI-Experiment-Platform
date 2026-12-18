@@ -1222,9 +1222,56 @@ class ExperimentSubmission(TimestampMixin, Base):
     feedback: Mapped[str | None] = mapped_column(Text, nullable=True)
     reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # 普通实验人工评分的单调修订号：每次真实评分/反馈变更 +1。
+    # 历史记录由迁移按实际是否已评分初始化为 1（未评分）或 2（已有一次评分基线）。
+    review_revision: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
 
     record: Mapped[ExperimentRecord] = relationship(back_populates="submissions")
     reviewed_by: Mapped["User | None"] = relationship(foreign_keys=[reviewed_by_id])
+
+
+class ExperimentReviewHistory(TimestampMixin, Base):
+    """普通实验人工评分的追加式历史与幂等回执。
+
+    - ``first_score``：首次给分（score_before 为 NULL）；
+    - ``score_changed``：已有分数后改分（必须填写 reason）；
+    - ``feedback_only``：只修改评语，分数/状态/最近评分人与时间保持原值。
+
+    ``(submission_id, operation_id)`` 唯一：重复操作 ID 返回该行记录的原回执，
+    不重复追加历史。所有写入与提交行同事务完成。
+    """
+
+    __tablename__ = "experiment_review_histories"
+    __table_args__ = (
+        UniqueConstraint(
+            "submission_id", "operation_id",
+            name="uq_experiment_review_history_operation",
+        ),
+        Index(
+            "ix_experiment_review_history_submission_revision",
+            "submission_id", "revision",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    submission_id: Mapped[int] = mapped_column(
+        ForeignKey("experiment_submissions.id", ondelete="CASCADE"), nullable=False
+    )
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(24), nullable=False)
+    score_before: Mapped[float | None] = mapped_column(Float, nullable=True)
+    score_after: Mapped[float | None] = mapped_column(Float, nullable=True)
+    feedback_before: Mapped[str | None] = mapped_column(Text, nullable=True)
+    feedback_after: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    actor_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    actor_role: Mapped[str] = mapped_column(String(20), nullable=False)
+    # 本次操作后生效的“最近评分人/时间”（仅评语变更时沿用上一次评分值）
+    reviewed_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    operation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 # ── AI 智能代码评分 ────────────────────────────────────────────

@@ -16,16 +16,36 @@ afterEach(() => {
   for (const wrapper of wrappers.splice(0)) {
     wrapper.unmount()
   }
+  vi.restoreAllMocks()
 })
 
 describe('CodeBlock', () => {
-  it('renders code, line numbers, filename and language label', () => {
+  it('renders code, line numbers, filename and language label without a hard-coded Python version', () => {
     const wrapper = mountBlock({ code: 'print(1)\nprint(2)' })
 
     expect(wrapper.get('.cb-code').text()).toBe('print(1)\nprint(2)')
     expect(wrapper.findAll('.cb-ln')).toHaveLength(2)
     expect(wrapper.get('.cb-filename').text()).toBe('main.py')
-    expect(wrapper.get('.cb-lang').text()).toBe('Python 3.11')
+    expect(wrapper.get('.cb-lang').text()).toBe('Python')
+    expect(wrapper.text()).not.toContain('3.11')
+  })
+
+  it('appends the actual bound runtime version and role when provided', () => {
+    const wrapper = mountBlock({ version: '3.12.13', role: '本次运行环境', filename: '' })
+    expect(wrapper.get('.cb-lang').text()).toBe('Python 3.12.13')
+    expect(wrapper.get('.cb-role').text()).toBe('本次运行环境')
+    expect(wrapper.find('.cb-filename').exists()).toBe(false)
+  })
+
+  it('accepts an explicit runtime label for missing-version records and keeps only the language', () => {
+    const wrapper = mountBlock({ languageLabel: 'Python' })
+    expect(wrapper.get('.cb-lang').text()).toBe('Python')
+    expect(wrapper.text()).not.toContain('3.11')
+  })
+
+  it('does not duplicate the version when it is already part of the label', () => {
+    const wrapper = mountBlock({ languageLabel: 'Python 3.12.13', version: '3.12.13' })
+    expect(wrapper.get('.cb-lang').text()).toBe('Python 3.12.13')
   })
 
   it('maps unknown languages to an uppercase label', () => {

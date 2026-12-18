@@ -1,6 +1,6 @@
 """站内通知 API——教师端当前可见通知与已读回执。"""
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
 from app.dependencies import get_db, require_roles
@@ -19,10 +19,14 @@ router = APIRouter(prefix="/notifications", tags=["通知"])
 @router.get("", response_model=NotificationListRead)
 def get_notifications(
     unread_only: bool = False,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "student")),
 ):
-    return list_notifications(db, current_user, unread_only=unread_only)
+    return list_notifications(
+        db, current_user, unread_only=unread_only, page=page, page_size=page_size,
+    )
 
 
 @router.post("/{notification_id}/read", status_code=204)

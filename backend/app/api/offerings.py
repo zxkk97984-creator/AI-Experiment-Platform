@@ -151,16 +151,31 @@ def _prefetched(db, model, ident, cache):
     return cache.get(ident) if cache is not None else db.get(model, ident)
 
 
-def offering_read(db, row, *, courses=None, terms=None, classes=None, teachers=None):
+def offering_read(db, row, *, courses=None, terms=None, classes=None, teachers=None,
+                  course_owners=None, for_user=None):
     course = _prefetched(db, Course, row.course_id, courses)
     term = _prefetched(db, AcademicTerm, row.academic_term_id, terms)
     klass = _prefetched(db, TeachingClass, row.teaching_class_id, classes) if row.teaching_class_id else None
     teacher = _prefetched(db, User, row.teacher_id, teachers) if row.teacher_id else None
+    owner = (_prefetched(db, User, course.teacher_id, course_owners)
+             if course and course.teacher_id else None)
+    read_only = scope.offering_read_only(row, term, klass)
+    can_write = bool(
+        for_user is not None and not read_only
+        and (for_user.role == 'admin' or (for_user.role == 'teacher' and row.teacher_id == for_user.id))
+    )
     return {**{key: getattr(row, key) for key in ('id', 'course_id', 'academic_term_id', 'teaching_class_id', 'teacher_id', 'status', 'leaderboard_named', 'code', 'name')},
             'course_title': course.title, 'term_name': term.name, 'class_name': row.name or (klass.name if klass else '课程教学班'),
             'teacher_name': teacher.real_name if teacher else None,
-            'read_only': scope.offering_read_only(row, term, klass),
-            'term_status': term.status}
+            'read_only': read_only, 'can_write': can_write,
+            'term_status': term.status,
+            # 同名课程/班级辨识与权限上下文（追加字段）
+            'course_code': course.code if course else None,
+            'course_owner_id': course.teacher_id if course else None,
+            'course_owner_name': owner.real_name if owner else None,
+            'offering_code': row.code,
+            'class_code': klass.code if klass else row.code,
+            'teaching_class_code': klass.code if klass else None}
 
 
 def _teacher(db, ident):
@@ -217,6 +232,9 @@ def list_offerings(course_id: int | None = None, status: str | None = None, q: s
                if class_ids else {})
     teachers = ({r.id: r for r in db.scalars(select(User).where(User.id.in_(teacher_ids)))}
                 if teacher_ids else {})
+    owner_ids = {r.teacher_id for r in courses.values() if r.teacher_id}
+    course_owners = ({r.id: r for r in db.scalars(select(User).where(User.id.in_(owner_ids)))}
+                     if owner_ids else {})
     counts = dict(db.execute(
         select(OfferingEnrollment.offering_id, func.count())
         .where(OfferingEnrollment.offering_id.in_([row.id for row in rows]),
@@ -227,6 +245,7 @@ def list_offerings(course_id: int | None = None, status: str | None = None, q: s
     for row in rows:
         item = offering_read(
             db, row, courses=courses, terms=terms, classes=classes, teachers=teachers,
+            course_owners=course_owners, for_user=user,
         )
         item['student_count'] = counts.get(row.id, 0)
         items.append(item)
@@ -236,7 +255,7 @@ def list_offerings(course_id: int | None = None, status: str | None = None, q: s
 @router.get('/offerings/options')
 def offering_options(course_id: int | None = None, status: str | None = None, q: str | None = None,
                      db=Depends(get_db), user=Depends(get_current_user)):
-    """Lightweight selector feed: no enrollment counts or teacher/template reads."""
+    """Selector feed with disambiguation context (course code/owner, term, class code, headcount, write permission)."""
     rows = db.scalars(_offering_filters(_offering_scope_query(db, user), course_id, status, q)
                       .order_by(CourseOffering.id.desc())).all()
     if not rows:
@@ -248,16 +267,44 @@ def offering_options(course_id: int | None = None, status: str | None = None, q:
     terms = {r.id: r for r in db.scalars(select(AcademicTerm).where(AcademicTerm.id.in_(term_ids)))}
     classes = ({r.id: r for r in db.scalars(select(TeachingClass).where(TeachingClass.id.in_(class_ids)))}
                if class_ids else {})
+    teacher_ids = {row.teacher_id for row in rows if row.teacher_id}
+    teachers = ({r.id: r for r in db.scalars(select(User).where(User.id.in_(teacher_ids)))}
+                if teacher_ids else {})
+    owner_ids = {c.teacher_id for c in courses.values() if c.teacher_id}
+    course_owners = ({r.id: r for r in db.scalars(select(User).where(User.id.in_(owner_ids)))}
+                     if owner_ids else {})
+    counts = dict(db.execute(
+        select(OfferingEnrollment.offering_id, func.count())
+        .where(OfferingEnrollment.offering_id.in_([row.id for row in rows]),
+               OfferingEnrollment.status == 'active')
+        .group_by(OfferingEnrollment.offering_id)
+    ).all())
     items = []
     for row in rows:
         course, term = courses.get(row.course_id), terms.get(row.academic_term_id)
         klass = classes.get(row.teaching_class_id) if row.teaching_class_id else None
+        owner = course_owners.get(course.teacher_id) if course and course.teacher_id else None
+        teacher = teachers.get(row.teacher_id) if row.teacher_id else None
+        read_only = scope.offering_read_only(row, term, klass)
+        can_write = bool(
+            not read_only
+            and (user.role == 'admin' or (user.role == 'teacher' and row.teacher_id == user.id))
+        )
         items.append({'id': row.id, 'code': row.code, 'name': row.name, 'course_id': row.course_id,
                       'course_title': course.title if course else '',
+                      'course_code': course.code if course else None,
+                      'course_owner_id': course.teacher_id if course else None,
+                      'course_owner_name': owner.real_name if owner else None,
+                      'teacher_name': teacher.real_name if teacher else None,
                       'academic_term_id': row.academic_term_id, 'term_name': term.name if term else '',
+                      'term_status': term.status if term else None,
                       'teaching_class_id': row.teaching_class_id,
                       'class_name': row.name or (klass.name if klass else '课程教学班'),
-                      'status': row.status, 'read_only': scope.offering_read_only(row, term, klass)})
+                      'offering_code': row.code,
+                      'class_code': klass.code if klass else row.code,
+                      'teaching_class_code': klass.code if klass else None,
+                      'student_count': counts.get(row.id, 0),
+                      'status': row.status, 'read_only': read_only, 'can_write': can_write})
     return {'items': items}
 
 
@@ -302,12 +349,12 @@ def create_offering(payload: OfferingCreate, db=Depends(get_db),
     except IntegrityError:
         db.rollback()
         raise api_error(409, 'OFFERING_CONFLICT', '授课实例或学生成绩归属发生冲突')
-    return offering_read(db, row)
+    return offering_read(db, row, for_user=user)
 
 
 @router.get('/offerings/{offering_id}')
 def get_offering(offering_id: int, db=Depends(get_db), user=Depends(get_current_user)):
-    return offering_read(db, scope.require_offering(db, offering_id, user))
+    return offering_read(db, scope.require_offering(db, offering_id, user), for_user=user)
 
 
 @router.patch('/offerings/{offering_id}')
@@ -359,7 +406,7 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
     except IntegrityError:
         db.rollback()
         raise api_error(409, 'OFFERING_CONFLICT', '教学班编码或学生归属发生冲突，请重新核对')
-    return offering_read(db, row)
+    return offering_read(db, row, for_user=user)
 
 
 @router.post('/courses/{course_id}/content-owner')

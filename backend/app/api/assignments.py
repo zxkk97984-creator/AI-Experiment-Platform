@@ -1,6 +1,7 @@
 from contextlib import closing
+from typing import Literal
 
-from fastapi import APIRouter, Body, Depends, File, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.orm import Session
 
@@ -17,20 +18,30 @@ from app.models import (
     Submission,
     User,
 )
-from app.schemas.assignment_progress import AssignmentProgressRead
-from app.schemas.gradebook import TaskPublishRequest
+from app.schemas.assignment_progress import (
+    AssignmentProgressGroupRead, AssignmentProgressRead, TeacherAssignmentProgressRead,
+)
+from app.schemas.assignment_publish import (
+    AssignmentPatchRequest,
+    AssignmentPublishCompatRequest,
+    AssignmentPublishConfirmRequest,
+    AssignmentPublishPreflightRead,
+    AssignmentPublishRead,
+    AssignmentRevisionRead,
+)
 from app.schemas import (
     AssignmentCreate,
     CourseStudentImportResult,
     CourseStudentImportRow,
     AssignmentRead,
-    AssignmentUpdate,
     JudgeQuestionCreate,
     JudgeQuestionRead,
     JudgeQuestionUpdate,
     PaginatedResponse,
 )
 from app.services.time_utils import utc_now
+from app.services import assignment_progress_service as assignment_progress
+from app.services import assignment_publish_service as assignment_publish
 from app.services.audience_service import (
     assignment_visible_condition, import_audience_students, parse_student_csv,
     populate_audience_cache, require_effective_audience, save_audience,
@@ -93,6 +104,34 @@ def ensure_assignment_manager(assignment: Assignment, user: User, db: Session):
     task_content_manager(db, assignment, user)
 
 
+_AUDIENCE_ERROR_FIELDS = {
+    "INVALID_AUDIENCE_MODE": "audience_mode",
+    "AUDIENCE_STUDENT_CONFLICT": "excluded_student_ids",
+    "INVALID_AUDIENCE_CLASSES": "audience_class_ids",
+    "CLASS_NOT_IN_COURSE": "audience_class_ids",
+    "AUDIENCE_CLASS_REQUIRED": "audience_class_ids",
+    "AUDIENCE_WHITELIST_REQUIRED": "whitelist_student_ids",
+    "INVALID_AUDIENCE_STUDENTS": "audience",
+    "AUDIENCE_SCOPE_INVALID": "audience",
+    "AUDIENCE_EMPTY": "audience",
+    "ASSIGNMENT_AUDIENCE_MODE_LOCKED": "audience_mode",
+    "ASSIGNMENT_AUDIENCE_STUDENT_SUBMITTED": "audience",
+}
+
+
+def _audience_error_with_field(exc: HTTPException) -> HTTPException:
+    """在既有受众错误 detail 上附加可定位字段，保留 status/code/message/fields。"""
+    if not isinstance(exc.detail, dict) or exc.detail.get("field_errors"):
+        return exc
+    code = str(exc.detail.get("code") or "AUDIENCE_INVALID")
+    field = _AUDIENCE_ERROR_FIELDS.get(code, "audience")
+    detail = dict(exc.detail)
+    detail["field_errors"] = [{
+        "path": field, "code": code, "message": str(exc.detail.get("message") or "发布范围无效"),
+    }]
+    return HTTPException(status_code=exc.status_code, detail=detail, headers=exc.headers)
+
+
 def _assignment_has_submissions(db: Session, assignment_id: int) -> bool:
     """仅用于鉴权后的写入守卫。历史提交未归班也应保护评分事实；
     只检查本作业是否有关联，不加载提交内容。使用当前读避免沿用鉴权时的旧快照。
@@ -146,6 +185,11 @@ def _assignment_with_summary(db: Session, assignment: Assignment) -> AssignmentR
 @router.get("", response_model=PaginatedResponse)
 def list_assignments(
     course_id: int | None = None,
+    q: str | None = Query(default=None, max_length=120),
+    status_filter: Literal["draft", "published"] | None = Query(default=None, alias="status"),
+    deadline: Literal["open", "ended"] | None = Query(default=None),
+    offering_id: int | None = Query(default=None, gt=0),
+    sort: Literal["updated", "title", "due"] | None = Query(default=None),
     pagination: PaginationParams = Depends(pagination),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -153,41 +197,83 @@ def list_assignments(
     page, page_size = pagination.page, pagination.page_size
     query = select(Assignment)
     count_query = select(func.count()).select_from(Assignment)
+    keyword = (q or "").strip()
+    joins_course = current_user.role in ("student", "teacher") or bool(keyword)
+    if joins_course:
+        query = query.join(Course, Assignment.course_id == Course.id)
+        count_query = count_query.join(Course, Assignment.course_id == Course.id)
     if course_id:
         query = query.where(Assignment.course_id == course_id)
         count_query = count_query.where(Assignment.course_id == course_id)
+    if offering_id is not None:
+        query = query.where(Assignment.offering_id == offering_id)
+        count_query = count_query.where(Assignment.offering_id == offering_id)
+    if status_filter is not None:
+        query = query.where(Assignment.status == status_filter)
+        count_query = count_query.where(Assignment.status == status_filter)
+    if deadline is not None:
+        now = utc_now()
+        if deadline == "ended":
+            condition = and_(Assignment.due_at.is_not(None), Assignment.due_at <= now)
+        else:
+            condition = or_(Assignment.due_at.is_(None), Assignment.due_at > now)
+        query = query.where(condition)
+        count_query = count_query.where(condition)
+    if keyword:
+        # 教师搜索按“作业标题或课程名”包含关键字，转义 LIKE 通配符。
+        escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        pattern = f"%{escaped}%"
+        condition = or_(
+            Assignment.title.ilike(pattern, escape="\\"),
+            Course.title.ilike(pattern, escape="\\"),
+        )
+        query = query.where(condition)
+        count_query = count_query.where(condition)
     if current_user.role == "student":
         # 学生只看到 published course + 自己属于发布范围的作业
         query = (
-            query.join(Course, Assignment.course_id == Course.id)
-            .where(Assignment.status == "published")
+            query.where(Assignment.status == "published")
             .where(Course.status == "published")
             .where(assignment_visible_condition(current_user.id))
         )
         count_query = (
-            count_query.join(Course, Assignment.course_id == Course.id)
-            .where(Assignment.status == "published")
+            count_query.where(Assignment.status == "published")
             .where(Course.status == "published")
             .where(assignment_visible_condition(current_user.id))
         )
     elif current_user.role == "teacher":
-        query = query.join(Course, Assignment.course_id == Course.id).where(or_(teacher_task_condition(Assignment, current_user.id), and_(Assignment.offering_id.is_(None), Course.teacher_id == current_user.id)))
-        count_query = count_query.join(Course, Assignment.course_id == Course.id).where(or_(teacher_task_condition(Assignment, current_user.id), and_(Assignment.offering_id.is_(None), Course.teacher_id == current_user.id)))
+        query = query.where(or_(teacher_task_condition(Assignment, current_user.id), and_(Assignment.offering_id.is_(None), Course.teacher_id == current_user.id)))
+        count_query = count_query.where(or_(teacher_task_condition(Assignment, current_user.id), and_(Assignment.offering_id.is_(None), Course.teacher_id == current_user.id)))
     elif current_user.role != "admin":
         # Any unsupported role: empty
         query = query.where(Assignment.id == -1)
         count_query = count_query.where(Assignment.id == -1)
     total = db.scalar(count_query) or 0
-    assignments = db.scalars(query.order_by(Assignment.id).offset((page - 1) * page_size).limit(page_size)).all()
+    if sort == "title":
+        order = (Assignment.title.asc(), Assignment.id.asc())
+    elif sort == "due":
+        order = (case((Assignment.due_at.is_(None), 1), else_=0),
+                 Assignment.due_at.asc(), Assignment.id.asc())
+    elif sort == "updated":
+        order = (Assignment.updated_at.desc(), Assignment.id.desc())
+    else:
+        order = (Assignment.id,)
+    assignments = db.scalars(query.order_by(*order).offset((page - 1) * page_size).limit(page_size)).all()
     populate_audience_cache(db, task_type="assignment", tasks=list(assignments))
     # 仅学生视角计算提交状态，供任务中心区分已交/待办（教师/管理员保持默认 False）
     submitted_map = _submitted_map(db, assignments, current_user.id) if current_user.role == "student" else {}
+    progress_map = (
+        assignment_progress.build_progress_batch(db, assignments)
+        if current_user.role in ("teacher", "admin") and assignments else {}
+    )
     items = []
     for item in assignments:
         data = AssignmentRead.model_validate(item).model_dump()
         if current_user.role == "student":
             # 零题作业永远未提交（无题可答），进入任务中心「未完成」逻辑
             data["is_submitted"] = submitted_map.get(item.id, False)
+        elif current_user.role in ("teacher", "admin"):
+            data["progress"] = progress_map.get(item.id)
         items.append(data)
     return PaginatedResponse(items=items, page=page, page_size=page_size, total=total)
 
@@ -225,12 +311,15 @@ def create_assignment(
     assignment = Assignment(**data, created_by_id=current_user.id)
     db.add(assignment)
     db.flush()
-    save_audience(
-        db, task_type="assignment", task_id=assignment.id, course=course,
-        audience_mode=audience_mode, audience_class_ids=audience_class_ids,
-        whitelist_student_ids=whitelist_student_ids, excluded_student_ids=excluded_student_ids,
-        actor_id=current_user.id,
-    )
+    try:
+        save_audience(
+            db, task_type="assignment", task_id=assignment.id, course=course,
+            audience_mode=audience_mode, audience_class_ids=audience_class_ids,
+            whitelist_student_ids=whitelist_student_ids, excluded_student_ids=excluded_student_ids,
+            actor_id=current_user.id,
+        )
+    except HTTPException as exc:
+        raise _audience_error_with_field(exc) from exc
     db.commit()
     db.refresh(assignment)
     return assignment
@@ -276,10 +365,90 @@ def my_progress(
                       for qid, sid, state, completed in rows]}
 
 
-@router.patch("/{assignment_id}", response_model=AssignmentRead)
+@router.get("/{assignment_id}/progress", response_model=TeacherAssignmentProgressRead)
+def get_assignment_progress(
+    assignment_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """教师端只读进度汇总（实时名单口径；不恢复截止时名单）。"""
+    assignment = require_assignment(assignment_id, db)
+    ensure_assignment_manager(assignment, current_user, db)
+    return assignment_progress.build_progress_batch(
+        db, [assignment], now=utc_now(),
+    )[assignment.id]
+
+
+@router.get("/{assignment_id}/progress/students", response_model=AssignmentProgressGroupRead)
+def list_assignment_progress_students(
+    assignment_id: int,
+    group: Literal["all", "not_started", "partial", "completed", "abnormal"] = "all",
+    q: str | None = Query(default=None, max_length=120),
+    pagination: PaginationParams = Depends(pagination),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """名单下钻：未交/部分/已交/判题异常，含缺题与最后提交时间，分页。"""
+    assignment = require_assignment(assignment_id, db)
+    ensure_assignment_manager(assignment, current_user, db)
+    return assignment_progress.assignment_progress_detail(
+        db, assignment, group=group, query=q,
+        page=pagination.page, page_size=pagination.page_size, now=utc_now(),
+    )
+
+
+@router.get("/{assignment_id}/publish/preflight", response_model=AssignmentPublishPreflightRead)
+def assignment_publish_preflight(
+    assignment_id: int,
+    gradebook_enabled: bool = True,
+    gradebook_category_key: str | None = Query(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]{1,64}$",
+    ),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    current_user: User = Depends(get_current_user),
+):
+    """发布前只读预检：权威截止时间、范围人数、环境、逐题规则、计分去向、修订摘要。"""
+    assignment = require_assignment(assignment_id, db)
+    ensure_assignment_manager(assignment, current_user, db)
+    return assignment_publish.build_publish_preflight(
+        db, assignment, settings=settings,
+        binding_enabled=gradebook_enabled, binding_category_key=gradebook_category_key,
+    )
+
+
+@router.post("/{assignment_id}/publish/confirm", response_model=AssignmentPublishRead)
+def confirm_assignment_publish(
+    assignment_id: int,
+    payload: AssignmentPublishConfirmRequest,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    current_user: User = Depends(get_current_user),
+):
+    """确认式发布：锁内重验修订与全部门禁，同一事务写发布状态与成绩册绑定。"""
+    assignment = require_assignment(assignment_id, db)
+    ensure_assignment_manager(assignment, current_user, db)
+    result = assignment_publish.confirm_publish(
+        db, assignment, actor=current_user,
+        expected_revision=payload.expected_revision,
+        expected_digest=payload.expected_digest,
+        gradebook_binding=payload.gradebook_binding,
+        settings=settings,
+    )
+    assignment = result["assignment"]
+    data = _assignment_with_summary(db, assignment).model_dump()
+    data.update(
+        revision=result["revision"], digest=result["digest"],
+        already_published=result["already_published"],
+        gradebook_destination=result["gradebook_destination"],
+    )
+    return AssignmentPublishRead.model_validate(data)
+
+
+@router.patch("/{assignment_id}", response_model=AssignmentRevisionRead)
 def update_assignment(
     assignment_id: int,
-    payload: AssignmentUpdate,
+    payload: AssignmentPatchRequest,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
@@ -287,6 +456,29 @@ def update_assignment(
     assignment = require_assignment(assignment_id, db)
     ensure_assignment_manager(assignment, current_user, db)
     updates = payload.model_dump(exclude_unset=True)
+    expected_revision = updates.pop("expected_revision", None)
+    expected_digest = updates.pop("expected_digest", None)
+    if expected_revision is not None or expected_digest is not None:
+        # 锁内按当前读核对页面拿到的修订；旧页面携带旧修订时拒绝静默覆盖。
+        current_revision, current_digest = assignment_publish.compute_assignment_revision(
+            db, assignment, lock=True,
+        )
+        stale_revision = expected_revision is not None and expected_revision != current_revision
+        stale_digest = expected_digest is not None and expected_digest != current_digest
+        if stale_revision or stale_digest:
+            raise api_error(
+                409, "ASSIGNMENT_REVISION_CONFLICT",
+                "作业已被其他页面修改，请刷新并核对后再保存",
+                fields={
+                    "reason": "STALE_REVISION",
+                    "expected_revision": expected_revision,
+                    "expected_digest": expected_digest,
+                    "revision": current_revision,
+                    "digest": current_digest,
+                    "current_revision": current_revision,
+                    "current_digest": current_digest,
+                },
+            )
     audience_updates = {key: updates.pop(key) for key in (
         "audience_mode", "audience_class_ids", "whitelist_student_ids", "excluded_student_ids",
     ) if key in updates}
@@ -312,7 +504,11 @@ def update_assignment(
         ) is not None
         if assignment.status == "published" and has_submissions:
             if audience_updates.get("audience_mode", previous_mode) != previous_mode:
-                raise api_error(409, "ASSIGNMENT_AUDIENCE_MODE_LOCKED", "已有学生提交，不能切换发布基础范围")
+                raise api_error(
+                    409, "ASSIGNMENT_AUDIENCE_MODE_LOCKED", "已有学生提交，不能切换发布基础范围",
+                    field_errors=[{"path": "audience_mode", "code": "ASSIGNMENT_AUDIENCE_MODE_LOCKED",
+                                   "message": "已有学生提交，不能切换发布基础范围"}],
+                )
             from app.services.audience_service import effective_student_ids
             current_ids = effective_student_ids(
                 db, task_type="assignment", task_id=assignment.id,
@@ -325,11 +521,14 @@ def update_assignment(
             "excluded_student_ids": assignment.excluded_student_ids,
         }
         current.update(audience_updates)
-        save_audience(
-            db, task_type="assignment", task_id=assignment.id,
-            course=course,
-            actor_id=current_user.id, **current,
-        )
+        try:
+            save_audience(
+                db, task_type="assignment", task_id=assignment.id,
+                course=course,
+                actor_id=current_user.id, **current,
+            )
+        except HTTPException as exc:
+            raise _audience_error_with_field(exc) from exc
         if assignment.status == "published" and has_submissions:
             started_ids = set(db.scalars(
                 select(Submission.student_id)
@@ -342,13 +541,23 @@ def update_assignment(
                 course=course,
             )
             if (current_ids - new_ids) & started_ids:
-                raise api_error(409, "ASSIGNMENT_AUDIENCE_STUDENT_SUBMITTED", "不能移除已经提交作业的学生")
+                raise api_error(
+                    409, "ASSIGNMENT_AUDIENCE_STUDENT_SUBMITTED", "不能移除已经提交作业的学生",
+                    field_errors=[{"path": "audience", "code": "ASSIGNMENT_AUDIENCE_STUDENT_SUBMITTED",
+                                   "message": "不能移除已经提交作业的学生"}],
+                )
         if assignment.status == "published":
             # 已交学生的冲突仍优先返回 409；随后按首次发布规则校验本次完整范围。
-            require_effective_audience(db, task_type="assignment", task_id=assignment.id, course=course)
+            try:
+                require_effective_audience(db, task_type="assignment", task_id=assignment.id, course=course)
+            except HTTPException as exc:
+                raise _audience_error_with_field(exc) from exc
     db.commit()
     db.refresh(assignment)
-    return assignment
+    revision, digest = assignment_publish.compute_assignment_revision(db, assignment)
+    data = _assignment_with_summary(db, assignment).model_dump()
+    data.update(revision=revision, digest=digest)
+    return AssignmentRevisionRead.model_validate(data)
 
 
 @router.post("/{assignment_id}/audience/import", response_model=CourseStudentImportResult)
@@ -377,16 +586,37 @@ def import_assignment_audience(
     )
 
 
-@router.post("/{assignment_id}/publish", response_model=AssignmentRead)
+@router.post("/{assignment_id}/publish", response_model=AssignmentPublishRead)
 def publish_assignment(
     assignment_id: int,
-    payload: TaskPublishRequest | None = Body(default=None),
+    payload: AssignmentPublishCompatRequest | None = Body(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ):
     assignment = require_assignment(assignment_id, db)
     ensure_assignment_manager(assignment, current_user, db)
+    if payload is not None and (
+        payload.expected_revision is not None or payload.expected_digest is not None
+    ):
+        current_revision, current_digest = assignment_publish.compute_assignment_revision(
+            db, assignment, lock=True,
+        )
+        stale_revision = (payload.expected_revision is not None
+                          and payload.expected_revision != current_revision)
+        stale_digest = (payload.expected_digest is not None
+                        and payload.expected_digest != current_digest)
+        if stale_revision or stale_digest:
+            raise api_error(
+                409, "ASSIGNMENT_PUBLISH_STALE", "作业草稿已变化，请重新预检后再发布",
+                fields={
+                    "reason": "STALE_REVISION",
+                    "expected_revision": payload.expected_revision,
+                    "expected_digest": payload.expected_digest,
+                    "revision": current_revision, "digest": current_digest,
+                    "current_revision": current_revision, "current_digest": current_digest,
+                },
+            )
 
     # Phase 4 环境门禁：默认环境与题目覆盖环境必须 available、内存不得低于环境最低值
     from app.services.environment_service import validate_publish_gate
@@ -429,6 +659,7 @@ def publish_assignment(
         except AIServiceError as exc:
             raise api_error(503, "AI_RUBRIC_UNAVAILABLE", f"Rubric 生成失败: {exc}")
 
+    already_published = assignment.status == "published"
     assignment.status = "published"
     if assignment.published_at is None:
         assignment.published_at = utc_now()
@@ -440,7 +671,18 @@ def publish_assignment(
                             assignment.id, assignment.title, binding, 'regular')
     db.commit()
     db.refresh(assignment)
-    return assignment
+    revision, digest = assignment_publish.compute_assignment_revision(db, assignment)
+    enabled = True if binding is None else bool(binding.enabled)
+    destination, _ = assignment_publish.preview_gradebook_destination(
+        db, assignment, enabled=enabled,
+        category_key=(binding.category_key if binding is not None else None),
+    )
+    data = _assignment_with_summary(db, assignment).model_dump()
+    data.update(
+        revision=revision, digest=digest, already_published=already_published,
+        gradebook_destination=destination,
+    )
+    return AssignmentPublishRead.model_validate(data)
 
 
 @router.delete("/{assignment_id}", status_code=status.HTTP_204_NO_CONTENT)

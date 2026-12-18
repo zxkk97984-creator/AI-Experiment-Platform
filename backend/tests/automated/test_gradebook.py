@@ -52,8 +52,13 @@ def case(app, client, db_session_factory):
 
 
 def save(client, case, config=None, revision=0):
-    response = client.put(f'{API}/offerings/{case.offering}/config', headers=case.headers,
-                          json={'expected_revision': revision, 'categories': config or default_config()})
+    body = {'expected_revision': revision, 'categories': config or default_config()}
+    response = client.put(f'{API}/offerings/{case.offering}/config', headers=case.headers, json=body)
+    if response.status_code == 409 and response.json().get('detail', {}).get('code') == 'GRADEBOOK_CONFIG_CONFIRM':
+        # 设置类用例显式完成“预检→确认”两步；安全断言由独立契约用例覆盖。
+        token = response.json()['detail']['fields']['confirmation'][0]
+        response = client.put(f'{API}/offerings/{case.offering}/config', headers=case.headers,
+                              json={**body, 'confirmation': token})
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -662,3 +667,278 @@ def test_dashboard_uses_frozen_max_and_filters_before_limit(client, db_session_f
     assert item['course_id'] == case.course and item['offering_id'] == case.offering
     assert client.get(url, headers=case.student_headers, params={
         'offering_id': case.other_offering}).json()['recent_feedback'] == []
+
+
+def test_blockers_distinguish_missing_confirmation_source_not_ready_and_nonblocking_statuses(
+        client, db_session_factory, case):
+    from app.models import ExamAudienceStudent
+
+    with db_session_factory() as db:
+        assignment = Assignment(course_id=case.course, offering_id=case.offering,
+                                title='Missing confirmation demo', status='published')
+        db.add(assignment)
+        db.flush()
+        db.add(JudgeQuestion(assignment_id=assignment.id, title='Q', function_name='f',
+                             hidden_tests=''))
+        exam = Exam(course_id=case.course, offering_id=case.offering, title='Not ready yet',
+                    status='published', show_score_after_grading=False)
+        db.add(exam)
+        db.flush()
+        db.add(ExamAudienceStudent(exam_id=exam.id, student_id=case.second.id, kind='exclude',
+                                   created_by_id=case.teacher.id))
+        db.commit()
+        assignment_id, exam_id = assignment.id, exam.id
+
+    config = single_config([
+        column('manual-a', '25'),
+        column('manual-b', '25'),
+        column('assign', '25', source_kind='assignment', source_id=assignment_id),
+        column('exam', '25', source_kind='exam', source_id=exam_id),
+    ])
+    saved = save(client, case, config)
+    edited = edit(client, case, [
+        {'student_id': case.student.id, 'column_key': 'manual-a', 'state': 'scored', 'score': '80'},
+        {'student_id': case.student.id, 'column_key': 'manual-b', 'state': 'missing', 'reason': 'Confirmed absent'},
+        {'student_id': case.second.id, 'column_key': 'manual-a', 'state': 'exempt', 'reason': 'Approved exemption'},
+        {'student_id': case.second.id, 'column_key': 'manual-b', 'state': 'scored', 'score': '70'},
+    ], saved['revision'])
+    draft = edited['draft']
+    cells = {(row['student_id'], key): cell for row in draft['rows'] for key, cell in row['cells'].items()}
+    assert cells[case.student.id, 'assign']['status_code'] == 'missing_confirmation_pending'
+    assert cells[case.student.id, 'assign']['blocking'] is True
+    assert cells[case.student.id, 'exam']['status_code'] == 'source_not_ready'
+    assert cells[case.second.id, 'exam']['status_code'] == 'not_assigned'
+    assert cells[case.second.id, 'manual-a']['status_code'] == 'exempt'
+    assert cells[case.student.id, 'manual-b']['status_code'] == 'missing'
+
+    summary = draft['blocker_summary']
+    assert summary['total'] == 3
+    assert summary['by_code'] == {'MISSING_CONFIRMATION_PENDING': 2, 'SOURCE_NOT_READY': 1}
+    assert summary['by_group'] == {'missing_confirmation_pending': 2, 'source_not_ready': 1}
+    groups = {item['code']: item for item in draft['blocker_groups']}
+    assert groups['MISSING_CONFIRMATION_PENDING']['student_count'] == 2
+    assert groups['SOURCE_NOT_READY']['student_count'] == 1
+    assert all(item['code'] in summary['by_code'] for item in draft['blockers'])
+    assert all(item['column_key'] == item['column'] for item in draft['blockers'])
+
+    statuses = draft['status_summary']['by_code']
+    assert statuses == {
+        'scored': 2, 'missing': 1, 'exempt': 1, 'missing_confirmation_pending': 2,
+        'source_not_ready': 1, 'not_assigned': 1,
+    }
+    assert draft['status_summary']['blocking_total'] is None
+    assert 'not_assigned' not in summary['by_code'] and 'exempt' not in summary['by_code']
+
+    blocked = publish(client, case, edited['revision'])
+    assert blocked.status_code == 409
+    fields = blocked.json()['detail']['fields']
+    assert fields['blockers_total'] == 3 and fields['blockers_truncated'] is False
+    assert fields['blocker_summary']['by_code'] == summary['by_code']
+    assert fields['status_summary']['by_code'] == statuses
+
+
+def test_blocker_pagination_and_publish_truncation_keep_full_group_counts(client, case):
+    categories = []
+    for group_index in range(2):
+        categories.append({
+            'key': f'g{group_index}', 'title': f'Group {group_index}', 'weight': '50',
+            'weight_mode': 'equal', 'columns': [
+                {'key': f'c{group_index}-{index}', 'title': f'C{group_index}-{index}',
+                 'weight': None, 'source_kind': 'manual'} for index in range(30)
+            ],
+        })
+    saved = save(client, case, categories)
+    path = f'{API}/offerings/{case.offering}'
+    first = client.get(path, headers=case.headers, params={'include_draft': True}).json()['draft']
+    second = client.get(path, headers=case.headers, params={
+        'include_draft': True, 'blocker_offset': 100, 'blocker_limit': 100}).json()['draft']
+    assert len(first['blockers']) == 100
+    assert first['blocker_pagination'] == {
+        'offset': 0, 'limit': 100, 'total': 120, 'returned': 100, 'has_more': True,
+    }
+    assert first['blocker_summary']['total'] == 120
+    assert first['blocker_summary']['by_code'] == {'MANUAL_PENDING': 120}
+    assert first['blocker_groups'][0]['count'] == 120
+    assert len(second['blockers']) == 20
+    assert second['blocker_pagination']['has_more'] is False
+    assert first['preview_hash'] == second['preview_hash']
+    assert second['blocker_summary'] == first['blocker_summary']
+
+    rejected = client.post(f'{path}/publish', headers=case.headers, json={
+        'expected_revision': saved['revision'], 'expected_preview_hash': first['preview_hash'],
+        'reason': 'Expect grouped summary despite truncation'})
+    assert rejected.status_code == 409
+    fields = rejected.json()['detail']['fields']
+    assert len(fields['blockers']) == 100
+    assert fields['blockers_total'] == 120
+    assert fields['blockers_truncated'] is True
+    assert fields['blocker_summary']['total'] == 120
+    assert fields['blocker_summary']['groups'][0]['count'] == 120
+    assert fields['blocker_pagination'] == {
+        'offset': 0, 'limit': 100, 'total': 120, 'returned': 100, 'has_more': True,
+    }
+
+
+def test_destructive_reconfiguration_requires_signed_token_and_preserves_official_snapshot(
+        client, db_session_factory, case):
+    exam_id, _ = exam_source(db_session_factory, case)
+    initial = save(client, case, single_config([column('keep', '50'), column('replace', '50')]))
+    edited = edit(client, case, [
+        {'student_id': case.student.id, 'column_key': 'keep', 'state': 'scored', 'score': '80'},
+        {'student_id': case.student.id, 'column_key': 'replace', 'state': 'scored', 'score': '60'},
+        {'student_id': case.second.id, 'column_key': 'keep', 'state': 'scored', 'score': '70'},
+        {'student_id': case.second.id, 'column_key': 'replace', 'state': 'scored', 'score': '50'},
+    ], initial['revision'])
+    first = publish(client, case, edited['revision'])
+    assert first.status_code == 201, first.text
+    snapshot = first.json()
+    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()
+    revision = current['revision']
+    proposed = single_config([
+        column('keep', '50'),
+        column('replace', '50', source_kind='exam', source_id=exam_id),
+    ])
+    path = f'{API}/offerings/{case.offering}/config'
+    preflight = client.post(path + '/preflight', headers=case.headers,
+                            json={'expected_revision': revision, 'categories': proposed})
+    assert preflight.status_code == 200, preflight.text
+    plan = preflight.json()
+    assert plan['destructive'] is True and plan['requires_confirmation'] is True
+    assert plan['confirmation_token'] and plan['confirmation_expires_at']
+    assert plan['affected_entries_total'] == 2
+    assert plan['affected_entry_state_counts'] == {'scored': 2}
+    assert [row['column_key'] for row in plan['affected_entries']] == ['replace', 'replace']
+    assert all(row['action'] == 'reset' and row['unpublished'] for row in plan['affected_entries'])
+    assert plan['affected_columns'][0]['action'] == 'reassign'
+    assert plan['affected_columns'][0]['new_source_kind'] == 'exam'
+    assert plan['affected_columns'][0]['new_source_id'] == exam_id
+    assert plan['history_boundary']['published_snapshot_id'] == snapshot['id']
+    assert plan['history_boundary']['published_revision'] == snapshot['revision']
+    assert plan['history_boundary']['preserved'] is True
+
+    blocked = client.put(path, headers=case.headers,
+                         json={'expected_revision': revision, 'categories': proposed})
+    assert blocked.status_code == 409
+    assert blocked.json()['detail']['code'] == 'GRADEBOOK_CONFIG_CONFIRM'
+    fields = blocked.json()['detail']['fields']
+    assert fields['confirmation'][0] and fields['impact']['affected_entries_total'] == 2
+    assert fields['history_boundary']['published_snapshot_id'] == snapshot['id']
+    tampered = client.put(path, headers=case.headers, json={
+        'expected_revision': revision, 'categories': proposed,
+        'confirmation': plan['confirmation_token'] + 'tampered'})
+    assert tampered.status_code == 409
+    assert tampered.json()['detail']['code'] == 'GRADEBOOK_CONFIG_CONFIRM'
+    unchanged = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()
+    assert unchanged['revision'] == revision
+
+    accepted = client.put(path, headers=case.headers, json={
+        'expected_revision': revision, 'categories': proposed,
+        'confirmation': fields['confirmation'][0]})
+    assert accepted.status_code == 200, accepted.text
+    body = accepted.json()
+    assert body['config'][0]['columns'][1]['source_kind'] == 'exam'
+    live_rows = {row['student_id']: row for row in body['draft']['rows']}
+    assert live_rows[case.student.id]['cells']['replace']['score'] == '70.00'
+    assert live_rows[case.student.id]['final_score'] == '75.00'
+    assert live_rows[case.second.id]['cells']['replace']['state'] == 'missing_pending'
+    assert live_rows[case.second.id]['final_score'] is None
+    with db_session_factory() as db:
+        from app.models.gradebook import GradebookColumn, GradebookEntry
+        columns = {row.key: row for row in db.scalars(select(GradebookColumn))}
+        assert columns['replace'].source_kind == 'exam'
+        assert db.scalars(select(GradebookEntry).where(
+            GradebookEntry.column_id == columns['replace'].id)).all() == []
+        assert len(db.scalars(select(GradebookEntry).where(
+            GradebookEntry.column_id == columns['keep'].id)).all()) == 2
+        audit = db.scalar(select(AuditEvent).where(
+            AuditEvent.action == 'gradebook.configure').order_by(AuditEvent.id.desc()))
+        assert audit.changes['confirmation_used'] is True
+        assert audit.changes['affected_entries'] == 2
+
+    historic = client.get(f"{API}/snapshots/{snapshot['id']}", headers=case.headers).json()
+    assert historic['payload_hash'] == snapshot['payload_hash']
+    assert historic['payload']['rows'][0]['final_score'] == '70.00'
+
+
+def test_restore_default_preflight_and_binding_preflight_report_impact(client, db_session_factory, case):
+    initial = save(client, case, single_config([column('main', '100')]))
+    edited = edit(client, case, scored(case, {'main': '80'}), initial['revision'])
+    snapshot = publish(client, case, edited['revision']).json()
+    # 课程模板通常由课程负责人维护；这里直接写入模板以聚焦班级恢复默认的预检行为。
+    with db_session_factory() as db:
+        db.get(Course, case.course).default_gradebook_config = [
+            {'key': 'final', 'title': 'Final', 'weight': '100', 'weight_mode': 'equal'}]
+        db.commit()
+    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers).json()
+    restore_path = f'{API}/offerings/{case.offering}/config/restore-default'
+    plan = client.post(restore_path + '/preflight', headers=case.headers,
+                       json={'expected_revision': current['revision'], 'reason': '改用课程模板'}).json()
+    assert plan['requires_confirmation'] is True
+    assert plan['affected_entries_total'] == 2
+    assert plan['history_boundary']['published_snapshot_id'] == snapshot['id']
+    no_token = client.post(restore_path, headers=case.headers,
+                           json={'expected_revision': current['revision'], 'reason': '改用课程模板'})
+    assert no_token.status_code == 409
+    assert no_token.json()['detail']['code'] == 'GRADEBOOK_CONFIG_CONFIRM'
+    restored = client.post(restore_path, headers=case.headers, json={
+        'expected_revision': current['revision'], 'reason': '改用课程模板',
+        'confirmation': plan['confirmation_token']})
+    assert restored.status_code == 200, restored.text
+    assert [row['key'] for row in restored.json()['config']] == ['final']
+    assert client.get(f'{API}/snapshots/{snapshot["id"]}', headers=case.headers).json()['payload_hash'] == snapshot['payload_hash']
+
+    exam_id, _ = exam_source(db_session_factory, case)
+    base = f'{API}/offerings/{case.offering}/binding/exam/{exam_id}'
+    before = client.post(base + '/preflight', headers=case.headers,
+                         json={'enabled': True, 'category_key': 'final'}).json()
+    assert before['destructive'] is False and before['requires_confirmation'] is False
+    assert before['requires_creation'] is True
+    assert client.put(base, headers=case.headers,
+                      json={'enabled': True, 'category_key': 'final'}).status_code == 200
+    after = client.post(base + '/preflight', headers=case.headers,
+                        json={'enabled': False}).json()
+    assert after['requires_confirmation'] is True
+    assert after['affected_columns'][0]['action'] == 'disable'
+    assert after['history_boundary']['published_snapshot_id'] == snapshot['id']
+    confirm = client.put(base, headers=case.headers, json={'enabled': False})
+    assert confirm.status_code == 409
+    assert confirm.json()['detail']['code'] == 'GRADEBOOK_BINDING_CONFIRM'
+    assert confirm.json()['detail']['fields']['impact']['affected_columns'][0]['action'] == 'disable'
+    token = confirm.json()['detail']['fields']['confirmation'][0]
+    assert client.put(base, headers=case.headers,
+                      json={'enabled': False, 'confirmation': token}).status_code == 200
+
+
+def test_official_export_headers_freeze_empty_as_blank_and_real_zero_as_zero(client, case):
+    config = [
+        {'key': 'zero', 'title': 'Zero weight', 'weight': '0', 'weight_mode': 'equal',
+         'columns': [{'key': 'empty', 'title': 'Never entered', 'weight': None, 'source_kind': 'manual'}]},
+        {'key': 'main', 'title': 'Main', 'weight': '100', 'weight_mode': 'equal',
+         'columns': [{'key': 'real0', 'title': 'Real zero', 'weight': None, 'source_kind': 'manual'}]},
+    ]
+    saved = save(client, case, config)
+    edited = edit(client, case, scored(case, {'real0': '0'}), saved['revision'])
+    published = publish(client, case, edited['revision'])
+    assert published.status_code == 201, published.text
+    snapshot = published.json()
+    frozen_before = deepcopy(snapshot['payload'])
+    xlsx = client.get(f"{API}/snapshots/{snapshot['id']}/export?format=xlsx", headers=case.headers)
+    assert xlsx.status_code == 200
+    assert xlsx.headers['X-Gradebook-Version'] == str(snapshot['revision'])
+    assert xlsx.headers['X-Gradebook-Snapshot-Id'] == snapshot['id']
+    assert xlsx.headers['X-Gradebook-Kind'] == 'published'
+    assert xlsx.headers['X-Gradebook-Generated-At']
+    assert datetime.fromisoformat(xlsx.headers['X-Gradebook-Generated-At']).tzinfo is not None
+    assert xlsx.headers['ETag'] == f'"{snapshot["payload_hash"]}"'
+    assert f'course-grades-v{snapshot["revision"]}-{snapshot["id"]}.xlsx' in xlsx.headers['Content-Disposition']
+    workbook = load_workbook(BytesIO(xlsx.content))
+    sheet = workbook.active
+    assert sheet['C2'].value in ('', None)  # empty weight-0 cell: blank, never "0"
+    assert sheet['D2'].value == '0.00'      # a real zero remains zero
+    csv_response = client.get(f"{API}/snapshots/{snapshot['id']}/export?format=csv", headers=case.headers)
+    assert csv_response.headers['X-Gradebook-Snapshot-Id'] == snapshot['id']
+    rows = list(csv.reader(StringIO(csv_response.content.decode('utf-8-sig'))))
+    assert rows[1][2] == '' and rows[1][3] == '0.00'
+    historic = client.get(f"{API}/snapshots/{snapshot['id']}", headers=case.headers).json()
+    assert historic['payload'] == frozen_before
+    assert historic['payload_hash'] == snapshot['payload_hash']

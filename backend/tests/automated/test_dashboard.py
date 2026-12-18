@@ -107,7 +107,7 @@ def _build_graph(db_session_factory):
         db.add(rubric)
         db.flush()
         code_grade = CodeGrade(
-            submission_id=sub_done.id, rubric_id=rubric.id, mode="ai",
+            submission_id=sub_done.id, rubric_id=rubric.id, mode="active",
             status="completed", needs_teacher_review=True, review_reason="分数低于阈值",
             finished_at=NOW - timedelta(hours=1),
         )
@@ -295,8 +295,16 @@ def test_teacher_dashboard_real_data(client, db_session_factory):
 
     assert body["summary"]["course_count"] == 1
     assert body["summary"]["student_count"] == 1
-    # 未复核实验提交 + AI 评分待复核
-    assert body["summary"]["pending_review_count"] >= 2
+    # 只有正式 active AI 计入待复核；普通实验未评计入待评分，两类分开且总数为去重并集。
+    assert body["summary"]["pending_review_count"] == 1
+    assert body["summary"]["pending_grading_count"] == 1
+    assert body["summary"]["pending_total_count"] == 2
+    assert body["counts"]["pending_total_count"] == 2
+    assert body["pending_breakdown"]
+    breakdown = {item["key"]: item for item in body["pending_breakdown"]}
+    assert breakdown["experiment_pending"]["count"] == 1
+    assert breakdown["assignment_ai_review"]["count"] == 1
+    assert breakdown["experiment_review"]["count"] == 0
     # 72 小时内截止的作业
     assert body["summary"]["upcoming_deadline_count"] == 1
 
@@ -307,6 +315,14 @@ def test_teacher_dashboard_real_data(client, db_session_factory):
     kinds = {item["kind"] for item in body["work_items"]}
     assert "ai_review" in kinds
     assert "experiment_review" in kinds
+    review = next(item for item in body["work_items"] if item["kind"] == "ai_review")
+    task_id = review["filter"]["entry_id"]
+    assert f"entry_id={task_id}" in review["route"]
+    queue = "/api/v1/ai-grading/grades?kind=assignment&status=review_required"
+    for entry_id, expected in [(task_id, review["total"]), (task_id + 9999, 0)]:
+        response = client.get(f"{queue}&entry_id={entry_id}", headers=auth_header(token))
+        assert response.status_code == 200
+        assert response.json()["total"] == expected
 
     # 最近动态来自真实提交
     assert len(body["recent_activity"]) >= 1
@@ -345,6 +361,8 @@ def test_teacher_dashboard_counts_use_aggregate_queries(client, db_session_facto
     full = client.get("/api/v1/dashboard/teacher", headers=auth_header(token)).json()
     assert body["pending_review_count"] == full["summary"]["pending_review_count"]
     assert body["pending_grading_count"] == full["summary"]["pending_grading_count"]
+    assert body["pending_total_count"] == full["summary"]["pending_total_count"]
+    assert body["pending_breakdown"] == full["pending_breakdown"]
     assert body["pending_release_count"] == full["summary"]["pending_release_count"]
     assert body["upcoming_deadline_count"] == full["summary"]["upcoming_deadline_count"]
 
@@ -352,7 +370,8 @@ def test_teacher_dashboard_counts_use_aggregate_queries(client, db_session_facto
         statement for statement in statements
         if ("from experiment_submissions" in statement.lower()
             or "from code_grades" in statement.lower())
-        and "count(" not in statement.lower()
+        # 聚合 COUNT/SUM 仍是纯计数查询；只禁止加载实体行。
+        and "count(" not in statement.lower() and "sum(" not in statement.lower()
     ]
     assert entity_loads == [], entity_loads
 

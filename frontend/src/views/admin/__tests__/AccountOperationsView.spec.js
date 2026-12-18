@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import AccountOperationsView from '../AccountOperationsView.vue'
 
-const mocks = vi.hoisted(() => ({ push: vi.fn(), listTerms: vi.fn(), listClasses: vi.fn(), listMajors: vi.fn(), createClass: vi.fn(), create: vi.fn(), batches: vi.fn(), preview: vi.fn(), previewReset: vi.fn(), previewResetFile: vi.fn(), resetTemplate: vi.fn(), downloadBlob: vi.fn(), audit: vi.fn(), options: vi.fn(), role: 'admin' }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }), useRouter: () => ({ push: mocks.push }) }))
+const mocks = vi.hoisted(() => ({ push: vi.fn(), listTerms: vi.fn(), listClasses: vi.fn(), listMajors: vi.fn(), createClass: vi.fn(), create: vi.fn(), batches: vi.fn(), preview: vi.fn(), previewReset: vi.fn(), previewResetFile: vi.fn(), resetTemplate: vi.fn(), downloadBlob: vi.fn(), audit: vi.fn(), options: vi.fn(), role: 'admin', routeQuery: {} }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: mocks.routeQuery }), useRouter: () => ({ push: mocks.push }) }))
 vi.mock('../../../api/administrative.js', () => ({ administrativeAPI: mocks }))
 vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: { options: mocks.options } }))
 vi.mock('../../../api/users.js', () => ({ usersAPI: mocks }))
@@ -42,6 +42,7 @@ const activeClass = { id: 5, name: '计科1班', code: 'CS-01', entry_year: 2026
 beforeEach(() => {
   vi.resetAllMocks()
   mocks.role = 'admin'
+  mocks.routeQuery = {}
   mocks.listTerms.mockResolvedValue({ data: { items: [], total: 0 } })
   mocks.listClasses.mockResolvedValue({ data: { items: [activeClass], total: 1 } })
   mocks.listMajors.mockResolvedValue({ data: { items: [{ id: 1, code: 'CS', name: '计算机科学', status: 'active' }] } })
@@ -275,5 +276,52 @@ describe('教师账号与名单', () => {
     expect(panel.findAll('option').map(option => option.text())).toContain('行政班档案')
     expect(panel.text()).not.toContain('目标教学班')
     expect(mocks.options).not.toHaveBeenCalled()
+  })
+
+  it('H07 教师账号页按新建账号/批量导入/批量重置/批次记录四项分开，并展示本次操作说明', async () => {
+    mocks.role = 'teacher'
+    await open()
+    expect(wrapper.get('h1').text()).toBe('账号与名单')
+    const tabs = wrapper.findAll('.teacher-account-tabs .ta-tab').map(node => node.text())
+    expect(tabs).toEqual(['新建账号', '批量导入', '批量重置', '批次记录'])
+    expect(wrapper.get('.teacher-account-tabs .ta-tab.is-active').text()).toBe('新建账号')
+    expect(wrapper.get('.teacher-account-side').text()).toContain('本次操作')
+    expect(wrapper.get('.teacher-account-side').text()).toContain('新建登录账号')
+    expect(wrapper.get('.teacher-account-side').text()).toContain('已有账号')
+    await wrapper.findAll('.teacher-account-tabs .ta-tab')[1].trigger('click')
+    expect(wrapper.get('.teacher-account-tabs .ta-tab.is-active').text()).toBe('批量导入')
+    expect(wrapper.get('.teacher-account-side').text()).toContain('预检后确认')
+    expect(wrapper.findAll('.account-panel--operation')[0].element.style.display).toBe('')
+    expect(wrapper.findAll('.account-panel--operation')[1].element.style.display).toBe('none')
+    await wrapper.findAll('.teacher-account-tabs .ta-tab')[2].trigger('click')
+    expect(wrapper.get('.teacher-account-side').text()).toContain('确认与审计')
+    expect(wrapper.findAll('.account-panel--operation')[1].element.style.display).toBe('')
+    await wrapper.findAll('.teacher-account-tabs .ta-tab')[3].trigger('click')
+    expect(wrapper.get('.teacher-account-side').text()).toContain('批次记录')
+    expect(wrapper.get('.teacher-account-audit').element.style.display).toBe('')
+  })
+
+  it('H07 教师从链接进入时继承教学班与行政班上下文并带入新建账号与导入', async () => {
+    mocks.role = 'teacher'
+    mocks.routeQuery = { offering_id: '3', administrative_class_id: '5', tab: 'import' }
+    mocks.options.mockResolvedValue({ data: { items: [
+      { ...teacherOfferings[0], course_title: 'Python 与 AI 实验全流程', term_name: '2026 秋季' },
+      teacherOfferings[1], teacherOfferings[2],
+    ] } })
+    await open()
+    expect(wrapper.get('.teacher-account-tabs .ta-tab.is-active').text()).toBe('批量导入')
+    expect(wrapper.get('.teacher-account-context').text()).toContain('Python 与 AI 实验全流程')
+    expect(wrapper.get('.teacher-account-context').text()).toContain('Python A班（PY-A）')
+    expect(wrapper.get('.teacher-account-context').text()).toContain('2026 秋季')
+    const importPanel = wrapper.findAll('.account-panel--operation')[0]
+    const offering = importPanel.findAll('select').find(select => select.findAll('option').some(option => option.text().includes('Python A班')))
+    expect(offering.element.value).toBe('3')
+    expect(labelWith(wrapper.get('.student-form'), '同时加入教学班').get('select').element.value).toBe('3')
+    expect(labelWith(wrapper.get('.student-form'), '行政班').get('select').element.value).toBe('5')
+    await wrapper.get('.student-form').get('input[placeholder="须全校唯一"]').setValue('20240020')
+    await wrapper.get('.student-form').findAll('input')[1].setValue('继承同学')
+    await wrapper.get('.student-form').get('input[placeholder="如：本学期补录学生"]').setValue('链接继承补录')
+    await wrapper.get('.student-form').trigger('submit'); await flushPromises()
+    expect(mocks.create).toHaveBeenCalledWith({ student_no: '20240020', real_name: '继承同学', role: 'student', administrative_class_id: 5, reason: '链接继承补录', offering_id: 3 })
   })
 })

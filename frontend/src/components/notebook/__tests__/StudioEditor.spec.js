@@ -90,7 +90,7 @@ const mountedWrappers = []
 async function mountEditor(props = {}, extraStubs = {}) {
   const wrapper = mount(StudioEditor, {
     props: { templateId: '5', ...props },
-    global: { stubs: { ...CellStubs, ...extraStubs } },
+    global: { stubs: { Teleport: true, ...CellStubs, ...extraStubs } },
   })
   await flushPromises()
   mountedWrappers.push(wrapper)
@@ -125,7 +125,7 @@ describe('StudioEditor', () => {
       { id: 1, version_number: 1, sha256: '1234567890abcdef', published_at: '2026-11-02T17:04:05' },
     ] })
     const wrapper = await mountEditor()
-    await wrapper.findAll('button').find(item => item.text() === '历史').trigger('click')
+    await wrapper.findAll('button').find(item => item.text() === '历史版本').trigger('click')
     await flushPromises()
     expect(wrapper.get('.version-date').text()).toBe(new Date('2026-11-02T17:04:05Z').toLocaleString())
   })
@@ -265,7 +265,7 @@ describe('StudioEditor', () => {
   describe('发布确认', () => {
     it('发布冲突关闭弹窗，原地显示刷新提示并停用发布，不能静默重试', async () => {
       const wrapper = await mountEditor()
-      const publish = () => wrapper.findAll('button').find(b => b.text() === '发布')
+      const publish = () => wrapper.findAll('button').find(b => b.text() === '发布模板')
       await publish().trigger('click')
       storeState.publish.mockImplementationOnce(async () => {
         storeState.conflict = true
@@ -285,7 +285,7 @@ describe('StudioEditor', () => {
 
     it('普通发布失败展示原因，留住配置并允许教师自己再次确认', async () => {
       const wrapper = await mountEditor()
-      await wrapper.findAll('button').find(b => b.text() === '发布').trigger('click')
+      await wrapper.findAll('button').find(b => b.text() === '发布模板').trigger('click')
       await wrapper.get('input[aria-label="单格执行超时秒数"]').setValue('300')
       storeState.publish.mockImplementationOnce(async () => {
         storeState.error = { code: 'PUBLISH_FAILED', message: '运行环境暂不可用' }
@@ -315,7 +315,7 @@ describe('StudioEditor', () => {
       })
 
       const wrapper = await mountEditor()
-      await wrapper.findAll('button').find((button) => button.text() === '发布').trigger('click')
+      await wrapper.findAll('button').find((button) => button.text() === '发布模板').trigger('click')
       await flushPromises()
 
       expect(wrapper.text()).toContain('本次将发布：基础环境：排序与查找')
@@ -326,7 +326,7 @@ describe('StudioEditor', () => {
 
     it('requires the run configuration inside the publish form and refuses out-of-range values', async () => {
       const wrapper = await mountEditor()
-      await wrapper.findAll('button').find((button) => button.text() === '发布').trigger('click')
+      await wrapper.findAll('button').find((button) => button.text() === '发布模板').trigger('click')
       await flushPromises()
 
       const timeoutInput = wrapper.get('input[aria-label="单格执行超时秒数"]')
@@ -336,7 +336,7 @@ describe('StudioEditor', () => {
       expect(wrapper.text()).toContain('发布后锁定')
 
       const modal = wrapper.get('.publish-modal')
-      const modalPublish = () => modal.findAll('button').find((button) => button.text() === '发布')
+      const modalPublish = () => modal.findAll('button').find((button) => button.text() === '发布模板')
 
       await timeoutInput.setValue('5')
       await flushPromises()
@@ -374,7 +374,9 @@ describe('StudioEditor', () => {
       const wrapper = await mountEditor()
       const secondCell = wrapper.get('[data-cell-id="c2"]')
 
-      await secondCell.findAll('button').find((button) => button.text() === '+代码').trigger('click')
+      await secondCell.findAll('button').find((button) => button.text() === '插入').trigger('click')
+      await flushPromises()
+      await wrapper.findAll('[role="menuitem"]').find((button) => button.text().includes('+ 代码')).trigger('click')
 
       expect(storeState.addCell).toHaveBeenCalledWith('code', 'c2')
     })
@@ -383,41 +385,105 @@ describe('StudioEditor', () => {
       const wrapper = await mountEditor()
       const secondCell = wrapper.get('[data-cell-id="c2"]')
 
-      await secondCell.findAll('button').find((button) => button.text() === '+讲解').trigger('click')
+      await secondCell.findAll('button').find((button) => button.text() === '插入').trigger('click')
+      await flushPromises()
+      await wrapper.findAll('[role="menuitem"]').find((button) => button.text().includes('+ 讲解')).trigger('click')
 
       expect(storeState.addCell).toHaveBeenCalledWith('markdown', 'c2')
     })
   })
 
   describe('分关入口', () => {
-    const LabPanelStub = {
-      name: 'LabAssessmentPanel',
-      props: ['wizard', 'focusPublishing', 'kind', 'entryId'],
-      emits: ['apply-cell-source', 'issues', 'configured', 'dirty'],
-      template: '<div class="lab-panel-stub" />',
+    const WizardStub = {
+      name: 'ExperimentSettingsWizard',
+      props: ['wizard', 'focusPublishing', 'kind', 'entryId', 'templateDirty', 'templateSignature', 'draftRevision'],
+      emits: ['apply-cell-source', 'issues', 'configured', 'dirty', 'close', 'environment', 'pending'],
+      methods: { close() { return Promise.resolve(true) } },
+      template: '<div class="settings-wizard-stub"><button class="stub-close" @click="$emit(\'close\')">关闭向导</button></div>',
     }
 
     it('opens the unified settings dialog from the toolbar', async () => {
       storeState.moduleId = 12
-      const wrapper = await mountEditor({}, { LabAssessmentPanel: LabPanelStub })
-      await wrapper.findAll('button').find((button) => button.text() === '实验设置').trigger('click')
+      const wrapper = await mountEditor({}, { ExperimentSettingsWizard: WizardStub })
+      await wrapper.get('[data-action="open-settings"]').trigger('click')
       await flushPromises()
-      const panel = wrapper.getComponent(LabPanelStub)
+      const panel = wrapper.getComponent(WizardStub)
       expect(panel.props('wizard')).toBeDefined()
-      expect(wrapper.get('button[aria-expanded]').attributes('aria-expanded')).toBe('true')
+      expect(panel.props('kind')).toBe('module')
+      expect(panel.props('entryId')).toBe(12)
+      expect(wrapper.find('.studio-toolbar').exists()).toBe(false)
+      await wrapper.get('.stub-close').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('.settings-wizard-stub').exists()).toBe(false)
+      expect(wrapper.find('.studio-toolbar').exists()).toBe(true)
     })
 
     it('applies a teacher-confirmed notebook data path fix to the target cell', async () => {
       storeState.moduleId = 12
-      const wrapper = await mountEditor({}, { LabAssessmentPanel: LabPanelStub })
-      await wrapper.findAll('button').find((button) => button.text() === '实验设置').trigger('click')
+      const wrapper = await mountEditor({}, { ExperimentSettingsWizard: WizardStub })
+      await wrapper.get('[data-action="open-settings"]').trigger('click')
       await flushPromises()
-      wrapper.getComponent(LabPanelStub).vm.$emit('apply-cell-source', {
+      wrapper.getComponent(WizardStub).vm.$emit('apply-cell-source', {
         cell_id: 'c2', source: 'df = pd.read_csv("/course/iris.csv")', message: '建议把 ./iris.csv 改为 /course/iris.csv',
       })
       await flushPromises()
       expect(storeState.updateCellSource).toHaveBeenCalledWith('c2', 'df = pd.read_csv("/course/iris.csv")')
       expect(appState.showToast).toHaveBeenCalledWith(expect.stringContaining('/course/iris.csv'), 'success')
+    })
+  })
+
+  describe('草稿工具与代码格菜单', () => {
+    const cells = [
+      { id: 'c1', type: 'markdown', source: '# 任务说明', order: 0, student_editable: false, source_hidden: false },
+      { id: 'c2', type: 'code', source: 'x = 1', order: 1, student_editable: true, source_hidden: false },
+    ]
+    beforeEach(() => { storeState.sortedCells = cells; storeState.cells = cells.map(c => ({ ...c })) })
+    afterEach(() => { storeState.sortedCells = []; storeState.cells = []; storeState.dirty = false })
+
+    it('未修改时点击保存草稿不会提交 PUT，避免给模板制造新的最近更新时间', async () => {
+      storeState.dirty = false
+      const wrapper = await mountEditor()
+      await wrapper.findAll('button').find(b => b.text() === '保存草稿').trigger('click')
+      await flushPromises()
+      expect(storeState.saveDraft).not.toHaveBeenCalled()
+    })
+
+    it('显示真实草稿修订与保存状态；隐藏、复制、移动、删除收纳到每格更多菜单', async () => {
+      const wrapper = await mountEditor()
+      expect(wrapper.get('.studio-crumbs').text()).toContain('草稿 r1')
+      expect(wrapper.get('.studio-crumbs').text()).toContain('已保存')
+      const second = wrapper.get('[data-cell-id="c2"]')
+      expect(second.get('.cell-actions').text()).toContain('运行')
+      expect(second.get('.cell-actions').text()).toContain('插入')
+      expect(second.get('.cell-actions').text()).toContain('更多')
+      expect(second.get('.cell-toolbar').text()).not.toContain('上移')
+      await second.findAll('button').find(b => b.text() === '更多').trigger('click')
+      await flushPromises()
+      const items = wrapper.findAll('[role="menuitem"]').map(el => el.text())
+      expect(items.join('|')).toContain('设为隐藏初始化格')
+      expect(items.join('|')).toContain('复制代码格')
+      expect(items.join('|')).toContain('上移')
+      expect(items.join('|')).toContain('下移')
+      expect(items.join('|')).toContain('删除内容块')
+      await wrapper.findAll('[role="menuitem"]').find(el => el.text().includes('设为隐藏初始化格')).trigger('click')
+      expect(storeState.setCellHidden).toHaveBeenCalledWith('c2', true)
+    })
+
+    it('删除内容块后可撤销并恢复原内容与稳定格ID', async () => {
+      storeState.deleteCell.mockImplementationOnce((id) => { storeState.cells = storeState.cells.filter(c => c.id !== id) })
+      const wrapper = await mountEditor()
+      const second = wrapper.get('[data-cell-id="c2"]')
+      await second.findAll('button').find(b => b.text() === '更多').trigger('click')
+      await flushPromises()
+      await wrapper.findAll('[role="menuitem"]').find(el => el.text().includes('删除内容块')).trigger('click')
+      await flushPromises()
+      expect(storeState.deleteCell).toHaveBeenCalledWith('c2')
+      expect(wrapper.get('.undo-bar').text()).toContain('已删除内容块')
+      await wrapper.get('.undo-bar button').trigger('click')
+      expect(storeState.cells.map(c => c.id)).toEqual(['c1', 'c2'])
+      expect(storeState.cells[1].source).toBe('x = 1')
+      expect(storeState.dirty).toBe(true)
+      expect(wrapper.find('.undo-bar').exists()).toBe(false)
     })
   })
 

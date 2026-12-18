@@ -50,6 +50,7 @@ const notOptedIn = computed(() => scope.value === 'platform' && isStudentPayload
 const me = computed(() => data.value.me || null)
 const truncated = computed(() => data.value.truncated === true)
 const queue = computed(() => data.value.meta?.queue || {})
+const waitingRecompute = computed(() => Number(queue.value.queued) > 0)
 const podium = computed(() => Array.isArray(data.value.podium) ? data.value.podium.slice(0, 3) : [])
 const podiumSlots = computed(() => {
   if (!podium.value.length) return []
@@ -219,8 +220,8 @@ onBeforeUnmount(() => { disposed = true; stopWatch?.(); invalidate() })
     <PracticeNotice v-else-if="classScope && scopes.length > 1 && !scopeId && !forbidden" tone="info" title="请选择行政班">
       只展示你有权限查看的行政班。
     </PracticeNotice>
-    <PracticeNotice v-if="!forbidden && Number(queue.queued) > 0" tone="warning" :title="`判题队列排队 ${queue.queued} 项`">
-      排队中的成绩不会提前计入榜单。
+    <PracticeNotice v-if="!forbidden && waitingRecompute" tone="warning" :title="`等待重算 · 判题队列排队 ${queue.queued} 项`">
+      后台会在判题完成后重算榜单；排队中的成绩不会提前计入。
     </PracticeNotice>
 
     <template v-if="!forbidden && !awaitingScope && !noClass">
@@ -260,7 +261,7 @@ onBeforeUnmount(() => { disposed = true; stopWatch?.(); invalidate() })
       </PracticeNotice>
 
       <p class="board-caption">{{ scopeLabel }} · {{ boardLabel }} · {{ data.total || 0 }} 人<span v-if="truncated">（展示前 100 名，本人名次按完整榜单计算）</span></p>
-      <DashboardAsyncState :loading="loading" :error="listErrorVisible(error, forbidden)" :empty="!rows.length" empty-title="还没有人完成练习" empty-body="完成并判题后，真实成绩会出现在这里。" @retry="load">
+      <DashboardAsyncState :loading="loading" :error="listErrorVisible(error, forbidden)" :empty="!rows.length" :empty-title="waitingRecompute ? '等待重算，榜单尚未更新' : '还没有人完成练习'" :empty-body="waitingRecompute ? '后台正在处理判题队列，完成后会重算并展示真实榜单。' : '完成并判题后，真实成绩会出现在这里。'" @retry="load">
         <PracticeLeaderboardTable v-if="rows.length" :items="rows" />
       </DashboardAsyncState>
       <p v-if="generatedAt" class="generated-at">榜单快照时间：{{ formatDateTime(generatedAt) }} · 由后台重算</p>

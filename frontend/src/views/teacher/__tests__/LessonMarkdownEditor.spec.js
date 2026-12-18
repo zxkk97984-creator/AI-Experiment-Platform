@@ -58,6 +58,21 @@ describe('LessonMarkdownEditor', () => {
     expect(wrapper.find('.type-badge').text()).toBe('讲义')
   })
 
+  it('A01 结构：H1 衬线标题、类型页签与左右编辑/实时预览双栏同时存在', async () => {
+    coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
+    const wrapper = await mountEditor()
+    expect(wrapper.find('h1.lesson-title-heading input.title-input').exists()).toBe(true)
+    expect(wrapper.findAll('.type-tabs .type-tab').map((tab) => tab.text())).toEqual(['讲义', '视频', 'Notebook实验', '普通实验', '课时设置'])
+    expect(wrapper.get('.type-tab.is-active').text()).toBe('讲义')
+    expect(wrapper.find('.lesson-split .pane-edit .content-textarea').exists()).toBe(true)
+    expect(wrapper.find('.lesson-split .pane-preview .lesson-content').exists()).toBe(true)
+    // 无需切换模式，左侧输入同步到右侧实时预览。
+    await wrapper.get('.content-textarea').setValue('## 实时标题\n正文')
+    expect(wrapper.get('.pane-preview .lesson-content').text()).toContain('实时标题')
+    await wrapper.get('.content-textarea').setValue('修改后实时预览')
+    expect(wrapper.get('.pane-preview .lesson-content').text()).toContain('修改后实时预览')
+  })
+
   it('修改后保存：updateLesson payload 正确并 toast', async () => {
     coursesAPI.getChapters.mockResolvedValue({ data: chapterResponse })
     coursesAPI.updateLesson.mockResolvedValue({})
@@ -178,7 +193,7 @@ describe('LessonMarkdownEditor', () => {
     const wrapper = await mountEditor()
     const publishBtn = wrapper.find('.publish-btn')
     expect(publishBtn.exists()).toBe(true)
-    expect(publishBtn.text()).toBe('发布')
+    expect(publishBtn.text()).toBe('发布课时')
     await publishBtn.trigger('click')
     await flushPromises()
     expect(coursesAPI.updateLesson).toHaveBeenCalledWith('2', {
@@ -234,6 +249,6 @@ describe('LessonMarkdownEditor', () => {
     await flushPromises()
     expect(appState.showToast).toHaveBeenCalledWith('发布失败，请重试', 'error')
     expect(wrapper.find('.save-state').text()).toBe('未保存')
-    expect(wrapper.find('.publish-btn').text()).toBe('发布')
+    expect(wrapper.find('.publish-btn').text()).toBe('发布课时')
   })
 })

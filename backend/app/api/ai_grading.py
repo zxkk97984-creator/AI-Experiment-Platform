@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import tempfile
 from contextlib import closing
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select, or_
@@ -15,14 +17,14 @@ from app.config import Settings, get_settings
 from app.dependencies import PaginationParams, get_db, get_redis_client, pagination, require_roles
 from app.errors import api_error
 from app.models import (
-    Assignment, CodeGrade, Course, Exam, ExamAnswer, ExamQuestion,
+    Assignment, AuditEvent, CodeGrade, Course, Exam, ExamAnswer, ExamQuestion,
     AiGradingSetupJob, ExamSubmission, GradeOverride, JudgeGradingVersion, JudgeQuestion,
     QuestionRubric, Submission, User,
 )
 from app.schemas import AIServiceStatus, PaginatedResponse
 from app.schemas.ai_grading import (
     AIQuestionConfigUpdate, AISetupDraftUpdate, AISetupEnableRequest, AISetupJobCreate,
-    AISetupTrialRunCreate, GradeOverrideCreate, RubricDocument,
+    AISetupTrialRunCreate, GradeOverrideCreate, GradeReviewConfirm, RubricDocument,
     TestGroupsGenerateRequest, TestGroupsGenerateResponse,
 )
 from app.services.ai_client import AIServiceError, DeepSeekClient
@@ -600,7 +602,8 @@ def lock_rubric_endpoint(
 
 def _build_grade_base_query(db: Session, user: User, kind: str | None,
                              question_id: int | None, student_id: int | None, status: str | None,
-                             student_name: str | None = None):
+                             student_name: str | None = None, course_id: int | None = None,
+                             offering_id: int | None = None, entry_id: int | None = None):
     """构建带权限筛选的 CodeGrade 查询。按 kind 构建单一路径避免重复 JOIN。"""
     if kind not in (None, "assignment", "exam"):
         raise api_error(400, "INVALID_KIND", "kind 必须为 assignment 或 exam")
@@ -718,20 +721,190 @@ def _build_grade_base_query(db: Session, user: User, kind: str | None,
         query = query.where(name_filter)
         count_q = count_q.where(name_filter)
 
-    if status:
+    if status in ("review_required", "completed"):
+        # A completed model run may still be waiting for teacher review.
+        from app.services.grading_source_service import official_ai_review_condition
+        from app.services.submission_status import manual_final_condition
+
+        targets = []
+        if kind != "exam":
+            targets.append(Submission.id.is_not(None) & ~manual_final_condition())
+        if kind != "assignment":
+            pending_exams = select(ExamSubmission.id).where(ExamSubmission.status == "review_required")
+            targets.append(ExamAnswer.manual_score_at.is_(None) & ExamAnswer.submission_id.in_(pending_exams))
+        pending = official_ai_review_condition() & or_(*targets)
+        condition = pending if status == "review_required" else (
+            (CodeGrade.status == "completed") & ~func.coalesce(pending, False)
+        )
+        query = query.where(condition)
+        count_q = count_q.where(condition)
+    elif status:
         query = query.where(CodeGrade.status == status)
         count_q = count_q.where(CodeGrade.status == status)
 
+    # 可选课程/教学班范围只做交集收窄，不替代上面的课程权限过滤。
+    if course_id is not None:
+        if kind == "assignment":
+            query = query.where(Assignment.course_id == course_id)
+            count_q = count_q.where(Assignment.course_id == course_id)
+        elif kind == "exam":
+            query = query.where(Exam.course_id == course_id)
+            count_q = count_q.where(Exam.course_id == course_id)
+        else:
+            condition = or_(Assignment.course_id == course_id, Exam.course_id == course_id)
+            query = query.where(condition)
+            count_q = count_q.where(condition)
+    if offering_id is not None:
+        if kind == "assignment":
+            query = query.where(Assignment.offering_id == offering_id)
+            count_q = count_q.where(Assignment.offering_id == offering_id)
+        elif kind == "exam":
+            query = query.where(Exam.offering_id == offering_id)
+            count_q = count_q.where(Exam.offering_id == offering_id)
+        else:
+            condition = or_(Assignment.offering_id == offering_id, Exam.offering_id == offering_id)
+            query = query.where(condition)
+            count_q = count_q.where(condition)
+
+    if entry_id is not None:
+        if kind is None:
+            raise api_error(400, "INVALID_KIND", "按任务筛选时请选择作业或考试")
+        task_id = Assignment.id if kind == "assignment" else Exam.id
+        query = query.where(task_id == entry_id)
+        count_q = count_q.where(task_id == entry_id)
     return query, count_q
+
+
+def _score_text(value) -> str | None:
+    if value is None:
+        return None
+    try:
+        return format(Decimal(str(value)), "f")
+    except (InvalidOperation, ValueError):
+        return str(value)
+
+
+def _grade_review_snapshot(db: Session, cg: CodeGrade, target, target_kind: str, *,
+                            result_revision: int | None = None) -> dict:
+    """完整、不可变的前后分项/换算/规则快照；不改写未调整的分数。"""
+    score_fields = (
+        "functional_score", "algorithm_score", "robustness_score", "quality_score",
+        "raw_total", "score_cap", "final_score_100", "scaled_score",
+    )
+    scores = {name: getattr(cg, name, None) for name in score_fields}
+    details = cg.deterministic_details if isinstance(cg.deterministic_details, dict) else {}
+    source = details.get("source") if isinstance(details.get("source"), dict) else {}
+    version_id = source.get("grading_version_id") or details.get("grading_version_id")
+    version = db.get(JudgeGradingVersion, version_id) if isinstance(version_id, int) else None
+    rubric = db.get(QuestionRubric, cg.rubric_id) if cg.rubric_id else None
+    ai_result = cg.ai_result if isinstance(cg.ai_result, dict) else {}
+    rubric_version = rubric.version if rubric is not None else ai_result.get("rubric_version")
+    exam_points = None
+    if target_kind == "exam_answer" and target is not None:
+        from app.services.grading_version_service import frozen_points_for_question
+
+        parent = db.get(ExamSubmission, target.submission_id)
+        exam_points = frozen_points_for_question(parent, target.question_id) if parent is not None else None
+    target_score = getattr(target, "score", None) if target is not None else None
+    target_revision = getattr(target, "result_revision", None) if target is not None else None
+    target_status = (
+        getattr(target, "status", None) if target_kind == "submission"
+        else getattr(target, "grading_status", None)
+    ) if target is not None else None
+    revision = int(cg.result_revision or 0) if result_revision is None else int(result_revision)
+    rules = {
+        "rubric_id": cg.rubric_id,
+        "rubric_version": rubric_version,
+        "grading_version_id": version_id,
+        "grading_version": version.version if version is not None else None,
+        "grading_version_status": version.status if version is not None else None,
+        "grading_mode_snapshot": version.grading_mode_snapshot if version is not None else None,
+        "execution_mode": version.execution_mode if version is not None else None,
+        "source_result_revision": source.get("result_revision"),
+        "accepted_result_revision": source.get("accepted_result_revision"),
+        "spec_digest": version.spec_digest if version is not None else None,
+        "source_digest": version.source_digest if version is not None else None,
+        "score_cap_rules": version.score_cap_rules if version is not None else None,
+        "deterministic_groups": details.get("groups"),
+        "cap": scores["score_cap"],
+        "formula": "F60 + A20 + R10 + Q10; raw_total=round(F+A+R+Q, 4); "
+                   "final=min(raw_total, score_cap) when capped; scaled=round(final/100*exam_points, 4)",
+    }
+    conversion = {
+        "base_score_max": 100,
+        "base_unit": "percent",
+        "exam_points": exam_points,
+        "target_unit": "points" if target_kind == "exam_answer" else "percent",
+        "target_score": target_score,
+        "rounding_digits": 4,
+        "score_cap_applied": cg.score_cap is not None,
+        "scaled_score": scores["scaled_score"],
+        "description": "final_score_100 → scaled_score = round(final_score_100 / 100 * frozen_points, 4)"
+                       if target_kind == "exam_answer" else "final_score_100 kept on the 0-100 scale",
+    }
+    return {
+        "result_revision": revision,
+        "mode": cg.mode,
+        "status": cg.status,
+        "needs_teacher_review": bool(cg.needs_teacher_review),
+        "review_reason": cg.review_reason,
+        **scores,
+        "components": {name: scores[name] for name in score_fields[:4]},
+        "totals": {name: scores[name] for name in score_fields[4:]},
+        "score_decimal": {name: _score_text(value) for name, value in scores.items()} | {
+            "target_score": _score_text(target_score),
+        },
+        "rubric_id": cg.rubric_id,
+        "rubric_version": rubric_version,
+        "grading_version_id": version_id,
+        "rules": rules,
+        "conversion": conversion,
+        "target": {
+            "kind": target_kind,
+            "id": (target.id if target is not None else None),
+            "score": target_score,
+            "result_revision": target_revision,
+            "status": target_status,
+        },
+    }
+
+
+def _confirmation_read(event: AuditEvent) -> dict:
+    changes = event.changes if isinstance(event.changes, dict) else {}
+    original = changes.get("original_snapshot") or {}
+    replacement = changes.get("replacement_snapshot") or {}
+    score_fields = (
+        "functional_score", "algorithm_score", "robustness_score", "quality_score",
+        "raw_total", "score_cap", "final_score_100", "scaled_score",
+    )
+    return {
+        "id": event.id,
+        "event_type": "confirmed_no_change",
+        "action": "confirmed_no_change",
+        "reason": changes.get("reason", event.reason),
+        "reviewer_id": event.actor_id,
+        "created_at": event.created_at.isoformat() if event.created_at else None,
+        "result_revision_before": changes.get("result_revision_before", original.get("result_revision")),
+        "result_revision_after": changes.get("result_revision_after", replacement.get("result_revision")),
+        "original_snapshot": original,
+        "replacement_snapshot": replacement,
+        "scores_before": {name: original.get(name) for name in score_fields},
+        "scores_after": {name: replacement.get(name) for name in score_fields},
+        "no_score_change": True,
+        "grade_id": changes.get("grade_id", event.target_id),
+    }
 
 
 @router.get("/grades", response_model=PaginatedResponse)
 def list_grades(
     kind: str | None = Query(None),
+    entry_id: int | None = None,
     question_id: int | None = Query(None),
     student_id: int | None = Query(None),
     student_name: str | None = Query(None),
     status: str | None = Query(None),
+    course_id: int | None = None,
+    offering_id: int | None = None,
     pagination: PaginationParams = Depends(pagination),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -740,7 +913,8 @@ def list_grades(
     _teacher_or_admin(current_user)
 
     query, count_q = _build_grade_base_query(
-        db, current_user, kind, question_id, student_id, status, student_name
+        db, current_user, kind, question_id, student_id, status, student_name,
+        course_id=course_id, offering_id=offering_id, entry_id=entry_id,
     )
 
     total = db.scalar(count_q) or 0
@@ -752,6 +926,8 @@ def list_grades(
     exam_answer_ids = [cg.exam_answer_id for cg in grades if cg.exam_answer_id]
     students_by_submission = {}
     students_by_exam_answer = {}
+    assignment_context = {}
+    exam_context = {}
     assignment_manual_scores = {}
     if submission_ids:
         # Keep the existing page-sized lookup. Never fetch the review reason
@@ -765,6 +941,18 @@ def list_grades(
             students_by_submission[sid] = (uid, name)
             if has_manual:
                 assignment_manual_scores[sid] = score
+        for sid, aid, atitle, cid, ctitle, qid, qtitle in db.execute(
+            select(Submission.id, Assignment.id, Assignment.title, Course.id, Course.title,
+                   JudgeQuestion.id, JudgeQuestion.title)
+            .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+            .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+            .join(Course, Course.id == Assignment.course_id)
+            .where(Submission.id.in_(submission_ids))
+        ):
+            assignment_context[sid] = {
+                "course_id": cid, "course_title": ctitle, "question_id": qid,
+                "question_title": qtitle, "task_id": aid, "task_title": atitle,
+            }
     if exam_answer_ids:
         students_by_exam_answer = {
             exam_answer_id: (student_id, student_name, student_username)
@@ -775,17 +963,39 @@ def list_grades(
                 .where(ExamAnswer.id.in_(exam_answer_ids))
             ).all()
         }
+        for answer_id, exam_id, exam_title, course_id_, course_title_, question_id_, question_title_ in db.execute(
+            select(ExamAnswer.id, Exam.id, Exam.title, Course.id, Course.title,
+                   ExamQuestion.id, ExamQuestion.prompt)
+            .join(ExamQuestion, ExamQuestion.id == ExamAnswer.question_id)
+            .join(Exam, Exam.id == ExamQuestion.exam_id)
+            .join(Course, Course.id == Exam.course_id)
+            .where(ExamAnswer.id.in_(exam_answer_ids))
+        ):
+            exam_context[answer_id] = {
+                "course_id": course_id_, "course_title": course_title_,
+                "question_id": question_id_, "question_title": question_title_,
+                "task_id": exam_id, "task_title": exam_title,
+            }
 
     items = []
     for cg in grades:
         student = students_by_submission.get(cg.submission_id) if cg.submission_id else None
         if student is None and cg.exam_answer_id:
             student = students_by_exam_answer.get(cg.exam_answer_id)
+        if cg.submission_id:
+            grade_kind, context = "assignment", assignment_context.get(cg.submission_id, {})
+        elif cg.exam_answer_id:
+            grade_kind, context = "exam", exam_context.get(cg.exam_answer_id, {})
+        else:
+            grade_kind, context = "practice", {}
         items.append({
             "id": cg.id, "submission_id": cg.submission_id, "exam_answer_id": cg.exam_answer_id,
             "student_id": student[0] if student else None,
             "student_name": student[1] if student else None,
-            "mode": cg.mode, "status": cg.status,
+            "kind": grade_kind, "mode": cg.mode, "status": cg.status,
+            "result_revision": int(cg.result_revision or 0),
+            **context,
+            "entry_title": context.get("task_title"),
             "functional_score": cg.functional_score, "algorithm_score": cg.algorithm_score,
             "robustness_score": cg.robustness_score, "quality_score": cg.quality_score,
             "raw_total": cg.raw_total, "score_cap": cg.score_cap,
@@ -843,10 +1053,20 @@ def get_grade_detail(
     overrides = db.scalars(
         select(GradeOverride).where(GradeOverride.code_grade_id == grade_id).order_by(GradeOverride.id.desc())
     ).all()
+    confirmations = db.scalars(
+        select(AuditEvent).where(
+            AuditEvent.action == "ai_grade.review_confirmed",
+            AuditEvent.target_type == "code_grade",
+            AuditEvent.target_id == str(grade_id),
+        ).order_by(AuditEvent.id.desc())
+    ).all()
 
     # 获取学生代码与只读上下文（关联缺失时字段为 None，不抛错）
     student_code = None
     student_name = student_username = question_title = course_title = None
+    course_id = question_id = task_id = task_title = None
+    grade_kind = ("assignment" if cg.submission_id else "exam" if cg.exam_answer_id
+                  else "practice" if cg.practice_submission_id else None)
     submitted_at = None
     execution_time_ms = None
     assignment_manual_score = None
@@ -867,10 +1087,13 @@ def get_grade_detail(
                 student_username = student.username
             q = db.get(JudgeQuestion, sub.question_id)
             if q:
+                question_id = q.id
                 question_title = q.title
                 a = db.get(Assignment, q.assignment_id)
                 if a:
+                    task_id, task_title = a.id, a.title
                     c = db.get(Course, a.course_id)
+                    course_id = c.id if c else a.course_id
                     course_title = c.title if c else None
     elif cg.exam_answer_id:
         ans = db.get(ExamAnswer, cg.exam_answer_id)
@@ -886,15 +1109,22 @@ def get_grade_detail(
                     student_username = student.username
             eq = db.get(ExamQuestion, ans.question_id)
             if eq:
+                question_id = eq.id
                 question_title = eq.prompt
                 ex = db.get(Exam, eq.exam_id)
                 if ex:
+                    task_id, task_title = ex.id, ex.title
                     c = db.get(Course, ex.course_id)
+                    course_id = c.id if c else ex.course_id
                     course_title = c.title if c else None
 
     return {
         "id": cg.id, "submission_id": cg.submission_id, "exam_answer_id": cg.exam_answer_id,
         "rubric_id": cg.rubric_id, "mode": cg.mode, "status": cg.status,
+        "kind": grade_kind, "result_revision": int(cg.result_revision or 0),
+        "course_id": course_id, "course_title": course_title,
+        "question_id": question_id, "question_title": question_title,
+        "task_id": task_id, "task_title": task_title, "entry_title": task_title,
         "functional_score": cg.functional_score, "algorithm_score": cg.algorithm_score,
         "robustness_score": cg.robustness_score, "quality_score": cg.quality_score,
         "raw_total": cg.raw_total, "score_cap": cg.score_cap,
@@ -917,7 +1147,13 @@ def get_grade_detail(
             "replacement_snapshot": o.replacement_snapshot,
             "reason": o.reason, "reviewer_id": o.reviewer_id,
             "created_at": o.created_at.isoformat() if o.created_at else None,
+            "result_revision_before": (o.original_snapshot or {}).get("result_revision")
+            if isinstance(o.original_snapshot, dict) else None,
+            "result_revision_after": (o.replacement_snapshot or {}).get("result_revision")
+            if isinstance(o.replacement_snapshot, dict) else None,
         } for o in overrides],
+        # “核对无误”是独立不可变事件，不伪装成改分/覆盖，也不混入 overrides。
+        "confirmations": [_confirmation_read(event) for event in confirmations],
     }
 
 
@@ -988,6 +1224,93 @@ def retry_grade(
     return _requeue_grade(db, redis_client, cg_ref, actor=current_user)
 
 
+def _target_kind_for_grade(cg: CodeGrade) -> str:
+    if cg.submission_id:
+        return "submission"
+    if cg.exam_answer_id:
+        return "exam_answer"
+    if cg.practice_submission_id:
+        return "practice_submission"
+    raise api_error(409, "GRADING_TARGET_MISSING", "评分记录没有绑定提交")
+
+
+def _assert_result_revision(cg: CodeGrade, expected: int) -> None:
+    current = int(cg.result_revision or 0)
+    if expected != current:
+        raise api_error(
+            409, "RESULT_REVISION_CONFLICT",
+            "评分结果已被其他操作更新，请刷新后核对当前分数再重试",
+            fields={
+                "expected_result_revision": [str(expected)],
+                "current_result_revision": [str(current)],
+            },
+        )
+
+
+def _lock_grade_for_review(db: Session, grade_id: int, current_user: User):
+    cg_ref = db.get(CodeGrade, grade_id)
+    if cg_ref is None:
+        raise api_error(404, "NOT_FOUND", "评分记录不存在")
+    if current_user.role != "admin":
+        _check_grade_permission(db, cg_ref, current_user)
+    # 先锁 target 再锁 CodeGrade：AI 终态写入遵循同一顺序，本次写入不会被抢插。
+    lock_grade_for_write(db, current_user, cg_ref)
+    target = _lock_override_target(db, cg_ref)
+    cg = db.scalar(select(CodeGrade).where(CodeGrade.id == grade_id).with_for_update()
+                   .execution_options(populate_existing=True))
+    if cg is None:
+        raise api_error(404, "NOT_FOUND", "评分记录不存在")
+    # 锁等待期间可能已转为在途；此时它持有有效认领，晚到的终态写入会覆盖本次写回。
+    if cg.status in ("pending", "queued", "running"):
+        raise api_error(409, "AI_GRADING_IN_PROGRESS", "AI 评分仍在进行，请稍后重试")
+    return cg, target
+
+
+def _finalize_active_review(db: Session, cg: CodeGrade, target) -> None:
+    """按现有复核状态机把 active 评分同步到正式目标；shadow 只清待复核标记。"""
+    if cg.mode != "active":
+        return
+    cg.status = "completed"
+    cg.finished_at = datetime.now(timezone.utc)
+    if cg.submission_id:
+        target.score = cg.final_score_100
+        target.status = "graded"
+    elif cg.exam_answer_id and cg.scaled_score is not None:
+        from app.services.exam_service import round_score
+        from app.services.exam_grading import refresh_exam_totals
+
+        target.score = round_score(cg.scaled_score)
+        target.grading_status = "completed"
+        db.flush()
+        refresh_exam_totals(target.submission_id, db)
+    elif cg.practice_submission_id:
+        # 自主练习：管理员复核与 CodeGrade 同一事务落到练习提交上
+        target.score = cg.final_score_100
+        target.grading_status = "completed"
+        target.finished_at = datetime.now(timezone.utc)
+        target.last_error = None
+    target.result_revision = (target.result_revision or 0) + 1
+
+
+def _scores_changed(original: dict, replacement: dict) -> bool:
+    fields = (
+        "functional_score", "algorithm_score", "robustness_score", "quality_score",
+        "raw_total", "score_cap", "final_score_100", "scaled_score",
+    )
+    for field in fields:
+        left, right = original.get(field), replacement.get(field)
+        if left is None or right is None:
+            if left is not right:
+                return True
+        elif not math.isclose(float(left), float(right), rel_tol=0, abs_tol=1e-12):
+            return True
+    left_target = (original.get("target") or {}).get("score")
+    right_target = (replacement.get("target") or {}).get("score")
+    if left_target is None or right_target is None:
+        return left_target is not right_target
+    return not math.isclose(float(left_target), float(right_target), rel_tol=0, abs_tol=1e-12)
+
+
 def _apply_grade_override(
     db: Session, grade_id: int, data: GradeOverrideCreate, current_user: User,
 ) -> dict:
@@ -996,42 +1319,22 @@ def _apply_grade_override(
     拒绝条件（与 judge.py 人工最终分保持同一套不变量）：
     * 主判题在途（``grading_status in queued/running``）→ 409 GRADING_IN_PROGRESS；
     * AI 评分在途（``CodeGrade.status in pending/queued/running``）→ 409 AI_GRADING_IN_PROGRESS；
-    * 人工最终分已生效 → 409 MANUAL_SCORE_FINAL（只能走 manual-score 通道修改）。
+    * 人工最终分已生效 → 409 MANUAL_SCORE_FINAL（只能走 manual-score 通道修改）；
+    * expected_result_revision 与锁内结果修订不一致 → 409 RESULT_REVISION_CONFLICT。
     """
-    cg_ref = db.get(CodeGrade, grade_id)
-    if cg_ref is None:
-        raise api_error(404, "NOT_FOUND", "评分记录不存在")
+    cg, target = _lock_grade_for_review(db, grade_id, current_user)
+    _assert_result_revision(cg, data.expected_result_revision)
+    target_kind = _target_kind_for_grade(cg)
+    original = _grade_review_snapshot(db, cg, target, target_kind)
 
-    # 权限
-    if current_user.role != "admin":
-        _check_grade_permission(db, cg_ref, current_user)
-
-    # 先锁 target 再锁 CodeGrade：AI 终态写入遵循同一顺序，本次覆盖不会被抢插
-    lock_grade_for_write(db, current_user, cg_ref)
-    target = _lock_override_target(db, cg_ref)
-    cg = db.scalar(select(CodeGrade).where(CodeGrade.id == grade_id).with_for_update()
-                   .execution_options(populate_existing=True))
-    if cg is None:
-        raise api_error(404, "NOT_FOUND", "评分记录不存在")
-    # 锁等待期间可能已转为在途；此时它持有有效认领，晚到的终态写入会覆盖本次改分
-    if cg.status in ("pending", "queued", "running"):
-        raise api_error(409, "AI_GRADING_IN_PROGRESS", "AI 评分仍在进行，请稍后重试")
-
-    original = {
-        "algorithm_score": cg.algorithm_score,
-        "quality_score": cg.quality_score,
-        "final_score_100": cg.final_score_100,
-        "needs_teacher_review": cg.needs_teacher_review,
-    }
-
-    a_score = data.algorithm_score if data.algorithm_score is not None else cg.algorithm_score or 0
-    q_score = data.quality_score if data.quality_score is not None else cg.quality_score or 0
+    a_score = float(data.algorithm_score) if data.algorithm_score is not None else cg.algorithm_score or 0
+    q_score = float(data.quality_score) if data.quality_score is not None else cg.quality_score or 0
     # 确定性分缺失时**不得**按 0 合分。
     # 注意：functional_score/robustness_score 列有 default=0，因此"没有确定性判题"的记录
     # 与"真实 0 分"在数值上无法区分；判据是 deterministic_details 是否记录了确定性结果。
     deterministic_present = bool((cg.deterministic_details or {}).get("groups"))
-    f_score = data.functional_score if data.functional_score is not None else cg.functional_score
-    r_score = data.robustness_score if data.robustness_score is not None else cg.robustness_score
+    f_score = float(data.functional_score) if data.functional_score is not None else cg.functional_score
+    r_score = float(data.robustness_score) if data.robustness_score is not None else cg.robustness_score
     if data.final_score_100 is None and not deterministic_present \
             and (data.functional_score is None or data.robustness_score is None):
         raise api_error(
@@ -1043,17 +1346,17 @@ def _apply_grade_override(
                 ("robustness_score", data.robustness_score)) if value is None]},
         )
     if data.functional_score is not None:
-        cg.functional_score = data.functional_score
+        cg.functional_score = float(data.functional_score)
     if data.robustness_score is not None:
-        cg.robustness_score = data.robustness_score
+        cg.robustness_score = float(data.robustness_score)
 
     if data.algorithm_score is not None:
-        cg.algorithm_score = data.algorithm_score
+        cg.algorithm_score = float(data.algorithm_score)
     if data.quality_score is not None:
-        cg.quality_score = data.quality_score
+        cg.quality_score = float(data.quality_score)
 
     if data.final_score_100 is not None:
-        cg.final_score_100 = data.final_score_100
+        cg.final_score_100 = float(data.final_score_100)
     else:
         # 教师未指定总分→合并 F+A+R+Q 重算
         merged = merge_scores(f=f_score, a=a_score, r=r_score, q=q_score, cap=cg.score_cap, exam_points=None)
@@ -1076,48 +1379,85 @@ def _apply_grade_override(
         cg.needs_teacher_review = False
         cg.review_reason = None
 
-    replacement = {
-        "algorithm_score": cg.algorithm_score,
-        "quality_score": cg.quality_score,
-        "final_score_100": cg.final_score_100,
-        "needs_teacher_review": cg.needs_teacher_review,
-    }
+    # 同步正式分 + 标记为已完成
+    _finalize_active_review(db, cg, target)
 
+    # 使任何滞留认领失效：ai_claim_guard 要求 status=='running' 且 claim_token 匹配，
+    # 清空后晚到的 AI 终态写入必然被栅栏拒绝，不会静默回退本次覆盖。
+    cg.claim_token = None
+    cg.result_revision = (cg.result_revision or 0) + 1
+    replacement = _grade_review_snapshot(db, cg, target, target_kind)
+    replacement["requested_scores"] = {
+        name: _score_text(value) for name, value in (
+            ("functional_score", data.functional_score), ("robustness_score", data.robustness_score),
+            ("algorithm_score", data.algorithm_score), ("quality_score", data.quality_score),
+            ("final_score_100", data.final_score_100),
+        ) if value is not None
+    }
     override_record = GradeOverride(
         code_grade_id=grade_id, original_snapshot=original,
         replacement_snapshot=replacement, reason=data.reason, reviewer_id=current_user.id,
     )
     db.add(override_record)
+    changed = _scores_changed(original, replacement)
+    return {
+        "ok": True, "grade_id": grade_id, "original": original, "replacement": replacement,
+        "original_snapshot": original, "replacement_snapshot": replacement,
+        "result_revision": int(cg.result_revision or 0), "changed": changed,
+    }
 
-    # 同步正式分 + 标记为已完成
-    if cg.mode == "active":
-        cg.status = "completed"
-        cg.finished_at = datetime.now(timezone.utc)
-        if cg.submission_id:
-            target.score = cg.final_score_100
-            target.status = "graded"
-        elif cg.exam_answer_id and cg.scaled_score is not None:
-            from app.services.exam_service import round_score
-            from app.services.exam_grading import refresh_exam_totals
-            target.score = round_score(cg.scaled_score)
-            target.grading_status = "completed"
-            db.flush()
-            refresh_exam_totals(target.submission_id, db)
-        elif cg.practice_submission_id:
-            # 自主练习：管理员改分与 CodeGrade 同一事务落到练习提交上
-            target.score = cg.final_score_100
-            target.grading_status = "completed"
-            target.finished_at = datetime.now(timezone.utc)
-            target.last_error = None
-        target.result_revision = (target.result_revision or 0) + 1
 
-    # 使任何滞留认领失效：ai_claim_guard 要求 status=='running' 且 claim_token 匹配，
-    # 清空后晚到的 AI 终态写入必然被栅栏拒绝，不会静默回退本次覆盖。
-    # result_revision 同步 +1，客户端据此识别手中结果已过时。
+def _confirm_grade_review(
+    db: Session, grade_id: int, data: GradeReviewConfirm, current_user: User,
+) -> dict:
+    """核对无误：不改分数，只写不可变确认事件并清除待复核状态。"""
+    cg, target = _lock_grade_for_review(db, grade_id, current_user)
+    _assert_result_revision(cg, data.expected_result_revision)
+    if not (cg.needs_teacher_review or cg.status == "review_required"):
+        raise api_error(409, "REVIEW_NOT_PENDING", "当前评分没有待复核项，无需重复核对")
+    if cg.final_score_100 is None or not math.isfinite(float(cg.final_score_100)):
+        raise api_error(409, "GRADE_SCORE_MISSING", "当前评分没有可确认的正式分数，请先调整评分或重试")
+    if cg.exam_answer_id and cg.scaled_score is None:
+        from app.services.grading_version_service import frozen_points_for_question
+
+        exam_submission = db.get(ExamSubmission, target.submission_id)
+        frozen_points = (frozen_points_for_question(exam_submission, target.question_id)
+                         if exam_submission is not None else None)
+        if frozen_points is None or frozen_points <= 0:
+            raise api_error(409, "FROZEN_POINTS_MISSING",
+                            "该考试提交缺少可信分值快照，不能确认正式成绩")
+        cg.scaled_score = round(cg.final_score_100 / 100 * frozen_points, 4)
+    target_kind = _target_kind_for_grade(cg)
+    original = _grade_review_snapshot(db, cg, target, target_kind)
+    old_revision = int(cg.result_revision or 0)
+    cg.needs_teacher_review = False
+    cg.review_reason = None
+    _finalize_active_review(db, cg, target)
     cg.claim_token = None
-    cg.result_revision = (cg.result_revision or 0) + 1
-
-    return {"ok": True, "grade_id": grade_id, "original": original, "replacement": replacement}
+    cg.result_revision = old_revision + 1
+    replacement = _grade_review_snapshot(db, cg, target, target_kind)
+    event = AuditEvent(
+        actor_id=current_user.id, action="ai_grade.review_confirmed",
+        target_type="code_grade", target_id=str(grade_id), reason=data.reason,
+        changes={
+            "event_type": "confirmed_no_change", "grade_id": grade_id,
+            "reason": data.reason, "result_revision_before": old_revision,
+            "result_revision_after": int(cg.result_revision),
+            "original_snapshot": original, "replacement_snapshot": replacement,
+            "scores_changed": False, "no_override_record": True,
+        },
+    )
+    db.add(event)
+    db.flush()
+    confirmation = _confirmation_read(event)
+    return {
+        "ok": True, "grade_id": grade_id, "action": "confirmed_no_change",
+        "changed": False, "scores_changed": False,
+        "result_revision": int(cg.result_revision or 0),
+        "original": original, "replacement": replacement,
+        "original_snapshot": original, "replacement_snapshot": replacement,
+        "confirmation": confirmation,
+    }
 
 
 @router.post("/grades/{grade_id}/override")
@@ -1130,6 +1470,20 @@ def override_grade(
     """教师覆盖 AI 评分维度分（HTTP 入口，事务在此收口）。"""
     _teacher_or_admin(current_user)
     result = _apply_grade_override(db, grade_id, data, current_user)
+    db.commit()
+    return result
+
+
+@router.post("/grades/{grade_id}/confirm")
+def confirm_grade_review(
+    grade_id: int,
+    data: GradeReviewConfirm,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """核对无误：无需改分即可完成复核，产生独立确认事件。"""
+    _teacher_or_admin(current_user)
+    result = _confirm_grade_review(db, grade_id, data, current_user)
     db.commit()
     return result
 

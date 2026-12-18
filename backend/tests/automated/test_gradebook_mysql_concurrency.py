@@ -159,7 +159,8 @@ def test_mysql_concurrent_exam_overrides_keep_parent_and_grade_consistent(mysql_
             # Establish an old consistent-read snapshot before either correction.
             db.get(ExamSubmission, parent_id)
             barrier.wait(timeout=10)
-            _apply_grade_override(db, grade_id, GradeOverrideCreate(final_score_100=score, reason="Concurrent correction"), actor)
+            _apply_grade_override(db, grade_id, GradeOverrideCreate(
+                final_score_100=score, reason="Concurrent correction", expected_result_revision=0), actor)
             db.commit()
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(correct, ident, score) for ident, score in zip(ids, (90, 80))]
@@ -314,9 +315,39 @@ def attach_published_notebook(factory, case):
         db.flush()
         config = deepcopy(case.config)
         config[0]['columns'][0].update(source_kind='experiment', source_id=delivery.id)
-        grades.save_config(db, case.offering, db.get(User, case.teacher), ConfigUpdate(expected_revision=2, categories=config))
+        record_id = record.id
         db.commit()
-        return record.id
+    save_config_with_confirmation(factory, case, config, expected_revision=2)
+    return record_id
+
+
+def save_config_with_confirmation(factory, case, config, *, expected_revision):
+    """Reassigning a scored manual column requires the explicit receipt token.
+
+    This fixture changes the source under existing draft scores, so mirror the
+    production preflight-confirm two-step instead of bypassing the guard.
+    Each HTTP request owns a transaction, so the confirmation challenge must
+    roll back its revision bump before the confirmed retry starts.
+    """
+    with factory() as first:
+        try:
+            grades.save_config(
+                first, case.offering, first.get(User, case.teacher),
+                ConfigUpdate(expected_revision=expected_revision, categories=config),
+            )
+        except HTTPException as exc:
+            if exc.status_code != 409 or exc.detail.get('code') != 'GRADEBOOK_CONFIG_CONFIRM':
+                raise
+            token = exc.detail['fields']['confirmation'][0]
+        else:
+            raise AssertionError('destructive configuration change unexpectedly bypassed confirmation')
+    with factory() as confirmed:
+        result = grades.save_config(
+            confirmed, case.offering, confirmed.get(User, case.teacher),
+            ConfigUpdate(expected_revision=expected_revision, categories=config, confirmation=token),
+        )
+        confirmed.commit()
+        return result
 
 
 @pytest.mark.parametrize('first', ['submit', 'publish'])

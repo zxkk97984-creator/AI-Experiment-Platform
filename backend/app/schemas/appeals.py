@@ -36,6 +36,8 @@ class AppealHandle(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     action: Literal["uphold", "adjust", "regrade", "reject"]
+    # AI 目标改分必须携带当前结果修订号（服务层校验）；其他动作可选。
+    expected_result_revision: int | None = Field(default=None, ge=0)
     comment: str = Field(default="", max_length=2000)
     # Ordinary score is expressed in the target's frozen unit. The service
     # applies the target-specific upper bound (exam questions may exceed 100).

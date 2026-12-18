@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
@@ -16,7 +17,8 @@ from app.config import Settings, get_settings
 from app.dependencies import PaginationParams, get_db, get_redis_client, pagination, require_roles
 from app.errors import api_error
 from app.models import GradeAppeal, User
-from app.schemas.appeals import AppealCreate, AppealHandle, AppealReply
+from app.schemas.appeal_actions import AppealActionRequest
+from app.schemas.appeals import AppealCreate, AppealReply
 from app.services import appeal_service
 
 router = APIRouter(prefix="/appeals", tags=["成绩异议"])
@@ -26,12 +28,14 @@ def _appeal_read(db: Session, appeal: GradeAppeal, *, window_days: int, teacher_
     title = None
     route = appeal.route
     score_hidden = False
+    current_result_revision = None
     try:
         target = appeal_service.resolve_appeal_target(
             db, target_kind=appeal.target_kind, target_id=appeal.target_id,
             student_id=appeal.student_id,
         )
         title, route = target.title, target.route or route
+        current_result_revision = target.result_revision
     except HTTPException as exc:
         # 成绩重新隐藏时，学生侧不得借历史异议记录读取未公开分数（F01）
         detail = exc.detail if isinstance(exc.detail, dict) else {}
@@ -51,6 +55,7 @@ def _appeal_read(db: Session, appeal: GradeAppeal, *, window_days: int, teacher_
         "score_max": appeal.score_max,
         "regrade_run_id": appeal.regrade_run_id,
         "result_revision_snapshot": appeal.result_revision_snapshot,
+        "result_revision": current_result_revision,
         "title": title,
         "route": route,
         "created_at": appeal.created_at.isoformat() if appeal.created_at else None,
@@ -140,6 +145,7 @@ def reply_appeal(
 @router.get("")
 def list_appeals(
     status: str | None = Query(default=None),
+    status_group: Literal["pending", "regrading", "processed", "withdrawn", "open", "all"] | None = Query(default=None),
     kind: str | None = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "admin")),
@@ -147,6 +153,17 @@ def list_appeals(
     settings: Settings = Depends(get_settings),
 ):
     condition = appeal_service.appeal_scope_condition(db, current_user)
+    # 页签计数只受权限范围和 kind 影响，不受当前 status/status_group/分页影响。
+    counts_q = select(GradeAppeal.status, func.count()).select_from(GradeAppeal)
+    if condition is not None:
+        counts_q = counts_q.where(condition)
+    if kind:
+        counts_q = counts_q.where(GradeAppeal.target_kind == kind)
+    raw_counts = dict(db.execute(counts_q.group_by(GradeAppeal.status)).all())
+    status_counts = {
+        key: sum(int(raw_counts.get(s, 0)) for s in statuses)
+        for key, statuses in appeal_service.APPEAL_STATUS_GROUPS.items()
+    }
     query = select(GradeAppeal)
     count_q = select(func.count()).select_from(GradeAppeal)
     if condition is not None:
@@ -155,6 +172,10 @@ def list_appeals(
     if status:
         query = query.where(GradeAppeal.status == status)
         count_q = count_q.where(GradeAppeal.status == status)
+    if status_group and status_group != "all":
+        allowed = appeal_service.APPEAL_STATUS_GROUPS[status_group]
+        query = query.where(GradeAppeal.status.in_(allowed))
+        count_q = count_q.where(GradeAppeal.status.in_(allowed))
     if kind:
         query = query.where(GradeAppeal.target_kind == kind)
         count_q = count_q.where(GradeAppeal.target_kind == kind)
@@ -167,13 +188,14 @@ def list_appeals(
         "items": [_appeal_read(db, row, window_days=settings.appeal_window_days,
                                teacher_view=True) for row in rows],
         "total": total, "page": page.page, "page_size": page.page_size,
+        "status_group": status_group, "status_counts": status_counts,
     }
 
 
 @router.post("/{appeal_id}/handle")
 def handle_appeal(
     appeal_id: int,
-    data: AppealHandle,
+    data: AppealActionRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "admin")),
     redis_client=Depends(get_redis_client),
@@ -187,6 +209,7 @@ def handle_appeal(
         comment=data.comment, score=data.score, functional_score=data.functional_score,
         robustness_score=data.robustness_score, algorithm_score=data.algorithm_score,
         quality_score=data.quality_score, final_score_100=data.final_score_100,
+        expected_result_revision=data.expected_result_revision,
     )
     result["appeal"] = _appeal_read(db, db.get(GradeAppeal, appeal_id),
                                     window_days=settings.appeal_window_days, teacher_view=True)

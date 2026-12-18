@@ -20,8 +20,18 @@ from app.models import (
 )
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
 from app.schemas.gradebook import ExamUpdateWithGradebook
+from app.schemas.exam_timing import ExamTimingPrecheckRequest
 from app.services.exam_service import build_proctor_overview, build_student_exam_session, build_student_exam_summary, create_question, delete_question, exam_max_score, extend_exam_submission, force_submit_exam_submission, get_my_grade, get_question, hash_client_identity, list_questions, record_exam_events, release_exam_review, require_exam_editable, retry_exam_submission as retry_exam_submission_service, save_answer, start_exam as svc_start_exam, student_exam_status, submit_exam as svc_submit_exam, takeover_exam_session, update_question, validate_publish
-from app.services.exam_statistics_query import exam_score_percentage, expected_exam_counts, expected_exam_roster, frozen_exam_totals
+from app.services.exam_statistics_query import (
+    eligible_exam_roster, exam_score_percentage, expected_exam_roster, frozen_exam_totals,
+)
+from app.services.exam_roster_service import (
+    ENTERED_STATUSES, ENTRY_STATUSES, SUBMITTED_STATUSES, build_status_groups,
+    derived_exam_status_expression, exam_roster_summaries, exam_roster_summary,
+    normalize_status_filter, roster_payload,
+)
+from app.services.exam_timing_service import build_exam_timing_precheck
+from app.services.statistics_service import GRADE_METRIC_KEYS, exam_score_aggregates, score_metrics
 from app.services.time_utils import as_utc, utc_now
 from app.services.audience_service import (
     effective_student_ids, exam_visible_condition, import_audience_students,
@@ -142,6 +152,46 @@ def require_exam(exam_id: int, db: Session) -> Exam:
     return exam
 
 
+def _enforce_timing_precheck(
+    *, timing_mode: str | None, duration_minutes: int | None,
+    start_at: datetime | None, end_at: datetime | None,
+    strict_timing: bool, acknowledge_short_window: bool,
+) -> dict:
+    """短窗口预检与显式确认。
+
+    默认（``strict_timing=False``）不拦截任何既有创建/发布流程，只返回预检结果
+    供调用方使用；新前端传 ``strict_timing=true`` 时，窗口无效返回
+    ``EXAM_TIMING_INVALID``，短窗口未显式确认返回
+    ``EXAM_SHORT_WINDOW_UNCONFIRMED``；带 ``acknowledge_short_window=true``
+    即可有意保留短窗口。
+    """
+    precheck = build_exam_timing_precheck(
+        timing_mode=timing_mode or "unified",
+        duration_minutes=duration_minutes or 60,
+        start_at=start_at,
+        end_at=end_at,
+    )
+    if not strict_timing:
+        return precheck
+    if not precheck["valid"]:
+        messages = [item["message"] for item in precheck["errors"]]
+        fields = {}
+        for item in precheck["errors"]:
+            for name in item.get("fields", []):
+                fields[name] = [item["message"]]
+        raise api_error(
+            422, "EXAM_TIMING_INVALID", "；".join(messages) or "考试时间窗口无效", fields=fields,
+        )
+    if precheck["short_window"] and not acknowledge_short_window:
+        message = precheck["warnings"][0]["message"]
+        raise api_error(
+            422, "EXAM_SHORT_WINDOW_UNCONFIRMED",
+            message + " 请调整考试时长或延长窗口，或显式确认保留短窗口。",
+            fields={"acknowledge_short_window": [message]},
+        )
+    return precheck
+
+
 def _student_exam_allowed(exam: Exam, student: User, db: Session) -> bool:
     """任务白名单学生可以不选课；其他学生仍需课程访问权限。"""
     if student_in_exam_audience(db, exam, student.id):
@@ -226,7 +276,10 @@ def _submitted_ids(db: Session, exams: list[Exam], student_id: int) -> set[int]:
 def list_exams(
     q: str | None = None,
     status_filter: str | None = Query(default=None, alias="status"),
+    phase: str | None = None,
+    exam_kind: str | None = None,
     course_id: int | None = None,
+    offering_id: int | None = None,
     sort: str = "updated_desc",
     pagination: PaginationParams = Depends(pagination),
     db: Session = Depends(get_db),
@@ -251,6 +304,13 @@ def list_exams(
         query = query.where(or_(Exam.title.ilike(like), Course.title.ilike(like)))
     if course_id is not None:
         query = query.where(Exam.course_id == course_id)
+    if offering_id is not None:
+        query = query.where(Exam.offering_id == offering_id)
+    if exam_kind is not None and str(exam_kind).strip():
+        normalized_kind = str(exam_kind).strip().lower()
+        if normalized_kind not in ("quiz", "midterm", "final", "other"):
+            raise api_error(422, "INVALID_EXAM_KIND_FILTER", "考试类型筛选值无效")
+        query = query.where(Exam.exam_kind == normalized_kind)
     if status_filter:
         normalized_status = status_filter.strip().lower()
         if normalized_status == "draft":
@@ -268,6 +328,19 @@ def list_exams(
             )
         else:
             raise api_error(422, "INVALID_EXAM_STATUS_FILTER", "考试状态筛选值无效")
+    if phase is not None and str(phase).strip():
+        normalized_phase = str(phase).strip().lower()
+        if normalized_phase not in ("active", "upcoming"):
+            raise api_error(422, "INVALID_EXAM_PHASE_FILTER", "考试阶段筛选值无效")
+        # 仅细分已发布且未结束的考试：upcoming=尚未开考，active=已开考（含未设开考时间）。
+        query = query.where(
+            Exam.status == "published",
+            or_(Exam.end_at.is_(None), Exam.end_at > server_now),
+        )
+        if normalized_phase == "upcoming":
+            query = query.where(Exam.start_at.is_not(None), Exam.start_at > server_now)
+        else:
+            query = query.where(or_(Exam.start_at.is_(None), Exam.start_at <= server_now))
     sort_expressions = {
         "updated": (Exam.updated_at.desc(), Exam.id.desc()),
         "updated_desc": (Exam.updated_at.desc(), Exam.id.desc()),
@@ -318,17 +391,10 @@ def list_exams(
         ).all()
         agg_maps["question"] = {row[0]: row[1] for row in question_rows}
         agg_maps["max_score"] = {row[0]: float(row[2]) for row in question_rows}
+    snapshots: dict[int, dict] = {}
     if exam_ids and current_user.role != "student":
-        participant_rows = db.execute(
-            select(ExamSubmission.exam_id, func.count())
-            .where(
-                ExamSubmission.exam_id.in_(exam_ids),
-                ExamSubmission.status.in_(("submitted", "grading", "graded", "review_required")),
-            )
-            .group_by(ExamSubmission.exam_id)
-        ).all()
-        agg_maps["participant"] = dict(participant_rows)
-        agg_maps["expected_by_exam"] = expected_exam_counts(db, exam_ids)
+        # 统一名单/状态快照：一次批量 SQL 覆盖本页全部考试，固定同一 server_now。
+        snapshots = exam_roster_summaries(db, exam_ids, now=server_now)
 
     items = []
     for exam in exams:
@@ -342,13 +408,25 @@ def list_exams(
             data.update({
                 "course_title": exam.course.title if exam.course else "",
                 "question_count": agg_maps.get("question", {}).get(exam.id, 0),
-                "participant_count": agg_maps.get("participant", {}).get(exam.id, 0),
-                "expected_count": agg_maps.get("expected_by_exam", {}).get(exam.id, 0),
                 "created_at": exam.created_at,
                 "updated_at": exam.updated_at,
                 "max_score": agg_maps.get("max_score", {}).get(exam.id, 0.0),
                 "server_now": server_now,
             })
+            snapshot = snapshots.get(exam.id)
+            if snapshot is not None:
+                data.update(roster_payload(snapshot))
+            else:
+                # 理论不可达：本页考试必在批量快照中；保守返回零值而非崩溃。
+                data.update({
+                    "eligible_count": 0, "expected_count": 0, "total_people_count": 0,
+                    "out_of_roster_count": 0, "not_entered_count": 0, "scheduled_count": 0,
+                    "ready_count": 0, "in_progress_count": 0, "submitted_total": 0,
+                    "submitted_breakdown": {key: 0 for key in ("submitted", "grading", "review_required", "graded")},
+                    "missed_count": 0, "graded_count": 0, "participant_count": 0,
+                    "submitted_count": 0, "status_counts": {}, "out_of_roster_status_counts": {},
+                    "groups": [], "as_of": server_now,
+                })
         items.append(data)
     return PaginatedResponse(items=items, page=page, page_size=page_size, total=total)
 
@@ -356,6 +434,8 @@ def list_exams(
 @router.post("", response_model=ExamRead, status_code=status.HTTP_201_CREATED)
 def create_exam(
     payload: ExamCreate,
+    strict_timing: bool = Query(default=False),
+    acknowledge_short_window: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
@@ -367,6 +447,13 @@ def create_exam(
             raise api_error(422, 'TASK_SCOPE_MISMATCH', '任务课程须与授课实例一致')
     elif current_user.role == 'teacher' and course.teacher_id != current_user.id:
         raise api_error(403, 'FORBIDDEN', '共享模板由课程负责人维护；班级任务请选择授课实例')
+    # 短窗口预检：默认不拦截既有创建（旧客户端兼容）；strict_timing=true 时
+    # 校验窗口并要求对短窗口显式确认。
+    _enforce_timing_precheck(
+        timing_mode=payload.timing_mode, duration_minutes=payload.duration_minutes,
+        start_at=payload.start_at, end_at=payload.end_at,
+        strict_timing=strict_timing, acknowledge_short_window=acknowledge_short_window,
+    )
     # 创建考试时强制 draft，发布需通过 update 接口触发 validate_publish()
     exam_data = payload.model_dump()
     exam_data["status"] = "draft"
@@ -390,6 +477,32 @@ def create_exam(
     db.commit()
     db.refresh(exam)
     return exam
+
+
+@router.post("/timing-precheck")
+def timing_precheck(
+    payload: ExamTimingPrecheckRequest,
+    current_user: User = Depends(require_roles("teacher", "admin")),
+):
+    """短窗口预检（只读）：返回时间字段语义、最早入场者可用时长与修正建议。"""
+    return build_exam_timing_precheck(
+        timing_mode=payload.timing_mode, duration_minutes=payload.duration_minutes,
+        start_at=payload.start_at, end_at=payload.end_at,
+    )
+
+
+@router.get("/{exam_id}/timing-precheck")
+def exam_timing_precheck(
+    exam_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("teacher", "admin")),
+):
+    exam = require_exam(exam_id, db)
+    ensure_exam_manager(exam, current_user)
+    return build_exam_timing_precheck(
+        timing_mode=exam.timing_mode or "unified", duration_minutes=exam.duration_minutes,
+        start_at=exam.start_at, end_at=exam.end_at,
+    )
 
 
 @router.get("/{exam_id}", response_model=ExamRead)
@@ -418,6 +531,8 @@ def get_exam(exam_id: int, db: Session = Depends(get_db), current_user: User = D
 def update_exam(
     exam_id: int,
     payload: ExamUpdateWithGradebook,
+    strict_timing: bool = Query(default=False),
+    acknowledge_short_window: bool = Query(default=False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
@@ -474,6 +589,17 @@ def update_exam(
                 "考试已发布，时间模式、乱序开关与考试时长不能修改；如需延长作答时间请使用延时入口",
                 fields={key: ["发布后锁定"] for key in locked},
             )
+    timing_touched = any(
+        key in changes for key in ("timing_mode", "duration_minutes", "start_at", "end_at")
+    ) or changes.get("status") == "published"
+    if strict_timing and timing_touched:
+        _enforce_timing_precheck(
+            timing_mode=changes.get("timing_mode", exam.timing_mode),
+            duration_minutes=changes.get("duration_minutes", exam.duration_minutes),
+            start_at=changes["start_at"] if "start_at" in changes else exam.start_at,
+            end_at=changes["end_at"] if "end_at" in changes else exam.end_at,
+            strict_timing=strict_timing, acknowledge_short_window=acknowledge_short_window,
+        )
     for key, value in changes.items():
         setattr(exam, key, value)
     if exam.show_score_after_grading and not previous_score_visible:
@@ -883,16 +1009,21 @@ def exam_proctor(
     exam_id: int,
     limit: int = Query(default=200, ge=1, le=500),
     student_id: int | None = Query(default=None, gt=0),
+    q: str | None = None,
+    status: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
     """只读监考视图：切屏次数、累计离开时长、换机次数、最后保存时间与事件时间线。
 
     只记录、只展示：不自动交卷、不自动扣分、不产生任何写操作。
+    ``students`` 返回完整名单与统一状态（不分页），``limit`` 仅限制 events。
     """
     exam = require_exam(exam_id, db)
     ensure_exam_manager(exam, current_user)
-    return build_proctor_overview(exam, db, limit=limit, student_id=student_id)
+    return build_proctor_overview(
+        exam, db, limit=limit, student_id=student_id, q=q, status=status,
+    )
 
 
 @router.post("/{exam_id}/submissions/{submission_id}/force-submit", response_model=ExamSubmissionRead)
@@ -956,13 +1087,17 @@ def exam_grades(
     exam = require_exam(exam_id, db)
     if current_user.role == "teacher":
         ensure_exam_manager(exam, current_user)
+    normalized_status = normalize_status_filter(status_filter, error_code="INVALID_GRADE_STATUS_FILTER")
     submission_join = and_(
         ExamSubmission.exam_id == exam_id,
         ExamSubmission.student_id == User.id,
     )
 
     roster = expected_exam_roster([exam_id])
+    eligible = eligible_exam_roster([exam_id])
     student_scope = User.id.in_(select(roster.c.student_id))
+    in_roster_expr = User.id.in_(select(eligible.c.student_id))
+    derived_status = derived_exam_status_expression(server_now)
 
     frozen_totals = frozen_exam_totals(db, exam_ids=[exam_id])
     percentage = exam_score_percentage(frozen_totals)
@@ -988,32 +1123,18 @@ def exam_grades(
         if high is not None:
             score_filter_clause.append(percentage < high)
         filters.extend(score_filter_clause)
-    if status_filter:
-        normalized_status = status_filter.strip().lower()
-        if normalized_status == "in_progress":
-            filters.append(ExamSubmission.status == "started")
-        elif normalized_status in {"submitted", "grading", "graded", "review_required"}:
-            filters.append(ExamSubmission.status == normalized_status)
-        elif normalized_status == "scheduled":
-            filters.append(and_(
-                ExamSubmission.id.is_(None),
-                Exam.start_at.is_not(None),
-                Exam.start_at > server_now,
-            ))
-        elif normalized_status == "ready":
-            filters.append(and_(
-                ExamSubmission.id.is_(None),
-                or_(Exam.start_at.is_(None), Exam.start_at <= server_now),
-                or_(Exam.end_at.is_(None), Exam.end_at > server_now),
-            ))
-        elif normalized_status == "missed":
-            filters.append(and_(
-                ExamSubmission.id.is_(None),
-                Exam.end_at.is_not(None),
-                Exam.end_at <= server_now,
-            ))
-        else:
-            raise api_error(422, "INVALID_GRADE_STATUS_FILTER", "成绩状态筛选值无效")
+    if normalized_status == "eligible":
+        filters.append(in_roster_expr)
+    elif normalized_status == "out_of_roster":
+        filters.append(~in_roster_expr)
+    elif normalized_status == "not_entered":
+        filters.append(derived_status.in_(ENTRY_STATUSES))
+    elif normalized_status == "submitted_total":
+        filters.append(derived_status.in_(SUBMITTED_STATUSES))
+    elif normalized_status == "entered":
+        filters.append(derived_status.in_(ENTERED_STATUSES))
+    elif normalized_status is not None:
+        filters.append(derived_status == normalized_status)
 
     sort_expressions = _grade_sort_expressions()
     if sort not in sort_expressions:
@@ -1023,7 +1144,11 @@ def exam_grades(
     # predicates correct, this prevents another exam row from multiplying the
     # grade rows when the database contains multiple exams.
     base_query = (
-        select(User, ExamSubmission)
+        select(
+            User, ExamSubmission,
+            in_roster_expr.label("in_roster"),
+            derived_status.label("derived_status"),
+        )
         .select_from(User)
         .join(Exam, Exam.id == exam_id)
         .outerjoin(ExamSubmission, submission_join)
@@ -1042,9 +1167,9 @@ def exam_grades(
         .limit(page_size)
     ).all()
 
-    def _grade_item(student: User, submission: ExamSubmission | None) -> dict:
+    def _grade_item(student: User, submission: ExamSubmission | None,
+                    in_roster: bool, derived: str) -> dict:
         score = submission.score if submission else None
-        derived_status = student_exam_status(exam, submission, server_now)[0]
         return {
             "id": submission.id if submission else f"absent-{student.id}",
             "exam_id": exam.id,
@@ -1052,7 +1177,10 @@ def exam_grades(
             "student_name": student.real_name,
             "student_number": student.student_no or student.username,
             "submission_id": submission.id if submission else None,
-            "status": derived_status,
+            "status": derived,
+            "in_roster": bool(in_roster),
+            "out_of_roster": not bool(in_roster),
+            "submission_status": submission.status if submission else None,
             "score": score,
             "started_at": submission.started_at if submission else None,
             "expires_at": submission.expires_at if submission else None,
@@ -1063,133 +1191,29 @@ def exam_grades(
             "review_reason": submission.review_reason if submission else None,
         }
 
-    status_keys = (
-        "scheduled", "ready", "in_progress", "submitted", "grading", "graded", "review_required", "missed"
-    )
-    submission_status = case(
-        (
-            and_(
-                ExamSubmission.status == "started",
-                ExamSubmission.started_at.is_not(None),
-                ExamSubmission.started_at > server_now,
-            ),
-            "scheduled",
-        ),
-        (ExamSubmission.status == "started", "in_progress"),
-        (
-            ExamSubmission.status.in_(
-                ("submitted", "grading", "graded", "review_required")
-            ),
-            ExamSubmission.status,
-        ),
-        else_=ExamSubmission.status,
-    )
-    derived_status = case(
-        (ExamSubmission.id.is_not(None), submission_status),
-        (
-            and_(Exam.start_at.is_not(None), Exam.start_at > server_now),
-            "scheduled",
-        ),
-        (
-            and_(Exam.end_at.is_not(None), Exam.end_at <= server_now),
-            "missed",
-        ),
-        else_="ready",
-    )
-    submitted_statuses = ("submitted", "grading", "graded", "review_required")
+    # 统一快照 + 成绩聚合：名单/状态与列表、监考、统计完全同一口径。
+    snapshot = exam_roster_summary(db, exam_id, now=server_now)
+    aggregate = exam_score_aggregates(db, [exam_id]).get(exam_id, {})
+    metrics = score_metrics(snapshot, aggregate)
+    summary = roster_payload(snapshot)
+    summary.update({key: metrics[key] for key in GRADE_METRIC_KEYS})
     distribution_ranges = (
-        ("90–100", 90, None, "90_100"),
-        ("80–89", 80, 90, "80_89"),
-        ("70–79", 70, 80, "70_79"),
-        ("60–69", 60, 70, "60_69"),
-        ("0–59", 0, 60, "0_59"),
+        ("90–100", "distribution_90"),
+        ("80–89", "distribution_80"),
+        ("70–79", "distribution_70"),
+        ("60–69", "distribution_60"),
+        ("0–59", "distribution_0"),
     )
-    summary_columns = [
-        func.count(User.id).label("expected_count"),
-        func.sum(
-            case((derived_status.in_(submitted_statuses), 1), else_=0)
-        ).label("submitted_count"),
-        func.count(ExamSubmission.score).label("graded_count"),
-        func.avg(ExamSubmission.score).label("average_score"),
-        func.avg(percentage).label("average_percentage"),
-        func.count(percentage).label("classified_count"),
-        func.max(ExamSubmission.score).label("highest_score"),
-        func.sum(
-            case(
-                (
-                    and_(
-                        ExamSubmission.score.is_not(None),
-                        percentage >= 60,
-                    ),
-                    1,
-                ),
-                else_=0,
-            )
-        ).label("pass_count"),
-        func.sum(
-            case(
-                (
-                    and_(
-                        ExamSubmission.score.is_not(None),
-                        percentage >= 90,
-                    ),
-                    1,
-                ),
-                else_=0,
-            )
-        ).label("excellent_count"),
-    ]
-    for _label, low, high, key in distribution_ranges:
-        summary_columns.append(
-            func.sum(
-                case(
-                    (
-                        and_(
-                            ExamSubmission.score.is_not(None),
-                            percentage >= low,
-                            percentage < high if high is not None else percentage.is_not(None),
-                        ),
-                        1,
-                    ),
-                    else_=0,
-                )
-            ).label(f"distribution_{key}")
-        )
-    for key in status_keys:
-        summary_columns.append(
-            func.sum(case((derived_status == key, 1), else_=0)).label(
-                f"status_{key}"
-            )
-        )
-    summary_row = db.execute(
-        select(*summary_columns)
-        .select_from(User)
-        .join(Exam, Exam.id == exam_id)
-        .outerjoin(ExamSubmission, submission_join)
-        .outerjoin(frozen_totals, frozen_totals.c.submission_id == ExamSubmission.id)
-        .where(student_scope)
-    ).one()._mapping
-
-    def _summary_int(key: str) -> int:
-        return int(summary_row[key] or 0)
-
-    scored_count = _summary_int("graded_count")
-    classified_count = _summary_int("classified_count")
-    unclassified_count = scored_count - classified_count
-    average_percentage = summary_row["average_percentage"]
-    average_score = summary_row["average_score"]
-    highest_score = summary_row["highest_score"]
     distribution = [
-        {"label": label, "count": _summary_int(f"distribution_{key}")}
-        for label, _low, _high, key in distribution_ranges
+        {"label": label, "count": int(aggregate.get(key, 0) or 0)}
+        for label, key in distribution_ranges
     ]
-    if unclassified_count:
-        distribution.append({"label": "满分未知", "count": unclassified_count})
-    status_counts = {
-        key: _summary_int(f"status_{key}") for key in status_keys
-    }
-
-    items = [_grade_item(student, submission) for student, submission in rows]
+    if metrics["unclassified_count"]:
+        distribution.append({"label": "满分未知", "count": metrics["unclassified_count"]})
+    items = [
+        _grade_item(student, submission, in_roster, row_status)
+        for student, submission, in_roster, row_status in rows
+    ]
 
     question_count = db.scalar(
         select(func.count()).select_from(ExamQuestion).where(ExamQuestion.exam_id == exam_id)
@@ -1219,20 +1243,11 @@ def exam_grades(
             "review_released_at": exam.review_released_at,
             "server_now": server_now,
         },
-        "summary": {
-            "expected_count": _summary_int("expected_count"),
-            "submitted_count": _summary_int("submitted_count"),
-            "graded_count": scored_count,
-            "average_score": round(float(average_score), 1) if average_score is not None else None,
-            "highest_score": float(highest_score) if highest_score is not None else None,
-            "average_percentage": round(float(average_percentage), 1) if average_percentage is not None else None,
-            "classified_count": classified_count,
-            "unclassified_count": unclassified_count,
-            "pass_count": _summary_int("pass_count"),
-            "pass_rate": round(_summary_int("pass_count") * 100 / classified_count, 1) if classified_count else 0,
-            "excellent_rate": round(_summary_int("excellent_count") * 100 / classified_count, 1) if classified_count else 0,
-            "status_counts": status_counts,
-        },
+        "summary": summary,
+        "groups": summary["groups"],
+        "as_of": server_now,
+        "server_now": server_now,
+        "status_filter": normalized_status,
         "distribution": distribution,
     }
 

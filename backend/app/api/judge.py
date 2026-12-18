@@ -1,4 +1,4 @@
-﻿import math
+import math
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +32,10 @@ from app.worker.judge_worker import _get_timeout, _run_docker_pytest, _status_fr
 from app.services.student_ai_results import build_student_grading_breakdown
 from app.services.submission_status import has_manual_final
 from app.services.grading_mutation import lock_result_for_write
+from app.services.grading_source_service import (
+    SOURCE_AI, SOURCE_AUTO, SOURCE_MANUAL, environment_binding, grading_rule_info,
+    grading_source_label, resolve_assignment_grading_source,
+)
 from app.services.audience_service import require_student_assignment_access
 from app.services.offering_service import require_student_task_write, task_content_manager
 
@@ -281,9 +285,15 @@ def get_teacher_submission_detail(
     assignment = db.get(Assignment, question.assignment_id) if question else None
     course = db.get(Course, assignment.course_id) if assignment else None
     student = db.get(User, submission.student_id)
+    # 教师详情只把正式 active AI 当作评分上下文；shadow/legacy 记录不进入正式来源与建议分。
     code_grade = db.scalar(
-        select(CodeGrade).where(CodeGrade.submission_id == submission.id)
+        select(CodeGrade).where(
+            CodeGrade.submission_id == submission.id, CodeGrade.mode == "active",
+        )
     )
+    grading_source = resolve_assignment_grading_source(submission, code_grade)
+    env = environment_binding(db, submission.environment_version_id)
+    rule = grading_rule_info(db, submission.grading_version_id)
     return TeacherJudgeSubmissionRead(
         id=submission.id,
         question_id=submission.question_id,
@@ -312,6 +322,23 @@ def get_teacher_submission_detail(
         ai_score=code_grade.final_score_100 if code_grade else None,
         ai_needs_review=code_grade.needs_teacher_review if code_grade else False,
         ai_review_reason=code_grade.review_reason if code_grade else None,
+        grading_source=grading_source,
+        grading_source_label=grading_source_label(grading_source),
+        language=env["language"],
+        python_version=env["python_version"],
+        runtime_label=env["runtime_label"],
+        environment_version_id=env["environment_version_id"],
+        environment_version_number=env["environment_version_number"],
+        environment_profile_id=env["environment_profile_id"],
+        environment_slug=env["environment_slug"],
+        environment_name=env["environment_name"],
+        grading_version_id=submission.grading_version_id,
+        grading_version_number=rule["version"] if rule else None,
+        grading_version_status=rule["status"] if rule else None,
+        grading_execution_mode=rule["execution_mode"] if rule else None,
+        grading_mode_snapshot=rule["grading_mode"] if rule else None,
+        grading_entry_function=rule["entry_function"] if rule else None,
+        grading_rule=rule,
     )
 
 
@@ -382,13 +409,12 @@ def student_projection(submission: Submission, db: Session | None = None, *,
         processing_terminal and submission.score is not None
         and not active_ai_pending and (manual_final or not active_ai_review)
     )
-    if isinstance(manual, dict) and manual.get("score") is not None:
-        grading_source = "manual"
-    elif (ai_grade is not None and ai_grade.mode == "active"
-          and ai_grade.status == "completed" and score_finalized):
-        grading_source = "ai"
-    elif score_finalized:
-        grading_source = "auto"
+    # 与教师读模型共用同一来源判定；学生投影在未终结/待复核时保持 None（白名单不变）。
+    resolved_source = resolve_assignment_grading_source(submission, ai_grade)
+    if resolved_source == SOURCE_MANUAL:
+        grading_source = SOURCE_MANUAL
+    elif resolved_source in (SOURCE_AI, SOURCE_AUTO) and score_finalized:
+        grading_source = resolved_source
     else:
         grading_source = None
     return StudentSubmissionRead(

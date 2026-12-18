@@ -157,7 +157,7 @@ describe('course material page', () => {
     api.upload.mockResolvedValue({ data: { ...pdf, id: 12, version: 2, status: 'draft' } })
     api.update.mockResolvedValue({ data: { ...pdf, id: 12, version: 3 } })
     const wrapper = await render()
-    await wrapper.find('.page-heading button').trigger('click')
+    await wrapper.find('.add-material-btn').trigger('click')
     const editor = wrapper.findComponent({ name: 'MaterialEditor' })
     const file = new File(['%PDF-1.7'], 'new.pdf', { type: 'application/pdf' })
     editor.vm.$emit('save', { title: '新讲义', description: '', chapter_id: 2, category: 'lecture', source: 'file', external_url: '', order_index: 0, status: 'published', file })
@@ -179,7 +179,7 @@ describe('course material page', () => {
     api.list.mockResolvedValue({ data: { items: [pdf], can_edit: true, total: 1,
       ordinary_max_bytes: 3 * 1048576, large_max_bytes: 7 * 1048576 } })
     const wrapper = await render()
-    await wrapper.find('.page-heading button').trigger('click')
+    await wrapper.find('.add-material-btn').trigger('click')
     expect(wrapper.find('[role="dialog"]').text()).toContain('IPYNB 最大 3 MiB')
     expect(wrapper.find('[role="dialog"]').text()).toContain('视频、ZIP 最大 7 MiB')
     await wrapper.find('[role="dialog"] input[maxlength="200"]').setValue('讲义')
@@ -206,7 +206,7 @@ describe('course material page', () => {
       api.upload.mockReset().mockResolvedValue({ data: uploaded })
       api.update.mockReset().mockResolvedValue({ data: { ...uploaded, status: 'published', version: 3 } })
       const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
-      await view.get('.page-heading button').trigger('click')
+      await view.get('.add-material-btn').trigger('click')
       await view.get('[role="dialog"] input[maxlength="200"]').setValue('新讲义')
       const input = view.get('input[type="file"]')
       Object.defineProperty(input.element, 'files', { value: [file] })
@@ -346,5 +346,111 @@ describe('course material page', () => {
     expect(api.list.mock.calls.map(([, params]) => params.page)).toEqual([1, 2, 2, 1])
     expect(view.get('.material-copy').text()).toContain('第一页讲义')
     expect(view.find('.pagination').exists()).toBe(false)
+  })
+
+  describe('A01 教师视图：共享资料与本班活动分范围、空章节单行', () => {
+    it('课程共享资料与班级活动分别标注范围，关联活动按钮展开表单', async () => {
+      state.role = 'teacher'
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      expect(view.find('.materials-a01').exists()).toBe(true)
+      expect(view.get('.materials-class-meta').text()).toContain('一班')
+      expect(view.get('.materials-class-meta').text()).toContain('秋季')
+      expect(view.get('.materials-class-meta').text()).toContain('教学中')
+      expect(view.findAll('.materials-columns span').map(item => item.text())).toEqual(['内容', '类型', '对谁可见', '操作'])
+      expect(view.get('.material-row .scope-cell').text()).toContain('课程共享')
+      expect(view.get('.material-row .scope-cell').text()).toContain('整门课程')
+      expect(view.get('.activity-row .scope-cell').text()).toContain('本班活动')
+      expect(view.get('.activity-row .scope-cell').text()).toContain('一班')
+      expect(view.get('.material-row .material-type').text()).toBe('讲义')
+      expect(view.get('.activity-row .material-type').text()).toBe('班级活动')
+      // 关联活动面板由页头按钮展开，默认不占满页面；表单本身仍在。
+      expect(view.get('.link-form').element.style.display).toBe('none')
+      await view.get('.materials-embedded-actions .link-panel-toggle').trigger('click')
+      expect(view.get('.link-panel').classes()).toContain('is-open')
+      expect(view.get('.link-form').element.style.display).not.toBe('none')
+    })
+
+    it('空章节折叠为单行，有内容章节展示资料并可收起展开', async () => {
+      state.role = 'teacher'
+      api.chapters.mockResolvedValue({ data: { items: [
+        { id: 2, title: '第一章' }, { id: 3, title: '第二章' }, { id: 4, title: '第三章' },
+      ] } })
+      api.list.mockResolvedValue({ data: { items: [{ ...pdf, chapter_id: 3, title: '第二章讲义' }], can_edit: false, total: 1 } })
+      api.activities.mockResolvedValue({ data: [] })
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      const groups = view.findAll('.materials-group')
+      expect(groups).toHaveLength(4)
+      const emptyGroup = view.findAll('.materials-group.is-empty')
+      // 课程公共资料、第一章与第三章均为空 → 单行，不渲染大块空态。
+      expect(emptyGroup).toHaveLength(3)
+      const emptyChapter = emptyGroup.find(group => group.text().includes('第三章'))
+      expect(emptyChapter.get('.materials-empty-title').text()).toContain('第三章')
+      expect(emptyChapter.text()).toContain('本章节暂无资料或活动')
+      expect(emptyChapter.find('.material-list').exists()).toBe(false)
+      expect(emptyChapter.find('.materials-group-head.is-empty-row').exists()).toBe(true)
+      const contentGroups = view.findAll('.materials-group:not(.is-empty)')
+      expect(contentGroups).toHaveLength(1)
+      const contentGroup = contentGroups[0]
+      expect(contentGroup.text()).toContain('第二章')
+      expect(contentGroup.get('.material-copy').text()).toContain('第二章讲义')
+      const toggle = contentGroup.get('.materials-group-toggle')
+      expect(toggle.attributes('aria-expanded')).toBe('true')
+      await toggle.trigger('click')
+      expect(toggle.attributes('aria-expanded')).toBe('false')
+      expect(contentGroup.get('.materials-group-body').element.style.display).toBe('none')
+      await toggle.trigger('click')
+      expect(contentGroup.get('.materials-group-body').element.style.display).not.toBe('none')
+    })
+
+    it('新增资料继承当前选中章节，行内添加到本章也使用对应章节', async () => {
+      state.role = 'teacher'
+      api.list.mockResolvedValue({ data: { items: [pdf], can_edit: true, total: 1 } })
+      api.chapters.mockResolvedValue({ data: { items: [{ id: 2, title: '第一章' }, { id: 3, title: '第二章' }] } })
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      await view.get('select[aria-label="章节筛选"]').setValue('2')
+      await flushPromises()
+      await view.get('.add-material-btn').trigger('click')
+      let editor = view.findComponent({ name: 'MaterialEditor' })
+      expect(editor.exists()).toBe(true)
+      expect(editor.props('material')).toMatchObject({ chapter_id: 2 })
+      await view.get('.material-editor .modal-foot button[type="button"]').trigger('click')
+      await flushPromises()
+
+      // 全部章节视图下，从「第二章」行直接添加，仍继承该章节。
+      await view.get('select[aria-label="章节筛选"]').setValue('')
+      await flushPromises()
+      const secondGroup = view.findAll('.materials-group').find(group => group.text().includes('第二章'))
+      await secondGroup.get('.group-add').trigger('click')
+      await flushPromises()
+      editor = view.findComponent({ name: 'MaterialEditor' })
+      expect(editor.props('material')).toMatchObject({ chapter_id: 3 })
+    })
+
+    it('移除关联先说明不会删除源任务，确认后才解除关联并刷新', async () => {
+      state.role = 'teacher'
+      api.unlink.mockResolvedValue({ data: {} })
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      await view.get('button[aria-label="移除 本班练习 的关联"]').trigger('click')
+      expect(api.unlink).not.toHaveBeenCalled()
+      const confirm = view.get('.confirm-panel')
+      expect(confirm.text()).toContain('移除活动关联')
+      expect(confirm.text()).toContain('本班练习')
+      expect(confirm.text()).toContain('不会删除原作业、考试或实验任务')
+      expect(confirm.text()).toContain('也不影响其他班级')
+      await confirm.get('.btn-danger-solid').trigger('click')
+      await flushPromises()
+      expect(api.unlink).toHaveBeenCalledWith(8)
+      expect(api.list).toHaveBeenCalledTimes(2)
+    })
+
+    it('类型筛选只过滤展示，不改服务端列表参数；无结果显示对应单行', async () => {
+      state.role = 'teacher'
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      expect(api.list).toHaveBeenCalledTimes(1)
+      await view.get('select[aria-label="资料类型"]').setValue('notebook')
+      await flushPromises()
+      expect(api.list).toHaveBeenCalledTimes(1)
+      expect(view.text()).toContain('当前类型下暂无资料')
+    })
   })
 })

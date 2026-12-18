@@ -16,7 +16,7 @@ from __future__ import annotations
 import tempfile
 from contextlib import closing
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Body, Depends, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -54,6 +54,23 @@ class GradingVersionConfirmRequest(BaseModel):
 
     expected_spec_digest: str | None = Field(default=None, min_length=64, max_length=64)
     confirm_isolated_case_v2: bool = False
+
+
+class GradingVersionActivateRequest(BaseModel):
+    """启用评分版本时的两页竞态保护（可选 body；旧调用方不传保持兼容）。
+
+    * ``expected_version_id``：被启用版本的记录主键（不是版本序号）；
+    * ``expected_spec_digest``：教师核对过的候选版本冻结摘要；
+    * ``expected_active_version_id``：打开页面/预检时题目的活动版本记录主键，
+      当时没有活动版本必须显式传 ``null``（省略表示旧客户端跳过该项核对）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    expected_version_id: int | None = Field(default=None, gt=0)
+    expected_spec_digest: str | None = Field(default=None, min_length=64, max_length=64)
+    expected_active_version_id: int | None = Field(default=None, gt=0)
+    acknowledge_in_flight: bool = False
 
 
 class ConversionPreviewRequest(BaseModel):
@@ -291,14 +308,25 @@ def decode_literal(
 @router.get("/questions/{question_id}/grading-versions/preflight")
 def grading_version_preflight(
     question_id: int,
+    version_id: int | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """启用前影响面核查：在途任务、无基线历史记录、进行中的考试场次。"""
+    """启用前影响面核查：在途任务、无基线历史记录、进行中的考试场次。
+
+    响应保留原有 ``blocking`` / ``warnings`` 字符串，并增加结构化
+    ``blockers`` / ``steps`` / ``candidate_version`` / ``question`` 字段；
+    可选 ``version_id`` 指定要预检的候选版本（默认最新版）。
+    """
     question = _require_question(db, question_id)
     _require_editor(db, current_user, question)
-    return versions.enablement_preflight(db, question_kind="assignment",
-                                         question_id=question_id)
+    try:
+        return versions.enablement_preflight(
+            db, question_kind="assignment", question_id=question_id,
+            version_id=version_id,
+        )
+    except versions.GradingVersionError as exc:
+        raise api_error(404, "GRADING_VERSION_NOT_FOUND", str(exc)) from exc
 
 
 @router.post("/questions/{question_id}/grading-versions",
@@ -362,11 +390,22 @@ def confirm_grading_version(
 def activate_grading_version(
     version_id: int,
     acknowledge_in_flight: bool = False,
+    payload: GradingVersionActivateRequest | None = Body(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     version = require_assignment_version(db, version_id)
     require_assignment_version_editor(db, current_user, version)
+    if payload is not None and payload.expected_version_id is not None \
+            and payload.expected_version_id != version.id:
+        raise api_error(
+            409, "GRADING_VERSION_CONFLICT", "请求的评分版本与当前记录不一致，请刷新后重试",
+            fields={"reason": "STALE_VERSION_ID",
+                    "expected_version_id": payload.expected_version_id,
+                    "version_id": version.id, "version_number": version.version},
+        )
+    acknowledge = bool(acknowledge_in_flight or (payload is not None
+                       and payload.acknowledge_in_flight))
     if not versions.rubric_binding_ok(db, version):
         raise api_error(422, "RUBRIC_REQUIRED", "该评分模式必须绑定有效的 Rubric 后才能启用")
     # 启用前核查在途任务：不允许"判到一半"切换评分协议（教师可显式确认后继续）
@@ -374,13 +413,24 @@ def activate_grading_version(
         try:
             versions.assert_enablement_allowed(
                 db, question_kind="assignment", question_id=version.judge_question_id,
-                acknowledge_in_flight=acknowledge_in_flight)
+                acknowledge_in_flight=acknowledge)
         except versions.GradingVersionError as exc:
             raise api_error(409, "IN_FLIGHT_GRADING", str(exc)) from exc
+    activation_guards = {
+        "expected_version_id": (payload.expected_version_id if payload is not None else None),
+        "expected_spec_digest": (payload.expected_spec_digest if payload is not None else None),
+    }
+    if payload is not None and "expected_active_version_id" in payload.model_fields_set:
+        activation_guards["expected_active_version_id"] = payload.expected_active_version_id
     try:
-        versions.activate_version(db, version, actor_id=current_user.id)
+        versions.activate_version(
+            db, version, actor_id=current_user.id, **activation_guards,
+        )
     except versions.GradingVersionError as exc:
-        raise api_error(409, "GRADING_VERSION_CONFLICT", str(exc)) from exc
+        raise api_error(
+            409, getattr(exc, "code", None) or "GRADING_VERSION_CONFLICT", str(exc),
+            fields=getattr(exc, "fields", None) or {},
+        ) from exc
     if version.judge_question_id is not None:
         versions.set_question_current_version(
             db, question_kind="assignment", question_id=version.judge_question_id,

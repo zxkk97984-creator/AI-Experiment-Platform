@@ -74,24 +74,42 @@ const isPublished = computed(() =>
 </script>
 
 <template>
-  <div class="editor-page">
-    <!-- 页头：返回 + 类型徽标 + 标题 + 保存状态 + 保存 -->
-    <header class="editor-header">
-      <button class="back-btn" type="button" @click="goBack">
-        <AppIcon name="back" :size="16" /> 返回
-      </button>
-      <em class="type-badge">讲义</em>
-      <input v-model="title" class="title-input" placeholder="课时标题" aria-label="课时标题" />
-      <span class="save-state" :class="{ dirty: isDirty() }">{{ saveState }}</span>
-      <button class="btn-primary save-btn" type="button" :disabled="!canSave" @click="submit()">保存</button>
-      <button
-        v-if="lesson"
-        class="btn-outline publish-btn"
-        type="button"
-        :disabled="!canSave"
-        @click="submit(isPublished ? 'draft' : 'published')"
-      >{{ isPublished ? '转为草稿' : '发布' }}</button>
+  <div class="editor-page ta-lesson-editor">
+    <header class="editor-header lesson-head">
+      <div class="lesson-head-info">
+        <button class="back-btn" type="button" @click="goBack">
+          <AppIcon name="back" :size="15" />返回课时列表
+        </button>
+        <h1 class="lesson-title-heading">
+          <input v-model="title" class="title-input" placeholder="课时标题" aria-label="课时标题" />
+        </h1>
+        <p class="lesson-meta">
+          <em class="type-badge">讲义</em>
+          <span class="meta-sep" aria-hidden="true">/</span>
+          <span class="save-state" :class="{ dirty: isDirty() }" aria-live="polite">{{ saveState }}</span>
+          <span class="meta-sep" aria-hidden="true">/</span>
+          <span class="meta-count">{{ charCount }} 字</span>
+        </p>
+      </div>
+      <div class="lesson-head-actions">
+        <button class="save-btn ta-btn" type="button" :disabled="!canSave" @click="submit()">保存草稿</button>
+        <button
+          v-if="lesson"
+          class="publish-btn ta-btn ta-btn-primary"
+          type="button"
+          :disabled="!canSave"
+          @click="submit(isPublished ? 'draft' : 'published')"
+        >{{ isPublished ? '转为草稿' : '发布课时' }}</button>
+      </div>
     </header>
+
+    <nav class="type-tabs ta-tabs" aria-label="课时类型">
+      <span class="type-tab is-active" aria-current="page">讲义</span>
+      <span class="type-tab is-disabled" title="当前课时类型为讲义，创建后不可切换">视频</span>
+      <span class="type-tab is-disabled" title="当前课时类型为讲义，创建后不可切换">Notebook实验</span>
+      <span class="type-tab is-disabled" title="当前课时类型为讲义，创建后不可切换">普通实验</span>
+      <span class="type-tab is-disabled" title="课时设置在课程目录与课程设置中维护">课时设置</span>
+    </nav>
 
     <div v-if="loading" class="editor-body">
       <div v-for="i in 4" :key="i" class="skeleton skeleton-line"></div>
@@ -101,24 +119,37 @@ const isPublished = computed(() =>
     <div v-else-if="loadError" class="error-card">
       <h2>{{ loadError }}</h2>
       <p>请返回课时列表确认该课时仍然存在。</p>
-      <button class="btn-primary" type="button" @click="goBack">返回</button>
+      <button class="ta-btn ta-btn-primary" type="button" @click="goBack">返回</button>
     </div>
 
     <div v-else class="editor-body">
-      <div class="tabs mode-tabs" role="tablist" aria-label="编辑/预览切换">
-        <button type="button" class="tab" role="tab" :aria-selected="mode === 'edit'" :class="{ active: mode === 'edit' }" @click="mode = 'edit'"><AppIcon name="edit" :size="15" />编辑</button>
-        <button type="button" class="tab" role="tab" :aria-selected="mode === 'preview'" :class="{ active: mode === 'preview' }" @click="mode = 'preview'"><AppIcon name="eye" :size="15" />预览</button>
+      <div class="mode-switch mode-tabs" role="tablist" aria-label="编辑/预览切换">
+        <button type="button" class="tab" role="tab" :aria-selected="mode === 'edit'" :class="{ active: mode === 'edit' }" @click="mode = 'edit'"><AppIcon name="edit" :size="14" />编辑</button>
+        <button type="button" class="tab" role="tab" :aria-selected="mode === 'preview'" :class="{ active: mode === 'preview' }" @click="mode = 'preview'"><AppIcon name="eye" :size="14" />预览</button>
       </div>
-      <textarea
-        v-if="mode === 'edit'"
-        v-model="content"
-        class="content-textarea"
-        rows="18"
-        placeholder="支持 Markdown 语法…"
-        aria-label="讲义正文"
-      ></textarea>
-      <SafeHtml v-else class="preview-body lesson-content" :html="previewHtml" />
-      <p class="char-count">{{ charCount }} 字</p>
+      <div class="lesson-split" :class="`mode-${mode}`">
+        <section class="editor-pane pane-edit" :class="{ 'is-mobile-hidden': mode === 'preview' }" aria-label="讲义正文编辑">
+          <div class="pane-head">
+            <h2 class="pane-title">讲义正文</h2>
+            <span class="pane-hint">Markdown · 右侧实时预览</span>
+          </div>
+          <textarea
+            v-model="content"
+            class="content-textarea"
+            rows="18"
+            placeholder="支持 Markdown 语法…"
+            aria-label="讲义正文"
+          ></textarea>
+          <p class="char-count">{{ charCount }} 字</p>
+        </section>
+        <section class="preview-pane pane-preview" aria-label="实时预览">
+          <div class="pane-head">
+            <h2 class="pane-title">实时预览</h2>
+            <span class="pane-hint">随编辑同步更新</span>
+          </div>
+          <SafeHtml class="preview-body lesson-content" :html="previewHtml" />
+        </section>
+      </div>
     </div>
 
     <!-- 未保存离开确认（四页统一文案） -->
@@ -135,108 +166,87 @@ const isPublished = computed(() =>
 </template>
 
 <style scoped>
-.editor-page {
-  max-width: 960px;
-  margin: 0 auto;
-  padding: 32px 24px 48px;
-  color: var(--fg);
-}
+/* A01 讲义编辑：H1 衬线页头、类型页签、左编辑右实时预览。 */
+.editor-page { max-width: none; margin: 0; padding: 0 0 48px; color: #222a29; font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.editor-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; margin: 0; padding: 0 0 4px; border: 0; background: transparent; }
+.lesson-head-info { flex: 1; min-width: 0; }
+.back-btn { display: inline-flex; align-items: center; gap: 5px; padding: 2px 0; border: 0; background: transparent; color: #136548; font-family: inherit; font-size: 13px; font-weight: 500; line-height: 1.4; cursor: pointer; }
+.back-btn:hover { color: #0e5239; text-decoration: underline; }
+.lesson-title-heading { margin: 8px 0 0; padding: 0; color: #202827; font-family: Georgia, "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, serif; font-size: 32px; font-weight: 600; line-height: 1.25; letter-spacing: -0.015em; }
+.title-input { display: block; width: 100%; min-width: 0; margin: 0; padding: 0; border: 0; outline: none; background: transparent; color: #202827; font: inherit; letter-spacing: inherit; }
+.title-input::placeholder { color: #9aa39f; }
+.title-input:focus-visible { outline: none; box-shadow: 0 2px 0 #136548; }
+.lesson-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin: 10px 0 0; color: #66706c; font-size: 13px; line-height: 1.6; }
+.meta-sep { color: #a2aaa6; }
+.type-badge { flex: none; padding: 2px 8px; border: 1px solid #d9e5dc; border-radius: 3px; background: #eef4ef; color: #136548; font-size: 12px; font-style: normal; font-weight: 500; white-space: nowrap; }
+.save-state { color: #66706c; white-space: nowrap; }
+.save-state.dirty { color: #9a5a16; font-weight: 500; }
+.meta-count { color: #8a938f; }
+.lesson-head-actions { display: flex; align-items: center; gap: 10px; flex: none; padding-top: 24px; }
+.ta-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 37px; padding: 0 16px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-family: inherit; font-size: 14px; font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; }
+.ta-btn:hover:not(:disabled) { border-color: #8f9e96; background: #f8f9f6; }
+.ta-btn-primary { border-color: #136548; background: #136548; color: #fff; }
+.ta-btn-primary:hover:not(:disabled) { border-color: #0e5239; background: #0e5239; }
+.ta-btn:disabled { opacity: .48; cursor: not-allowed; }
 
-/* ── 页头 ─────────────────────────────────────────────────────────── */
-.editor-header {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding-bottom: 16px;
-  margin-bottom: 24px;
-  border-bottom: 1px solid var(--border);
-}
-.back-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 6px 10px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 13px;
-  font-weight: 500;
-}
-.back-btn:hover { border-color: var(--border-strong); color: var(--fg); }
-.type-badge {
-  flex: none;
-  padding: 3px 8px;
-  border-radius: var(--radius-md);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 500;
-  font-style: normal;
-  white-space: nowrap;
-}
-.title-input {
-  flex: 1;
-  min-width: 220px;
-  font-size: 16px;
-  font-weight: 600;
-}
-.save-state { font-size: 12px; color: var(--muted); white-space: nowrap; }
-.save-state.dirty { color: var(--warning); }
-.save-btn { flex: none; }
-.publish-btn {
-  flex: none;
-  border: 1px solid var(--accent);
-  color: var(--accent);
-  background: var(--surface);
-  font-weight: 500;
-}
-.publish-btn:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-}
+.type-tabs { display: flex; align-items: center; gap: 30px; margin-top: 20px; border-bottom: 1px solid #cfd5cf; overflow-x: auto; }
+.type-tab { position: relative; display: inline-flex; align-items: center; min-height: 44px; padding: 0 1px; color: #66706c; font-size: 15px; white-space: nowrap; }
+.type-tab.is-active { color: #136548; font-weight: 600; }
+.type-tab.is-active::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 3px; background: #136548; }
+.type-tab.is-disabled { color: #7c8883; }
 
-/* ── 正文区 ───────────────────────────────────────────────────────── */
-.editor-body { min-height: 200px; }
-.skeleton-line { height: 18px; margin-bottom: 14px; }
-.mode-tabs { margin-bottom: 12px; }
-.content-textarea {
-  width: 100%;
-  min-height: 360px;
-  resize: vertical;
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.7;
+.editor-body { min-height: 260px; margin-top: 18px; }
+.skeleton-line { height: 18px; margin-bottom: 14px; border-radius: 3px; background: #eef0ec; }
+.mode-switch.mode-tabs { display: none; align-items: center; gap: 6px; margin-bottom: 12px; }
+.mode-tabs .tab { display: inline-flex; align-items: center; gap: 5px; min-height: 34px; padding: 0 12px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #34413e; font-family: inherit; font-size: 13px; cursor: pointer; }
+.mode-tabs .tab.active { border-color: #136548; background: #e1ebe3; color: #136548; font-weight: 500; }
+
+.lesson-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+.pane-edit { min-width: 0; padding-right: 30px; }
+.pane-preview { min-width: 0; min-height: 480px; padding-left: 32px; border-left: 1px solid #e1e4df; }
+.pane-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.pane-title { margin: 0; color: #202827; font-family: Georgia, "Noto Serif SC", "SimSun", serif; font-size: 21px; font-weight: 600; line-height: 1.4; }
+.pane-hint { color: #8a938f; font-size: 12px; white-space: nowrap; }
+.content-textarea { display: block; width: 100%; min-height: max(420px, calc(100dvh - 430px)); padding: 18px 20px; border: 1px solid #cfd5cf; border-radius: 4px; background: #f8f8f5; color: #222a29; font-family: "JetBrains Mono", Consolas, "SFMono-Regular", monospace; font-size: 14px; line-height: 1.85; resize: vertical; }
+.content-textarea:focus { outline: none; border-color: #136548; background: #fff; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
+.char-count { margin: 8px 0 0; color: #8a938f; font-size: 12px; text-align: right; }
+
+/* 预览渲染（与学生端同款排版，实时同步） */
+.preview-body { max-width: none; margin: 0; padding: 2px 0 24px; color: #222a29; font-size: 15px; line-height: 1.85; overflow-wrap: anywhere; }
+.preview-body :deep(p) { margin: 0 0 12px; }
+.preview-body :deep(h1), .preview-body :deep(h2), .preview-body :deep(h3) { margin: 22px 0 10px; color: #202827; font-family: Georgia, "Noto Serif SC", "Source Han Serif SC", "SimSun", serif; font-weight: 600; line-height: 1.4; }
+.preview-body :deep(h1) { font-size: 26px; }
+.preview-body :deep(h2) { font-size: 22px; }
+.preview-body :deep(h3) { font-size: 18px; }
+.preview-body :deep(pre) { overflow-x: auto; margin: 0 0 14px; padding: 14px 16px; border: 1px solid #e1e4df; border-radius: 4px; background: #f8f8f5; font-family: "JetBrains Mono", Consolas, monospace; font-size: 13px; line-height: 1.8; }
+.preview-body :deep(code) { padding: 1px 4px; border-radius: 3px; background: #f3f4f0; color: #222a29; font-family: "JetBrains Mono", Consolas, monospace; font-size: .92em; }
+.preview-body :deep(pre code) { padding: 0; background: transparent; font-size: inherit; }
+.preview-body :deep(a) { color: #136548; }
+.preview-body :deep(ul), .preview-body :deep(ol) { margin: 0 0 12px; padding-left: 22px; }
+.preview-body :deep(blockquote) { margin: 0 0 12px; padding: 10px 14px; border-left: 3px solid #b9c7bd; background: #f7f7f3; color: #4f5d58; }
+.preview-body :deep(table) { width: 100%; border-collapse: collapse; margin: 0 0 14px; font-size: 13px; }
+.preview-body :deep(th), .preview-body :deep(td) { padding: 6px 10px; border: 1px solid #e1e4df; text-align: left; }
+
+.error-card { max-width: 640px; margin: 36px auto; padding: 36px 24px; border: 1px solid #e1e4df; border-radius: 4px; background: #fff; text-align: center; }
+.error-card h2 { margin: 0 0 10px; color: #202827; font: 600 22px/1.35 Georgia, "Noto Serif SC", "SimSun", serif; }
+.error-card p { margin: 0 0 18px; color: #66706c; font-size: 14px; }
+
+@media (max-width: 1080px) {
+  .editor-header { flex-wrap: wrap; }
+  .lesson-head-actions { padding-top: 0; }
+  .mode-switch.mode-tabs { display: flex; }
+  .lesson-split { grid-template-columns: minmax(0, 1fr); }
+  .pane-edit { padding-right: 0; }
+  .pane-preview { min-height: 0; margin-top: 18px; padding: 18px 0 0; border-left: 0; border-top: 1px solid #e1e4df; }
+  .pane-edit.is-mobile-hidden, .pane-preview.is-mobile-hidden { display: none; }
 }
-.char-count { margin: 8px 0 0; color: var(--faint); font-size: 12px; text-align: right; }
-
-/* ── 预览渲染（与学生端同款排版） ─────────────────────────────────── */
-.preview-body { color: var(--muted); font-size: 14px; line-height: 1.7; overflow-wrap: anywhere; }
-.lesson-content :deep(p) { margin: 0 0 12px; }
-.lesson-content :deep(h1),
-.lesson-content :deep(h2),
-.lesson-content :deep(h3) { margin: 20px 0 10px; color: var(--fg); }
-.lesson-content :deep(pre) { padding: 12px 14px; overflow-x: auto; background: var(--surface-subtle); border-radius: var(--radius-md); }
-.lesson-content :deep(code) { background: var(--surface-subtle); border: 0; color: var(--fg); }
-.lesson-content :deep(a) { color: var(--accent); }
-.lesson-content :deep(ul),
-.lesson-content :deep(ol) { margin: 0 0 12px; padding-left: 22px; }
-.lesson-content :deep(blockquote) { margin: 0 0 12px; padding-left: 12px; border-left: 3px solid var(--border); color: var(--muted); }
-
-/* ── 错误态 ───────────────────────────────────────────────────────── */
-.error-card {
-  padding: 48px 24px;
-  text-align: center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+@media (max-width: 720px) {
+  .lesson-title-heading { font-size: 26px; }
+  .ta-btn { min-height: 44px; }
+  .type-tabs { gap: 22px; }
+  .lesson-head-actions { width: 100%; }
+  .lesson-head-actions .ta-btn-primary { flex: 1; }
+  .pane-hint { display: none; }
+  .content-textarea { min-height: 320px; }
 }
-.error-card h2 { margin: 0 0 8px; font-size: 18px; color: var(--fg); }
-.error-card p { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
-
-.editor-page { max-width: 1180px; margin-inline: auto; }
-.editor-header { position: sticky; top: var(--header-height); z-index: 15; background: var(--bg); }
-.content-textarea { min-height: max(360px, calc(100dvh - 270px)); font-size: 14px; }
-.preview-body { max-width: 780px; margin-inline: auto; font-size: 16px; line-height: 1.7; }
 </style>

@@ -1,269 +1,718 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+// F03/F04 普通实验评分工作台（教师 A01 全宽双栏）。
+// - 学生代码 / 输出 / 任务要求 / 历史在左，教师评分面板在右；默认不遮挡证据。
+// - 发布携带 expected_revision + operation_id；服务端确认成功后才进入下一份。
+// - 409 REVIEW_CONFLICT 保留本地草稿，展示打开时 / 当前生效 / 本页草稿，
+//   只在明确重审确认后基于最新 revision 再次提交。
+// - LabSubmission 继续使用原专用复核组件，绝不走普通评分 PATCH。
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { experimentsAPI } from '../../api/experiments.js'
+import { submissionsAPI } from '../../api/submissions.js'
 import { useAppStore } from '../../stores/app.js'
+import { useAuthStore } from '../../stores/auth.js'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import SubmissionSnapshotCell from '../../components/teacher/SubmissionSnapshotCell.vue'
-import SubmissionReviewPanel from '../../components/teacher/SubmissionReviewPanel.vue'
+import ExperimentGradingPanel from '../../components/submission/ExperimentGradingPanel.vue'
+import ReviewConflictDialog from '../../components/submission/ReviewConflictDialog.vue'
 import LabReviewPanel from '../../components/labs/LabReviewPanel.vue'
 import StageClassProgressPanel from '../../components/labs/StageClassProgressPanel.vue'
-import { submissionStatus } from '../../components/labs/labHelpers.js'
 import { formatDateTime } from '../../utils/format.js'
+import {
+  fetchExperimentReviewHistory, newOperationId, normalizeReviewHistory, parseApiError, parseReviewConflict, reviewSnapshot,
+} from '../../components/submission/experimentReview.js'
+import {
+  positiveInt, readString, rolePrefix, safeReturnTo,
+} from '../../components/submission/queryState.js'
+import { useSubmissionContext } from '../../components/submission/useSubmissionContext.js'
 
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+const auth = useAuthStore()
+const context = useSubmissionContext()
+
+const id = computed(() => positiveInt(route.params?.id) || route.params?.id)
+const area = computed(() => (String(route.path || '').startsWith('/admin') || auth.isAdmin ? 'admin' : 'teacher'))
+const prefix = computed(() => rolePrefix(area.value))
+const defaultReturn = computed(() => `${prefix.value}/submissions/unified`)
+const returnTo = computed(() => safeReturnTo(readString(route.query?.return_to, '')) || defaultReturn.value)
+const returnSource = computed(() => (returnTo.value.includes('/submissions/unified') ? 'unified' : 'experiment-queue'))
+const teacherId = computed(() => auth.user?.id ?? auth.user?.username ?? 'anon')
 
 const submission = ref(null)
+const effectiveSubmission = ref(null)
 const loading = ref(true)
 const loadError = ref(false)
+const forbidden = ref(false)
+const notFound = ref(false)
 const saving = ref(false)
+const serverError = ref('')
+const accessLost = ref(false)
+const finishedBatch = ref(false)
 const showEmptyCells = ref(false)
 const labEnabled = ref(false)
+const payloadReadonly = ref(false)
+const activeTab = ref('submission')
+const panelRef = ref(null)
+
+const history = ref([])
+const historyLoading = ref(false)
+const historyError = ref('')
+const historyLoaded = ref(false)
+
+const queueItems = ref([])
+const queueError = ref(false)
+
+const conflict = reactive({
+  open: false,
+  baseline: {},
+  current: null,
+  currentRevision: null,
+  loadingCurrent: false,
+  permissionLost: false,
+  loadError: '',
+  submitting: false,
+  submitError: '',
+})
+const draftForDialog = ref({ scoreText: '未填写', feedback: '' })
+let pendingPublish = null
+let reconfirmOperation = null
 
 const cells = computed(() => {
-  if (!submission.value?.cells_snapshot) return []
-  const cellMap = submission.value.cell_metadata || {}
-  const outputs = submission.value.outputs_snapshot || {}
-
-  return Object.entries(submission.value.cells_snapshot).map(([id, source], index) => {
-    const meta = cellMap[id] || {}
+  const detail = submission.value
+  if (!detail?.cells_snapshot) return []
+  const cellMap = detail.cell_metadata || {}
+  const outputs = detail.outputs_snapshot || {}
+  return Object.entries(detail.cells_snapshot).map(([cellId, source], index) => {
+    const meta = cellMap[cellId] || {}
     return {
-      id,
-      // 防御：历史数据可能嵌套为 {"cells": {...}}，source 非字符串时置空，避免渲染崩溃
-      source: typeof source === 'string' ? (source || '') : '',
+      id: cellId,
+      // Historical data may nest {"cells": {...}}; never crash on non-string source.
+      source: typeof source === 'string' ? source : '',
       type: meta.type || 'code',
       order: meta.order ?? index,
-      outputs: outputs[id] || null,
+      outputs: outputs[cellId] || null,
     }
   }).sort((a, b) => a.order - b.order)
 })
-
-const visibleCells = computed(() => {
-  if (showEmptyCells.value) return cells.value
-  return cells.value.filter((cell) => cell.source.trim() || cell.outputs?.outputs?.length)
+const nonEmptyCells = computed(() => cells.value.filter((cell) => cell.source.trim() || cell.outputs?.outputs?.length))
+const visibleCells = computed(() => (showEmptyCells.value ? cells.value : nonEmptyCells.value))
+const emptyCellCount = computed(() => cells.value.length - nonEmptyCells.value.length)
+const hasAnyOutput = computed(() => cells.value.some((cell) => {
+  const out = cell.outputs
+  return Boolean(out) && ((Array.isArray(out.outputs) && out.outputs.length > 0) || out.execution_count != null)
+}))
+const taskRequirement = computed(() => {
+  const detail = submission.value || {}
+  for (const key of ['task_requirement', 'entry_description', 'task_description', 'description', 'requirements', 'requirement', 'prompt']) {
+    const value = detail[key]
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return ''
 })
-const emptyCellCount = computed(() => cells.value.length - cells.value.filter(
-  (cell) => cell.source.trim() || cell.outputs?.outputs?.length,
-).length)
-const isGraded = computed(() => submission.value?.score != null)
-const avatarText = computed(() => {
-  const value = submission.value?.student_name || submission.value?.student_username || '学'
-  return value.trim().slice(0, 1)
+const isReadonly = computed(() => Boolean(context.isReadonly.value) || payloadReadonly.value)
+const blockedReason = computed(() => {
+  if (accessLost.value) return '你已无权查看或修改这份提交的最新评分；本页草稿仅保留在本机，不会自动上传。'
+  if (isReadonly.value) return '当前学期已关闭或教学班只读，不能修改评分。'
+  return ''
+})
+const headingContext = computed(() => {
+  const detail = submission.value || {}
+  const fromContext = context.currentOffering.value
+  const course = detail.course_name || fromContext?.course_title || fromContext?.course_name || ''
+  const className = detail.class_name || detail.offering_name || fromContext?.class_name || fromContext?.name || ''
+  const code = detail.offering_code || fromContext?.offering_code || fromContext?.code || ''
+  const term = detail.term_name || fromContext?.term_name || ''
+  const isolated = !className && !detail.offering_id && detail.entry_type === 'module'
+  return {
+    course,
+    className: className || (isolated ? '独立实验' : ''),
+    code,
+    term,
+  }
 })
 
-async function load() {
-  loading.value = true
+const currentIndex = computed(() => queueItems.value.findIndex((item) => String(item.id) === String(submission.value?.id)))
+const prevItem = computed(() => (currentIndex.value > 0 ? queueItems.value[currentIndex.value - 1] : null))
+const nextItem = computed(() => (currentIndex.value >= 0 ? queueItems.value[currentIndex.value + 1] || null : null))
+const positionText = computed(() => (currentIndex.value >= 0 ? `${currentIndex.value + 1} / ${queueItems.value.length}` : ''))
+
+const backLabel = computed(() => (returnSource.value === 'unified' ? '返回提交与评分' : '返回批改队列'))
+
+function showToast(message, type = 'info') {
+  try { app.showToast(message, type) } catch { /* toast is optional in isolation */ }
+}
+
+function mergeSavedResponse(saved, payload, baseline) {
+  const source = saved && typeof saved === 'object' ? saved : {}
+  const next = { ...(baseline || {}), ...source }
+  if (!('score' in source) && payload && 'score' in payload) next.score = payload.score
+  if (!('feedback' in source) && payload && 'feedback' in payload) next.feedback = payload.feedback
+  if (!Number.isInteger(source.review_revision) && Number.isInteger(baseline?.review_revision)) {
+    next.review_revision = baseline.review_revision + 1
+  }
+  return next
+}
+
+async function loadDetail({ silent = false, keepPanel = false } = {}) {
+  if (!silent) loading.value = true
   loadError.value = false
+  forbidden.value = false
+  notFound.value = false
   try {
-    const res = await experimentsAPI.getSubmission(route.params.id)
-    submission.value = res.data
-    labEnabled.value = Boolean(res.data.lab_enabled)
-  } catch {
-    loadError.value = true
-    app.showToast('加载提交详情失败', 'error')
+    const res = await experimentsAPI.getSubmission(id.value)
+    const data = res.data
+    submission.value = data
+    effectiveSubmission.value = { ...data }
+    labEnabled.value = Boolean(data?.lab_enabled)
+    payloadReadonly.value = Boolean(data?.read_only ?? data?.readonly ?? false)
+    if (!keepPanel) serverError.value = ''
+    return data
+  } catch (error) {
+    const parsed = parseApiError(error)
+    if (silent) throw error
+    if (parsed.status === 403 || ['FORBIDDEN', 'OFFERING_NOT_FOUND'].includes(parsed.code)) forbidden.value = true
+    else if (parsed.status === 404 || ['SUBMISSION_NOT_FOUND', 'RECORD_NOT_FOUND', 'RECORD_SCOPE_CHANGED'].includes(parsed.code)) notFound.value = true
+    else loadError.value = true
+    return null
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
-async function submitReview({ score, feedback }) {
-  if (saving.value || !submission.value || labEnabled.value) return
-  if (score != null && (!Number.isFinite(score) || score < 0 || score > 100)) {
-    app.showToast('评分必须在 0-100 之间', 'error')
-    return
-  }
-  // PATCH only the teacher's edits. A stale tab must not roll back a score
-  // when changing feedback, or roll back feedback when changing the score.
-  const original = submission.value
-  const payload = {}
-  if (score != null && score !== original.score) payload.score = score
-  if (feedback !== (original.feedback || '').trim()) payload.feedback = feedback
-  if (!Object.keys(payload).length) {
-    app.showToast(score == null && !feedback ? '请填写评分或反馈' : '评分和反馈没有修改', 'info')
-    return
-  }
-
-  saving.value = true
+async function loadHistory({ force = false } = {}) {
+  if (historyLoading.value) return
+  if (historyLoaded.value && !force) return
+  historyLoading.value = true
+  historyError.value = ''
   try {
-    await experimentsAPI.updateReview(original.id, payload)
-    app.showToast('评分已保存', 'success')
-    await load()
+    const res = await fetchExperimentReviewHistory(id.value)
+    history.value = normalizeReviewHistory(res?.data)
+    historyLoaded.value = true
+  } catch {
+    history.value = []
+    historyError.value = '评分历史暂时无法读取；不影响查看本次提交与评分。'
+  } finally {
+    historyLoading.value = false
+  }
+}
+
+function openHistory() {
+  activeTab.value = 'history'
+  loadHistory()
+}
+
+function queueParamsFromReturn() {
+  let parsed
+  try { parsed = new URL(returnTo.value, 'http://dai.internal') } catch { return null }
+  return { pathname: parsed.pathname, search: new URLSearchParams(parsed.search) }
+}
+
+async function loadQueue() {
+  queueError.value = false
+  queueItems.value = []
+  const target = queueParamsFromReturn()
+  if (!target) return
+  try {
+    if (target.pathname.endsWith('/submissions/unified') && typeof submissionsAPI.unified === 'function') {
+      const params = { page: 1, page_size: 100 }
+      for (const key of ['q', 'course_id', 'offering_id', 'kind', 'status', 'entry_id', 'entry_type', 'sort']) {
+        if (searchValue(target.search, key)) params[key] = searchValue(target.search, key)
+      }
+      for (const key of ['course_id', 'offering_id', 'entry_id']) if (params[key]) params[key] = Number(params[key])
+      if (!params.kind) params.kind = 'experiment'
+      if (!params.status) params.status = 'pending'
+      const res = await submissionsAPI.unified(params)
+      const rows = Array.isArray(res.data?.items) ? res.data.items : []
+      queueItems.value = rows.filter((row) => row.kind === 'experiment').map((row) => ({
+        id: row.id, title: row.entry_title, studentName: row.student_name, score: row.score,
+      }))
+    } else if (target.pathname.endsWith('/submissions') && typeof experimentsAPI.listSubmissions === 'function') {
+      const params = { page: 1, page_size: 100 }
+      for (const key of ['q', 'course_id', 'entry_id', 'entry_type', 'review_status', 'sort']) {
+        const value = searchValue(target.search, key)
+        if (value) params[key] = value
+      }
+      for (const key of ['course_id', 'entry_id']) if (params[key]) params[key] = Number(params[key])
+      if (!params.sort) params.sort = 'submitted_desc'
+      if (!params.review_status) params.review_status = 'pending'
+      const res = await experimentsAPI.listSubmissions(params)
+      const rows = Array.isArray(res.data?.items) ? res.data.items : []
+      queueItems.value = rows.map((row) => ({
+        id: row.id, title: row.entry_name, studentName: row.student_name, score: row.score,
+      }))
+    } else {
+      queueItems.value = []
+    }
+  } catch {
+    queueError.value = true
+    queueItems.value = []
+  }
+}
+function searchValue(search, key) {
+  return search instanceof URLSearchParams ? search.get(key) : ''
+}
+
+function detailRouteFor(targetId) {
+  return { path: `${prefix.value}/submissions/${targetId}`, query: { return_to: returnTo.value } }
+}
+function goSibling(item) {
+  if (!item || saving.value) return
+  router.push(detailRouteFor(item.id))
+}
+function goBack() {
+  router.push(returnTo.value)
+}
+
+async function reloadAfterSave() {
+  try {
+    const data = await loadDetail({ silent: true, keepPanel: true })
+    if (data) {
+      submission.value = data
+      effectiveSubmission.value = { ...data }
+      labEnabled.value = Boolean(data.lab_enabled)
+    }
+  } catch {
+    // The save already succeeded; keep the server response as the visible baseline.
+  }
+  await loadHistory({ force: true })
+}
+
+async function performSave(payload, intent) {
+  saving.value = true
+  serverError.value = ''
+  try {
+    const res = await experimentsAPI.updateReview(submission.value.id, payload)
+    const baseline = effectiveSubmission.value || submission.value
+    const saved = mergeSavedResponse(res?.data, payload, baseline)
+    effectiveSubmission.value = saved
+    submission.value = { ...submission.value, ...saved }
+    panelRef.value?.markPublished(saved)
+    pendingPublish = null
+    reconfirmOperation = null
+    conflict.open = false
+    conflict.submitting = false
+    accessLost.value = false
+    finishedBatch.value = false
+    await loadHistory({ force: true })
+    if (intent === 'next' && nextItem.value) {
+      showToast('评分已发布，正在进入下一份', 'success')
+      router.push(detailRouteFor(nextItem.value.id))
+      return { ok: true, navigated: true }
+    }
+    await reloadAfterSave()
+    if (intent === 'next' && !nextItem.value) {
+      finishedBatch.value = true
+      showToast('评分已发布，本批已处理到最后一份', 'success')
+    } else {
+      showToast('评分已发布', 'success')
+    }
+    return { ok: true, navigated: false }
   } catch (error) {
-    app.showToast(error.response?.data?.detail?.message || '评分失败', 'error')
+    const parsed = parseApiError(error)
+    const isConflict = parsed.status === 409 && (parsed.code === 'REVIEW_CONFLICT' || parsed.fields?.current || parsed.fields?.current_revision != null)
+    if (isConflict) {
+      await openConflict(error)
+      return { ok: false, conflict: true, error: parsed }
+    }
+    let message = parsed.message || '评分保存失败，草稿已保留，请稍后重试。'
+    if (parsed.code === 'OFFERING_READ_ONLY') message = parsed.message || '当前学期或教学班只读，不能保存评分。'
+    if (parsed.code === 'LAB_REVIEW_REQUIRED') message = parsed.message || '该提交需使用实验评测复核入口并填写改分原因。'
+    if (parsed.code === 'REASON_REQUIRED') message = parsed.message || '已有分数再次改分时必须填写改分原因。'
+    if (parsed.code === 'INVALID_SCORE') message = parsed.message || '分数不符合规则（0–100，新改分需 0.5 步长）。'
+    if (parsed.status === 403 || parsed.code === 'FORBIDDEN') {
+      accessLost.value = true
+      message = '你已无权修改这份提交的评分；本页草稿仍保留在本机。'
+    }
+    serverError.value = message
+    return { ok: false, conflict: false, message }
   } finally {
     saving.value = false
   }
 }
 
-function goBack() {
-  const role = route.meta?.role
-  router.push(role === 'admin' ? '/admin/submissions' : '/teacher/submissions')
+async function openConflict(error) {
+  const parsed = parseReviewConflict(error)
+  conflict.baseline = reviewSnapshot(effectiveSubmission.value || submission.value)
+  conflict.current = parsed.current
+  conflict.currentRevision = parsed.currentRevision
+  conflict.permissionLost = parsed.permissionLost
+  conflict.loadError = ''
+  conflict.submitError = ''
+  conflict.submitting = false
+  draftForDialog.value = panelRef.value?.getDraft() || { scoreText: '未填写', feedback: '' }
+  conflict.open = true
+  if (conflict.permissionLost) accessLost.value = true
+  if (conflict.current || conflict.permissionLost) return
+  // The 409 response only includes `current` when the teacher may still view it.
+  // With an older backend / omitted payload, refresh the safe read-only detail.
+  conflict.loadingCurrent = true
+  try {
+    const res = await experimentsAPI.getSubmission(id.value)
+    conflict.current = res.data
+    if (Number.isInteger(res.data?.review_revision)) conflict.currentRevision = res.data.review_revision
+  } catch (readError) {
+    const parsedRead = parseApiError(readError)
+    if ([403, 404].includes(parsedRead.status) || ['FORBIDDEN', 'SUBMISSION_NOT_FOUND', 'RECORD_NOT_FOUND', 'OFFERING_NOT_FOUND'].includes(parsedRead.code)) {
+      conflict.permissionLost = true
+      accessLost.value = true
+    } else {
+      conflict.loadError = '无法读取当前生效版本，请检查网络后重试。'
+    }
+  } finally {
+    conflict.loadingCurrent = false
+  }
 }
 
-onMounted(load)
+async function onPublish({ payload, intent }) {
+  if (saving.value) return
+  pendingPublish = { payload, intent }
+  await performSave(payload, intent)
+}
+
+function adoptConflictCurrent() {
+  if (!conflict.current || conflict.loadingCurrent || conflict.permissionLost || saving.value) return
+  const current = conflict.current
+  const currentRevision = Number.isInteger(conflict.currentRevision)
+    ? conflict.currentRevision
+    : Number.isInteger(current.review_revision) ? current.review_revision : effectiveSubmission.value?.review_revision
+  const merged = { ...(effectiveSubmission.value || {}), ...current, review_revision: currentRevision }
+  panelRef.value?.adoptCurrent(current)
+  effectiveSubmission.value = merged
+  submission.value = { ...(submission.value || {}), ...current, review_revision: currentRevision }
+  conflict.open = false
+  conflict.submitting = false
+  conflict.submitError = ''
+  pendingPublish = null
+  reconfirmOperation = null
+  serverError.value = ''
+  accessLost.value = false
+  showToast('已采用当前生效版本，可在此基础修改', 'info')
+}
+
+async function reconfirmConflict() {
+  if (!pendingPublish || conflict.submitting || saving.value) return
+  const revision = Number.isInteger(conflict.currentRevision) ? conflict.currentRevision : conflict.current?.review_revision
+  if (!Number.isInteger(revision)) {
+    conflict.submitError = '当前版本缺少修订号，请刷新详情后再试；本页草稿已保留。'
+    return
+  }
+  conflict.submitting = true
+  conflict.submitError = ''
+  const basePayload = { ...pendingPublish.payload, expected_revision: revision }
+  delete basePayload.operation_id
+  const signature = JSON.stringify(basePayload)
+  if (!reconfirmOperation || reconfirmOperation.signature !== signature) {
+    reconfirmOperation = { signature, id: newOperationId() }
+  }
+  const payload = { ...basePayload, operation_id: reconfirmOperation.id }
+  const result = await performSave(payload, pendingPublish.intent)
+  if (!result.ok) {
+    conflict.submitting = false
+    if (result.conflict) conflict.submitError = '评分在此期间又被其他页面更新，请重新核对当前生效版本后再次明确确认。'
+    else conflict.submitError = result.message || '重新提交失败，本页草稿已保留。'
+  }
+}
+
+function onDialogModelValue(value) {
+  if (value) return
+  if (conflict.submitting || saving.value) return
+  conflict.open = false
+  conflict.submitError = ''
+  if (pendingPublish) {
+    serverError.value = '这份提交已在其他页面更新：本页草稿已保留，请先核对当前生效版本后再决定是否重新提交。'
+  }
+}
+
+function onLabReviewed() {
+  reloadAfterSave()
+}
+
+function resetForRoute() {
+  conflict.open = false
+  pendingPublish = null
+  reconfirmOperation = null
+  serverError.value = ''
+  accessLost.value = false
+  finishedBatch.value = false
+  showEmptyCells.value = false
+  activeTab.value = 'submission'
+  history.value = []
+  historyLoaded.value = false
+  historyError.value = ''
+  labEnabled.value = false
+  payloadReadonly.value = false
+  submission.value = null
+  effectiveSubmission.value = null
+}
+
+watch(() => route.params?.id, (next, previous) => {
+  if (next == null || String(next) === String(previous)) return
+  resetForRoute()
+  loadDetail()
+})
+
+watch(() => route.query?.return_to, (next, previous) => {
+  if (next === previous) return
+  loadQueue()
+})
+
+onMounted(() => {
+  context.load()
+  loadDetail()
+  loadQueue()
+})
+onBeforeUnmount(() => { /* route navigation aborts late state naturally */ })
 </script>
 
 <template>
   <AppLayout content-mode="workspace">
-    <div class="detail-page">
-      <button type="button" class="back-button" @click="goBack">
-        <AppIcon name="back" :size="17" />
-        返回提交列表
-      </button>
+    <div class="ta-page detail-page">
+      <div v-if="loading" class="sm-detail-skeleton" aria-label="正在加载提交详情" aria-busy="true">
+        <div class="sk-title"></div>
+        <div class="sk-sub"></div>
+        <div class="sk-grid"><div class="sk-block"></div><div class="sk-block"></div></div>
+      </div>
 
-      <div v-if="loading" class="detail-loading">
-        <div class="skeleton title-skeleton"></div>
-        <div class="skeleton meta-skeleton"></div>
-        <div class="loading-grid">
-          <div class="skeleton content-skeleton"></div>
-          <div class="skeleton review-skeleton"></div>
+      <template v-else-if="forbidden">
+        <div class="sm-state" role="alert">
+          <AppIcon name="warning" :size="26" />
+          <h2>无权查看这份提交</h2>
+          <p>你已不在此课程或教学班的权限范围内，无法查看学生提交或评分。已有草稿仅保留在本机，不会自动上传。</p>
+          <button type="button" class="ta-btn ta-btn-ghost" @click="goBack">{{ backLabel }}</button>
         </div>
-      </div>
+      </template>
 
-      <div v-else-if="loadError" class="error-panel">
-        <span><AppIcon name="warning" :size="26" /></span>
-        <strong>提交详情暂时无法加载</strong>
-        <p>请稍后重试，或返回提交列表选择其他记录。</p>
-        <button type="button" class="secondary-button" @click="load">重新加载</button>
-      </div>
+      <template v-else-if="notFound">
+        <div class="sm-state">
+          <AppIcon name="assignment" :size="26" />
+          <h2>提交记录不存在或已不可见</h2>
+          <p>该提交可能已被删除、撤回，或不在当前教学班的可见范围内。</p>
+          <button type="button" class="ta-btn ta-btn-ghost" @click="goBack">{{ backLabel }}</button>
+        </div>
+      </template>
+
+      <template v-else-if="loadError">
+        <div class="sm-state" role="alert">
+          <AppIcon name="warning" :size="26" />
+          <h2>提交详情暂时无法加载</h2>
+          <p>请检查网络连接后重试；返回来源与筛选仍保留在地址栏中。</p>
+          <div class="sm-state-actions">
+            <button type="button" class="ta-btn ta-btn-ghost" @click="loadDetail()">重新加载</button>
+            <button type="button" class="ta-btn ta-btn-ghost" @click="goBack">{{ backLabel }}</button>
+          </div>
+        </div>
+      </template>
 
       <template v-else-if="submission">
-        <header class="page-head">
-          <h1>提交详情 / 评分工作台</h1>
-          <p>查看学生实验快照并完成评分反馈</p>
+        <header class="sm-detail-head">
+          <div class="sm-detail-title-wrap">
+            <h1 class="sm-detail-title">{{ submission.entry_name || '未命名实验' }} <small>第 {{ submission.attempt_number || 1 }} 次提交</small></h1>
+            <div class="sm-detail-sub">
+              <button type="button" class="ta-link sm-back-link" @click="goBack">← {{ backLabel }}</button>
+              <span class="sm-head-context">
+                <template v-if="headingContext.course || headingContext.className">
+                  <span>{{ headingContext.course || '当前教学班' }}</span>
+                  <span class="sm-slash">/</span>
+                  <span>{{ headingContext.className || '实验教学' }}</span>
+                  <template v-if="headingContext.term"><span class="sm-slash">·</span><span>{{ headingContext.term }}</span></template>
+                </template>
+                <span v-else>独立实验</span>
+              </span>
+            </div>
+          </div>
+          <div class="sm-detail-nav">
+            <button type="button" class="ta-btn ta-btn-ghost" :disabled="saving || !prevItem" @click="goSibling(prevItem)">上一份</button>
+            <span class="sm-position" aria-live="polite">{{ positionText }}</span>
+            <button type="button" class="ta-btn ta-btn-ghost" :disabled="saving || !nextItem" @click="goSibling(nextItem)">下一份</button>
+          </div>
         </header>
 
-        <section class="submission-meta" aria-label="提交信息">
-          <div class="student-summary">
-            <span class="student-avatar" aria-hidden="true">{{ avatarText }}</span>
-            <span>
-              <strong>{{ submission.student_name || '未命名学生' }}</strong>
-              <small>账号：{{ submission.student_username || '—' }}</small>
-            </span>
-          </div>
-          <dl>
-            <div><dt>实验名称</dt><dd>{{ submission.entry_name || '未命名实验' }}</dd></div>
-            <div><dt>所属课程</dt><dd>{{ submission.course_name || '独立实验' }}</dd></div>
-            <div><dt>提交次数</dt><dd><span class="attempt-pill">第 {{ submission.attempt_number }} 次提交</span></dd></div>
-            <div><dt>提交时间</dt><dd>{{ formatDateTime(submission.submitted_at) }}</dd></div>
-            <div>
-              <dt>当前状态</dt>
-              <dd><span class="status-pill" :class="isGraded ? 'graded' : 'pending'">{{ submissionStatus(submission) }}</span></dd>
-            </div>
-          </dl>
-        </section>
+        <div v-if="finishedBatch" class="ta-alert sm-success-banner" role="status">
+          本批已处理到最后一份，评分已发布并记录历史。
+          <button type="button" class="ta-link" @click="goBack">{{ backLabel }}</button>
+        </div>
+        <div v-if="labEnabled" class="ta-alert is-info" role="status">
+          本次提交属于实验评测（LabSubmission）专用复核路径：请使用右侧的专用复核面板，普通评分入口不会绕过评测复核。
+        </div>
+        <div v-if="accessLost" class="ta-alert is-danger" role="alert">
+          你已无权查看或修改这份提交的最新评分。本页草稿仍保留在本机，可复制评语后返回列表。
+        </div>
 
-        <div class="workspace-grid">
-          <section class="snapshot-panel">
-            <header class="panel-head">
-              <div>
-                <h2>学生提交内容</h2>
-                <p>提交时的 Notebook 内容与执行输出，仅供查看</p>
+        <div class="sm-workbench">
+          <section class="sm-left">
+            <div class="sm-tab-row">
+              <nav class="ta-tabs sm-detail-tabs" role="tablist" aria-label="实验提交内容">
+                <button type="button" role="tab" class="ta-tab" :class="{ 'is-active': activeTab === 'submission' }" :aria-selected="activeTab === 'submission'" @click="activeTab = 'submission'">学生提交</button>
+                <button type="button" role="tab" class="ta-tab" :class="{ 'is-active': activeTab === 'task' }" :aria-selected="activeTab === 'task'" @click="activeTab = 'task'">任务要求</button>
+                <button type="button" role="tab" class="ta-tab" :class="{ 'is-active': activeTab === 'history' }" :aria-selected="activeTab === 'history'" @click="activeTab = 'history'; loadHistory()">历史记录</button>
+              </nav>
+              <span class="sm-submitted-meta">{{ formatDateTime(submission.submitted_at) }} 提交</span>
+            </div>
+
+            <template v-if="activeTab === 'submission'">
+              <div v-if="!hasAnyOutput" class="sm-no-output" role="status">
+                学生提交前没有运行代码。当前只读快照中没有输出。
               </div>
-              <span>{{ visibleCells.length }} / {{ cells.length }} 个内容块</span>
-            </header>
+              <div v-if="visibleCells.length" class="sm-cell-list">
+                <SubmissionSnapshotCell v-for="cell in visibleCells" :key="cell.id" :cell="cell" />
+              </div>
+              <div v-else class="sm-empty-inline">该提交没有可展示的内容。</div>
+              <footer v-if="emptyCellCount" class="sm-snapshot-footer">
+                <span>{{ emptyCellCount }} 个空单元格{{ showEmptyCells ? '已展开' : '已收起' }}</span>
+                <button type="button" class="ta-link" @click="showEmptyCells = !showEmptyCells">
+                  {{ showEmptyCells ? '收起空单元格' : '展开全部' }}
+                </button>
+              </footer>
+            </template>
 
-            <div v-if="visibleCells.length" class="cell-list">
-              <SubmissionSnapshotCell v-for="cell in visibleCells" :key="cell.id" :cell="cell" />
-            </div>
-            <div v-else class="empty-content">该提交没有可展示的内容</div>
+            <template v-else-if="activeTab === 'task'">
+              <div class="sm-prose-card">
+                <h2>任务要求</h2>
+                <p v-if="taskRequirement" class="sm-prose">{{ taskRequirement }}</p>
+                <p v-else class="sm-empty-inline">提交详情未返回任务要求，可在实验内容页核对学生任务说明。</p>
+                <p class="ta-help">提交快照为只读内容，教师评分只记录分数与反馈，不会改动学生代码或运行结果。</p>
+              </div>
+            </template>
 
-            <footer v-if="emptyCellCount" class="snapshot-footer">
-              <span>{{ emptyCellCount }} 个空单元格{{ showEmptyCells ? '已展开' : '已收起' }}</span>
-              <button type="button" @click="showEmptyCells = !showEmptyCells">
-                {{ showEmptyCells ? '收起空单元格' : '展开全部' }}
-                <AppIcon :name="showEmptyCells ? 'chevron-up' : 'chevron-down'" :size="16" />
-              </button>
-            </footer>
+            <template v-else>
+              <div class="sm-prose-card" aria-label="评分历史">
+                <div class="sm-history-head">
+                  <h2>评分历史</h2>
+                  <button type="button" class="ta-btn ta-btn-ghost ta-btn-sm" :disabled="historyLoading" @click="loadHistory({ force: true })">刷新历史</button>
+                </div>
+                <p v-if="historyLoading" class="sm-empty-inline" role="status">正在加载评分历史…</p>
+                <div v-else-if="historyError" class="ta-alert is-warning" role="status">
+                  {{ historyError }}
+                  <button type="button" class="ta-link" @click="loadHistory({ force: true })">重试</button>
+                </div>
+                <ol v-else-if="history.length" class="sm-history-list">
+                  <li v-for="item in history" :key="item.id ?? item.revision" class="sm-history-item">
+                    <div class="sm-history-line">
+                      <strong>{{ item.actionLabel }}</strong>
+                      <span v-if="item.revision != null" class="sm-muted-inline">修订 {{ item.revision }}</span>
+                      <span class="sm-muted-inline">{{ item.actorName }} · {{ formatDateTime(item.createdAt) }}</span>
+                    </div>
+                    <p class="sm-history-diff">
+                      成绩：{{ item.scoreBefore ?? '未评分' }} → {{ item.scoreAfter ?? '未评分' }}
+                    </p>
+                    <p v-if="item.feedbackBefore !== item.feedbackAfter" class="sm-history-feedback">
+                      评语：{{ item.feedbackBefore || '（空）' }} → {{ item.feedbackAfter || '（空）' }}
+                    </p>
+                    <p v-if="item.reason" class="sm-history-reason">原因：{{ item.reason }}</p>
+                  </li>
+                </ol>
+                <p v-else class="sm-empty-inline">暂无评分历史记录。首次给分、改分与仅改评语会分别记录在这里。</p>
+              </div>
+            </template>
           </section>
 
-          <div>
-            <StageClassProgressPanel v-if="submission.record_id && submission.lab_enabled" :key="submission.record_id" :record-id="submission.record_id" />
-            <LabReviewPanel v-if="labEnabled" :key="submission.id" :submission-id="submission.id" :enabled="labEnabled" @enabled="labEnabled = $event" @reviewed="load" />
-            <SubmissionReviewPanel v-if="!labEnabled" :submission="submission" :saving="saving" @submit="submitReview" />
+          <div class="sm-right">
+            <template v-if="labEnabled">
+              <StageClassProgressPanel v-if="submission.record_id" :key="submission.record_id" :record-id="submission.record_id" />
+              <LabReviewPanel :key="'lab-' + submission.id" :submission-id="submission.id" :enabled="labEnabled" @enabled="labEnabled = $event" @reviewed="onLabReviewed" />
+            </template>
+            <ExperimentGradingPanel
+              v-else
+              ref="panelRef"
+              :key="'grade-' + submission.id"
+              :submission="effectiveSubmission || submission"
+              :saving="saving"
+              :read-only="isReadonly || accessLost"
+              :blocked-reason="blockedReason"
+              :server-error="serverError"
+              :teacher-id="teacherId"
+              :source-key="returnSource"
+              @publish="onPublish"
+              @open-history="openHistory"
+            />
           </div>
         </div>
+
+        <ReviewConflictDialog
+          :model-value="conflict.open"
+          :baseline="conflict.baseline"
+          :current="conflict.current"
+          :current-revision="conflict.currentRevision"
+          :draft="draftForDialog"
+          :loading-current="conflict.loadingCurrent"
+          :permission-lost="conflict.permissionLost"
+          :load-error="conflict.loadError"
+          :submitting="conflict.submitting || saving"
+          :submit-error="conflict.submitError"
+          @update:model-value="onDialogModelValue"
+          @adopt-current="adoptConflictCurrent"
+          @reconfirm="reconfirmConflict"
+        />
       </template>
     </div>
   </AppLayout>
 </template>
 
 <style scoped>
-.detail-page { display: flex; flex-direction: column; gap: 18px; }
-.back-button { width: fit-content; padding: 4px 0; display: inline-flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--accent); font-size: 13px; cursor: pointer; }
-.back-button:hover { color: var(--accent-hover); }
-.page-head h1 { margin: 0 0 5px; color: var(--fg); font-size: 28px; line-height: 1.2; letter-spacing: -.025em; }
-.page-head p { margin: 0; color: var(--muted); font-size: 13px; }
-
-.submission-meta { display: grid; grid-template-columns: 230px minmax(0, 1fr); align-items: center; padding: 18px 20px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: none; }
-.student-summary { display: flex; align-items: center; gap: 12px; padding-right: 20px; border-right: 1px solid var(--border); }
-.student-avatar { width: 46px; height: 46px; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-size: 20px; font-weight: 600; }
-.student-summary > span:last-child { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
-.student-summary strong { overflow: hidden; color: var(--fg); font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
-.student-summary small { color: var(--muted); font-size: 11px; }
-.submission-meta dl { display: grid; grid-template-columns: 1.15fr 1.15fr .9fr 1.3fr .8fr; margin: 0; }
-.submission-meta dl > div { min-width: 0; padding: 0 18px; border-right: 1px solid var(--border); }
-.submission-meta dl > div:last-child { border-right: 0; }
-.submission-meta dt { margin-bottom: 5px; color: var(--faint); font-size: 11px; }
-.submission-meta dd { overflow: hidden; margin: 0; color: var(--fg); font-size: 12.5px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.attempt-pill, .status-pill { display: inline-flex; width: fit-content; padding: 4px 8px; border: 1px solid var(--accent-soft); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 500; }
-.status-pill.pending { border-color: var(--warning-bg); background: var(--warning-bg); color: var(--warning); }
-.status-pill.graded { border-color: var(--success-bg); background: var(--success-bg); color: var(--success); }
-
-.workspace-grid { display: grid; grid-template-columns: minmax(0, 1fr) 360px; align-items: start; gap: 18px; }
-.snapshot-panel, .review-panel { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: none; }
-.panel-head { min-height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 15px 18px; border-bottom: 1px solid var(--border); }
-.panel-head h2 { margin: 0 0 3px; color: var(--fg); font-size: 15px; }
-.panel-head p { margin: 0; color: var(--muted); font-size: 11px; }
-.panel-head > span { color: var(--faint); font-size: 11px; white-space: nowrap; }
-.cell-list { display: flex; flex-direction: column; gap: 12px; padding: 14px; }
-.empty-content { padding: 64px 20px; color: var(--muted); font-size: 13px; text-align: center; }
-.snapshot-footer { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
-.snapshot-footer button { padding: 5px 8px; display: inline-flex; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); color: var(--accent); font-size: 11px; cursor: pointer; }
-
-/* .review-panel 布局与吸顶行为由 SubmissionReviewPanel 组件内部管理 */
-.current-status { display: flex; align-items: center; justify-content: space-between; padding: 13px 18px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 12px; }
-.score-row { padding: 18px; border-bottom: 1px solid var(--border); }
-.score-row > label, .feedback-field > span { display: block; margin-bottom: 8px; color: var(--fg); font-size: 12px; font-weight: 600; }
-.score-input { display: flex; align-items: center; gap: 10px; }
-.score-input input { width: 126px; height: 46px; color: var(--accent); font-size: 21px; font-weight: 700; text-align: center; }
-.score-input span { color: var(--muted); font-size: 12px; }
-.feedback-field { position: relative; display: block; padding: 18px; border-bottom: 1px solid var(--border); }
-.feedback-field textarea { min-height: 166px; resize: vertical; line-height: 1.65; }
-.feedback-field small { position: absolute; right: 28px; bottom: 26px; color: var(--faint); font-size: 10px; }
-.reviewed-time { display: flex; align-items: center; gap: 6px; padding: 13px 18px 0; color: var(--faint); font-size: 11px; }
-.save-button { width: calc(100% - 36px); height: 42px; margin: 16px 18px 18px; display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--accent); border-radius: var(--radius-md); background: var(--accent); color: var(--surface); font-size: 13px; font-weight: 600; cursor: pointer; }
-.save-button:hover:not(:disabled) { border-color: var(--accent-hover); background: var(--accent-hover); box-shadow: var(--shadow-sm); }
-.save-button:disabled { opacity: .55; cursor: not-allowed; }
-
-.detail-loading { display: flex; flex-direction: column; gap: 16px; }
-.title-skeleton { width: 260px; height: 34px; }
-.meta-skeleton { height: 100px; }
-.loading-grid { display: grid; grid-template-columns: 1.3fr .7fr; gap: 18px; }
-.content-skeleton, .review-skeleton { height: 420px; }
-.error-panel { min-height: 430px; display: flex; flex-direction: column; align-items: center; justify-content: center; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); text-align: center; }
-.error-panel > span { width: 54px; height: 54px; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 14px; border-radius: 50%; background: var(--danger-bg); color: var(--danger); }
-.error-panel strong { color: var(--fg); }
-.error-panel p { margin: 6px 0 16px; color: var(--muted); font-size: 12px; }
-.secondary-button { padding: 8px 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface); color: var(--fg); cursor: pointer; }
-
-@media (max-width: 1199px) {
-  .submission-meta { grid-template-columns: 1fr; gap: 16px; }
-  .student-summary { padding: 0 0 16px; border-right: 0; border-bottom: 1px solid var(--border); }
-  .submission-meta dl > div:first-child { padding-left: 0; }
-  .workspace-grid { grid-template-columns: 1fr; }
-  .review-panel { position: static; }
+.detail-page { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.sm-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
+.sm-detail-title-wrap { min-width: 0; }
+.sm-detail-title { margin: 0; font: 600 31px/1.2 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); letter-spacing: -.01em; color: #202827; overflow-wrap: anywhere; }
+.sm-detail-title small { margin-left: 12px; color: var(--ta-muted, #66706c); font: 400 13px/1.5 var(--ta-body-font, "Noto Sans SC", "Microsoft YaHei", sans-serif); white-space: nowrap; }
+.sm-detail-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 10px; font-size: 13px; color: var(--ta-muted, #66706c); }
+.sm-back-link { font-size: 13px; }
+.sm-head-context { display: inline-flex; flex-wrap: wrap; gap: 6px 8px; }
+.sm-slash { color: #a0a8a3; }
+.sm-detail-nav { display: flex; align-items: center; gap: 10px; flex: none; }
+.sm-detail-nav .ta-btn { min-width: 78px; }
+.sm-position { min-width: 42px; text-align: center; color: #2e3835; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.sm-success-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sm-workbench { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 356px); align-items: start; gap: 36px; }
+.sm-left { min-width: 0; }
+.sm-right { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.sm-tab-row { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; border-bottom: 1px solid var(--ta-line-strong, #cfd5cf); }
+.sm-detail-tabs { border-bottom: 0; flex: 1; min-width: 0; }
+.sm-submitted-meta { padding-bottom: 10px; color: var(--ta-muted, #66706c); font-size: 13px; white-space: nowrap; }
+.sm-no-output { margin: 18px 0 0; padding: 13px 16px; border-left: 3px solid #c59a4a; background: var(--ta-warm, #fff6df); color: #6d4a17; font-size: 13px; line-height: 1.65; }
+.sm-cell-list { display: flex; flex-direction: column; gap: 14px; margin-top: 18px; }
+.sm-snapshot-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 2px 0; color: var(--ta-muted, #66706c); font-size: 12px; }
+.sm-prose-card { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; padding: 20px 22px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fff; }
+.sm-prose-card h2 { margin: 0; font: 600 19px/1.35 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); color: #202827; }
+.sm-prose { margin: 0; color: #2e3835; font-size: 14px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sm-empty-inline { margin: 0; color: var(--ta-muted, #66706c); font-size: 13px; line-height: 1.7; }
+.sm-history-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.sm-history-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.sm-history-item { padding: 12px 14px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; }
+.sm-history-line { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.sm-history-line strong { color: #222a29; font-size: 13px; }
+.sm-muted-inline { color: #78827e; font-size: 12px; }
+.sm-history-diff, .sm-history-feedback, .sm-history-reason { margin: 6px 0 0; color: #3f4d48; font-size: 13px; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sm-muted-inline { color: #78827e; }
+.sm-state { display: grid; place-items: center; gap: 9px; min-height: 420px; padding: 38px 20px; color: var(--ta-muted, #66706c); text-align: center; }
+.sm-state h2 { margin: 4px 0 0; color: #202827; font: 600 23px/1.4 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); }
+.sm-state p { margin: 0; max-width: 560px; font-size: 13px; line-height: 1.75; }
+.sm-state-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 6px; }
+.sm-detail-skeleton { display: flex; flex-direction: column; gap: 18px; }
+.sm-detail-skeleton .sk-title { width: 320px; max-width: 80%; height: 34px; border-radius: 4px; background: #eef0eb; }
+.sm-detail-skeleton .sk-sub { width: 420px; max-width: 90%; height: 16px; border-radius: 4px; background: #f0f2ed; }
+.sm-detail-skeleton .sk-grid { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 36px; }
+.sm-detail-skeleton .sk-block { height: 380px; border-radius: 4px; background: linear-gradient(90deg, #eef0eb, #f6f7f4, #eef0eb); background-size: 200% 100%; animation: sm-shimmer 1.4s linear infinite; }
+@keyframes sm-shimmer { to { background-position: -200% 0; } }
+@media (max-width: 1100px) {
+  .sm-workbench { grid-template-columns: minmax(0, 1fr) 310px; gap: 24px; }
 }
-@media (max-width: 800px) {
-  .detail-page { gap: 14px; }
-  .page-head h1 { font-size: 23px; }
-  .submission-meta { padding: 16px; }
-  .submission-meta dl { grid-template-columns: 1fr 1fr; row-gap: 16px; }
-  .submission-meta dl > div { padding: 0 12px 0 0; border-right: 0; }
-  .panel-head { align-items: flex-start; }
-  .loading-grid { grid-template-columns: 1fr; }
+@media (max-width: 1024px) {
+  .sm-workbench { grid-template-columns: 1fr; }
+  .sm-detail-skeleton .sk-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 720px) {
+  .sm-detail-head { flex-direction: column; gap: 12px; }
+  .sm-detail-title { font-size: 26px; }
+  .sm-detail-title small { display: block; margin: 6px 0 0; }
+  .sm-detail-nav { width: 100%; justify-content: space-between; }
+  .sm-tab-row { align-items: center; flex-direction: column; gap: 4px; }
+  .sm-detail-tabs { width: 100%; }
+  .sm-submitted-meta { padding-bottom: 6px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .sm-detail-skeleton .sk-block { animation: none; }
 }
 </style>

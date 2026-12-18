@@ -94,6 +94,18 @@ describe('PracticeLeaderboardView', () => {
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('今日额度已用完')
+    expect(wrapper.text()).toContain('等待重算')
     expect(wrapper.text()).toContain('判题队列排队 6 项')
+  })
+
+  it('尚无榜单且队列积压时，空态明确显示等待重算而不是无人完成', async () => {
+    api.leaderboard.mockResolvedValue({
+      data: { items: [], total: 0, scope: 'platform', board: 'ai', meta: { queue: { queued: 3 } } },
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('等待重算')
+    expect(wrapper.text()).toContain('榜单尚未更新')
+    expect(wrapper.text()).not.toContain('还没有人完成练习')
   })
 })

@@ -36,6 +36,7 @@ from app.schemas import (
     TeachingClassSummary,
 )
 from app.services.offering_service import course_offering_summaries
+from app.schemas.course_context import CourseContextRead, CourseListContextRead
 from app.services.storage_object_binding_service import retire_bound_object
 from app.storage import StorageArea, StorageService
 
@@ -129,7 +130,7 @@ def serialize_course(course: Course, is_enrolled: bool = False, can_enroll: bool
     return CourseRead.model_validate(data)
 
 
-@router.get("/courses", response_model=CourseListRead)
+@router.get("/courses", response_model=CourseListContextRead)
 def list_courses(
     pagination: PaginationParams = Depends(pagination),
     q: str | None = None,
@@ -184,17 +185,40 @@ def list_courses(
     class_counts = dict(db.execute(select(TeachingClassStudent.teaching_class_id, func.count(func.distinct(TeachingClassStudent.student_id))).where(
         TeachingClassStudent.teaching_class_id.in_(class_ids), TeachingClassStudent.status == "active"
     ).group_by(TeachingClassStudent.teaching_class_id)).all()) if class_ids else {}
-    items = [
-        serialize_course(course, is_enrolled, can_enroll, origin, {
+    teacher_ids = {course.teacher_id for course in courses if course.teacher_id}
+    teacher_names = (
+        dict(db.execute(select(User.id, User.real_name).where(User.id.in_(teacher_ids))).all())
+        if teacher_ids else {}
+    )
+    source_items = [
+        (course, is_enrolled, can_enroll, origin, serialize_course(course, is_enrolled, can_enroll, origin, {
             "chapter_count": chapter_counts.get(course.id, 0),
             "lesson_count": lesson_counts.get(course.id, 0),
             "student_count": student_counts.get(course.id, 0),
-        }, class_counts, offering_map.get(course.id, []), settings=settings)
+        }, class_counts, offering_map.get(course.id, []), settings=settings))
         for course, is_enrolled, can_enroll, origin in _course_student_flags(courses, current_user, db)
     ]
+    items = []
+    for course, _is_enrolled, _can_enroll, _origin, base in source_items:
+        term = course.academic_term
+        read_only = bool(term is not None and term.status == "closed")
+        can_manage = bool(
+            current_user.role == "admin"
+            or (current_user.role == "teacher" and course.teacher_id == current_user.id)
+        )
+        data = base.model_dump()
+        data.update(
+            teacher_name=teacher_names.get(course.teacher_id),
+            term_name=term.name if term is not None else None,
+            term_status=term.status if term is not None else None,
+            can_manage=can_manage,
+            can_write=can_manage and not read_only,
+            read_only=read_only,
+        )
+        items.append(CourseContextRead.model_validate(data))
     status_rows = db.execute(select(Course.status, func.count(Course.id)).where(*access_filters).group_by(Course.status)).all()
     by_status = dict(status_rows)
-    return CourseListRead(items=items, page=page, page_size=page_size, total=total, summary=CourseListSummary(
+    return CourseListContextRead(items=items, page=page, page_size=page_size, total=total, summary=CourseListSummary(
         total=sum(by_status.values()), published=by_status.get("published", 0),
         draft=by_status.get("draft", 0), archived=by_status.get("archived", 0),
     ))

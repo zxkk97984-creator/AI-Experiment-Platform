@@ -135,7 +135,8 @@ def test_appeal_lifecycle_notifications_reach_the_student(client, db_session_fac
     assert [item["id"] for item in pending["items"]] == [appeal_id]
 
     handled = client.post(f"{APPEALS}/{appeal_id}/handle", headers=teacher_headers,
-                          json={"action": "adjust", "comment": "复核后调整", "final_score_100": 82.0})
+                          json={"action": "adjust", "comment": "复核后调整", "final_score_100": 82.0,
+                                "expected_result_revision": 0})
     assert handled.status_code == 200, handled.text
 
     after = client.get(API, headers=student_headers).json()

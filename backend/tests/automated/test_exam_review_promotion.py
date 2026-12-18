@@ -168,7 +168,7 @@ def test_override_endpoint_promotes_parent(client, db_session_factory):
     resp = client.post(
         f"{API}/ai-grading/grades/{cg_id}/override",
         headers=auth_header(tok),
-        json={"final_score_100": 92, "reason": "确认 AI 折算分"},
+        json={"final_score_100": 92, "reason": "确认 AI 折算分", "expected_result_revision": 0},
     )
     assert resp.status_code == 200, resp.text
 

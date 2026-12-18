@@ -1145,6 +1145,7 @@ def get_version_summary(
 
 @router.get("/available", response_model=list[EnvironmentOptionRead])
 def get_available(
+    include_unavailable: bool = False,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     current_user: PackageCatalog = Depends(require_roles("teacher", "admin")),
@@ -1153,6 +1154,8 @@ def get_available(
 
     响应不含 digest、tag、基础镜像与构建日志；学生不需要直接调用该端点。
     """
+    # 只读视图：include_unavailable=True 时追加未安装/未构建版本的占位卡，
+    # 仅返回能力/版本/缺失字段，不开放任何构建或写权限。
     if settings.environment_editor_v2_enabled:
-        return list_current_available_options(db)
-    return list_available_options(db)
+        return list_current_available_options(db, include_unavailable=include_unavailable)
+    return list_available_options(db, include_unavailable=include_unavailable)

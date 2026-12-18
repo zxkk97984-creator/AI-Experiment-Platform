@@ -11,7 +11,7 @@ const backTo = computed(() => `${prefix.value}/experiments`)
 </script>
 
 <template>
-  <AppLayout content-mode="workspace">
+  <AppLayout content-mode="workspace" hide-sidebar>
     <StudioEditor :template-id="templateId" :back-to="backTo" />
   </AppLayout>
 </template>

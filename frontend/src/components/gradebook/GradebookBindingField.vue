@@ -3,6 +3,8 @@
 // 分类列表来自班级成绩册；作业和考试保留内置分类兜底，实验重发必须确认当前班级的实际绑定。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { gradebookAPI } from '../../api/gradebook.js'
+import GradebookImpactDialog from '../teacher/gradebook/GradebookImpactDialog.vue'
+import { preflightFromError, requestGradebookPreflight } from '../teacher/gradebook/preflight.js'
 
 const props = defineProps({
   modelValue: { type: Object, default: () => ({ enabled: true, category_key: null }) },
@@ -37,20 +39,89 @@ function publishValue(key) {
 const saving = ref(false)
 const notice = ref('')
 const bindingId = ref(null)
+const bindingDialog = ref(null)
+let originalBinding = null
 let ticket = 0
-async function saveBinding() {
+const dialogState = computed(() => bindingDialog.value ? {
+  title: '变更计分归属？',
+  confirmText: '确认变更',
+  warningText: '确认后成绩册草稿会按新的计分归属重算；受影响的人工录入将不再计入当前草稿。原始成绩、官方版本与历史归档不受影响。',
+  ...bindingDialog.value,
+} : {})
+const bindingPayload = () => ({ enabled: enabled.value, category_key: enabled.value ? (selected.value || null) : null })
+
+async function submitBinding(payload, confirmation = '') {
   if (saving.value || props.disabled) return
   saving.value = true
   emit('saving', true)
   try {
-    await gradebookAPI.changeBinding(props.offeringId, props.kind, bindingId.value, props.modelValue)
+    const body = { ...payload, ...(confirmation ? { confirmation } : {}) }
+    await gradebookAPI.changeBinding(props.offeringId, props.kind, bindingId.value, body)
     notice.value = '已更新成绩簿草稿，请核对栏目比例'
-  } catch (e) { notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试' }
+    originalBinding = { ...payload }
+    bindingDialog.value = null
+  } catch (e) {
+    const server = preflightFromError(e)
+    if (server && server.confirmation) {
+      const wasServer = bindingDialog.value?.stage === 'server'
+      bindingDialog.value = {
+        payload, stage: 'server', confirmation: server.confirmation, expiresAt: server.expiresAt || '',
+        impact: server, busy: false,
+        error: wasServer ? '预检令牌可能已过期或计分归属已变化，服务端尚未保存。已更新预检结果，请重新核对后确认。' : '',
+      }
+      return
+    }
+    notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试'
+    bindingDialog.value = null
+  }
   finally { saving.value = false; emit('saving', false) }
+}
+// 已发布或存在人工录入的绑定变更需要服务端预检令牌；预检不可用时直接提交，再由 409 令牌兜底确认。
+async function requestBindingSave() {
+  if (saving.value || props.disabled) return
+  const payload = bindingPayload()
+  notice.value = ''
+  if (originalBinding && originalBinding.enabled === payload.enabled
+    && (originalBinding.category_key || null) === (payload.category_key || null)) {
+    notice.value = '计分归属没有变化'
+    return
+  }
+  saving.value = true
+  emit('saving', true)
+  let preflight
+  try {
+    preflight = await requestGradebookPreflight('binding', props.offeringId, payload, { bindingKind: props.kind, sourceId: bindingId.value })
+  } catch (e) {
+    notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试'
+    saving.value = false
+    emit('saving', false)
+    return
+  }
+  saving.value = false
+  emit('saving', false)
+  if (preflight && preflight.requiresConfirmation && preflight.confirmation) {
+    bindingDialog.value = {
+      payload, stage: 'server', confirmation: preflight.confirmation, expiresAt: preflight.expiresAt || '',
+      impact: preflight, busy: false, error: '',
+    }
+    return
+  }
+  await submitBinding(payload)
+}
+function confirmBindingDialog() {
+  const dialog = bindingDialog.value
+  if (!dialog || saving.value) return
+  void submitBinding(dialog.payload, dialog.confirmation || '')
+}
+function cancelBindingDialog() {
+  if (saving.value) return
+  bindingDialog.value = null
 }
 async function load() {
   const current = ++ticket
   bindingId.value = null
+  originalBinding = null
+  bindingDialog.value = null
   notice.value = ''
   if (props.offeringId) {
     try {
@@ -67,6 +138,7 @@ async function load() {
       if (bound || props.published) {
         const category = bound?.category_key || (mustChoose.value ? null : props.defaultKey) || null
         emit('update:modelValue', { enabled: !!bound?.enabled, category_key: category })
+        if (bound) originalBinding = { enabled: !!bound.enabled, category_key: bound.category_key || null }
       } else if (props.kind === 'experiment') publishValue(mustChoose.value ? null : props.defaultKey)
       if (props.kind === 'experiment') emit('ready')
       if (bound || props.published || props.kind === 'experiment') return
@@ -130,10 +202,11 @@ onBeforeUnmount(() => { ++ticket })
         <option v-for="item in categories" :key="item.key" :value="item.key">{{ item.title }}</option>
       </DsSelect>
     </label>
-    <button v-if="bindingId && (published || kind === 'experiment')" type="button" class="btn btn-secondary" :disabled="saving || (enabled && !selected)" @click="saveBinding">保存计分归属</button>
+    <button v-if="bindingId && (published || kind === 'experiment')" type="button" class="btn btn-secondary" :disabled="saving || (enabled && !selected)" @click="requestBindingSave">保存计分归属</button>
     <small v-if="notice" role="status">{{ notice }}</small>
     <small class="account-muted">不计入的发布不会出现在班级成绩册；计入后仍可在成绩册中调整栏目与比例。</small>
   </fieldset>
+  <GradebookImpactDialog :model-value="Boolean(bindingDialog)" :state="dialogState" @confirm="confirmBindingDialog" @cancel="cancelBindingDialog" />
 </template>
 
 <style scoped>

@@ -94,13 +94,20 @@ def test_offerings_list_paginates_and_filters(client, school):
 
 def test_offering_options_are_scoped_and_lightweight(client, school):
     fields = {'id', 'code', 'name', 'course_id', 'course_title', 'academic_term_id', 'term_name',
-              'teaching_class_id', 'class_name', 'status', 'read_only'}
+              'teaching_class_id', 'class_name', 'status', 'read_only',
+              'course_code', 'course_owner_name', 'offering_code', 'class_code',
+              'student_count', 'can_write', 'term_status'}
     owner = client.get('/api/v1/offerings/options', headers=school['headers']['owner']).json()
     assert [row['id'] for row in owner['items']] == [school['offerings'][0]]
     assert fields <= set(owner['items'][0])
-    assert 'student_count' not in owner['items'][0]
+    # 同名课程/班级选择器现在返回人数与写权限上下文（专题10）。
+    assert owner['items'][0]['student_count'] == 1
+    assert owner['items'][0]['course_code'] is None  # fixture 课程没有编号，缺失不编造
+    assert owner['items'][0]['course_owner_name'] == 'school-owner'
+    assert owner['items'][0]['can_write'] is True
     student = client.get('/api/v1/offerings/options', headers=school['headers']['a']).json()
     assert [row['id'] for row in student['items']] == [school['offerings'][0]]
+    assert student['items'][0]['can_write'] is False
     admin = client.get('/api/v1/offerings/options', params={'course_id': school['course']},
                        headers=school['headers']['admin']).json()
     assert {row['id'] for row in admin['items']} == set(school['offerings'])

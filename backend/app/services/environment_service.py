@@ -106,20 +106,105 @@ def require_runnable_version(db: Session, version_id: int) -> EnvironmentVersion
     return version
 
 
+def option_metadata(version: EnvironmentVersion, packages) -> dict:
+    """只读能力/版本/信息完整度元数据——缺失字段显式标注，不用当前默认值补齐。"""
+    resolved = version.resolved_spec if isinstance(version.resolved_spec, dict) else {}
+    direct = resolved.get("direct_python_packages")
+    raw_python = getattr(version, "python_version", None)
+    python_version = raw_python.strip() if isinstance(raw_python, str) and raw_python.strip() else None
+    missing: list[str] = []
+    if python_version is None:
+        missing.append("python_version")
+    capabilities: set[str] = set()
+    for package in packages or []:
+        if isinstance(package, dict):
+            names = package.get("import_names") or []
+            pip_name = package.get("name") or package.get("pip_name")
+        else:
+            names = getattr(package, "import_names", None) or []
+            pip_name = getattr(package, "pip_name", None)
+        for name in names:
+            if isinstance(name, str) and name.strip():
+                capabilities.add(name.strip())
+        if not names and isinstance(pip_name, str) and pip_name.strip():
+            capabilities.add(pip_name.strip())
+    if isinstance(direct, list):
+        for item in direct:
+            if not isinstance(item, dict):
+                continue
+            names = item.get("import_names") or []
+            for name in names:
+                if isinstance(name, str) and name.strip():
+                    capabilities.add(name.strip())
+            if not names and isinstance(item.get("name"), str) and item["name"].strip():
+                capabilities.add(item["name"].strip())
+        packages_status = "provided" if direct else "none"
+    else:
+        packages_status = "provided" if packages else "unknown"
+        if packages_status == "unknown":
+            missing.append("packages")
+    return {
+        "python_version": python_version,
+        "capabilities": sorted(capabilities),
+        "packages_status": packages_status,
+        "metadata_complete": not missing,
+        "missing_fields": missing,
+        "read_only": True,
+        "installed": True,
+        "availability": "available",
+        "effective_scope": "teacher_selectable",
+    }
+
+
+def unavailable_option(profile: EnvironmentProfile, version: EnvironmentVersion) -> EnvironmentOptionRead:
+    """未安装/未构建版本的只读占位卡：不暴露构建日志，也不允许发起构建。"""
+    raw_python = getattr(version, "python_version", None)
+    python_version = raw_python.strip() if isinstance(raw_python, str) and raw_python.strip() else None
+    missing = ["image"]
+    if python_version is None:
+        missing.append("python_version")
+    missing.append("packages")
+    return EnvironmentOptionRead(
+        profile_id=profile.id,
+        environment_version_id=version.id,
+        slug=profile.slug,
+        display_name=profile.display_name,
+        description=profile.description,
+        version_number=version.version_number,
+        packages=[],
+        system_packages=[],
+        minimum_memory_mb=version.minimum_memory_mb,
+        read_only=True,
+        installed=False,
+        availability="not_installed",
+        python_version=python_version,
+        capabilities=[],
+        packages_status="unknown",
+        metadata_complete=False,
+        missing_fields=missing,
+        effective_scope="teacher_selectable",
+    )
+
+
 def list_available_options(
     db: Session,
     settings: Settings | None = None,
+    *,
+    include_unavailable: bool = False,
 ) -> list[EnvironmentOptionRead]:
-    """教师可用环境列表——active profile 下所有 available 版本，按档位排序。"""
+    """教师可用环境列表——active profile 下所有 available 版本，按档位排序。
+
+    ``include_unavailable=True`` 时额外返回未安装/未构建当前版本的只读占位卡
+    （``installed=False``/``availability='not_installed'``），默认行为保持不变。
+    """
     profiles = db.scalars(
         select(EnvironmentProfile).where(EnvironmentProfile.status == "active").order_by(EnvironmentProfile.slug)
     ).all()
-    versions = []
+    options: list[EnvironmentOptionRead] = []
     for profile in profiles:
+        version = None
         if profile.current_version_id is not None:
             version = db.get(EnvironmentVersion, profile.current_version_id)
-            if version is not None and version.status == "available" and version.image_digest:
-                versions.append(version)
         elif settings is None or not settings.environment_editor_v2_enabled:
             version = db.scalar(
                 select(EnvironmentVersion)
@@ -127,13 +212,22 @@ def list_available_options(
                 .order_by(EnvironmentVersion.version_number.desc())
                 .limit(1)
             )
-            if version is not None:
-                versions.append(version)
-
-    options: list[EnvironmentOptionRead] = []
-    for version in versions:
-        profile = db.get(EnvironmentProfile, version.profile_id)
+        if version is None:
+            if include_unavailable:
+                version = db.scalar(
+                    select(EnvironmentVersion)
+                    .where(EnvironmentVersion.profile_id == profile.id)
+                    .order_by(EnvironmentVersion.version_number.desc())
+                    .limit(1)
+                )
+            if version is None:
+                continue
+        if version.status != "available" or not version.image_digest:
+            if include_unavailable:
+                options.append(unavailable_option(profile, version))
+            continue
         packages = get_packages_for_version(db, version.id)
+        metadata = option_metadata(version, packages)
         options.append(
             EnvironmentOptionRead(
                 profile_id=version.profile_id,
@@ -151,6 +245,7 @@ def list_available_options(
                     for p in packages
                 ],
                 minimum_memory_mb=version.minimum_memory_mb,
+                **metadata,
             )
         )
     return options

@@ -87,12 +87,32 @@ class TeacherSummary(BaseModel):
     student_count: int = 0
     pending_grading_count: int = 0
     pending_review_count: int = 0
+    # 待评分 ∪ 待复核按业务记录去重后的真实总数；overlap 为同时落入两类的记录数
+    pending_total_count: int = 0
+    pending_overlap_count: int = 0
     upcoming_deadline_count: int = 0
     pending_release_count: int = 0
     unread_announcement_count: int = 0
 
 
+class PendingBreakdownItem(BaseModel):
+    """待办分组的真实计数与同一过滤范围的列表入口。"""
+
+    key: str
+    label: str
+    kind: str | None = None
+    status: str | None = None
+    course_id: int | None = None
+    entry_id: int | None = None
+    entry_type: str | None = None
+    offering_id: int | None = None
+    count: int = 0
+    total: int = 0
+    route: str
+
+
 class WorkItem(BaseModel):
+    due_at: datetime | None = None
     kind: str
     id: int
     title: str
@@ -104,6 +124,13 @@ class WorkItem(BaseModel):
     time_at: datetime | None = None
     urgency: str = "normal"
     route: str
+    # 工作台到统一提交/AI 队列的结构化过滤范围与真实总数（追加字段）
+    task_type: str | None = None
+    status_group: str | None = None
+    total: int | None = None
+    filter: dict | None = None
+    offering_id: int | None = None
+    offering_title: str | None = None
 
 
 class CourseHealth(BaseModel):
@@ -143,6 +170,24 @@ class RecentSubmission(BaseModel):
     score: float | None = None
     submitted_at: datetime | None = None
     route: str
+    # 统一最终评分来源与提交绑定的环境/规则（追加字段）
+    grading_source: str | None = None
+    grading_source_label: str | None = None
+    attempt_number: int | None = None
+    offering_id: int | None = None
+    offering_name: str | None = None
+    offering_code: str | None = None
+    class_name: str | None = None
+    environment_version_id: int | None = None
+    environment_version_number: int | None = None
+    environment_name: str | None = None
+    python_version: str | None = None
+    language: str | None = None
+    runtime_label: str | None = None
+    grading_version_id: int | None = None
+    grading_version_number: int | None = None
+    grading_version_status: str | None = None
+    grading_rule: dict | None = None
 
 
 class ManagedCourse(BaseModel):
@@ -153,14 +198,21 @@ class ManagedCourse(BaseModel):
 class TeacherDashboardCounts(BaseModel):
     pending_grading_count: int = 0
     pending_review_count: int = 0
+    pending_total_count: int = 0
+    pending_overlap_count: int = 0
     upcoming_deadline_count: int = 0
     pending_release_count: int = 0
     unread_announcement_count: int = 0
+    pending_breakdown: list[PendingBreakdownItem] = Field(default_factory=list)
 
 
 class TeacherDashboardRead(BaseModel):
     summary: TeacherSummary = Field(default_factory=TeacherSummary)
     work_items: list[WorkItem] = Field(default_factory=list)
+    counts: TeacherDashboardCounts = Field(default_factory=TeacherDashboardCounts)
+    pending_breakdown: list[PendingBreakdownItem] = Field(default_factory=list)
+    work_items_total: int = 0
+    work_items_truncated: bool = False
     course_health: list[CourseHealth] = Field(default_factory=list)
     recent_activity: list[TeacherActivity] = Field(default_factory=list)
     recent_submissions: list[RecentSubmission] = Field(default_factory=list)

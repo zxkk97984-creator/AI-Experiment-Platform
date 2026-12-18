@@ -139,7 +139,24 @@ def test_retiring_categories_keeps_moved_scores_and_published_snapshot(client, c
     assert official.status_code == 201, official.text
 
     # Move the kept column before retiring both old categories.
-    updated = save(client, case, single_config([column()]), revision=3)
+    proposed = single_config([column()])
+    preflight = client.post(f"{API}/offerings/{case.offering}/config/preflight",
+                            headers=case.headers,
+                            json={"expected_revision": 3, "categories": proposed})
+    assert preflight.status_code == 200, preflight.text
+    plan = preflight.json()
+    assert plan["requires_confirmation"] is True
+    assert plan["affected_entries_total"] == 2
+    assert [row["column_key"] for row in plan["affected_entries"]] == ["extra", "extra"]
+    prompt = client.put(f"{API}/offerings/{case.offering}/config", headers=case.headers,
+                        json={"expected_revision": 3, "categories": proposed})
+    assert prompt.status_code == 409
+    assert prompt.json()["detail"]["code"] == "GRADEBOOK_CONFIG_CONFIRM"
+    response = client.put(f"{API}/offerings/{case.offering}/config", headers=case.headers,
+                          json={"expected_revision": 3, "categories": proposed,
+                                "confirmation": plan["confirmation_token"]})
+    assert response.status_code == 200, response.text
+    updated = response.json()
     assert [item["key"] for item in updated["config"]] == ["regular"]
     assert [student["final_score"] for student in updated["draft"]["rows"]] == ["90.00", "90.00"]
     frozen = client.get(f"{API}/snapshots/{official.json()['id']}", headers=case.headers).json()

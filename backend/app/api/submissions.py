@@ -20,8 +20,9 @@ router = APIRouter(prefix="/submissions", tags=["统一提交"])
 def unified_submissions(
     q: str | None = Query(None),
     course_id: int | None = None,
+    offering_id: int | None = None,
     kind: Literal["all", "experiment", "assignment", "exam"] = "all",
-    status: Literal["all", "pending_grading", "graded", "review_required", "failed"] = "all",
+    status: Literal["all", "pending", "pending_grading", "graded", "review_required", "failed"] = "all",
     entry_id: int | None = None,
     entry_type: Literal["lesson", "module"] | None = None,
     sort: Literal["submitted_desc", "submitted_asc"] = "submitted_desc",
@@ -34,6 +35,7 @@ def unified_submissions(
         current_user,
         q=q,
         course_id=course_id,
+        offering_id=offering_id,
         kind=kind,
         status=status,
         entry_id=entry_id,

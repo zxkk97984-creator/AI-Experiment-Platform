@@ -60,6 +60,7 @@ def _make_grade(db_session_factory, *, cg_status="completed", grading_status="co
 
 
 def _override(client, teacher_headers, grade_id, payload):
+    payload = {"expected_result_revision": 0, **payload}
     return client.post(OVERRIDE_URL.format(grade_id=grade_id),
                        headers=teacher_headers, json=payload)
 

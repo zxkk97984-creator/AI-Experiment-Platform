@@ -5,6 +5,12 @@ const props = defineProps({
   code: { type: String, required: true },
   language: { type: String, default: 'python' },
   filename: { type: String, default: 'main.py' },
+  // Optional explicit runtime label (e.g. "Python 3.12.13"). Never default a
+  // Python version here: old submissions without a bound runtime stay "Python".
+  languageLabel: { type: String, default: '' },
+  version: { type: [String, Number, null], default: null },
+  // Optional context line shown after the language, e.g. "本次运行环境".
+  role: { type: String, default: '' },
 })
 
 const copied = ref(false)
@@ -15,7 +21,7 @@ const lines = computed(() => {
 
 const langLabel = computed(() => {
   const map = {
-    python: 'Python 3.11',
+    python: 'Python',
     javascript: 'JavaScript',
     bash: 'Bash',
     shell: 'Shell',
@@ -26,7 +32,10 @@ const langLabel = computed(() => {
     sql: 'SQL',
     text: 'Text',
   }
-  return map[props.language] || props.language.toUpperCase()
+  const base = (props.languageLabel || '').trim() || map[props.language] || String(props.language || '').toUpperCase()
+  const version = props.version == null ? '' : String(props.version).trim()
+  if (!version || base.includes(version)) return base
+  return `${base} ${version}`
 })
 
 async function handleCopy() {
@@ -52,10 +61,15 @@ async function handleCopy() {
   <div class="code-block" data-code-theme="light">
     <div class="cb-toolbar">
       <div class="cb-toolbar-left">
-        <span class="cb-filename">{{ filename }}</span>
+        <span v-if="filename" class="cb-filename">{{ filename }}</span>
+        <span v-if="filename && (langLabel || role)" class="cb-sep" aria-hidden="true">/</span>
         <span class="cb-lang">{{ langLabel }}</span>
+        <template v-if="role">
+          <span class="cb-sep" aria-hidden="true">/</span>
+          <span class="cb-role">{{ role }}</span>
+        </template>
       </div>
-      <button class="cb-copy" @click="handleCopy" :class="{ copied: copied }">
+      <button type="button" class="cb-copy" :aria-label="copied ? '已复制代码' : `复制${langLabel}代码`" @click="handleCopy" :class="{ copied: copied }">
         <svg v-if="!copied" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
           <rect x="5.5" y="5.5" width="8" height="9" rx="1" />
           <path d="M2.5 10.5V2.5h8" />
@@ -96,7 +110,7 @@ async function handleCopy() {
 }
 
 .cb-toolbar-left {
-  display: flex; align-items: center; gap: 10px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0;
 }
 
 .cb-filename {
@@ -106,10 +120,14 @@ async function handleCopy() {
 }
 
 .cb-lang {
-  font-size: 11px; font-weight: 600;
-  color: var(--accent);
-  text-transform: uppercase; letter-spacing: 0.05em;
+  font-size: 12px; font-weight: 500;
+  color: #4d5a55;
   font-family: var(--font-mono);
+}
+.cb-sep { color: #a0a8a3; font-size: 11px; }
+.cb-role {
+  font-size: 12px; font-weight: 500; color: var(--ta-green, #136548);
+  font-family: var(--ta-body-font, "Noto Sans SC", "Microsoft YaHei", sans-serif);
 }
 
 .cb-copy {
