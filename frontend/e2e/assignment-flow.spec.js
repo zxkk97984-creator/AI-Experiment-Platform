@@ -31,6 +31,6 @@ test.describe('作业提交判题流程', () => {
 
     // 必须等到 Worker 的最终成功状态，不能只匹配静态“判题”文字。
     await expect(page.locator('.submit-result-card.result-pass')).toBeVisible({ timeout: 30000 })
-    await expect(page.locator('.submit-result-card')).toContainText(/全部通过|AI 评分完成/)
+    await expect(page.locator('.submit-result-card')).toContainText(/自动判题完成|全部通过|AI 评分完成/)
   })
 })

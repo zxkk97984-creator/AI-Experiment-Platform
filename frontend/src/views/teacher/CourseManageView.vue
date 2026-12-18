@@ -2,7 +2,7 @@
 // 课程管理（A01）：页签状态 + 细线表格 + 发布/归档确认。
 // 业务逻辑与 API 不变：真实课程列表、搜索/筛选/排序/分页、发布、归档、删除与创建。
 
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -27,6 +27,18 @@ const pageSize = 10
 const loading = ref(true)
 const loadError = ref('')
 const showCreate = ref(false)
+let createOpener = null
+function openCreate(event) {
+  createOpener = event.currentTarget
+  showCreate.value = true
+}
+async function closeCreate() {
+  const opener = createOpener
+  createOpener = null
+  showCreate.value = false
+  await nextTick()
+  if (opener?.isConnected) opener.focus()
+}
 const requests = createLatestRequestGuard()
 const publishing = ref(new Set())
 let queryTimer
@@ -391,7 +403,7 @@ onBeforeUnmount(() => {
           <p class="course-sub">课程内容可以在不同教学班复用。</p>
         </div>
         <div class="ta-page-actions">
-          <button type="button" class="ta-btn ta-btn-primary" @click="showCreate = true">
+          <button type="button" class="ta-btn ta-btn-primary" @click="openCreate">
             <AppIcon name="plus" :size="15" />创建课程
           </button>
         </div>
@@ -465,7 +477,7 @@ onBeforeUnmount(() => {
           <p>{{ hasActiveFilters ? '调整筛选条件，或清除筛选后查看全部课程。' : '创建第一门课程，开始组织章节、课时与教学班。' }}</p>
           <div class="empty-actions">
             <button v-if="hasActiveFilters" type="button" class="ta-btn ta-btn-sm" @click="clearFilters">清除筛选</button>
-            <button type="button" class="ta-btn ta-btn-primary ta-btn-sm" @click="showCreate = true">创建课程</button>
+            <button type="button" class="ta-btn ta-btn-primary ta-btn-sm" @click="openCreate">创建课程</button>
           </div>
         </div>
 
@@ -535,7 +547,7 @@ onBeforeUnmount(() => {
         </template>
       </section>
 
-      <CourseCreateModal v-if="showCreate" :terms="terms" @close="showCreate = false" @created="handleCourseCreated" />
+      <CourseCreateModal v-if="showCreate" :terms="terms" @close="closeCreate" @created="handleCourseCreated" />
 
       <TeacherDialog
         :model-value="Boolean(confirmAction)"

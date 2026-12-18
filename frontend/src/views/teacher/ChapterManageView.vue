@@ -1607,7 +1607,7 @@ onBeforeUnmount(() => {
 .move-select { display: block; margin: 4px 0 0; }
 .move-select :deep(.ds-select) { width: 100%; }
 
-.side-panel { display: flex; flex-direction: column; gap: 16px; width: min(440px, 100vw); height: 100dvh; max-height: none; margin-left: auto; padding: 24px 26px; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #222a29; box-shadow: -18px 0 52px rgb(20 36 29 / 18%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.side-panel[role="dialog"] { display: flex; flex-direction: column; gap: 16px; width: min(440px, 100vw); height: 100dvh; max-height: none; margin-left: auto; padding: 24px 26px; overflow: auto; border: 0; border-radius: 0; background: #fff; color: #222a29; box-shadow: -18px 0 52px rgb(20 36 29 / 18%); font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
 .panel-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
 .panel-eyebrow { margin: 0 0 4px; color: #66706c; font-size: 12px; letter-spacing: .04em; }
 .panel-header h2 { margin: 0; color: #202827; font: 600 23px/1.3 Georgia, "Noto Serif SC", "SimSun", serif; }

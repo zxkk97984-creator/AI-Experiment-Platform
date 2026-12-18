@@ -419,12 +419,12 @@ onMounted(load)
   .basis-column { padding-left: 0; border-left: 0; border-top: 1px solid var(--ta-line); grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; }
 }
 @media (max-width: 760px) {
-  .detail-shell { grid-template-columns: 1fr; }
+  .detail-shell { grid-template-columns: minmax(0, 1fr); }
   .answer-nav { position: static; padding: 0 0 12px; border-right: 0; border-bottom: 1px solid var(--ta-line); min-height: 0; }
-  .answer-nav-scroll { display: flex; gap: 12px; overflow-x: auto; }
-  .nav-group { display: flex; align-items: center; gap: 6px; }
+  .answer-nav-scroll { display: grid; gap: 8px; min-width: 0; }
+  .nav-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
   .nav-group-title { margin: 0; white-space: nowrap; }
-  .nav-question { width: auto; white-space: nowrap; }
+  .nav-question { width: auto; min-height: 44px; max-width: 100%; white-space: nowrap; }
   .nav-foot { display: none; }
   .detail-content { padding-left: 0; }
   .detail-head { flex-direction: column; gap: 12px; }

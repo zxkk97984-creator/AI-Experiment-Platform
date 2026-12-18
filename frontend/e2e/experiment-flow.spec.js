@@ -49,7 +49,7 @@ test.describe('Notebook 实验提交评分流程', () => {
     await expect(submissionRow).toBeVisible({ timeout: 15000 })
     await submissionRow.getByRole('button', { name: /去评分|查看详情/ }).click()
     await expect(page).toHaveURL(/\/admin\/submissions\/\d+/)
-    await expect(page.getByText('学生提交内容')).toBeVisible()
+    await expect(page.getByRole('tab', { name: '学生提交', exact: true })).toBeVisible()
     await expect(page.getByText("print('hello e2e')")).toBeVisible()
     await expect(page.getByText('hello e2e', { exact: true })).toBeVisible()
     await page.locator('#review-score').fill('95')
