@@ -91,8 +91,10 @@ const codeLanguageLabel = computed(() => {
 const codeRole = computed(() => `第 ${detail.value?.attempt_number || 1} 次提交`)
 const pageTitle = computed(() => {
   const d = detail.value || {}
-  const base = d.task_title || d.question_title || d.entry_title
-  if (base) return `${base} · 评分复核`
+  // Question text can contain the entire prompt; show it in the task tab, not in the title.
+  const base = [d.task_title, d.entry_title, d.question_title]
+    .find(title => typeof title === 'string' && title.trim() && [...title.trim()].length <= 60)
+  if (base) return `${base.trim()} · 评分复核`
   if (d.submission_id != null) return `作业提交 #${d.submission_id} · 评分详情`
   if (d.exam_answer_id != null) return `考试答案 #${d.exam_answer_id} · 评分详情`
   return '评分详情'
@@ -309,6 +311,11 @@ async function submitConfirmedReview() {
       try { app.showToast(`复核已生效，剩余待复核 ${remaining ?? '—'} 份，正在进入下一份`, 'success') } catch { /* optional */ }
       router.push(detailRouteFor(next))
       return
+    }
+    // The reviewed row leaves a pending-only list. At the end of the queue, focus
+    // its immediate predecessor on return rather than the first unrelated row.
+    if ((parseReturnContext()?.search.get('status') || 'review_required') === 'review_required' && prevItem.value) {
+      rememberFocusHint(focusHintListPath.value, prevItem.value.id)
     }
     successNotice.value = remaining != null
       ? `复核已生效，已记录历史。剩余待复核 ${remaining} 份，本批已处理到最后一份。`

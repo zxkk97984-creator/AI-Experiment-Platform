@@ -13,6 +13,10 @@ const props = defineProps({
 const route = useRoute()
 const router = useRouter()
 const navOpen = ref(false)
+const mobile = window.matchMedia?.('(max-width: 1120px)')
+function handleResize() {
+  if (!mobile?.matches) closeNav(false)
+}
 const { state: leaveState, cancelPendingLeave, discardAndLeave, saveDirtyAndLeave, canSavePending } = useTeacherLeaveGuard()
 const fullWidthRoutes = new Set([
   'TeacherExperimentSubmissionDetail',
@@ -68,12 +72,14 @@ function onNavKeydown(event) {
 }
 watch(() => route.fullPath, () => { navOpen.value = false })
 onMounted(() => {
+  mobile?.addEventListener?.('change', handleResize)
   window.addEventListener('beforeunload', beforeUnload)
   document.addEventListener('click', onDocumentClick, true)
   document.addEventListener('click', onShellLinkClick, true)
   window.addEventListener('keydown', onNavKeydown)
 })
 onBeforeUnmount(() => {
+  mobile?.removeEventListener?.('change', handleResize)
   window.removeEventListener('beforeunload', beforeUnload)
   document.removeEventListener('click', onDocumentClick, true)
   document.removeEventListener('click', onShellLinkClick, true)
@@ -83,11 +89,11 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="ta-shell" :class="{ 'is-nav-open': navOpen }" data-role="teacher" :data-content-mode="contentMode">
-    <TeacherTopbar @toggle-nav="toggleNav" />
+    <TeacherTopbar :nav-open="navOpen" @toggle-nav="toggleNav" @close-nav="closeNav(false)" />
     <button v-if="navOpen" type="button" class="ta-mobile-scrim" aria-label="关闭导航目录" @click="closeNav()"></button>
     <div class="ta-body" :style="hideSidebar ? 'grid-template-columns:minmax(0,1fr)' : ''">
-      <TeacherSidebar v-if="!hideSidebar" />
-      <main class="ta-main" :class="{ 'is-full': isFull }">
+      <TeacherSidebar v-if="!hideSidebar || navOpen" :nav-open="navOpen" @dismiss="closeNav()" />
+      <main class="ta-main" :inert="navOpen" :class="{ 'is-full': isFull }">
         <div class="ta-content"><slot /></div>
       </main>
     </div>

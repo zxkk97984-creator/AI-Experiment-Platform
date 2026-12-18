@@ -131,7 +131,9 @@ async function checkPage(page, role, width) {
     await expect(page.locator('.course-grades').getByRole('heading', { name: '课程成绩', exact: true })).toBeVisible()
   } else {
     await expect(page).toHaveURL(new RegExp(`/${role}/courses/1/manage\\?tab=grades`))
-    await expect(page.locator('.course-overview h1')).toBeVisible()
+    const heading = page.getByRole('heading', { name: '课程成绩簿', exact: true, level: 1 })
+    await expect(heading).toBeVisible()
+    expect((await heading.boundingBox()).width).toBeGreaterThan(90)
     await expect(page.getByRole('heading', { level: 1 })).toHaveCount(1)
   }
   await expect(page.locator('vite-error-overlay')).toHaveCount(0)
@@ -147,9 +149,13 @@ async function capture(page, name) {
 }
 async function editFirstStudent(page) {
   await page.getByRole('button', { name: '编辑张同学的分项成绩' }).click()
-  const editors = page.locator('.gb-entry-drawer .gb-entry-row')
+  const editors = page.getByRole('dialog', { name: '张同学' }).locator('.gb-entry-row')
   for (const [index, value] of [80, 90, 70].entries()) {
-    await editors.nth(index).locator('input[type="number"]').fill(String(value))
+    const editor = editors.nth(index)
+    const heading = editor.getByRole('button', { expanded: false })
+    if (await heading.count()) await heading.click()
+    await editor.getByRole('combobox').selectOption('scored')
+    await editor.getByRole('spinbutton').fill(String(value))
   }
   await page.getByRole('button', { name: '保存分项草稿', exact: true }).click()
   await expect(page.getByText('张同学：已保存 3 项分项草稿；官方成绩版本保持不变。', { exact: true })).toBeVisible()
@@ -163,7 +169,8 @@ async function openSheet(page) {
 async function publishReason(page, reason) {
   await openPublish(page)
   await page.getByLabel('发布原因').fill(reason)
-  await page.getByRole('button', { name: '发布新成绩版本', exact: true }).click()
+  await page.getByRole('button', { name: '发布新版本', exact: true }).click()
+  await page.getByRole('dialog', { name: '发布新的官方成绩版本？' }).getByRole('button', { name: '确认发布', exact: true }).click()
   await expect(page.getByText('成绩已发布，学生现在可查看本人版本。', { exact: true })).toBeVisible()
 }
 
@@ -173,14 +180,15 @@ for (const role of ['teacher', 'admin']) for (const width of [390, 1440]) {
     const errors = diagnostics(page), state = await fixture(page, role)
     await page.goto(`/${role}/courses`)
     await expect(page.getByRole('link', { name: '课程成绩簿', exact: true })).toHaveCount(0)
-    await page.locator('.course-table').getByRole('button', { name: '设置', exact: true }).first().click()
+    await page.locator('.course-table').getByRole('button', { name: '更多操作', exact: true }).first().click()
+    await page.getByRole('menuitem', { name: '课程设置', exact: true }).click()
     await page.getByRole('link', { name: '成绩管理', exact: true }).click()
-    await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
+    await expect(page.getByText('一级栏目合计 100%', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: '保存栏目与比例', exact: true }).click()
     await openPublish(page)
-    await expect(page.getByRole('button', { name: '发布新成绩版本' })).toBeDisabled()
+    await expect(page.getByRole('button', { name: '发布新版本' })).toBeDisabled()
     if (role === 'teacher' && width === 1440) {
-      await page.locator('.gb-publish').screenshot({ path: '/tmp/dai-gradebook-publish.png' })
+      await page.locator('.gb-publish').screenshot({ path: join(shotDirectory, 'dai-gradebook-publish.png') })
     }
     await openSheet(page)
     await expect(page.locator('.grade-table-scroll')).toBeVisible()
@@ -191,14 +199,14 @@ for (const role of ['teacher', 'admin']) for (const width of [390, 1440]) {
     await expect(row).toContainText('81.00')
     await publishReason(page, '逐项核对后发布')
     const originalId = state.latest.id
-    await page.getByText('归档已发布成绩', { exact: true }).click()
+    await page.locator('summary').filter({ hasText: '归档已发布成绩' }).click()
     await page.getByLabel('归档原因').fill('学期原始成绩归档')
     await page.getByRole('button', { name: '归档官方版本', exact: true }).click()
     await expect(page.getByText('当前官方成绩已生成独立归档。', { exact: true })).toBeVisible()
     const archive = state.snapshots.find(item => item.kind === 'archive')
     await openSheet(page)
     await page.getByRole('button', { name: '调整张同学的总成绩' }).click()
-    const adjustment = page.locator('.gb-adjust-dialog')
+    const adjustment = page.getByRole('dialog', { name: '总成绩调分' })
     await adjustment.getByLabel('最终百分制分数').fill('88')
     await adjustment.getByLabel('调分原因').fill('核对课堂表现后调整')
     await adjustment.getByRole('button', { name: '保存调分', exact: true }).click()
@@ -210,7 +218,7 @@ for (const role of ['teacher', 'admin']) for (const width of [390, 1440]) {
     await page.getByRole('button', { name: /版本 4 · 归档/ }).click()
     await expect(page.getByRole('heading', { name: '历史版本 4', exact: true })).toBeVisible()
     await expect(page.getByRole('button', { name: '保存调分', exact: true })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: '发布新成绩版本', exact: true })).toBeHidden()
+    await expect(page.getByRole('button', { name: '发布新版本', exact: true })).toBeHidden()
     await expect(row).toContainText('81.00')
     const archiveRead = state.reads.find(path => path === `/gradebooks/snapshots/${archive.id}`)
     expect(archiveRead).toBeTruthy()
@@ -228,7 +236,7 @@ for (const role of ['teacher', 'admin']) {
     const first = categories.first()
     await expect(first).not.toHaveAttribute('open', '')
     await expect(categories.nth(1)).not.toHaveAttribute('open', '')
-    if (role === 'teacher') await page.locator('.gb-config').screenshot({ path: '/tmp/dai-gradebook-folded.png' })
+    if (role === 'teacher') await page.locator('.gb-config').screenshot({ path: join(shotDirectory, 'dai-gradebook-folded.png') })
     await first.locator('summary').click()
     const title = first.locator('.column-editor input').first()
     await title.fill('调整后的分项')
@@ -251,99 +259,97 @@ for (const role of ['teacher', 'admin']) {
     await row.hover()
     const backgrounds = await row.locator('td').evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor))
     expect(new Set(backgrounds).size).toBe(1)
-    if (role === 'teacher') await row.screenshot({ path: '/tmp/dai-course-hover.png' })
+    if (role === 'teacher') await row.screenshot({ path: join(shotDirectory, 'dai-course-hover.png') })
   })
 }
 
 for (const width of [390, 1440]) {
-  test(`成绩下拉仅列出一级栏目 ${width}`, async ({ page }) => {
+  test(`一级栏目并列展示，分项筛选不写入成绩 ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1000 })
     const errors = diagnostics(page), state = await fixture(page, 'teacher')
+    state.config[0].columns[0].weight = '40'
     state.config[0].columns.push(
-      { key: 'assignment-1', title: '作业一：正数求和', weight: '100', source_kind: 'manual', source_id: null, selection: 'highest' },
-      { key: 'quiz-1', title: '课堂验收考试', weight: '100', source_kind: 'manual', source_id: null, selection: 'highest' },
+      { key: 'assignment-1', title: '作业一：正数求和', weight: '30', source_kind: 'manual', source_id: null, selection: 'highest' },
+      { key: 'quiz-1', title: '课堂验收考试', weight: '30', source_kind: 'manual', source_id: null, selection: 'highest' },
     )
+    for (const key of ['assignment-1', 'quiz-1']) state.entries[`8:${key}`] = { state: 'scored', score: 60, reason: null }
     await page.goto('/teacher/courses/1/manage?tab=grades')
     await page.getByRole('button', { name: '保存栏目与比例', exact: true }).click()
     await openSheet(page)
     const table = page.locator('.grade-table-scroll')
     await expect(table).toBeVisible()
-    const desktopPicker = table.getByRole('button', { name: '切换显示成绩', exact: true })
-    const mobilePicker = page.getByRole('button', { name: '切换显示成绩（窄屏）', exact: true })
-    const picker = await desktopPicker.isVisible() ? desktopPicker : mobilePicker
+    const picker = page.getByRole('button', { name: '按分项筛选', exact: true })
     await picker.click()
-    await expect(page.getByRole('option')).toHaveText(['平时成绩', '实验成绩', '考核成绩'])
-    const writes = state.writes.length
-    await page.getByRole('option', { name: '实验成绩', exact: true }).click()
-    await expect(picker).toContainText('实验成绩')
-    await expect(table.locator('tbody tr').nth(1).locator('.gb-score-cell')).toContainText('60.00')
-    expect(state.writes).toHaveLength(writes)
+    const choices = page.getByRole('listbox', { name: '按分项筛选' }).getByRole('option')
+    await expect(choices).toHaveCount(6)
+    await choices.filter({ hasText: '作业一：正数求和' }).click()
+    await expect(picker).toContainText('作业一：正数求和')
+    await expect(table.locator('tbody tr').nth(1).locator('[data-label="实验成绩"]')).toContainText('60')
+    expect(state.writes).toHaveLength(1)
     await page.getByRole('button', { name: '编辑张同学的分项成绩' }).click()
-    await expect(page.locator('.gb-entry-drawer')).toContainText('作业一：正数求和')
-    await expect(page.locator('.gb-entry-drawer')).toContainText('课堂验收考试')
+    await expect(page.getByRole('dialog', { name: '张同学', exact: true })).toContainText('作业一：正数求和')
+    await expect(page.getByRole('dialog', { name: '张同学', exact: true })).toContainText('课堂验收考试')
     expect(errors).toEqual([])
   })
 }
 
 for (const width of [320, 390, 768, 1024, 1440, 1920]) {
-  test(`成绩逐栏显示且录入对话框居中 ${width}`, async ({ page }) => {
+  test(`成绩逐栏显示且录入抽屉首尾可达 ${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: width < 768 ? 844 : 1000 })
     const errors = diagnostics(page)
     await fixture(page, 'teacher')
     await page.goto('/teacher/courses/1/manage?tab=grades')
     await checkPage(page, 'teacher', width)
-    if (width === 320) await page.locator('.gb-config').screenshot({ path: '/tmp/dai-gradebook-config-320.png' })
+    if (width === 320) await page.locator('.gb-config').screenshot({ path: join(shotDirectory, 'dai-gradebook-config-320.png') })
     await page.getByRole('button', { name: '保存栏目与比例', exact: true }).click()
     await openSheet(page)
     const table = page.locator('.grade-table-scroll')
     await expect(table).toBeVisible()
     expect(await table.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
-    expect(await table.locator('tbody tr').first().locator('.gb-score-cell').count()).toBe(1)
-    await expect(table.locator('tbody tr').first().locator('td')).toHaveCount(8)
-    const desktopPicker = table.getByRole('button', { name: '切换显示成绩', exact: true })
-    const mobilePicker = page.getByRole('button', { name: '切换显示成绩（窄屏）', exact: true })
-    const picker = await desktopPicker.isVisible() ? desktopPicker : mobilePicker
+    const row = table.locator('tbody tr').first()
+    await expect(row.locator('.gb-category-cell')).toHaveCount(3)
+    expect(await row.locator('.gb-category-cell').evaluateAll(c => c.map(td => td.dataset.label))).toEqual(['平时成绩', '实验成绩', '考核成绩'])
+    await expect(row.locator('td')).toHaveCount(6)
+    const picker = page.getByRole('button', { name: '按分项筛选', exact: true })
     await picker.click()
-    await page.getByRole('option', { name: '实验成绩', exact: true }).click()
+    await page.getByRole('option', { name: /实验成绩/ }).click()
     await expect(picker).toContainText('实验成绩')
-    await expect(table.locator('tbody tr').first().locator('.gb-score-cell')).toHaveAttribute('data-label', '实验成绩')
     if (width === 1440) {
       await picker.focus()
       await picker.press('Enter')
+      // The selected option receives initial focus; navigate and commit by keyboard.
+      await page.getByRole('option', { name: /实验成绩/ }).focus()
       await page.keyboard.press('ArrowDown')
       await page.keyboard.press('Enter')
       await expect(picker).toContainText('考核成绩')
       await expect(picker).toBeFocused()
     }
-    if (await mobilePicker.isVisible()) {
-      const card = table.locator('tbody tr').first()
-      for (const cell of ['gb-index-cell', 'gb-name-cell', 'gb-number-cell', 'gb-overall-cell', 'gb-state-cell']) {
-        expect(await card.locator(`.${cell}`).evaluate(element => element.getBoundingClientRect().width)).toBeGreaterThan(90)
+    if (width <= 390) {
+      for (const selector of ['.gb-name-cell', '.gb-category-cell', '.gb-overall-cell', '.gb-action-cell']) {
+        const r = await row.locator(selector).first().boundingBox()
+        expect(r.x).toBeGreaterThanOrEqual(0)
+        expect(r.x + r.width).toBeLessThanOrEqual(width + 1)
       }
-      expect(await card.locator('.gb-time-cell').evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
+      await expect(row.locator('.gb-student-no')).toContainText('20260001')
     }
     if (width === 1920 || width === 1440 || width === 390) {
       await mkdir(shotDirectory, { recursive: true })
       await table.screenshot({ path: join(shotDirectory, `gradebook-table-${width}.png`) })
     }
     await page.getByRole('button', { name: '编辑张同学的分项成绩' }).click()
-    const dialog = page.locator('.gb-entry-drawer')
+    const dialog = page.getByRole('dialog', { name: '张同学', exact: true })
     await expect(dialog).toBeVisible()
-    const geometry = await page.locator('.gb-entry-backdrop').evaluate((backdrop) => {
-      const parent = backdrop.getBoundingClientRect()
-      const child = backdrop.querySelector('.gb-entry-drawer').getBoundingClientRect()
-      return { horizontal: Math.abs((parent.left + parent.width / 2) - (child.left + child.width / 2)),
-        vertical: Math.abs((parent.top + parent.height / 2) - (child.top + child.height / 2)) }
-    })
-    expect(geometry.horizontal).toBeLessThanOrEqual(1)
-    expect(geometry.vertical).toBeLessThanOrEqual(1)
-    await expect(dialog.locator('.gb-entry-foot')).toBeVisible()
+    const box = await dialog.boundingBox()
+    expect(box.x).toBeGreaterThanOrEqual(-1)
+    expect(Math.abs(box.x + box.width - width)).toBeLessThanOrEqual(1)
+    await expect(dialog.getByRole('heading', { name: '张同学' })).toBeInViewport()
+    await expect(dialog.getByRole('button', { name: '保存分项草稿' })).toBeInViewport()
     if (width === 320) {
-      expect(await dialog.locator('.gb-entry-body').evaluate(element =>
+      expect(await dialog.locator('.ta-drawer-body').evaluate(element =>
         element.scrollHeight > element.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(element).overflowY))).toBe(true)
     }
     await capture(page, `school-gradebook-entry-${width}.png`)
-    await page.getByRole('button', { name: '关闭分项录入' }).click()
+    await page.getByRole('button', { name: '关闭抽屉' }).click()
     await expect(dialog).toHaveCount(0)
     await checkPage(page, 'teacher', width)
     expect(errors).toEqual([])
@@ -380,7 +386,8 @@ test('来源变化409保留发布原因，刷新重审后发布', async ({ page 
   state.conflictNext = true
   await openPublish(page)
   await page.getByLabel('发布原因').fill('审核当前来源版本')
-  await page.getByRole('button', { name: '发布新成绩版本', exact: true }).click()
+  await page.getByRole('button', { name: '发布新版本', exact: true }).click()
+  await page.getByRole('dialog', { name: '发布新的官方成绩版本？' }).getByRole('button', { name: '确认发布', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('来源成绩已变化')
   await expect(page.getByLabel('发布原因')).toHaveValue('审核当前来源版本')
   expect(state.latest).toBeNull()

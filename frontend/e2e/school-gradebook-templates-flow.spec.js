@@ -59,7 +59,8 @@ test('教师课程页打开成绩模板弹窗，比例合计校验并保存', as
   })
   await page.goto('/teacher/courses')
   await expect(page.getByRole('heading', { name: '课程管理', exact: true })).toBeVisible()
-  await page.locator('.course-table').getByRole('button', { name: '设置', exact: true }).click()
+  await page.locator('.course-table').getByRole('button', { name: '更多操作' }).first().click()
+  await page.getByRole('menuitem', { name: '课程设置', exact: true }).click()
   await page.getByRole('link', { name: '成绩管理', exact: true }).click()
   await page.getByRole('button', { name: '新开班默认模板', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '课程成绩模板' })
@@ -104,6 +105,15 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
       if (path === '/gradebooks/offerings/31/snapshots') return route.fulfill({ json: { items: [] } })
       return route.fulfill({ json: { detail: { message: '未知 fixture 请求' } } })
     }
+    if (path === '/gradebooks/offerings/31/config/restore-default/preflight') {
+      return route.fulfill({ json: {
+        requires_confirmation: true,
+        confirmation_token: 'tok-restore-3',
+        affected_columns: [{ key: 'manual-a', title: '课堂表现', action: 'delete', entry_count: 1 }],
+        affected_entries_total: 1,
+        affected_student_count: 1,
+      } })
+    }
     writes.push({ path, body: request.postDataJSON() })
     if (path === '/gradebooks/offerings/31/config/restore-default') {
       const restored = { ...book(), revision: 4, config: TEMPLATE.map(row => ({ ...row, columns: [{ key: `${row.key}-main`, title: row.title, weight: null, source_kind: 'manual', source_id: null, selection: 'highest', allocation_status: 'allocated' }] })) }
@@ -115,19 +125,21 @@ test('成绩册：待分配分项拦住发布，恢复课程默认需要原因�
   // 成绩页自动汇总草稿，完成后显示待分配状态。
   await expect(page.getByRole('heading', { name: '当前成绩草稿', exact: true })).toBeVisible()
   await page.getByRole('tab', { name: '计分设置' }).click()
-  await expect(page.getByText('一级比例合计 100%', { exact: true })).toBeVisible()
+  await expect(page.getByText('一级栏目合计 100%', { exact: true })).toBeVisible()
   await expect(page.getByText(/有 1 个自动关联分项尚未分配栏目内比例/)).toBeVisible()
   await page.getByRole('tab', { name: /发布与历史/ }).click()
-  await expect(page.getByRole('button', { name: '发布新成绩版本', exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: '发布新版本', exact: true })).toBeDisabled()
   await page.getByRole('tab', { name: '计分设置' }).click()
   await capture(page, 'batch4-gradebook-pending-1440.png')
+  await page.locator('.gb-restore summary').click()
   await page.getByLabel('恢复为课程默认的原因').fill('本学期改用课程统一模板')
   await page.getByRole('button', { name: '恢复为课程默认', exact: true }).click()
-  await expect(page.getByText(/将用课程模板重建本班栏目与比例/)).toBeVisible()
-  await page.getByRole('button', { name: '确认恢复', exact: true }).click()
+  const impactDialog = page.getByRole('dialog', { name: '恢复为课程默认？' })
+  await expect(impactDialog).toBeVisible()
+  await impactDialog.getByRole('button', { name: '确认恢复', exact: true }).click()
   await expect(page.getByText('已按课程默认模板重建本班栏目与比例，请重新核对分项。', { exact: true })).toBeVisible()
   expect(writes).toEqual([{ path: '/gradebooks/offerings/31/config/restore-default',
-    body: { expected_revision: 3, reason: '本学期改用课程统一模板' } }])
+    body: { expected_revision: 3, reason: '本学期改用课程统一模板', confirmation: 'tok-restore-3' } }])
   await capture(page, 'batch4-gradebook-restored-1440.png')
   expect(errors).toEqual([])
 })

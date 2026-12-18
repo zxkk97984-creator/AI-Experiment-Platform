@@ -26,6 +26,9 @@ for (const kind of ['assignments', 'exams']) {
       return route.fallback()
     })
     await page.goto(`/teacher/${kind}/1/edit`)
+    if (kind === 'assignments') {
+      await page.getByRole('button', { name: '发布时间与范围' }).click()
+    }
     const picker = page.locator('.audience-picker')
     await expect(picker).toContainText('仅可选择本授课班在册学生')
     await picker.getByTestId('audience-class-select').locator('.teaching-class-trigger').click()

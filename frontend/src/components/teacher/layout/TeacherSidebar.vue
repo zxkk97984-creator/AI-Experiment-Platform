@@ -1,4 +1,5 @@
 <script setup>
+import { usePrimaryLinks } from './teacherNavigation.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '../../ui/AppIcon.vue'
@@ -8,6 +9,9 @@ import { useAuthStore } from '../../../stores/auth.js'
 import { requestTeacherNavigation } from '../../../composables/useTeacherLeaveGuard.js'
 
 const context = useTeacherContext()
+const primaryLinks = usePrimaryLinks(context)
+defineProps({ navOpen: Boolean })
+const emit = defineEmits(['dismiss'])
 const auth = useAuthStore()
 const route = useRoute()
 const router = useRouter()
@@ -36,6 +40,7 @@ function offeringState(offering) {
 }
 function chooseOffering(offering) {
   context.setOffering(offering.id)
+  emit('dismiss')
   if (route.path === '/teacher') router.replace({ path: '/teacher', query: { ...route.query, offering_id: offering.id } })
 }
 function navigateTo(href) {
@@ -43,7 +48,10 @@ function navigateTo(href) {
 }
 function toggleTerms() {
   termOpen.value = !termOpen.value
-  if (termOpen.value) nextTick(() => termMenu.value?.querySelector('button')?.focus())
+  if (termOpen.value) nextTick(() => {
+    const menu = termMenu.value
+    ;(menu?.querySelector('[aria-selected="true"]') || menu?.querySelector('button') || menu)?.focus()
+  })
 }
 function chooseTerm(term) {
   context.setTerm(term.id)
@@ -60,6 +68,9 @@ function onTermKey(event) {
     event.preventDefault()
     termOpen.value = false
     termButton.value?.focus()
+  } else if (event.key === 'Home' || event.key === 'End') {
+    event.preventDefault()
+    items[event.key === 'Home' ? 0 : items.length - 1]?.focus()
   } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault()
     if (!items.length) return
@@ -79,6 +90,11 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOutside))
 
 <template>
   <aside class="ta-sidebar" aria-label="当前教学上下文">
+    <nav v-if="navOpen" class="ta-side-links ta-mobile-links" aria-label="教师主导航">
+      <RouterLink v-for="link in primaryLinks" :key="link.label" :to="link.to" @click="emit('dismiss')">{{ link.label }}</RouterLink>
+      <RouterLink to="/teacher/offerings" @click="emit('dismiss')">教务管理</RouterLink>
+      <RouterLink to="/teacher/notifications" @click="emit('dismiss')">通知中心</RouterLink>
+    </nav>
     <template v-if="accountMode">
       <p class="ta-side-term" style="cursor:default">{{ displayName }}</p>
       <p class="ta-side-heading">个人账号</p>
@@ -118,7 +134,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOutside))
       <span>{{ currentTermLabel }}<small v-if="currentTermReadonly" style="display:block;color:#9a5a16;font-size:12px;font-weight:400">已关闭 · 只读</small></span>
       <AppIcon name="chevron-down" :size="18" />
     </button>
-    <div v-if="termOpen" ref="termMenu" class="ta-menu" role="listbox" aria-label="选择学期" style="left:0;right:auto;width:230px" @keydown="onTermKey">
+    <div v-if="termOpen" ref="termMenu" class="ta-menu" role="listbox" tabindex="-1" aria-label="选择学期" style="left:0;right:auto;width:230px" @keydown="onTermKey">
       <button v-for="term in context.state.terms" :key="term.id" type="button" role="option" class="ta-menu-item" :class="{ 'is-selected': term.id === context.state.termId }" :aria-selected="term.id === context.state.termId" @click="chooseTerm(term)">
         <span>{{ term.name }}<small v-if="term.status !== 'active'">已关闭 · 只读</small></span>
         <AppIcon v-if="term.id === context.state.termId" name="check" :size="16" />

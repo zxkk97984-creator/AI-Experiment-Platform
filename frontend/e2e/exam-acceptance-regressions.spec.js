@@ -209,10 +209,10 @@ test('管理员直达考试成绩详情：路由可解析且链接使用 admin �
 
   await page.goto('/admin/exams/41/grades/19')
   await expect.poll(() => new URL(page.url()).pathname).toBe('/admin/exams/41/grades/19')
-  await expect(page.getByText('学生成绩详情')).toBeVisible()
+  await expect(page.getByRole('heading', { level: 1, name: '验收学生 · 答卷详情', exact: true })).toBeVisible()
 
   // 返回链接必须指向 admin 前缀（而不是 /teacher）
-  await page.getByRole('button', { name: /返回成绩总览/ }).first().click()
+  await page.getByRole('button', { name: '返回成绩', exact: true }).first().click()
   await expect.poll(() => new URL(page.url()).pathname).toBe('/admin/exams/41/grades')
   expect(unmatched).toEqual([])
 })

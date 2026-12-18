@@ -3,7 +3,14 @@ import { layoutFixture, notebook } from './fixtures/layout.js'
 import { defaultConfig } from '../src/components/labs/labHelpers.js'
 
 // Isolated UI acceptance: all requests are fulfilled locally, including writes.
-const config = { ...defaultConfig('tabular_classification'), requirements: '训练分类模型，对比学习率并解释误差。', confirmed: true, dataset_id: 4, environment_version_id: 2 }
+const config = {
+  ...defaultConfig('tabular_classification'),
+  requirements: '训练分类模型，对比学习率并解释误差。',
+  confirmed: true,
+  dataset_id: 4,
+  environment_version_id: 2,
+  cell_checks: [{ id: 'implementation', cell_id: 'code', kind: 'stdout', stdout_mode: 'exact', expected_output: '2.0' }],
+}
 const assessment = { id: 6, version: 1, config, status: 'draft', validated: false }
 const run = { id: 8, kind: 'train', device: 'cpu', status: 'succeeded', created_at: '2026-09-26T08:00:00Z', result: { curves: [{ epoch: 1, train_loss: 0.9, val_loss: 1.1 }, { epoch: 2, train_loss: 0.4, val_loss: 0.6 }], metrics: { macro_f1: 0.87, accuracy: 0.9 } }, logs: 'Epoch 1 loss=0.9\nEpoch 2 loss=0.4' }
 const grade = { id: 2, total: 87, source: 'auto', published_at: '2026-09-26T09:00:00Z', feedback: '实现完整，请继续分析误分类样本。', metrics: run.result.metrics, items: [{ criterion_id: 'implementation', name: '实现与训练方法', score: 40, max_score: 40, reason: '训练与验证分离，算法符合要求。', evidence: [{ cell_id: 'code', line_start: 1, line_end: 2, quote: 'model.fit(train_x, train_y)' }] }] }
@@ -99,6 +106,15 @@ for (const width of [320, 768, 1024, 1440]) {
     await page.screenshot({ path: `/tmp/lab-student-${width}.png`, fullPage: true })
   })
 }
+async function goWizardStep(page, index) {
+  await expect(page.locator('.wizard-section-title')).toBeVisible()
+  const mobileBar = page.locator('.wizard-mobile-bar')
+  if (await mobileBar.isVisible()) await mobileBar.click()
+  const nav = page.locator('.wizard-nav button')
+  const target = index === -1 ? nav.last() : nav.nth(index)
+  await target.click()
+}
+
 for (const width of [320, 1440]) {
 test(`教师试跑与发布门禁 ${width}`, async ({ page }) => {
   await page.setViewportSize({ width, height: 1000 })
@@ -106,29 +122,34 @@ test(`教师试跑与发布门禁 ${width}`, async ({ page }) => {
   page.on('pageerror', error => errors.push(error.message))
   const writes = await fixture(page, 'teacher')
   await page.goto('/teacher/experiments/3/studio/7')
-  await page.getByRole('button', { name: '实验设置', exact: true }).click()
-  await page.getByRole('radio',{name:/自动测评/}).check()
+  await page.locator('[data-action="open-settings"]').click()
+  await page.getByRole('radio', { name: /自动测评/ }).check()
   await page.getByLabel('任务与预期结果').fill('实现分类算法，并讨论验证结果与过拟合。')
-  await page.getByRole('button', { name: '关闭实验设置' }).click()
-  await page.getByRole('button', { name: '实验设置', exact:true }).click()
+  await page.getByRole('button', { name: '← 返回正文' }).click()
+  await page.locator('[data-action="open-settings"]').click()
   await expect(page.getByLabel('任务与预期结果')).toHaveValue('实现分类算法，并讨论验证结果与过拟合。')
-  await page.locator('.wizard-nav button').last().click()
+  await goWizardStep(page, -1)
   await expect(page.getByRole('button', { name: '发布实验评测', exact: true })).toBeDisabled()
-  await page.getByRole('checkbox',{name:/我已确认评分/}).check()
+  await page.getByRole('checkbox', { name: /确认评分要求/ }).check()
   await page.getByRole('button', { name: '保存并参考试跑', exact: true }).click()
-  await page.getByRole('button', { name: '刷新试跑结果' }).click()
-  await expect(page.getByText('参考试跑通过，可发布本版标准。')).toBeVisible()
-  await page.getByRole('button',{name:'关闭实验设置'}).click()
-  await page.getByRole('button', { name: '学生填写', exact: true }).click()
-  await page.getByRole('button', { name: '保存', exact: true }).click()
-  await page.getByRole('button',{name:'实验设置',exact:true}).click()
+  await page.getByRole('button', { name: '刷新状态' }).click()
+  await expect(page.getByText('参考试跑通过，可发布当前评测版本。')).toBeVisible()
+  await page.getByRole('button', { name: '← 返回正文' }).click()
+  await page.locator('button[aria-label^="更多操作："]').first().click()
+  await page.getByRole('menuitem', { name: /设为可填写|设为只读讲解|设为学生可编辑|设为学生只读/ }).click()
+  await page.getByRole('button', { name: '保存草稿', exact: true }).click()
+  await expect.poll(() => writes.filter(w => w.path === '/studio/templates/7/draft').length).toBe(1)
+  await page.locator('[data-action="open-settings"]').click()
+  await goWizardStep(page, -1)
   await expect(page.getByRole('button', { name: '发布实验评测', exact: true })).toBeDisabled()
-  await page.getByRole('checkbox',{name:/我已确认评分/}).check()
+  await page.getByRole('checkbox', { name: /确认评分要求/ }).check()
   await page.getByRole('button', { name: '保存并参考试跑', exact: true }).click()
-  await page.getByRole('button', { name: '刷新试跑结果' }).click()
+  await expect(page.getByText('参考试跑已加入队列')).toBeVisible()
+  await page.getByRole('button', { name: '刷新状态' }).click()
   await expect(page.getByRole('button', { name: '发布实验评测', exact: true })).toBeEnabled()
   await page.getByRole('button', { name: '发布实验评测', exact: true }).click()
-  await expect(page.locator('.wizard')).toHaveCount(0)
+  await page.getByRole('dialog', { name: /确认冻结并发布实验评测/ }).getByRole('button', { name: '确认冻结并发布', exact: true }).click()
+  await expect(page.locator('.publish-result')).toContainText('实验评测已发布')
   expect(writes.filter(w => w.path.endsWith('/assessment/publish'))).toHaveLength(1)
   await checkPage(page)
   expect(errors).toEqual([])
@@ -154,63 +175,68 @@ test('管理员查看生效资源预算', async ({ page }) => {
   await checkPage(page)
 })
 
-test('双设备恢复未完成量表', async ({page,browser}) => {
-  const shared = {revision:0,state:{},current:null}
+test('双设备恢复未完成量表', async ({ page, browser }) => {
+  const shared = { revision: 0, state: {}, current: null }
   const other = await browser.newPage()
   for (const device of [page, other]) {
-    await fixture(device,'teacher',shared)
+    await fixture(device, 'teacher', shared)
     await device.goto('/teacher/experiments/3/studio/7')
-    await device.getByRole('button',{name:'实验设置',exact:true}).click()
+    await device.locator('[data-action="open-settings"]').click()
     if (device === page) {
-      await device.getByRole('radio',{name:/自动测评/}).check()
+      await device.getByRole('radio', { name: /自动测评/ }).check()
       await device.locator('.wizard-nav button').nth(2).click()
-      await device.locator('.criterion').first().locator('..').locator('summary').first().click()
-      await device.locator('.criterion input[type=number]').first().fill('70')
+      await device.locator('tr[data-criterion-index="0"]').getByRole('button', { name: '编辑' }).click()
+      await device.getByLabel('评分项满分').fill('70')
       await expect.poll(() => shared.state.config?.criteria[0].max_score).toBe(70)
     }
-    await expect(device.locator('.wizard-intro h2')).toHaveText('评分标准')
-    await expect(device.locator('.criterion input[type=number]').first()).toHaveValue('70')
+    await expect(device.locator('.wizard-section-title')).toHaveText('评分标准')
+    await expect(device.locator('tr[data-criterion-index="0"]')).toContainText('70 分')
   }
   await other.locator('.wizard-nav button').first().click()
-  await expect.poll(() => shared.state.step).toBe(0)
-  await page.locator('.wizard-nav button').nth(1).click()
-  await expect(page.getByText('其他设备已更新，请核对')).toBeVisible()
-  await page.getByRole('button',{name:'载入服务器草稿'}).click()
-  await expect(page.locator('.wizard-intro h2')).toHaveText('实验任务')
+  await other.getByLabel('任务与预期结果').fill('另一设备更新后的任务说明')
+  await expect.poll(() => shared.revision).toBe(2)
+  await page.getByLabel('评分项满分').fill('65')
+  await expect(page.getByText(/其他设备已更新向导草稿/)).toBeVisible()
+  await page.getByRole('button', { name: '载入服务器草稿' }).click()
+  await expect(page.locator('.wizard-section-title')).toHaveText('实验任务')
+  await expect(page.getByLabel('任务与预期结果')).toHaveValue('另一设备更新后的任务说明')
   await other.close()
 })
 
-test('人工评分与向导布局', async ({page},testInfo) => {
+test('人工评分与向导布局', async ({ page }, testInfo) => {
   await fixture(page, 'teacher')
   await page.goto('/teacher/experiments/3/studio/7')
-  await page.getByRole('button',{name:'实验设置',exact:true}).click()
+  await page.locator('[data-action="open-settings"]').click()
   const nav = page.locator('.wizard-nav button')
+  await expect(nav).toHaveCount(5)
+  await page.getByRole('radio', { name: /人工评分/ }).check()
   await expect(nav).toHaveCount(3)
   await nav.last().click()
-  await expect(page.getByRole('button',{name:'核对运行参数并发布'})).toBeVisible()
+  await expect(page.getByRole('button', { name: '核对运行参数并发布模板' })).toBeVisible()
   await nav.first().click()
-  await page.getByRole('radio',{name:/自动测评/}).check()
+  await page.getByRole('radio', { name: /自动测评/ }).check()
   await expect(nav).toHaveCount(5)
   await page.getByLabel('实验类型').selectOption('notebook')
   await page.getByLabel('任务与预期结果').fill('实现归一化函数，编写单元测试并分析边界情况。')
-  for (const [width,height] of [[1366,768],[1920,1080]]) {
-    await page.setViewportSize({width,height})
-    for (const i of [0,1,2,3,4]) {
+  for (const [width, height] of [[1366, 768], [1920, 1080]]) {
+    await page.setViewportSize({ width, height })
+    for (const i of [0, 1, 2, 3, 4]) {
       await nav.nth(i).click()
-      const rect = await page.locator('.wizard footer').boundingBox()
-      expect(rect.y + rect.height).toBeLessThanOrEqual(height)
-      await page.screenshot({path:testInfo.outputPath(`wizard-${width}-${i}.png`)})
+      const rect = await page.locator('.wizard-footer').boundingBox()
+      expect(rect.y + rect.height).toBeLessThanOrEqual(height + 1)
+      await page.screenshot({ path: testInfo.outputPath(`wizard-${width}-${i}.png`) })
     }
   }
 })
 
-test('人工评分发布不启动试跑', async ({page}) => {
-  const writes = await fixture(page,'teacher')
+test('人工评分发布不启动试跑', async ({ page }) => {
+  const writes = await fixture(page, 'teacher')
   await page.goto('/teacher/experiments/3/studio/7')
-  await page.getByRole('button',{name:'实验设置',exact:true}).click()
+  await page.locator('[data-action="open-settings"]').click()
+  await page.getByRole('radio', { name: /人工评分/ }).check()
   await page.locator('.wizard-nav button').last().click()
-  await page.getByRole('button',{name:'核对运行参数并发布'}).click()
-  await page.getByRole('dialog',{name:'发布实验版本'}).getByRole('button',{name:'发布',exact:true}).click()
-  await expect.poll(() => writes.some(w=>w.path==='/studio/templates/7/publish')).toBe(true)
-  expect(writes.some(w=>w.path.includes('/assessment'))).toBe(false)
+  await page.getByRole('button', { name: '核对运行参数并发布模板' }).click()
+  await page.getByRole('dialog', { name: '发布实验模板' }).getByRole('button', { name: '发布模板', exact: true }).click()
+  await expect.poll(() => writes.some(w => w.path === '/studio/templates/7/publish')).toBe(true)
+  expect(writes.some(w => w.path.includes('/assessment'))).toBe(false)
 })

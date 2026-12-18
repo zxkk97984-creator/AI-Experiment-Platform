@@ -327,7 +327,7 @@ test.describe('教师：只读排行榜', () => {
     const state = await practiceFixture(page, 'teacher')
     await page.goto('/teacher/practice/leaderboard')
     await expect(page.getByRole('heading', { name: '练习排行榜' })).toBeVisible()
-    await expect(page.locator('.crumb .current')).toHaveText('练习排行榜')
+    await expect(page.locator('.ta-page-sub')).toContainText('只读')
     await expect(page.getByText('勤勉的海豚').first()).toBeVisible()
     await expect(page.getByText('全平台榜 · 普通测试 · 3 人')).toBeVisible()
     await shot(page, 'teacher-practice-leaderboard-desktop-1542')

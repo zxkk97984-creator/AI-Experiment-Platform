@@ -13,7 +13,7 @@ const LIST_ITEM = {
 }
 
 const DETAIL_FIXTURE = {
-  id: 7, submission_id: 5, rubric_id: 3, mode: 'active', status: 'review_required',
+  id: 7, submission_id: 5, rubric_id: 3, result_revision: 1, mode: 'active', status: 'review_required',
   functional_score: 54, algorithm_score: 13, robustness_score: 7, quality_score: 5,
   raw_total: 79, score_cap: null, final_score_100: 79, scaled_score: 79,
   student_name: '李同学', student_username: 'student_24621600_01',
@@ -25,7 +25,7 @@ const DETAIL_FIXTURE = {
   attempt_count: 1, last_error: null,
   deterministic_details: {
     groups: [
-      { id: 'F1', name: '基础用例', dimension: 'F', max_score: 40, score: 34,
+      { id: 'F1', name: '基础用例', dimension: 'F', max_score: 60, score: 54,
         counts: { passed: 8, failed: 1, errors: 0 } },
       { id: 'R1', name: '性能', dimension: 'R', max_score: 10, score: 7,
         counts: { passed: 3, failed: 0, errors: 0 } },
@@ -70,9 +70,8 @@ test.describe('教师 AI 评分列表与详情', () => {
     await expect(page).toHaveURL(/\/teacher$/, { timeout: 15000 })
 
     await page.goto('/teacher/ai-grading')
-    // 列表页本身可用（有数据 .grade-table，或空态 .state-panel，或加载骨架均可）
-    await expect(page.locator('.grade-table, .table-scroll, .empty, .error-panel').first()).toBeVisible({ timeout: 15000 })
-
+    await expect(page.getByRole('heading', { name: 'AI 评分复核' })).toBeVisible()
+    await expect(page.locator('.grade-table').or(page.getByText('暂无 AI 评分记录')).first()).toBeVisible()
     expect(errors).toEqual([])
   })
 
@@ -107,46 +106,42 @@ test.describe('教师 AI 评分列表与详情', () => {
     // 从列表进入详情
     await page.goto('/teacher/ai-grading')
     await page.locator('.grade-table a').first().click()
-    await expect(page).toHaveURL(/\/teacher\/ai-grading\/\d+$/)
-
-    // 需复核记录默认打开复核弹窗；先取消本地编辑，再检查页面证据区域。
-    await expect(page.locator('.page-head h1')).toHaveText('作业提交 #5 · 评分详情')
-    await expect(page.locator('.grading-head .eyebrow')).toContainText('评分记录 #7')
-    await page.locator('.review-dialog').getByRole('button', { name: '取消', exact: true }).click()
-    const questionContext = page.locator('details.question-context')
-    await questionContext.locator('summary').click()
-    await expect(questionContext).toContainText('有效括号')
+    await expect(page).toHaveURL(url => url.pathname === '/teacher/ai-grading/7'
+      && url.searchParams.get('return_to')?.includes('status=review_required'))
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('有效括号 · 评分复核')
+    await expect(page.getByText('评分记录 #7', { exact: false })).toBeVisible()
     await expect(page.locator('.grading-context')).toContainText('李同学')
     await expect(page.locator('.grading-context')).toContainText('student_24621600_01')
     await expect(page.locator('.grading-context')).toContainText('Python 编程与算法实践')
 
-    // 当前评分工作台的总览与 F/A/R/Q 证据分区
-    const scoreStrip = page.locator('.score-strip')
-    await expect(scoreStrip).toContainText('教师最终得分')
-    await expect(scoreStrip).toContainText('79 / 100')
-    await expect(scoreStrip).toContainText('11 / 12')
-    await expect(scoreStrip).toContainText('42 ms')
-    await expect(page.locator('.wb-col--right')).toContainText('算法关键步骤')
-    await expect(page.locator('.wb-col--right')).toContainText('代码质量')
-
+    const panel = page.getByRole('complementary', { name: '教师复核' })
+    await expect(panel).toContainText(/原始分\s*79/)
+    await expect(panel.locator('strong').filter({ hasText: /^79$/ })).toBeVisible()
+    const evidence = page.locator('.ai-evidence-table')
+    for (const score of ['54.00 / 60', '13.00 / 20', '7.00 / 10', '5.00 / 10']) {
+      await expect(evidence).toContainText(score)
+    }
+    await page.getByRole('tab', { name: '题目与评分标准' }).click()
+    await expect(page.locator('.ai-task-facts')).toContainText('11 / 12')
+    await expect(page.locator('.ai-task-facts')).toContainText('42 ms')
     // 高级信息默认折叠：summary 可见、body 隐藏
     const advanced = page.locator('.advanced-info')
     await expect(advanced).toBeVisible()
-    await expect(advanced.locator('.advanced-info__body')).toBeHidden()
+    await expect(advanced.locator('.ai-advanced-body')).toBeHidden()
     await advanced.locator('summary').click()
-    await expect(advanced.locator('.advanced-info__body')).toBeVisible()
+    await expect(advanced.locator('.ai-advanced-body')).toBeVisible()
     await expect(advanced).toContainText('AI 原始响应')
 
-    // 确认弹窗：先打开“立即复核”，修改 A + 理由 → 弹窗出现 → 取消
-    await page.getByRole('button', { name: '立即复核', exact: true }).click()
+    // 从常驻复核栏调整分项，核对后取消。
     await page.fill('#ov-a', '10')
     await page.fill('#ov-reason', '教师复核调整说明')
     await page.locator('.review-submit').click()
-    await expect(page.locator('.confirm-dialog')).toBeVisible()
-    await expect(page.locator('.confirm-dialog')).toContainText('算法关键步骤 13 → 10')
-    await page.locator('.confirm-dialog button', { hasText: '取消' }).click()
-    await expect(page.locator('.confirm-dialog')).toHaveCount(0)
-
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    await expect(dialog).toContainText(/13(?:\.00)?\s*→\s*10(?:\.00)?/)
+    await dialog.getByRole('button', { name: '返回修改' }).click()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.locator('#ov-a')).toHaveValue('10')
     // 无横向溢出
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)
     expect(overflow).toBe(false)

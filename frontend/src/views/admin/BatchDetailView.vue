@@ -211,6 +211,7 @@ async function reupload(event) {
   } finally { busy.value = false }
 }
 function explanation(row) {
+  if (!isTeacher.value && row.result?.errors?.length) return row.result.errors.join('；')
   const details = rowErrorTexts(row)
   if (details.length) return details.join('；')
   if (row.result?.message) return row.result.message

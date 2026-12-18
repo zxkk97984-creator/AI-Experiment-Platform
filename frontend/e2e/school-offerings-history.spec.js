@@ -75,8 +75,12 @@ for (const role of ['admin', 'teacher']) {
       })
       const state = await historyFixture(page, role)
       await page.goto(`/${role}/offerings`)
-      await expect(page.getByRole('heading', { name: role === 'admin' ? '教学班管理' : '课程教学班', exact: true })).toBeVisible()
-      await page.getByRole('button', { name: /共享课程.*A班/ }).click()
+      await expect(page.getByRole('heading', { name: role === 'admin' ? '教学班管理' : '教学班', exact: true })).toBeVisible()
+      if (role === 'admin') {
+        await page.getByRole('button', { name: /共享课程.*A班/ }).click()
+      } else {
+        await page.locator('tr', { hasText: '共享课程' }).getByRole('button', { name: /A班/ }).click()
+      }
       await expect(page).toHaveURL(new RegExp(`/${role}/offerings/10$`))
       await expect(page.getByRole('link', { name: '成绩管理', exact: true })).toHaveAttribute('href', `/${role}/courses/1/manage?tab=grades&offering_id=10`)
       await expect(page.getByRole('link', { name: '课程资料', exact: true })).toHaveAttribute('href', `/${role}/materials?course_id=1&offering_id=10`)

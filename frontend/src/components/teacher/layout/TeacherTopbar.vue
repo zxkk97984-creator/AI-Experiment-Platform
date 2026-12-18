@@ -1,4 +1,5 @@
 <script setup>
+import { usePrimaryLinks } from './teacherNavigation.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '../../ui/AppIcon.vue'
@@ -13,7 +14,9 @@ const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
 const context = useTeacherContext()
-defineEmits(['toggle-nav'])
+const primaryLinks = usePrimaryLinks(context)
+defineProps({ navOpen: Boolean })
+const emit = defineEmits(['toggle-nav', 'close-nav'])
 const root = ref(null)
 const openMenu = ref('')
 const searchOpen = ref(false)
@@ -38,19 +41,6 @@ const roleLabel = computed(() => {
   const map = { teacher: '教师', admin: '管理员', student: '学生' }
   return map[auth.role] || ''
 })
-const gradebookTarget = computed(() => {
-  const offering = context.currentOffering.value
-  if (offering?.course_id) return { path: `/teacher/courses/${offering.course_id}/manage`, query: { tab: 'grades', offering_id: offering.id } }
-  return { path: '/teacher/grades' }
-})
-const primaryLinks = computed(() => [
-  { to: '/teacher', label: '工作台', exact: true },
-  { to: '/teacher/courses', label: '课程' },
-  { to: '/teacher/assignments', label: '作业' },
-  { to: '/teacher/experiments', label: '实验' },
-  { to: '/teacher/exams', label: '考试' },
-  { to: gradebookTarget.value, label: '成绩簿', keys: ['/teacher/courses/', '/teacher/grades'] },
-])
 const academicLinks = [
   { to: '/teacher/offerings', label: '教学班' },
   { to: '/teacher/classes', label: '班级与学员' },
@@ -95,6 +85,9 @@ function isActive(link) {
 }
 
 function toggleMenu(name) {
+  emit('close-nav')
+  closeSearch()
+  if (openMenu.value && openMenu.value !== name) closeMenu()
   if (name === 'task') {
     openMenu.value = openMenu.value === 'task' ? '' : 'task'
     return
@@ -181,8 +174,10 @@ function onGlobalKey(event) {
 }
 
 async function openSearch() {
+  emit('close-nav')
   closeMenu()
   searchOpen.value = true
+  if (!searchResults.value && !searchLoading.value) scheduleSearch()
   await nextTick()
   searchInput.value?.focus()
 }
@@ -202,6 +197,7 @@ function resetResults() {
 }
 
 function closeSearch({ restore = false } = {}) {
+  composing = false
   clearSearchTimer()
   resetResults()
   searchOpen.value = false
@@ -296,6 +292,7 @@ function onUnreadSync(event) {
 
 watch(() => route.fullPath, () => {
   closeMenu()
+  closeSearch()
 })
 
 onMounted(() => {
@@ -322,7 +319,7 @@ onBeforeUnmount(() => {
 
 <template>
   <header ref="root" class="ta-topbar">
-    <button type="button" class="ta-icon-btn ta-mobile-nav-btn" style="display:none" aria-label="打开导航目录" @click="$emit('toggle-nav')">
+    <button type="button" class="ta-icon-btn ta-mobile-nav-btn" style="display:none" aria-label="打开导航目录" :aria-expanded="navOpen" @click="closeMenu(); closeSearch(); emit('toggle-nav')">
       <AppIcon name="drag" :size="22" />
     </button>
     <RouterLink to="/teacher" class="ta-brand" aria-label="人工智能基础实验平台 · 教师工作台">
@@ -353,7 +350,7 @@ onBeforeUnmount(() => {
       <span class="ta-top-divider" aria-hidden="true"></span>
       <div class="ta-anchor">
         <button class="ta-user-btn" type="button" data-menu-trigger="user" aria-haspopup="menu" :aria-expanded="openMenu === 'user'" @click="toggleMenu('user')">
-          {{ displayName }} <AppIcon name="chevron-down" :size="16" class="ta-user-caret" />
+          <span class="ta-user-name">{{ displayName }}</span> <AppIcon name="chevron-down" :size="16" class="ta-user-caret" />
         </button>
         <div v-if="openMenu === 'user'" ref="userMenuRef" class="ta-menu" role="menu" aria-label="账号菜单" @keydown="onMenuKeydown">
           <div class="ta-user-menu-head"><strong>{{ displayName }}</strong><span>{{ roleLabel }} · {{ auth.user?.username || '' }}</span></div>

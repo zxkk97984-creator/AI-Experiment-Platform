@@ -1149,3 +1149,17 @@ describe('教师工作台 A01 DashboardView', () => {
     expect(wrapper.get('.publish-btn').attributes('disabled')).toBeUndefined()
   })
 })
+
+it('opens the complete class review queue, not the first task group', async () => {
+  const wrapper = mountView()
+  await settle()
+  const entry = wrapper.get('[data-testid="offering-review-queue"]')
+  expect(entry.text()).toContain('13 份')
+  await entry.trigger('click')
+  const target = new URL(routerState.push.mock.calls.at(-1)[0], 'http://localhost')
+  expect(target.pathname).toBe('/teacher/ai-grading')
+  expect(Object.fromEntries(target.searchParams)).toEqual({status:'review_required', from:'dashboard', offering_id:'11'})
+  ctx().isReadonly.value = true
+  await nextTick()
+  expect(wrapper.find('[data-testid="offering-review-queue"]').exists()).toBe(false)
+})

@@ -240,3 +240,85 @@ def test_archiving_and_reactivating_refresh_course_projection_in_same_transactio
     assert _course_projections(db_session_factory, course) == dropped
     assert update('active').status_code == 200
     assert _course_projections(db_session_factory, course) == initial
+
+
+def test_parallel_class_transfer_makeup_and_term_close_keep_history(client, school, db_session_factory):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.models import Course, Exam, ExamSubmission
+    from test_gradebook_templates import create_exam
+
+    api = "/api/v1"
+    source, destination = school["offerings"]
+    a, b = (school["users"][key] for key in ("a", "b"))
+    admin, owner, instructor = (school["headers"][key] for key in ("admin", "owner", "other"))
+    with db_session_factory.begin() as db:
+        original = db.get(Course, school["course"])
+        original.code = "T06-PRIMARY"
+        other_course = Course(title=original.title, code="T06-SAME-NAME", status="published",
+                              teacher_id=school["users"]["owner"].id)
+        db.add(other_course)
+        db.flush()
+        other_id = other_course.id
+    added = client.post(f"{api}/offerings", headers=admin, json={
+        "course_id": other_id, "academic_term_id": school["term"],
+        "teacher_id": school["users"]["owner"].id, "code": "T06-OTHER", "name": "同名课程班",
+    })
+    assert added.status_code == 201, added.text
+    all_options = client.get(f"{api}/offerings/options", headers=admin).json()["items"]
+    assert {x["course_code"] for x in all_options if x["course_title"] == "共享课程"} == {
+        "T06-PRIMARY", "T06-SAME-NAME",
+    }
+    assert {x["id"] for x in all_options if x["course_id"] == school["course"]} == {source, destination}
+
+    def scope(ident, actor):
+        return SimpleNamespace(course=school["course"], offering=ident, headers=actor)
+
+    old = create_exam(client, scope(source, owner), exam_kind="midterm", title="A 班正考")
+    new = create_exam(client, scope(destination, instructor), exam_kind="midterm", title="B 班正考")
+    for exam_id, header in [(old, owner), (new, instructor)]:
+        published = client.patch(f"{api}/exams/{exam_id}", headers=header, json={"status": "published"})
+        assert published.status_code == 200, published.text
+    with db_session_factory.begin() as db:
+        completion = ExamSubmission(exam_id=old, student_id=a.id, status="graded", score=4,
+                                    grading_version_map={"1": {"points": 10}})
+        db.add(completion)
+        db.flush()
+        saved_id = completion.id
+    moved = client.post(f"{api}/offerings/{source}/students/{a.id}/transfer", headers=admin,
+                        json={"destination_offering_id": destination, "reason": "验收用转班"})
+    assert moved.status_code == 200, moved.text
+
+    targets = client.get(f"{api}/exams/{old}/makeup-candidates", headers=owner)
+    assert targets.status_code == 200 and targets.json()["student_ids"] == []
+    with db_session_factory.begin() as db:
+        db.get(Exam, new).end_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.add(ExamSubmission(exam_id=new, student_id=b.id, status="graded", score=8,
+                              grading_version_map={"1": {"points": 10}}))
+    targets = client.get(f"{api}/exams/{new}/makeup-candidates", headers=instructor)
+    assert targets.status_code == 200 and targets.json()["student_ids"] == [a.id]
+    makeup = create_exam(client, scope(destination, instructor), exam_kind="midterm", title="B 班补考")
+    response = client.patch(f"{api}/exams/{makeup}", headers=instructor, json={
+        "status": "published", "makeup_for_id": new, "makeup_rule": "highest",
+        "audience_mode": "whitelist_only", "whitelist_student_ids": targets.json()["student_ids"],
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["offering_id"] == destination and response.json()["whitelist_student_ids"] == [a.id]
+    for who in ("a", "b"):
+        listing = client.get(f"{api}/exams", headers=school["headers"][who])
+        displayed = {item["id"] for item in listing.json()["items"]}
+        assert old not in displayed and (makeup in displayed) == (who == "a")
+
+    closed = client.delete(f"{api}/academic-terms/{school['term']}", headers=admin)
+    assert closed.status_code == 200, closed.text
+    options = client.get(f"{api}/offerings/options", headers=instructor).json()["items"]
+    assert any(x["id"] == destination and x["read_only"] and not x["can_write"] for x in options)
+    stale = client.patch(f"{api}/exams/{makeup}", headers=instructor, json={"title": "不可写"})
+    assert stale.status_code == 409, stale.text
+    history = client.get(f"{api}/exams/{old}/grades", headers=owner)
+    assert history.status_code == 200 and history.json()["summary"]["out_of_roster_count"] == 1
+    with db_session_factory() as db:
+        frozen = db.get(ExamSubmission, saved_id)
+        assert (frozen.exam_id, frozen.student_id, frozen.score) == (old, a.id, 4)
+        assert db.get(Exam, makeup).title == "B 班补考"

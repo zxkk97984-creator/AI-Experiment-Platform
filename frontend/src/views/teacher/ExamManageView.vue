@@ -11,6 +11,7 @@ import { examsAPI } from '../../api/exams.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { coursesAPI } from '../../api/courses.js'
 import { useAppStore } from '../../stores/app.js'
+import { useAuthStore } from '../../stores/auth.js'
 import { useTeacherContext } from '../../stores/teacherContext.js'
 import { areaPathForRole } from '../../router/roleHome.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
@@ -25,6 +26,7 @@ import '../../components/teacher/exam/examA01.css'
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+const auth = useAuthStore()
 const teacherContext = useTeacherContext()
 
 const isAdmin = computed(() => String(route.path || '').startsWith('/admin'))
@@ -63,6 +65,10 @@ const pageSize = ref(PAGE_SIZES.includes(initialSize) ? initialSize : 10)
 
 const exams = ref([])
 const courses = ref([])
+const creationCourses = computed(() => courses.value.map(course => ({
+  ...course,
+  can_write_template: isAdmin.value || (auth.user?.id != null && Number(course.teacher_id) === Number(auth.user.id)),
+})))
 const offerings = ref([])
 const loading = ref(true)
 const loadError = ref(false)
@@ -247,8 +253,8 @@ function toggleScope() {
   syncUrl()
 }
 function clearSearch() {
+  // The search hook publishes the cleared value once through onSearch.
   search.clear()
-  if (!search.applied.value) applySearch()
 }
 
 function displayPhase(exam) {
@@ -533,7 +539,7 @@ onBeforeUnmount(() => {
 
     <ExamCreateDialog
       :open="createOpen"
-      :courses="courses"
+      :courses="creationCourses"
       :offerings="offerings"
       :saving="createSaving"
       :error="createError"

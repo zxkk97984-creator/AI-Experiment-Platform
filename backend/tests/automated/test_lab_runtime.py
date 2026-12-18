@@ -319,3 +319,90 @@ json.dump(history,open('metrics.json','w'))
         predictions = list(csv.DictReader(stream))
     assert abs(float(predictions[0]["prediction"]) - 0.5) < 0.02
     assert abs(float(predictions[1]["prediction"]) - 1.1) < 0.02
+
+
+def test_real_teacher_trial_failure_retry_publish_preserves_old_offering(
+    docker_lab, client, db_session_factory,
+):
+    """A genuine worker verifies the reference; never set validated_hash or a run's outcome by hand."""
+    from sqlalchemy import select
+
+    from app.models import EnvironmentVersion, ExperimentSubmission, LabAssessment, LabRecord, LabRun
+    from app.models.teaching import OfferingExperiment
+    from app.services.lab_processing import process_run
+    from app.services.lab_queue import claim_run
+    from lab_test_support import headers, make_case, record
+
+    settings, image, _ = docker_lab
+    case = make_case(db_session_factory, settings)
+    actor = headers(case.teacher, settings)
+    endpoint = f"/api/v1/labs/entries/module/{case.module_id}/assessment"
+    old_record = record(client, case, settings)["id"]
+    with db_session_factory() as db:
+        db.get(EnvironmentVersion, case.environment_id).image_digest = image
+        history = ExperimentSubmission(record_id=old_record, attempt_number=1, score=80)
+        db.add(history)
+        db.commit()
+        history_id = history.id
+
+    def draft(expression):
+        reference = {"id": "code", "type": "code",
+                     "source": f"total = {expression}\nassert total == 4\nprint('REFERENCE_T08_OK')"}
+        checker = (
+            "import json\nfrom pathlib import Path\n"
+            "cells = json.loads(Path('/evidence/evidence.json').read_text())['cells']\n"
+            "observed = any(c['id'] == 'code' and 'assert total == 4' in c['source'] for c in cells)\n"
+            "Path('/output/checks.json').write_text(json.dumps({'method': {'passed': observed}}))\n"
+        )
+        response = client.put(endpoint, headers=actor, json={
+            **case.config, "reference_cells": [reference], "check_script": checker,
+        })
+        assert response.status_code == 200, response.text
+        assert not response.json()["validated"]
+        return response.json()
+
+    def run_trial():
+        queued = client.post(endpoint + "/baseline", headers=actor)
+        assert queued.status_code == 202, queued.text
+        rid = queued.json()["id"]
+        run_path = f"/api/v1/labs/runs/{rid}"
+        # New HTTP reads must recover the already queued attempt without replaying it.
+        assert client.get(run_path, headers=actor).json()["status"] == "queued"
+        with db_session_factory() as db:
+            claim = claim_run(db, settings)
+        assert claim and claim[0] == rid
+        process_run(db_session_factory, *claim, settings)
+        finished = client.get(run_path, headers=actor)
+        assert finished.status_code == 200
+        return finished.json()
+
+    bad = draft("2 + 1")
+    failed = run_trial()
+    assert failed["status"] == "failed", failed
+    denied = client.post(endpoint + "/publish", headers=actor, params={"expected_hash": bad["config_hash"]})
+    assert denied.status_code == 422 and denied.json()["detail"]["code"] == "LAB_BASELINE_REQUIRED"
+
+    good = draft("2 + 2")
+    assert good["config_hash"] != bad["config_hash"]
+    succeeded = run_trial()
+    assert succeeded["id"] != failed["id"] and succeeded["status"] == "succeeded", succeeded
+    assert succeeded["result"]["checks"]["method"]["passed"]
+    published = client.post(endpoint + "/publish", headers=actor, params={"expected_hash": good["config_hash"]})
+    assert published.status_code == 200, published.text
+    approved = published.json()
+    assert approved["version"] == 2 and approved["validation_run_id"] == succeeded["id"]
+    with db_session_factory() as db:
+        new = db.get(LabAssessment, approved["id"])
+        completed = db.get(LabRun, succeeded["id"])
+        assert completed.assessment_id == new.id and completed.snapshot["assessment_hash"] == new.config_hash
+        assert new.validated_hash == new.config_hash == good["config_hash"]
+        assert db.get(LabRun, failed["id"]).snapshot["assessment_hash"] == bad["config_hash"]
+        deliveries = db.scalars(select(OfferingExperiment).where(
+            OfferingExperiment.offering_id.in_([case.offering_id, case.other_offering_id]),
+            OfferingExperiment.entry_kind == "module", OfferingExperiment.entry_id == case.module_id,
+        )).all()
+        assert len(deliveries) == 2
+        assert all((row.assessment_id, row.template_version_id) == (case.assessment_id, case.version_id)
+                   for row in deliveries)
+        assert db.get(LabRecord, old_record).assessment_id == case.assessment_id
+        assert db.get(ExperimentSubmission, history_id).score == 80

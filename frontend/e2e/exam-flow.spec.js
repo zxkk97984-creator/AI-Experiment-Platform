@@ -52,16 +52,23 @@ test.describe('成绩详情打印（教师）', () => {
     await page.goto('/teacher/exams')
     // 页面标题唯一，避免与侧栏/面包屑同名文本冲突（strict mode）
     await expect(page.getByRole('heading', { name: '考试管理' })).toBeVisible({ timeout: 15000 })
-    await page.locator('tr', { hasText: 'E2E 测试考试' }).getByRole('button', { name: '成绩分析' }).click()
-    await expect(page.getByText(/成绩总览/)).toBeVisible({ timeout: 15000 })
+    const examRow = page.locator('tr', { hasText: 'E2E 测试考试' })
+    const directGrades = examRow.getByRole('button', { name: /成绩分析|查看成绩/ })
+    if (await directGrades.count()) {
+      await directGrades.first().click()
+    } else {
+      await examRow.getByRole('button', { name: 'E2E 测试考试 更多操作' }).click()
+      await page.getByRole('menuitem', { name: '查看成绩' }).click()
+    }
+    await expect(page.getByRole('heading', { name: /E2E 测试考试 · 成绩/ })).toBeVisible({ timeout: 15000 })
 
-    const detailBtn = page.getByRole('button', { name: '查看详情' }).first()
+    const detailBtn = page.getByRole('button', { name: '查看答卷' }).first()
     await expect(detailBtn).toBeVisible({ timeout: 10000 })
     await detailBtn.click()
 
-    await expect(page.getByText('学生成绩详情')).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('heading', { name: /答卷详情/ })).toBeVisible({ timeout: 10000 })
     // 失效的「导出报告」按钮已移除；打印按钮支持浏览器打印与另存为 PDF
     await expect(page.getByRole('button', { name: /导出报告/ })).toHaveCount(0)
-    await expect(page.getByRole('button', { name: /打印 \/ 保存 PDF/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: /打印 \/ 保存 PDF/ }).first()).toBeVisible()
   })
 })

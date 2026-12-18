@@ -62,32 +62,26 @@ test('教师监考页只读展示切屏、离开时长与换机时间线', async
   const { calls } = await proctorFixture(page, { examId: 9 })
   await page.goto('/teacher/exams/9/proctor')
 
-  // 标题是考试名；页面标识用 eyebrow，避免与「监考视图」占位文案混淆
-  await expect(page.locator('.page-heading h1')).toHaveText(longTitle)
-  await expect(page.locator('.eyebrow')).toHaveText('PROCTOR')
+  await expect(page.getByRole('heading', { level: 1, name: longTitle, exact: true })).toBeVisible()
+  await expect(page.getByText('只读监考', { exact: true })).toBeVisible()
+  const note = page.getByRole('heading', { name: '只读观察' }).locator('..')
+  await expect(note).toContainText('不自动判定违规或扣分')
+  await expect(note).toContainText('不会触发交卷或修改成绩')
 
-  const note = page.locator('.readonly-note')
-  await expect(note).toContainText('只读观测')
-  await expect(note).toContainText('不自动认定作弊、也不自动扣分')
-  await expect(note).toContainText('不会自动交卷')
-
-  const totals = page.locator('.totals')
-  await expect(totals).toContainText('参与学生')
-  await expect(totals).toContainText('切屏次数')
-  await expect(totals).toContainText('换机次数')
-  await expect(totals).toContainText('12 秒') // 累计离开 12000ms
-
-  const timeline = page.locator('.timeline')
+  const row = page.getByRole('row').filter({ hasText: '验收学员 1' })
+  await expect(row).toContainText('作答中')
+  await expect(row.getByRole('cell', { name: '3 次', exact: true })).toBeVisible()
+  await expect(row.getByRole('cell', { name: '12 秒', exact: true })).toBeVisible()
+  const timeline = page.getByTestId('proctor-timeline')
+  await expect(timeline).toHaveCount(0)
+  const eventRead = page.waitForResponse(res => new URL(res.url()).searchParams.get('student_id') === '21' && res.request().method() === 'GET')
+  await row.getByRole('button', { name: '事件记录', exact: true }).click()
+  await eventRead
   await expect(timeline).toContainText('换机接管')
   await expect(timeline).toContainText('回到页面')
   await expect(timeline).toContainText('离开页面（切屏）')
-
-  const table = page.locator('table')
-  await expect(table).toContainText('验收学员 1')
-  await expect(table).toContainText('作答中')
-  expect(calls()).toBeGreaterThan(0)
-
-  // 只读观测页只有刷新按钮，没有任何写操作入口
-  await expect(page.locator('.page-heading').getByRole('button', { name: '刷新' })).toBeVisible()
-  await expect(page.locator('button:has-text("保存")')).toHaveCount(0)
+  expect(calls()).toBeGreaterThanOrEqual(2)
+  await expect(page.getByTestId('proctor-refresh')).toBeVisible()
+  await expect(page.getByRole('button', { name: '保存' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '强制交卷', exact: true })).toHaveCount(0)
 })

@@ -58,19 +58,18 @@ test('统一提交状态筛选只改变列表，统计保持不变', async ({ pa
     const items = status === 'graded' ? [row('graded')] : status === 'pending_grading' ? [row('pending_grading')] : [row('pending_grading'), row('graded')]
     return route.fulfill({ json: { items, total: items.length, summary } })
   })
-  await page.goto('/teacher/submissions/unified')
-  const metric = label => page.locator('.metric', { hasText: label }).locator('.m-value')
-  await expect(metric('全部提交')).toHaveText('9')
+  await page.goto('/teacher/submissions/unified?status=all')
+  const tabCount = label => page.getByRole('tab', { name: new RegExp(`^${label}\\s`) }).locator('.sm-tab-count')
+  await expect(tabCount('全部记录')).toHaveText('9')
   await expect(page.getByText('待评分作业')).toBeVisible()
   await expect(page.getByText('已评分作业')).toBeVisible()
 
-  await page.getByRole('button', { name: '按状态筛选' }).click()
-  await page.getByRole('option', { name: '已评分', exact: true }).click()
+  await page.getByRole('tab', { name: /^已评分\s/ }).click()
   await expect(page.getByText('已评分作业')).toBeVisible()
   await expect(page.getByText('待评分作业')).toHaveCount(0)
-  await expect(metric('全部提交')).toHaveText('9')
-  await expect(metric('待评分')).toHaveText('4')
-  await expect(metric('已评分')).toHaveText('3')
+  await expect(tabCount('全部记录')).toHaveText('9')
+  await expect(tabCount('待评分')).toHaveText('4')
+  await expect(tabCount('已评分')).toHaveText('3')
 })
 
 test('授课列表按页读取并加载轻量下拉选项', async ({ page }) => {

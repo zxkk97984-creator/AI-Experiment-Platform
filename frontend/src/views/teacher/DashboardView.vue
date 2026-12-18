@@ -692,6 +692,12 @@ onBeforeUnmount(() => {
               <button type="button" class="ta-link truncation-link" @click="go('/teacher/submissions/unified')">查看全部待办 →</button>
             </div>
 
+            <div v-if="currentOffering && !dashboardLoading && !dashboardError && !isReadonly" class="review-queue-entry">
+              <button type="button" class="ta-link" data-testid="offering-review-queue"
+                @click="go(withDashboardContext('/teacher/ai-grading?status=review_required', currentOffering))">
+                查看本班全部待复核<span v-if="!dashboard?.work_items_truncated">（{{ reviewTotal }} 份）</span> →
+              </button>
+            </div>
             <div id="task-panel" role="tabpanel" :aria-labelledby="`task-tab-${activeTab}`">
               <DashboardAsyncState
                 :loading="dashboardLoading"
@@ -935,6 +941,8 @@ onBeforeUnmount(() => {
 .col-more :deep(.row-more-btn) { width: 36px; height: 36px; display: inline-grid; place-items: center; padding: 0; color: #36433f; border-radius: 4px; }
 .col-more :deep(.row-more-btn:hover), .col-more :deep(.row-more-btn[aria-expanded="true"]) { background: #eef1ec; color: var(--ta-green, #136548); }
 .truncation-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; margin-top: 10px; padding: 9px 14px; border-left: 3px solid #b67b25; background: var(--ta-warm, #fff6df); color: #694817; font-size: 12px; line-height: 1.6; }
+.review-queue-entry { display: flex; justify-content: flex-end; margin: 8px 0; }
+.review-queue-entry .ta-link { min-height: 36px; }
 .truncation-link { min-height: 28px; padding: 0; font-size: 12px; white-space: nowrap; }
 .task-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px; color: var(--ta-muted, #66706c); font-size: 13px; }
 .task-table tbody tr:last-child td { border-bottom: 1px solid var(--ta-line, #e1e4df); }

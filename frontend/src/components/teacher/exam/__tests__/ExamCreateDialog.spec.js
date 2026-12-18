@@ -350,3 +350,32 @@ describe('ExamCreateDialog 创建考试（E02/E10）', () => {
     expect(wrapper.emitted('save')[0][0].start_at).toBeNull()
   })
 })
+
+
+it('同名课程和平行班可区分，关闭学期和失去写权限的教学班不允许选择', async () => {
+  mountDialog({
+    courses: [
+      { id: 2, code: 'CS-A', title: '同名 Python', teacher_name: '赵老师' },
+      { id: 9, code: 'CS-B', title: '同名 Python', can_write_template: false },
+    ],
+    offerings: [
+      { id: 71, course_id: 2, course_code: 'CS-A', code: 'A1', class_name: '平行班', term_name: '秋季', student_count: 12, status: 'active', can_write: true },
+      { id: 72, course_id: 2, course_code: 'CS-A', code: 'A2', class_name: '平行班', term_name: '秋季', student_count: 9, status: 'active', can_write: true },
+      { id: 91, course_id: 9, course_code: 'CS-B', code: 'B1', class_name: '平行班', term_name: '旧春季', status: 'active', term_status: 'closed', read_only: true, can_write: false },
+      { id: 92, course_id: 9, course_code: 'CS-B', code: 'B2', class_name: '平行班', term_name: '秋季', status: 'active', can_write: false },
+    ],
+  })
+  await openCourseMenu()
+  const option = code => wrapper.findAll('.ta-select-option').find(row => row.text().includes(code))
+  expect(option('A1').text()).toContain('CS-A')
+  expect(option('A1').text()).toContain('12 人')
+  expect(option('A2').text()).toContain('9 人')
+  expect(option('B1').text()).toContain('学期已关闭')
+  expect(option('B1').element.disabled).toBe(true)
+  expect(option('B2').element.disabled).toBe(true)
+  const readOnlyTemplate = option('课程编号 CS-B')
+  expect(readOnlyTemplate.element.disabled).toBe(true)
+  expect(readOnlyTemplate.text()).toContain('仅课程负责人可编辑')
+  await option('A2').trigger('click')
+  expect(wrapper.get('[data-testid="exam-course"] button.ta-input').text()).toContain('A2')
+})

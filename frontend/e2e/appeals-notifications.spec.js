@@ -42,12 +42,12 @@ test('教师可在 AI 评分复核页处理待处理异议', async ({ page }) =>
   const state = await appealsFixture(page, { role: 'teacher' })
   await page.goto('/teacher/ai-grading')
 
-  await page.getByRole('tab', { name: /待处理异议/ }).click()
+  await page.getByRole('button', { name: '查看异议' }).click()
   await expect(page.getByText('验收学员')).toBeVisible()
   await expect(page.getByText('作业提交 #3')).toBeVisible()
 
   await page.getByRole('button', { name: '维持' }).click()
-  await expect(page.getByRole('dialog', { name: '处理成绩异议' })).toBeVisible()
+  await expect(page.getByRole('dialog', { name: /维持成绩异议/ })).toBeVisible()
   await page.getByPlaceholder('说明维持原因、改分依据或重评理由').fill('已复核，原分无误')
   await page.getByRole('button', { name: '确认处理' }).click()
 

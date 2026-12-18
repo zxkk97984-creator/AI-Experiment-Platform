@@ -645,3 +645,62 @@ def test_gradebook_binding_failure_rolls_back_published_status(client, db_sessio
     assert ok.status_code == 200, ok.text
     assert ok.json()["status"] == "published"
     assert _gradebook_counts(db_session_factory) == (1, 5, 1)
+
+
+def test_teacher_second_rule_version_uses_same_question_and_business_sequence(client, db_session_factory):
+    ctx = _setup(client, db_session_factory, prefix="two_rule_versions")
+    header = ctx["headers"]
+    assignment = _create_assignment(client, header, ctx)
+    first = _add_question(client, header, assignment["id"], title="独立题")
+    focus = _add_question(client, header, assignment["id"], title="同题两版")
+    url = f"{JUDGE}/questions/{focus}/grading-versions"
+
+    def version(qid, old, number):
+        payload = _version_payload()
+        if number == 2:
+            payload["groups"][0]["cases"][0]["input"] = encode_value((20, 22))
+            payload["groups"][0]["cases"][0]["expected"] = encode_value(42)
+        made = client.post(f"{JUDGE}/questions/{qid}/grading-versions", headers=header,
+                           json={"payload": payload, "entry_function": "add"})
+        assert made.status_code == 201, made.text
+        draft = made.json()
+        assert draft["version"] == number
+        if qid == focus and old is None:
+            pre = _preflight(client, header, assignment["id"])
+            blocker = _blocker(pre["blockers"], "GRADING_VERSION_DRAFT_NOT_CONFIRMED")
+            assert (blocker["question_id"], blocker["question_index"]) == (focus, 2)
+            assert blocker["version_id"] == draft["id"] and blocker["version_number"] == number
+        path = f"{JUDGE}/grading-versions/{draft['id']}"
+        frozen = client.post(path + "/confirm", headers=header, json={
+            "confirm_isolated_case_v2": True, "expected_spec_digest": draft["spec_digest"],
+        })
+        assert frozen.status_code == 200, frozen.text
+        freeze = frozen.json()
+        active = client.post(path + "/activate", headers=header, json={
+            "expected_version_id": draft["id"], "expected_spec_digest": freeze["spec_digest"],
+            "expected_active_version_id": old,
+        })
+        assert active.status_code == 200, active.text
+        assert active.json()["version"] == number
+        entry = client.get(path, headers=header)
+        assert entry.status_code == 200 and entry.json()["version"] == number
+        return draft["id"]
+
+    version(first, None, 1)
+    old = version(focus, None, 1)
+    fresh = version(focus, old, 2)
+    assert old != fresh and fresh != 2
+    listed = client.get(url, headers=header)
+    assert listed.status_code == 200, listed.text
+    entries = listed.json()
+    if isinstance(entries, dict):
+        entries = entries["items"]
+    assert {item["id"]: item["version"] for item in entries} == {old: 1, fresh: 2}
+    preflight = _preflight(client, header, assignment["id"])
+    assert preflight["ready"]
+    row = next(r for r in preflight["grading_rules"] if r["question_id"] == focus)
+    assert row["executable_version"]["version_id"] == fresh
+    assert row["executable_version"]["version_number"] == 2
+    closed = client.post(f"{API}/assignments/{assignment['id']}/publish/confirm", headers=header,
+                         json={"expected_revision": preflight["revision"], "expected_digest": preflight["digest"]})
+    assert closed.status_code == 200 and closed.json()["status"] == "published"

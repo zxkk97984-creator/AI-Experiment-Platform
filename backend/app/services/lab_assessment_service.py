@@ -530,7 +530,11 @@ def run_read(run, *, teacher=False):
                        'total_before_cap', 'final', 'cap_applied')}
     if not teacher and run.kind in ('evaluate', 'baseline'):
         result = {}
-    return dict(id=run.id, kind=run.kind, status=run.status, device=run.device,
+    # The worker records unsuccessful pedagogy results as needs_review. When a teacher
+    # inspects a reference trial (not student work), the wizard needs a failed-trial
+    # outcome and its diagnosis. Preserve the stored audit state and any student result.
+    status = "failed" if teacher and run.kind == "baseline" and run.status == "needs_review" else run.status
+    return dict(id=run.id, kind=run.kind, status=status, device=run.device,
                 result=result, logs=run.logs if teacher or run.kind == 'train' else '',
                 error_code=run.error_code, error_message=run.error_message,
                 created_at=run.created_at, started_at=run.started_at, finished_at=run.finished_at)

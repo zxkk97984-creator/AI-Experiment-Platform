@@ -480,7 +480,8 @@ describe('F07/F08 AI 复核详情与生效确认', () => {
         overrides: [{ id: 11, original_snapshot: { algorithm_score: 14.68, final_score_100: 44.5533 }, replacement_snapshot: { algorithm_score: 15, final_score_100: 44.8733 }, reason: '人工复核计算步骤，补计分支说明。', created_at: '2026-12-17T12:00:00Z' }],
       } })
     aiGradingAPI.overrideGrade.mockResolvedValue({ data: { ok: true } })
-    installDetailQueue([{ id: 7, status: 'review_required' }], 12)
+    routeState.query = { return_to: '/teacher/ai-grading?status=review_required&page=2' }
+    installDetailQueue([{ id: 6, status: 'review_required' }, { id: 7, status: 'review_required' }], 12)
     const wrapper = mountDetail()
     await flushPromises()
     await wrapper.get('#ov-a').setValue('15')
@@ -491,6 +492,7 @@ describe('F07/F08 AI 复核详情与生效确认', () => {
     expect(routerPush).not.toHaveBeenCalled()
     expect(aiGradingAPI.getGrade).toHaveBeenCalledTimes(2)
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(sessionStorage.getItem('dai.teacher.focusHint.v1:/teacher/ai-grading?status=review_required&page=2')).toBe('6')
     expect(wrapper.get('.ai-success-banner').text()).toContain('复核已生效，已记录历史。剩余待复核 12 份')
     expect(wrapper.text()).toContain('教师已调整并生效')
     const history = wrapper.get('.ai-prose-card[aria-label="修改历史"]').text()

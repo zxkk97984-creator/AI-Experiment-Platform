@@ -14,7 +14,7 @@ from app.config import get_settings
 from app.models import CodeGrade
 from app.models.practice import PracticeSubmission
 from practice_test_support import (
-    as_admin, as_student, create_and_publish, expected_value_map, problem_payload,
+    as_admin, as_student, as_teacher, expected_value_map, problem_payload,
 )
 
 pytestmark = [
@@ -67,10 +67,21 @@ def test_real_container_deterministic_grading(client, db_session_factory):
     bad_id = _submit(client, student, problem_id, WRONG, "docker-bad")
     assert _grade(db_session_factory, bad_id) == 0.0, "学生自己写错是合法 0 分"
 
-    # 最高分口径：榜单只取该题最高分（100），不因后来的 0 分下降
-    board = client.get("/api/v1/practice/leaderboard?board=deterministic&scope=platform",
-                       headers=student).json()
-    assert board["items"][0]["total_score"] == 100.0
+    # 先验证未授权学生不会出现在教师榜单，再走实际授权和快照刷新流程。
+    _, teacher = as_teacher(client, db_session_factory, "docker-teacher")
+    url = "/api/v1/practice/leaderboard?board=deterministic&scope=platform"
+    for opted_in in (False, True):
+        if opted_in:
+            opted = client.put("/api/v1/practice/social/me/opt-in",
+                               json={"opt_in": True}, headers=student)
+            assert opted.status_code == 200, opted.text
+        refreshed = client.post("/api/v1/practice/social/recalculate", headers=admin_header)
+        assert refreshed.status_code == 202, refreshed.text
+        board = client.get(url, headers=teacher)
+        assert board.status_code == 200, board.text
+        assert board.json()["total"] == int(opted_in)
+    # 后一次合法零分不能覆盖历史最高分。
+    assert board.json()["items"][0]["total_score"] == 100.0
     detail = client.get(f"/api/v1/practice/submissions/{bad_id}", headers=student).json()
     assert detail["deterministic"]["passed_count"] == 0
     assert detail["deterministic"]["total_count"] == 2

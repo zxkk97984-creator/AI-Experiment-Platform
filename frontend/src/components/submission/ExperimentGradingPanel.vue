@@ -233,103 +233,106 @@ defineExpose({ adoptCurrent, markPublished, getDraft, clearDraft, submit })
       <span class="sm-exact-tag">修订号 {{ currentRevision ?? '未提供' }}</span>
     </header>
 
-    <div v-if="disabledReason" class="ta-alert is-warning" role="status">{{ disabledReason }}</div>
-    <div v-else-if="!revisionKnown" class="ta-alert is-warning" role="status">
-      当前服务未返回评分修订号：保存可能被服务端拒绝，或无法检测其他页面的并发修改；请刷新详情后再试。
-    </div>
-
-    <div class="sm-student-line">
-      <span class="sm-label">学生</span>
-      <span class="sm-student-value">{{ submission.student_name || '未命名学生' }} <small>{{ submission.student_username || '' }}</small></span>
-    </div>
-
-    <div class="sm-current-line">
-      <template v-if="originalScore != null">
-        <span>当前已生效 <strong class="sm-exact">{{ displayExactScore(submission.score) }}</strong> 分</span>
-        <span v-if="reviewerName || reviewedAtText" class="sm-muted-inline">· {{ reviewerName || '教师' }} {{ reviewedAtText }}</span>
-      </template>
-      <template v-else>
-        <span>尚未评分</span>
-        <span v-if="submission.submitted_at" class="sm-muted-inline">· 本次为第 {{ submission.attempt_number || 1 }} 次提交</span>
-      </template>
-    </div>
-
-    <label class="sm-field" for="review-score">
-      <span class="sm-field-label">最终成绩 · 满分 100</span>
-      <input
-        id="review-score"
-        v-model="scoreInput"
-        class="ta-input sm-score-input"
-        type="number"
-        min="0"
-        max="100"
-        step="0.5"
-        inputmode="decimal"
-        :disabled="saving || Boolean(disabledReason)"
-        :aria-invalid="!scoreState.ok || undefined"
-        aria-describedby="review-score-help"
-      />
-      <span id="review-score-help" class="ta-help">
-        <template v-if="originalScore != null && !Number.isInteger(originalScore * 2)">
-          历史分数 {{ displayExactScore(submission.score) }} 原样保留；仅修改评语不会重算、取整或改动分数。
-        </template>
-        <template v-else>按 0.5 分调整，系统不会自动取整；哪项没改就不提交哪项。</template>
-      </span>
-      <span v-if="scoreState.error" class="ta-error" role="alert">{{ scoreState.error }}</span>
-    </label>
-
-    <div class="sm-quick" aria-label="快捷分数">
-      <button
-        v-for="value in quickScores"
-        :key="value"
-        type="button"
-        class="sm-chip"
-        :class="{ 'is-active': String(scoreState.value ?? '') === String(value) }"
-        :disabled="saving || Boolean(disabledReason)"
-        @click="applyQuickScore(value)"
-      >{{ value }}</button>
-    </div>
-
-    <label class="sm-field" for="review-feedback">
-      <span class="sm-field-label">给学生的反馈 <small class="sm-count">{{ feedbackCount }} / 500</small></span>
-      <textarea
-        id="review-feedback"
-        v-model="feedback"
-        class="ta-textarea sm-feedback"
-        maxlength="500"
-        rows="5"
-        placeholder="请补全函数，并补充空列表的处理。"
-        :disabled="saving || Boolean(disabledReason)"
-      ></textarea>
-      <span class="sm-inline-actions">
-        <button type="button" class="ta-link sm-small-link" :disabled="saving || Boolean(disabledReason)" @click="toggleTemplates">常用评语</button>
-        <button type="button" class="ta-link sm-small-link" @click="emit('open-history')">评分历史</button>
-      </span>
-      <div v-if="showTemplates" class="sm-template-list">
-        <button v-for="template in feedbackTemplates" :key="template" type="button" class="sm-template" @click="applyTemplate(template)">{{ template }}</button>
+    <div class="sm-panel-fields">
+      <div v-if="disabledReason" class="ta-alert is-warning" role="status">{{ disabledReason }}</div>
+      <div v-else-if="!revisionKnown" class="ta-alert is-warning" role="status">
+        当前服务未返回评分修订号：保存可能被服务端拒绝，或无法检测其他页面的并发修改；请刷新详情后再试。
       </div>
-    </label>
 
-    <label v-if="originalScore != null" class="sm-field" for="review-reason">
-      <span class="sm-field-label">改分原因 <small class="sm-required" :class="{ 'is-muted': !reasonRequired }">{{ reasonRequired ? '必填' : '仅改分时需要' }}</small></span>
-      <textarea
-        id="review-reason"
-        v-model="reason"
-        class="ta-textarea sm-reason"
-        maxlength="500"
-        rows="3"
-        placeholder="说明改分依据，将写入评分历史与审计记录。"
-        :disabled="saving || Boolean(disabledReason)"
-        :aria-invalid="Boolean(reasonError) || undefined"
-      ></textarea>
-      <span v-if="reasonError" class="ta-error" role="alert">{{ reasonError }}</span>
-      <span v-else class="ta-help">仅修改评语时无需填写改分原因。</span>
-    </label>
+      <div class="sm-student-line">
+        <span class="sm-label">学生</span>
+        <span class="sm-student-value">{{ submission.student_name || '未命名学生' }} <small>{{ submission.student_username || '' }}</small></span>
+      </div>
 
-    <p v-if="restoredTip" class="sm-draft-tip" role="status">已恢复本机保存的未发布草稿（仅本页可见，未同步给学生）。</p>
-    <div v-if="serverError" class="ta-alert is-danger sm-server-error" role="alert">{{ serverError }}</div>
-    <p v-if="localNotice" class="sm-local-notice" role="status" aria-live="polite">{{ localNotice }}</p>
-    <p v-if="saving" class="sm-saving" role="status" aria-live="polite">正在提交评分，服务端确认前不会跳转…</p>
+      <div class="sm-current-line">
+        <template v-if="originalScore != null">
+          <span>当前已生效 <strong class="sm-exact">{{ displayExactScore(submission.score) }}</strong> 分</span>
+          <span v-if="reviewerName || reviewedAtText" class="sm-muted-inline">· {{ reviewerName || '教师' }} {{ reviewedAtText }}</span>
+        </template>
+        <template v-else>
+          <span>尚未评分</span>
+          <span v-if="submission.submitted_at" class="sm-muted-inline">· 本次为第 {{ submission.attempt_number || 1 }} 次提交</span>
+        </template>
+      </div>
+
+      <label class="sm-field" for="review-score">
+        <span class="sm-field-label">最终成绩 · 满分 100</span>
+        <input
+          id="review-score"
+          v-model="scoreInput"
+          class="ta-input sm-score-input"
+          type="number"
+          min="0"
+          max="100"
+          step="0.5"
+          inputmode="decimal"
+          :disabled="saving || Boolean(disabledReason)"
+          :aria-invalid="!scoreState.ok || undefined"
+          aria-describedby="review-score-help"
+        />
+        <span id="review-score-help" class="ta-help">
+          <template v-if="originalScore != null && !Number.isInteger(originalScore * 2)">
+            历史分数 {{ displayExactScore(submission.score) }} 原样保留；仅修改评语不会重算、取整或改动分数。
+          </template>
+          <template v-else>按 0.5 分调整，系统不会自动取整；哪项没改就不提交哪项。</template>
+        </span>
+        <span v-if="scoreState.error" class="ta-error" role="alert">{{ scoreState.error }}</span>
+      </label>
+
+      <div class="sm-quick" aria-label="快捷分数">
+        <button
+          v-for="value in quickScores"
+          :key="value"
+          type="button"
+          class="sm-chip"
+          :class="{ 'is-active': String(scoreState.value ?? '') === String(value) }"
+          :disabled="saving || Boolean(disabledReason)"
+          @click="applyQuickScore(value)"
+        >{{ value }}</button>
+      </div>
+
+      <label class="sm-field" for="review-feedback">
+        <span class="sm-field-label">给学生的反馈 <small class="sm-count">{{ feedbackCount }} / 500</small></span>
+        <textarea
+          id="review-feedback"
+          v-model="feedback"
+          class="ta-textarea sm-feedback"
+          maxlength="500"
+          rows="5"
+          placeholder="请补全函数，并补充空列表的处理。"
+          :disabled="saving || Boolean(disabledReason)"
+        ></textarea>
+        <span class="sm-inline-actions">
+          <button type="button" class="ta-link sm-small-link" :disabled="saving || Boolean(disabledReason)" @click="toggleTemplates">常用评语</button>
+          <button type="button" class="ta-link sm-small-link" @click="emit('open-history')">评分历史</button>
+        </span>
+        <div v-if="showTemplates" class="sm-template-list">
+          <button v-for="template in feedbackTemplates" :key="template" type="button" class="sm-template" @click="applyTemplate(template)">{{ template }}</button>
+        </div>
+      </label>
+
+      <label v-if="originalScore != null" class="sm-field" for="review-reason">
+        <span class="sm-field-label">改分原因 <small class="sm-required" :class="{ 'is-muted': !reasonRequired }">{{ reasonRequired ? '必填' : '仅改分时需要' }}</small></span>
+        <textarea
+          id="review-reason"
+          v-model="reason"
+          class="ta-textarea sm-reason"
+          maxlength="500"
+          rows="3"
+          placeholder="说明改分依据，将写入评分历史与审计记录。"
+          :disabled="saving || Boolean(disabledReason)"
+          :aria-invalid="Boolean(reasonError) || undefined"
+        ></textarea>
+        <span v-if="reasonError" class="ta-error" role="alert">{{ reasonError }}</span>
+        <span v-else class="ta-help">仅修改评语时无需填写改分原因。</span>
+      </label>
+
+      <p v-if="restoredTip" class="sm-draft-tip" role="status">已恢复本机保存的未发布草稿（仅本页可见，未同步给学生）。</p>
+      <div v-if="serverError" class="ta-alert is-danger sm-server-error" role="alert">{{ serverError }}</div>
+      <p v-if="localNotice" class="sm-local-notice" role="status" aria-live="polite">{{ localNotice }}</p>
+      <p v-if="saving" class="sm-saving" role="status" aria-live="polite">正在提交评分，服务端确认前不会跳转…</p>
+
+    </div>
 
     <div class="sm-publish-block">
       <p class="ta-help sm-publish-help">发布后学生可以查看本次分数与反馈；仅在服务端确认成功后进入下一份。</p>
@@ -397,6 +400,18 @@ defineExpose({ adoptCurrent, markPublished, getDraft, clearDraft, submit })
 .sm-publish-main { width: 100%; min-height: 45px; font-weight: 600; gap: 8px; }
 .sm-publish-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sm-nochange { line-height: 1.5; }
+.sm-panel-fields { display: contents; }
+@media (min-width: 1025px) and (min-height: 560px) and (max-height: 900px) {
+  .sm-review-panel {
+    display: grid; grid-template-rows: auto minmax(0, 1fr) auto;
+    height: clamp(300px, calc(100dvh - 320px), 600px);
+  }
+  .sm-panel-fields {
+    display: flex; flex-direction: column; gap: 15px; min-height: 0;
+    overflow-y: auto; overscroll-behavior: contain; padding: 2px 6px 6px 2px;
+  }
+  .sm-publish-block { border-top: 1px solid var(--ta-line, #e1e4df); padding-top: 8px; }
+}
 @media (max-width: 1024px) {
   .sm-review-panel { padding-left: 0; border-left: 0; border-top: 1px solid var(--ta-line, #e1e4df); padding-top: 20px; }
 }
