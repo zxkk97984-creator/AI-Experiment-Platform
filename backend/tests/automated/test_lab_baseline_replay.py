@@ -156,3 +156,48 @@ def test_class_replay_after_authentication_uses_current_run(db_session_factory, 
 
     with db_session_factory() as db:
         assert db.get(LabAssessment, draft_id).validation_run_id == first["id"]
+
+
+def test_teacher_baseline_execution_error_is_retryable_failure_not_grade_review(
+    client, db_session_factory, test_settings,
+):
+    from app.services.lab_processing import _failure
+    from app.services.lab_queue import claim_run
+    from app.services.lab_runtime import RuntimeFailure
+    from lab_test_support import headers
+
+    case, draft_id = _draft(db_session_factory, test_settings)
+    actor = headers(case.teacher, test_settings)
+    endpoint = f"/api/v1/labs/entries/module/{case.module_id}/assessment"
+    queued = client.post(endpoint + "/baseline", headers=actor)
+    assert queued.status_code == 202, queued.text
+    rid = queued.json()["id"]
+    with db_session_factory() as db:
+        claim = claim_run(db, test_settings)
+        assert claim and claim[0] == rid
+    # Exercise the ordinary worker error handler, not a directly injected run status.
+    # The optional real-container test covers the exception source (a bad notebook assertion).
+    _failure(db_session_factory, *claim, test_settings,
+             RuntimeFailure("Arithmetic assertion failed", "STUDENT_EXECUTION_FAILED"))
+    run = client.get(f"/api/v1/labs/runs/{rid}", headers=actor).json()
+    assert run["status"] == "failed" and run["error_code"] == "STUDENT_EXECUTION_FAILED"
+    with db_session_factory() as db:
+        assert db.get(LabRun, rid).status == "needs_review"  # raw worker audit state is preserved
+        assert db.get(LabAssessment, draft_id).validated_hash is None
+    denied = client.post(endpoint + "/publish", headers=actor)
+    assert denied.status_code == 422 and denied.json()["detail"]["code"] == "LAB_BASELINE_REQUIRED"
+    retry = client.post(endpoint + "/baseline", headers=actor)
+    assert retry.status_code == 202 and retry.json()["id"] != rid
+
+
+def test_legacy_reference_failure_is_presented_as_failure_only_for_reference_runs():
+    from types import SimpleNamespace
+    from app.services.lab_assessment_service import run_read
+
+    historical = SimpleNamespace(id=22, kind="baseline", status="needs_review", device="cpu",
+                                 result={}, logs="", error_code="STUDENT_EXECUTION_FAILED",
+                                 error_message="Arithmetic assertion failed", created_at=None,
+                                 started_at=None, finished_at=None)
+    assert run_read(historical, teacher=True)["status"] == "failed"
+    historical.kind = "evaluate"
+    assert run_read(historical, teacher=True)["status"] == "needs_review"
