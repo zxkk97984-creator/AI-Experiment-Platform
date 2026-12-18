@@ -312,6 +312,11 @@ async function submitConfirmedReview() {
       router.push(detailRouteFor(next))
       return
     }
+    // The reviewed row leaves a pending-only list. At the end of the queue, focus
+    // its immediate predecessor on return rather than the first unrelated row.
+    if ((parseReturnContext()?.search.get('status') || 'review_required') === 'review_required' && prevItem.value) {
+      rememberFocusHint(focusHintListPath.value, prevItem.value.id)
+    }
     successNotice.value = remaining != null
       ? `复核已生效，已记录历史。剩余待复核 ${remaining} 份，本批已处理到最后一份。`
       : '复核已生效，已记录历史。本批已处理到最后一份。'
