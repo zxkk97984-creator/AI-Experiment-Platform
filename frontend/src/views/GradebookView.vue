@@ -70,6 +70,7 @@ const leaveDialogOpen = ref(false)
 let requestVersion = 0
 let pageActive = true
 let snapshotRequestVersion = 0
+let exportRequestVersion = 0
 let requestedSnapshotId = null
 let configOfferingId = null
 let pendingLeaveNext = null
@@ -556,6 +557,9 @@ async function load({ includeDraft = false } = {}) {
   if (!pageActive) return false
   const current = ++requestVersion
   const selectedOffering = offeringId.value
+  // A slow export for the previous book must not block actions in this book.
+  exportRequestVersion++
+  exportingSnapshot.value = ''
   returnToDraft()
   data.value = null; history.value = []; config.value = []
   busy.value = false; message.value = ''; loading.value = Boolean(selectedOffering); draftLoading.value = false
@@ -1218,7 +1222,8 @@ async function exportGrades(format) {
   const selectedOffering = offeringId.value
   const bookRequest = requestVersion
   const snapshotRequest = snapshotRequestVersion
-  const isCurrent = () => isCurrentBook(bookRequest, selectedOffering)
+  const operation = ++exportRequestVersion
+  const isCurrent = () => operation === exportRequestVersion && isCurrentBook(bookRequest, selectedOffering)
     && snapshotRequest === snapshotRequestVersion && currentSnapshot.value?.id === id
   error.value = ''
   exportingSnapshot.value = id
@@ -1226,7 +1231,7 @@ async function exportGrades(format) {
     const result = await gradebookAPI.export(id, format)
     if (isCurrent()) downloadBlob(result.data, `课程成绩-版本${revision}.${format}`)
   } catch (e) { if (isCurrent()) error.value = errorMessage(e) }
-  finally { if (exportingSnapshot.value === id) exportingSnapshot.value = '' }
+  finally { if (operation === exportRequestVersion) exportingSnapshot.value = '' }
 }
 function onExportMenuSelect(item) {
   if (item?.key) void exportGrades(item.key)
@@ -1235,17 +1240,19 @@ async function exportVersion(snapshot, format = 'xlsx') {
   if (!snapshot || exportingSnapshot.value) return
   const bookRequest = requestVersion
   const selectedOffering = offeringId.value
+  const operation = ++exportRequestVersion
+  const isCurrent = () => operation === exportRequestVersion && isCurrentBook(bookRequest, selectedOffering)
   exportingSnapshot.value = snapshot.id
   error.value = ''
   try {
     const result = await gradebookAPI.export(snapshot.id, format)
-    if (pageActive && bookRequest === requestVersion && selectedOffering === offeringId.value) {
+    if (isCurrent()) {
       downloadBlob(result.data, `课程成绩-版本${snapshot.revision}.${format}`)
     }
   } catch (e) {
-    if (pageActive && bookRequest === requestVersion) error.value = errorMessage(e)
+    if (isCurrent()) error.value = errorMessage(e)
   } finally {
-    if (exportingSnapshot.value === snapshot.id) exportingSnapshot.value = ''
+    if (operation === exportRequestVersion) exportingSnapshot.value = ''
   }
 }
 
