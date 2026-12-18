@@ -1272,6 +1272,12 @@ onBeforeUnmount(() => {
 .preview-prompt { color: #222a29; line-height: 1.7; white-space: pre-wrap; }
 .preview-options { display: grid; gap: 3px; margin: 4px 0 0; padding: 0; list-style: none; color: #4a5753; font-size: 13px; }
 .preview-code { margin: 6px 0 0; padding: 10px 12px; overflow: auto; background: #f7f7f3; color: #222a29; font: 12px/1.6 "JetBrains Mono", Consolas, monospace; white-space: pre-wrap; }
+@media (min-width: 981px) and (min-height: 560px) and (max-height: 900px) {
+  /* Keep publication checks reachable while leaving the full settings list scrollable. */
+  .control-rail { position: sticky; top: 84px; max-height: max(260px, calc(100dvh - 300px));
+    overflow-y: auto; overscroll-behavior: contain; padding: 2px 8px 8px 2px; scrollbar-gutter: stable; }
+  .control-rail > * { flex: none; }
+}
 @media (max-width: 1180px) {
   .editor-frame { grid-template-columns: 170px minmax(0, 1fr) 280px; gap: 18px; }
 }

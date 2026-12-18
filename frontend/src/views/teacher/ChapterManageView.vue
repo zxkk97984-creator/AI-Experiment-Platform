@@ -1541,7 +1541,7 @@ onBeforeUnmount(() => {
 .chapter-add-lesson:hover { text-decoration: underline; }
 .chapter-actions :deep(.ta-icon-button) { width: 34px; height: 34px; }
 .chapter-actions :deep(.ta-icon-button:hover) { background: #f0f2ed; color: #136548; }
-.chapter-body { padding: 0 0 12px; overflow-x: auto; }
+.chapter-body { container: lesson-catalog / inline-size; padding: 0 0 12px; overflow-x: auto; }
 
 .lesson-columns { display: grid; grid-template-columns: 72px minmax(0, 1fr) 130px 110px 180px; align-items: center; gap: 8px; min-width: 720px; height: 42px; padding: 0 14px; border-top: 1px solid #e1e4df; border-bottom: 1px solid #cfd5cf; background: #f6f6f2; color: #37433f; font-size: 13px; font-weight: 500; }
 .lesson-columns span:last-child { text-align: right; }
@@ -1664,6 +1664,15 @@ onBeforeUnmount(() => {
   .preview-panel { width: calc(100vw - 16px); max-height: 92dvh; }
   .modal-backdrop { padding: 8px; }
   .settings-actions .ta-btn, .create-actions .ta-btn, .confirm-actions .ta-btn, .form-actions .ta-btn { min-height: 44px; }
+}
+@container lesson-catalog (max-width: 719px) {
+  .lesson-columns { display: none; }
+  .lesson-row { min-width: 0; grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; padding: 8px; }
+  .lesson-index { grid-column: 1; grid-row: 1; }
+  .lesson-title { grid-column: 2; grid-row: 1; min-height: 44px; }
+  .lesson-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; grid-column: 1 / -1; }
+  .lesson-actions { grid-column: 1 / -1; flex-wrap: wrap; justify-content: flex-start; }
+  .lesson-actions .row-action, .lesson-actions .row-edit, .lesson-actions :deep(.ta-icon-button) { min-height: 44px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .catalog-page * { transition-duration: .01ms !important; animation-duration: .01ms !important; }

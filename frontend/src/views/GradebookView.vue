@@ -2025,7 +2025,7 @@ async function locateBlocker(item) {
 </template>
 
 <style scoped>
-.gradebook-page { display: grid; gap: 16px; min-width: 0; color: var(--ta-ink, #222a29); container: gb / inline-size; }
+.gradebook-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; min-width: 0; color: var(--ta-ink, #222a29); container: gb / inline-size; }
 .gradebook-page button { cursor: pointer; }
 .gradebook-page button:disabled { cursor: not-allowed; }
 .gb-page-head { margin-bottom: 2px; align-items: flex-start; }
@@ -2344,6 +2344,9 @@ async function locateBlocker(item) {
   .gb-student-grade-scroll { overflow-x: auto; }
 }
 @container gb (max-width: 720px) {
+  /* Keep actions on their own row when the gradebook itself is narrow, even on tablets. */
+  .gb-page-head { flex-direction: column; align-items: stretch; }
+  .gb-tabs { flex-wrap: wrap; gap: 0 14px; }
   .gb-page-title { font-size: 27px; }
   .gb-head-actions { justify-content: flex-start; width: 100%; }
   .gb-offering-picker { flex: 1 1 150px; }
