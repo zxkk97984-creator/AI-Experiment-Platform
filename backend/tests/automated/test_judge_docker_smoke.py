@@ -71,3 +71,37 @@ def test_real_judge_timeout_leaves_no_container():
         timeout=10,
     )
     assert inspect.stdout.strip() == ""
+
+
+def test_real_teacher_sample_pass_does_not_activate_private_assignment_rules(client, db_session_factory):
+    from sqlalchemy import func, select
+
+    from app.models import Assignment, EnvironmentVersion, JudgeQuestion, Submission
+    from test_assignment_publish_preflight import _add_question, _create_assignment, _preflight, _setup
+
+    image = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", Settings().judge_image],
+        capture_output=True, text=True, check=True, timeout=15,
+    ).stdout.strip()
+    ctx = _setup(client, db_session_factory, prefix="real_teacher_sample")
+    header = ctx["headers"]
+    task = _create_assignment(client, header, ctx)
+    _add_question(client, header, task["id"], title="前一道题")
+    target = _add_question(client, header, task["id"], title="公开样例与正式评分规则")
+    with db_session_factory.begin() as db:
+        assignment = db.get(Assignment, task["id"])
+        db.get(EnvironmentVersion, assignment.environment_version_id).image_digest = image
+        db.get(JudgeQuestion, target).public_cases = [{"args": [20, 22], "expected": 42}]
+
+    run = client.post(f"/api/v1/judge/questions/{target}/sample-run", headers=header,
+                      json={"question_id": target, "code": "def add(a, b):\n    return a + b\n"})
+    assert run.status_code == 200 and run.json()["status"] == "accepted", run.text
+    preflight = _preflight(client, header, task["id"])
+    blocker = next(b for b in preflight["blockers"] if b.get("question_id") == target)
+    assert (blocker["question_index"], blocker["reason_code"]) == (2, "GRADING_VERSION_MISSING")
+    denied = client.post(f"/api/v1/assignments/{task['id']}/publish/confirm", headers=header,
+                         json={"expected_revision": preflight["revision"], "expected_digest": preflight["digest"]})
+    assert denied.status_code == 409 and denied.json()["detail"]["code"] == "ASSIGNMENT_PUBLISH_BLOCKED"
+    with db_session_factory() as db:
+        assert db.get(Assignment, task["id"]).status == "draft"
+        assert db.scalar(select(func.count()).select_from(Submission)) == 0

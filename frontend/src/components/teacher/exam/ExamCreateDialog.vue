@@ -49,18 +49,29 @@ function resetForm() {
 }
 watch(() => props.open, open => { if (open) resetForm() })
 
-const activeOfferings = computed(() => (props.offerings || []).filter(offering => !offering.status || offering.status === 'active'))
 const courseOptions = computed(() => {
   const options = []
-  for (const offering of activeOfferings.value) {
+  for (const offering of props.offerings || []) {
     if (!offering?.id || !offering.course_id) continue
     const course = (props.courses || []).find(item => String(item.id) === String(offering.course_id))
     const courseTitle = course?.title || offering.course_title || offering.title || `课程 ${offering.course_id}`
     const classLabel = [offering.class_name || offering.students_class_name, offering.code || offering.offering_code].filter(Boolean).join(' · ')
+    const closed = offering.term_status === 'closed'
+    const archived = offering.status && offering.status !== 'active'
+    const disabled = Boolean(closed || archived || offering.read_only || offering.can_write === false)
+    const scopeNote = closed ? '学期已关闭 · 只读' : archived ? '非活动教学班 · 只读' : disabled ? '只读 · 无创建权限' : '教学班'
     options.push({
       value: `offering:${offering.id}`,
       label: `${courseTitle} / ${classLabel || '教学班'}`,
-      description: [offering.term_name, '教学班'].filter(Boolean).join(' · '),
+      description: [
+        disabled && scopeNote,
+        `课程 ${course?.code || offering.course_code || offering.course_id}`,
+        offering.term_name,
+        !disabled && scopeNote,
+        offering.teacher_name && `授课 ${offering.teacher_name}`,
+        offering.student_count != null && `${offering.student_count} 人`,
+      ].filter(Boolean).join(' · '),
+      disabled,
     })
   }
   for (const course of props.courses || []) {
@@ -68,17 +79,21 @@ const courseOptions = computed(() => {
     options.push({
       value: `course:${course.id}`,
       label: course.title || `课程 ${course.id}`,
-      description: [course.code ? `课程编号 ${course.code}` : `课程 ${course.id}`, '共享课程模板'].join(' · '),
+      description: [
+        course.code ? `课程编号 ${course.code}` : `课程 ${course.id}`,
+        course.can_write_template === false ? '共享课程模板 · 仅课程负责人可编辑' : '共享课程模板',
+      ].join(' · '),
+      disabled: course.can_write_template === false,
     })
   }
   return options
 })
 const selectedOption = computed(() => {
   const match = courseOptions.value.find(option => option.value === form.value.courseKey)
-  if (!match) return null
+  if (!match || match.disabled) return null
   if (match.value.startsWith('offering:')) {
     const offeringId = Number(match.value.split(':')[1])
-    const offering = activeOfferings.value.find(item => Number(item.id) === offeringId)
+    const offering = props.offerings.find(item => Number(item.id) === offeringId)
     return { courseId: Number(offering?.course_id), offeringId }
   }
   return { courseId: Number(match.value.split(':')[1]), offeringId: null }
