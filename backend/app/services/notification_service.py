@@ -7,7 +7,7 @@ AI 评分完成与教师改分结果。所有条目用 ``dedupe_key`` 幂等物�
 from __future__ import annotations
 
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from sqlalchemy import and_, func, or_, select
@@ -32,6 +32,7 @@ from app.models import (
 )
 from app.schemas.notifications import NotificationListRead, NotificationRead as NotificationReadSchema
 from app.services.announcement_service import effective_visible_conditions
+from app.services.audience_service import assignment_visible_condition
 from app.services.grading_source_service import offering_contexts
 
 NOTIFICATION_LIMIT = 50
@@ -153,12 +154,44 @@ def sync_teacher_notifications(db: Session, user: User, now: datetime | None = N
     _materialize(db, user, current)
 
 
+def _student_published_assignments(student_id: int):
+    # Match the course, offering and audience rules of the student assignment list.
+    return (
+        select(Assignment).join(Course, Course.id == Assignment.course_id)
+        .where(Course.status == "published", assignment_visible_condition(student_id))
+    )
+
+
+def _assignment_deadline_text(due_at: datetime | None) -> str:
+    if due_at is None:
+        return "不设截止时间"
+    # Database drivers may return naive UTC even for DateTime(timezone=True).
+    aware = due_at if due_at.tzinfo is not None else due_at.replace(tzinfo=timezone.utc)
+    local = aware.astimezone(timezone(timedelta(hours=8)))
+    return f"截止时间：{local:%Y-%m-%d %H:%M}（北京时间）"
+
+
 def sync_student_notifications(db: Session, user: User, now: datetime | None = None,
                                *, commit: bool = True) -> None:
-    """学生通知：成绩异议进度/结果、AI 评分完成、教师改分。"""
+    """学生通知：已发布作业、成绩异议进度/结果、AI 评分完成、教师改分。"""
     from app.services.exam_service import is_exam_score_visible
 
     current: dict[str, dict] = {}
+
+    # Derive from the committed published assignment, never from editor input. Retractions
+    # and audience changes are reconciled by the same materialization as other notices.
+    tasks = db.scalars(
+        _student_published_assignments(user.id)
+        .where(Assignment.published_at.is_not(None))
+        .order_by(Assignment.published_at.desc(), Assignment.id.desc()).limit(NOTIFICATION_LIMIT)
+    ).all()
+    for task in tasks:
+        current[f"assignment:{task.id}:published"] = {
+            "type": "work", "title": "新作业已发布",
+            "content": f"{task.title} · {_assignment_deadline_text(task.due_at)}",
+            "entity_kind": "assignment_published", "entity_id": task.id,
+            "route": f"/student/assignments/{task.id}", "priority": "normal",
+        }
 
     appeals = db.execute(
         select(GradeAppeal, ExamSubmission, Exam)
@@ -401,7 +434,10 @@ def _work_contexts(db: Session, rows) -> dict[int, dict]:
             announcement_ctx[notice.id] = ctx
         fill(ann_rows, announcement_ctx)
 
-    assignment_rows = by_kind.get("assignment_grading", []) + by_kind.get("deadline", [])
+    assignment_rows = [
+        row for kind in ("assignment_grading", "deadline", "assignment_published")
+        for row in by_kind.get(kind, [])
+    ]
     if assignment_rows:
         ids = {row.entity_id for row in assignment_rows if row.entity_id is not None}
         selected = db.execute(
@@ -593,6 +629,14 @@ def mark_notification_read(db: Session, user: User, notification_id: int) -> boo
     )
     if row is None:
         return False
+    if row.entity_kind == "assignment_published":
+        source = db.scalar(_student_published_assignments(user.id).where(
+            Assignment.id == row.entity_id, Assignment.published_at.is_not(None),
+        ))
+        if source is None:
+            row.visible = False
+            db.commit()
+            return False
     if row.type == "announcement":
         now = datetime.now(timezone.utc)
         valid = _announcement_notification_valid_ids(db, user, [row.entity_id], now)
@@ -621,10 +665,19 @@ def mark_all_notifications_read(db: Session, user: User) -> int:
     now = datetime.now(timezone.utc)
     revalidate_persisted_announcement_notifications(db, user, now)
     read = select(NotificationRead.notification_id).where(NotificationRead.user_id == user.id)
-    ids = db.scalars(select(Notification.id).where(
+    query = select(Notification.id).where(
         Notification.recipient_id == user.id, Notification.visible.is_(True),
         ~Notification.id.in_(read),
-    ).order_by(Notification.id)).all()
+    )
+    if user.role == "student":
+        visible = _student_published_assignments(user.id).where(
+            Assignment.published_at.is_not(None),
+        ).with_only_columns(Assignment.id)
+        query = query.where(or_(
+            Notification.entity_kind.is_(None), Notification.entity_kind != "assignment_published",
+            Notification.entity_id.in_(visible),
+        ))
+    ids = db.scalars(query.order_by(Notification.id)).all()
     if ids:
         # A single-item receipt may commit after this lookup. Resolve just the
         # duplicate row, not the entire batch, and keep its original read time.
