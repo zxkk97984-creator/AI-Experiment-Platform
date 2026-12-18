@@ -253,8 +253,8 @@ function toggleScope() {
   syncUrl()
 }
 function clearSearch() {
+  // The search hook publishes the cleared value once through onSearch.
   search.clear()
-  if (!search.applied.value) applySearch()
 }
 
 function displayPhase(exam) {

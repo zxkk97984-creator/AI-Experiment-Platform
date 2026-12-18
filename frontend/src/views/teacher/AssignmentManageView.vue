@@ -982,6 +982,7 @@ defineExpose({ fetchAssignments, applySearchNow, openRoster, closeRoster, select
 .assignments-search > :deep(svg) { position: absolute; left: 12px; color: #5f6c67; pointer-events: none; }
 .assignments-search input { width: 100%; padding-left: 36px; padding-right: 32px; }
 .assignments-search-clear { position: absolute; right: 6px; display: grid; place-items: center; width: 28px; height: 28px; border: 0; border-radius: 4px; background: transparent; color: #5f6c67; }
+.assignments-search-clear :deep(svg) { width: 14px; height: 14px; max-width: none; }
 .assignments-search-clear:hover { background: #eef0ec; }
 .assignments-scope-note { margin: 12px 0 0; padding: 9px 12px; border-left: 3px solid var(--ta-info, #3e6a9a); background: var(--ta-info-bg, #edf3f8); color: #274a70; font-size: 13px; }
 .assignments-error-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; }
