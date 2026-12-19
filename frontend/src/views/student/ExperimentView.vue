@@ -1,12 +1,20 @@
 <script setup>
+// 学生实验目录（S18）：独立模块实验（/student/experiments/:id）与课时实验
+// （/student/courses/:id/notebook/:lid）保持各自原入口；保留班级/学期、状态、
+// 开放截止窗口、提交历史入口与继续记录。
+
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import ExperimentCatalog from '../../components/student/ExperimentCatalog.vue'
 import { experimentsAPI } from '../../api/experiments.js'
+import { useStudentContext } from '../../stores/studentContext.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
 
+const route = useRoute()
 const router = useRouter()
+const studentContext = useStudentContext()
 
 const items = ref([])
 const summary = ref({ total: 0, not_started: 0, started: 0, submitted: 0, graded: 0 })
@@ -16,19 +24,77 @@ const searchInput = ref('')
 const query = ref('')
 const activeStatus = ref('')
 const sortBy = ref('default')
+const selectedCourse = ref('')
+const selectedKind = ref('')
 const page = ref(1)
 const pageSize = 10
 const total = ref(0)
 let searchTimer = null
 const requestGuard = createLatestRequestGuard()
 
-const summaryItems = computed(() => [
-  { key: 'started', label: '进行中', value: summary.value.started },
-  { key: 'not_started', label: '未开始', value: summary.value.not_started },
-  { key: 'submitted', label: '已提交', value: summary.value.submitted },
-  { key: 'graded', label: '已评分', value: summary.value.graded },
-  { key: 'total', label: '实验总数', value: summary.value.total },
-])
+const routeCourseId = computed(() => positiveRouteId(route?.query?.course_id) || '')
+const routeOfferingId = computed(() => positiveRouteId(route?.query?.offering_id) || '')
+
+const courseOptions = computed(() => {
+  const seen = new Map()
+  for (const item of items.value) {
+    if (item.course_title) {
+      seen.set(item.course_title, item.course_title)
+    }
+  }
+  for (const entry of studentContext.visibleCourses.value || []) {
+    if (entry.title) seen.set(entry.title, entry.title)
+  }
+  return [
+    { value: '', label: '全部课程' },
+    ...[...seen.keys()].map((title) => ({ value: title, label: title })),
+  ]
+})
+
+const hasLessonItems = computed(() => items.value.some((item) => item.entry_kind === 'lesson' || item.lesson_id != null))
+
+const visibleItems = computed(() => {
+  let list = items.value
+  if (routeOfferingId.value) {
+    list = list.filter((item) => item.offering_id != null && String(item.offering_id) === routeOfferingId.value)
+  } else if (routeCourseId.value) {
+    const matchedEntry = (studentContext.visibleCourses.value || []).find(
+      (entry) => String(entry.courseId) === routeCourseId.value,
+    )
+    list = list.filter((item) => {
+      if (item.course_id != null) return String(item.course_id) === routeCourseId.value
+      if (matchedEntry?.title) return item.course_title === matchedEntry.title
+      return true
+    })
+  }
+  if (selectedCourse.value) {
+    list = list.filter((item) => item.course_title === selectedCourse.value)
+  }
+  if (selectedKind.value === 'module') {
+    list = list.filter((item) => item.entry_kind !== 'lesson' && item.lesson_id == null)
+  } else if (selectedKind.value === 'lesson') {
+    list = list.filter((item) => item.entry_kind === 'lesson' || item.lesson_id != null)
+  }
+  return list
+})
+
+const scopeTermLabel = computed(() => studentContext.currentTerm.value?.name || '本学期')
+const scopeCourseLabel = computed(() => {
+  if (selectedCourse.value) return selectedCourse.value
+  if (routeOfferingId.value) {
+    const match = (studentContext.visibleCourses.value || []).find(
+      (entry) => String(entry.offeringId) === routeOfferingId.value,
+    )
+    if (match) return [match.title, match.className].filter(Boolean).join(' · ')
+  }
+  if (routeCourseId.value) {
+    const match = (studentContext.visibleCourses.value || []).find(
+      (entry) => String(entry.courseId) === routeCourseId.value,
+    )
+    if (match) return match.title
+  }
+  return '全部课程'
+})
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
@@ -72,8 +138,26 @@ function goToPage(value) {
   if (nextPage !== page.value) page.value = nextPage
 }
 
-function enterExperiment(module) {
-  router.push(`/student/experiments/${module.id}${module.offering_id ? `?offering_id=${module.offering_id}` : ''}`)
+function enterExperiment(entry) {
+  const offeringSuffix = entry.offering_id ? `?offering_id=${entry.offering_id}` : ''
+  if ((entry.entry_kind === 'lesson' || entry.lesson_id != null) && entry.course_id != null) {
+    const lid = entry.lesson_id ?? entry.id
+    router.push(`/student/courses/${entry.course_id}/notebook/${lid}${offeringSuffix}`)
+    return
+  }
+  router.push(`/student/experiments/${entry.id}${offeringSuffix}`)
+}
+
+function clearLocalFilters() {
+  selectedCourse.value = ''
+  selectedKind.value = ''
+  if (typeof router.replace === 'function' && route?.path && (route.query?.course_id || route.query?.offering_id)) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.course_id
+    delete nextQuery.offering_id
+    router.replace({ path: route.path, query: nextQuery }).catch?.(() => {})
+  }
+  studentContext.clearCourseSelection()
 }
 
 watch(searchInput, (value) => {
@@ -95,30 +179,38 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
 
 <template>
   <AppLayout content-mode="list">
-    <div class="experiment-page">
-      <header class="page-head">
+    <div class="ws-page experiment-page">
+      <header class="ws-page-head">
         <div>
-          <h1>实验模块</h1>
-          <p>进入在线实验环境，动手实践编程与数据分析</p>
+          <h1 class="ws-page-title">我的实验</h1>
+          <p class="ws-page-sub">
+            <span>{{ scopeTermLabel }}</span>
+            <span class="sep" aria-hidden="true">/</span>
+            <span>{{ scopeCourseLabel }}</span>
+            <span class="sep" aria-hidden="true">·</span>
+            <span>实验模块</span>
+            <button
+              v-if="selectedCourse || selectedKind || routeCourseId || routeOfferingId"
+              type="button"
+              class="ws-link clear-scope"
+              @click="clearLocalFilters"
+            >
+              查看全部
+            </button>
+          </p>
+        </div>
+        <div class="ws-page-actions">
+          <button type="button" class="ws-btn" @click="router.push('/student/courses')">
+            课时实验目录
+          </button>
+          <button type="button" class="ws-btn" @click="router.push('/student/feedback')">
+            提交记录
+          </button>
         </div>
       </header>
 
-      <section class="summary-panel" aria-label="实验状态汇总">
-        <div
-          v-for="stat in summaryItems"
-          :key="stat.key"
-          class="summary-item"
-          :class="`summary-item--${stat.key}`"
-        >
-          <span class="summary-copy">
-            <span class="summary-label">{{ stat.label }}</span>
-            <span class="summary-value"><strong>{{ stat.value }}</strong><small>个模块</small></span>
-          </span>
-        </div>
-      </section>
-
       <ExperimentCatalog
-        :items="items"
+        :items="visibleItems"
         :loading="loading"
         :failed="failed"
         :total="total"
@@ -128,11 +220,17 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
         :query="searchInput"
         :sort-by="sortBy"
         :summary="summary"
+        :course-options="courseOptions"
+        :selected-course="selectedCourse"
+        :selected-kind="selectedKind"
+        :show-kind-filter="hasLessonItems"
         @retry="loadCatalog"
         @page="goToPage"
         @open="enterExperiment"
         @update:query="searchInput = $event"
         @update:sort-by="sortBy = $event"
+        @update:selected-course="selectedCourse = $event"
+        @update:selected-kind="selectedKind = $event"
         @select-status="selectStatus"
       />
     </div>
@@ -140,28 +238,18 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
 </template>
 
 <style scoped>
-.experiment-page { display: flex; flex-direction: column; gap: var(--space-5); color: var(--fg); }
-.page-head h1 { margin: 0 0 6px; font-family: var(--font-display); font-size: var(--text-3xl); font-weight: 600; line-height: var(--lh-tight); letter-spacing: -0.01em; }
-.page-head p { margin: 0; color: var(--muted); font-size: var(--text-md); }
-.summary-panel { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); padding: var(--space-5) 0; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
-.summary-item { min-width: 0; padding: 4px 24px; }
-.summary-item + .summary-item { border-left: 1px solid var(--border); }
-.summary-copy { display: flex; min-width: 0; flex-direction: column; gap: 12px; }
-.summary-label { color: var(--muted); font-size: var(--text-base); }
-.summary-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
-.summary-value strong { font-family: var(--font-mono); font-size: var(--text-3xl); font-weight: 600; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.summary-value small { color: var(--muted); font-size: var(--text-xs); font-weight: 400; }
-.summary-item--started .summary-label, .summary-item--started strong { color: var(--accent); }
-
-@media (max-width: 1024px) {
-  .summary-item { padding-inline: 16px; }
+.experiment-page {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
-@media (max-width: 560px) {
-  .experiment-page { gap: var(--space-4); }
-  .summary-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); padding: 0; }
-  .summary-item { padding: 16px; }
-  .summary-item:nth-child(odd) { border-left: 0; }
-  .summary-item:nth-child(n + 3) { border-top: 1px solid var(--border); }
-  .summary-item:last-child { grid-column: 1 / -1; }
+
+.sep {
+  color: var(--ws-border-strong);
+}
+
+.clear-scope {
+  margin-left: 4px;
+  font-size: 13px;
 }
 </style>

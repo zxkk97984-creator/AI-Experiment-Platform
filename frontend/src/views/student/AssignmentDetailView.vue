@@ -1,14 +1,17 @@
 <script setup>
-import { ref, reactive, computed, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, computed, nextTick, onMounted, onUnmounted } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
-import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
+import WsDialog from '../../components/workspace/WsDialog.vue'
+import WsSelect from '../../components/workspace/WsSelect.vue'
+import AppIcon from '../../components/ui/AppIcon.vue'
 import StudentAIGradingResult from '../../components/ai/StudentAIGradingResult.vue'
 import SafeHtml from '../../components/common/SafeHtml.vue'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { judgeAPI } from '../../api/judge.js'
-import { hasPublishedScore, isSubmissionComplete, resultStatus, showGradingBreakdown } from '../../utils/submissionResult.js'
 import { useAppStore } from '../../stores/app.js'
+import { useStudentContext } from '../../stores/studentContext.js'
+import { hasPublishedScore, isSubmissionComplete, resultStatus, showGradingBreakdown } from '../../utils/submissionResult.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
@@ -16,40 +19,74 @@ import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+const studentContext = useStudentContext()
 
 const assignment = ref(null)
 const questions = ref([])
 const loadError = ref(false)
 const questionsError = ref(false)
 const activeQ = ref(0)
-// Drafts belong to this mounted page and each question, never to a shared browser account.
+
+// 草稿仅归属当前挂载页面与各自题目，不写入跨账号共享存储。
 const drafts = reactive(new Map())
+const codeEditorRef = ref(null)
+const codeGutterRef = ref(null)
+const fullscreen = ref(false)
+const mobileTab = ref('code')
+const visualViewportOffset = ref(0)
+
+const currentQuestion = computed(() => questions.value[activeQ.value] || null)
+const currentDraft = computed(() => {
+  const qid = currentQuestion.value?.id
+  return qid != null ? drafts.get(qid) : null
+})
+
 const code = computed({
-  get: () => drafts.get(questions.value[activeQ.value]?.id)?.code || '',
+  get: () => currentDraft.value?.code || '',
   set: (value) => {
-    const draft = drafts.get(questions.value[activeQ.value]?.id)
+    const draft = currentDraft.value
     if (draft && draft.code !== value) {
       draft.code = value
       draft.edited = true
     }
   },
 })
-const hasUnsavedDrafts = computed(() => [...drafts.values()].some(draft => draft.code !== draft.baseline))
+
+const hasUnsavedDrafts = computed(() => [...drafts.values()].some((draft) => draft.code !== draft.baseline))
+const currentDraftDirty = computed(() => {
+  const draft = currentDraft.value
+  return Boolean(draft && draft.code !== draft.baseline)
+})
+const canResetCode = computed(() => {
+  const q = currentQuestion.value
+  if (!q || currentCompleted.value || deadlineClosed.value) return false
+  return code.value !== (q.starter_code || '')
+})
+
 const leaveTarget = ref(null)
 const allowLeave = ref(false)
+const submitConfirmOpen = ref(false)
+const resetConfirmOpen = ref(false)
+const refreshingDeadline = ref(false)
+const signatureCopied = ref(false)
+
 const submitting = ref(false)
 const testing = ref(false)
 const bottomTab = ref('self-test')
-const showProblem = ref(true)
 const testResult = ref(null)
+const lastTestAt = ref(null)
+const testResultsByQuestion = new Map()
 const deadlineClock = ref(Date.now())
+// 服务端明确拒绝（ASSIGNMENT_DEADLINE_PASSED）或已观察截止后，绝不因客户端回拨时钟解锁。
+const serverRejectedDueAt = ref(null)
+let submitInFlight = false
 
 const MAX_POLL_COUNT = 120
 let pageActive = true
 let questionGeneration = 0
 const assignmentRequests = createLatestRequestGuard()
 const sampleRequests = createLatestRequestGuard()
-// Historical restoration, submission and polling all write the same result panel.
+// 历史恢复、正式提交与轮询共享同一结果面板，由递增请求令牌隔离。
 const resultRequests = createLatestRequestGuard()
 let submissionSequence = 0
 const acknowledgedSubmissions = new Map()
@@ -79,34 +116,86 @@ const lineNumbers = computed(() => {
 })
 
 const descriptionHtml = computed(() => {
-  const desc = questions.value[activeQ.value]?.description
+  const desc = currentQuestion.value?.description
   if (!desc) return ''
   return sanitizeHtml(desc.replace(/\n/g, '<br>'))
 })
 
-const publicCasesPretty = computed(() => {
-  const cases = questions.value[activeQ.value]?.public_cases
-  if (!cases?.length) return ''
-  return JSON.stringify(cases, null, 2)
+const signatureText = computed(() => currentQuestion.value?.signature || currentQuestion.value?.function_name || '')
+
+function formatCaseValue(value) {
+  if (value === undefined) return '—'
+  if (typeof value === 'string') return value
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+const publicCaseRows = computed(() => {
+  const cases = currentQuestion.value?.public_cases
+  if (!Array.isArray(cases) || !cases.length) return []
+  return cases.map((item, index) => {
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      const rawArgs = 'args' in item ? item.args : item.input
+      const inputText = Array.isArray(rawArgs)
+        ? (rawArgs.length === 1 ? formatCaseValue(rawArgs[0]) : rawArgs.map(formatCaseValue).join(', '))
+        : formatCaseValue(rawArgs)
+      const expectedText = 'expected' in item ? formatCaseValue(item.expected) : formatCaseValue(item.output)
+      return { key: index, input: inputText, expected: expectedText }
+    }
+    return { key: index, input: formatCaseValue(item), expected: '—' }
+  })
 })
 
-const TEST_STATUS_ICON = { queued: '⏳', running: '🔄', accepted: '✓', wrong_answer: '✗', runtime_error: '✗', time_limit_exceeded: '⏱', system_error: '✗', no_public_cases: '—' }
-const TEST_STATUS_LABEL = { queued: '排队等待判题...', running: '正在判题中...', accepted: '全部测试通过', wrong_answer: '答案错误', runtime_error: '运行错误', time_limit_exceeded: '执行超时', system_error: '系统错误', no_public_cases: '无公开样例' }
-const TEST_STATUS_CLASS = { queued: 'muted', running: 'muted', accepted: 'success', wrong_answer: 'error', runtime_error: 'error', time_limit_exceeded: 'warning', system_error: 'error', no_public_cases: 'muted' }
+const TEST_STATUS_LABEL = {
+  queued: '排队等待判题…',
+  running: '正在判题中…',
+  accepted: '全部测试通过',
+  wrong_answer: '答案错误',
+  runtime_error: '运行错误',
+  time_limit_exceeded: '执行超时',
+  system_error: '系统错误',
+  no_public_cases: '无公开样例',
+}
 
-const SUBMIT_STATUS_LABEL = { queued: '⏳ 排队等待判题...', running: '🔄 正在判题中...', accepted: '✓ 全部通过', manual: '✓ 教师已人工评定', review_required: '⚠ 待教师复核', wrong_answer: '✗ 答案错误', runtime_error: '✗ 运行错误', time_limit_exceeded: '⏱ 执行超时', system_error: '⚠ 系统错误' }
+const TEST_STATUS_ALERT = {
+  queued: 'is-info',
+  running: 'is-info',
+  accepted: '',
+  wrong_answer: 'is-danger',
+  runtime_error: 'is-danger',
+  time_limit_exceeded: 'is-warning',
+  system_error: 'is-danger',
+  no_public_cases: 'is-info',
+}
+
+const SUBMIT_STATUS_LABEL = {
+  queued: '排队等待判题…',
+  running: '正在判题中…',
+  accepted: '✓ 全部通过',
+  manual: '✓ 教师已人工评定',
+  review_required: '待教师复核',
+  wrong_answer: '答案错误',
+  runtime_error: '运行错误',
+  time_limit_exceeded: '执行超时',
+  system_error: '系统错误',
+}
 
 const submitResult = ref(null)
 const submitPolling = ref(false)
 const readingResult = ref(false)
 const resultError = ref('')
 const completedQuestions = ref(new Set())
-const latestSubmissionByQuestion = new Map()
-const currentGradingMode = computed(() => questions.value[activeQ.value]?.grading_mode || 'legacy')
+const submittedQuestions = ref(new Set())
+const latestSubmissionByQuestion = reactive(new Map())
+
+const currentGradingMode = computed(() => currentQuestion.value?.grading_mode || 'legacy')
 const displayStatus = computed(() => resultStatus(submitResult.value))
 const resultLabel = computed(() => {
   const status = displayStatus.value
-  if (status !== 'graded') return SUBMIT_STATUS_LABEL[status] || '✗ ' + status
+  if (status !== 'graded') return SUBMIT_STATUS_LABEL[status] || status
   const source = submitResult.value?.grading_source
   if (source === 'ai') return '✓ AI 评分完成'
   if (source === 'auto') return '✓ 自动判题完成'
@@ -114,47 +203,162 @@ const resultLabel = computed(() => {
 })
 const submitSucceeded = computed(() => ['accepted', 'graded', 'manual'].includes(displayStatus.value))
 
+const currentCompleted = computed(() => {
+  const qid = currentQuestion.value?.id
+  return qid != null && completedQuestions.value.has(qid)
+})
+
+const currentLatestSubmission = computed(() => {
+  const qid = currentQuestion.value?.id
+  return qid != null ? latestSubmissionByQuestion.get(qid) || null : null
+})
+
+const submittedCount = computed(() => submittedQuestions.value.size)
+const allQuestionsSubmitted = computed(() => (
+  questions.value.length > 0 && submittedCount.value >= questions.value.length
+))
+
+const submittedRecordsList = computed(() => (
+  questions.value
+    .map((q, index) => ({
+      question: q,
+      index,
+      submission: latestSubmissionByQuestion.get(q.id) || null,
+    }))
+    .filter((entry) => entry.submission != null)
+))
+
+// 题目切换下拉选项（WsSelect）
+const questionSelectOptions = computed(() => questions.value.map((q, index) => {
+  const done = completedQuestions.value.has(q.id) || submittedQuestions.value.has(q.id)
+  const num = String(index + 1).padStart(2, '0')
+  return {
+    value: index,
+    label: `${num} ${q.title || `第 ${index + 1} 题`}${done ? ' ✓' : ''}`,
+    description: completedQuestions.value.has(q.id) ? '已完成' : submittedQuestions.value.has(q.id) ? '已提交' : '未提交',
+  }
+}))
+
+// 课程/教学班身份（仅读取接口字段或已加载的 studentContext，不触发额外请求）
+const contextIdentity = computed(() => {
+  const a = assignment.value
+  if (!a) return []
+  const parts = []
+  const matched = (studentContext.visibleCourses.value || []).find((entry) => (
+    a.offering_id != null ? entry.offeringId === a.offering_id : entry.courseId === a.course_id
+  ))
+  const courseTitle = a.course_title || matched?.title || ''
+  const className = a.class_name || a.offering_name || matched?.className || ''
+  const termName = a.term_name || matched?.termName || ''
+  if (courseTitle) parts.push(courseTitle)
+  if (className || termName) parts.push([className, termName].filter(Boolean).join(' · '))
+  return parts
+})
+
+const draftStatusLabel = computed(() => {
+  if (currentCompleted.value) return '本题已完成'
+  if (deadlineClosed.value) return currentDraftDirty.value ? '本地草稿已保留（未提交）' : '只读'
+  if (currentDraftDirty.value) return '草稿已保存'
+  if (currentLatestSubmission.value) return '与最近提交一致'
+  return '初始模板'
+})
+
 // ── Phase 5：学生端环境提示与 import 诊断 ────────────────────
-// 当前题目的有效环境摘要：题目覆盖优先（本题环境），否则作业默认（本作业环境）
-const currentEnvSummary = computed(() => {
-  const q = questions.value[activeQ.value]
-  return q?.environment_summary || assignment.value?.environment_summary || null
-})
-const envLabel = computed(() => {
-  const q = questions.value[activeQ.value]
-  return q?.environment_summary ? '本题环境' : '本作业环境'
-})
-const envImportsText = computed(() => {
-  const imports = currentEnvSummary.value?.imports || []
-  return imports.join(' · ')
-})
+const currentEnvSummary = computed(() => (
+  currentQuestion.value?.environment_summary || assignment.value?.environment_summary || null
+))
+const envLabel = computed(() => (
+  currentQuestion.value?.environment_summary ? '本题环境' : '本作业环境'
+))
+const envImportsText = computed(() => (currentEnvSummary.value?.imports || []).join(' · '))
 const envAllowedText = computed(() => {
   const summary = currentEnvSummary.value
   if (!summary || summary.import_policy_mode !== 'restricted') return ''
   return (summary.allowed_imports || []).join(' · ')
 })
-// 判题/自测结果优先显示结构化 diagnostic（安全中文文案，无裸 traceback）
 const submitDiagnostic = computed(() => submitResult.value?.diagnostic || null)
 const testDiagnostic = computed(() => testResult.value?.diagnostic || null)
+
+const selfTestSummaryText = computed(() => {
+  const res = testResult.value
+  if (!res) return '尚未自测'
+  if (res.tests_passed != null && res.tests_total != null) {
+    return `${res.tests_passed} / ${res.tests_total} 通过`
+  }
+  if (res.status === 'accepted' && publicCaseRows.value.length > 0) {
+    return `${publicCaseRows.value.length} / ${publicCaseRows.value.length} 通过`
+  }
+  return TEST_STATUS_LABEL[res.status] || '已运行'
+})
+
+const selfTestBannerText = computed(() => {
+  const res = testResult.value
+  if (!res) return ''
+  if (res.status === 'accepted') {
+    const total = res.tests_total ?? publicCaseRows.value.length
+    return total > 0 ? `${total} 条公开样例全部通过。` : '全部测试通过。'
+  }
+  return TEST_STATUS_LABEL[res.status] || res.status || '自测已完成'
+})
+
 const deadlineClosed = computed(() => {
-  if (!assignment.value?.due_at) return false
-  const due = parseApiDateTime(assignment.value.due_at).getTime()
+  const dueRaw = assignment.value?.due_at
+  if (serverRejectedDueAt.value != null) {
+    if (dueRaw == null) return false
+    if (serverRejectedDueAt.value === dueRaw || serverRejectedDueAt.value === '__closed__') return true
+  }
+  if (!dueRaw) return false
+  const due = parseApiDateTime(dueRaw).getTime()
   return !Number.isNaN(due) && deadlineClock.value >= due
 })
 
-function refreshDeadlineClock() {
-  deadlineClock.value = Date.now()
+function tickDeadlineClock() {
+  // 客户端定时器只能单调前进，不能因本地回拨时钟而解锁已截止作业。
+  const now = Date.now()
+  if (now > deadlineClock.value) deadlineClock.value = now
 }
 
-async function refreshAssignment(isRelevant = () => true) {
+function applyServerAssignment(data) {
+  const prevDue = assignment.value?.due_at ?? null
+  assignment.value = data
+  const now = Date.now()
+  const nextDue = data?.due_at ?? null
+  // 若截止时间未变化，时钟保持单调前进，避免客户端回拨本地时间后经聚焦/刷新解锁。
+  deadlineClock.value = nextDue !== null && nextDue === prevDue
+    ? Math.max(deadlineClock.value, now)
+    : now
+  if (nextDue == null) {
+    serverRejectedDueAt.value = null
+  } else if (serverRejectedDueAt.value != null && nextDue !== serverRejectedDueAt.value) {
+    const dueTs = parseApiDateTime(nextDue).getTime()
+    if (!Number.isNaN(dueTs) && dueTs > now) {
+      serverRejectedDueAt.value = null
+    }
+  }
+}
+
+async function refreshAssignment(isRelevant = () => true, { manual = false } = {}) {
   if (!pageActive || !isRelevant()) return
   const request = assignmentRequests.begin()
-  refreshDeadlineClock()
+  tickDeadlineClock()
+  if (manual) refreshingDeadline.value = true
   try {
     const response = await assignmentsAPI.get(route.params.id)
-    if (pageActive && assignmentRequests.isLatest(request) && isRelevant()) assignment.value = response.data
+    if (pageActive && assignmentRequests.isLatest(request) && isRelevant()) {
+      const wasClosed = deadlineClosed.value
+      applyServerAssignment(response.data)
+      if (manual) {
+        if (wasClosed && !deadlineClosed.value) app.showToast('截止时间已延长，可继续自测和提交', 'success')
+        else if (deadlineClosed.value) app.showToast('当前仍处于截止状态，本地草稿已保留', 'info')
+        else app.showToast('已同步最新截止时间', 'success')
+      }
+    }
   } catch {
-    // 焦点刷新失败不清空当前页面，后续提交仍由服务端门禁兜底。
+    if (manual && pageActive) {
+      app.showToast('刷新截止时间失败，请稍后重试', 'error')
+    }
+  } finally {
+    if (manual && pageActive) refreshingDeadline.value = false
   }
 }
 
@@ -165,7 +369,12 @@ function handleVisibilityChange() {
 }
 
 function isDeadlineError(error) {
-  return error.response?.data?.detail?.code === 'ASSIGNMENT_DEADLINE_PASSED'
+  return error?.response?.data?.detail?.code === 'ASSIGNMENT_DEADLINE_PASSED'
+}
+
+function isUnknownOutcomeError(error) {
+  const status = error?.response?.status
+  return status === undefined || error?.code === 'ECONNABORTED' || status === 408 || status === 504
 }
 
 function onBeforeUnload(event) {
@@ -194,6 +403,27 @@ async function confirmLeave() {
   finally { allowLeave.value = false }
 }
 
+function applyProgressItems(subs) {
+  const nextCompleted = new Set(completedQuestions.value)
+  const nextSubmitted = new Set(submittedQuestions.value)
+  for (const s of subs) {
+    if (s.latest_submission_id != null) {
+      latestSubmissionByQuestion.set(s.question_id, {
+        id: s.latest_submission_id,
+        question_id: s.question_id,
+        status: s.status,
+      })
+      nextSubmitted.add(s.question_id)
+    }
+    if (s.completed) {
+      nextCompleted.add(s.question_id)
+      nextSubmitted.add(s.question_id)
+    }
+  }
+  completedQuestions.value = nextCompleted
+  submittedQuestions.value = nextSubmitted
+}
+
 async function loadPage() {
   loadError.value = false
   const assignmentRequest = assignmentRequests.begin()
@@ -204,32 +434,35 @@ async function loadPage() {
   ])
   if (!pageActive) return
   if (results[0].status === 'fulfilled') {
-    // A failed or still-pending focus refresh must not discard our only usable response.
-    if (!assignment.value || assignmentRequests.isLatest(assignmentRequest)) assignment.value = results[0].value.data
+    if (!assignment.value || assignmentRequests.isLatest(assignmentRequest)) {
+      applyServerAssignment(results[0].value.data)
+    }
   }
   if (results[1].status === 'fulfilled') {
     questionsError.value = false
     const qData = results[1].value.data
     questions.value = qData.items || qData || []
     for (const question of questions.value) {
-      const initial = question.starter_code || ''
-      drafts.set(question.id, { code: initial, baseline: initial, edited: false })
+      if (!drafts.has(question.id)) {
+        const initial = question.starter_code || ''
+        drafts.set(question.id, {
+          code: initial,
+          baseline: initial,
+          edited: false,
+          selectionStart: 0,
+          selectionEnd: 0,
+          scrollTop: 0,
+        })
+      }
     }
   } else if (questions.value.length === 0) {
-    // Distinguish a transport failure from an assignment that genuinely has no
-    // questions, otherwise the student is told to stop trying.
     questionsError.value = true
   } else {
     app.showToast('题目刷新失败，继续显示已加载的题目', 'error')
   }
   if (results[2].status === 'fulfilled') {
-    const subs = results[2].value.data.items || results[2].value.data || []
-    for (const s of subs) {
-      if (s.latest_submission_id != null) {
-        latestSubmissionByQuestion.set(s.question_id, { id: s.latest_submission_id, question_id: s.question_id, status: s.status })
-      }
-      if (s.completed) completedQuestions.value.add(s.question_id)
-    }
+    const subs = results[2].value.data?.items || results[2].value.data || []
+    applyProgressItems(subs)
   }
   if (!assignment.value) {
     loadError.value = true
@@ -240,45 +473,98 @@ async function loadPage() {
   }
 }
 
+function updateVisualViewport() {
+  if (typeof window === 'undefined' || !window.visualViewport) {
+    visualViewportOffset.value = 0
+    return
+  }
+  const vv = window.visualViewport
+  const offset = Math.max(0, window.innerHeight - vv.height - vv.offsetTop)
+  visualViewportOffset.value = Math.round(offset)
+}
+
+function onGlobalKeydown(event) {
+  if (event.key === 'Escape' && fullscreen.value && !submitConfirmOpen.value && !resetConfirmOpen.value && !leaveTarget.value) {
+    fullscreen.value = false
+  }
+}
+
+let deadlineTimer = null
 onMounted(async () => {
   window.addEventListener('beforeunload', onBeforeUnload)
   window.addEventListener('focus', handleFocus)
   document.addEventListener('visibilitychange', handleVisibilityChange)
-  deadlineTimer = window.setInterval(refreshDeadlineClock, 30000)
+  window.addEventListener('keydown', onGlobalKeydown)
+  window.visualViewport?.addEventListener?.('resize', updateVisualViewport)
+  window.visualViewport?.addEventListener?.('scroll', updateVisualViewport)
+  updateVisualViewport()
+  deadlineTimer = window.setInterval(tickDeadlineClock, 30000)
   await loadPage()
 })
 
-const currentCompleted = computed(() => {
-  const qid = questions.value[activeQ.value]?.id
-  return qid != null && completedQuestions.value.has(qid)
-})
-
-let deadlineTimer = null
 onUnmounted(() => {
   pageActive = false
   questionGeneration++
   assignmentRequests.invalidate()
   sampleRequests.invalidate()
   stopSubmitPolling()
+  onEditorDragEnd()
   if (deadlineTimer) window.clearInterval(deadlineTimer)
   window.removeEventListener('focus', handleFocus)
   window.removeEventListener('beforeunload', onBeforeUnload)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
+  window.removeEventListener('keydown', onGlobalKeydown)
+  window.visualViewport?.removeEventListener?.('resize', updateVisualViewport)
+  window.visualViewport?.removeEventListener?.('scroll', updateVisualViewport)
 })
 
+function saveCurrentCursor() {
+  const draft = currentDraft.value
+  const el = codeEditorRef.value
+  if (!draft || !el) return
+  draft.selectionStart = el.selectionStart ?? 0
+  draft.selectionEnd = el.selectionEnd ?? 0
+  draft.scrollTop = el.scrollTop ?? 0
+}
+
+function restoreCurrentCursor() {
+  nextTick(() => {
+    const draft = currentDraft.value
+    const el = codeEditorRef.value
+    if (!draft || !el) return
+    const len = (draft.code || '').length
+    try {
+      el.setSelectionRange(Math.min(draft.selectionStart, len), Math.min(draft.selectionEnd, len))
+    } catch { /* ignore when hidden */ }
+    el.scrollTop = draft.scrollTop || 0
+    syncScroll()
+  })
+}
+
 async function selectQuestion(idx) {
+  const numeric = Number(idx)
+  if (!Number.isInteger(numeric) || numeric < 0 || numeric >= questions.value.length) return
+  if (numeric === activeQ.value && !submitConfirmOpen.value) return
+  saveCurrentCursor()
   questionGeneration++
   sampleRequests.invalidate()
   stopSubmitPolling()
+  submitConfirmOpen.value = false
+  resetConfirmOpen.value = false
+  submitInFlight = false
   resultError.value = ''
-  activeQ.value = idx
-  testResult.value = null
+  activeQ.value = numeric
+  const nextQ = questions.value[numeric]
+  const cachedTest = nextQ ? testResultsByQuestion.get(nextQ.id) || null : null
+  testResult.value = cachedTest?.data || null
+  lastTestAt.value = cachedTest?.at || null
   submitResult.value = null
   submitting.value = false
   testing.value = false
   submitPolling.value = false
   bottomTab.value = 'self-test'
-  await restoreLatestSubmission(questions.value[idx])
+  restoreCurrentCursor()
+  await restoreLatestSubmission(nextQ)
 }
 
 async function restoreLatestSubmission(question) {
@@ -298,7 +584,11 @@ async function restoreLatestSubmission(question) {
     if (!isCurrent()) return
     submitResult.value = res.data
     const complete = isSubmissionComplete(res.data, question.grading_mode || 'legacy')
-    if (complete && ['accepted', 'graded'].includes(res.data.status)) completedQuestions.value.add(question.id)
+    if (complete && ['accepted', 'graded'].includes(res.data.status)) {
+      const next = new Set(completedQuestions.value)
+      next.add(question.id)
+      completedQuestions.value = next
+    }
     const draft = drafts.get(question.id)
     if (draft && !draft.edited && typeof res.data.code === 'string') {
       draft.code = res.data.code
@@ -315,18 +605,135 @@ async function restoreLatestSubmission(question) {
   }
 }
 
+async function recheckResult() {
+  const q = currentQuestion.value
+  if (!q) return
+  const latest = latestSubmissionByQuestion.get(q.id)
+  if (latest) {
+    await restoreLatestSubmission(q)
+    return
+  }
+  const context = questionContext(q)
+  readingResult.value = true
+  resultError.value = ''
+  try {
+    const progressRes = await assignmentsAPI.myProgress(route.params.id)
+    if (!isCurrentQuestion(context)) return
+    const subs = progressRes.data?.items || progressRes.data || []
+    applyProgressItems(subs)
+    if (latestSubmissionByQuestion.has(q.id)) {
+      await restoreLatestSubmission(q)
+    } else {
+      resultError.value = '服务器暂未收到本次提交记录，确认代码后可重新提交。'
+    }
+  } catch (err) {
+    if (isCurrentQuestion(context)) resultError.value = resultErrorText(err)
+  } finally {
+    if (isCurrentQuestion(context)) readingResult.value = false
+  }
+}
+
 function syncScroll() {
-  const editor = document.getElementById('code-editor')
-  const gutter = document.getElementById('code-gutter')
+  const editor = codeEditorRef.value || document.getElementById('code-editor')
+  const gutter = codeGutterRef.value || document.getElementById('code-gutter')
   if (editor && gutter) gutter.scrollTop = editor.scrollTop
 }
 
+function applyIndentation(outdent = false) {
+  if (currentCompleted.value || deadlineClosed.value) return
+  const el = codeEditorRef.value
+  const value = code.value || ''
+  if (!el) {
+    if (!outdent) code.value = `${value}    `
+    return
+  }
+  const start = el.selectionStart ?? value.length
+  const end = el.selectionEnd ?? value.length
+  if (!outdent && start === end) {
+    code.value = `${value.slice(0, start)}    ${value.slice(end)}`
+    nextTick(() => {
+      el.focus()
+      el.setSelectionRange(start + 4, start + 4)
+    })
+    return
+  }
+  const lineStart = value.lastIndexOf('\n', start - 1) + 1
+  const selected = value.slice(lineStart, end)
+  const lines = selected.split('\n')
+  let firstDelta = 0
+  let totalDelta = 0
+  const updated = lines.map((line, i) => {
+    if (outdent) {
+      const removed = line.startsWith('    ') ? 4 : line.startsWith('\t') ? 1 : (line.match(/^ +/)?.[0].length || 0)
+      if (i === 0) firstDelta = -Math.min(removed, start - lineStart)
+      totalDelta -= removed
+      return line.slice(removed)
+    }
+    if (i === 0) firstDelta = 4
+    totalDelta += 4
+    return `    ${line}`
+  }).join('\n')
+  code.value = `${value.slice(0, lineStart)}${updated}${value.slice(end)}`
+  nextTick(() => {
+    el.focus()
+    el.setSelectionRange(Math.max(lineStart, start + firstDelta), Math.max(lineStart, end + totalDelta))
+  })
+}
+
+function onEditorKeydown(event) {
+  if (event.key === 'Tab') {
+    event.preventDefault()
+    applyIndentation(event.shiftKey)
+  }
+}
+
+function execHistory(command) {
+  if (currentCompleted.value || deadlineClosed.value) return
+  const el = codeEditorRef.value
+  if (!el) return
+  el.focus()
+  try { document.execCommand?.(command) } catch { /* ignore */ }
+}
+
+async function copySignature() {
+  const text = signatureText.value
+  if (!text) return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      const area = document.createElement('textarea')
+      area.value = text
+      document.body.appendChild(area)
+      area.select()
+      document.execCommand?.('copy')
+      area.remove()
+    }
+    signatureCopied.value = true
+    app.showToast('函数签名已复制', 'success')
+    window.setTimeout(() => { signatureCopied.value = false }, 2000)
+  } catch {
+    app.showToast('复制失败，请手动选择复制', 'warning')
+  }
+}
+
+function confirmResetCode() {
+  const q = currentQuestion.value
+  const draft = currentDraft.value
+  resetConfirmOpen.value = false
+  if (!q || !draft || currentCompleted.value || deadlineClosed.value) return
+  const starter = q.starter_code || ''
+  draft.code = starter
+  draft.edited = starter !== draft.baseline
+  app.showToast('已重置为初始代码模板', 'info')
+  nextTick(() => codeEditorRef.value?.focus?.())
+}
+
 // ── Self-test ─────────────────────────────────────────────────────────
-// sample-run 同步返回结果，无需轮询
 async function handleSelfTest() {
-  const q = questions.value[activeQ.value]
+  const q = currentQuestion.value
   if (!q) return
-  refreshDeadlineClock()
+  tickDeadlineClock()
   if (deadlineClosed.value) {
     app.showToast('作业已截止，请联系教师延长截止时间后再试', 'error')
     return
@@ -336,17 +743,26 @@ async function handleSelfTest() {
   const isCurrent = () => isCurrentQuestion(context) && sampleRequests.isLatest(request)
   testing.value = true
   testResult.value = null
+  bottomTab.value = 'self-test'
   try {
     const res = await judgeAPI.sampleRun(q.id, {
       question_id: q.id,
       code: code.value,
     })
     if (!isCurrent()) return
-    // sample-run 直接返回 {output, status, execution_time_ms}，无 submission ID
     testResult.value = res.data
+    lastTestAt.value = Date.now()
+    testResultsByQuestion.set(q.id, { data: res.data, at: lastTestAt.value })
   } catch (e) {
     if (!isCurrent()) return
-    if (isDeadlineError(e)) await refreshAssignment(isCurrent)
+    if (isDeadlineError(e)) {
+      const rejectedAt = assignment.value?.due_at || '__closed__'
+      await refreshAssignment(isCurrent)
+      if (!isCurrent()) return
+      if (!deadlineClosed.value && (assignment.value?.due_at || '__closed__') === rejectedAt) {
+        serverRejectedDueAt.value = rejectedAt
+      }
+    }
     if (!isCurrent()) return
     const msg = e.response?.data?.detail?.message || '自测请求失败'
     app.showToast(msg, 'error')
@@ -355,11 +771,28 @@ async function handleSelfTest() {
   }
 }
 
-// ── Submit ────────────────────────────────────────────────────────────
+// ── Submit (S15: 二次确认弹窗，明确仅提交当前题) ─────────────────────
+function openSubmitConfirm() {
+  const q = currentQuestion.value
+  if (!q || submitting.value || testing.value || submitInFlight || submitConfirmOpen.value) return
+  tickDeadlineClock()
+  if (deadlineClosed.value) {
+    app.showToast('作业已截止，请联系教师延长截止时间后再试', 'error')
+    return
+  }
+  submitConfirmOpen.value = true
+}
+
+function closeSubmitConfirm() {
+  if (submitting.value || submitInFlight) return
+  submitConfirmOpen.value = false
+}
+
 async function handleSubmit() {
-  const q = questions.value[activeQ.value]
-  if (!q) return
-  refreshDeadlineClock()
+  const q = currentQuestion.value
+  if (!q || submitInFlight || submitting.value) return
+  submitConfirmOpen.value = false
+  tickDeadlineClock()
   if (deadlineClosed.value) {
     app.showToast('作业已截止，请联系教师延长截止时间后再试', 'error')
     return
@@ -370,20 +803,25 @@ async function handleSubmit() {
   const isCurrent = () => isCurrentQuestion(context) && resultRequests.isLatest(request)
   resultError.value = ''
   const sequence = ++submissionSequence
+  submitInFlight = true
   submitting.value = true
   submitResult.value = null
   bottomTab.value = 'submit'
   const submittingQId = q.id
   const submittedCode = code.value
+  const previousLatestId = latestSubmissionByQuestion.get(submittingQId)?.id ?? null
+
   try {
     const res = await judgeAPI.submit({ question_id: q.id, code: submittedCode })
+    if (isCurrent()) submitInFlight = false
     if (!pageActive) return
-    if (res.data.id != null) {
-      // A received acknowledgement belongs to its question even after a switch,
-      // but an older request cannot undo a newer acknowledged submission.
+    if (res.data?.id != null) {
       if (sequence > (acknowledgedSubmissions.get(submittingQId) || 0)) {
         acknowledgedSubmissions.set(submittingQId, sequence)
         latestSubmissionByQuestion.set(submittingQId, { ...res.data, question_id: submittingQId })
+        const nextSubmitted = new Set(submittedQuestions.value)
+        nextSubmitted.add(submittingQId)
+        submittedQuestions.value = nextSubmitted
         const draft = drafts.get(submittingQId)
         if (draft) {
           draft.baseline = submittedCode
@@ -395,9 +833,46 @@ async function handleSubmit() {
       app.showToast('提交未返回有效ID', 'error')
     }
   } catch (e) {
+    if (isCurrent()) submitInFlight = false
     if (!isCurrent()) return
-    if (isDeadlineError(e)) await refreshAssignment(isCurrent)
-    if (!isCurrent()) return
+    const codeKey = e.response?.data?.detail?.code
+    const status = e.response?.status
+    if (isDeadlineError(e)) {
+      const rejectedAt = assignment.value?.due_at || '__closed__'
+      await refreshAssignment(isCurrent)
+      if (!isCurrent()) return
+      if (!deadlineClosed.value && (assignment.value?.due_at || '__closed__') === rejectedAt) {
+        serverRejectedDueAt.value = rejectedAt
+      }
+    } else if (isUnknownOutcomeError(e)) {
+      // 超时或断网结果未知：先向服务器核对是否已生成新提交，避免盲目重发。
+      try {
+        const progressRes = await assignmentsAPI.myProgress(route.params.id)
+        if (!isCurrent()) return
+        const subs = progressRes.data?.items || progressRes.data || []
+        const found = subs.find((item) => item.question_id === submittingQId)
+        if (found?.latest_submission_id != null && found.latest_submission_id !== previousLatestId) {
+          applyProgressItems(subs)
+          const draft = drafts.get(submittingQId)
+          if (draft) {
+            draft.baseline = submittedCode
+            draft.edited = true
+          }
+          app.showToast('服务器已收到本次提交，正在查询判题结果', 'info')
+          pollSubmitResult(found.latest_submission_id, submittingQId, q.grading_mode || 'legacy', isCurrent)
+          return
+        }
+      } catch {
+        if (!isCurrent()) return
+      }
+      resultError.value = '提交请求超时或网络中断，结果未知。请先点击“重新查询结果”核对服务器状态，再决定是否重试。'
+    } else if (status === 409 || ['MAX_ATTEMPTS_EXCEEDED', 'ALREADY_SUBMITTED'].includes(codeKey)) {
+      try {
+        const progressRes = await assignmentsAPI.myProgress(route.params.id)
+        if (isCurrent()) applyProgressItems(progressRes.data?.items || progressRes.data || [])
+      } catch { /* ignore */ }
+      if (!isCurrent()) return
+    }
     const msg = e.response?.data?.detail?.message || '提交失败'
     app.showToast(msg, 'error')
   } finally {
@@ -408,7 +883,7 @@ async function handleSubmit() {
 let submitPollTimer = null
 
 // Resizable editor
-const editorHeight = ref(300)
+const editorHeight = ref(320)
 let editorDragStartY = 0
 let editorDragStartH = 0
 let editorDragging = false
@@ -417,7 +892,7 @@ function onEditorDragStart(e) {
   e.preventDefault()
   editorDragging = true
   editorDragStartY = e.clientY
-  const el = document.getElementById('code-editor')
+  const el = codeEditorRef.value || document.getElementById('code-editor')
   editorDragStartH = el?.offsetHeight || editorHeight.value
   document.body.style.userSelect = 'none'
   document.body.style.cursor = 'ns-resize'
@@ -430,10 +905,11 @@ function onEditorDragMove(e) {
   const delta = e.clientY - editorDragStartY
   if (Math.abs(delta) < 5) return
   e.preventDefault()
-  editorHeight.value = Math.max(120, editorDragStartH + delta)
+  editorHeight.value = Math.max(160, editorDragStartH + delta)
 }
 
 function onEditorDragEnd() {
+  if (!editorDragging) return
   editorDragging = false
   document.body.style.userSelect = ''
   document.body.style.cursor = ''
@@ -472,7 +948,9 @@ function pollSubmitResult(submissionId, questionId, gradingMode, isCurrent) {
         submitting.value = false
         submitPolling.value = false
         if (['accepted', 'graded'].includes(res.data.status) && questionId != null) {
-          completedQuestions.value.add(questionId)
+          const next = new Set(completedQuestions.value)
+          next.add(questionId)
+          completedQuestions.value = next
         }
         return
       }
@@ -497,986 +975,1316 @@ function stopSubmitPolling() {
   if (submitPollTimer) { clearTimeout(submitPollTimer); submitPollTimer = null }
   submitPolling.value = false
 }
+
+function openSubmissionDetail(submissionId) {
+  if (submissionId != null) router.push(`/student/submissions/${submissionId}`)
+}
 </script>
 
 <template>
-  <AppLayout content-mode="workspace">
-    <div v-if="loadError && !assignment" class="empty-state">
-      <p>作业加载失败，请检查网络后重试。</p>
-      <button type="button" class="btn-primary btn-sm" @click="loadPage">重新加载</button>
-    </div>
+  <AppLayout content-mode="workspace" mobile-title="作业">
+    <div
+      class="ws-page assignment-detail-page"
+      :class="{ 'is-fullscreen': fullscreen }"
+      :style="{ '--vv-bottom-offset': `${visualViewportOffset}px` }"
+    >
+      <div v-if="loadError && !assignment" class="ws-empty empty-state">
+        <strong>作业加载失败</strong>
+        <p>请检查网络后重试。</p>
+        <button type="button" class="ws-btn ws-btn-primary ws-btn-sm" @click="loadPage">重新加载</button>
+      </div>
 
-    <div v-else-if="!assignment" class="empty-state">
-      <p class="skeleton" style="width:240px;height:28px;margin:0 auto 12px"></p>
-      <p class="skeleton" style="width:360px;height:14px;margin:0 auto"></p>
-    </div>
+      <div v-else-if="!assignment" class="ws-empty empty-state" role="status">
+        <strong>正在加载作业…</strong>
+        <p>正在获取题目与最近提交状态。</p>
+      </div>
 
-    <template v-else>
-      <!-- ── Header ──────────────────────────────────────────────────── -->
-      <div class="editor-header">
-        <button class="btn-ghost btn-sm back-btn" @click="router.push(`/student/courses/${assignment.course_id}`)">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M10 3L5 8l5 5"/>
-          </svg>
-          返回
-        </button>
-        <div class="header-info">
-          <h1 class="assignment-title">{{ assignment.title }}</h1>
-          <span class="question-nav" v-if="questions.length > 1">
+      <template v-else>
+        <!-- ── Header (S14 / S16 / S57 / S60) ───────────────────────── -->
+        <header class="ws-page-head detail-head">
+          <div class="detail-head-left">
+            <h1 class="ws-page-title assignment-title">{{ assignment.title }}</h1>
+            <p class="ws-page-sub detail-sub">
+              <button
+                type="button"
+                class="ws-link back-btn"
+                @click="router.push('/student/assignments')"
+              >
+                <AppIcon name="back" :size="14" aria-hidden="true" />
+                我的作业
+              </button>
+              <template v-for="(part, idx) in contextIdentity" :key="idx">
+                <span class="sub-sep" aria-hidden="true">/</span>
+                <button
+                  v-if="idx === 0 && assignment.course_id"
+                  type="button"
+                  class="context-link"
+                  @click="router.push(`/student/courses/${assignment.course_id}`)"
+                >
+                  {{ part }}
+                </button>
+                <span v-else>{{ part }}</span>
+              </template>
+            </p>
+          </div>
+          <div class="ws-page-actions detail-head-right">
+            <span v-if="!deadlineClosed" class="deadline-banner deadline-inline" role="status">
+              <strong class="deadline-state-tag">{{ assignment.due_at ? '作业进行中' : '长期开放' }}</strong>
+              <span class="ws-mono">
+                {{ assignment.due_at ? `${formatDateTime(assignment.due_at)} 截止` : '无截止时间' }}
+              </span>
+            </span>
+            <button
+              v-if="deadlineClosed"
+              type="button"
+              class="ws-btn refresh-deadline-btn"
+              :disabled="refreshingDeadline"
+              @click="refreshAssignment(() => true, { manual: true })"
+            >
+              {{ refreshingDeadline ? '正在刷新…' : '刷新截止时间' }}
+            </button>
+            <div v-if="questions.length > 0 && !deadlineClosed" class="question-switcher">
+              <WsSelect
+                :model-value="activeQ"
+                :options="questionSelectOptions"
+                placeholder="切换题目"
+                aria-label="切换题目"
+                align="right"
+                :min-width="220"
+                @update:model-value="selectQuestion"
+              />
+            </div>
+          </div>
+        </header>
+
+        <!-- S16: 截止后醒目只读提示条 -->
+        <div v-if="deadlineClosed" class="ws-alert is-warning deadline-banner closed" role="status">
+          <strong>作业已截止</strong>
+          <span>
+            {{ assignment.due_at ? `${formatDateTime(assignment.due_at)} 已截止。` : '当前作业已截止。' }}
+            <template v-if="currentDraftDirty">第 {{ activeQ + 1 }} 题的本地草稿还未提交。</template>
+            <template v-else-if="hasUnsavedDrafts">存在未提交的本地草稿，已保留在当前页面。</template>
+            教师延长截止时间后，重新聚焦或刷新截止时间即可继续。
+          </span>
+        </div>
+
+        <!-- ── Horizontal Question Strip (S14 / S60) ────────────────── -->
+        <nav v-if="questions.length > 0" class="question-strip" aria-label="题目列表">
+          <div class="question-tabs">
             <button
               v-for="(q, i) in questions"
               :key="q.id"
-              class="q-dot"
-              :class="{ active: i === activeQ, done: completedQuestions.has(q.id) }"
-              @click="selectQuestion(i)"
+              type="button"
+              class="ws-tab q-dot"
+              :class="{
+                active: i === activeQ,
+                'is-active': i === activeQ,
+                done: completedQuestions.has(q.id),
+                submitted: submittedQuestions.has(q.id),
+              }"
+              :aria-current="i === activeQ ? 'step' : undefined"
               :title="q.title"
-            >{{ i + 1 }}</button>
-          </span>
-        </div>
-      </div>
-
-      <div class="deadline-banner" :class="{ closed: deadlineClosed }" role="status">
-        <div>
-          <strong>{{ deadlineClosed ? '作业已截止' : (assignment.due_at ? '作业进行中' : '长期开放') }}</strong>
-          <span>{{ assignment.due_at ? `截止时间：${formatDateTime(assignment.due_at)}` : '本作业未设置截止时间' }}</span>
-        </div>
-        <small v-if="deadlineClosed">教师延长截止时间后，重新聚焦或刷新页面即可继续自测和提交。</small>
-      </div>
-
-      <div class="assignment-workspace">
-      <!-- ── Problem Description ─────────────────────────────────────── -->
-      <div class="problem-card" :class="{ collapsed: !showProblem }">
-        <button type="button" class="problem-header" :aria-expanded="showProblem" @click="showProblem = !showProblem">
-          <div class="problem-label">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M2 3h12v10H2z"/><path d="M5 6h6M5 9h4"/>
-            </svg>
-            题目描述
-          </div>
-          <span class="btn-ghost btn-sm collapse-btn" :title="showProblem ? '收起' : '展开'">
-            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-              <path :d="showProblem ? 'M3 9l4-4 4 4' : 'M3 5l4 4 4-4'"/>
-            </svg>
-          </span>
-        </button>
-        <transition name="problem-collapse">
-          <div v-if="showProblem" class="problem-body">
-            <SafeHtml class="problem-desc" v-if="descriptionHtml" :html="descriptionHtml" />
-            <!-- Phase 5：环境提示（学生无需选择/切换/确认，只读展示） -->
-            <div class="env-banner" v-if="currentEnvSummary">
-              <div class="env-line">
-                <span class="env-label">{{ envLabel }}：</span>
-                <span class="env-value">{{ currentEnvSummary.display_name }} {{ currentEnvSummary.version_label }}</span>
-              </div>
-              <div class="env-line" v-if="envImportsText">
-                <span class="env-label">可用库：</span>
-                <span class="env-value env-imports">{{ envImportsText }}</span>
-              </div>
-              <div class="env-line" v-if="envAllowedText">
-                <span class="env-label">本题允许导入：</span>
-                <span class="env-value env-imports">{{ envAllowedText }}</span>
-              </div>
-            </div>
-            <div class="problem-meta" v-if="questions[activeQ]">
-              <div class="meta-item" v-if="questions[activeQ]?.signature || questions[activeQ]?.function_name">
-                <span class="meta-label">函数签名</span>
-                <code class="meta-code">{{ questions[activeQ]?.signature || questions[activeQ]?.function_name }}</code>
-              </div>
-              <div class="meta-item" v-if="questions[activeQ]?.public_cases?.length">
-                <span class="meta-label">公开样例</span>
-                <code class="meta-code pre">{{ publicCasesPretty }}</code>
-              </div>
-            </div>
-          </div>
-        </transition>
-      </div>
-
-      <div v-if="questions.length === 0 && questionsError" class="empty-state">
-        <p>题目加载失败</p>
-        <button type="button" class="btn btn-secondary" @click="loadPage">重新加载题目</button>
-      </div>
-
-      <div v-else-if="questions.length === 0" class="empty-state">
-        <svg width="48" height="48" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1" opacity="0.3">
-          <rect x="8" y="8" width="32" height="32" rx="4"/>
-          <path d="M18 20h12M18 26h8"/>
-        </svg>
-        <p>暂无题目</p>
-      </div>
-
-      <!-- ── Code Editor ─────────────────────────────────────────────── -->
-      <div class="editor-panel" v-if="questions.length > 0">
-        <!-- File tab bar -->
-        <div class="file-tabs">
-          <div class="file-tab active">
-            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" class="file-icon">
-              <path d="M3.5 1.5h3l3 3v6.5H3.5V1.5z" stroke="currentColor" stroke-width="0.8" fill="none"/>
-              <path d="M6.5 1.5V4a.5.5 0 00.5.5h2.5" stroke="currentColor" stroke-width="0.8" fill="none"/>
-            </svg>
-            {{ questions[activeQ]?.title || 'solution' }}.py
-            <span class="file-close">
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round">
-                <path d="M2 2l6 6M8 2l-6 6"/>
-              </svg>
-            </span>
-          </div>
-        </div>
-
-        <!-- Editor body -->
-        <div class="editor-body" :style="{ height: editorHeight + 'px' }">
-          <div class="editor-gutter" id="code-gutter">
-            <pre>{{ lineNumbers }}</pre>
-          </div>
-          <textarea
-            id="code-editor"
-            class="editor-textarea"
-            :class="{ completed: currentCompleted }"
-            v-model="code"
-            @scroll="syncScroll"
-            @keydown.tab.prevent="code += '    '"
-            spellcheck="false"
-            :placeholder="currentCompleted ? '该题目已完成' : '# 在这里编写 Python 代码...'"
-            :disabled="currentCompleted"
-          ></textarea>
-        </div>
-
-        <!-- Editor resize handle -->
-        <div class="editor-resize-handle" @mousedown="onEditorDragStart">
-          <div class="editor-resize-grip"></div>
-        </div>
-
-      <!-- ── Action Buttons ───────────────────────────────────────────── -->
-      <div class="action-bar" v-if="questions.length > 0">
-        <div v-if="currentCompleted" class="completed-badge">✓ 已完成</div>
-        <template v-else>
-        <button
-          class="btn-self-test"
-          :disabled="testing || submitting || deadlineClosed"
-          @click="handleSelfTest"
-        >
-          <svg v-if="!testing" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M5 2.5L1.5 8 5 13.5"/><path d="M11 2.5l3.5 5.5L11 13.5"/><path d="M9 1.5l-2 13"/>
-          </svg>
-          <span v-if="testing" class="spinner-sm"></span>
-          {{ testing ? '运行中...' : '自测' }}
-        </button>
-        <button
-          class="btn-submit-code"
-          :disabled="testing || submitting || deadlineClosed"
-          @click="handleSubmit"
-        >
-          <svg v-if="!submitting" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M8 1.5v9M3.5 6.5L8 11l4.5-4.5"/><path d="M2.5 13.5v1.5h11V13.5"/>
-          </svg>
-          <span v-if="submitting" class="spinner-sm"></span>
-          {{ submitting ? '提交中...' : '提交代码' }}
-        </button>
-        </template>
-      </div>
-
-        <!-- Bottom action tabs -->
-        <div class="bottom-section">
-          <div class="bottom-tabs">
-            <button
-              class="bottom-tab"
-              :class="{ active: bottomTab === 'self-test' }"
-              @click="bottomTab = 'self-test'"
+              @click="selectQuestion(i)"
             >
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M4.5 2L1 7l3.5 5"/><path d="M9.5 2L13 7l-3.5 5"/><path d="M8 1l-2 12"/>
-              </svg>
-              自测
-            </button>
-            <button
-              class="bottom-tab"
-              :class="{ active: bottomTab === 'submit' }"
-              @click="bottomTab = 'submit'"
-            >
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M7 1v8M3 5l4 4 4-4"/><path d="M2 11v1.5h10V11"/>
-              </svg>
-              提交
+              <span class="q-num ws-mono">{{ String(i + 1).padStart(2, '0') }}</span>
+              <span class="q-title">{{ q.title }}</span>
+              <AppIcon
+                v-if="completedQuestions.has(q.id) || submittedQuestions.has(q.id)"
+                name="check"
+                :size="14"
+                class="q-check"
+                aria-hidden="true"
+              />
             </button>
           </div>
+          <span class="progress-counter ws-mono">
+            已提交 {{ submittedCount }} / {{ questions.length }} 题
+            <template v-if="allQuestionsSubmitted"> · 全部已提交</template>
+          </span>
+        </nav>
 
-          <!-- Self-test content -->
-          <transition name="tab-fade">
-            <div v-if="bottomTab === 'self-test'" class="tab-content" key="self-test">
-              <!-- Terminal output -->
-              <div class="terminal-panel" v-if="testResult || testing">
-                <div class="terminal-header">
-                  <span class="terminal-dot red"></span>
-                  <span class="terminal-dot yellow"></span>
-                  <span class="terminal-dot green"></span>
-                  <span class="terminal-title">运行输出</span>
+        <!-- ── Mobile Tab Switcher (S57, <=768px) ───────────────────── -->
+        <div v-if="questions.length > 0" class="ws-tabs mobile-tabs" role="tablist" aria-label="作答视图切换">
+          <button
+            type="button"
+            role="tab"
+            class="ws-tab"
+            :class="{ 'is-active': mobileTab === 'problem' }"
+            :aria-selected="mobileTab === 'problem'"
+            @click="mobileTab = 'problem'"
+          >题目</button>
+          <button
+            type="button"
+            role="tab"
+            class="ws-tab"
+            :class="{ 'is-active': mobileTab === 'code' }"
+            :aria-selected="mobileTab === 'code'"
+            @click="mobileTab = 'code'"
+          >代码</button>
+          <button
+            type="button"
+            role="tab"
+            class="ws-tab"
+            :class="{ 'is-active': mobileTab === 'result' }"
+            :aria-selected="mobileTab === 'result'"
+            @click="mobileTab = 'result'"
+          >结果</button>
+        </div>
+
+        <div v-if="questions.length === 0 && questionsError" class="ws-empty empty-state">
+          <strong>题目加载失败</strong>
+          <p>请检查网络后重试。</p>
+          <button type="button" class="ws-btn" @click="loadPage">重新加载题目</button>
+        </div>
+
+        <div v-else-if="questions.length === 0" class="ws-empty empty-state">
+          <strong>暂无题目</strong>
+          <p>教师暂未向本作业添加题目。</p>
+        </div>
+
+        <!-- ── Main Two-Column Workspace (S14 / S60 / S57) ──────────── -->
+        <div v-else class="assignment-workspace">
+          <!-- Left Pane: Statement -->
+          <section
+            class="problem-pane"
+            :class="{ 'is-mobile-hidden': mobileTab !== 'problem' }"
+            aria-label="题目描述"
+          >
+            <h2 class="ws-section-title question-heading">{{ currentQuestion?.title }}</h2>
+            <SafeHtml v-if="descriptionHtml" class="problem-desc" :html="descriptionHtml" />
+            <p v-else class="ws-muted">暂无题目说明。</p>
+
+            <!-- Function signature -->
+            <div v-if="signatureText" class="spec-block">
+              <h3 class="spec-heading">函数签名</h3>
+              <div class="sig-box">
+                <div class="sig-head">
+                  <span>Python</span>
+                  <button type="button" class="ws-link copy-sig-btn" @click="copySignature">
+                    <AppIcon name="copy" :size="14" aria-hidden="true" />
+                    {{ signatureCopied ? '已复制' : '复制' }}
+                  </button>
                 </div>
-                <div class="terminal-body">
-                  <div v-if="testing" class="terminal-line muted">
-                    <span class="prompt">$</span> 运行测试中...
+                <pre class="sig-code"><code><span class="sig-ln" aria-hidden="true">1</span>{{ signatureText }}</code></pre>
+              </div>
+            </div>
+
+            <!-- Public samples table -->
+            <div v-if="publicCaseRows.length" class="spec-block">
+              <h3 class="spec-heading">公开样例</h3>
+              <div class="ws-table-wrap">
+                <table class="ws-table samples-table">
+                  <thead>
+                    <tr>
+                      <th style="width: 52%">输入</th>
+                      <th style="width: 48%">预期输出</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="row in publicCaseRows" :key="row.key">
+                      <td class="ws-mono sample-cell">{{ row.input }}</td>
+                      <td class="ws-mono sample-cell">{{ row.expected }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- Environment summary (Phase 5: read-only, hairline rows) -->
+            <dl v-if="currentEnvSummary" class="env-banner" aria-label="运行环境与导入规则">
+              <div class="env-row">
+                <dt>{{ envLabel }}</dt>
+                <dd>
+                  <span class="ws-sr-only">{{ envLabel }}：</span>{{ currentEnvSummary.display_name }} {{ currentEnvSummary.version_label }}
+                </dd>
+              </div>
+              <div v-if="envImportsText" class="env-row">
+                <dt>可用库</dt>
+                <dd class="ws-mono env-imports">
+                  <span class="ws-sr-only">可用库：</span>{{ envImportsText }}
+                </dd>
+              </div>
+              <div class="env-row">
+                <dt>{{ envAllowedText ? '本题允许导入' : '导入规则' }}</dt>
+                <dd class="env-imports" :class="{ 'ws-mono': Boolean(envAllowedText) }">
+                  <template v-if="envAllowedText">
+                    <span class="ws-sr-only">本题允许导入：</span>{{ envAllowedText }}
+                  </template>
+                  <template v-else>不限制</template>
+                </dd>
+              </div>
+            </dl>
+          </section>
+
+          <!-- Right Pane: Editor + Results (kept mounted across mobile tabs!) -->
+          <section class="editor-pane" aria-label="代码作答与评测">
+            <div class="editor-wrapper" :class="{ 'is-mobile-hidden': mobileTab !== 'code', 'is-fullscreen': fullscreen }">
+              <div class="editor-section-head">
+                <h2 class="editor-section-title">{{ deadlineClosed ? '我的草稿' : '我的作答' }}</h2>
+                <span class="draft-status" :class="{ 'is-primary': currentDraftDirty && !deadlineClosed, 'is-warning': deadlineClosed && currentDraftDirty }">
+                  {{ draftStatusLabel }}
+                </span>
+              </div>
+
+              <div class="editor-panel">
+                <div class="file-tabs">
+                  <span class="file-name">
+                    {{ currentQuestion?.title || 'solution' }}.py
+                    <template v-if="deadlineClosed || currentCompleted"> · 只读</template>
+                  </span>
+                  <div class="file-meta">
+                    <span class="file-lang">Python</span>
+                    <button
+                      type="button"
+                      class="ws-icon-btn fullscreen-btn"
+                      :aria-label="fullscreen ? '退出全屏编辑' : '全屏编辑'"
+                      :aria-pressed="fullscreen"
+                      @click="fullscreen = !fullscreen"
+                    >
+                      <AppIcon :name="fullscreen ? 'contract-left' : 'expand-right'" :size="15" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+
+                <div class="editor-body" :style="fullscreen ? undefined : { height: editorHeight + 'px' }">
+                  <div id="code-gutter" ref="codeGutterRef" class="editor-gutter" aria-hidden="true">
+                    <pre>{{ lineNumbers }}</pre>
+                  </div>
+                  <textarea
+                    id="code-editor"
+                    ref="codeEditorRef"
+                    v-model="code"
+                    class="editor-textarea"
+                    :class="{ completed: currentCompleted, 'is-readonly': deadlineClosed && !currentCompleted }"
+                    spellcheck="false"
+                    aria-label="Python 作答代码"
+                    :placeholder="currentCompleted ? '该题目已完成' : '# 在这里编写 Python 代码…'"
+                    :disabled="currentCompleted"
+                    :readonly="deadlineClosed && !currentCompleted"
+                    @scroll="syncScroll"
+                    @keydown="onEditorKeydown"
+                  ></textarea>
+                </div>
+
+                <div v-if="!fullscreen" class="editor-resize-handle" @mousedown="onEditorDragStart">
+                  <span class="editor-resize-grip" aria-hidden="true"></span>
+                </div>
+
+                <div class="action-bar">
+                  <div v-if="currentCompleted" class="completed-row">
+                    <span class="completed-badge">✓ 已完成</span>
+                    <button
+                      v-if="currentLatestSubmission?.id != null"
+                      type="button"
+                      class="ws-link"
+                      @click="openSubmissionDetail(currentLatestSubmission.id)"
+                    >
+                      查看完整结果
+                    </button>
                   </div>
                   <template v-else>
-                    <!-- Phase 5：import 诊断优先显示安全中文文案，不展示裸 traceback -->
-                    <div v-if="testDiagnostic" class="terminal-line error">
-                      <span class="check">✗</span>
-                      {{ testDiagnostic.message }}
-                    </div>
-                    <div class="terminal-line muted">
-                      <span class="prompt">$</span> pytest test_{{ questions[activeQ]?.function_name || 'solution' }}.py
-                    </div>
-                    <div
-                      v-if="testResult?.status && TEST_STATUS_LABEL[testResult.status]"
-                      class="terminal-line"
-                      :class="TEST_STATUS_CLASS[testResult.status] || 'error'"
+                    <button
+                      v-if="!deadlineClosed"
+                      type="button"
+                      class="ws-btn ws-btn-text btn-reset-code"
+                      :disabled="!canResetCode || testing || submitting"
+                      @click="resetConfirmOpen = true"
                     >
-                      <span class="check">{{ TEST_STATUS_ICON[testResult.status] || '✗' }}</span>
-                      {{ TEST_STATUS_LABEL[testResult.status] }}
-                      <span v-if="testResult.execution_time_ms != null" class="time">({{ testResult.execution_time_ms }}ms)</span>
-                    </div>
+                      重置代码
+                    </button>
+                    <button
+                      type="button"
+                      class="ws-btn btn-self-test"
+                      :disabled="testing || submitting || deadlineClosed"
+                      @click="handleSelfTest"
+                    >
+                      {{ testing ? '运行中…' : '自测' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="ws-btn ws-btn-primary btn-submit-code"
+                      :disabled="testing || submitting || deadlineClosed"
+                      @click="openSubmitConfirm"
+                    >
+                      {{ submitting ? '提交中…' : '提交本题' }}
+                    </button>
                   </template>
                 </div>
               </div>
-            </div>
 
-            <!-- Submit content -->
-            <div v-else class="tab-content submit-tab" key="submit">
-              <div v-if="resultError" role="alert" class="submit-hint">
-                <span>{{ resultError }}</span>
-                <button type="button" class="btn-ghost" @click="restoreLatestSubmission(questions[activeQ])">重新查询结果</button>
+              <!-- S57: Mobile quick edit tools -->
+              <div v-if="!currentCompleted && !deadlineClosed" class="mobile-edit-tools" aria-label="代码快捷编辑">
+                <button type="button" class="ws-link" @click="applyIndentation(false)">缩进</button>
+                <button type="button" class="ws-link" @click="applyIndentation(true)">取消缩进</button>
+                <button type="button" class="ws-link" @click="execHistory('undo')">撤销</button>
+                <button type="button" class="ws-link" @click="execHistory('redo')">恢复</button>
               </div>
-              <div v-else-if="readingResult" role="status">正在读取提交结果…</div>
-              <div v-else-if="!submitResult && !submitPolling && !submitting" class="submit-hint">
-                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">
-                  <circle cx="8" cy="8" r="7"/><path d="M8 5v3M8 11.5v.01"/>
-                </svg>
-                <span>提交后不可修改，建议先通过自测验证代码正确性</span>
-              </div>
-              <!-- Submit result -->
-              <div v-if="submitPolling || submitResult" class="submit-result-card" :class="{
-                'result-pass': !submitPolling && submitSucceeded,
-                'result-fail': !submitPolling && submitResult && !submitSucceeded,
-                'result-pending': submitPolling
-              }">
-                <div v-if="submitPolling" class="result-status">
-                  <span class="spinner-sm"></span>
-                  {{ currentGradingMode === 'active' ? 'AI 评分中...' : '判题中...' }}
+
+              <!-- S57: Compact last self-test preview under mobile code editor -->
+              <div v-if="testResult && !testing" class="mobile-last-test">
+                <h3 class="spec-heading">上次自测</h3>
+                <div class="ws-alert" :class="TEST_STATUS_ALERT[testResult.status] || 'is-info'">
+                  {{ selfTestBannerText }}
                 </div>
-                <template v-else>
-                  <div class="result-status">
-                    <span>{{ resultLabel }}</span>
-                  </div>
-                  <!-- Phase 5：结构化诊断优先显示安全中文文案（IMPORT_NOT_ALLOWED 等），
-                       不把底层 Docker 信息或裸 traceback 作为主要提示 -->
-                  <div v-if="submitDiagnostic" class="result-diagnostic">
-                    <span class="diag-icon">⚠</span>
-                    {{ submitDiagnostic.message }}
-                  </div>
-                  <div class="result-meta">
-                    <span v-if="hasPublishedScore(submitResult) && submitResult.score != null && !showGradingBreakdown(submitResult)">得分：{{ submitResult.score }}</span>
-                    <span v-if="submitResult?.execution_time_ms != null">{{ submitResult.execution_time_ms }}ms</span>
-                  </div>
-                </template>
-              </div>
-
-              <StudentAIGradingResult
-                v-if="!submitPolling && showGradingBreakdown(submitResult)"
-                :breakdown="submitResult.grading_breakdown"
-              />
-
-              <div
-                v-if="!submitPolling && !submitResult?.grading_breakdown && currentGradingMode === 'shadow' && displayStatus === 'accepted'"
-                class="shadow-mode-note"
-              >
-                <strong>影子评分：</strong>AI 评分结果仅供教师复核，不向学生展示，也不影响本次成绩。
+                <p class="ws-help" style="margin-top:6px">自测结果不会计入最终成绩。</p>
               </div>
             </div>
-          </transition>
-        </div>
-      </div>
 
-      </div>
-    </template>
-    <ConfirmDialog
-      v-if="leaveTarget"
+            <!-- S16: Submitted records list when closed -->
+            <section v-if="deadlineClosed && submittedRecordsList.length" class="submitted-records" :class="{ 'is-mobile-hidden': mobileTab === 'problem' }">
+              <h3 class="spec-heading">已交记录</h3>
+              <ul class="record-list">
+                <li v-for="entry in submittedRecordsList" :key="entry.question.id" class="record-row">
+                  <div>
+                    <strong>第 {{ entry.index + 1 }} 题 {{ entry.question.title }}</strong>
+                    <span class="record-meta">
+                      {{ completedQuestions.has(entry.question.id) ? '已完成' : '已提交' }}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="ws-link"
+                    @click="openSubmissionDetail(entry.submission.id)"
+                  >
+                    查看结果
+                  </button>
+                </li>
+              </ul>
+            </section>
+
+            <!-- Results Section (Self-test vs Formal Submit) -->
+            <div class="bottom-section" :class="{ 'is-mobile-hidden': mobileTab !== 'result' }">
+              <div class="bottom-tabs-row">
+                <div class="ws-tabs bottom-tabs" role="tablist" aria-label="评测结果">
+                  <button
+                    type="button"
+                    role="tab"
+                    class="ws-tab bottom-tab"
+                    :class="{ active: bottomTab === 'self-test', 'is-active': bottomTab === 'self-test' }"
+                    :aria-selected="bottomTab === 'self-test'"
+                    @click="bottomTab = 'self-test'"
+                  >自测结果</button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="ws-tab bottom-tab"
+                    :class="{ active: bottomTab === 'submit', 'is-active': bottomTab === 'submit' }"
+                    :aria-selected="bottomTab === 'submit'"
+                    @click="bottomTab = 'submit'"
+                  >正式提交</button>
+                </div>
+                <span v-if="bottomTab === 'self-test' && lastTestAt && !testing" class="run-stamp">
+                  <template v-if="testResult?.execution_time_ms != null">{{ testResult.execution_time_ms }} ms</template>
+                  <template v-else>刚刚运行</template>
+                </span>
+              </div>
+
+              <!-- Self-test result pane -->
+              <div v-if="bottomTab === 'self-test'" class="tab-content">
+                <div v-if="testing" class="ws-alert is-info" role="status">
+                  正在运行公开样例…
+                </div>
+                <template v-else-if="testResult">
+                  <div v-if="testDiagnostic" class="ws-alert is-danger diag-alert" role="alert">
+                    {{ testDiagnostic.message }}
+                  </div>
+                  <div class="ws-alert" :class="TEST_STATUS_ALERT[testResult.status] || 'is-info'" role="status">
+                    <strong>{{ selfTestBannerText }}</strong>
+                    <span v-if="testResult.execution_time_ms != null" class="ws-mono result-ms">
+                      {{ testResult.execution_time_ms }} ms
+                    </span>
+                  </div>
+                  <p class="ws-help result-footnote">自测结果不会计入正式成绩。确认代码后，请提交本题。</p>
+                </template>
+                <p v-else class="ws-help">点击“自测”使用公开样例运行当前代码。自测结果不会计入正式成绩。</p>
+              </div>
+
+              <!-- Formal submit result pane -->
+              <div v-else class="tab-content submit-tab">
+                <div v-if="resultError" role="alert" class="ws-alert is-danger submit-hint">
+                  <span>{{ resultError }}</span>
+                  <button type="button" class="ws-btn ws-btn-sm ws-btn-ghost" @click="recheckResult">重新查询结果</button>
+                </div>
+                <div v-else-if="readingResult" class="ws-help" role="status">正在读取提交结果…</div>
+                <div v-else-if="!submitResult && !submitPolling && !submitting" class="ws-alert is-info submit-hint">
+                  <span>正式提交仅针对当前题目。建议先通过自测验证代码正确性。</span>
+                </div>
+
+                <div
+                  v-if="submitPolling || submitResult"
+                  class="ws-alert submit-result-card"
+                  :class="{
+                    'result-pass': !submitPolling && submitSucceeded,
+                    'result-fail is-danger': !submitPolling && submitResult && !submitSucceeded,
+                    'result-pending is-info': submitPolling,
+                  }"
+                  role="status"
+                >
+                  <div v-if="submitPolling" class="result-status">
+                    {{ currentGradingMode === 'active' ? 'AI 评分中...' : '判题中...' }}
+                  </div>
+                  <template v-else>
+                    <div class="result-status-row">
+                      <strong class="result-status">{{ resultLabel }}</strong>
+                      <button
+                        v-if="submitResult?.id != null"
+                        type="button"
+                        class="ws-link"
+                        @click="openSubmissionDetail(submitResult.id)"
+                      >
+                        查看详情
+                      </button>
+                    </div>
+                    <p v-if="submitDiagnostic" class="result-diagnostic">
+                      {{ submitDiagnostic.message }}
+                    </p>
+                    <div class="result-meta ws-mono">
+                      <span v-if="hasPublishedScore(submitResult) && submitResult.score != null && !showGradingBreakdown(submitResult)">
+                        得分：{{ submitResult.score }}
+                      </span>
+                      <span v-if="submitResult?.execution_time_ms != null">{{ submitResult.execution_time_ms }} ms</span>
+                    </div>
+                  </template>
+                </div>
+
+                <StudentAIGradingResult
+                  v-if="!submitPolling && showGradingBreakdown(submitResult)"
+                  :breakdown="submitResult.grading_breakdown"
+                  class="ai-breakdown-wrap"
+                />
+
+                <div
+                  v-if="!submitPolling && !submitResult?.grading_breakdown && currentGradingMode === 'shadow' && displayStatus === 'accepted'"
+                  class="ws-alert is-info shadow-mode-note"
+                >
+                  <strong>影子评分：</strong>AI 评分结果仅供教师复核，不向学生展示，也不影响本次成绩。
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- ── S57: Mobile Fixed Bottom Bar (visualViewport + safe-area) ─ -->
+        <div v-if="questions.length > 0 && !fullscreen" class="mobile-bottom-bar" role="region" aria-label="快捷操作">
+          <div class="mobile-nav-step">
+            <button
+              v-if="activeQ > 0"
+              type="button"
+              class="ws-link"
+              @click="selectQuestion(activeQ - 1)"
+            >上一题</button>
+            <button
+              v-else-if="questions.length > 1"
+              type="button"
+              class="ws-link"
+              @click="selectQuestion(activeQ + 1)"
+            >下一题</button>
+            <span v-else class="ws-help">共 1 题</span>
+          </div>
+          <div class="mobile-bar-actions">
+            <span v-if="currentCompleted" class="completed-badge">✓ 已完成</span>
+            <template v-else>
+              <button
+                type="button"
+                class="ws-btn"
+                :disabled="testing || submitting || deadlineClosed"
+                @click="handleSelfTest"
+              >{{ testing ? '运行中…' : '自测' }}</button>
+              <button
+                type="button"
+                class="ws-btn ws-btn-primary"
+                :disabled="testing || submitting || deadlineClosed"
+                @click="openSubmitConfirm"
+              >{{ submitting ? '提交中…' : '提交本题' }}</button>
+            </template>
+          </div>
+        </div>
+      </template>
+    </div>
+
+    <!-- S15: Submit Confirmation Dialog (only current question!) -->
+    <WsDialog
+      :model-value="submitConfirmOpen"
+      :title="`提交第 ${activeQ + 1} 题「${currentQuestion?.title || ''}」？`"
+      size="confirm"
+      :busy="submitting"
+      :close-on-backdrop="false"
+      @update:model-value="closeSubmitConfirm"
+    >
+      <dl class="confirm-kv">
+        <div class="confirm-kv-row">
+          <dt>作业</dt>
+          <dd>{{ assignment?.title }}</dd>
+        </div>
+        <div class="confirm-kv-row">
+          <dt>当前进度</dt>
+          <dd class="ws-mono">已提交 {{ submittedCount }} / {{ questions.length }} 题</dd>
+        </div>
+        <div class="confirm-kv-row">
+          <dt>本次自测</dt>
+          <dd>{{ selfTestSummaryText }}</dd>
+        </div>
+      </dl>
+      <p class="ws-alert is-info confirm-note">
+        本次<strong>仅提交当前第 {{ activeQ + 1 }} 题</strong>，不会一并提交其他题目。提交后将使用本次代码进行正式判题，自测通过不代表所有测试均能通过。
+      </p>
+      <template #footer>
+        <button type="button" class="ws-btn ws-btn-ghost" data-cancel :disabled="submitting" @click="closeSubmitConfirm">
+          返回检查
+        </button>
+        <button
+          type="button"
+          class="ws-btn ws-btn-primary"
+          data-testid="confirm-submit-btn"
+          :disabled="submitting || deadlineClosed"
+          @click="handleSubmit"
+        >
+          {{ submitting ? '正在提交…' : '提交本题' }}
+        </button>
+      </template>
+    </WsDialog>
+
+    <!-- Reset Code Confirmation Dialog -->
+    <WsDialog
+      :model-value="resetConfirmOpen"
+      :title="`重置第 ${activeQ + 1} 题代码？`"
+      size="confirm"
+      danger
+      @update:model-value="resetConfirmOpen = false"
+    >
+      <p style="margin:0;color:var(--ws-muted);line-height:1.65">
+        将把当前编辑区还原为本题初始代码模板，未提交的修改将被清空（其他题目的草稿不受影响）。
+      </p>
+      <template #footer>
+        <button type="button" class="ws-btn ws-btn-ghost" data-cancel @click="resetConfirmOpen = false">取消</button>
+        <button type="button" class="ws-btn ws-btn-danger" data-testid="confirm-reset-btn" @click="confirmResetCode">
+          确认重置
+        </button>
+      </template>
+    </WsDialog>
+
+    <!-- Unsaved Leave Confirmation Dialog -->
+    <WsDialog
+      :model-value="Boolean(leaveTarget)"
       title="有尚未提交的代码"
-      message="未提交的修改仅保留在当前页面。离开后这些修改将丢失，确定离开吗？"
-      confirm-text="放弃草稿并离开"
-      cancel-text="继续编辑"
-      @confirm="confirmLeave"
-      @cancel="leaveTarget = null"
-    />
+      size="confirm"
+      :close-on-backdrop="false"
+      @update:model-value="leaveTarget = null"
+    >
+      <p style="margin:0;color:var(--ws-muted);line-height:1.65">
+        未提交的修改仅保留在当前页面。离开后这些修改将丢失，确定离开吗？
+      </p>
+      <template #footer>
+        <button type="button" class="ws-btn ws-btn-ghost btn-ghost" data-cancel @click="leaveTarget = null">
+          继续编辑
+        </button>
+        <button type="button" class="ws-btn ws-btn-primary btn-primary" data-testid="confirm-leave-btn" @click="confirmLeave">
+          放弃草稿并离开
+        </button>
+      </template>
+    </WsDialog>
   </AppLayout>
 </template>
 
 <style scoped>
-/* ═══════════════════════════════════════════════════════════════════════
-   Assignment Detail — IDE-style code workspace
-   Design: "Precision Instrument" palette
-   ═══════════════════════════════════════════════════════════════════════ */
-
-/* ── Editor Header ───────────────────────────────────────────────────── */
-.editor-header {
+.assignment-detail-page {
   display: flex;
-  align-items: center;
-  gap: var(--space-4);
-  margin-bottom: var(--space-5);
-}
-
-.back-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-  color: var(--muted);
-  font-size: var(--text-sm);
-}
-.back-btn:hover { color: var(--fg); }
-
-.header-info {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
+  flex-direction: column;
   min-width: 0;
 }
 
-.assignment-title {
-  font-family: var(--font-display);
-  font-size: var(--text-xl);
-  font-weight: 600;
-  color: var(--fg);
-  letter-spacing: -0.01em;
-  margin: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.detail-head {
+  margin-bottom: 14px;
 }
 
-.question-nav { display: flex; gap: 4px; flex-shrink: 0; }
+.detail-head-left {
+  min-width: 0;
+}
+
+.detail-head-right {
+  gap: 12px 16px;
+}
+
+.assignment-title {
+  overflow-wrap: anywhere;
+}
+
+.sub-sep {
+  color: var(--ws-border-strong);
+}
+
+.context-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ws-muted);
+  font: inherit;
+  text-decoration: none;
+}
+
+.context-link:hover {
+  color: var(--ws-primary);
+  text-decoration: underline;
+}
+
+.deadline-inline {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--ws-muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.deadline-state-tag {
+  font-weight: 500;
+  color: var(--ws-muted);
+}
+
+.deadline-banner.closed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  margin-bottom: 18px;
+}
+
+.question-switcher {
+  width: 196px;
+}
+
+/* ── Horizontal Question Strip ──────────────────────────────────────── */
+.question-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--ws-border);
+  margin-bottom: 24px;
+}
+
+.question-tabs {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  overflow-x: auto;
+  min-width: 0;
+}
 
 .q-dot {
-  width: 26px;
-  height: 26px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--muted);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  transition: all var(--duration-fast) var(--ease-out);
-}
-.q-dot:hover { border-color: var(--accent); color: var(--accent); }
-.q-dot.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--surface);
-}
-.q-dot.done {
-  background: var(--success-bg);
-  border-color: var(--success);
-  color: var(--success);
+  flex: none;
 }
 
-.deadline-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  margin-bottom: var(--space-4);
-  padding: 11px 14px;
-  border: 1px solid var(--info-bg);
-  border-radius: var(--radius-md, 8px);
-  background: var(--accent-soft);
-  color: var(--accent-hover);
-}
-.deadline-banner>div { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
-.deadline-banner strong { font-size: var(--text-sm); white-space: nowrap; }
-.deadline-banner span,.deadline-banner small { font-size: var(--text-xs, 12px); line-height: 1.5; }
-.deadline-banner.closed { border-color: var(--danger-bg); background: var(--danger-bg); color: var(--danger); }
-.deadline-banner.closed small { color: var(--danger); text-align: right; }
-
-/* ── Problem Card ────────────────────────────────────────────────────── */
-.problem-card {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  margin-bottom: var(--space-4);
-  transition: border-color var(--duration-normal) var(--ease-out);
-}
-.problem-card:hover { border-color: var(--border); }
-
-.problem-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: var(--space-3) var(--space-5);
-  cursor: pointer;
-  user-select: none;
-}
-.problem-header:hover { background: var(--surface-subtle); }
-.problem-header:first-child { border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
-
-.problem-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-sm);
-  font-weight: 600;
-  color: var(--fg);
-  letter-spacing: 0.01em;
-}
-.problem-label svg { color: var(--muted); }
-
-.collapse-btn {
-  color: var(--muted);
-  padding: 2px 6px;
-  width: auto;
+.q-num {
+  color: inherit;
+  font-size: 13px;
+  opacity: 0.78;
 }
 
-.problem-body {
-  padding: 0 var(--space-5) var(--space-5);
-  border-top: 1px solid var(--border);
+.q-check {
+  color: var(--ws-primary);
+  margin-left: 2px;
+}
+
+.progress-counter {
+  flex-shrink: 0;
+  color: var(--ws-muted);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.mobile-tabs {
+  display: none;
+}
+
+/* ── Side-by-side Workspace (editor >= 50% on desktop & 1024px tablet) ─ */
+.assignment-workspace {
+  display: grid;
+  grid-template-columns: minmax(320px, 0.88fr) minmax(0, 1.12fr);
+  align-items: start;
+  min-width: 0;
+}
+
+.problem-pane {
+  min-width: 0;
+  padding-right: 32px;
+}
+
+.question-heading {
+  margin-bottom: 12px;
 }
 
 .problem-desc {
-  font-size: var(--text-sm);
+  color: var(--ws-ink);
+  font-size: 14px;
   line-height: 1.75;
-  color: var(--fg);
-  padding-top: var(--space-4);
+  overflow-wrap: anywhere;
 }
-.problem-desc :deep(strong) { color: var(--fg); font-weight: 600; }
+
 .problem-desc :deep(code) {
-  background: var(--surface-subtle);
-  padding: 1px 6px;
-  border-radius: var(--radius-sm);
-  font-family: var(--font-mono);
-  font-size: 0.85em;
-  color: var(--danger);
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--ws-sidebar);
+  font-family: var(--ws-font-mono);
+  font-size: 0.9em;
+  color: var(--ws-ink);
 }
 
-.problem-meta { margin-top: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
-
-/* Phase 5：学生端环境提示（只读展示，学生无需选择/确认） */
-.env-banner {
-  margin-top: var(--space-4);
-  padding: var(--space-3) var(--space-4);
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-left: 3px solid var(--accent);
-  border-radius: var(--radius-md);
-  display: flex; flex-direction: column; gap: 6px;
-  font-size: var(--text-sm);
+.spec-block {
+  margin-top: 24px;
 }
-.env-line { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
-.env-label { color: var(--muted); font-weight: 500; white-space: nowrap; }
-.env-value { color: var(--fg); font-weight: 600; }
-.env-imports { color: var(--muted); font-weight: 400; font-family: var(--font-mono); font-size: 0.92em; }
 
-.meta-item { display: flex; flex-direction: column; gap: 4px; }
-
-.meta-label {
-  font-size: var(--text-xs);
+.spec-heading {
+  margin: 0 0 10px;
+  font-size: 14px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
+  color: var(--ws-ink);
 }
 
-.meta-code {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  background: var(--surface-subtle);
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  color: var(--fg);
-  line-height: 1.55;
-}
-.meta-code.pre { white-space: pre; overflow-x: auto; }
-
-/* Collapse transition */
-.problem-collapse-enter-active,
-.problem-collapse-leave-active {
-  transition: all var(--duration-slow) var(--ease-out);
+.sig-box {
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
   overflow: hidden;
-}
-.problem-collapse-enter-from,
-.problem-collapse-leave-to {
-  opacity: 0;
-  max-height: 0;
-  padding-top: 0;
-  padding-bottom: 0;
-}
-.problem-collapse-enter-to,
-.problem-collapse-leave-from {
-  opacity: 1;
-  max-height: 800px;
+  background: var(--ws-canvas);
 }
 
-/* ── Editor Panel ────────────────────────────────────────────────────── */
+.sig-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--ws-border);
+  background: var(--ws-sidebar);
+  color: var(--ws-muted);
+  font-size: 13px;
+}
+
+.copy-sig-btn {
+  font-size: 13px;
+}
+
+.sig-code {
+  margin: 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  font-family: var(--ws-font-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ws-ink);
+  background: var(--ws-canvas);
+}
+
+.sig-ln {
+  display: inline-block;
+  width: 24px;
+  color: var(--ws-faint);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.samples-table tbody td {
+  height: 46px;
+  min-height: 46px;
+  font-size: 13px;
+}
+
+.sample-cell {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.env-banner {
+  margin: 24px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--ws-border);
+}
+
+.env-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ws-border);
+  font-size: 13px;
+}
+
+.env-row dt {
+  color: var(--ws-ink);
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.env-row dd {
+  margin: 0;
+  color: var(--ws-muted);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.env-imports {
+  color: var(--ws-muted);
+}
+
+/* ── Editor Pane ────────────────────────────────────────────────────── */
+.editor-pane {
+  min-width: 0;
+  padding-left: 32px;
+  border-left: 1px solid var(--ws-border);
+}
+
+.editor-wrapper.is-fullscreen {
+  position: fixed;
+  inset: 12px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 20px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius-md);
+  background: var(--ws-canvas);
+  box-shadow: 0 0 0 100vmax rgb(23 34 30 / 42%);
+}
+
+.editor-wrapper.is-fullscreen .editor-panel {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.editor-wrapper.is-fullscreen .editor-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.editor-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.editor-section-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ws-ink);
+}
+
+.draft-status {
+  font-size: 13px;
+  color: var(--ws-muted);
+}
+
+.draft-status.is-primary { color: var(--ws-primary); }
+.draft-status.is-warning { color: var(--ws-warning); }
+
 .editor-panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-canvas);
   overflow: hidden;
-  transition: border-color var(--duration-normal) var(--ease-out);
-  box-shadow: var(--shadow-sm);
-}
-.editor-panel:focus-within {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px oklch(0.52 0.095 158 / 0.1);
+  min-width: 0;
 }
 
-/* File tabs */
+.editor-panel:focus-within {
+  border-color: var(--ws-primary);
+}
+
 .file-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 6px var(--space-3) 0;
-  background: var(--surface-subtle);
-  border-bottom: 1px solid var(--border);
-  overflow-x: auto;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 10px 6px 14px;
+  border-bottom: 1px solid var(--ws-border);
+  background: var(--ws-sidebar);
 }
 
-.file-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px 12px;
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--muted);
-  background: var(--surface-subtle);
-  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
-  border: 1px solid transparent;
-  cursor: default;
+.file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  transition: all var(--duration-fast) var(--ease-out);
-}
-.file-tab.active {
-  background: var(--surface);
-  color: var(--fg);
-  border-color: var(--border);
-  border-bottom-color: var(--surface);
-  margin-bottom: -1px;
+  color: var(--ws-primary);
+  font-family: var(--ws-font-mono);
+  font-size: 13px;
+  font-weight: 500;
 }
 
-.file-icon { color: var(--accent); flex-shrink: 0; }
-
-.file-close {
+.file-meta {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  margin-left: 2px;
-  color: var(--muted);
-  opacity: 0.5;
-  transition: all var(--duration-fast);
+  gap: 6px;
+  flex-shrink: 0;
 }
-.file-close:hover { opacity: 1; background: var(--border); }
 
-/* Editor body */
+.file-lang {
+  color: var(--ws-muted);
+  font-size: 13px;
+}
+
+.fullscreen-btn {
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+}
+
 .editor-body {
   display: flex;
-  position: relative;
-  min-height: 120px;
-  height: 300px;
-}
-
-/* Editor resize handle */
-.editor-resize-handle {
-  height: 4px;
-  background: var(--border);
-  cursor: ns-resize;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  user-select: none;
-  position: relative;
-}
-.editor-resize-handle::before {
-  content: '';
-  position: absolute;
-  inset: -4px 0;
-}
-.editor-resize-handle:hover,
-.editor-resize-handle:active {
-  background: var(--border-strong);
-}
-.editor-resize-grip {
-  width: 48px;
-  height: 3px;
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  opacity: 0;
-  transition: opacity var(--duration-fast) var(--ease-out);
-}
-.editor-resize-handle:hover .editor-resize-grip,
-.editor-resize-handle:active .editor-resize-grip {
-  opacity: 0.8;
+  min-height: 200px;
+  background: var(--ws-canvas);
 }
 
 .editor-gutter {
   flex-shrink: 0;
-  width: 48px;
-  background: var(--fg);
-  border-right: 1px solid oklch(0.32 0.02 155);
-  padding: var(--space-3) 0;
+  width: 44px;
+  padding: 14px 0;
+  background: var(--ws-canvas);
   overflow: hidden;
   user-select: none;
 }
+
 .editor-gutter pre {
-  padding: 0 var(--space-2);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.7;
-  color: var(--muted);
-  text-align: right;
   margin: 0;
+  padding: 0 12px 0 8px;
+  font-family: var(--ws-font-mono);
+  font-size: 13.5px;
+  line-height: 1.75;
+  color: var(--ws-faint);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .editor-textarea {
   flex: 1;
-  background: var(--fg);
-  color: var(--border);
-  border: none;
+  min-width: 0;
+  padding: 14px 16px 14px 4px;
+  border: 0;
   border-radius: 0;
-  padding: var(--space-3) var(--space-4);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.7;
+  background: var(--ws-canvas);
+  color: var(--ws-ink);
+  caret-color: var(--ws-primary);
+  font-family: var(--ws-font-mono);
+  font-size: 13.5px;
+  line-height: 1.75;
   resize: none;
   tab-size: 4;
   overflow: auto;
-  transition: none;
-  box-shadow: none;
-}
-.editor-textarea:focus {
   outline: none;
-  border: none;
   box-shadow: none;
-  background: var(--fg);
 }
-.editor-textarea::placeholder { color: var(--muted); }
-.editor-textarea.completed { opacity: 0.6; cursor: not-allowed; }
-.editor-textarea.completed::placeholder { color: var(--success); }
+
+.editor-textarea::placeholder {
+  color: var(--ws-faint);
+}
+
+.editor-textarea.completed,
+.editor-textarea.is-readonly {
+  background: var(--ws-surface-subtle);
+  color: var(--ws-muted);
+}
+
+.editor-resize-handle {
+  height: 4px;
+  background: var(--ws-border-soft);
+  cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.editor-resize-handle:hover {
+  background: var(--ws-border-strong);
+}
+
+.editor-resize-grip {
+  width: 36px;
+  height: 2px;
+  background: var(--ws-muted);
+  opacity: 0.4;
+}
+
+.action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 14px;
+  border-top: 1px solid var(--ws-border);
+  background: var(--ws-canvas);
+}
+
+.completed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 12px;
+}
 
 .completed-badge {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 9px 24px; font-size: var(--text-sm); font-weight: 600;
-  color: var(--success); background: var(--success-bg);
-  border: 1px solid var(--success); border-radius: var(--radius-md);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--ws-radius);
+  background: var(--ws-selected);
+  color: var(--ws-primary);
+  font-size: 13px;
+  font-weight: 600;
 }
 
-/* ── Bottom Section ──────────────────────────────────────────────────── */
+.mobile-edit-tools,
+.mobile-last-test,
+.mobile-bottom-bar {
+  display: none;
+}
+
+/* ── Submitted Records (S16) ────────────────────────────────────────── */
+.submitted-records {
+  margin-top: 24px;
+}
+
+.record-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--ws-border);
+}
+
+.record-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ws-border);
+  font-size: 14px;
+}
+
+.record-row strong {
+  display: block;
+  font-weight: 600;
+  color: var(--ws-ink);
+}
+
+.record-meta {
+  display: block;
+  margin-top: 2px;
+  color: var(--ws-muted);
+  font-size: 12px;
+}
+
+/* ── Results Tabs & Panes ───────────────────────────────────────────── */
 .bottom-section {
-  border-top: 1px solid var(--border);
+  margin-top: 20px;
+  min-width: 0;
+}
+
+.bottom-tabs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--ws-border);
 }
 
 .bottom-tabs {
-  display: flex;
-  gap: 0;
-  padding: 0 var(--space-3);
-  background: var(--surface-subtle);
-  border-bottom: 1px solid var(--border);
+  border-bottom: 0;
 }
 
-.bottom-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 8px 16px;
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--muted);
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  cursor: pointer;
-  transition: all var(--duration-fast) var(--ease-out);
-  letter-spacing: 0.02em;
-}
-.bottom-tab:hover { color: var(--fg); background: var(--border); }
-.bottom-tab.active {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
-  background: transparent;
+.run-stamp {
+  color: var(--ws-muted);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .tab-content {
-  padding: var(--space-4);
+  padding: 16px 0 4px;
 }
 
-.tab-fade-enter-active,
-.tab-fade-leave-active {
-  transition: opacity var(--duration-fast) var(--ease-out);
-}
-.tab-fade-enter-from,
-.tab-fade-leave-to { opacity: 0; }
-
-/* Self-test tab */
-.self-test-input-group { margin-bottom: var(--space-4); }
-
-.input-label {
-  display: block;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  color: var(--muted);
-  margin-bottom: 5px;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+.diag-alert {
+  margin-bottom: 10px;
 }
 
-.custom-input {
-  width: 100%;
-  background: var(--surface-subtle);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  padding: var(--space-3);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--fg);
-  resize: vertical;
-  line-height: 1.55;
-  transition: border-color var(--duration-fast) var(--ease-out);
-}
-.custom-input:focus {
-  outline: none;
-  border-color: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-.custom-input::placeholder { color: var(--border-strong); }
-
-/* ── Terminal Panel ──────────────────────────────────────────────────── */
-.terminal-panel {
-  background: var(--fg);
-  border: 1px solid oklch(0.32 0.02 155);
-  border-radius: var(--radius-md);
-  overflow: hidden;
-  box-shadow: inset 0 1px 0 oklch(0.99 0.001 95 / 0.03);
+.result-ms {
+  margin-left: 10px;
+  color: var(--ws-muted);
+  font-size: 12px;
 }
 
-.terminal-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 12px;
-  background: oklch(0.32 0.02 155);
-  border-bottom: 1px solid oklch(0.32 0.02 155);
-  user-select: none;
+.result-footnote {
+  margin-top: 10px;
 }
-
-.terminal-dot {
-  width: 10px;
-  height: 10px;
-  border-radius: 50%;
-}
-.terminal-dot.red    { background: var(--danger); }
-.terminal-dot.yellow { background: var(--warning); }
-.terminal-dot.green  { background: var(--success); }
-
-.terminal-title {
-  margin-left: 8px;
-  font-size: var(--text-xs);
-  font-weight: 500;
-  color: var(--faint);
-  letter-spacing: 0.03em;
-}
-
-.terminal-body {
-  padding: var(--space-3) var(--space-4);
-  font-family: var(--font-mono);
-  font-size: 12.5px;
-  line-height: 1.7;
-  min-height: 48px;
-  max-height: 220px;
-  overflow-y: auto;
-}
-
-.terminal-line {
-  white-space: pre-wrap;
-  word-break: break-all;
-}
-.terminal-line + .terminal-line { margin-top: 2px; }
-
-.terminal-line .prompt  { color: var(--success); margin-right: 6px; }
-.terminal-line .check   { color: var(--success); margin-right: 4px; }
-.terminal-line .cross   { color: var(--danger); margin-right: 4px; }
-.terminal-line .time    { color: var(--faint); margin-left: 8px; font-size: 11px; }
-
-.terminal-line.muted   { color: var(--faint); }
-.terminal-line.success { color: var(--success-bg); }
-.terminal-line.error   { color: var(--danger); }
-.terminal-line.warning { color: var(--warning); }
-.terminal-line.stdout  { color: var(--border); }
-.terminal-line.stderr  { color: var(--danger); }
-
-/* ── Submit Tab ──────────────────────────────────────────────────────── */
-.submit-tab { padding: var(--space-5) var(--space-4); }
 
 .submit-hint {
   display: flex;
-  align-items: flex-start;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  background: var(--warning-bg);
-  border: 1px solid var(--warning);
-  border-radius: var(--radius-md);
-  font-size: var(--text-sm);
-  color: var(--warning);
-  line-height: 1.6;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.submit-hint button { flex-shrink: 0; }
-.submit-hint svg { flex-shrink: 0; margin-top: 1px; color: var(--warning); }
 
-/* ── Submit result card ───────────────────── */
 .submit-result-card {
-  padding: var(--space-4); border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
-.submit-result-card.result-pending { background: var(--surface-subtle); }
+
+.result-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
 
 .result-status {
-  font-size: var(--text-md); font-weight: 600; margin-bottom: var(--space-2);
-  display: flex; align-items: center; gap: var(--space-2);
+  font-size: 14px;
+  font-weight: 600;
 }
-.result-pass .result-status { color: var(--success); }
-.result-fail .result-status { color: var(--danger); }
+
+.result-diagnostic {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
 
 .result-meta {
-  font-size: var(--text-sm); color: var(--muted);
-  display: flex; gap: var(--space-4);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 13px;
+  color: var(--ws-muted);
 }
 
-/* Phase 5：结构化诊断（安全中文文案，不展示裸 traceback） */
-.result-diagnostic {
-  margin: var(--space-2) 0;
-  padding: var(--space-2) var(--space-3);
-  background: var(--surface);
-  border: 1px dashed var(--warning, var(--warning));
-  border-radius: var(--radius-sm);
-  color: var(--warning, var(--warning));
-  font-size: var(--text-sm);
-  display: flex; align-items: center; gap: 6px;
-  line-height: 1.5;
+.ai-breakdown-wrap {
+  margin-top: 16px;
 }
-.diag-icon { font-size: 14px; flex-shrink: 0; }
 
 .shadow-mode-note {
-  margin-top: var(--space-4);
-  padding: var(--space-3);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-  border: 1px dashed var(--border-strong);
-  color: var(--muted);
-  font-size: var(--text-sm);
-  line-height: 1.6;
+  margin-top: 12px;
 }
-.shadow-mode-note strong { color: var(--fg); }
 
-/* ── Action Bar ──────────────────────────────────────────────────────── */
-.action-bar {
+/* ── Confirmation Dialog KV ─────────────────────────────────────────── */
+.confirm-kv {
+  margin: 0;
+  padding: 0;
+}
+
+.confirm-kv-row {
   display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  gap: var(--space-3);
-  margin-top: var(--space-5);
-  padding-bottom: var(--space-2);
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ws-border);
+  font-size: 14px;
 }
 
-.btn-self-test {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 9px 20px;
-  font-size: var(--text-sm);
+.confirm-kv-row dt {
+  color: var(--ws-ink);
   font-weight: 500;
-  color: var(--accent);
-  background: var(--surface);
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  transition: all var(--duration-fast) var(--ease-out);
-  letter-spacing: 0.02em;
-}
-.btn-self-test:hover {
-  background: var(--accent-soft);
-  border-color: var(--accent-hover);
-  color: var(--accent-hover);
-}
-.btn-self-test:disabled { opacity: 0.45; cursor: not-allowed; }
-
-.btn-submit-code {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 9px 24px;
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--surface);
-  background: var(--accent);
-  border: 1px solid var(--accent);
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  transition: all var(--duration-fast) var(--ease-out);
-  letter-spacing: 0.02em;
-}
-.btn-submit-code:hover {
-  background: var(--accent-hover);
-  border-color: var(--accent-hover);
-}
-.btn-submit-code:disabled { opacity: 0.45; cursor: not-allowed; }
-
-/* ── Spinner ─────────────────────────────────────────────────────────── */
-.spinner-sm {
-  width: 14px;
-  height: 14px;
-  border: 2px solid oklch(0.99 0.001 95 / 0.25);
-  border-top-color: currentColor;
-  border-radius: 50%;
-  animation: spin 0.6s linear infinite;
-}
-@keyframes spin { to { transform: rotate(360deg); } }
-
-.btn-self-test .spinner-sm {
-  border-color: oklch(0.52 0.095 158 / 0.2);
-  border-top-color: var(--accent);
+  flex-shrink: 0;
 }
 
-/* ── Responsive ──────────────────────────────────────────────────────── */
+.confirm-kv-row dd {
+  margin: 0;
+  color: var(--ws-muted);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.confirm-note {
+  margin: 16px 0 0;
+}
+
+/* ── Tablet (S60: 1024×768) — keep side-by-side with editor >= 50% ─── */
+@media (max-width: 1120px) {
+  .assignment-workspace {
+    grid-template-columns: minmax(280px, 0.86fr) minmax(0, 1.14fr);
+  }
+  .problem-pane {
+    padding-right: 20px;
+  }
+  .editor-pane {
+    padding-left: 20px;
+  }
+}
+
+/* ── Mobile (S57: 390×844) — v-show/CSS tabs preserve textarea & cursor */
 @media (max-width: 768px) {
-  .deadline-banner,.deadline-banner>div { align-items: flex-start; flex-direction: column; gap: 4px; }
-  .deadline-banner.closed small { text-align: left; }
-  .editor-body { min-height: 120px; }
-  .editor-textarea { font-size: 12px; }
-  .editor-gutter pre { font-size: 12px; }
-  .editor-gutter { width: 36px; }
-  .action-bar { flex-direction: column; gap: var(--space-2); }
-  .btn-self-test,
-  .btn-submit-code { width: 100%; justify-content: center; }
+  .assignment-detail-page {
+    padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px) + var(--vv-bottom-offset, 0px));
+  }
+  .detail-head-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .question-switcher {
+    width: 152px;
+  }
+  .question-strip {
+    display: none;
+  }
+  .mobile-tabs {
+    display: flex;
+    margin-bottom: 16px;
+  }
+  .assignment-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .problem-pane {
+    padding-right: 0;
+  }
+  .editor-pane {
+    padding-left: 0;
+    border-left: 0;
+  }
+  .is-mobile-hidden {
+    display: none;
+  }
+  .editor-gutter {
+    width: 34px;
+  }
+  .editor-textarea,
+  .editor-gutter pre {
+    font-size: 13px;
+  }
+  .mobile-edit-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    padding: 12px 2px 0;
+    font-size: 14px;
+  }
+  .mobile-last-test {
+    display: block;
+    margin-top: 20px;
+    padding-top: 16px;
+    border-top: 1px solid var(--ws-border);
+  }
+  .mobile-bottom-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: var(--vv-bottom-offset, 0px);
+    z-index: 35;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--ws-border);
+    background: var(--ws-canvas);
+  }
+  .mobile-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
 }
-
-/* The task and editor share the desktop viewport; output never displaces actions. */
-.assignment-workspace { display: grid; grid-template-columns: minmax(300px, .8fr) minmax(0, 1.2fr); gap: var(--space-4); align-items: start; }
-.assignment-workspace > * { min-width: 0; }
-.assignment-workspace .problem-card { margin: 0; max-height: calc(100dvh - 200px); overflow: auto; overscroll-behavior: contain; }
-.problem-header { width: 100%; border: 0; border-radius: 0; justify-content: space-between; text-align: left; }
-.assignment-workspace .problem-body { padding: var(--space-4); }
-.assignment-workspace .problem-desc { font-size: 16px; line-height: 1.7; }
-.assignment-workspace .editor-panel { margin: 0; min-width: 0; }
-.assignment-workspace .editor-body { min-height: 300px; max-height: max(300px, calc(100dvh - 360px)); }
-.assignment-workspace .editor-textarea { min-width: 0; }
-.assignment-workspace .action-bar { margin: 0; padding: 10px 16px; border-bottom: 1px solid var(--border); justify-content: flex-end; }
-.assignment-workspace .bottom-section { max-height: max(120px, calc(100dvh - 610px)); overflow: auto; overscroll-behavior: contain; }
-.assignment-workspace .file-tab { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.assignment-workspace .meta-code { overflow-x: auto; max-width: 100%; }
-@media (max-width: 920px) { .assignment-workspace { grid-template-columns: 1fr; } .assignment-workspace .problem-card { max-height: none; } }
 </style>

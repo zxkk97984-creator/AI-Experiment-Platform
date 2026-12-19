@@ -453,4 +453,41 @@ describe('course material page', () => {
       expect(view.text()).toContain('当前类型下暂无资料')
     })
   })
+
+  describe('Workspace 视图（学生 S06 / 管理员 AD31）', () => {
+    it('学生区分课程共享资料与本班活动，拒绝跨角色活动路由且无编辑控件', async () => {
+      state.role = 'student'
+      api.activities.mockResolvedValue({ data: [
+        { id: 8, title: '本班练习', chapter_id: 2, status: 'published', route: '/student/assignments/5?offering_id=9' },
+        { id: 9, title: '越权教师入口', chapter_id: 2, status: 'published', route: '/teacher/assignments/5/edit' },
+      ] })
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      expect(view.find('.materials-ws.is-student').exists()).toBe(true)
+      expect(view.get('.material-row .scope-cell').text()).toContain('课程共享')
+      expect(view.get('.activity-row .scope-cell').text()).toContain('本班活动')
+      expect(view.find('.add-material-btn').exists()).toBe(false)
+      expect(view.find('.link-panel-toggle').exists()).toBe(false)
+      const activityButtons = view.findAll('.activities .activity-title')
+      await activityButtons[1].trigger('click')
+      expect(state.push).not.toHaveBeenCalled()
+      await activityButtons[0].trigger('click')
+      expect(state.push).toHaveBeenCalledWith('/student/assignments/5?offering_id=9')
+    })
+
+    it('管理员使用 Workspace 视图，移除活动关联前需经确认', async () => {
+      state.role = 'admin'
+      state.route = { path: '/admin/courses/1/manage', params: {}, query: { tab: 'materials', offering_id: '9' } }
+      api.list.mockResolvedValue({ data: { items: [pdf], can_edit: true, total: 1 } })
+      api.activities.mockResolvedValue({ data: [{ id: 8, title: '本班练习', chapter_id: 2, status: 'published', route: '/admin/assignments/5/edit' }] })
+      api.unlink.mockResolvedValue({ data: {} })
+      const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
+      expect(view.find('.materials-ws.is-admin').exists()).toBe(true)
+      expect(view.get('.add-material-btn').text()).toContain('上传资料')
+      await view.get('button[aria-label="移除 本班练习 的关联"]').trigger('click')
+      expect(api.unlink).not.toHaveBeenCalled()
+      await view.get('.confirm-panel .btn-danger-solid').trigger('click')
+      await flushPromises()
+      expect(api.unlink).toHaveBeenCalledWith(8)
+    })
+  })
 })

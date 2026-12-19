@@ -238,4 +238,23 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('线性回归作业')
   })
+
+  it('区分 0 分与待评分/未公开成绩，不泄漏未公开分数', async () => {
+    dashboardMock.student.mockResolvedValue({
+      data: {
+        recent_feedback: [
+          { kind: 'assignment', id: 1, title: '零分作业', course_title: '课程', score: 0, max_score: 100, graded_at: recent(1), route: '/student/submissions/1' },
+          { kind: 'exam', id: 2, title: '未公开考试', course_title: '课程', score: 95, max_score: 100, score_visible: false, feedback: '隐藏评语', graded_at: recent(1), route: '/student/exams/2' },
+        ],
+      },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    const rows = wrapper.findAll('.feedback-row')
+    expect(rows[0].text()).toContain('0 / 100')
+    expect(rows[1].text()).toContain('—')
+    expect(rows[1].text()).toContain('尚未公开')
+    expect(rows[1].text()).not.toContain('95')
+    expect(rows[1].text()).not.toContain('隐藏评语')
+  })
 })

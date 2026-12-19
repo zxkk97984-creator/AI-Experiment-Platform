@@ -35,9 +35,15 @@ const context = useSubmissionContext()
 
 const id = computed(() => positiveInt(route.params?.id) || route.params?.id)
 const area = computed(() => (String(route.path || '').startsWith('/admin') || auth.isAdmin ? 'admin' : 'teacher'))
+const isAdmin = computed(() => area.value === 'admin')
 const prefix = computed(() => rolePrefix(area.value))
 const defaultReturn = computed(() => `${prefix.value}/submissions/unified`)
-const returnTo = computed(() => safeReturnTo(readString(route.query?.return_to, '')) || defaultReturn.value)
+const returnTo = computed(() => {
+  const candidate = safeReturnTo(readString(route.query?.return_to, ''))
+  return candidate && (candidate === prefix.value || candidate.startsWith(`${prefix.value}/`) || candidate.startsWith(`${prefix.value}?`))
+    ? candidate
+    : defaultReturn.value
+})
 const returnSource = computed(() => (returnTo.value.includes('/submissions/unified') ? 'unified' : 'experiment-queue'))
 const teacherId = computed(() => auth.user?.id ?? auth.user?.username ?? 'anon')
 
@@ -112,7 +118,7 @@ const taskRequirement = computed(() => {
   }
   return ''
 })
-const isReadonly = computed(() => Boolean(context.isReadonly.value) || payloadReadonly.value)
+const isReadonly = computed(() => (!isAdmin.value && Boolean(context.isReadonly.value)) || payloadReadonly.value)
 const blockedReason = computed(() => {
   if (accessLost.value) return '你已无权查看或修改这份提交的最新评分；本页草稿仅保留在本机，不会自动上传。'
   if (isReadonly.value) return '当前学期已关闭或教学班只读，不能修改评分。'
@@ -120,7 +126,7 @@ const blockedReason = computed(() => {
 })
 const headingContext = computed(() => {
   const detail = submission.value || {}
-  const fromContext = context.currentOffering.value
+  const fromContext = isAdmin.value ? null : context.currentOffering.value
   const course = detail.course_name || fromContext?.course_title || fromContext?.course_name || ''
   const className = detail.class_name || detail.offering_name || fromContext?.class_name || fromContext?.name || ''
   const code = detail.offering_code || fromContext?.offering_code || fromContext?.code || ''
@@ -460,7 +466,7 @@ watch(() => route.query?.return_to, (next, previous) => {
 })
 
 onMounted(() => {
-  context.load()
+  if (!isAdmin.value) context.load()
   loadDetail()
   loadQueue()
 })

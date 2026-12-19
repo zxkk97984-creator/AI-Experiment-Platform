@@ -44,6 +44,7 @@ KERNEL_GENERATION_KEY = "kernel:generation:{record_id}"
 SUPPORTED_DEVICES = frozenset({"cpu", "gpu"})
 RUNNER_PATH = "/opt/dai/kernel_runner.py"
 LEGACY_RUNNER_PATH = "/.dai/kernel_runner.py"
+PROCESS_TEXT_KWARGS = {"text": True, "encoding": "utf-8", "errors": "replace"}
 
 # 超时只中断当前执行（保留变量）时的用户可见文案
 TIMEOUT_PRESERVED_MESSAGE = (
@@ -104,7 +105,7 @@ class KernelSession:
     def is_alive(self) -> bool:
         result = subprocess.run(
             ["docker", "ps", "-q", "-f", f"name={self.container_name}"],
-            capture_output=True, text=True,
+            capture_output=True, **PROCESS_TEXT_KWARGS,
         )
         return bool(result.stdout.strip())
 
@@ -281,7 +282,7 @@ class KernelManager:
     def _remove_container(container_name):
         try:
             result = subprocess.run(["docker", "rm", "-f", container_name],
-                capture_output=True, text=True, timeout=20)
+                capture_output=True, **PROCESS_TEXT_KWARGS, timeout=20)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise RuntimeError("无法确认实验容器已停止，计算资源暂不释放") from exc
         if result.returncode and "No such container" not in (result.stderr or ""):
@@ -640,7 +641,7 @@ class KernelManager:
         cmd.extend([image_ref or self.settings.kernel_image,
                     "python", "-m", "ipykernel_launcher", "-f", "/tmp/conn.json"])
 
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, **PROCESS_TEXT_KWARGS)
         if result.returncode != 0:
             raise RuntimeError(f"Docker 启动失败: {result.stderr}")
 
@@ -648,7 +649,7 @@ class KernelManager:
         for _ in range(10):
             alive = subprocess.run(
                 ["docker", "ps", "-q", "-f", f"name={container_name}"],
-                capture_output=True, text=True,
+                capture_output=True, **PROCESS_TEXT_KWARGS,
             )
             if alive.stdout.strip():
                 break
@@ -663,7 +664,7 @@ class KernelManager:
             try:
                 probe = subprocess.run(
                     ["docker", "exec", container_name, "python", "-c", "import os"],
-                    capture_output=True, text=True,
+                    capture_output=True, **PROCESS_TEXT_KWARGS,
                 )
             except (subprocess.TimeoutExpired, OSError) as exc:
                 # 探测异常（如超时销毁重建场景）视为暂不可用，继续重试
@@ -677,7 +678,7 @@ class KernelManager:
             # （runner 内部 wait_for_ready 兜底），避免超时销毁重建路径丢失 session
             alive = subprocess.run(
                 ["docker", "ps", "-q", "-f", f"name={container_name}"],
-                capture_output=True, text=True,
+                capture_output=True, **PROCESS_TEXT_KWARGS,
             )
             if not alive.stdout.strip():
                 raise RuntimeError("Kernel 容器 exec 探测超时")
@@ -689,7 +690,7 @@ class KernelManager:
         if environment_version_id is not None:
             runner_probe = subprocess.run(
                 ["docker", "exec", container_name, "test", "-s", RUNNER_PATH],
-                capture_output=True, text=True,
+                capture_output=True, **PROCESS_TEXT_KWARGS,
             )
             if runner_probe.returncode != 0:
                 detail = (runner_probe.stderr or runner_probe.stdout or "runner missing").strip()
@@ -753,7 +754,7 @@ class KernelManager:
         if session:
             alive = subprocess.run(
                 ["docker", "ps", "-q", "-f", f"name={session.container_name}"],
-                capture_output=True, text=True,
+                capture_output=True, **PROCESS_TEXT_KWARGS,
             )
             if alive.stdout.strip():
                 if matches(session):
@@ -853,7 +854,7 @@ class KernelManager:
             try:
                 proc = subprocess.Popen(
                     exec_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, text=True,
+                    stderr=subprocess.PIPE, **PROCESS_TEXT_KWARGS,
                 )
             except OSError as exc:
                 raise RuntimeError(f"Kernel runner 启动失败: {exc}") from exc
@@ -1093,7 +1094,7 @@ class KernelManager:
         for command in commands:
             label = " ".join(command[3:])
             try:
-                result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+                result = subprocess.run(command, capture_output=True, **PROCESS_TEXT_KWARGS, timeout=10)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 failures.append(f"{label}: {exc}")
                 continue
@@ -1182,7 +1183,7 @@ class KernelManager:
             probe = subprocess.run(
                 ["docker", "exec", "-i", session.container_name, "python", runner_path],
                 input=json.dumps({"code": "pass"}),
-                capture_output=True, text=True, timeout=timeout,
+                capture_output=True, **PROCESS_TEXT_KWARGS, timeout=timeout,
             )
         except (OSError, subprocess.TimeoutExpired):
             return False
@@ -1235,7 +1236,7 @@ class KernelManager:
         try:
             result = subprocess.run(
                 ["docker", "inspect", "-f", "{{.State.Running}}", container_name],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, **PROCESS_TEXT_KWARGS, timeout=10,
             )
         except (OSError, subprocess.TimeoutExpired):
             return None
@@ -1503,7 +1504,7 @@ class KernelManager:
             self._resource_factories[target_record_id] = resource_factory
         result = subprocess.run(
             ["docker", "ps", "-q", "--filter", "label=dai.record_id"],
-            capture_output=True, text=True,
+            capture_output=True, **PROCESS_TEXT_KWARGS,
         )
         container_ids = result.stdout.strip().split()
         for cid in container_ids:
@@ -1512,7 +1513,7 @@ class KernelManager:
             try:
                 name_result = subprocess.run(
                     ["docker", "inspect", "-f", "{{.Name}}", cid],
-                    capture_output=True, text=True,
+                    capture_output=True, **PROCESS_TEXT_KWARGS,
                 )
                 container_name = name_result.stdout.strip().lstrip("/")
                 if not container_name or not container_name.startswith("dai-kernel-rec-"):
@@ -1520,7 +1521,7 @@ class KernelManager:
 
                 label_result = subprocess.run(
                     ["docker", "inspect", "-f", '{{index .Config.Labels "dai.record_id"}}', cid],
-                    capture_output=True, text=True,
+                    capture_output=True, **PROCESS_TEXT_KWARGS,
                 )
                 try:
                     record_id = int(label_result.stdout.strip())
@@ -1532,11 +1533,11 @@ class KernelManager:
                 # Phase 5（计划 9.3）：校验环境 label——缺失环境身份的旧容器不复用
                 env_label_result = subprocess.run(
                     ["docker", "inspect", "-f", '{{index .Config.Labels "dai.environment_version_id"}}', cid],
-                    capture_output=True, text=True,
+                    capture_output=True, **PROCESS_TEXT_KWARGS,
                 )
                 digest_label_result = subprocess.run(
                     ["docker", "inspect", "-f", '{{index .Config.Labels "dai.image_digest"}}', cid],
-                    capture_output=True, text=True,
+                    capture_output=True, **PROCESS_TEXT_KWARGS,
                 )
                 env_label = env_label_result.stdout.strip()
                 digest_label = digest_label_result.stdout.strip()
@@ -1561,7 +1562,7 @@ class KernelManager:
                 conn_info = None
                 cp_result = subprocess.run(
                     ["docker", "exec", cid, "cat", "/tmp/conn.json"],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, **PROCESS_TEXT_KWARGS, timeout=5,
                 )
                 if cp_result.returncode == 0:
                     try:
@@ -1582,7 +1583,7 @@ class KernelManager:
                                   "dataset_dir"):
                         extra = subprocess.run(["docker", "inspect", "-f",
                             '{{index .Config.Labels "dai.' + label + '"}}', cid],
-                            capture_output=True, text=True)
+                            capture_output=True, **PROCESS_TEXT_KWARGS)
                         extra_labels[label] = extra.stdout.strip()
                     stored = self._read_session_redis(record_id)
                     last_active_at = stored.last_active_at if stored else time.time()

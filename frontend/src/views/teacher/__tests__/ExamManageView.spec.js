@@ -416,4 +416,15 @@ describe('考试管理页 ExamManageView（E01）', () => {
     expect(wrapper.find('.ta-error').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('管理员视图不泄露残留教师上下文 offering_id 到成绩跳转链接', async () => {
+    useTeacherContext().setOffering(501)
+    navigation.route = { path: '/admin/exams', params: {}, query: {} }
+    examsAPI.list.mockResolvedValue({ data: { items: [{ id: 10, title: '管理员考试', status: 'published', start_at: '2026-01-01T00:00:00Z', end_at: '2099-01-01T00:00:00Z', expected_count: 10, in_progress_count: 1 }], total: 1 } })
+    const wrapper = await mountPage()
+    const row = wrapper.findAll('tbody tr').find(tr => tr.text().includes('管理员考试'))
+    await row.get('.exam-row-action').trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/admin/exams/10/grades')
+    wrapper.unmount()
+  })
 })

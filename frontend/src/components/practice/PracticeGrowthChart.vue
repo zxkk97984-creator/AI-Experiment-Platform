@@ -102,16 +102,16 @@ const avgLine = computed(() => polyline(
 <style scoped>
 .growth { display: flex; flex-direction: column; gap: var(--space-3); }
 .section-head { display: flex; flex-direction: column; gap: var(--space-1); }
-.section-title { margin: 0; font-size: var(--text-lg); }
+.section-title { margin: 0; font: 600 18px/1.35 var(--ws-font-title, var(--font-display)); color: var(--ws-ink, var(--fg)); }
 .section-sub { margin: 0; color: var(--muted); font-size: var(--text-sm); }
 .swatch { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; }
-.swatch.passed { background: var(--viz-1); }
-.swatch.avg { background: var(--viz-2); }
+.swatch.passed { background: var(--viz-1, var(--ws-primary, #136548)); }
+.swatch.avg { background: var(--viz-2, var(--ws-warning, #9a5a16)); }
 .chart { display: flex; flex-direction: column; gap: var(--space-1); }
-.chart svg { width: 100%; height: 120px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.chart svg { width: 100%; height: 120px; background: var(--ws-canvas, var(--surface)); border: 1px solid var(--ws-border, var(--border)); border-radius: var(--ws-radius, 4px); }
 .line { fill: none; stroke-width: 2; }
-.line.passed { stroke: var(--viz-1); }
-.line.avg { stroke: var(--viz-2); }
+.line.passed { stroke: var(--viz-1, var(--ws-primary, #136548)); }
+.line.avg { stroke: var(--viz-2, var(--ws-warning, #9a5a16)); }
 .axis { display: flex; justify-content: space-between; color: var(--faint); font-size: var(--text-xs); }
 .growth-list { display: flex; flex-direction: column; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .growth-row { display: flex; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-2); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); font-size: var(--text-sm); }

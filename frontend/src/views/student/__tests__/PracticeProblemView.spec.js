@@ -22,7 +22,9 @@ const router = createRouter({
   routes: [
     { path: '/', component: { template: '<div />' } },
     { path: '/student/practice', component: { template: '<div class="center" />' } },
+    { path: '/student/practice/mine', component: { template: '<div class="mine" />' } },
     { path: '/student/practice/problems/:id', component: PracticeProblemView },
+    { path: '/student/practice/submissions/:id', component: { template: '<div class="submission" />' } },
   ],
 })
 
@@ -268,6 +270,37 @@ describe('PracticeProblemView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('加载失败')
     expect(wrapper.text()).not.toContain('题目不存在或已下架')
+  })
+
+  it('窄屏切换题目/代码/结果页签时不销毁编辑器状态，且展示评分版本更新提示与公开样例', async () => {
+    api.getProblem.mockResolvedValue({
+      data: {
+        ...problemDetail,
+        grading_standard_updated: true,
+        public_cases: [{ input: '[1, -2, 3]', expected_output: '4' }],
+      },
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('本题评分标准已更新')
+    expect(wrapper.text()).toContain('[1, -2, 3]')
+    await wrapper.get('textarea').setValue('def sum_positive(v): return 99')
+    const panes = wrapper.findAll('.mobile-panes button')
+    await panes[0].trigger('click')
+    await panes[2].trigger('click')
+    await panes[1].trigger('click')
+    expect(wrapper.get('textarea').element.value).toBe('def sum_positive(v): return 99')
+  })
+
+  it('额度耗尽响应缺少服务端时间时不伪造重置时间', async () => {
+    api.submit.mockRejectedValueOnce({ response: { status: 429, data: { detail: { code: 'QUOTA_EXHAUSTED' } } } })
+    const wrapper = await mountView()
+    await flushPromises()
+    await wrapper.get('form.answer-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('今日额度已用完')
+    expect(wrapper.text()).not.toContain('重置后可重试')
+    expect(wrapper.get('.answer-form button[type=submit]').element.disabled).toBe(true)
   })
 
 })

@@ -1,14 +1,19 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { id: '1' } }), useRouter: () => ({}) }))
 vi.mock('../../../api/judge.js', () => ({ judgeAPI: { getResult: vi.fn() } }))
+vi.mock('../../../api/appeals.js', () => ({ appealsAPI: { create: vi.fn() } }))
 import { judgeAPI } from '../../../api/judge.js'
+import { appealsAPI } from '../../../api/appeals.js'
 import SubmissionView from '../SubmissionView.vue'
 
 let wrapper
 const open = async () => {
-  wrapper = mount(SubmissionView, { global: { stubs: { AppLayout: { template: '<main><slot /></main>' }, StudentAIGradingResult: true } } })
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  wrapper = mount(SubmissionView, { global: { plugins: [pinia], stubs: { AppLayout: { template: '<main><slot /></main>' }, StudentAIGradingResult: true } } })
   await flushPromises()
 }
 beforeEach(() => {
@@ -147,4 +152,60 @@ it('判题系统错误不冒充等待人工复核', async () => {
   await open()
   expect(wrapper.get('.badge').text()).toContain('系统错误')
   expect(wrapper.text()).not.toContain('人工复核')
+})
+
+it.each([
+  ['auto', '自动判题完成'],
+  [null, '评分完成'],
+])('S17：grading_source=%s 的 graded 结果按真实来源展示，不误标为 AI 且不提供 AI 异议入口', async (source, expected) => {
+  judgeAPI.getResult.mockResolvedValue({ data: {
+    id: 1, status: 'graded', processing_terminal: true, score_finalized: true,
+    grading_source: source, score: 92,
+  } })
+  await open()
+  expect(wrapper.get('.badge').text()).toContain(expected)
+  expect(wrapper.text()).not.toContain('AI 评分完成')
+  expect(wrapper.find('.appeal-trigger').exists()).toBe(false)
+})
+
+it('S17：诊断文本过滤宿主机路径与内部协议标记，AI 已定分提交可发起异议', async () => {
+  appealsAPI.create.mockResolvedValue({ data: { id: 77 } })
+  judgeAPI.getResult.mockResolvedValue({ data: {
+    id: 1, status: 'graded', processing_terminal: true, score_finalized: true,
+    grading_source: 'ai', score: 78,
+    grading_breakdown: { final_score_100: 78 },
+    diagnostic: {
+      message: [
+        'Traceback (most recent call last):',
+        '__DAI_RESULT__ secret_payload=123',
+        'File "/app/backend/runner.py", line 12: C:\\Users\\secret\\a.py ZeroDivisionError: 除以零',
+      ].join('\n'),
+    },
+  } })
+  await open()
+  expect(wrapper.text()).not.toContain('Traceback')
+  expect(wrapper.text()).not.toContain('secret_payload')
+  expect(wrapper.text()).not.toContain('/app/backend')
+  expect(wrapper.text()).not.toContain('C:\\Users\\secret')
+  expect(wrapper.text()).not.toContain('__DAI_RESULT__')
+  expect(wrapper.text()).toContain('除以零')
+
+  await wrapper.get('.appeal-trigger').trigger('click')
+  await flushPromises()
+  const textarea = document.body.querySelector('#submission-appeal-reason')
+  expect(textarea).toBeTruthy()
+  textarea.value = '我的代码已处理边界情况，请求教师结合评分细则重新复核本次 AI 扣分依据。'
+  textarea.dispatchEvent(new Event('input'))
+  await flushPromises()
+  const submitBtn = Array.from(document.body.querySelectorAll('[role="dialog"] button'))
+    .find((btn) => btn.textContent.includes('提交异议'))
+  expect(submitBtn?.disabled).toBe(false)
+  submitBtn.click()
+  await flushPromises()
+  expect(appealsAPI.create).toHaveBeenCalledWith({
+    target_kind: 'submission',
+    target_id: 1,
+    reason: '我的代码已处理边界情况，请求教师结合评分细则重新复核本次 AI 扣分依据。',
+  })
+  expect(wrapper.text()).toContain('已提交成绩异议')
 })

@@ -36,10 +36,13 @@ const exam = ref(null)
 const questions = ref([])
 const loading = ref(true)
 const loadError = ref(false)
-const returnNavigation = computed(() => taskEditorReturn({ role: route.meta?.role, kind: 'exam', task: exam.value, query: route.query }))
+const isAdmin = computed(() => route.meta?.role === 'admin' || String(route.path || '').startsWith('/admin'))
+const effectiveRole = computed(() => (isAdmin.value ? 'admin' : route.meta?.role))
+const returnNavigation = computed(() => taskEditorReturn({ role: effectiveRole.value, kind: 'exam', task: exam.value, query: route.query }))
 // From the A01 dashboard row action: keep the class context on the way back.
 const editorReturn = computed(() => {
-  if (route.query?.from === 'dashboard' && route.meta?.role !== 'admin') {
+  if (route.query?.from === 'dashboard') {
+    if (isAdmin.value) return { destination: '/admin', label: '返回管理概览' }
     const offeringId = route.query.offering_id
     return {
       destination: offeringId ? { path: '/teacher', query: { offering_id: String(offeringId) } } : '/teacher',

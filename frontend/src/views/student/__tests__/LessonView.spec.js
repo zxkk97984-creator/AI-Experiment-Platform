@@ -29,7 +29,12 @@ const coursesMock = vi.hoisted(() => ({
   getLessonVideoPlaybackUrl: vi.fn(),
 }))
 const toastMock = vi.hoisted(() => ({ showToast: vi.fn() }))
-const progressMock = vi.hoisted(() => ({ start: vi.fn() }))
+const progressMock = vi.hoisted(() => ({
+  start: vi.fn(),
+  complete: vi.fn(),
+  revert: vi.fn(),
+  getCourse: vi.fn(),
+}))
 
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => toastMock }))
@@ -75,6 +80,10 @@ describe('LessonView 本地视频播放', () => {
     routeState.params.lid = '701'
     routeState.query = {}
     coursesMock.getLesson.mockRejectedValue({ response: { status: 404 } })
+    progressMock.start.mockResolvedValue({ data: { status: 'in_progress' } })
+    progressMock.complete.mockResolvedValue({ data: { status: 'completed' } })
+    progressMock.revert.mockResolvedValue({ data: { status: 'in_progress' } })
+    progressMock.getCourse.mockResolvedValue({ data: { items: [] } })
   })
 
   it('本地来源调用播放 URL 接口并渲染带 controls 的 video', async () => {
@@ -233,5 +242,80 @@ describe('LessonView 本地视频播放', () => {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it('S05 注入左侧章节目录并与显式完成/撤回同步（打开不自动完成）', async () => {
+    coursesMock.get.mockResolvedValue({ data: course })
+    coursesMock.getChapters.mockResolvedValue({
+      data: [{
+        id: 70,
+        title: '第一章 基础',
+        order_index: 0,
+        lessons: [
+          { id: 701, chapter_id: 70, title: '第一课', content_type: 'markdown', content: '## 标题\n\n安全正文<script>alert(1)</script>' },
+          { id: 702, chapter_id: 70, title: '第二课', content_type: 'markdown', content: '后续内容' },
+        ],
+      }],
+    })
+    const dismiss = vi.fn()
+    const wrapper = mount(LessonView, {
+      global: {
+        stubs: {
+          AppLayout: {
+            setup() {
+              return { dismiss }
+            },
+            template: '<div><aside class="side-slot"><slot name="sidebar" :dismiss="dismiss" /></aside><main><slot /></main></div>',
+          },
+        },
+      },
+    })
+    await flushPromises()
+
+    // 侧栏目录渲染且当前课时激活
+    const sideLinks = wrapper.findAll('.side-slot .toc-lesson-link')
+    expect(sideLinks).toHaveLength(2)
+    expect(sideLinks[0].attributes('aria-current')).toBe('page')
+    // Markdown 安全渲染，无 script 标签
+    expect(wrapper.find('.lesson-content script').exists()).toBe(false)
+    expect(wrapper.text()).toContain('安全正文')
+    // 打开仅调用 start，不调用 complete
+    expect(progressMock.start).toHaveBeenCalledWith(701, undefined)
+    expect(progressMock.complete).not.toHaveBeenCalled()
+
+    // 显式完成与撤回
+    await wrapper.get('.nav-complete').trigger('click')
+    await flushPromises()
+    expect(progressMock.complete).toHaveBeenCalledWith(701, undefined)
+    expect(wrapper.text()).toContain('本课时已完成')
+
+    await wrapper.get('.nav-complete').trigger('click')
+    await flushPromises()
+    expect(progressMock.revert).toHaveBeenCalledWith(701, undefined)
+    expect(wrapper.text()).toContain('标记为已完成')
+
+    // 点击侧栏下一课触发 dismiss 并跳转
+    await sideLinks[1].trigger('click')
+    expect(dismiss).toHaveBeenCalled()
+    expect(routerState.push).toHaveBeenCalledWith('/student/courses/7/lessons/702')
+  })
+
+  it('非 403/404 请求失败展示加载课时失败并支持重试，而非误报课时不存在', async () => {
+    coursesMock.get.mockRejectedValueOnce(new Error('network'))
+    coursesMock.getChapters.mockRejectedValueOnce(new Error('network'))
+    const wrapper = mount(LessonView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('加载课时失败')
+    expect(wrapper.text()).not.toContain('课时不存在')
+
+    coursesMock.get.mockResolvedValueOnce({ data: course })
+    coursesMock.getChapters.mockResolvedValueOnce({
+      data: [{ id: 70, title: '第一章', order_index: 0, lessons: [{ id: 701, chapter_id: 70, title: '恢复的课时', content_type: 'markdown', content: 'ok' }] }],
+    })
+    await wrapper.get('.retry-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('恢复的课时')
   })
 })

@@ -74,10 +74,17 @@ const summary = reactive({ total: 0, pending: 0, graded: 0 })
 const filterOptions = reactive({ courses: [], entries: [] })
 
 const area = computed(() => (String(route.path || '').startsWith('/admin') ? 'admin' : 'teacher'))
-const listPath = computed(() => `${rolePrefix(area.value)}/submissions`)
-const defaultUnified = computed(() => `${rolePrefix(area.value)}/submissions/unified`)
-const backTo = computed(() => returnTo.value || defaultUnified.value)
-const contextReadonly = computed(() => Boolean(context.isReadonly.value))
+const isAdmin = computed(() => area.value === 'admin')
+const prefix = computed(() => rolePrefix(area.value))
+const listPath = computed(() => `${prefix.value}/submissions`)
+const defaultUnified = computed(() => `${prefix.value}/submissions/unified`)
+const backTo = computed(() => {
+  const candidate = returnTo.value
+  return candidate && (candidate === prefix.value || candidate.startsWith(`${prefix.value}/`) || candidate.startsWith(`${prefix.value}?`))
+    ? candidate
+    : defaultUnified.value
+})
+const contextReadonly = computed(() => !isAdmin.value && Boolean(context.isReadonly.value))
 const isReadonly = computed(() => contextReadonly.value || payloadReadonly.value ||
   ['1', 'true'].includes(readString(route.query?.readonly, '')))
 
@@ -123,9 +130,11 @@ const footerSummary = computed(() => {
   return `全部 ${total.value} 份`
 })
 const headingContext = computed(() => {
-  const display = offeringDisplay(context.currentOffering.value)
-  if (display.course || display.className) {
-    return { course: display.course || '当前教学班', className: display.className, code: display.code }
+  if (!isAdmin.value) {
+    const display = offeringDisplay(context.currentOffering.value)
+    if (display.course || display.className) {
+      return { course: display.course || '当前教学班', className: display.className, code: display.code }
+    }
   }
   if (filters.courseId) {
     const course = filterOptions.courses.find((c) => String(c.id) === String(filters.courseId))
@@ -347,7 +356,7 @@ function openDetail(submission) {
 
 onMounted(() => {
   mounted = true
-  context.load()
+  if (!isAdmin.value) context.load()
   load({ initial: true })
 })
 onBeforeUnmount(() => {
@@ -371,7 +380,7 @@ onBeforeUnmount(() => {
               <span>{{ headingContext.className || '实验教学' }}</span>
               <template v-if="headingContext.code"><span class="ta-sep">·</span><span>{{ headingContext.code }}</span></template>
             </template>
-            <template v-else><span>查看学生实验提交，分别进入每一次尝试的评分</span></template>
+            <template v-else><span>{{ isAdmin ? '全平台 · 查看课程课时与独立实验的提交记录' : '查看学生实验提交，分别进入每一次尝试的评分' }}</span></template>
           </p>
         </div>
         <div class="ta-page-actions">

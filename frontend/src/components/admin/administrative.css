@@ -1,33 +1,553 @@
-.administrative-page { display: grid; gap: 20px; min-width: 0; }
-.administrative-page h1, .administrative-page h2, .administrative-page h3 { font-family: var(--font-body); margin: 0; }
-.administrative-page h1 { font-size: var(--text-2xl); }
-.administrative-page h2 { font-size: var(--text-lg); }
-.administrative-page .admin-muted { color: var(--muted); font-size: var(--text-sm); line-height: 1.6; }
-.administrative-page .admin-panel { padding: 20px; border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius-lg); min-width: 0; }
-.administrative-page .admin-section-head, .administrative-page .admin-actions { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-.administrative-page .admin-section-head { margin-bottom: 16px; }
-.administrative-page .admin-two-columns { display: grid; grid-template-columns: 270px minmax(0,1fr); gap: 20px; align-items: start; }
-.administrative-page .admin-toolbar { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-block: 16px; }
-.administrative-page .admin-toolbar label { display: grid; gap: 6px; flex: 1 1 150px; min-width: 0; font-size: var(--text-sm); }
-.administrative-page .admin-toolbar input { width: 100%; min-width: 0; }
-.administrative-page .admin-options, .administrative-page .admin-class-list, .administrative-page .admin-candidates { list-style: none; padding: 0; margin: 0; }
-.administrative-page .admin-options li, .administrative-page .admin-class-list li, .administrative-page .admin-candidates li { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-.administrative-page .admin-options small, .administrative-page .admin-block { display: block; }
-.administrative-page .admin-row-title { border: 0; background: none; text-align: left; cursor: pointer; padding: 0; min-width: 0; flex: 1 1 220px; }
-.administrative-page .admin-row-title span { display: block; color: var(--muted); margin-top: 6px; }
-.administrative-page .admin-check { display: inline-flex; gap: 8px; margin-block: 12px; }
-.administrative-page .admin-summary { display: flex; gap: 24px; flex-wrap: wrap; padding: 16px; background: var(--accent-soft); border-radius: var(--radius-md); }
-.administrative-page .admin-preview { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--border); }
-.administrative-page .admin-table-wrap { width: 100%; min-width: 0; }
-.administrative-page .ds-table { width: 100%; table-layout: fixed; }
-.administrative-page .ds-table td, .administrative-page .ds-table th { white-space: normal; overflow-wrap: anywhere; }
-.administrative-page .ds-table th:first-child { width: 60px; }
-@media (max-width: 900px) { .administrative-page .admin-two-columns { grid-template-columns: minmax(0,1fr); } }
+/* Editorial styling for Admin Academics (AD14-AD19) inside .ws-shell.
+   Relies on workspace-shell.css tokens (--ws-*); no heavy shadows or card walls. */
+
+.administrative-page {
+  display: grid;
+  gap: 20px;
+  min-width: 0;
+  color: var(--ws-ink, #222a29);
+}
+
+.administrative-page .ws-page-head {
+  margin-bottom: 0;
+}
+
+.administrative-page .acad-tabs {
+  margin-top: -6px;
+}
+
+.admin-panel {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+
+.admin-section-head,
+.admin-actions {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.admin-section-head {
+  align-items: flex-start;
+  margin-bottom: 2px;
+}
+
+.admin-section-head h2 {
+  margin: 0;
+  font: 600 var(--ws-section-size, 20px)/1.35 var(--ws-font-title, serif);
+  color: var(--ws-ink, #222a29);
+}
+
+.admin-muted {
+  margin: 0;
+  color: var(--ws-muted, #596862);
+  font-size: var(--ws-secondary-size, 13px);
+  line-height: 1.6;
+}
+
+.admin-block {
+  display: block;
+}
+
+/* Filter toolbar */
+.admin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.admin-toolbar .ws-input:not([type="checkbox"]):not([type="radio"]),
+.admin-toolbar select.acad-native-select {
+  height: var(--ws-input-h, 40px);
+  min-height: var(--ws-input-h, 40px);
+}
+
+.acad-native-select {
+  min-width: 132px;
+  padding: 0 32px 0 12px;
+  border: 1px solid var(--ws-border-strong, #cfd5cf);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-canvas, #ffffff);
+  color: var(--ws-ink, #222a29);
+  font-size: var(--ws-body-size, 14px);
+  line-height: 1.4;
+  outline: none;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.acad-native-select:hover:not(:disabled) {
+  border-color: #93a19b;
+}
+
+.acad-native-select:focus-visible {
+  border-color: var(--ws-primary, #136548);
+  box-shadow: 0 0 0 3px rgb(19 101 72 / 12%);
+}
+
+.acad-native-select:disabled {
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-muted, #596862);
+  cursor: not-allowed;
+}
+
+.acad-year-input {
+  width: 128px;
+  flex: 0 0 auto;
+}
+
+.acad-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 248px;
+  max-width: 100%;
+  height: var(--ws-input-h, 40px);
+  padding: 0 10px;
+  border: 1px solid var(--ws-border-strong, #cfd5cf);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-canvas, #ffffff);
+  color: var(--ws-muted, #596862);
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.acad-search:focus-within {
+  border-color: var(--ws-primary, #136548);
+  box-shadow: 0 0 0 3px rgb(19 101 72 / 12%);
+}
+
+.acad-search input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: 0;
+  outline: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--ws-ink, #222a29);
+  font-size: var(--ws-body-size, 14px);
+}
+
+.acad-search-clear {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--ws-radius, 4px);
+  background: transparent;
+  color: var(--ws-muted, #596862);
+}
+
+.acad-search-clear:hover {
+  background: var(--ws-surface-hover, #f4f5f1);
+  color: var(--ws-ink, #222a29);
+}
+
+.acad-cell-primary {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  text-align: left;
+}
+
+.acad-cell-primary strong {
+  color: var(--ws-ink, #222a29);
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.acad-cell-primary small {
+  color: var(--ws-muted, #596862);
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.acad-cell-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.acad-cell-btn:hover strong {
+  color: var(--ws-primary, #136548);
+}
+
+.acad-row-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 14px;
+}
+
+.acad-row-actions .ws-link {
+  font-size: 13.5px;
+  white-space: nowrap;
+}
+
+.acad-row-actions .ws-link.is-danger {
+  color: var(--ws-danger, #a23e33);
+}
+
+.acad-row-actions .ws-link.is-danger:hover {
+  color: var(--ws-danger-hover, #873229);
+}
+
+.acad-status-active {
+  color: var(--ws-primary, #136548);
+  font-weight: 500;
+}
+
+.acad-status-muted {
+  color: var(--ws-muted, #596862);
+}
+
+.acad-status-warn {
+  color: var(--ws-warning, #9a5a16);
+  font-weight: 500;
+}
+
+.acad-table-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+}
+
+.acad-footer-link {
+  margin-top: 2px;
+}
+
+.acad-note-block {
+  display: grid;
+  gap: 6px;
+  padding-top: 18px;
+  border-top: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-note-block h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ws-ink, #222a29);
+}
+
+/* Checkboxes & forms */
+.admin-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ws-ink, #222a29);
+  font-size: var(--ws-secondary-size, 13px);
+  cursor: pointer;
+}
+
+.admin-check input[type="checkbox"],
+.acad-check-col input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  min-height: 16px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--ws-primary, #136548);
+}
+
+.acad-check-col {
+  width: 48px;
+  text-align: center !important;
+}
+
+.acad-form {
+  display: grid;
+  gap: 16px;
+  margin: 0;
+}
+
+.acad-fieldset {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.acad-form-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.acad-required {
+  margin-left: 2px;
+  color: var(--ws-danger, #a23e33);
+}
+
+.acad-neutral-note {
+  padding: 12px 14px;
+  border-left: 3px solid var(--ws-border-strong, #cfd5cf);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-muted, #596862);
+  font-size: var(--ws-secondary-size, 13px);
+  line-height: 1.55;
+}
+
+/* Alerts & list helpers */
+.account-error {
+  margin: 0;
+  padding: 12px 16px;
+  border-left: 3px solid var(--ws-danger, #a23e33);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-danger-bg, #faeae6);
+  color: #7a3028;
+  font-size: var(--ws-secondary-size, 13px);
+  line-height: 1.55;
+}
+
+.admin-options,
+.admin-candidates {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.admin-options li,
+.admin-candidates li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ws-border, #e1e4df);
+  overflow-wrap: anywhere;
+}
+
+.admin-options li:first-child,
+.admin-candidates li:first-child {
+  border-top: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-inline-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.acad-inline-banner .ws-link {
+  flex: none;
+}
+
+/* Blocked exams list (AD18) */
+.acad-blocked-list {
+  display: grid;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-blocked-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-blocked-copy {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.acad-blocked-copy strong {
+  color: var(--ws-ink, #222a29);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.acad-blocked-copy span {
+  color: var(--ws-muted, #596862);
+  font-size: 12.5px;
+}
+
+/* Migration stepper & preview split (AD19) */
+.acad-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  padding: 12px 0 14px;
+  border-top: 1px solid var(--ws-border, #e1e4df);
+  border-bottom: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ws-muted, #596862);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.acad-step-num {
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.acad-step.is-done {
+  color: var(--ws-ink, #222a29);
+}
+
+.acad-step.is-done .acad-step-icon {
+  color: var(--ws-primary, #136548);
+}
+
+.acad-step.is-active {
+  color: var(--ws-primary, #136548);
+  font-weight: 600;
+}
+
+.admin-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  color: var(--ws-muted, #596862);
+  font-size: var(--ws-secondary-size, 13px);
+}
+
+.admin-summary strong {
+  color: var(--ws-ink, #222a29);
+  font-family: var(--ws-font-mono, monospace);
+  font-weight: 600;
+  margin-left: 4px;
+}
+
+.acad-preview-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.admin-preview {
+  display: grid;
+  gap: 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-preview-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.7fr) minmax(260px, 340px);
+  gap: 28px;
+  align-items: start;
+}
+
+.acad-preview-main {
+  display: grid;
+  gap: 14px;
+  min-width: 0;
+}
+
+.acad-preview-main h3,
+.acad-preview-side h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ws-ink, #222a29);
+}
+
+.acad-preview-side {
+  display: grid;
+  gap: 12px;
+  padding-left: 24px;
+  border-left: 1px solid var(--ws-border, #e1e4df);
+  min-width: 0;
+}
+
+.acad-conflict-select {
+  min-width: 196px;
+}
+
+/* Loading skeleton */
+.acad-loading {
+  display: grid;
+  gap: 1px;
+  background: var(--ws-border, #e1e4df);
+  border-block: 1px solid var(--ws-border, #e1e4df);
+}
+
+.acad-loading span {
+  display: block;
+  height: 54px;
+  background: var(--ws-surface-subtle, #f6f6f2);
+}
+
+.acad-pagination-lock {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* Align DsSelect seamlessly inside admin academic forms/tables */
+.admin-panel :deep(.ds-select),
+.acad-form :deep(.ds-select) {
+  min-height: var(--ws-input-h, 40px);
+  height: var(--ws-input-h, 40px);
+  border-radius: var(--ws-radius, 4px);
+}
+
+@media (max-width: 960px) {
+  .acad-preview-split {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+  .acad-preview-side {
+    padding-left: 0;
+    padding-top: 16px;
+    border-left: 0;
+    border-top: 1px solid var(--ws-border, #e1e4df);
+  }
+}
+
 @media (max-width: 640px) {
-  .administrative-page .admin-panel { padding: 12px; }
-  .administrative-page .admin-table-wrap table, .administrative-page .admin-table-wrap tbody { display: block; }
-  .administrative-page .admin-table-wrap thead { display: none; }
-  .administrative-page .admin-table-wrap tr { display: grid; grid-template-columns: 34px minmax(0,1fr); gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--border); }
-  .administrative-page .admin-table-wrap td { display: block; padding: 4px; border: 0; min-width: 0; }
-  .administrative-page .admin-table-wrap td:not(:first-child) { grid-column: 2; }
+  .acad-steps {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .acad-form-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .acad-search {
+    width: 100%;
+  }
+  .acad-year-input,
+  .acad-native-select {
+    flex: 1 1 120px;
+  }
 }

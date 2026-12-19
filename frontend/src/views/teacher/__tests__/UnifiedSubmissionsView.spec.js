@@ -10,7 +10,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: routerState.push, replace: routerState.replace }),
 }))
 
-const contextState = vi.hoisted(() => ({ offering: null, readonly: false, offerings: [] }))
+const contextState = vi.hoisted(() => ({ offering: null, readonly: false, offerings: [], load: vi.fn() }))
 vi.mock('../../../components/submission/useSubmissionContext.js', () => ({
   offeringDisplay: (offering = {}) => ({
     course: offering.course_title || offering.course_name || '', className: offering.class_name || offering.name || '',
@@ -22,7 +22,7 @@ vi.mock('../../../components/submission/useSubmissionContext.js', () => ({
     currentTerm: { value: null },
     visibleOfferings: { get value() { return contextState.offerings } },
     isReadonly: { get value() { return contextState.readonly } },
-    load: vi.fn(), setOffering: vi.fn(),
+    load: (...args) => contextState.load(...args), setOffering: vi.fn(),
   }),
 }))
 
@@ -301,5 +301,30 @@ describe('F01 统一提交与评分', () => {
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.findAll('.score-cell').map((cell) => cell.text())).toEqual(['59.99', 'AI 59.99', '60.0', '0.0'])
+  })
+
+  it('管理员不加载教师上下文且不受其只读状态影响，并隔离跨角色行路由', async () => {
+    routerState.path = '/admin/submissions/unified'
+    routerState.query = { from: 'dashboard' }
+    contextState.readonly = true
+    contextState.offering = { id: 9, course_title: '残留教师课', class_name: '一班' }
+    contextState.load.mockClear()
+    unifiedMock.unified.mockResolvedValue({ data: response({
+      total: 2,
+      items: [
+        row({ kind: 'exam', id: 31, exam_id: 9, entry_title: '期中测验', route: '/teacher/exams/9/grades/31', status: 'pending_grading' }),
+        row({ kind: 'exam', id: 32, exam_id: 9, entry_title: '进行中测验', route: '/teacher/exams/9/proctor', status: 'pending_grading' }),
+      ],
+    }) })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(contextState.load).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('当前学期已关闭或教学班为只读')
+    expect(wrapper.text()).toContain('全平台 / 课程教学任务')
+    const rows = wrapper.findAll('tbody tr')
+    await rows[0].get('.row-action').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith({ path: '/admin/exams/9/grades/31', query: { return_to: '/admin/submissions/unified?from=dashboard' } })
+    await rows[1].get('.row-action').trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith({ path: '/admin/exams/9/grades/32', query: { return_to: '/admin/submissions/unified?from=dashboard' } })
   })
 })

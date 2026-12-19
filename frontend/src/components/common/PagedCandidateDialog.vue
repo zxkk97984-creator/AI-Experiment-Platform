@@ -4,6 +4,11 @@ import AppIcon from '../ui/AppIcon.vue'
 import TeacherPagination from '../teacher/TeacherPagination.vue'
 import { vDialogFocus } from '../../directives/dialogFocus.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import {
+  getOverlayLayerZIndex,
+  popOverlayLayer,
+  pushOverlayLayer,
+} from '../workspace/overlayStack.js'
 
 const props = defineProps({
   title: { type: String, required: true },
@@ -16,6 +21,12 @@ const props = defineProps({
   // 追加的辨识信息（第二行）：课程编号、负责人、身份或班级编码等。旧调用不传时保持单行。
   meta: { type: Function, default: null },
   emptyText: { type: String, default: '没有匹配的候选，请调整搜索条件。' },
+  emptyNoDataText: { type: String, default: '' },
+  // 可选：覆盖搜索框下方提示、表头列标题、底部范围说明与副标题；旧调用不传时保持原样。
+  hint: { type: String, default: '' },
+  columnLabel: { type: String, default: '候选（名称 / 编号与身份）' },
+  footerNote: { type: String, default: '' },
+  hideKicker: { type: Boolean, default: false },
 })
 const emit = defineEmits(['confirm', 'close'])
 const pageSize = 20
@@ -29,9 +40,24 @@ const guard = createLatestRequestGuard()
 let timer, pendingPage = 1
 let composing = false
 const titleId = `candidate-title-${Math.random().toString(36).slice(2, 8)}`
-const teleportTarget = typeof document !== 'undefined' && document.getElementById('teacher-overlay-root')
-  ? '#teacher-overlay-root'
-  : 'body'
+const activeRole = typeof document !== 'undefined'
+  ? (document.getElementById('app-overlay-root')?.getAttribute('data-role')
+    || document.getElementById('teacher-overlay-root')?.getAttribute('data-role')
+    || document.querySelector('.ws-shell')?.getAttribute('data-role')
+    || undefined)
+  : undefined
+const teleportTarget = (() => {
+  if (typeof document === 'undefined') return 'body'
+  if (activeRole && activeRole !== 'teacher' && document.getElementById('app-overlay-root')) {
+    return '#app-overlay-root'
+  }
+  return document.getElementById('teacher-overlay-root') ? '#teacher-overlay-root' : 'body'
+})()
+const overlayToken = Symbol('paged-candidate-dialog')
+const zIndex = ref(1010)
+const effectiveEmptyText = computed(() => (
+  !query.value.trim() && props.emptyNoDataText ? props.emptyNoDataText : props.emptyText
+))
 
 function metaText(row) {
   if (typeof props.meta !== 'function') return ''
@@ -58,7 +84,11 @@ async function load(nextPage = 1) {
       if (chosen.value.has(Number(row.id))) chosen.value.set(Number(row.id), row)
     }
   } catch (e) {
-    if (guard.isLatest(ticket)) error.value = e.response?.data?.detail?.message || '候选列表加载失败，请重试'
+    if (guard.isLatest(ticket)) {
+      error.value = e.response?.status === 403
+        ? (e.response?.data?.detail?.message || '无权限查看该候选列表')
+        : (e.response?.data?.detail?.message || '候选列表加载失败，请重试')
+    }
   } finally {
     if (guard.isLatest(ticket)) loading.value = false
   }
@@ -99,17 +129,31 @@ watch(query, () => {
   if (composing) { invalidateForInput(); return }
   scheduleSearch()
 })
-onMounted(() => load())
-onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
+onMounted(() => {
+  pushOverlayLayer(overlayToken)
+  zIndex.value = getOverlayLayerZIndex(overlayToken, 1010)
+  load()
+})
+onBeforeUnmount(() => {
+  clearTimeout(timer)
+  guard.invalidate()
+  popOverlayLayer(overlayToken)
+})
 </script>
 
 <template>
   <Teleport :to="teleportTarget">
-    <div class="candidate-backdrop ta-overlay-root" @mousedown.self="emit('close')">
+    <div
+      class="candidate-backdrop ta-overlay-root"
+      :class="{ 'ws-overlay-root': activeRole && activeRole !== 'teacher' }"
+      :data-role="activeRole"
+      :style="{ zIndex }"
+      @mousedown.self="emit('close')"
+    >
       <section v-dialog-focus class="candidate-dialog" role="dialog" aria-modal="true" :aria-labelledby="titleId" tabindex="-1" @keydown.esc.stop="emit('close')">
         <header class="candidate-head">
           <div>
-            <p class="candidate-kicker">选择</p>
+            <p v-if="!hideKicker" class="candidate-kicker">选择</p>
             <h2 :id="titleId">{{ title }}</h2>
           </div>
           <button type="button" class="candidate-close" aria-label="关闭选择窗口" @click="emit('close')">×</button>
@@ -119,7 +163,7 @@ onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
             <AppIcon name="search" :size="17" />
             <input ref="searchInput" v-model="query" type="search" :aria-label="`搜索${title}`" :placeholder="searchPlaceholder" autocomplete="off" @compositionstart="onCompositionStart" @compositionend="onCompositionEnd" @keydown.enter.prevent />
           </label>
-          <p class="candidate-hint">{{ searchPlaceholder }}</p>
+          <p class="candidate-hint">{{ hint || searchPlaceholder }}</p>
           <section class="candidate-selected" aria-label="已选项目">
             <p>已选 {{ selectedRows.length }} 项<small v-if="!multiple && selectedRows.length">，确认后才会带回上一步。</small></p>
             <ul v-if="selectedRows.length">
@@ -134,7 +178,7 @@ onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
           </section>
           <p v-if="error" class="candidate-error" role="alert">{{ error }} <button type="button" class="candidate-retry" @click="load(pendingPage)">重试</button></p>
           <p v-if="loading" class="candidate-status" role="status">正在加载候选…</p>
-          <div class="candidate-columns" aria-hidden="true"><span>选择</span><span>候选（名称 / 编号与身份）</span></div>
+          <div class="candidate-columns" aria-hidden="true"><span>选择</span><span>{{ columnLabel }}</span></div>
           <div class="candidate-results" :aria-busy="loading">
             <label v-for="row in rows" :key="row.id" class="candidate-row" :class="{ 'is-chosen': chosen.has(Number(row.id)), 'is-disabled': rowDisabled(row) }">
               <input :type="multiple ? 'checkbox' : 'radio'" name="candidate" :checked="chosen.has(Number(row.id))" :disabled="rowDisabled(row)" @change="toggle(row)" />
@@ -145,7 +189,7 @@ onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
               </span>
               <AppIcon v-if="chosen.has(Number(row.id))" name="check" :size="17" class="candidate-check" />
             </label>
-            <p v-if="!loading && !error && !rows.length" class="candidate-empty">{{ emptyText }}</p>
+            <p v-if="!loading && !error && !rows.length" class="candidate-empty">{{ effectiveEmptyText }}</p>
           </div>
           <fieldset :disabled="loading || !!error" class="candidate-pagination">
             <TeacherPagination :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" :aria-label="`${title}分页`" @change="load" />
@@ -155,7 +199,7 @@ onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
           <span class="candidate-foot-note" role="status" aria-live="polite">
             <template v-if="loading">正在查询候选…</template>
             <template v-else-if="error">候选加载失败，可重试后再确认。</template>
-            <template v-else>已选 {{ selectedRows.length }} 项。取消不会改变上一步内容。</template>
+            <template v-else>{{ footerNote || `已选 ${selectedRows.length} 项。取消不会改变上一步内容。` }}</template>
           </span>
           <button type="button" class="candidate-btn" @click="emit('close')">取消</button>
           <button type="button" class="candidate-btn candidate-btn-primary" :disabled="loading || !!error || (!multiple && !selectedRows.length) || selectedRows.some(row => disabledReason(row))" @click="confirm">确认选择</button>
@@ -196,7 +240,7 @@ onBeforeUnmount(() => { clearTimeout(timer); guard.invalidate() })
 .candidate-row:hover { background: #fafaf7; }
 .candidate-row.is-chosen { background: #f2f7f3; }
 .candidate-row.is-disabled { cursor: not-allowed; opacity: .62; }
-.candidate-row input { width: 16px; height: 16px; margin: 0; accent-color: #136548; }
+.candidate-row input { width: 16px; height: 16px; min-width: 16px; min-height: 16px; flex: none; margin: 0; accent-color: #136548; }
 .candidate-row-copy { display: grid; min-width: 0; gap: 2px; }
 .candidate-row-main { color: #222a29; font-size: 15px; font-weight: 500; overflow-wrap: anywhere; }
 .candidate-row-meta { color: #66706c; font-size: 12.5px; overflow-wrap: anywhere; }

@@ -145,4 +145,40 @@ describe('PracticeCenterView', () => {
     expect(wrapper.text()).not.toContain('旧结果')
   })
 
+  it('中文输入法组合期间不提前触发搜索，compositionend 后才查询并重置页码', async () => {
+    vi.useFakeTimers()
+    try {
+      api.listProblems.mockResolvedValue({ data: { items: [problem()], total: 1 } })
+      const wrapper = await mountView('/student/practice?page=2')
+      await flushPromises()
+      const initialCalls = api.listProblems.mock.calls.length
+      const input = wrapper.get('input[type="search"]')
+      await input.trigger('compositionstart')
+      await input.setValue('qiu')
+      await vi.advanceTimersByTimeAsync(400)
+      expect(api.listProblems.mock.calls.length).toBe(initialCalls)
+      await input.setValue('求和')
+      await input.trigger('compositionend')
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(api.listProblems).toHaveBeenLastCalledWith(expect.objectContaining({ search: '求和', page: 1 }))
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('兼容后端返回的纯数字 active_submissions，且不伪造配额重置时间', async () => {
+    api.listProblems.mockResolvedValue({
+      data: {
+        items: [problem()],
+        total: 1,
+        meta: { quota_exhausted: true, active_submissions: [33] },
+      },
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.find('a[href^="/student/practice/submissions/33"]').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('下次重置时间')
+  })
+
 })

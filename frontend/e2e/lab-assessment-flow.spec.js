@@ -83,7 +83,7 @@ async function checkPage(page) {
   expect(sizes.scroll).toBeLessThanOrEqual(sizes.width + 1)
 }
 for (const width of [320, 768, 1024, 1440]) {
-  test(`学生训练、报告与正式提交 ${width}`, async ({ page }) => {
+  test(`学生训练、报告与正式提交 ${width}`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 1000 })
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
@@ -94,6 +94,10 @@ for (const width of [320, 768, 1024, 1440]) {
     await expect(page.getByRole('button', { name: '已有训练任务进行中' })).toBeDisabled()
     await page.getByLabel('报告内容 report').fill('验证集误差较高，需要分析过拟合。')
     await page.getByRole('button', { name: '保存并正式提交', exact: true }).click()
+    const confirmLabBtn = page.getByTestId('confirm-lab-submit-btn')
+    if (await confirmLabBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await confirmLabBtn.click()
+    }
     await expect(page.getByText('当前成绩 87 分')).toBeVisible()
     const submission = writes.filter(w => w.path.endsWith('/submit'))
     expect(submission).toHaveLength(1)
@@ -103,7 +107,7 @@ for (const width of [320, 768, 1024, 1440]) {
     await checkPage(page)
     expect(errors).toEqual([])
     await page.evaluate(() => window.scrollTo(0, 0))
-    await page.screenshot({ path: `/tmp/lab-student-${width}.png`, fullPage: true })
+    await page.screenshot({ path: testInfo.outputPath(`lab-student-${width}.png`), fullPage: true })
   })
 }
 async function goWizardStep(page, index) {

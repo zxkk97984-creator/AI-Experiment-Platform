@@ -25,4 +25,8 @@ onMounted(load)
     </DashboardAsyncState>
   </section>
 </template>
-<style scoped>.growth-panel{display:grid;gap:20px;min-width:0}.growth-panel h2,.growth-panel p{margin:0}</style>
+<style scoped>
+.growth-panel { display: grid; gap: 24px; min-width: 0; }
+.growth-panel > h2 { margin: 0; font: 600 20px/1.35 var(--ws-font-title, var(--font-display)); color: var(--ws-ink, var(--fg)); }
+.growth-panel > p { margin: -12px 0 0; color: var(--ws-muted, var(--muted)); font-size: 13px; }
+</style>

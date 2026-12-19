@@ -14,7 +14,8 @@ vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
   return {
     ...actual,
-    useRouter: () => ({ push: mocks.push }),
+    useRouter: () => ({ push: mocks.push, replace: vi.fn() }),
+    useRoute: () => ({ path: '/student/experiments', query: {} }),
   }
 })
 
@@ -68,7 +69,7 @@ describe('学生实验目录页', () => {
     expect(wrapper.text()).not.toContain('进度')
     expect(wrapper.find('.module-name svg').exists()).toBe(false)
     expect(wrapper.findAll('thead th').map((node) => node.text())).toEqual([
-      '实验名称', '状态', '最近学习', '操作',
+      '实验名称', '课程', '最近学习', '状态', '操作',
     ])
     expect(wrapper.findAll('.enter-button').map((node) => node.text())).toEqual([
       '继续实验', '开始实验', '继续实验', '查看实验',
@@ -142,4 +143,15 @@ it('opens the selected class instance when one module is released in multiple se
   expect(wrapper.text()).toContain('新学期 · 新班')
   await wrapper.findAll('.enter-button')[1].trigger('click')
   expect(mocks.push).toHaveBeenCalledWith('/student/experiments/8?offering_id=15')
+})
+
+it('routes lesson experiments to their notebook entry distinct from module experiments', async () => {
+  mocks.push.mockClear()
+  mocks.listStudentCatalog.mockResolvedValue(response({ items: [
+    { id: 30, entry_kind: 'lesson', course_id: 9, lesson_id: 30, offering_id: 15, name: '课时实验', learning_status: 'started' },
+  ], total: 1 }))
+  const wrapper = mountView()
+  await flushPromises()
+  await wrapper.find('.enter-button').trigger('click')
+  expect(mocks.push).toHaveBeenCalledWith('/student/courses/9/notebook/30?offering_id=15')
 })

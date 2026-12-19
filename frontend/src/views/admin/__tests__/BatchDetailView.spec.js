@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import BatchDetailView from '../BatchDetailView.vue'
 
+import { reactive } from 'vue'
 const mocks = vi.hoisted(() => ({ batch: vi.fn(), confirm: vi.fn(), report: vi.fn(), preview: vi.fn(), previewResetFile: vi.fn(), push: vi.fn(), downloadBlob: vi.fn(), role: 'admin', routeId: 'batch-9' }))
 vi.mock('../../../api/accountManagement.js', async (original) => ({ ...await original(), accountAPI: mocks, downloadBlob: mocks.downloadBlob }))
 vi.mock('../../../stores/auth.js', () => ({ useAuthStore: () => ({ get role() { return mocks.role }, user: { id: 7 } }) }))
-vi.mock('vue-router', () => ({ useRoute: () => ({ params: { id: mocks.routeId } }), useRouter: () => ({ push: mocks.push }) }))
-const RouterLinkStub = { props: ['to'], template: '<a :href="to"><slot /></a>' }
+vi.mock('vue-router', () => ({ useRoute: () => reactive({ params: { id: mocks.routeId } }), useRouter: () => ({ push: mocks.push }) }))
+const RouterLinkStub = { props: ['to'], template: '<a :href="typeof to === \'string\' ? to : to.path"><slot /></a>' }
 
 const preview = { id: 'batch-9', actor_id: 7, kind: 'password_reset', status: 'preview', total: 45, preview_digest: 'fixed-preview', summary: { selected: 45, eligible: 43, skipped: 2, errors: 0 }, items: [{ row_number: 1, data: { student_no: '001', real_name: '陈同学' }, result: { message: '可重置' }, status: 'pending' }] }
 const importPreview = { ...preview, kind: 'administrative_students', total: 3, summary: { selected: 3, new_accounts: 2, reused_accounts: 1, errors: 0 }, items: [{ row_number: 1, data: { student_no: '002', real_name: '林同学' }, result: { message: '将创建账号' }, status: 'pending' }] }
@@ -17,7 +18,7 @@ async function mountBatch(data = preview) {
   await flushPromises()
   return wrapper
 }
-const reviewDialog = () => wrapper.find('.review-dialog')
+const reviewDialog = () => wrapper.find('.ws-dialog, .review-dialog')
 const buttonByText = (scope, text) => scope.findAll('button').find(node => node.text() === text)
 
 describe('管理批次确认', () => {
@@ -54,13 +55,32 @@ describe('管理批次确认', () => {
     expect(wrapper.find('form').exists()).toBe(false)
   })
 
-  it('存在预检错误即使勾选确认也无法执行', async () => {
-    await mountBatch({ ...preview, kind: 'students', summary: { errors: 1 }, items: [{ ...preview.items[0], result: { errors: ['学号对应账号已禁用'] } }] })
-    await wrapper.get('input[type="checkbox"]').setValue(true)
-    expect(wrapper.get('form button').element.disabled).toBe(true)
-    await wrapper.get('form button').trigger('click')
-    expect(mocks.confirm).not.toHaveBeenCalled()
+  it('AD07 存在预检错误时整批阻止，不渲染密码与确认执行控件', async () => {
+    await mountBatch({ ...preview, kind: 'students', total: 2, summary: { errors: 1, selected: 2 }, items: [{ ...preview.items[0], result: { errors: ['学号对应账号已禁用'] } }] })
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('确认并后台执行')
     expect(wrapper.text()).toContain('学号对应账号已禁用')
+    expect(wrapper.text()).toContain('下载修正清单')
+    expect(wrapper.text()).toContain('重新上传并预检')
+    expect(mocks.confirm).not.toHaveBeenCalled()
+  })
+
+  it('AD75 预检摘要过期或冲突时阻止执行并保留只读范围与重新预检入口', async () => {
+    await mountBatch({
+      ...preview,
+      status: 'conflict',
+      error_code: 'PREVIEW_CHANGED',
+      scope: { administrative_class_id: 5 },
+      created_at: '2026-12-17T12:30:00Z',
+    })
+    expect(wrapper.get('h1').text()).toBe('重置预览已失效')
+    expect(wrapper.find('form').exists()).toBe(false)
+    expect(wrapper.find('input[type="password"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('原预检范围')
+    expect(wrapper.text()).toContain('只读')
+    expect(wrapper.text()).toContain('重新预检')
   })
 
   it.each(['queued', 'preparing', 'applying', 'succeeded', 'partially_succeeded', 'failed', 'conflict', 'expired'])('状态 %s 不再提供确认入口', async (status) => {
@@ -75,7 +95,7 @@ describe('管理批次确认', () => {
     expect(wrapper.text()).toContain('陈同学')
   })
 
-  it('管理员未绑定教学班的导入保持旧行为：仅勾选确认（批量建号仍需二次确认）', async () => {
+  it('AD08 管理员未绑定教学班的导入保持旧行为：仅勾选确认（批量建号仍需二次确认）', async () => {
     await mountBatch({ ...importPreview, status: 'preview' })
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.find('input[type="password"]').exists()).toBe(false)

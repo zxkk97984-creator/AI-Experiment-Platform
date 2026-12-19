@@ -1,49 +1,426 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
-import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
+import AppIcon from '../../components/ui/AppIcon.vue'
+import WsSelect from '../../components/workspace/WsSelect.vue'
+import WsPagination from '../../components/workspace/WsPagination.vue'
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
+import { parseApiDateTime } from '../../utils/format.js'
+
+const route = useRoute()
+
 const policy = ref(null)
+const policyLoading = ref(true)
+const policyError = ref('')
 const days = ref(7)
 const current = ref('')
-const error = ref('')
-const message = ref('')
 const busy = ref(false)
+const saveError = ref('')
+const message = ref('')
+
 const events = ref([])
+const auditLoading = ref(true)
+const auditError = ref('')
+const auditLastOkAt = ref(null)
 const page = ref(1)
 const total = ref(0)
-const target = ref('')
-async function loadAudit() {
-  try { const { data } = await accountAPI.audit({ page: page.value, target_id: target.value || undefined }); events.value = data.items; total.value = data.total }
-  catch (e) { error.value = errorMessage(e) }
+const actionFilter = ref('')
+const target = ref(typeof route?.query?.target_id === 'string' ? route.query.target_id : '')
+
+let disposed = false
+let auditSeq = 0
+let composing = false
+
+const ACTION_LABELS = {
+  'user.create': '创建账号',
+  'user.update': '更新用户资料',
+  'user.department_fill': '补全院系',
+  'user.status_update': '变更账号状态',
+  'password.reset': '重置学生密码',
+  'password.cli_reset': '重置账号密码',
+  'credential.export': '导出临时凭据',
+  'roster_import.confirm': '学生名单导入',
+  'batch.confirm': '确认批次',
+  'batch.complete': '批次完成',
+  'account_policy.update': '更新账号策略',
+  'administrative_class.create': '创建行政班',
+  'administrative_class.assign': '分配行政班',
+  'offering.create': '创建教学班',
+  'offering.update': '更新授课安排',
+  'offering.students.add': '加入课程名单',
+  'offering.student.remove': '移出课程名单',
+  'offering.student.transfer': '课程转班',
+  'practice.settings_updated': '更新练习设置',
 }
-onMounted(async () => { try { policy.value = (await accountAPI.policy()).data; days.value = policy.value.temporary_days; await loadAudit() } catch (e) { error.value = errorMessage(e) } })
-async function save() {
-  busy.value = true; error.value = ''; message.value = ''
+
+const ACTOR_ROLES = {
+  admin: '管理员',
+  teacher: '教师',
+  student: '学生',
+}
+
+const actionOptions = [
+  { value: '', label: '全部操作' },
+  { value: 'user.create', label: '创建账号' },
+  { value: 'user.update', label: '更新用户资料' },
+  { value: 'password.reset', label: '重置学生密码' },
+  { value: 'credential.export', label: '导出临时凭据' },
+  { value: 'roster_import.confirm', label: '学生名单导入' },
+  { value: 'batch.confirm', label: '确认批次' },
+  { value: 'account_policy.update', label: '更新账号策略' },
+  { value: 'administrative_class.create', label: '创建行政班' },
+  { value: 'administrative_class.assign', label: '分配行政班' },
+  { value: 'practice.settings_updated', label: '更新练习设置' },
+]
+
+function actionLabel(action) {
+  return ACTION_LABELS[action] || action || '管理操作'
+}
+
+function actorLabel(event) {
+  if (event.actor_name) return event.actor_name
+  const role = event.actor_role || event.changes?.actor_role
+  if (event.actor_id) {
+    return role && ACTOR_ROLES[role] ? `${ACTOR_ROLES[role]} #${event.actor_id}` : `账号 #${event.actor_id}`
+  }
+  return '系统'
+}
+
+function formatDatePart(value) {
+  if (!value) return '—'
+  const date = parseApiDateTime(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  return `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+}
+
+function formatTimePart(value) {
+  if (!value) return ''
+  const date = parseApiDateTime(value)
+  if (Number.isNaN(date.getTime())) return ''
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+async function loadPolicy() {
+  policyLoading.value = true
+  policyError.value = ''
   try {
-    policy.value = (await accountAPI.updatePolicy({ current_password: current.value, temporary_days: days.value })).data
-    current.value = ''; message.value = '策略已保存，仅影响之后确认的新建或重置操作'; await loadAudit()
-  } catch (e) { error.value = errorMessage(e) }
-  finally { busy.value = false }
+    const { data } = await accountAPI.policy()
+    if (disposed) return
+    policy.value = data
+    days.value = data.temporary_days
+  } catch (e) {
+    if (!disposed) policyError.value = errorMessage(e)
+  } finally {
+    if (!disposed) policyLoading.value = false
+  }
 }
+
+async function loadAudit() {
+  const seq = ++auditSeq
+  auditLoading.value = true
+  auditError.value = ''
+  try {
+    const { data } = await accountAPI.audit({
+      page: page.value,
+      action: actionFilter.value || undefined,
+      target_id: target.value.trim() || undefined,
+    })
+    if (disposed || seq !== auditSeq) return
+    events.value = data.items || []
+    total.value = data.total || 0
+    auditLastOkAt.value = new Date()
+  } catch (e) {
+    if (!disposed && seq === auditSeq) auditError.value = errorMessage(e)
+  } finally {
+    if (!disposed && seq === auditSeq) auditLoading.value = false
+  }
+}
+
+function searchAudit() {
+  if (composing) return
+  page.value = 1
+  loadAudit()
+}
+
+function onActionChange(value) {
+  actionFilter.value = value ?? ''
+  page.value = 1
+  loadAudit()
+}
+
+async function save() {
+  if (busy.value || !policy.value?.encryption_ready) return
+  busy.value = true
+  saveError.value = ''
+  message.value = ''
+  try {
+    // Backend PolicyUpdate forbids extra fields; send only current_password and temporary_days.
+    const { data } = await accountAPI.updatePolicy({
+      current_password: current.value,
+      temporary_days: days.value,
+    })
+    if (disposed) return
+    policy.value = data
+    days.value = data.temporary_days
+    message.value = '策略已保存，仅影响之后确认的新建或重置操作。'
+    await loadAudit()
+  } catch (e) {
+    if (!disposed) saveError.value = errorMessage(e)
+  } finally {
+    current.value = ''
+    if (!disposed) busy.value = false
+  }
+}
+
+watch(() => route?.query?.target_id, nextTarget => {
+  const normalized = typeof nextTarget === 'string' ? nextTarget : ''
+  if (normalized !== target.value) {
+    target.value = normalized
+    page.value = 1
+    loadAudit()
+  }
+})
+
+onMounted(() => {
+  loadPolicy()
+  loadAudit()
+})
+
+onBeforeUnmount(() => {
+  disposed = true
+  auditSeq += 1
+  current.value = ''
+})
 </script>
+
 <template>
-  <AppLayout content-mode="form"><div class="account-page">
-    <header><h1>账号安全与审计</h1><p class="account-muted">学生初始化和重置使用每人独立的随机临时密码。</p></header>
-    <p v-if="error" role="alert" class="account-error">{{ error }}</p>
-    <section class="account-panel"><h2>临时密码策略</h2>
-      <p v-if="policy && !policy.encryption_ready" class="account-notice">独立加密密钥尚未配置。请先按部署文档配置，再修改策略或执行批次。</p>
-      <form class="account-form" @submit.prevent="save">
-        <p>当前策略版本 {{ policy?.version }} · 每人独立随机生成。凭据下载窗口 {{ policy?.credential_export_hours || 24 }} 小时，只有操作人再次验证密码后可下载。</p>
-        <label>临时密码有效天数<input v-model.number="days" type="number" min="1" max="30" required /></label>
-        <label>管理员当前密码<input v-model="current" type="password" autocomplete="current-password" required /></label>
-        <button class="btn-primary" :disabled="busy || !policy?.encryption_ready">保存策略</button><p v-if="message" role="status">{{ message }}</p>
-      </form>
-    </section>
-    <section class="account-panel"><h2>管理操作记录</h2><form class="account-actions" @submit.prevent="page = 1; loadAudit()"><label>目标 ID <input v-model="target" placeholder="留空查看全部" /></label><button class="btn-ghost">查询</button></form>
-      <p v-if="!events.length" class="account-muted">暂无符合条件的操作记录。</p>
-      <table v-else class="account-data"><thead><tr><th>时间</th><th>操作人</th><th>动作 / 目标</th><th>原因</th></tr></thead><tbody><tr v-for="event in events" :key="event.id"><td>{{ new Date(event.created_at).toLocaleString() }}</td><td>{{ event.actor_id }}</td><td>{{ event.action }}<br />{{ event.target_type }} #{{ event.target_id }}</td><td>{{ event.reason || '—' }} <RouterLink v-if="event.batch_id" :to="`/admin/batches/${event.batch_id}`">查看批次</RouterLink></td></tr></tbody></table>
-      <TeacherPagination :current-page="page" :page-count="Math.max(1, Math.ceil(total / 20))" :total="total" :page-size="20" @change="page = $event; loadAudit()" />
-    </section>
-  </div></AppLayout>
+  <AppLayout content-mode="list">
+    <div class="ws-page account-page--admin as-page">
+      <header class="ws-page-head as-head">
+        <div>
+          <h1 class="ws-page-title">账号安全与审计</h1>
+          <p class="ws-page-sub">学生初始化与重置使用独立随机临时密码。</p>
+        </div>
+        <div class="ws-page-actions">
+          <RouterLink class="ws-link as-self-link" to="/account/profile?tab=security">
+            修改本人密码
+            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
+          </RouterLink>
+        </div>
+      </header>
+
+      <hr class="ws-divider as-divider" />
+
+      <div class="as-grid">
+        <section class="as-main" aria-labelledby="as-audit-title">
+          <h2 id="as-audit-title" class="ws-section-title as-section-title">管理操作记录</h2>
+
+          <form class="ws-toolbar as-toolbar" @submit.prevent="searchAudit">
+            <div class="as-action-select">
+              <WsSelect
+                :model-value="actionFilter"
+                :options="actionOptions"
+                aria-label="按操作类型筛选"
+                :min-width="156"
+                @change="onActionChange"
+              />
+            </div>
+
+            <div class="as-search-group">
+              <label class="as-searchbox">
+                <AppIcon name="search" :size="15" class="as-search-icon" aria-hidden="true" />
+                <input
+                  v-model="target"
+                  type="search"
+                  class="ws-input as-search-input"
+                  placeholder="按目标 ID 查询"
+                  aria-label="按目标 ID 查询"
+                  @compositionstart="composing = true"
+                  @compositionend="composing = false"
+                />
+                <button
+                  v-if="target"
+                  type="button"
+                  class="as-search-clear"
+                  aria-label="清空目标 ID"
+                  @click="target = ''; searchAudit()"
+                >
+                  <AppIcon name="close" :size="13" aria-hidden="true" />
+                </button>
+              </label>
+              <button type="submit" class="ws-btn">查询</button>
+            </div>
+          </form>
+
+          <div v-if="auditError" role="alert" class="ws-alert is-danger as-err-row">
+            <span>
+              {{ auditError }}
+              <template v-if="auditLastOkAt">（上次成功：{{ formatDatePart(auditLastOkAt) }} {{ formatTimePart(auditLastOkAt) }}）</template>
+            </span>
+            <button type="button" class="ws-link" @click="loadAudit">重试</button>
+          </div>
+
+          <p v-if="auditLoading && !events.length && !auditError" class="ws-muted" role="status">正在加载操作记录…</p>
+          <div v-else-if="!events.length && !auditError" class="ws-empty">
+            <strong>暂无符合条件的操作记录</strong>
+            <button v-if="actionFilter || target.trim()" type="button" class="ws-btn" @click="actionFilter = ''; target = ''; searchAudit()">清空筛选</button>
+          </div>
+          <div v-else-if="events.length" class="ws-table-wrap">
+            <table class="ws-table is-stackable">
+              <thead>
+                <tr>
+                  <th scope="col" class="as-col-time">时间</th>
+                  <th scope="col" class="as-col-actor">操作人</th>
+                  <th scope="col">操作与原因</th>
+                  <th scope="col" class="is-actions">详情</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="event in events" :key="event.id">
+                  <td data-label="时间">
+                    <strong class="as-date">{{ formatDatePart(event.created_at) }}</strong>
+                    <span class="as-sub ws-mono">{{ formatTimePart(event.created_at) }}</span>
+                  </td>
+                  <td data-label="操作人">{{ actorLabel(event) }}</td>
+                  <td data-label="操作与原因">
+                    <strong class="as-action" :title="event.action">{{ actionLabel(event.action) }}</strong>
+                    <span class="as-sub">{{ event.reason || event.target_label || '—' }}</span>
+                  </td>
+                  <td data-label="详情" class="is-actions">
+                    <RouterLink v-if="event.batch_id" class="ws-link" :to="`/admin/batches/${event.batch_id}`">查看批次</RouterLink>
+                    <RouterLink v-else-if="event.target_type === 'user' && event.target_id" class="ws-link" :to="`/admin/users/${event.target_id}/edit`">
+                      用户 {{ event.target_id }}
+                    </RouterLink>
+                    <span v-else class="ws-muted">{{ event.target_label || `${event.target_type} #${event.target_id}` }}</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <WsPagination
+            v-if="total > 0"
+            :page="page"
+            :page-size="20"
+            :show-page-size="false"
+            :total="total"
+            aria-label="管理操作记录分页"
+            @change="next => { page = next; loadAudit() }"
+          />
+        </section>
+
+        <aside class="as-rail" aria-labelledby="as-policy-title">
+          <h2 id="as-policy-title" class="ws-section-title as-section-title">临时密码策略</h2>
+
+          <div v-if="policyError" role="alert" class="ws-alert is-danger as-err-row">
+            <span>{{ policyError }}</span>
+            <button type="button" class="ws-link" @click="loadPolicy">重试</button>
+          </div>
+
+          <p v-if="policy && !policy.encryption_ready" role="alert" class="ws-alert is-warning">
+            独立加密密钥尚未配置。请先按部署文档配置，再修改策略或发起需要密钥的批次。当前仍可查看说明与操作记录。
+          </p>
+
+          <dl class="as-kv">
+            <div>
+              <dt>当前策略</dt>
+              <dd class="ws-mono">
+                <template v-if="policyLoading && !policy">—</template>
+                <template v-else-if="policy?.version != null">第 {{ policy.version }} 版</template>
+                <template v-else>未知</template>
+              </dd>
+            </div>
+          </dl>
+
+          <form class="as-policy-form" @submit.prevent="save">
+            <div class="ws-field">
+              <label for="policy-days">临时密码有效天数</label>
+              <input
+                id="policy-days"
+                v-model.number="days"
+                class="ws-input ws-mono"
+                type="number"
+                min="1"
+                max="30"
+                required
+                :disabled="busy || !policy?.encryption_ready"
+              />
+            </div>
+
+            <div class="ws-field">
+              <label for="policy-current-pwd">管理员当前密码</label>
+              <input
+                id="policy-current-pwd"
+                v-model="current"
+                class="ws-input"
+                type="password"
+                autocomplete="current-password"
+                required
+                placeholder="请验证身份"
+                :disabled="busy || !policy?.encryption_ready"
+              />
+            </div>
+
+            <p v-if="saveError" role="alert" class="ws-alert is-danger">{{ saveError }}</p>
+            <p v-if="message" role="status" class="ws-alert">{{ message }}</p>
+
+            <button type="submit" class="ws-btn ws-btn-primary" :disabled="busy || !policy?.encryption_ready">
+              {{ busy ? '保存中…' : '保存策略' }}
+            </button>
+          </form>
+
+          <section class="as-export-note" aria-label="凭据下载说明">
+            <h3>凭据下载</h3>
+            <p>
+              以服务端下发的窗口为准（当前 <span class="ws-mono">{{ policy?.credential_export_hours ?? 24 }}</span> 小时）。仅原操作人重新验证后可下载。
+            </p>
+          </section>
+        </aside>
+      </div>
+    </div>
+  </AppLayout>
 </template>
+
+<style scoped>
+.as-page { gap: 0; }
+.as-head { margin-bottom: 14px; }
+.as-self-link { font-size: var(--ws-secondary-size); padding-top: 8px; }
+.as-divider { margin: 0 0 28px; }
+.as-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 40px; align-items: start; }
+.as-main { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.as-section-title { margin-bottom: 14px; }
+.as-toolbar { justify-content: space-between; gap: 12px; }
+.as-action-select { min-width: 156px; }
+.as-search-group { display: flex; align-items: center; gap: 8px; max-width: 100%; }
+.as-searchbox { position: relative; display: flex; align-items: center; width: 220px; max-width: 100%; }
+.as-search-icon { position: absolute; left: 12px; color: var(--ws-muted); pointer-events: none; }
+.as-search-input { -webkit-appearance: none; appearance: none; padding-left: 34px; padding-right: 30px; }
+.as-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.as-search-clear { position: absolute; right: 6px; display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--ws-radius); background: transparent; color: var(--ws-muted); }
+.as-err-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0; }
+.as-err-row .ws-link { flex: none; color: #7a3028; text-decoration: underline; }
+.as-col-time { width: 132px; }
+.as-col-actor { width: 130px; }
+.as-date, .as-action { display: block; color: var(--ws-ink); font-weight: 600; }
+.as-sub { display: block; margin-top: 2px; color: var(--ws-muted); font-size: 12px; overflow-wrap: anywhere; }
+.as-rail { min-width: 0; padding-left: 32px; border-left: 1px solid var(--ws-border); display: flex; flex-direction: column; gap: 16px; }
+.as-rail .ws-alert { margin: 0; }
+.as-kv { margin: 0; border-top: 1px solid var(--ws-border); }
+.as-kv > div { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--ws-border); font-size: var(--ws-secondary-size); }
+.as-kv dt { color: var(--ws-muted); }
+.as-kv dd { margin: 0; color: var(--ws-ink); text-align: right; }
+.as-policy-form { display: grid; gap: 16px; }
+.as-policy-form .ws-btn { justify-self: start; }
+.as-export-note { margin-top: 8px; padding-top: 18px; border-top: 1px solid var(--ws-border); }
+.as-export-note h3 { margin: 0 0 6px; font-size: var(--ws-body-size); font-weight: 600; color: var(--ws-ink); }
+.as-export-note p { margin: 0; color: var(--ws-muted); font-size: var(--ws-secondary-size); line-height: 1.65; }
+@media (max-width: 980px) {
+  .as-grid { grid-template-columns: 1fr; gap: 28px; }
+  .as-rail { padding-left: 0; padding-top: 24px; border-left: 0; border-top: 1px solid var(--ws-border); }
+}
+@media (max-width: 600px) {
+  .as-search-group { width: 100%; }
+  .as-searchbox { flex: 1; width: auto; }
+}
+</style>

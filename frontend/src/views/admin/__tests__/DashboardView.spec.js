@@ -1,14 +1,26 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { computed, reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 
 const pushMock = vi.hoisted(() => vi.fn())
+const contextLoadMock = vi.hoisted(() => vi.fn(() => Promise.resolve([])))
+const setPendingCountsMock = vi.hoisted(() => vi.fn())
+const contextState = vi.hoisted(() => ({ termName: '2026 年秋季学期' }))
 
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: pushMock }),
 }))
 
 vi.mock('../../../stores/auth.js', () => ({
-  useAuthStore: () => ({ user: { real_name: '系统管理员' } }),
+  useAuthStore: () => reactive({ role: 'admin', user: { id: 907, real_name: '系统管理员' } }),
+}))
+
+vi.mock('../../../stores/adminContext.js', () => ({
+  useAdminContext: () => ({
+    currentTermName: computed(() => contextState.termName),
+    load: contextLoadMock,
+    setPendingCounts: setPendingCountsMock,
+  }),
 }))
 
 vi.mock('../../../api/users.js', () => ({
@@ -19,9 +31,6 @@ vi.mock('../../../api/courses.js', () => ({
 }))
 vi.mock('../../../api/experiments.js', () => ({
   experimentsAPI: { listModules: vi.fn() },
-}))
-vi.mock('../../../api/environments.js', () => ({
-  environmentsAPI: { listProfiles: vi.fn() },
 }))
 vi.mock('../../../api/practice.js', () => ({
   adminPracticeAPI: {
@@ -46,7 +55,6 @@ vi.mock('../../../api/client.js', () => ({
 import { usersAPI } from '../../../api/users.js'
 import { coursesAPI } from '../../../api/courses.js'
 import { experimentsAPI } from '../../../api/experiments.js'
-import { environmentsAPI } from '../../../api/environments.js'
 import { adminPracticeAPI } from '../../../api/practice.js'
 import { aiGradingAPI } from '../../../api/aiGrading.js'
 import { accountAPI } from '../../../api/accountManagement.js'
@@ -61,7 +69,7 @@ async function mountPage() {
         AppIcon: { template: '<svg />' },
         RouterLink: {
           props: ['to'],
-          template: '<a :href="to"><slot /></a>',
+          template: '<a :href="typeof to === \'string\' ? to : to.path"><slot /></a>',
         },
       },
     },
@@ -71,9 +79,10 @@ async function mountPage() {
   return wrapper
 }
 
-describe('管理员管理概览', () => {
+describe('管理员管理概览（AD01/AD76）', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    contextState.termName = '2026 年秋季学期'
     usersAPI.list.mockImplementation(({ role }) => {
       if (role === 'student') return Promise.resolve({ data: { total: 61 } })
       if (role === 'teacher') return Promise.resolve({ data: { total: 5 } })
@@ -91,21 +100,19 @@ describe('管理员管理概览', () => {
       data: { total: 9, summary: { published: 8, draft: 1, archived: 0 } },
     })
     experimentsAPI.listModules.mockResolvedValue({
-      data: { items: [{ status: 'published' }, { status: 'published' }, { status: 'draft' }], total: 3 },
-    })
-    environmentsAPI.listProfiles.mockResolvedValue({
-      data: [{ status: 'active' }, { status: 'active' }, { status: 'inactive' }],
+      data: { items: [], total: 6 },
     })
     adminPracticeAPI.listProblems.mockResolvedValue({
       data: { total: 331, summary: { published: 331 } },
     })
-    adminPracticeAPI.listAppeals.mockResolvedValue({ data: { total: 0 } })
+    adminPracticeAPI.listAppeals.mockResolvedValue({ data: { total: 2 } })
     adminPracticeAPI.getUsage.mockResolvedValue({
       data: {
-        submissions_today: 3,
-        ai_tokens_used: 10557,
-        ai_amount_used: 0.10557,
-        queue: { queued: 0, running: 0, max_concurrent: 2 },
+        submissions_today: 128,
+        ai_tokens_used: 24600,
+        ai_budget_tokens: 80000,
+        ai_amount_used: 0.25,
+        queue: { queued: 2, running: 3, max_concurrent: 4 },
       },
     })
     aiGradingAPI.listGrades.mockResolvedValue({ data: { total: 21 } })
@@ -122,7 +129,7 @@ describe('管理员管理概览', () => {
             target_id: '1',
             reason: '管理员更新练习设置',
             changes: { grading_mode: 'ai' },
-            created_at: '2026-10-26T15:55:32',
+            created_at: '2026-10-26T15:55:32Z',
           },
           {
             id: 1,
@@ -132,7 +139,7 @@ describe('管理员管理概览', () => {
             target_id: '1',
             reason: '管理员更新练习设置',
             changes: { grading_mode: 'deterministic' },
-            created_at: '2026-10-26T15:55:30',
+            created_at: '2026-10-26T15:55:30Z',
           },
           {
             id: 3,
@@ -142,7 +149,7 @@ describe('管理员管理概览', () => {
             target_id: '1',
             reason: null,
             changes: { entry_id: 879 },
-            created_at: '2026-10-26T07:21:00',
+            created_at: '2026-10-26T07:21:00Z',
           },
         ],
       },
@@ -150,29 +157,76 @@ describe('管理员管理概览', () => {
     client.get.mockResolvedValue({ data: { checks: { mysql: 'ok', redis: 'ok' } } })
   })
 
-  it('展示真实规模、待办、运行状态与最近变更', async () => {
+  it('展示学期、真实规模、待处理事项、运行状态、今日练习与最近变更', async () => {
     const wrapper = await mountPage()
 
     expect(wrapper.get('h1').text()).toBe('管理概览')
+    expect(wrapper.text()).toContain('2026 年秋季学期')
+    expect(wrapper.text()).toContain('全平台')
     expect(wrapper.text()).toContain('69')
     expect(wrapper.text()).toContain('331')
+    expect(wrapper.text()).toContain('61 名学生')
+    expect(wrapper.text()).toContain('5 名教师')
+    expect(wrapper.text()).toContain('3 名管理员')
     expect(wrapper.text()).toContain('AI 评分待复核')
-    expect(wrapper.text()).toContain('21')
-    expect(wrapper.text()).toContain('练习设置已更新')
+    expect(wrapper.text()).toContain('21 份')
+    expect(wrapper.text()).toContain('练习成绩异议')
+    expect(wrapper.text()).toContain('2 条')
+    expect(wrapper.text()).toContain('课程草稿')
+    expect(wrapper.text()).toContain('1 门')
     expect(wrapper.text()).toContain('2 次')
-    expect(wrapper.text()).toContain('发布课程实验')
-    expect(wrapper.text()).toContain('AI 已就绪')
-    expect(wrapper.findAll('.module-link')).toHaveLength(8)
-    expect(wrapper.get('.module-link[href="/admin/practice/problems"]').text()).toContain('练习题库')
+    expect(wrapper.text()).toContain('发布本班实验')
+    expect(wrapper.text()).toContain('已就绪')
+    expect(wrapper.text()).toContain('24,600 / 80,000 tokens')
+    expect(wrapper.get('[role="progressbar"]').attributes('aria-valuenow')).toBe('31')
+    expect(setPendingCountsMock).toHaveBeenCalledWith({ reviews: 21, appeals: 2, drafts: 1 })
   })
 
-  it('待办项可进入对应的管理页面', async () => {
+  it('待处理事项跳转精确筛选的 /admin 路由，不指向 /teacher', async () => {
     const wrapper = await mountPage()
-    await wrapper.findAll('.task-row')[0].trigger('click')
-    expect(pushMock).toHaveBeenCalledWith('/admin/ai-grading')
+    const rows = wrapper.findAll('.task-row')
+    expect(rows).toHaveLength(3)
+
+    await rows[0].trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/admin/ai-grading?status=review_required')
+
+    await rows[1].trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/admin/practice/appeals?status=pending')
+
+    await rows[2].trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/admin/courses?status=draft')
+
+    const hrefs = wrapper.findAll('a').map(a => a.attributes('href'))
+    expect(hrefs.some(h => h?.startsWith('/teacher'))).toBe(false)
+    expect(hrefs).toContain('/admin/account-security')
+    expect(hrefs).toContain('/admin/practice/usage')
+    expect(hrefs).toContain('/admin/practice/settings')
   })
 
-  it('审计接口失败时显示失败态，而不是“暂无变更”', async () => {
+  it('部分接口失败时仅影响对应区块并显示「未知」与重试，不伪造 0 也不清空整页', async () => {
+    client.get.mockRejectedValueOnce(new Error('ready down'))
+    adminPracticeAPI.listAppeals.mockRejectedValueOnce(new Error('appeals down'))
+    adminPracticeAPI.getUsage.mockRejectedValueOnce(new Error('usage down'))
+
+    const wrapper = await mountPage()
+    expect(wrapper.get('h1').text()).toBe('管理概览')
+    expect(wrapper.text()).toContain('69')
+    expect(wrapper.text()).toContain('21 份')
+    expect(wrapper.get('.adm-section-attention').text()).toContain('练习成绩异议 统计暂不可用')
+    expect(wrapper.findAll('.task-row')[1].text()).toContain('未知')
+    expect(wrapper.get('.adm-section-health').text()).toContain('核心服务健康检查暂不可用')
+    expect(wrapper.get('.adm-section-health').text()).toContain('未知')
+    expect(wrapper.get('.adm-section-usage').text()).toContain('练习用量与评测队列读取失败')
+
+    // 重试健康检查区块后恢复
+    client.get.mockResolvedValueOnce({ data: { checks: { mysql: 'ok', redis: 'ok' } } })
+    await wrapper.get('.adm-section-health .adm-block-error button').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.adm-section-health .adm-block-error').exists()).toBe(false)
+    expect(wrapper.get('.adm-section-health').text()).toContain('在线')
+  })
+
+  it('审计接口失败时显示失败态，而不是“暂无变更记录”', async () => {
     accountAPI.audit.mockRejectedValueOnce(new Error('audit unavailable'))
     const wrapper = await mountPage()
     expect(wrapper.text()).toContain('暂无法读取变更记录')

@@ -665,4 +665,15 @@ describe('单场成绩 GradesView（E06/E07/E09）', () => {
     expect(row.findAll('button').some(node => ['延时', '强制交卷'].includes(node.text()))).toBe(false)
     wrapper.unmount()
   })
+
+  it('管理员从概览进入成绩页时，返回按钮指向 /admin 而非 /teacher', async () => {
+    navigation.route = { path: '/admin/exams/5/grades', params: { id: '5' }, query: { from: 'dashboard' } }
+    const wrapper = mountView()
+    await flushPromises()
+    const backBtn = wrapper.findAll('button').find(node => node.text() === '返回管理概览')
+    expect(backBtn).toBeTruthy()
+    await backBtn.trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/admin')
+    wrapper.unmount()
+  })
 })

@@ -25,7 +25,8 @@ import { appealStatusLabel, modeText, statusText } from '../../components/ai-gra
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-const basePath = computed(() => (auth.isAdmin ? '/admin/ai-grading' : '/teacher/ai-grading'))
+const isAdmin = computed(() => Boolean(auth.isAdmin || auth.role === 'admin' || String(route.path || '').startsWith('/admin')))
+const basePath = computed(() => (isAdmin.value ? '/admin/ai-grading' : '/teacher/ai-grading'))
 const isAppealsQuery = (query) => String(query?.appeal ?? '') === '1' || String(query?.appeal ?? '').toLowerCase() === 'true'
 
 const PAGE_SIZE = 10
@@ -556,7 +557,10 @@ onBeforeUnmount(() => {
         </div>
         <div class="ta-page-actions">
           <button v-if="viewMode === 'grades'" type="button" class="ta-btn ta-btn-ghost" @click="switchMode('appeals')">查看异议</button>
-          <button v-else type="button" class="ta-btn ta-btn-ghost" @click="switchMode('grades')">返回 AI 复核</button>
+          <template v-else>
+            <router-link v-if="isAdmin" class="ta-btn ta-btn-ghost" to="/admin/practice/appeals">练习复核</router-link>
+            <button type="button" class="ta-btn ta-btn-ghost" @click="switchMode('grades')">返回 AI 复核</button>
+          </template>
         </div>
       </header>
 
@@ -807,6 +811,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
+        <p v-if="isAdmin" class="ai-appeal-boundary">
+          <strong>处理边界：</strong>按实际授权查看或处理正式教学任务异议。公共题库的自主练习异议请前往
+          <router-link class="ta-link" to="/admin/practice/appeals">自主练习复核</router-link>。
+        </p>
       </template>
 
       <TeacherDialog
@@ -859,6 +867,8 @@ onBeforeUnmount(() => {
 .ai-question-field { order: 4; }
 .ai-question-input { width: 118px; min-height: var(--ta-h-input, 40px); }
 .ai-appeal-rule { margin: 0 0 0 auto; color: var(--ta-muted, #66706c); font-size: 12.5px; line-height: 1.6; }
+.ai-appeal-boundary { margin: 18px 0 0; color: var(--ta-muted, #66706c); font-size: 13px; line-height: 1.65; }
+.ai-appeal-boundary strong { color: var(--ta-ink, #222a29); font-weight: 600; }
 .ai-list-panel { min-width: 0; }
 .ai-table { min-width: 900px; }
 .ai-table th { padding-inline: 13px; }

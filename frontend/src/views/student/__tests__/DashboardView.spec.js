@@ -1,38 +1,66 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { reactive } from 'vue'
 
 import { useAuthStore } from '../../../stores/auth.js'
+import { resetStudentContext } from '../../../stores/studentContext.js'
 
-const routerState = vi.hoisted(() => ({ push: vi.fn() }))
+const routerState = vi.hoisted(() => ({
+  push: vi.fn(),
+  replace: vi.fn(),
+  query: {},
+  route: null,
+}))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
+  const { reactive: vueReactive } = await import('vue')
+  const route = vueReactive({ path: '/student', name: 'StudentHome', query: {} })
+  routerState.route = route
   return {
     ...actual,
-    useRouter: () => ({ push: routerState.push }),
-    useRoute: () => ({ path: '/student' }),
+    useRouter: () => ({ push: routerState.push, replace: routerState.replace }),
+    useRoute: () => route,
   }
 })
 
-const studentMock = vi.hoisted(() => ({ student: vi.fn() }))
-const markReadMock = vi.hoisted(() => ({ markRead: vi.fn() }))
+const dashboardMock = vi.hoisted(() => ({ student: vi.fn() }))
+const announcementsMock = vi.hoisted(() => ({ markRead: vi.fn() }))
 const coursesMock = vi.hoisted(() => ({ getChapters: vi.fn() }))
 const progressMock = vi.hoisted(() => ({ getCourse: vi.fn() }))
 const academicsMock = vi.hoisted(() => ({ listTerms: vi.fn() }))
 const accountMock = vi.hoisted(() => ({ profile: vi.fn() }))
+const assignmentsMock = vi.hoisted(() => ({ list: vi.fn() }))
+const examsMock = vi.hoisted(() => ({ list: vi.fn() }))
+const experimentsMock = vi.hoisted(() => ({ listStudentCatalog: vi.fn(), listRecords: vi.fn() }))
+const offeringsMock = vi.hoisted(() => ({ experiments: vi.fn() }))
 
-vi.mock('../../../api/dashboard.js', () => ({ dashboardAPI: studentMock }))
-vi.mock('../../../api/announcements.js', () => ({ announcementsAPI: markReadMock }))
+vi.mock('../../../api/dashboard.js', () => ({ dashboardAPI: dashboardMock }))
+vi.mock('../../../api/announcements.js', () => ({ announcementsAPI: announcementsMock }))
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: coursesMock }))
 vi.mock('../../../api/progress.js', () => ({ progressAPI: progressMock }))
 vi.mock('../../../api/academics.js', () => ({ academicsAPI: academicsMock }))
 vi.mock('../../../api/accountManagement.js', () => ({ accountAPI: accountMock }))
+vi.mock('../../../api/assignments.js', () => ({ assignmentsAPI: assignmentsMock }))
+vi.mock('../../../api/exams.js', () => ({ examsAPI: examsMock }))
+vi.mock('../../../api/experiments.js', () => ({ experimentsAPI: experimentsMock }))
+vi.mock('../../../api/offerings.js', () => ({ offeringsAPI: offeringsMock }))
 
 import DashboardView from '../DashboardView.vue'
+
+function deferred() {
+  let resolveFn
+  let rejectFn
+  const promise = new Promise((res, rej) => {
+    resolveFn = res
+    rejectFn = rej
+  })
+  return { promise, resolve: resolveFn, reject: rejectFn }
+}
 
 const makeAnnouncement = (id, overrides = {}) => ({
   id,
@@ -49,129 +77,7 @@ const makeAnnouncement = (id, overrides = {}) => ({
   ...overrides,
 })
 
-const dashboardData = () => ({
-  student_no: '20260001',
-  teaching_classes: ['智科一班'],
-  summary: {
-    course_count: 4,
-    pending_assignment_count: 1,
-    upcoming_exam_count: 1,
-    unread_announcement_count: 2,
-  },
-  priority_items: [
-    {
-      kind: 'assignment',
-      id: 4,
-      title: '特征工程',
-      course_title: '机器学习导论',
-      time_at: '2026-08-02T15:59:00Z',
-      urgency: 'urgent',
-      route: '/student/assignments/4',
-    },
-    {
-      kind: 'exam',
-      id: 5,
-      title: '阶段测试',
-      course_title: '程序设计基础',
-      time_at: '2026-08-03T01:00:00Z',
-      urgency: 'soon',
-      route: '/student/exams/5',
-    },
-    {
-      kind: 'experiment',
-      id: 6,
-      title: '数据清洗实验',
-      course_title: '数据科学实践',
-      time_at: '2026-08-01T01:00:00Z',
-      urgency: 'normal',
-      route: '/student/experiments/6',
-    },
-  ],
-  continue_learning: {
-    kind: 'lesson_experiment',
-    title: '决策树实验',
-    subtitle: '机器学习导论',
-    updated_at: '2026-08-01T05:10:00Z',
-    route: '/student/courses/2/notebook/8',
-  },
-  courses: [
-    {
-      id: 2,
-      title: '机器学习导论',
-      academic_term: '2026—2027 学年第一学期（秋季）',
-      teaching_classes: ['智科一班'],
-      course_offerings: [{ id: 21, class_name: 'Python A班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '张老师', status: 'active' }],
-      pending_assignment_count: 1,
-      upcoming_exam_count: 1,
-      last_activity_at: '2026-08-01T05:10:00Z',
-      route: '/student/courses/2',
-    },
-    {
-      id: 3,
-      title: '程序设计基础',
-      academic_term: '2026—2027 学年第一学期（秋季）',
-      teaching_classes: ['智科一班'],
-      course_offerings: [{ id: 22, class_name: '程序设计 B班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '李老师', status: 'active' }],
-      pending_assignment_count: 0,
-      upcoming_exam_count: 1,
-      last_activity_at: null,
-      route: '/student/courses/3',
-    },
-    {
-      id: 4,
-      title: '数据科学实践',
-      academic_term: '2026—2027 学年第一学期（秋季）',
-      teaching_classes: [],
-      course_offerings: [{ id: 23, class_name: '数据实践 C班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '王老师', status: 'active' }],
-      pending_assignment_count: 0,
-      upcoming_exam_count: 0,
-      last_activity_at: null,
-      route: '/student/courses/4',
-    },
-    {
-      id: 5,
-      title: '往期课程',
-      academic_term: '2025—2026 学年第二学期（春季）',
-      teaching_classes: [],
-      pending_assignment_count: 0,
-      upcoming_exam_count: 0,
-      last_activity_at: null,
-      route: '/student/courses/5',
-    },
-  ],
-  recent_feedback: [],
-  announcements: [
-    makeAnnouncement(9, { title: '实验课机房调整', content: '本周实验课调整到 A302。', is_read: false }),
-    makeAnnouncement(10),
-    makeAnnouncement(11),
-    makeAnnouncement(12),
-  ],
-})
-
-const chaptersData = {
-  items: [
-    { id: 1, lessons: [
-      { id: 7, title: '数据准备' },
-      { id: 8, title: '模型训练' },
-      { id: 9, title: '综合实践' },
-    ] },
-  ],
-}
-
-const progressData = {
-  course_id: 2,
-  total: 3,
-  completed: 1,
-  percent: 33,
-  next_lesson_id: 8,
-  items: [
-    { lesson_id: 7, status: 'completed' },
-    { lesson_id: 8, status: 'in_progress' },
-    { lesson_id: 9, status: 'not_started' },
-  ],
-}
-
-const academicTermsData = {
+const academicTermsData = () => ({
   items: [
     {
       id: 2,
@@ -188,369 +94,579 @@ const academicTermsData = {
       status: 'closed',
     },
   ],
-}
+})
 
-function mountView() {
+const dashboardData = () => ({
+  student_no: '20260001',
+  teaching_classes: ['智科一班'],
+  summary: {
+    course_count: 3,
+    pending_assignment_count: 1,
+    upcoming_exam_count: 1,
+    unread_announcement_count: 2,
+  },
+  priority_items: [
+    {
+      kind: 'assignment',
+      id: 4,
+      course_id: 2,
+      offering_id: 21,
+      title: '特征工程',
+      course_title: '机器学习导论',
+      time_at: '2099-08-02T15:59:00Z',
+      urgency: 'normal',
+      route: '/student/assignments/4',
+    },
+    {
+      kind: 'exam',
+      id: 5,
+      course_id: 3,
+      offering_id: 22,
+      in_progress: true,
+      title: '阶段测试',
+      course_title: '程序设计基础',
+      time_at: '2099-08-03T01:00:00Z',
+      urgency: 'urgent',
+      route: '/student/exams/5',
+    },
+    {
+      kind: 'experiment',
+      id: 6,
+      course_id: 2,
+      offering_id: 21,
+      title: '数据清洗实验',
+      course_title: '机器学习导论',
+      time_at: '2099-08-04T01:00:00Z',
+      urgency: 'normal',
+      route: '/student/courses/2/notebook/8?offering_id=21',
+    },
+  ],
+  continue_learning: {
+    kind: 'lesson_experiment',
+    title: '决策树实验',
+    subtitle: '机器学习导论',
+    updated_at: '2026-08-01T05:10:00Z',
+    route: '/student/courses/2/notebook/8?offering_id=21',
+  },
+  courses: [
+    {
+      id: 2,
+      title: '机器学习导论',
+      academic_term: '2026—2027 学年第一学期（秋季）',
+      teaching_classes: ['智科一班'],
+      course_offerings: [
+        { id: 21, academic_term_id: 2, class_name: 'Python A班', code: 'ML-A', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '张老师', status: 'active' },
+      ],
+      pending_assignment_count: 1,
+      upcoming_exam_count: 0,
+      last_activity_at: '2026-08-01T05:10:00Z',
+      route: '/student/courses/2',
+    },
+    {
+      id: 3,
+      title: '程序设计基础',
+      academic_term: '2026—2027 学年第一学期（秋季）',
+      teaching_classes: ['智科一班'],
+      course_offerings: [
+        { id: 22, academic_term_id: 2, class_name: '程序设计 B班', code: 'CS-B', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '李老师', status: 'active' },
+      ],
+      pending_assignment_count: 0,
+      upcoming_exam_count: 1,
+      last_activity_at: null,
+      route: '/student/courses/3',
+    },
+    {
+      id: 5,
+      title: '往期课程',
+      academic_term: '2025—2026 学年第二学期（春季）',
+      teaching_classes: [],
+      course_offerings: [
+        { id: 25, academic_term_id: 1, class_name: '旧学期班', term_name: '2025—2026 学年第二学期（春季）', status: 'active', read_only: true },
+      ],
+      pending_assignment_count: 0,
+      upcoming_exam_count: 0,
+      last_activity_at: null,
+      route: '/student/courses/5',
+    },
+  ],
+  recent_feedback: [],
+  announcements: [
+    makeAnnouncement(9, { title: '实验课机房调整', content: '本周实验课调整到 A302。', is_read: false }),
+    makeAnnouncement(10),
+  ],
+})
+
+const chaptersData = () => ({
+  items: [
+    {
+      id: 1,
+      order_index: 0,
+      title: '第 1 章 基础准备',
+      lessons: [
+        { id: 7, title: '数据准备', content_type: 'markdown' },
+        { id: 8, title: '模型训练', content_type: 'notebook' },
+      ],
+    },
+    {
+      id: 2,
+      order_index: 1,
+      title: '第 2 章 综合实践',
+      lessons: [
+        { id: 9, title: '特征工程实践', content_type: 'markdown' },
+        { id: 10, title: '结果评估', content_type: 'markdown' },
+      ],
+    },
+  ],
+})
+
+const progressData = () => ({
+  course_id: 2,
+  total: 4,
+  completed: 1,
+  percent: 25,
+  next_lesson_id: 8,
+  items: [
+    { lesson_id: 7, status: 'completed' },
+    { lesson_id: 8, status: 'in_progress' },
+    { lesson_id: 9, status: 'in_progress', last_accessed_at: null },
+    { lesson_id: 10, status: 'in_progress', last_accessed_at: null },
+  ],
+})
+
+const mountedWrappers = []
+
+function mountView(query = {}) {
+  routerState.route.query = reactive({ ...query })
   const pinia = createPinia()
   setActivePinia(pinia)
   useAuthStore().setUser({ id: 1, username: 'stu', real_name: '张同学', role: 'student' })
-  return mount(DashboardView, {
+  const wrapper = mount(DashboardView, {
     global: {
       plugins: [pinia],
       stubs: {
         AppLayout: {
-          props: ['variant', 'studentContext'],
+          props: ['variant', 'studentContext', 'contentMode', 'mobileTitle'],
           template: '<main :data-variant="variant" :data-student-class="studentContext?.className" :data-student-term="studentContext?.currentTerm"><slot /></main>',
+        },
+        RouterLink: {
+          props: ['to'],
+          template: '<a :data-to="typeof to === \'string\' ? to : JSON.stringify(to)"><slot /></a>',
+        },
+        WsDrawer: {
+          props: ['modelValue', 'title', 'subtitle', 'width'],
+          emits: ['update:modelValue'],
+          template: '<div v-if="modelValue" class="ws-drawer-stub" :data-title="title"><slot /></div>',
         },
       },
     },
   })
+  mountedWrappers.push(wrapper)
+  return wrapper
 }
 
 beforeEach(() => {
   localStorage.clear()
+  sessionStorage.clear()
+  resetStudentContext()
   vi.clearAllMocks()
-  studentMock.student.mockResolvedValue({ data: dashboardData() })
-  markReadMock.markRead.mockResolvedValue({})
-  coursesMock.getChapters.mockResolvedValue({ data: chaptersData })
-  progressMock.getCourse.mockResolvedValue({ data: progressData })
-  academicsMock.listTerms.mockResolvedValue({ data: academicTermsData })
+  routerState.route.query = {}
+  dashboardMock.student.mockResolvedValue({ data: dashboardData() })
+  announcementsMock.markRead.mockResolvedValue({ status: 204 })
+  coursesMock.getChapters.mockResolvedValue({ data: chaptersData() })
+  progressMock.getCourse.mockResolvedValue({ data: progressData() })
+  academicsMock.listTerms.mockResolvedValue({ data: academicTermsData() })
   accountMock.profile.mockResolvedValue({ data: { administrative_class: { id: 1, name: '大数据1班', entry_year: 2024 } } })
+  assignmentsMock.list.mockResolvedValue({ data: { items: [] } })
+  examsMock.list.mockResolvedValue({ data: { items: [] } })
+  experimentsMock.listStudentCatalog.mockResolvedValue({ data: { items: [] } })
+  experimentsMock.listRecords.mockResolvedValue({ data: { items: [] } })
+  offeringsMock.experiments.mockResolvedValue({ data: { items: [] } })
 })
 
-describe('学生工作台（student workspace redesign）', () => {
-  it('挂载时仅请求一次聚合数据并使用统一默认外壳', async () => {
+afterEach(() => {
+  while (mountedWrappers.length) {
+    mountedWrappers.pop().unmount()
+  }
+  resetStudentContext()
+  document.body.innerHTML = ''
+})
+
+describe('学生学习首页 DashboardView（S01 / S56）', () => {
+  it('未显式选课时展示学习总览与真实学期，不静默代选课程且无营销问候', async () => {
     const wrapper = mountView()
     await flushPromises()
-    expect(studentMock.student).toHaveBeenCalledTimes(1)
+    expect(dashboardMock.student).toHaveBeenCalledTimes(1)
     expect(academicsMock.listTerms).toHaveBeenCalledWith({ page: 1, page_size: 100 })
-    expect(wrapper.get('main').attributes('data-variant')).toBeUndefined()
+    expect(wrapper.get('.dash-title').text()).toBe('学习总览')
+    expect(wrapper.text()).toContain('2026—2027 学年第一学期（秋季）')
+    expect(wrapper.text()).not.toContain('你好，')
+    expect(wrapper.text()).not.toContain('先完成今天最重要的一件事')
     expect(wrapper.get('main').attributes('data-student-class')).toBe('大数据1班')
     expect(wrapper.get('main').attributes('data-student-term')).toBe('2026—2027 学年第一学期（秋季）')
+    expect(wrapper.find('.overview-courses').text()).toContain('机器学习导论')
+    expect(wrapper.find('.overview-courses').text()).not.toContain('往期课程')
   })
 
-  it('按设计稿顺序渲染欢迎区、学期概览、学习工作区和课程区', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-    const order = wrapper.findAll('.student-dashboard > *').map((node) => node.classes())
-    expect(order[0]).toContain('welcome-section')
-    expect(order[1]).toContain('semester-overview')
-    expect(order[2]).toContain('learning-workspace')
-    expect(order[3]).toContain('course-section')
-    expect(wrapper.find('.feedback-panel').exists()).toBe(false)
-    const main = wrapper.findAll('.main-column > *').map((node) => node.classes())
-    const side = wrapper.findAll('.side-column > *').map((node) => node.classes())
-    expect(main[0]).toContain('today-focus-card')
-    expect(main[1]).toContain('task-card')
-    expect(side[0]).toContain('schedule-card')
-    expect(side[1]).toContain('announcement-card')
-  })
-
-  it('欢迎区显示真实姓名、日期、引导语和只读的当前学期', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-    expect(wrapper.get('.greeting-title').text()).toContain('张同学')
-    expect(wrapper.get('.greeting-date').text()).toMatch(/年.*月.*日/)
-    expect(wrapper.get('.welcome-copy').text()).toContain('先完成今天最重要的一件事')
-    expect(wrapper.find('select').exists()).toBe(false)
-    expect(wrapper.get('.term-display').attributes('aria-label')).toBe('当前学期')
-    expect(wrapper.get('.term-label').text()).toBe('当前学期')
-    expect(wrapper.get('.term-value').text()).toBe('2026—2027 学年第一学期（秋季）')
-  })
-
-  it('历史课程排在前面时仍按教务 active 状态识别并展示当前学期', async () => {
-    const data = dashboardData()
-    const currentName = academicTermsData.items[0].name
-    const historicalName = academicTermsData.items[1].name
-    data.courses = [
-      { ...data.courses[3], title: '历史课程', academic_term: historicalName },
-      { ...data.courses[0], title: '当前课程', academic_term: ` ${currentName} ` },
-    ]
-    studentMock.student.mockResolvedValue({ data })
-
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(wrapper.get('.term-value').text()).toBe(currentName)
-    expect(wrapper.get('.course-section').text()).toContain('当前课程')
-    expect(wrapper.get('.course-section').text()).not.toContain('历史课程')
-  })
-
-  it('没有课程时仍显示教务系统中的当前学期', async () => {
-    const data = dashboardData()
-    data.courses = []
-    studentMock.student.mockResolvedValue({ data })
-
-    const wrapper = mountView()
-    await flushPromises()
-
-    expect(wrapper.get('.term-value').text()).toBe(academicTermsData.items[0].name)
-    expect(wrapper.text()).toContain('暂无课程')
-  })
-
-  it('学期接口失败时不阻断工作台数据，并如实显示学期信息不可用', async () => {
+  it('学期接口失败时不阻断工作台并如实显示暂无学期信息', async () => {
     academicsMock.listTerms.mockRejectedValue(new Error('terms unavailable'))
-
+    assignmentsMock.list.mockResolvedValue({
+      data: { items: [{ id: 4, course_id: 2, offering_id: 21, title: '特征工程', due_at: '2099-08-02T15:59:00Z', is_submitted: false }] },
+    })
     const wrapper = mountView()
     await flushPromises()
-
-    expect(wrapper.get('.term-value').text()).toBe('暂无学期信息')
+    expect(wrapper.text()).toContain('暂无学期信息')
     expect(wrapper.text()).toContain('特征工程')
   })
 
-  it('侧栏使用行政班，课程卡显示当前课程教学班和教师', async () => {
+  it('同名课程与平行教学班不被合并，且展示区分编号', async () => {
     const data = dashboardData()
-    data.courses[0].course_offerings = [{ id: 21, class_name: 'Python A班', term_name: '2026—2027 学年第一学期（秋季）', teacher_name: '张老师', status: 'active' }]
-    studentMock.student.mockResolvedValue({ data })
+    data.courses = [
+      {
+        id: 2,
+        title: '机器学习导论',
+        academic_term: academicTermsData().items[0].name,
+        course_offerings: [
+          { id: 21, academic_term_id: 2, class_name: '一班', code: 'ML-01', teacher_name: '张老师', status: 'active' },
+          { id: 22, academic_term_id: 2, class_name: '二班', code: 'ML-02', teacher_name: '李老师', status: 'active' },
+        ],
+        route: '/student/courses/2',
+      },
+    ]
+    dashboardMock.student.mockResolvedValue({ data })
     const wrapper = mountView()
     await flushPromises()
-
-    expect(wrapper.get('main').attributes('data-student-class')).toBe('大数据1班')
-    expect(wrapper.findAll('.course-card')[0].get('.course-meta').text()).toBe(
-      '2026—2027 学年第一学期（秋季） · Python A班 · 张老师',
-    )
+    const rows = wrapper.findAll('.flat-course-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('ML-01')
+    expect(rows[1].text()).toContain('ML-02')
   })
 
-  it('今日重点使用真实课程与学习记录，并用章节和进度生成三步学习路径', async () => {
-    const wrapper = mountView()
+  it('选中单课后渲染 S01 课程页头，且继续学习按钮指向当前课程/班级的同一可达记录', async () => {
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
-    const focus = wrapper.get('.today-focus-card')
-    expect(focus.get('.focus-title').text()).toBe('机器学习导论')
-    expect(focus.get('.focus-meta').text()).toContain('学习记录 · 决策树实验')
-    expect(focus.get('.focus-meta').text()).toContain('33%')
-    expect(coursesMock.getChapters).toHaveBeenCalledWith(2, { page: 1, page_size: 100 })
-    expect(progressMock.getCourse).toHaveBeenCalledWith(2)
-    const steps = focus.findAll('.learning-step')
-    expect(steps).toHaveLength(3)
-    expect(steps.map((step) => step.get('.step-title').text())).toEqual(['数据准备', '模型训练', '综合实践'])
-    expect(steps[0].classes()).toContain('is-completed')
-    expect(steps[1].classes()).toContain('is-current')
+    expect(wrapper.get('.dash-title').text()).toBe('机器学习导论')
+    expect(wrapper.text()).toContain('张老师')
+    expect(wrapper.text()).toContain('Python A班')
+    expect(wrapper.text()).toContain('ML-A')
+    expect(wrapper.text()).toContain('课程资料')
+    expect(wrapper.text()).toContain('我的成绩')
+    expect(wrapper.get('.continue-section').text()).toContain('决策树实验')
+    expect(wrapper.get('.continue-section').text()).toContain('已完成 1 / 4 课时')
+    expect(wrapper.get('.continue-section').text()).toContain('学习进度 25%')
+    await wrapper.get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/student/courses/2/notebook/8?offering_id=21')
   })
 
-  it.each([
-    '/student/courses/2/notebook/8?from=home&offering_id=14',
-    '/student/courses/2?offering_id=14#lessons',
-  ])('按续学链接指定的授课实例加载进度：%s', async route => {
+  it('后端 continue_learning 指向其他课程时，单课页不串课而改用本班 next_lesson_id', async () => {
     const data = dashboardData()
-    data.continue_learning.route = route
-    studentMock.student.mockResolvedValue({ data })
+    data.continue_learning = {
+      kind: 'lesson_experiment',
+      title: '其他课程实验',
+      route: '/student/courses/3/notebook/99?offering_id=22',
+    }
+    dashboardMock.student.mockResolvedValue({ data })
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
+    await flushPromises()
+    expect(wrapper.get('.continue-section').text()).not.toContain('其他课程实验')
+    expect(wrapper.get('.continue-section').text()).toContain('模型训练')
+    await wrapper.get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/student/courses/2/lessons/8?offering_id=21')
+  })
+
+  it('按续学链接指定的授课实例加载进度', async () => {
+    const data = dashboardData()
+    data.continue_learning.route = '/student/courses/2/notebook/8?from=home&offering_id=14'
+    dashboardMock.student.mockResolvedValue({ data })
     const wrapper = mountView()
     await flushPromises()
     expect(progressMock.getCourse).toHaveBeenCalledWith(2, 14)
-    expect(wrapper.get('.focus-meta').text()).toContain('33%')
     await wrapper.get('.continue-btn').trigger('click')
-    expect(routerState.push).toHaveBeenCalledWith(route)
+    expect(routerState.push).toHaveBeenCalledWith('/student/courses/2/notebook/8?from=home&offering_id=14')
   })
 
-  it('未访问课时也返回 in_progress 时，只有服务端 next_lesson_id 是当前步', async () => {
-    progressMock.getCourse.mockResolvedValue({ data: {
-      ...progressData,
-      items: progressData.items.map(item => item.status === 'completed'
-        ? item : { ...item, status: 'in_progress', last_accessed_at: null }),
-    } })
-    const wrapper = mountView()
+  it('分段进度条按实际章节课时数渲染，且所有未访问课时均为 in_progress 时仅 next_lesson_id 为当前步', async () => {
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
-    const current = wrapper.findAll('[aria-current="step"]')
-    expect(current.map(step => step.get('.step-title').text())).toEqual(['模型训练'])
-    expect(wrapper.findAll('.learning-step')[2].text()).toContain('完成当前内容后继续')
+    const chapters = wrapper.findAll('.seg-chapter')
+    expect(chapters).toHaveLength(2)
+    expect(chapters[0].findAll('.seg-cell')).toHaveLength(2)
+    expect(chapters[1].findAll('.seg-cell')).toHaveLength(2)
+    const cells = wrapper.findAll('.seg-cell')
+    expect(cells[0].classes()).toContain('is-completed')
+    expect(cells[1].classes()).toContain('is-current')
+    expect(cells[2].classes()).toContain('is-pending')
+    expect(cells[3].classes()).toContain('is-pending')
+    expect(wrapper.findAll('.seg-cell[aria-current="step"]')).toHaveLength(1)
   })
 
-  it('下一课位于后续章节页时，学习路径围绕该课而不是第一章', async () => {
-    const chapters = Array.from({ length: 104 }, (_, i) => ({ lessons: [{ id: i + 1, title: '课时' + (i + 1) }] }))
-    coursesMock.getChapters.mockImplementation(async (_, { page = 1 } = {}) => ({
-      data: { items: chapters.slice((page - 1) * 100, page * 100), page_size: 100, total: 104 },
+  it('下一课位于后续章节页时翻页拉取并准确命中', async () => {
+    const many = Array.from({ length: 104 }, (_, i) => ({
+      id: i + 1,
+      order_index: i,
+      title: `章${i + 1}`,
+      lessons: [{ id: i + 1, title: `课时${i + 1}`, content_type: 'markdown' }],
     }))
-    progressMock.getCourse.mockResolvedValue({ data: { next_lesson_id: 103, items: [] } })
-    const wrapper = mountView()
+    coursesMock.getChapters.mockImplementation(async (_, { page = 1 } = {}) => ({
+      data: { items: many.slice((page - 1) * 100, page * 100), page_size: 100, total: 104 },
+    }))
+    progressMock.getCourse.mockResolvedValue({ data: { total: 104, completed: 102, percent: 98, next_lesson_id: 103, items: [] } })
+    const data = dashboardData()
+    data.continue_learning = null
+    dashboardMock.student.mockResolvedValue({ data })
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
     expect(coursesMock.getChapters).toHaveBeenCalledTimes(2)
     expect(coursesMock.getChapters).toHaveBeenLastCalledWith(2, { page: 2, page_size: 100 })
-    expect(wrapper.findAll('.step-title').map(item => item.text())).toEqual(['课时102', '课时103', '课时104'])
-    expect(wrapper.get('[aria-current="step"] .step-title').text()).toBe('课时103')
+    expect(wrapper.get('.continue-section').text()).toContain('课时103')
   })
 
-  it('仅进度不可用时，不展示猜测的学习路径，仍可继续学习', async () => {
-    progressMock.getCourse.mockRejectedValue(new Error('缺少授课实例'))
-    const wrapper = mountView()
+  it('区分进度未知与真实 0%，以及空课程无课时', async () => {
+    progressMock.getCourse.mockRejectedValueOnce(new Error('unavailable'))
+    const wUnknown = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
-    expect(wrapper.find('.learning-path').exists()).toBe(false)
-    expect(wrapper.get('.focus-meta').text()).not.toMatch(/\d+%/)
-    await wrapper.get('.continue-btn').trigger('click')
-    expect(routerState.push).toHaveBeenCalledWith(dashboardData().continue_learning.route)
+    expect(wUnknown.get('.continue-section').text()).toContain('进度未知')
+    expect(wUnknown.get('.continue-section').text()).not.toMatch(/\d+%/)
+    expect(wUnknown.findAll('.seg-cell')).toHaveLength(0)
+
+    resetStudentContext()
+    sessionStorage.clear()
+    progressMock.getCourse.mockResolvedValueOnce({ data: { total: 4, completed: 0, percent: 0, next_lesson_id: 7, items: [] } })
+    const wZero = mountView({ course_id: '2', offering_id: '21' })
+    await flushPromises()
+    expect(wZero.get('.continue-section').text()).toContain('已完成 0 / 4 课时')
+    expect(wZero.get('.continue-section').text()).toContain('学习进度 0%')
+
+    resetStudentContext()
+    sessionStorage.clear()
+    progressMock.getCourse.mockResolvedValueOnce({ data: { total: 0, completed: 0, percent: 0, next_lesson_id: null, items: [] } })
+    const wEmpty = mountView({ course_id: '2', offering_id: '21' })
+    await flushPromises()
+    expect(wEmpty.get('.continue-section').text()).toContain('暂无已发布课时')
+    expect(wEmpty.get('.continue-section').text()).not.toMatch(/\d+%/)
   })
 
-  it('继续学习和待办行只接受 /student 范围内的服务端路由', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-    await wrapper.get('.continue-btn').trigger('click')
-    await wrapper.get('.task-row').trigger('click')
-    expect(routerState.push).toHaveBeenNthCalledWith(1, '/student/courses/2/notebook/8')
-    expect(routerState.push).toHaveBeenNthCalledWith(2, '/student/assignments/4')
-    routerState.push.mockClear()
-    studentMock.student.mockResolvedValue({
+  it('已提交与全部任务来自完整接口而非 priority_items，支持类型筛选与截止排序', async () => {
+    const data = dashboardData()
+    data.priority_items = []
+    dashboardMock.student.mockResolvedValue({ data })
+    assignmentsMock.list.mockResolvedValue({
       data: {
-        ...dashboardData(),
-        continue_learning: { ...dashboardData().continue_learning, route: 'https://evil.example' },
-        priority_items: [{ ...dashboardData().priority_items[0], route: '//evil.example' }],
+        items: [
+          { id: 11, course_id: 2, offering_id: 21, title: '待交作业A', due_at: '2099-09-05T10:00:00Z', is_submitted: false },
+          { id: 12, course_id: 2, offering_id: 21, title: '已交作业B', due_at: '2099-09-01T10:00:00Z', is_submitted: true },
+        ],
       },
     })
-    const unsafeWrapper = mountView()
+    examsMock.list.mockResolvedValue({
+      data: {
+        items: [
+          { id: 21, course_id: 2, offering_id: 21, title: '进行中测验', student_status: 'in_progress', end_at: '2099-09-10T10:00:00Z', duration_minutes: 60 },
+          { id: 22, course_id: 2, offering_id: 21, title: '已评考试', student_status: 'graded', end_at: '2026-01-10T10:00:00Z' },
+        ],
+      },
+    })
+    offeringsMock.experiments.mockResolvedValue({
+      data: {
+        items: [
+          { entry_kind: 'lesson', entry_id: 8, status: 'published', deadline: '2099-09-03T10:00:00Z' },
+        ],
+      },
+    })
+    experimentsMock.listRecords.mockResolvedValue({
+      data: { items: [{ offering_id: 21, lesson_id: 8, status: 'submitted' }] },
+    })
+
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
-    await unsafeWrapper.get('.continue-btn').trigger('click')
-    await unsafeWrapper.get('.task-row').trigger('click')
+
+    // 待完成：进行中考试排在最前，共 2 项
+    const pendingRows = wrapper.findAll('.task-row')
+    expect(pendingRows).toHaveLength(2)
+    expect(pendingRows[0].text()).toContain('进行中测验')
+    expect(pendingRows[1].text()).toContain('待交作业A')
+
+    // 切到“已提交”：包含作业、考试、实验全部 3 项已提交记录
+    await wrapper.get('[data-task-tab="submitted"]').trigger('click')
+    const submittedText = wrapper.findAll('.task-row').map(r => r.text()).join('\n')
+    expect(wrapper.findAll('.task-row')).toHaveLength(3)
+    expect(submittedText).toContain('已交作业B')
+    expect(submittedText).toContain('已评考试')
+    expect(submittedText).toContain('模型训练')
+
+    // 切到“全部任务”：共 5 项
+    await wrapper.get('[data-task-tab="all"]').trigger('click')
+    expect(wrapper.findAll('.task-row')).toHaveLength(5)
+  })
+
+  it('任务子接口部分失败时保留成功数据、提示不完整并支持局部重试', async () => {
+    const data = dashboardData()
+    data.priority_items = []
+    dashboardMock.student.mockResolvedValue({ data })
+    assignmentsMock.list.mockResolvedValue({
+      data: { items: [{ id: 11, course_id: 2, offering_id: 21, title: '正常作业', due_at: '2099-09-05T10:00:00Z', is_submitted: false }] },
+    })
+    examsMock.list
+      .mockRejectedValueOnce(new Error('exam api down'))
+      .mockResolvedValueOnce({
+        data: { items: [{ id: 21, course_id: 2, offering_id: 21, title: '恢复的考试', student_status: 'ready', end_at: '2099-09-06T10:00:00Z' }] },
+      })
+
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('正常作业')
+    expect(wrapper.get('.task-partial-alert').text()).toContain('考试')
+    expect(wrapper.get('[data-task-tab="pending"]').text()).toContain('1+')
+
+    await wrapper.get('.task-partial-alert .retry-inline').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.task-partial-alert').exists()).toBe(false)
+    expect(wrapper.text()).toContain('恢复的考试')
+  })
+
+  it('继续学习按钮拒绝非 /student 范围路由', async () => {
+    const data = dashboardData()
+    data.continue_learning = { ...data.continue_learning, route: 'https://evil.example' }
+    dashboardMock.student.mockResolvedValue({ data })
+    const wrapper = mountView()
+    await flushPromises()
+    const btn = wrapper.get('.continue-btn')
+    expect(btn.attributes('disabled')).toBeDefined()
+    await btn.trigger('click')
     expect(routerState.push).not.toHaveBeenCalled()
   })
 
-  it('四项概览展示真实计数和目标文案', async () => {
-    const wrapper = mountView()
+  it('切到课程 A 时仍显示课程 B 的进行中考试提醒', async () => {
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
-    expect(wrapper.findAll('.summary-num').map((node) => node.text())).toEqual(['4', '1', '1', '2'])
-    expect(wrapper.findAll('.summary-label').map((node) => node.text())).toEqual([
-      '已加入课程', '待交作业', '即将考试', '未读公告',
-    ])
+    const banner = wrapper.get('.urgent-banner')
+    expect(banner.text()).toContain('程序设计基础')
+    expect(banner.text()).toContain('阶段测试')
+    await banner.get('.urgent-banner-action').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/student/exams/5')
   })
 
-  it('待办任务支持全部、作业、考试筛选并同步 aria-pressed', async () => {
-    const wrapper = mountView()
-    await flushPromises()
-    expect(wrapper.findAll('.task-row')).toHaveLength(3)
-    const assignment = wrapper.get('[data-filter="assignment"]')
-    const exam = wrapper.get('[data-filter="exam"]')
-    await assignment.trigger('click')
-    expect(assignment.attributes('aria-pressed')).toBe('true')
-    expect(wrapper.findAll('.task-row')).toHaveLength(1)
-    expect(wrapper.get('.task-row').text()).toContain('特征工程')
-    await exam.trigger('click')
-    expect(exam.attributes('aria-pressed')).toBe('true')
-    expect(assignment.attributes('aria-pressed')).toBe('false')
-    expect(wrapper.findAll('.task-row')).toHaveLength(1)
-    expect(wrapper.get('.task-row').text()).toContain('阶段测试')
-  })
-
-  it('日程只预览两项，今天的安排数量按所有返回的有效日程统计', async ({ onTestFinished }) => {
-    const now = new Date(2031, 9, 11, 10)
-    vi.useFakeTimers({ toFake: ['Date'] })
-    vi.setSystemTime(now)
-    onTestFinished(() => vi.useRealTimers())
+  it('最近反馈使用真实分数单位，未评分不伪造 0 分', async () => {
     const data = dashboardData()
-    data.schedule_items = [1, 2, 3, 24].map(id => ({
-      ...data.priority_items[0], id, title: '任务' + id, time_at: new Date(+now + id * 3600000).toISOString(),
-    }))
-    studentMock.student.mockResolvedValue({ data })
-    const wrapper = mountView()
+    data.recent_feedback = [
+      { kind: 'assignment', id: 1, title: '正数求和', score: 92, max_score: 100, feedback: '逻辑清晰', graded_at: '2026-08-01T08:00:00Z', route: '/student/submissions/1' },
+      { kind: 'experiment', id: 2, title: '未公开实验', score: null, max_score: null, feedback: null, graded_at: '2026-08-01T07:00:00Z', route: '/student/experiments/2' },
+    ]
+    dashboardMock.student.mockResolvedValue({ data })
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
     await flushPromises()
-    expect(wrapper.findAll('.schedule-item')).toHaveLength(2)
-    expect(wrapper.get('.schedule-note').text()).toContain('今天有 3 项安排')
+    const items = wrapper.findAll('.feedback-item')
+    expect(items).toHaveLength(2)
+    expect(items[0].text()).toContain('92 / 100 分')
+    expect(items[0].text()).toContain('逻辑清晰')
+    expect(items[1].text()).toContain('待评分')
+    expect(items[1].text()).not.toContain('0 分')
+    await items[0].get('.feedback-action').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith('/student/submissions/1')
   })
 
-  it('混用无时区 UTC 与显式时区时，日程按真实先后排序，跨日时间与待办一致', async ({ onTestFinished }) => {
+  it('快速切换 A→B→A 时，旧 A 班迟到响应不会覆盖新 A 班数据（S-T01）', async () => {
+    const oldScopedDash = deferred()
+    const oldProgress = deferred()
+    const makeFb = (title) => ({ ...dashboardData(), recent_feedback: [{ kind: 'assignment', id: 9, title, score: 90, max_score: 100, route: '/student/submissions/9' }] })
+    let seenB = false
+    let initialACalls = 0
+
+    dashboardMock.student.mockImplementation((params) => {
+      if (!params?.course_id) return Promise.resolve({ data: dashboardData() })
+      if (params.course_id === 3) {
+        seenB = true
+        return Promise.resolve({ data: makeFb('B班反馈') })
+      }
+      if (params.course_id === 2 && !seenB) {
+        initialACalls += 1
+        // 第 1 次由 context.loadScope 发起；第 2 次是视图首批加载，挂起以模拟迟到响应
+        return initialACalls === 1 ? Promise.resolve({ data: dashboardData() }) : oldScopedDash.promise
+      }
+      return Promise.resolve({ data: makeFb('A班最新反馈') })
+    })
+
+    progressMock.getCourse
+      .mockReturnValueOnce(oldProgress.promise)
+      .mockResolvedValueOnce({ data: { total: 4, completed: 2, percent: 50, next_lesson_id: 9, items: [] } })
+      .mockResolvedValueOnce({ data: { total: 4, completed: 3, percent: 75, next_lesson_id: 10, items: [] } })
+
+    const wrapper = mountView({ course_id: '2', offering_id: '21' })
+    await flushPromises()
+
+    routerState.route.query = reactive({ course_id: '3', offering_id: '22' })
+    await flushPromises()
+
+    routerState.route.query = reactive({ course_id: '2', offering_id: '21' })
+    await flushPromises()
+
+    // 旧响应后到
+    oldScopedDash.resolve({ data: makeFb('A班过期反馈') })
+    oldProgress.resolve({ data: { total: 4, completed: 0, percent: 0, next_lesson_id: 7, items: [] } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('A班最新反馈')
+    expect(wrapper.text()).not.toContain('A班过期反馈')
+    expect(wrapper.text()).toContain('学习进度 75%')
+  })
+
+  it('全课程日程抽屉按真实时区排序且统计今日全部安排，公告标记已读支持失败回滚', async ({ onTestFinished }) => {
     const first = new Date(2031, 9, 11, 1, 15)
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(first.getTime() - 60000)
     onTestFinished(() => vi.useRealTimers())
+
     const data = dashboardData()
-    data.priority_items = [
-      { ...data.priority_items[0], title: '第一项', time_at: first.toISOString() },
-      { ...data.priority_items[1], title: '第二项', time_at: new Date(+first + 3600000).toISOString().slice(0, -1) },
+    data.schedule_items = [
+      { kind: 'exam', id: 2, title: '第二项', course_title: '课程B', time_at: new Date(+first + 3600000).toISOString().slice(0, -1), route: '/student/exams/2' },
+      { kind: 'assignment', id: 1, title: '第一项', course_title: '课程A', time_at: first.toISOString(), route: '/student/assignments/1' },
+      { kind: 'assignment', id: 3, title: '无日期作业', time_at: null, route: '/student/assignments/3' },
     ]
-    studentMock.student.mockResolvedValue({ data })
-    const wrapper = mountView()
-    await flushPromises()
-    expect(wrapper.findAll('.task-row')[1].text()).toContain('02:15')
-    expect(wrapper.get('.schedule-note').text()).toContain('今天有 2 项安排')
-    expect(wrapper.get('.schedule-item').text()).toContain('第一项')
-    expect(wrapper.findAll('.schedule-time')[1].text()).toBe('10 / 11')
-  })
+    dashboardMock.student.mockResolvedValue({ data })
 
-  it('学习日程仅使用带有效时间的作业和考试，并按时间排序', async () => {
-    const data = dashboardData()
-    data.priority_items.push({
-      kind: 'assignment', id: 20, title: '无日期作业', course_title: '课程', time_at: null,
-      urgency: 'normal', route: '/student/assignments/20',
-    })
-    studentMock.student.mockResolvedValue({ data })
-    const wrapper = mountView()
-    await flushPromises()
-    const schedule = wrapper.findAll('.schedule-item')
-    expect(schedule).toHaveLength(2)
-    expect(schedule[0].text()).toContain('特征工程')
-    expect(schedule[1].text()).toContain('阶段测试')
-    expect(wrapper.get('.schedule-card').text()).not.toContain('数据清洗实验')
-    expect(wrapper.get('.schedule-card').text()).not.toContain('无日期作业')
-    expect(wrapper.get('.schedule-note').text()).toContain('今天没有截止任务')
-  })
-
-  it('独立实验没有课程章节时，用真实反馈和当前记录补齐近期学习轨迹', async () => {
-    const data = dashboardData()
-    data.continue_learning = {
-      kind: 'module_experiment',
-      title: '独立实验记录',
-      subtitle: null,
-      updated_at: '2026-08-19T04:18:00Z',
-      route: '/student/experiments/12',
-    }
-    data.recent_feedback = [
-      { id: 31, title: '函数练习反馈', score: 97, feedback: '结构清晰' },
-      { id: 30, title: '字典练习反馈', score: 88, feedback: null },
-    ]
-    studentMock.student.mockResolvedValue({ data })
     const wrapper = mountView()
     await flushPromises()
 
-    expect(coursesMock.getChapters).not.toHaveBeenCalled()
-    expect(progressMock.getCourse).not.toHaveBeenCalled()
-    const steps = wrapper.findAll('.learning-step')
-    expect(steps).toHaveLength(3)
-    expect(steps.map((step) => step.get('.step-title').text())).toEqual([
-      '字典练习反馈', '函数练习反馈', '独立实验记录',
-    ])
-    expect(steps[2].classes()).toContain('is-current')
-  })
+    await wrapper.get('.dash-date-btn').trigger('click')
+    const drawer = wrapper.get('.ws-drawer-stub[data-title="日程与公告"]')
+    expect(drawer.get('.schedule-note').text()).toContain('今天有 2 项安排')
+    const items = drawer.findAll('.schedule-item')
+    expect(items).toHaveLength(2)
+    expect(items[0].text()).toContain('第一项')
+    expect(items[1].text()).toContain('第二项')
+    expect(drawer.text()).not.toContain('无日期作业')
 
-  it('公告最多显示三条，标记已读后只将未读数安全减一', async () => {
-    const wrapper = mountView()
+    // 切到公告标签：失败回滚
+    await drawer.findAll('button[role="tab"]')[1].trigger('click')
+    announcementsMock.markRead.mockRejectedValueOnce(new Error('network'))
+    await drawer.get('.mark-read-btn').trigger('click')
     await flushPromises()
-    expect(wrapper.findAll('.announcement-item')).toHaveLength(3)
-    expect(wrapper.get('.announcement-card').text()).toContain('实验课机房调整')
-    expect(wrapper.get('.announcement-card').text()).not.toContain('公告12')
-    expect(wrapper.findAll('.summary-num')[3].text()).toBe('2')
-    await wrapper.get('.mark-read-btn').trigger('click')
-    await flushPromises()
-    expect(markReadMock.markRead).toHaveBeenCalledWith(9)
-    expect(wrapper.find('.mark-read-btn').exists()).toBe(false)
-    expect(wrapper.findAll('.summary-num')[3].text()).toBe('1')
-  })
+    expect(drawer.text()).toContain('标记已读失败')
+    expect(drawer.find('.mark-read-btn').exists()).toBe(true)
 
-  it('课程区最多三张真实课程卡，并支持课程和查看全部跳转', async () => {
-    const wrapper = mountView()
+    // 再次点击成功
+    announcementsMock.markRead.mockResolvedValueOnce({ status: 204 })
+    await drawer.get('.mark-read-btn').trigger('click')
     await flushPromises()
-    const cards = wrapper.findAll('.course-card')
-    expect(cards).toHaveLength(3)
-    expect(cards[0].text()).toContain('机器学习导论')
-    expect(cards[0].text()).toContain('Python A班')
-    expect(cards[0].text()).toContain('1 份待交')
-    expect(wrapper.get('.course-section').text()).not.toContain('往期课程')
-    await cards[0].trigger('click')
-    await wrapper.get('.all-courses-btn').trigger('click')
-    expect(routerState.push).toHaveBeenNthCalledWith(1, '/student/courses/2')
-    expect(routerState.push).toHaveBeenNthCalledWith(2, '/student/courses')
+    expect(drawer.find('.mark-read-btn').exists()).toBe(false)
   })
 
   it('聚合请求失败显示错误并可重试', async () => {
-    studentMock.student
+    dashboardMock.student
       .mockRejectedValueOnce(new Error('network'))
       .mockResolvedValueOnce({ data: dashboardData() })
+    assignmentsMock.list.mockResolvedValue({
+      data: { items: [{ id: 4, course_id: 2, offering_id: 21, title: '特征工程', due_at: '2099-08-02T15:59:00Z', is_submitted: false }] },
+    })
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('加载失败')
     await wrapper.get('.retry-btn').trigger('click')
     await flushPromises()
-    expect(studentMock.student).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('特征工程')
   })
 
-  it('全空数据展示真实空态，不出现反馈区或虚构业务数据', async () => {
-    studentMock.student.mockResolvedValue({
+  it('全空数据展示真实空态且不出现虚构百分比', async () => {
+    dashboardMock.student.mockResolvedValue({
       data: {
         student_no: null,
         teaching_classes: [],
@@ -564,41 +680,20 @@ describe('学生工作台（student workspace redesign）', () => {
     })
     const wrapper = mountView()
     await flushPromises()
-    expect(wrapper.text()).toContain('暂无学习记录')
+    expect(wrapper.text()).toContain('暂未开始课程学习')
     expect(wrapper.text()).toContain('暂无待办')
-    expect(wrapper.text()).toContain('暂无日程')
-    expect(wrapper.text()).toContain('暂无公告')
+    expect(wrapper.text()).toContain('暂无最近反馈')
     expect(wrapper.text()).toContain('暂无课程')
-    expect(wrapper.find('.feedback-panel').exists()).toBe(false)
     expect(wrapper.text()).not.toMatch(/\d+%/)
   })
 
-  it('章节或进度辅助请求失败时仍显示重点卡，但不伪造路径或百分比', async () => {
-    coursesMock.getChapters.mockRejectedValue(new Error('chapters unavailable'))
-    progressMock.getCourse.mockRejectedValue(new Error('progress unavailable'))
-    const wrapper = mountView()
-    await flushPromises()
-    expect(wrapper.get('.today-focus-card').text()).toContain('机器学习导论')
-    expect(wrapper.findAll('.learning-step')).toHaveLength(0)
-    expect(wrapper.get('.today-focus-card').text()).not.toMatch(/\d+%/)
-  })
-
-  it('源码不含设计稿中的样例业务数据', () => {
+  it('源码不含设计稿样例数据、v-html 或旧大圆角/独立字体覆盖', () => {
     const here = dirname(fileURLToPath(import.meta.url))
     const source = readFileSync(resolve(here, '../DashboardView.vue'), 'utf-8')
-    for (const sample of ['林书瑶', '12111', 'Python 与 AI 实验全流程', '统计练习：均值与方差']) {
+    for (const sample of ['林书瑶', '12111', 'Python 与 AI 实验全流程', '统计练习：均值与方差', 'v-html']) {
       expect(source).not.toContain(sample)
     }
-  })
-
-  it('沿用全局字体与收紧的圆角 token，不再保留设计稿的独立大圆角', () => {
-    const here = dirname(fileURLToPath(import.meta.url))
-    const source = readFileSync(resolve(here, '../DashboardView.vue'), 'utf-8')
-
     expect(source).not.toMatch(/--(?:display|body|mono)-font:/)
     expect(source).not.toMatch(/border-radius:\s*(?:8|9|10|16)px/)
-    expect(source).toContain('font-family: var(--font-body);')
-    expect(source).toContain('border-radius: var(--radius-lg);')
-    expect(source).toContain('border-radius: var(--radius-md);')
   })
 })

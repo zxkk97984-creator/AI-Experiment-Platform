@@ -10,12 +10,24 @@ const detail = id => ({ id, title: `题目 ${id}`, status: 'published', starter_
 async function setup() {
   const router = createRouter({ history: createMemoryHistory(), routes: [
     { path: '/student/practice/problems/:id', component: PracticeProblemView },
+    { path: '/student/practice/mine', component: { template: '<p>我的记录</p>' } },
+    { path: '/student/practice/submissions/:id', component: { template: '<p>提交详情</p>' } },
     { path: '/student/practice', component: { template: '<p>题库列表</p>' } },
   ] })
   await router.push('/student/practice/problems/1?search=sum&page=2')
   const wrapper = mount({ template: '<router-view />' }, { global: { plugins: [router, createPinia()], stubs: {
     AppLayout: { template: '<div><slot /></div>' }, Teleport: true,
-    PracticeCodeEditor: { props: ['modelValue'], emits: ['update:modelValue'], template: `<textarea :value="modelValue" @input="$emit('update:modelValue', $event.target.value)" />` },
+    PracticeCodeEditor: {
+      props: ['modelValue'],
+      emits: ['update:modelValue'],
+      setup() {
+        return {
+          captureSelection: () => ({ anchor: 4, head: 4 }),
+          restoreFocus: sel => { window.__lastRestoredSelection = sel },
+        }
+      },
+      template: `<textarea :value="modelValue" @input="$emit('update:modelValue', $event.target.value)" />`,
+    },
   } } })
   await flushPromises()
   return { wrapper, router }
@@ -27,9 +39,11 @@ describe('练习作答生命周期', () => {
     await wrapper.find('textarea').setValue('print(42)')
     await wrapper.find('nav button').trigger('click'); await flushPromises()
     expect(wrapper.find('[role="dialog"]').text()).toContain('尚未提交')
+    window.__lastRestoredSelection = null
     await wrapper.findAll('button').find(button => button.text() === '继续编辑').trigger('click'); await flushPromises()
     expect(router.currentRoute.value.params.id).toBe('1')
     expect(wrapper.find('textarea').element.value).toBe('print(42)')
+    expect(window.__lastRestoredSelection).toEqual({ anchor: 4, head: 4 })
     await wrapper.find('nav button').trigger('click'); await flushPromises()
     await wrapper.findAll('button').find(button => button.text() === '放弃并离开').trigger('click'); await flushPromises()
     expect(router.currentRoute.value.path).toBe('/student/practice')

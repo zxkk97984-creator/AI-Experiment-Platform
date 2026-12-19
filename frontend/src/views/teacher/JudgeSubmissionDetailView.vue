@@ -30,9 +30,15 @@ const forbidden = ref(false)
 const notFound = ref(false)
 
 const area = computed(() => (String(route.path || '').startsWith('/admin') ? 'admin' : 'teacher'))
+const isAdmin = computed(() => area.value === 'admin')
 const prefix = computed(() => rolePrefix(area.value))
 const defaultReturn = computed(() => `${prefix.value}/submissions/unified`)
-const returnTo = computed(() => safeReturnTo(readString(route.query?.return_to, '')) || defaultReturn.value)
+const returnTo = computed(() => {
+  const candidate = safeReturnTo(readString(route.query?.return_to, ''))
+  return candidate && (candidate === prefix.value || candidate.startsWith(`${prefix.value}/`) || candidate.startsWith(`${prefix.value}?`))
+    ? candidate
+    : defaultReturn.value
+})
 
 // 人工评分（A06）：分数 + 理由 + 乐观并发修订号
 const manualOpen = ref(false)
@@ -52,7 +58,7 @@ const headerTitle = computed(() => {
 })
 const headingContext = computed(() => {
   const d = detail.value || {}
-  const offering = context.currentOffering.value
+  const offering = isAdmin.value ? null : context.currentOffering.value
   const course = d.course_title || d.course_name || offering?.course_title || offering?.course_name || ''
   const className = d.class_name || d.offering_name || offering?.class_name || offering?.name || ''
   return { course, className }
@@ -155,7 +161,7 @@ function openAiDetail() {
 }
 
 onMounted(() => {
-  context.load()
+  if (!isAdmin.value) context.load()
   load()
 })
 </script>

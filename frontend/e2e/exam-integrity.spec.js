@@ -51,9 +51,9 @@ test('换机后旧设备写入被 409 拒绝时停止保存并提示', async ({ 
   await expect(banner).toContainText('本设备已失去答题写入权限')
   await expect(banner).toContainText('请在新设备继续作答')
 
-  // 失去权限后页面转为只读：选项禁用，且不再产生任何写入
+  // 失去权限后页面转为只读：不再显示可输入答案（S53），且不再产生任何写入
   const writes = requests.saves.length
-  await expect(page.getByRole('radio').nth(1)).toBeDisabled()
+  await expect(page.getByRole('radio')).toHaveCount(0)
   await page.waitForTimeout(1200)
   expect(requests.saves.length).toBe(writes)
 })

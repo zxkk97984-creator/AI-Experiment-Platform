@@ -1,7 +1,7 @@
 <script setup>
-// CourseIdentity：课程身份块——92–96px 浅色图标 tile（或课程封面图）+ 标题 + 元信息插槽。
-// Python 类课程用 Python 品牌图标（Logos 集）；其余按稳定标题关键词选库图标。
-// 有封面 URL 且未加载失败时优先显示封面，否则回退语义图标与纯色背景。
+// CourseIdentity：课程身份块——封面图（或克制的语义图标占位）+ 标题 + 元信息插槽。
+// Python 类课程使用 Python 品牌图标（logos 集）；其余按稳定标题关键词选库图标。
+// 有封面 URL 且未加载失败时优先显示封面，否则回退语义图标与浅色底块。
 
 import { computed, ref, watch } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
@@ -10,13 +10,12 @@ const props = defineProps({
   title: { type: String, default: '' },
   meta: { type: String, default: '' },
   coverUrl: { type: String, default: '' },
+  compact: { type: Boolean, default: false },
 })
 
 const coverFailed = ref(false)
-// 封面地址变化时重置失败状态（替换封面后新 URL 重新尝试）
 watch(() => props.coverUrl, () => { coverFailed.value = false })
 
-// 稳定关键词 → 语义图标（顺序优先，命中即选）
 const KEYWORD_ICONS = [
   { re: /机器|数据|分析|挖掘|人工智能|深度|统计|算法/, icon: 'chart' },
   { re: /编程|代码|开发|软件|网络|系统|前端|后端/, icon: 'code' },
@@ -25,15 +24,14 @@ const KEYWORD_ICONS = [
   { re: /英语|语言|写作|人文|历史/, icon: 'book' },
 ]
 
-// 图标类别 → 浅色 tile 色调（保持浅色、非渐变，贴近参考图的多彩图标块）
 const TILE_TONES = {
-  python: 'tone-blue',
-  chart: 'tone-purple',
-  code: 'tone-blue',
-  experiment: 'tone-green',
-  clipboard: 'tone-orange',
-  book: 'tone-blue',
-  course: 'tone-blue',
+  python: 'tone-neutral',
+  chart: 'tone-info',
+  code: 'tone-neutral',
+  experiment: 'tone-primary',
+  clipboard: 'tone-warning',
+  book: 'tone-neutral',
+  course: 'tone-neutral',
 }
 
 const iconName = computed(() => {
@@ -43,11 +41,12 @@ const iconName = computed(() => {
   return hit ? hit.icon : 'course'
 })
 
-const tileTone = computed(() => TILE_TONES[iconName.value] || 'tone-blue')
+const tileTone = computed(() => TILE_TONES[iconName.value] || 'tone-neutral')
+const iconSize = computed(() => (props.compact ? 20 : 24))
 </script>
 
 <template>
-  <div class="course-identity">
+  <div class="course-identity" :class="{ 'is-compact': compact }">
     <img
       v-if="coverUrl && !coverFailed"
       class="course-identity__cover"
@@ -56,11 +55,11 @@ const tileTone = computed(() => TILE_TONES[iconName.value] || 'tone-blue')
       @error="coverFailed = true"
     />
     <span v-else class="course-identity__icon" :class="tileTone" aria-hidden="true">
-      <AppIcon :name="iconName" :size="28" />
+      <AppIcon :name="iconName" :size="iconSize" />
     </span>
     <div class="course-identity__text">
       <h3 class="course-identity__title">{{ title }}</h3>
-      <div class="course-identity__meta">
+      <div v-if="meta || $slots.default" class="course-identity__meta">
         <slot>{{ meta }}</slot>
       </div>
     </div>
@@ -71,22 +70,32 @@ const tileTone = computed(() => TILE_TONES[iconName.value] || 'tone-blue')
 .course-identity {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   min-width: 0;
 }
 
-/* 封面与图标占位同尺寸，加载失败回退不产生布局跳动 */
+.course-identity.is-compact {
+  gap: 12px;
+}
+
 .course-identity__icon,
 .course-identity__cover {
   flex-shrink: 0;
-  width: 94px;
-  height: 94px;
-  border-radius: var(--radius-control, 7px);
+  width: 56px;
+  height: 56px;
+  border-radius: var(--ws-radius, 4px);
+  border: 1px solid var(--ws-border, var(--border));
+}
+
+.course-identity.is-compact .course-identity__icon,
+.course-identity.is-compact .course-identity__cover {
+  width: 40px;
+  height: 40px;
 }
 
 .course-identity__icon {
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-primary, #136548);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -95,40 +104,54 @@ const tileTone = computed(() => TILE_TONES[iconName.value] || 'tone-blue')
 .course-identity__cover {
   display: block;
   object-fit: contain;
-  background: var(--surface-raised, var(--surface-subtle));
+  background: var(--ws-surface-subtle, #f6f6f2);
 }
 
-/* 浅色 tile 色调（非渐变） */
-.course-identity__icon.tone-blue   { background: var(--accent-soft); color: var(--accent); }
-.course-identity__icon.tone-purple { background: var(--info-bg);  color: var(--info); }
-.course-identity__icon.tone-green  { background: var(--success-bg);  color: var(--success); }
-.course-identity__icon.tone-orange { background: var(--warning-bg);  color: var(--warning); }
+.course-identity__icon.tone-neutral {
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-muted, #596862);
+}
+
+.course-identity__icon.tone-primary {
+  background: var(--ws-selected, #e1ebe3);
+  color: var(--ws-primary, #136548);
+}
+
+.course-identity__icon.tone-info {
+  background: var(--ws-info-bg, #edf3f8);
+  color: var(--ws-info, #3e6a9a);
+}
+
+.course-identity__icon.tone-warning {
+  background: var(--ws-warning-bg, #fff6df);
+  color: var(--ws-warning, #9a5a16);
+}
 
 .course-identity__text {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 3px;
 }
 
 .course-identity__title {
   margin: 0;
-  font-size: 18px;
-  font-weight: 700;
-  color: var(--fg);
-  line-height: 1.3;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-family: var(--ws-font-body, var(--font-body));
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ws-ink, var(--fg));
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.course-identity.is-compact .course-identity__title {
+  font-size: 14px;
 }
 
 .course-identity__meta {
-  font-size: var(--text-sm);
-  color: var(--muted);
-  line-height: 1.5;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  font-size: var(--ws-secondary-size, 13px);
+  color: var(--ws-muted, var(--muted));
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 </style>

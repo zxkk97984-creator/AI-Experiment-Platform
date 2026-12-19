@@ -59,4 +59,15 @@ describe('material upload limits', () => {
     await wrapper.find('form').trigger('submit')
     expect(wrapper.emitted('save')[0][0]).toMatchObject({ source: 'external', file: null })
   })
+
+  it('treats a chapter seed without id as a new material with source selector and shared-course scope notice', () => {
+    const wrapper = mount(MaterialEditor, {
+      props: { ...props, material: { chapter_id: 2 }, chapters: [{ id: 2, title: '第二章' }] },
+    })
+    expect(wrapper.get('#material-editor-title').text()).toBe('添加课程资料')
+    expect(wrapper.findAll('select')).toHaveLength(4)
+    expect(wrapper.text()).toContain('共享课程')
+    expect(wrapper.text()).toContain('第二章')
+    expect(wrapper.get('button[type="submit"]').text()).toBe('保存草稿')
+  })
 })

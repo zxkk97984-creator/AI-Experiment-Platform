@@ -1,8 +1,10 @@
 <script setup>
 import AppIcon from './components/ui/AppIcon.vue'
 import { useAppStore } from './stores/app.js'
+import { useAuthStore } from './stores/auth.js'
 
 const app = useAppStore()
+const auth = useAuthStore()
 
 const toastIcon = {
   success: 'check',
@@ -30,7 +32,8 @@ const toastIcon = {
   <RouterView v-slot="{ Component, route }">
     <component :is="Component" :key="route.meta.preserveRouteView ? route.name : route.path" />
   </RouterView>
-  <div id="teacher-overlay-root" class="ta-overlay-root"></div>
+  <div id="teacher-overlay-root" class="ta-overlay-root" :data-role="auth.role || undefined"></div>
+  <div id="app-overlay-root" class="ws-overlay-root" :data-role="auth.role || undefined"></div>
 </template>
 
 <style scoped>

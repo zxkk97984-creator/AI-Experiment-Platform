@@ -1,6 +1,7 @@
 /* DAI Teacher A01 — scoped to authenticated teacher shell only.
    Never change student/admin tokens or global V2 primitives here. */
-.ta-shell {
+.ta-shell,
+.ws-shell {
   --ta-white: #ffffff;
   --ta-bg: #ffffff;
   --ta-side: #f7f7f3;
@@ -42,7 +43,8 @@
 /* Teleported dialogs/drawers/popovers live outside .ta-shell but are part of the
    same teacher UI. They must receive the complete token set or buttons inside
    them lose their background and collapse. */
-.ta-overlay-root {
+.ta-overlay-root,
+.ws-overlay-root {
   --ta-white: #ffffff;
   --ta-bg: #ffffff;
   --ta-side: #f7f7f3;
@@ -80,9 +82,12 @@
 .ta-overlay-root button, .ta-overlay-root input, .ta-overlay-root select, .ta-overlay-root textarea { font: inherit; }
 .ta-overlay-root button { cursor: pointer; justify-content: flex-start; }
 .ta-overlay-root button:disabled { cursor: not-allowed; }
-.ta-overlay-root .ta-btn, .ta-overlay-root .ta-link { color: var(--ta-ink); }
-.ta-overlay-root .ta-btn-primary, .ta-overlay-root .ta-btn-danger { color: #fff; }
-.ta-overlay-root .ta-btn-text, .ta-overlay-root .ta-link { color: var(--ta-green); }
+.ta-overlay-root .ta-btn, .ta-overlay-root .ta-link,
+.ws-overlay-root .ta-btn, .ws-overlay-root .ta-link { color: var(--ta-ink); }
+.ta-overlay-root .ta-btn-primary, .ta-overlay-root .ta-btn-danger,
+.ws-overlay-root .ta-btn-primary, .ws-overlay-root .ta-btn-danger { color: #fff; }
+.ta-overlay-root .ta-btn-text, .ta-overlay-root .ta-link,
+.ws-overlay-root .ta-btn-text, .ws-overlay-root .ta-link { color: var(--ta-green); }
 
 .ta-shell *, .ta-shell *::before, .ta-shell *::after { box-sizing: border-box; }
 .ta-shell button, .ta-shell input, .ta-shell select, .ta-shell textarea { font: inherit; color: inherit; }
@@ -233,11 +238,16 @@
 .ta-btn-text { border-color: transparent; background: transparent; color: var(--ta-green); padding-inline: 8px; }
 .ta-btn-danger { border-color: var(--ta-danger); background: var(--ta-danger); color: #fff; }
 .ta-shell .ta-btn, .ta-overlay-root .ta-btn,
+.ws-shell .ta-btn, .ws-overlay-root .ta-btn,
 .ta-shell .ta-icon-btn, .ta-shell .ta-icon-button,
+.ws-shell .ta-icon-btn, .ws-shell .ta-icon-button,
 .ta-overlay-root .ta-icon-button, .ta-overlay-root .ta-dialog-close,
-.ta-shell .ta-date-day, .ta-overlay-root .ta-date-day { justify-content: center; }
-.ta-shell .ta-btn-primary, .ta-shell .ta-btn-danger { color: #fff; }
-.ta-shell .ta-btn-text { color: var(--ta-green); }
+.ws-overlay-root .ta-icon-button, .ws-overlay-root .ta-dialog-close,
+.ta-shell .ta-date-day, .ta-overlay-root .ta-date-day,
+.ws-shell .ta-date-day, .ws-overlay-root .ta-date-day { justify-content: center; }
+.ta-shell .ta-btn-primary, .ta-shell .ta-btn-danger,
+.ws-shell .ta-btn-primary, .ws-shell .ta-btn-danger { color: #fff; }
+.ta-shell .ta-btn-text, .ws-shell .ta-btn-text { color: var(--ta-green); }
 .ta-btn-sm { min-height: 32px; padding-inline: 10px; font-size: 13px; }
 .ta-icon-button { display: inline-grid; place-items: center; width: 36px; height: 36px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #53615c; }
 .ta-icon-button:hover { background: #f0f2ed; color: var(--ta-green); }
@@ -291,7 +301,8 @@
 .ta-nowrap { white-space: nowrap; }
 
 /* Overlays: rendered at the shared root outside the shell too. */
-.ta-overlay-root { color: #222a29; font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+.ta-overlay-root,
+.ws-overlay-root { color: #222a29; font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
 .ta-dialog-backdrop { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(23 34 30 / 40%); }
 .ta-dialog {
   display: flex; flex-direction: column; width: min(var(--ta-dialog-w, 540px), calc(100vw - 32px)); max-height: 90dvh; overflow: hidden;
@@ -354,7 +365,8 @@
   .ta-content { padding-inline: 36px; }
 }
 @media (max-width: 1120px) {
-  .ta-shell { --ta-header-h: 64px; }
+  .ta-shell,
+.ws-shell { --ta-header-h: 64px; }
   .ta-topbar { padding-inline: 14px; }
   .ta-brand { min-width: 0; margin-right: 12px; }
   .ta-brand-name { font-size: 17px; }
@@ -375,7 +387,8 @@
   .ta-search-panel { top: 57px; right: 12px; }
 }
 @media (max-width: 720px) {
-  .ta-shell { --ta-header-h: 58px; --ta-pad-x: 18px; --ta-pad-top: 22px; }
+  .ta-shell,
+.ws-shell { --ta-header-h: 58px; --ta-pad-x: 18px; --ta-pad-top: 22px; }
   .ta-topbar { padding-inline: 9px; }
   .ta-brand { gap: 9px; margin-right: 0; }
   .ta-brand-mark { width: 32px; height: 32px; flex-shrink: 0; font-size: 22px; }
@@ -438,7 +451,9 @@
 /* B05 editable lesson heading: the global form-control reset (higher
    :not() specificity) must not turn the serif display title into an input. */
 .ta-shell .lesson-title-heading .title-input,
-.ta-shell .title-input {
+.ta-shell .title-input,
+.ws-shell .lesson-title-heading .title-input,
+.ws-shell .title-input {
   font: 600 32px/1.22 var(--ta-title-font) !important;
   height: auto !important;
   min-height: 40px !important;
@@ -451,5 +466,7 @@
 }
 @media (max-width: 720px) {
   .ta-shell .lesson-title-heading .title-input,
-  .ta-shell .title-input { font-size: 27px !important; }
+  .ta-shell .title-input,
+  .ws-shell .lesson-title-heading .title-input,
+  .ws-shell .title-input { font-size: 27px !important; }
 }

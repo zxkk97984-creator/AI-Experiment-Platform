@@ -3,40 +3,123 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import PracticePageHeader from '../../components/practice/PracticePageHeader.vue'
+import PracticeNavigation from '../../components/practice/PracticeNavigation.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import DsSelect from '../../components/ui/DsSelect.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
-import UiStatusPill from '../../components/ui/UiStatusPill.vue'
-import StudentPagination from '../../components/student/StudentPagination.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
+import WsPagination from '../../components/workspace/WsPagination.vue'
 import { listErrorVisible, usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
-import { COMPLETION_OPTIONS, DIFFICULTY_OPTIONS, difficultyMeta, listOf, queuePositionText, practiceResetTime } from '../../components/practice/practiceHelpers.js'
-import { practiceCatalogQuery } from '../../components/practice/practiceNavigation.js'
+import {
+  COMPLETION_OPTIONS, DIFFICULTY_OPTIONS, difficultyMeta, listOf, queuePositionText,
+} from '../../components/practice/practiceHelpers.js'
+import { extractApiQuotaResetAt, practiceCatalogQuery } from '../../components/practice/practiceNavigation.js'
 import { practiceAPI } from '../../api/practice.js'
+import { useAuthStore } from '../../stores/auth.js'
+import { formatDateTime } from '../../utils/format.js'
 
-const route = useRoute(), router = useRouter()
-const PAGE_SIZE = 20
-const problems = ref([]), total = ref(0), page = ref(1), tags = ref([]), meta = ref({})
+const route = useRoute()
+const router = useRouter()
+const auth = useAuthStore()
+
+const pageSize = ref(20)
+const problems = ref([])
+const total = ref(0)
+const page = ref(1)
+const tags = ref([])
+const meta = ref({})
 const filters = ref({ search: '', difficulty: '', tag: '', completion: 'all' })
+const quotaResetAt = ref(null)
 let searchTimer
+let composing = false
+
 const { loading, error, forbidden, quotaExhausted, load, invalidate } = usePracticeLoad(async ({ isCurrent }) => {
   const res = await practiceAPI.listProblems({
-    search: filters.value.search || undefined, difficulty: filters.value.difficulty || undefined,
-    tag: filters.value.tag || undefined, completion: filters.value.completion === 'all' ? undefined : filters.value.completion,
-    page: page.value, page_size: PAGE_SIZE,
+    search: filters.value.search || undefined,
+    difficulty: filters.value.difficulty || undefined,
+    tag: filters.value.tag || undefined,
+    completion: filters.value.completion === 'all' ? undefined : filters.value.completion,
+    page: page.value,
+    page_size: pageSize.value,
   })
   if (!isCurrent()) return res
-  problems.value = listOf(res.data); total.value = Number(res.data?.total ?? problems.value.length)
+  problems.value = listOf(res.data)
+  total.value = Number(res.data?.total ?? problems.value.length)
   meta.value = res.data?.meta || {}
+  quotaResetAt.value = extractApiQuotaResetAt(meta.value, res.data)
   tags.value = meta.value.available_tags || [...new Set(problems.value.flatMap(item => item.tags || []))].sort()
   return res
 })
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
-const activeSubmissions = computed(() => meta.value.active_submissions || [])
-const hasFilters = computed(() => Boolean(filters.value.search || filters.value.difficulty || filters.value.tag || filters.value.completion !== 'all'))
-const emptyTitle = computed(() => hasFilters.value ? '没有符合条件的题目' : '题库暂时没有已发布的题目')
-const emptyBody = computed(() => hasFilters.value ? '尝试放宽筛选条件或清空搜索关键词。' : '管理员发布练习题后会显示在这里。')
-const statusText = item => ({ solved: '已通过', attempted: '做过未通过' })[item.my_status] || '未开始'
+
+// Handle both object payloads (mock/detail) and numeric submission IDs (backend /practice/problems).
+const activeSubmissions = computed(() => {
+  const raw = meta.value.active_submissions || []
+  return raw
+    .map((item) => {
+      if (typeof item === 'number' || typeof item === 'string') {
+        const id = Number(item)
+        if (!Number.isSafeInteger(id) || id <= 0) return null
+        return { id, problem_title: '', grading_status: 'queued', queue_position: null, compact: true }
+      }
+      if (item && typeof item === 'object' && item.id != null) {
+        return { ...item, compact: false }
+      }
+      return null
+    })
+    .filter(Boolean)
+})
+
+const quotaSummary = computed(() => {
+  const limit = Number(meta.value.quota?.limit)
+  const used = Number(meta.value.quota?.used)
+  if (!Number.isFinite(limit) || limit <= 0) return ''
+  return `今日已提交 ${Number.isFinite(used) ? used : 0} / ${limit} 次`
+})
+
+const queueSummary = computed(() => {
+  const queued = Number(meta.value.queue?.queued)
+  const running = Number(meta.value.queue?.running)
+  if (!Number.isFinite(queued) && !Number.isFinite(running)) return ''
+  if ((queued || 0) <= 0 && (running || 0) <= 0) return ''
+  return `练习独立队列：排队 ${Number.isFinite(queued) ? queued : 0} / 判题中 ${Number.isFinite(running) ? running : 0}`
+})
+
+const hasFilters = computed(() => Boolean(
+  filters.value.search || filters.value.difficulty || filters.value.tag || filters.value.completion !== 'all',
+))
+const emptyTitle = computed(() => (hasFilters.value ? '没有符合条件的题目' : '题库暂时没有已发布的题目'))
+const emptyBody = computed(() => (hasFilters.value ? '尝试放宽筛选条件或清空搜索关键词。' : '管理员发布练习题后会显示在这里。'))
+
+function statusText(item) {
+  if (item.my_status === 'solved') return '已通过'
+  if (item.my_status === 'attempted') return '做过未通过'
+  return '未尝试'
+}
+
+function statusClass(item) {
+  if (item.my_status === 'solved') return 'is-solved'
+  if (item.my_status === 'attempted') return 'is-attempted'
+  return ''
+}
+
+function difficultyClass(value) {
+  if (value === 'easy') return 'is-easy'
+  if (value === 'medium') return 'is-medium'
+  if (value === 'hard') return 'is-hard'
+  return ''
+}
+
+function actionLabel(problem) {
+  if (problem.my_status === 'solved') return '再做一次'
+  if (problem.my_status === 'attempted') return '继续练习'
+  return '开始练习'
+}
+
+function activeNoticeTitle(item) {
+  if (item.compact) return `提交 #${item.id} 正在练习独立队列判题中`
+  const title = item.problem_title ? `《${item.problem_title}》` : `提交 #${item.id} `
+  return `${title}${item.grading_status === 'queued' ? (queuePositionText(item) || '排队中') : '判题中'}`
+}
 
 function applyFilters(replace = false) {
   clearTimeout(searchTimer)
@@ -44,16 +127,51 @@ function applyFilters(replace = false) {
   if (JSON.stringify(query) === JSON.stringify(practiceCatalogQuery(route.query))) return load()
   return router[replace ? 'replace' : 'push']({ path: '/student/practice', query })
 }
+
 function onSearchInput() {
-  invalidate(); clearTimeout(searchTimer); page.value = 1
-  searchTimer = setTimeout(() => applyFilters(true), 300)
+  if (composing) return
+  invalidate()
+  clearTimeout(searchTimer)
+  page.value = 1
+  searchTimer = setTimeout(() => applyFilters(true), 250)
 }
-function setFilter(key, value) { filters.value[key] = value; page.value = 1; applyFilters() }
-function clearFilters() { filters.value = { search: '', difficulty: '', tag: '', completion: 'all' }; page.value = 1; applyFilters() }
-function changePage(next) { page.value = next; applyFilters() }
+
+function onCompositionStart() {
+  composing = true
+}
+
+function onCompositionEnd() {
+  composing = false
+  onSearchInput()
+}
+
+function setFilter(key, value) {
+  filters.value[key] = value
+  page.value = 1
+  applyFilters()
+}
+
+function clearFilters() {
+  filters.value = { search: '', difficulty: '', tag: '', completion: 'all' }
+  page.value = 1
+  applyFilters()
+}
+
+function changePage(next) {
+  page.value = next
+  applyFilters()
+}
+
+function changePageSize(next) {
+  pageSize.value = next
+  page.value = 1
+  applyFilters(true)
+}
+
 function openProblem(problem) {
   router.push({ path: `/student/practice/problems/${problem.id}`, query: practiceCatalogQuery(route.query) })
 }
+
 watch(() => route.fullPath, () => {
   clearTimeout(searchTimer)
   const query = practiceCatalogQuery(route.query)
@@ -61,83 +179,373 @@ watch(() => route.fullPath, () => {
   page.value = Number(query.page || 1)
   load()
 }, { immediate: true })
+
+watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, prevRole]) => {
+  if (nextId !== prevId || nextRole !== prevRole) {
+    clearTimeout(searchTimer)
+    problems.value = []
+    total.value = 0
+    tags.value = []
+    meta.value = {}
+    quotaResetAt.value = null
+    if (nextId != null) load()
+  }
+})
+
 onBeforeUnmount(() => clearTimeout(searchTimer))
 </script>
 
 <template>
   <AppLayout content-mode="list">
-    <section class="student-practice practice-center">
-      <PracticePageHeader title="练习题库" description="从一道题开始，在练习中掌握 Python。">
-        <span class="catalog-count">共 <strong>{{ total }}</strong> 道题</span>
+    <template #sidebar="{ dismiss }">
+      <PracticeNavigation
+        mode="sidebar"
+        :tags="tags"
+        :active-tag="filters.tag"
+        @select-tag="tag => { setFilter('tag', tag === filters.tag ? '' : tag); dismiss() }"
+        @navigate="dismiss"
+      />
+    </template>
+
+    <section class="ws-page practice-center">
+      <PracticePageHeader title="练习题库">
+        <template #description>
+          <span>全平台公共题库</span>
+          <span class="sub-sep" aria-hidden="true">/</span>
+          <span>练习不计入课程总评</span>
+        </template>
+        <RouterLink to="/student/practice/mine" class="ws-btn">
+          我的记录
+          <AppIcon name="chevron-right" :size="15" aria-hidden="true" />
+        </RouterLink>
       </PracticePageHeader>
-      <PracticeNotice v-if="forbidden" tone="danger" title="权限不足" assertive>仅学生账号可以使用自主练习，请联系管理员确认账号角色。</PracticeNotice>
-      <PracticeNotice v-else-if="quotaExhausted" tone="warning" title="今日额度已用完" assertive>今日提交额度或 AI 预算已用尽，配额在本地时间 {{ practiceResetTime() }} 重置后可重试；你仍可浏览题目与历史反馈。</PracticeNotice>
-      <PracticeNotice v-for="item in activeSubmissions" :key="item.id" :tone="item.grading_status === 'queued' ? 'warning' : 'info'"
-        :title="`《${item.problem_title}》${item.grading_status === 'queued' ? queuePositionText(item) : '判题中'}`">
-        <RouterLink :to="{ path: `/student/practice/submissions/${item.id}`, query: { ...practiceCatalogQuery(route.query), from: 'catalog' } }">查看进度</RouterLink>
+
+      <PracticeNotice v-if="forbidden" tone="danger" title="权限不足" assertive>
+        仅学生账号可以使用自主练习，请联系管理员确认账号角色。
       </PracticeNotice>
-      <div v-if="!forbidden" class="practice-surface catalog-panel">
-        <form class="catalog-filters" role="search" @submit.prevent="page = 1; applyFilters()">
-          <label class="searchbox catalog-search"><AppIcon name="search" :size="16" /><input v-model="filters.search" type="search" maxlength="100" class="input" placeholder="搜索题目或关键词" aria-label="搜索练习题" @input="onSearchInput" /></label>
-          <DsSelect :model-value="filters.difficulty" aria-label="按难度筛选" host-class="catalog-select" @update:model-value="setFilter('difficulty', $event)"><option v-for="item in DIFFICULTY_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</option></DsSelect>
-          <DsSelect :model-value="filters.completion" aria-label="按完成状态筛选" host-class="catalog-select" @update:model-value="setFilter('completion', $event)"><option v-for="item in COMPLETION_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</option></DsSelect>
-          <DsSelect :model-value="filters.tag" aria-label="按标签筛选" host-class="catalog-select" @update:model-value="setFilter('tag', $event)"><option value="">全部知识点</option><option v-for="tag in tags" :key="tag" :value="tag">{{ tag }}</option></DsSelect>
-          <button v-if="hasFilters" type="button" class="btn-ghost" @click="clearFilters">清空筛选</button>
+
+      <PracticeNotice v-else-if="quotaExhausted" tone="warning" title="今日额度已用完" assertive>
+        今日提交额度或 AI 预算已用尽<template v-if="quotaResetAt">，下次重置时间 {{ formatDateTime(quotaResetAt) }}</template>；你仍可浏览题目与历史反馈。
+      </PracticeNotice>
+
+      <PracticeNotice
+        v-for="item in activeSubmissions"
+        :key="item.id"
+        :tone="item.grading_status === 'queued' ? 'warning' : 'info'"
+        :title="activeNoticeTitle(item)"
+      >
+        <RouterLink
+          class="ws-link"
+          :to="{ path: `/student/practice/submissions/${item.id}`, query: { ...practiceCatalogQuery(route.query), from: 'catalog' } }"
+        >
+          查看进度
+        </RouterLink>
+      </PracticeNotice>
+
+      <template v-if="!forbidden">
+        <div class="catalog-tabs-row">
+          <nav class="ws-tabs" role="tablist" aria-label="按完成状态筛选">
+            <button
+              v-for="option in COMPLETION_OPTIONS"
+              :key="option.value"
+              type="button"
+              class="ws-tab"
+              :class="{ 'is-active': filters.completion === option.value }"
+              role="tab"
+              :aria-selected="filters.completion === option.value"
+              @click="setFilter('completion', option.value)"
+            >
+              {{ option.label }}
+            </button>
+          </nav>
+          <p v-if="quotaSummary || queueSummary" class="catalog-runtime-meta">
+            <span v-if="quotaSummary">{{ quotaSummary }}</span>
+            <span v-if="quotaSummary && queueSummary" class="sub-sep" aria-hidden="true">·</span>
+            <span v-if="queueSummary">{{ queueSummary }}</span>
+          </p>
+        </div>
+
+        <form class="ws-toolbar catalog-filters" role="search" @submit.prevent="page = 1; applyFilters()">
+          <DsSelect
+            :model-value="filters.difficulty"
+            aria-label="按难度筛选"
+            host-class="catalog-select"
+            @update:model-value="setFilter('difficulty', $event)"
+          >
+            <option v-for="item in DIFFICULTY_OPTIONS" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </DsSelect>
+
+          <DsSelect
+            :model-value="filters.tag"
+            aria-label="按标签筛选"
+            host-class="catalog-select"
+            @update:model-value="setFilter('tag', $event)"
+          >
+            <option value="">全部知识点</option>
+            <option v-for="tag in tags" :key="tag" :value="tag">{{ tag }}</option>
+          </DsSelect>
+
+          <button v-if="hasFilters" type="button" class="ws-btn ws-btn-text ws-btn-sm" @click="clearFilters">
+            清空筛选
+          </button>
+
+          <label class="ws-toolbar-end catalog-search">
+            <AppIcon name="search" :size="16" class="catalog-search-icon" aria-hidden="true" />
+            <input
+              v-model="filters.search"
+              type="search"
+              maxlength="100"
+              class="ws-input catalog-search-input"
+              placeholder="题目或关键词"
+              aria-label="搜索练习题"
+              @input="onSearchInput"
+              @compositionstart="onCompositionStart"
+              @compositionend="onCompositionEnd"
+            />
+          </label>
         </form>
-        <DashboardAsyncState :loading="loading" :error="listErrorVisible(error, forbidden)" :empty="!problems.length" :empty-title="emptyTitle" :empty-body="emptyBody" @retry="load">
-          <table v-if="problems.length" class="problem-table">
-            <caption class="sr-only">练习题目列表</caption>
-            <thead><tr><th scope="col">题目 / 知识点</th><th scope="col">难度</th><th scope="col">我的状态</th><th scope="col">最高分</th><th scope="col">通过人数</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
-            <tbody><tr v-for="problem in problems" :key="problem.id" class="problem-row" :class="{ 'is-solved': problem.my_status === 'solved' }">
-              <td class="problem-identity"><button type="button" class="problem-title" @click="openProblem(problem)"><span class="problem-number">{{ problem.id }}.</span>{{ problem.title }}</button><div class="problem-tags"><span v-for="tag in problem.tags || []" :key="tag" class="practice-tag">{{ tag }}</span></div></td>
-              <td class="problem-difficulty"><UiStatusPill :tone="difficultyMeta(problem.difficulty).tone" :label="difficultyMeta(problem.difficulty).label" /></td>
-              <td class="problem-status"><span :class="{ 'status-solved': problem.my_status === 'solved' }">{{ statusText(problem) }}</span></td>
-              <td class="problem-score mono"><span class="mobile-label">最高分 </span>{{ problem.my_best_score ?? '—' }}</td>
-              <td class="problem-solvers mono"><span class="mobile-label">通过 </span>{{ problem.distinct_solvers ?? 0 }}<span class="mobile-label"> 人</span></td>
-              <td class="problem-action"><button type="button" class="btn-outline" @click="openProblem(problem)">{{ problem.my_status === 'solved' ? '再次练习' : problem.my_status === 'attempted' ? '继续练习' : '开始作答' }}<AppIcon name="arrow-right" :size="14" /></button></td>
-            </tr></tbody>
-          </table>
+
+        <DashboardAsyncState
+          :loading="loading"
+          :error="listErrorVisible(error, forbidden)"
+          :empty="!problems.length"
+          :empty-title="emptyTitle"
+          :empty-body="emptyBody"
+          @retry="load"
+        >
+          <div v-if="problems.length" class="ws-table-wrap">
+            <table class="ws-table is-stackable problem-table">
+              <caption class="ws-sr-only">练习题目列表</caption>
+              <thead>
+                <tr>
+                  <th scope="col" class="col-identity">题目与知识点</th>
+                  <th scope="col" class="col-difficulty">难度</th>
+                  <th scope="col" class="col-status">我的状态</th>
+                  <th scope="col" class="col-score">最高分</th>
+                  <th scope="col" class="col-solvers">通过人数</th>
+                  <th scope="col" class="col-action">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="problem in problems"
+                  :key="problem.id"
+                  class="problem-row"
+                  :class="{ 'is-solved': problem.my_status === 'solved' }"
+                >
+                  <td class="problem-identity" data-label="题目">
+                    <button type="button" class="problem-title" @click="openProblem(problem)">
+                      {{ problem.title }}
+                    </button>
+                    <p v-if="(problem.tags || []).length" class="problem-tags">
+                      {{ problem.tags.join(' · ') }}
+                    </p>
+                  </td>
+                  <td data-label="难度">
+                    <span class="problem-difficulty" :class="difficultyClass(problem.difficulty)">
+                      {{ difficultyMeta(problem.difficulty).label }}
+                    </span>
+                  </td>
+                  <td data-label="我的状态">
+                    <span class="problem-status" :class="statusClass(problem)">
+                      {{ statusText(problem) }}
+                    </span>
+                  </td>
+                  <td class="is-numeric" data-label="最高分">
+                    {{ problem.my_best_score ?? '—' }}
+                  </td>
+                  <td class="is-numeric" data-label="通过人数">
+                    {{ problem.distinct_solvers ?? 0 }} 人
+                  </td>
+                  <td class="problem-action is-actions" data-label="操作">
+                    <button type="button" class="ws-link" @click="openProblem(problem)">
+                      {{ actionLabel(problem) }}
+                    </button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </DashboardAsyncState>
-        <div v-if="!loading && problems.length" class="catalog-footer"><span class="practice-muted">每页 {{ PAGE_SIZE }} 题 · 共 {{ total }} 题</span><StudentPagination v-if="pageCount > 1" :current-page="page" :page-count="pageCount" :total="total" :page-size="PAGE_SIZE" @change="changePage" /></div>
-      </div>
-      <p class="practice-muted catalog-note">练习成绩与排名仅用于自主训练，不计入课程总评。</p>
+
+        <WsPagination
+          v-if="!loading && problems.length"
+          :page="page"
+          :page-size="pageSize"
+          :total="total"
+          :page-size-options="[10, 20, 50]"
+          total-suffix="道题"
+          aria-label="练习题库分页"
+          @change="changePage"
+          @size-change="changePageSize"
+        />
+
+        <p class="catalog-note">
+          练习成绩与排名独立于课程总评，判题使用独立队列，不与课程作业或考试混用。
+        </p>
+      </template>
     </section>
   </AppLayout>
 </template>
 
 <style scoped>
-.catalog-count { font-size: var(--text-sm); color: var(--muted); }
-.catalog-count strong { color: var(--fg); font-size: var(--text-xl); margin-inline: var(--space-1); }
-.catalog-filters { display: flex; gap: var(--space-3); flex-wrap: wrap; padding: var(--space-4); border-bottom: 1px solid var(--border); align-items: center; }
-.catalog-search { flex: 1 1 260px; min-width: 0; }
-.catalog-select { flex: 0 1 140px; min-width: 120px; }
-.problem-table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
-.problem-table th { padding: var(--space-3) var(--space-4); color: var(--muted); font-size: var(--text-xs); font-weight: 500; text-align: left; background: var(--surface-sunken); }
-.problem-table td { padding: var(--space-4); border-top: 1px solid var(--border); vertical-align: middle; }
-.problem-row:hover { background: var(--accent-faint); }
-.problem-identity { width: 42%; }
-.problem-title { padding: 0; display: inline; border: 0; background: transparent; text-align: left; font-weight: 600; color: var(--fg); line-height: 1.7; overflow-wrap: anywhere; cursor: pointer; }
-.problem-title:hover { color: var(--accent); }
-.problem-number { font-weight: 400; color: var(--faint); margin-right: var(--space-2); }
-.problem-tags { display: flex; gap: var(--space-1); flex-wrap: wrap; margin-top: var(--space-2); }
-.problem-status { color: var(--muted); }
-.status-solved { color: var(--accent); font-weight: 600; }
-.problem-action { text-align: right; white-space: nowrap; }
-.problem-action button { gap: var(--space-2); }
-.mobile-label { display: none; }
-.catalog-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-4); border-top: 1px solid var(--border); }
-.catalog-note { margin: 0; }
-@media (max-width: 640px) {
-  .catalog-filters { gap: var(--space-2); padding: var(--space-3); }
-  .catalog-search { flex-basis: 100%; }
-  .catalog-select { flex: 1 1 130px; }
-  .problem-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .problem-table tbody { display: block; }
-  .problem-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); padding: var(--space-4); gap: var(--space-3); border-bottom: 1px solid var(--border); }
-  .problem-table td { display: block; padding: 0; border: 0; min-width: 0; }
-  .problem-table .problem-identity { grid-column: 1 / -1; width: auto; }
-  .problem-status { text-align: right; }
-  .problem-action { grid-column: 1 / -1; text-align: left; }
-  .mobile-label { display: inline; color: var(--muted); }
+.practice-center {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.practice-center :deep(.practice-notice) {
+  border: 0;
+  border-left: 3px solid var(--ws-border-strong);
+  border-radius: var(--ws-radius);
+  padding: 12px 16px;
+  background: var(--ws-surface-subtle);
+}
+
+.practice-center :deep(.practice-notice.is-warning) {
+  border-left-color: #b67b25;
+  background: var(--ws-warning-bg);
+}
+
+.practice-center :deep(.practice-notice.is-danger) {
+  border-left-color: var(--ws-danger);
+  background: var(--ws-danger-bg);
+}
+
+.practice-center :deep(.practice-notice.is-info) {
+  border-left-color: var(--ws-info);
+  background: var(--ws-info-bg);
+}
+
+.sub-sep {
+  color: var(--ws-border-strong);
+}
+
+.catalog-tabs-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.catalog-runtime-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0;
+  color: var(--ws-muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.catalog-filters {
+  gap: 12px;
+}
+
+.catalog-select {
+  width: 152px;
+  flex: 0 0 auto;
+}
+
+.catalog-search {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 248px;
+  max-width: 100%;
+}
+
+.catalog-search-icon {
+  position: absolute;
+  left: 12px;
+  color: var(--ws-muted);
+  pointer-events: none;
+}
+
+.catalog-search-input {
+  padding-left: 36px;
+}
+
+.col-identity { width: 42%; }
+.col-difficulty { width: 11%; }
+.col-status { width: 13%; }
+.col-score { width: 11%; }
+.col-solvers { width: 12%; }
+.col-action { width: 11%; text-align: right; }
+
+.problem-table thead th.col-action {
+  text-align: right;
+}
+
+.problem-table tbody td {
+  height: 64px;
+}
+
+.problem-title {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ws-ink);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.problem-title:hover {
+  color: var(--ws-primary);
+}
+
+.problem-tags {
+  margin: 3px 0 0;
+  color: var(--ws-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.problem-difficulty {
+  color: var(--ws-ink);
+  font-size: 13px;
+}
+
+.problem-difficulty.is-hard {
+  color: var(--ws-danger);
+}
+
+.problem-status {
+  color: var(--ws-muted);
+  font-size: 13px;
+}
+
+.problem-status.is-solved {
+  color: var(--ws-primary);
+  font-weight: 500;
+}
+
+.problem-status.is-attempted {
+  color: var(--ws-warning);
+  font-weight: 500;
+}
+
+.catalog-note {
+  margin: 0;
+  color: var(--ws-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+@media (max-width: 720px) {
+  .catalog-select {
+    flex: 1 1 140px;
+    width: auto;
+  }
+  .catalog-search {
+    width: 100%;
+    margin-left: 0;
+  }
 }
 </style>

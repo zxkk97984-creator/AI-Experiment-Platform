@@ -71,8 +71,9 @@ const summary = reactive({ total: 0, pending: 0, graded: 0, review: 0, failed: 0
 const filterOptions = reactive({ courses: [], entries: [], offerings: [] })
 
 const area = computed(() => (String(route.path || '').startsWith('/admin') ? 'admin' : 'teacher'))
+const isAdmin = computed(() => area.value === 'admin')
 const listPath = computed(() => `${rolePrefix(area.value)}/submissions/unified`)
-const contextReadonly = computed(() => Boolean(context.isReadonly.value))
+const contextReadonly = computed(() => !isAdmin.value && Boolean(context.isReadonly.value))
 const isReadonly = computed(() => contextReadonly.value || payloadReadonly.value ||
   ['1', 'true'].includes(readString(route.query?.readonly, '')))
 
@@ -88,6 +89,9 @@ const statusMap = {
   graded: { label: '已评分', tone: 'is-green' },
   review_required: { label: '待复核', tone: 'is-warn' },
   failed: { label: '失败', tone: 'is-danger' },
+  submitted: { label: '已提交', tone: 'is-info' },
+  accepted: { label: '已通过', tone: 'is-green' },
+  wrong_answer: { label: '答案错误', tone: 'is-danger' },
 }
 const kindMap = { experiment: '实验', assignment: '作业', exam: '考试' }
 const gradingSourceMap = { manual: '教师覆盖', ai: 'AI 评分', auto: '自动判题', pending: '待处理' }
@@ -143,7 +147,10 @@ const selectedEntry = computed({
 
 const offeringOptions = computed(() => {
   const map = new Map()
-  for (const offering of [...(filterOptions.offerings || []), ...(context.visibleOfferings.value || [])]) {
+  const sourceOfferings = isAdmin.value
+    ? (filterOptions.offerings || [])
+    : [...(filterOptions.offerings || []), ...(context.visibleOfferings.value || [])]
+  for (const offering of sourceOfferings) {
     if (offering?.id == null) continue
     const display = offeringDisplay(offering)
     map.set(String(offering.id), {
@@ -200,7 +207,7 @@ const sortOptions = [
 const headingContext = computed(() => {
   let offering = null
   if (filters.offeringId) offering = offeringOptions.value.find((o) => String(o.id) === String(filters.offeringId)) || null
-  if (!offering) {
+  if (!offering && !isAdmin.value) {
     const current = context.currentOffering.value
     if (current) {
       const display = offeringDisplay(current)
@@ -258,7 +265,11 @@ function currentQueryObject() {
 }
 const currentQuery = computed(() => currentQueryObject())
 const currentPath = computed(() => buildPath(listPath.value, currentQuery.value))
-const dashboardLink = computed(() => (filters.offeringId ? `/${area.value}?offering_id=${encodeURIComponent(filters.offeringId)}` : `/${area.value}`))
+const dashboardLink = computed(() => (
+  isAdmin.value
+    ? '/admin'
+    : (filters.offeringId ? `/${area.value}?offering_id=${encodeURIComponent(filters.offeringId)}` : `/${area.value}`)
+))
 const experimentQueueLink = computed(() => ({
   path: `${rolePrefix(area.value)}/submissions`,
   query: { return_to: currentPath.value },
@@ -408,10 +419,18 @@ watch(() => route.query, (next) => {
   load()
 })
 
+const ADMIN_SHARED_DETAIL_RE = /^\/teacher\/((?:submissions|judge-submissions|ai-grading)\/\d+|exams\/\d+\/grades\/\d+)([?#].*)?$/
+
 function resolveRowRoute(row) {
-  const serverRoute = safeInternalPath(row?.route)
-  if (serverRoute) return serverRoute
   const prefix = rolePrefix(area.value)
+  const serverRoute = safeInternalPath(row?.route)
+  if (serverRoute) {
+    if (serverRoute.startsWith(`${prefix}/`)) return serverRoute
+    if (isAdmin.value) {
+      const matched = serverRoute.match(ADMIN_SHARED_DETAIL_RE)
+      if (matched) return `/admin/${matched[1]}${matched[2] || ''}`
+    }
+  }
   if (row.kind === 'experiment') return `${prefix}/submissions/${row.id}`
   if (row.kind === 'assignment') return `${prefix}/judge-submissions/${row.id}`
   if (row.kind === 'exam') {
@@ -447,7 +466,7 @@ function actionLabel(row) {
 
 onMounted(() => {
   mounted = true
-  context.load()
+  if (!isAdmin.value) context.load()
   loadOptions()
   load()
 })
@@ -472,11 +491,11 @@ onBeforeUnmount(() => {
               <span>{{ headingContext.className }}</span>
               <template v-if="headingContext.code"><span class="ta-sep">·</span><span>{{ headingContext.code }}</span></template>
             </template>
-            <span v-else>统一查看实验、作业与考试提交</span>
+            <span v-else>{{ isAdmin ? '全平台 / 课程教学任务' : '统一查看实验、作业与考试提交' }}</span>
           </p>
         </div>
         <div class="ta-page-actions">
-          <router-link v-if="originFrom === 'dashboard'" class="ta-btn ta-btn-ghost" :to="dashboardLink">返回工作台</router-link>
+          <router-link v-if="originFrom === 'dashboard'" class="ta-btn ta-btn-ghost" :to="dashboardLink">{{ isAdmin ? '返回管理概览' : '返回工作台' }}</router-link>
           <router-link class="ta-btn ta-btn-ghost" :to="experimentQueueLink">实验提交</router-link>
         </div>
       </header>
@@ -542,12 +561,12 @@ onBeforeUnmount(() => {
                   <th scope="col">学生</th>
                   <th scope="col">来源</th>
                   <th scope="col">任务名称</th>
-                  <th scope="col">课程 / 班级</th>
-                  <th scope="col">次数</th>
+                  <th scope="col" class="sm-col-course">课程 / 班级</th>
+                  <th scope="col" class="sm-col-attempt">次数</th>
                   <th scope="col">状态</th>
                   <th scope="col" class="is-numeric">分数</th>
-                  <th scope="col">最后提交</th>
-                  <th scope="col" class="is-actions">操作</th>
+                  <th scope="col" class="sm-col-time">最后提交</th>
+                  <th scope="col" class="is-actions sm-col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -562,22 +581,25 @@ onBeforeUnmount(() => {
                   </td>
                   <td class="sm-task-cell">
                     <span class="sm-cell-main sm-wrap-text">{{ row.entry_title || '未命名任务' }}</span>
+                    <div v-if="row.class_name || row.offering_name || row.course_title" class="sm-cell-sub sm-task-offering-inline">
+                      {{ [row.class_name || row.offering_name, row.course_title].filter(Boolean).join(' · ') }}
+                    </div>
                   </td>
-                  <td>
+                  <td class="sm-col-course">
                     <span class="sm-cell-main">{{ row.course_title || '—' }}</span>
                     <div v-if="row.class_name || row.offering_name || row.term_name" class="sm-cell-sub">
                       {{ [row.class_name || row.offering_name, row.term_name].filter(Boolean).join(' · ') }}
                     </div>
                   </td>
-                  <td class="sm-nowrap">{{ attemptText(row) }}</td>
+                  <td class="sm-nowrap sm-col-attempt">{{ attemptText(row) }}</td>
                   <td><span class="ta-badge" :class="statusInfo(row).tone">{{ statusInfo(row).label }}</span></td>
                   <td class="is-numeric score-cell">
                     <template v-if="row.score != null">{{ formatSubmissionScore(row.score) }}</template>
                     <template v-else-if="row.ai_score != null">AI {{ formatSubmissionScore(row.ai_score) }}</template>
                     <template v-else>—</template>
                   </td>
-                  <td class="sm-nowrap sm-muted">{{ formatDateTime(row.submitted_at) }}</td>
-                  <td class="is-actions">
+                  <td class="sm-nowrap sm-muted sm-col-time">{{ formatDateTime(row.submitted_at) }}</td>
+                  <td class="is-actions sm-col-actions">
                     <button type="button" class="ta-link sm-row-action row-action" @click.stop="openRow(row)">{{ actionLabel(row) }}</button>
                   </td>
                 </tr>
@@ -609,7 +631,23 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ta-line-strong, #cfd5cf); border-radius: var(--ta-radius, 4px); background: #fff; color: #53615c;
 }
 .sm-search:focus-within { border-color: var(--ta-green, #136548); box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
-.sm-search-input { flex: 1; min-width: 0; height: 36px; padding: 0; border: 0; outline: 0; background: transparent; font-size: 13px; color: var(--ta-ink, #222a29); }
+.sm-search-input,
+.sm-search input[type="search"].sm-search-input {
+  flex: 1;
+  width: auto !important;
+  min-width: 0;
+  height: 100% !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-size: 13px;
+  color: var(--ta-ink, #222a29);
+}
 .sm-search-clear { display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #66706c; }
 .sm-search-clear:hover { background: #f0f2ed; color: var(--ta-green, #136548); }
 .sm-clear-btn { min-height: 36px; font-size: 13px; }
@@ -625,6 +663,7 @@ onBeforeUnmount(() => {
 .sm-nowrap { white-space: nowrap; }
 .sm-muted { color: var(--ta-muted, #66706c); font-size: 13px; }
 .sm-task-cell { min-width: 140px; }
+.sm-task-offering-inline { display: none; }
 .sm-row-action { font-size: 14px; min-height: 32px; padding: 0; }
 .sm-skeleton { display: grid; gap: 1px; border-top: 1px solid var(--ta-line, #e1e4df); }
 .sm-skeleton-row { display: grid; grid-template-columns: 1.1fr .7fr 1.4fr 1.2fr .6fr; gap: 24px; padding: 18px 14px; border-bottom: 1px solid var(--ta-line, #e1e4df); }
@@ -639,10 +678,16 @@ onBeforeUnmount(() => {
   .sm-search { width: 100%; }
   .sm-filters :deep(.sm-select) { flex: 1 1 170px; }
   .sm-filters :deep(.sm-select-native) { min-width: 0; }
+  .sm-table { min-width: 0; width: 100%; }
+  .sm-col-course, .sm-col-attempt, .sm-col-time { display: none; }
+  .sm-task-offering-inline { display: block; }
+  .sm-col-actions { white-space: nowrap; }
 }
 @media (max-width: 640px) {
   .sm-filters { gap: 9px; }
-  .sm-table { min-width: 820px; }
+  .sm-table { min-width: 560px; }
+  .sm-col-actions { position: sticky; right: 0; background: var(--ta-white, #ffffff); box-shadow: -8px 0 12px -10px rgb(34 42 41 / 25%); }
+  .sm-table thead .sm-col-actions { background: var(--ws-surface-subtle, #f6f6f2); z-index: 3; }
   .sm-state { min-height: 220px; }
   .sm-search { height: 44px; }
 }

@@ -15,7 +15,7 @@ test.describe('作业提交判题流程', () => {
     await page.goto('/student/assignments')
     const assignmentRow = page.locator('tbody tr', { hasText: 'E2E 测试作业' }).first()
     await expect(assignmentRow).toBeVisible({ timeout: 15000 })
-    await assignmentRow.getByRole('button', { name: '进入', exact: true }).click()
+    await assignmentRow.getByRole('button', { name: /开始作答|继续作答|查看提交|查看结果|查看题目|进入/ }).click()
     await expect(page).toHaveURL(/\/student\/assignments\/\d+/, { timeout: 15000 })
 
     // 代码编辑器存在。若本机种子库已有成功提交，编辑器会只读并直接显示既有结果；
@@ -24,7 +24,11 @@ test.describe('作业提交判题流程', () => {
     await expect(editor).toBeVisible({ timeout: 10000 })
     if (await editor.isEditable()) {
       await editor.fill('def add(a, b):\n    return a + b')
-      await page.getByRole('button', { name: '提交代码' }).click()
+      await page.locator('.btn-submit-code').click()
+      const confirmBtn = page.getByTestId('confirm-submit-btn')
+      if (await confirmBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+        await confirmBtn.click()
+      }
     } else {
       await expect(editor).toBeDisabled()
     }

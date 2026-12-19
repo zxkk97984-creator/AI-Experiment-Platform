@@ -104,10 +104,44 @@ describe('PracticeMineView', () => {
     expect(wrapper.find('a[href="/student/practice/submissions/22"]').exists()).toBe(true)
   })
 
-  it('额度耗尽时提示今日额度已用完', async () => {
-    api.getMine.mockResolvedValue({ data: { summary: {}, items: [historyRow], total: 1, meta: { quota_exhausted: true } } })
+  it('额度耗尽时提示今日额度已用完且不伪造重置时间，显式返回时才展示', async () => {
+    api.getMine.mockResolvedValueOnce({ data: { summary: { submission_count: 5 }, items: [historyRow], total: 1, meta: { quota_exhausted: true } } })
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('今日额度已用完')
+    expect(wrapper.text()).toContain('共 5 次提交')
+    expect(wrapper.text()).not.toContain('下次重置时间')
+    wrapper.unmount()
+
+    api.getMine.mockResolvedValueOnce({
+      data: { summary: {}, items: [historyRow], total: 1, meta: { quota_exhausted: true, next_reset_at: '2026-10-14T00:00:00Z' } },
+    })
+    const wrapper2 = await mountView()
+    await flushPromises()
+    expect(wrapper2.text()).toContain('下次重置时间')
+    wrapper2.unmount()
+  })
+
+  it('展示提交版本与判题方式，卸载后停止轮询', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      api.getMine.mockResolvedValue({
+        data: {
+          summary: {},
+          items: [{ ...historyRow, id: 25, grading_mode: 'ai', grading_version: 3, grading_version_stale: true, grading_status: 'queued', queue_position: 1 }],
+          total: 1,
+        },
+      })
+      const wrapper = await mountView()
+      await flushPromises()
+      expect(wrapper.text()).toContain('AI 综合')
+      expect(wrapper.text()).toContain('v3')
+      expect(wrapper.text()).toContain('旧版本')
+      wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(9000)
+      expect(api.getMine).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

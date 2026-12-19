@@ -1,8 +1,8 @@
 <script setup>
-/** 学生实验目录展示组件：状态 tab、搜索排序、表格与分页。数据与请求全部由父组件驱动。 */
+/** 学生实验目录展示组件（S18）：状态 tab、筛选搜索排序、表格与分页。数据与请求由父组件驱动。 */
 import { computed } from 'vue'
-import UiStatusPill from '../ui/UiStatusPill.vue'
 import AppIcon from '../ui/AppIcon.vue'
+import WsSelect from '../workspace/WsSelect.vue'
 import StudentPagination from './StudentPagination.vue'
 import { formatDateTime } from '../../utils/format.js'
 import { EXPERIMENT_STATUS_MAP, statusBadge } from '../../utils/status.js'
@@ -19,20 +19,47 @@ const props = defineProps({
   query: { type: String, default: '' },
   sortBy: { type: String, default: 'default' },
   summary: { type: Object, required: true },
+  courseOptions: { type: Array, default: () => [] },
+  selectedCourse: { type: String, default: '' },
+  selectedKind: { type: String, default: '' },
+  showKindFilter: { type: Boolean, default: false },
 })
-const emit = defineEmits(['retry', 'page', 'open', 'update:query', 'update:sort-by', 'select-status'])
+const emit = defineEmits([
+  'retry',
+  'page',
+  'open',
+  'update:query',
+  'update:sort-by',
+  'update:selected-course',
+  'update:selected-kind',
+  'select-status',
+])
+
+const kindOptions = [
+  { value: '', label: '全部类型' },
+  { value: 'module', label: '独立实验' },
+  { value: 'lesson', label: '课时实验' },
+]
 
 const statusTabs = computed(() => [
-  { value: '', label: '全部', count: props.summary.total },
+  { value: '', label: '全部实验', count: props.summary.total },
   { value: 'started', label: '进行中', count: props.summary.started },
   { value: 'not_started', label: '未开始', count: props.summary.not_started },
   { value: 'submitted', label: '已提交', count: props.summary.submitted },
   { value: 'graded', label: '已评分', count: props.summary.graded },
 ])
-const isFiltered = computed(() => Boolean(props.query || props.activeStatus))
+
+const isFiltered = computed(() => Boolean(props.query || props.activeStatus || props.selectedCourse || props.selectedKind))
 
 function statusMeta(value) {
   return statusBadge(EXPERIMENT_STATUS_MAP, value)
+}
+
+function statusToneClass(value) {
+  if (value === 'graded' || value === 'completed') return 'is-ink'
+  if (value === 'started') return 'is-primary'
+  if (value === 'submitted') return 'is-primary'
+  return 'is-muted'
 }
 
 function actionLabel(value) {
@@ -40,96 +67,151 @@ function actionLabel(value) {
   if (value === 'graded') return '查看实验'
   return '继续实验'
 }
+
+function kindLabel(entry) {
+  if (entry.entry_kind === 'lesson' || entry.lesson_id != null) return '课时实验 · Notebook'
+  if (entry.progression_enabled) return '分关实验'
+  if (entry.lab_enabled) return '独立实验 · 训练与评测'
+  return '独立实验 · Notebook'
+}
+
+function windowText(entry) {
+  const close = entry.close_at || entry.deadline
+  const open = entry.open_at
+  if (open && close) return `${formatDateTime(open)} – ${formatDateTime(close)}`
+  if (close) return `截止 ${formatDateTime(close)}`
+  if (open) return `${formatDateTime(open)} 开放`
+  return ''
+}
+
+function rowKey(entry) {
+  const kind = entry.entry_kind || (entry.lesson_id != null ? 'lesson' : 'module')
+  return `${kind}:${entry.offering_id || 'legacy'}:${entry.id}`
+}
 </script>
 
 <template>
-  <section class="catalog-section">
-    <div class="catalog-toolbar">
-      <div class="status-tabs" role="tablist" aria-label="按实验状态筛选">
+  <section class="catalog-section" aria-label="实验目录">
+    <div class="ws-tabs status-tabs" role="tablist" aria-label="按实验状态筛选">
+      <button
+        v-for="tab in statusTabs"
+        :key="tab.value || 'all'"
+        type="button"
+        role="tab"
+        class="ws-tab"
+        :aria-selected="activeStatus === tab.value"
+        :class="{ active: activeStatus === tab.value, 'is-active': activeStatus === tab.value }"
+        @click="emit('select-status', tab.value)"
+      >
+        <span>{{ tab.label }}</span>
+        <span class="tab-count ws-mono">{{ tab.count }}</span>
+      </button>
+    </div>
+
+    <div class="ws-toolbar catalog-toolbar">
+      <div v-if="courseOptions.length > 1" class="filter-select filter-select--course">
+        <WsSelect
+          :model-value="selectedCourse"
+          :options="courseOptions"
+          aria-label="按课程筛选"
+          placeholder="全部课程"
+          @update:model-value="emit('update:selected-course', $event ?? '')"
+        />
+      </div>
+      <div v-if="showKindFilter" class="filter-select">
+        <WsSelect
+          :model-value="selectedKind"
+          :options="kindOptions"
+          aria-label="按实验类型筛选"
+          placeholder="全部类型"
+          @update:model-value="emit('update:selected-kind', $event ?? '')"
+        />
+      </div>
+      <div class="sort-select">
+        <DsSelect :value="sortBy" aria-label="实验排序" @change="emit('update:sort-by', $event.target.value)">
+          <option value="default">默认排序</option>
+          <option value="recent_desc">最近学习</option>
+          <option value="name_asc">名称排序</option>
+        </DsSelect>
+      </div>
+      <label class="search-field ws-toolbar-end" :class="{ 'has-value': query }">
+        <AppIcon name="search" :size="15" class="search-icon" aria-hidden="true" />
+        <input
+          :value="query"
+          type="search"
+          class="ws-input search-input"
+          placeholder="搜索实验"
+          aria-label="搜索实验模块名称"
+          @input="emit('update:query', $event.target.value)"
+        />
         <button
-          v-for="tab in statusTabs"
-          :key="tab.value || 'all'"
+          v-if="query"
           type="button"
-          role="tab"
-          :aria-selected="activeStatus === tab.value"
-          :class="{ active: activeStatus === tab.value }"
-          @click="emit('select-status', tab.value)"
+          class="ws-icon-btn search-clear"
+          aria-label="清空实验搜索"
+          @click="emit('update:query', '')"
         >
-          {{ tab.label }}
-          <span>{{ tab.count }}</span>
+          <AppIcon name="close" :size="13" aria-hidden="true" />
         </button>
-      </div>
+      </label>
+    </div>
 
-      <div class="catalog-tools">
-        <label class="searchbox" :class="{ 'has-value': query }" style="width: 260px;">
-          <AppIcon name="search" :size="15" />
-          <input :value="query" type="search" class="input" placeholder="搜索实验模块名称" aria-label="搜索实验模块名称" @input="emit('update:query', $event.target.value)" />
-          <button v-if="query" type="button" class="clear" aria-label="清空实验搜索" @click="emit('update:query', '')">
-            <AppIcon name="close" :size="13" />
-          </button>
-        </label>
-        <div class="sort-select">
-          <DsSelect :value="sortBy" aria-label="实验排序" @change="emit('update:sort-by', $event.target.value)">
-            <option value="default">默认排序</option>
-            <option value="recent_desc">最近学习</option>
-            <option value="name_asc">名称排序</option>
-          </DsSelect>
-        </div>
+    <div v-if="loading" class="loading-shell" aria-label="正在加载实验模块">
+      <div v-for="index in 5" :key="index" class="skeleton-row">
+        <span class="skeleton-bar skeleton-name"></span>
+        <span class="skeleton-bar skeleton-course"></span>
+        <span class="skeleton-bar skeleton-date"></span>
+        <span class="skeleton-bar skeleton-status"></span>
+        <span class="skeleton-bar skeleton-action"></span>
       </div>
     </div>
 
-    <div class="catalog-heading">
-      <h2>{{ activeStatus ? statusMeta(activeStatus).label : '全部实验模块' }}</h2>
-      <span>共 {{ total }} 个</span>
-    </div>
-
-    <div v-if="loading" class="table-shell loading-shell" aria-label="正在加载实验模块">
-      <div v-for="index in 6" :key="index" class="skeleton-row">
-        <span class="skeleton skeleton-name"></span>
-        <span class="skeleton skeleton-status"></span>
-        <span class="skeleton skeleton-date"></span>
-        <span class="skeleton skeleton-action"></span>
-      </div>
-    </div>
-
-    <div v-else-if="failed" class="table-shell state-panel" role="alert">
+    <div v-else-if="failed" class="ws-empty state-panel" role="alert">
       <strong>实验模块加载失败</strong>
       <p>请检查网络连接后重试。</p>
-      <button type="button" class="retry-button" @click="emit('retry')">重新加载</button>
+      <button type="button" class="ws-btn retry-button" @click="emit('retry')">重新加载</button>
     </div>
 
-    <div v-else-if="items.length === 0" class="table-shell state-panel">
+    <div v-else-if="items.length === 0" class="ws-empty state-panel">
       <strong>{{ isFiltered ? '没有找到匹配的实验模块' : '暂无可学习的实验模块' }}</strong>
-      <p>{{ isFiltered ? '请尝试更换关键词或状态筛选。' : '教师发布实验后会显示在这里。' }}</p>
+      <p>{{ isFiltered ? '请尝试更换关键词或筛选条件。' : '教师发布实验后会显示在这里。' }}</p>
     </div>
 
-    <div v-else class="table-shell">
-      <table class="catalog-table">
+    <div v-else class="ws-table-wrap" tabindex="0" role="region" aria-label="实验列表表格">
+      <table class="ws-table is-stackable catalog-table">
         <thead>
           <tr>
-            <th>实验名称</th>
-            <th>状态</th>
-            <th>最近学习</th>
-            <th class="action-column">操作</th>
+            <th style="width: 34%">实验名称</th>
+            <th style="width: 24%">课程</th>
+            <th style="width: 19%">最近学习</th>
+            <th style="width: 12%">状态</th>
+            <th class="is-actions" style="width: 11%">操作</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="module in items" :key="`${module.offering_id || 'legacy'}:${module.id}`">
+          <tr v-for="module in items" :key="rowKey(module)">
             <td data-label="实验名称">
               <strong class="module-name" :title="module.name">{{ module.name }}</strong>
-              <small v-if="module.offering_id" class="offering-context">{{ [module.course_title, module.term_name, module.class_name].filter(Boolean).join(' · ') }}</small>
+              <small class="module-kind">{{ kindLabel(module) }}</small>
+              <small v-if="windowText(module)" class="module-window ws-mono">{{ windowText(module) }}</small>
+            </td>
+            <td data-label="课程">
+              <span class="course-title">{{ module.course_title || '—' }}</span>
+              <small v-if="module.term_name || module.class_name" class="offering-context">
+                {{ [module.term_name, module.class_name].filter(Boolean).join(' · ') }}
+              </small>
+            </td>
+            <td data-label="最近学习" class="last-learning ws-mono">
+              <span>{{ module.last_learning_at ? formatDateTime(module.last_learning_at) : '—' }}</span>
+              <small v-if="module.submission_count > 0" class="sub-count">已提交 {{ module.submission_count }} 次</small>
             </td>
             <td data-label="状态">
-              <UiStatusPill
-                :tone="statusMeta(module.learning_status).tone"
-                :label="statusMeta(module.learning_status).label"
-              />
+              <span class="status-label" :class="statusToneClass(module.learning_status)">
+                {{ statusMeta(module.learning_status).label }}
+              </span>
             </td>
-            <td data-label="最近学习" class="last-learning">
-              {{ module.last_learning_at ? formatDateTime(module.last_learning_at) : '—' }}
-            </td>
-            <td data-label="操作" class="action-column">
-              <button type="button" class="enter-button" @click="emit('open', module)">
+            <td data-label="操作" class="is-actions">
+              <button type="button" class="ws-link enter-button" @click="emit('open', module)">
                 {{ actionLabel(module.learning_status) }}
               </button>
             </td>
@@ -138,338 +220,220 @@ function actionLabel(value) {
       </table>
     </div>
 
-    <StudentPagination :current-page="page" :page-count="pageCount" :total="total" :page-size="10" aria-label="实验模块分页" @change="emit('page', $event)" />
+    <div class="catalog-pagination">
+      <StudentPagination
+        :current-page="page"
+        :page-count="pageCount"
+        :total="total"
+        :page-size="10"
+        aria-label="实验模块分页"
+        @change="emit('page', $event)"
+      />
+    </div>
   </section>
 </template>
 
 <style scoped>
-.offering-context { display: block; margin-top: 6px; color: var(--muted); white-space: normal; }
 .catalog-section {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-}
-
-.catalog-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 58px;
-  padding: 0 14px 0 20px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-xs);
+  min-width: 0;
 }
 
 .status-tabs {
-  display: flex;
-  align-self: stretch;
-  gap: 28px;
+  margin-bottom: 18px;
 }
 
-.status-tabs button {
-  position: relative;
+.tab-count {
+  margin-left: 2px;
+  color: var(--ws-faint);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.ws-tab.is-active .tab-count {
+  color: var(--ws-primary);
+}
+
+.catalog-toolbar {
+  margin-bottom: 18px;
+  gap: 10px 12px;
+}
+
+.filter-select {
+  width: 144px;
   flex: 0 0 auto;
-  min-width: auto;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 14px;
-  font-weight: 500;
-  white-space: nowrap;
-  box-shadow: none;
 }
 
-.status-tabs button:hover,
-.status-tabs button.active {
-  color: var(--accent);
-  background: transparent;
-  transform: none;
-}
-
-.status-tabs button.active::after {
-  content: '';
-  position: absolute;
-  right: 0;
-  bottom: -1px;
-  left: 0;
-  height: 3px;
-  border-radius: var(--radius-sm) 3px 0 0;
-  background: var(--accent);
-}
-
-.status-tabs button span {
-  margin-left: 3px;
-  color: var(--faint);
-  font-size: 11px;
-}
-
-.catalog-tools {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.filter-select--course {
+  width: 168px;
 }
 
 .sort-select {
+  width: 140px;
   flex: 0 0 auto;
-  width: 120px;
 }
 
-.sort-select .ds-select {
-  width: 100%;
-  height: var(--h-input);
+.sort-select :deep(.ds-select) {
+  height: var(--ws-input-h);
+  border-radius: var(--ws-radius);
 }
 
-.catalog-heading {
+.sort-select :deep(.ds-select-trigger) {
+  padding: 0 10px 0 12px;
+  border-color: var(--ws-border-strong);
+  border-radius: var(--ws-radius);
+  background: var(--ws-canvas);
+  font-size: var(--ws-body-size);
+}
+
+.search-field {
+  position: relative;
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  flex: 0 1 268px;
+  min-width: 200px;
 }
 
-.catalog-heading h2 {
-  margin: 0;
-  font-size: 18px;
-  font-weight: 650;
+.search-icon {
+  position: absolute;
+  left: 12px;
+  color: var(--ws-muted);
+  pointer-events: none;
 }
 
-.catalog-heading span {
-  color: var(--muted);
-  font-size: 13px;
+.search-input {
+  padding-left: 34px;
+  padding-right: 32px;
 }
 
-.table-shell {
-  overflow: hidden;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-xs);
+.search-clear {
+  position: absolute;
+  right: 4px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
 }
-
-.catalog-table {
-  margin: 0;
-  table-layout: fixed;
-}
-
-.catalog-table th {
-  height: 46px;
-  padding: 0 20px;
-  background: var(--surface-subtle);
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.catalog-table th:first-child { width: 48%; }
-.catalog-table th:nth-child(2) { width: 16%; }
-.catalog-table th:nth-child(3) { width: 22%; }
-.catalog-table th:last-child { width: 14%; }
-
-.catalog-table td {
-  height: 60px;
-  padding: 0 20px;
-  border-top: 1px solid var(--border);
-  vertical-align: middle;
-}
-
-.catalog-table tbody tr {
-  transition: background var(--duration-fast);
-}
-
-.catalog-table tbody tr:hover { background: var(--surface-sunken); }
 
 .module-name {
   display: block;
-  overflow: hidden;
-  color: var(--fg);
+  color: var(--ws-ink);
   font-size: 14px;
   font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.module-kind,
+.module-window,
+.offering-context,
+.sub-count {
+  display: block;
+  margin-top: 2px;
+  color: var(--ws-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.4;
+}
+
+.course-title {
+  display: block;
+  color: var(--ws-ink);
+  line-height: 1.45;
 }
 
 .last-learning {
-  color: var(--muted);
+  color: var(--ws-ink);
   font-size: 13px;
-}
-
-.action-column { text-align: right; }
-
-.enter-button,
-.retry-button {
-  min-height: 32px;
-  padding: 6px 14px;
-  border: 1px solid var(--accent-soft);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  color: var(--accent);
-  font-size: 12px;
-  font-weight: 600;
   white-space: nowrap;
 }
 
-.enter-button:hover,
-.retry-button:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+.status-label {
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
-.state-panel {
-  display: flex;
-  min-height: 240px;
-  align-items: center;
-  justify-content: center;
-  flex-direction: column;
-  padding: 40px 20px;
-  text-align: center;
+.status-label.is-primary { color: var(--ws-primary); }
+.status-label.is-ink { color: var(--ws-ink); }
+.status-label.is-muted { color: var(--ws-muted); }
+
+.enter-button {
+  font-size: 14px;
+  white-space: nowrap;
 }
 
-.state-panel strong { font-size: 16px; }
-.state-panel p {
-  margin: 8px 0 18px;
-  color: var(--muted);
-  font-size: 13px;
+.loading-shell {
+  border-top: 1px solid var(--ws-border);
 }
 
-.loading-shell { padding: 0 20px; }
 .skeleton-row {
   display: grid;
-  grid-template-columns: 48% 16% 22% 14%;
+  grid-template-columns: 34% 24% 19% 12% 11%;
   align-items: center;
+  gap: 12px;
   height: 60px;
-  border-bottom: 1px solid var(--border);
-}
-.skeleton-row:last-child { border-bottom: 0; }
-.skeleton { height: 12px; border-radius: var(--radius-sm); }
-.skeleton-name { width: 58%; }
-.skeleton-status { width: 64px; }
-.skeleton-date { width: 120px; }
-.skeleton-action { width: 72px; justify-self: end; }
-
-.pagination {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  align-items: center;
-  min-height: 40px;
-  color: var(--muted);
-  font-size: 12px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--ws-border);
 }
 
-.pagination-controls {
-  display: flex;
-  gap: 8px;
+.skeleton-bar {
+  height: 12px;
+  border-radius: 3px;
+  background: #eceee8;
 }
 
-.pagination button {
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 12px;
+.skeleton-name { width: 62%; }
+.skeleton-course { width: 58%; }
+.skeleton-date { width: 70%; }
+.skeleton-status { width: 52px; }
+.skeleton-action { width: 56px; justify-self: end; }
+
+.catalog-pagination :deep(.student-pagination) {
+  border-top: 0;
+  padding: 12px 0 4px;
+  min-height: 48px;
 }
 
-.pagination button:hover:not(:disabled) {
-  border-color: var(--accent-soft);
-  color: var(--accent);
+.catalog-pagination :deep(.student-pagination button) {
+  border-radius: var(--ws-radius);
 }
 
-.pagination button.active {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: var(--surface);
+.catalog-pagination :deep(.student-pagination button.active) {
+  border-color: transparent;
+  background: var(--ws-selected);
+  color: var(--ws-primary);
+  font-weight: 600;
 }
 
-.pagination button:disabled { cursor: not-allowed; opacity: .45; }
-.pagination svg {
-  width: 16px;
-  height: 16px;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.page-size { justify-self: end; }
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
-@media (max-width: 1100px) {
-  .catalog-toolbar { align-items: stretch; flex-direction: column; padding: 0 16px 14px; }
-  .status-tabs { min-height: 54px; overflow-x: auto; }
-  .catalog-tools { justify-content: flex-end; }
-}
-
-@media (max-width: 767.98px) {
-  .catalog-toolbar { padding-inline: 12px; }
-  .status-tabs { gap: 22px; }
-  .catalog-tools { align-items: stretch; flex-direction: column; }
-  .catalog-toolbar .searchbox, .sort-select { width: 100% !important; }
-  .table-shell { overflow: visible; border: 0; background: transparent; box-shadow: none; }
-  .catalog-table, .catalog-table tbody { display: block; }
-  .catalog-table thead { display: none; }
-  .catalog-table tr {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    gap: 14px 18px;
-    margin-bottom: 10px;
-    padding: 18px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-xs);
+@media (max-width: 900px) {
+  .search-field {
+    flex: 1 1 220px;
+    margin-left: 0;
   }
-  .catalog-table td {
-    display: block;
-    width: auto;
-    height: auto;
-    padding: 0;
-    border: 0;
-    text-align: left;
+}
+
+@media (max-width: 720px) {
+  .filter-select,
+  .filter-select--course,
+  .sort-select,
+  .search-field {
+    width: 100%;
+    flex: 1 1 100%;
+    min-width: 0;
   }
-  .catalog-table td:first-child { grid-column: 1 / -1; }
-  .catalog-table td:nth-child(3) { align-self: center; }
-  .catalog-table td:nth-child(3)::before {
-    content: '最近学习  ';
-    color: var(--faint);
+  .sort-select :deep(.ds-select) {
+    height: var(--ws-touch-h);
   }
-  .catalog-table .action-column { grid-column: 1 / -1; justify-self: end; }
-  .module-name { white-space: normal; }
-  .loading-shell { padding: 0; }
   .skeleton-row {
-    grid-template-columns: 1fr 80px;
-    height: 126px;
-    margin-bottom: 10px;
-    padding: 18px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    background: var(--surface);
+    grid-template-columns: 1fr auto;
+    height: 76px;
   }
-  .skeleton-date { display: none; }
-  .pagination { grid-template-columns: 1fr auto; }
-  .pagination-total { display: none; }
-  .pagination-controls { justify-self: start; }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .catalog-table tbody tr,
-  .searchbox,
-  .sort-select { transition: none; }
+  .skeleton-course,
+  .skeleton-date,
+  .skeleton-status {
+    display: none;
+  }
 }
 </style>

@@ -33,6 +33,9 @@ const linkPanelOpen = ref(false)
 const unlinkTarget = ref(null)
 const newMaterialChapter = ref(null)
 const a01 = computed(() => auth.role === 'teacher' || auth.isTeacher === true || String(route.path || '').startsWith('/teacher'))
+const isAdmin = computed(() => auth.role === 'admin' || auth.isAdmin === true || String(route.path || '').startsWith('/admin'))
+const isStudent = computed(() => !a01.value && !isAdmin.value)
+const showOfferingSelect = computed(() => !props.embedded || !isStudent.value || offerings.value.length > 1)
 
 const selectedOffering = computed(() => offerings.value.find(row => String(row.id) === String(selectedOfferingId.value)))
 const canLink = computed(() => auth.role !== 'student' && selectedOffering.value?.status === 'active')
@@ -49,6 +52,31 @@ const visibleGroups = computed(() => groups.value.map(group => {
   return { ...group, totalMaterials: allMaterials.length, materials: materialsFiltered }
 }))
 const offeringScopeLabel = computed(() => selectedOffering.value?.class_name || selectedOffering.value?.name || '本班')
+const offeringScopeFullLabel = computed(() => {
+  const o = selectedOffering.value
+  if (!o) return '本班'
+  return [o.class_name || o.name, o.code].filter(Boolean).join(' · ') || '本班'
+})
+function activityTypeLabel(row) {
+  const kind = row?.target_type
+  if (kind === 'assignment' || /\/assignments\//.test(row?.route || '')) return isAdmin.value ? '班级作业' : '作业'
+  if (kind === 'exam' || /\/exams\//.test(row?.route || '')) return isAdmin.value ? '班级考试' : '考试'
+  if (kind === 'lesson') return '课程实验'
+  if (kind === 'module' || /\/experiments\//.test(row?.route || '')) return '独立实验'
+  return '班级活动'
+}
+function activityActionLabel(row) {
+  if (isAdmin.value) return '查看'
+  if (/\/(assignments|exams)\//.test(row?.route || '') || ['assignment', 'exam'].includes(row?.target_type)) return '去作答'
+  return '查看'
+}
+function groupCountLabel(group) {
+  const m = group.materials.length
+  const a = group.activities.length
+  if (m && a) return `${m} 份资料 · ${a} 项活动`
+  if (a) return `${a} 项活动`
+  return `${m} 份`
+}
 const newMaterialSeed = computed(() => (!editorMaterial.value && newMaterialChapter.value != null) ? { chapter_id: newMaterialChapter.value } : null)
 
 const message = err => err.response?.data?.detail?.message || '操作失败，请稍后重试'
@@ -202,7 +230,7 @@ async function save(form) {
     if (!editorMaterial.value && (!status || status === 408 || status >= 500)) {
       const query = new URLSearchParams({ tab: 'materials' })
       if (selectedOfferingId.value) query.set('offering_id', selectedOfferingId.value)
-      checkCreateUrl.value = `/${auth.role === 'admin' ? 'admin' : 'teacher'}/courses/${selectedCourseId.value}/manage?${query}`
+      checkCreateUrl.value = `/${isAdmin.value ? 'admin' : 'teacher'}/courses/${selectedCourseId.value}/manage?${query}`
       editorError.value = '未收到确认，可能已创建草稿。请先核对资料列表。若找到草稿，请在列表中编辑该草稿，不要重复新建。'
     } else {
       editorError.value = err.code === 'ERR_CANCELED' ? '上传请求已取消，请刷新确认资料状态。' : message(err)
@@ -255,7 +283,8 @@ function closeUnlink() {
   unlinkTarget.value = null
 }
 function goActivity(row) {
-  if (row.route.startsWith(`/${auth.role}/`)) router.push(row.route)
+  const expectedPrefix = isAdmin.value ? '/admin/' : (a01.value ? '/teacher/' : '/student/')
+  if (typeof row?.route === 'string' && row.route.startsWith(expectedPrefix)) router.push(row.route)
 }
 onMounted(() => { if (!props.embedded) init() })
 watch(() => [props.courseId, props.offeringId], () => { if (props.embedded) init() }, { immediate: true })
@@ -264,7 +293,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
 
 <template>
   <component :is="embedded ? 'section' : AppLayout" v-bind="embedded ? {} : { contentMode: 'list' }">
-    <div class="materials-page" :class="{ 'materials-a01': a01 }">
+    <div class="materials-page" :class="{ 'materials-a01': a01, 'materials-ws': !a01, 'is-admin': isAdmin, 'is-student': isStudent }">
       <!-- ── A01 教师视图：共享资料 / 本班活动分范围、空章节单行、折叠与关联确认 ── -->
       <template v-if="a01">
         <header v-if="!embedded" class="materials-head ta-page-head">
@@ -435,38 +464,202 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
         </template>
       </template>
 
-      <!-- ── 旧版（学生 / 管理员复用）：保留原有结构与对外契约 ── -->
+      <!-- ── Workspace 视图（学生 S06 / 管理员 AD31）：课程共享文件与本班活动分列 ── -->
       <template v-else>
-        <header class="page-heading"><div><component :is="embedded ? 'h2' : 'h1'">课程资料</component><p>按章节查看课件、Notebook、软件与视频，以及本班的学习活动。</p></div><button v-if="canEdit" type="button" class="btn-primary" @click="edit()">添加资料</button></header>
-        <div class="filters">
-          <label v-if="!embedded">课程<select v-model="selectedCourseId" :disabled="loading" @change="courseChanged"><option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ course.title }}</option></select></label>
-          <label>授课班级<select v-model="selectedOfferingId" :disabled="loading || !offerings.length" @change="offeringChanged"><option v-if="!offerings.length" value="">共享课程内容</option><option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.class_name }} · {{ offering.term_name }}</option></select></label>
-          <label>章节<select v-model="chapterFilter" :disabled="loading" @change="filterChanged"><option value="">全部章节</option><option v-for="chapter in chapters" :key="chapter.id" :value="String(chapter.id)">{{ chapter.title }}</option></select></label>
-          <form class="search" @submit.prevent="filterChanged"><label>搜索资料<input v-model="search" type="search" maxlength="200" placeholder="资料标题" /></label><button type="submit" class="btn-outline" :disabled="loading || !selectedCourseId">搜索</button></form>
+        <h2 v-if="embedded" class="ws-sr-only">课程资料</h2>
+        <header v-if="!embedded" class="ws-page-head page-heading materials-ws-head">
+          <div>
+            <h1 class="ws-page-title">课程资料</h1>
+            <p class="ws-page-sub">
+              {{ isAdmin ? '课程文件跨班共享，教学活动限定于所选班级。' : '按章节查看课件、Notebook、软件与视频，以及本班的学习活动。' }}
+            </p>
+          </div>
+          <div v-if="canLink || canEdit" class="ws-page-actions">
+            <button v-if="canLink" type="button" class="ws-btn link-panel-toggle" :aria-expanded="linkPanelOpen" @click="linkPanelOpen = !linkPanelOpen">关联本班活动</button>
+            <button v-if="canEdit" type="button" class="ws-btn ws-btn-primary add-material-btn" @click="edit()">
+              <AppIcon name="plus" :size="15" aria-hidden="true" />上传资料
+            </button>
+          </div>
+        </header>
+        <div v-else-if="canLink || canEdit" class="materials-ws-embedded-bar">
+          <p v-if="selectedOffering" class="materials-ws-meta" aria-label="当前教学班">
+            <span class="meta-class-name">{{ offeringScopeFullLabel }}</span>
+            <template v-if="selectedOffering.term_name"><span aria-hidden="true">/</span><span>{{ selectedOffering.term_name }}</span></template>
+            <span aria-hidden="true">/</span>
+            <span>{{ selectedOffering.term_status === 'closed' ? '学期已关闭 · 只读' : '教学中' }}</span>
+          </p>
+          <div class="ws-page-actions">
+            <button v-if="canLink" type="button" class="ws-btn link-panel-toggle" :aria-expanded="linkPanelOpen" @click="linkPanelOpen = !linkPanelOpen">关联本班活动</button>
+            <button v-if="canEdit" type="button" class="ws-btn ws-btn-primary add-material-btn" @click="edit()">
+              <AppIcon name="plus" :size="15" aria-hidden="true" />上传资料
+            </button>
+          </div>
         </div>
-        <p v-if="!canEdit && auth.role !== 'student' && selectedCourseId" class="notice">共享资料由课程负责人维护；你可以管理自己授课班级的活动关联。</p>
-        <p v-if="actionError" role="alert" class="error">{{ actionError }}</p>
-        <div v-if="loading" class="state" role="status" aria-busy="true">正在加载课程资料…</div>
-        <div v-else-if="error" class="state" role="alert"><p>{{ error }}</p><button type="button" class="btn-outline" @click="selectedCourseId ? load() : init()">重试</button></div>
-        <div v-else-if="!courses.length" class="state">暂无可访问的课程，请联系授课教师。</div>
+
+        <p v-if="!embedded && selectedOffering && isAdmin" class="materials-ws-meta" aria-label="当前教学班">
+          <span class="meta-class-name">{{ offeringScopeFullLabel }}</span>
+          <template v-if="selectedOffering.term_name"><span aria-hidden="true">·</span><span>{{ selectedOffering.term_name }}</span></template>
+          <span aria-hidden="true">·</span>
+          <span>管理员视图</span>
+          <span aria-hidden="true">·</span>
+          <span>{{ selectedOffering.term_status === 'closed' ? '学期已关闭 · 只读' : '教学中' }}</span>
+        </p>
+
+        <div class="filters materials-ws-filters" aria-label="资料筛选">
+          <label v-if="!embedded" class="ws-filter-field">
+            <span class="ws-sr-only">课程</span>
+            <select v-model="selectedCourseId" class="ws-input ws-filter-select" aria-label="课程" :disabled="loading" @change="courseChanged">
+              <option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ course.title }}</option>
+            </select>
+          </label>
+          <label v-if="showOfferingSelect" class="ws-filter-field">
+            <span class="ws-sr-only">授课班级</span>
+            <select v-model="selectedOfferingId" class="ws-input ws-filter-select" aria-label="授课班级" :disabled="loading || !offerings.length" @change="offeringChanged">
+              <option v-if="!offerings.length" value="">共享课程内容</option>
+              <option v-for="offering in offerings" :key="offering.id" :value="String(offering.id)">{{ offering.class_name }} · {{ offering.term_name }}</option>
+            </select>
+          </label>
+          <label class="ws-filter-field">
+            <span class="ws-sr-only">章节</span>
+            <select v-model="chapterFilter" class="ws-input ws-filter-select" aria-label="章节筛选" :disabled="loading" @change="filterChanged">
+              <option value="">全部章节</option>
+              <option v-for="chapter in chapters" :key="chapter.id" :value="String(chapter.id)">{{ chapter.title }}</option>
+            </select>
+          </label>
+          <label class="ws-filter-field">
+            <span class="ws-sr-only">类型</span>
+            <select v-model="typeFilter" class="ws-input ws-filter-select" aria-label="资料类型">
+              <option value="all">全部类型</option>
+              <option v-for="(label, key) in categories" :key="key" :value="key">{{ materialTypeLabel(key) }}</option>
+            </select>
+          </label>
+          <form class="search materials-ws-search" @submit.prevent="filterChanged">
+            <div class="ws-search-box">
+              <AppIcon name="search" :size="15" aria-hidden="true" />
+              <input v-model="search" type="search" maxlength="200" placeholder="搜索资料标题" aria-label="搜索资料" />
+            </div>
+            <button type="submit" class="ws-btn ws-btn-sm" :disabled="loading || !selectedCourseId">搜索</button>
+          </form>
+        </div>
+
+        <p v-if="!canEdit && isAdmin && selectedCourseId" class="ws-alert notice materials-ws-notice">共享资料由课程负责人维护；你可以管理当前授课班级的活动关联。</p>
+        <p v-if="actionError" role="alert" class="ws-alert is-danger error materials-ws-notice">{{ actionError }}</p>
+
+        <div v-if="loading" class="ws-empty state" role="status" aria-busy="true">正在加载课程资料…</div>
+        <div v-else-if="error" class="ws-empty state" role="alert">
+          <p>{{ error }}</p>
+          <button type="button" class="ws-btn ws-btn-sm" @click="selectedCourseId ? load() : init()">重试</button>
+        </div>
+        <div v-else-if="!courses.length" class="ws-empty state">暂无可访问的课程，请联系授课教师。</div>
         <template v-else>
-          <section v-for="group in groups" :key="group.id ?? 'common'" class="chapter-section">
-            <h2>{{ group.title }}</h2>
-            <p v-if="!group.materials.length && !group.activities.length" class="empty">本章节暂无资料或活动。</p>
-            <ul class="material-list">
-              <li v-for="row in group.materials" :key="row.id" class="material-row">
-                <div class="material-copy"><h3>{{ row.title }}<span v-if="row.status !== 'published'" class="badge">草稿</span></h3><p v-if="row.description">{{ row.description }}</p><p class="meta">{{ categories[row.category] }} · {{ row.source === 'external' ? '官网链接' : (row.filename || '待上传文件') }} {{ size(row.size_bytes) }} · 版本 {{ row.version }}</p></div>
-                <div class="actions"><a v-if="row.source === 'external'" :href="row.external_url" target="_blank" rel="noopener noreferrer" class="btn-outline">打开官网</a><template v-else><button v-if="row.previewable" type="button" class="btn-outline" @click="access(row, true)">预览</button><button type="button" class="btn-outline" :disabled="!row.filename" @click="access(row)">下载</button></template><button v-if="canEdit" type="button" class="btn-ghost" @click="edit(row)">编辑</button><button v-if="canEdit" type="button" class="btn-ghost" @click="removing = row">移除</button></div>
-              </li>
-            </ul>
-            <ul class="activities"><li v-for="row in group.activities" :key="row.id"><button type="button" class="btn-outline" @click="goActivity(row)">{{ row.title }} <span v-if="row.status !== 'published'">（草稿）</span></button><button v-if="canLink" type="button" class="btn-ghost" :aria-label="`移除 ${row.title} 的关联`" @click="unlink(row)">移除关联</button></li></ul>
+          <section
+            v-for="group in visibleGroups"
+            :key="group.id ?? 'common'"
+            class="chapter-section materials-ws-group"
+            :class="{ 'is-empty': !groupHasContent(group), 'is-collapsed': isGroupCollapsed(group) }"
+          >
+            <template v-if="groupHasContent(group)">
+              <header class="materials-ws-group-head">
+                <button
+                  type="button"
+                  class="materials-ws-group-toggle"
+                  :aria-expanded="!isGroupCollapsed(group)"
+                  :aria-controls="`ws-materials-group-${group.id ?? 'common'}`"
+                  @click="toggleGroup(group)"
+                >
+                  <AppIcon :name="isGroupCollapsed(group) ? 'chevron-right' : 'chevron-down'" :size="15" aria-hidden="true" />
+                  <span class="group-title">{{ group.title }}</span>
+                </button>
+                <span class="group-count">{{ groupCountLabel(group) }}</span>
+                <button v-if="canEdit" type="button" class="ws-link group-add" @click="edit(null, group.id == null ? null : Number(group.id))">添加到本章</button>
+              </header>
+              <div v-show="!isGroupCollapsed(group)" :id="`ws-materials-group-${group.id ?? 'common'}`" class="materials-ws-group-body">
+                <div class="materials-ws-columns" aria-hidden="true">
+                  <span>{{ isAdmin ? '内容' : '资料与活动' }}</span>
+                  <span>类型</span>
+                  <span>{{ isAdmin ? '可见范围' : '适用范围' }}</span>
+                  <span>操作</span>
+                </div>
+                <ul class="material-list">
+                  <li v-for="row in group.materials" :key="row.id" class="material-row">
+                    <div class="material-copy">
+                      <h3>
+                        <span>{{ row.title }}</span>
+                        <span v-if="row.status !== 'published'" class="ws-badge is-warning badge">草稿</span>
+                      </h3>
+                      <p v-if="row.description" class="material-desc">{{ row.description }}</p>
+                      <p class="meta">{{ row.source === 'external' ? '官网链接' : (row.filename || '待上传文件') }} {{ size(row.size_bytes) }} · 版本 {{ row.version }}</p>
+                    </div>
+                    <span class="material-type">{{ materialTypeLabel(row.category) }}</span>
+                    <span class="scope-cell">
+                      <span class="ws-badge is-primary">课程共享</span>
+                      <span v-if="isAdmin" class="scope-detail">整门课程</span>
+                    </span>
+                    <div class="actions">
+                      <a v-if="row.source === 'external'" :href="row.external_url" target="_blank" rel="noopener noreferrer" class="ws-link">打开官网</a>
+                      <template v-else>
+                        <button v-if="row.previewable" type="button" class="ws-link" @click="access(row, true)">预览</button>
+                        <button type="button" class="ws-link" :disabled="!row.filename" @click="access(row)">下载</button>
+                      </template>
+                      <button v-if="canEdit" type="button" class="ws-link" @click="edit(row)">编辑</button>
+                      <button v-if="canEdit" type="button" class="ws-link is-danger" @click="removing = row">移除</button>
+                    </div>
+                  </li>
+                </ul>
+                <ul v-if="group.activities.length" class="activities material-activity-list">
+                  <li v-for="row in group.activities" :key="row.id" class="activity-row">
+                    <div class="activity-copy">
+                      <button type="button" class="activity-title" @click="goActivity(row)">{{ row.title }}</button>
+                      <span v-if="row.status !== 'published'" class="ws-badge is-warning badge">草稿</span>
+                      <p class="meta">班级学习活动</p>
+                    </div>
+                    <span class="material-type">{{ activityTypeLabel(row) }}</span>
+                    <span class="scope-cell">
+                      <span class="ws-badge is-info">本班活动</span>
+                      <span class="scope-detail">{{ offeringScopeFullLabel }}</span>
+                    </span>
+                    <div class="actions activity-actions">
+                      <button type="button" class="ws-link" @click="goActivity(row)">{{ activityActionLabel(row) }}</button>
+                      <button v-if="canLink" type="button" class="ws-link is-danger" :aria-label="`移除 ${row.title} 的关联`" @click="askUnlink(row)">移除关联</button>
+                    </div>
+                  </li>
+                </ul>
+              </div>
+            </template>
+            <div v-else class="materials-ws-group-head is-empty-row">
+              <div class="materials-empty-title">
+                <AppIcon name="chevron-right" :size="15" aria-hidden="true" />
+                <span class="group-title">{{ group.title }}</span>
+                <span class="empty-copy empty">{{ emptyGroupText(group) }}</span>
+              </div>
+              <div class="materials-empty-actions">
+                <span class="group-count">{{ group.totalMaterials ? `共 ${group.totalMaterials} 份` : '0 份' }}</span>
+                <button v-if="canEdit" type="button" class="ws-link group-add" @click="edit(null, group.id == null ? null : Number(group.id))">添加资料</button>
+              </div>
+            </div>
           </section>
-          <div v-if="total > pageSize" class="pagination"><button type="button" class="btn-outline" :disabled="page === 1" @click="page--; load()">上一页</button><span>第 {{ page }} 页 · {{ total }} 份资料</span><button type="button" class="btn-outline" :disabled="page * pageSize >= total" @click="page++; load()">下一页</button></div>
-          <section v-if="canLink" class="chapter-section">
-            <h2>关联本班学习活动</h2>
-            <p class="notice link-description">将已有的本班作业、考试或实验放到对应章节，方便学生在课程资料中找到。学生只能看到已发布且对自己开放的活动。</p>
-            <form class="link-form" @submit.prevent="addLink"><label>章节<select v-model="linkForm.chapter_id" required><option value="" disabled>选择章节</option><option v-for="chapter in chapters" :key="chapter.id" :value="chapter.id">{{ chapter.title }}</option></select></label><label>活动类型<select v-model="linkForm.target_type" @change="linkForm.target_id = ''"><option value="assignment">作业</option><option value="exam">考试</option><option value="lesson">课程实验</option><option value="module">独立实验</option></select></label><label>本班活动<select v-model="linkForm.target_id" required><option value="" disabled>{{ filteredOptions.length ? '选择已有活动' : '暂无可关联的活动' }}</option><option v-for="target in filteredOptions" :key="target.target_id" :value="target.target_id">{{ target.title }}{{ target.status === 'published' ? '' : '（草稿）' }}</option></select></label><button type="submit" class="btn-primary" :disabled="busy || !linkForm.target_id">关联活动</button></form>
-            <p class="notice">关联不会创建或发布活动；移除关联也不会删除原活动。实验需先安排到本班。</p>
+
+          <div v-if="total > pageSize" class="pagination materials-ws-pagination">
+            <button type="button" class="ws-btn ws-btn-sm" :disabled="page === 1" @click="page--; load()">上一页</button>
+            <span>第 {{ page }} 页 · {{ total }} 份资料</span>
+            <button type="button" class="ws-btn ws-btn-sm" :disabled="page * pageSize >= total" @click="page++; load()">下一页</button>
+          </div>
+
+          <section v-if="canLink" class="materials-ws-link-panel" :class="{ 'is-open': linkPanelOpen }">
+            <div class="link-panel-head">
+              <div>
+                <h2 class="ws-section-title link-panel-title">关联本班活动</h2>
+                <p class="ws-help link-description">将已有的本班作业、考试或实验放到对应章节，方便学生在课程资料中找到。学生只能看到已发布且对自己开放的活动。</p>
+              </div>
+              <button type="button" class="ws-btn ws-btn-sm" :aria-expanded="linkPanelOpen" @click="linkPanelOpen = !linkPanelOpen">{{ linkPanelOpen ? '收起' : '关联活动' }}</button>
+            </div>
+            <form v-show="linkPanelOpen" class="link-form materials-ws-link-form" @submit.prevent="addLink">
+              <label class="ws-field"><span>章节</span><select v-model="linkForm.chapter_id" class="ws-input" required><option value="" disabled>选择章节</option><option v-for="chapter in chapters" :key="chapter.id" :value="chapter.id">{{ chapter.title }}</option></select></label>
+              <label class="ws-field"><span>活动类型</span><select v-model="linkForm.target_type" class="ws-input" @change="linkForm.target_id = ''"><option value="assignment">作业</option><option value="exam">考试</option><option value="lesson">课程实验</option><option value="module">独立实验</option></select></label>
+              <label class="ws-field"><span>本班活动</span><select v-model="linkForm.target_id" class="ws-input" required><option value="" disabled>{{ filteredOptions.length ? '选择已有活动' : '暂无可关联的活动' }}</option><option v-for="target in filteredOptions" :key="target.target_id" :value="target.target_id">{{ target.title }}{{ target.status === 'published' ? '' : '（草稿）' }}</option></select></label>
+              <button type="submit" class="ws-btn ws-btn-primary" :disabled="busy || !linkForm.target_id">关联活动</button>
+            </form>
+            <p class="ws-help">关联不会创建或发布活动；移除关联也不会删除原活动。实验需先安排到本班。</p>
           </section>
         </template>
       </template>
@@ -474,7 +667,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
       <MaterialEditor v-if="editing" ref="editor" :material="editorMaterial || newMaterialSeed" :chapters="chapters" :ordinary-max-bytes="ordinaryMaxBytes" :large-max-bytes="largeMaxBytes" :busy="busy" :progress="progress" :error="editorError" :check-create-url="checkCreateUrl" @checked-empty="clearCreateCheck" @save="save" @cancel="cancelEdit" @abort="controller?.abort()" />
       <ConfirmDialog v-if="removing" title="移除课程资料" message="资料将对所有授课班级不可见，文件不再提供下载。保留版本信息。" confirm-text="移除" danger :busy="busy" @confirm="archive" @cancel="removing = null" />
       <ConfirmDialog v-if="unlinkTarget" title="移除活动关联" :message="`仅解除「${unlinkTarget.title}」在本班课程资料中的展示，不会删除原作业、考试或实验任务，也不影响其他班级。`" confirm-text="移除关联" danger :busy="busy" @confirm="confirmUnlink" @cancel="closeUnlink" />
-      <div v-if="preview" class="modal-backdrop" @click.self="preview = null" @keydown.esc="preview = null"><section v-dialog-focus class="modal preview-modal" role="dialog" aria-modal="true" :aria-label="preview.title"><header class="modal-head"><h2>{{ preview.title }}</h2><button type="button" class="btn-ghost" @click="preview = null">关闭预览</button></header><video v-if="preview.content_type?.startsWith('video/')" :src="preview.url" controls preload="metadata"></video><iframe v-else :src="preview.url" :title="`${preview.title} PDF 预览`"></iframe><p class="notice">预览地址有效期 15 分钟；失效后请关闭并重新打开。</p></section></div>
+      <div v-if="preview" class="modal-backdrop preview-backdrop" @click.self="preview = null" @keydown.esc="preview = null"><section v-dialog-focus class="modal preview-modal" role="dialog" aria-modal="true" :aria-label="preview.title"><header class="modal-head preview-head"><h2>{{ preview.title }}</h2><button type="button" class="btn-ghost preview-close" @click="preview = null">关闭预览</button></header><video v-if="preview.content_type?.startsWith('video/')" :src="preview.url" controls preload="metadata"></video><iframe v-else :src="preview.url" :title="`${preview.title} PDF 预览`"></iframe><p class="notice preview-note">预览地址有效期 15 分钟；失效后请关闭并重新打开。</p></section></div>
     </div>
   </component>
 </template>
@@ -602,5 +795,78 @@ input, select { min-width: 0; width: 100%; } .search { display: flex; flex: 1 1 
   .materials-a01 .filters > label, .materials-a01 .filters .search { flex: 1 1 100%; }
   .materials-a01 .filters select, .materials-a01 .filters input { height: 44px; }
   .materials-a01 .pagination { flex-wrap: wrap; justify-content: center; }
+}
+
+/* ── Workspace 视图（学生 S06 / 管理员 AD31，仅 .materials-ws 作用域） ──── */
+.materials-ws { display: flex; flex-direction: column; gap: 0; min-width: 0; color: var(--ws-ink, #222a29); }
+.materials-ws-head { margin: 0 0 12px; }
+.materials-ws-embedded-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin: 0 0 14px; }
+.materials-ws-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 14px; color: var(--ws-muted, #596862); font-size: 13px; }
+.materials-ws-meta .meta-class-name { color: var(--ws-ink, #222a29); font-weight: 500; }
+.materials-ws-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; margin: 0 0 18px; }
+.materials-ws-filters .ws-filter-field { display: block; flex: 0 1 176px; min-width: 130px; }
+.materials-ws-filters .ws-filter-select { height: 40px; min-height: 40px; padding: 6px 10px; font-size: 13px; }
+.materials-ws-search { display: flex; align-items: center; gap: 8px; margin-left: auto; flex: 0 1 300px; min-width: 220px; }
+.materials-ws-search .ws-search-box { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; height: 40px; padding: 0 12px; border: 1px solid var(--ws-border-strong, #cfd5cf); border-radius: var(--ws-radius, 4px); background: var(--ws-canvas, #ffffff); color: var(--ws-muted, #596862); }
+.materials-ws-search .ws-search-box:focus-within { border-color: var(--ws-primary, #136548); box-shadow: 0 0 0 3px rgb(19 101 72 / 12%); }
+.materials-ws-search input { flex: 1; min-width: 0; height: 36px; border: 0; outline: 0; background: transparent; color: var(--ws-ink, #222a29); font: inherit; font-size: 13px; }
+.materials-ws-search .ws-btn { height: 40px; min-height: 40px; }
+.materials-ws-notice { margin: 0 0 14px; }
+.materials-ws .state { min-height: 160px; border-top: 1px solid var(--ws-border, #e1e4df); }
+.materials-ws .chapter-section.materials-ws-group { margin: 0; padding: 0; border: 0; border-bottom: 1px solid var(--ws-border, #e1e4df); border-radius: 0; background: transparent; }
+.materials-ws .materials-ws-group:first-of-type { border-top: 1px solid var(--ws-border, #e1e4df); }
+.materials-ws-group-head { display: flex; align-items: center; gap: 12px; min-height: 52px; padding: 4px 0; }
+.materials-ws-group-toggle { display: inline-flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 0; border: 0; background: transparent; color: var(--ws-ink, #222a29); font: inherit; text-align: left; cursor: pointer; }
+.materials-ws-group-toggle:hover .group-title { color: var(--ws-primary, #136548); }
+.materials-ws .group-title { color: var(--ws-ink, #222a29); font-size: 15px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
+.materials-ws .group-count { margin-left: auto; color: var(--ws-muted, #596862); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.materials-ws .group-add { flex: none; margin-left: 12px; font-size: 13px; white-space: nowrap; }
+.materials-ws .is-empty-row { min-height: 48px; }
+.materials-ws .materials-empty-title { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; flex-wrap: wrap; color: var(--ws-muted, #596862); }
+.materials-ws .empty-copy { color: var(--ws-muted, #596862); font-size: 13px; margin: 0 0 0 4px; }
+.materials-ws .materials-empty-actions { display: flex; align-items: center; gap: 12px; flex: none; }
+.materials-ws-group-body { padding: 0 0 12px; }
+.materials-ws-columns { display: grid; grid-template-columns: minmax(0, 1fr) 120px 210px 200px; align-items: center; gap: 12px; height: 42px; padding: 0 14px; border-top: 1px solid var(--ws-border, #e1e4df); border-bottom: 1px solid var(--ws-border, #e1e4df); background: var(--ws-surface-subtle, #f6f6f2); color: var(--ws-muted, #596862); font-size: 13px; font-weight: 500; }
+.materials-ws-columns span:last-child { text-align: right; }
+.materials-ws .material-list, .materials-ws .activities { list-style: none; margin: 0; padding: 0; display: block; }
+.materials-ws .material-row, .materials-ws .activity-row { display: grid; grid-template-columns: minmax(0, 1fr) 120px 210px 200px; align-items: center; gap: 12px; min-height: 58px; padding: 10px 14px; border-bottom: 1px solid var(--ws-border, #e1e4df); }
+.materials-ws .activity-row { min-height: 54px; background: #fcfcfa; }
+.materials-ws .material-row:last-child, .materials-ws .activity-row:last-child { border-bottom: 0; }
+.materials-ws .material-copy, .materials-ws .activity-copy { min-width: 0; }
+.materials-ws .material-copy h3 { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; font-size: 14.5px; font-weight: 600; color: var(--ws-ink, #222a29); overflow-wrap: anywhere; }
+.materials-ws .material-copy p, .materials-ws .activity-copy .meta { margin: 3px 0 0; color: var(--ws-muted, #596862); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.materials-ws .activity-title { padding: 0; border: 0; background: transparent; color: var(--ws-ink, #222a29); font: inherit; font-size: 14.5px; font-weight: 600; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.materials-ws .activity-title:hover { color: var(--ws-primary, #136548); }
+.materials-ws .material-type { color: var(--ws-ink, #222a29); font-size: 14px; }
+.materials-ws .scope-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; }
+.materials-ws .scope-detail { color: var(--ws-muted, #596862); font-size: 12px; overflow-wrap: anywhere; }
+.materials-ws .badge { margin-left: 0; }
+.materials-ws .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 14px; }
+.materials-ws .actions .ws-link { font-size: 14px; white-space: nowrap; }
+.materials-ws .actions .ws-link:disabled { opacity: 0.45; cursor: not-allowed; }
+.materials-ws .actions .is-danger { color: var(--ws-danger, #a23e33); }
+.materials-ws .actions .is-danger:hover:not(:disabled) { color: var(--ws-danger-hover, #873229); }
+.materials-ws-pagination { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 16px 0 0; color: var(--ws-muted, #596862); font-size: 13px; }
+.materials-ws-link-panel { margin: 22px 0 0; padding: 18px 0 0; border-top: 1px solid var(--ws-border, #e1e4df); }
+.materials-ws-link-panel .link-panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.materials-ws-link-panel .link-panel-title { font-size: 16px; margin: 0 0 4px; }
+.materials-ws-link-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin: 0 0 12px; padding: 16px; border: 1px solid var(--ws-border, #e1e4df); border-radius: var(--ws-radius, 4px); background: var(--ws-surface-subtle, #f6f6f2); }
+.materials-ws-link-form .ws-field { flex: 1 1 180px; min-width: 150px; }
+.materials-ws-link-form select { height: 40px; min-height: 40px; font-size: 13px; }
+.materials-ws-link-form .ws-btn { height: 40px; min-height: 40px; }
+.preview-backdrop { position: fixed; inset: 0; z-index: 1050; display: flex; align-items: center; justify-content: center; padding: 12px; background: rgb(23 34 30 / 42%); }
+.preview-modal { background: #ffffff; border: 1px solid #e1e4df; border-radius: 8px; overflow: hidden; box-shadow: 0 24px 68px rgb(16 33 26 / 22%); }
+.preview-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 20px; border-bottom: 1px solid #eef0ec; }
+.preview-head h2 { margin: 0; font-size: 18px; }
+.preview-note { padding: 10px 20px; margin: 0; border-top: 1px solid #eef0ec; background: #fafaf8; }
+@media (max-width: 900px) {
+  .materials-ws-filters .ws-filter-field, .materials-ws-search { flex: 1 1 100%; margin-left: 0; }
+  .materials-ws-columns { display: none; }
+  .materials-ws .material-row, .materials-ws .activity-row { grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 12px 2px; }
+  .materials-ws .actions { justify-content: flex-start; }
+  .materials-ws .scope-cell { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .materials-ws-group-head { flex-wrap: wrap; gap: 4px 10px; }
+  .materials-ws .materials-empty-actions { margin-left: auto; }
+  .materials-ws-pagination { flex-wrap: wrap; justify-content: center; }
 }
 </style>

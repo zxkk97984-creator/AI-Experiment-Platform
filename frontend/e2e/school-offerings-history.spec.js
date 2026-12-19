@@ -75,15 +75,16 @@ for (const role of ['admin', 'teacher']) {
       })
       const state = await historyFixture(page, role)
       await page.goto(`/${role}/offerings`)
-      await expect(page.getByRole('heading', { name: role === 'admin' ? '教学班管理' : '教学班', exact: true })).toBeVisible()
-      if (role === 'admin') {
-        await page.getByRole('button', { name: /共享课程.*A班/ }).click()
-      } else {
-        await page.locator('tr', { hasText: '共享课程' }).getByRole('button', { name: /A班/ }).click()
-      }
+      await expect(page.getByRole('heading', { name: role === 'admin' ? '授课安排' : '教学班', exact: true })).toBeVisible()
+      await page.locator('tr', { hasText: '共享课程' }).locator('.class-card, button').filter({ hasText: /A班/ }).first().click()
       await expect(page).toHaveURL(new RegExp(`/${role}/offerings/10$`))
       await expect(page.getByRole('link', { name: '成绩管理', exact: true })).toHaveAttribute('href', `/${role}/courses/1/manage?tab=grades&offering_id=10`)
-      await expect(page.getByRole('link', { name: '课程资料', exact: true })).toHaveAttribute('href', `/${role}/materials?course_id=1&offering_id=10`)
+      await expect(page.getByRole('link', { name: '课程资料', exact: true })).toHaveAttribute(
+        'href',
+        role === 'admin'
+          ? '/admin/courses/1/manage?tab=materials&offering_id=10'
+          : `/${role}/materials?course_id=1&offering_id=10`,
+      )
       if (role !== 'admin') {
         await expect(page.getByRole('heading', { name: '历史归属核对' })).toHaveCount(0)
         await expect(page.getByRole('button', { name: /历史核对/ })).toHaveCount(0)
@@ -93,7 +94,7 @@ for (const role of ['admin', 'teacher']) {
       } else {
         await page.getByRole('button', { name: /历史核对/ }).click()
         await expect(page.getByRole('button', { name: '确认实验归属', exact: true }).first()).toBeDisabled()
-        await page.getByLabel('变更原因').fill('核对原始名册和评分版本')
+        await page.locator('#admin-history-reason').fill('核对原始名册和评分版本')
         await page.getByRole('button', { name: '下一页', exact: true }).click()
         await expect(page.getByText('第 2 页')).toBeVisible()
         await page.getByRole('button', { name: '明确转入历史实验成绩', exact: true }).click()
@@ -106,10 +107,10 @@ for (const role of ['admin', 'teacher']) {
         expect(state.writes).toHaveLength(2)
         expect(state.writes[1]).toEqual({ path: '/offerings/10/legacy-tasks/assignment/5/assign',
           body: { reason: '核对原始名册和评分版本' } })
-        await page.getByRole('button', { name: '返回教学班列表', exact: true }).click()
-        await page.getByRole('button', { name: /共享课程.*已归档B班/ }).click()
+        await page.goto('/admin/offerings')
+        await page.locator('tr', { hasText: '已归档B班' }).locator('.class-card, button').filter({ hasText: /已归档B班/ }).first().click()
         await page.getByRole('button', { name: /历史核对/ }).click()
-        await page.getByLabel('变更原因').fill('归档保持只读')
+        await page.locator('#admin-history-reason').fill('归档保持只读')
         await expect(page.getByRole('button', { name: '确认实验归属', exact: true }).first()).toBeDisabled()
       }
       await assertHealthy(page, errors, role, width)
@@ -124,31 +125,31 @@ test('详情深链接可刷新，管理分区与返回列表可用', async ({ pa
   await page.getByRole('button', { name: '教学任务', exact: true }).click()
   await expect(page.getByRole('heading', { name: '复制共享任务', exact: true })).toBeVisible()
   await page.getByRole('button', { name: '授课设置', exact: true }).click()
-  await expect(page.getByRole('button', { name: '移交授课', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: /变更授课教师|移交授课/ })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('heading', { name: 'A班', exact: true })).toBeVisible()
-  await expect(page.getByRole('heading', { name: '课程名单', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: '返回教学班列表', exact: true }).click()
+  await expect(page.getByRole('button', { name: /学生名单/ })).toBeVisible()
+  await page.goto('/admin/offerings')
   await expect(page).toHaveURL(/\/admin\/offerings$/)
-  await expect(page.getByRole('heading', { name: '全部教学班', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '授课安排', exact: true })).toBeVisible()
 })
 
 test('历史翻页失败保留已加载页，切换班级失败清除旧名单和历史', async ({ page }) => {
   const state = await historyFixture(page, 'admin')
   await page.goto('/admin/offerings')
-  await page.getByRole('button', { name: /共享课程.*A班/ }).click()
+  await page.locator('tr', { hasText: '共享课程' }).locator('.class-card, button').filter({ hasText: /A班/ }).first().click()
   await page.getByRole('button', { name: /历史核对/ }).click()
   state.failNext = true
   await page.getByRole('button', { name: '下一页', exact: true }).click()
   await expect(page.getByRole('alert')).toContainText('历史数据暂不可用')
   await expect(page.getByText('第 1 页')).toBeVisible()
-  await expect(page.getByText('历史实验1', { exact: true })).toBeVisible()
+  await expect(page.getByText('实验 · 历史实验1', { exact: true })).toBeVisible()
   await page.getByRole('button', { name: '下一页', exact: true }).click()
   await expect(page.getByText('第 2 页')).toBeVisible()
   state.failMembers = true
-  await page.getByRole('button', { name: '返回教学班列表', exact: true }).click()
-  await page.getByRole('button', { name: /共享课程.*已归档B班/ }).click()
+  await page.goto('/admin/offerings')
+  await page.locator('tr', { hasText: '已归档B班' }).locator('.class-card, button').filter({ hasText: /已归档B班/ }).first().click()
   await expect(page.getByRole('alert')).toContainText('名单暂不可用')
-  await expect(page.locator('.member-table .empty-cell')).toHaveText('当前还没有课程名单记录')
-  await expect(page.getByText('历史实验21', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('当前还没有课程名单记录')).toBeVisible()
+  await expect(page.getByText('实验 · 历史实验21', { exact: true })).toHaveCount(0)
 })

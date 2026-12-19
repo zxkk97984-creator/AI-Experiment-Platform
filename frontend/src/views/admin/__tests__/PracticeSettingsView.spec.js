@@ -20,6 +20,7 @@ const router = createRouter({
     { path: '/', component: { template: '<div />' } },
     { path: '/admin/practice/settings', component: PracticeSettingsView },
     { path: '/admin/practice/problems/:id/edit', component: { template: '<div class="edit" />' } },
+    { path: '/admin/practice/usage', component: { template: '<div class="usage" />' } },
   ],
 })
 
@@ -115,6 +116,19 @@ describe('PracticeSettingsView', () => {
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('今日额度已用完')
+  })
+
+  it('切到 AI 前先执行全量预检，未就绪时阻止切换且不调用 PATCH', async () => {
+    api.getAiPreflight.mockResolvedValue({ data: preflightBlocked })
+    const wrapper = await mountView()
+    await flushPromises()
+    const aiBtn = wrapper.findAll('button').find((btn) => btn.text().trim() === 'AI 综合判题')
+    await aiBtn.trigger('click')
+    await flushPromises()
+    expect(api.getAiPreflight).toHaveBeenCalledTimes(2)
+    expect(api.updateSettings).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('切换被拒绝，以下题目尚未准备完成')
+    expect(wrapper.text()).toContain('共 1 道')
   })
 
   it('判题队列积压时提示并发占用', async () => {

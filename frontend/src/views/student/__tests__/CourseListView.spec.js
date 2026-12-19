@@ -5,19 +5,23 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAuthStore } from '../../../stores/auth.js'
 
-const routerState = vi.hoisted(() => ({ push: vi.fn() }))
+const routerState = vi.hoisted(() => ({ push: vi.fn(), query: {} }))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
   return {
     ...actual,
     useRouter: () => ({ push: routerState.push }),
-    useRoute: () => ({ path: '/student/courses' }),
+    useRoute: () => ({ path: '/student/courses', query: routerState.query }),
   }
 })
 
 const gradebookMock = vi.hoisted(() => ({ offerings: vi.fn() }))
+const academicsMock = vi.hoisted(() => ({ listTerms: vi.fn() }))
+const dashboardMock = vi.hoisted(() => ({ student: vi.fn() }))
 vi.mock('../../../api/gradebook.js', () => ({ gradebookAPI: gradebookMock }))
+vi.mock('../../../api/academics.js', () => ({ academicsAPI: academicsMock }))
+vi.mock('../../../api/dashboard.js', () => ({ dashboardAPI: dashboardMock }))
 const coursesMock = vi.hoisted(() => ({ list: vi.fn(), getChapters: vi.fn() }))
 const progressMock = vi.hoisted(() => ({ getCourse: vi.fn() }))
 
@@ -76,7 +80,10 @@ function mountView() {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  routerState.query = {}
   gradebookMock.offerings.mockResolvedValue({ data: { items: [] } })
+  academicsMock.listTerms.mockResolvedValue({ data: { items: [] } })
+  dashboardMock.student.mockResolvedValue({ data: { courses: [], priority_items: [], announcements: [] } })
   coursesMock.list.mockReset()
   coursesMock.getChapters.mockReset()
   progressMock.getCourse.mockReset()
@@ -354,5 +361,49 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     const img = row.find('.course-identity__cover')
     expect(img.exists()).toBe(true)
     expect(img.attributes('src')).toBe('/api/v1/media/course-covers/2?v=covers%2F2%2Fdef.png')
+  })
+
+  it('区分已加入、可加入、待安排教学班与不可访问，并展示 invalid-course-context 提示', async () => {
+    routerState.query = { notice: 'invalid-course-context' }
+    coursesMock.list.mockResolvedValue({
+      data: {
+        items: [
+          { id: 1, title: '已加入课', status: 'published', is_enrolled: true, can_enroll: false, course_offerings: [{ id: 11, class_name: '一班' }] },
+          { id: 2, title: '可加入课', status: 'published', is_enrolled: false, can_enroll: true },
+          { id: 3, title: '待安排课', status: 'published', is_enrolled: false, can_enroll: false },
+          { id: 4, title: '不可访问课', status: 'published', is_enrolled: false, can_enroll: false, accessible: false },
+        ],
+        total: 4,
+      },
+    })
+    mockChaptersPerCourse()
+    progressMock.getCourse.mockResolvedValue({ data: { total: 2, completed: 0, percent: 0, next_lesson_id: 101 } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('旧链接指定的课程或班级不可访问')
+    const rows = wrapper.findAll('.course-row')
+    expect(rows[0].text()).toContain('已加入')
+    expect(rows[1].text()).toContain('可加入')
+    expect(rows[1].text()).toContain('查看并加入')
+    expect(rows[2].text()).toContain('待安排教学班')
+    expect(rows[3].text()).toContain('不可访问')
+    expect(rows[3].get('.course-row-link').attributes('disabled')).toBeDefined()
+  })
+
+  it('中文输入法组合期间不提前过滤，compositionend 后才应用搜索', async () => {
+    coursesMock.list.mockResolvedValue({ data: coursesData() })
+    mockChaptersPerCourse()
+    mockProgress()
+    const wrapper = mountView()
+    await flushPromises()
+    const input = wrapper.get('.search-input')
+    await input.trigger('compositionstart')
+    input.element.value = 'jiqi'
+    await input.trigger('input')
+    expect(wrapper.findAll('.course-row')).toHaveLength(2)
+    input.element.value = '机器'
+    await input.trigger('compositionend')
+    expect(wrapper.findAll('.course-row')).toHaveLength(1)
+    expect(wrapper.text()).toContain('机器学习导论')
   })
 })

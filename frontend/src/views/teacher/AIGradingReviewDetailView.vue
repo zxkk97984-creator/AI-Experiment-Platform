@@ -29,7 +29,8 @@ const router = useRouter()
 const auth = useAuthStore()
 const app = useAppStore()
 
-const area = computed(() => (auth.isAdmin ? 'admin' : 'teacher'))
+const isAdmin = computed(() => Boolean(auth.isAdmin || auth.role === 'admin' || String(route.path || '').startsWith('/admin')))
+const area = computed(() => (isAdmin.value ? 'admin' : 'teacher'))
 const prefix = computed(() => `/${area.value}`)
 const basePath = computed(() => `${prefix.value}/ai-grading`)
 const gradeId = computed(() => route.params?.id)
@@ -59,7 +60,12 @@ const queueError = ref(false)
 const CONTEXT_KEYS = ['kind', 'status', 'course_id', 'offering_id', 'entry_id', 'question_id', 'student', 'page']
 
 const rawReturnTo = computed(() => readString(route.query?.return_to, ''))
-const validatedReturnTo = computed(() => safeReturnTo(rawReturnTo.value))
+const validatedReturnTo = computed(() => {
+  const candidate = safeReturnTo(rawReturnTo.value)
+  return candidate && (candidate === prefix.value || candidate.startsWith(`${prefix.value}/`) || candidate.startsWith(`${prefix.value}?`))
+    ? candidate
+    : ''
+})
 const preservedContextQuery = computed(() => {
   const query = {}
   for (const key of CONTEXT_KEYS) {
@@ -156,7 +162,7 @@ watch([gradeId, focusHintListPath], ([id, listPath]) => {
 }, { immediate: true })
 
 function contextQueryForLink() {
-  if (rawReturnTo.value && validatedReturnTo.value) return { return_to: rawReturnTo.value }
+  if (validatedReturnTo.value) return { return_to: validatedReturnTo.value }
   return { ...preservedContextQuery.value }
 }
 
@@ -736,6 +742,15 @@ onBeforeUnmount(() => { /* late responses are harmless for this read-only page *
 .ai-detail-skeleton .sk-grid { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 34px; }
 .ai-detail-skeleton .sk-block { height: 380px; border-radius: 4px; background: linear-gradient(90deg, #eef0eb, #f6f7f4, #eef0eb); background-size: 200% 100%; animation: ai-shimmer 1.4s linear infinite; }
 @keyframes ai-shimmer { to { background-position: -200% 0; } }
+@media (max-width: 1400px) {
+  .ai-detail { gap: 12px; }
+  .ai-detail-head h1 { font-size: 27px; }
+  .ai-detail-grid { grid-template-columns: minmax(0, 1fr) minmax(300px, 336px); gap: 24px; }
+  .ai-evidence-table { min-width: 520px; }
+}
+@media (max-height: 800px) {
+  .ai-right { padding-bottom: 24px; }
+}
 @media (max-width: 1100px) {
   .ai-detail-grid { grid-template-columns: minmax(0, 1fr) 310px; gap: 24px; }
 }

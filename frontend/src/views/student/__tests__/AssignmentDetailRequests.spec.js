@@ -31,7 +31,14 @@ async function open() {
   await flushPromises()
 }
 async function choose(index) { await wrapper.findAll('.q-dot')[index].trigger('click'); await flushPromises() }
-async function submit() { await wrapper.get('.btn-submit-code').trigger('click'); await flushPromises() }
+async function submit() {
+  await wrapper.get('.btn-submit-code').trigger('click')
+  await flushPromises()
+  const confirmBtn = document.body.querySelector('[data-testid="confirm-submit-btn"]')
+  expect(confirmBtn).toBeTruthy()
+  confirmBtn.click()
+  await flushPromises()
+}
 async function sample() { await wrapper.get('.btn-self-test').trigger('click'); await flushPromises() }
 function result(id, status = 'wrong_answer', marker = `result_${id}`) {
   return { data: { id, status, code: `saved_${id}`, diagnostic: { message: marker } } }
@@ -391,5 +398,75 @@ describe('作业请求上下文与串行轮询', () => {
     expect(wrapper.text()).not.toContain('AI 评分完成')
     expect(wrapper.text()).not.toContain('得分：90')
     expect(wrapper.find('.ai-score').exists()).toBe(false)
+  })
+
+  it('S15：提交确认弹窗明确仅提交当前题，取消不发请求，双击确认不重复提交', async () => {
+    const pending = deferred()
+    mocks.submit.mockReturnValue(pending.promise)
+    await open()
+    await wrapper.get('.btn-submit-code').trigger('click')
+    await flushPromises()
+
+    const dialog = document.body.querySelector('[role="dialog"]')
+    expect(dialog).toBeTruthy()
+    expect(dialog.textContent).toContain('仅提交当前第 1 题')
+    dialog.querySelector('[data-cancel]')?.click()
+    await flushPromises()
+    expect(mocks.submit).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    await wrapper.get('.btn-submit-code').trigger('click')
+    await flushPromises()
+    const confirmBtn = document.body.querySelector('[data-testid="confirm-submit-btn"]')
+    confirmBtn.click()
+    confirmBtn.click()
+    await flushPromises()
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+
+    pending.resolve({ data: { id: 305 } })
+    await flushPromises()
+  })
+
+  it('S15：提交超时后先查询服务器进度，若已入库则直接接管轮询而不要求重发', async () => {
+    mocks.submit.mockRejectedValueOnce({ code: 'ECONNABORTED' })
+    mocks.myProgress
+      .mockResolvedValueOnce({ data: { items: [] } })
+      .mockResolvedValueOnce({ data: { items: [{ question_id: 10, latest_submission_id: 408, status: 'queued' }] } })
+    mocks.getResult.mockResolvedValue({ data: { id: 408, status: 'accepted', score: 100 } })
+
+    await open()
+    await wrapper.get('#code-editor').setValue('timeout_recovered')
+    await submit()
+
+    expect(mocks.myProgress).toHaveBeenCalledTimes(2)
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+    expect(dirty()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(mocks.getResult).toHaveBeenCalledWith(408)
+  })
+
+  it('S57：移动端切换 题目/代码/结果 标签不销毁编辑器节点、代码与光标位置', async () => {
+    await open()
+    const editor = wrapper.get('#code-editor')
+    const domNode = editor.element
+    await editor.setValue('def solve(x):\n    return x + 1')
+    domNode.selectionStart = 18
+    domNode.selectionEnd = 24
+
+    const tabs = wrapper.findAll('.mobile-tabs button')
+    expect(tabs.map((b) => b.text())).toEqual(['题目', '代码', '结果'])
+    await tabs[0].trigger('click')
+    expect(wrapper.get('.editor-wrapper').classes()).toContain('is-mobile-hidden')
+    await tabs[2].trigger('click')
+    expect(wrapper.get('.editor-wrapper').classes()).toContain('is-mobile-hidden')
+    await tabs[1].trigger('click')
+
+    const after = wrapper.get('#code-editor').element
+    expect(after).toBe(domNode)
+    expect(after.value).toBe('def solve(x):\n    return x + 1')
+    expect(after.selectionStart).toBe(18)
+    expect(after.selectionEnd).toBe(24)
+    expect(wrapper.get('.editor-wrapper').classes()).not.toContain('is-mobile-hidden')
   })
 })

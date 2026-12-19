@@ -1,39 +1,56 @@
 <script setup>
-// 环境档位 tab：档位列表 + 新建档位 + 版本管理（复制新版本/触发构建）
-// available 版本不可编辑、不可重建；新版本从旧版本复制（source_version_id）
-import { ref, onMounted } from 'vue'
+// 环境档位 tab（旧模式）：档位列表 + 新建档位 + 版本管理（复制新版本/触发构建）。
+// 检测到 V2 editor-options 或 draft 字段时委托给 EnvironmentEditorPanel。
+// available 版本不可编辑、不可重建、不可切换；新版本从旧版本复制（source_version_id）。
+import { onMounted, ref } from 'vue'
 import { environmentsAPI } from '../../../api/environments.js'
 import { useAppStore } from '../../../stores/app.js'
+import { createLatestRequestGuard } from '../../../utils/latestRequest.js'
 import { statusBadge } from '../../../utils/status.js'
 import EnvironmentEditorPanel from './EnvironmentEditorPanel.vue'
 
 const app = useAppStore()
-const emit = defineEmits(['v2-detected', 'refresh'])
+const emit = defineEmits(['v2-detected', 'refresh', 'open-builds'])
+const versionsGuard = createLatestRequestGuard()
+
 const profiles = ref([])
 const loading = ref(true)
 const isV2 = ref(false)
 const showCreate = ref(false)
+const creating = ref(false)
 const createForm = ref({ slug: '', display_name: '', description: '' })
 
-// 新版本面板：展开档位 + 版本列表 + 创建表单
 const expandedProfile = ref(null)
 const versions = ref([])
 const versionsLoading = ref(false)
 const showNewVersion = ref(false)
+const creatingVersion = ref(false)
+const buildingVersionId = ref(null)
 const versionForm = ref({ source_version_id: null, package_ids: [], minimum_memory_mb: 256 })
 const packagesCatalog = ref([])
 
 const PROFILE_STATUS_MAP = {
-  active: { label: '正常', color: 'success' },
-  inactive: { label: '已停用', color: 'neutral' },
+  active: { label: '正常', color: 'primary' },
+  inactive: { label: '已停用', color: 'muted' },
 }
 const VERSION_STATUS_MAP = {
-  draft: { label: '草稿', color: 'neutral' },
+  draft: { label: '草稿', color: 'muted' },
   queued: { label: '排队中', color: 'info' },
   building: { label: '构建中', color: 'warning' },
-  available: { label: '可用', color: 'success' },
-  failed: { label: '失败', color: 'danger' },
-  inactive: { label: '已停用', color: 'neutral' },
+  available: { label: '已发布（不可变）', color: 'primary' },
+  failed: { label: '构建失败', color: 'danger' },
+  inactive: { label: '已停用', color: 'muted' },
+}
+
+function canBuildVersion(ver) {
+  if (!ver || ver.status === 'available' || ver.status === 'queued' || ver.status === 'building') return false
+  if (ver.capabilities) return ver.capabilities.can_build === true
+  return ver.status === 'draft' || ver.status === 'failed' || ver.status === 'inactive'
+}
+
+function canCreateVersion(profile) {
+  if (profile?.capabilities) return profile.capabilities.can_create_version === true
+  return true
 }
 
 function pkgSummary(version) {
@@ -41,7 +58,7 @@ function pkgSummary(version) {
   return pkgs.map((p) => p.pip_name).join(' · ') || '—'
 }
 
-async function fetch() {
+async function fetchProfiles() {
   loading.value = true
   try {
     const res = await environmentsAPI.listProfiles()
@@ -60,24 +77,56 @@ async function fetch() {
 
 function refreshV2() {
   emit('refresh')
-  fetch()
+  fetchProfiles()
 }
 
 async function handleCreate() {
-  if (!createForm.value.slug || !createForm.value.display_name) return
+  if (creating.value || !createForm.value.slug.trim() || !createForm.value.display_name.trim()) return
+  creating.value = true
   try {
-    await environmentsAPI.createProfile({ ...createForm.value })
+    await environmentsAPI.createProfile({
+      slug: createForm.value.slug.trim(),
+      display_name: createForm.value.display_name.trim(),
+      description: createForm.value.description.trim(),
+    })
     app.showToast('档位已创建', 'success')
     showCreate.value = false
     createForm.value = { slug: '', display_name: '', description: '' }
-    fetch()
+    fetchProfiles()
   } catch (e) {
     app.showToast(e.response?.data?.detail?.message || '创建失败', 'error')
+  } finally {
+    creating.value = false
   }
 }
 
-// 新版本：从旧版本复制（预选源版本与包集合）
+async function loadVersions(profileId) {
+  const request = versionsGuard.begin()
+  versionsLoading.value = true
+  try {
+    const res = await environmentsAPI.listVersions(profileId)
+    if (versionsGuard.isLatest(request)) versions.value = res.data || []
+  } catch {
+    if (versionsGuard.isLatest(request)) app.showToast('版本列表加载失败', 'error')
+  } finally {
+    if (versionsGuard.isLatest(request)) versionsLoading.value = false
+  }
+}
+
+function toggleVersions(profile) {
+  if (expandedProfile.value === profile.id) {
+    expandedProfile.value = null
+    showNewVersion.value = false
+    versionsGuard.invalidate()
+    return
+  }
+  expandedProfile.value = profile.id
+  showNewVersion.value = false
+  loadVersions(profile.id)
+}
+
 async function openNewVersion(profile) {
+  const request = versionsGuard.begin()
   expandedProfile.value = profile.id
   showNewVersion.value = true
   versionsLoading.value = true
@@ -86,18 +135,19 @@ async function openNewVersion(profile) {
       environmentsAPI.listVersions(profile.id),
       environmentsAPI.listPackages('active'),
     ])
+    if (!versionsGuard.isLatest(request)) return
     versions.value = versRes.data || []
     packagesCatalog.value = pkgsRes.data || []
-    const newest = versions.value[0] || null  // 版本号倒序，首个为最新
+    const newest = versions.value[0] || null
     versionForm.value = {
       source_version_id: newest ? newest.id : null,
       package_ids: newest ? (newest.packages || []).map((p) => p.id).filter(Boolean) : [],
       minimum_memory_mb: newest ? newest.minimum_memory_mb : 256,
     }
   } catch {
-    app.showToast('加载失败', 'error')
+    if (versionsGuard.isLatest(request)) app.showToast('加载失败', 'error')
   } finally {
-    versionsLoading.value = false
+    if (versionsGuard.isLatest(request)) versionsLoading.value = false
   }
 }
 
@@ -110,7 +160,8 @@ function togglePackage(packageId) {
 
 async function handleCreateVersion() {
   const profile = profiles.value.find((p) => p.id === expandedProfile.value)
-  if (!profile) return
+  if (!profile || creatingVersion.value) return
+  creatingVersion.value = true
   try {
     await environmentsAPI.createVersion(profile.id, {
       source_version_id: versionForm.value.source_version_id,
@@ -119,21 +170,25 @@ async function handleCreateVersion() {
     })
     app.showToast('新版本已创建（草稿）', 'success')
     showNewVersion.value = false
-    const res = await environmentsAPI.listVersions(profile.id)
-    versions.value = res.data || []
+    await loadVersions(profile.id)
   } catch (e) {
     app.showToast(e.response?.data?.detail?.message || '创建失败', 'error')
+  } finally {
+    creatingVersion.value = false
   }
 }
 
 async function handleBuild(version) {
+  if (!canBuildVersion(version) || buildingVersionId.value === version.id) return
+  buildingVersionId.value = version.id
   try {
     await environmentsAPI.createBuild(version.id)
     app.showToast('构建任务已入队', 'success')
-    const res = await environmentsAPI.listVersions(expandedProfile.value)
-    versions.value = res.data || []
+    if (expandedProfile.value != null) await loadVersions(expandedProfile.value)
   } catch (e) {
     app.showToast(e.response?.data?.detail?.message || '入队失败', 'error')
+  } finally {
+    buildingVersionId.value = null
   }
 }
 
@@ -142,136 +197,166 @@ function sourceLabel() {
   return src ? `从 v${src.version_number} 复制` : '全新版本（无包）'
 }
 
-onMounted(fetch)
+function activeProfileName() {
+  return profiles.value.find((p) => p.id === expandedProfile.value)?.display_name || ''
+}
+
+onMounted(fetchProfiles)
 </script>
 
 <template>
-  <EnvironmentEditorPanel v-if="isV2" :profiles="profiles" @refresh="refreshV2" />
+  <EnvironmentEditorPanel
+    v-if="isV2"
+    :profiles="profiles"
+    @refresh="refreshV2"
+    @open-builds="emit('open-builds')"
+  />
   <div v-else class="panel">
-    <!-- ── 操作条 ─────────────────────────────────────────────────────── -->
     <div class="panel-bar">
-      <p class="panel-hint">环境档位由管理员维护：勾选受控包组合成不可变版本，版本构建成功后教师可见。</p>
-      <button class="btn-primary" @click="showCreate = !showCreate">
+      <p class="ws-help">勾选受控包组合成不可变版本，版本构建成功后教师可见。</p>
+      <button type="button" class="ws-btn ws-btn-primary" @click="showCreate = !showCreate">
         {{ showCreate ? '取消' : '新建档位' }}
       </button>
     </div>
 
-    <!-- ── 新建档位表单 ──────────────────────────────────────────────── -->
-    <div v-if="showCreate" class="card profile-form">
+    <section v-if="showCreate" class="inline-panel" aria-label="新建环境档位">
       <div class="form-grid">
-        <div class="form-group">
-          <label>slug *</label>
-          <input v-model="createForm.slug" name="slug" placeholder="小写字母/数字/短横线，如 torch-cpu" />
-        </div>
-        <div class="form-group">
-          <label>展示名 *</label>
-          <input v-model="createForm.display_name" name="display_name" placeholder="如 PyTorch CPU" />
-        </div>
-        <div class="form-group span-2">
-          <label>描述</label>
-          <textarea v-model="createForm.description" name="description" rows="2" placeholder="档位用途说明"></textarea>
-        </div>
+        <label class="ws-field">
+          <span>slug *</span>
+          <input v-model="createForm.slug" class="ws-input ws-mono" name="slug" placeholder="小写字母/数字/短横线，如 torch-cpu" />
+        </label>
+        <label class="ws-field">
+          <span>展示名 *</span>
+          <input v-model="createForm.display_name" class="ws-input" name="display_name" placeholder="如 PyTorch CPU" />
+        </label>
+        <label class="ws-field span-2">
+          <span>描述</span>
+          <textarea v-model="createForm.description" class="ws-textarea" name="description" rows="2" placeholder="档位用途说明"></textarea>
+        </label>
       </div>
       <div class="form-actions">
-        <button class="btn-primary" @click="handleCreate">确认创建</button>
+        <button type="button" class="ws-btn ws-btn-primary" :disabled="creating" @click="handleCreate">
+          {{ creating ? '创建中…' : '确认创建' }}
+        </button>
       </div>
-    </div>
+    </section>
 
-    <!-- ── 档位表格 ───────────────────────────────────────────────────── -->
-    <div v-if="loading" class="card table-card">
-      <div class="skeleton-row" v-for="i in 3" :key="i">
-        <div class="skeleton skel-cell w-15"></div>
-        <div class="skeleton skel-cell w-10"></div>
-        <div class="skeleton skel-cell w-10"></div>
-        <div class="skeleton skel-cell w-30"></div>
-        <div class="skeleton skel-cell w-10"></div>
-        <div class="skeleton skel-cell w-20"></div>
-      </div>
+    <div v-if="loading" class="skel-list" aria-busy="true">
+      <div v-for="i in 3" :key="i" class="skel-row"></div>
     </div>
-    <div v-else-if="profiles.length === 0" class="empty-state">
-      <p>🏷 暂无环境档位，请先创建</p>
+    <div v-else-if="profiles.length === 0" class="ws-empty">
+      <strong>暂无环境档位</strong>
+      <p>点击「新建档位」创建第一个运行环境。</p>
     </div>
-    <div v-else class="card table-card">
-      <table>
+    <div v-else class="ws-table-wrap" tabindex="0" role="region" aria-label="环境档位列表">
+      <table class="ws-table is-stackable">
         <thead>
-          <tr><th>名称</th><th>slug</th><th>最新可用版本</th><th>包摘要</th><th>资源下限</th><th>状态</th><th>操作</th></tr>
+          <tr>
+            <th scope="col">环境</th>
+            <th scope="col">当前版本</th>
+            <th scope="col">包摘要</th>
+            <th scope="col">最低内存</th>
+            <th scope="col">状态</th>
+            <th scope="col" class="is-actions">操作</th>
+          </tr>
         </thead>
         <tbody>
           <tr v-for="profile in profiles" :key="profile.id">
-            <td class="strong">{{ profile.display_name }}</td>
-            <td class="mono">{{ profile.slug }}</td>
-            <td>
-              <span v-if="profile.latest_version" class="vnum">v{{ profile.latest_version.version_number }}</span>
-              <span v-else class="text-tertiary text-sm">—</span>
+            <td data-label="环境">
+              <strong class="strong">{{ profile.display_name }}</strong>
+              <span class="sub-slug ws-mono">{{ profile.slug }}</span>
             </td>
-            <td class="text-sm text-secondary">{{ profile.latest_version ? pkgSummary(profile.latest_version) : '—' }}</td>
-            <td class="mono">{{ profile.latest_version ? `${profile.latest_version.minimum_memory_mb} MB` : '—' }}</td>
-            <td>
-              <span class="badge" :class="'badge-' + statusBadge(PROFILE_STATUS_MAP, profile.status).color">
+            <td data-label="当前版本">
+              <span v-if="profile.latest_version" class="st-text is-primary">v{{ profile.latest_version.version_number }} 已发布</span>
+              <span v-else class="ws-muted">未发布</span>
+            </td>
+            <td data-label="包摘要" class="ws-muted">{{ profile.latest_version ? pkgSummary(profile.latest_version) : '—' }}</td>
+            <td data-label="最低内存" class="is-numeric">{{ profile.latest_version ? `${profile.latest_version.minimum_memory_mb} MB` : '—' }}</td>
+            <td data-label="状态">
+              <span class="st-text" :class="`is-${statusBadge(PROFILE_STATUS_MAP, profile.status).color}`">
                 {{ statusBadge(PROFILE_STATUS_MAP, profile.status).label }}
               </span>
             </td>
-            <td class="actions-cell">
-              <button class="btn-ghost btn-sm" @click="expandedProfile = expandedProfile === profile.id ? null : profile.id">
-                {{ expandedProfile === profile.id ? '收起' : '版本' }}
+            <td data-label="操作" class="is-actions actions-cell">
+              <button type="button" class="ws-link" @click="toggleVersions(profile)">
+                {{ expandedProfile === profile.id ? '收起版本' : '版本' }}
               </button>
-              <button class="btn-ghost btn-sm new-version-btn" @click="openNewVersion(profile)">新版本</button>
+              <button
+                v-if="canCreateVersion(profile)"
+                type="button"
+                class="ws-link new-version-btn"
+                @click="openNewVersion(profile)"
+              >
+                新版本
+              </button>
             </td>
           </tr>
         </tbody>
       </table>
     </div>
 
-    <!-- ── 版本区块（展开档位） ──────────────────────────────────────── -->
-    <div v-if="expandedProfile !== null" class="card versions-card">
+    <section v-if="expandedProfile !== null" class="versions-section" aria-label="版本列表">
       <div class="versions-head">
-        <h3 class="versions-title">版本列表</h3>
-        <span class="text-secondary text-sm">available 版本不可编辑、不可重建</span>
+        <h2 class="ws-section-title">{{ activeProfileName() }} · 版本列表</h2>
+        <span class="ws-help">已发布（available）版本内容不可更改、不可重建。</span>
       </div>
-      <div v-if="versionsLoading" class="text-secondary text-sm">加载中…</div>
-      <table v-else class="versions-table">
-        <thead>
-          <tr><th>版本</th><th>状态</th><th>内存</th><th>包集合</th><th>镜像</th><th>操作</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="ver in versions" :key="ver.id">
-            <td class="vnum">v{{ ver.version_number }}</td>
-            <td>
-              <span class="badge" :class="'badge-' + statusBadge(VERSION_STATUS_MAP, ver.status).color">
-                {{ statusBadge(VERSION_STATUS_MAP, ver.status).label }}
-              </span>
-            </td>
-            <td class="mono">{{ ver.minimum_memory_mb }} MB</td>
-            <td class="text-sm text-secondary">{{ pkgSummary(ver) }}</td>
-            <td>
-              <span v-if="ver.image_digest" class="mono digest-short" :title="ver.image_digest">{{ ver.image_digest.slice(0, 12) }}…</span>
-              <span v-else class="text-tertiary text-sm">—</span>
-            </td>
-            <td class="actions-cell">
-              <button
-                v-if="ver.status === 'draft' || ver.status === 'failed' || ver.status === 'inactive'"
-                class="btn-sm build-btn"
-                @click="handleBuild(ver)"
-              >构建</button>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <p v-if="versionsLoading" class="ws-muted" role="status">加载中…</p>
+      <div v-else class="ws-table-wrap">
+        <table class="ws-table is-stackable">
+          <thead>
+            <tr>
+              <th scope="col">版本</th>
+              <th scope="col">状态</th>
+              <th scope="col">内存</th>
+              <th scope="col">包集合</th>
+              <th scope="col">镜像</th>
+              <th scope="col" class="is-actions">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="ver in versions" :key="ver.id">
+              <td data-label="版本" class="is-numeric">v{{ ver.version_number }}</td>
+              <td data-label="状态">
+                <span class="st-text" :class="`is-${statusBadge(VERSION_STATUS_MAP, ver.status).color}`">
+                  {{ statusBadge(VERSION_STATUS_MAP, ver.status).label }}
+                </span>
+              </td>
+              <td data-label="内存" class="is-numeric">{{ ver.minimum_memory_mb }} MB</td>
+              <td data-label="包集合" class="ws-muted">{{ pkgSummary(ver) }}</td>
+              <td data-label="镜像" class="is-numeric ws-muted">
+                <span v-if="ver.image_digest" :title="ver.image_digest">{{ ver.image_digest.slice(0, 12) }}…</span>
+                <span v-else>—</span>
+              </td>
+              <td data-label="操作" class="is-actions">
+                <button
+                  v-if="canBuildVersion(ver)"
+                  type="button"
+                  class="ws-btn ws-btn-sm build-btn"
+                  :disabled="buildingVersionId === ver.id"
+                  @click="handleBuild(ver)"
+                >
+                  {{ buildingVersionId === ver.id ? '入队中…' : '构建' }}
+                </button>
+                <span v-else class="ws-muted">—</span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
-      <!-- ── 新版本创建表单（从旧版本复制） ─────────────────────────── -->
-      <div v-if="showNewVersion" class="new-version-form">
-        <h3 class="versions-title">创建新版本</h3>
+      <section v-if="showNewVersion" class="new-version-form" aria-label="创建新版本">
+        <h3>创建新版本</h3>
         <p class="source-hint">
           {{ sourceLabel() }}
-          <span v-if="versionForm.source_version_id" class="text-tertiary">— 包集合与内存将复制自源版本</span>
+          <span v-if="versionForm.source_version_id" class="ws-muted"> — 包集合与内存将复制自源版本</span>
         </p>
         <div class="form-grid">
-          <div class="form-group">
-            <label>内存下限（MB）</label>
-            <input v-model.number="versionForm.minimum_memory_mb" type="number" name="minimum_memory_mb" min="64" max="65536" />
-          </div>
-          <div class="form-group">
-            <label>包集合（勾选受控包）</label>
+          <label class="ws-field">
+            <span>内存下限（MB）</span>
+            <input v-model.number="versionForm.minimum_memory_mb" class="ws-input ws-mono" type="number" name="minimum_memory_mb" min="64" max="65536" />
+          </label>
+          <div class="ws-field span-2">
+            <span class="ws-label">包集合（勾选受控包）</span>
             <div class="pkg-checklist">
               <label v-for="pkg in packagesCatalog" :key="pkg.id" class="pkg-check">
                 <input
@@ -279,62 +364,73 @@ onMounted(fetch)
                   :checked="versionForm.package_ids.includes(pkg.id)"
                   @change="togglePackage(pkg.id)"
                 />
-                {{ pkg.pip_name }}=={{ pkg.locked_version }}
-                <span v-if="pkg.status === 'inactive'" class="text-tertiary">（停用）</span>
+                <span class="ws-mono">{{ pkg.pip_name }}=={{ pkg.locked_version }}</span>
+                <span v-if="pkg.status === 'inactive'" class="ws-muted">（停用）</span>
               </label>
             </div>
           </div>
         </div>
         <div class="form-actions">
-          <button class="btn-primary" @click="handleCreateVersion">创建草稿版本</button>
-          <button class="btn-ghost" @click="showNewVersion = false">取消</button>
+          <button type="button" class="ws-btn ws-btn-primary" :disabled="creatingVersion" @click="handleCreateVersion">
+            {{ creatingVersion ? '创建中…' : '创建草稿版本' }}
+          </button>
+          <button type="button" class="ws-btn" @click="showNewVersion = false">取消</button>
         </div>
-      </div>
-    </div>
+      </section>
+    </section>
+
+    <section class="scope-note">
+      <h2>版本生效范围</h2>
+      <p>已发布版本内容不可更改。创建新草稿、构建并确认后，再供新任务选择。</p>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.panel { display: flex; flex-direction: column; gap: 16px; }
-.panel-bar {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+.panel { display: flex; flex-direction: column; gap: 18px; }
+.panel-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.inline-panel {
+  padding: 18px 0;
+  border-top: 1px solid var(--ws-border);
+  border-bottom: 1px solid var(--ws-border);
 }
-.panel-hint { margin: 0; font-size: var(--text-xs); color: var(--muted); }
-.profile-form { padding: 16px; }
-.form-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;
-}
-.span-2 { grid-column: span 2; }
-.form-actions { display: flex; gap: 8px; margin-top: 14px; }
-.mono { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; }
-.strong { font-weight: 600; }
-.vnum {
-  display: inline-block; padding: 1px 6px;
-  font-size: 12px; border-radius: var(--radius-sm);
-  background: var(--accent-soft); color: var(--accent);
-}
-.digest-short { color: var(--muted); }
-.actions-cell {
-  display: table-cell;
-  vertical-align: middle;
-  white-space: nowrap;
-}
-.actions-cell button + button { margin-left: 8px; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.span-2 { grid-column: 1 / -1; }
+.form-actions { display: flex; gap: 10px; margin-top: 14px; }
+.strong { display: block; font-weight: 600; color: var(--ws-ink); }
+.sub-slug { display: block; font-size: 12px; color: var(--ws-muted); }
+.actions-cell { white-space: nowrap; }
+.actions-cell .ws-link + .ws-link { margin-left: 14px; }
 
-.versions-card { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
-.versions-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+.st-text { font-weight: 500; white-space: nowrap; }
+.st-text.is-primary { color: var(--ws-primary); }
+.st-text.is-warning { color: var(--ws-warning); }
+.st-text.is-danger { color: var(--ws-danger); }
+.st-text.is-info { color: var(--ws-info); }
+.st-text.is-muted { color: var(--ws-muted); }
+
+.skel-list { border-top: 1px solid var(--ws-border); }
+.skel-row { height: var(--ws-row-h); border-bottom: 1px solid var(--ws-border); background: linear-gradient(90deg, #f3f4f0 25%, #fafaf7 50%, #f3f4f0 75%); }
+
+.versions-section {
+  padding-top: 20px;
+  border-top: 1px solid var(--ws-border);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
-.versions-title { margin: 0; font-size: 15px; }
-.versions-table { margin: 0; }
-.new-version-form {
-  margin-top: 8px; padding-top: 14px;
-  border-top: 1px solid var(--border, var(--border));
+.versions-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.new-version-form { padding-top: 16px; border-top: 1px solid var(--ws-border-soft); }
+.new-version-form h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; }
+.source-hint { margin: 0 0 12px; font-size: var(--ws-secondary-size); color: var(--ws-primary); font-weight: 500; }
+.pkg-checklist { display: flex; flex-wrap: wrap; gap: 8px 18px; max-height: 180px; overflow-y: auto; padding: 8px 0; }
+.pkg-check { display: inline-flex; align-items: center; gap: 6px; font-size: var(--ws-secondary-size); }
+
+.scope-note { margin-top: 6px; padding-top: 16px; border-top: 1px solid var(--ws-border); }
+.scope-note h2 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+.scope-note p { margin: 0; color: var(--ws-muted); font-size: var(--ws-secondary-size); }
+
+@media (max-width: 640px) {
+  .form-grid { grid-template-columns: 1fr; }
 }
-.source-hint { margin: 6px 0 12px; font-size: var(--text-sm); color: var(--accent); font-weight: 500; }
-.pkg-checklist {
-  display: flex; flex-wrap: wrap; gap: 6px 14px;
-  max-height: 160px; overflow-y: auto;
-}
-.pkg-check { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-sm); }
 </style>

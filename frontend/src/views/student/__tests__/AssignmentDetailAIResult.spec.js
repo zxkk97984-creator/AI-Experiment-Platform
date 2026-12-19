@@ -94,9 +94,13 @@ async function mountPage(gradingMode, submissions = []) {
 }
 
 async function submitCode() {
-  const button = wrapper.findAll('button').find((item) => item.text().includes('提交代码'))
+  const button = wrapper.findAll('button').find((item) => item.text().includes('提交本题'))
   expect(button).toBeTruthy()
   await button.trigger('click')
+  await flushPromises()
+  const confirmBtn = document.body.querySelector('[data-testid="confirm-submit-btn"]')
+  expect(confirmBtn).toBeTruthy()
+  confirmBtn.click()
   await flushPromises()
 }
 
@@ -105,6 +109,7 @@ describe('作业页 AI 判题结果', () => {
     vi.useFakeTimers()
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    judgeAPI.getResult.mockReset()
   })
 
   afterEach(() => {

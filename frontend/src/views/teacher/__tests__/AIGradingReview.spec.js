@@ -613,6 +613,16 @@ describe('F07/F08 AI 复核详情与生效确认', () => {
     expect(routerPush).toHaveBeenLastCalledWith('/teacher/ai-grading?status=review_required&kind=exam&page=2')
     await fromReturn.findAll('button').find((button) => button.text() === '下一份').trigger('click')
     expect(routerPush).toHaveBeenLastCalledWith({ path: '/teacher/ai-grading/8', query: { return_to: '/teacher/ai-grading?status=review_required&kind=exam&page=2' } })
+    fromReturn.unmount()
+
+    routerPush.mockClear()
+    mockedAuth.isAdmin = true
+    routeState.path = '/admin/ai-grading/7'
+    routeState.query = { return_to: '/teacher/ai-grading?page=2' }
+    const adminDetail = mountDetail()
+    await flushPromises()
+    await adminDetail.get('.ai-back-link').trigger('click')
+    expect(routerPush).toHaveBeenLastCalledWith({ path: '/admin/ai-grading', query: {} })
   })
 
   it('加载失败显示错误并可重试', async () => {

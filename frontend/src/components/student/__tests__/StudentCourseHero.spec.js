@@ -54,12 +54,25 @@ describe('StudentCourseHero', () => {
     expect(wrapper.emitted('continue')).toBeTruthy()
   })
 
-  it('未选课显示选课按钮并触发 enroll 事件', async () => {
-    const wrapper = mountHero({ enrolled: false })
+  it('未选课且后端允许自助选课时显示选课按钮并触发 enroll 事件', async () => {
+    const wrapper = mountHero({ enrolled: false, canEnroll: true })
     const btn = wrapper.get('.hero-enroll-btn')
     expect(btn.text()).toContain('选课')
     await btn.trigger('click')
     expect(wrapper.emitted('enroll')).toBeTruthy()
+  })
+
+  it('未选课且后端不允许自助选课时隐藏选课按钮', () => {
+    const wrapper = mountHero({ enrolled: false, canEnroll: false })
+    expect(wrapper.find('.hero-enroll-btn').exists()).toBe(false)
+    expect(wrapper.text()).toContain('待教师/管理员安排教学班')
+  })
+
+  it('进度未知时显示进度未知而非 0%', () => {
+    const wrapper = mountHero({ progress: null, progressKnown: false })
+    expect(wrapper.text()).toContain('进度未知')
+    expect(wrapper.text()).not.toContain('0%')
+    expect(wrapper.find('.ui-progress').exists()).toBe(false)
   })
 
   it('元数据使用低对比边框控件而非重填充徽章', () => {
@@ -106,6 +119,7 @@ describe('StudentCourseHero 课程封面', () => {
   it('未选课时同样显示封面', () => {
     const wrapper = mountHero({
       enrolled: false,
+      canEnroll: true,
       course: { ...course, cover: 'covers/7/abc.png' },
     })
     expect(wrapper.find('.hero-cover__img').exists()).toBe(true)

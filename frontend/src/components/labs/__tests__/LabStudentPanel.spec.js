@@ -139,12 +139,43 @@ describe('学生实验训练与提交', () => {
     const { wrapper } = await setup()
     labsAPI.deleteArtifact.mockRejectedValue({ response: { data: { detail: { message: '成果已被正式提交引用' } } } })
     await button(wrapper, '删除成果').trigger('click')
+    await flushPromises()
     expect(labsAPI.deleteArtifact).not.toHaveBeenCalled()
-    const dialog = wrapper.get('[role="dialog"]')
-    await dialog.findAll('button').at(-1).trigger('click')
+    const dialog = document.body.querySelector('[role="dialog"]')
+    expect(dialog).toBeTruthy()
+    const buttons = dialog.querySelectorAll('button')
+    buttons[buttons.length - 1].click()
     await flushPromises()
     expect(labsAPI.deleteArtifact).toHaveBeenCalledWith(8)
     expect(wrapper.text()).toContain('成果已被正式提交引用')
+  })
+
+  it('disables deleting an artifact already referenced by a submission and confirms formal submit via dialog', async () => {
+    const { wrapper, store } = await setup(overview({
+      attempts_used: 1,
+      max_submissions: 3,
+      artifacts: [
+        { id: 8, status: 'ready', source: 'platform', files: [] },
+        { id: 9, status: 'ready', source: 'platform', files: [] },
+      ],
+      submissions: [{ id: 101, attempt_number: 1, artifact_id: 8, enabled: true, grade: { id: 1, total: 84 } }],
+    }))
+    const deleteButtons = wrapper.findAll('button').filter((b) => b.text().includes('删除成果'))
+    expect(deleteButtons[0].element.disabled).toBe(true)
+    expect(deleteButtons[1].element.disabled).toBe(false)
+
+    const submitSpy = vi.spyOn(store, 'submitExperiment').mockResolvedValue(true)
+    await button(wrapper, '保存并正式提交').trigger('click')
+    await flushPromises()
+    expect(submitSpy).not.toHaveBeenCalled()
+    const dialog = document.body.querySelector('[role="dialog"]')
+    expect(dialog).toBeTruthy()
+    expect(dialog.textContent).toContain('成果 #8')
+    expect(dialog.textContent).toContain('剩余 1 次')
+    expect(dialog.textContent).toContain('取同标准最高分')
+    dialog.querySelector('[data-testid="confirm-lab-submit-btn"]').click()
+    await flushPromises()
+    expect(submitSpy).toHaveBeenCalledWith({ artifact_id: 8 })
   })
   it('keeps the latest evaluation state when a slower manual refresh resolves after submission', async () => {
     vi.useFakeTimers()

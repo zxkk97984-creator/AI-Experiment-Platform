@@ -62,6 +62,7 @@ const actionBusy = ref(false)
 const actionError = ref('')
 
 const rolePrefix = computed(() => (route.path?.startsWith('/admin') ? '/admin' : '/teacher'))
+const isAdmin = computed(() => rolePrefix.value === '/admin')
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const hasActiveFilters = computed(() => Boolean(query.value.trim()) || statusFilter.value !== 'all' || termFilter.value !== 'all')
 const managePath = (course) => `${rolePrefix.value}/courses/${course.id}/manage`
@@ -400,7 +401,7 @@ onBeforeUnmount(() => {
       <header class="ta-page-head course-head">
         <div>
           <h1 class="ta-page-title">课程管理</h1>
-          <p class="course-sub">课程内容可以在不同教学班复用。</p>
+          <p class="course-sub">{{ isAdmin ? '全平台 · 课程内容可以在不同教学班复用。' : '课程内容可以在不同教学班复用。' }}</p>
         </div>
         <div class="ta-page-actions">
           <button type="button" class="ta-btn ta-btn-primary" @click="openCreate">

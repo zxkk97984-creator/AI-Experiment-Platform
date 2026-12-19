@@ -1,10 +1,15 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import AppSidebar from './AppSidebar.vue'
 import AppHeader from './AppHeader.vue'
 import TeacherLayout from '../teacher/layout/TeacherLayout.vue'
+import StudentLayout from '../student/layout/StudentLayout.vue'
+import AdminLayout from '../admin/layout/AdminLayout.vue'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
+import { resetStudentContext } from '../../stores/studentContext.js'
+import { resetAdminContext } from '../../stores/adminContext.js'
+import { clearDraftSources } from '../../composables/useLeaveGuard.js'
 
 const app = useAppStore()
 const auth = useAuthStore()
@@ -27,18 +32,66 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  sidebarMode: {
+    type: String,
+    default: '',
+  },
+  fullWidth: {
+    type: Boolean,
+    default: false,
+  },
+  mobileTitle: {
+    type: String,
+    default: '',
+  },
 })
 
 const isStudentWorkspace = computed(() => props.variant === 'student-workspace')
 const isTeacherWorkspace = computed(() => props.variant === 'teacher-workspace')
 const isWorkspace = computed(() => isStudentWorkspace.value || isTeacherWorkspace.value)
 const useTeacherShell = computed(() => auth.isTeacher)
+const useStudentShell = computed(() => auth.isStudent)
+const useAdminShell = computed(() => auth.isAdmin)
+
+watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, prevRole]) => {
+  if (nextId !== prevId || nextRole !== prevRole) {
+    resetStudentContext()
+    resetAdminContext()
+    clearDraftSources()
+  }
+})
 </script>
 
 <template>
   <TeacherLayout v-if="useTeacherShell" :content-mode="contentMode" :hide-sidebar="hideSidebar">
     <slot />
   </TeacherLayout>
+  <StudentLayout
+    v-else-if="useStudentShell"
+    :content-mode="contentMode"
+    :hide-sidebar="hideSidebar"
+    :full-width="fullWidth"
+    :sidebar-mode="sidebarMode"
+    :mobile-title="mobileTitle"
+  >
+    <template v-if="$slots.sidebar" #sidebar="slotProps">
+      <slot name="sidebar" v-bind="slotProps" />
+    </template>
+    <slot />
+  </StudentLayout>
+  <AdminLayout
+    v-else-if="useAdminShell"
+    :content-mode="contentMode"
+    :hide-sidebar="hideSidebar"
+    :full-width="fullWidth"
+    :sidebar-mode="sidebarMode"
+    :mobile-title="mobileTitle"
+  >
+    <template v-if="$slots.sidebar" #sidebar="slotProps">
+      <slot name="sidebar" v-bind="slotProps" />
+    </template>
+    <slot />
+  </AdminLayout>
   <div
     v-else
     class="shell"
