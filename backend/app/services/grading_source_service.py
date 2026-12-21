@@ -80,22 +80,18 @@ def _override_entry(override: GradeOverride) -> dict:
     }
 
 
-def assignment_review_context(
-    db: Session, submission, code_grade: CodeGrade | None = None,
+def _build_assignment_review_context(
+    submission,
+    official: CodeGrade | None,
+    overrides: list[GradeOverride],
+    confirms: list[AuditEvent],
 ) -> dict:
-    """Resolve the current final source and a student-safe review provenance.
-
-    Effective manual finals, a teacher override chain ending at the current
-    CodeGrade revision, and an immutable "confirmed no change" event are
-    deliberately distinct. Old audit rows after a later AI regrade are not
-    allowed to impersonate the current final source.
-    """
+    """Pure computation of assignment grading provenance from pre-fetched rows."""
     details = submission.result_details if isinstance(submission.result_details, dict) else {}
     manual = details.get("manual_review") if isinstance(details.get("manual_review"), dict) else None
     manual_final = bool(
         manual is not None and manual.get("score") is not None and submission.score is not None
     )
-    official = code_grade if (code_grade is not None and code_grade.mode == "active") else None
     base_source = resolve_assignment_grading_source(submission, official)
     action: str | None = None
     original_ai_score: float | None = None
@@ -105,11 +101,6 @@ def assignment_review_context(
     original_ai_snapshot: dict | None = None
 
     if official is not None:
-        overrides = list(db.scalars(
-            select(GradeOverride)
-            .where(GradeOverride.code_grade_id == official.id)
-            .order_by(GradeOverride.id.asc())
-        ).all())
         if overrides:
             latest = overrides[-1]
             replacement = latest.replacement_snapshot if isinstance(latest.replacement_snapshot, dict) else {}
@@ -142,15 +133,6 @@ def assignment_review_context(
                 )
                 if original_ai_score is None:
                     original_ai_score = _number(original.get("final_score_100"))
-        confirms = list(db.scalars(
-            select(AuditEvent)
-            .where(
-                AuditEvent.action == "ai_grade.review_confirmed",
-                AuditEvent.target_type == "code_grade",
-                AuditEvent.target_id == str(official.id),
-            )
-            .order_by(AuditEvent.id.asc())
-        ).all())
         if confirms:
             candidate = confirms[-1]
             changes = candidate.changes if isinstance(candidate.changes, dict) else {}
@@ -226,6 +208,61 @@ def assignment_review_context(
         # breakdown. Never serialized directly to a student response.
         "_original_ai_snapshot": original_ai_snapshot if source == SOURCE_MANUAL else None,
     }
+
+
+def assignment_review_contexts(
+    db: Session,
+    pairs: list[tuple[object, CodeGrade | None]],
+) -> dict[int, dict]:
+    """Batch version of assignment_review_context: at most 2 IN queries for all rows."""
+    if not pairs:
+        return {}
+    official_ids = sorted({
+        cg.id for _, cg in pairs
+        if cg is not None and cg.mode == "active" and cg.id is not None
+    })
+    overrides_by_grade: dict[int, list[GradeOverride]] = {}
+    confirms_by_grade: dict[str, list[AuditEvent]] = {}
+    if official_ids:
+        for row in db.scalars(
+            select(GradeOverride)
+            .where(GradeOverride.code_grade_id.in_(official_ids))
+            .order_by(GradeOverride.code_grade_id.asc(), GradeOverride.id.asc())
+        ).all():
+            overrides_by_grade.setdefault(row.code_grade_id, []).append(row)
+        str_ids = [str(ident) for ident in official_ids]
+        for ev in db.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.action == "ai_grade.review_confirmed",
+                AuditEvent.target_type == "code_grade",
+                AuditEvent.target_id.in_(str_ids),
+            )
+            .order_by(AuditEvent.id.asc())
+        ).all():
+            confirms_by_grade.setdefault(ev.target_id, []).append(ev)
+    result: dict[int, dict] = {}
+    for submission, cg in pairs:
+        official = cg if (cg is not None and cg.mode == "active") else None
+        overrides = overrides_by_grade.get(official.id, []) if official is not None else []
+        confirms = confirms_by_grade.get(str(official.id), []) if official is not None else []
+        result[submission.id] = _build_assignment_review_context(
+            submission, official, overrides, confirms,
+        )
+    return result
+
+
+def assignment_review_context(
+    db: Session, submission, code_grade: CodeGrade | None = None,
+) -> dict:
+    """Resolve the current final source and a student-safe review provenance.
+
+    Effective manual finals, a teacher override chain ending at the current
+    CodeGrade revision, and an immutable "confirmed no change" event are
+    deliberately distinct. Old audit rows after a later AI regrade are not
+    allowed to impersonate the current final source.
+    """
+    return assignment_review_contexts(db, [(submission, code_grade)])[submission.id]
 
 
 def official_ai_mode_condition():

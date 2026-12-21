@@ -79,29 +79,44 @@ def _materialize(db: Session, user: User, current: dict[str, dict], *, commit: b
 
 def _write_notifications(db: Session, recipient_id: int, current: dict[str, dict], *,
                          commit: bool, standalone: bool) -> None:
+    existing = db.scalars(
+        select(Notification).where(Notification.recipient_id == recipient_id)
+    ).all()
+    by_key = {row.dedupe_key: row for row in existing}
+
+    to_insert: list[tuple[str, dict]] = []
+    to_update: list[tuple[Notification, dict, bool]] = []
+    to_hide: list[Notification] = []
+
+    for key, payload in current.items():
+        row = by_key.get(key)
+        if row is None:
+            to_insert.append((key, payload))
+            continue
+        diffs = {field: value for field, value in payload.items() if getattr(row, field) != value}
+        needs_unhide = not row.visible
+        if diffs or needs_unhide:
+            to_update.append((row, diffs, needs_unhide))
+    for key, row in by_key.items():
+        if key not in current and row.visible:
+            to_hide.append(row)
+
+    # 无任何新增/变更/隐藏：保持只读，不开启写事务也不提交，避免 GET 轮询写放大。
+    if not to_insert and not to_update and not to_hide:
+        return
+
     try:
         # Preserve the caller's transaction on uniqueness races (e.g. appeals).
         with nullcontext() if standalone else db.begin_nested():
-            existing = db.scalars(
-                select(Notification).where(Notification.recipient_id == recipient_id)
-            ).all()
-            by_key = {row.dedupe_key: row for row in existing}
-
-            for key, payload in current.items():
-                row = by_key.get(key)
-                if row is None:
-                    db.add(Notification(recipient_id=recipient_id, dedupe_key=key, **payload))
-                    continue
-                changed = False
-                for field, value in payload.items():
-                    if getattr(row, field) != value:
-                        setattr(row, field, value)
-                        changed = True
-                if not row.visible or changed:
+            for key, payload in to_insert:
+                db.add(Notification(recipient_id=recipient_id, dedupe_key=key, **payload))
+            for row, diffs, needs_unhide in to_update:
+                for field, value in diffs.items():
+                    setattr(row, field, value)
+                if needs_unhide:
                     row.visible = True
-            for key, row in by_key.items():
-                if key not in current:
-                    row.visible = False
+            for row in to_hide:
+                row.visible = False
             db.flush()
         if commit:
             db.commit()
@@ -112,13 +127,13 @@ def _write_notifications(db: Session, recipient_id: int, current: dict[str, dict
 
 
 def sync_teacher_notifications(db: Session, user: User, now: datetime | None = None) -> None:
-    """物化当前可见通知；已消失的待办自动隐藏，已读回执保留。"""
-    from app.services.dashboard_service import build_teacher_dashboard
+    """物化当前可见通知；仅查询工作项与公告，不重建完整工作台，无变更时不提交写事务。"""
+    from app.services.dashboard_service import build_teacher_notification_sources
 
-    dashboard = build_teacher_dashboard(db, user, now=now)
+    work_items, announcements = build_teacher_notification_sources(db, user, now=now)
     current: dict[str, dict] = {}
 
-    for item in dashboard.work_items:
+    for item in work_items:
         key = f"work:{item.kind}:{item.id}"
         content = " · ".join(
             part for part in (item.course_title or "", item.detail or "") if part
@@ -133,7 +148,7 @@ def sync_teacher_notifications(db: Session, user: User, now: datetime | None = N
             "priority": _urgency_priority(item.urgency),
         }
 
-    for notice in dashboard.announcements:
+    for notice in announcements:
         key = f"announcement:{notice.id}"
         content = notice.content if notice.course_title is None else f"{notice.course_title} · {notice.content}"
         current[key] = {
@@ -547,6 +562,7 @@ def _work_contexts(db: Session, rows) -> dict[int, dict]:
 def list_notifications(
     db: Session, user: User, unread_only: bool = False,
     page: int = 1, page_size: int = 20,
+    notification_type: str | None = None,
 ) -> NotificationListRead:
     sync_user_notifications(db, user)
     # 列表复核：即便物化/同步过程未覆盖，也按原公告的生效窗口与受众再过滤一次。
@@ -563,6 +579,10 @@ def list_notifications(
     ]
     if unread_only:
         base_filters.append(~Notification.id.in_(read_ids_subquery))
+    if notification_type == "announcement":
+        base_filters.append(Notification.type == "announcement")
+    elif notification_type == "teaching":
+        base_filters.append(Notification.type != "announcement")
 
     total = db.scalar(select(func.count(Notification.id)).where(*base_filters)) or 0
     rows = db.scalars(

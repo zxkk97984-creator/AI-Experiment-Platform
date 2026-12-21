@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.errors import api_error
 from app.models import ExperimentRecord, ExperimentSubmission, OfferingEnrollment, User
@@ -46,15 +46,33 @@ def leaderboard(db, record, user, settings):
     rows = db.execute(query).mappings().all()
     # The published manual grade can have no run. Retain the most recent verified
     # measurements for display without using them to alter that manual grade.
+    # Project only needed columns (never LabRun.logs MEDIUMTEXT) and take at most
+    # one latest succeeded revision per submission.
     evidence = {}
     submission_ids = [r['submission_id'] for r in rows]
     if submission_ids:
-        for grade, run in db.execute(select(LabGradeRevision, LabRun)
-                .join(LabRun, LabRun.id == LabGradeRevision.run_id)
-                .where(LabGradeRevision.submission_id.in_(submission_ids), LabGradeRevision.assessment_id == assessment.id,
-                    LabGradeRevision.published_at.is_not(None), LabRun.status == 'succeeded')
-                .order_by(LabGradeRevision.id)):
-            evidence[grade.submission_id] = (grade.metrics or {}, run.result or {})
+        run_t = LabRun.__table__
+        latest_rev = (
+            select(func.max(grade.c.id).label('max_id'))
+            .select_from(grade.join(run_t, run_t.c.id == grade.c.run_id))
+            .where(
+                grade.c.submission_id.in_(submission_ids),
+                grade.c.assessment_id == assessment.id,
+                grade.c.published_at.is_not(None),
+                run_t.c.status == 'succeeded',
+            )
+            .group_by(grade.c.submission_id)
+            .subquery()
+        )
+        ev_query = (
+            select(grade.c.submission_id, grade.c.metrics, run_t.c.result)
+            .select_from(
+                grade.join(latest_rev, grade.c.id == latest_rev.c.max_id)
+                .join(run_t, run_t.c.id == grade.c.run_id)
+            )
+        )
+        for ev in db.execute(ev_query).mappings():
+            evidence[ev['submission_id']] = (ev['metrics'] or {}, ev['result'] or {})
     result, rank, previous = [], 0, None
     named = bool(offering.leaderboard_named)
     for index, row in enumerate(rows, 1):

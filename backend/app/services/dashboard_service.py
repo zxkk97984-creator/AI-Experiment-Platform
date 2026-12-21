@@ -4,7 +4,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, case, distinct, exists, func, or_, select
-from sqlalchemy.orm import Session, aliased, selectinload
+from sqlalchemy.orm import Session, aliased, load_only, selectinload
 
 from app.services.submission_status import manual_final_condition, manual_review_pending_condition
 
@@ -26,7 +26,7 @@ from app.schemas.dashboard import (
     WorkItem,
 )
 from app.services.grading_source_service import (
-    assignment_review_context, empty_environment_binding, environment_bindings,
+    assignment_review_contexts, empty_environment_binding, environment_bindings,
     grading_rule_infos, grading_source_label,
     offering_contexts, official_ai_review_condition, resolve_exam_grading_source,
     resolve_experiment_grading_source,
@@ -402,6 +402,21 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             )
         assign_fb = db.execute(
             select(Submission, Assignment, Course.title, CodeGrade)
+            .options(
+                load_only(
+                    Submission.id, Submission.question_id, Submission.student_id,
+                    Submission.status, Submission.grading_status, Submission.score,
+                    Submission.created_at, Submission.finished_at, Submission.result_details,
+                ),
+                load_only(
+                    Assignment.id, Assignment.course_id, Assignment.offering_id, Assignment.title,
+                ),
+                load_only(
+                    CodeGrade.id, CodeGrade.submission_id, CodeGrade.mode, CodeGrade.status,
+                    CodeGrade.needs_teacher_review, CodeGrade.final_score_100,
+                    CodeGrade.result_revision,
+                ),
+            )
             .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
             .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
             .join(Course, Course.id == Assignment.course_id)
@@ -418,8 +433,11 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             )
             .order_by(Submission.finished_at.desc())
         ).all()
+        assign_review_contexts = assignment_review_contexts(
+            db, [(sub, cg) for sub, _task, _ct, cg in assign_fb],
+        )
         for sub, task, course_title, cg in assign_fb:
-            review_context = assignment_review_context(db, sub, cg)
+            review_context = assign_review_contexts[sub.id]
             feedback.append(
                 RecentFeedback(
                     course_id=task.course_id, offering_id=task.offering_id,
@@ -551,7 +569,7 @@ def _official_ai_review_condition():
 
 
 def _teacher_pending_experiment_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
-    """教师课程内需要出现在待办中的实验提交（普通待评分与待复核两类）。"""
+    """教师课程内需要出现在待办中的实验提交（普通待评分与待复核两类）；排除大体积 Notebook 快照。"""
     resolved_course_id = _resolved_experiment_course_id()
     stmt = select(
         ExperimentSubmission, ExperimentRecord, User.real_name, User.student_no,
@@ -559,7 +577,17 @@ def _teacher_pending_experiment_rows(db: Session, owned_ids: list[int], offering
         ExperimentModule.id, ExperimentModule.name, ExperimentModule.due_at,
         Course.id, Course.title,
         LabSubmission.review_requested, LabRun.status, ExperimentRecord.offering_id,
-    ).select_from(ExperimentSubmission)
+    ).select_from(ExperimentSubmission).options(
+        load_only(
+            ExperimentSubmission.id, ExperimentSubmission.score,
+            ExperimentSubmission.submitted_at, ExperimentSubmission.record_id,
+        ),
+        load_only(
+            ExperimentRecord.id, ExperimentRecord.student_id,
+            ExperimentRecord.lesson_id, ExperimentRecord.module_id,
+            ExperimentRecord.offering_id,
+        ),
+    )
     stmt = _apply_experiment_pending_joins(stmt).join(User, User.id == ExperimentRecord.student_id)
     stmt = stmt.where(
         resolved_course_id.in_(owned_ids),
@@ -570,11 +598,16 @@ def _teacher_pending_experiment_rows(db: Session, owned_ids: list[int], offering
 
 
 def _teacher_pending_ai_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
-    """正式 AI 待复核行：作业路径与考试路径；only active + 未被人工覆盖。"""
+    """正式 AI 待复核行：作业路径与考试路径；only active + 未被人工覆盖，按需投影排除代码与 AI 原始响应。"""
     ai_rows = db.execute(
         select(
             CodeGrade, Submission, Assignment, Course.id, Course.title, User.real_name,
             Assignment.offering_id,
+        )
+        .options(
+            load_only(CodeGrade.id, CodeGrade.submission_id, CodeGrade.finished_at, CodeGrade.mode, CodeGrade.needs_teacher_review),
+            load_only(Submission.id, Submission.question_id, Submission.student_id),
+            load_only(Assignment.id, Assignment.title, Assignment.course_id, Assignment.offering_id),
         )
         .join(Submission, Submission.id == CodeGrade.submission_id)
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
@@ -590,6 +623,11 @@ def _teacher_pending_ai_rows(db: Session, owned_ids: list[int], offering_ids: li
         select(
             CodeGrade, ExamAnswer, Exam, Course.id, Course.title, User.real_name,
             Exam.offering_id, ExamSubmission.id,
+        )
+        .options(
+            load_only(CodeGrade.id, CodeGrade.exam_answer_id, CodeGrade.finished_at, CodeGrade.mode, CodeGrade.needs_teacher_review),
+            load_only(ExamAnswer.id, ExamAnswer.submission_id, ExamAnswer.manual_score_at),
+            load_only(Exam.id, Exam.title, Exam.course_id, Exam.offering_id),
         )
         .join(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
         .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
@@ -841,6 +879,10 @@ def _teacher_pending_assignment_rows(db: Session, owned_ids: list[int], offering
     """教师课程内仍在判题队列中的作业提交，按提交行返回供工作队列聚合。"""
     return db.execute(
         select(Submission, Assignment, JudgeQuestion.title, Course.id, Course.title, Assignment.offering_id)
+        .options(
+            load_only(Submission.id, Submission.question_id, Submission.created_at, Submission.grading_status),
+            load_only(Assignment.id, Assignment.title, Assignment.due_at, Assignment.course_id, Assignment.offering_id),
+        )
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
         .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
         .join(Course, Course.id == Assignment.course_id)
@@ -858,6 +900,10 @@ def _teacher_manual_review_rows(db: Session, owned_ids: list[int], offering_ids:
     """Business-state review waits not covered by an effective active AI review."""
     return db.execute(
         select(Submission, Assignment, Course.id, Course.title, Assignment.offering_id)
+        .options(
+            load_only(Submission.id, Submission.question_id, Submission.created_at, Submission.grading_status),
+            load_only(Assignment.id, Assignment.title, Assignment.due_at, Assignment.course_id, Assignment.offering_id),
+        )
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
         .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
         .join(Course, Course.id == Assignment.course_id)
@@ -875,6 +921,7 @@ def _teacher_pending_exam_release_rows(db: Session, owned_ids: list[int], now: d
     """已结束、有交卷数据且未发布讲评/成绩的考试。"""
     return db.execute(
         select(Exam, Course.id, Course.title, Exam.offering_id)
+        .options(load_only(Exam.id, Exam.title, Exam.end_at, Exam.course_id, Exam.offering_id))
         .join(Course, Course.id == Exam.course_id)
         .where(*_pending_exam_release_conditions(owned_ids, now, offering_ids))
         .order_by(Exam.end_at)
@@ -951,6 +998,20 @@ def _teacher_recent_submissions(
             Assignment.title, Course.id, Course.title, CodeGrade,
             Submission.environment_version_id, Submission.grading_version_id, Assignment.offering_id,
         )
+        .options(
+            load_only(
+                Submission.id, Submission.question_id, Submission.student_id,
+                Submission.status, Submission.grading_status, Submission.score,
+                Submission.tests_passed, Submission.tests_total, Submission.created_at,
+                Submission.result_details, Submission.environment_version_id,
+                Submission.grading_version_id,
+            ),
+            load_only(
+                CodeGrade.id, CodeGrade.submission_id, CodeGrade.mode, CodeGrade.status,
+                CodeGrade.needs_teacher_review, CodeGrade.final_score_100,
+                CodeGrade.result_revision,
+            ),
+        )
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
         .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
         .join(Course, Course.id == Assignment.course_id)
@@ -966,13 +1027,16 @@ def _teacher_recent_submissions(
         .order_by(Submission.created_at.desc(), Submission.id.desc())
         .limit(RECENT_SUBMISSION_CAP)
     ).all()
+    recent_review_contexts = assignment_review_contexts(
+        db, [(row[0], row[7]) for row in assign_rows],
+    )
     for (
         sub, name, student_no, question_title, assignment_title, course_id, course_title, cg,
         env_version_id, grading_version_id, offering_id,
     ) in assign_rows:
         status, tone = assignment_display(sub, cg)
         submitted_at = sub.created_at
-        review_context = assignment_review_context(db, sub, cg)
+        review_context = recent_review_contexts[sub.id]
         source = review_context["grading_source"]
         rows.append({
             "sort_at": submitted_at,
@@ -1113,6 +1177,353 @@ def build_teacher_dashboard_counts(
     )
 
 
+def _assemble_teacher_work_items(
+    db: Session,
+    now: datetime,
+    *,
+    exp_all_rows,
+    assignment_pending_rows,
+    assignment_manual_rows,
+    ai_rows,
+    exam_ai_rows,
+    exam_release_rows,
+    deadline_rows,
+) -> tuple[list[WorkItem], int, dict]:
+    """Assemble teacher priority work items (shared by dashboard and notification sync)."""
+    work_items: list[WorkItem] = []
+    context_offering_ids: set[int] = set()
+    for row in exp_all_rows:
+        if row[14] is not None:
+            context_offering_ids.add(row[14])
+    for row in assignment_pending_rows:
+        if row[5] is not None:
+            context_offering_ids.add(row[5])
+    for row in assignment_manual_rows:
+        if row[4] is not None:
+            context_offering_ids.add(row[4])
+    for row in ai_rows:
+        if row[6] is not None:
+            context_offering_ids.add(row[6])
+    for row in exam_ai_rows:
+        if row[6] is not None:
+            context_offering_ids.add(row[6])
+    for row in exam_release_rows:
+        if row[3] is not None:
+            context_offering_ids.add(row[3])
+    for row in deadline_rows:
+        if row[3] is not None:
+            context_offering_ids.add(row[3])
+    offering_map = offering_contexts(db, context_offering_ids)
+
+    def offering_title(offering_id):
+        info = offering_map.get(offering_id) if offering_id else None
+        if not info:
+            return None
+        return info.get("offering_name") or info.get("offering_code")
+
+    exp_groups: dict[tuple, dict] = {}
+    for row in exp_all_rows:
+        (
+            sub, _record, _student_name, _student_no, lesson_id, lesson_title, lesson_due,
+            module_id, module_name, module_due, course_id, course_title,
+            review_requested, run_status, row_offering_id,
+        ) = row
+        status, _tone = experiment_display(
+            sub, review_requested=review_requested, run_status=run_status,
+        )
+        if status not in ("pending_grading", "review_required"):
+            continue
+        key = (course_id, lesson_id, module_id, status, row_offering_id)
+        bucket = exp_groups.setdefault(key, {
+            "count": 0, "oldest": sub.submitted_at, "last": sub.submitted_at,
+            "title": lesson_title or module_name,
+            "due_at": lesson_due or module_due,
+            "course_title": course_title,
+        })
+        bucket["count"] += 1
+        if sub.submitted_at is not None and (
+            bucket["oldest"] is None or sub.submitted_at < bucket["oldest"]
+        ):
+            bucket["oldest"] = sub.submitted_at
+        if sub.submitted_at is not None and (
+            bucket["last"] is None or sub.submitted_at > bucket["last"]
+        ):
+            bucket["last"] = sub.submitted_at
+    for (course_id, lesson_id, module_id, status, group_offering), bucket in exp_groups.items():
+        action = "待复核" if status == "review_required" else "待评分"
+        entry_type = "lesson" if lesson_id is not None else "module"
+        entry_id = lesson_id or module_id
+        work_items.append(
+            WorkItem(
+                kind="experiment_review",
+                id=lesson_id or module_id or course_id,
+                title=f"{bucket['title']} · {bucket['count']} 份提交{action}",
+                course_id=course_id or None,
+                course_title=bucket["course_title"],
+                detail=f"共 {bucket['count']} 份等待教师反馈",
+                count=bucket["count"], status=status,
+                due_at=bucket["due_at"],
+                time_at=bucket["due_at"] or bucket["oldest"],
+                urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
+                route=_exp_entry_route(lesson_id, module_id, course_id, status),
+                task_type="experiment", status_group=status, total=bucket["count"],
+                filter={
+                    "kind": "experiment", "status": status, "course_id": course_id,
+                    "entry_type": entry_type, "entry_id": entry_id,
+                    "offering_id": group_offering,
+                },
+                offering_id=group_offering,
+                offering_title=offering_title(group_offering),
+            )
+        )
+
+    assign_groups: dict[int, dict] = {}
+    for sub, assignment, _question_title, course_id, course_title, row_offering_id in assignment_pending_rows:
+        bucket = assign_groups.setdefault(assignment.id, {
+            "count": 0, "oldest": sub.created_at, "title": assignment.title,
+            "due_at": assignment.due_at, "course_id": course_id,
+            "course_title": course_title, "offering_ids": set(),
+        })
+        bucket["count"] += 1
+        if row_offering_id is not None:
+            bucket["offering_ids"].add(row_offering_id)
+        if sub.created_at is not None and (
+            bucket["oldest"] is None or sub.created_at < bucket["oldest"]
+        ):
+            bucket["oldest"] = sub.created_at
+    for assignment_id, bucket in assign_groups.items():
+        group_offering = next(iter(bucket["offering_ids"])) if len(bucket["offering_ids"]) == 1 else None
+        work_items.append(
+            WorkItem(
+                kind="assignment_grading",
+                id=assignment_id,
+                title=f"{bucket['title']} · {bucket['count']} 份提交待评分",
+                course_id=bucket["course_id"],
+                course_title=bucket["course_title"],
+                detail=f"{bucket['count']} 份提交仍在判题队列",
+                count=bucket["count"], status="pending_grading",
+                due_at=bucket["due_at"],
+                time_at=bucket["due_at"] or bucket["oldest"],
+                urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
+                route=f"/teacher/submissions/unified?kind=assignment&entry_id={assignment_id}&status=pending_grading",
+                task_type="assignment", status_group="pending_grading", total=bucket["count"],
+                filter={
+                    "kind": "assignment", "status": "pending_grading",
+                    "course_id": bucket["course_id"], "entry_id": assignment_id,
+                    "entry_type": None, "offering_id": group_offering,
+                },
+                offering_id=group_offering,
+                offering_title=offering_title(group_offering),
+            )
+        )
+
+    manual_groups: dict[tuple[int, int | None], dict] = {}
+    for sub, assignment, course_id, course_title, row_offering_id in assignment_manual_rows:
+        key = (assignment.id, row_offering_id)
+        bucket = manual_groups.setdefault(key, {
+            "count": 0, "oldest": sub.created_at, "title": assignment.title,
+            "due_at": assignment.due_at, "course_id": course_id,
+            "course_title": course_title,
+        })
+        bucket["count"] += 1
+        if sub.created_at is not None and (
+            bucket["oldest"] is None or sub.created_at < bucket["oldest"]
+        ):
+            bucket["oldest"] = sub.created_at
+    for (assignment_id, group_offering), bucket in manual_groups.items():
+        route = (
+            "/teacher/submissions/unified?"
+            f"kind=assignment&status=review_required&review_kind=manual"
+            f"&entry_id={assignment_id}&course_id={bucket['course_id']}"
+        )
+        if group_offering is not None:
+            route += f"&offering_id={group_offering}"
+        work_items.append(
+            WorkItem(
+                kind="assignment_manual_review",
+                id=assignment_id,
+                title=f"{bucket['title']} · {bucket['count']} 份待人工评定",
+                course_id=bucket["course_id"],
+                course_title=bucket["course_title"],
+                detail=f"{bucket['count']} 份提交等待教师人工评定",
+                count=bucket["count"], status="review_required",
+                pending_text=f"{bucket['count']} 份待人工评定",
+                due_at=bucket["due_at"],
+                time_at=bucket["due_at"] or bucket["oldest"],
+                urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
+                route=route,
+                task_type="assignment", status_group="review_required", total=bucket["count"],
+                filter={
+                    "target": "unified", "kind": "assignment", "status": "review_required",
+                    "review_kind": "manual", "course_id": bucket["course_id"],
+                    "entry_id": assignment_id, "entry_type": None, "offering_id": group_offering,
+                },
+                offering_id=group_offering,
+                offering_title=offering_title(group_offering),
+            )
+        )
+
+    ai_groups: dict[tuple, dict] = {}
+    for cg, sub, assignment, course_id, course_title, _student_name, row_offering_id in ai_rows:
+        key = ("assignment", assignment.id)
+        bucket = ai_groups.setdefault(key, {
+            "id": cg.id, "oldest": cg.finished_at, "title": assignment.title,
+            "course_id": course_id, "course_title": course_title,
+            "target_id": assignment.id, "offering_ids": set(), "records": set(),
+        })
+        bucket["records"].add(("submission", sub.id))
+        if row_offering_id is not None:
+            bucket["offering_ids"].add(row_offering_id)
+        if cg.finished_at is not None and (
+            bucket["oldest"] is None or cg.finished_at < bucket["oldest"]
+        ):
+            bucket["oldest"] = cg.finished_at
+    for (
+        cg, _answer, exam, course_id, course_title, _student_name, row_offering_id,
+        exam_submission_id,
+    ) in exam_ai_rows:
+        key = ("exam", exam.id)
+        bucket = ai_groups.setdefault(key, {
+            "id": cg.id, "oldest": cg.finished_at, "title": exam.title,
+            "course_id": course_id, "course_title": course_title,
+            "target_id": exam.id, "offering_ids": set(), "records": set(),
+        })
+        bucket["records"].add(("exam_submission", exam_submission_id))
+        if row_offering_id is not None:
+            bucket["offering_ids"].add(row_offering_id)
+        if cg.finished_at is not None and (
+            bucket["oldest"] is None or cg.finished_at < bucket["oldest"]
+        ):
+            bucket["oldest"] = cg.finished_at
+    for (ai_kind, _target_id), bucket in ai_groups.items():
+        ai_count = len(bucket["records"])
+        group_offering = next(iter(bucket["offering_ids"])) if len(bucket["offering_ids"]) == 1 else None
+        work_items.append(
+            WorkItem(
+                kind="ai_review",
+                id=bucket["id"],
+                title=f"AI 评分待复核 · {ai_count} 份",
+                course_id=bucket["course_id"],
+                course_title=bucket["course_title"],
+                detail=f"{bucket['title']} · 模型已给出建议分",
+                count=ai_count, status="review_required",
+                time_at=bucket["oldest"],
+                urgency=_task_urgency(now, None, bucket["oldest"]),
+                route=f"/teacher/ai-grading?kind={ai_kind}&entry_id={_target_id}",
+                task_type=ai_kind, status_group="review_required", total=ai_count,
+                filter={
+                    "target": "ai_grading", "kind": ai_kind, "status": "review_required",
+                    "course_id": bucket["course_id"], "entry_id": bucket["target_id"],
+                    "entry_type": None, "offering_id": group_offering,
+                },
+                offering_id=group_offering,
+                offering_title=offering_title(group_offering),
+            )
+        )
+
+    for exam, course_id, course_title, row_offering_id in exam_release_rows:
+        work_items.append(
+            WorkItem(
+                kind="exam_release",
+                id=exam.id,
+                title=f"{exam.title} · 待发布成绩",
+                course_id=course_id, course_title=course_title,
+                detail="已结束作答，核对评分后发布讲评",
+                count=None, status="pending_release",
+                time_at=exam.end_at,
+                urgency=_task_urgency(now, exam.end_at, exam.end_at),
+                route=f"/teacher/exams/{exam.id}/grades",
+                task_type="exam", status_group="pending_release", total=1,
+                filter={
+                    "kind": "exam", "status": "pending_release", "course_id": course_id,
+                    "entry_id": exam.id, "entry_type": None, "offering_id": row_offering_id,
+                },
+                offering_id=row_offering_id, offering_title=offering_title(row_offering_id),
+            )
+        )
+
+    deadline_stats = _deadline_stats_batch(db, [row[0] for row in deadline_rows])
+    for assignment, course_id, course_title, row_offering_id in deadline_rows:
+        submitted, expected = deadline_stats[assignment.id]
+        if expected > 0 and submitted >= expected:
+            continue
+        work_items.append(
+            WorkItem(
+                kind="deadline", id=assignment.id, title=assignment.title,
+                course_id=course_id, course_title=course_title,
+                detail=f"{submitted}/{expected} 已提交", time_at=assignment.due_at,
+                urgency=_urgency(_hours_until(now, assignment.due_at)),
+                route=f"/teacher/assignments/{assignment.id}/edit",
+                task_type="assignment", status_group="deadline", total=None,
+                filter={
+                    "kind": "assignment", "status": "deadline", "course_id": course_id,
+                    "entry_id": assignment.id, "entry_type": None,
+                    "offering_id": row_offering_id,
+                },
+                offering_id=row_offering_id, offering_title=offering_title(row_offering_id),
+            )
+        )
+    work_items.sort(
+        key=lambda w: (_URGENCY_RANK[w.urgency], _asc_sort_key(w.time_at))
+    )
+    work_items_total = len(work_items)
+    return work_items[:PRIORITY_CAP], work_items_total, deadline_stats
+
+
+def build_teacher_notification_sources(
+    db: Session, user: User, now: datetime | None = None,
+) -> tuple[list[WorkItem], list]:
+    """Lightweight notification inputs for teachers: only work_items + visible announcements.
+
+    Avoids computing full teacher dashboard panels (course health, enrolled student
+    counts, recent experiments, recent submissions, and KPI breakdowns).
+    """
+    now = now or datetime.now(timezone.utc)
+    scoped_offering_ids = _resolve_teacher_scope(db, user)
+    owned_ids = list(
+        db.scalars(
+            select(distinct(CourseOffering.course_id)).where(
+                CourseOffering.id.in_(scoped_offering_ids) if scoped_offering_ids else False,
+            )
+        ).all()
+    )
+    work_items: list[WorkItem] = []
+    if owned_ids:
+        exp_all_rows = _teacher_pending_experiment_rows(db, owned_ids, scoped_offering_ids)
+        ai_rows, exam_ai_rows = _teacher_pending_ai_rows(db, owned_ids, scoped_offering_ids)
+        assignment_pending_rows = _teacher_pending_assignment_rows(db, owned_ids, scoped_offering_ids)
+        assignment_manual_rows = _teacher_manual_review_rows(db, owned_ids, scoped_offering_ids)
+        exam_release_rows = _teacher_pending_exam_release_rows(db, owned_ids, now, scoped_offering_ids)
+        deadline_rows = db.execute(
+            select(Assignment, Course.id, Course.title, Assignment.offering_id)
+            .options(load_only(Assignment.id, Assignment.title, Assignment.due_at, Assignment.course_id, Assignment.offering_id))
+            .join(Course, Course.id == Assignment.course_id)
+            .where(
+                Assignment.course_id.in_(owned_ids),
+                Assignment.offering_id.in_(scoped_offering_ids) if scoped_offering_ids else False,
+                Assignment.status == "published",
+                Assignment.due_at > now,
+                Assignment.due_at <= now + timedelta(hours=DEADLINE_WINDOW_HOURS),
+            )
+            .order_by(Assignment.due_at)
+        ).all()
+        work_items, _, _ = _assemble_teacher_work_items(
+            db,
+            now,
+            exp_all_rows=exp_all_rows,
+            assignment_pending_rows=assignment_pending_rows,
+            assignment_manual_rows=assignment_manual_rows,
+            ai_rows=ai_rows,
+            exam_ai_rows=exam_ai_rows,
+            exam_release_rows=exam_release_rows,
+            deadline_rows=deadline_rows,
+        )
+    announcements = list_visible_announcements(
+        db, user, now, limit=PRIORITY_CAP, offering_ids=scoped_offering_ids,
+    )
+    return work_items, announcements
+
+
 def build_teacher_dashboard(
     db: Session, user: User, now: datetime | None = None, *,
     scope_term=None, scope_course=None, scope_offering=None,
@@ -1211,6 +1622,7 @@ def build_teacher_dashboard(
         # ── 7 天内截止的作业（urgency 分级仍按 24/72 小时）──
         deadline_rows = db.execute(
             select(Assignment, Course.id, Course.title, Assignment.offering_id)
+            .options(load_only(Assignment.id, Assignment.title, Assignment.due_at, Assignment.course_id, Assignment.offering_id))
             .join(Course, Course.id == Assignment.course_id)
             .where(
                 Assignment.course_id.in_(owned_ids),
@@ -1223,289 +1635,17 @@ def build_teacher_dashboard(
         ).all()
         summary.upcoming_deadline_count = len(deadline_rows)
 
-        context_offering_ids: set[int] = set()
-        for row in exp_all_rows:
-            if row[14] is not None:
-                context_offering_ids.add(row[14])
-        for row in assignment_pending_rows:
-            if row[5] is not None:
-                context_offering_ids.add(row[5])
-        for row in assignment_manual_rows:
-            if row[4] is not None:
-                context_offering_ids.add(row[4])
-        for row in ai_rows:
-            if row[6] is not None:
-                context_offering_ids.add(row[6])
-        for row in exam_ai_rows:
-            if row[6] is not None:
-                context_offering_ids.add(row[6])
-        for row in exam_release_rows:
-            if row[3] is not None:
-                context_offering_ids.add(row[3])
-        for row in deadline_rows:
-            if row[3] is not None:
-                context_offering_ids.add(row[3])
-        offering_map = offering_contexts(db, context_offering_ids)
-
-        def offering_title(offering_id):
-            info = offering_map.get(offering_id) if offering_id else None
-            if not info:
-                return None
-            return info.get("offering_name") or info.get("offering_code")
-
-        # ── 实验待办：普通待评分与待复核分开，入口仍复用统一提交状态筛选 ──
-        exp_groups: dict[tuple, dict] = {}
-        for row in exp_all_rows:
-            (
-                sub, record, student_name, student_no, lesson_id, lesson_title, lesson_due,
-                module_id, module_name, module_due, course_id, course_title,
-                review_requested, run_status, row_offering_id,
-            ) = row
-            status, _tone = experiment_display(
-                sub, review_requested=review_requested, run_status=run_status,
-            )
-            if status not in ("pending_grading", "review_required"):
-                continue
-            key = (course_id, lesson_id, module_id, status, row_offering_id)
-            bucket = exp_groups.setdefault(key, {
-                "count": 0, "oldest": sub.submitted_at, "last": sub.submitted_at,
-                "title": lesson_title or module_name,
-                "due_at": lesson_due or module_due,
-                "course_title": course_title,
-            })
-            bucket["count"] += 1
-            if sub.submitted_at is not None and (
-                bucket["oldest"] is None or sub.submitted_at < bucket["oldest"]
-            ):
-                bucket["oldest"] = sub.submitted_at
-            if sub.submitted_at is not None and (
-                bucket["last"] is None or sub.submitted_at > bucket["last"]
-            ):
-                bucket["last"] = sub.submitted_at
-        for (course_id, lesson_id, module_id, status, group_offering), bucket in exp_groups.items():
-            action = "待复核" if status == "review_required" else "待评分"
-            entry_type = "lesson" if lesson_id is not None else "module"
-            entry_id = lesson_id or module_id
-            work_items.append(
-                WorkItem(
-                    kind="experiment_review",
-                    id=lesson_id or module_id or course_id,
-                    title=f"{bucket['title']} · {bucket['count']} 份提交{action}",
-                    course_id=course_id or None,
-                    course_title=bucket["course_title"],
-                    detail=f"共 {bucket['count']} 份等待教师反馈",
-                    count=bucket["count"], status=status,
-                    due_at=bucket["due_at"],
-                    time_at=bucket["due_at"] or bucket["oldest"],
-                    urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
-                    route=_exp_entry_route(lesson_id, module_id, course_id, status),
-                    task_type="experiment", status_group=status, total=bucket["count"],
-                    filter={
-                        "kind": "experiment", "status": status, "course_id": course_id,
-                        "entry_type": entry_type, "entry_id": entry_id,
-                        "offering_id": group_offering,
-                    },
-                    offering_id=group_offering,
-                    offering_title=offering_title(group_offering),
-                )
-            )
-
-        # ── 作业判题队列待评分，按作业聚合 ──
-        assign_groups: dict[int, dict] = {}
-        for sub, assignment, question_title, course_id, course_title, row_offering_id in assignment_pending_rows:
-            bucket = assign_groups.setdefault(assignment.id, {
-                "count": 0, "oldest": sub.created_at, "title": assignment.title,
-                "due_at": assignment.due_at, "course_id": course_id,
-                "course_title": course_title, "offering_ids": set(),
-            })
-            bucket["count"] += 1
-            if row_offering_id is not None:
-                bucket["offering_ids"].add(row_offering_id)
-            if sub.created_at is not None and (
-                bucket["oldest"] is None or sub.created_at < bucket["oldest"]
-            ):
-                bucket["oldest"] = sub.created_at
-        for assignment_id, bucket in assign_groups.items():
-            group_offering = next(iter(bucket["offering_ids"])) if len(bucket["offering_ids"]) == 1 else None
-            work_items.append(
-                WorkItem(
-                    kind="assignment_grading",
-                    id=assignment_id,
-                    title=f"{bucket['title']} · {bucket['count']} 份提交待评分",
-                    course_id=bucket["course_id"],
-                    course_title=bucket["course_title"],
-                    detail=f"{bucket['count']} 份提交仍在判题队列",
-                    count=bucket["count"], status="pending_grading",
-                    due_at=bucket["due_at"],
-                    time_at=bucket["due_at"] or bucket["oldest"],
-                    urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
-                    route=f"/teacher/submissions/unified?kind=assignment&entry_id={assignment_id}&status=pending_grading",
-                    task_type="assignment", status_group="pending_grading", total=bucket["count"],
-                    filter={
-                        "kind": "assignment", "status": "pending_grading",
-                        "course_id": bucket["course_id"], "entry_id": assignment_id,
-                        "entry_type": None, "offering_id": group_offering,
-                    },
-                    offering_id=group_offering,
-                    offering_title=offering_title(group_offering),
-                )
-            )
-
-        # ── 作业待人工评定：无有效 AI 待办覆盖的业务态 review_required ──
-        manual_groups: dict[tuple[int, int | None], dict] = {}
-        for sub, assignment, course_id, course_title, row_offering_id in assignment_manual_rows:
-            key = (assignment.id, row_offering_id)
-            bucket = manual_groups.setdefault(key, {
-                "count": 0, "oldest": sub.created_at, "title": assignment.title,
-                "due_at": assignment.due_at, "course_id": course_id,
-                "course_title": course_title,
-            })
-            bucket["count"] += 1
-            if sub.created_at is not None and (
-                bucket["oldest"] is None or sub.created_at < bucket["oldest"]
-            ):
-                bucket["oldest"] = sub.created_at
-        for (assignment_id, group_offering), bucket in manual_groups.items():
-            route = (
-                "/teacher/submissions/unified?"
-                f"kind=assignment&status=review_required&review_kind=manual"
-                f"&entry_id={assignment_id}&course_id={bucket['course_id']}"
-            )
-            if group_offering is not None:
-                route += f"&offering_id={group_offering}"
-            work_items.append(
-                WorkItem(
-                    kind="assignment_manual_review",
-                    id=assignment_id,
-                    title=f"{bucket['title']} · {bucket['count']} 份待人工评定",
-                    course_id=bucket["course_id"],
-                    course_title=bucket["course_title"],
-                    detail=f"{bucket['count']} 份提交等待教师人工评定",
-                    count=bucket["count"], status="review_required",
-                    pending_text=f"{bucket['count']} 份待人工评定",
-                    due_at=bucket["due_at"],
-                    time_at=bucket["due_at"] or bucket["oldest"],
-                    urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
-                    route=route,
-                    task_type="assignment", status_group="review_required", total=bucket["count"],
-                    filter={
-                        "target": "unified", "kind": "assignment", "status": "review_required",
-                        "review_kind": "manual", "course_id": bucket["course_id"],
-                        "entry_id": assignment_id, "entry_type": None, "offering_id": group_offering,
-                    },
-                    offering_id=group_offering,
-                    offering_title=offering_title(group_offering),
-                )
-            )
-
-        # ── AI 评分待复核，仅正式 active 记录；按作业/考试提交去重聚合 ──
-        ai_groups: dict[tuple, dict] = {}
-        for cg, sub, assignment, course_id, course_title, student_name, row_offering_id in ai_rows:
-            key = ("assignment", assignment.id)
-            bucket = ai_groups.setdefault(key, {
-                "id": cg.id, "oldest": cg.finished_at, "title": assignment.title,
-                "course_id": course_id, "course_title": course_title,
-                "target_id": assignment.id, "offering_ids": set(), "records": set(),
-            })
-            bucket["records"].add(("submission", sub.id))
-            if row_offering_id is not None:
-                bucket["offering_ids"].add(row_offering_id)
-            if cg.finished_at is not None and (
-                bucket["oldest"] is None or cg.finished_at < bucket["oldest"]
-            ):
-                bucket["oldest"] = cg.finished_at
-        for (
-            cg, answer, exam, course_id, course_title, student_name, row_offering_id,
-            exam_submission_id,
-        ) in exam_ai_rows:
-            key = ("exam", exam.id)
-            bucket = ai_groups.setdefault(key, {
-                "id": cg.id, "oldest": cg.finished_at, "title": exam.title,
-                "course_id": course_id, "course_title": course_title,
-                "target_id": exam.id, "offering_ids": set(), "records": set(),
-            })
-            bucket["records"].add(("exam_submission", exam_submission_id))
-            if row_offering_id is not None:
-                bucket["offering_ids"].add(row_offering_id)
-            if cg.finished_at is not None and (
-                bucket["oldest"] is None or cg.finished_at < bucket["oldest"]
-            ):
-                bucket["oldest"] = cg.finished_at
-        for (ai_kind, _target_id), bucket in ai_groups.items():
-            ai_count = len(bucket["records"])
-            group_offering = next(iter(bucket["offering_ids"])) if len(bucket["offering_ids"]) == 1 else None
-            work_items.append(
-                WorkItem(
-                    kind="ai_review",
-                    id=bucket["id"],
-                    title=f"AI 评分待复核 · {ai_count} 份",
-                    course_id=bucket["course_id"],
-                    course_title=bucket["course_title"],
-                    detail=f"{bucket['title']} · 模型已给出建议分",
-                    count=ai_count, status="review_required",
-                    time_at=bucket["oldest"],
-                    urgency=_task_urgency(now, None, bucket["oldest"]),
-                    route=f"/teacher/ai-grading?kind={ai_kind}&entry_id={_target_id}",
-                    task_type=ai_kind, status_group="review_required", total=ai_count,
-                    filter={
-                        "target": "ai_grading", "kind": ai_kind, "status": "review_required",
-                        "course_id": bucket["course_id"], "entry_id": bucket["target_id"],
-                        "entry_type": None, "offering_id": group_offering,
-                    },
-                    offering_id=group_offering,
-                    offering_title=offering_title(group_offering),
-                )
-            )
-
-        # ── 考试待发布成绩 ──
-        for exam, course_id, course_title, row_offering_id in exam_release_rows:
-            work_items.append(
-                WorkItem(
-                    kind="exam_release",
-                    id=exam.id,
-                    title=f"{exam.title} · 待发布成绩",
-                    course_id=course_id, course_title=course_title,
-                    detail="已结束作答，核对评分后发布讲评",
-                    count=None, status="pending_release",
-                    time_at=exam.end_at,
-                    urgency=_task_urgency(now, exam.end_at, exam.end_at),
-                    route=f"/teacher/exams/{exam.id}/grades",
-                    task_type="exam", status_group="pending_release", total=1,
-                    filter={
-                        "kind": "exam", "status": "pending_release", "course_id": course_id,
-                        "entry_id": exam.id, "entry_type": None, "offering_id": row_offering_id,
-                    },
-                    offering_id=row_offering_id, offering_title=offering_title(row_offering_id),
-                )
-            )
-
-        deadline_stats = _deadline_stats_batch(db, [row[0] for row in deadline_rows])
-        for assignment, course_id, course_title, row_offering_id in deadline_rows:
-            submitted, expected = deadline_stats[assignment.id]
-            # 工作队列只提示参与不完全的截止：全员已提交（且有人选课）时省略
-            if expected > 0 and submitted >= expected:
-                continue
-            work_items.append(
-                WorkItem(
-                    kind="deadline", id=assignment.id, title=assignment.title,
-                    course_id=course_id, course_title=course_title,
-                    detail=f"{submitted}/{expected} 已提交", time_at=assignment.due_at,
-                    urgency=_urgency(_hours_until(now, assignment.due_at)),
-                    route=f"/teacher/assignments/{assignment.id}/edit",
-                    task_type="assignment", status_group="deadline", total=None,
-                    filter={
-                        "kind": "assignment", "status": "deadline", "course_id": course_id,
-                        "entry_id": assignment.id, "entry_type": None,
-                        "offering_id": row_offering_id,
-                    },
-                    offering_id=row_offering_id, offering_title=offering_title(row_offering_id),
-                )
-            )
-        work_items.sort(
-            key=lambda w: (_URGENCY_RANK[w.urgency], _asc_sort_key(w.time_at))
+        work_items, work_items_total, deadline_stats = _assemble_teacher_work_items(
+            db,
+            now,
+            exp_all_rows=exp_all_rows,
+            assignment_pending_rows=assignment_pending_rows,
+            assignment_manual_rows=assignment_manual_rows,
+            ai_rows=ai_rows,
+            exam_ai_rows=exam_ai_rows,
+            exam_release_rows=exam_release_rows,
+            deadline_rows=deadline_rows,
         )
-        work_items_total = len(work_items)
-        work_items = work_items[:PRIORITY_CAP]
 
         # ── 课程概览：按课程聚合待复核（仅复核类）与截止数 ──
         exp_by_course: dict[int, int] = {}

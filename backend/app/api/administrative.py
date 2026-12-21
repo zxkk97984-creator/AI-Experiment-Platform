@@ -152,7 +152,17 @@ def list_classes(q: str | None = None, major_id: int | None = None,
     for key, value in [('major_id', major_id), ('entry_year', entry_year), ('status', status)]:
         if value is not None:
             filters.append(getattr(AdministrativeClass, key) == value)
-    return _page(db, AdministrativeClass, filters, page, lambda row: service.class_read(db, row))
+    total = db.scalar(select(func.count()).select_from(AdministrativeClass).where(*filters)) or 0
+    rows = db.scalars(
+        select(AdministrativeClass).where(*filters).order_by(AdministrativeClass.id)
+        .offset((page.page - 1) * page.page_size).limit(page.page_size)
+    ).all()
+    return {
+        'items': service.classes_read(db, rows),
+        'total': total,
+        'page': page.page,
+        'page_size': page.page_size,
+    }
 
 
 @router.post('/administrative-classes', status_code=201)

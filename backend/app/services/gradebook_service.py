@@ -1614,14 +1614,43 @@ def _appeal_warnings(db, offering_id: int) -> list[dict]:
     }]
 
 
+def snapshot_contains_student_clause(db, student_id: int):
+    """Dialect-aware SQL predicate matching snapshots whose payload.rows include student_id."""
+    from sqlalchemy import text
+    dialect = db.get_bind().dialect.name
+    sid = int(student_id)
+    if dialect == 'mysql':
+        return func.coalesce(
+            func.json_overlaps(
+                func.json_extract(GradebookSnapshot.payload, '$.rows[*].student_id'),
+                func.json_array(sid),
+            ),
+            0,
+        ) == 1
+    if dialect == 'sqlite':
+        return text(
+            "EXISTS (SELECT 1 FROM json_each(gradebook_snapshots.payload, '$.rows') "
+            "WHERE json_extract(value, '$.student_id') = :_gb_student_id)"
+        ).bindparams(_gb_student_id=sid)
+    return None
+
+
 def snapshot_read(db, snapshot, actor):
     book = db.get(Gradebook, snapshot.gradebook_id)
-    payload = deepcopy(snapshot.payload)
+    raw_payload = snapshot.payload
     if actor.role == 'student':
-        payload['rows'] = [r for r in payload['rows'] if r['student_id'] == actor.id]
-        if not payload['rows']: raise api_error(403, 'FORBIDDEN', '只能查看自己的已发布成绩')
-        payload.pop('blockers', None)
-    else: require_offering(db, book.offering_id, actor)
+        own_rows = [deepcopy(r) for r in raw_payload['rows'] if r['student_id'] == actor.id]
+        if not own_rows:
+            raise api_error(403, 'FORBIDDEN', '只能查看自己的已发布成绩')
+        payload = {
+            k: deepcopy(v)
+            for k, v in raw_payload.items()
+            if k not in {'rows', 'blockers'}
+        }
+        payload['rows'] = own_rows
+    else:
+        require_offering(db, book.offering_id, actor)
+        payload = deepcopy(raw_payload)
     return {'id': snapshot.id, 'revision': snapshot.revision, 'kind': snapshot.kind, 'created_at': snapshot.created_at,
             'reason': snapshot.reason, 'payload_hash': snapshot.payload_hash, 'source_snapshot_id': snapshot.source_snapshot_id, 'payload': payload}
 
@@ -1710,10 +1739,23 @@ def read_book(db, offering_id, actor, *, include_draft=False):
     latest = db.get(GradebookSnapshot, book.published_snapshot_id) if book and book.published_snapshot_id else None
     if actor.role == 'student':
         if book and (not latest or not any(r['student_id'] == actor.id for r in latest.payload['rows'])):
-            latest = next((snapshot for snapshot in db.scalars(select(GradebookSnapshot).where(
-                GradebookSnapshot.gradebook_id == book.id, GradebookSnapshot.kind == 'published')
-                .order_by(GradebookSnapshot.revision.desc()))
-                if any(r['student_id'] == actor.id for r in snapshot.payload['rows'])), None)
+            student_clause = snapshot_contains_student_clause(db, actor.id)
+            if student_clause is not None:
+                latest = db.scalar(
+                    select(GradebookSnapshot)
+                    .where(
+                        GradebookSnapshot.gradebook_id == book.id,
+                        GradebookSnapshot.kind == 'published',
+                        student_clause,
+                    )
+                    .order_by(GradebookSnapshot.revision.desc())
+                    .limit(1)
+                )
+            else:
+                latest = next((snapshot for snapshot in db.scalars(select(GradebookSnapshot).where(
+                    GradebookSnapshot.gradebook_id == book.id, GradebookSnapshot.kind == 'published')
+                    .order_by(GradebookSnapshot.revision.desc()).execution_options(yield_per=1))
+                    if any(r['student_id'] == actor.id for r in snapshot.payload['rows'])), None)
         if not latest: require_offering(db, offering_id, actor)
         return {'offering_id': offering_id, 'snapshot': snapshot_read(db, latest, actor) if latest else None}
     offering = require_offering(db, offering_id, actor)

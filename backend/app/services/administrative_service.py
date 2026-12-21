@@ -37,13 +37,45 @@ def require_class(db, ident, *, active=False):
 
 
 def class_read(db, row):
-    major = db.get(Major, row.major_id)
-    count = db.scalar(select(func.count()).select_from(AdministrativeClassMembership).where(
-        AdministrativeClassMembership.administrative_class_id == row.id,
-        AdministrativeClassMembership.status == 'active')) or 0
-    return {'id': row.id, 'code': row.code, 'name': row.name, 'entry_year': row.entry_year,
-            'major_id': row.major_id, 'major': {'id': major.id, 'code': major.code, 'name': major.name},
-            'status': row.status, 'student_count': count}
+    return classes_read(db, [row])[0]
+
+
+def classes_read(db, rows):
+    """Batch-serialize administrative classes with 2 queries total (majors + active member counts)."""
+    if not rows:
+        return []
+    major_ids = sorted({row.major_id for row in rows})
+    class_ids = [row.id for row in rows]
+    majors = {
+        m.id: {'id': m.id, 'code': m.code, 'name': m.name}
+        for m in db.scalars(select(Major).where(Major.id.in_(major_ids))).all()
+    }
+    counts = dict(
+        db.execute(
+            select(
+                AdministrativeClassMembership.administrative_class_id,
+                func.count(AdministrativeClassMembership.id),
+            )
+            .where(
+                AdministrativeClassMembership.administrative_class_id.in_(class_ids),
+                AdministrativeClassMembership.status == 'active',
+            )
+            .group_by(AdministrativeClassMembership.administrative_class_id)
+        ).all()
+    )
+    return [
+        {
+            'id': row.id,
+            'code': row.code,
+            'name': row.name,
+            'entry_year': row.entry_year,
+            'major_id': row.major_id,
+            'major': majors[row.major_id],
+            'status': row.status,
+            'student_count': int(counts.get(row.id, 0)),
+        }
+        for row in rows
+    ]
 
 
 def current_class(db, student_id):

@@ -1,5 +1,7 @@
 """站内通知 API——教师端当前可见通知与已读回执。"""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
@@ -19,13 +21,19 @@ router = APIRouter(prefix="/notifications", tags=["通知"])
 @router.get("", response_model=NotificationListRead)
 def get_notifications(
     unread_only: bool = False,
+    type: Literal["all", "teaching", "announcement"] | None = Query(default=None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("teacher", "student")),
 ):
     return list_notifications(
-        db, current_user, unread_only=unread_only, page=page, page_size=page_size,
+        db,
+        current_user,
+        unread_only=unread_only,
+        page=page,
+        page_size=page_size,
+        notification_type=None if type in (None, "all") else type,
     )
 
 

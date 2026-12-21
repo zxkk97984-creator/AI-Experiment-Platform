@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 from sqlalchemy import (
-    String, and_, case, cast, exists, func, literal, literal_column, null, or_, select, union_all,
+    Boolean, String, and_, case, cast, exists, func, literal, literal_column, null, or_, select, union_all,
 )
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Session, load_only
+from sqlalchemy.sql.expression import ColumnElement
 
 from app.models import (
     AcademicTerm, Assignment, AuditEvent, Chapter, CodeGrade, Course, CourseOffering, Exam, ExamSubmission,
@@ -25,7 +27,7 @@ from app.schemas.unified_submissions import (
     UnifiedSubmissionOfferingOption, UnifiedSubmissionRead, UnifiedSubmissionSummary,
 )
 from app.services.grading_source_service import (
-    assignment_review_context, empty_environment_binding, environment_bindings,
+    assignment_review_contexts, empty_environment_binding, environment_bindings,
     grading_rule_infos, grading_source_label,
     offering_contexts,
 )
@@ -178,6 +180,31 @@ def _assignment_tone_expr():
     )
 
 
+class _TextEqualsInt(ColumnElement):
+    """Compare a string column against an integer column without MySQL collation conflicts."""
+
+    type = Boolean()
+    inherit_cache = True
+
+    def __init__(self, text_col, int_col):
+        self.text_col = text_col
+        self.int_col = int_col
+
+
+@compiles(_TextEqualsInt)
+def _compile_text_equals_int_default(element, compiler, **kw):
+    left = compiler.process(element.text_col, **kw)
+    right = compiler.process(cast(element.int_col, String), **kw)
+    return f"{left} = {right}"
+
+
+@compiles(_TextEqualsInt, "mysql")
+def _compile_text_equals_int_mysql(element, compiler, **kw):
+    left = compiler.process(element.text_col, **kw)
+    right = compiler.process(element.int_col, **kw)
+    return f"CAST({left} AS BINARY) = CAST(CAST({right} AS CHAR) AS BINARY)"
+
+
 def _effective_teacher_review_exists():
     """A teacher override/confirmation is current only while its revision matches."""
     override_current = exists(
@@ -191,7 +218,7 @@ def _effective_teacher_review_exists():
         select(AuditEvent.id).where(
             AuditEvent.action == "ai_grade.review_confirmed",
             AuditEvent.target_type == "code_grade",
-            AuditEvent.target_id == cast(CodeGrade.id, String),
+            _TextEqualsInt(AuditEvent.target_id, CodeGrade.id),
             AuditEvent.changes["result_revision_after"].as_integer()
             == CodeGrade.result_revision,
         ).correlate(CodeGrade)
@@ -582,16 +609,25 @@ def list_unified_submissions(
     manual_review_contexts = {}
     manual_submission_ids = [row.id for row in rows if row.kind == "assignment" and row.grading_source == "manual"]
     if manual_submission_ids:
-        for submission, grade in db.execute(
+        manual_pairs = db.execute(
             select(Submission, CodeGrade)
+            .options(
+                load_only(
+                    Submission.id, Submission.score, Submission.status,
+                    Submission.grading_status, Submission.result_details,
+                ),
+                load_only(
+                    CodeGrade.id, CodeGrade.submission_id, CodeGrade.mode,
+                    CodeGrade.status, CodeGrade.needs_teacher_review,
+                    CodeGrade.final_score_100, CodeGrade.result_revision,
+                ),
+            )
             .outerjoin(CodeGrade, and_(
                 CodeGrade.submission_id == Submission.id, CodeGrade.mode == "active",
             ))
             .where(Submission.id.in_(manual_submission_ids))
-        ).all():
-            manual_review_contexts[submission.id] = assignment_review_context(
-                db, submission, grade,
-            )
+        ).all()
+        manual_review_contexts = assignment_review_contexts(db, manual_pairs)
     prefix = "/admin" if user.role == "admin" else "/teacher"
     items = []
     for row in rows:
