@@ -113,7 +113,7 @@ function onBackdrop() {
 }
 
 function isInsideNestedPopover(target) {
-  return Boolean(target?.closest?.('.ws-select-menu, .ws-date-popover, .ta-select-menu, .ta-date-popover, .ws-menu[role="menu"]'))
+  return Boolean(target?.closest?.('.ws-select-menu, .ta-select-menu, .ta-date-popover, .ws-menu[role="menu"]'))
 }
 
 function onWindowKeydown(event) {

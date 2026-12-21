@@ -1,5 +1,5 @@
 // Shared overlay stack, scroll lock, floating menu registry, and viewport positioning
-// for WsDialog, WsDrawer, WsSelect, WsSearchSelect, WsActionMenu, WsDateTimeField, and WsGlobalSearch.
+// for WsDialog, WsDrawer, WsSelect, WsActionMenu, and WsGlobalSearch.
 
 const layerStack = []
 let scrollLockCount = 0

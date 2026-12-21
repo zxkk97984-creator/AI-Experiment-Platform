@@ -1,20 +1,20 @@
 # 人工智能基础实验平台智能代码评分方案 V1
 
 > 文档状态：V1 设计依据；原评分公式与示例保留，不能代替现行接口、发布门禁或生产验收。2026-10-26 补充实现边界。
-> 适用项目：`zxkk97984-creator/dai-experiment-platform`  
-> 适用范围：以 Python 单函数题、基础语法题、数据结构题和常规算法题为主  
+> 适用项目：`zxkk97984-creator/AI-Experiment-Platform`
+> 适用范围：以 Python 单函数题、基础语法题、数据结构题和常规算法题为主
 > 核心目标：在保留确定性测试公平性的基础上，引入 AI 对算法思路、关键步骤和代码质量进行结构化评分。
 
 ## 现行实现与本文的关系
 
-- 本文解释 F60 / A20 / R10 / Q10 的设计，不重新定义实验题型量表；模型实验评分见[实验教学](docs/lab-learning.md)。
+- 本文解释 F60 / A20 / R10 / Q10 的设计，不重新定义实验题型量表；模型实验评分见[实验教学](lab-learning.md)。
 - `legacy` / `shadow` / `active` 是评分口径，不是任意执行 pytest 源码的安全开关。当前新作业 / 考试编程题需要已确认、启用并绑定的可信逐例隔离版本，缺失时返回 `GRADING_VERSION_REQUIRED`。
 - AI 或手写 pytest 草稿须静态转换、审核完整性，冻结数据用例、入口、比较规则、Rubric 和摘要。`isolated_case_v2` 用例独立；历史版本、已开始考试和旧提交不会自动换成最新标准。
 - 一键配置仅在教师明确“保存并启用”时锁定标准与绑定版本；生成完成不是发布。人工改分和受控重评受修订号与认领栅栏保护，晚到任务不能覆盖人工最终分。
 - 教师仅在当前授课范围复核；课程内容所有权不授予其他班级源码或评分权限。自主练习由管理员管理，不能套用本文的教师权限。
-- 外部 AI 受[数据治理审批](docs/ai-data-governance.md)约束。公平性、一致性与教师样本验证仍需实测，不能因实现公式就宣称通过。
+- 外部 AI 受[数据治理审批](ai-data-governance.md)约束。公平性、一致性与教师样本验证仍需实测，不能因实现公式就宣称通过。
 
-操作见[人工验收与评分样例](docs/development.md#人工验收与评分样例)。实现入口为 `backend/app/services/score_merger.py`、`grading_version_service.py`、`ai_grading_setup_service.py` 和 `grading_runner.py`。
+操作见[人工验收与评分样例](development.md#人工验收与评分样例)。实现入口为 `backend/app/services/score_merger.py`、`grading_version_service.py`、`ai_grading_setup_service.py` 和 `grading_runner.py`。
 
 ---
 
