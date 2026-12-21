@@ -19,7 +19,7 @@ import {
   problemStatusMeta,
 } from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
-import { registerDraftSource, requestNavigation } from '../../composables/useLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource, requestNavigation } from '../../composables/useLeaveGuard.js'
 import { useAppStore } from '../../stores/app.js'
 
 const route = useRoute()
@@ -54,11 +54,14 @@ const problem = ref(null)
 const jsonErrors = ref({})
 let skipNextRouteGuard = false
 
+const PYTHON_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
+
 function defaultForm() {
   return {
     title: '',
     difficulty: 'easy',
     tags: '',
+    function_name: 'solution',
     prompt: '',
     starter_code: '',
     public_cases: '[]',
@@ -98,6 +101,7 @@ function applyProblem(data) {
     title: data.title || '',
     difficulty: data.difficulty || 'easy',
     tags: (data.tags || []).join(', '),
+    function_name: data.function_name || 'solution',
     prompt: data.prompt || '',
     starter_code: data.starter_code || '',
     public_cases: publicCases.text,
@@ -160,9 +164,14 @@ function parseJsonField(key, label) {
 
 function buildPayload() {
   jsonErrors.value = {}
+  const fnName = String(form.value.function_name ?? '').trim() || 'solution'
+  if (!PYTHON_IDENT_RE.test(fnName)) {
+    jsonErrors.value.function_name = '入口函数名必须是合法的 Python 标识符（如 solution）'
+  }
   const payload = {
     ...form.value,
     title: form.value.title.trim(),
+    function_name: fnName,
     tags: form.value.tags.split(',').map((tag) => tag.trim()).filter(Boolean),
   }
   // 更新时只写用户编辑过的字段；标题变更不应重编码用例或覆盖其他页面的配置。
@@ -310,12 +319,13 @@ const unregisterDraft = registerDraftSource('practice-problem-edit', {
   get label() {
     return form.value.title.trim() ? `练习题「${form.value.title.trim()}」` : '练习题草稿'
   },
+  handlesRouteGuard: true,
   isDirty: () => !forbidden.value && !notFound.value && !isArchived.value && dirty.value,
   save: () => save({ throwOnError: true }),
 })
 
 onBeforeRouteLeave((to) => {
-  if (skipNextRouteGuard) {
+  if (skipNextRouteGuard || isNavigationApproved()) {
     skipNextRouteGuard = false
     return true
   }
@@ -476,6 +486,20 @@ onBeforeUnmount(() => {
                     </label>
                   </div>
                   <label class="ws-field">
+                    <span>入口函数名</span>
+                    <input
+                      v-model="form.function_name"
+                      class="ws-input ws-mono"
+                      type="text"
+                      placeholder="solution"
+                      :aria-invalid="Boolean(jsonErrors.function_name)"
+                    />
+                    <span class="ws-help">判题时调用的 Python 函数名，默认 solution；须为合法标识符。</span>
+                    <span v-if="jsonErrors.function_name" class="ws-error" role="alert">
+                      {{ jsonErrors.function_name }}
+                    </span>
+                  </label>
+                  <label class="ws-field">
                     <span>题目描述</span>
                     <textarea
                       v-model="form.prompt"
@@ -501,7 +525,7 @@ onBeforeUnmount(() => {
                         v-model="form.starter_code"
                         class="code-textarea ws-mono"
                         rows="5"
-                        placeholder="def solve(values):&#10;    pass"
+                        :placeholder="`def ${(form.function_name || '').trim() || 'solution'}(values):\n    pass`"
                       ></textarea>
                     </label>
                   </div>

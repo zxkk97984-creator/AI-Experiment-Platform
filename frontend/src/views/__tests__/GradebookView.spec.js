@@ -1424,4 +1424,41 @@ describe('G02 分项录入抽屉', () => {
     await clickButton(wrapper, '放弃并离开')
     expect(next).toHaveBeenCalledWith()
   })
+
+  it('P2-29：切换至无草稿学生后，离开守卫仍检测并提示前一名学生的未保存分项草稿', async () => {
+    const secondLearner = {
+      ...learner,
+      student_id: 10,
+      student_no: '0010',
+      student_name: '林同学',
+    }
+    const twoStudentBook = {
+      ...book,
+      draft: {
+        ...book.draft,
+        rows: [learner, secondLearner],
+      },
+    }
+    const wrapper = await open(twoStudentBook)
+    await wrapper.get('button[aria-label="编辑陈同学的分项成绩"]').trigger('click'); await nextTick()
+    await wrapper.get('[data-entry-key="manual-new"] input[type="number"]').setValue('77')
+    await nextTick()
+    // 切到没有草稿的林同学（当前 entryDirty 变为 false，但 entryDrafts.size === 1）
+    const switcher = wrapper.find('.ge-drawer select, [data-testid="entry-student-select"]')
+    if (switcher.exists()) {
+      await switcher.setValue('10')
+    } else {
+      await wrapper.get('button[aria-label="编辑林同学的分项成绩"]').trigger('click')
+    }
+    await nextTick()
+
+    const next = vi.fn()
+    mocks.leaveGuard({ path: '/teacher' }, {}, next)
+    await nextTick()
+    expect(next).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('离开成绩簿？')
+    expect(wrapper.text()).toContain('陈同学')
+    await clickButton(wrapper, '放弃并离开')
+    expect(next).toHaveBeenCalledWith()
+  })
 })

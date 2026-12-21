@@ -53,14 +53,19 @@ const APPEAL_STATUS_TEXT = {
 
 let pollTimer = null
 let pollCount = 0
+let pollFailureCount = 0
 let alive = true
 const POLL_MS = 3000
+const POLL_MAX_BACKOFF_MS = 15000
 const MAX_POLLS = 200
+const pollError = ref('')
 
 const { loading, error, notFound: missing, forbidden, quotaExhausted, load, invalidate } = usePracticeLoad(async ({ isCurrent }) => {
   const res = await practiceAPI.getSubmission(route.params.id)
   if (!isCurrent()) return res
   stopPolling()
+  pollFailureCount = 0
+  pollError.value = ''
   submission.value = res.data
   quotaResetAt.value = extractApiQuotaResetAt(res.data?.meta, res.data)
   if (isActiveStatus(res.data?.grading_status) && pollCount < MAX_POLLS) {
@@ -106,9 +111,30 @@ function statusToneClass() {
   return ''
 }
 
-function schedule() {
+function schedule(delayMs = POLL_MS) {
   stopPolling()
-  pollTimer = window.setTimeout(() => load({ silent: true }).catch(() => stopPolling()), POLL_MS)
+  if (!alive) return
+  pollTimer = window.setTimeout(async () => {
+    pollTimer = null
+    if (!alive) return
+    let hadTransientError = false
+    await load({
+      silent: true,
+      preserveOnError: Boolean(submission.value),
+      onError: (_err, msg) => {
+        if (!alive || !submission.value) return
+        if (forbidden.value || missing.value || quotaExhausted.value) return
+        hadTransientError = true
+        pollFailureCount += 1
+        pollError.value = `${msg || '状态刷新暂时失败'}，正在自动重试…`
+      },
+    })
+    if (hadTransientError && alive && isActiveStatus(submission.value?.grading_status) && pollCount < MAX_POLLS) {
+      pollCount += 1
+      const backoff = Math.min(POLL_MS * (2 ** Math.min(pollFailureCount, 3)), POLL_MAX_BACKOFF_MS)
+      schedule(backoff)
+    }
+  }, delayMs)
 }
 
 function stopPolling() {
@@ -120,6 +146,8 @@ function stopPolling() {
 
 function refresh() {
   pollCount = 0
+  pollFailureCount = 0
+  pollError.value = ''
   load()
 }
 
@@ -177,6 +205,8 @@ function retryProblem() {
 watch(() => route.params.id, () => {
   stopPolling()
   pollCount = 0
+  pollFailureCount = 0
+  pollError.value = ''
   submission.value = null
   quotaResetAt.value = null
   appealDrawerOpen.value = false
@@ -190,6 +220,8 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
     stopPolling()
     invalidate()
     pollCount = 0
+    pollFailureCount = 0
+    pollError.value = ''
     submission.value = null
     appealDrawerOpen.value = false
     appealReason.value = ''
@@ -235,6 +267,11 @@ onBeforeUnmount(() => {
 
       <PracticeNotice v-else-if="quotaExhausted" tone="warning" title="今日额度已用完" assertive>
         今日提交额度或 AI 预算已用尽<template v-if="quotaResetAt">，下次重置时间 {{ formatDateTime(quotaResetAt) }}</template>；你仍可查看本次历史提交。
+      </PracticeNotice>
+
+      <PracticeNotice v-if="pollError && submission" tone="warning" title="自动刷新暂时受阻">
+        {{ pollError }}
+        <button type="button" class="ws-link" style="margin-left:8px" @click="refresh">立即刷新</button>
       </PracticeNotice>
 
       <DashboardAsyncState

@@ -2,7 +2,7 @@
 // 管理员练习设置页：判题方式切换（普通 / AI）+ 额度与并发配置 + AI 预检未就绪清单。
 // 六态：加载 / 空数据（暂无未就绪题目）/ 失败 / 排队（队列积压）/ 额度耗尽 / 权限不足。
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { RouterLink } from 'vue-router'
+import { onBeforeRouteLeave, RouterLink, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -14,11 +14,12 @@ import {
   practiceErrorMessage,
 } from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
-import { registerDraftSource } from '../../composables/useLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource, requestNavigation } from '../../composables/useLeaveGuard.js'
 import { formatDateTime } from '../../utils/format.js'
 import { useAppStore } from '../../stores/app.js'
 
 const app = useAppStore()
+const router = useRouter()
 
 const loading = ref(true)
 const error = ref('')
@@ -75,6 +76,7 @@ const notReady = computed(() => preflight.value?.problems || [])
 const preflightReady = computed(() => preflight.value?.ready === true)
 const queue = computed(() => preflight.value?.queue || {})
 const aiBudget = computed(() => preflight.value?.ai_budget || {})
+const aiServiceReady = computed(() => preflight.value?.ai_service_ready !== false)
 
 async function load() {
   const edits = quotaChanges.value
@@ -151,6 +153,13 @@ const unregisterDraft = registerDraftSource('practice-settings-quota', {
   isDirty: () => !forbidden.value && Object.keys(quotaChanges.value).length > 0,
 })
 
+onBeforeRouteLeave((to) => {
+  if (isNavigationApproved()) return true
+  if (forbidden.value || !Object.keys(quotaChanges.value).length) return true
+  requestNavigation(() => router.push(to.fullPath), { actionLabel: '离开练习设置' })
+  return false
+})
+
 onMounted(load)
 onBeforeUnmount(unregisterDraft)
 </script>
@@ -178,6 +187,10 @@ onBeforeUnmount(unregisterDraft)
       </PracticeNotice>
 
       <template v-else>
+        <PracticeNotice v-if="!aiServiceReady" tone="warning" title="AI 判题服务未启用">
+          当前环境未启用 AI 服务（或缺少 API Key），AI 判题任务将转入人工复核队列。
+        </PracticeNotice>
+
         <PracticeNotice v-if="quotaExhausted" tone="danger" title="今日额度已用完" assertive>
           AI 预算已用尽，新的 AI 判题提交会被拒绝并显示「今日额度已用完」；普通判题不受影响。
         </PracticeNotice>
@@ -314,6 +327,9 @@ onBeforeUnmount(unregisterDraft)
 
               <p v-if="aiBudget.tokens_budget" class="ws-help">
                 今日 AI 用量 {{ formatTokenCount(aiBudget.tokens_used ?? 0) }} / {{ formatTokenCount(aiBudget.tokens_budget) }} tokens
+              </p>
+              <p v-if="aiBudget.amount_budget" class="ws-help">
+                今日 AI 费用 {{ Number(aiBudget.amount_used ?? 0).toFixed(2) }} / {{ Number(aiBudget.amount_budget).toFixed(2) }}
               </p>
             </aside>
           </div>

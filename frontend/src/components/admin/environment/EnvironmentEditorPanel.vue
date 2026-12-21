@@ -7,7 +7,7 @@ import WsDialog from '../../workspace/WsDialog.vue'
 import WsDrawer from '../../workspace/WsDrawer.vue'
 import WsSelect from '../../workspace/WsSelect.vue'
 import { environmentsAPI } from '../../../api/environments.js'
-import { registerDraftSource } from '../../../composables/useLeaveGuard.js'
+import { registerDraftSource, requestNavigation } from '../../../composables/useLeaveGuard.js'
 import { useAppStore } from '../../../stores/app.js'
 import { createLatestRequestGuard } from '../../../utils/latestRequest.js'
 
@@ -179,21 +179,28 @@ function showApiError(error, fallback = '操作失败') {
   }
 }
 
-async function loadDetail(id = selectedId.value) {
+async function loadDetail(id = selectedId.value, { preserveEdits = false, silent = false } = {}) {
   if (!id) return
+  const sameProfile = selectedId.value === id && Boolean(detail.value)
+  const keepProfileEdits = preserveEdits && sameProfile && profileDirty.value
+  const keepDraftEdits = preserveEdits && sameProfile && dirty.value
   selectedId.value = id
   const sequence = ++detailRequestSequence
   detailAbortController?.abort()
   detailAbortController = new AbortController()
-  loadingDetail.value = true
-  clearError()
+  if (!silent) loadingDetail.value = true
+  if (!silent) clearError()
   try {
     const res = await environmentsAPI.getProfile(id, { signal: detailAbortController.signal })
     if (sequence !== detailRequestSequence || selectedId.value !== id) return
     detail.value = res.data
-    profileForm.display_name = detail.value?.display_name || ''
-    profileForm.description = detail.value?.description || ''
-    hydrateDraft(detail.value?.draft)
+    if (!keepProfileEdits) {
+      profileForm.display_name = detail.value?.display_name || ''
+      profileForm.description = detail.value?.description || ''
+    }
+    if (!keepDraftEdits) {
+      hydrateDraft(detail.value?.draft)
+    }
     if (detail.value?.draft?.state === 'building') startPolling()
   } catch (error) {
     if (error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError') return
@@ -204,8 +211,7 @@ async function loadDetail(id = selectedId.value) {
   }
 }
 
-function selectProfile(profile) {
-  if (profile.id === selectedId.value && detail.value) return
+function applySelectProfile(profile) {
   stopPolling()
   closeLog()
   showPublishDialog.value = false
@@ -214,6 +220,15 @@ function selectProfile(profile) {
   conflict.value = null
   detail.value = null
   loadDetail(profile.id)
+}
+
+function selectProfile(profile) {
+  if (profile.id === selectedId.value && detail.value) return
+  if (detail.value && (dirty.value || profileDirty.value)) {
+    requestNavigation(() => applySelectProfile(profile), { actionLabel: '切换环境档位' })
+    return
+  }
+  applySelectProfile(profile)
 }
 
 function openCreateModal() {
@@ -384,11 +399,11 @@ async function abandonDraft() {
   }
 }
 
-async function refreshDetail() {
+async function refreshDetail({ preserveEdits = true, silent = true } = {}) {
   if (!selectedId.value || pollInFlight) return
   pollInFlight = true
   try {
-    await loadDetail(selectedId.value)
+    await loadDetail(selectedId.value, { preserveEdits, silent })
     if (detail.value?.draft?.state !== 'building') stopPolling()
   } finally {
     pollInFlight = false
@@ -520,7 +535,7 @@ async function setProfileStatus(active) {
 
 function useServerDraft() {
   conflict.value = null
-  refreshDetail()
+  loadDetail(selectedId.value, { preserveEdits: false, silent: false })
 }
 
 async function reapplyLocalDraft() {
@@ -681,6 +696,15 @@ onBeforeUnmount(() => {
           </p>
         </div>
         <div class="editor-head-actions">
+          <button
+            v-if="dirty || profileDirty"
+            class="ws-btn ws-btn-ghost ws-btn-sm"
+            type="button"
+            :disabled="loadingDetail || saving || savingProfile"
+            @click="useServerDraft"
+          >
+            恢复服务器值
+          </button>
           <button
             v-if="draft"
             class="ws-btn btn-primary"

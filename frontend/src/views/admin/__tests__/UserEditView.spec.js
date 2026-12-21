@@ -13,6 +13,7 @@ const routeParams = vi.hoisted(() => ({ id: '17' }))
 vi.mock('vue-router', () => ({
   useRouter: () => ({ push: pushMock, replace: replaceMock }),
   useRoute: () => reactive({ params: routeParams }),
+  onBeforeRouteLeave: vi.fn(),
 }))
 vi.mock('../../../api/users.js', () => ({
   usersAPI: { get: vi.fn(), create: vi.fn(), update: vi.fn(), resetPassword: vi.fn() },

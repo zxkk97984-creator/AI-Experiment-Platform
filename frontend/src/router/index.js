@@ -1,4 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
+import { installLeaveGuard } from '../composables/useLeaveGuard.js'
 import { useAuthStore } from '../stores/auth.js'
 import { homeForRole } from './roleHome.js'
 import { legacyCourseRedirect } from './studentCourseNavigation.js'
@@ -164,5 +165,7 @@ router.beforeEach(async (to, from, next) => {
 
   next()
 })
+
+installLeaveGuard(router)
 
 export default router

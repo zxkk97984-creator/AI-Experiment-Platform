@@ -41,7 +41,13 @@ async function load(nextPage = page.value, { silent = false } = {}) {
   const ticket = ++requestTicket
   if (!silent) { loading.value = true; failed.value = false }
   try {
-    const { data } = await notificationsAPI.list({ page: nextPage, page_size: pageSize, unread_only: tab.value === 'unread' || undefined })
+    const typeFilter = (tab.value === 'teaching' || tab.value === 'announcement') ? tab.value : undefined
+    const { data } = await notificationsAPI.list({
+      page: nextPage,
+      page_size: pageSize,
+      unread_only: tab.value === 'unread' || undefined,
+      type: typeFilter,
+    })
     if (ticket !== requestTicket) return
     items.value = Array.isArray(data?.items) ? data.items : []
     unreadCount.value = Number(data?.unread_count || 0)

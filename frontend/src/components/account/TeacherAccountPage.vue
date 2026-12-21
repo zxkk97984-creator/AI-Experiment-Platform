@@ -1,9 +1,9 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
 import { useAuthStore } from '../../stores/auth.js'
-import { registerDraftSource } from '../../composables/useTeacherLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource, requestTeacherNavigation } from '../../composables/useTeacherLeaveGuard.js'
 import PasswordForm from './PasswordForm.vue'
 
 const route = useRoute()
@@ -55,8 +55,19 @@ async function saveProfile() {
   }
 }
 function goSecurity() {
-  router.push({ path: '/account/profile', query: { tab: 'security' } })
+  requestTeacherNavigation(
+    () => router.push({ path: '/account/profile', query: { tab: 'security' } }),
+    { actionLabel: '切换到账号安全' },
+  )
 }
+function guardProfileNavigation(to) {
+  if (isNavigationApproved()) return true
+  if (!dirty.value || activeTab.value !== 'profile') return true
+  requestTeacherNavigation(() => router.push(to.fullPath), { actionLabel: '离开个人资料' })
+  return false
+}
+onBeforeRouteLeave(guardProfileNavigation)
+onBeforeRouteUpdate(guardProfileNavigation)
 const unregister = registerDraftSource('teacher-account-profile', {
   label: '个人资料中的界面昵称',
   isDirty: () => dirty.value && activeTab.value === 'profile',

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import WsSelect from '../../components/workspace/WsSelect.vue'
@@ -12,7 +12,7 @@ import { usersAPI } from '../../api/users.js'
 import { useAppStore } from '../../stores/app.js'
 import { fetchDirectory } from '../../utils/pagination.js'
 import { formatDateTime } from '../../utils/format.js'
-import { registerDraftSource } from '../../composables/useLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource, requestNavigation } from '../../composables/useLeaveGuard.js'
 import { ROLE_MAP, USER_STATUS_MAP, statusBadge } from '../../utils/status.js'
 
 const route = useRoute()
@@ -145,9 +145,16 @@ function goBackToList() {
       if (savedQuery[key]) clean[key] = String(savedQuery[key])
     }
   }
-  if (Object.keys(clean).length) router.push({ path: '/admin/users', query: clean })
-  else router.push('/admin/users')
+  const target = Object.keys(clean).length ? { path: '/admin/users', query: clean } : '/admin/users'
+  requestNavigation(() => router.push(target), { actionLabel: '返回用户目录' })
 }
+
+onBeforeRouteLeave((to) => {
+  if (isNavigationApproved()) return true
+  if (!isDirty.value) return true
+  requestNavigation(() => router.push(to.fullPath), { actionLabel: '离开用户编辑页' })
+  return false
+})
 
 async function loadUser(paramId) {
   const seq = ++loadSeq

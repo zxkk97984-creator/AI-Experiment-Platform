@@ -4,6 +4,7 @@ import { registerSessionResetter } from '../stores/authSessionBoundary.js'
 // Shared in-memory draft registry for teacher, admin, and student workspaces.
 // Sensitive values must never be registered here; entries only expose dirty/save callbacks.
 const sources = new Map()
+let approvedNavigationDepth = 0
 const state = reactive({
   open: false,
   busy: false,
@@ -22,12 +23,41 @@ export function registerDraftSource(id, source) {
 
 export function clearDraftSources() {
   sources.clear()
+  approvedNavigationDepth = 0
   state.open = false
   state.pending = null
   state.busy = false
   state.error = ''
   state.actionLabel = ''
   state.dirtyLabels = []
+}
+
+export function isNavigationApproved() {
+  return approvedNavigationDepth > 0
+}
+
+function runApprovedNavigation(navigate) {
+  approvedNavigationDepth += 1
+  return Promise.resolve()
+    .then(navigate)
+    .catch(() => {})
+    .finally(() => {
+      approvedNavigationDepth = Math.max(0, approvedNavigationDepth - 1)
+    })
+}
+
+export function installLeaveGuard(router) {
+  return router.beforeEach((to, from) => {
+    if (!from.matched?.length || to.fullPath === from.fullPath) return true
+    if (isNavigationApproved()) return true
+    const dirty = [...sources.values()].filter(source => {
+      if (source.handlesRouteGuard) return false
+      try { return Boolean(source.isDirty?.()) } catch { return true }
+    })
+    if (!dirty.length) return true
+    requestNavigation(() => router.push(to.fullPath), { actionLabel: '离开当前页面' })
+    return false
+  })
 }
 
 registerSessionResetter(() => clearDraftSources())
@@ -63,7 +93,7 @@ export function discardAndLeave() {
   state.pending = null
   state.error = ''
   state.dirtyLabels = []
-  Promise.resolve().then(navigate).catch(() => {})
+  runApprovedNavigation(navigate)
 }
 
 export async function saveDirtyAndLeave() {
@@ -81,7 +111,7 @@ export async function saveDirtyAndLeave() {
     state.open = false
     state.pending = null
     state.dirtyLabels = []
-    Promise.resolve().then(navigate).catch(() => {})
+    runApprovedNavigation(navigate)
   } catch (error) {
     state.busy = false
     state.error = error?.response?.data?.detail?.message || error?.message || '保存失败，草稿已保留，请修正后重试。'

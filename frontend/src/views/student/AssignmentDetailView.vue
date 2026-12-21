@@ -884,7 +884,7 @@ async function handleSubmit() {
         if (!isCurrent()) return
       }
       resultError.value = '提交请求超时或网络中断，结果未知。请先点击“重新查询结果”核对服务器状态，再决定是否重试。'
-    } else if (status === 409 || ['MAX_ATTEMPTS_EXCEEDED', 'ALREADY_SUBMITTED'].includes(codeKey)) {
+    } else if (status === 409 || ['MAX_ATTEMPTS_REACHED', 'MAX_ATTEMPTS_EXCEEDED', 'ALREADY_SUBMITTED'].includes(codeKey)) {
       try {
         const progressRes = await assignmentsAPI.myProgress(route.params.id)
         if (isCurrent()) applyProgressItems(progressRes.data?.items || progressRes.data || [])

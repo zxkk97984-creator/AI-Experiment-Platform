@@ -3,7 +3,7 @@
 // 编辑目录侧栏 + 主试卷区 + 考试设置/发布检查；保存草稿与确认发布分开；
 // 选择题/判断题/填空题使用单层 TeacherDialog 编辑，编程题与长测试配置使用整页编辑。
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import AIQuestionConfig from '../../components/ai/AIQuestionConfig.vue'
@@ -17,7 +17,7 @@ import FillBlankEditor from '../../components/teacher/exam/FillBlankEditor.vue'
 import TaskAudiencePicker from '../../components/teacher/TaskAudiencePicker.vue'
 import GradebookBindingField from '../../components/gradebook/GradebookBindingField.vue'
 import { useTaskAudienceImport } from '../../composables/useTaskAudienceImport.js'
-import { registerDraftSource } from '../../composables/useTeacherLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource, requestTeacherNavigation } from '../../composables/useTeacherLeaveGuard.js'
 import { gradebookAPI } from '../../api/gradebook.js'
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
@@ -626,6 +626,17 @@ watch([settingsDirty, questionDirty], ([settingsChanged, questionChanged]) => {
   if (typeof window !== 'undefined') window.__daiTeacherDirty = dirty
 }, { immediate: true })
 
+function goBack() {
+  requestTeacherNavigation(() => router.push(editorReturn.value.destination), { actionLabel: '离开考试编辑页' })
+}
+
+onBeforeRouteLeave((to) => {
+  if (isNavigationApproved()) return true
+  if (!settingsDirty.value && !questionDirty.value) return true
+  requestTeacherNavigation(() => router.push(to.fullPath), { actionLabel: '离开考试编辑页' })
+  return false
+})
+
 onMounted(() => {
   load()
   unregisterDraft = registerDraftSource(`exam-editor-${examId}`, {
@@ -655,7 +666,7 @@ onBeforeUnmount(() => {
     <section class="exam-a01 exam-editor-page">
       <header class="editor-top">
         <div class="editor-top-copy">
-          <button type="button" class="ta-link back-btn" @click="router.push(editorReturn.destination)">
+          <button type="button" class="ta-link back-btn" @click="goBack">
             <AppIcon name="back" :size="15" />{{ editorReturn.label }}
           </button>
           <div class="title-line">

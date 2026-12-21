@@ -88,6 +88,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   let safetyInterval = null
   let pendingFlush = null
   let recordGeneration = 0
+  let executionGeneration = 0
 
   // ── safety ──
   function _startSafety() {
@@ -345,6 +346,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   function _clearExecutionState() {
+    executionGeneration += 1
     executionPollingPaused.value = null
     for (const cellId of [...executionTimers.keys()]) _clearExecutionTimer(cellId)
     for (const cellId of [...executionResolvers.keys()]) _releaseExecutionWaiters(cellId)
@@ -400,25 +402,27 @@ export const useExperimentStore = defineStore('experiment', () => {
    * executingCellId/activeExecutionId，避免界面把仍在运行的任务当成失败。
    */
   function pollExecution(executionId, cellId, execRecordId, options = {}) {
+    const execGen = executionGeneration
+    const isStale = () => recordId.value !== execRecordId || execGen !== executionGeneration
     return new Promise((resolve) => {
       const state = {
         timeoutSeconds: Number(options.timeoutSeconds) > 0 ? Number(options.timeoutSeconds) : null,
         deadline: Number(options.deadline) > 0 ? Number(options.deadline) : Date.now() + executionDeadlineMs(options.timeoutSeconds),
       }
       const tick = async (attempts) => {
-        if (recordId.value !== execRecordId) { resolve(null); return }
+        if (isStale()) { resolve(null); return }
         const cell = cells.value.find(c => c.id === cellId)
         if (!cell) { resolve(null); return }
         try {
           const { data } = await experimentsAPI.getExecution(execRecordId, executionId)
-          if (recordId.value !== execRecordId) { resolve(null); return }
+          if (isStale()) { resolve(null); return }
           if (TERMINAL_EXECUTION_STATUSES.includes(data.status)) {
             _clearExecutionTimer(cellId)
             executionPollingPaused.value = null
             _applyExecutionResult(cell, data)
             cell.isRunning = false
             if (executingCellId.value === cellId) executingCellId.value = null
-            activeExecutionId.value = null
+            if (activeExecutionId.value === executionId) activeExecutionId.value = null
             resolve(data)
             return
           }
@@ -447,10 +451,12 @@ export const useExperimentStore = defineStore('experiment', () => {
           _clearExecutionTimer(cellId)
           executionTimers.set(cellId, setTimeout(() => tick(attempts + 1), executionPollIntervalMs(attempts)))
         } catch {
+          if (isStale()) { resolve(null); return }
           _clearExecutionTimer(cellId)
-          executingCellId.value = null
-          activeExecutionId.value = null
-          executionPollingPaused.value = null
+          cell.isRunning = false
+          if (executingCellId.value === cellId) executingCellId.value = null
+          if (activeExecutionId.value === executionId) activeExecutionId.value = null
+          if (executionPollingPaused.value?.executionId === executionId) executionPollingPaused.value = null
           _setExecutionNotice(cellId, { level: 'error', message: '执行状态加载失败，请刷新页面重试' })
           resolve(null)
         }
@@ -492,10 +498,12 @@ export const useExperimentStore = defineStore('experiment', () => {
     kernelStateLost.value = false
     _setExecutionNotice(cellId, null)
     const execRecordId = recordId.value
+    const execGen = executionGeneration
     if (!pendingExecutionRequests.has(cellId)) pendingExecutionRequests.set(cellId, randomUuid())
     const clientRequestId = pendingExecutionRequests.get(cellId)
     try {
       const res = await experimentsAPI.executeCell(execRecordId, cellId, cell.source, clientRequestId)
+      if (recordId.value !== execRecordId || execGen !== executionGeneration) return null
       // 分关实验服务端在执行前隐式保存作答：立即同步新版本，避免下一次保存被判旧版本。
       syncServerRevisions(res.data)
       pendingExecutionRequests.delete(cellId)
@@ -508,11 +516,13 @@ export const useExperimentStore = defineStore('experiment', () => {
         Number.isFinite(hintSeconds) ? hintSeconds : 0,
       ) || null
       const data = await pollExecution(res.data.execution_id, cellId, execRecordId, { timeoutSeconds })
+      if (recordId.value !== execRecordId || execGen !== executionGeneration) return null
       if (data && data.status === 'succeeded' && checkFeedback && cellCheckTargets.value.includes(cellId)) {
         await checkCell(cellId)
       }
       return data
     } catch (e) {
+      if (recordId.value !== execRecordId || execGen !== executionGeneration) return null
       // 有响应说明请求已被处理（4xx/5xx），下次点击生成新的幂等键；网络失败保留原键重试
       if (e.response) pendingExecutionRequests.delete(cellId)
       const code = e.response?.data?.detail?.code
@@ -528,7 +538,14 @@ export const useExperimentStore = defineStore('experiment', () => {
       return null
     } finally {
       // 暂停自动轮询时仍保留执行锁与活动任务，由用户选择继续等待或刷新接续。
-      if (!executionPollingPaused.value && executingCellId.value === cellId) executingCellId.value = null
+      if (
+        recordId.value === execRecordId
+        && execGen === executionGeneration
+        && !executionPollingPaused.value
+        && executingCellId.value === cellId
+      ) {
+        executingCellId.value = null
+      }
     }
   }
 
@@ -536,9 +553,10 @@ export const useExperimentStore = defineStore('experiment', () => {
   async function resumeActiveExecution() {
     if (!recordId.value) return
     const execRecordId = recordId.value
+    const execGen = executionGeneration
     try {
       const { data } = await experimentsAPI.getActiveExecution(execRecordId)
-      if (recordId.value !== execRecordId) return
+      if (recordId.value !== execRecordId || execGen !== executionGeneration) return
       const execution = data?.execution
       if (!execution) return
       const cell = cells.value.find(c => c.id === execution.cell_id)
@@ -549,7 +567,7 @@ export const useExperimentStore = defineStore('experiment', () => {
       await pollExecution(execution.id, cell.id, execRecordId, {
         timeoutSeconds: execution.timeout_seconds,
       })
-      if (!executionPollingPaused.value && recordId.value === execRecordId) executingCellId.value = null
+      if (!executionPollingPaused.value && recordId.value === execRecordId && execGen === executionGeneration) executingCellId.value = null
     } catch {
       // 刷新恢复失败不阻塞页面；下次运行或再次刷新会重试
     }

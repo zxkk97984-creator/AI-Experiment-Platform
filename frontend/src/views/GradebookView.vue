@@ -9,7 +9,7 @@ import TeacherSelect from '../components/teacher/ui/TeacherSelect.vue'
 import GradebookEntryDrawer from '../components/teacher/gradebook/GradebookEntryDrawer.vue'
 import GradebookImpactDialog from '../components/teacher/gradebook/GradebookImpactDialog.vue'
 import { preflightFromError, requestGradebookPreflight } from '../components/teacher/gradebook/preflight.js'
-import { registerDraftSource, useTeacherLeaveGuard } from '../composables/useTeacherLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource, useTeacherLeaveGuard } from '../composables/useTeacherLeaveGuard.js'
 import { useAuthStore } from '../stores/auth.js'
 import { gradebookAPI } from '../api/gradebook.js'
 import { downloadBlob, errorMessage } from '../api/accountManagement.js'
@@ -79,9 +79,22 @@ let shellResetTimer = null
 let leaveApprovedByShell = false
 
 const { state: leaveState } = useTeacherLeaveGuard()
+const hasAnyEntryDrafts = computed(() => entryDrafts.size > 0)
+const dirtyStudentNames = computed(() => {
+  if (!entryDrafts.size) return []
+  const names = []
+  const byId = new Map((rows.value || []).map(row => [String(row.student_id), row.student_name]))
+  for (const key of entryDrafts.keys()) {
+    const sid = String(key).split(':').at(-1)
+    const name = byId.get(sid)
+    if (name) names.push(name)
+  }
+  return names
+})
 const unregisterDraft = registerDraftSource(`gradebook:${randomUuid()}`, {
   label: '成绩簿未保存的计分设置或分项草稿',
-  isDirty: () => configDirty.value || entryDirty.value,
+  handlesRouteGuard: true,
+  isDirty: () => configDirty.value || hasAnyEntryDrafts.value,
 })
 
 const chosenOffering = computed(() => offerings.value.find(item => String(item.id) === String(offeringId.value)))
@@ -639,7 +652,7 @@ function confirmRefresh() {
 function requestOfferingChange(value) {
   const next = String(value || '')
   if (next === offeringId.value) return
-  if (configDirty.value) {
+  if (configDirty.value || hasAnyEntryDrafts.value) {
     pendingOffering.value = next
     switchConfirm.value = true
     return
@@ -663,6 +676,8 @@ function confirmSwitchOffering() {
   const next = pendingOffering.value
   switchConfirm.value = false
   pendingOffering.value = ''
+  entryDrafts.clear()
+  entryDirty.value = false
   void applyOffering(next)
 }
 function cancelSwitchOffering() {
@@ -697,12 +712,12 @@ onBeforeUnmount(() => {
   if (shellResetTimer) clearTimeout(shellResetTimer)
 })
 function onBeforeUnload(event) {
-  if (!configDirty.value && !entryDirty.value) return
+  if (!configDirty.value && !hasAnyEntryDrafts.value) return
   event.preventDefault()
   event.returnValue = ''
 }
 function guardNavigation(next) {
-  if (leaveApprovedByShell || (!configDirty.value && !entryDirty.value)) { next(); return }
+  if (leaveApprovedByShell || isNavigationApproved() || (!configDirty.value && !hasAnyEntryDrafts.value)) { next(); return }
   pendingLeaveNext = next
   leaveDialogOpen.value = true
 }
@@ -720,6 +735,8 @@ function discardAndLeavePage() {
   leaveDialogOpen.value = false
   const next = pendingLeaveNext
   pendingLeaveNext = null
+  entryDrafts.clear()
+  entryDirty.value = false
   leaveApprovedByShell = true
   next?.()
   setTimeout(() => { leaveApprovedByShell = false }, 300)
@@ -736,7 +753,7 @@ watch(() => route.query?.offering_id, value => {
   if (!requested || requested === offeringId.value) return
   const selected = offerings.value.find(item => String(item.id) === requested)
   if (!selected) return
-  if (configDirty.value) { pendingOffering.value = requested; switchConfirm.value = true; return }
+  if (configDirty.value || hasAnyEntryDrafts.value) { pendingOffering.value = requested; switchConfirm.value = true; return }
   void applyOffering(requested)
 })
 watch(issueFilter, value => { if (value) statusFilter.value = '' })
@@ -2027,7 +2044,7 @@ async function locateBlocker(item) {
       <p>以下未保存内容尚未写入服务端：</p>
       <ul class="gb-leave-list">
         <li v-if="configDirty">计分设置中尚未保存的栏目、比例和来源修改</li>
-        <li v-if="entryDirty">分项录入抽屉中尚未保存的分项草稿</li>
+        <li v-if="hasAnyEntryDrafts">分项录入抽屉中尚未保存的分项草稿（共 {{ entryDrafts.size }} 名学生{{ dirtyStudentNames.length ? `：${dirtyStudentNames.join('、')}` : '' }}）</li>
       </ul>
       <p class="ta-help">离开后这些修改将丢失；已保存的草稿、官方版本与历史归档不受影响。如需保留，请继续编辑并先保存。</p>
       <template #footer>

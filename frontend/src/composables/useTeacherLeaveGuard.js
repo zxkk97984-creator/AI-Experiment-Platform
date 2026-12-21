@@ -3,6 +3,8 @@ import {
   clearDraftSources,
   discardAndLeave,
   hasDirtyDrafts,
+  installLeaveGuard,
+  isNavigationApproved,
   registerDraftSource,
   requestNavigation,
   saveDirtyAndLeave,
@@ -16,6 +18,8 @@ export {
   discardAndLeave,
   saveDirtyAndLeave,
   hasDirtyDrafts,
+  isNavigationApproved,
+  installLeaveGuard,
 }
 
 export const requestTeacherNavigation = requestNavigation

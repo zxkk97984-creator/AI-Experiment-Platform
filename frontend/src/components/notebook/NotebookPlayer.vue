@@ -321,6 +321,7 @@ onMounted(() => {
   loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query)
   unregisterDraft = registerDraftSource('notebook-player', {
     get label() { return store.entryName || '实验 Notebook' },
+    handlesRouteGuard: true,
     isDirty: () => Boolean(store.dirty || store.saving),
     save: async () => {
       const ok = await store.flushSave()

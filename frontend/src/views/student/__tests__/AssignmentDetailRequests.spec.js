@@ -512,4 +512,21 @@ describe('作业请求上下文与串行轮询', () => {
     expect(after.selectionEnd).toBe(24)
     expect(wrapper.get('.editor-wrapper').classes()).not.toContain('is-mobile-hidden')
   })
+
+  it('P2-36：后端返回 400 MAX_ATTEMPTS_REACHED 时自动刷新 myProgress 提交进度', async () => {
+    mocks.myProgress
+      .mockResolvedValueOnce({ data: { items: [{ question_id: 10, attempts_used: 2, max_attempts: 3 }] } })
+      .mockResolvedValueOnce({ data: { items: [{ question_id: 10, attempts_used: 3, max_attempts: 3 }] } })
+    mocks.submit.mockRejectedValueOnce({
+      response: {
+        status: 400,
+        data: { detail: { code: 'MAX_ATTEMPTS_REACHED', message: '已达到最大提交次数' } },
+      },
+    })
+    await open()
+    await wrapper.get('#code-editor').setValue('print(1)')
+    await submit()
+    await flushPromises()
+    expect(mocks.myProgress).toHaveBeenCalledTimes(2)
+  })
 })
