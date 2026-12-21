@@ -45,6 +45,7 @@ describe('管理员课程资料 / 成绩簿上下文选择', () => {
     expect(gradebookMock.offerings).toHaveBeenCalledTimes(1)
     expect(wrapper.get('h1').text()).toBe('选择课程资料的教学班')
     expect(wrapper.text()).toContain('先选择课程，再进入对应教学班的资料管理')
+    expect(wrapper.text()).toContain('同一课程的教学班共享资料')
     expect(wrapper.text()).toContain('机器学习导论')
     expect(wrapper.text()).toContain('Python 与 AI')
     expect(wrapper.findAll('.context-choice')).toHaveLength(3)

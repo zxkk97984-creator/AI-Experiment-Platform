@@ -1074,7 +1074,7 @@
   font-weight: 500;
 }
 
-.ws-input:not([type="checkbox"]):not([type="radio"]),
+.ws-input:where(:not([type="checkbox"], [type="radio"])),
 .ws-textarea,
 .ws-select-trigger {
   width: 100%;
@@ -1095,6 +1095,12 @@
   min-height: 96px;
   resize: vertical;
   line-height: 1.65;
+}
+
+/* Keep the native clear affordance only when the field has no custom button. */
+.ws-shell input[type="search"]:has(~ button[aria-label^="清空"])::-webkit-search-cancel-button {
+  appearance: none;
+  display: none;
 }
 
 .ws-input:not([type="checkbox"]):not([type="radio"]):hover:not(:disabled),
@@ -1535,7 +1541,7 @@
   background: var(--ws-canvas);
 }
 
-/* ── Select & SearchSelect ────────────────────────────────────────────── */
+/* ── Select & Global Search ────────────────────────────────────────────── */
 .ws-select-wrap {
   position: relative;
   min-width: 0;
@@ -1643,25 +1649,6 @@
   font-weight: 400;
 }
 
-.ws-select-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  min-width: 0;
-  flex: 1;
-}
-
-.ws-select-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
-  border-radius: var(--ws-radius);
-  background: var(--ws-selected);
-  color: var(--ws-primary);
-  font-size: 12px;
-}
-
 .ws-search-modal-input {
   display: flex;
   align-items: center;
@@ -1751,117 +1738,6 @@
   gap: 16px;
   color: var(--ws-muted);
   font-size: 12px;
-}
-
-/* ── DateTime Field ───────────────────────────────────────────────────── */
-.ws-date-field {
-  position: relative;
-}
-
-.ws-date-control {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ws-date-control input {
-  flex: 1;
-}
-
-.ws-date-popover {
-  position: fixed;
-  z-index: 1300;
-  width: 308px;
-  padding: 14px;
-  border: 1px solid var(--ws-border);
-  border-radius: var(--ws-radius-lg);
-  background: var(--ws-canvas);
-  box-shadow: var(--ws-shadow-float);
-}
-
-.ws-date-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 10px;
-  font-weight: 600;
-  color: var(--ws-ink);
-}
-
-.ws-date-weekdays,
-.ws-date-grid {
-  display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  gap: 2px;
-}
-
-.ws-date-week {
-  display: grid;
-  place-items: center;
-  height: 28px;
-  color: var(--ws-muted);
-  font-size: 12px;
-}
-
-.ws-date-day {
-  display: grid;
-  place-items: center;
-  height: 34px;
-  min-height: 34px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--ws-radius);
-  background: transparent;
-  color: var(--ws-ink);
-  font-family: var(--ws-font-mono);
-  font-size: 13px;
-}
-
-.ws-date-day:hover:not(:disabled) {
-  background: var(--ws-surface-hover);
-}
-
-.ws-date-day.is-outside {
-  color: #939d99;
-}
-
-.ws-date-day.is-today {
-  box-shadow: inset 0 0 0 1px var(--ws-primary);
-}
-
-.ws-date-day.is-selected {
-  background: var(--ws-primary);
-  color: #ffffff;
-}
-
-.ws-date-day:disabled {
-  opacity: 0.35;
-}
-
-.ws-date-foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid var(--ws-border-soft);
-}
-
-.ws-date-time {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.ws-date-time input {
-  width: 112px;
-  min-height: 34px;
-  height: 34px;
-  padding: 4px 8px;
-  border: 1px solid var(--ws-border-strong);
-  border-radius: var(--ws-radius);
 }
 
 /* ── Pagination ───────────────────────────────────────────────────────── */
@@ -2133,18 +2009,6 @@
   }
   .ws-drawer-foot {
     padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
-  }
-  .ws-date-popover {
-    width: min(352px, calc(100vw - 16px));
-    padding: 12px;
-  }
-  .ws-date-day {
-    height: var(--ws-touch-h);
-    min-height: var(--ws-touch-h);
-  }
-  .ws-date-time input {
-    min-height: var(--ws-touch-h);
-    height: var(--ws-touch-h);
   }
   .ws-pagination {
     gap: 10px;

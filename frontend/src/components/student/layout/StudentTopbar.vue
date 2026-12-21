@@ -233,6 +233,7 @@ defineExpose({ openSearch })
           type="button"
           class="ws-nav-trigger"
           :class="{ 'is-active': practiceActive || openMenu === 'practice' }"
+          :aria-current="practiceActive ? 'page' : undefined"
           data-menu-trigger="practice"
           aria-haspopup="menu"
           :aria-expanded="openMenu === 'practice'"

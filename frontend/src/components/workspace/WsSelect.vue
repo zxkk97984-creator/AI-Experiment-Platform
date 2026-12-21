@@ -330,7 +330,7 @@ onBeforeUnmount(() => {
           :aria-disabled="option.disabled || undefined"
           :aria-selected="selected && valuesEqual(option.value, selected.value) ? 'true' : 'false'"
           :tabindex="filterable ? -1 : (activeIndex === index ? 0 : -1)"
-          @mouseenter="!option.disabled && (activeIndex = index)"
+          @pointermove="!option.disabled && (activeIndex = index)"
           @click="choose(option)"
         >
           <span class="ws-select-option-copy">

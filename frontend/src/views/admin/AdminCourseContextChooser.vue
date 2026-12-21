@@ -22,7 +22,7 @@ const pageTitle = computed(() => (isGrades.value ? '选择课程成绩簿的教�
 const subtitle = computed(() => (
   isGrades.value
     ? '先选择课程，再进入对应教学班的成绩管理。下面不会替你默认打开任意一个班级。'
-    : '先选择课程，再进入对应教学班的资料管理。课程资料按教学班分别维护，请明确选择本次要处理的班级。'
+    : '先选择课程，再进入对应教学班的资料管理。同一课程的教学班共享资料，修改或发布前请核对课程。'
 ))
 
 const groups = computed(() => {
@@ -123,7 +123,7 @@ watch(() => [route.path, route.query?.course_id, route.query?.offering_id], () =
         </div>
 
         <div v-else-if="!groups.length" class="chooser-state is-empty">
-          <AppIcon name="courses" :size="24" />
+          <AppIcon name="course" :size="24" />
           <strong>还没有可选择的授课教学班</strong>
           <p>请先在教务管理中完成教师分配与授课安排，再回来选择资料或成绩簿。</p>
           <button type="button" class="ta-btn go-offerings" @click="router.push('/admin/offerings')">前往授课安排</button>
