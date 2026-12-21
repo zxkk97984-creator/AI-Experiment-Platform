@@ -36,8 +36,8 @@ test.describe('学生：练习中心', () => {
     await page.goto('/student/practice')
 
     await expect(page.getByRole('heading', { name: '练习题库' })).toBeVisible()
-    await expect(page.getByRole('button', { name: '自主练习' })).toHaveAttribute('aria-current', 'page')
-    await expect(page.locator('.crumb .current')).toHaveText('练习题库')
+    await expect(page.getByRole('banner').getByRole('button', { name: '自主练习' })).toHaveAttribute('aria-current', 'page')
+    await expect(page.getByRole('banner').getByRole('button', { name: '自主练习', exact: true })).toHaveClass(/is-active/)
     await expect(page.getByText(longTitle)).toBeVisible()
     await expect(page.locator('.problem-row').first().getByText('做过未通过')).toBeVisible()
     await shot(page, 'student-practice-center-desktop-1542')
@@ -203,16 +203,18 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     const state = await practiceFixture(page, 'admin')
     await page.goto('/admin/practice/problems')
     await expect(page.getByRole('heading', { name: '练习题库' })).toBeVisible()
-    await expect(page.locator('.crumb .current')).toHaveText('练习题库')
+    await expect(page.getByRole('banner').getByRole('button', { name: '自主练习', exact: true })).toHaveClass(/is-active/)
     await expect(page.getByText(longTitle)).toBeVisible()
     await expect(page.getByText('尚未发布的练习题草稿')).toBeVisible()
     await shot(page, 'admin-practice-problems-desktop-1542')
 
-    await page.getByRole('button', { name: '发布' }).click()
+    await page.getByRole('button', { name: '更多操作：尚未发布的练习题草稿' }).click()
+    await page.getByRole('menuitem', { name: '发布', exact: true }).click()
     await expect(page.getByRole('dialog', { name: '发布练习题' })).toBeVisible()
     await page.getByRole('button', { name: '确认' }).click()
     await expect.poll(() => state.published).toEqual([2])
-    await expect(page.getByRole('button', { name: '归档' })).toBeVisible()
+    await page.getByRole('button', { name: '更多操作：' + longTitle }).click()
+    await expect(page.getByRole('menuitem', { name: /归档/ })).toBeVisible()
   })
 
   test('从已有作业复制题目生成草稿', async ({ page }) => {
@@ -224,7 +226,7 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await page.getByRole('button', { name: '选择作业' }).click()
     await page.getByRole('option', { name: '第一章作业：函数与列表', exact: true }).click()
     await page.getByRole('button', { name: '选择题目' }).click()
-    await page.getByRole('option', { name: '正数求和（作业原题）', exact: true }).click()
+    await page.getByRole('option', { name: '第 1 题 正数求和（作业原题）', exact: true }).click()
     await shot(page, 'admin-practice-copy-from-assignment')
 
     await page.getByRole('button', { name: '复制为草稿' }).click()
@@ -254,7 +256,13 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await expect(page.locator('.blocked-box')).toContainText('切换被拒绝')
     await expect(page.locator('.blocked-box')).toContainText('评分标准未锁定')
     await expect(page.locator('.blocked-box')).toContainText('缺少已启用的评分版本')
+    expect(state.settingsPatches).toEqual([])
+    // 若预检通过后数据再改变，服务端的 409 也必须阻止切换。
+    await page.route('**/api/v1/admin/practice/ai-preflight', r => r.fulfill({ json: { ready: true, problems: [] } }))
+    await page.getByRole('button', { name: 'AI 综合判题' }).click()
     await expect.poll(() => state.settingsPatches.at(-1)).toMatchObject({ grading_mode: 'ai' })
+    await expect(page.locator('.blocked-box')).toContainText('切换被拒绝')
+    await expect(page.getByRole('button', { name: '普通判题' })).toHaveAttribute('aria-pressed', 'true')
     await shot(page, 'admin-practice-settings-preflight-blocked')
 
     // 只提交已修改字段，空白不是不限额。
@@ -297,8 +305,8 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await expect(page.getByRole('dialog', { name: '处理练习成绩异议' })).toBeVisible()
     await page.getByRole('button', { name: '处理方式' }).click()
     await page.getByRole('option', { name: '人工改分', exact: true }).click()
-    await page.getByLabel('调整后的总分（0–100）').fill('88')
-    await page.getByPlaceholder('说明维持原因、改分依据或重评理由').fill('边界条件判定有误，按参考解法调整为 88 分')
+    await page.getByLabel(/调整后总分/).fill('88')
+    await page.getByPlaceholder('说明维持原因、改分依据、重评理由或驳回依据').fill('边界条件判定有误，按参考解法调整为 88 分')
     await shot(page, 'admin-practice-appeals-handle-dialog')
     await page.getByRole('button', { name: '确认处理' }).click()
 
@@ -382,9 +390,9 @@ test.describe('首页快捷入口（热文件注册面）', () => {
   test('学生工作台卡片、教师最近提交入口、管理员管理入口都能进入练习模块', async ({ page }) => {
     await practiceFixture(page, 'student')
     await page.goto('/student')
-    await expect(page.getByText('练习中心')).toBeVisible()
+    await expect(page.getByRole('link', { name: '练习题库', exact: true })).toBeVisible()
     await shot(page, 'student-dashboard-practice-card')
-    await page.getByRole('button', { name: '开始练习' }).click()
+    await page.getByRole('link', { name: '练习题库', exact: true }).click()
     await expect(page).toHaveURL(/\/student\/practice$/)
 
     await practiceFixture(page, 'teacher')
@@ -394,7 +402,8 @@ test.describe('首页快捷入口（热文件注册面）', () => {
 
     await practiceFixture(page, 'admin')
     await page.goto('/admin')
-    await page.locator('.module-link').filter({ hasText: '练习题库' }).click()
+    await page.getByRole('banner').getByRole('button', { name: '自主练习' }).click()
+    await page.getByRole('menuitem', { name: '公共题库' }).click()
     await expect(page).toHaveURL(/\/admin\/practice\/problems$/)
     await expect(page.getByRole('heading', { name: '练习题库' })).toBeVisible()
   })

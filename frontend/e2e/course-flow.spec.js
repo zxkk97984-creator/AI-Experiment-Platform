@@ -25,7 +25,7 @@ test.describe('课程学习主流程', () => {
 
     // 切换到「章节内容」标签后打开第一课并实际读取课时内容
     await page.locator('.course-tab', { hasText: '章节内容' }).click()
-    await page.locator('button.chapter-row').first().click()
+    await page.getByRole('region', { name: '章节与课时' }).getByRole('row', { name: /第一课/ }).getByRole('button').click()
     await expect(page).toHaveURL(/\/student\/courses\/\d+\/lessons\/\d+/)
     await expect(page.getByText('测试课时')).toBeVisible()
   })

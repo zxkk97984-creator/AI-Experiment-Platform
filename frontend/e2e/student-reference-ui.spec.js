@@ -1,6 +1,6 @@
 // 学生参考 UI 非破坏冒烟：
 // 登录 → 首页 / 课程列表 / 课程详情 / 任务中心 / 反馈页；
-// 练习标签、搜索、筛选、用户菜单、侧栏折叠、主导航；
+// 练习标签、搜索、筛选、用户菜单、课程范围切换、主导航；
 // 绝不提交作业、考试、实验、公告或选课；
 // 任何未捕获页面错误、console 错误、404 或 500 都会使测试失败。
 import { test, expect } from '@playwright/test'
@@ -30,25 +30,21 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
   })
 
   test('五个学生路由可导航且无 404/500', async ({ page }) => {
-    // ── 首页：摘要卡与续学面板就绪 ────────────────────────────
-    await expect(page.locator('[aria-label="本学期学习概览"]')).toBeVisible({ timeout: 15000 })
-
-    // 用户菜单：打开 → Escape 关闭
-    await page.click('.user-trigger')
-    await expect(page.locator('.user-menu')).toBeVisible()
+    const nav = page.getByRole('navigation', { name: '学生主导航' })
+    await expect(page.getByRole('heading', { name: 'E2E 测试课程', level: 1 })).toBeVisible()
+    await page.getByRole('button', { name: '全部课程概览' }).click()
+    await expect(page.getByRole('heading', { name: '学习总览' })).toBeVisible()
+    await page.locator('.ws-user-btn').click()
+    const menu = page.getByRole('menu', { name: '账号菜单' })
+    await expect(menu).toBeVisible()
     await page.keyboard.press('Escape')
-    await expect(page.locator('.user-menu')).toHaveCount(0)
-
-    // 侧栏折叠与展开
-    await page.getByRole('button', { name: '收起侧栏', exact: true }).click()
-    await expect(page.locator('.sidebar')).toHaveClass(/collapsed/)
-    await page.getByRole('button', { name: '展开侧栏', exact: true }).click()
-    await expect(page.locator('.sidebar')).not.toHaveClass(/collapsed/)
+    await expect(menu).toHaveCount(0)
+    await expect(page.getByRole('complementary', { name: '学生学习上下文' })).toBeVisible()
 
     // ── 我的课程 ──────────────────────────────────────────────
-    await page.click('button.nav-item[aria-label="课程"]')
+    await nav.getByRole('link', { name: '课程', exact: true }).click()
     await expect(page).toHaveURL(/\/student\/courses$/)
-    await expect(page.locator('.page-title')).toContainText('我的课程')
+    await expect(page.locator('main h1')).toContainText('我的课程')
     const firstRow = page.locator('.course-row').first()
     await expect(firstRow).toBeVisible()
 
@@ -65,7 +61,7 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     // ── 课程详情 ──────────────────────────────────────────────
     await page.locator('.course-row-link').first().click()
     await expect(page).toHaveURL(/\/student\/courses\/\d+/)
-    await expect(page.locator('.course-tabs')).toBeVisible()
+    await expect(page.getByRole('tablist', { name: '课程栏目' })).toBeVisible()
 
     // 标签切换（概览 ↔ 作业），不改变课程身份
     await page.locator('.course-tab', { hasText: '作业' }).click()
@@ -73,30 +69,27 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     await expect(page.locator('.overview-grid')).toBeVisible()
 
     // ── 任务中心 ──────────────────────────────────────────────
-    await page.click('button.nav-item[aria-label="作业"]')
+    await nav.getByRole('link', { name: '作业', exact: true }).click()
     await expect(page).toHaveURL(/\/student\/assignments$/)
     await expect(page.getByRole('tablist', { name: '作业状态' })).toBeVisible()
     await page.getByRole('tab', { name: /逾期/ }).click()
     await page.getByRole('tab', { name: /全部作业/ }).click()
     await page.getByRole('button', { name: '排序方式' }).click()
     await page.getByRole('option', { name: '按标题', exact: true }).click()
-    await page.getByRole('button', { name: '重置', exact: true }).click()
+    await page.getByRole('button', { name: '重置筛选', exact: true }).click()
 
     // ── 反馈页 ────────────────────────────────────────────────
-    await page.goto('/student/feedback')
-    await expect(page).toHaveURL(/\/student\/feedback$/)
-    await expect(page.locator('.page-title')).toContainText('提交与反馈')
-    await expect(page.locator('.status-tabs')).toBeVisible()
-    // 等待反馈接口完成；有数据时检查分页页脚，无数据时验证明确的空态。
+    await page.getByRole('link', { name: '学习反馈', exact: true }).click()
+    await expect(page).toHaveURL(/\/student\/feedback/)
+    await expect(page.getByRole('heading', { name: '提交与反馈' })).toBeVisible()
+    await expect(page.getByRole('tablist', { name: '反馈状态' })).toBeVisible()
     await expect(page.locator('.result-count')).toHaveText(/共 \d+ 条反馈/, { timeout: 15000 })
     if (await page.locator('.feedback-row').count()) {
       await expect(page.locator('.page-footer')).toBeVisible()
     } else {
       await expect(page.getByText('暂无反馈', { exact: true })).toBeVisible()
     }
-
-    // 侧栏 /student/feedback 高亮首页（镜像参考图 01）
-    await expect(page.locator('button.nav-item[aria-label="首页"]')).toHaveClass(/active/)
+    await expect(page.getByRole('link', { name: '学习反馈', exact: true })).toHaveAttribute('aria-current', 'page')
 
     // ── 汇总断言：零 404/500、零页面错误、零 console 错误 ──────
     const httpErrors = errors.filter((e) => /^http (404|500)/.test(e))
@@ -107,7 +100,7 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
 
   test('实验目录快速连续搜索保留最新结果（防抖与防竞态）', async ({ page }) => {
     await page.goto('/student/experiments')
-    await expect(page.getByRole('heading', { name: '实验模块', exact: true })).toBeVisible({ timeout: 15000 })
+    await expect(page.getByRole('heading', { name: '我的实验', exact: true })).toBeVisible({ timeout: 15000 })
 
     const searchBox = page.getByRole('searchbox', { name: '搜索实验模块名称' })
     await expect(searchBox).toBeVisible()
@@ -118,7 +111,7 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     await searchBox.fill('')
 
     // 清空后应回到全部列表（最新请求结果胜出，旧结果不覆盖）
-    await expect(page.getByText('全部实验模块')).toBeVisible({ timeout: 10000 })
-    await expect(page.getByText(/共 \d+ 个/)).toBeVisible({ timeout: 10000 })
+    await expect(page.getByRole('tab', { name: /全部实验/ })).toBeVisible()
+    await expect(page.getByRole('row', { name: /E2E 测试实验/ })).toBeVisible({ timeout: 10000 })
   })
 })

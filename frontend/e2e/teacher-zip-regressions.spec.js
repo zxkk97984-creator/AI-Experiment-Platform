@@ -64,7 +64,15 @@ test('A01 opens all 13 scoped reviews; returning to item 13 keeps page and focus
     id, kind:'ai_review', task_type:kind, offering_id:1, course_id:1, status:'review_required',
     count, total:count, title:'待复核分组', route:'/teacher/ai-grading?kind='+kind+'&entry_id='+id,
   }))
-  await page.route('**/api/v1/dashboard/teacher', r => r.fulfill({json:{work_items:groups}}))
+  await page.route(url => url.pathname === '/api/v1/dashboard/teacher', r => {
+    const scoped = new URL(r.request().url()).searchParams.get('offering_id') === '1'
+    return r.fulfill({json:{
+      work_items: scoped ? groups : [],
+      pending_breakdown: scoped ? [
+        { key: 'assignment_ai_review', count: 7 }, { key: 'exam_ai_review', count: 6 },
+      ] : [],
+    }})
+  })
   const ids = Array.from({length:13},(_,i)=>i+1)
   const record = id => ({id, submission_id:id, student_name:'合成学生'+id, kind:'assignment', status:'review_required', question_title:'题目'+id})
   await page.route(url=>url.pathname==='/api/v1/ai-grading/grades', r=>{

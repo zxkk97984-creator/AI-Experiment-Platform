@@ -326,7 +326,7 @@ jobs:
         run: |
           cd ..
           docker compose $COMPOSE_FILES up -d --wait
-          docker compose $COMPOSE_FILES exec -T api python - < scripts/seed_e2e.py
+          docker compose $COMPOSE_FILES exec -T -e DAI_MIGRATION_MODE=disposable api python - < scripts/seed_e2e.py
       - name: 运行 E2E 测试
         run: npm run e2e
       - name: 停止服务

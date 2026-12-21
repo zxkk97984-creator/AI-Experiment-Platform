@@ -12,11 +12,22 @@ E2E 里看不到任何考试（历史上该脚本缺少这一步）。
 """
 # The script bootstraps backend imports after resolving the repository root.
 # ruff: noqa: E402
+import os
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(ROOT))
+
+# This script resets submissions. Never fall back to a developer's .env or
+# reuse a production connection when a shell variable is missing.
+if not (
+    os.environ.get("DAI_ENVIRONMENT") == "development"
+    and os.environ.get("DAI_MIGRATION_MODE") == "disposable"
+    and os.environ.get("DAI_DATABASE_URL", "").strip()
+):
+    sys.exit("E2E 播种只允许显式指定开发测试库。请设置 DAI_ENVIRONMENT=development、"
+             "DAI_MIGRATION_MODE=disposable 和专用 DAI_DATABASE_URL。")
 
 from app.database import SessionLocal
 from app.models import (
@@ -364,7 +375,16 @@ try:
         db.flush()
         print(f"  [创建] 模板版本 id={version.id}")
 
-    module = db.query(ExperimentModule).filter_by(name="E2E 测试实验").first()
+    # 教师默认每页 10 项。未发布的分页样例不绑定教学班，不出现在学生目录。
+    for index in range(1, 11):
+        name = f"E2E 分页草稿 {index:02d}"
+        if not db.query(ExperimentModule.id).filter_by(owner_id=teacher.id, name=name).first():
+            db.add(ExperimentModule(
+                name=name, owner_id=teacher.id, status="draft",
+                created_at=now - timedelta(days=1), updated_at=now - timedelta(days=1),
+            ))
+    db.flush()
+    module = db.query(ExperimentModule).filter_by(name="E2E 测试实验", owner_id=teacher.id).first()
     if not module:
         module = ExperimentModule(name="E2E 测试实验", description="Playwright E2E",
                                   template_id=tpl.id, owner_id=teacher.id,
@@ -435,8 +455,8 @@ try:
     # ── 9. 任务挂到授课实例（受众/列表范围） ──
     print("9. 任务归属授课实例")
     bound = 0
-    for model in (Assignment, Exam):
-        for task in db.query(model).filter_by(course_id=cid, offering_id=None).all():
+    for task in (assignment, exam):
+        if task.offering_id is None:
             task.offering_id = offering.id
             bound += 1
     print(f"  [就绪] 已绑定 {bound} 个任务到 offering={offering.id}")

@@ -128,7 +128,7 @@ async function checkPage(page, role, width) {
   expect(await page.title()).toBeTruthy()
   if (role === 'student') {
     await expect(page).toHaveURL(/\/student\/courses\/1\?tab=grades&offering_id=31/)
-    await expect(page.locator('.course-grades').getByRole('heading', { name: '课程成绩', exact: true })).toBeVisible()
+    await expect(page.getByRole('region', { name: '课程成绩', exact: true })).toBeVisible()
   } else {
     await expect(page).toHaveURL(new RegExp(`/${role}/courses/1/manage\\?tab=grades`))
     const heading = page.getByRole('heading', { name: '课程成绩簿', exact: true, level: 1 })
@@ -359,9 +359,9 @@ for (const width of [320, 390, 768, 1024, 1440, 1920]) {
     await page.setViewportSize({ width, height: 1000 })
     const errors = diagnostics(page), state = await fixture(page, 'student')
     await page.goto('/student/courses/1?tab=grades&offering_id=31')
-    await expect(page.locator('.course-grades').getByRole('heading', { name: '课程成绩', exact: true })).toBeVisible()
-    await expect(page.locator('.grade-summary')).toContainText('课程总评81.00')
-    await expect(page.locator('.course-grades .grade-table-wrap tbody tr')).toHaveCount(3)
+    await expect(page.getByRole('region', { name: '课程成绩', exact: true })).toBeVisible()
+    await expect(page.locator('.grade-summary-score')).toContainText('81.00 分')
+    await expect(page.locator('.course-grades .grades-block tbody tr')).toHaveCount(3)
     await expect(page.getByText('李同学（班内私有成绩）')).toHaveCount(0)
     await expect(page.getByRole('button', { name: '保存栏目与比例' })).toHaveCount(0)
     await expect(page.getByRole('button', { name: '保存调分' })).toHaveCount(0)

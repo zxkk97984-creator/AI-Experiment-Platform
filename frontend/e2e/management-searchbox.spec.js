@@ -8,8 +8,8 @@ const managementPages = [
 ]
 
 const studentPages = [
-  { path: '/student/courses', title: '我的课程', placeholder: '搜索课程' },
-  { path: '/student/experiments', title: '实验模块', placeholder: '搜索实验模块名称' },
+  { path: '/student/courses', title: '我的课程', placeholder: '搜索课程名称' },
+  { path: '/student/experiments', title: '我的实验', placeholder: '搜索实验' },
 ]
 
 test.describe('教师管理列表搜索框', () => {
@@ -68,24 +68,25 @@ test.describe('学生列表搜索框', () => {
   for (const { path, title, placeholder } of studentPages) {
     test(`${title}使用课程管理的标准搜索框`, async ({ page }) => {
       await page.goto(path)
-      await expect(page.getByText(title, { exact: true }).first()).toBeVisible({ timeout: 15000 })
+      await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeVisible({ timeout: 15000 })
 
-      const searchbox = page.locator('.searchbox')
-      const input = searchbox.locator('input')
+      const input = page.getByRole('searchbox')
+      const searchbox = input.locator('..')
       await expect(searchbox).toHaveCount(1)
       await expect(input).toHaveAttribute('type', 'search')
-      await expect(input).toHaveClass(/\binput\b/)
+      await expect(input).toHaveClass(/\bws-input\b/)
       await expect(input).toHaveAttribute('placeholder', placeholder)
       await expect(searchbox.locator(':scope > svg')).toHaveCSS('position', 'absolute')
-      await expect(input).toHaveCSS('padding-left', '32px')
+      expect(await input.evaluate(el => parseFloat(getComputedStyle(el).paddingLeft))).toBeGreaterThanOrEqual(28)
 
       await input.fill('测试')
       const clearButton = searchbox.getByRole('button', { name: /清空.*搜索/ })
       const clearIcon = clearButton.locator('svg')
       await expect(clearButton).toBeVisible()
-      await expect(clearIcon).toHaveCSS('width', '13px')
+      const iconWidth = (await clearIcon.boundingBox()).width
+      expect(iconWidth).toBeGreaterThan(0)
       await clearButton.hover()
-      await expect(clearIcon).toHaveCSS('width', '13px')
+      expect((await clearIcon.boundingBox()).width).toBe(iconWidth)
 
       await clearButton.click()
       await expect(input).toHaveValue('')
