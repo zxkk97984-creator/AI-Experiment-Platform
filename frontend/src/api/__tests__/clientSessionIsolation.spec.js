@@ -28,6 +28,41 @@ describe('client session generation fence', () => {
     vi.restoreAllMocks()
   })
 
+  it.each(['GRADEBOOK_BINDING_CONFIRM', 'PASSWORD_CHANGE_REQUIRED', 'TEMPORARY_PASSWORD_EXPIRED'])(
+    'ignores late %s side effects after changing accounts',
+    async code => {
+      const auth = useAuthStore()
+      auth.setAccessToken('a')
+      auth.setUser({ id: 11, role: 'teacher' })
+      const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+      const logout = vi.spyOn(auth, 'logout').mockResolvedValue()
+      client.defaults.adapter = async config => {
+        auth.clearSession()
+        auth.setAccessToken('b')
+        auth.setUser({ id: 12, role: 'teacher' })
+        const error = authError(config)
+        error.response.data.detail = { code, fields: { confirmation: ['old'] } }
+        throw error
+      }
+      await expect(client.post('/assignments', {})).rejects.toMatchObject({ response: { status: 401 } })
+      expect(confirm).not.toHaveBeenCalled()
+      expect(logout).not.toHaveBeenCalled()
+      expect(auth.user).toEqual({ id: 12, role: 'teacher' })
+    },
+  )
+
+  it('discards a successful response belonging to a previous session', async () => {
+    const auth = useAuthStore()
+    auth.setAccessToken('a')
+    client.defaults.adapter = async config => {
+      auth.clearSession()
+      auth.setAccessToken('b')
+      return { data: { private: true }, status: 200, headers: {}, config }
+    }
+    await expect(client.get('/teacher/roster')).rejects.toMatchObject({ code: 'ERR_CANCELED' })
+    expect(auth.accessToken).toBe('b')
+  })
+
   it('does not replay an old teacher request with the next account token after 401', async () => {
     const auth = useAuthStore()
     auth.setAccessToken('token-a')

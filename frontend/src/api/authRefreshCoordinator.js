@@ -50,8 +50,7 @@ export async function waitForAuthTransitions() {
   }
 }
 
-function ensureChannel(apply) {
-  if (apply) peerApply = apply
+function ensureChannel() {
   if (!channel && typeof BroadcastChannel !== 'undefined') {
     channel = new BroadcastChannel(CHANNEL_NAME)
     channel.onmessage = (event) => {
@@ -87,14 +86,25 @@ function sessionChangedError() {
  * 就直接复用广播里的 token；没有 Web Locks 时退化为单标签内的并发去重。
  */
 export function coordinatedRefresh({ refresh, apply, isCurrent }) {
-  ensureChannel(apply)
+  ensureChannel()
   const startVersion = broadcastVersion
   if (localRefresh) return localRefresh
 
+  const accept = (data) => {
+    apply(data)
+    // Only an established session can accept subsequent unsolicited refreshes.
+    // Never resurrect a logged-out tab or switch accounts via a broadcast.
+    const { id, role } = data.user || {}
+    peerApply = (peer) => {
+      if (id != null && peer.user?.id === id && peer.user.role === role && isCurrent()) {
+        apply(peer)
+      }
+    }
+  }
   const run = async () => {
     if (broadcastVersion > startVersion && lastBroadcast) {
       if (!isCurrent()) throw sessionChangedError()
-      apply(lastBroadcast)
+      accept(lastBroadcast)
       return lastBroadcast
     }
     if (!isCurrent()) throw sessionChangedError()
@@ -104,7 +114,7 @@ export function coordinatedRefresh({ refresh, apply, isCurrent }) {
       error.data = data
       throw error
     }
-    apply(data)
+    accept(data)
     publish({
       type: 'refreshed',
       accessToken: data.access_token || data.accessToken,

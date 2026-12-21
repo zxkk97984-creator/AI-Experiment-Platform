@@ -106,7 +106,7 @@ def list_visible_announcements(
                 user, course_id=course_id, offering_id=offering_id, offering_ids=offering_ids,
             ),
         )
-        .order_by(priority_order, Announcement.published_at.desc())
+        .order_by(priority_order, Announcement.published_at.desc(), Announcement.id.desc())
         .limit(limit)
     ).all()
     if not rows:
