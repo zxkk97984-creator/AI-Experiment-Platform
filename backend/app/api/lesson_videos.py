@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import Settings, get_settings
 from app.dependencies import get_current_user, get_db
 from app.errors import api_error
-from app.models import Lesson, User
+from app.models import Chapter, Lesson, User
 from app.schemas import (
     LessonRead,
     LessonVideoPlaybackRead,
@@ -35,7 +35,7 @@ from app.services.storage_object_binding_service import (
     retire_bound_object,
 )
 from .storage_media import storage_response
-from .courses import can_access_course_content, ensure_course_manager, require_course
+from .courses import can_access_course_content, ensure_course_manager, lock_course_for_write, require_course
 
 router = APIRouter(tags=["lesson-videos"])
 
@@ -77,12 +77,25 @@ async def put_lesson_video(
 ):
     """上传/替换本地视频文件。成功后课时切换为 upload 来源并清空外链。"""
     lesson = _require_video_lesson(lesson_id, db)
+    course_id = lesson.chapter.course_id
     ensure_course_manager(lesson.chapter.course, current_user)
+    db.rollback()
 
     stored = await store_upload(file, lesson_id, settings)
     storage = StorageService.from_settings(settings)
 
     try:
+        # 落盘后以短事务按 actor -> course -> lesson 顺序加锁并重新鉴权，关闭上传 TOCTOU 窗口
+        locked_course = lock_course_for_write(course_id, db, current_user)
+        ensure_course_manager(locked_course, current_user)
+        lesson = _require_video_lesson(lesson_id, db, lock=True)
+        chapter = db.scalar(
+            select(Chapter)
+            .where(Chapter.id == lesson.chapter_id)
+            .execution_options(populate_existing=True)
+        )
+        if chapter is None or chapter.course_id != locked_course.id:
+            raise api_error(403, "FORBIDDEN", "没有权限管理该课程")
         new_object = register_active_object(
             db,
             storage,
@@ -94,8 +107,6 @@ async def put_lesson_video(
             size_bytes=stored.size,
             created_by_id=current_user.id,
         )
-        lesson = _require_video_lesson(lesson_id, db, lock=True)
-        ensure_course_manager(lesson.chapter.course, current_user)
         old_key = lesson.video_storage_key
         old_object_id = lesson.video_object_id
         lesson.video_source = "upload"
@@ -142,8 +153,18 @@ def delete_lesson_video(
     current_user: User = Depends(get_current_user),
 ):
     """移除本地视频：恢复 external 来源，保持 video_url 为空；提交成功后删除文件。"""
+    initial = _require_video_lesson(lesson_id, db)
+    course_id = initial.chapter.course_id
+    locked_course = lock_course_for_write(course_id, db, current_user)
+    ensure_course_manager(locked_course, current_user)
     lesson = _require_video_lesson(lesson_id, db, lock=True)
-    ensure_course_manager(lesson.chapter.course, current_user)
+    chapter = db.scalar(
+        select(Chapter)
+        .where(Chapter.id == lesson.chapter_id)
+        .execution_options(populate_existing=True)
+    )
+    if chapter is None or chapter.course_id != locked_course.id:
+        raise api_error(403, "FORBIDDEN", "没有权限管理该课程")
 
     old_key = lesson.video_storage_key
     old_object_id = lesson.video_object_id

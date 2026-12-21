@@ -8,6 +8,7 @@ and are materialized only by an explicit trusted caller request.
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
+import copy
 from dataclasses import dataclass
 import ast
 import csv
@@ -95,6 +96,32 @@ def _put_object(db, settings, area, stream, filename, owner_id, max_bytes):
 
 
 def _copy_object(db, object_id, destination: Path, settings, area):
+    snapshot = _snapshot_raw_object(db, object_id, settings, area)
+    _copy_raw_snapshot(snapshot, destination, settings, area)
+
+
+@dataclass(frozen=True)
+class _RawObjectSnapshot:
+    object_key: str
+    original_filename: str
+    size_bytes: int
+    sha256: str
+    backend: str
+
+
+@dataclass(frozen=True)
+class _StagedStorageFile:
+    object_key: str
+    original_filename: str
+    logical_path: str
+    role: str
+    size_bytes: int
+    sha256: str
+    etag: str | None
+    backend: str
+
+
+def _snapshot_raw_object(db, object_id, settings, area: StorageArea) -> _RawObjectSnapshot:
     obj = db.get(StorageObject, object_id)
     if obj is None or obj.status != "active":
         raise LabDataError("资源文件当前不可用")
@@ -103,19 +130,126 @@ def _copy_object(db, object_id, destination: Path, settings, area):
     storage = StorageService.from_settings(settings)
     if obj.backend != storage.backend_name:
         raise LabDataError("资源文件存储后端不可用")
+    return _RawObjectSnapshot(
+        object_key=obj.object_key,
+        original_filename=obj.original_filename or "",
+        size_bytes=int(obj.size_bytes or 0),
+        sha256=obj.sha256 or "",
+        backend=obj.backend,
+    )
+
+
+def _copy_raw_snapshot(snapshot: _RawObjectSnapshot, destination: Path, settings, area: StorageArea) -> None:
+    storage = StorageService.from_settings(settings)
     destination.parent.mkdir(parents=True, exist_ok=True)
     # Exclusive creation prevents overwriting a symlink or mutable old output.
     digest = hashlib.sha256()
     total = 0
-    with closing(storage.open_read(area, obj.object_key)) as inp, destination.open("xb") as out:
+    with closing(storage.open_read(area, snapshot.object_key)) as inp, destination.open("xb") as out:
         while chunk := inp.read(1024 * 1024):
             total += len(chunk)
-            if total > (obj.size_bytes or 0):
+            if total > snapshot.size_bytes:
                 raise LabDataError("资源大小完整性校验失败")
             digest.update(chunk)
             out.write(chunk)
-    if total != obj.size_bytes or digest.hexdigest() != obj.sha256:
+    if total != snapshot.size_bytes or digest.hexdigest() != snapshot.sha256:
         raise LabDataError("资源哈希完整性校验失败")
+
+
+def _put_storage_file(
+    settings,
+    area: StorageArea,
+    path: Path,
+    logical_path: str,
+    role: str,
+    max_bytes: int,
+    staged_keys: list[str],
+) -> _StagedStorageFile:
+    """Stream a local file to object storage without holding any DB lock/transaction."""
+    storage = StorageService.from_settings(settings)
+    key = f"{area.value}/{uuid.uuid4().hex}"
+    with path.open("rb") as stream:
+        reader = _DigestReader(stream)
+        metadata = storage.put(area, key, reader, max_bytes=max_bytes)
+    staged_keys.append(key)
+    return _StagedStorageFile(
+        object_key=key,
+        original_filename=Path(logical_path).name[:255],
+        logical_path=logical_path,
+        role=role,
+        size_bytes=metadata.size,
+        sha256=reader.digest.hexdigest(),
+        etag=metadata.etag,
+        backend=storage.backend_name,
+    )
+
+
+def _cleanup_staged_keys(settings, area: StorageArea, keys: list[str]) -> None:
+    if not keys:
+        return
+    storage = StorageService.from_settings(settings)
+    for key in keys:
+        try:
+            storage.delete(area, key)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "清理暂存对象失败 area=%s key=%s", area.value, key, exc_info=True
+            )
+    keys.clear()
+
+
+def _register_staged_files(
+    db: Session,
+    settings,
+    area: StorageArea,
+    owner_id: int,
+    staged_files: list[_StagedStorageFile],
+    *,
+    dataset=None,
+    artifact=None,
+) -> list[dict]:
+    storage = StorageService.from_settings(settings)
+    service = StorageObjectService(db, storage)
+    manifest: list[dict] = []
+    for item in staged_files:
+        obj = service.create_staging(
+            namespace=f"lab-{area.value}",
+            object_key=item.object_key,
+            backend=item.backend,
+            original_filename=item.original_filename,
+            created_by_id=owner_id,
+            metadata_json={"storage_area": area.value},
+        )
+        service.activate(
+            obj.id,
+            size_bytes=item.size_bytes,
+            sha256=item.sha256,
+            etag=item.etag,
+        )
+        db.add(
+            LabFile(
+                dataset_version_id=dataset.id if dataset is not None else None,
+                artifact_id=artifact.id if artifact is not None else None,
+                object_id=obj.id,
+                path=item.logical_path,
+                role=item.role,
+            )
+        )
+        manifest.append(
+            {
+                "path": item.logical_path,
+                "sha256": item.sha256,
+                "size_bytes": item.size_bytes,
+                "role": item.role,
+            }
+        )
+    return manifest
+
+
+def _release_clean_read_tx(db: Session) -> None:
+    """Release an open read-only transaction before entering heavy off-DB file I/O."""
+    if not db.new and not db.dirty and not db.deleted:
+        db.rollback()
 
 
 def register_dataset_upload(db: Session, owner_id: int, name: str, task_type: str,
@@ -319,6 +453,93 @@ def _store_file(db, settings, path, logical_path, role, *, dataset=None, artifac
                    object_id=obj.id, path=logical_path, role=role)
     db.add(file)
     return {"path": logical_path, "sha256": obj.sha256, "size_bytes": obj.size_bytes, "role": role}
+
+
+def _write_dataset_staged(
+    settings,
+    config: dict,
+    index,
+    work: Path,
+    features: list[str],
+    staged_keys: list[str],
+) -> list[_StagedStorageFile]:
+    staged: list[_StagedStorageFile] = []
+    for split in SPLITS:
+        manifest_path = work / f"{split}-samples.csv"
+        labels_path = work / f"{split}-labels.csv"
+        with manifest_path.open("w", encoding="utf-8", newline="") as manifest, labels_path.open("w", encoding="utf-8", newline="") as labels:
+            writer = csv.DictWriter(manifest, fieldnames=["sample_id", *features])
+            label_writer = csv.writer(labels)
+            writer.writeheader()
+            label_writer.writerow(["sample_id", "label"])
+            for sample_id, label, payload, file_path, rank in index.execute(
+                "SELECT id,label,payload,file_path,rank FROM samples WHERE split = ? ORDER BY rank,id", (split,)
+            ):
+                # All exported IDs are opaque. Original paths/IDs may encode
+                # labels, especially for images named after their category.
+                public_id = "s-" + hmac.new(config["_sample_id_salt"].encode(), sample_id.encode(), "sha256").hexdigest()
+                values = json.loads(payload)
+                if file_path:
+                    image_path = Path(file_path)
+                    relative = f"images/{public_id}{image_path.suffix.lower()}"
+                    values = {"image_path": relative}
+                    staged.append(
+                        _put_storage_file(
+                            settings,
+                            StorageArea.DATASETS,
+                            image_path,
+                            f"{split}/{relative}",
+                            f"{split}_input",
+                            settings.lab_file_max_bytes,
+                            staged_keys,
+                        )
+                    )
+                writer.writerow({"sample_id": public_id, **values})
+                label_writer.writerow([public_id, label])
+        staged.append(
+            _put_storage_file(
+                settings,
+                StorageArea.DATASETS,
+                manifest_path,
+                f"{split}/samples.csv",
+                f"{split}_input",
+                settings.lab_file_max_bytes,
+                staged_keys,
+            )
+        )
+        staged.append(
+            _put_storage_file(
+                settings,
+                StorageArea.DATASETS,
+                labels_path,
+                f"{split}/labels.csv",
+                f"{split}_labels",
+                settings.lab_file_max_bytes,
+                staged_keys,
+            )
+        )
+        # Public export is generated once per immutable dataset, not per
+        # student's overview/download. Never archive the private test partition.
+        if split in ("train", "validation"):
+            bundle = work / f"{split}.zip"
+            with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+                archive.write(manifest_path, "samples.csv")
+                archive.write(labels_path, "labels.csv")
+                for sample_id, file_path in index.execute("SELECT id,file_path FROM samples WHERE split=? AND file_path IS NOT NULL", (split,)):
+                    public_id = "s-" + hmac.new(config["_sample_id_salt"].encode(), sample_id.encode(), "sha256").hexdigest()
+                    archive.write(file_path, f"images/{public_id}{Path(file_path).suffix.lower()}")
+            staged.append(
+                _put_storage_file(
+                    settings,
+                    StorageArea.DATASETS,
+                    bundle,
+                    f"downloads/{split}.zip",
+                    "public_bundle",
+                    settings.lab_file_max_bytes,
+                    staged_keys,
+                )
+            )
+    return staged
 
 
 def _write_dataset(db, settings, dataset, index, work, features):
@@ -673,64 +894,172 @@ def _precheck_notebook_upload(settings, obj: StorageObject) -> None:
         raise LabDataError("上传文件当前不可用") from exc
 
 
+def _prepare_notebook_dataset_staged(
+    settings,
+    original_filename: str,
+    raw: Path,
+    source: Path,
+    staged_keys: list[str],
+) -> tuple[list[_StagedStorageFile], dict]:
+    """Validate and upload raw teaching data verbatim without holding any DB lock."""
+    if Path(original_filename or "").suffix.lower() == ".zip":
+        paths = extract_zip(raw, source, settings)
+    else:
+        name = safe_original_filename(original_filename or "")
+        suffix = Path(name).suffix.lower()
+        if suffix not in NOTEBOOK_EXTENSIONS:
+            raise LabDataError("Notebook 数据仅支持 CSV、TSV、TXT、JSON、NPY、NPZ、PNG、JPEG、GIF、WebP 或 ZIP")
+        if raw.stat().st_size > min(settings.lab_file_max_bytes, settings.lab_expanded_max_bytes):
+            raise LabDataError("数据文件大小超出限制")
+        target = source / name
+        raw.rename(target)
+        paths = [target]
+    entries = _validate_notebook_entries(source, paths, settings)
+    staged_files = [
+        _put_storage_file(
+            settings,
+            StorageArea.DATASETS,
+            entry["source"],
+            entry["path"],
+            NOTEBOOK_ROLE,
+            settings.lab_file_max_bytes,
+            staged_keys,
+        )
+        for entry in entries
+    ]
+    formats: dict[str, int] = {}
+    for item in staged_files:
+        suffix = Path(item.logical_path).suffix.lower()
+        formats[suffix] = formats.get(suffix, 0) + 1
+    summary = {
+        "schema_version": NOTEBOOK_SCHEMA_VERSION,
+        "kind": "notebook_dataset",
+        "file_count": len(staged_files),
+        "total_bytes": sum(item.size_bytes for item in staged_files),
+        "formats": dict(sorted(formats.items())),
+        "root_entries": sorted({item.logical_path.split("/")[0] for item in staged_files})[:100],
+        "manifest_hash": hashlib.sha256(
+            _canonical(sorted((item.logical_path, item.sha256) for item in staged_files)).encode()
+        ).hexdigest(),
+        "read_path": "/course",
+        "workspace_path": "/work",
+    }
+    return staged_files, summary
+
+
 def validate_dataset(db: Session, dataset_id: int, settings) -> LabDatasetVersion:
-    dataset = db.scalar(select(LabDatasetVersion).where(LabDatasetVersion.id == dataset_id).with_for_update())
-    if dataset is None:
+    # Phase 1: non-locking metadata snapshot; release clean read transaction before heavy I/O.
+    initial = db.get(LabDatasetVersion, dataset_id)
+    if initial is None:
         raise LabDataError("数据集不存在")
-    if dataset.status == "ready":
-        return dataset
-    if dataset.status not in {"queued", "validating"}:
+    if initial.status == "ready":
+        return initial
+    if initial.status not in {"queued", "validating"}:
         raise LabDataError("请重新上传修正后的数据集")
+    task_type = initial.task_type
+    config = copy.deepcopy(initial.config or {})
+    raw_object_id = initial.raw_object_id
+    phase2_error: Exception | None = None
+    raw_snapshot: _RawObjectSnapshot | None = None
     try:
-        with db.begin_nested(), TemporaryDirectory(prefix="dai-dataset-") as temp:
-            work = Path(temp)
-            raw = work / "raw-upload"
-            _copy_object(db, dataset.raw_object_id, raw, settings, StorageArea.DATASETS)
-            obj = db.get(StorageObject, dataset.raw_object_id)
-            source = work / "source"
-            source.mkdir()
-            if dataset.task_type == "notebook":
-                _validate_notebook_dataset(db, settings, dataset, raw, source)
-            else:
-                if Path(obj.original_filename or "").suffix.lower() == ".zip":
-                    paths = extract_zip(raw, source, settings)
+        raw_snapshot = _snapshot_raw_object(db, raw_object_id, settings, StorageArea.DATASETS)
+    except LabDataError as exc:
+        phase2_error = exc
+    _release_clean_read_tx(db)
+
+    # Phase 2: heavy file I/O (download, extract, index, zip, storage.put) completely outside DB locks.
+    staged_keys: list[str] = []
+    staged_files: list[_StagedStorageFile] = []
+    summary: dict | None = None
+    if phase2_error is None and raw_snapshot is not None:
+        try:
+            with TemporaryDirectory(prefix="dai-dataset-") as temp:
+                work = Path(temp)
+                raw = work / "raw-upload"
+                _copy_raw_snapshot(raw_snapshot, raw, settings, StorageArea.DATASETS)
+                source = work / "source"
+                source.mkdir()
+                if task_type == "notebook":
+                    staged_files, summary = _prepare_notebook_dataset_staged(
+                        settings, raw_snapshot.original_filename, raw, source, staged_keys
+                    )
                 else:
-                    if raw.stat().st_size > min(settings.lab_file_max_bytes, settings.lab_expanded_max_bytes):
-                        raise LabDataError("CSV 文件大小超出限制")
-                    target = source / "data.csv"
-                    raw.rename(target)
-                    paths = [target]
-                with closing(sqlite3.connect(work / "samples.sqlite")) as index:
-                    index.execute("CREATE TABLE samples (id TEXT PRIMARY KEY, label TEXT, payload TEXT, split TEXT, digest TEXT UNIQUE, file_path TEXT, rank TEXT)")
-                    if dataset.task_type == "image_classification":
-                        features = _load_images(index, source, paths, dataset.config)
+                    if Path(raw_snapshot.original_filename or "").suffix.lower() == ".zip":
+                        paths = extract_zip(raw, source, settings)
                     else:
-                        if len(paths) > 1 and {p.relative_to(source).as_posix() for p in paths} != {f"{s}.csv" for s in SPLITS}:
-                            raise LabDataError("表格 ZIP 应包含一个 CSV 或 train.csv、validation.csv、test.csv")
-                        if not paths or any(p.suffix.lower() != ".csv" for p in paths):
-                            raise LabDataError("表格 ZIP 只能包含 CSV 文件")
-                        features = _load_tabular(index, sorted(paths), dataset.config, dataset.task_type == "tabular_regression")
-                    counts = _assign_splits(index, dataset.config)
-                    classes = [] if dataset.task_type == "tabular_regression" else [row[0] for row in index.execute("SELECT DISTINCT label FROM samples ORDER BY label LIMIT 10001")]
-                    if dataset.task_type != "tabular_regression" and (len(classes) < 2 or len(classes) > 10000):
-                        raise LabDataError("分类数据需要 2 至 10000 个类别")
-                    configured_classes = dataset.config.get("class_labels")
-                    if configured_classes is not None:
-                        if not isinstance(configured_classes, list) or any(not isinstance(label, (str, int)) for label in configured_classes):
-                            raise LabDataError("class_labels 必须是类别值列表")
-                        if set(map(str, configured_classes)) != set(classes):
-                            raise LabDataError("配置的类别与数据标签不一致")
-                    _write_dataset(db, settings, dataset, index, work, features)
-                    dataset.summary = {"splits": counts, "sample_count": sum(counts.values()), "feature_columns": features,
-                                       "class_labels": classes, "seed": dataset.config.get("seed", 42),
-                                       "input_manifest": "samples.csv", "labels_manifest": "labels.csv"}
-                    dataset.status, dataset.error = "ready", None
-                    db.flush()
-    except (LabDataError, UnicodeError, csv.Error, StorageLimitExceeded) as exc:
-        dataset.status = "failed"
-        dataset.error = str(exc)[:500] if isinstance(exc, LabDataError) else "数据格式、编码或大小校验失败"
-        db.flush()
-    return dataset
+                        if raw.stat().st_size > min(settings.lab_file_max_bytes, settings.lab_expanded_max_bytes):
+                            raise LabDataError("CSV 文件大小超出限制")
+                        target = source / "data.csv"
+                        raw.rename(target)
+                        paths = [target]
+                    with closing(sqlite3.connect(work / "samples.sqlite")) as index:
+                        index.execute("CREATE TABLE samples (id TEXT PRIMARY KEY, label TEXT, payload TEXT, split TEXT, digest TEXT UNIQUE, file_path TEXT, rank TEXT)")
+                        if task_type == "image_classification":
+                            features = _load_images(index, source, paths, config)
+                        else:
+                            if len(paths) > 1 and {p.relative_to(source).as_posix() for p in paths} != {f"{s}.csv" for s in SPLITS}:
+                                raise LabDataError("表格 ZIP 应包含一个 CSV 或 train.csv、validation.csv、test.csv")
+                            if not paths or any(p.suffix.lower() != ".csv" for p in paths):
+                                raise LabDataError("表格 ZIP 只能包含 CSV 文件")
+                            features = _load_tabular(index, sorted(paths), config, task_type == "tabular_regression")
+                        counts = _assign_splits(index, config)
+                        classes = [] if task_type == "tabular_regression" else [row[0] for row in index.execute("SELECT DISTINCT label FROM samples ORDER BY label LIMIT 10001")]
+                        if task_type != "tabular_regression" and (len(classes) < 2 or len(classes) > 10000):
+                            raise LabDataError("分类数据需要 2 至 10000 个类别")
+                        configured_classes = config.get("class_labels")
+                        if configured_classes is not None:
+                            if not isinstance(configured_classes, list) or any(not isinstance(label, (str, int)) for label in configured_classes):
+                                raise LabDataError("class_labels 必须是类别值列表")
+                            if set(map(str, configured_classes)) != set(classes):
+                                raise LabDataError("配置的类别与数据标签不一致")
+                        staged_files = _write_dataset_staged(settings, config, index, work, features, staged_keys)
+                        summary = {
+                            "splits": counts,
+                            "sample_count": sum(counts.values()),
+                            "feature_columns": features,
+                            "class_labels": classes,
+                            "seed": config.get("seed", 42),
+                            "input_manifest": "samples.csv",
+                            "labels_manifest": "labels.csv",
+                        }
+        except (LabDataError, UnicodeError, csv.Error, StorageLimitExceeded) as exc:
+            _cleanup_staged_keys(settings, StorageArea.DATASETS, staged_keys)
+            phase2_error = exc
+        except Exception:
+            _cleanup_staged_keys(settings, StorageArea.DATASETS, staged_keys)
+            raise
+
+    # Phase 3: short atomic lock transaction to verify state and persist metadata only.
+    try:
+        dataset = db.scalar(
+            select(LabDatasetVersion)
+            .where(LabDatasetVersion.id == dataset_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if dataset is None:
+            _cleanup_staged_keys(settings, StorageArea.DATASETS, staged_keys)
+            raise LabDataError("数据集不存在")
+        if dataset.status == "ready":
+            _cleanup_staged_keys(settings, StorageArea.DATASETS, staged_keys)
+            return dataset
+        if dataset.status not in {"queued", "validating"}:
+            _cleanup_staged_keys(settings, StorageArea.DATASETS, staged_keys)
+            raise LabDataError("请重新上传修正后的数据集")
+        if phase2_error is not None:
+            dataset.status = "failed"
+            dataset.error = str(phase2_error)[:500] if isinstance(phase2_error, LabDataError) else "数据格式、编码或大小校验失败"
+            db.flush()
+            return dataset
+        with db.begin_nested():
+            _register_staged_files(db, settings, StorageArea.DATASETS, dataset.owner_id, staged_files, dataset=dataset)
+            dataset.summary = summary
+            dataset.status, dataset.error = "ready", None
+            db.flush()
+        return dataset
+    except Exception:
+        _cleanup_staged_keys(settings, StorageArea.DATASETS, staged_keys)
+        raise
 
 
 def _safe_destination(destination):
@@ -1251,27 +1580,126 @@ def _archive_directory(db, artifact, directory, settings, require_predict):
 
 
 def validate_artifact(db: Session, artifact_id: int, settings, *, require_predict=True) -> LabArtifact:
+    # Phase 1: non-locking metadata snapshot; release clean read transaction before heavy I/O.
     initial = db.get(LabArtifact, artifact_id)
-    if initial is not None:
-        _lock_artifact_record(db, initial.record_id)
-    artifact = db.scalar(select(LabArtifact).where(LabArtifact.id == artifact_id).with_for_update())
-    if artifact is None:
+    if initial is None:
         raise LabDataError("成果不存在")
-    if artifact.status == "ready":
-        return artifact
-    if artifact.status not in {"queued", "validating"} or artifact.raw_object_id is None:
+    if initial.status == "ready":
+        return initial
+    if initial.status not in {"queued", "validating"} or initial.raw_object_id is None:
         raise LabDataError("请重新上传修正后的成果")
+    record_id = initial.record_id
+    has_code_snapshot = bool(initial.code_snapshot)
+    raw_object_id = initial.raw_object_id
+    phase2_error: Exception | None = None
+    raw_snapshot: _RawObjectSnapshot | None = None
     try:
-        with db.begin_nested(), TemporaryDirectory(prefix="dai-artifact-") as temp:
-            work = Path(temp)
-            raw = work / "raw.zip"
-            _copy_object(db, artifact.raw_object_id, raw, settings, StorageArea.ARTIFACTS)
-            extract_zip(raw, work / "files", settings)
-            _archive_directory(db, artifact, work / "files", settings, require_predict)
-    except (LabDataError, StorageLimitExceeded) as exc:
-        artifact.status, artifact.error = "failed", str(exc)[:500]
-        db.flush()
-    return artifact
+        raw_snapshot = _snapshot_raw_object(db, raw_object_id, settings, StorageArea.ARTIFACTS)
+    except LabDataError as exc:
+        phase2_error = exc
+    _release_clean_read_tx(db)
+
+    # Phase 2: download, extract, validate source files & upload to storage completely outside DB locks.
+    staged_keys: list[str] = []
+    staged_files: list[_StagedStorageFile] = []
+    total_expanded_bytes = 0
+    manifest_hash: str | None = None
+    if phase2_error is None and raw_snapshot is not None:
+        try:
+            with TemporaryDirectory(prefix="dai-artifact-") as temp:
+                work = Path(temp)
+                raw = work / "raw.zip"
+                _copy_raw_snapshot(raw_snapshot, raw, settings, StorageArea.ARTIFACTS)
+                directory = work / "files"
+                extract_zip(raw, directory, settings)
+                files = regular_files(directory, settings)
+                total_expanded_bytes = sum(path.stat().st_size for path in files)
+                _validate_source_files(files)
+                paths = {p.relative_to(directory).as_posix() for p in files}
+                if not files or (require_predict and "predict.py" not in paths):
+                    raise LabDataError("模型成果必须在根目录提供 predict.py")
+                if not has_code_snapshot and not any(
+                    p.endswith(".ipynb") or (p.endswith(".py") and p != "predict.py") for p in paths
+                ):
+                    raise LabDataError("成果必须包含训练代码或 Notebook")
+                manifest: list[dict] = []
+                for path in files:
+                    relative = path.relative_to(directory).as_posix()
+                    role = "code" if path.suffix.lower() in {".py", ".ipynb"} else "output"
+                    staged = _put_storage_file(
+                        settings,
+                        StorageArea.ARTIFACTS,
+                        path,
+                        relative,
+                        role,
+                        settings.lab_file_max_bytes,
+                        staged_keys,
+                    )
+                    staged_files.append(staged)
+                    manifest.append(
+                        {
+                            "path": relative,
+                            "sha256": staged.sha256,
+                            "size_bytes": staged.size_bytes,
+                            "role": role,
+                        }
+                    )
+                manifest_hash = hashlib.sha256(
+                    _canonical(sorted(manifest, key=lambda item: item["path"])).encode()
+                ).hexdigest()
+        except (LabDataError, StorageLimitExceeded) as exc:
+            _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+            phase2_error = exc
+        except Exception:
+            _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+            raise
+
+    # Phase 3: short atomic lock transaction (record -> artifact) for quota check and metadata commit.
+    try:
+        if record_id is not None:
+            _lock_artifact_record(db, record_id)
+        artifact = db.scalar(
+            select(LabArtifact)
+            .where(LabArtifact.id == artifact_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if artifact is None:
+            _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+            raise LabDataError("成果不存在")
+        if artifact.status == "ready":
+            _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+            return artifact
+        if artifact.status not in {"queued", "validating"} or artifact.raw_object_id is None:
+            _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+            raise LabDataError("请重新上传修正后的成果")
+        if phase2_error is not None:
+            artifact.status, artifact.error = "failed", str(phase2_error)[:500]
+            db.flush()
+            return artifact
+        try:
+            with db.begin_nested():
+                if total_expanded_bytes > _artifact_budget(db, artifact.record_id, settings):
+                    raise LabDataError("解包后成果超过本实验剩余存储额度（原始包与归档文件均计入）")
+                _register_staged_files(
+                    db,
+                    settings,
+                    StorageArea.ARTIFACTS,
+                    artifact.owner_id,
+                    staged_files,
+                    artifact=artifact,
+                )
+                artifact.manifest_hash = manifest_hash
+                artifact.status, artifact.error = "ready", None
+                db.flush()
+        except (LabDataError, StorageLimitExceeded) as exc:
+            _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+            artifact.status, artifact.error = "failed", str(exc)[:500]
+            db.flush()
+        return artifact
+    except Exception:
+        _cleanup_staged_keys(settings, StorageArea.ARTIFACTS, staged_keys)
+        raise
 
 
 def archive_artifact(db: Session, owner_id: int, directory, code_snapshot: dict, settings, *,

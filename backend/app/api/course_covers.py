@@ -11,10 +11,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
 from fastapi.responses import Response
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.courses import ensure_course_manager, require_course
+from app.api.courses import ensure_course_manager, lock_course_for_write, require_course
 from app.config import Settings, get_settings
 from app.dependencies import get_current_user, get_db
 from app.errors import api_error
@@ -46,14 +45,18 @@ async def put_course_cover(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ) -> CourseRead:
-    # 权限判断先于文件写入，避免未授权用户占用磁盘
+    # 权限判断先于文件写入，避免未授权用户占用磁盘；随后释放只读事务再写文件
     course = require_course(course_id, db)
     ensure_course_manager(course, current_user)
+    db.rollback()
 
     stored = await store_upload(file, course_id, settings)
 
     storage = StorageService.from_settings(settings)
     try:
+        # 落盘完成后以短事务刷新操作者权限并锁定课程行，复核 owner/角色，关闭上传 TOCTOU 窗口
+        locked = lock_course_for_write(course_id, db, current_user)
+        ensure_course_manager(locked, current_user)
         new_object = register_active_object(
             db,
             storage,
@@ -65,11 +68,6 @@ async def put_course_cover(
             size_bytes=stored.size,
             created_by_id=current_user.id,
         )
-        # 文件写入完成后锁定课程行，读取锁内真正的最新旧 key，
-        # 避免并发上传互相覆盖时留下孤儿文件
-        locked = db.execute(
-            select(Course).where(Course.id == course_id).with_for_update()
-        ).scalar_one()
         old_key = locked.cover
         old_object_id = locked.cover_object_id
         locked.cover = stored.storage_key
@@ -101,12 +99,9 @@ def delete_course_cover(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ) -> None:
-    course = require_course(course_id, db)
-    ensure_course_manager(course, current_user)
-    # 行锁确保不会和替换操作互相覆盖
-    locked = db.execute(
-        select(Course).where(Course.id == course_id).with_for_update()
-    ).scalar_one()
+    # 统一先刷新操作者权限再锁课程行
+    locked = lock_course_for_write(course_id, db, current_user)
+    ensure_course_manager(locked, current_user)
     old_key = locked.cover
     old_object_id = locked.cover_object_id
     locked.cover = None

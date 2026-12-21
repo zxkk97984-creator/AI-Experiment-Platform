@@ -61,6 +61,15 @@ CANCEL_UNCONFIRMED_MESSAGE = (
 )
 
 
+def _container_is_running(container_name: str) -> bool:
+    """Check whether the exact Docker container name is running (^/name$)."""
+    result = subprocess.run(
+        ["docker", "ps", "-q", "-f", f"name=^/{container_name}$"],
+        capture_output=True, **PROCESS_TEXT_KWARGS,
+    )
+    return bool(result.stdout.strip())
+
+
 class KernelSession:
     """单个 kernel session 的运行时状态
 
@@ -103,11 +112,7 @@ class KernelSession:
 
     @property
     def is_alive(self) -> bool:
-        result = subprocess.run(
-            ["docker", "ps", "-q", "-f", f"name={self.container_name}"],
-            capture_output=True, **PROCESS_TEXT_KWARGS,
-        )
-        return bool(result.stdout.strip())
+        return _container_is_running(self.container_name)
 
     def matches_environment(self, image_ref: str | None,
                             environment_version_id: int | None) -> bool:
@@ -532,6 +537,7 @@ class KernelManager:
         token = secrets.token_hex(16) if factory is not None else None
         reservation = None
         if factory is not None:
+            self._reclaim_dead_kernel_lease(record_id, factory)
             reservation = self._reserve(record_id, token, memory_mb, cpus, factory,
                                         device=device)
         if dataset_dir and not os.path.isdir(dataset_dir):
@@ -647,11 +653,7 @@ class KernelManager:
 
         time.sleep(4)
         for _ in range(10):
-            alive = subprocess.run(
-                ["docker", "ps", "-q", "-f", f"name={container_name}"],
-                capture_output=True, **PROCESS_TEXT_KWARGS,
-            )
-            if alive.stdout.strip():
+            if _container_is_running(container_name):
                 break
             time.sleep(1)
         else:
@@ -676,11 +678,7 @@ class KernelManager:
         else:
             # 探测始终未通过：容器已死则销毁并报错；容器仍存活则降级继续
             # （runner 内部 wait_for_ready 兜底），避免超时销毁重建路径丢失 session
-            alive = subprocess.run(
-                ["docker", "ps", "-q", "-f", f"name={container_name}"],
-                capture_output=True, **PROCESS_TEXT_KWARGS,
-            )
-            if not alive.stdout.strip():
+            if not _container_is_running(container_name):
                 raise RuntimeError("Kernel 容器 exec 探测超时")
             logger.warning(
                 "Kernel 容器 exec 探测未就绪，降级继续 record_id=%d", record_id
@@ -752,11 +750,7 @@ class KernelManager:
 
         session = self._read_session_redis(record_id)
         if session:
-            alive = subprocess.run(
-                ["docker", "ps", "-q", "-f", f"name={session.container_name}"],
-                capture_output=True, **PROCESS_TEXT_KWARGS,
-            )
-            if alive.stdout.strip():
+            if _container_is_running(session.container_name):
                 if matches(session):
                     self._adopt_resources(session, resource_factory)
                     self._sessions[record_id] = session
@@ -767,6 +761,18 @@ class KernelManager:
                 self.destroy(record_id)
             else:
                 self._sessions[record_id] = session
+                self.destroy(record_id)
+
+        # Redis 过期/API 重启后若同名容器仍存活，先尝试从 Docker label 恢复再决定复用或重建
+        effective_factory = resource_factory or self._resource_factories.get(record_id)
+        if self._inspect_container_running(self._make_container_name(record_id)) is True:
+            self.recover_from_docker(record_id=record_id, resource_factory=effective_factory)
+            recovered = self._sessions.get(record_id)
+            if recovered:
+                if recovered.is_alive and matches(recovered):
+                    self._adopt_resources(recovered, effective_factory)
+                    return recovered
+                logger.info("Kernel session %d Docker 恢复后配置不匹配，销毁重建", record_id)
                 self.destroy(record_id)
 
         return self.create_session(record_id, image_ref=image_ref,
@@ -1231,6 +1237,99 @@ class KernelManager:
             self._touch_session_activity(session, strict=False)
 
     @staticmethod
+    def _inspect_container_started_at(container_name: str) -> float | None:
+        """Return container StartedAt epoch seconds, or None if unavailable."""
+        from datetime import datetime, timezone
+        try:
+            result = subprocess.run(
+                ["docker", "inspect", "-f", "{{.State.StartedAt}}", container_name],
+                capture_output=True, **PROCESS_TEXT_KWARGS, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return None
+        raw = (result.stdout or "").strip()
+        if not raw or raw.startswith("0001-01-01"):
+            return None
+        try:
+            # Docker prints RFC3339Nano like 2026-12-21T10:00:00.123456789Z
+            cleaned = raw.rstrip("Z")
+            if "." in cleaned:
+                head, frac = cleaned.split(".", 1)
+                frac = frac[:6].ljust(6, "0")
+                cleaned = f"{head}.{frac}"
+            dt = datetime.fromisoformat(cleaned)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+    def _latest_db_activity_at(self, record_id: int, db=None, *, factory=None) -> float | None:
+        """Return latest KernelExecution activity epoch seconds from DB, if available."""
+        from datetime import timezone
+        from sqlalchemy import func, select
+        if record_id < 0:
+            return None
+        owner = db
+        close_owner = False
+        eff_factory = factory or self._resource_factories.get(record_id)
+        try:
+            if owner is None:
+                if eff_factory is None:
+                    return None
+                owner = eff_factory()
+                close_owner = True
+            from app.models.kernel_execution import KernelExecution
+            latest = owner.scalar(
+                select(
+                    func.max(
+                        func.coalesce(
+                            KernelExecution.finished_at,
+                            KernelExecution.started_at,
+                            KernelExecution.created_at,
+                        )
+                    )
+                ).where(KernelExecution.record_id == record_id)
+            )
+            if latest is None:
+                return None
+            if latest.tzinfo is None:
+                latest = latest.replace(tzinfo=timezone.utc)
+            return latest.timestamp()
+        except Exception:
+            logger.warning("读取 kernel %s 数据库最近活动时间失败", record_id, exc_info=True)
+            return None
+        finally:
+            if close_owner and owner is not None:
+                owner.close()
+
+    def _reclaim_dead_kernel_lease(self, record_id: int, factory) -> None:
+        """Reclaim an orphaned DB lease for this record only after Docker confirms no running container."""
+        from app.models.lab import LabResourceLease
+        from app.services.lab_resources import reclaim_stale_lease, resource_key
+        key = resource_key(f"kernel:{record_id}", self.settings)
+        try:
+            with factory() as db:
+                existing = db.get(LabResourceLease, key)
+                if existing is None or existing.kind != "kernel":
+                    return
+                expected_token = existing.token
+            running = self._inspect_container_running(self._make_container_name(record_id))
+            if running is not False:
+                return
+            if self._has_in_flight_execution(record_id):
+                return
+            with factory() as db:
+                if reclaim_stale_lease(db, key=f"kernel:{record_id}", expected_token=expected_token,
+                                       settings=self.settings):
+                    db.commit()
+                    logger.info("已回收容器不存在的过期 kernel 租约 record=%s", record_id)
+        except Exception:
+            logger.warning("回收孤儿 kernel 租约失败 record=%s", record_id, exc_info=True)
+
+    @staticmethod
     def _inspect_container_running(container_name: str) -> bool | None:
         """Return running state; None means Docker could not establish the state."""
         try:
@@ -1416,36 +1515,138 @@ class KernelManager:
         except Exception:
             logger.warning("Redis 删除 kernel 记录 %d 失败", record_id, exc_info=True)
 
-    def cleanup_idle(self, max_idle_seconds: int = 900, *, db=None):
-        """回收空闲 kernel session。
+    def _clear_redis_keys(self, record_id: int) -> None:
+        try:
+            import redis
+            r = redis.from_url(self.settings.redis_url)
+            r.delete(f"kernel:session:{record_id}")
+            r.delete(f"kernel:init:{record_id}")
+            r.delete(self._activity_key(record_id))
+        except Exception:
+            logger.warning("Redis 删除 kernel 记录 %d 失败", record_id, exc_info=True)
+
+    def _reap_orphan_db_leases(self, db, *, resource_factory=None) -> list[int]:
+        """Reconcile DB kernel leases not tracked in self._sessions.
+
+        - If Docker confirms the container is stopped/missing and no execution is in flight,
+          reclaim the orphaned DB lease and clean up stale Redis keys.
+        - If Docker confirms the container is running, try to adopt it via recover_from_docker
+          so the normal idle reaper evaluates it; if it cannot be adopted and its DB lease is
+          already expired with no in-flight execution, stop it and reclaim the lease.
+        """
+        from sqlalchemy import func, select
+        from app.services.lab_resources import (
+            list_kernel_leases,
+            parse_kernel_lease_record_id,
+            reclaim_stale_lease,
+        )
+        recovered_rids: list[int] = []
+        try:
+            leases = list_kernel_leases(db, self.settings)
+        except Exception:
+            logger.warning("扫描 DB kernel 租约失败", exc_info=True)
+            return recovered_rids
+        if not leases:
+            return recovered_rids
+        db_now = db.scalar(select(func.now()))
+        for lease in leases:
+            rid = parse_kernel_lease_record_id(lease.key)
+            if rid is None or rid in self._sessions:
+                continue
+            container_name = self._make_container_name(rid)
+            running = self._inspect_container_running(container_name)
+            if running is None:
+                continue
+            if running is False:
+                if self._has_in_flight_execution(rid, db):
+                    continue
+                if reclaim_stale_lease(db, key=f"kernel:{rid}", expected_token=lease.token,
+                                       settings=self.settings):
+                    db.commit()
+                    self._clear_redis_keys(rid)
+                    logger.info("已清理容器已停止的孤儿 kernel 租约 record=%s", rid)
+                continue
+            # Container is still running in Docker.
+            self.recover_from_docker(record_id=rid, resource_factory=resource_factory)
+            if rid in self._sessions:
+                recovered_rids.append(rid)
+                continue
+            # Container could not be adopted (e.g. missing/mismatched labels); only remove
+            # once the lease has expired and there is no in-flight execution.
+            if lease.expires_at is not None and db_now is not None and lease.expires_at < db_now:
+                if self._has_in_flight_execution(rid, db):
+                    continue
+                try:
+                    self._remove_container(container_name)
+                except RuntimeError:
+                    logger.warning("无法停止不可恢复的过期 kernel 容器 record=%s", rid, exc_info=True)
+                    continue
+                if reclaim_stale_lease(db, key=f"kernel:{rid}", expected_token=lease.token,
+                                       settings=self.settings):
+                    db.commit()
+                    self._clear_redis_keys(rid)
+                    logger.info("已清理不可恢复的过期 kernel 容器及租约 record=%s", rid)
+        return recovered_rids
+
+    def cleanup_idle(self, max_idle_seconds: int = 900, *, db=None,
+                     resource_factory=None, scan_orphans: bool = False):
+        """回收空闲 kernel session，并核对孤儿 Docker 容器与 DB 资源租约。
 
         正在执行（queued/running）的内核不算空闲：回收会丢掉学生内存状态，
         因此先查 kernel_executions 是否有在途执行；查不到就 fail-closed 保留。
         """
-        now = time.time()
-        for rid, session in list(self._sessions.items()):
+        if scan_orphans:
             try:
-                shared_activity = self._shared_activity_at(rid)
+                self.recover_from_docker(resource_factory=resource_factory)
             except Exception:
-                logger.warning("读取 kernel %s 活动时间失败，跳过回收", rid, exc_info=True)
-                continue
-            if shared_activity is None:
-                logger.warning("kernel %s 缺少共享活动时间，跳过回收", rid)
-                continue
-            session.last_active_at = max(session.last_active_at, shared_activity)
-            idle_limit = self._idle_seconds_for_record(rid, max_idle_seconds, db)
-            if idle_limit is None:
-                logger.warning("kernel %s 缺少可信空闲配置，跳过回收", rid)
-                continue
-            if now - session.last_active_at <= idle_limit:
-                continue
-            if self._has_in_flight_execution(rid, db):
-                logger.info("内核 %s 有在途执行，跳过空闲回收", rid)
-                continue
+                logger.warning("空闲清理前恢复 Docker kernel 失败", exc_info=True)
+
+        owner_db = db
+        close_owner = False
+        if owner_db is None and resource_factory is not None:
             try:
-                self.destroy(rid)
-            except RuntimeError:
-                logger.warning("空闲内核 %s 暂时无法停止，保留其资源租约", rid, exc_info=True)
+                owner_db = resource_factory()
+                close_owner = True
+            except Exception:
+                logger.warning("打开资源库会话失败，跳过孤儿租约扫描", exc_info=True)
+                owner_db = None
+        try:
+            if owner_db is not None:
+                self._reap_orphan_db_leases(owner_db, resource_factory=resource_factory)
+
+            now = time.time()
+            for rid, session in list(self._sessions.items()):
+                if resource_factory is not None and rid not in self._resource_factories:
+                    self._resource_factories[rid] = resource_factory
+                try:
+                    shared_activity = self._shared_activity_at(rid)
+                except Exception:
+                    logger.warning("读取 kernel %s 活动时间失败，跳过回收", rid, exc_info=True)
+                    continue
+                if shared_activity is None:
+                    # Redis 正常可达但活动键与会话键均已过期/被清空：按本地与 DB 最近执行时间兜底，
+                    # 避免 TTL 过期后内核永久泄漏。
+                    db_activity = self._latest_db_activity_at(rid, owner_db, factory=resource_factory)
+                    effective_activity = max(float(session.last_active_at or 0.0), float(db_activity or 0.0))
+                    session.last_active_at = effective_activity
+                else:
+                    session.last_active_at = max(session.last_active_at, shared_activity)
+                idle_limit = self._idle_seconds_for_record(rid, max_idle_seconds, owner_db)
+                if idle_limit is None:
+                    logger.warning("kernel %s 缺少可信空闲配置，跳过回收", rid)
+                    continue
+                if now - session.last_active_at <= idle_limit:
+                    continue
+                if self._has_in_flight_execution(rid, owner_db):
+                    logger.info("内核 %s 有在途执行，跳过空闲回收", rid)
+                    continue
+                try:
+                    self.destroy(rid)
+                except RuntimeError:
+                    logger.warning("空闲内核 %s 暂时无法停止，保留其资源租约", rid, exc_info=True)
+        finally:
+            if close_owner and owner_db is not None:
+                owner_db.close()
 
     def _idle_seconds_for_record(self, record_id: int, fallback: int, db=None) -> int | None:
         # 教师草稿预览使用负 session ID，沿用全局空闲策略。
@@ -1586,7 +1787,13 @@ class KernelManager:
                             capture_output=True, **PROCESS_TEXT_KWARGS)
                         extra_labels[label] = extra.stdout.strip()
                     stored = self._read_session_redis(record_id)
-                    last_active_at = stored.last_active_at if stored else time.time()
+                    if stored:
+                        last_active_at = stored.last_active_at
+                    else:
+                        started_at = self._inspect_container_started_at(container_name)
+                        db_activity = self._latest_db_activity_at(record_id, factory=resource_factory)
+                        candidates = [t for t in (started_at, db_activity) if t is not None and t > 0]
+                        last_active_at = max(candidates) if candidates else time.time()
                     token = extra_labels["lab_resource_token"] or None
                     device = (extra_labels["device"] or "cpu").strip().lower()
                     gpu = extra_labels["gpu_device"] or None
@@ -1617,12 +1824,13 @@ class KernelManager:
                         kernel_generation=generation,
                         dataset_dir=extra_labels["dataset_dir"],
                     )
+                    if token:
+                        self._resource_tokens[record_id] = token
+                    if resource_factory is not None:
+                        self._resource_factories[record_id] = resource_factory
                     if device == "gpu" and token:
                         # The lease was verified above; keep GPU occupancy across
                         # API process restarts too.
-                        self._resource_tokens[record_id] = token
-                        if resource_factory is not None:
-                            self._resource_factories[record_id] = resource_factory
                         self._start_lease_keeper(record_id, session)
                     self._sessions[record_id] = session
                     # 重建 Redis 元数据

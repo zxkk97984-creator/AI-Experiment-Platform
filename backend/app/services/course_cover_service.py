@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import anyio
 import hashlib
 import hmac
 import uuid
@@ -175,12 +176,12 @@ def cover_media_url(course, settings: Settings) -> str | None:
     )
 
 
-async def store_upload(
+def _store_upload_sync(
     upload: UploadFile,
     course_id: int,
     settings: Settings,
 ) -> StoredCover:
-    """校验并原子保存上传文件，返回元数据。任何失败都会清理 staging 文件。"""
+    """在工作线程中执行同步校验与落盘，避免阻塞 FastAPI 事件循环。"""
     content_type = _validate_upload(upload, settings)
 
     ext = Path(upload.filename).suffix.lower()
@@ -202,3 +203,12 @@ async def store_upload(
         )
     except StorageLimitExceeded as exc:
         raise api_error(413, "COVER_TOO_LARGE", "封面文件超过 5 MB 大小限制") from exc
+
+
+async def store_upload(
+    upload: UploadFile,
+    course_id: int,
+    settings: Settings,
+) -> StoredCover:
+    """校验并原子保存上传文件，返回元数据。任何失败都会清理 staging 文件。"""
+    return await anyio.to_thread.run_sync(_store_upload_sync, upload, course_id, settings)

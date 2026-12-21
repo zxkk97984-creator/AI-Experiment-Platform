@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import anyio
 import hashlib
 import hmac
 import uuid
@@ -115,12 +116,12 @@ def remove_storage_key(settings: Settings, storage_key: str | None) -> None:
         )
 
 
-async def store_upload(
+def _store_upload_sync(
     upload: UploadFile,
     lesson_id: int,
     settings: Settings,
 ) -> StoredVideo:
-    """校验并原子保存上传文件，返回元数据。任何失败都会清理 staging 文件。"""
+    """在工作线程中执行同步校验与落盘，避免大视频上传阻塞事件循环。"""
     filename, content_type = _validate_upload(upload, settings)
 
     ext = Path(filename).suffix.lower()
@@ -143,6 +144,15 @@ async def store_upload(
         )
     except StorageLimitExceeded as exc:
         raise api_error(413, "VIDEO_TOO_LARGE", "视频文件超过 500 MiB 大小限制") from exc
+
+
+async def store_upload(
+    upload: UploadFile,
+    lesson_id: int,
+    settings: Settings,
+) -> StoredVideo:
+    """校验并原子保存上传文件，返回元数据。任何失败都会清理 staging 文件。"""
+    return await anyio.to_thread.run_sync(_store_upload_sync, upload, lesson_id, settings)
 
 
 def create_playback_signature(

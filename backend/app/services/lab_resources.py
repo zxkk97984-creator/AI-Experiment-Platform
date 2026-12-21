@@ -160,3 +160,44 @@ def release_resources(db, key, token):
         ((LabResourceLease.key == key) | ((LabResourceLease.key.like('benchmark:%')) & LabResourceLease.key.endswith(':' + key))),
         LabResourceLease.token == token,
     )).rowcount == 1
+
+
+def parse_kernel_lease_record_id(lease_key: str) -> int | None:
+    """Extract integer record_id from a kernel resource lease key."""
+    if not lease_key:
+        return None
+    suffix = lease_key.rsplit("kernel:", 1)[-1] if "kernel:" in lease_key else ""
+    if not suffix:
+        return None
+    try:
+        return int(suffix)
+    except ValueError:
+        return None
+
+
+def list_kernel_leases(db, settings) -> list[LabResourceLease]:
+    """Return all kernel leases belonging to this node's worker mode."""
+    leases = list(db.scalars(select(LabResourceLease).where(
+        LabResourceLease.kind == "kernel",
+        LabResourceLease.key != _LOCK_KEY,
+    )))
+    if settings.lab_worker_mode == "benchmark":
+        prefix = resource_key("", settings)
+        return [row for row in leases if row.key.startswith(prefix)]
+    return [row for row in leases if not row.key.startswith("benchmark:")]
+
+
+def reclaim_stale_lease(db, *, key, expected_token, settings) -> bool:
+    """Reclaim a stale lease by expected token under the resource lock.
+
+    CALLER CONTRACT: Only invoke after Docker has confirmed the associated
+    container is stopped or removed (never steal capacity from a live container).
+    """
+    lock_resources(db)
+    full_key = resource_key(key, settings)
+    existing = db.get(LabResourceLease, full_key)
+    if existing is None or existing.token != expected_token:
+        return False
+    db.delete(existing)
+    db.flush()
+    return True

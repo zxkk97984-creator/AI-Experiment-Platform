@@ -51,6 +51,15 @@ def _scan_expired_exams_once(owner_id: str):
         return scan_expired_exams(db, utc_now())
 
 
+def _recover_kernels_once():
+    from app.services.kernel_manager import get_kernel_manager
+
+    try:
+        get_kernel_manager().recover_from_docker(resource_factory=SessionLocal)
+    except Exception:
+        logger.warning("启动恢复 Docker 内核会话失败（将由定期清理兜底）", exc_info=True)
+
+
 def _cleanup_kernel_once(owner_id: str):
     from app.config import get_settings
     from app.services.kernel_manager import get_kernel_manager
@@ -62,7 +71,10 @@ def _cleanup_kernel_once(owner_id: str):
             return None
         # 有在途执行的内核不会被回收（cleanup_idle 内部查 kernel_executions）
         get_kernel_manager().cleanup_idle(
-            max_idle_seconds=get_settings().kernel_idle_seconds, db=db
+            max_idle_seconds=get_settings().kernel_idle_seconds,
+            db=db,
+            resource_factory=SessionLocal,
+            scan_orphans=True,
         )
 
 
@@ -160,6 +172,11 @@ async def lifespan(app):
     settings = app.state.settings
     # 有界客户端：0.5s 连接/读取、0 重试、连接池 32（见 app/redis_client.py）
     app.state.redis_client = build_api_redis(settings)
+    startup_recover_task = (
+        asyncio.create_task(_run_sync_in_thread(_recover_kernels_once))
+        if getattr(settings, "judge_use_docker", False)
+        else None
+    )
     expiry_task = asyncio.create_task(_expiry_scanner())
     cleanup_task = asyncio.create_task(_kernel_cleanup())
     practice_recalc_task = asyncio.create_task(_practice_stats_recalc())
@@ -168,11 +185,12 @@ async def lifespan(app):
     try:
         yield
     finally:
-        expiry_task.cancel()
-        cleanup_task.cancel()
-        practice_recalc_task.cancel()
-        await asyncio.gather(expiry_task, cleanup_task, practice_recalc_task,
-                             return_exceptions=True)
+        tasks = [expiry_task, cleanup_task, practice_recalc_task]
+        if startup_recover_task is not None:
+            tasks.append(startup_recover_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await op_metrics.stop_flush_task()
         close = getattr(app.state.redis_client, "close", None)
         if close is not None:
