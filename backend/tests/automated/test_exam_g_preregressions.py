@@ -58,7 +58,7 @@ def _submission_with_scores(db_session_factory, *, status, scores, tag):
 
 
 def test_g15_parent_total_rounding_differs_between_finalize_and_promote(db_session_factory):
-    """G-15 未修：自动汇总按 0.1 收口 → 10.0；受控补救汇总按 0.01 收口 → 10.04。"""
+    """G-15 已修复：自动汇总与受控补救汇总统一按 0.1 收口 → 10.0。"""
     auto_id = _submission_with_scores(db_session_factory, status="grading",
                                       scores=[4.0, 6.04], tag="auto")
     with db_session_factory() as db:
@@ -72,8 +72,9 @@ def test_g15_parent_total_rounding_differs_between_finalize_and_promote(db_sessi
                                          scores=[4.0, 6.04], tag="promote")
     with db_session_factory() as db:
         assert promote_review_required_if_complete(promote_id, db) is True
-        assert db.get(ExamSubmission, promote_id).score == float(
-            Decimal("10.04").quantize(Decimal("0.01")))
+        assert db.get(ExamSubmission, promote_id).score == 10.0
+        assert db.scalar(select(ExamGrade.score).where(ExamGrade.student_id == db.get(
+            ExamSubmission, promote_id).student_id)) == 10.0
 
 
 def _graded_choice_submission(client, db_session_factory, tag):

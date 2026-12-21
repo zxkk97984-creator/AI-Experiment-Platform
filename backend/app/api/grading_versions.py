@@ -27,7 +27,7 @@ from app.errors import api_error
 from app.models import Assignment, Course, JudgeGradingVersion, JudgeQuestion, QuestionRubric, User
 from app.services import grading_conversion
 from app.services import grading_version_service as versions
-from app.services.offering_service import teacher_offering_ids
+from app.services.offering_service import require_offering, task_content_manager
 
 router = APIRouter(prefix="/judge", tags=["grading-versions"])
 
@@ -135,7 +135,7 @@ class AiDraftRequest(BaseModel):
 # ── 权限 ────────────────────────────────────────────────────
 
 
-def _require_editor(db: Session, user: User, question: JudgeQuestion) -> Assignment:
+def _require_editor(db: Session, user: User, question: JudgeQuestion, *, write: bool = False) -> Assignment:
     if user.role not in ("teacher", "admin"):
         raise api_error(403, "FORBIDDEN", "仅教师和管理员可以维护评分版本")
     assignment = db.get(Assignment, question.assignment_id)
@@ -143,8 +143,14 @@ def _require_editor(db: Session, user: User, question: JudgeQuestion) -> Assignm
         # 教学范围过滤器会让范围外教师看不到作业；此处按权限拒绝（403），
         # 而不是伪装成"作业不存在"，便于前端给出正确提示。
         raise api_error(403, "FORBIDDEN", "没有该作业的授课范围")
-    if user.role == "teacher" and assignment.offering_id not in teacher_offering_ids(db, user.id):
-        raise api_error(403, "FORBIDDEN", "没有该作业的授课范围")
+    if assignment.offering_id is not None:
+        require_offering(db, assignment.offering_id, user, write=write)
+    elif write:
+        task_content_manager(db, assignment, user, write=True)
+    elif user.role == "teacher":
+        course = db.get(Course, assignment.course_id)
+        if course is None or course.teacher_id != user.id:
+            raise api_error(403, "FORBIDDEN", "没有该作业的授课范围")
     return assignment
 
 
@@ -175,12 +181,12 @@ def require_assignment_version(db: Session, version_id: int) -> JudgeGradingVers
 
 
 def require_assignment_version_editor(db: Session, user: User,
-                                     version: JudgeGradingVersion) -> JudgeQuestion:
+                                     version: JudgeGradingVersion, *, write: bool = False) -> JudgeQuestion:
     """作业版本编辑权限：先确认目标类型，再校验教学范围。"""
     if version.exam_question_id is not None or version.judge_question_id is None:
         raise api_error(404, "GRADING_VERSION_NOT_FOUND", "评分版本不存在")
     question = _require_question(db, version.judge_question_id)
-    _require_editor(db, user, question)
+    _require_editor(db, user, question, write=write)
     return question
 
 
@@ -338,7 +344,7 @@ def create_grading_version_draft(
     current_user: User = Depends(get_current_user),
 ):
     question = _require_question(db, question_id)
-    _require_editor(db, current_user, question)
+    _require_editor(db, current_user, question, write=True)
     try:
         version = versions.create_draft(
             db, question_kind="assignment", question_id=question_id,
@@ -374,7 +380,7 @@ def confirm_grading_version(
     current_user: User = Depends(get_current_user),
 ):
     version = require_assignment_version(db, version_id)
-    require_assignment_version_editor(db, current_user, version)
+    require_assignment_version_editor(db, current_user, version, write=True)
     try:
         versions.confirm_version(db, version, actor_id=current_user.id,
                                  expected_spec_digest=payload.expected_spec_digest,
@@ -395,7 +401,7 @@ def activate_grading_version(
     current_user: User = Depends(get_current_user),
 ):
     version = require_assignment_version(db, version_id)
-    require_assignment_version_editor(db, current_user, version)
+    require_assignment_version_editor(db, current_user, version, write=True)
     if payload is not None and payload.expected_version_id is not None \
             and payload.expected_version_id != version.id:
         raise api_error(
@@ -447,7 +453,7 @@ def retire_grading_version(
     current_user: User = Depends(get_current_user),
 ):
     version = require_assignment_version(db, version_id)
-    require_assignment_version_editor(db, current_user, version)
+    require_assignment_version_editor(db, current_user, version, write=True)
     try:
         versions.retire_version(db, version)
     except versions.GradingVersionError as exc:
@@ -494,7 +500,7 @@ def convert_apply(
 ):
     """把可转换用例落成**草稿**版本（仍需确认与启用）。"""
     question = _require_question(db, question_id)
-    _require_editor(db, current_user, question)
+    _require_editor(db, current_user, question, write=True)
     source = payload.source if payload.source is not None else (question.hidden_tests or "")
     entry = payload.entry_function or question.function_name
     try:
@@ -570,7 +576,7 @@ def ai_generate_data_draft(
     )
 
     question = _require_question(db, question_id)
-    _require_editor(db, current_user, question)
+    _require_editor(db, current_user, question, write=True)
     if not settings.ai_ready:
         raise api_error(503, "AI_NOT_READY", "AI 服务未配置 API Key")
     _check_generation_rate_limit(redis_client, current_user.id,
@@ -597,6 +603,11 @@ def ai_generate_data_draft(
         reference_solution=question.reference_solution,
         teacher_constraints=question.teacher_constraints,
     )
+    rubric_id = rubric.id
+    score_cap_rules = list(question.score_cap_rules or [])
+    question_title = question.title
+    # Release DB row locks before contacting external AI / running preflight Docker.
+    db.rollback()
     try:
         with (
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
@@ -617,6 +628,8 @@ def ai_generate_data_draft(
         raise api_error(502, "AI_GENERATION_INVALID", f"AI 生成失败: {exc}",
                         fields={"retryable": bool(exc.retryable)}) from exc
 
+    question = _require_question(db, question_id)
+    _require_editor(db, current_user, question, write=True)
     try:
         # 真实响应字段是 test_groups（TestGroupsGenerateResponse）；读 result.groups 会 500
         version_payload, report = versions.build_data_payload_from_generated_groups(
@@ -624,10 +637,10 @@ def ai_generate_data_draft(
         version = versions.create_draft(
             db, question_kind="assignment", question_id=question_id,
             payload=version_payload, entry_function=entry,
-            score_cap_rules=list(question.score_cap_rules or []),
-            context_snapshot={"prompt": question.title, "draft_model": settings.ai_model,
+            score_cap_rules=score_cap_rules,
+            context_snapshot={"prompt": question_title, "draft_model": settings.ai_model,
                               "generation_id": getattr(result, "generation_id", None)},
-            rubric_id=rubric.id, grading_mode_snapshot="active",
+            rubric_id=rubric_id, grading_mode_snapshot="active",
             source_kind="ai_draft", actor_id=current_user.id)
     except (ValueError, versions.GradingVersionError) as exc:
         raise api_error(422, "AI_GENERATION_NOT_CONVERTIBLE", str(exc)) from exc
@@ -648,7 +661,7 @@ def create_ai_draft(
 ):
     """AI 生成的用例只落成草稿；激活必须由教师显式确认后另行调用 activate。"""
     question = _require_question(db, question_id)
-    _require_editor(db, current_user, question)
+    _require_editor(db, current_user, question, write=True)
     context = dict(payload.context_snapshot or {})
     context.setdefault("prompt", question.title)
     if payload.model_name:

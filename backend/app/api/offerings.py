@@ -325,9 +325,7 @@ def create_offering(payload: OfferingCreate, db=Depends(get_db),
     if term.status == 'closed':
         raise api_error(409, 'OFFERING_READ_ONLY', '学期已关闭')
     if payload.teaching_class_id is not None:
-        klass = _current(db, TeachingClass, payload.teaching_class_id)
-        if not klass or klass.status != 'active' or klass.academic_term_id != payload.academic_term_id:
-            raise api_error(422, 'OFFERING_CONTEXT_INVALID', '教学班无效或不属于该学期')
+        raise api_error(422, 'LEGACY_CLASS_BINDING_FORBIDDEN', '新建教学班不再支持绑定旧教学班')
     course = _current(db, Course, payload.course_id)
     if not course:
         raise api_error(422, 'OFFERING_CONTEXT_INVALID', '课程或学期无效')
@@ -364,6 +362,13 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
     if not row:
         raise api_error(404, 'OFFERING_NOT_FOUND', '授课实例不存在')
     term, klass, _course = scope.lock_offering_context(db, row, share=False)
+    if not term or term.status == 'closed':
+        raise api_error(409, 'OFFERING_READ_ONLY', '学期已关闭，教学班当前只读')
+    if row.teaching_class_id and (not klass or klass.status != 'active'
+                                  or klass.academic_term_id != row.academic_term_id):
+        raise api_error(409, 'OFFERING_READ_ONLY', '关联旧教学班已归档或不属于该学期，当前只读')
+    if row.status == 'archived' and payload.status != 'active':
+        raise api_error(409, 'OFFERING_READ_ONLY', '授课实例已归档，当前只读')
     if row.status == 'active' and payload.status and payload.status != 'active':
         # Re-run the shared write gate with term/class already locked: a closed
         # term or archived class makes the delivery read-only.

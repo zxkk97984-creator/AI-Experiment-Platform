@@ -369,9 +369,11 @@ def consume_quota(db: Session, redis_client, *, student_id: int,
 
 
 def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
-                    on_date: date_cls, price_per_1k: float | None = None) -> None:
+                    on_date: date_cls, price_per_1k: float | None = None,
+                    allow_zero: bool = False) -> None:
     """AI 结束后按**实际** token 用量结算：多退少补，日台账反映真实用量。"""
-    if actual_tokens <= 0 or actual_tokens == reserved_tokens:
+    if (actual_tokens < 0 or (actual_tokens == 0 and not allow_zero)
+            or actual_tokens == reserved_tokens):
         return
     settings = settings_row(db, for_update=True)
     price = float(settings.ai_amount_per_1k_tokens if price_per_1k is None

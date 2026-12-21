@@ -32,7 +32,7 @@ from app.errors import api_error
 from app.models import Course, Exam, ExamQuestion, JudgeGradingVersion, User
 from app.services import grading_conversion
 from app.services import grading_version_service as versions
-from app.services.offering_service import teacher_offering_ids
+from app.services.offering_service import require_offering, task_content_manager
 
 router = APIRouter(prefix="/exams", tags=["grading-versions"])
 
@@ -46,17 +46,19 @@ def _require_exam_question(db: Session, question_id: int) -> ExamQuestion:
     return question
 
 
-def _require_exam_editor(db: Session, user: User, question: ExamQuestion) -> Exam:
+def _require_exam_editor(db: Session, user: User, question: ExamQuestion, *, write: bool = False) -> Exam:
     if user.role not in ("teacher", "admin"):
         raise api_error(403, "FORBIDDEN", "仅教师和管理员可以维护评分版本")
     exam = db.get(Exam, question.exam_id)
     if exam is None:
         raise api_error(403, "FORBIDDEN", "没有该考试的授课范围")
-    if user.role == "teacher":
-        scopes = teacher_offering_ids(db, user.id)
+    if exam.offering_id is not None:
+        require_offering(db, exam.offering_id, user, write=write)
+    elif write:
+        task_content_manager(db, exam, user, write=True)
+    elif user.role == "teacher":
         course = db.get(Course, exam.course_id) if exam.course_id else None
-        owns_course = course is not None and course.teacher_id == user.id
-        if exam.offering_id not in scopes and not owns_course:
+        if course is None or course.teacher_id != user.id:
             raise api_error(403, "FORBIDDEN", "没有该考试的授课范围")
     return exam
 
@@ -83,9 +85,9 @@ def _exam_entry_function(question: ExamQuestion, requested: str | None) -> str:
     raise api_error(422, "ENTRY_FUNCTION_REQUIRED", "考试题未配置入口函数，请在请求中显式提供")
 
 
-def _ensure_editable(db: Session, user: User, version: JudgeGradingVersion) -> ExamQuestion:
+def _ensure_editable(db: Session, user: User, version: JudgeGradingVersion, *, write: bool = False) -> ExamQuestion:
     question = _require_exam_question(db, version.exam_question_id)
-    _require_exam_editor(db, user, question)
+    _require_exam_editor(db, user, question, write=write)
     return question
 
 
@@ -129,7 +131,7 @@ def create_exam_grading_version_draft(
     current_user: User = Depends(get_current_user),
 ):
     question = _require_exam_question(db, question_id)
-    _require_exam_editor(db, current_user, question)
+    _require_exam_editor(db, current_user, question, write=True)
     try:
         version = versions.create_draft(
             db, question_kind="exam", question_id=question_id,
@@ -175,7 +177,7 @@ def exam_convert_apply(
     current_user: User = Depends(get_current_user),
 ):
     question = _require_exam_question(db, question_id)
-    _require_exam_editor(db, current_user, question)
+    _require_exam_editor(db, current_user, question, write=True)
     source = payload.source if payload.source is not None else (question.hidden_tests or "")
     entry = _exam_entry_function(question, payload.entry_function)
     try:
@@ -231,7 +233,7 @@ def create_exam_ai_draft(
     current_user: User = Depends(get_current_user),
 ):
     question = _require_exam_question(db, question_id)
-    _require_exam_editor(db, current_user, question)
+    _require_exam_editor(db, current_user, question, write=True)
     context = dict(payload.context_snapshot or {})
     context.setdefault("prompt", question.prompt)
     if payload.model_name:
@@ -268,7 +270,7 @@ def confirm_exam_grading_version(
     current_user: User = Depends(get_current_user),
 ):
     version = _require_exam_version(db, version_id)
-    _ensure_editable(db, current_user, version)
+    _ensure_editable(db, current_user, version, write=True)
     try:
         versions.confirm_version(db, version, actor_id=current_user.id,
                                  expected_spec_digest=payload.expected_spec_digest,
@@ -288,7 +290,7 @@ def activate_exam_grading_version(
     current_user: User = Depends(get_current_user),
 ):
     version = _require_exam_version(db, version_id)
-    question = _ensure_editable(db, current_user, version)
+    question = _ensure_editable(db, current_user, version, write=True)
     if not versions.rubric_binding_ok(db, version):
         raise api_error(422, "RUBRIC_REQUIRED", "该评分模式必须绑定有效的 Rubric 后才能启用")
     try:
@@ -314,7 +316,7 @@ def retire_exam_grading_version(
     current_user: User = Depends(get_current_user),
 ):
     version = _require_exam_version(db, version_id)
-    question = _ensure_editable(db, current_user, version)
+    question = _ensure_editable(db, current_user, version, write=True)
     try:
         versions.retire_version(db, version)
     except versions.GradingVersionError as exc:

@@ -305,7 +305,7 @@ def promote_review_required_if_complete(submission_id: int, db: Session) -> bool
         select(func.sum(ExamAnswer.score)).where(ExamAnswer.submission_id == submission_id)
     )
     total = float(total) if total is not None else 0.0
-    total = float(Decimal(str(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    total = float(Decimal(str(total)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
     result = db.execute(
         update(ExamSubmission).execution_options(synchronize_session=False)

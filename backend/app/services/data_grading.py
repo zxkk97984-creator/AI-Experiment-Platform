@@ -159,10 +159,10 @@ def grade_output(protocol_text: str, expectations: list[dict], *, entry_function
                 earned = 100.0 if bucket["passed"] == total else 0.0
             else:
                 earned = round(bucket["max_score"] * bucket["passed"] / total, 4)
-            if bucket["dimension"] == "F":
-                f_score += earned
-            else:
-                r_score += earned
+                if bucket["dimension"] == "F":
+                    f_score += earned
+                else:
+                    r_score += earned
         scored_groups.append({**bucket, "earned": earned, "scored": summary["scored"],
                               "case_total": total})
         platform_errors.extend(bucket["platform_errors"])

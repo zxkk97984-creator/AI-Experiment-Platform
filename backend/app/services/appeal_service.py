@@ -356,10 +356,10 @@ def reply_appeal(db: Session, *, appeal: GradeAppeal, student: User, message: st
 
 
 def appeal_scope_condition(db: Session, user: User):
-    """教师可见范围：本人在授课程/授课班的目标；管理员不过滤；练习域教师不可见。"""
+    """教师可见范围：本人在授教学班（及未绑定教学班的本人负责课程旧任务）的目标；管理员不过滤。"""
     if user.role == "admin":
         return None
-    course_ids = select(Course.id).where(teacher_course_condition(user.id))
+    owned_course_ids = select(Course.id).where(Course.teacher_id == user.id)
     offering_ids = select(CourseOffering.id).where(
         CourseOffering.teacher_id == user.id,
         CourseOffering.status.in_(("active", "archived")),
@@ -368,13 +368,19 @@ def appeal_scope_condition(db: Session, user: User):
         select(Submission.id)
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
         .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
-        .where(Assignment.course_id.in_(course_ids))
+        .where(or_(
+            Assignment.offering_id.in_(offering_ids),
+            and_(Assignment.offering_id.is_(None), Assignment.course_id.in_(owned_course_ids)),
+        ))
     )
     exam_scope = GradeAppeal.target_id.in_(
         select(ExamAnswer.id)
         .join(ExamQuestion, ExamQuestion.id == ExamAnswer.question_id)
         .join(Exam, Exam.id == ExamQuestion.exam_id)
-        .where(Exam.course_id.in_(course_ids))
+        .where(or_(
+            Exam.offering_id.in_(offering_ids),
+            and_(Exam.offering_id.is_(None), Exam.course_id.in_(owned_course_ids)),
+        ))
     )
     lab_scope = GradeAppeal.target_id.in_(
         select(LabSubmission.submission_id)
@@ -536,13 +542,19 @@ def _adjust_appeal(
                 Decimal("0.0001"), rounding=ROUND_HALF_UP)
         if effective_final is not None and (effective_final < 0 or effective_final > 100):
             raise api_error(422, "SCORE_OUT_OF_RANGE", "百分制分数必须在 0 到 100 分之间")
-        payload = AppealScoreOverride(
-            algorithm_score=algorithm_score, quality_score=quality_score,
-            functional_score=functional_score, robustness_score=robustness_score,
-            final_score_100=effective_final,
-            reason=comment,
-            expected_result_revision=expected_result_revision,
-        )
+        from pydantic import ValidationError
+
+        try:
+            payload = AppealScoreOverride(
+                algorithm_score=algorithm_score, quality_score=quality_score,
+                functional_score=functional_score, robustness_score=robustness_score,
+                final_score_100=effective_final,
+                reason=comment,
+                expected_result_revision=expected_result_revision,
+            )
+        except ValidationError as exc:
+            first_msg = exc.errors()[0].get("msg", "改分参数不合法") if exc.errors() else "改分参数不合法"
+            raise api_error(422, "APPEAL_OVERRIDE_INVALID", first_msg) from exc
         # 既有 override 路径自带：target → CodeGrade 锁序 + 三类 409 + 清 claim_token
         # + 递增 CodeGrade.result_revision + 写 GradeOverride
         result = _apply_grade_override(db, grade.id, payload, actor)

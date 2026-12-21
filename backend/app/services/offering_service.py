@@ -159,9 +159,17 @@ def require_offering(db, ident, user, write=False):
     if user.role == 'teacher':
         allowed = offering.teacher_id == user.id and offering.status in ('active', 'archived')
     elif user.role == 'student':
+        if course is None:
+            course = db.get(Course, offering.course_id)
         query = select(OfferingEnrollment).where(OfferingEnrollment.offering_id == ident, OfferingEnrollment.student_id == user.id)
         membership = db.scalar(query.with_for_update(read=True).execution_options(populate_existing=True) if write else query)
-        allowed = bool(membership and offering.status in ('active', 'archived') and (not write or (membership.status == 'active' and course and course.status == 'published')))
+        allowed = bool(
+            membership
+            and membership.status == 'active'
+            and offering.status in ('active', 'archived')
+            and course
+            and course.status == 'published'
+        )
     if not allowed:
         raise api_error(403, 'FORBIDDEN', '无权访问该班级的教学数据')
     if write and offering_read_only(offering, term, klass):
@@ -417,8 +425,8 @@ def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False)
     return offering, row
 
 
-def task_content_manager(db, task, user):
-    writing = db.info.get("teaching_request_method") not in ("GET", "HEAD")
+def task_content_manager(db, task, user, *, write: bool | None = None):
+    writing = (db.info.get("teaching_request_method") not in ("GET", "HEAD")) if write is None else write
     if writing:
         from app.services.teaching_query_policy import lock_current_actor
         user = lock_current_actor(db, user)

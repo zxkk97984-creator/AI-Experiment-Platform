@@ -115,7 +115,11 @@ def _teacher_class_scope(current_user: User):
     if current_user.role == 'admin':
         return None
     if current_user.role == 'teacher':
-        return select(CourseOffering.teaching_class_id).where(CourseOffering.teacher_id == current_user.id, CourseOffering.status.in_(['active', 'archived']))
+        return select(CourseOffering.teaching_class_id).where(
+            CourseOffering.teacher_id == current_user.id,
+            CourseOffering.status.in_(['active', 'archived']),
+            CourseOffering.teaching_class_id.is_not(None),
+        )
     return select(TeachingClassStudent.teaching_class_id).where(TeachingClassStudent.student_id == current_user.id, TeachingClassStudent.status == 'active')
 
 

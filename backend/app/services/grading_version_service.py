@@ -238,6 +238,48 @@ def practice_version_mode(problem) -> str:
                             or "deterministic")
 
 
+def _rubric_matches_question(
+    rubric: QuestionRubric, *, question_kind: str, question_id: int
+) -> bool:
+    if question_kind == "assignment":
+        return (
+            rubric.judge_question_id == question_id
+            and rubric.exam_question_id is None
+            and rubric.practice_problem_id is None
+        )
+    if question_kind == "exam":
+        return (
+            rubric.exam_question_id == question_id
+            and rubric.judge_question_id is None
+            and rubric.practice_problem_id is None
+        )
+    if question_kind == "practice_problem":
+        return (
+            rubric.practice_problem_id == question_id
+            and rubric.judge_question_id is None
+            and rubric.exam_question_id is None
+        )
+    return False
+
+
+def _rubric_matches_version(
+    rubric: QuestionRubric, version: JudgeGradingVersion
+) -> bool:
+    if version.judge_question_id is not None:
+        return _rubric_matches_question(
+            rubric, question_kind="assignment", question_id=version.judge_question_id
+        )
+    if version.exam_question_id is not None:
+        return _rubric_matches_question(
+            rubric, question_kind="exam", question_id=version.exam_question_id
+        )
+    if version.practice_problem_id is not None:
+        return _rubric_matches_question(
+            rubric, question_kind="practice_problem", question_id=version.practice_problem_id
+        )
+    return False
+
+
 def create_draft(db: Session, *, question_kind: str, question_id: int, payload: dict,
                  entry_function: str, compare_rules: dict | None = None,
                  score_cap_rules: list | None = None, context_snapshot: dict | None = None,
@@ -263,9 +305,14 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
     question = db.get(question_model_for(question_kind), question_id)
     if question is None:
         raise GradingVersionError("题目不存在")
-    if rubric_id is not None and db.get(QuestionRubric, rubric_id) is None:
-        # 先校验存在性：否则外键错误会变成 500，而不是可解释的配置错误
-        raise GradingVersionError("指定的 Rubric 不存在")
+    rubric = None
+    if rubric_id is not None:
+        rubric = db.get(QuestionRubric, rubric_id)
+        if rubric is None or not _rubric_matches_question(
+            rubric, question_kind=question_kind, question_id=question_id
+        ):
+            # 先校验存在性与题目归属：防止绑定其他题目/课程的 Rubric 或外键 500
+            raise GradingVersionError("指定的 Rubric 不存在或不属于当前题目")
 
     if grading_mode_snapshot is not None:
         mode_snapshot = grading_mode_snapshot
@@ -293,6 +340,8 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
         raise GradingVersionError("legacy 模式必须包含可信 binary_cases")
     if mode_snapshot == "shadow" and not normalized["binary_cases"]:
         raise GradingVersionError("shadow 模式必须包含可信 binary_cases")
+    if mode_snapshot == "active" and normalized["binary_cases"]:
+        raise GradingVersionError("active 模式不允许配置 binary_cases，请使用 F/R 用例组")
     serialized = _canonical(normalized).encode("utf-8")
     if len(serialized) > MAX_VERSION_JSON_BYTES:
         raise GradingVersionError(f"评分规范超过 {MAX_VERSION_JSON_BYTES} 字节")
@@ -311,11 +360,9 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
     context["grading_mode"] = mode_snapshot
     context["execution_mode"] = execution_mode
     context.setdefault("isolated_case_v2_confirmed", False)
-    if rubric_id is not None:
-        rubric = db.get(QuestionRubric, rubric_id)
-        if rubric is not None:
-            context.setdefault("rubric_snapshot", dict(rubric.rubric_json or {}))
-            context.setdefault("rubric_version", rubric.version)
+    if rubric is not None:
+        context.setdefault("rubric_snapshot", dict(rubric.rubric_json or {}))
+        context.setdefault("rubric_version", rubric.version)
     cap_rules = list(score_cap_rules or [])
     frozen_spec = {
         "payload": normalized, "entry_function": entry_function,
@@ -803,7 +850,7 @@ def set_question_current_version(db: Session, *, question_kind: str, question_id
 
 
 def rubric_binding_ok(db: Session, version: JudgeGradingVersion) -> bool:
-    """需要 AI 的模式必须绑定仍存在的 Rubric；否则版本不可启用。"""
+    """需要 AI 的模式必须绑定仍存在且属于本题的 Rubric；否则版本不可启用。"""
     if version.grading_mode_snapshot == "legacy":
         return True
     if version.rubric_id is None:
@@ -811,6 +858,7 @@ def rubric_binding_ok(db: Session, version: JudgeGradingVersion) -> bool:
     rubric = db.get(QuestionRubric, version.rubric_id)
     context = version.context_snapshot or {}
     return bool(rubric and rubric.status == "locked"
+                and _rubric_matches_version(rubric, version)
                 and isinstance(context.get("rubric_snapshot"), dict)
                 and context.get("rubric_version") == rubric.version)
 

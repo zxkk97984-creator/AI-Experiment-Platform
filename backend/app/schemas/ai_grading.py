@@ -274,8 +274,17 @@ class GradeOverrideCreate(BaseModel):
 
     @model_validator(mode="after")
     def validate_at_least_one(self) -> GradeOverrideCreate:
-        if self.algorithm_score is None and self.quality_score is None and self.final_score_100 is None:
-            raise ValueError("至少需要指定 algorithm_score、quality_score 或 final_score_100 之一")
+        if (
+            self.algorithm_score is None
+            and self.quality_score is None
+            and self.functional_score is None
+            and self.robustness_score is None
+            and self.final_score_100 is None
+        ):
+            raise ValueError(
+                "至少需要指定 functional_score、robustness_score、algorithm_score、"
+                "quality_score 或 final_score_100 之一"
+            )
         return self
 
 

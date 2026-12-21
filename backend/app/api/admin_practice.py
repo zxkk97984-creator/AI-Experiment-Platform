@@ -389,17 +389,33 @@ def update_settings_endpoint(
 def ai_preflight(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
+    app_settings: Settings = Depends(get_settings),
 ):
     report = practice_service.ai_preflight(db)
     settings_row = practice_service.settings_row(db)
+    report["ai_service_ready"] = bool(app_settings.ai_ready)
     report["queue"] = {
         "queued": practice_queue.queued_count(db),
         "running": practice_queue.running_count(db),
         "max_concurrent": int(settings_row.max_concurrent_practice_jobs or 1),
     }
+    tokens_budget = int(settings_row.daily_ai_budget_tokens or 0)
+    amount_budget = float(settings_row.daily_ai_budget_amount or 0.0)
+    today_usage = practice_service.usage_summary(db)
+    tokens_used = int(today_usage["ai_tokens_used"] or 0)
+    amount_used = float(today_usage["ai_amount_used"] or 0.0)
+    exhausted = (
+        (tokens_budget > 0 and tokens_used >= tokens_budget)
+        or (amount_budget > 0 and amount_used >= amount_budget)
+    )
     report["ai_budget"] = {
-        "tokens_limit": int(settings_row.daily_ai_budget_tokens or 0),
-        "amount_limit": float(settings_row.daily_ai_budget_amount or 0.0),
+        "tokens_limit": tokens_budget,
+        "amount_limit": amount_budget,
+        "tokens_budget": tokens_budget,
+        "tokens_used": tokens_used,
+        "amount_budget": amount_budget,
+        "amount_used": amount_used,
+        "exhausted": exhausted,
     }
     return report
 

@@ -1673,6 +1673,80 @@ def process_ai_grade(db: Session, redis_client, settings: Settings, code_grade_i
 # Worker 主循环
 # ═══════════════════════════════════════════════════════════════
 
+def settle_disabled_ai_grades(db: Session, redis_client, settings: Settings) -> dict[str, int]:
+    """AI 未启用/未配置时，由常驻 judge worker 接管并零外呼将正式 AI 评分收口为 review_required。
+
+    防止 DAI_AI_ENABLED=false 时 AI worker 未启动导致正式作业/考试的 CodeGrade 永久停在
+    pending/queued 或被恢复扫描反复重推。
+    """
+    if settings.ai_ready:
+        return {"settled": 0}
+    from datetime import timedelta
+    from sqlalchemy import and_, or_, update
+    from app.services.ai_grading_queue import STALE_RUNNING_SECONDS
+
+    now = datetime.now(timezone.utc)
+    stale_running_cutoff = now - timedelta(seconds=STALE_RUNNING_SECONDS)
+    candidates = db.scalars(
+        select(CodeGrade).where(
+            CodeGrade.practice_submission_id.is_(None),
+            or_(
+                CodeGrade.status.in_(("pending", "queued")),
+                and_(CodeGrade.status == "running", CodeGrade.started_at < stale_running_cutoff),
+            ),
+        ).order_by(CodeGrade.id).limit(100)
+    ).all()
+    settled = 0
+    for grade in candidates:
+        if grade.status == "pending":
+            res = db.execute(
+                update(CodeGrade)
+                .execution_options(synchronize_session=False)
+                .where(CodeGrade.id == grade.id, CodeGrade.status == "pending")
+                .values(status="queued", queued_at=now)
+            )
+            if res.rowcount == 0:
+                db.rollback()
+                continue
+            db.commit()
+        elif grade.status == "running":
+            # 先按 stale running 重置为 queued 释放旧认领，再由 process_ai_grade 原子认领并转 review_required
+            res = db.execute(
+                update(CodeGrade)
+                .execution_options(synchronize_session=False)
+                .where(
+                    CodeGrade.id == grade.id,
+                    CodeGrade.status == "running",
+                    CodeGrade.claim_token.is_not_distinct_from(grade.claim_token),
+                    CodeGrade.started_at < stale_running_cutoff,
+                )
+                .values(status="queued", claim_token=None, queued_at=now)
+            )
+            if res.rowcount == 0:
+                db.rollback()
+                continue
+            db.commit()
+        process_ai_grade(db, redis_client, settings, grade.id)
+        settled += 1
+    if redis_client is not None:
+        # 顺带清理无人消费的 formal ai_queue，避免残留消息堆积
+        for _ in range(100):
+            raw = redis_client.lpop(settings.ai_queue_name)
+            if not raw:
+                break
+            try:
+                msg = _json.loads(raw)
+                gid = msg.get("id") if isinstance(msg, dict) else None
+                if isinstance(gid, int) and gid > 0:
+                    row = db.get(CodeGrade, gid)
+                    if row is not None and row.practice_submission_id is None and row.status in ("pending", "queued"):
+                        process_ai_grade(db, redis_client, settings, gid)
+                        settled += 1
+            except Exception:
+                continue
+    return {"settled": settled}
+
+
 def _recover_stale(db, redis_client, owner_id: str) -> bool:
     """在 grading-recovery 租约下执行 judge + AI stale recovery。
 
@@ -1685,10 +1759,14 @@ def _recover_stale(db, redis_client, owner_id: str) -> bool:
     from app.services.ai_grading_queue import recover_stale_ai_grades
     # 阈值必须覆盖最坏判题墙钟（组数 × 每组超时 + 容器启动 + 镜像拉取）：
     # 判题在测试组之间续 heartbeat_at，未续期时才回退 started_at。
+    settings = get_settings()
     j_stats = requeue_stale_jobs(
-        db, stale_running_seconds=get_settings().judge_stale_running_seconds
+        db, stale_running_seconds=settings.judge_stale_running_seconds
     )
-    a_stats = recover_stale_ai_grades(db, redis_client)
+    if settings.ai_ready:
+        a_stats = recover_stale_ai_grades(db, redis_client)
+    else:
+        a_stats = settle_disabled_ai_grades(db, redis_client, settings)
     from app.services.ai_grading_setup_service import recover_durable_setup_work
 
     setup_stats = recover_durable_setup_work(
@@ -1708,6 +1786,9 @@ def _worker_queue_names(settings: Settings) -> tuple[str, ...]:
     (rubric/test-group generation and draft trial runs).
     """
     if settings.worker_role == "judge":
+        ai_ready = getattr(settings, "ai_ready", bool(getattr(settings, "ai_enabled", False)))
+        if not ai_ready:
+            return settings.judge_queue_name, EXAM_JUDGE_QUEUE, settings.ai_queue_name
         return settings.judge_queue_name, EXAM_JUDGE_QUEUE
     if settings.worker_role == "ai":
         if not settings.ai_enabled:
@@ -1794,7 +1875,7 @@ def run_worker_loop():
             job_id = payload.get("id")
             if queue_name == settings.ai_setup_queue_name:
                 expected_types = ("ai_setup", "ai_trial")
-            elif worker_role == "ai":
+            elif worker_role == "ai" or queue_name == settings.ai_queue_name:
                 expected_types = ("ai_grade",)
             else:
                 expected_types = (("exam", "trial_deterministic") if queue_name == EXAM_JUDGE_QUEUE
@@ -1820,7 +1901,7 @@ def run_worker_loop():
                         setup_service.run_trial_run(db, redis_client, settings, job_id)
             except Exception:
                 logger.exception("AI 配置任务异常: id=%s", job_id)
-        elif worker_role == "ai":
+        elif worker_role == "ai" or queue_name == settings.ai_queue_name:
             try:
                 with SessionLocal() as db:
                     process_ai_grade(db, redis_client, settings, job_id)

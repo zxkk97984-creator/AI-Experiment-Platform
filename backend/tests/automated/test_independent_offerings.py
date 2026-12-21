@@ -232,9 +232,20 @@ def test_teacher_readd_student_with_historical_dropped_projection(client, db_ses
 def test_new_create_does_not_accept_legacy_class_binding(client, school):
     context, _, cid, tid, _ = school
     _, _, teacher, header, _, _ = context
-    response = client.post(BASE + '/offerings', headers=header,
-                           json={'course_id': cid, 'academic_term_id': tid, 'teacher_id': teacher.id, 'teaching_class_id': 1})
+    response = client.post(
+        BASE + '/offerings',
+        headers=header,
+        json={
+            'code': 'LEGACY-BIND-1',
+            'name': '禁止绑定旧教学班',
+            'course_id': cid,
+            'academic_term_id': tid,
+            'teacher_id': teacher.id,
+            'teaching_class_id': 1,
+        },
+    )
     assert response.status_code == 422
+    assert response.json()['detail']['code'] == 'LEGACY_CLASS_BINDING_FORBIDDEN'
 
 
 def test_legacy_class_write_entrypoints_cannot_restore_synchronization(client, school):

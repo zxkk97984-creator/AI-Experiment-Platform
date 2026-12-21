@@ -605,7 +605,7 @@ def create_chapter(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    course = require_course(course_id, db)
+    course = lock_course_for_write(course_id, db, current_user)
     ensure_course_manager(course, current_user)
     _ensure_course_term_writable(course)
     chapter = Chapter(course_id=course_id, title=payload.title, order_index=payload.order_index)
@@ -622,9 +622,18 @@ def create_lesson(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    chapter = require_chapter(chapter_id, db)
-    ensure_course_manager(chapter.course, current_user)
-    _ensure_course_term_writable(chapter.course)
+    chapter_course_id = db.scalar(select(Chapter.course_id).where(Chapter.id == chapter_id))
+    if chapter_course_id is None:
+        raise api_error(404, "CHAPTER_NOT_FOUND", "章节不存在")
+    course = lock_course_for_write(chapter_course_id, db, current_user)
+    chapter = db.scalar(
+        select(Chapter).where(Chapter.id == chapter_id, Chapter.course_id == course.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    if not chapter:
+        raise api_error(404, "CHAPTER_NOT_FOUND", "章节不存在")
+    ensure_course_manager(course, current_user)
+    _ensure_course_term_writable(course)
     if payload.content_type == "notebook" and payload.status == "published":
         # 模板绑定依赖已存在的课时，直接以发布态创建必然产生学生不可用的实验入口
         raise api_error(
@@ -672,12 +681,18 @@ def update_lesson(
     - video_url=None 且当前来源为 upload：不得隐式删除本地文件（必须走专用 DELETE 接口）；
     - content_type 从 video 改为其他类型：清空全部视频字段并清理本地文件。
     """
+    lesson_course_id = db.scalar(
+        select(Chapter.course_id).join(Lesson, Lesson.chapter_id == Chapter.id).where(Lesson.id == lesson_id)
+    )
+    if lesson_course_id is None:
+        raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
+    course = lock_course_for_write(lesson_course_id, db, current_user)
     lesson = db.scalar(select(Lesson).where(Lesson.id == lesson_id).with_for_update()
                        .execution_options(populate_existing=True))
-    if not lesson:
+    if not lesson or not lesson.chapter or lesson.chapter.course_id != course.id:
         raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
-    ensure_course_manager(lesson.chapter.course, current_user)
-    _ensure_course_term_writable(lesson.chapter.course)
+    ensure_course_manager(course, current_user)
+    _ensure_course_term_writable(course)
     data = payload.model_dump(exclude_unset=True)
     if data.get("chapter_id") is not None and data["chapter_id"] != lesson.chapter_id:
         target = db.get(Chapter, data["chapter_id"])
@@ -748,11 +763,18 @@ def delete_lesson(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(get_current_user),
 ):
-    lesson = db.scalar(select(Lesson).where(Lesson.id == lesson_id).with_for_update())
-    if not lesson:
+    lesson_course_id = db.scalar(
+        select(Chapter.course_id).join(Lesson, Lesson.chapter_id == Chapter.id).where(Lesson.id == lesson_id)
+    )
+    if lesson_course_id is None:
         raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
-    ensure_course_manager(lesson.chapter.course, current_user)
-    _ensure_course_term_writable(lesson.chapter.course)
+    course = lock_course_for_write(lesson_course_id, db, current_user)
+    lesson = db.scalar(select(Lesson).where(Lesson.id == lesson_id).with_for_update()
+                       .execution_options(populate_existing=True))
+    if not lesson or not lesson.chapter or lesson.chapter.course_id != course.id:
+        raise api_error(404, "LESSON_NOT_FOUND", "课时不存在")
+    ensure_course_manager(course, current_user)
+    _ensure_course_term_writable(course)
     _prepare_lesson_deletion(db, [lesson.id])
     # 删除前保存对象绑定，数据库提交成功后清理本地文件
     old_key = lesson.video_storage_key
@@ -816,11 +838,18 @@ def update_chapter(
     current_user: User = Depends(get_current_user),
 ):
     """编辑章节：标题 / 排序位置（移动章节）"""
-    chapter = db.get(Chapter, chapter_id)
+    chapter_course_id = db.scalar(select(Chapter.course_id).where(Chapter.id == chapter_id))
+    if chapter_course_id is None:
+        raise api_error(404, "CHAPTER_NOT_FOUND", "章节不存在")
+    course = lock_course_for_write(chapter_course_id, db, current_user)
+    chapter = db.scalar(
+        select(Chapter).where(Chapter.id == chapter_id, Chapter.course_id == course.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
     if not chapter:
         raise api_error(404, "CHAPTER_NOT_FOUND", "章节不存在")
-    ensure_course_manager(chapter.course, current_user)
-    _ensure_course_term_writable(chapter.course)
+    ensure_course_manager(course, current_user)
+    _ensure_course_term_writable(course)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(chapter, key, value)
     db.commit()
@@ -836,11 +865,18 @@ def delete_chapter(
     current_user: User = Depends(get_current_user),
 ):
     """删除章节：级联删除章节内全部课时，并清理章节内所有本地视频文件"""
-    chapter = db.scalar(select(Chapter).where(Chapter.id == chapter_id).with_for_update())
+    chapter_course_id = db.scalar(select(Chapter.course_id).where(Chapter.id == chapter_id))
+    if chapter_course_id is None:
+        raise api_error(404, "CHAPTER_NOT_FOUND", "章节不存在")
+    course = lock_course_for_write(chapter_course_id, db, current_user)
+    chapter = db.scalar(
+        select(Chapter).where(Chapter.id == chapter_id, Chapter.course_id == course.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
     if not chapter:
         raise api_error(404, "CHAPTER_NOT_FOUND", "章节不存在")
-    ensure_course_manager(chapter.course, current_user)
-    _ensure_course_term_writable(chapter.course)
+    ensure_course_manager(course, current_user)
+    _ensure_course_term_writable(course)
     lesson_ids = list(db.scalars(select(Lesson.id).where(Lesson.chapter_id == chapter.id).with_for_update()))
     _prepare_lesson_deletion(db, lesson_ids)
     # 删除前收集章节内全部视频对象绑定，级联删除成功后逐个清理文件
@@ -933,7 +969,7 @@ def add_whitelist_student(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    course = require_course(course_id, db)
+    course = lock_course_for_write(course_id, db, current_user)
     ensure_course_manager(course, current_user)
     _ensure_course_term_writable(course)
     _ensure_whitelist_student_scope(db, course_id, payload.student_id, current_user)
@@ -965,7 +1001,7 @@ def remove_whitelist_student(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    course = require_course(course_id, db)
+    course = lock_course_for_write(course_id, db, current_user)
     ensure_course_manager(course, current_user)
     _ensure_course_term_writable(course)
     _ensure_whitelist_student_scope(db, course_id, student_id, current_user)

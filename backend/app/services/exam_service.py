@@ -13,14 +13,14 @@ from decimal import Decimal, ROUND_HALF_UP
 from fastapi import HTTPException
 from sqlalchemy import and_, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 from app.config import get_settings
 from app.errors import api_error
 from app.models import (AuditEvent, CodeGrade, Exam, ExamAnswer, ExamEvent, ExamGrade, ExamQuestion,
                         ExamSubmission, JudgeGradingVersion, QuestionRubric, SchedulerCursor,
                         User)
 from app.services.student_ai_results import build_student_grading_breakdown
-from app.services.offering_service import require_student_task_write
+from app.services.offering_service import require_student_task_write, task_content_manager
 from app.services.exam_roster_service import (
     build_status_groups,
     classify_exam_status,
@@ -41,10 +41,13 @@ _LIVE_POINTS = object()
 _CLIENT_EVENT_KINDS = ("blur", "focus", "reconnect")
 _MAX_EVENT_DURATION_MS = 24 * 60 * 60 * 1000
 
-def require_exam_editable(exam, user):
+def require_exam_editable(exam, user, db: Session | None = None):
     if exam is None:
         raise api_error(404, "EXAM_NOT_FOUND", "考试不存在")
-    if user.role != "admin" and exam.created_by_id != user.id:
+    session = db or object_session(exam)
+    if session is not None:
+        task_content_manager(session, exam, user, write=True)
+    elif user.role != "admin" and exam.created_by_id != user.id:
         raise api_error(403, "FORBIDDEN", "只能管理自己的考试")
     if exam.status != "draft":
         raise api_error(403, "EXAM_LOCKED", "考试已发布，不能修改题目")
@@ -1011,7 +1014,8 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
     saved_answers = []
     if submission and include_questions:
         answers = db.scalars(select(ExamAnswer).where(ExamAnswer.submission_id == submission.id)).all()
-        saved_answers = [_saved_answer_payload(answer, include_score=score_visible) for answer in answers]
+        grading_details_visible = bool(score_visible and answers_visible)
+        saved_answers = [_saved_answer_payload(answer, include_score=grading_details_visible) for answer in answers]
 
     submission_payload = None
     if submission:
@@ -1541,7 +1545,7 @@ def scan_expired_exams(db, now) -> dict:
 
 def create_question(db, exam_id, payload, user):
     exam = db.get(Exam, exam_id)
-    require_exam_editable(exam, user)
+    require_exam_editable(exam, user, db=db)
     q = ExamQuestion(exam_id=exam_id, **payload)
     requested_mode = payload.get("grading_mode")
     if q.question_type == "code":
@@ -1576,7 +1580,7 @@ def get_question(db, exam_id, question_id):
 
 def update_question(db, exam_id, question_id, payload, user):
     exam = db.get(Exam, exam_id)
-    require_exam_editable(exam, user)
+    require_exam_editable(exam, user, db=db)
     q = get_question(db, exam_id, question_id)
     for key, value in payload.items():
         setattr(q, key, value)
@@ -1603,7 +1607,7 @@ def update_question(db, exam_id, question_id, payload, user):
 
 def delete_question(db, exam_id, question_id, user):
     exam = db.get(Exam, exam_id)
-    require_exam_editable(exam, user)
+    require_exam_editable(exam, user, db=db)
     q = get_question(db, exam_id, question_id)
     db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.exam_question_id == question_id))
     db.execute(delete(QuestionRubric).where(QuestionRubric.exam_question_id == question_id))

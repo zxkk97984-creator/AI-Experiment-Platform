@@ -548,6 +548,7 @@ def update_exam(
     db.refresh(exam, with_for_update=True)
     previous_status = exam.status
     previous_score_visible = bool(exam.show_score_after_grading)
+    previous_end_at = exam.end_at
     changes = payload.model_dump(exclude_unset=True)
     changes.pop("gradebook_binding", None)
     if any(k in changes and changes[k] != getattr(exam, k) for k in ('makeup_for_id', 'makeup_rule')):
@@ -608,6 +609,31 @@ def update_exam(
         )
     for key, value in changes.items():
         setattr(exam, key, value)
+    if (
+        exam.timing_mode == "unified"
+        and "end_at" in changes
+        and exam.end_at is not None
+        and (previous_end_at is None or as_utc(exam.end_at) > as_utc(previous_end_at))
+    ):
+        from datetime import timedelta as _timedelta
+
+        new_end_at = as_utc(exam.end_at)
+        started_subs = db.scalars(
+            select(ExamSubmission)
+            .where(ExamSubmission.exam_id == exam_id, ExamSubmission.status == "started")
+            .order_by(ExamSubmission.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).all()
+        for sub in started_subs:
+            if sub.started_at is None:
+                continue
+            candidate = min(
+                as_utc(sub.started_at) + _timedelta(minutes=exam.duration_minutes),
+                new_end_at,
+            )
+            if sub.expires_at is None or candidate > as_utc(sub.expires_at):
+                sub.expires_at = candidate
     if exam.show_score_after_grading and not previous_score_visible:
         exam.score_published_at = utc_now()
     if audience_updates:
@@ -1696,6 +1722,10 @@ def get_questions(exam_id: int, db: Session = Depends(get_db), current_user: Use
             raise api_error(403, "EXAM_NOT_AVAILABLE", "考试未发布")
         if not can_access_course_content(exam.course, current_user, db):
             raise api_error(403, "FORBIDDEN", "请先选课")
+        if not _student_exam_allowed(exam, current_user, db):
+            raise api_error(403, "FORBIDDEN", "没有权限查看该考试")
+        if not student_in_exam_audience(db, exam, current_user.id):
+            raise api_error(403, "NOT_IN_EXAM_AUDIENCE", "你不在本次考试范围内")
         session = build_student_exam_session(exam, current_user, db)
         if not session["questions"]:
             raise api_error(403, "EXAM_NOT_STARTED", "请先开始考试或等待教师发布讲评")

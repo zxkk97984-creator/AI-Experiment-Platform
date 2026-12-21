@@ -883,18 +883,72 @@ def confirm_publish(db: Session, assignment: Assignment, *, actor, expected_revi
         }
     from app.services.ai_client import DeepSeekClient, AIServiceError
     from app.services.op_metrics import ai_metrics_sink
-    from app.services.rubric_service import ensure_locked_rubrics_for_publish
+    from app.services.rubric_service import (
+        ensure_locked_rubrics_for_publish,
+        get_latest_locked_rubric,
+    )
+
+    non_legacy = [q for q in state["questions"] if (q.grading_mode or "legacy") != "legacy"]
+    missing_rubric_snapshots: list[dict] = []
+    if non_legacy:
+        if not getattr(settings, "ai_ready", False):
+            raise api_error(503, "AI_NOT_READY", "发布含 AI 评分的题目需要配置 DAI_AI_API_KEY")
+        for q in non_legacy:
+            if get_latest_locked_rubric(db, kind="assignment", question_id=q.id) is None:
+                missing_rubric_snapshots.append({
+                    "id": q.id,
+                    "grading_mode": q.grading_mode,
+                    "title": q.title,
+                    "description": q.description,
+                    "function_name": q.function_name,
+                    "teacher_constraints": dict(q.teacher_constraints or {}),
+                    "test_groups": list(q.test_groups or []),
+                    "reference_solution": q.reference_solution,
+                })
+
+    if missing_rubric_snapshots:
+        # Release all assignment/offering row locks before calling external AI.
+        assignment_id = assignment.id
+        db.rollback()
+        try:
+            with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
+                ensure_locked_rubrics_for_publish(db, client, missing_rubric_snapshots)
+            db.commit()
+        except AIServiceError as exc:
+            db.rollback()
+            raise api_error(503, "AI_RUBRIC_UNAVAILABLE", f"Rubric 生成失败: {exc}")
+        except Exception:
+            db.rollback()
+            raise
+        # Re-acquire authority + row locks in a fresh short transaction and re-verify readiness.
+        from app.services.offering_service import task_content_manager
+
+        assignment = db.scalar(
+            select(Assignment).where(Assignment.id == assignment_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        if assignment is None:
+            raise api_error(404, "ASSIGNMENT_NOT_FOUND", "作业不存在")
+        task_content_manager(db, assignment, actor, write=True)
+        state = collect_publish_state(db, assignment, lock=True)
+        preflight = _build_preflight_from_state(
+            db, assignment, state, settings=settings, now=now,
+            binding_enabled=enabled, binding_category_key=category_key,
+            lock=True,
+        )
+        if preflight["blockers"]:
+            raise api_error(
+                409, "ASSIGNMENT_PUBLISH_BLOCKED",
+                "作业尚未满足发布条件：" + "；".join(item["message"] for item in preflight["blockers"][:3]),
+                fields={"revision": state["revision"], "digest": state["digest"], "blockers": preflight["blockers"]},
+            )
+        if assignment.status == "published":
+            return {
+                "assignment": assignment, "revision": state["revision"], "digest": state["digest"],
+                "already_published": True, "gradebook_destination": preflight["gradebook"],
+            }
 
     try:
-        non_legacy = [q for q in state["questions"] if (q.grading_mode or "legacy") != "legacy"]
-        if non_legacy:
-            if not getattr(settings, "ai_ready", False):
-                raise api_error(503, "AI_NOT_READY", "发布含 AI 评分的题目需要配置 DAI_AI_API_KEY")
-            try:
-                with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
-                    ensure_locked_rubrics_for_publish(db, client, non_legacy)
-            except AIServiceError as exc:
-                raise api_error(503, "AI_RUBRIC_UNAVAILABLE", f"Rubric 生成失败: {exc}")
         assignment.status = "published"
         if assignment.published_at is None:
             assignment.published_at = now

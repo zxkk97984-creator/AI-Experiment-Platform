@@ -318,7 +318,8 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
             process_ai_grade(db, client, settings, code_grade_id, metrics_sink=sink)
         if submission_id is not None:
             actual = totals["prompt_tokens"] + totals["completion_tokens"]
-            if actual:
+            cg_after = db.get(CodeGrade, code_grade_id)
+            if actual or (not settings.ai_ready and cg_after is not None and cg_after.status == "review_required"):
                 from app.services.practice_service import settle_ai_usage
 
                 submission = db.get(PracticeSubmission, submission_id)
@@ -326,6 +327,7 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
                     settle_ai_usage(
                         db, reserved_tokens=settings.practice_ai_token_estimate,
                         actual_tokens=actual, on_date=submission.created_at.date(),
+                        allow_zero=not settings.ai_ready,
                     )
             from app.services.practice_service import reconcile_after_ai
 
@@ -397,7 +399,9 @@ def main(force: bool = False) -> None:
 
                     with SessionLocal() as db:
                         run_trial_deterministic(db, client, settings, payload["id"])
-                elif payload.get("type") == "ai_grade" and settings.ai_ready:
+                elif payload.get("type") == "ai_grade":
+                    # 无论 settings.ai_ready 是否开启都交由 process_ai_grade_message 处理：
+                    # AI 关闭时会零外呼将提交转成明确的未完成终态并退还预扣额度，不丢弃消息。
                     futures.add(pool.submit(process_ai_grade_message, SessionLocal,
                                             settings, int(payload["id"])))
             except redis.exceptions.RedisError:
