@@ -44,6 +44,9 @@ describe('学生旧入口兼容', () => {
       .toEqual({ path: `/${role}/courses/7/manage`, query: { tab: 'materials' } })
     expect(await legacyRoute.beforeEnter({ query: { offering_id: '42' } }))
       .toEqual({ path: `/${role}/courses/7/manage`, query: { tab: 'materials', offering_id: '42' } })
-    expect(await legacyRoute.beforeEnter({ query: {} })).toBe(`/${role}/courses`)
+    // 管理员保留入口并渲染课程/教学班选择页；教师无上下文的旧入口仍回课程列表。
+    expect(await legacyRoute.beforeEnter({ query: {} })).toBe(
+      role === 'admin' ? true : `/${role}/courses`,
+    )
   })
 })

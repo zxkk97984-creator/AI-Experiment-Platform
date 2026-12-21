@@ -11,6 +11,10 @@ import PagedCandidateDialog from '../../components/common/PagedCandidateDialog.v
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import TeacherDialog from '../../components/teacher/ui/TeacherDialog.vue'
 import TeacherActionMenu from '../../components/teacher/ui/TeacherActionMenu.vue'
+import WsDialog from '../../components/workspace/WsDialog.vue'
+import WsActionMenu from '../../components/workspace/WsActionMenu.vue'
+import WsPagination from '../../components/workspace/WsPagination.vue'
+import { areaPathForRole } from '../../router/roleHome.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const auth = useAuthStore()
@@ -28,13 +32,22 @@ const busy = computed(() => creating.value || loading.value)
 const error = ref(''), notice = ref('')
 const createOpen = ref(false)
 const filters = ref({ q: '', status: auth.isTeacher ? 'active' : '' })
+const adminFilters = ref({ term_id: '', teacher_name: '' })
 const createForm = ref({ course_id: '', academic_term_id: '', teacher_id: '', code: '', name: '' })
-const createErrors = ref({ course: '', term: '', code: '', name: '', general: '' })
+const createErrors = ref({ course: '', term: '', teacher: '', code: '', name: '', general: '' })
 const createdOffering = ref(null)
+let adminSearchTimer = null
+let adminComposing = false
 const teacherTabs = [
   { value: 'active', label: '教学中' },
   { value: 'pending_assignment', label: '待确认' },
   { value: 'archived', label: '历史学期' },
+]
+const adminTabs = [
+  { value: '', label: '全部教学班' },
+  { value: 'active', label: '教学中' },
+  { value: 'pending_assignment', label: '待确认' },
+  { value: 'archived', label: '已归档' },
 ]
 // 教师只能为本人负责的课程开班：无需选择授课教师，提交时固定为当前用户。
 const canCreate = computed(() => {
@@ -47,21 +60,72 @@ const createSignature = computed(() => [createForm.value.course_id, createForm.v
 const createTick = ref(0)
 watch(createSignature, () => { createTick.value += 1 })
 const createTitle = computed(() => `新建教学班${'\u200B'.repeat(createTick.value % 10 + 1)}`)
-const prefix = computed(() => `/${auth.role}`)
+const areaPath = path => {
+  const normalized = path.startsWith('/') ? path : `/${path}`
+  if (auth.isStudent) return `/student${normalized}`
+  return areaPathForRole(auth.isAdmin ? 'admin' : 'teacher', normalized)
+}
 const activeTerm = computed(() => terms.value.find(term => term.status === 'active') || terms.value[0] || null)
-const summarySource = computed(() => auth.isAdmin ? offeringOptions.value : rows.value)
-const summaryItems = computed(() => [
-  { key: 'total', label: '教学班总数', value: auth.isAdmin ? offeringOptions.value.length : total.value, note: '覆盖全部学期' },
-  { key: 'active', label: '教学中', value: summarySource.value.filter(row => row.status === 'active').length, note: auth.isAdmin ? '当前开放授课' : '当前页统计' },
-  { key: 'pending', label: '待确认', value: summarySource.value.filter(row => row.status !== 'active' && row.status !== 'archived').length, note: '需要确认授课安排' },
-  { key: 'archived', label: '已归档', value: summarySource.value.filter(row => row.status === 'archived').length, note: '历史数据只读保留' },
-])
+const adminTeacherOptions = computed(() => {
+  const names = new Set()
+  let hasUnassigned = false
+  for (const row of offeringOptions.value) {
+    if (row.teacher_name) names.add(row.teacher_name)
+    else hasUnassigned = true
+  }
+  const sorted = [...names].sort((a, b) => a.localeCompare(b, 'zh-CN'))
+  return { sorted, hasUnassigned }
+})
+const useAdminOptionFilter = computed(() => auth.isAdmin && Boolean(adminFilters.value.term_id || adminFilters.value.teacher_name))
+const adminFilteredOptions = computed(() => {
+  if (!useAdminOptionFilter.value) return []
+  const q = filters.value.q.trim().toLowerCase()
+  const status = filters.value.status
+  const termId = adminFilters.value.term_id
+  const teacher = adminFilters.value.teacher_name
+  return offeringOptions.value.filter(row => {
+    if (status && row.status !== status) return false
+    if (termId && String(row.academic_term_id) !== String(termId)) return false
+    if (teacher === '__unassigned__' && row.teacher_name) return false
+    if (teacher && teacher !== '__unassigned__' && row.teacher_name !== teacher) return false
+    if (q) {
+      const hay = [row.code, row.name, row.class_name, row.course_title, row.course_code, row.term_name, row.teacher_name]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      if (!hay.includes(q)) return false
+    }
+    return true
+  })
+})
+const adminDisplayRows = computed(() => (
+  useAdminOptionFilter.value
+    ? adminFilteredOptions.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value)
+    : rows.value
+))
+const adminDisplayTotal = computed(() => (useAdminOptionFilter.value ? adminFilteredOptions.value.length : total.value))
+const adminHasFilters = computed(() => Boolean(
+  filters.value.q.trim() || filters.value.status || adminFilters.value.term_id || adminFilters.value.teacher_name,
+))
+const adminDuplicateCodeWarning = computed(() => {
+  if (!auth.isAdmin) return ''
+  const code = createForm.value.code.trim().toLowerCase()
+  const courseId = Number(createForm.value.course_id)
+  const termId = Number(createForm.value.academic_term_id)
+  if (!code || !courseId || !termId) return ''
+  const clash = offeringOptions.value.find(row => (
+    Number(row.course_id) === courseId
+    && Number(row.academic_term_id) === termId
+    && String(row.code || '').trim().toLowerCase() === code
+  ))
+  return clash ? `当前列表中已存在同课程、同学期的编码「${clash.code}」（${clash.class_name || clash.name}），提交时将由服务端校验唯一性。` : ''
+})
 
 function statusLabel(status) {
   return status === 'active' ? '教学中' : status === 'archived' ? '已归档' : '待确认'
 }
-function statusClass(status) {
-  return status === 'active' ? 'badge-success' : status === 'archived' ? 'badge-neutral' : 'badge-warning'
+function statusTone(status) {
+  return status === 'active' ? 'is-active' : status === 'archived' ? 'is-muted' : 'is-warn'
 }
 function closedTerm(row) {
   return ['closed', 'archived', 'ended'].includes(String(row.term_status || '').toLowerCase())
@@ -120,18 +184,45 @@ async function load({ keepNotice = false } = {}) {
 async function changePage(next) {
   if (creating.value) return
   page.value = next
+  if (useAdminOptionFilter.value) return
   syncUrl()
   await load()
 }
 async function applyFilters() {
+  clearTimeout(adminSearchTimer)
   page.value = 1
+  if (useAdminOptionFilter.value) return
   syncUrl()
   await load()
 }
 async function resetFilters() {
   if (creating.value) return
+  clearTimeout(adminSearchTimer)
   filters.value = { q: '', status: auth.isTeacher ? 'active' : '' }
-  await applyFilters()
+  adminFilters.value = { term_id: '', teacher_name: '' }
+  page.value = 1
+  syncUrl()
+  await load()
+}
+function onAdminOptionFilterChange() {
+  page.value = 1
+  if (!useAdminOptionFilter.value) load()
+}
+function onAdminSearchInput() {
+  if (adminComposing) return
+  clearTimeout(adminSearchTimer)
+  adminSearchTimer = setTimeout(() => {
+    page.value = 1
+    if (!useAdminOptionFilter.value) load()
+  }, 250)
+}
+function onAdminCompositionStart() {
+  adminComposing = true
+  clearTimeout(adminSearchTimer)
+}
+function onAdminCompositionEnd() {
+  adminComposing = false
+  onAdminSearchInput()
 }
 async function setTeacherTab(status) {
   if (creating.value || filters.value.status === status) return
@@ -178,19 +269,43 @@ function courseMeta(row) {
     courseRoleLabel(row),
   ]
 }
+function adminCourseMeta(row) {
+  const code = row.code || row.course_code
+  const owner = row.teacher_name || row.course_owner_name
+  return [code ? `课程编号 ${code}` : '', owner ? `负责人 ${owner}` : ''].filter(Boolean)
+}
+function adminTeacherMeta(row) {
+  return row.department ? [row.department] : []
+}
 function choiceText(field, fallback = '请选择') {
   const row = choices.value[field]
   if (!row) return fallback
-  if (field === 'course') return auth.isTeacher ? [courseLabel(row), row.code].filter(Boolean).join(' · ') : courseLabel(row)
+  if (field === 'course') return [courseLabel(row), row.code || row.course_code].filter(Boolean).join(' · ')
   return teacherLabel(row)
 }
 function openPicker(field) {
-  if (busy.value) return
+  if (auth.isTeacher ? busy.value : creating.value) return
   const definitions = {
     course: auth.isTeacher
       ? { title: '选择授课课程', label: courseLabel, meta: courseMeta, searchPlaceholder: '搜索课程名称或编号', fetchPage: params => coursesAPI.list({ ...params, sort_by: 'title' }) }
-      : { title: '选择课程', label: courseLabel, searchPlaceholder: '搜索课程名称或编码', fetchPage: params => client.get('/courses', { params: { ...params, sort_by: 'title' } }) },
-    teacher: { title: '选择教师', label: teacherLabel, searchPlaceholder: '输入完整姓名或账号精确搜索', fetchPage: params => client.get('/users', { params: { ...params, role: 'teacher', status_filter: 'active' } }) },
+      : {
+        title: '选择课程',
+        label: courseLabel,
+        meta: adminCourseMeta,
+        hideKicker: true,
+        footerNote: '仅选择本教学班关联的共享课程，确认后才会带回表单。',
+        searchPlaceholder: '搜索课程名称或编码',
+        fetchPage: params => client.get('/courses', { params: { ...params, sort_by: 'title' } }),
+      },
+    teacher: {
+      title: '选择授课教师',
+      label: teacherLabel,
+      meta: adminTeacherMeta,
+      hideKicker: true,
+      footerNote: '仅指定当前教学班的授课教师。课程共享内容负责人不变。',
+      searchPlaceholder: '输入完整姓名或账号精确搜索',
+      fetchPage: params => client.get('/users', { params: { ...params, role: 'teacher', status_filter: 'active' } }),
+    },
   }
   picker.value = { ...definitions[field], field, selected: choices.value[field] ? [choices.value[field]] : [] }
 }
@@ -199,21 +314,23 @@ function confirmPicker(items) {
   choices.value[field] = items[0]
   const id = items[0]?.id || ''
   if (field === 'course') { createForm.value.course_id = id; createErrors.value.course = ''; createErrors.value.general = '' }
-  if (field === 'teacher') createForm.value.teacher_id = id
+  if (field === 'teacher') { createForm.value.teacher_id = id; createErrors.value.teacher = ''; createErrors.value.general = '' }
   picker.value = null
 }
 function resetCreateErrors() {
-  createErrors.value = { course: '', term: '', code: '', name: '', general: '' }
+  createErrors.value = { course: '', term: '', teacher: '', code: '', name: '', general: '' }
 }
 function applyCreateError(errorValue) {
   const detail = errorValue.response?.data?.detail
   const message = (typeof detail === 'string' ? detail : detail?.message) || errorValue.message || '创建教学班失败，请重试'
   const code = typeof detail === 'object' ? detail?.code : ''
-  const next = { course: '', term: '', code: '', name: '', general: '' }
+  const next = { course: '', term: '', teacher: '', code: '', name: '', general: '' }
   if (code === 'OFFERING_CONFLICT' || /编码.*(唯一|重复)|(唯一|重复).*编码/.test(message)) {
     next.code = '同一课程、同一学期内教学班编码须唯一，请更换编码后重试。'
   } else if (code === 'OFFERING_READ_ONLY' || /学期已关闭/.test(message)) {
     next.term = '该学期已关闭，不能创建教学班，请选择未关闭学期。'
+  } else if (code === 'INVALID_TEACHER') {
+    next.teacher = message
   } else if (code === 'FORBIDDEN' && /课程/.test(message)) {
     next.course = message
   } else if (code === 'OFFERING_CONTEXT_INVALID') {
@@ -229,12 +346,25 @@ function applyCreateError(errorValue) {
   createErrors.value = next
 }
 function openCreateDialog() {
-  if (busy.value) return
+  if (auth.isTeacher ? busy.value : creating.value) return
   error.value = ''
+  resetCreateErrors()
   createOpen.value = true
 }
+function clearCreateQuery() {
+  if (!auth.isAdmin || route?.query?.create !== '1' || typeof router.replace !== 'function') return
+  const next = { ...(route.query || {}) }
+  delete next.create
+  router.replace({ query: next })
+}
+function closeCreateDialog() {
+  if (creating.value) return
+  createOpen.value = false
+  resetCreateErrors()
+  clearCreateQuery()
+}
 async function create() {
-  if (busy.value || !canCreate.value) return
+  if ((auth.isTeacher ? busy.value : creating.value) || !canCreate.value) return
   creating.value = true
   error.value = ''
   notice.value = ''
@@ -268,29 +398,35 @@ async function create() {
       choices.value = {}
     } else {
       notice.value = '课程教学班已创建，请进入教学班维护学生名单'
+      createForm.value = { course_id: '', academic_term_id: '', teacher_id: '', code: '', name: '' }
+      choices.value = {}
+      clearCreateQuery()
     }
     createOpen.value = false
     page.value = 1
     syncUrl()
     await load({ keepNotice: true })
   } catch (e) {
-    if (auth.isTeacher) applyCreateError(e)
-    else error.value = e.response?.data?.detail?.message || e.message || '创建教学班失败，请重试'
+    applyCreateError(e)
   } finally {
     creating.value = false
   }
 }
 function openOffering(row) {
-  router.push(`${prefix.value}/offerings/${row.id}`)
+  router.push(areaPath(`/offerings/${row.id}`))
 }
 function openGrades(row) {
-  router.push(`${prefix.value}/courses/${row.course_id}/manage?tab=grades&offering_id=${row.id}`)
+  router.push(areaPath(`/courses/${row.course_id}/manage?tab=grades&offering_id=${row.id}`))
 }
 function openMaterials(row) {
-  router.push(`${prefix.value}/materials?course_id=${row.course_id}&offering_id=${row.id}`)
+  if (auth.isAdmin) {
+    router.push(areaPath(`/courses/${row.course_id}/manage?tab=materials&offering_id=${row.id}`))
+  } else {
+    router.push(areaPath(`/materials?course_id=${row.course_id}&offering_id=${row.id}`))
+  }
 }
 function openRoster(row) {
-  router.push(auth.isTeacher ? `/teacher/offerings/${row.id}` : `${prefix.value}/offerings/${row.id}`)
+  router.push(areaPath(`/offerings/${row.id}`))
 }
 function rowActions() {
   return [
@@ -305,12 +441,24 @@ function onRowAction(item, row) {
   else if (item.key === 'grades') openGrades(row)
   else if (item.key === 'materials') openMaterials(row)
 }
+watch(() => route?.query?.create, value => {
+  if (auth.isAdmin && value === '1') openCreateDialog()
+})
+watch(() => createForm.value.academic_term_id, () => { createErrors.value.term = '' })
+watch(() => createForm.value.code, () => { createErrors.value.code = '' })
+watch(() => createForm.value.name, () => { createErrors.value.name = '' })
+
 onMounted(() => {
   restoreFromQuery()
+  if (auth.isAdmin && route?.query?.create === '1') createOpen.value = true
   load()
   if (auth.isAdmin || auth.isTeacher) loadTerms()
 })
-onBeforeUnmount(() => { termGuard.invalidate(); directoryGuard.invalidate() })
+onBeforeUnmount(() => {
+  clearTimeout(adminSearchTimer)
+  termGuard.invalidate()
+  directoryGuard.invalidate()
+})
 </script>
 
 <template>
@@ -514,97 +662,309 @@ onBeforeUnmount(() => { termGuard.invalidate(); directoryGuard.invalidate() })
       </TeacherDialog>
     </div>
 
-    <!-- 管理员 / 学生：保留原有页面与全部授课安排管理功能。 -->
-    <div v-else class="offering-page">
-      <header class="page-head offering-head">
-        <div class="ph-title">
-          <p class="eyebrow">教务管理 · 授课组织</p>
-          <h1>{{ auth.isAdmin ? '教学班管理' : '课程教学班' }}</h1>
-          <p class="lead">以教学班为中心组织授课，统一管理学生名单、教学任务与课程成绩。</p>
+    <!-- 管理员（AD20–AD21）/ 学生：使用 .ws-page 编排风格，保持教师分支完全独立。 -->
+    <div v-else class="ws-page offering-page offering-page--admin">
+      <header class="ws-page-head">
+        <div>
+          <h1 class="ws-page-title">{{ auth.isAdmin ? '授课安排' : '课程教学班' }}</h1>
+          <p class="ws-page-sub">教学班学生名单与行政班分开维护。</p>
         </div>
-        <div v-if="auth.isAdmin || auth.isTeacher" class="ph-actions">
-          <button type="button" class="btn btn-primary btn-lg" :aria-expanded="createOpen" aria-controls="create-offering" @click="createOpen = !createOpen">
-            <AppIcon :name="createOpen ? 'close' : 'plus'" :size="15" />
-            {{ createOpen ? '收起新建' : '新建教学班' }}
+        <div v-if="auth.isAdmin" class="ws-page-actions">
+          <button
+            type="button"
+            class="ws-btn ws-btn-primary"
+            :aria-expanded="createOpen"
+            aria-controls="admin-create-offering"
+            :disabled="creating"
+            @click="openCreateDialog"
+          >
+            <AppIcon name="plus" :size="15" aria-hidden="true" />
+            新建教学班
           </button>
         </div>
       </header>
 
-      <div v-if="error" role="alert" class="feedback feedback-error"><AppIcon name="warning" :size="17" /><span>{{ error }}</span></div>
-      <div v-if="notice" role="status" class="feedback feedback-notice"><AppIcon name="check" :size="17" /><span>{{ notice }}</span></div>
+      <div v-if="error && !createOpen" role="alert" class="ws-alert is-danger feedback feedback-error">
+        <span>{{ error }}</span>
+        <button type="button" class="ws-link" :disabled="busy" @click="load()">重试</button>
+      </div>
+      <div v-if="notice" role="status" class="ws-alert feedback feedback-notice">{{ notice }}</div>
 
-      <section class="metric-strip offering-metrics" aria-label="教学班状态汇总">
-        <div v-for="item in summaryItems" :key="item.key" class="metric" :class="{ em: item.key === 'active', warn: item.key === 'pending' }">
-          <span class="m-label">{{ item.label }}</span>
-          <strong class="m-value">{{ item.value }}</strong>
-          <span class="m-sub">{{ item.note }}</span>
-        </div>
-      </section>
+      <nav class="ws-tabs admin-directory-tabs" aria-label="教学班状态筛选">
+        <button
+          v-for="tab in adminTabs"
+          :key="tab.value || 'all'"
+          type="button"
+          class="ws-tab"
+          :class="{ 'is-active': filters.status === tab.value }"
+          :aria-pressed="filters.status === tab.value"
+          :disabled="creating"
+          @click="setTeacherTab(tab.value)"
+        >
+          {{ tab.label }}
+        </button>
+      </nav>
 
-      <section v-if="auth.isAdmin || auth.isTeacher" v-show="createOpen" id="create-offering" class="create-panel">
-        <form class="panel grid offering-create" @submit.prevent="create">
-          <header class="wide create-heading">
-            <div class="create-mark" aria-hidden="true"><AppIcon name="plus" :size="20" /></div>
-            <div class="grow"><p class="section-kicker">创建授课安排</p><h2>新增教学班</h2><p>{{ auth.isTeacher ? '选择本人负责的课程与未关闭学期，开班后即可维护学生名单。' : '关联共享课程与学期，指定授课教师。创建后再导入学生名单。' }}</p></div>
-            <button type="button" class="btn btn-ghost btn-icon" aria-label="关闭新建教学班" @click="createOpen = false"><AppIcon name="close" :size="16" /></button>
-          </header>
-          <div class="candidate-field create-course"><span>共享课程</span><button class="create-picker" type="button" aria-label="选择课程" :disabled="busy" @click="openPicker('course')"><span :class="{ placeholder: !choices.course }">{{ choiceText('course') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>{{ auth.isTeacher ? '仅显示本人负责的课程' : '同一课程可开设多个独立教学班' }}</small></div>
-          <label class="create-field">授课学期<select v-model="createForm.academic_term_id" required :disabled="busy || termsLoading"><option value="">{{ termsLoading ? '正在加载学期…' : '请选择学期' }}</option><option v-for="t in terms" :key="t.id" :value="t.id" :disabled="t.status === 'closed'">{{ t.name }}{{ t.status === 'closed' ? '（已关闭）' : '' }}</option></select><small>已关闭学期不可创建安排</small></label>
-          <div v-if="!auth.isTeacher" class="candidate-field"><span>授课教师</span><button class="create-picker" type="button" aria-label="选择授课教师" :disabled="busy" @click="openPicker('teacher')"><span :class="{ placeholder: !choices.teacher }">{{ choiceText('teacher') }}</span><AppIcon name="chevron-right" :size="15" /></button><small>负责本班教学与成绩管理</small></div>
-          <p v-if="termsError" class="error wide" role="alert">{{ termsError }} <button type="button" @click="loadTerms">重试学期加载</button></p>
-          <label class="create-field">教学班编码<input v-model="createForm.code" class="input" aria-label="教学班编码" required maxlength="80" :disabled="busy" placeholder="如 PYTHON-A"><small>同一课程、同一学期内唯一</small></label>
-          <label class="create-field create-name">教学班名称<input v-model="createForm.name" class="input" aria-label="教学班名称" required maxlength="160" :disabled="busy" placeholder="如 2024级大数据合班"><small>用于列表展示与学生选课识别</small></label>
-          <footer class="wide create-footer"><span><AppIcon name="info" :size="14" />{{ canCreate ? '信息已填写完整，可以创建' : auth.isTeacher ? '请完整填写课程、学期及班级信息' : '请完整填写课程、学期、教师及班级信息' }}</span><button class="btn btn-primary create-submit" :disabled="busy || !canCreate">{{ busy ? '正在处理…' : '创建课程教学班' }}</button></footer>
-        </form>
-      </section>
+      <form class="ws-toolbar directory-filters admin-directory-filters" role="search" @submit.prevent="applyFilters">
+        <select
+          v-if="auth.isAdmin"
+          v-model="adminFilters.term_id"
+          class="admin-select"
+          aria-label="按学期筛选"
+          :disabled="creating"
+          @change="onAdminOptionFilterChange"
+        >
+          <option value="">全部学期</option>
+          <option v-for="t in terms" :key="t.id" :value="String(t.id)">
+            {{ t.name }}{{ t.status === 'closed' ? '（已关闭）' : '' }}
+          </option>
+        </select>
 
-      <section class="panel directory-panel" aria-labelledby="directory-title">
-        <header class="directory-head">
-          <div><p class="section-kicker">授课安排目录</p><h2 id="directory-title">全部教学班</h2></div>
-          <span class="directory-total"><strong class="num">{{ total }}</strong> 个教学班</span>
-        </header>
-        <form class="directory-filters" @submit.prevent="applyFilters">
-          <label class="searchbox directory-search" :class="{ 'has-value': filters.q }">
-            <AppIcon name="search" :size="15" />
-            <input v-model="filters.q" :disabled="creating" class="input" type="text" maxlength="100" placeholder="搜索教学班名称或编码" aria-label="搜索教学班" />
-            <button v-if="filters.q" type="button" class="clear" :disabled="creating" aria-label="清空搜索" @click="filters.q = ''"><AppIcon name="close" :size="13" /></button>
+        <select
+          v-if="auth.isAdmin"
+          v-model="adminFilters.teacher_name"
+          class="admin-select"
+          aria-label="按教师筛选"
+          :disabled="creating"
+          @change="onAdminOptionFilterChange"
+        >
+          <option value="">全部教师</option>
+          <option v-for="name in adminTeacherOptions.sorted" :key="name" :value="name">{{ name }}</option>
+          <option v-if="adminTeacherOptions.hasUnassigned" value="__unassigned__">待分配教师</option>
+        </select>
+
+        <div class="admin-search-group ws-toolbar-end">
+          <label class="admin-searchbox">
+            <AppIcon name="search" :size="16" aria-hidden="true" />
+            <input
+              v-model="filters.q"
+              type="text"
+              maxlength="100"
+              placeholder="搜索班级或编码"
+              aria-label="搜索教学班"
+              :disabled="creating"
+              @input="onAdminSearchInput"
+              @compositionstart="onAdminCompositionStart"
+              @compositionend="onAdminCompositionEnd"
+            />
+            <button
+              v-if="filters.q"
+              type="button"
+              class="admin-search-clear"
+              :disabled="creating"
+              aria-label="清空搜索"
+              @click="filters.q = ''; applyFilters()"
+            >
+              <AppIcon name="close" :size="13" aria-hidden="true" />
+            </button>
           </label>
-          <label class="filter-select"><span class="sr-only">教学班状态</span><select v-model="filters.status" :disabled="creating" aria-label="教学班状态" @change="applyFilters"><option value="">全部状态</option><option value="active">教学中</option><option value="pending_assignment">待确认</option><option value="archived">已归档</option></select></label>
-          <button type="submit" class="btn btn-secondary" :disabled="busy"><AppIcon name="search" :size="14" />查询</button>
-          <button v-if="filters.q || filters.status" type="button" class="btn btn-ghost" :disabled="busy" @click="resetFilters">重置</button>
-          <span class="filter-note">支持名称或编码模糊搜索，结果自动分页</span>
-        </form>
+          <button type="submit" class="ws-btn ws-btn-sm" :disabled="busy">查询</button>
+          <button v-if="adminHasFilters" type="button" class="ws-btn ws-btn-text ws-btn-sm" :disabled="busy" @click="resetFilters">重置</button>
+        </div>
+      </form>
 
-        <div v-if="loading" class="directory-loading" aria-label="正在加载教学班"><span v-for="i in 5" :key="i"></span></div>
-        <div v-else-if="!rows.length && !error" class="empty directory-empty">
-          <span class="empty-mark"><AppIcon name="course" :size="21" /></span>
-          <h3>{{ filters.q || filters.status ? '没有匹配的教学班' : '还没有授课安排' }}</h3>
-          <p>{{ filters.q || filters.status ? '请调整关键词或状态后重新查询。' : auth.isAdmin ? '点击右上角“新建教学班”开始安排授课。' : auth.isTeacher ? '点击右上角“新建教学班”为你负责的课程开班。' : '暂无授课安排，请联系管理员分配。' }}</p>
-          <button v-if="filters.q || filters.status" type="button" class="btn btn-secondary" @click="resetFilters">清除筛选</button>
-        </div>
-        <div v-else-if="rows.length" class="table-scroll">
-          <table class="ds-table offering-table">
-            <thead><tr><th>课程 / 教学班</th><th>授课学期</th><th>授课教师</th><th class="cell-num">在班学生</th><th>状态</th><th class="col-actions">操作</th></tr></thead>
-            <tbody>
-              <tr v-for="row in rows" :key="row.id">
-                <td>
-                  <button type="button" class="class-card" :disabled="busy" @click="openOffering(row)">
-                    <strong>{{ row.course_title }}</strong>
-                    <span>{{ row.class_name }}</span>
-                    <small v-if="row.code" class="mono">{{ row.code }}</small>
-                  </button>
-                </td>
-                <td class="term-cell"><span>{{ row.term_name }}</span></td>
-                <td><span class="teacher-cell"><span class="teacher-avatar" aria-hidden="true">{{ (row.teacher_name || '待').slice(0, 1) }}</span>{{ row.teacher_name || '待分配教师' }}</span></td>
-                <td class="cell-num"><strong>{{ row.student_count ?? '—' }}</strong><span v-if="row.student_count != null" class="count-unit">人</span></td>
-                <td><span class="badge" :class="statusClass(row.status)"><span class="dot"></span>{{ statusLabel(row.status) }}</span><span v-if="row.read_only" class="readonly-label"><AppIcon name="lock" :size="11" />只读</span></td>
-                <td class="col-actions"><button type="button" class="btn btn-ghost btn-sm manage-button" :disabled="busy" @click="openOffering(row)">管理<AppIcon name="chevron-right" :size="13" /></button></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <TeacherPagination v-if="total > pageSize && !creating" :current-page="page" :page-count="pageCount" :total="total" :page-size="pageSize" aria-label="教学班列表分页" @change="changePage" />
-      </section>
+      <div v-if="loading" class="directory-loading" role="status" aria-label="正在加载教学班">
+        <span v-for="i in 5" :key="i"></span>
+      </div>
+      <div v-else-if="!adminDisplayRows.length && !error" class="ws-empty directory-empty">
+        <AppIcon name="course" :size="22" aria-hidden="true" />
+        <strong>{{ adminHasFilters ? '没有匹配的教学班' : '还没有授课安排' }}</strong>
+        <p>{{ adminHasFilters ? '请调整筛选条件或关键词后重试。' : auth.isAdmin ? '点击右上角“新建教学班”开始安排授课。' : '暂无授课安排，请联系管理员分配。' }}</p>
+        <button v-if="adminHasFilters" type="button" class="ws-btn ws-btn-sm" @click="resetFilters">清除筛选</button>
+      </div>
+      <div v-else-if="adminDisplayRows.length" class="ws-table-wrap">
+        <table class="ws-table is-stackable offering-table--admin">
+          <thead>
+            <tr>
+              <th scope="col">教学班 / 编码</th>
+              <th scope="col">课程</th>
+              <th scope="col">学期</th>
+              <th scope="col">授课教师</th>
+              <th scope="col">在班人数</th>
+              <th scope="col">状态</th>
+              <th scope="col" class="is-actions">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="row in adminDisplayRows" :key="row.id">
+              <td data-label="教学班 / 编码">
+                <button type="button" class="class-card class-card--admin" :disabled="busy" @click="openOffering(row)">
+                  <strong>{{ row.class_name || row.name || '未命名教学班' }}</strong>
+                  <small v-if="row.code" class="ws-mono">{{ row.code }}</small>
+                </button>
+              </td>
+              <td data-label="课程">
+                <div class="admin-course-cell">
+                  <span>{{ row.course_title || '课程未记录' }}</span>
+                  <small v-if="row.course_code" class="ws-muted">{{ row.course_code }}</small>
+                </div>
+              </td>
+              <td data-label="学期">
+                <div class="admin-term-cell">
+                  <span>{{ row.term_name || '—' }}</span>
+                  <small v-if="readonlyText(row)" class="admin-readonly-note">
+                    <AppIcon name="lock" :size="11" aria-hidden="true" />
+                    {{ readonlyText(row) }}
+                  </small>
+                </div>
+              </td>
+              <td data-label="授课教师">{{ row.teacher_name || '待分配教师' }}</td>
+              <td data-label="在班人数" class="is-numeric">
+                {{ row.student_count != null ? `${row.student_count} 人` : '—' }}
+              </td>
+              <td data-label="状态">
+                <span class="admin-status-text" :class="statusTone(row.status)">{{ statusLabel(row.status) }}</span>
+              </td>
+              <td data-label="操作" class="is-actions">
+                <div class="admin-row-actions">
+                  <button type="button" class="ws-link" :disabled="busy" @click="openOffering(row)">管理</button>
+                  <WsActionMenu
+                    v-if="auth.isAdmin"
+                    :items="rowActions()"
+                    :label="`更多 ${row.class_name || row.name || '教学班'} 操作`"
+                    :disabled="busy"
+                    @select="onRowAction($event, row)"
+                  />
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div v-if="!loading && !error && adminDisplayTotal > 0" class="admin-directory-foot">
+        <span class="directory-total ws-muted">共 <strong class="ws-mono">{{ adminDisplayTotal }}</strong> 条</span>
+        <WsPagination
+          v-if="adminDisplayTotal > pageSize && !creating"
+          :page="page"
+          :page-size="pageSize"
+          :total="adminDisplayTotal"
+          :show-page-size="false"
+          aria-label="教学班列表分页"
+          @change="changePage"
+        />
+      </div>
+
+      <!-- AD21: 新建教学班弹窗 -->
+      <WsDialog
+        v-if="auth.isAdmin"
+        :model-value="createOpen"
+        title="新建教学班"
+        size="form"
+        :busy="creating"
+        :close-on-backdrop="!creating"
+        @update:model-value="val => { if (!val) closeCreateDialog() }"
+      >
+        <form id="admin-create-offering" class="admin-create-form" @submit.prevent="create">
+          <div v-if="createErrors.general" role="alert" class="ws-alert is-danger">{{ createErrors.general }}</div>
+
+          <div class="ws-field">
+            <label>课程 <span class="req-mark" aria-hidden="true">*</span></label>
+            <button
+              type="button"
+              class="ws-select-trigger admin-picker-btn"
+              aria-label="选择课程"
+              :aria-invalid="Boolean(createErrors.course)"
+              :disabled="creating"
+              @click="openPicker('course')"
+            >
+              <span :class="{ 'ws-muted': !choices.course }">{{ choiceText('course', '请选择共享课程') }}</span>
+              <AppIcon name="chevron-down" :size="16" aria-hidden="true" />
+            </button>
+            <p v-if="createErrors.course" class="ws-error field-error" role="alert">{{ createErrors.course }}</p>
+            <p v-else class="ws-help">同名课程请核对课程编号与负责人。</p>
+          </div>
+
+          <div class="admin-create-grid">
+            <div class="ws-field">
+              <label for="admin-term-select">授课学期 <span class="req-mark" aria-hidden="true">*</span></label>
+              <select
+                id="admin-term-select"
+                v-model="createForm.academic_term_id"
+                class="admin-select"
+                required
+                :disabled="creating || termsLoading"
+                :aria-invalid="Boolean(createErrors.term)"
+              >
+                <option value="">{{ termsLoading ? '正在加载学期…' : '请选择学期' }}</option>
+                <option v-for="t in terms" :key="t.id" :value="t.id" :disabled="t.status === 'closed'">
+                  {{ t.name }}{{ t.status === 'closed' ? '（已关闭）' : '' }}
+                </option>
+              </select>
+              <p v-if="termsError" class="ws-error" role="alert">
+                {{ termsError }}
+                <button type="button" class="ws-link" @click="loadTerms">重试学期加载</button>
+              </p>
+              <p v-else-if="createErrors.term" class="ws-error field-error" role="alert">{{ createErrors.term }}</p>
+            </div>
+
+            <div class="ws-field">
+              <label>授课教师 <span class="req-mark" aria-hidden="true">*</span></label>
+              <button
+                type="button"
+                class="ws-select-trigger admin-picker-btn"
+                aria-label="选择授课教师"
+                :aria-invalid="Boolean(createErrors.teacher)"
+                :disabled="creating"
+                @click="openPicker('teacher')"
+              >
+                <span :class="{ 'ws-muted': !choices.teacher }">{{ choiceText('teacher', '请选择授课教师') }}</span>
+                <AppIcon name="chevron-down" :size="16" aria-hidden="true" />
+              </button>
+              <p v-if="createErrors.teacher" class="ws-error field-error" role="alert">{{ createErrors.teacher }}</p>
+            </div>
+          </div>
+
+          <div class="admin-create-grid">
+            <div class="ws-field">
+              <label for="admin-offering-name">教学班名称 <span class="req-mark" aria-hidden="true">*</span></label>
+              <input
+                id="admin-offering-name"
+                v-model="createForm.name"
+                class="ws-input"
+                aria-label="教学班名称"
+                required
+                maxlength="160"
+                :disabled="creating"
+                placeholder="例如：大数据平行班 C"
+                :aria-invalid="Boolean(createErrors.name)"
+              />
+              <p v-if="createErrors.name" class="ws-error field-error" role="alert">{{ createErrors.name }}</p>
+            </div>
+
+            <div class="ws-field">
+              <label for="admin-offering-code">班级编码 <span class="req-mark" aria-hidden="true">*</span></label>
+              <input
+                id="admin-offering-code"
+                v-model="createForm.code"
+                class="ws-input"
+                aria-label="教学班编码"
+                required
+                maxlength="80"
+                :disabled="creating"
+                placeholder="例如：DEMO-C"
+                :aria-invalid="Boolean(createErrors.code)"
+              />
+              <p v-if="createErrors.code" class="ws-error field-error" role="alert">{{ createErrors.code }}</p>
+              <p v-else-if="adminDuplicateCodeWarning" class="ws-help admin-warn-help">{{ adminDuplicateCodeWarning }}</p>
+              <p v-else class="ws-help">同一课程、同一学期内唯一。</p>
+            </div>
+          </div>
+
+          <p class="admin-create-note">开班后可按行政班或单个学生补充名单。课程共享内容负责人不随本次安排改变。</p>
+        </form>
+        <template #footer>
+          <button type="button" class="ws-btn" data-cancel :disabled="creating" @click="closeCreateDialog">取消</button>
+          <button
+            type="submit"
+            form="admin-create-offering"
+            class="ws-btn ws-btn-primary"
+            :disabled="creating || !canCreate"
+          >
+            {{ creating ? '正在创建…' : '创建教学班' }}
+          </button>
+        </template>
+      </WsDialog>
     </div>
 
     <PagedCandidateDialog
@@ -618,6 +978,8 @@ onBeforeUnmount(() => { termGuard.invalidate(); directoryGuard.invalidate() })
       :meta="picker.meta"
       :disabled-reason="picker.disabledReason"
       :search-placeholder="picker.searchPlaceholder"
+      :footer-note="picker.footerNote || ''"
+      :hide-kicker="Boolean(picker.hideKicker)"
       @confirm="confirmPicker"
       @close="picker = null"
     />
@@ -707,6 +1069,50 @@ onBeforeUnmount(() => { termGuard.invalidate(); directoryGuard.invalidate() })
 .directory-empty { min-height: 260px; }
 .directory-empty h3 { font-size: var(--text-lg); }
 .directory-empty p { max-width: 46ch; margin: 0; color: var(--muted); }
+
+/* 管理员端 AD20–AD21 编排样式（仅 .offering-page--admin 生效，教师端保持不变）。 */
+.offering-page--admin { gap: 18px; }
+.offering-page--admin .ws-page-head { margin-bottom: 0; }
+.offering-page--admin .feedback { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 0; border-left: 3px solid; border-radius: var(--ws-radius, 4px); }
+.offering-page--admin .feedback-error { border-left-color: var(--ws-danger, #a23e33); background: var(--ws-danger-bg, #faeae6); color: #7a3028; }
+.offering-page--admin .feedback-notice { border-left-color: var(--ws-primary, #136548); background: #eef4ef; color: #28483c; }
+.admin-directory-filters { padding: 0; border: 0; background: transparent; gap: 10px; }
+.admin-select { min-width: 140px; height: var(--ws-input-h, 40px); padding: 0 28px 0 12px; border: 1px solid var(--ws-border-strong, #cfd5cf); border-radius: var(--ws-radius, 4px); background: var(--ws-canvas, #fff); color: var(--ws-ink, #222a29); font-size: 14px; outline: none; }
+.admin-select:hover:not(:disabled) { border-color: #93a19b; }
+.admin-select:focus-visible { border-color: var(--ws-primary, #136548); box-shadow: 0 0 0 3px rgb(19 101 72 / 12%); }
+.admin-select:disabled { background: var(--ws-surface-subtle, #f6f6f2); color: var(--ws-muted, #596862); cursor: not-allowed; }
+.admin-search-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.admin-searchbox { display: flex; align-items: center; gap: 8px; width: 256px; max-width: 100%; height: var(--ws-input-h, 40px); padding: 0 10px; border: 1px solid var(--ws-border-strong, #cfd5cf); border-radius: var(--ws-radius, 4px); background: var(--ws-canvas, #fff); color: var(--ws-muted, #596862); }
+.admin-searchbox:focus-within { border-color: var(--ws-primary, #136548); box-shadow: 0 0 0 3px rgb(19 101 72 / 12%); }
+.admin-searchbox input { flex: 1; min-width: 0; height: 36px; border: 0; outline: 0; padding: 0; background: transparent; color: var(--ws-ink, #222a29); font-size: 14px; }
+.admin-search-clear { display: inline-grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: var(--ws-muted, #596862); }
+.offering-table--admin .class-card--admin { gap: 2px; max-width: 300px; }
+.offering-table--admin .class-card--admin strong { color: var(--ws-ink, #222a29); font-size: 14.5px; font-weight: 600; }
+.offering-table--admin .class-card--admin small { color: var(--ws-muted, #596862); font-size: 12px; }
+.offering-table--admin .class-card--admin:hover strong { color: var(--ws-primary, #136548); }
+.admin-course-cell, .admin-term-cell { display: grid; gap: 2px; }
+.admin-readonly-note { display: inline-flex; align-items: center; gap: 3px; color: var(--ws-warning, #9a5a16); font-size: 12px; }
+.admin-status-text.is-active { color: var(--ws-primary, #136548); font-weight: 500; }
+.admin-status-text.is-warn { color: var(--ws-warning, #9a5a16); font-weight: 500; }
+.admin-status-text.is-muted { color: var(--ws-muted, #596862); }
+.admin-row-actions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 14px; }
+.admin-directory-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+.admin-directory-foot .directory-total { font-size: 13px; }
+.admin-directory-foot :deep(.ws-pagination > span:first-child) { display: none; }
+.admin-create-form { display: grid; gap: 16px; }
+.admin-create-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.admin-create-form .admin-select { width: 100%; }
+.admin-picker-btn { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: left; }
+.admin-picker-btn > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin-picker-btn svg { flex: none; color: var(--ws-muted, #596862); }
+.admin-create-note { margin: 2px 0 0; padding: 12px 14px; border-left: 3px solid var(--ws-border-strong, #cfd5cf); border-radius: var(--ws-radius, 4px); background: var(--ws-surface-subtle, #f6f6f2); color: var(--ws-muted, #596862); font-size: 13px; line-height: 1.55; }
+.admin-warn-help { color: var(--ws-warning, #9a5a16); }
+.req-mark { color: var(--ws-danger, #a23e33); }
+@media (max-width: 720px) {
+  .admin-create-grid { grid-template-columns: minmax(0, 1fr); }
+  .admin-search-group { width: 100%; margin-left: 0; }
+  .admin-searchbox { flex: 1; width: auto; }
+}
 
 /* 教师端 A01 教务管理样式（仅 .offering-page--teacher 生效）。 */
 .offering-page--teacher { gap: 22px; }

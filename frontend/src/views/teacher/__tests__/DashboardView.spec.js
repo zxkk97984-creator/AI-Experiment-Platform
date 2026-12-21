@@ -489,12 +489,12 @@ describe('教师工作台 A01 DashboardView', () => {
     expect(wrapper.text()).not.toContain('旧班考试')
   })
 
-  it('待处理/待批改/待复核/全部任务使用真实数量并正确筛选', async () => {
+  it('待处理/待批改/待复核用份、近期事项用项，数量来自完整范围并正确筛选', async () => {
     const wrapper = mountView()
     await settle()
     const tabs = () => wrapper.findAll('.task-tab')
     expect(tabs().map((tab) => tab.text().replace(/\s+/g, ''))).toEqual([
-      '待处理94', '待批改81', '待复核13', '全部任务7',
+      '待处理94份', '待批改81份', '待复核13份', '近期事项7项',
     ])
     expect(wrapper.findAll('.task-table tbody tr')).toHaveLength(7)
     // Items attributed to another offering are hidden from both rows and counts.
@@ -508,7 +508,7 @@ describe('教师工作台 A01 DashboardView', () => {
     expect(wrapper.findAll('.task-table tbody tr')).toHaveLength(2)
     expect(wrapper.findAll('.row-action').map((node) => node.text())).toEqual(['复核', '复核'])
 
-    await tabs().find((tab) => tab.text().includes('全部任务')).trigger('click')
+    await tabs().find((tab) => tab.text().includes('近期事项')).trigger('click')
     expect(wrapper.findAll('.task-table tbody tr')).toHaveLength(7)
 
     await tabs().find((tab) => tab.text().includes('待处理')).trigger('click')
@@ -535,7 +535,7 @@ describe('教师工作台 A01 DashboardView', () => {
     const rows = wrapper.findAll('.task-table tbody tr')
     const deadlineRow = rows.find((row) => row.text().includes('向量标准化'))
     expect(deadlineRow.text()).toContain('作业')
-    expect(deadlineRow.text()).toContain('34/60 已提交')
+    expect(deadlineRow.text()).toContain('34/60 人已交')
     expect(deadlineRow.text()).toContain('26 人未交')
     expect(deadlineRow.get('.row-action').text()).toBe('看名单')
     await deadlineRow.get('.row-action').trigger('click')
@@ -559,8 +559,8 @@ describe('教师工作台 A01 DashboardView', () => {
 
     const examReviewRow = rows.find((row) => row.text().includes('期中测验'))
     expect(examReviewRow.text()).toContain('考试')
-    expect(wrapper.get('.task-foot').text()).toContain('共 7 项任务')
-    expect(wrapper.get('.task-foot').text()).toContain('仅显示当前教学班')
+    expect(wrapper.get('.task-foot').text()).toContain('当前筛选 7 项')
+    expect(wrapper.get('.task-foot').text()).toContain('完整任务列表')
   })
 
   it('A08 每行都有 More 触发器并接入 TeacherActionMenu，一次只打开一个菜单', async () => {
@@ -699,7 +699,7 @@ describe('教师工作台 A01 DashboardView', () => {
     expect(wrapper.text()).not.toContain('模板任务')
   })
 
-  it('分组总数优先使用后端 total，缺额时按 count 兼容', async () => {
+  it('页签份数优先使用完整 summary，不被截断的预览行合计替代', async () => {
     dashboardMock.teacher.mockResolvedValue({ data: dashboardData({
       work_items: [
         {
@@ -717,7 +717,7 @@ describe('教师工作台 A01 DashboardView', () => {
     const wrapper = mountView()
     await settle()
     expect(wrapper.findAll('.task-tab').map((tab) => tab.text().replace(/\s+/g, ''))).toEqual([
-      '待处理15', '待批改12', '待复核3', '全部任务2',
+      '待处理94份', '待批改81份', '待复核13份', '近期事项2项',
     ])
   })
 
@@ -730,7 +730,7 @@ describe('教师工作台 A01 DashboardView', () => {
     const wrapper = mountView()
     await settle()
     expect(wrapper.findAll('.task-tab').map((tab) => tab.text().replace(/\s+/g, ''))).toEqual([
-      '待处理0', '待批改0', '待复核0', '全部任务2',
+      '待处理0份', '待批改0份', '待复核0份', '近期事项2项',
     ])
     expect(wrapper.text()).toContain('作业截止')
     expect(wrapper.text()).toContain('考试待发布')
@@ -746,10 +746,10 @@ describe('教师工作台 A01 DashboardView', () => {
     const wrapper = mountView()
     await settle()
     const note = wrapper.get('.truncation-note')
-    expect(note.text()).toContain('后端仅返回优先展示的待办')
-    expect(note.text()).toContain('按已返回的本班任务统计')
+    expect(note.text()).toContain('优先展示的近期事项预览')
+    expect(note.text()).toContain('来自当前教学班的完整范围')
     await note.get('.truncation-link').trigger('click')
-    expect(routerState.push).toHaveBeenLastCalledWith('/teacher/submissions/unified')
+    expect(routerState.push).toHaveBeenLastCalledWith('/teacher/submissions/unified?status=all&from=dashboard&offering_id=11')
   })
 
   it.each(['2026-08-01T21:40:00', '2026-08-01T21:40:00Z'])('任务截止与最近提交使用同一 UTC 时间解析：%s', async (time) => {
@@ -1101,7 +1101,7 @@ describe('教师工作台 A01 DashboardView', () => {
     expect(wrapper.text()).toContain('暂无公告')
     expect(wrapper.text()).toContain('暂无考试安排')
     expect(wrapper.findAll('.task-tab').map((tab) => tab.text().replace(/\s+/g, ''))).toEqual([
-      '待处理0', '待批改0', '待复核0', '全部任务0',
+      '待处理0份', '待批改0份', '待复核0份', '近期事项0项',
     ])
   })
 
@@ -1112,8 +1112,11 @@ describe('教师工作台 A01 DashboardView', () => {
     expect(wrapper.text()).toContain('请选择当前教学班')
     expect(wrapper.get('.task-btn').attributes('disabled')).toBeDefined()
     expect(examsMock.list).not.toHaveBeenCalled()
-    expect(dashboardMock.teacher).toHaveBeenCalledTimes(1)
+    // 无班时不加载全局聚合，也不渲染可能夹带其他班姓名的最近提交/公告。
+    expect(dashboardMock.teacher).not.toHaveBeenCalled()
     expect(wrapper.find('.task-table').exists()).toBe(false)
+    expect(wrapper.find('.recent-section').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('最近提交')
   })
 
   it('教学班上下文加载失败可重试', async () => {
@@ -1162,4 +1165,59 @@ it('opens the complete class review queue, not the first task group', async () =
   ctx().isReadonly.value = true
   await nextTick()
   expect(wrapper.find('[data-testid="offering-review-queue"]').exists()).toBe(false)
+})
+
+it('工作台聚合与考试请求携带当前教学班、课程和学期范围', async () => {
+  const wrapper = mountView()
+  await settle()
+  expect(dashboardMock.teacher).toHaveBeenCalledWith({
+    academic_term_id: 9, course_id: 2, offering_id: 11,
+  })
+  expect(examsMock.list).toHaveBeenCalledWith(expect.objectContaining({
+    offering_id: 11, course_id: 2, page: 1,
+  }))
+  expect(wrapper.get('.recent-section').text()).toContain('张同学')
+})
+
+it('切到无班学期时立刻撤下旧班内容且不发起全局回退请求', async () => {
+  const wrapper = mountView()
+  await settle()
+  expect(wrapper.get('.recent-section').text()).toContain('张同学')
+  const calls = dashboardMock.teacher.mock.calls.length
+
+  Object.assign(ctx().state, { terms: [{ id: 10, name: '空学期', status: 'active' }], termId: 10, offerings: [], offeringId: null })
+  await nextTick()
+  await settle()
+
+  expect(dashboardMock.teacher).toHaveBeenCalledTimes(calls)
+  expect(wrapper.find('.recent-section').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('张同学')
+  expect(wrapper.text()).toContain('请选择当前教学班')
+})
+
+it('切到空学期后，上一班晚到的聚合响应不回填页面', async () => {
+  const wrapper = mountView()
+  await settle()
+  let resolveLate
+  dashboardMock.teacher.mockImplementationOnce(() => new Promise((resolve) => { resolveLate = resolve }))
+  Object.assign(ctx().state, { offeringId: 12 })
+  await nextTick()
+  await vi.waitFor(() => expect(dashboardMock.teacher).toHaveBeenCalledTimes(2))
+  Object.assign(ctx().state, { offerings: [], offeringId: null, termId: 10 })
+  await nextTick()
+  await settle()
+  resolveLate({ data: dashboardData() })
+  await flushPromises()
+  expect(wrapper.find('.recent-section').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('张同学')
+})
+
+it('失效的路由 offering_id 不悄悄回退到另一个教学班', async () => {
+  route().query = { offering_id: '9999' }
+  const wrapper = mountView()
+  await settle()
+  expect(wrapper.text()).toContain('所选教学班不存在或无权访问')
+  expect(dashboardMock.teacher).not.toHaveBeenCalled()
+  expect(wrapper.find('.recent-section').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('张同学')
 })

@@ -661,12 +661,17 @@ def test_dashboard_uses_frozen_max_and_filters_before_limit(client, db_session_f
         sub.score = 6
         db.commit()
     url = '/api/v1/dashboard/student'
-    body = client.get(url, headers=case.student_headers, params={'offering_id': case.offering}).json()
+    response = client.get(url, headers=case.student_headers, params={'offering_id': case.offering})
+    assert response.status_code == 200, response.text
+    body = response.json()
     item = body['recent_feedback'][0]
     assert item['max_score'] == 10 and item['percentage'] == 60 and item['score'] == 6
     assert item['course_id'] == case.course and item['offering_id'] == case.offering
-    assert client.get(url, headers=case.student_headers, params={
-        'offering_id': case.other_offering}).json()['recent_feedback'] == []
+    # An explicit out-of-scope offering must be rejected, even for the same course.
+    outside = client.get(url, headers=case.student_headers, params={'offering_id': case.other_offering})
+    assert outside.status_code == 403, outside.text
+    assert outside.json()['detail']['code'] == 'FORBIDDEN'
+    assert 'recent_feedback' not in outside.json()
 
 
 def test_blockers_distinguish_missing_confirmation_source_not_ready_and_nonblocking_statuses(

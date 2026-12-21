@@ -6,7 +6,8 @@ import OfferingDetailView from '../OfferingDetailView.vue'
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), getOffering: vi.fn(), list: vi.fn(), options: vi.fn(), students: vi.fn(),
   templates: vi.fn(), reviewHistory: vi.fn(), create: vi.fn(), previewStudents: vi.fn(),
-  removeStudent: vi.fn(), addStudents: vi.fn(), transfer: vi.fn(), courseList: vi.fn(), role: 'admin', routeId: 1, routerPush: vi.fn(),
+  removeStudent: vi.fn(), addStudents: vi.fn(), transfer: vi.fn(), update: vi.fn(), owner: vi.fn(),
+  transferRecord: vi.fn(), courseList: vi.fn(), role: 'admin', routeId: 1, routerPush: vi.fn(),
   routerReplace: vi.fn(), routeQuery: {},
 }))
 vi.mock('../../../api/client.js', () => ({ default: { get: mocks.get } }))
@@ -31,13 +32,22 @@ const getList = async (path, { params }) => {
   const filtered = rows.filter(row => !params.q || (path === '/users' ? row.real_name === params.q || row.username === params.q : JSON.stringify(row).includes(params.q)))
   return { data: { items: filtered.slice((params.page - 1) * params.page_size, params.page * params.page_size), total: filtered.length } }
 }
-async function mountView(component) {
-  const wrapper = mount(component, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, LabAssessmentPanel: true, RouterLink: true, Teleport: true } } })
+async function mountView(component, { realTeleport = false } = {}) {
+  const stubs = { AppLayout: { template: '<div><slot /></div>' }, LabAssessmentPanel: true, RouterLink: true }
+  if (!realTeleport) stubs.Teleport = { props: ['to', 'disabled'], template: '<slot />' }
+  const wrapper = mount(component, { attachTo: realTeleport ? document.body : undefined, global: { stubs } })
   wrappers.push(wrapper); await flushPromises(); return wrapper
 }
-const open = () => mountView(OfferingsView)
+const open = opts => mountView(OfferingsView, opts)
 const openDetail = () => mountView(OfferingDetailView)
 const button = (wrapper, name) => wrapper.findAll('button').find(node => node.text() === name)
+async function openAdminCreate(wrapper) {
+  await wrapper.findAll('button').find(node => node.text().includes('新建教学班')).trigger('click')
+  await flushPromises()
+}
+async function clickAdminStatusTab(wrapper, label) {
+  await wrapper.findAll('.admin-directory-tabs .ws-tab').find(node => node.text() === label).trigger('click')
+}
 async function pick(wrapper, opener, page, option) {
   await wrapper.get(`[aria-label="${opener}"]`).trigger('click'); await flushPromises()
   if (page > 1) { const jump = wrapper.get('[aria-label="跳转页码"]'); await jump.setValue(String(page)); await jump.trigger('keydown.enter'); await flushPromises() }
@@ -56,19 +66,21 @@ beforeEach(() => {
   mocks.transfer.mockResolvedValue({})
   mocks.courseList.mockResolvedValue({ data: { items: [{ id: 101, title: '课程101' }], total: 1 } })
 })
-afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); vi.useRealTimers() })
+afterEach(() => { wrappers.splice(0).forEach(wrapper => wrapper.unmount()); document.body.innerHTML = ''; vi.useRealTimers() })
 
 describe('授课安排完整候选', () => {
   it('101条学期完整加载，课程、教师第101条可提交并创建独立教学班，列表按需读取', async () => {
     const wrapper = await open()
+    await openAdminCreate(wrapper)
     expect(mocks.get.mock.calls.map(([path]) => path)).toEqual(['/academic-terms', '/academic-terms'])
-    expect(wrapper.get('form select').findAll('option')).toHaveLength(102)
-    await wrapper.get('form select').setValue('1')
+    const createForm = wrapper.get('#admin-create-offering')
+    expect(createForm.get('select').findAll('option')).toHaveLength(102)
+    await createForm.get('select').setValue('1')
     await pick(wrapper, '选择课程', 6, '课程101')
     await wrapper.get('[aria-label="教学班编码"]').setValue(' PYTHON-A ')
     await wrapper.get('[aria-label="教学班名称"]').setValue(' Python A班 ')
     await pick(wrapper, '选择授课教师', 6, '教师101 · teacher101')
-    await wrapper.get('form').trigger('submit'); await flushPromises()
+    await createForm.trigger('submit'); await flushPromises()
     expect(mocks.create).toHaveBeenCalledWith({ course_id: 101, academic_term_id: 1, teacher_id: 101, code: 'PYTHON-A', name: 'Python A班' })
     const courseCalls = mocks.get.mock.calls.filter(([path]) => path === '/courses')
     expect(courseCalls.every(([, { params }]) => params.page_size === 20 && params.sort_by === 'title' && !('academic_term_id' in params))).toBe(true)
@@ -101,9 +113,7 @@ describe('授课安排完整候选', () => {
       const items = [pending].filter(row => row.status === status)
       return { data: { items, total: items.length } }
     })
-    const select = wrapper.get('[aria-label="教学班状态"]')
-    const option = select.findAll('option').find(node => node.text() === '待确认')
-    await select.setValue(option.element.value)
+    await clickAdminStatusTab(wrapper, '待确认')
     await flushPromises()
     expect(mocks.list).toHaveBeenLastCalledWith({ page: 1, page_size: 20, status: 'pending_assignment' })
     expect(wrapper.get('.class-card').text()).toContain('待分配班')
@@ -117,16 +127,14 @@ describe('授课安排完整候选', () => {
     mocks.list.mockReturnValueOnce(new Promise((ok, fail) => { resolve = ok; reject = fail }))
       .mockResolvedValueOnce({ data })
     mocks.options.mockResolvedValueOnce({ data: { items: offerings } }).mockResolvedValueOnce({ data })
-    const select = wrapper.get('[aria-label="教学班状态"]')
-    await select.setValue('active')
-    await select.setValue('archived')
+    await clickAdminStatusTab(wrapper, '教学中')
+    await clickAdminStatusTab(wrapper, '已归档')
     await flushPromises()
     if (mode === 'resolve') resolve({ data: { items: offerings, total: 2 } })
     else reject(new Error('旧筛选失败'))
     await flushPromises()
     expect(wrapper.find('.feedback-error').exists()).toBe(false)
-    expect(wrapper.get('.directory-total').text()).toContain('1 个教学班')
-    expect(wrapper.get('.offering-metrics .m-value').text()).toBe('1')
+    expect(wrapper.get('.directory-total').text()).toContain('1')
     expect(wrapper.get('.class-card').text()).toContain('已结束班')
     await wrapper.get('.class-card').trigger('click')
     expect(mocks.routerPush).toHaveBeenCalledWith('/admin/offerings/2')
@@ -137,9 +145,8 @@ describe('授课安排完整候选', () => {
     let finishOld, failCurrent
     mocks.list.mockReturnValueOnce(new Promise(resolve => { finishOld = resolve }))
       .mockReturnValueOnce(new Promise((_, reject) => { failCurrent = reject }))
-    const select = wrapper.get('[aria-label="教学班状态"]')
-    await select.setValue('active')
-    await select.setValue('archived')
+    await clickAdminStatusTab(wrapper, '教学中')
+    await clickAdminStatusTab(wrapper, '已归档')
     finishOld({ data: { items: offerings, total: 2 } })
     await flushPromises()
     expect(wrapper.get('.directory-filters button[type="submit"]').element.disabled).toBe(true)
@@ -163,7 +170,8 @@ describe('授课安排完整候选', () => {
     expect(mocks.getOffering).toHaveBeenCalledWith(1)
     expect(mocks.students).toHaveBeenCalledWith(1)
     expect(wrapper.get('h1').text()).toBe('1班')
-    const transfer = wrapper.findAll('label').find(label => label.text().includes('转入教学班')).get('select')
+    await button(wrapper, '转班').trigger('click'); await flushPromises()
+    const transfer = wrapper.get('#admin-transfer-target')
     expect(transfer.findAll('option')).toHaveLength(25)
   })
 
@@ -175,24 +183,35 @@ describe('授课安排完整候选', () => {
       if (path === '/academic-terms' && args.params.page === 2) result.data.items.unshift(datasets[path][0])
       return result
     })
-    const wrapper = await open()
-    expect(wrapper.get('form select').findAll('option')).toHaveLength(1)
-    await pick(wrapper, '选择课程', 1, '课程1')
-    expect(wrapper.get('[aria-label="选择课程"]').text()).toBe('课程1')
-    fail = false; await button(wrapper, '重试学期加载').trigger('click'); await flushPromises()
-    expect(wrapper.get('form select').findAll('option')).toHaveLength(102)
-    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    const wrapper = await open({ realTeleport: true })
+    await openAdminCreate(wrapper)
+    const createForm = () => document.body.querySelector('#admin-create-offering')
+    expect(createForm().querySelectorAll('select option')).toHaveLength(1)
+    createForm().querySelector('[aria-label="选择课程"]').click(); await flushPromises()
+    const row = [...document.body.querySelectorAll('.candidate-row')].find(el => el.textContent.trim() === '课程1')
+    const radio = row.querySelector('input')
+    radio.checked = true
+    radio.dispatchEvent(new Event('change', { bubbles: true }))
+    await flushPromises()
+    ;[...document.body.querySelectorAll('button')].find(el => el.textContent.trim() === '确认选择').click(); await flushPromises()
+    expect(createForm().querySelector('[aria-label="选择课程"]').textContent).toContain('课程1')
+    fail = false
+    ;[...createForm().querySelectorAll('button')].find(el => el.textContent.trim() === '重试学期加载').click(); await flushPromises()
+    expect(createForm().querySelectorAll('select option')).toHaveLength(102)
+    expect(document.body.querySelector('[role="alert"]')).toBeNull()
   })
 
   it('学期切换保留独立教学班名称，不读取旧班级候选', async () => {
     const wrapper = await open()
+    await openAdminCreate(wrapper)
+    const createForm = wrapper.get('#admin-create-offering')
     await wrapper.get('[aria-label="教学班编码"]').setValue('PYTHON-A')
     await wrapper.get('[aria-label="教学班名称"]').setValue('Python A班')
-    await wrapper.get('form select').setValue('2')
+    await createForm.get('select').setValue('2')
     expect(wrapper.get('[aria-label="教学班名称"]').element.value).toBe('Python A班')
     expect(wrapper.find('[aria-label="选择教学班"]').exists()).toBe(false)
     expect(mocks.get.mock.calls.some(([path]) => path === '/teaching-classes')).toBe(false)
-    await wrapper.get('form').trigger('submit')
+    await createForm.trigger('submit')
     expect(mocks.create).not.toHaveBeenCalled()
   })
 
@@ -277,8 +296,9 @@ describe('授课安排完整候选', () => {
   it('教师搜索提示精确匹配且保留所选教师，局部失败可重试', async () => {
     vi.useFakeTimers()
     const wrapper = await open()
+    await openAdminCreate(wrapper)
     await wrapper.get('[aria-label="选择授课教师"]').trigger('click'); await flushPromises()
-    expect(wrapper.get('[role="dialog"]').text()).toContain('完整姓名或账号精确搜索')
+    expect(wrapper.get('.candidate-dialog').text()).toContain('完整姓名或账号精确搜索')
     mocks.get.mockRejectedValueOnce(new Error('offline'))
     await wrapper.get('input[type="search"]').setValue('教师101'); await vi.advanceTimersByTimeAsync(250); await flushPromises()
     expect(wrapper.get('[role="alert"]').text()).toContain('重试')
@@ -537,5 +557,83 @@ describe('授课安排完整候选', () => {
     await dialog().get('form').trigger('submit'); await flushPromises()
     expect(mocks.transfer).toHaveBeenCalledWith(1, 1, { destination_offering_id: 2, reason: '调整班级' })
     expect(wrapper.find('.ta-dialog').exists()).toBe(false)
+  })
+
+  it('AD21 管理员 ?create=1 自动打开新建弹窗，关闭清理参数，编码冲突保留输入并定位错误', async () => {
+    mocks.routeQuery = { create: '1' }
+    const wrapper = await open()
+    expect(wrapper.find('#admin-create-offering').exists()).toBe(true)
+    await wrapper.get('#admin-create-offering select').setValue('1')
+    await pick(wrapper, '选择课程', 1, '课程1')
+    await pick(wrapper, '选择授课教师', 1, '教师1 · teacher1')
+    await wrapper.get('[aria-label="教学班名称"]').setValue('平行班 C')
+    await wrapper.get('[aria-label="教学班编码"]').setValue('DEMO-C')
+    mocks.create.mockRejectedValueOnce({ response: { status: 409, data: { detail: { code: 'OFFERING_CONFLICT', message: '重复' } } } })
+    await wrapper.get('#admin-create-offering').trigger('submit'); await flushPromises()
+    expect(wrapper.find('#admin-create-offering').exists()).toBe(true)
+    expect(wrapper.get('[aria-label="教学班编码"]').element.value).toBe('DEMO-C')
+    expect(wrapper.get('.field-error').text()).toContain('编码须唯一')
+    await button(wrapper, '取消').trigger('click'); await flushPromises()
+    expect(mocks.routerReplace).toHaveBeenCalledWith({ query: {} })
+  })
+
+  it('AD23 管理员转班弹窗展示影响说明并提交原因', async () => {
+    mocks.options.mockResolvedValue({ data: { items: [
+      { ...offerings[0], id: 1, class_name: '1班', code: 'A1' },
+      { ...offerings[0], id: 2, class_name: '2班', code: 'B2' },
+    ] } })
+    const wrapper = await openDetail()
+    await button(wrapper, '转班').trigger('click'); await flushPromises()
+    const dialog = wrapper.get('.admin-transfer-dialog')
+    expect(dialog.text()).toContain('原提交和已发布成绩保留')
+    await wrapper.get('#admin-transfer-target').setValue('2')
+    await wrapper.get('#admin-transfer-reason').setValue(' 课表调整 ')
+    await wrapper.get('#admin-transfer-member-form').trigger('submit'); await flushPromises()
+    expect(mocks.transfer).toHaveBeenCalledWith(1, 1, { destination_offering_id: 2, reason: '课表调整' })
+    expect(wrapper.find('.admin-transfer-dialog').exists()).toBe(false)
+  })
+
+  it('AD25 授课教师与共享内容负责人分别请求，归档需危险确认', async () => {
+    mocks.getOffering.mockResolvedValue({ data: { ...offerings[0], course_owner_id: 101, course_owner_name: '教师101' } })
+    mocks.owner.mockResolvedValue({ data: { teacher_id: 2 } })
+    mocks.update.mockResolvedValue({ data: { ...offerings[0], status: 'archived' } })
+    const wrapper = await openDetail()
+    await button(wrapper, '授课设置').trigger('click'); await flushPromises()
+    await wrapper.get('#admin-settings-reason').setValue('课程交接')
+    await pick(wrapper, '选择共享内容负责人', 1, '教师2 · teacher2')
+    await button(wrapper, '核对课程授权').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('不会同时变更当前教学班的授课教师')
+    await button(wrapper, '确认变更负责人').trigger('click'); await flushPromises()
+    expect(mocks.owner).toHaveBeenCalledWith(1, { teacher_id: 2, reason: '课程交接' })
+    expect(mocks.update).not.toHaveBeenCalled()
+
+    await button(wrapper, '归档教学班').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('确认归档')
+    await button(wrapper, '确认归档').trigger('click'); await flushPromises()
+    expect(mocks.update).toHaveBeenCalledWith(1, { reason: '课程交接', status: 'archived' })
+  })
+
+  it('AD26 历史核对版本不匹配时展示明确错误，并保留名单跳转入口', async () => {
+    mocks.reviewHistory.mockResolvedValue({
+      data: {
+        items: [
+          { id: 10, title: '列表实验', student_no: 'S1', student_name: '学生1', template_version_id: 1, can_confirm: false, source_offering_id: null },
+          { id: 11, title: '函数实验', student_no: 'S1', student_name: '学生1', template_version_id: 1, can_confirm: true, source_offering_id: 2 },
+        ],
+        tasks: [],
+        total: 2,
+      },
+    })
+    mocks.transferRecord.mockRejectedValueOnce({
+      response: { status: 409, data: { detail: { code: 'GRADE_VERSION_MISMATCH', message: '两班模板或评分版本不一致，请人工核对成绩；原成绩保持原归属' } } },
+    })
+    const wrapper = await openDetail()
+    await wrapper.findAll('.admin-detail-tabs .ws-tab').find(b => b.text().includes('历史核对')).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('还有 1 条记录需先核对名单')
+    expect(button(wrapper, '查看名单')).toBeTruthy()
+    await wrapper.get('#admin-history-reason').setValue('转班核对')
+    await button(wrapper, '明确转入历史实验成绩').trigger('click'); await flushPromises()
+    expect(wrapper.get('.feedback-error').text()).toContain('两班模板或评分版本不一致')
   })
 })

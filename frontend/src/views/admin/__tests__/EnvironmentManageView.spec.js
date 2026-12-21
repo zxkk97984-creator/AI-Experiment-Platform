@@ -4,6 +4,11 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+vi.mock('../../../api/labs.js', () => ({
+  labsAPI: { runtime: vi.fn() },
+}))
 
 vi.mock('../../../api/environments', () => ({
   environmentsAPI: {
@@ -30,6 +35,7 @@ vi.mock('../../../stores/app', () => ({
 }))
 
 import { environmentsAPI } from '../../../api/environments.js'
+import { labsAPI } from '../../../api/labs.js'
 import EnvironmentManageView from '../EnvironmentManageView.vue'
 
 const profileData = [
@@ -88,6 +94,13 @@ const packageData = [
 ]
 
 function mockAll() {
+  labsAPI.runtime.mockResolvedValue({
+    data: {
+      enabled: true, training_concurrency: 2, total_cpus: 8, total_memory_mb: 16384,
+      interactive_reserved_memory_mb: 4096, max_kernels: 16, gpu_enabled: false, gpu_devices: [],
+      queued: 1, running: 1, leases: [],
+    },
+  })
   environmentsAPI.listProfiles.mockResolvedValue({ data: profileData })
   environmentsAPI.listVersions.mockResolvedValue({ data: versionData })
   environmentsAPI.listBuilds.mockResolvedValue({ data: buildData })
@@ -97,9 +110,16 @@ function mockAll() {
   })
 }
 
-async function mountPage() {
+async function mountPage(url = '/admin/environments') {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [{ path: '/admin/environments', component: EnvironmentManageView }],
+  })
+  await router.push(url)
+  await router.isReady()
   const wrapper = mount(EnvironmentManageView, {
     global: {
+      plugins: [router],
       stubs: {
         transition: false,
         teleport: true,
@@ -192,14 +212,14 @@ describe('EnvironmentManageView 构建任务交互', () => {
     try {
       await wrapper.findAll('.tab-btn').find(tab => tab.text().includes('构建任务')).trigger('click')
       await wrapper.findAll('.log-btn')[0].trigger('click')
-      await wrapper.get('.log-head button').trigger('click')
+      await wrapper.get('.ws-drawer-head .ws-dialog-close').trigger('click')
       await wrapper.findAll('.log-btn')[1].trigger('click')
       await flushPromises()
 
       resolveOldLog({ data: { log_text: '另一个任务的日志' } })
       await flushPromises()
 
-      expect(wrapper.get('.log-head').text()).toContain('#101')
+      expect(wrapper.get('.ws-drawer-head').text()).toContain('#101')
       expect(wrapper.get('pre.log-text').text()).toContain('STEP 1')
     } finally {
       wrapper.unmount()
@@ -285,6 +305,15 @@ describe('EnvironmentManageView 环境档位交互', () => {
     await flushPromises()
     expect(environmentsAPI.listVersions).toHaveBeenCalledWith(1)
     expect(wrapper.text()).toContain('从 v1 复制')
+  })
+
+  it('通过 ?tab=builds 与 ?tab=resources 查询参数直接打开对应视图', async () => {
+    const wrapper = await mountPage('/admin/environments?tab=builds')
+    expect(environmentsAPI.listBuilds).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('构建任务')
+    await wrapper.findAll('button').find((b) => b.text().includes('实验训练资源与队列')).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前租约')
   })
 
   it('draft 版本显示构建按钮并触发 createBuild', async () => {

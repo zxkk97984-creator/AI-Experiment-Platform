@@ -9,9 +9,7 @@ Demo 用于隔离开发、跨机器演示和页面联调。真实模型关系会
 ```bash
 # backend/；仅确认过的隔离开发数据库
 .venv/bin/python ../scripts/bootstrap_database.py
-cd ..
-.venv/bin/python scripts/ensure_dev_environment.py
-cd backend
+.venv/bin/python ../scripts/ensure_dev_environment.py
 .venv/bin/python -m app.cli seed-demo --force-fixture --reference-date now
 ```
 
@@ -72,6 +70,10 @@ cd backend
 加上 `--lab` 时，需要可运行的 basic 镜像和 Lab Worker。首次执行会用参考代码试评拟合直线和预测两关，通过后发布到旗舰教学班。再次执行复用已发布的实验。省略该参数只刷新活动时间。重建演示库后需重新执行此命令才会生成分关实验。
 
 ## 4. 重置与数据保护
+
+播种时先准备登记表，再在同一业务事务中写入课程、任务、答卷与成绩。提交前校验评分版本、冻结快照和考试成绩。失败时先看报错中的阶段、对象与回滚结果。若使用了 `--reset-demo`，先前已完成的清理与后续播种分开提交，后续失败不会恢复清理掉的旧样例。
+
+演示前可用新学生完成一次作业自测与正式提交，核对教师工作台和学生端的最终结果。需要数据分析依赖的题目要核对环境档位与实际镜像。查看考试讲评时核对学生答案、标准答案、题目分值和总分，避免把历史样例的分数当作本次实测。
 
 `demo_seed_marks` 只登记 Demo 自建行。重置按外键依赖处理，未登记业务行不删除，外键阻断时回滚；未知登记表名导致失败，不静默跳过。它不 DROP DATABASE、不重置环境控制面，也不清理 E2E 数据；成绩册 UUID 快照按已登记 gradebook 清理，补考自引用会先解除再删除考试。
 

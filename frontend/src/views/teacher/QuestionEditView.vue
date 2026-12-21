@@ -80,13 +80,16 @@ const assignmentDraft = computed(() => assignment.value?.status === 'draft')
 const questionBusy = computed(() => saving.value || publishing.value || publishFlowBusy.value
   || scheduleSaving.value || audienceSaving.value || envSaving.value || questionSwitchBusy.value)
 
+const isAdmin = computed(() => route.meta?.role === 'admin' || String(route.path || '').startsWith('/admin'))
+const effectiveRole = computed(() => (isAdmin.value ? 'admin' : route.meta?.role))
 // ── 页面返回（作业列表 / 管理员来源 / 工作台看名单来源）──────────────────
 const returnNavigation = computed(() => {
-  if (route.meta?.role !== 'admin' && route.query?.from === 'dashboard') {
+  if (route.query?.from === 'dashboard') {
+    if (isAdmin.value) return { destination: '/admin', label: '返回管理概览' }
     const offering = positiveId(firstQuery(route.query.offering_id))
     return { destination: offering ? { path: '/teacher', query: { offering_id: offering } } : '/teacher', label: '返回工作台' }
   }
-  return taskEditorReturn({ role: route.meta?.role, kind: 'assignment', task: assignment.value, query: route.query })
+  return taskEditorReturn({ role: effectiveRole.value, kind: 'assignment', task: assignment.value, query: route.query })
 })
 function positiveId(value) {
   const text = firstQuery(value)

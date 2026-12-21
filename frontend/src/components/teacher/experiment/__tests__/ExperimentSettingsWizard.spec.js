@@ -4,6 +4,7 @@ import { defaultConfig } from '../../../labs/labHelpers.js'
 import { normalizeProgression } from '../../../labs/labProgressionHelpers.js'
 
 const appState = vi.hoisted(() => ({ showToast: vi.fn() }))
+const authState = vi.hoisted(() => ({ role: 'teacher', isAdmin: false }))
 const labsAPI = vi.hoisted(() => ({
   getAssessment: vi.fn(), wizard: vi.fn(), saveWizard: vi.fn(), saveAssessment: vi.fn(), baseline: vi.fn(),
   getRun: vi.fn(), publish: vi.fn(), generateRubric: vi.fn(), starter: vi.fn(), uploadCheckScript: vi.fn(),
@@ -16,6 +17,7 @@ vi.mock('../../../../api/labs.js', () => ({ labsAPI }))
 vi.mock('../../../../api/experiments.js', () => ({ experimentsAPI }))
 vi.mock('../../../../api/environments.js', () => ({ environmentsAPI }))
 vi.mock('../../../../stores/app.js', () => ({ useAppStore: () => appState }))
+vi.mock('../../../../stores/auth.js', () => ({ useAuthStore: () => authState }))
 
 import ExperimentSettingsWizard from '../ExperimentSettingsWizard.vue'
 
@@ -114,6 +116,8 @@ function textarea(wrapper) { return wrapper.get('textarea[aria-label="任务与�
 describe('ExperimentSettingsWizard（D03–D07）', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    authState.role = 'teacher'
+    authState.isAdmin = false
     environmentsAPI.listAvailable.mockResolvedValue({ data: [environment] })
     environmentsAPI.getVersionSummary.mockRejectedValue(new Error('not found'))
     labsAPI.wizard.mockResolvedValue({ data: { revision: 1, current: 1, state: {} } })
@@ -386,5 +390,20 @@ describe('ExperimentSettingsWizard（D03–D07）', () => {
     await checkbox.setValue(true)
     await flushPromises()
     expect(button(wrapper, '保存并参考试跑').element.disabled).toBe(false)
+  })
+
+  it('班级链接按角色生成：教师保持 /teacher，管理员使用 /admin', async () => {
+    const offeringPayload = { id: 3, offerings: [{ offering_id: 9, course_id: 4, course_title: '机器学习', class_name: '1班', assessment_id: null }] }
+    const teacherWrapper = await setup({ getModule: () => experimentsAPI.getModule.mockResolvedValue({ data: offeringPayload }) })
+    await nav(teacherWrapper, '确认与试跑').trigger('click')
+    await flushPromises()
+    expect(teacherWrapper.get('.offering-links a').attributes('href')).toBe('/teacher/courses/4/manage?offering_id=9')
+
+    authState.role = 'admin'
+    authState.isAdmin = true
+    const adminWrapper = await setup({ getModule: () => experimentsAPI.getModule.mockResolvedValue({ data: offeringPayload }) })
+    await nav(adminWrapper, '确认与试跑').trigger('click')
+    await flushPromises()
+    expect(adminWrapper.get('.offering-links a').attributes('href')).toBe('/admin/courses/4/manage?offering_id=9')
   })
 })

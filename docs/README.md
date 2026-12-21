@@ -14,8 +14,6 @@
 
 ## 教学与管理
 
-[Notebook 分关契约与验收矩阵](notebook-staged-learning-spec.md) · [分关架构决策](decisions/0004-notebook-staged-learning.md)
-
 | 文档 | 内容 |
 | --- | --- |
 | [教学与教务操作](teaching-guide.md) | 建档、授课名单、建号入班、转班、任务发布、旧归属核对与试点 |
@@ -30,11 +28,12 @@
 | [分关学习实施规格](notebook-staged-learning-spec.md) | 关卡/检查/证据/恢复/评分公式的完整实施与验收规格 |
 | [课程资料上传安全](架构设计总览.md#课程资料上传与下载边界) | 文件限制、结构校验、私有下载与替换事务 |
 | [人工验收与评分样例](development.md#人工验收与评分样例) | 专用测试班、可信版本、正确 / 错误解法和跨角色验收 |
-| [AI 代码评分方案](../DAI智能代码评分方案_V1.md) | 评分公式、Rubric 与设计依据；运行行为以代码为准 |
+| [Python 教学示例](../backend/lesson_content/python-variables.ipynb) | 适合首次导入 Studio 的变量与数据类型课时 |
+| [AI 代码评分设计依据](ai-code-grading-v1.md) | V1 公式与示例。实际启用、复核及公开规则见[教学指南](teaching-guide.md#3-教师发布与学生入口) |
 
 ## 界面规范
 
-- [设计系统 V2](dai-design-system-v2.md)：颜色、排版、布局、组件和交互规范。
+- [三端工作台与设计系统](dai-design-system-v2.md)说明布局入口、响应式断点、通用控件与浏览器验收。
 
 ## 发布与安全
 

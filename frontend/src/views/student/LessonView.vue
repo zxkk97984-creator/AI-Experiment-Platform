@@ -1,17 +1,24 @@
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
+// 讲义与视频阅读页（S05）：
+// 通过 AppLayout #sidebar="{ dismiss }" 注入左侧章节/课时目录，与上一课/下一课同步。
+// Markdown 经 sanitizeHtml + SafeHtml 安全渲染（禁用 v-html）；代码块复用 CodeBlock。
+// 显式完成/撤回按钮——打开课时仅记录 in_progress，绝不自动标记完成。
+// 保留本地视频签名播放（媒体错误自动刷新一次）、外链安全跳转与失败重试。
+
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { marked } from 'marked'
 import AppLayout from '../../components/layout/AppLayout.vue'
+import AppIcon from '../../components/ui/AppIcon.vue'
+import CodeBlock from '../../components/common/CodeBlock.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import { coursesAPI } from '../../api/courses.js'
 import { progressAPI } from '../../api/progress.js'
 import { useAppStore } from '../../stores/app.js'
-import { fetchAllPages } from '../../utils/pagination.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
-import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
+import { fetchAllPages } from '../../utils/pagination.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
-import { marked } from 'marked'
-import CodeBlock from '../../components/common/CodeBlock.vue'
-import SafeHtml from '../../components/common/SafeHtml.vue'
+import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -22,61 +29,117 @@ const course = ref(null)
 const lesson = ref(null)
 const loading = ref(true)
 const forbidden = ref(false)
-const dropdownOpen = ref(false)
-// TASK-018：本课时服务端进度状态（in_progress/completed，''=未知）
+const fetchError = ref(false)
+
+// TASK-018：本课时服务端进度状态（in_progress / completed，'' = 未知）
 const lessonStatus = ref('')
+const progressLoading = ref(false)
+const progressStartFailed = ref(false)
 const progressBusy = ref(false)
+const completedLessonIds = ref(new Set())
+const expandedChapters = reactive({})
+
 const lessonRequest = createLatestRequestGuard()
 const progressRequest = createLatestRequestGuard()
+const tocProgressRequest = createLatestRequestGuard()
 const videoRequest = createLatestRequestGuard()
 let loadedCourseId = null
+let loadedProgressScope = null
 
 // 本地视频播放：签名 URL / 加载中 / 错误态
 const videoPlaybackUrl = ref('')
 const videoLoading = ref(false)
 const videoError = ref('')
-let videoRetryCount = 0 // 媒体 error 自动重新获取签名的次数（最多 1 次）
+let videoRetryCount = 0
 
 const courseId = computed(() => route.params.id)
 const lessonId = computed(() => route.params.lid)
 const offeringId = computed(() => positiveRouteId(route.query?.offering_id))
 
-// 扁平的课时导航数组 [{ lesson, chapterTitle, chapterIndex }]
+// 扁平课时导航数组 [{ lesson, chapterId, chapterTitle, chapterIndex, lessonIndex }]
 const flatLessons = computed(() => {
   const result = []
-  for (let i = 0; i < chapters.value.length; i++) {
+  for (let i = 0; i < chapters.value.length; i += 1) {
     const ch = chapters.value[i]
-    if (ch.lessons) {
-      for (const l of ch.lessons) {
-        result.push({ lesson: l, chapterTitle: ch.title, chapterIndex: i })
-      }
+    const list = ch?.lessons || []
+    for (let j = 0; j < list.length; j += 1) {
+      result.push({
+        lesson: list[j],
+        chapterId: ch.id,
+        chapterTitle: ch.title,
+        chapterIndex: i,
+        chapterNumber: (ch.order_index ?? i) + 1,
+        lessonIndex: j,
+      })
     }
   }
   return result
 })
 
-const currentIndex = computed(() => {
-  return flatLessons.value.findIndex(f => String(f.lesson.id) === String(lessonId.value))
-})
+const currentIndex = computed(() => (
+  flatLessons.value.findIndex(f => String(f.lesson.id) === String(lessonId.value))
+))
+const currentEntry = computed(() => (currentIndex.value >= 0 ? flatLessons.value[currentIndex.value] : null))
+const prevLesson = computed(() => (currentIndex.value > 0 ? flatLessons.value[currentIndex.value - 1] : null))
+const nextLesson = computed(() => (
+  currentIndex.value >= 0 && currentIndex.value < flatLessons.value.length - 1
+    ? flatLessons.value[currentIndex.value + 1]
+    : null
+))
 
-const prevLesson = computed(() => {
-  if (currentIndex.value <= 0) return null
-  return flatLessons.value[currentIndex.value - 1]
-})
+const currentChapterLabel = computed(() => (
+  currentEntry.value ? `第 ${currentEntry.value.chapterNumber} 章` : ''
+))
+const currentLessonCode = computed(() => (
+  currentEntry.value ? `${currentEntry.value.chapterNumber}.${currentEntry.value.lessonIndex + 1}` : ''
+))
 
-const nextLesson = computed(() => {
-  if (currentIndex.value < 0 || currentIndex.value >= flatLessons.value.length - 1) return null
-  return flatLessons.value[currentIndex.value + 1]
-})
-
-const currentChapterTitle = computed(() => {
-  if (currentIndex.value < 0) return ''
-  return flatLessons.value[currentIndex.value]?.chapterTitle || ''
+const safeVideoUrl = computed(() => {
+  const raw = String(lesson.value?.video_url || '').trim()
+  if (!raw) return ''
+  return /^(https?:\/\/|\/)/i.test(raw) ? raw : ''
 })
 
 function withOffering(path) {
   const offering = offeringId.value
   return offering ? { path, query: { offering_id: offering } } : path
+}
+
+function isChapterExpanded(chapter, index) {
+  if (chapter.id in expandedChapters) return expandedChapters[chapter.id]
+  if (currentEntry.value && currentEntry.value.chapterId === chapter.id) return true
+  return chapters.value.length <= 2 && index === 0
+}
+
+function toggleChapter(chapterId, index) {
+  const chapter = chapters.value[index]
+  expandedChapters[chapterId] = !isChapterExpanded(chapter, index)
+}
+
+function ensureCurrentChapterExpanded() {
+  if (currentEntry.value) {
+    expandedChapters[currentEntry.value.chapterId] = true
+  }
+}
+
+function lessonDisplayLabel(chapterNumber, lessonIndex, title) {
+  const clean = String(title || '').trim()
+  if (/^\d+\.\d+/.test(clean)) return clean
+  return `${chapterNumber}.${lessonIndex + 1}  ${clean}`
+}
+
+function isLessonCompleted(id) {
+  return completedLessonIds.value.has(Number(id)) || completedLessonIds.value.has(String(id))
+}
+
+function setLessonCompletedLocal(id, completed) {
+  const next = new Set(completedLessonIds.value)
+  if (completed) next.add(Number(id))
+  else {
+    next.delete(Number(id))
+    next.delete(String(id))
+  }
+  completedLessonIds.value = next
 }
 
 // ── 本地视频播放 ────────────────────────────────────────────────────
@@ -110,7 +173,6 @@ async function fetchVideoPlayback(id) {
 }
 
 function onVideoMediaError() {
-  // 播放过程中 URL 过期后的新 Range 请求可能失败：自动重新获取一次签名
   if (videoRetryCount >= 1) {
     videoError.value = '视频加载失败，请重试'
     return
@@ -121,33 +183,66 @@ function onVideoMediaError() {
 }
 
 function retryVideo() {
-  // 手动重试：重置自动刷新计数
   videoRetryCount = 0
   fetchVideoPlayback(lesson.value?.id)
 }
 
-async function recordStart() {
-  // TASK-018：打开课时只记录 in_progress 与最后访问时间（服务端事实）。
-  // 静默失败不阻断学习；已完成的课时保持 completed（服务端保证）。
-  if (!lesson.value) return
-  const token = progressRequest.begin()
+// ── 进度同步（打开仅记录 in_progress，绝不自动完成） ────────────────
+async function loadCourseProgressSnapshot(cid, offering) {
+  if (typeof progressAPI.getCourse !== 'function') return
+  const scopeKey = `${cid}:${offering || ''}`
+  if (loadedProgressScope === scopeKey) return
+  const token = tocProgressRequest.begin()
   try {
-    const res = await progressAPI.start(lesson.value.id, offeringId.value)
-    if (progressRequest.isLatest(token)) lessonStatus.value = res.data.status
-  } catch { /* ignore */ }
+    const res = await progressAPI.getCourse(cid, offering)
+    if (!tocProgressRequest.isLatest(token)) return
+    const next = new Set()
+    for (const item of res?.data?.items || []) {
+      if (item?.status === 'completed') next.add(Number(item.lesson_id))
+    }
+    completedLessonIds.value = next
+    loadedProgressScope = scopeKey
+  } catch {
+    // 目录完成标记为辅助信息，失败不阻断课时阅读
+  }
+}
+
+async function recordStart() {
+  if (!lesson.value) return
+  const targetId = lesson.value.id
+  const token = progressRequest.begin()
+  progressLoading.value = true
+  progressStartFailed.value = false
+  try {
+    const res = await progressAPI.start(targetId, offeringId.value)
+    if (!progressRequest.isLatest(token)) return
+    const status = res?.data?.status || ''
+    lessonStatus.value = status
+    if (status === 'completed') setLessonCompletedLocal(targetId, true)
+  } catch {
+    if (progressRequest.isLatest(token)) progressStartFailed.value = true
+  } finally {
+    if (progressRequest.isLatest(token)) progressLoading.value = false
+  }
 }
 
 async function updateProgress(action, message) {
-  if (!lesson.value || progressBusy.value) return
+  if (!lesson.value || progressBusy.value || typeof action !== 'function') return
+  const targetId = lesson.value.id
   const token = progressRequest.begin()
   progressBusy.value = true
   try {
-    const res = await action(lesson.value.id, offeringId.value)
+    const res = await action(targetId, offeringId.value)
     if (!progressRequest.isLatest(token)) return
-    lessonStatus.value = res.data.status
+    const status = res?.data?.status || ''
+    lessonStatus.value = status
+    progressStartFailed.value = false
+    setLessonCompletedLocal(targetId, status === 'completed')
     app.showToast(message, 'success')
   } catch (e) {
-    if (progressRequest.isLatest(token)) app.showToast(e.response?.data?.detail?.message || '操作失败', 'error')
+    if (progressRequest.isLatest(token)) {
+      app.showToast(e?.response?.data?.detail?.message || '操作失败，请稍后重试', 'error')
+    }
   } finally {
     if (progressRequest.isLatest(token)) progressBusy.value = false
   }
@@ -169,8 +264,11 @@ async function fetchData(id, cid) {
   videoRequest.invalidate()
   loading.value = true
   forbidden.value = false
+  fetchError.value = false
   lesson.value = null
   lessonStatus.value = ''
+  progressLoading.value = false
+  progressStartFailed.value = false
   progressBusy.value = false
   resetVideoState()
   try {
@@ -183,10 +281,14 @@ async function fetchData(id, cid) {
       chapters.value = chapterItems
       course.value = cRes.data
       loadedCourseId = cid
+      loadedProgressScope = null
+      completedLessonIds.value = new Set()
     }
+    loadCourseProgressSnapshot(cid, offeringId.value)
     const found = await findOrFetchLesson(id)
     if (!lessonRequest.isLatest(token) || !found) return
     lesson.value = found
+    ensureCurrentChapterExpanded()
     recordStart()
     if (found.content_type === 'notebook') {
       router.replace(withOffering(`/student/courses/${cid}/notebook/${found.id}`))
@@ -198,6 +300,7 @@ async function fetchData(id, cid) {
     if (e.response?.status === 403) {
       forbidden.value = true
     } else if (e.response?.status !== 404) {
+      fetchError.value = true
       app.showToast('加载课时失败', 'error')
     }
   } finally {
@@ -205,9 +308,9 @@ async function fetchData(id, cid) {
   }
 }
 
-function goLesson(lessonId) {
-  dropdownOpen.value = false
-  router.push(withOffering(`/student/courses/${courseId.value}/lessons/${lessonId}`))
+function goLesson(targetId, dismiss) {
+  dismiss?.()
+  router.push(withOffering(`/student/courses/${courseId.value}/lessons/${targetId}`))
 }
 
 function goPrev() {
@@ -218,33 +321,37 @@ function goNext() {
   if (nextLesson.value) goLesson(nextLesson.value.lesson.id)
 }
 
-function goCourse() {
+function goCourse(dismiss) {
+  dismiss?.()
   router.push(withOffering(`/student/courses/${courseId.value}`))
 }
 
-// ── 内容分段：将 markdown 拆分为文字块和代码块 ──────────────────────
+function goNotebook() {
+  if (!lesson.value) return
+  router.push(withOffering(`/student/courses/${courseId.value}/notebook/${lesson.value.id}`))
+}
+
+// ── 内容分段：将 Markdown 拆分为文字块与代码块 ────────────────────
+function addHeadingIds(html, startIndex) {
+  let idx = startIndex
+  return html.replace(/<(h[23])>/g, (_, tag) => `<${tag} id="section-${idx++}">`)
+}
 
 const contentBlocks = computed(() => {
   const src = lesson.value?.content || ''
-  if (!src.trim()) return [{ type: 'markdown', content: src }]
-
+  if (!src.trim()) return []
   const blocks = []
-  // 按 ``` 代码围栏拆分
   const parts = src.split(/(```[\s\S]*?```)/g)
   let headingIndex = 0
-
   for (const part of parts) {
     if (part.startsWith('```')) {
       const lines = part.split('\n')
-      const langLine = lines[0].replace(/```/g, '').trim()
-      const language = langLine || 'python'
-      // 去掉首尾行（``` 标记行）
+      const language = lines[0].replace(/```/g, '').trim() || 'python'
       const code = lines.slice(1, -1).join('\n')
       blocks.push({ type: 'code', code, language })
     } else if (part.trim()) {
       const html = marked.parse(part, { async: false })
       const safe = sanitizeHtml(typeof html === 'string' ? html : '')
-      // 给 h2/h3 生成 id 以便 TOC 定位
       const withIds = addHeadingIds(safe, headingIndex)
       headingIndex += (safe.match(/<h[23]/g) || []).length
       blocks.push({ type: 'markdown', html: withIds })
@@ -253,15 +360,7 @@ const contentBlocks = computed(() => {
   return blocks
 })
 
-function addHeadingIds(html, startIndex) {
-  let idx = startIndex
-  return html.replace(/<(h[23])>/g, (_, tag) => {
-    return `<${tag} id="section-${idx++}">`
-  })
-}
-
-// ── TOC 目录 + 滚动监听 ───────────────────────────────────────────
-
+// ── 页内小节 TOC + 滚动监听（保留卸载清理） ─────────────────────────
 const tocItems = ref([])
 const activeTocId = ref('')
 let tocObserver = null
@@ -285,81 +384,60 @@ function extractTOC() {
     const headings = container.querySelectorAll('h2, h3')
     headings.forEach(h => {
       const id = h.getAttribute('id') || h.textContent?.replace(/\s+/g, '-').toLowerCase()
-      if (!h.id) h.id = id
-      items.push({
-        id,
-        text: h.textContent?.trim() || '',
-        level: h.tagName === 'H2' ? 2 : 3,
-      })
+      if (!h.id && id) h.id = id
+      if (id) {
+        items.push({
+          id,
+          text: h.textContent?.trim() || '',
+          level: h.tagName === 'H2' ? 2 : 3,
+        })
+      }
     })
   })
   tocItems.value = items
-  // 重建 IntersectionObserver
   setupTocObserver()
 }
 
 function setupTocObserver() {
   if (tocObserver) tocObserver.disconnect()
+  if (typeof IntersectionObserver === 'undefined') return
   const headingEls = document.querySelectorAll('.lesson-content h2[id], .lesson-content h3[id]')
   if (headingEls.length === 0) return
   tocObserver = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
-        if (entry.isIntersecting) {
-          activeTocId.value = entry.target.id
-        }
+        if (entry.isIntersecting) activeTocId.value = entry.target.id
       }
     },
-    { rootMargin: '-80px 0px -60% 0px' }
+    { rootMargin: '-80px 0px -60% 0px' },
   )
   headingEls.forEach(el => tocObserver.observe(el))
 }
 
-function scrollToHeading(id) {
+function scrollToHeading(id, dismiss) {
   activeTocId.value = id
+  dismiss?.()
   const el = document.getElementById(id)
   if (el) {
-    const topbar = document.querySelector('.lesson-topbar')
-    const offset = (topbar?.offsetHeight || 48) + 12
-    const top = el.getBoundingClientRect().top + window.pageYOffset - offset
-    window.scrollTo({ top, behavior: 'smooth' })
+    const top = el.getBoundingClientRect().top + window.scrollY - 88
+    window.scrollTo?.({ top, behavior: 'smooth' })
   }
 }
 
-function toggleDropdown() {
-  dropdownOpen.value = !dropdownOpen.value
-}
-
-// 点击外部关闭下拉
-function onDocClick(e) {
-  const el = document.getElementById('chapter-dropdown')
-  if (el && !el.contains(e.target)) dropdownOpen.value = false
-}
-
 onMounted(() => {
-  document.addEventListener('click', onDocClick)
+  nextTick(() => { scheduleTOC(200) })
 })
 
-// TOC 在 DOM 更新后提取
-onMounted(() => {
-  nextTick(() => {
-    scheduleTOC(200)
-  })
-})
-
-// 监听内容变化重新提取 TOC
 watch(() => lesson.value?.content, () => {
-  nextTick(() => {
-    scheduleTOC(300)
-  })
+  nextTick(() => { scheduleTOC(300) })
 })
 
 onBeforeUnmount(() => {
   lessonRequest.invalidate()
   progressRequest.invalidate()
+  tocProgressRequest.invalidate()
   videoRequest.invalidate()
   tocDisposed = true
-  document.removeEventListener('click', onDocClick)
   for (const timerId of tocTimerIds) clearTimeout(timerId)
   tocTimerIds.clear()
   tocObserver?.disconnect()
@@ -370,112 +448,185 @@ watch([lessonId, courseId, offeringId], ([id, cid]) => fetchData(id, cid), { imm
 </script>
 
 <template>
-  <AppLayout content-mode="reading">
-    <!-- Loading -->
-    <div v-if="loading" class="lesson-loading">
-      <div class="skeleton" style="height:22px;width:360px;margin-bottom:16px"></div>
-      <div class="skeleton" style="height:14px;width:100%;margin-bottom:8px" v-for="i in 8" :key="i"></div>
-    </div>
+  <AppLayout content-mode="reading" :mobile-title="lesson?.title || '课时学习'">
+    <template #sidebar="{ dismiss }">
+      <div class="toc-sidebar">
+        <div class="toc-sidebar-head">
+          <p class="toc-sidebar-title">课程目录</p>
+          <p v-if="course?.title" class="toc-sidebar-course">{{ course.title }}</p>
+        </div>
 
-    <!-- 无权访问或课程不可见 -->
-    <div v-else-if="forbidden" class="empty-state">
-      <p>无权访问或课程不可见</p>
-      <button class="btn-primary" @click="goCourse" style="margin-top:12px">返回课程详情</button>
-    </div>
-
-    <!-- Not found -->
-    <div v-else-if="!lesson" class="empty-state">
-      <p>课时不存在</p>
-      <button class="btn-primary" @click="goCourse" style="margin-top:12px">返回课程</button>
-    </div>
-
-    <!-- Lesson content -->
-    <div v-else class="lesson-layout">
-      <!-- ── Sticky Top Nav Bar ────────────────────────────────────────── -->
-      <div class="lesson-topbar">
-        <div class="topbar-inner">
-          <button class="topbar-back" @click="goCourse">
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3L5 8l5 5"/></svg>
-            返回课程
-          </button>
-          <div class="topbar-breadcrumb">
-            <template v-if="currentChapterTitle">
-              <span class="topbar-crumb">{{ currentChapterTitle }}</span>
-              <span class="topbar-sep">›</span>
-            </template>
-            <span class="topbar-crumb current">{{ lesson.title }}</span>
-          </div>
-
-          <!-- Chapter dropdown -->
-          <div class="dropdown-wrap" id="chapter-dropdown">
-            <button class="btn-ghost btn-sm dropdown-trigger" @click.stop="toggleDropdown">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3"><rect x="2" y="2" width="10" height="10" rx="1"/><path d="M5 6h4M5 9h2"/></svg>
-              快速跳转
-              <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 3.5l3 3 3-3"/></svg>
+        <nav v-if="chapters.length" class="toc-chapters" aria-label="课程章节目录">
+          <div v-for="(ch, ci) in chapters" :key="ch.id" class="toc-chapter-group">
+            <button
+              type="button"
+              class="toc-chapter-btn"
+              :aria-expanded="isChapterExpanded(ch, ci)"
+              @click="toggleChapter(ch.id, ci)"
+            >
+              <span class="toc-chapter-num">第 {{ (ch.order_index ?? ci) + 1 }} 章</span>
+              <span class="toc-chapter-title">{{ ch.title }}</span>
+              <AppIcon
+                :name="isChapterExpanded(ch, ci) ? 'chevron-down' : 'chevron-right'"
+                :size="15"
+                class="toc-chapter-chevron"
+                aria-hidden="true"
+              />
             </button>
-            <transition name="dropdown-fade">
-              <div v-if="dropdownOpen" class="dropdown-menu">
-                <div v-for="ch in chapters" :key="ch.id" class="dropdown-group">
-                  <div class="dropdown-chapter">第{{ ch.order_index + 1 }}章  {{ ch.title }}</div>
-                  <div
-                    v-for="l in ch.lessons" :key="l.id"
-                    class="dropdown-item"
-                    :class="{ active: l.id === lesson.id }"
-                    @click.stop="goLesson(l.id)"
-                  >
-                    <span class="dropdown-item-icon">
-                      <template v-if="l.content_type === 'markdown'">📖</template>
-                      <template v-else-if="l.content_type === 'video'">🎥</template>
-                      <template v-else>📓</template>
-                    </span>
-                    {{ l.title }}
-                  </div>
-                </div>
-              </div>
-            </transition>
+
+            <div v-if="isChapterExpanded(ch, ci) && ch.lessons?.length" class="ws-side-links toc-lesson-list">
+              <button
+                v-for="(item, li) in ch.lessons"
+                :key="item.id"
+                type="button"
+                class="ws-side-link toc-lesson-link"
+                :class="{
+                  'is-active': String(item.id) === String(lessonId),
+                  'is-completed': isLessonCompleted(item.id),
+                }"
+                :aria-current="String(item.id) === String(lessonId) ? 'page' : undefined"
+                @click="goLesson(item.id, dismiss)"
+              >
+                <span class="toc-lesson-text">
+                  {{ lessonDisplayLabel((ch.order_index ?? ci) + 1, li, item.title) }}
+                </span>
+                <AppIcon
+                  v-if="isLessonCompleted(item.id)"
+                  name="check"
+                  :size="14"
+                  class="toc-done-icon"
+                  aria-label="已完成"
+                />
+              </button>
+            </div>
           </div>
+        </nav>
+        <p v-else-if="!loading" class="ws-side-note">暂无章节目录。</p>
+
+        <template v-if="tocItems.length >= 2">
+          <div class="ws-side-rule"></div>
+          <div class="ws-side-heading-row" style="margin-top:0">
+            <p class="ws-side-heading">本节小节</p>
+          </div>
+          <nav class="ws-side-links" aria-label="本节小节目录">
+            <a
+              v-for="item in tocItems"
+              :key="item.id"
+              :href="`#${item.id}`"
+              class="ws-side-link toc-anchor-link"
+              :class="{ 'is-sub': item.level === 3, 'is-active': item.id === activeTocId }"
+              @click.prevent="scrollToHeading(item.id, dismiss)"
+            >
+              {{ item.text }}
+            </a>
+          </nav>
+        </template>
+
+        <div class="ws-side-rule"></div>
+        <button type="button" class="ws-side-action" @click="goCourse(dismiss)">
+          <AppIcon name="back" :size="15" aria-hidden="true" />
+          返回课程
+        </button>
+      </div>
+    </template>
+
+    <div class="ws-page lesson-page">
+      <div v-if="loading" class="lesson-loading" aria-busy="true">
+        <div class="skeleton-bar is-title"></div>
+        <div class="skeleton-bar is-sub"></div>
+        <div class="skeleton-bar"></div>
+        <div class="skeleton-bar"></div>
+        <div class="skeleton-bar is-short"></div>
+      </div>
+
+      <div v-else-if="forbidden" class="ws-empty empty-state">
+        <strong>无权访问或课程不可见</strong>
+        <p>请确认你已加入该课程并拥有对应教学班访问权限。</p>
+        <button type="button" class="ws-btn ws-btn-primary" @click="goCourse()">返回课程详情</button>
+      </div>
+
+      <div v-else-if="fetchError" class="ws-empty empty-state" role="alert">
+        <strong>加载课时失败</strong>
+        <p>请检查网络后重试。</p>
+        <div class="error-actions">
+          <button type="button" class="ws-btn ws-btn-primary retry-btn" @click="fetchData(lessonId, courseId)">
+            <AppIcon name="refresh" :size="14" aria-hidden="true" />
+            重试
+          </button>
+          <button type="button" class="ws-btn" @click="goCourse()">返回课程</button>
         </div>
       </div>
 
-      <!-- ── Body row: 正文 + TOC 双栏 ────────────────────────────────── -->
-      <div class="lesson-row">
-        <!-- 正文列 -->
-        <div class="lesson-body">
-          <!-- Meta info -->
-          <div class="lesson-meta-row">
-            <span class="meta-tag">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="7"/><path d="M8 4v4l3 2"/></svg>
-              预计 12 分钟
-            </span>
-            <span class="meta-dot">·</span>
-            <span class="meta-tag">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
-              4 个知识点
-            </span>
-            <span class="meta-dot">·</span>
-            <span class="meta-tag">
-              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="2" width="12" height="12" rx="2"/><path d="M5.5 6.5l2 2 3-4"/></svg>
-              2 个练习
-            </span>
+      <div v-else-if="!lesson" class="ws-empty empty-state">
+        <strong>课时不存在</strong>
+        <p>该课时可能已被移除、未发布或不属于当前课程。</p>
+        <button type="button" class="ws-btn ws-btn-primary" @click="goCourse()">返回课程</button>
+      </div>
+
+      <article v-else class="lesson-article">
+        <header class="ws-page-head lesson-head">
+          <div class="lesson-head-copy">
+            <h1 class="ws-page-title lesson-title">{{ lesson.title }}</h1>
+            <div class="ws-page-sub lesson-meta">
+              <button type="button" class="ws-link topbar-back" @click="goCourse()">
+                <AppIcon name="back" :size="14" aria-hidden="true" />
+                返回课程
+              </button>
+              <template v-if="currentChapterLabel">
+                <span class="meta-text">{{ currentChapterLabel }}</span>
+                <span class="meta-sep" aria-hidden="true">/</span>
+                <span class="meta-text ws-mono">课时 {{ currentLessonCode }}</span>
+              </template>
+            </div>
           </div>
 
-          <!-- Content blocks -->
+          <div class="ws-page-actions lesson-head-actions">
+            <button
+              type="button"
+              class="ws-btn"
+              :disabled="!prevLesson"
+              :title="prevLesson?.lesson?.title"
+              @click="goPrev"
+            >
+              上一课
+            </button>
+            <button
+              type="button"
+              class="ws-btn ws-btn-primary"
+              :disabled="!nextLesson"
+              :title="nextLesson?.lesson?.title"
+              @click="goNext"
+            >
+              下一课
+              <AppIcon name="arrow-right" :size="15" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        <div class="lesson-body">
           <template v-if="lesson.content_type === 'markdown'">
-            <template v-for="(block, bi) in contentBlocks" :key="bi">
-              <SafeHtml v-if="block.type === 'markdown'" class="lesson-content" :html="block.html" />
-              <CodeBlock v-else :code="block.code" :language="block.language" :filename="'example.' + (block.language === 'python' ? 'py' : block.language)" />
+            <template v-if="contentBlocks.length">
+              <template v-for="(block, bi) in contentBlocks" :key="bi">
+                <SafeHtml v-if="block.type === 'markdown'" class="lesson-content" :html="block.html" />
+                <CodeBlock
+                  v-else
+                  :code="block.code"
+                  :language="block.language"
+                  :filename="`example.${block.language === 'python' ? 'py' : block.language}`"
+                />
+              </template>
             </template>
+            <p v-else class="ws-empty">本课时暂无讲义正文。</p>
           </template>
 
           <div v-else-if="lesson.content_type === 'video'" class="lesson-video">
-            <!-- 本地上传：内嵌播放器 -->
             <template v-if="lesson.video_source === 'upload'">
               <div class="video-wrapper">
-                <p v-if="videoLoading" class="video-state">视频加载中…</p>
-                <p v-else-if="videoError" class="video-state video-error">
-                  {{ videoError }}
-                  <button class="btn-ghost btn-sm" type="button" @click="retryVideo">重新加载视频</button>
-                </p>
+                <p v-if="videoLoading" class="video-state" role="status">视频加载中…</p>
+                <div v-else-if="videoError" class="video-state video-error" role="alert">
+                  <p>{{ videoError }}</p>
+                  <button type="button" class="ws-btn ws-btn-sm" @click="retryVideo">重新加载视频</button>
+                </div>
                 <video
                   v-else-if="videoPlaybackUrl"
                   controls
@@ -488,413 +639,508 @@ watch([lessonId, courseId, offeringId], ([id, cid]) => fetchData(id, cid), { imm
                 <p v-else class="video-state">视频暂不可用</p>
               </div>
             </template>
-            <!-- 外链：打开视频按钮 -->
+
             <template v-else>
-              <div v-if="lesson.video_url" class="video-wrapper">
+              <div v-if="safeVideoUrl" class="video-wrapper">
                 <div class="video-placeholder">
-                  <svg width="48" height="48" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1" opacity="0.3"><circle cx="24" cy="24" r="20"/><path d="M20 16v16l12-8z"/></svg>
-                  <p class="text-sm text-secondary" style="margin-top:12px">视频课时：{{ lesson.title }}</p>
-                  <a :href="lesson.video_url" target="_blank" rel="noopener noreferrer" class="btn-primary" style="margin-top:12px;display:inline-flex;align-items:center;gap:6px">打开视频</a>
+                  <AppIcon name="video" :size="36" class="video-icon" aria-hidden="true" />
+                  <p class="video-caption">视频课时：{{ lesson.title }}</p>
+                  <a
+                    :href="safeVideoUrl"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="ws-btn ws-btn-primary btn-primary"
+                  >
+                    打开视频
+                  </a>
                 </div>
               </div>
-              <div v-else class="empty-state"><p>视频暂不可用</p></div>
+              <div v-else class="ws-empty empty-state">
+                <strong>视频暂不可用</strong>
+                <p>当前未配置可访问的视频地址。</p>
+              </div>
             </template>
           </div>
 
-          <div v-else class="lesson-notebook">
-            <p>Notebook 课时：{{ lesson.title }}</p>
-          </div>
-
-          <!-- Bottom nav -->
-          <hr class="lesson-divider" />
-          <div class="lesson-nav">
-            <button v-if="prevLesson" class="nav-btn nav-prev" @click="goPrev" :title="prevLesson.lesson.title">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M9 3L4 7l5 5"/></svg>
-              <span class="nav-label">上一课</span>
-              <span class="nav-title">{{ prevLesson.lesson.title }}</span>
-            </button>
-            <div v-else class="nav-btn nav-prev disabled">
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M9 3L4 7l5 5"/></svg>
-              <span class="nav-label">上一课</span>
-            </div>
-
-            <!-- TASK-018：显式完成/撤回——打开课时只记录 in_progress，不自动完成 -->
-            <button
-              type="button"
-              class="nav-btn nav-complete"
-              :class="{ 'is-completed': lessonStatus === 'completed' }"
-              :disabled="progressBusy || !lessonStatus"
-              :aria-label="lessonStatus === 'completed' ? '撤回完成标记' : '标记完成本课时'"
-              @click="lessonStatus === 'completed' ? revertLesson() : completeLesson()"
-            >
-              <svg v-if="lessonStatus === 'completed'" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="7"/><path d="M5.5 8.5l2 2 3-4"/></svg>
-              <svg v-else width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="7"/></svg>
-              <span class="nav-label">{{ lessonStatus === 'completed' ? '已学完 · 点击撤回' : '完成本课时' }}</span>
-            </button>
-
-            <button v-if="nextLesson" class="nav-btn nav-next" @click="goNext" :title="nextLesson.lesson.title">
-              <span class="nav-title">{{ nextLesson.lesson.title }}</span>
-              <span class="nav-label">下一课</span>
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5 3l5 4-5 5"/></svg>
-            </button>
-            <div v-else class="nav-btn nav-next disabled">
-              <span class="nav-label">下一课</span>
-              <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M5 3l5 4-5 5"/></svg>
-            </div>
+          <div v-else class="ws-empty lesson-notebook">
+            <strong>Notebook 课时：{{ lesson.title }}</strong>
+            <button type="button" class="ws-btn ws-btn-primary" @click="goNotebook">进入实验环境</button>
           </div>
         </div>
 
-        <!-- TOC 目录列 -->
-        <aside class="lesson-toc">
-          <h4 class="toc-title">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="3" cy="3" r="1.5"/><circle cx="3" cy="8" r="1.5"/><circle cx="3" cy="13" r="1.5"/><path d="M7 3h7M7 8h7M7 13h7"/></svg>
-            目录
-          </h4>
-          <nav class="toc-nav">
-            <a
-              v-for="item in tocItems" :key="item.id"
-              :href="'#' + item.id"
-              class="toc-link"
-              :class="{ 'toc-sub': item.level === 3, 'toc-active': item.id === activeTocId }"
-              @click.prevent="scrollToHeading(item.id)"
-            >{{ item.text }}</a>
-          </nav>
-          <p v-if="tocItems.length === 0" class="toc-empty">暂无目录</p>
-        </aside>
-      </div>
+        <footer class="lesson-footer">
+          <div class="lesson-completion">
+            <span v-if="lessonStatus === 'completed'" class="completion-state is-done">
+              <AppIcon name="check" :size="16" aria-hidden="true" />
+              本课时已完成
+            </span>
+            <span v-else-if="progressLoading" class="completion-state" role="status">
+              正在同步学习状态…
+            </span>
+            <span v-else-if="progressStartFailed" class="completion-state">
+              学习状态同步暂不可用
+            </span>
+            <span v-else class="completion-state">
+              本课时学习中（阅读后可手动标记完成）
+            </span>
+
+            <button
+              v-if="lessonStatus === 'completed'"
+              type="button"
+              class="ws-link nav-complete is-completed"
+              :disabled="progressBusy"
+              aria-label="撤回完成标记"
+              @click="revertLesson"
+            >
+              {{ progressBusy ? '处理中…' : '撤回完成标记' }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="ws-btn ws-btn-primary nav-complete"
+              :disabled="progressBusy || progressLoading"
+              aria-label="标记完成本课时"
+              @click="completeLesson"
+            >
+              <AppIcon name="check" :size="15" aria-hidden="true" />
+              {{ progressBusy ? '保存中…' : '标记为已完成' }}
+            </button>
+          </div>
+
+          <div class="lesson-pager">
+            <button
+              v-if="prevLesson"
+              type="button"
+              class="ws-link pager-link"
+              @click="goPrev"
+            >
+              <AppIcon name="back" :size="14" aria-hidden="true" />
+              上一课：{{ prevLesson.lesson.title }}
+            </button>
+            <span v-else class="ws-muted pager-placeholder">已是第一课</span>
+
+            <button
+              v-if="nextLesson"
+              type="button"
+              class="ws-link pager-link is-next"
+              @click="goNext"
+            >
+              下一课：{{ nextLesson.lesson.title }}
+              <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
+            </button>
+            <span v-else class="ws-muted pager-placeholder">已是最后一课</span>
+          </div>
+        </footer>
+      </article>
     </div>
   </AppLayout>
 </template>
 
 <style scoped>
-/* ═══════════════════════════════════════════════════════════════════════
-   Lesson View — 分段渲染 + TOC + 阅读排版
-   CodeBlock 组件替代 :deep(pre) 代码块样式
-   ═══════════════════════════════════════════════════════════════════════ */
-
-/* ── Layout ─────────────────────────────────────────────────────────── */
-.lesson-layout { }
-.lesson-loading { padding: var(--space-4) 0; }
-
-/* ── Sticky Top Bar（全宽，跨 flex 行上方） ──────────────────────────── */
-.lesson-topbar {
-  position: sticky; top: var(--header-height); z-index: 20;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  margin: 0 0 var(--space-4);
-  padding: 0 var(--space-4);
-}
-.topbar-inner {
-  display: flex; align-items: center; gap: 16px;
-  height: 48px; max-width: 1080px; margin: 0 auto;
+.toc-sidebar {
+  display: flex;
+  flex-direction: column;
 }
 
-/* ── Body row：正文 + TOC 双栏 ────────────────────────────────────── */
-.lesson-row {
-  display: flex; justify-content: center; gap: 48px;
-  max-width: 1080px; margin: 0 auto;
-  padding-top: 4px;
+.toc-sidebar-head {
+  padding: 4px 10px 14px;
 }
 
-/* 正文列 */
+.toc-sidebar-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ws-ink, #222a29);
+}
+
+.toc-sidebar-course {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--ws-muted, #596862);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.toc-chapters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toc-chapter-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.toc-chapter-btn {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  align-items: center;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--ws-radius, 4px);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.toc-chapter-btn:hover {
+  background: #eceee8;
+}
+
+.toc-chapter-num {
+  grid-column: 1;
+  font-size: 12px;
+  color: var(--ws-muted, #596862);
+}
+
+.toc-chapter-title {
+  grid-column: 1;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ws-ink, #222a29);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.toc-chapter-chevron {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  color: var(--ws-muted, #596862);
+}
+
+.toc-lesson-list {
+  margin-top: 2px;
+}
+
+.toc-lesson-link {
+  font-size: 13px;
+  padding: 7px 10px 7px 14px;
+}
+
+.toc-lesson-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.toc-done-icon {
+  flex-shrink: 0;
+  color: var(--ws-primary, #136548);
+}
+
+.toc-anchor-link {
+  font-size: 13px;
+  color: var(--ws-muted, #596862);
+  padding: 5px 10px;
+}
+
+.toc-anchor-link.is-sub {
+  padding-left: 22px;
+  font-size: 12px;
+}
+
+.lesson-page {
+  max-width: 820px;
+  margin: 0 auto;
+}
+
+.lesson-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 0;
+}
+
+.skeleton-bar {
+  height: 14px;
+  width: 100%;
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-surface-subtle, #f0f2ed);
+}
+
+.skeleton-bar.is-title { height: 32px; width: 62%; }
+.skeleton-bar.is-sub { height: 14px; width: 34%; margin-bottom: 12px; }
+.skeleton-bar.is-short { width: 48%; }
+
+.error-actions {
+  display: flex;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.lesson-article {
+  display: flex;
+  flex-direction: column;
+}
+
+.lesson-head {
+  padding-bottom: 20px;
+  margin-bottom: 28px;
+  border-bottom: 1px solid var(--ws-border, #e1e4df);
+}
+
+.lesson-head-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+.lesson-title {
+  overflow-wrap: anywhere;
+}
+
+.lesson-meta {
+  gap: 8px 14px;
+  font-size: var(--ws-secondary-size, 13px);
+}
+
+.meta-sep {
+  color: var(--ws-border-strong, #cfd5cf);
+}
+
 .lesson-body {
-  flex: 1; min-width: 0; max-width: 780px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
 }
 
-/* TOC 目录列 */
-.lesson-toc {
-  width: 200px; flex-shrink: 0;
-  position: sticky; top: 68px; align-self: flex-start;
-  max-height: calc(100vh - 100px); overflow-y: auto;
-  padding: 8px 0 32px;
-}
-@media (max-width: 1100px) {
-  .lesson-row { gap: 24px; }
-  .lesson-toc { width: 160px; }
-}
-@media (max-width: 900px) {
-  .lesson-toc { display: none; }
-  .lesson-body { max-width: 100%; }
-  .topbar-inner { max-width: 100%; }
-}
-.topbar-back {
-  display: inline-flex; align-items: center; gap: 4px;
-  background: none; border: none; padding: 4px 8px;
-  color: var(--muted); font-size: var(--text-sm); font-weight: 500;
-  cursor: pointer; border-radius: var(--radius-sm);
-  transition: color var(--duration-fast) var(--ease-out);
-  white-space: nowrap; flex-shrink: 0;
-}
-.topbar-back:hover { color: var(--accent); }
-.topbar-breadcrumb {
-  display: flex; align-items: center; gap: 6px;
-  min-width: 0; flex: 1;
-}
-.topbar-crumb {
-  font-size: var(--text-sm); color: var(--muted);
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.topbar-crumb.current { color: var(--fg); font-weight: 500; }
-.topbar-sep { color: var(--faint); font-size: var(--text-sm); }
-
-/* ── Dropdown ──────────────────────────────────────────────────────── */
-.dropdown-wrap { position: relative; flex-shrink: 0; }
-.dropdown-trigger {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: var(--text-xs); white-space: nowrap;
-}
-.dropdown-menu {
-  position: absolute; right: 0; top: 100%; z-index: 50;
-  margin-top: 4px; min-width: 280px; max-height: 420px; overflow-y: auto;
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius-lg); box-shadow: var(--shadow-lg);
-  padding: var(--space-2);
-}
-.dropdown-group { margin-bottom: var(--space-1); }
-.dropdown-chapter {
-  font-size: var(--text-xs); font-weight: 600; color: var(--muted);
-  padding: 6px 10px 4px; text-transform: uppercase; letter-spacing: 0.04em;
-}
-.dropdown-item {
-  display: flex; align-items: center; gap: var(--space-2);
-  padding: 7px 10px; border-radius: var(--radius-md);
-  font-size: var(--text-sm); color: var(--fg); cursor: pointer;
-  transition: background var(--duration-fast) var(--ease-out);
-}
-.dropdown-item:hover { background: var(--surface-subtle); }
-.dropdown-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 500; }
-.dropdown-item-icon { font-size: 12px; flex-shrink: 0; }
-
-.dropdown-fade-enter-active,
-.dropdown-fade-leave-active { transition: all var(--duration-fast) var(--ease-out); }
-.dropdown-fade-enter-from,
-.dropdown-fade-leave-to { opacity: 0; transform: translateY(-4px); }
-
-/* ── Meta Info Row ──────────────────────────────────────────────────── */
-.lesson-meta-row {
-  display: flex; align-items: center; gap: 8px;
-  padding: 20px 0 12px;
-}
-.meta-tag {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-size: var(--text-xs); font-weight: 500;
-  color: var(--accent); background: var(--accent-soft);
-  padding: 4px 10px; border-radius: var(--radius-full);
-}
-.meta-dot { color: var(--faint); font-size: var(--text-xs); }
-
-/* ── Markdown Content Block ─────────────────────────────────────────── */
 .lesson-content {
-  max-width: 780px; margin: 0 auto;
-  font-size: 16px; line-height: 1.85; color: oklch(0.32 0.02 155);
+  font-size: 15px;
+  line-height: 1.85;
+  color: var(--ws-ink, #222a29);
+  overflow-wrap: anywhere;
 }
 
 .lesson-content :deep(h1) {
-  font-family: var(--font-display);
-  font-size: 32px; font-weight: 700;
-  color: var(--fg); margin: 0 0 20px;
-  letter-spacing: -0.025em; line-height: 1.2;
+  margin: 0 0 18px;
+  font-family: var(--ws-font-title, Georgia, serif);
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--ws-ink, #222a29);
 }
 
 .lesson-content :deep(h2) {
-  font-family: var(--font-display);
-  font-size: 24px; font-weight: 600;
-  color: var(--fg); margin: 36px 0 12px;
-  padding-top: 20px;
-  border-top: 1px solid var(--border);
-  letter-spacing: -0.02em; line-height: 1.3;
+  margin: 32px 0 12px;
+  font-family: var(--ws-font-title, Georgia, serif);
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--ws-ink, #222a29);
 }
-.lesson-content :deep(h2:first-of-type) {
-  border-top: none; padding-top: 0; margin-top: 8px;
+
+.lesson-content :deep(h2:first-child) {
+  margin-top: 0;
 }
 
 .lesson-content :deep(h3) {
-  font-size: 19px; font-weight: 600;
-  color: var(--fg); margin: 24px 0 8px;
+  margin: 24px 0 8px;
+  font-size: 17px;
+  font-weight: 600;
   line-height: 1.4;
+  color: var(--ws-ink, #222a29);
 }
 
 .lesson-content :deep(p) {
-  margin: 12px 0; color: oklch(0.32 0.02 155); font-size: 16px; line-height: 1.85;
+  margin: 12px 0;
 }
 
 .lesson-content :deep(a) {
-  color: var(--accent); text-decoration: none;
+  color: var(--ws-primary, #136548);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
-.lesson-content :deep(a:hover) { color: var(--accent-hover); text-decoration: underline; }
 
 .lesson-content :deep(code:not(pre code)) {
-  font-family: var(--font-mono); font-size: 0.88em;
-  background: var(--surface-subtle); color: var(--accent);
-  padding: 2px 6px; border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-}
-
-.lesson-content :deep(table) {
-  width: 100%; border-collapse: collapse; margin: 16px 0;
-  font-size: var(--text-sm);
-}
-.lesson-content :deep(th) {
-  text-align: left; padding: 10px 14px; border-bottom: 2px solid var(--border);
-  font-size: var(--text-xs); font-weight: 600; text-transform: uppercase;
-  letter-spacing: 0.04em; color: var(--muted); background: var(--surface-subtle);
-}
-.lesson-content :deep(td) {
-  padding: 10px 14px; border-bottom: 1px solid var(--border); color: oklch(0.32 0.02 155);
+  padding: 2px 6px;
+  border: 1px solid var(--ws-border, #e1e4df);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-primary, #136548);
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 0.88em;
 }
 
 .lesson-content :deep(blockquote) {
-  background: var(--warning-bg); border-left: 3px solid var(--warning);
-  padding: var(--space-3) var(--space-4); margin: 16px 0;
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  font-size: 15px; color: var(--warning); line-height: 1.75;
+  margin: 20px 0;
+  padding: 14px 18px;
+  border-left: 3px solid #8a9b93;
+  border-radius: 0 var(--ws-radius, 4px) var(--ws-radius, 4px) 0;
+  background: var(--ws-surface-subtle, #f4f5f1);
+  color: var(--ws-ink, #222a29);
+  font-size: 14px;
+  line-height: 1.75;
 }
-.lesson-content :deep(blockquote p) { margin: 4px 0; color: inherit; }
+
+.lesson-content :deep(blockquote p) {
+  margin: 0;
+}
+
+.lesson-content :deep(ul),
+.lesson-content :deep(ol) {
+  margin: 12px 0;
+  padding-left: 24px;
+}
+
+.lesson-content :deep(li) {
+  margin: 4px 0;
+}
+
+.lesson-content :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 16px 0;
+  font-size: 14px;
+}
+
+.lesson-content :deep(th),
+.lesson-content :deep(td) {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--ws-border, #e1e4df);
+  text-align: left;
+}
+
+.lesson-content :deep(th) {
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-muted, #596862);
+  font-weight: 500;
+}
 
 .lesson-content :deep(img) {
-  max-width: 100%; border-radius: var(--radius-md); margin: var(--space-3) 0;
+  max-width: 100%;
+  height: auto;
+  margin: 14px 0;
+  border-radius: var(--ws-radius, 4px);
 }
 
-.lesson-content :deep(ul), .lesson-content :deep(ol) {
-  margin: 10px 0; padding-left: var(--space-6);
-  font-size: 16px; color: oklch(0.32 0.02 155); line-height: 1.85;
+.lesson-video {
+  margin: 4px 0;
 }
-.lesson-content :deep(li) { margin: 4px 0; }
 
-.lesson-content :deep(strong) { color: var(--fg); font-weight: 600; }
-
-/* ── Video / Notebook ──────────────────────────────────────────────── */
-.lesson-video { margin: var(--space-6) 0; }
 .video-wrapper {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius-lg); overflow: hidden;
+  border: 1px solid var(--ws-border, #e1e4df);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  overflow: hidden;
 }
-.video-placeholder {
-  text-align: center; padding: var(--space-12) var(--space-6);
-  display: flex; flex-direction: column; align-items: center;
-}
-/* 本地视频播放器：宽度 100% 跟随正文列，16:9 比例、黑色背景、圆角一致 */
+
 .lesson-video-player {
   display: block;
   width: 100%;
-  max-width: 780px;
   aspect-ratio: 16 / 9;
-  border-radius: var(--radius-lg);
-  background: var(--fg);
+  background: #101b1a;
 }
+
 .video-state {
   margin: 0;
-  padding: var(--space-10) var(--space-4);
+  padding: 40px 16px;
   text-align: center;
-  color: var(--muted);
-  font-size: var(--text-sm);
+  color: var(--ws-muted, #596862);
+  font-size: 14px;
 }
+
 .video-error {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--space-3);
-}
-.lesson-notebook { max-width: 780px; margin: var(--space-6) auto; }
-
-/* ── Divider ────────────────────────────────────────────────────────── */
-.lesson-divider {
-  border: none; border-top: 1px solid var(--border);
-  margin: 40px 0 28px;
+  gap: 12px;
 }
 
-/* ── Bottom Navigation ──────────────────────────────────────────────── */
-.lesson-nav {
-  display: flex; justify-content: space-between; align-items: stretch;
-  gap: var(--space-4); margin-bottom: 40px;
-}
-.nav-btn {
-  display: flex; align-items: center; gap: var(--space-3);
-  padding: var(--space-4); border: 1px solid var(--border);
-  border-radius: var(--radius-md); background: var(--surface);
-  cursor: pointer; transition: all var(--duration-fast) var(--ease-out);
-  flex: 1; max-width: 48%; color: var(--fg); text-align: left;
-}
-.nav-complete {
-  flex: 0 0 auto; max-width: none; justify-content: center;
-  white-space: nowrap;
-}
-.nav-complete.is-completed {
-  color: var(--success); border-color: var(--success-bg); background: var(--success-bg);
-}
-.nav-complete:disabled { opacity: .6; cursor: default; }
-.nav-btn:hover {
-  border-color: var(--border-strong); background: var(--surface-subtle);
-  box-shadow: var(--shadow-md);
-}
-.nav-btn.disabled { opacity: 0.35; cursor: not-allowed; pointer-events: none; }
-.nav-prev { justify-content: flex-start; }
-.nav-next { justify-content: flex-end; }
-.nav-label {
-  font-size: var(--text-xs); color: var(--muted);
-  font-weight: 500; white-space: nowrap;
-}
-.nav-title {
-  font-size: var(--text-sm); font-weight: 500;
-  color: var(--fg); white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis;
+.video-error p {
+  margin: 0;
+  color: var(--ws-danger, #a23e33);
 }
 
-/* ═══════════════════════════════════════════════════════════════════════
-   TOC — flex 列内 sticky 目录，带层级缩进 + 当前位置激活态
-   ═══════════════════════════════════════════════════════════════════════ */
-.toc-title {
-  display: flex; align-items: center; gap: 6px;
-  font-size: 11px; font-weight: 600;
-  color: var(--faint); text-transform: uppercase;
-  letter-spacing: 0.06em; margin: 0 0 12px;
-}
-.toc-nav {
-  display: flex; flex-direction: column; gap: 1px;
-  border-left: 1px solid var(--border);
-}
-.toc-empty {
-  font-size: var(--text-xs); color: var(--faint); margin: 0;
-}
-.toc-link {
-  display: block; padding: 5px 12px;
-  font-size: 12px; color: var(--muted);
-  text-decoration: none; border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-  transition: all var(--duration-fast) var(--ease-out);
-  line-height: 1.45; position: relative;
-  border-left: 2px solid transparent; margin-left: -1px;
-}
-.toc-link:hover {
-  color: var(--accent); background: var(--accent-soft);
-}
-.toc-link.toc-sub {
-  padding-left: 22px; font-size: 11px;
-}
-.toc-link.toc-active {
-  color: var(--accent); font-weight: 500;
-  border-left-color: var(--accent);
-  background: var(--accent-soft);
+.video-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 48px 20px;
+  text-align: center;
 }
 
-/* ── Empty state ────────────────────────────────────────────────────── */
-.empty-state {
-  text-align: center; padding: var(--space-12) var(--space-6);
-  color: var(--muted);
+.video-icon {
+  color: var(--ws-muted, #596862);
 }
-.empty-state p { font-size: var(--text-sm); margin-bottom: var(--space-3); }
 
-/* ── Responsive ─────────────────────────────────────────────────────── */
-@media (max-width: 768px) {
-  .lesson-topbar {
-    margin: -20px -16px 0; padding: 0 16px;
+.video-caption {
+  margin: 0;
+  font-size: 14px;
+  color: var(--ws-muted, #596862);
+}
+
+.lesson-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  margin-top: 36px;
+  padding-top: 20px;
+  border-top: 1px solid var(--ws-border, #e1e4df);
+}
+
+.lesson-completion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+}
+
+.completion-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ws-muted, #596862);
+}
+
+.completion-state.is-done {
+  color: var(--ws-primary, #136548);
+  font-weight: 500;
+}
+
+.lesson-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--ws-border-soft, #eef0ec);
+  font-size: var(--ws-secondary-size, 13px);
+}
+
+.pager-link {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.pager-link.is-next {
+  margin-left: auto;
+}
+
+.pager-placeholder {
+  font-size: var(--ws-secondary-size, 13px);
+}
+
+@media (max-width: 720px) {
+  .lesson-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
   }
-  .lesson-content { font-size: 15px; }
-  .lesson-content :deep(h1) { font-size: 26px; }
-  .lesson-content :deep(h2) { font-size: 20px; }
-  .lesson-content :deep(h3) { font-size: 17px; }
-  .lesson-nav { flex-direction: column; }
-  .nav-btn { max-width: 100%; }
-  .nav-title { display: none; }
-  .dropdown-menu { left: 0; right: auto; min-width: auto; width: 100%; }
+  .lesson-title {
+    font-size: 26px;
+  }
+  .lesson-head-actions {
+    justify-content: flex-start;
+  }
+  .lesson-head-actions .ws-btn {
+    flex: 1;
+  }
 }
 </style>

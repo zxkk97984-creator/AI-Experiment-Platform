@@ -21,8 +21,23 @@ vi.mock('../../../api/exams.js', () => ({
     importAudienceStudents: vi.fn(), get: vi.fn(), getQuestions: vi.fn(), createQuestion: vi.fn(), updateQuestion: vi.fn(), deleteQuestion: vi.fn(), update: vi.fn(), makeupCandidates: vi.fn(),
   },
 }))
+// The real child panels fetch their options on mount. Keep those requests
+// inside this fixture so a late HTTP error cannot navigate after unmount.
+vi.mock('../../../api/gradingVersions.js', () => ({
+  gradingVersionsAPI: {
+    list: vi.fn(async () => ({ data: { items: [] } })),
+    preflight: vi.fn(async () => ({ data: { ready: false, steps: [] } })),
+  },
+}))
+vi.mock('../../../api/offerings.js', () => ({
+  offeringsAPI: {
+    options: vi.fn(async () => ({ data: { items: [{ id: 109, course_id: 101 }] } })),
+    students: vi.fn(async () => ({ data: { items: [] } })),
+  },
+}))
 
 import { examsAPI } from '../../../api/exams.js'
+import { gradingVersionsAPI } from '../../../api/gradingVersions.js'
 import { gradebookAPI } from '../../../api/gradebook.js'
 import { useAppStore } from '../../../stores/app.js'
 import { fromTeachingLocal } from '../../../utils/teacherTime.js'
@@ -453,6 +468,7 @@ describe('ExamQuestionEditView（E03/E04）', () => {
       question_type: 'code', grading_mode: 'active', prompt: '编写求和函数',
     }))
     expect(wrapper.find('[data-testid="ai-config"]').text()).toContain('91')
+    expect(gradingVersionsAPI.list).toHaveBeenCalledWith(91, 'exam')
     expect(wrapper.find('.code-editor-page').exists()).toBe(true)
     expect(wrapper.find('.ta-dialog').exists()).toBe(false)
     expect(wrapper.findAll('button').some(node => node.text() === '保存基础信息')).toBe(true)

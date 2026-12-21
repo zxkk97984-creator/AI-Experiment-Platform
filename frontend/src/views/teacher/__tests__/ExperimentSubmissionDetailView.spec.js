@@ -17,7 +17,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: routerState.push, replace: routerState.replace }),
 }))
 
-const contextState = vi.hoisted(() => ({ readonly: false, offering: null }))
+const contextState = vi.hoisted(() => ({ readonly: false, offering: null, load: vi.fn() }))
 vi.mock('../../../components/submission/useSubmissionContext.js', () => ({
   offeringDisplay: (offering) => ({
     course: offering?.course_title || '', className: offering?.class_name || offering?.name || '',
@@ -26,7 +26,7 @@ vi.mock('../../../components/submission/useSubmissionContext.js', () => ({
   useSubmissionContext: () => ({
     state: {}, currentOffering: { get value() { return contextState.offering } }, currentTerm: { value: null },
     visibleOfferings: { value: [] }, isReadonly: { get value() { return contextState.readonly } },
-    load: vi.fn(), setOffering: vi.fn(),
+    load: (...args) => contextState.load(...args), setOffering: vi.fn(),
   }),
 }))
 
@@ -388,5 +388,15 @@ describe('F03/F04 普通实验评分工作台', () => {
     await flushPromises()
     await unsafe.findAll('button').find((button) => button.text().includes('返回提交与评分')).trigger('click')
     expect(routerState.push).toHaveBeenLastCalledWith('/teacher/submissions/unified')
+    unsafe.unmount()
+
+    contextState.readonly = true
+    contextState.load.mockClear()
+    setupRoute({ path: '/admin/submissions/21', meta: { role: 'admin' }, query: { return_to: '/teacher/submissions?page=2' } })
+    const adminPage = mountPage()
+    await flushPromises()
+    expect(contextState.load).not.toHaveBeenCalled()
+    await adminPage.findAll('button').find((button) => button.text().includes('返回提交与评分')).trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith('/admin/submissions/unified')
   })
 })

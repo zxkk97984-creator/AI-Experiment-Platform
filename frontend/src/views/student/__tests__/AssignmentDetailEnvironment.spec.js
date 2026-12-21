@@ -179,7 +179,11 @@ describe('AssignmentDetailView Phase 5: 学生端环境提示与诊断', () => {
   it('判题结果优先显示结构化中文诊断，不含裸 traceback', async () => {
     judgeAPI.submit.mockResolvedValue({ data: { id: 201 } })
     await mountPage()
-    wrapper.find('.btn-submit-code').trigger('click')
+    await wrapper.find('.btn-submit-code').trigger('click')
+    await flushPromises()
+    const confirmBtn = document.body.querySelector('[data-testid="confirm-submit-btn"]')
+    expect(confirmBtn).toBeTruthy()
+    confirmBtn.click()
     await flushPromises()
 
     judgeAPI.getResult.mockResolvedValue({
@@ -204,5 +208,38 @@ describe('AssignmentDetailView Phase 5: 学生端环境提示与诊断', () => {
     expect(wrapper.text()).toContain('numpy 未在本作业允许范围内')
     expect(wrapper.text()).not.toContain('Traceback')
     expect(wrapper.text()).not.toContain('ModuleNotFoundError')
+  })
+
+  it('S16：截止后保持只读并保留未提交草稿，回拨客户端时钟不解锁同一截止时间', async () => {
+    vi.useFakeTimers()
+    const base = new Date('2026-06-01T10:00:00Z').getTime()
+    const dueIso = new Date(base + 15_000).toISOString()
+    vi.setSystemTime(base)
+    try {
+      await mountPage({ assignmentOverrides: { due_at: dueIso } })
+      await wrapper.get('#code-editor').setValue('unsaved_before_deadline')
+      expect(wrapper.get('#code-editor').element.readOnly).toBe(false)
+
+      vi.setSystemTime(base + 30_000)
+      await vi.advanceTimersByTimeAsync(30_000)
+      await flushPromises()
+      expect(wrapper.find('.deadline-banner').text()).toContain('作业已截止')
+      expect(wrapper.get('#code-editor').element.readOnly).toBe(true)
+      expect(wrapper.get('#code-editor').element.value).toBe('unsaved_before_deadline')
+
+      // 客户端回拨本地时钟并触发聚焦刷新（服务端仍返回原 due_at）不得解锁
+      vi.setSystemTime(base - 3_600_000)
+      assignmentsAPI.get.mockResolvedValueOnce({
+        data: { id: 4, course_id: 1, title: '数据处理综合练习', environment_summary: basicSummary, due_at: dueIso },
+      })
+      window.dispatchEvent(new Event('focus'))
+      await flushPromises()
+      expect(wrapper.find('.deadline-banner').text()).toContain('作业已截止')
+      expect(wrapper.get('#code-editor').element.readOnly).toBe(true)
+      expect(wrapper.get('.btn-submit-code').attributes('disabled')).toBeDefined()
+      expect(wrapper.get('#code-editor').element.value).toBe('unsaved_before_deadline')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

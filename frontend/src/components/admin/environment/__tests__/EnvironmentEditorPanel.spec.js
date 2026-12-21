@@ -12,6 +12,7 @@ vi.mock('../../../../api/environments.js', () => ({
     publish: vi.fn(),
     retryBuild: vi.fn(),
     updateProfile: vi.fn(),
+    getBuildLog: vi.fn(),
   },
 }))
 
@@ -69,7 +70,10 @@ beforeEach(() => {
 })
 
 async function mountEditor() {
-  const wrapper = mount(EnvironmentEditorPanel, { props: { profiles: [profile] } })
+  const wrapper = mount(EnvironmentEditorPanel, {
+    props: { profiles: [profile] },
+    global: { stubs: { teleport: true } },
+  })
   await flushPromises()
   return wrapper
 }
@@ -84,14 +88,15 @@ describe('EnvironmentEditorPanel', () => {
 
     const dialog = wrapper.find('[role="dialog"]')
     expect(dialog.exists()).toBe(true)
-    expect(dialog.attributes('aria-labelledby')).toBe('create-env-title')
-    expect(dialog.find('h2#create-env-title').text()).toBe('新建环境')
+    const heading = dialog.find('h2')
+    expect(heading.text()).toBe('新建环境')
+    expect(dialog.attributes('aria-labelledby')).toBe(heading.attributes('id'))
     expect(dialog.find('#v2-display-name').exists()).toBe(true)
     expect(dialog.find('#v2-description').exists()).toBe(true)
     expect(dialog.text()).toContain('创建并编辑')
     expect(wrapper.find('.create-card').exists()).toBe(false)
 
-    await dialog.find('button[aria-label="关闭"]').trigger('click')
+    await dialog.find('button[aria-label="关闭弹窗"]').trigger('click')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
   })
 
@@ -102,7 +107,7 @@ describe('EnvironmentEditorPanel', () => {
 
     await dialog.find('#v2-display-name').setValue('  新建数据环境  ')
     await dialog.find('#v2-description').setValue('  用于数据分析作业  ')
-    await dialog.trigger('submit')
+    await dialog.find('form').trigger('submit')
     await flushPromises()
 
     expect(environmentsAPI.createProfile).toHaveBeenCalledWith({
@@ -128,11 +133,12 @@ describe('EnvironmentEditorPanel', () => {
     await wrapper.find('.v2-toolbar button').trigger('click')
     const dialog = wrapper.find('[role="dialog"]')
     await dialog.find('#v2-display-name').setValue('重复环境')
-    await dialog.trigger('submit')
+    await dialog.find('form').trigger('submit')
     await flushPromises()
 
     expect(dialog.exists()).toBe(true)
-    expect(dialog.find('[role="alert"]').text()).toContain('环境名称已存在，请使用其他名称')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('环境名称已存在，请使用其他名称')
+    expect(wrapper.get('[role="dialog"] [role="alert"]').text()).toContain('环境名称已存在，请使用其他名称')
   })
 
   it('loads a draft, adds a package, and saves with its revision', async () => {
@@ -204,5 +210,46 @@ describe('EnvironmentEditorPanel', () => {
     })
     const wrapper = await mountEditor()
     expect(wrapper.text()).toContain('错误码：PIP_PACKAGE_NOT_FOUND')
+  })
+
+  it('requires AD61 confirmation dialog before publishing a ready candidate and renders build log as plain text', async () => {
+    environmentsAPI.publish.mockResolvedValue({ data: { ok: true } })
+    environmentsAPI.getBuildLog.mockResolvedValue({ data: { log_text: '<img src=x onerror=alert(1)>' } })
+    environmentsAPI.getProfile.mockResolvedValue({
+      data: {
+        ...JSON.parse(JSON.stringify(detail)),
+        current_version: { id: 1, version_number: 1, python_version: '3.12', published: true, current: true },
+        draft: {
+          ...JSON.parse(JSON.stringify(detail.draft)),
+          candidate_version_id: 2,
+          state: 'ready',
+          capabilities: { can_edit_draft: true, can_build: false, can_publish: true, can_retry: false, can_abandon_draft: false, can_rollback: false },
+        },
+        versions: [
+          { id: 2, version_number: 2, status: 'available', python_version: '3.12', minimum_memory_mb: 512, diff: { python_packages: { added: ['scipy'] }, system_packages: {} } },
+          { id: 1, version_number: 1, status: 'available', python_version: '3.12', published: true, current: true },
+        ],
+        recent_build: { id: 41, status: 'succeeded', attempt_number: 1, capabilities: { can_retry: false } },
+      },
+    })
+    const wrapper = await mountEditor()
+    expect(wrapper.text()).toContain('尚未发布')
+    expect(wrapper.get('#v2-profile-name').attributes('disabled')).toBeDefined()
+
+    await wrapper.findAll('button').find((b) => b.text().trim() === '发布候选版本').trigger('click')
+    expect(environmentsAPI.publish).not.toHaveBeenCalled()
+    const dialog = wrapper.get('[role="dialog"]')
+    expect(dialog.text()).toContain('v1')
+    expect(dialog.text()).toContain('v2')
+    expect(dialog.text()).toContain('不会自动升级')
+    await dialog.findAll('button').find((b) => b.text().includes('发布 v2')).trigger('click')
+    await flushPromises()
+    expect(environmentsAPI.publish).toHaveBeenCalledWith(1, { environment_version_id: 2, expected_current_version_id: 1 })
+
+    await wrapper.findAll('button').find((b) => b.text().trim() === '查看日志').trigger('click')
+    await flushPromises()
+    const pre = wrapper.get('pre.log-text')
+    expect(pre.html()).toContain('&lt;img')
+    expect(pre.find('img').exists()).toBe(false)
   })
 })

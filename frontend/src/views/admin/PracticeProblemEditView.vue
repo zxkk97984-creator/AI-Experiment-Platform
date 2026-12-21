@@ -1,19 +1,25 @@
 <script setup>
 // 管理员练习题编辑页：录入题目、判题用例与参考解法，配置 AI 评分标准（复用批次 2 组件），发布 / 归档。
 // 六态：加载 / 空数据（新建未保存或题目不存在）/ 失败 / 排队（AI 生成或判题队列）/ 额度耗尽 / 权限不足。
-import { computed, onMounted, ref } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeRouteLeave, RouterLink, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
-import ConfirmDialog from '../../components/ui/ConfirmDialog.vue'
-import DsSelect from '../../components/ui/DsSelect.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
-import UiStatusPill from '../../components/ui/UiStatusPill.vue'
 import AISetupPanel from '../../components/ai/AISetupPanel.vue'
+import WsDialog from '../../components/workspace/WsDialog.vue'
+import WsSelect from '../../components/workspace/WsSelect.vue'
 import { editableCases } from '../../components/practice/practiceCaseEditor.js'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
-import { isPermissionError, isQuotaError, missingRequirementsText, practiceErrorMessage, problemStatusMeta } from '../../components/practice/practiceHelpers.js'
+import {
+  isPermissionError,
+  isQuotaError,
+  missingRequirementsText,
+  practiceErrorMessage,
+  problemStatusMeta,
+} from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
+import { registerDraftSource, requestNavigation } from '../../composables/useLeaveGuard.js'
 import { useAppStore } from '../../stores/app.js'
 
 const route = useRoute()
@@ -23,6 +29,19 @@ const app = useAppStore()
 const isNew = computed(() => route.params.id === 'new' || route.params.id === undefined)
 const problemId = computed(() => (isNew.value ? null : Number(route.params.id)))
 
+const TABS = [
+  { key: 'content', label: '题目内容' },
+  { key: 'cases', label: '测试用例' },
+  { key: 'ai', label: 'AI 评分标准' },
+]
+
+const DIFFICULTY_CHOICES = [
+  { value: 'easy', label: '简单' },
+  { value: 'medium', label: '中等' },
+  { value: 'hard', label: '困难' },
+]
+
+const activeTab = ref('content')
 const loading = ref(!isNew.value)
 const error = ref('')
 const forbidden = ref(false)
@@ -33,30 +52,35 @@ const pendingAction = ref('')
 const preflight = ref(null)
 const problem = ref(null)
 const jsonErrors = ref({})
+let skipNextRouteGuard = false
 
-const form = ref({
-  title: '',
-  difficulty: 'easy',
-  tags: '',
-  prompt: '',
-  starter_code: '',
-  public_cases: '[]',
-  hidden_tests: '[]',
-  time_limit_ms: 2000,
-  memory_limit_kb: 262144,
-  reference_solution: '',
-  teacher_constraints: '',
-})
+function defaultForm() {
+  return {
+    title: '',
+    difficulty: 'easy',
+    tags: '',
+    prompt: '',
+    starter_code: '',
+    public_cases: '[]',
+    hidden_tests: '[]',
+    time_limit_ms: 2000,
+    memory_limit_kb: 262144,
+    reference_solution: '',
+    teacher_constraints: '',
+  }
+}
 
-const savedForm = ref({})
+const form = ref(defaultForm())
+const savedForm = ref({ ...form.value })
 const caseLocks = ref({})
 const busy = computed(() => saving.value || actionBusy.value)
-const dirty = computed(() => Object.keys(form.value).some(key => form.value[key] !== savedForm.value[key]))
+const dirty = computed(() => Object.keys(form.value).some((key) => form.value[key] !== savedForm.value[key]))
+const isArchived = computed(() => problem.value?.status === 'archived')
 const hasId = computed(() => Boolean(problemId.value))
 const status = computed(() => problemStatusMeta(problem.value?.status || 'draft'))
 // 预检接口只统计已发布题目。草稿不在待补齐列表中，不代表已就绪。
 const canShowPreflight = computed(() => problem.value?.status === 'published' && Array.isArray(preflight.value?.problems))
-const aiReady = computed(() => !preflight.value?.problems?.some(item => item.id === problemId.value))
+const aiReady = computed(() => !preflight.value?.problems?.some((item) => item.id === problemId.value))
 const aiMissing = computed(() => {
   const entry = (preflight.value?.problems || []).find((item) => item.id === problemId.value)
   return entry?.missing || []
@@ -94,13 +118,13 @@ async function loadPreflight() {
     if (res.data?.ai_budget?.exhausted === true) app.showToast('今日额度已用完', 'warning')
   } catch (e) {
     if (isPermissionError(e)) forbidden.value = true
-    // 预检失败不阻塞录题，用页面提示条告知即可
     if (!forbidden.value) app.showToast(practiceErrorMessage(e, 'AI 预检状态加载失败'), 'warning')
   }
 }
 
 async function load() {
   if (isNew.value) {
+    savedForm.value = { ...form.value }
     loading.value = false
     await loadPreflight()
     return
@@ -151,7 +175,7 @@ function buildPayload() {
     if (!(key in payload)) continue
     const items = form.value[key].trim() ? parseJsonField(key, label) : []
     if (!Array.isArray(items)) {
-      jsonErrors.value[key] ||= label + '必须是 JSON 数组'
+      jsonErrors.value[key] ||= `${label}必须是 JSON 数组`
     }
     payload[key] = items
   }
@@ -179,19 +203,29 @@ async function persist(payload) {
   return res.data
 }
 
-async function save() {
-  if (busy.value) return
+async function save({ throwOnError = false } = {}) {
+  if (busy.value) return false
   const payload = buildPayload()
-  if (!payload) return
+  if (!payload) {
+    if (throwOnError) throw new Error('请先修正表单中的必填项或 JSON 格式错误')
+    return false
+  }
   saving.value = true
   try {
     const saved = await persist(payload)
     app.showToast('已保存', 'success')
-    if (!hasId.value) await router.replace(`/admin/practice/problems/${saved.id}/edit`)
-    else await loadPreflight()
+    if (!hasId.value) {
+      skipNextRouteGuard = true
+      await router.replace(`/admin/practice/problems/${saved.id}/edit`)
+    } else {
+      await loadPreflight()
+    }
+    return true
   } catch (e) {
-    if (isQuotaError(e)) app.showToast('今日额度已用完', 'error')
-    else app.showToast(practiceErrorMessage(e, '保存失败，请稍后重试'), 'error')
+    const msg = isQuotaError(e) ? '今日额度已用完' : practiceErrorMessage(e, '保存失败，请稍后重试')
+    app.showToast(msg, 'error')
+    if (throwOnError) throw new Error(msg, { cause: e })
+    return false
   } finally {
     saving.value = false
   }
@@ -233,27 +267,75 @@ async function confirmAction() {
     app.showToast(practiceErrorMessage(e, '操作失败，请稍后重试'), 'error')
   } finally {
     pendingAction.value = ''
-    // 新建路由按路径重新挂载。先完成发布，再跳转；即使发布失败，也保留已创建的草稿。
     try {
-      if (createdId) await router.replace(`/admin/practice/problems/${createdId}/edit`)
+      if (createdId) {
+        skipNextRouteGuard = true
+        await router.replace(`/admin/practice/problems/${createdId}/edit`)
+      }
     } finally {
       actionBusy.value = false
     }
   }
 }
 
+function switchTab(nextKey) {
+  if (activeTab.value === nextKey) return
+  if (dirty.value && !isArchived.value) {
+    const label = TABS.find((t) => t.key === nextKey)?.label || '其他页签'
+    requestNavigation(() => { activeTab.value = nextKey }, { actionLabel: `切换到「${label}」` })
+    return
+  }
+  activeTab.value = nextKey
+}
+
+function goBack() {
+  requestNavigation(() => {
+    skipNextRouteGuard = true
+    router.push('/admin/practice/problems')
+  }, { actionLabel: '返回练习题库' })
+}
+
+async function copyText(text, label) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(String(text || ''))
+      app.showToast(`已复制${label}`, 'success')
+    }
+  } catch {
+    app.showToast('复制失败', 'error')
+  }
+}
+
+const unregisterDraft = registerDraftSource('practice-problem-edit', {
+  get label() {
+    return form.value.title.trim() ? `练习题「${form.value.title.trim()}」` : '练习题草稿'
+  },
+  isDirty: () => !forbidden.value && !notFound.value && !isArchived.value && dirty.value,
+  save: () => save({ throwOnError: true }),
+})
+
+onBeforeRouteLeave((to) => {
+  if (skipNextRouteGuard) {
+    skipNextRouteGuard = false
+    return true
+  }
+  if (!dirty.value || isArchived.value) return true
+  requestNavigation(() => {
+    skipNextRouteGuard = true
+    router.push(to.fullPath)
+  }, { actionLabel: '离开当前页面' })
+  return false
+})
+
 onMounted(load)
+onBeforeUnmount(() => {
+  unregisterDraft()
+})
 </script>
 
 <template>
-  <AppLayout content-mode="detail">
-    <section class="problem-edit">
-      <nav class="crumb-row" aria-label="面包屑">
-        <button type="button" class="btn btn-ghost btn-sm" @click="router.push('/admin/practice/problems')">
-          <AppIcon name="back" :size="14" />返回题库
-        </button>
-      </nav>
-
+  <AppLayout content-mode="detail" :mobile-title="isNew ? '新建练习题' : '编辑练习题'">
+    <section class="ws-page problem-edit">
       <PracticeNotice v-if="forbidden" tone="danger" title="权限不足" assertive>
         练习题库仅管理员可维护；教师账号只能查看只读排行榜。
       </PracticeNotice>
@@ -278,42 +360,74 @@ onMounted(load)
           empty-body="该题可能已被删除，返回题库查看其它题目。"
           @retry="load"
         >
-          <header class="edit-head">
-            <div class="ph-title">
-              <p class="eyebrow">{{ isNew ? 'NEW PRACTICE PROBLEM' : 'EDIT PRACTICE PROBLEM' }}</p>
-              <h1>{{ isNew ? '新建练习题' : form.title || '未命名练习题' }}</h1>
-              <p class="head-meta">
-                <UiStatusPill :tone="status.tone" :label="status.label" />
-                <UiStatusPill
+          <header class="ws-page-head edit-head">
+            <div>
+              <h1 class="ws-page-title">{{ isNew ? '新建练习题' : (form.title || '编辑练习题') }}</h1>
+              <p class="ws-page-sub head-meta">
+                <button type="button" class="ws-link" @click="goBack">
+                  <AppIcon name="back" :size="14" aria-hidden="true" />练习题库
+                </button>
+                <span v-if="hasId" class="ws-mono">题目 #{{ problemId }}</span>
+                <span v-if="hasId" aria-hidden="true">/</span>
+                <span class="status-text" :class="`is-${problem?.status || 'draft'}`">
+                  {{ isNew ? '尚未保存' : status.label }}
+                </span>
+                <span v-if="dirty && hasId" class="ws-badge is-warning">有未保存修改</span>
+                <span
                   v-if="canShowPreflight"
-                  :tone="aiReady ? 'success' : 'warning'"
-                  :label="aiReady ? 'AI 评分标准已就绪' : 'AI 评分标准未就绪'"
-                />
-                <span v-if="hasId" class="meta mono">题目 ID {{ problemId }}</span>
+                  class="ws-badge"
+                  :class="aiReady ? 'is-primary' : 'is-warning'"
+                >
+                  {{ aiReady ? 'AI 评分标准已就绪' : 'AI 评分标准未就绪' }}
+                </span>
               </p>
             </div>
-            <div class="head-actions">
-              <button type="button" class="btn btn-secondary" :disabled="busy || problem?.status === 'archived'" @click="save()">
+            <div class="ws-page-actions">
+              <button
+                type="button"
+                class="ws-btn"
+                :disabled="busy || isArchived"
+                @click="save()"
+              >
                 {{ saving ? '保存中…' : '保存' }}
               </button>
               <button
                 type="button"
-                class="btn btn-primary"
+                class="ws-btn ws-btn-primary"
                 :disabled="busy"
                 @click="publish"
-              >{{ problem?.status === 'published' ? '重新发布' : '发布' }}</button>
+              >
+                {{ problem?.status === 'published' ? '重新发布' : '发布' }}
+              </button>
               <button
                 v-if="problem?.status === 'published'"
                 type="button"
-                class="btn btn-danger"
+                class="ws-btn ws-btn-danger"
                 :disabled="busy"
                 @click="archive"
-              >归档</button>
+              >
+                归档
+              </button>
             </div>
           </header>
 
+          <nav class="ws-tabs" role="tablist" aria-label="练习题编辑分区">
+            <button
+              v-for="tab in TABS"
+              :key="tab.key"
+              type="button"
+              role="tab"
+              class="ws-tab"
+              :class="{ 'is-active': activeTab === tab.key }"
+              :aria-selected="activeTab === tab.key ? 'true' : 'false'"
+              @click="switchTab(tab.key)"
+            >
+              {{ tab.label }}
+            </button>
+          </nav>
+
           <PracticeNotice v-if="isNew" tone="info" title="尚未保存的草稿">
-            保存后可配置 AI 评分标准。使用普通判题发布前，请先填写隐藏测试。
+            请先保存草稿，再配置 AI 评分标准；使用普通判题发布前，请先填写隐藏测试。
           </PracticeNotice>
 
           <PracticeNotice
@@ -325,124 +439,360 @@ onMounted(load)
             缺少：{{ missingRequirementsText(aiMissing) || '评分标准或评分版本' }}。切换到 AI 综合判题前必须补齐，否则全局切换会被拒绝。
           </PracticeNotice>
 
-          <fieldset class="edit-grid" :disabled="busy || problem?.status === 'archived'">
-            <section class="form-panel">
-              <h2 class="panel-title">基础信息</h2>
-              <label class="field">
-                <span class="field-label">题目名称</span>
-                <input v-model="form.title" class="input" type="text" placeholder="例如：统计列表中所有正数的和" />
-              </label>
-              <div class="two-col">
-                <label class="field">
-                  <span class="field-label">难度</span>
-                  <DsSelect v-model="form.difficulty" aria-label="难度">
-                    <option value="easy">简单</option>
-                    <option value="medium">中等</option>
-                    <option value="hard">困难</option>
-                  </DsSelect>
-                </label>
-                <label class="field">
-                  <span class="field-label">标签（逗号分隔）</span>
-                  <input v-model="form.tags" class="input" type="text" placeholder="列表, 字符串, 循环" />
-                </label>
-              </div>
-              <label class="field">
-                <span class="field-label">题目描述</span>
-                <textarea v-model="form.prompt" class="textarea" rows="5" placeholder="描述输入、输出与边界条件"></textarea>
-              </label>
-              <label class="field">
-                <span class="field-label">初始代码</span>
-                <textarea v-model="form.starter_code" class="textarea mono" rows="4" placeholder="def solve(values):&#10;    ..."></textarea>
-              </label>
-              <div class="two-col">
-                <label class="field">
-                  <span class="field-label">时间限制（毫秒）</span>
-                  <input v-model.number="form.time_limit_ms" class="input" type="number" min="500" max="60000" />
-                </label>
-                <label class="field">
-                  <span class="field-label">内存限制（KB）</span>
-                  <input v-model.number="form.memory_limit_kb" class="input" type="number" min="16384" max="2097152" />
-                </label>
-              </div>
-            </section>
+          <div class="edit-split">
+            <div class="edit-main">
+              <fieldset class="edit-fieldset" :disabled="busy || isArchived">
+                <!-- Tab 1: 题目内容 -->
+                <section v-show="activeTab === 'content'" class="tab-section" aria-label="题目内容">
+                  <h2 class="ws-section-title">基础信息</h2>
+                  <label class="ws-field">
+                    <span>题目名称</span>
+                    <input
+                      v-model="form.title"
+                      class="ws-input"
+                      type="text"
+                      placeholder="例如：统计列表中所有正数的和"
+                    />
+                  </label>
+                  <div class="two-col">
+                    <div class="ws-field">
+                      <label for="prob-difficulty">难度</label>
+                      <WsSelect
+                        id="prob-difficulty"
+                        v-model="form.difficulty"
+                        :options="DIFFICULTY_CHOICES"
+                        aria-label="难度"
+                        :disabled="busy || isArchived"
+                      />
+                    </div>
+                    <label class="ws-field">
+                      <span>标签（逗号分隔）</span>
+                      <input
+                        v-model="form.tags"
+                        class="ws-input"
+                        type="text"
+                        placeholder="列表, 字符串, 循环"
+                      />
+                    </label>
+                  </div>
+                  <label class="ws-field">
+                    <span>题目描述</span>
+                    <textarea
+                      v-model="form.prompt"
+                      class="ws-textarea"
+                      rows="5"
+                      placeholder="描述输入、输出与边界条件"
+                    ></textarea>
+                  </label>
+                  <div class="code-field-box">
+                    <div class="code-field-head">
+                      <span>初始代码</span>
+                      <button
+                        type="button"
+                        class="ws-link"
+                        @click="copyText(form.starter_code, '初始代码')"
+                      >
+                        <AppIcon name="copy" :size="14" aria-hidden="true" />复制
+                      </button>
+                    </div>
+                    <label class="ws-field code-field-label">
+                      <span class="ws-sr-only">初始代码</span>
+                      <textarea
+                        v-model="form.starter_code"
+                        class="code-textarea ws-mono"
+                        rows="5"
+                        placeholder="def solve(values):&#10;    pass"
+                      ></textarea>
+                    </label>
+                  </div>
+                </section>
 
-            <section class="form-panel">
-              <h2 class="panel-title">判题与评分</h2>
-              <label class="field">
-                <span class="field-label">公开用例（JSON 数组）</span>
-                <textarea v-model="form.public_cases" :readonly="caseLocks.public_cases" class="textarea mono" rows="5" placeholder='[{"args": [[1, -2, 3]], "expected": 4}]'></textarea>
-                <span v-if="caseLocks.public_cases" class="panel-sub">历史用例含特殊类型，仅供查看；保存其他字段时会原样保留。</span>
-                <span v-if="jsonErrors.public_cases" class="field-error">{{ jsonErrors.public_cases }}</span>
-              </label>
-              <label class="field">
-                <span class="field-label">隐藏测试（JSON 数组）</span>
-                <textarea v-model="form.hidden_tests" :readonly="caseLocks.hidden_tests" class="textarea mono" rows="5" placeholder='[{"args": [[]], "expected": 0}]'></textarea>
-                <span v-if="caseLocks.hidden_tests" class="panel-sub">历史用例含特殊类型，仅供查看；保存其他字段时会原样保留。</span>
-                <span v-if="jsonErrors.hidden_tests" class="field-error">{{ jsonErrors.hidden_tests }}</span>
-              </label>
-              <label class="field">
-                <span class="field-label">参考解法</span>
-                <textarea v-model="form.reference_solution" class="textarea mono" rows="5" placeholder="用于生成 AI 评分标准的参考实现"></textarea>
-              </label>
-              <label class="field">
-                <span class="field-label">评分侧重（JSON，可选）</span>
-                <textarea v-model="form.teacher_constraints" class="textarea mono" rows="3" placeholder='{"focus": ["边界条件", "复杂度"]}'></textarea>
-                <span v-if="jsonErrors.teacher_constraints" class="field-error">{{ jsonErrors.teacher_constraints }}</span>
-              </label>
-            </section>
-          </fieldset>
+                <!-- Tab 2: 测试用例 -->
+                <section v-show="activeTab === 'cases'" class="tab-section" aria-label="测试用例">
+                  <h2 class="ws-section-title">判题用例</h2>
+                  <p v-if="isNew" class="ws-alert is-info">
+                    建议先点击右上角「保存」创建草稿后再配置测试用例与 AI 评分标准；若直接填写并在发布时确认，也会先保存草稿。
+                  </p>
 
-          <section class="ai-panel">
-            <h2 class="panel-title">AI 评分标准</h2>
-            <p class="panel-sub">复用批次 2 的一键配置：生成草稿 → 微调 / 试判 → 保存并启用。只有启用后 AI 综合判题才会使用该题。</p>
-            <!-- 练习题目口径是 deterministic|ai；一键配置的目标是 AI 评分版本，
-                 因此传入评分版本口径 active，启用成功后后端会把题目切到 ai。 -->
-            <AISetupPanel
-              v-if="hasId && form.reference_solution"
-              kind="practice_problem"
-              :question-id="problemId"
-              :reference-solution="form.reference_solution"
-              grading-mode="active"
-              @enabled="loadPreflight"
-            />
-            <PracticeNotice v-else-if="!hasId" tone="info" title="保存草稿后可配置 AI 评分标准">
-              先保存题目，再填写参考解法并生成评分标准。
-            </PracticeNotice>
-            <PracticeNotice v-else tone="info" title="请先填写参考解法">
-              参考解法是生成评分标准的必要输入。
-            </PracticeNotice>
-          </section>
+                  <div class="code-field-box">
+                    <div class="code-field-head">
+                      <span class="case-head-title">
+                        公开用例 · JSON
+                        <span class="ws-badge is-primary">学生可见</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="ws-link"
+                        @click="copyText(form.public_cases, '公开用例')"
+                      >
+                        <AppIcon name="copy" :size="14" aria-hidden="true" />复制
+                      </button>
+                    </div>
+                    <label class="ws-field code-field-label">
+                      <span class="ws-sr-only">公开用例（JSON 数组）</span>
+                      <textarea
+                        v-model="form.public_cases"
+                        :readonly="caseLocks.public_cases"
+                        class="code-textarea ws-mono"
+                        rows="5"
+                        placeholder='[{"args": [[1, -2, 3]], "expected": 4}]'
+                      ></textarea>
+                      <span v-if="caseLocks.public_cases" class="ws-help case-msg">
+                        历史用例含特殊类型，仅供只读查看；保存其他字段时会原样保留。
+                      </span>
+                      <span v-if="jsonErrors.public_cases" class="ws-error case-msg" role="alert">
+                        {{ jsonErrors.public_cases }}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div class="code-field-box is-hidden-cases">
+                    <div class="code-field-head is-hidden-head">
+                      <span class="case-head-title">
+                        <AppIcon name="lock" :size="14" aria-hidden="true" />
+                        隐藏用例 · 仅管理员
+                        <span class="ws-badge is-warning">学生不可见</span>
+                      </span>
+                      <button
+                        type="button"
+                        class="ws-link"
+                        @click="copyText(form.hidden_tests, '隐藏测试')"
+                      >
+                        <AppIcon name="copy" :size="14" aria-hidden="true" />复制
+                      </button>
+                    </div>
+                    <label class="ws-field code-field-label">
+                      <span class="ws-sr-only">隐藏测试（JSON 数组）</span>
+                      <textarea
+                        v-model="form.hidden_tests"
+                        :readonly="caseLocks.hidden_tests"
+                        class="code-textarea ws-mono"
+                        rows="5"
+                        placeholder='[{"args": [[]], "expected": 0}]'
+                      ></textarea>
+                      <span v-if="caseLocks.hidden_tests" class="ws-help case-msg">
+                        历史用例含特殊类型，仅供只读查看；保存其他字段时会原样保留。
+                      </span>
+                      <span v-if="jsonErrors.hidden_tests" class="ws-error case-msg" role="alert">
+                        {{ jsonErrors.hidden_tests }}
+                      </span>
+                    </label>
+                  </div>
+
+                  <label class="ws-field">
+                    <span>参考解法</span>
+                    <textarea
+                      v-model="form.reference_solution"
+                      class="ws-textarea ws-mono"
+                      rows="5"
+                      placeholder="用于生成 AI 评分标准的参考实现"
+                    ></textarea>
+                  </label>
+
+                  <label class="ws-field">
+                    <span>评分侧重（JSON，可选）</span>
+                    <textarea
+                      v-model="form.teacher_constraints"
+                      class="ws-textarea ws-mono"
+                      rows="3"
+                      placeholder='{"focus": ["边界条件", "复杂度"]}'
+                    ></textarea>
+                    <span v-if="jsonErrors.teacher_constraints" class="ws-error" role="alert">
+                      {{ jsonErrors.teacher_constraints }}
+                    </span>
+                  </label>
+
+                  <p class="ws-alert neutral-note">
+                    修改用例后请重新检查评分版本。历史提交仍保留提交时的原模式与成绩。
+                  </p>
+                </section>
+              </fieldset>
+
+              <!-- Tab 3: AI 评分标准 -->
+              <section v-show="activeTab === 'ai'" class="tab-section" aria-label="AI 评分标准">
+                <h2 class="ws-section-title">AI 评分标准</h2>
+                <p class="ws-help">
+                  生成草稿 → 微调 / 试判 → 保存并启用。只有启用评分版本后，AI 综合判题才会使用该题。
+                </p>
+                <AISetupPanel
+                  v-if="hasId && form.reference_solution"
+                  kind="practice_problem"
+                  :question-id="problemId"
+                  :reference-solution="form.reference_solution"
+                  grading-mode="active"
+                  @enabled="loadPreflight"
+                />
+                <PracticeNotice v-else-if="!hasId" tone="info" title="保存草稿后可配置 AI 评分标准">
+                  请先保存题目草稿，再在「测试用例」中填写参考解法并生成评分标准。
+                </PracticeNotice>
+                <PracticeNotice v-else tone="info" title="请先填写参考解法">
+                  参考解法是生成评分标准的必要输入，请先在「测试用例」页签补充并保存。
+                </PracticeNotice>
+              </section>
+            </div>
+
+            <aside class="edit-rail" aria-label="运行限制与发布要求">
+              <fieldset class="edit-fieldset" :disabled="busy || isArchived">
+                <section class="rail-section">
+                  <h2 class="ws-section-title">运行限制</h2>
+                  <label class="ws-field">
+                    <span>时间限制（毫秒）</span>
+                    <input
+                      v-model.number="form.time_limit_ms"
+                      class="ws-input ws-mono"
+                      type="number"
+                      min="500"
+                      max="60000"
+                    />
+                  </label>
+                  <label class="ws-field">
+                    <span>内存限制（KB）</span>
+                    <input
+                      v-model.number="form.memory_limit_kb"
+                      class="ws-input ws-mono"
+                      type="number"
+                      min="16384"
+                      max="2097152"
+                    />
+                  </label>
+                </section>
+              </fieldset>
+
+              <section class="rail-section rail-reqs">
+                <h3>发布要求</h3>
+                <p class="ws-help">
+                  <template v-if="isNew">保存草稿后再添加用例、配置评分标准。</template>
+                  <template v-else>
+                    普通判题需提供有效隐藏测试。切换 AI 综合判题前，需先锁定评分标准并启用评分版本。
+                  </template>
+                </p>
+                <RouterLink to="/admin/practice/settings" class="ws-link rail-link">
+                  查看预检清单 <AppIcon name="chevron-right" :size="15" aria-hidden="true" />
+                </RouterLink>
+              </section>
+            </aside>
+          </div>
         </DashboardAsyncState>
       </template>
 
-      <ConfirmDialog
-        v-if="pendingAction"
+      <WsDialog
+        :model-value="Boolean(pendingAction)"
         :title="pendingAction === 'publish' ? '发布练习题' : '归档练习题'"
-        :message="pendingAction === 'publish' ? `确认后将保存当前内容并发布，学生可在练习中心看到《${form.title}》。` : `归档后学生不再看到《${form.title}》，历史提交与成绩保留。`"
-        :confirm-text="pendingAction === 'publish' ? '发布' : '归档'"
+        size="confirm"
         :danger="pendingAction === 'archive'"
         :busy="actionBusy"
-        @confirm="confirmAction"
-        @cancel="!busy && (pendingAction = '')"
-      />
+        :close-on-backdrop="false"
+        @update:model-value="(val) => !val && !busy && (pendingAction = '')"
+      >
+        <p class="confirm-msg">
+          <template v-if="pendingAction === 'publish'">
+            确认后将保存当前内容并发布，学生可在练习中心看到《{{ form.title }}》。
+          </template>
+          <template v-else>
+            归档后学生不再看到《{{ form.title }}》，历史提交与成绩保留。
+          </template>
+        </p>
+        <template #footer>
+          <button type="button" class="ws-btn" data-cancel :disabled="busy" @click="pendingAction = ''">取消</button>
+          <button
+            type="button"
+            class="ws-btn"
+            :class="pendingAction === 'archive' ? 'ws-btn-danger' : 'ws-btn-primary'"
+            :disabled="busy"
+            @click="confirmAction"
+          >
+            {{ actionBusy ? '处理中…' : (pendingAction === 'publish' ? '发布' : '归档') }}
+          </button>
+        </template>
+      </WsDialog>
     </section>
   </AppLayout>
 </template>
 
 <style scoped>
-.problem-edit { display: flex; flex-direction: column; gap: var(--space-4); }
-.crumb-row { display: flex; }
-.edit-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
-.edit-head h1 { margin: 0; font-family: var(--font-display); font-size: var(--text-3xl); overflow-wrap: anywhere; }
-.head-meta { display: flex; align-items: center; gap: var(--space-3); flex-wrap: wrap; margin: var(--space-3) 0 0; }
-.head-actions { display: flex; gap: var(--space-2); }
-.meta { color: var(--muted); font-size: var(--text-sm); }
-.edit-grid { min-width: 0; border: 0; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: var(--space-4); align-items: start; }
-.form-panel, .ai-panel { display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
-.panel-title { margin: 0; font-size: var(--text-md); }
-.panel-sub { margin: 0; color: var(--muted); font-size: var(--text-md); }
-.two-col { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-3); }
-.mono { font-family: var(--font-mono); }
+.problem-edit { display: flex; flex-direction: column; gap: 18px; }
+.head-meta { gap: 8px 10px; }
+.status-text.is-published { color: var(--ws-primary); font-weight: 500; }
+.status-text.is-draft { color: var(--ws-warning); font-weight: 500; }
+.status-text.is-archived { color: var(--ws-muted); }
+
+.edit-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 36px;
+  align-items: start;
+  padding-top: 4px;
+}
+.edit-main { min-width: 0; }
+.edit-fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
+.tab-section { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+
+.code-field-box {
+  border: 1px solid var(--ws-border-strong);
+  border-radius: var(--ws-radius);
+  overflow: hidden;
+  background: var(--ws-canvas);
+}
+.code-field-box.is-hidden-cases { border-color: var(--ws-warning-line); }
+.code-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--ws-border);
+  background: var(--ws-surface-subtle);
+  color: var(--ws-muted);
+  font-size: var(--ws-secondary-size);
+}
+.code-field-head.is-hidden-head {
+  background: var(--ws-warning-bg);
+  border-bottom-color: var(--ws-warning-line);
+  color: var(--ws-warning);
+}
+.case-head-title { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.code-field-label { gap: 0; }
+.code-textarea {
+  width: 100%;
+  min-height: 112px;
+  padding: 12px 14px;
+  border: 0;
+  background: var(--ws-canvas);
+  color: var(--ws-ink);
+  font-size: 13px;
+  line-height: 1.65;
+  resize: vertical;
+  outline: none;
+}
+.code-textarea[readonly] { background: var(--ws-surface-subtle); color: var(--ws-muted); }
+.case-msg { padding: 8px 14px; border-top: 1px solid var(--ws-border-soft); }
+
+.neutral-note {
+  margin: 0;
+  border-left-color: var(--ws-muted);
+  background: var(--ws-surface-subtle);
+  color: var(--ws-ink);
+}
+
+.edit-rail {
+  padding-left: 28px;
+  border-left: 1px solid var(--ws-border);
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  min-width: 0;
+}
+.rail-section { display: flex; flex-direction: column; gap: 14px; }
+.rail-section h3 { margin: 0; font-size: 14px; font-weight: 600; color: var(--ws-ink); }
+.rail-reqs { padding-top: 20px; border-top: 1px solid var(--ws-border); gap: 8px; }
+.rail-link { margin-top: 4px; }
+.confirm-msg { margin: 0; line-height: 1.65; }
+
+@media (max-width: 960px) {
+  .edit-split { grid-template-columns: 1fr; gap: 24px; }
+  .edit-rail { padding-left: 0; padding-top: 20px; border-left: 0; border-top: 1px solid var(--ws-border); }
+}
 @media (max-width: 640px) {
   .two-col { grid-template-columns: 1fr; }
 }

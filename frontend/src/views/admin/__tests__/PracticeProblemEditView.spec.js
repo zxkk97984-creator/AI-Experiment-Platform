@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import PracticeProblemEditView from '../PracticeProblemEditView.vue'
+import { clearDraftSources, useLeaveGuard } from '../../../composables/useLeaveGuard.js'
 
 const api = vi.hoisted(() => ({
   getProblem: vi.fn(), getAiPreflight: vi.fn(), createProblem: vi.fn(),
@@ -8,7 +9,12 @@ const api = vi.hoisted(() => ({
 }))
 const router = vi.hoisted(() => ({ params: {}, replace: vi.fn(), push: vi.fn() }))
 const showToast = vi.hoisted(() => vi.fn())
-vi.mock('vue-router', () => ({ useRoute: () => router, useRouter: () => router }))
+vi.mock('vue-router', () => ({
+  useRoute: () => router,
+  useRouter: () => router,
+  onBeforeRouteLeave: vi.fn(),
+  RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
+}))
 vi.mock('../../../api/practice.js', () => ({ adminPracticeAPI: api }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast }) }))
 
@@ -23,21 +29,28 @@ async function render(problem = draft) {
   router.params = problem ? { id: String(problem.id) } : {}
   api.getProblem.mockResolvedValue({ data: problem })
   const wrapper = mount(PracticeProblemEditView, {
-    global: { stubs: { AppLayout: { template: '<main><slot /></main>' }, AISetupPanel: true } },
+    global: {
+      stubs: {
+        teleport: true,
+        AppLayout: { template: '<main><slot /></main>' },
+        AISetupPanel: true,
+      },
+    },
   })
   await flushPromises()
   return wrapper
 }
-const title = wrapper => wrapper.get('input[placeholder*="统计列表"]')
-const cases = wrapper => wrapper.findAll('label').find(el => el.text().includes('隐藏测试')).get('textarea')
-const button = (wrapper, text) => wrapper.findAll('button').find(b => b.text() === text)
-const confirm = async wrapper => {
+const title = (wrapper) => wrapper.get('input[placeholder*="统计列表"]')
+const cases = (wrapper) => wrapper.findAll('label').find((el) => el.text().includes('隐藏测试')).get('textarea')
+const button = (wrapper, text) => wrapper.findAll('button').find((b) => b.text().trim() === text)
+const confirm = async (wrapper) => {
   await button(wrapper.get('[role="dialog"]'), '发布').trigger('click')
   await flushPromises()
 }
 
 describe('管理员练习题编辑', () => {
   beforeEach(() => {
+    clearDraftSources()
     vi.resetAllMocks()
     api.getAiPreflight.mockResolvedValue({ data: { ready: true } })
     api.createProblem.mockResolvedValue({ data: draft })
@@ -150,13 +163,12 @@ describe('管理员练习题编辑', () => {
 
   it('重复确认期间只建立一条草稿和一次发布', async () => {
     let resolve
-    api.createProblem.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    api.createProblem.mockImplementationOnce(() => new Promise((done) => { resolve = done }))
     const wrapper = await render(null)
     await title(wrapper).setValue('不要重复')
     await button(wrapper, '发布').trigger('click')
-    const dialog = wrapper.getComponent({ name: 'ConfirmDialog' })
-    dialog.vm.$emit('confirm')
-    dialog.vm.$emit('confirm')
+    const okBtn = button(wrapper.get('[role="dialog"]'), '发布')
+    await Promise.all([okBtn.trigger('click'), okBtn.trigger('click')])
     expect(api.createProblem).toHaveBeenCalledTimes(1)
     resolve({ data: draft })
     await flushPromises()
@@ -164,10 +176,29 @@ describe('管理员练习题编辑', () => {
   })
 
   it('历史用例中 JSON 可表示的字典、布尔、空值和浮点数按原值呈现', async () => {
-    const value = { t: 'dict', v: [
-      [{ t: 'str', v: 'result' }, { t: 'list', v: [{ t: 'bool', v: false }, { t: 'none' }, { t: 'float', v: 1.5 }] }],
-    ] }
+    const value = {
+      t: 'dict',
+      v: [[{ t: 'str', v: 'result' }, { t: 'list', v: [{ t: 'bool', v: false }, { t: 'none' }, { t: 'float', v: 1.5 }] }]],
+    }
     const wrapper = await render({ ...draft, hidden_tests: [{ ...encoded, expected: value }] })
     expect(JSON.parse(cases(wrapper).element.value)[0].expected).toEqual({ result: [false, null, 1.5] })
+  })
+
+  it('未保存切换页签触发离开保护，并明确隔离公开与隐藏用例标签', async () => {
+    const guard = useLeaveGuard()
+    const wrapper = await render(null)
+    expect(guard.hasDirtyDrafts()).toBe(false)
+    expect(wrapper.text()).toContain('学生可见')
+    expect(wrapper.text()).toContain('学生不可见')
+
+    await title(wrapper).setValue('未保存草稿')
+    expect(guard.hasDirtyDrafts()).toBe(true)
+    const casesTab = wrapper.findAll('[role="tab"]').find((t) => t.text().includes('测试用例'))
+    await casesTab.trigger('click')
+    expect(guard.state.open).toBe(true)
+    guard.discardAndLeave()
+    await flushPromises()
+    expect(casesTab.attributes('aria-selected')).toBe('true')
+    wrapper.unmount()
   })
 })

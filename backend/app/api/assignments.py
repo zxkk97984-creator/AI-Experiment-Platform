@@ -12,6 +12,7 @@ from app.errors import api_error
 from app.models import (
     Assignment,
     Course,
+    CourseOffering,
     JudgeQuestion,
     JudgeGradingVersion,
     QuestionRubric,
@@ -61,8 +62,8 @@ def require_assignment(assignment_id: int, db: Session) -> Assignment:
     return assignment
 
 
-def _submitted_map(db: Session, assignments: list[Assignment], student_id: int) -> dict[int, bool]:
-    """批量计算学生对每个作业的已交状态，避免逐作业 N+1 查询。
+def _submission_counts(db: Session, assignments: list[Assignment], student_id: int) -> dict[int, tuple[int, int]]:
+    """批量计算学生已交题数与总题数，重复提交同一题只计一次。
 
     语义与 dashboard 待办判定互补：「至少一题无该学生提交记录」即待办，
     因此「全部题目都有提交记录」才算已交；
@@ -90,12 +91,8 @@ def _submitted_map(db: Session, assignments: list[Assignment], student_id: int) 
             ).all()
         )
     return {
-        a.id: (
-            False
-            if not qids_by_assignment.get(a.id)
-            else all(qid in submitted_qids for qid in qids_by_assignment[a.id])
-        )
-        for a in assignments
+        aid: (sum(qid in submitted_qids for qid in qids), len(qids))
+        for aid, qids in qids_by_assignment.items()
     }
 
 
@@ -185,6 +182,7 @@ def _assignment_with_summary(db: Session, assignment: Assignment) -> AssignmentR
 @router.get("", response_model=PaginatedResponse)
 def list_assignments(
     course_id: int | None = None,
+    academic_term_id: int | None = None,
     q: str | None = Query(default=None, max_length=120),
     status_filter: Literal["draft", "published"] | None = Query(default=None, alias="status"),
     deadline: Literal["open", "ended"] | None = Query(default=None),
@@ -208,6 +206,12 @@ def list_assignments(
     if offering_id is not None:
         query = query.where(Assignment.offering_id == offering_id)
         count_query = count_query.where(Assignment.offering_id == offering_id)
+    if academic_term_id is not None:
+        term_offering_ids = select(CourseOffering.id).where(
+            CourseOffering.academic_term_id == academic_term_id
+        )
+        query = query.where(Assignment.offering_id.in_(term_offering_ids))
+        count_query = count_query.where(Assignment.offering_id.in_(term_offering_ids))
     if status_filter is not None:
         query = query.where(Assignment.status == status_filter)
         count_query = count_query.where(Assignment.status == status_filter)
@@ -261,7 +265,7 @@ def list_assignments(
     assignments = db.scalars(query.order_by(*order).offset((page - 1) * page_size).limit(page_size)).all()
     populate_audience_cache(db, task_type="assignment", tasks=list(assignments))
     # 仅学生视角计算提交状态，供任务中心区分已交/待办（教师/管理员保持默认 False）
-    submitted_map = _submitted_map(db, assignments, current_user.id) if current_user.role == "student" else {}
+    counts = _submission_counts(db, assignments, current_user.id) if current_user.role == "student" else {}
     progress_map = (
         assignment_progress.build_progress_batch(db, assignments)
         if current_user.role in ("teacher", "admin") and assignments else {}
@@ -271,7 +275,9 @@ def list_assignments(
         data = AssignmentRead.model_validate(item).model_dump()
         if current_user.role == "student":
             # 零题作业永远未提交（无题可答），进入任务中心「未完成」逻辑
-            data["is_submitted"] = submitted_map.get(item.id, False)
+            submitted, questions = counts.get(item.id, (0, 0))
+            data.update(question_count=questions, submitted_count=submitted,
+                        is_submitted=questions > 0 and submitted == questions)
         elif current_user.role in ("teacher", "admin"):
             data["progress"] = progress_map.get(item.id)
         items.append(data)

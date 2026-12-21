@@ -25,7 +25,8 @@ import { appealStatusLabel, modeText, statusText } from '../../components/ai-gra
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
-const basePath = computed(() => (auth.isAdmin ? '/admin/ai-grading' : '/teacher/ai-grading'))
+const isAdmin = computed(() => Boolean(auth.isAdmin || auth.role === 'admin' || String(route.path || '').startsWith('/admin')))
+const basePath = computed(() => (isAdmin.value ? '/admin/ai-grading' : '/teacher/ai-grading'))
 const isAppealsQuery = (query) => String(query?.appeal ?? '') === '1' || String(query?.appeal ?? '').toLowerCase() === 'true'
 
 const PAGE_SIZE = 10
@@ -72,9 +73,12 @@ const items = ref([])
 const loading = ref(false)
 const error = ref('')
 const total = ref(0)
-const summary = reactive({ total: 0, review: 0, completed: 0 })
-const summaryLoaded = ref(false)
-const summaryFailed = ref(false)
+const summary = reactive({ total: null, review: null, completed: null })
+// idle | loading | ready | partial | failed. Counts are never a fake zero while
+// the three server summaries are still in flight or failed.
+const summaryState = ref('idle')
+const summaryFailed = computed(() => ['partial', 'failed'].includes(summaryState.value))
+const summaryLoaded = computed(() => summaryState.value === 'ready')
 const listPanelRef = ref(null)
 const courses = ref([])
 const courseOptions = computed(() => [
@@ -91,10 +95,14 @@ const kindOptions = [
   { value: 'assignment', label: '作业' },
   { value: 'exam', label: '考试' },
 ]
+function summaryTabCount(key) {
+  return ['ready', 'partial'].includes(summaryState.value) && summary[key] != null
+    ? summary[key] : '—'
+}
 const gradeTabs = computed(() => [
-  { key: 'review_required', label: '需复核', count: Number(summary.review || 0) },
-  { key: 'completed', label: '已完成', count: Number(summary.completed || 0) },
-  { key: 'all', label: '全部记录', count: Number(summary.total || 0) },
+  { key: 'review_required', label: '需复核', count: summaryTabCount('review') },
+  { key: 'completed', label: '已完成', count: summaryTabCount('completed') },
+  { key: 'all', label: '全部记录', count: summaryTabCount('total') },
 ])
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const hasGradeFilters = computed(() => Boolean(filters.kind || filters.courseId || filters.offeringId || filters.entryId || filters.questionId || filters.student.trim()))
@@ -138,6 +146,7 @@ function statusBadgeClass(status) {
 let searchTimer = null
 const gradeGuard = createLatestRequestGuard()
 const summaryGuard = createLatestRequestGuard()
+let failedSummaryKeys = []
 
 function syncUrl(push = false) {
   const query = viewMode.value === 'appeals' ? appealQueryObject() : gradeQueryObject()
@@ -183,7 +192,13 @@ function gradeScope() {
 
 async function loadGrades({ silent = false } = {}) {
   const token = gradeGuard.begin()
-  if (!silent) loading.value = true
+  if (!silent) {
+    loading.value = true
+    // New query/scope: drop old rows immediately so they cannot look like
+    // results for the newly selected filters while the server responds.
+    items.value = []
+    total.value = 0
+  }
   error.value = ''
   try {
     const params = { ...gradeScope(), page: page.value, page_size: PAGE_SIZE }
@@ -192,7 +207,6 @@ async function loadGrades({ silent = false } = {}) {
     if (!gradeGuard.isLatest(token)) return
     items.value = Array.isArray(res.data?.items) ? res.data.items : []
     total.value = Number(res.data?.total || 0)
-    if (summaryFailed.value) summary.total = total.value
   } catch (e) {
     if (!gradeGuard.isLatest(token)) return
     error.value = e?.response?.data?.detail?.message || e?.message || '加载失败，请稍后重试'
@@ -203,26 +217,55 @@ async function loadGrades({ silent = false } = {}) {
   }
 }
 
-async function loadSummary() {
+function summaryParams(key, scope) {
+  if (key === 'review') return { ...scope, status: 'review_required' }
+  if (key === 'completed') return { ...scope, status: 'completed' }
+  return scope
+}
+
+async function loadSummary({ onlyFailed = false } = {}) {
   const token = summaryGuard.begin()
-  summaryFailed.value = false
+  const retryOnly = onlyFailed && ['partial', 'failed'].includes(summaryState.value) && failedSummaryKeys.length > 0
+  const keys = retryOnly ? [...failedSummaryKeys] : ['total', 'review', 'completed']
+  if (!retryOnly) {
+    summaryState.value = 'loading'
+    summary.total = null
+    summary.review = null
+    summary.completed = null
+    failedSummaryKeys = []
+  }
   try {
     const scope = { ...gradeScope(), page: 1, page_size: 1 }
-    const [all, review, completed] = await Promise.all([
-      aiGradingAPI.listGrades(scope),
-      aiGradingAPI.listGrades({ ...scope, status: 'review_required' }),
-      aiGradingAPI.listGrades({ ...scope, status: 'completed' }),
-    ])
+    const results = await Promise.allSettled(
+      keys.map((key) => aiGradingAPI.listGrades(summaryParams(key, scope))),
+    )
     if (!summaryGuard.isLatest(token)) return
-    summary.total = Number(all.data?.total || 0)
-    summary.review = Number(review.data?.total || 0)
-    summary.completed = Number(completed.data?.total || 0)
-    summaryLoaded.value = true
+    const failed = []
+    results.forEach((result, index) => {
+      const key = keys[index]
+      if (result.status === 'fulfilled') {
+        summary[key] = Number(result.value?.data?.total || 0)
+      } else {
+        summary[key] = null
+        failed.push(key)
+      }
+    })
+    failedSummaryKeys = failed
+    summaryState.value = failed.length === 0 ? 'ready' : (failed.length === 3 ? 'failed' : 'partial')
   } catch {
     if (!summaryGuard.isLatest(token)) return
-    summaryFailed.value = true
-    summary.total = total.value
+    summary.total = null
+    summary.review = null
+    summary.completed = null
+    failedSummaryKeys = ['total', 'review', 'completed']
+    summaryState.value = 'failed'
   }
+}
+
+function retrySummary() {
+  // Partial failure retries ONLY the missing aggregate(s); already returned
+  // tab counts stay readable and no list request is issued.
+  return loadSummary({ onlyFailed: true })
 }
 
 // A failed page load usually also failed the three summary requests. Retrying
@@ -368,7 +411,7 @@ function switchMode(mode) {
   if (mode === 'appeals') loadAppeals()
   else {
     loadGrades()
-    if (!summaryLoaded.value) loadSummary()
+    if (!['ready', 'loading'].includes(summaryState.value)) loadSummary()
   }
 }
 function setAppealGroup(group) {
@@ -467,13 +510,18 @@ const appealEmptyBody = computed(() => {
 })
 const gradeEmptyTitle = computed(() => {
   if (error.value) return ''
-  if (summaryFailed.value) return filters.status === 'review_required' ? '当前没有需复核的记录' : '没有符合条件的评分记录'
+  if (['idle', 'loading'].includes(summaryState.value)) return '正在核对记录总数…'
+  if (summaryFailed.value) return '暂无法确认记录总数'
   if (summaryLoaded.value && summary.total === 0 && !hasGradeFilters.value) return '暂无 AI 评分记录'
   if (filters.status === 'review_required' && !hasGradeFilters.value) return '当前没有需复核的记录'
   if (!hasGradeFilters.value && filters.status === 'completed') return '暂无已完成的 AI 评分记录'
   return '没有符合筛选条件的记录'
 })
 const gradeEmptyBody = computed(() => {
+  if (['idle', 'loading'].includes(summaryState.value)) {
+    return '列表请求已完成，正在等待服务器返回当前范围的页签计数。'
+  }
+  if (summaryFailed.value) return '评分汇总暂不可用，请重试后核对；已返回的列表与筛选仍可使用。'
   if (filters.status === 'review_required' && !hasGradeFilters.value && summaryLoaded.value && summary.total > 0) {
     return '所有记录都已处理完；可以查看已完成或全部记录，继续处理历史评分与改分。'
   }
@@ -556,13 +604,16 @@ onBeforeUnmount(() => {
         </div>
         <div class="ta-page-actions">
           <button v-if="viewMode === 'grades'" type="button" class="ta-btn ta-btn-ghost" @click="switchMode('appeals')">查看异议</button>
-          <button v-else type="button" class="ta-btn ta-btn-ghost" @click="switchMode('grades')">返回 AI 复核</button>
+          <template v-else>
+            <router-link v-if="isAdmin" class="ta-btn ta-btn-ghost" to="/admin/practice/appeals">练习复核</router-link>
+            <button type="button" class="ta-btn ta-btn-ghost" @click="switchMode('grades')">返回 AI 复核</button>
+          </template>
         </div>
       </header>
 
       <!-- F06 复核列表 -->
       <template v-if="viewMode === 'grades'">
-        <nav class="ta-tabs ai-tabs" role="tablist" aria-label="复核视图">
+        <nav class="ta-tabs ai-tabs" role="tablist" aria-label="复核视图" :aria-busy="summaryState === 'loading' ? 'true' : 'false'">
           <button
             v-for="tab in gradeTabs"
             :key="tab.key"
@@ -574,6 +625,10 @@ onBeforeUnmount(() => {
             @click="setGradeStatus(tab.key)"
           >{{ tab.label }} <span class="ai-tab-count">{{ tab.count }}</span></button>
         </nav>
+        <div v-if="summaryFailed" class="ta-alert is-warning ai-summary-warning" role="alert">
+          <span>统计加载失败，重试；部分评分汇总暂不可用，缺失的页签数字以“—”显示；已返回的列表仍可继续查看。</span>
+          <button type="button" class="ta-btn ta-btn-ghost" data-retry-summary @click="retrySummary">重试统计</button>
+        </div>
 
         <form class="ai-filters filter-bar" aria-label="复核筛选" @submit.prevent="applyGradeFilters">
           <div class="ai-search">
@@ -684,12 +739,18 @@ onBeforeUnmount(() => {
             />
           </template>
 
+          <div v-else-if="summaryState === 'idle' || summaryState === 'loading'" class="ai-state" role="status" aria-busy="true">
+            <AppIcon name="assignment" :size="24" />
+            <h2>{{ gradeEmptyTitle }}</h2>
+            <p>{{ gradeEmptyBody }}</p>
+          </div>
+
           <div v-else class="ai-state">
             <AppIcon name="assignment" :size="24" />
             <h2>{{ gradeEmptyTitle }}</h2>
             <p>{{ gradeEmptyBody }}</p>
             <div class="ai-state-actions">
-              <template v-if="!hasGradeFilters && filters.status === 'review_required' && summaryLoaded && summary.total > 0">
+              <template v-if="!hasGradeFilters && filters.status === 'review_required' && summaryState === 'ready' && summary.total > 0">
                 <button type="button" class="ta-btn ta-btn-ghost" @click="setGradeStatus('completed')">查看已完成</button>
                 <button type="button" class="ta-btn ta-btn-ghost" @click="setGradeStatus('all')">查看全部记录</button>
               </template>
@@ -807,6 +868,10 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
+        <p v-if="isAdmin" class="ai-appeal-boundary">
+          <strong>处理边界：</strong>按实际授权查看或处理正式教学任务异议。公共题库的自主练习异议请前往
+          <router-link class="ta-link" to="/admin/practice/appeals">自主练习复核</router-link>。
+        </p>
       </template>
 
       <TeacherDialog
@@ -859,6 +924,8 @@ onBeforeUnmount(() => {
 .ai-question-field { order: 4; }
 .ai-question-input { width: 118px; min-height: var(--ta-h-input, 40px); }
 .ai-appeal-rule { margin: 0 0 0 auto; color: var(--ta-muted, #66706c); font-size: 12.5px; line-height: 1.6; }
+.ai-appeal-boundary { margin: 18px 0 0; color: var(--ta-muted, #66706c); font-size: 13px; line-height: 1.65; }
+.ai-appeal-boundary strong { color: var(--ta-ink, #222a29); font-weight: 600; }
 .ai-list-panel { min-width: 0; }
 .ai-table { min-width: 900px; }
 .ai-table th { padding-inline: 13px; }

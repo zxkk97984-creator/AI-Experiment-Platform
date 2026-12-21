@@ -137,7 +137,9 @@ def _compare_exception(actual: Any, rule: dict) -> dict:
 
 
 def _compare_array(actual: Any, expected: Any, rule: dict) -> dict:
-    if not is_array(actual) or not is_array(expected):
+    actual = _coerce_array(actual)
+    expected = _coerce_array(expected)
+    if actual is None or expected is None:
         return {"outcome": PLATFORM_ERROR, "reason": "array 规则要求两侧都是数组"}
     shape_rule = rule.get("shape", "exact")
     if shape_rule not in ("exact", "scalar_broadcast"):
@@ -170,6 +172,57 @@ def _compare_array(actual: Any, expected: Any, rule: dict) -> dict:
         elif left != right:
             return {"outcome": FAILED, "reason": f"元素 {index} 不相等"}
     return {"outcome": PASSED, "reason": None}
+
+
+def _coerce_array(value: Any):
+    """Accept protocol arrays and ordinary Python list/tuple returns.
+
+    The public task contract for data questions returns ``list[float]``. The
+    runner therefore emits a ``t=list`` frame for such a correct answer; the
+    array rule still applies exact shape + per-task tolerance to that value.
+    """
+    if is_array(value):
+        return value
+    if not isinstance(value, (list, tuple)):
+        return None
+    shape: list[int] = []
+
+    def gather(node, rank):
+        if isinstance(node, (list, tuple)):
+            if rank >= len(shape):
+                shape.append(len(node))
+            elif shape[rank] != len(node):
+                raise ValueError("ragged array")
+            if not node:
+                return [], rank + 1
+            flat = []
+            depths = set()
+            for item in node:
+                sub, depth = gather(item, rank + 1)
+                flat.extend(sub)
+                depths.add(depth)
+            if len(depths) != 1:
+                raise ValueError("ragged array")
+            return flat, depths.pop()
+        if not isinstance(node, (int, float)) and not isinstance(node, bool):
+            raise ValueError("non-numeric element")
+        return [node], rank
+
+    try:
+        data, leaf_depth = gather(value, 0)
+    except ValueError:
+        return None
+    if leaf_depth != len(shape):
+        return None
+    if not data:
+        dtype = "float64"
+    elif any(isinstance(item, bool) for item in data):
+        dtype = "bool" if all(isinstance(item, bool) for item in data) else "object"
+    elif any(isinstance(item, float) for item in data):
+        dtype = "float64"
+    else:
+        dtype = "int64"
+    return {"__dai_array__": True, "dtype": dtype, "shape": shape, "data": list(data)}
 
 
 def summarize_group(outcomes: list[dict]) -> dict:

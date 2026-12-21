@@ -365,4 +365,68 @@ describe('NotebookPlayer', () => {
     expect(wrapper.find('.player-env').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('S20：隐藏 hidden/reference 单元格，脱敏错误输出宿主机路径并支持 Shift+Enter 运行', async () => {
+    const rawTraceback = [
+      'File "/app/backend/kernel.py", line 4, in <module>',
+      'ZeroDivisionError: division by zero at C:\\Users\\admin\\secret.py __DAI_RESULT__',
+    ]
+    experimentsAPI.getRecordDetail.mockResolvedValue(detailResponse({
+      cells: [
+        { id: 'hidden-1', type: 'code', source: 'SECRET = 1', order: 0, source_hidden: true },
+        { id: 'hidden-2', type: 'code', source: 'SECRET = 2', order: 1, hidden: true },
+        { id: 'ref-1', type: 'code', source: 'REF = 3', order: 2, is_reference: true },
+        { id: 'ref-2', type: 'code', source: 'REF = 4', order: 3, role: 'reference' },
+        {
+          id: 'work',
+          type: 'code',
+          source: '1 / 0',
+          order: 4,
+          student_editable: true,
+          outputs: {
+            execution_count: 1,
+            outputs: [{
+              msg_type: 'error',
+              content: {
+                ename: 'ZeroDivisionError',
+                evalue: 'division by zero at /opt/sandbox/run.py __DAI_HIDDEN__',
+                traceback: rawTraceback,
+              },
+            }],
+          },
+        },
+      ],
+    }))
+    const wrapper = await mountPlayer()
+    const store = useExperimentStore()
+    // Note: stores/experiment.js 的 cell 归一化只保留白名单字段，后端负责裁剪隐藏/参考单元；
+    // 这里直接注入标记以验证 NotebookPlayer 自身的防御性 visibleCells 过滤。
+    store.cells.find((c) => c.id === 'hidden-1').source_hidden = true
+    store.cells.find((c) => c.id === 'hidden-2').hidden = true
+    store.cells.find((c) => c.id === 'ref-1').is_reference = true
+    store.cells.find((c) => c.id === 'ref-2').role = 'reference'
+    await flushPromises()
+
+    const stubs = wrapper.findAllComponents(CodeCellStub)
+    expect(stubs.map((s) => s.props('cell').id)).toEqual(['work'])
+    const passedOutput = stubs[0].props('cell').outputs.outputs[0].content
+    expect(passedOutput.evalue).not.toContain('/opt/sandbox')
+    expect(passedOutput.evalue).not.toContain('__DAI_HIDDEN__')
+    expect(passedOutput.traceback.join('\n')).not.toContain('/app/backend')
+    expect(passedOutput.traceback.join('\n')).not.toContain('C:\\Users\\admin')
+    expect(passedOutput.traceback.join('\n')).not.toContain('__DAI_RESULT__')
+    // 不原地篡改 store 原始单元格输出
+    const rawCell = store.cells.find((c) => c.id === 'work')
+    expect(rawCell.outputs.outputs[0].content.evalue).toContain('/opt/sandbox')
+
+    const callout = wrapper.get('.cell-error-callout')
+    expect(callout.text()).toContain('第 4 行')
+    expect(callout.text()).toContain('ZeroDivisionError')
+    expect(callout.text()).not.toContain('/opt/sandbox')
+
+    const execSpy = vi.spyOn(store, 'executeCell').mockResolvedValue(true)
+    await wrapper.get('.cell-wrapper').trigger('keydown', { key: 'Enter', shiftKey: true })
+    expect(execSpy).toHaveBeenCalledWith('work')
+    wrapper.unmount()
+  })
 })

@@ -73,6 +73,19 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     expect(wrapper.text()).toContain('推导清晰')
   })
 
+  it('教师复核过的反馈保留最终来源标签，不把调整分显示成普通自动判题', async () => {
+    const payload = feedbackData()
+    payload.data.recent_feedback[0] = {
+      ...payload.data.recent_feedback[0],
+      grading_source: 'manual', grading_source_label: '教师已调整评分',
+      teacher_review_action: 'adjusted', original_ai_score: 44.5533,
+    }
+    dashboardMock.student.mockResolvedValue(payload)
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.task-cell').text()).toContain('教师已调整评分')
+  })
+
   it('无后缀 UTC 评分时间与显式 UTC 显示一致，近七天按真实时间过滤', async ({ onTestFinished }) => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2031, 9, 11, 12))
@@ -237,5 +250,24 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     await wrapper.get('.retry-btn').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('线性回归作业')
+  })
+
+  it('区分 0 分与待评分/未公开成绩，不泄漏未公开分数', async () => {
+    dashboardMock.student.mockResolvedValue({
+      data: {
+        recent_feedback: [
+          { kind: 'assignment', id: 1, title: '零分作业', course_title: '课程', score: 0, max_score: 100, graded_at: recent(1), route: '/student/submissions/1' },
+          { kind: 'exam', id: 2, title: '未公开考试', course_title: '课程', score: 95, max_score: 100, score_visible: false, feedback: '隐藏评语', graded_at: recent(1), route: '/student/exams/2' },
+        ],
+      },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    const rows = wrapper.findAll('.feedback-row')
+    expect(rows[0].text()).toContain('0 / 100')
+    expect(rows[1].text()).toContain('—')
+    expect(rows[1].text()).toContain('尚未公开')
+    expect(rows[1].text()).not.toContain('95')
+    expect(rows[1].text()).not.toContain('隐藏评语')
   })
 })

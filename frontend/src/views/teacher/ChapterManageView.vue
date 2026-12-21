@@ -100,6 +100,7 @@ const publishingCourse = ref(false)
 
 const courseId = computed(() => route.params.courseId || route.params.id)
 const rolePrefix = computed(() => route.path?.startsWith('/admin') ? '/admin' : '/teacher')
+const isAdmin = computed(() => rolePrefix.value === '/admin')
 const materialsActive = computed(() => route.query?.tab === 'materials')
 const settingsVisible = computed(() => settingsActive.value || settingsOpen.value)
 const contentActive = computed(() => !gradesActive.value && !materialsActive.value && !settingsVisible.value)
@@ -881,6 +882,10 @@ onBeforeUnmount(() => {
               <span>{{ chapters.length }} 章 · {{ lessons.length }} 课时</span>
               <span class="ta-sep" aria-hidden="true">/</span>
               <span class="course-status-text" :class="`is-${course.status || 'draft'}`">{{ courseStatusLabel }}</span>
+              <template v-if="isAdmin">
+                <span class="ta-sep" aria-hidden="true">/</span>
+                <span>管理员视图</span>
+              </template>
             </template>
             <template v-else>
               <span>课程编号 未设置</span>
@@ -928,7 +933,13 @@ onBeforeUnmount(() => {
           @click="openCourseSettings"
         >课程设置</button>
       </nav>
-      <div v-if="gradesActive" class="gradebook-parent-actions">
+      <div v-if="gradesActive" class="gradebook-parent-actions" :class="{ 'has-admin-tabs': isAdmin }">
+        <nav v-if="isAdmin" class="course-sections tabs ta-tabs admin-gradebook-tabs" aria-label="课程管理栏目">
+          <RouterLink :to="courseTabLocation('')" class="tab ta-tab">课程内容</RouterLink>
+          <RouterLink :to="courseTabLocation('materials')" class="tab ta-tab">课程资料</RouterLink>
+          <RouterLink :to="courseTabLocation('grades')" aria-current="page" class="tab ta-tab active is-active">成绩管理</RouterLink>
+          <button type="button" class="tab ta-tab settings-tab" @click="openCourseSettings">课程设置</button>
+        </nav>
         <button class="ta-btn" type="button" :disabled="loading || !course" @click="templateOpen = true">
           <AppIcon name="book" :size="15" />新开班默认模板
         </button>
@@ -1446,6 +1457,8 @@ onBeforeUnmount(() => {
 .catalog-page { min-width: 0; color: #222a29; }
 .course-overview { align-items: flex-start; gap: 24px; margin-bottom: 0; }
 .gradebook-parent-actions { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.gradebook-parent-actions.has-admin-tabs { align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+.admin-gradebook-tabs { flex: 1; min-width: 0; }
 .overview-heading { min-width: 0; flex: 1; }
 .course-back { display: inline-flex; align-items: center; gap: 5px; margin-bottom: 6px; padding: 2px 0; border: 0; background: transparent; color: #136548; font-size: 13px; text-decoration: none; }
 .course-back:hover { text-decoration: underline; }

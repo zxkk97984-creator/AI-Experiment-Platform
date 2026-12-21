@@ -243,12 +243,12 @@ describe('作业列表 AssignmentListView', () => {
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.findAll('thead th').map((node) => node.text())).toEqual([
-      '作业名称', '所属课程', '状态', '截止时间', '操作',
+      '作业名称', '所属课程', '截止时间', '进度', '操作',
     ])
     expect(wrapper.findAll('.task-table tbody tr')).toHaveLength(2)
     expect(wrapper.find('.task-group').exists()).toBe(false)
     expect(wrapper.get('.task-catalog-heading').text()).toContain('全部作业')
-    expect(wrapper.get('.task-catalog-heading').text()).toContain('共 2 个')
+    expect(wrapper.get('.task-catalog-heading').text()).toContain('共 2 条')
   })
 
   it('每个作业 CTA 路由到既有学生路由', async () => {
@@ -354,10 +354,33 @@ describe('作业列表 AssignmentListView', () => {
 
     const assignmentRow = wrapper.findAll('.task-table tbody tr').find((row) => row.text().includes('无课程作业'))
     expect(assignmentRow.find('[data-label="所属课程"]').text()).toBe('—')
-    expect(assignmentRow.find('[data-label="截止时间"]').text()).toBe('—')
+    expect(assignmentRow.find('[data-label="截止时间"]').text()).toBe('无截止时间')
 
     await wrapper.get('.assignment-search-input').setValue('不存在')
     expect(wrapper.text()).toContain('暂无作业')
-    expect(wrapper.get('.task-catalog-heading').text()).toContain('共 0 个')
+    expect(wrapper.get('.task-catalog-heading').text()).toContain('共 0 条')
+  })
+
+  it('区分无截止与已截止筛选，且仅当全部题目均有正式提交时才视为已完成', async () => {
+    mockSources({
+      assignmentItems: [
+        { id: 1, title: '已截止作业', course_id: 5, status: 'published', due_at: past(2) },
+        { id: 2, title: '无截止作业', course_id: 5, status: 'published', due_at: null, question_count: 2, submitted_count: 1, is_submitted: true },
+        { id: 3, title: '全交作业', course_id: 5, status: 'published', due_at: future(2), question_count: 2, submitted_count: 2, is_submitted: false },
+      ],
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const partialRow = wrapper.findAll('.task-table tbody tr').find((r) => r.text().includes('无截止作业'))
+    expect(partialRow.text()).toContain('已提交 1 / 2 题')
+    const tabs = wrapper.findAll('.status-tab')
+    expect(tabs[3].text()).toContain('1')
+
+    await wrapper.get('.filter-time').setValue('ended')
+    expect(wrapper.findAll('.task-name').map((n) => n.text())).toEqual(['已截止作业'])
+
+    await wrapper.get('.filter-time').setValue('none')
+    expect(wrapper.findAll('.task-name').map((n) => n.text())).toEqual(['无截止作业'])
   })
 })

@@ -275,7 +275,9 @@ def test_assignment_list_returns_is_submitted_for_student(client, db_session_fac
         json={"question_id": question_ids[0], "code": "def add(a, b):\n    return a + b\n"},
     )
     assert resp.status_code == 201, resp.text
-    assert student_items()[0]["is_submitted"] is False
+    partial = student_items()[0]
+    assert partial["is_submitted"] is False
+    assert (partial["submitted_count"], partial["question_count"]) == (1, 2)
 
     # 全部题目已交：已提交
     resp = client.post(
@@ -284,7 +286,9 @@ def test_assignment_list_returns_is_submitted_for_student(client, db_session_fac
         json={"question_id": question_ids[1], "code": "def add(a, b):\n    return a + b\n"},
     )
     assert resp.status_code == 201, resp.text
-    assert student_items()[0]["is_submitted"] is True
+    complete = student_items()[0]
+    assert complete["is_submitted"] is True
+    assert (complete["submitted_count"], complete["question_count"]) == (2, 2)
 
     # 零题作业永远未提交（API 已禁止零题发布；此处以领域 fixture 覆盖存量数据语义）
     noq_id = create_assignment_db(

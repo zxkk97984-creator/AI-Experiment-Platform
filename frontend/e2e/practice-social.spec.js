@@ -33,7 +33,7 @@ test.describe('学生：练习排行榜', () => {
     await page.goto('/student/practice/leaderboard')
 
     await expect(page.getByRole('heading', { name: '练习排行榜' })).toBeVisible()
-    await expect(page.getByRole('button', { name: '自主练习' })).toHaveAttribute('aria-current', 'page')
+    await expect(page.getByRole('banner').getByRole('button', { name: '自主练习' })).toHaveAttribute('aria-current', 'page')
     const rows = page.locator('tbody tr')
     await expect(rows).toHaveCount(4)
     await expect(rows.nth(1).locator('.rank')).toHaveText('2')

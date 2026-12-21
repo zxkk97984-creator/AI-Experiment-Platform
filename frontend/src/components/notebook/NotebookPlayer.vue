@@ -1,5 +1,6 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import { formatDateTime } from '../../utils/format.js'
 import MarkdownCell from './MarkdownCell.vue'
@@ -7,31 +8,108 @@ import ReportCell from './ReportCell.vue'
 import LabStudentPanel from '../labs/LabStudentPanel.vue'
 import CodeCell from './CodeCell.vue'
 import StageProgressionPanel from './StageProgressionPanel.vue'
+import WsDrawer from '../workspace/WsDrawer.vue'
 import AppIcon from '../ui/AppIcon.vue'
+import { useAuthStore } from '../../stores/auth.js'
+import { useAppStore } from '../../stores/app.js'
 import { useExperimentStore } from '../../stores/experiment.js'
 import { useProgressionStore } from '../../stores/progression.js'
+import { registerDraftSource } from '../../composables/useLeaveGuard.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
+import { stageStateLabel, stageStateTone } from '../labs/labProgressionHelpers.js'
 
 const props = defineProps({
   mode: { type: String, required: true },
   entryId: { type: [String, Number], required: true },
   courseId: { type: [String, Number], default: null },
+  contextLabel: { type: String, default: '' },
 })
 
 const router = useRouter()
 const store = useExperimentStore()
 const progression = useProgressionStore()
+const activePinia = getActivePinia()
+const auth = activePinia ? useAuthStore(activePinia) : null
+const app = activePinia ? useAppStore(activePinia) : null
 
 const loading = ref(true)
 const loadError = ref(null)
 const showMenu = ref(false)
+const menuRef = ref(null)
 const labEnabled = ref(false)
 const labPanel = ref(null)
 const stagePanel = ref(null)
+const selectedStageId = ref('')
+const mobileTab = ref('content')
+const stageDrawerOpen = ref(false)
+const copiedCellId = ref('')
+const visualViewportOffset = ref(0)
+let savedScrollY = 0
+let drawerJumped = false
+
 const navigation = createLatestRequestGuard()
 let pendingNavigation = null
 const notebookRequest = createLatestRequestGuard()
+let unregisterDraft = null
+
+// 绝不向学生展示隐藏格或参考解答格
+const visibleCells = computed(() => (store.cells || []).filter(
+  (cell) => !cell.source_hidden && !cell.hidden && !cell.is_reference && cell.role !== 'reference',
+))
+
+const HOST_PATH_RE = /(?:File\s+"(?:[A-Za-z]:\\|\/)[^"]*"|(?:\/(?:app|opt|var|tmp|home|usr|srv|etc|root|Users|workspace|sandbox)\/[^\s:'",)]+)|[A-Za-z]:\\[^\s:'",)]+|__(?:DAI|JUDGE|RESULT|HIDDEN)[A-Z0-9_]*__)/
+
+function stripHostPaths(text) {
+  if (typeof text !== 'string') return text
+  return text
+    .replace(/File\s+"(?:[A-Za-z]:\\|\/)[^"]*"/g, 'File "<cell>"')
+    .replace(/(?:\/(?:app|opt|var|tmp|home|usr|srv|etc|root|Users|workspace|sandbox)\/[^\s:'",)]+)/g, '<path>')
+    .replace(/[A-Za-z]:\\[^\s:'",)]+/g, '<path>')
+    .replace(/__(?:DAI|JUDGE|RESULT|HIDDEN)[A-Z0-9_]*__/gi, '')
+}
+
+function sanitizedCell(cell) {
+  const list = cell?.outputs?.outputs
+  if (cell?.type !== 'code' || !Array.isArray(list) || !list.length) return cell
+  let changed = false
+  const cleaned = list.map((output) => {
+    const type = output?.msg_type || output?.output_type
+    if (type !== 'error' && output?.name !== 'stderr' && output?.content?.name !== 'stderr') return output
+    const rawText = output.text ?? output.content?.text ?? ''
+    const rawEvalue = output.content?.evalue ?? ''
+    const rawTb = Array.isArray(output.content?.traceback) ? output.content.traceback : null
+    const needsClean = (typeof rawText === 'string' && HOST_PATH_RE.test(rawText))
+      || (typeof rawEvalue === 'string' && HOST_PATH_RE.test(rawEvalue))
+      || Boolean(rawTb && rawTb.some((line) => typeof line === 'string' && HOST_PATH_RE.test(line)))
+    if (!needsClean) return output
+    changed = true
+    const next = { ...output }
+    if (typeof next.text === 'string') next.text = stripHostPaths(next.text)
+    if (next.content && typeof next.content === 'object') {
+      next.content = { ...next.content }
+      if (typeof next.content.text === 'string') next.content.text = stripHostPaths(next.content.text)
+      if (typeof next.content.evalue === 'string') next.content.evalue = stripHostPaths(next.content.evalue)
+      if (Array.isArray(next.content.traceback)) next.content.traceback = next.content.traceback.map(stripHostPaths)
+    }
+    return next
+  })
+  return changed ? { ...cell, outputs: { ...cell.outputs, outputs: cleaned } } : cell
+}
+
+function cellErrorSummary(cell) {
+  const list = cell?.outputs?.outputs
+  if (!Array.isArray(list)) return null
+  const err = list.find((item) => (item?.msg_type || item?.output_type) === 'error')
+  if (!err) return null
+  const ename = err.content?.ename || err.ename || ''
+  const evalue = stripHostPaths(err.content?.evalue || err.evalue || err.content?.text || err.text || '')
+  const tb = Array.isArray(err.content?.traceback) ? err.content.traceback.join('\n') : ''
+  const lineMatch = tb.match(/line\s+(\d+)/i)
+  const line = lineMatch ? Number(lineMatch[1]) : null
+  if (!ename && !evalue) return null
+  return { ename, evalue: String(evalue).split('\n')[0].trim(), line }
+}
 
 const statusClass = computed(() => {
   if (store.saving) return 'saving'
@@ -48,6 +126,24 @@ const statusText = computed(() => {
   if (store.dirty) return '未保存'
   return '已保存'
 })
+
+const kernelStatusLabel = computed(() => {
+  if (staged.value && progression.recoveryRequired) return '需要恢复内核'
+  if (staged.value && progression.kernelUnavailable) return '内核暂不可用'
+  if (store.kernelStateLost) return '内核状态已丢失'
+  if (store.executionPollingPaused) return '任务运行中（已暂停刷新）'
+  if (store.executingCellId || (staged.value && progression.hasActiveTask)) return '运行中…'
+  return '内核就绪'
+})
+
+const kernelStatusTone = computed(() => {
+  if (store.kernelStateLost || (staged.value && (progression.recoveryRequired || progression.kernelUnavailable))) return 'is-danger'
+  if (store.executionPollingPaused) return 'is-warning'
+  if (store.executingCellId || (staged.value && progression.hasActiveTask)) return 'is-info'
+  return 'is-primary'
+})
+
+const backLabel = computed(() => (props.mode === 'lesson' ? '课程章节' : '实验目录'))
 
 const errorView = computed(() => {
   const code = loadError.value?.code
@@ -93,6 +189,15 @@ const errorView = computed(() => {
 
 // 分关模式：未启用时所有判断恒为 false，原整份 Notebook 行为不变。
 const staged = computed(() => progression.enabled)
+const activeStage = computed(() => {
+  if (!staged.value) return null
+  return progression.stageById?.(selectedStageId.value) || progression.currentStage || progression.stages[0] || null
+})
+const activeStageIndex = computed(() => {
+  if (!activeStage.value) return -1
+  return progression.stages.findIndex((s) => s.id === activeStage.value.id)
+})
+
 // 自动轮询截止但服务端执行仍在进行：整份作答保持只读（规格 §5.6 / D15）。
 const executionPaused = computed(() => Boolean(store.executionPollingPaused))
 function cellLocked(cell) {
@@ -106,6 +211,26 @@ const submitBlocked = computed(() => {
   if (staged.value) return !progression.canSubmit || progression.busy
   return Boolean(store.labEnabled && !labPanel.value?.canSubmit)
 })
+
+function cellHeading(cell, index) {
+  const num = String(index + 1).padStart(2, '0')
+  if (cell.type === 'markdown' && cell.student_editable) return `${num} 实验报告`
+  if (cell.type === 'code') {
+    const firstComment = String(cell.source || '').split('\n').find((line) => line.trim().startsWith('#'))
+    if (firstComment) return `${num} ${firstComment.replace(/^#+\s*/, '').trim().slice(0, 32)}`
+    return `${num} ${cell.student_editable ? '编写代码' : '只读代码'}`
+  }
+  return `${num} 任务说明`
+}
+
+function stageBadgeForCell(cell) {
+  if (!staged.value) return null
+  const stage = progression.cellStage?.(cell.id)
+  if (!stage) return null
+  const idx = progression.stages.findIndex((s) => s.id === stage.id)
+  return idx >= 0 ? `第 ${idx + 1} 关` : null
+}
+
 function runAllCells() {
   if (staged.value) progression.runAll()
   else store.executeAllCells()
@@ -120,6 +245,27 @@ async function submit() {
   else await store.submitExperiment()
 }
 
+async function copyCellCode(cell) {
+  if (typeof cell?.source !== 'string') return
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(cell.source)
+    } else {
+      const area = document.createElement('textarea')
+      area.value = cell.source
+      document.body.appendChild(area)
+      area.select()
+      document.execCommand?.('copy')
+      area.remove()
+    }
+    copiedCellId.value = cell.id
+    app?.showToast?.('代码已复制', 'success')
+    window.setTimeout(() => { if (copiedCellId.value === cell.id) copiedCellId.value = '' }, 1800)
+  } catch {
+    app?.showToast?.('复制失败，请手动选择复制', 'warning')
+  }
+}
+
 async function loadNotebook(mode, entryId, courseId, query) {
   const token = notebookRequest.begin()
   const offering = positiveRouteId(query?.offering_id)
@@ -127,6 +273,9 @@ async function loadNotebook(mode, entryId, courseId, query) {
   loading.value = true
   loadError.value = null
   showMenu.value = false
+  stageDrawerOpen.value = false
+  selectedStageId.value = ''
+  mobileTab.value = 'content'
   labEnabled.value = false
   try {
     if (mode === 'lesson') {
@@ -147,11 +296,51 @@ async function loadNotebook(mode, entryId, courseId, query) {
   }
 }
 
-onMounted(() => loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query))
+function updateVisualViewport() {
+  if (typeof window === 'undefined' || !window.visualViewport) {
+    visualViewportOffset.value = 0
+    return
+  }
+  const vv = window.visualViewport
+  visualViewportOffset.value = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
+}
+
+function onDocumentPointerDown(event) {
+  if (showMenu.value && menuRef.value && !menuRef.value.contains(event.target)) {
+    showMenu.value = false
+  }
+}
+
+function onWindowKeydown(event) {
+  if (event.key === 'Escape' && showMenu.value) {
+    showMenu.value = false
+  }
+}
+
+onMounted(() => {
+  loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query)
+  unregisterDraft = registerDraftSource('notebook-player', {
+    get label() { return store.entryName || '实验 Notebook' },
+    isDirty: () => Boolean(store.dirty || store.saving),
+    save: async () => {
+      const ok = await store.flushSave()
+      if (!ok || store.conflict) {
+        throw new Error(store.error?.message || '保存失败，请先解决冲突或重试')
+      }
+    },
+  })
+  if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', onDocumentPointerDown, true)
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('keydown', onWindowKeydown)
+    window.visualViewport?.addEventListener?.('resize', updateVisualViewport)
+    window.visualViewport?.addEventListener?.('scroll', updateVisualViewport)
+    updateVisualViewport()
+  }
+})
 
 // ── 路由保护 ──
-// 连续点击只触发一次保存和离开确认，后一次导航也必须等待同一结果。
-// 放行只对当前目标生效，不能让后续跳转沿用本次的许可。
 async function mayNavigate() {
   const token = navigation.begin()
   const check = pendingNavigation ??= store.canNavigate()
@@ -164,7 +353,7 @@ async function mayNavigate() {
 
 onBeforeRouteLeave(mayNavigate)
 
-// 同一路由切换 lesson/module 时重新 load
+// 同一路由切换 lesson/module/offering 时原地重新 load（保留 preserveRouteView 语义且绝不串页）
 onBeforeRouteUpdate(async (to, from) => {
   if (to.params.id === from.params?.id && to.params.lid === from.params?.lid
       && positiveRouteId(to.query?.offering_id) === positiveRouteId(from.query?.offering_id)) {
@@ -178,6 +367,20 @@ onBeforeRouteUpdate(async (to, from) => {
   else if (to.params.id) await loadNotebook('module', to.params.id, null, to.query)
 })
 
+if (auth) {
+  watch(
+    () => [auth.user?.id ?? null, auth.role ?? null],
+    ([nextId, nextRole], [prevId, prevRole]) => {
+      if (nextId !== prevId || nextRole !== prevRole) {
+        navigation.invalidate()
+        notebookRequest.invalidate()
+        progression.destroy()
+        store.destroy()
+      }
+    },
+  )
+}
+
 function goBack() {
   const context = store.context
   const path = context?.returnPath || '/student/courses'
@@ -186,7 +389,6 @@ function goBack() {
     : path)
 }
 
-// beforeunload
 function onBeforeUnload(e) {
   if (store.dirty || store.saving) {
     e.preventDefault(); e.returnValue = ''
@@ -198,17 +400,34 @@ if (typeof window !== 'undefined') {
 }
 
 onBeforeUnmount(() => {
+  unregisterDraft?.()
+  unregisterDraft = null
   navigation.invalidate()
   notebookRequest.invalidate()
   progression.destroy()
   store.destroy()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('pointerdown', onDocumentPointerDown, true)
+  }
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onWindowKeydown)
+    window.visualViewport?.removeEventListener?.('resize', updateVisualViewport)
+    window.visualViewport?.removeEventListener?.('scroll', updateVisualViewport)
+  }
 })
 
 async function handleRun(cellId) {
   await store.executeCell(cellId)
 }
 
-// 版本冲突（旧 REVISION_CONFLICT / 分关 RECORD_REVISION_CONFLICT）：统一提示并引导刷新。
+function onCellKeydown(event, cell) {
+  if (event.isComposing || !event.shiftKey || event.key !== 'Enter') return
+  if (cell.type !== 'code') return
+  if (cellExecuteBlocked(cell) || (store.executingCellId !== null && store.executingCellId !== cell.id)) return
+  event.preventDefault()
+  handleRun(cell.id)
+}
+
 function reloadPage() {
   try { window.location.reload() } catch { /* jsdom/嵌入式环境忽略 */ }
 }
@@ -216,296 +435,974 @@ function reloadPage() {
 function handleUpdateSource(cellId, source) {
   store.updateCellSource(cellId, source)
 }
+
+function scrollToCell(cellId) {
+  mobileTab.value = 'content'
+  nextTick(() => {
+    document.getElementById(`cell-${cellId}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+function focusStage(stageId, { fromDrawer = false } = {}) {
+  selectedStageId.value = stageId
+  if (fromDrawer) {
+    drawerJumped = true
+    stageDrawerOpen.value = false
+  }
+  mobileTab.value = 'content'
+  const stage = progression.stageById?.(stageId)
+  const firstCell = stage?.cell_ids?.find((id) => visibleCells.value.some((c) => c.id === id))
+  nextTick(() => {
+    if (firstCell) {
+      document.getElementById(`cell-${firstCell}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+    } else {
+      document.querySelector(`[data-stage-id="${stageId}"]`)?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    }
+  })
+}
+
+function scrollToSection(section) {
+  if (section === 'feedback') mobileTab.value = 'feedback'
+  else if (section === 'stage' || section === 'lab') mobileTab.value = 'runs'
+  else mobileTab.value = 'content'
+  nextTick(() => {
+    const idMap = {
+      top: 'notebook-player-top',
+      env: 'notebook-env-strip',
+      cells: 'notebook-cells-list',
+      stage: 'notebook-stage-rail',
+      lab: 'lab-student-section',
+      feedback: 'lab-feedback-section',
+      submit: 'notebook-submit-bar',
+    }
+    const target = document.getElementById(idMap[section] || section)
+      || (section === 'feedback' ? document.getElementById('lab-student-section') || document.getElementById('notebook-submit-bar') : null)
+    target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  })
+}
+
+function openStageDrawer() {
+  savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0
+  drawerJumped = false
+  stageDrawerOpen.value = true
+}
+
+function onStageDrawerToggle(open) {
+  stageDrawerOpen.value = open
+  if (!open && !drawerJumped && typeof window !== 'undefined') {
+    const targetY = savedScrollY
+    nextTick(() => window.scrollTo?.(0, targetY))
+  }
+  if (!open) drawerJumped = false
+}
+
+defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
 </script>
 
 <template>
-  <div v-if="loading" class="player-loading">
-    <div class="skeleton-bar" v-for="i in 3" :key="i" :style="{ width: `${70 + i * 10}%` }"></div>
+  <div v-if="loading" class="player-loading" role="status" aria-label="正在加载实验内容">
+    <div v-for="i in 4" :key="i" class="skeleton-bar" :style="{ width: `${55 + i * 10}%` }"></div>
   </div>
 
-  <div v-else-if="loadError" class="player-error">
-    <div class="error-icon"><AppIcon :name="errorView.icon" :size="46" /></div>
+  <div v-else-if="loadError" class="ws-empty player-error">
+    <div class="error-icon"><AppIcon :name="errorView.icon" :size="36" aria-hidden="true" /></div>
     <h2 class="error-title">{{ errorView.title }}</h2>
     <p class="error-msg">{{ loadError.message }}</p>
     <p class="error-hint">{{ errorView.hint }}</p>
-    <button class="btn btn-secondary btn-sm player-error-back" @click="goBack">
-      <AppIcon name="back" :size="14" />{{ errorView.back }}
+    <button type="button" class="ws-btn player-error-back" @click="goBack">
+      <AppIcon name="back" :size="14" aria-hidden="true" />
+      {{ errorView.back }}
     </button>
   </div>
 
-  <!-- 明确启用了分关的记录不能因临时断线退回普通编辑器。旧记录仍可探测，
-       且进度接口明确回答 enabled: false 时，保留普通实验流程。 -->
-  <div v-else-if="store.progressionEnabled && !progression.data" class="player-error" role="alert">
+  <!-- 明确启用了分关的记录不能因临时断线退回普通编辑器。 -->
+  <div v-else-if="store.progressionEnabled && !progression.data" class="ws-empty player-error" role="alert">
     <h2 class="error-title">暂时无法读取分关进度</h2>
     <p class="error-hint">需要先确认哪些关卡已解锁，才能继续编辑和运行。</p>
-    <button
-      type="button" class="btn btn-primary btn-sm retry-progression"
-      :disabled="progression.loading" @click="progression.refresh()"
-    >{{ progression.loading ? '正在加载…' : '重新加载分关进度' }}</button>
-    <button type="button" class="btn btn-secondary btn-sm player-error-back" @click="goBack">
-      <AppIcon name="back" :size="14" />返回课程
-    </button>
+    <div class="error-actions">
+      <button
+        type="button"
+        class="ws-btn ws-btn-primary retry-progression"
+        :disabled="progression.loading"
+        @click="progression.refresh()"
+      >{{ progression.loading ? '正在加载…' : '重新加载分关进度' }}</button>
+      <button type="button" class="ws-btn player-error-back" @click="goBack">
+        <AppIcon name="back" :size="14" aria-hidden="true" />返回课程
+      </button>
+    </div>
   </div>
 
-  <div v-else class="notebook-player">
-    <div class="player-topbar">
-      <button class="btn-back" @click="goBack" title="返回">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M10 3L5 8l5 5"/></svg>
-        <span>返回</span>
-      </button>
-
-      <div class="topbar-center">
-        <h1 class="player-title">{{ store.entryName || 'Notebook' }}</h1>
+  <div
+    v-else
+    id="notebook-player-top"
+    class="notebook-player"
+    :style="{ '--vv-bottom-offset': `${visualViewportOffset}px` }"
+  >
+    <!-- ── Header (S19 / S20 / S21) ───────────────────────────────── -->
+    <header class="ws-page-head player-header">
+      <div class="header-copy">
+        <h1 class="ws-page-title player-title">{{ store.entryName || 'Notebook' }}</h1>
+        <p class="ws-page-sub header-sub">
+          <button type="button" class="ws-link btn-back" title="返回" @click="goBack">
+            <AppIcon name="back" :size="14" aria-hidden="true" />
+            <span>{{ backLabel }}</span>
+          </button>
+          <template v-if="contextLabel">
+            <span class="sub-sep" aria-hidden="true">/</span>
+            <span>{{ contextLabel }}</span>
+          </template>
+          <template v-else-if="staged && activeStage">
+            <span class="sub-sep" aria-hidden="true">/</span>
+            <span>第 {{ activeStageIndex + 1 }} 关 · {{ activeStage.title || activeStage.id }}</span>
+          </template>
+          <template v-if="store.deadline">
+            <span class="sub-sep" aria-hidden="true">·</span>
+            <span class="ws-mono">
+              提交截止 {{ formatDateTime(store.deadline) }}（{{ store.deadlineSource === 'offering' ? '本班设置' : '共享实验设置' }}）
+            </span>
+          </template>
+        </p>
       </div>
 
-      <div class="topbar-right">
+      <div class="ws-page-actions player-actions">
         <span class="save-status" :class="statusClass">
-          <span class="status-dot"></span>
+          <span class="status-dot" aria-hidden="true"></span>
           {{ statusText }}
         </span>
 
-        <div class="menu-container">
+        <button
+          v-if="staged"
+          type="button"
+          class="ws-btn desktop-only-btn"
+          :disabled="!store.dirty || store.saving || store.conflict"
+          @click="store.flushSave()"
+        >
+          保存草稿
+        </button>
+        <button
+          v-else-if="mode === 'lesson'"
+          type="button"
+          class="ws-btn desktop-only-btn"
+          :disabled="store.executingCellId !== null"
+          @click="runAllCells"
+        >
+          运行全部
+        </button>
+        <button
+          v-else
+          type="button"
+          class="ws-btn desktop-only-btn"
+          :disabled="!store.dirty || store.saving || store.conflict"
+          @click="store.flushSave()"
+        >
+          保存草稿
+        </button>
+
+        <button
+          v-if="staged"
+          type="button"
+          class="ws-btn ws-btn-primary desktop-only-btn"
+          :disabled="!progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || executionPaused"
+          @click="progression.currentStage && progression.runStage(progression.currentStage.id)"
+        >
+          检查本关
+        </button>
+        <button
+          v-else
+          type="button"
+          class="ws-btn ws-btn-primary desktop-only-btn"
+          :disabled="submitBlocked"
+          @click="submit"
+        >
+          {{ store.submitting ? '提交中…' : '提交实验' }}
+        </button>
+
+        <!-- 次级操作菜单（保持内联与既有选择符兼容，重启 Kernel 仅在展开后展示） -->
+        <div ref="menuRef" class="menu-container">
           <button
-            class="btn-icon"
-            @click="showMenu = !showMenu"
+            type="button"
+            class="ws-btn ws-btn-text menu-trigger"
             :aria-expanded="showMenu"
             aria-haspopup="menu"
+            aria-label="更多操作"
             title="更多操作"
+            @click="showMenu = !showMenu"
           >
-            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><circle cx="8" cy="3" r="1.5"/><circle cx="8" cy="8" r="1.5"/><circle cx="8" cy="13" r="1.5"/></svg>
+            <span>更多</span>
+            <AppIcon name="chevron-down" :size="15" aria-hidden="true" />
           </button>
-          <div v-if="showMenu" class="menu-dropdown" role="menu" @click.self="showMenu = false">
-            <button class="menu-item" role="menuitem" @click="runAllCells(); showMenu = false" :disabled="staged ? progression.busy : store.executingCellId !== null">
-              ▶ 全部运行
+          <div v-if="showMenu" class="ws-menu menu-dropdown" role="menu" aria-label="更多操作">
+            <button
+              type="button"
+              class="ws-menu-item menu-item"
+              role="menuitem"
+              :disabled="staged ? progression.busy : store.executingCellId !== null"
+              @click="runAllCells(); showMenu = false"
+            >
+              全部运行
             </button>
-            <button class="menu-item" role="menuitem" @click="cancelRun(); showMenu = false" :disabled="staged ? !progression.canCancelActive() : !store.executingCellId">
-              ⏹ 中断运行
+            <button
+              type="button"
+              class="ws-menu-item menu-item"
+              role="menuitem"
+              :disabled="staged ? !progression.canCancelActive() : !store.executingCellId"
+              @click="cancelRun(); showMenu = false"
+            >
+              中断运行
             </button>
-            <button class="menu-item" role="menuitem" @click="store.restartKernel(); showMenu = false">
-              ↻ 重启 Kernel
+            <button
+              type="button"
+              class="ws-menu-item menu-item"
+              role="menuitem"
+              @click="store.restartKernel(); showMenu = false"
+            >
+              重启 Kernel
             </button>
-            <button class="menu-item" role="menuitem" @click="store.flushSave(); showMenu = false" :disabled="!store.dirty">
-              💾 强制保存
+            <button
+              type="button"
+              class="ws-menu-item menu-item"
+              role="menuitem"
+              :disabled="!store.dirty"
+              @click="store.flushSave(); showMenu = false"
+            >
+              强制保存
             </button>
-            <div class="menu-divider"></div>
-            <button class="menu-item menu-submit" role="menuitem"
+            <div class="ws-menu-sep" role="separator"></div>
+            <button
+              type="button"
+              class="ws-menu-item menu-item menu-submit"
+              role="menuitem"
+              :disabled="submitBlocked"
               @click="submit(); showMenu = false"
-              :disabled="submitBlocked">
-              📤 {{ store.submitting ? '提交中…' : '提交实验' }}
+            >
+              {{ store.submitting ? '提交中…' : '提交实验' }}
             </button>
           </div>
         </div>
       </div>
+    </header>
+
+    <!-- ── Inline Kernel & Environment Control Strip (S19 / S20) ──── -->
+    <div id="notebook-env-strip" class="control-strip">
+      <div v-if="store.environmentSummary" class="player-env">
+        <span class="env-name">{{ store.environmentSummary.display_name }} {{ store.environmentSummary.version_label }}</span>
+        <span v-if="store.environmentSummary.imports?.length" class="env-imports">
+          可用库：{{ store.environmentSummary.imports.join(' · ') }}
+        </span>
+        <span
+          v-if="store.environmentSummary.import_policy_mode === 'restricted' && store.environmentSummary.allowed_imports?.length"
+          class="env-imports"
+        >
+          允许导入：{{ store.environmentSummary.allowed_imports.join(' · ') }}
+        </span>
+      </div>
+      <span class="kernel-status" :class="kernelStatusTone">{{ kernelStatusLabel }}</span>
+      <button
+        v-if="!staged && mode === 'module'"
+        type="button"
+        class="strip-action"
+        :disabled="store.executingCellId !== null"
+        @click="runAllCells"
+      >
+        运行全部
+      </button>
+      <button
+        v-if="staged ? progression.canCancelActive() : Boolean(store.executingCellId)"
+        type="button"
+        class="strip-action is-warning"
+        @click="cancelRun"
+      >
+        中断运行
+      </button>
+      <span class="strip-hint">运行代码格不会自动提交实验</span>
     </div>
 
-    <p v-if="store.deadline" class="player-desc">提交截止 {{ formatDateTime(store.deadline) }}（{{ store.deadlineSource === 'offering' ? '本班设置' : '共享实验设置' }}）</p>
-    <p v-if="store.entryDescription" class="player-desc">{{ store.entryDescription }}</p>
+    <!-- ── S59 Mobile 3-Tab Switcher (<=768px) ────────────────────── -->
+    <div class="ws-tabs mobile-tabs" role="tablist" aria-label="实验视图切换">
+      <button
+        type="button"
+        role="tab"
+        class="ws-tab"
+        :class="{ 'is-active': mobileTab === 'content' }"
+        :aria-selected="mobileTab === 'content'"
+        @click="mobileTab = 'content'"
+      >实验内容</button>
+      <button
+        type="button"
+        role="tab"
+        class="ws-tab"
+        :class="{ 'is-active': mobileTab === 'runs' }"
+        :aria-selected="mobileTab === 'runs'"
+        @click="mobileTab = 'runs'"
+      >{{ staged ? '关卡进度' : '运行记录' }}</button>
+      <button
+        type="button"
+        role="tab"
+        class="ws-tab"
+        :class="{ 'is-active': mobileTab === 'feedback' }"
+        :aria-selected="mobileTab === 'feedback'"
+        @click="mobileTab = 'feedback'"
+      >反馈</button>
+    </div>
 
-    <div v-if="store.conflict" class="player-conflict" role="alert">
+    <!-- S59 Mobile Stage Picker Trigger -->
+    <div v-if="staged && activeStage" class="mobile-stage-bar">
+      <span class="mobile-stage-title">{{ activeStage.title || activeStage.id }}</span>
+      <button type="button" class="ws-link" @click="openStageDrawer">
+        关卡 <AppIcon name="chevron-down" :size="14" aria-hidden="true" />
+      </button>
+    </div>
+
+    <!-- ── Global Status & Conflict Banners ───────────────────────── -->
+    <div v-if="store.conflict" class="ws-alert is-danger player-conflict" role="alert">
       <span>{{ store.error?.message || '作答已在其他页面更新，请刷新页面后重试' }}</span>
-      <button class="btn btn-secondary btn-sm" type="button" @click="reloadPage">刷新页面</button>
+      <button class="ws-btn ws-btn-sm ws-btn-ghost" type="button" @click="reloadPage">刷新页面</button>
     </div>
 
-    <!-- 异步执行状态：运行中 / 内核状态丢失必须显式提示（不把未完成当成完整结果） -->
-    <div v-if="!staged && store.kernelStateLost" class="player-exec-alert error" role="alert">
+    <div v-if="!staged && store.kernelStateLost" class="ws-alert is-danger player-exec-alert error" role="alert">
       内核状态已丢失，请从头重新运行全部单元格
     </div>
-    <div v-else-if="!staged && store.executionPollingPaused" class="player-exec-alert warning" role="status">
-      单元格任务仍在运行，已暂停自动刷新；可点击“继续等待”或刷新页面接续。
-      <button class="paused-resume" type="button" @click="store.resumeExecutionPolling()">继续等待执行结果</button>
+    <div v-else-if="!staged && store.executionPollingPaused" class="ws-alert is-warning player-exec-alert warning" role="status">
+      <span>单元格任务仍在运行，已暂停自动刷新；可点击“继续等待”或刷新页面接续。</span>
+      <button class="ws-btn ws-btn-sm ws-btn-ghost paused-resume" type="button" @click="store.resumeExecutionPolling()">继续等待执行结果</button>
     </div>
-    <div v-else-if="!staged && store.executingCellId" class="player-exec-alert running" role="status">
+    <div v-else-if="!staged && store.executingCellId" class="ws-alert is-info player-exec-alert running" role="status">
       正在运行单元格…可随时中断；中断不撤销代码已经产生的修改
     </div>
 
-    <!-- Phase 5：环境提示（学生无需选择/切换/确认，只读展示） -->
-    <div v-if="store.environmentSummary" class="player-env">
-      <span class="env-dot"></span>
-      <span class="env-name">{{ store.environmentSummary.display_name }} {{ store.environmentSummary.version_label }}</span>
-      <span v-if="store.environmentSummary.imports?.length" class="env-imports">
-        可用库：{{ store.environmentSummary.imports.join(' · ') }}
-      </span>
-      <span
-        v-if="store.environmentSummary.import_policy_mode === 'restricted' && store.environmentSummary.allowed_imports?.length"
-        class="env-imports"
-      >
-        允许导入：{{ store.environmentSummary.allowed_imports.join(' · ') }}
-      </span>
-    </div>
-
-    <StageProgressionPanel v-if="staged" ref="stagePanel" @submitted="labPanel?.load()" />
-    <LabStudentPanel v-if="store.recordId && store.labEnabled" :staged="staged" :key="store.recordId" ref="labPanel" @enabled="labEnabled = $event" />
-
     <!-- 提交状态栏 -->
-    <div v-if="store.submitAttemptCount > 0 || store.submitting" class="submit-bar">
-      <span v-if="store.submitting" class="submit-status submitting">📤 正在提交...</span>
+    <div
+      v-if="store.submitAttemptCount > 0 || store.submitting"
+      id="notebook-submit-bar"
+      class="ws-alert submit-bar"
+      :class="{ 'is-info': store.submitting }"
+      role="status"
+    >
+      <span v-if="store.submitting" class="submit-status submitting">正在提交…</span>
       <span v-else class="submit-status submitted">
-        ✅ 最近提交：第 {{ store.submitAttemptCount }} 次
-        <span v-if="store.lastSubmitTime">
-          （{{ formatDateTime(store.lastSubmitTime, { seconds: true }) }}）
-        </span>
+        最近提交：第 {{ store.submitAttemptCount }} 次
+        <span v-if="store.lastSubmitTime">（{{ formatDateTime(store.lastSubmitTime, { seconds: true }) }}）</span>
       </span>
       <span v-if="store.submissionTotal > 1" class="submit-history-hint">
-        | 共 {{ store.submissionTotal }} 次提交记录
+        · 共 {{ store.submissionTotal }} 次提交记录
       </span>
     </div>
 
-    <div v-if="store.cells.length === 0" class="player-empty">
-      <p>暂无内容</p>
+    <!-- ── Main Workspace (S21 2-col when staged, single-col otherwise) -->
+    <div class="notebook-workspace" :class="{ 'is-staged': staged }">
+      <div id="notebook-cells-list" class="cells-column">
+        <div class="cells-inner" :class="{ 'is-mobile-hidden': mobileTab !== 'content' }">
+          <p v-if="store.entryDescription" class="player-desc">{{ store.entryDescription }}</p>
+
+          <div v-if="visibleCells.length === 0" class="ws-empty player-empty">
+            <strong>暂无内容</strong>
+            <p>该实验暂未配置可展示的单元格。</p>
+          </div>
+
+          <div
+            v-for="(cell, index) in visibleCells"
+            :id="`cell-${cell.id}`"
+            :key="cell.id"
+            class="cell-wrapper"
+            @keydown="onCellKeydown($event, cell)"
+          >
+            <div v-if="cell.type === 'code' || (cell.type === 'markdown' && cell.student_editable)" class="cell-meta-row">
+              <span class="cell-meta-title">{{ cellHeading(cell, index) }}</span>
+              <span v-if="stageBadgeForCell(cell)" class="ws-badge cell-stage-tag">{{ stageBadgeForCell(cell) }}</span>
+              <span v-if="cell.type === 'code' && !cell.student_editable" class="cell-meta-flag">只读</span>
+              <button
+                v-if="cell.type === 'code'"
+                type="button"
+                class="ws-link cell-copy-btn"
+                @click="copyCellCode(cell)"
+              >
+                <AppIcon name="copy" :size="13" aria-hidden="true" />
+                {{ copiedCellId === cell.id ? '已复制' : '复制代码' }}
+              </button>
+            </div>
+
+            <ReportCell
+              v-if="cell.type === 'markdown' && cell.student_editable"
+              :cell="cell"
+              :readonly="cellLocked(cell)"
+              @update:source="handleUpdateSource"
+            />
+            <MarkdownCell
+              v-else-if="cell.type === 'markdown'"
+              :cell="cell"
+              class="markdown-wrap"
+            />
+            <template v-else-if="cell.type === 'code'">
+              <CodeCell
+                :cell="sanitizedCell(cell)"
+                :execution-count="cell.outputs?.execution_count ?? null"
+                :disabled="cellExecuteBlocked(cell) || (store.executingCellId !== null && store.executingCellId !== cell.id)"
+                :readonly="!cell.student_editable || cellLocked(cell)"
+                :is-executing="store.executingCellId === cell.id || cell.isRunning === true"
+                :check-result="(store.cellCheckResults || {})[cell.id]"
+                :notice="(store.executionNotices || {})[cell.id]"
+                @execute="handleRun"
+                @update:source="handleUpdateSource"
+              />
+              <div v-if="cellErrorSummary(cell)" class="ws-alert is-danger cell-error-callout" role="alert">
+                <strong class="ws-mono">
+                  <template v-if="cellErrorSummary(cell).line != null">第 {{ cellErrorSummary(cell).line }} 行 </template>
+                  {{ cellErrorSummary(cell).ename || '运行错误' }}
+                </strong>
+                <span v-if="cellErrorSummary(cell).evalue">{{ cellErrorSummary(cell).evalue }}</span>
+              </div>
+            </template>
+          </div>
+        </div>
+
+        <!-- Lab 训练与评测 / 反馈面板（非分关或分关共用） -->
+        <div
+          v-if="store.recordId && store.labEnabled"
+          class="lab-panel-host"
+          :class="{ 'is-mobile-hidden': mobileTab === 'content' }"
+        >
+          <LabStudentPanel
+            :key="store.recordId"
+            ref="labPanel"
+            :staged="staged"
+            @enabled="labEnabled = $event"
+          />
+        </div>
+
+        <div
+          v-if="mobileTab === 'feedback' && !(store.recordId && store.labEnabled)"
+          class="mobile-feedback-fallback"
+        >
+          <p v-if="store.submitAttemptCount > 0" class="ws-alert">
+            最近提交：第 {{ store.submitAttemptCount }} 次
+            <template v-if="store.lastSubmitTime">（{{ formatDateTime(store.lastSubmitTime, { seconds: true }) }}）</template>
+          </p>
+          <p v-else class="ws-help">尚未提交实验。完成运行验证后可点击“提交实验”。</p>
+        </div>
+
+        <div
+          v-if="mobileTab === 'runs' && !staged && !(store.recordId && store.labEnabled)"
+          class="mobile-feedback-fallback"
+        >
+          <p class="ws-help">当前内核状态：{{ kernelStatusLabel }}。在“实验内容”中可逐格运行代码或通过“更多”重启内核。</p>
+        </div>
+      </div>
+
+      <!-- S21 右栏：分关学习面板 -->
+      <aside
+        v-if="staged"
+        id="notebook-stage-rail"
+        class="stage-rail"
+        :class="{ 'is-mobile-hidden': mobileTab !== 'runs' }"
+        aria-label="分关进度与过关条件"
+      >
+        <StageProgressionPanel
+          ref="stagePanel"
+          :selected-stage-id="selectedStageId"
+          @submitted="labPanel?.load()"
+          @select-stage="focusStage($event)"
+        />
+      </aside>
     </div>
-    <div v-for="cell in store.cells" :key="cell.id" class="cell-wrapper">
-      <ReportCell v-if="cell.type === 'markdown' && cell.student_editable" :cell="cell" :readonly="cellLocked(cell)" @update:source="handleUpdateSource" />
-      <MarkdownCell v-else-if="cell.type === 'markdown'" :cell="cell" />
-      <CodeCell
-        v-else-if="cell.type === 'code'"
-        :cell="cell"
-        :execution-count="cell.outputs?.execution_count ?? null"
-        :disabled="cellExecuteBlocked(cell) || (store.executingCellId !== null && store.executingCellId !== cell.id)"
-        :readonly="!cell.student_editable || cellLocked(cell)"
-        :is-executing="store.executingCellId === cell.id || cell.isRunning === true"
-        :check-result="(store.cellCheckResults || {})[cell.id]"
-        :notice="(store.executionNotices || {})[cell.id]"
-        @execute="handleRun"
-        @update:source="handleUpdateSource"
-      />
+
+    <!-- ── S59 Mobile Fixed Bottom Bar ────────────────────────────── -->
+    <div class="mobile-bottom-bar" role="region" aria-label="实验快捷操作">
+      <template v-if="staged">
+        <button type="button" class="ws-link" @click="mobileTab = 'runs'">查看要求</button>
+        <button
+          v-if="progression.canSubmit"
+          type="button"
+          class="ws-btn ws-btn-primary"
+          :disabled="submitBlocked"
+          @click="submit"
+        >{{ store.submitting ? '提交中…' : '提交实验' }}</button>
+        <button
+          v-else
+          type="button"
+          class="ws-btn ws-btn-primary"
+          :disabled="!progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || executionPaused"
+          @click="progression.currentStage && progression.runStage(progression.currentStage.id)"
+        >检查本关</button>
+      </template>
+      <template v-else>
+        <button
+          type="button"
+          class="ws-link"
+          :disabled="!store.dirty || store.saving || store.conflict"
+          @click="store.flushSave()"
+        >{{ store.saving ? '保存中…' : store.dirty ? '保存草稿' : '已保存' }}</button>
+        <button
+          type="button"
+          class="ws-btn ws-btn-primary"
+          :disabled="submitBlocked"
+          @click="submit"
+        >{{ store.submitting ? '提交中…' : '提交实验' }}</button>
+      </template>
     </div>
+
+    <!-- S59 Mobile Stage Drawer (restores scroll position on close) -->
+    <WsDrawer
+      :model-value="stageDrawerOpen"
+      title="关卡目录"
+      :subtitle="`必做关 ${progression.passedRequiredCount} / ${progression.requiredStages.length} 已通过`"
+      :width="360"
+      @update:model-value="onStageDrawerToggle"
+    >
+      <ul class="ws-side-list">
+        <li v-for="(stage, index) in progression.stages" :key="stage.id">
+          <button
+            type="button"
+            class="ws-side-item"
+            :class="{ 'is-active': activeStage?.id === stage.id }"
+            @click="focusStage(stage.id, { fromDrawer: true })"
+          >
+            <span class="ws-side-item-title">
+              {{ String(index + 1).padStart(2, '0') }} {{ stage.title || stage.id }}
+            </span>
+            <span class="ws-side-item-meta" :class="`tone-${stageStateTone(stage.state)}`">
+              {{ stageStateLabel(stage.state) }}
+            </span>
+          </button>
+        </li>
+      </ul>
+    </WsDrawer>
   </div>
 </template>
 
 <style scoped>
-.player-loading { padding: var(--space-6); }
-.player-error {
-  max-width: 640px; margin: 0 auto; text-align: center;
-  padding: var(--space-16) var(--space-6);
+.player-loading {
+  padding: 24px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
-.error-icon {
-  display: grid; place-items: center;
-  width: 72px; height: 72px; margin: 0 auto var(--space-4);
-  border-radius: 50%; background: var(--surface-sunken); color: var(--muted);
-}
-.error-title {
-  font-size: var(--text-xl); font-weight: 600; color: var(--fg);
-  margin: 0 0 var(--space-2);
-}
-.error-msg {
-  font-size: var(--text-sm); color: var(--muted);
-  margin: 0 0 var(--space-2);
-}
-.error-hint {
-  color: var(--faint); font-size: var(--text-sm); line-height: var(--lh-body);
-  margin: 0 0 var(--space-6);
-}
-.player-error-back { margin-top: 0; }
+
 .skeleton-bar {
-  height: 16px; margin-bottom: var(--space-3);
-  background: var(--border); border-radius: var(--radius-sm);
-  animation: pulse 1.2s infinite;
+  height: 16px;
+  border-radius: 3px;
+  background: #eceee8;
 }
-@keyframes pulse { 0%, 100% { opacity: 0.4; } 50% { opacity: 0.8; } }
 
-.notebook-player { max-width: 900px; margin: 0 auto; }
-
-.player-topbar {
-  display: flex; align-items: center; gap: var(--space-3);
-  padding: var(--space-2) 0; margin-bottom: var(--space-3);
-  border-bottom: 1px solid var(--border);
+.player-error {
+  max-width: 560px;
+  margin: 24px auto;
 }
-.btn-back {
-  display: inline-flex; align-items: center; gap: 4px;
-  background: none; border: none; cursor: pointer;
-  color: var(--muted); font-size: var(--text-sm);
+
+.error-icon {
+  display: grid;
+  place-items: center;
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  background: var(--ws-sidebar, #f7f7f3);
+  color: var(--ws-muted, var(--muted));
+}
+
+.error-title {
+  margin: 0;
+  font-family: var(--ws-font-title, var(--font-display));
+  font-size: 22px;
+  color: var(--ws-ink, var(--fg));
+}
+
+.error-msg,
+.error-hint {
+  margin: 0;
+  color: var(--ws-muted, var(--muted));
+  font-size: 14px;
+}
+
+.error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.notebook-player {
+  max-width: 1180px;
+  width: 100%;
+  margin: 0;
+  min-width: 0;
+  overflow-x: clip;
+}
+
+.player-header {
+  margin-bottom: 14px;
+}
+
+.header-copy {
+  min-width: 0;
+}
+
+.player-title {
+  overflow-wrap: anywhere;
+}
+
+.header-sub {
+  margin-top: 8px;
+}
+
+.sub-sep {
+  color: var(--ws-border-strong, var(--border-strong));
+}
+
+.player-actions {
+  gap: 10px;
+}
+
+.save-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ws-primary, #136548);
   white-space: nowrap;
 }
-.btn-back:hover { color: var(--fg); }
-.topbar-center { flex: 1; min-width: 0; }
-.player-title {
-  font-size: var(--text-lg); font-weight: 600; margin: 0;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-}
-.topbar-right { display: flex; align-items: center; gap: var(--space-3); }
 
-.save-status { display: flex; align-items: center; gap: 6px; font-size: var(--text-xs); color: var(--muted); white-space: nowrap; }
-.status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--success); }
-.save-status.dirty .status-dot { background: var(--accent); }
-.save-status.saving .status-dot { animation: pulse 0.8s infinite; }
-.save-status.conflict .status-dot { background: var(--error); }
-.save-status.saved .status-dot { background: var(--success); }
-
-/* 菜单容器确保相对定位 */
-.menu-container { position: relative; }
-.btn-icon {
-  background: none; border: 1px solid var(--border); border-radius: var(--radius-sm);
-  padding: 4px 8px; cursor: pointer; color: var(--muted);
+.status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
 }
-.btn-icon:hover { border-color: var(--border-strong); color: var(--fg); }
+
+.save-status.dirty { color: var(--ws-warning, #9a5a16); }
+.save-status.saving { color: var(--ws-muted, var(--muted)); }
+.save-status.conflict { color: var(--ws-danger, #a23e33); }
+.save-status.saved { color: var(--ws-primary, #136548); }
+
+.menu-container {
+  position: relative;
+}
+
+.menu-trigger {
+  color: var(--ws-ink, var(--fg));
+  padding-inline: 10px;
+}
+
 .menu-dropdown {
-  position: absolute; right: 0; top: calc(100% + 4px); z-index: 10;
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: var(--radius-md); box-shadow: var(--shadow-md);
-  display: flex; flex-direction: column; min-width: 160px;
+  min-width: 176px;
 }
-.menu-item {
-  background: none; border: none; padding: 8px 16px; text-align: left;
-  cursor: pointer; font-size: var(--text-sm); color: var(--fg);
+
+.menu-submit {
+  color: var(--ws-primary, #136548);
+  font-weight: 500;
 }
-.menu-item:hover { background: var(--surface-subtle); }
-.menu-item:disabled { opacity: .4; cursor: not-allowed; }
-.menu-divider { border-top: 1px solid var(--border); margin: 4px 0; }
-.menu-submit { color: var(--accent); font-weight: 500; }
+
+/* ── Control Strip (S19 / S20) ──────────────────────────────────────── */
+.control-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 18px;
+  padding: 10px 0 12px;
+  margin-bottom: 20px;
+  border-top: 1px solid var(--ws-border, var(--border));
+  border-bottom: 1px solid var(--ws-border, var(--border));
+  font-size: 13px;
+  color: var(--ws-muted, var(--muted));
+}
+
+.player-env {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.env-name {
+  color: var(--ws-ink, var(--fg));
+  font-weight: 500;
+}
+
+.env-imports {
+  font-family: var(--ws-font-mono, var(--font-mono));
+  font-size: 12px;
+  color: var(--ws-muted, var(--muted));
+}
+
+.kernel-status {
+  font-weight: 500;
+}
+
+.kernel-status.is-primary { color: var(--ws-primary, #136548); }
+.kernel-status.is-info { color: var(--ws-info, #3e6a9a); }
+.kernel-status.is-warning { color: var(--ws-warning, #9a5a16); }
+.kernel-status.is-danger { color: var(--ws-danger, #a23e33); }
+
+.strip-action {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ws-primary, #136548);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.strip-action:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.strip-action:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.strip-action.is-warning {
+  color: var(--ws-warning, #9a5a16);
+}
+
+.strip-hint {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--ws-faint, var(--faint));
+}
+
+.player-conflict,
+.player-exec-alert,
+.submit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 14px;
+}
 
 .submit-bar {
-  display: flex; align-items: center; gap: 8px;
-  padding: 8px 12px; margin-bottom: var(--space-3);
-  background: var(--surface-subtle); border-radius: var(--radius-md);
-  font-size: var(--text-xs); color: var(--muted);
-  flex-wrap: wrap;
+  justify-content: flex-start;
 }
-.submit-status.submitting { color: var(--accent); }
-.submit-status.submitted { color: var(--success); }
-.submit-history-hint { opacity: 0.7; }
 
-.player-desc { font-size: var(--text-sm); color: var(--muted); margin-bottom: var(--space-4); }
-.player-conflict { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); margin-bottom: var(--space-3); border-left: 3px solid var(--danger); border-radius: var(--radius-sm); background: var(--danger-bg); color: var(--danger); font-size: var(--text-sm); }
-.player-conflict button { margin-left: auto; }
-
-/* 异步执行状态条 */
-.player-exec-alert {
-  padding: 10px 14px; margin-bottom: var(--space-3);
-  border-radius: var(--radius-md); font-size: var(--text-sm);
+.submit-status {
+  font-weight: 500;
 }
-.player-exec-alert.running { color: var(--accent); background: var(--accent-soft); }
-.player-exec-alert.warning { color: var(--warning, var(--accent)); background: var(--warning-bg, var(--accent-soft)); display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.paused-resume { margin-left: auto; border: 1px solid currentColor; border-radius: var(--radius-sm); background: var(--surface); color: inherit; padding: 2px 8px; font: inherit; cursor: pointer; }
-.player-exec-alert.error { color: var(--danger); background: var(--danger-bg); font-weight: 600; }
 
-/* Phase 5：学生端环境提示条 */
-.player-env {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 8px 12px; margin-bottom: var(--space-3);
-  background: var(--surface-subtle); border: 1px solid var(--border);
-  border-left: 3px solid var(--accent); border-radius: var(--radius-md);
-  font-size: var(--text-xs); color: var(--muted);
+.submit-history-hint {
+  color: var(--ws-muted, var(--muted));
+  font-size: 12px;
 }
-.env-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
-.env-name { color: var(--fg); font-weight: 600; white-space: nowrap; }
-.env-imports { font-family: var(--font-mono); opacity: 0.85; }
-.player-empty { text-align: center; padding: var(--space-12); color: var(--muted); }
-.cell-wrapper { margin-bottom: var(--space-3); }
 
+.player-desc {
+  margin: 0 0 18px;
+  color: var(--ws-ink, var(--fg));
+  font-size: 14px;
+  line-height: 1.7;
+  max-width: 78ch;
+}
+
+/* ── Workspace Grid (S21 2-col when staged) ─────────────────────────── */
+.notebook-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 28px;
+  align-items: start;
+  min-width: 0;
+}
+
+.notebook-workspace.is-staged {
+  grid-template-columns: minmax(0, 1fr) 330px;
+}
+
+.cells-column {
+  min-width: 0;
+}
+
+.cells-inner {
+  min-width: 0;
+}
+
+.stage-rail {
+  min-width: 0;
+  padding-left: 28px;
+  border-left: 1px solid var(--ws-border, var(--border));
+}
+
+.cell-wrapper {
+  margin-bottom: 20px;
+  min-width: 0;
+}
+
+.cell-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.cell-meta-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ws-ink, var(--fg));
+  overflow-wrap: anywhere;
+}
+
+.cell-meta-flag {
+  font-size: 12px;
+  color: var(--ws-muted, var(--muted));
+}
+
+.cell-copy-btn {
+  margin-left: auto;
+  font-size: 13px;
+}
+
+.cell-error-callout {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* ── :deep() alignment for shared CodeCell & MarkdownCell ───────────── */
+.cell-wrapper :deep(.code-cell) {
+  margin-bottom: 0;
+  border: 1px solid var(--ws-border, var(--border));
+  border-left: 1px solid var(--ws-border, var(--border));
+  border-radius: var(--ws-radius, 4px);
+  box-shadow: none;
+  background: var(--ws-canvas, var(--surface));
+}
+
+.cell-wrapper :deep(.code-cell.executing) {
+  border-color: var(--ws-primary, #136548);
+  box-shadow: none;
+}
+
+.cell-wrapper :deep(.cell-indicator) {
+  padding: 7px 14px;
+  background: var(--ws-sidebar, #f7f7f3);
+  border-bottom: 1px solid var(--ws-border, var(--border));
+  color: var(--ws-muted, var(--muted));
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.cell-wrapper :deep(.cm-editor .cm-gutters) {
+  background-color: var(--ws-canvas, var(--surface));
+  border-right: 0;
+  color: var(--ws-faint, var(--faint));
+}
+
+.cell-wrapper :deep(.cm-editor .cm-scroller),
+.cell-wrapper :deep(pre) {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.cell-wrapper :deep(.code-toolbar) {
+  padding: 8px 14px;
+  background: var(--ws-canvas, var(--surface));
+  border-top: 1px solid var(--ws-border-soft, var(--border));
+}
+
+.cell-wrapper :deep(.btn-run) {
+  padding: 5px 12px;
+  border: 1px solid var(--ws-primary, #136548);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-canvas, var(--surface));
+  color: var(--ws-primary, #136548);
+  font-size: 13px;
+}
+
+.cell-wrapper :deep(.btn-run:hover:not(:disabled)) {
+  background: var(--ws-selected, #e1ebe3);
+  color: var(--ws-primary, #136548);
+}
+
+.cell-wrapper :deep(.output-area) {
+  padding: 10px 14px;
+  background: var(--ws-sidebar, #f7f7f3);
+  border-top: 1px solid var(--ws-border, var(--border));
+}
+
+.cell-wrapper :deep(.output-error) {
+  border: 0;
+  border-left: 3px solid var(--ws-danger, #a23e33);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-danger-bg, #faeae6);
+  color: #7a3028;
+}
+
+.markdown-wrap {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mobile-tabs,
+.mobile-stage-bar,
+.mobile-bottom-bar,
+.mobile-feedback-fallback {
+  display: none;
+}
+
+@media (max-width: 1080px) {
+  .notebook-workspace.is-staged {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .stage-rail {
+    padding-left: 0;
+    padding-top: 20px;
+    border-left: 0;
+    border-top: 1px solid var(--ws-border, var(--border));
+  }
+}
+
+/* ── S59 Mobile (390×844) ───────────────────────────────────────────── */
 @media (max-width: 768px) {
-  .notebook-player { max-width: 100%; padding: 0 var(--space-2); }
-  .player-title { font-size: var(--text-base); }
+  .notebook-player {
+    padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px) + var(--vv-bottom-offset, 0px));
+  }
+  .desktop-only-btn,
+  .strip-hint {
+    display: none;
+  }
+  .control-strip {
+    gap: 6px 12px;
+    margin-bottom: 14px;
+  }
+  .mobile-tabs {
+    display: flex;
+    margin-bottom: 14px;
+  }
+  .mobile-stage-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .mobile-stage-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ws-ink, var(--fg));
+  }
+  .is-mobile-hidden {
+    display: none;
+  }
+  .mobile-feedback-fallback {
+    display: block;
+    padding-top: 8px;
+  }
+  .stage-rail {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .mobile-bottom-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: var(--vv-bottom-offset, 0px);
+    z-index: 35;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--ws-border, var(--border));
+    background: var(--ws-canvas, var(--surface));
+  }
 }
-
-@media (max-width: 600px) {
-  .player-topbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
-  .topbar-center { grid-row: 2; grid-column: 1 / -1; }
-  .topbar-right { justify-content: flex-end; }
-  .btn-back { justify-self: start; }
-}
-
-.notebook-player { max-width: 1180px; }
-.player-topbar { position: sticky; top: var(--header-height); z-index: 15; padding: 12px 0; background: var(--bg); }
-.player-title { font-size: 24px; white-space: normal; overflow-wrap: anywhere; }
-.player-description { max-width: 80ch; line-height: 1.7; }
 </style>

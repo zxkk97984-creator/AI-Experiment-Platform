@@ -31,7 +31,14 @@ async function open() {
   await flushPromises()
 }
 async function choose(index) { await wrapper.findAll('.q-dot')[index].trigger('click'); await flushPromises() }
-async function submit() { await wrapper.get('.btn-submit-code').trigger('click'); await flushPromises() }
+async function submit() {
+  await wrapper.get('.btn-submit-code').trigger('click')
+  await flushPromises()
+  const confirmBtn = document.body.querySelector('[data-testid="confirm-submit-btn"]')
+  expect(confirmBtn).toBeTruthy()
+  confirmBtn.click()
+  await flushPromises()
+}
 async function sample() { await wrapper.get('.btn-self-test').trigger('click'); await flushPromises() }
 function result(id, status = 'wrong_answer', marker = `result_${id}`) {
   return { data: { id, status, code: `saved_${id}`, diagnostic: { message: marker } } }
@@ -325,6 +332,49 @@ describe('作业请求上下文与串行轮询', () => {
     expect(wrapper.get('.submit-result-card').text()).toContain(label)
   })
 
+  it('教师复核确认/调整不再显示成 AI 完成，原始建议分、最终分与修订可追溯', async () => {
+    mocks.myProgress.mockResolvedValue({ data: { items: [{ question_id: 10, latest_submission_id: 96, completed: true }] } })
+    const history = [
+      { action: 'adjusted', label: '教师调整', score_before: 44.5533, score_after: 60, changed: true, reason: '补上关键实现步骤', result_revision: 1 },
+      { action: 'adjusted', label: '教师调整', score_before: 60, score_after: 35, changed: true, reason: '核心边界仍缺失', result_revision: 2 },
+    ]
+    mocks.getResult.mockResolvedValue({ data: {
+      id: 96, status: 'graded', processing_terminal: true, score_finalized: true,
+      grading_source: 'manual', grading_source_label: '教师已调整评分',
+      teacher_review_action: 'adjusted', original_ai_score: 44.5533,
+      score: 35, code: 'restored', review_history: history,
+      grading_breakdown: { final_score_100: 44.5533, raw_total: 44.5533, functional_score: 30 },
+    } })
+    await open()
+    const card = wrapper.get('.submit-result-card').text()
+    expect(card).toContain('✓ 教师已调整评分')
+    expect(card).toContain('原始 AI 参考：44.5533 分')
+    expect(card).toContain('当前最终得分：35 分')
+    expect(card).toContain('教师复核记录（2 次）')
+    expect(card).toContain('教师调整：44.5533 → 60 分')
+    expect(card).toContain('教师调整：60 → 35 分')
+    expect(card).not.toContain('补上关键实现步骤')
+    expect(wrapper.text()).not.toContain('AI 评分完成')
+    expect(wrapper.get('.ai-history-details').text()).toContain('原始 AI 评分详情')
+    expect(wrapper.get('.ai-history-details').text()).toContain('原始 AI 参考')
+    expect(wrapper.get('.ai-history-details .ai-score-value').text()).toBe('44.5533')
+  })
+
+  it('教师核对无误（不改分）主标为教师已复核，并保留未改分说明', async () => {
+    mocks.myProgress.mockResolvedValue({ data: { items: [{ question_id: 10, latest_submission_id: 96, completed: true }] } })
+    mocks.getResult.mockResolvedValue({ data: {
+      id: 96, status: 'graded', processing_terminal: true, score_finalized: true,
+      grading_source: 'manual', teacher_review_action: 'confirmed',
+      original_ai_score: 78, score: 78, code: 'restored',
+      review_history: [{ action: 'confirmed', score_before: 78, score_after: 78, changed: false, reason: '逐项复核证据无误' }],
+    } })
+    await open()
+    const card = wrapper.get('.submit-result-card').text()
+    expect(card).toContain('✓ 教师已复核，分数未变')
+    expect(card).toContain('教师核对无误：78 分（未改分）')
+    expect(card).not.toContain('AI 评分完成')
+  })
+
   it('历史结果暂不可用，已完成题可只重查原 ID 并恢复人工零分，不显示原 AI 分', async () => {
     mocks.myProgress.mockResolvedValue({ data: { items: [{ question_id: 10, latest_submission_id: 96, completed: true }] } })
     mocks.getResult.mockRejectedValueOnce({ response: { status: 503 } }).mockResolvedValue({ data: {
@@ -391,5 +441,75 @@ describe('作业请求上下文与串行轮询', () => {
     expect(wrapper.text()).not.toContain('AI 评分完成')
     expect(wrapper.text()).not.toContain('得分：90')
     expect(wrapper.find('.ai-score').exists()).toBe(false)
+  })
+
+  it('S15：提交确认弹窗明确仅提交当前题，取消不发请求，双击确认不重复提交', async () => {
+    const pending = deferred()
+    mocks.submit.mockReturnValue(pending.promise)
+    await open()
+    await wrapper.get('.btn-submit-code').trigger('click')
+    await flushPromises()
+
+    const dialog = document.body.querySelector('[role="dialog"]')
+    expect(dialog).toBeTruthy()
+    expect(dialog.textContent).toContain('仅提交当前第 1 题')
+    dialog.querySelector('[data-cancel]')?.click()
+    await flushPromises()
+    expect(mocks.submit).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+
+    await wrapper.get('.btn-submit-code').trigger('click')
+    await flushPromises()
+    const confirmBtn = document.body.querySelector('[data-testid="confirm-submit-btn"]')
+    confirmBtn.click()
+    confirmBtn.click()
+    await flushPromises()
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+
+    pending.resolve({ data: { id: 305 } })
+    await flushPromises()
+  })
+
+  it('S15：提交超时后先查询服务器进度，若已入库则直接接管轮询而不要求重发', async () => {
+    mocks.submit.mockRejectedValueOnce({ code: 'ECONNABORTED' })
+    mocks.myProgress
+      .mockResolvedValueOnce({ data: { items: [] } })
+      .mockResolvedValueOnce({ data: { items: [{ question_id: 10, latest_submission_id: 408, status: 'queued' }] } })
+    mocks.getResult.mockResolvedValue({ data: { id: 408, status: 'accepted', score: 100 } })
+
+    await open()
+    await wrapper.get('#code-editor').setValue('timeout_recovered')
+    await submit()
+
+    expect(mocks.myProgress).toHaveBeenCalledTimes(2)
+    expect(mocks.submit).toHaveBeenCalledTimes(1)
+    expect(dirty()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1000)
+    await flushPromises()
+    expect(mocks.getResult).toHaveBeenCalledWith(408)
+  })
+
+  it('S57：移动端切换 题目/代码/结果 标签不销毁编辑器节点、代码与光标位置', async () => {
+    await open()
+    const editor = wrapper.get('#code-editor')
+    const domNode = editor.element
+    await editor.setValue('def solve(x):\n    return x + 1')
+    domNode.selectionStart = 18
+    domNode.selectionEnd = 24
+
+    const tabs = wrapper.findAll('.mobile-tabs button')
+    expect(tabs.map((b) => b.text())).toEqual(['题目', '代码', '结果'])
+    await tabs[0].trigger('click')
+    expect(wrapper.get('.editor-wrapper').classes()).toContain('is-mobile-hidden')
+    await tabs[2].trigger('click')
+    expect(wrapper.get('.editor-wrapper').classes()).toContain('is-mobile-hidden')
+    await tabs[1].trigger('click')
+
+    const after = wrapper.get('#code-editor').element
+    expect(after).toBe(domNode)
+    expect(after.value).toBe('def solve(x):\n    return x + 1')
+    expect(after.selectionStart).toBe(18)
+    expect(after.selectionEnd).toBe(24)
+    expect(wrapper.get('.editor-wrapper').classes()).not.toContain('is-mobile-hidden')
   })
 })

@@ -357,6 +357,9 @@ def list_modules(
 @router.get("/modules/student-catalog", response_model=StudentExperimentCatalogRead)
 def list_student_module_catalog(
     q: str | None = None,
+    course_id: int | None = None,
+    academic_term_id: int | None = None,
+    offering_id: int | None = None,
     status_filter: Literal["not_started", "started", "submitted", "graded"] | None = Query(
         default=None, alias="status"
     ),
@@ -406,6 +409,12 @@ def list_student_module_catalog(
                OfferingExperiment.status == "published",
                OfferingExperiment.offering_id.in_(offering_scope.student_offering_ids(db, current_user.id)))
     )
+    if course_id is not None:
+        base_query = base_query.where(CourseOffering.course_id == course_id)
+    if academic_term_id is not None:
+        base_query = base_query.where(CourseOffering.academic_term_id == academic_term_id)
+    if offering_id is not None:
+        base_query = base_query.where(OfferingExperiment.offering_id == offering_id)
 
     # Aggregate the scoped status projection rather than a correlated CASE.
     # MySQL ONLY_FULL_GROUP_BY otherwise rejects its LabRecord EXISTS branch.
@@ -812,10 +821,22 @@ def get_record_detail(
 
 @router.get("/records", response_model=PaginatedResponse)
 def list_records(
+    course_id: int | None = None,
+    academic_term_id: int | None = None,
+    offering_id: int | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     query = select(ExperimentRecord)
+    if offering_id is not None:
+        query = query.where(ExperimentRecord.offering_id == offering_id)
+    if course_id is not None or academic_term_id is not None:
+        scope_stmt = select(CourseOffering.id)
+        if course_id is not None:
+            scope_stmt = scope_stmt.where(CourseOffering.course_id == course_id)
+        if academic_term_id is not None:
+            scope_stmt = scope_stmt.where(CourseOffering.academic_term_id == academic_term_id)
+        query = query.where(ExperimentRecord.offering_id.in_(scope_stmt))
     if current_user.role == "student":
         query = query.where(ExperimentRecord.student_id == current_user.id)
     records = db.scalars(query.order_by(ExperimentRecord.id)).all()

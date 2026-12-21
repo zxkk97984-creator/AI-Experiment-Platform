@@ -23,17 +23,33 @@ client.interceptors.request.use((config) => {
     config.headers.setContentType(undefined)
   }
   const auth = useAuthStore()
-  if (auth.accessToken) {
+  if (auth.accessToken && !config.headers.Authorization) {
     config.headers.Authorization = `Bearer ${auth.accessToken}`
   }
+  // Bind every request to the session that was actually active when it was
+  // sent. Late 401s from an old account must never be retried with a new one.
+  config._authGeneration = auth.sessionGeneration
   return config
-})
+}, undefined, { synchronous: true })
+
+function staleRequest(config) {
+  return config?._authGeneration !== undefined
+    && config._authGeneration !== useAuthStore().sessionGeneration
+}
 
 // Response interceptor: handle 401 → cookie refresh → retry
 client.interceptors.response.use(
-  (res) => res,
+  (res) => {
+    // Refresh/logout manage their own late responses, including cookie cleanup.
+    if (!res.config?.skipAuthRefresh && staleRequest(res.config)) {
+      throw new axios.CanceledError('会话已切换')
+    }
+    return res
+  },
   async (error) => {
     const { config, response } = error
+    // Old requests must never prompt, change passwords, log out or retry as a new user.
+    if (staleRequest(config)) return Promise.reject(error)
     const code = response?.data?.detail?.code
     if (code === 'GRADEBOOK_BINDING_CONFIRM' && !config.bindingConfirmed) {
       const detail = response.data.detail
@@ -50,14 +66,14 @@ client.interceptors.response.use(
       const auth = useAuthStore()
       auth.setUser({ ...auth.user, must_change_password: true })
       const router = await getRouter()
-      router.replace('/account/password')
+      if (!staleRequest(config)) router.replace('/account/password')
       return Promise.reject(error)
     }
     if (code === 'TEMPORARY_PASSWORD_EXPIRED') {
       const auth = useAuthStore()
       await auth.logout()
       const router = await getRouter()
-      router.replace('/login')
+      if (!auth.isAuthenticated) router.replace('/login')
       return Promise.reject(error)
     }
     if (
@@ -72,7 +88,7 @@ client.interceptors.response.use(
     const auth = useAuthStore()
     if (!auth.isAuthenticated) {
       const router = await getRouter()
-      router.push('/login')
+      if (!auth.isAuthenticated && !staleRequest(config)) router.push('/login')
       return Promise.reject(error)
     }
 
@@ -95,6 +111,12 @@ client.interceptors.response.use(
           { timeout: 10000, withCredentials: true },
         ).then((res) => res.data),
         apply: (payload) => {
+          // Another tab may have replaced the shared refresh cookie.
+          if (auth.user && payload.user && (
+            auth.user.id !== payload.user.id || auth.user.role !== payload.user.role
+          )) {
+            throw Object.assign(new Error('登录账号已变更'), { accountChanged: true })
+          }
           const token = payload.access_token || payload.accessToken
           if (token) auth.setAccessToken(token)
           if (payload.user) auth.setUser(payload.user)
@@ -105,6 +127,9 @@ client.interceptors.response.use(
       })
 
       const newToken = data.access_token || data.accessToken
+      if (auth.sessionGeneration !== refreshGeneration || !auth.isAuthenticated) {
+        return Promise.reject(error)
+      }
       config.headers = { ...(config.headers || {}), Authorization: `Bearer ${newToken}` }
       return client(config)
     } catch (refreshError) {
@@ -124,17 +149,16 @@ client.interceptors.response.use(
         }
         return Promise.reject(refreshError)
       }
-      if (refreshError.response?.status === 401 || refreshError.response?.data?.detail?.code === 'TEMPORARY_PASSWORD_EXPIRED') {
-        if (
-          auth.sessionGeneration === refreshGeneration &&
-          auth.isAuthenticated
-        ) {
+      if (refreshError.accountChanged || refreshError.response?.status === 401 || refreshError.response?.data?.detail?.code === 'TEMPORARY_PASSWORD_EXPIRED') {
+        if (auth.sessionGeneration !== refreshGeneration) return Promise.reject(error)
+        if (auth.isAuthenticated) {
           // 只清本标签页，绝不能调用后端 logout：轮换后的 Cookie 可能
           // 属于另一个标签页刚建立的会话。
           auth.clearSession()
         }
+        const clearedGeneration = auth.sessionGeneration
         const router = await getRouter()
-        router.push('/login')
+        if (auth.sessionGeneration === clearedGeneration) router.push('/login')
       }
       return Promise.reject(error)
     } finally {

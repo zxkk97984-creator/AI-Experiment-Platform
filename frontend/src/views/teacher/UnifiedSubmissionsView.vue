@@ -28,6 +28,7 @@ const context = useSubmissionContext()
 const PAGE_SIZE = 10
 const VALID_KINDS = ['all', 'experiment', 'assignment', 'exam']
 const VALID_STATUSES = ['all', 'pending', 'pending_grading', 'graded', 'review_required', 'failed']
+const VALID_REVIEW_KINDS = ['manual', 'ai']
 const VALID_SORTS = ['submitted_desc', 'submitted_asc']
 
 function parseQuery(query) {
@@ -41,12 +42,15 @@ function parseQuery(query) {
   if (!status && readString(raw.review_status, '')) status = 'pending_grading'
   if (!status) status = 'pending'
   if (!VALID_STATUSES.includes(status)) status = 'pending'
+  const reviewKind = VALID_REVIEW_KINDS.includes(readString(raw.review_kind, ''))
+    ? readString(raw.review_kind, '') : ''
   return {
     q: readString(raw.q, ''),
     courseId: readString(raw.course_id, ''),
     offeringId: readString(raw.offering_id, ''),
     kind,
     status,
+    reviewKind,
     entry: entryId ? submissionEntry({ id: entryId, kind, entry_type: entryType || undefined }) : null,
     sort: VALID_SORTS.includes(readString(raw.sort, '')) ? readString(raw.sort, '') : 'submitted_desc',
     page: positiveInt(raw.page) || 1,
@@ -57,7 +61,8 @@ function parseQuery(query) {
 const initial = parseQuery(route.query)
 const filters = reactive({
   q: initial.q, courseId: initial.courseId, offeringId: initial.offeringId,
-  kind: initial.kind, status: initial.status, entry: initial.entry, sort: initial.sort,
+  kind: initial.kind, status: initial.status, reviewKind: initial.reviewKind,
+  entry: initial.entry, sort: initial.sort,
 })
 const page = ref(initial.page)
 const originFrom = ref(initial.from)
@@ -71,8 +76,9 @@ const summary = reactive({ total: 0, pending: 0, graded: 0, review: 0, failed: 0
 const filterOptions = reactive({ courses: [], entries: [], offerings: [] })
 
 const area = computed(() => (String(route.path || '').startsWith('/admin') ? 'admin' : 'teacher'))
+const isAdmin = computed(() => area.value === 'admin')
 const listPath = computed(() => `${rolePrefix(area.value)}/submissions/unified`)
-const contextReadonly = computed(() => Boolean(context.isReadonly.value))
+const contextReadonly = computed(() => !isAdmin.value && Boolean(context.isReadonly.value))
 const isReadonly = computed(() => contextReadonly.value || payloadReadonly.value ||
   ['1', 'true'].includes(readString(route.query?.readonly, '')))
 
@@ -88,6 +94,9 @@ const statusMap = {
   graded: { label: '已评分', tone: 'is-green' },
   review_required: { label: '待复核', tone: 'is-warn' },
   failed: { label: '失败', tone: 'is-danger' },
+  submitted: { label: '已提交', tone: 'is-info' },
+  accepted: { label: '已通过', tone: 'is-green' },
+  wrong_answer: { label: '答案错误', tone: 'is-danger' },
 }
 const kindMap = { experiment: '实验', assignment: '作业', exam: '考试' }
 const gradingSourceMap = { manual: '教师覆盖', ai: 'AI 评分', auto: '自动判题', pending: '待处理' }
@@ -103,6 +112,9 @@ function toneClass(tone) {
   return map[tone] || ''
 }
 function statusInfo(row) {
+  if (row.status === 'review_required' && row.review_kind === 'manual') {
+    return { label: '待人工评定', tone: 'is-warn' }
+  }
   const base = statusMap[row.status] || { label: row.status || '—', tone: '' }
   return { label: base.label, tone: row.status_tone ? toneClass(row.status_tone) : base.tone }
 }
@@ -143,7 +155,10 @@ const selectedEntry = computed({
 
 const offeringOptions = computed(() => {
   const map = new Map()
-  for (const offering of [...(filterOptions.offerings || []), ...(context.visibleOfferings.value || [])]) {
+  const sourceOfferings = isAdmin.value
+    ? (filterOptions.offerings || [])
+    : [...(filterOptions.offerings || []), ...(context.visibleOfferings.value || [])]
+  for (const offering of sourceOfferings) {
     if (offering?.id == null) continue
     const display = offeringDisplay(offering)
     map.set(String(offering.id), {
@@ -200,7 +215,7 @@ const sortOptions = [
 const headingContext = computed(() => {
   let offering = null
   if (filters.offeringId) offering = offeringOptions.value.find((o) => String(o.id) === String(filters.offeringId)) || null
-  if (!offering) {
+  if (!offering && !isAdmin.value) {
     const current = context.currentOffering.value
     if (current) {
       const display = offeringDisplay(current)
@@ -217,7 +232,8 @@ const headingContext = computed(() => {
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const hasNarrowFilters = computed(() => Boolean(
-  filters.q.trim() || filters.courseId || filters.offeringId || filters.entry || filters.kind !== 'all',
+  filters.q.trim() || filters.courseId || filters.offeringId || filters.entry
+  || filters.kind !== 'all' || filters.reviewKind,
 ))
 const hasAnyFilter = computed(() => Boolean(hasNarrowFilters.value || filters.status !== 'pending'))
 const tabs = computed(() => [
@@ -249,6 +265,7 @@ function currentQueryObject() {
     offering_id: filters.offeringId,
     kind: filters.kind !== 'all' ? filters.kind : '',
     status: filters.status !== 'pending' ? filters.status : '',
+    review_kind: filters.reviewKind || '',
     entry_id: filters.entry ? filters.entry.id : '',
     entry_type: filters.entry?.entryType || '',
     sort: filters.sort !== 'submitted_desc' ? filters.sort : '',
@@ -258,7 +275,11 @@ function currentQueryObject() {
 }
 const currentQuery = computed(() => currentQueryObject())
 const currentPath = computed(() => buildPath(listPath.value, currentQuery.value))
-const dashboardLink = computed(() => (filters.offeringId ? `/${area.value}?offering_id=${encodeURIComponent(filters.offeringId)}` : `/${area.value}`))
+const dashboardLink = computed(() => (
+  isAdmin.value
+    ? '/admin'
+    : (filters.offeringId ? `/${area.value}?offering_id=${encodeURIComponent(filters.offeringId)}` : `/${area.value}`)
+))
 const experimentQueueLink = computed(() => ({
   path: `${rolePrefix(area.value)}/submissions`,
   query: { return_to: currentPath.value },
@@ -286,6 +307,7 @@ async function load() {
       page_size: PAGE_SIZE,
       kind: filters.kind,
       status: filters.status,
+      review_kind: filters.reviewKind || undefined,
       sort: filters.sort,
     }
     if (filters.q.trim()) params.q = filters.q.trim()
@@ -354,8 +376,11 @@ watch(() => filters.q, () => {
 })
 
 function setStatus(status) {
-  if (!VALID_STATUSES.includes(status) || filters.status === status) return
+  if (!VALID_STATUSES.includes(status)) return
+  const sameStatus = filters.status === status
+  if (sameStatus && !(status === 'review_required' && filters.reviewKind)) return
   filters.status = status
+  if (status !== 'review_required' || sameStatus) filters.reviewKind = ''
   onFilterChange()
 }
 
@@ -377,6 +402,7 @@ function clearFilters() {
   filters.entry = null
   filters.kind = 'all'
   filters.status = 'pending'
+  filters.reviewKind = ''
   filters.sort = 'submitted_desc'
   if (!suppressNextSearch) suppressNextSearch = false
   reloadFromFirstPage()
@@ -395,6 +421,7 @@ function applyRouteQuery(query) {
   filters.offeringId = parsed.offeringId
   filters.kind = parsed.kind
   filters.status = parsed.status
+  filters.reviewKind = parsed.reviewKind
   filters.entry = parsed.entry
   filters.sort = parsed.sort
   page.value = parsed.page
@@ -408,10 +435,18 @@ watch(() => route.query, (next) => {
   load()
 })
 
+const ADMIN_SHARED_DETAIL_RE = /^\/teacher\/((?:submissions|judge-submissions|ai-grading)\/\d+|exams\/\d+\/grades\/\d+)([?#].*)?$/
+
 function resolveRowRoute(row) {
-  const serverRoute = safeInternalPath(row?.route)
-  if (serverRoute) return serverRoute
   const prefix = rolePrefix(area.value)
+  const serverRoute = safeInternalPath(row?.route)
+  if (serverRoute) {
+    if (serverRoute.startsWith(`${prefix}/`)) return serverRoute
+    if (isAdmin.value) {
+      const matched = serverRoute.match(ADMIN_SHARED_DETAIL_RE)
+      if (matched) return `/admin/${matched[1]}${matched[2] || ''}`
+    }
+  }
   if (row.kind === 'experiment') return `${prefix}/submissions/${row.id}`
   if (row.kind === 'assignment') return `${prefix}/judge-submissions/${row.id}`
   if (row.kind === 'exam') {
@@ -440,6 +475,7 @@ function openRow(row) {
 
 function actionLabel(row) {
   if (isReadonly.value) return '查看'
+  if (row.status === 'review_required' && row.review_kind === 'manual') return '人工评定'
   if (row.status === 'pending_grading') return '批改'
   if (row.status === 'review_required') return '复核'
   return '查看'
@@ -447,7 +483,7 @@ function actionLabel(row) {
 
 onMounted(() => {
   mounted = true
-  context.load()
+  if (!isAdmin.value) context.load()
   loadOptions()
   load()
 })
@@ -472,11 +508,11 @@ onBeforeUnmount(() => {
               <span>{{ headingContext.className }}</span>
               <template v-if="headingContext.code"><span class="ta-sep">·</span><span>{{ headingContext.code }}</span></template>
             </template>
-            <span v-else>统一查看实验、作业与考试提交</span>
+            <span v-else>{{ isAdmin ? '全平台 / 课程教学任务' : '统一查看实验、作业与考试提交' }}</span>
           </p>
         </div>
         <div class="ta-page-actions">
-          <router-link v-if="originFrom === 'dashboard'" class="ta-btn ta-btn-ghost" :to="dashboardLink">返回工作台</router-link>
+          <router-link v-if="originFrom === 'dashboard'" class="ta-btn ta-btn-ghost" :to="dashboardLink">{{ isAdmin ? '返回管理概览' : '返回工作台' }}</router-link>
           <router-link class="ta-btn ta-btn-ghost" :to="experimentQueueLink">实验提交</router-link>
         </div>
       </header>
@@ -497,6 +533,9 @@ onBeforeUnmount(() => {
           @click="setStatus(tab.key)"
         >{{ tab.label }} <span class="sm-tab-count">{{ tab.count }}</span></button>
       </nav>
+      <p v-if="filters.reviewKind === 'manual'" class="ta-help" role="status">
+        当前仅看“作业待人工评定”：业务状态待复核，且没有被有效 AI 待复核记录覆盖的作业提交。
+      </p>
 
       <section class="sm-filters" aria-label="提交筛选">
         <div class="sm-search">
@@ -542,12 +581,12 @@ onBeforeUnmount(() => {
                   <th scope="col">学生</th>
                   <th scope="col">来源</th>
                   <th scope="col">任务名称</th>
-                  <th scope="col">课程 / 班级</th>
-                  <th scope="col">次数</th>
+                  <th scope="col" class="sm-col-course">课程 / 班级</th>
+                  <th scope="col" class="sm-col-attempt">次数</th>
                   <th scope="col">状态</th>
                   <th scope="col" class="is-numeric">分数</th>
-                  <th scope="col">最后提交</th>
-                  <th scope="col" class="is-actions">操作</th>
+                  <th scope="col" class="sm-col-time">最后提交</th>
+                  <th scope="col" class="is-actions sm-col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -562,22 +601,25 @@ onBeforeUnmount(() => {
                   </td>
                   <td class="sm-task-cell">
                     <span class="sm-cell-main sm-wrap-text">{{ row.entry_title || '未命名任务' }}</span>
+                    <div v-if="row.class_name || row.offering_name || row.course_title" class="sm-cell-sub sm-task-offering-inline">
+                      {{ [row.class_name || row.offering_name, row.course_title].filter(Boolean).join(' · ') }}
+                    </div>
                   </td>
-                  <td>
+                  <td class="sm-col-course">
                     <span class="sm-cell-main">{{ row.course_title || '—' }}</span>
                     <div v-if="row.class_name || row.offering_name || row.term_name" class="sm-cell-sub">
                       {{ [row.class_name || row.offering_name, row.term_name].filter(Boolean).join(' · ') }}
                     </div>
                   </td>
-                  <td class="sm-nowrap">{{ attemptText(row) }}</td>
+                  <td class="sm-nowrap sm-col-attempt">{{ attemptText(row) }}</td>
                   <td><span class="ta-badge" :class="statusInfo(row).tone">{{ statusInfo(row).label }}</span></td>
                   <td class="is-numeric score-cell">
                     <template v-if="row.score != null">{{ formatSubmissionScore(row.score) }}</template>
                     <template v-else-if="row.ai_score != null">AI {{ formatSubmissionScore(row.ai_score) }}</template>
                     <template v-else>—</template>
                   </td>
-                  <td class="sm-nowrap sm-muted">{{ formatDateTime(row.submitted_at) }}</td>
-                  <td class="is-actions">
+                  <td class="sm-nowrap sm-muted sm-col-time">{{ formatDateTime(row.submitted_at) }}</td>
+                  <td class="is-actions sm-col-actions">
                     <button type="button" class="ta-link sm-row-action row-action" @click.stop="openRow(row)">{{ actionLabel(row) }}</button>
                   </td>
                 </tr>
@@ -609,7 +651,23 @@ onBeforeUnmount(() => {
   border: 1px solid var(--ta-line-strong, #cfd5cf); border-radius: var(--ta-radius, 4px); background: #fff; color: #53615c;
 }
 .sm-search:focus-within { border-color: var(--ta-green, #136548); box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
-.sm-search-input { flex: 1; min-width: 0; height: 36px; padding: 0; border: 0; outline: 0; background: transparent; font-size: 13px; color: var(--ta-ink, #222a29); }
+.sm-search-input,
+.sm-search input[type="search"].sm-search-input {
+  flex: 1;
+  width: auto !important;
+  min-width: 0;
+  height: 100% !important;
+  min-height: 0 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  outline: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  font-size: 13px;
+  color: var(--ta-ink, #222a29);
+}
 .sm-search-clear { display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #66706c; }
 .sm-search-clear:hover { background: #f0f2ed; color: var(--ta-green, #136548); }
 .sm-clear-btn { min-height: 36px; font-size: 13px; }
@@ -625,6 +683,7 @@ onBeforeUnmount(() => {
 .sm-nowrap { white-space: nowrap; }
 .sm-muted { color: var(--ta-muted, #66706c); font-size: 13px; }
 .sm-task-cell { min-width: 140px; }
+.sm-task-offering-inline { display: none; }
 .sm-row-action { font-size: 14px; min-height: 32px; padding: 0; }
 .sm-skeleton { display: grid; gap: 1px; border-top: 1px solid var(--ta-line, #e1e4df); }
 .sm-skeleton-row { display: grid; grid-template-columns: 1.1fr .7fr 1.4fr 1.2fr .6fr; gap: 24px; padding: 18px 14px; border-bottom: 1px solid var(--ta-line, #e1e4df); }
@@ -639,10 +698,16 @@ onBeforeUnmount(() => {
   .sm-search { width: 100%; }
   .sm-filters :deep(.sm-select) { flex: 1 1 170px; }
   .sm-filters :deep(.sm-select-native) { min-width: 0; }
+  .sm-table { min-width: 0; width: 100%; }
+  .sm-col-course, .sm-col-attempt, .sm-col-time { display: none; }
+  .sm-task-offering-inline { display: block; }
+  .sm-col-actions { white-space: nowrap; }
 }
 @media (max-width: 640px) {
   .sm-filters { gap: 9px; }
-  .sm-table { min-width: 820px; }
+  .sm-table { min-width: 560px; }
+  .sm-col-actions { position: sticky; right: 0; background: var(--ta-white, #ffffff); box-shadow: -8px 0 12px -10px rgb(34 42 41 / 25%); }
+  .sm-table thead .sm-col-actions { background: var(--ws-surface-subtle, #f6f6f2); z-index: 3; }
   .sm-state { min-height: 220px; }
   .sm-search { height: 44px; }
 }

@@ -83,27 +83,34 @@ async function checkPage(page) {
   expect(sizes.scroll).toBeLessThanOrEqual(sizes.width + 1)
 }
 for (const width of [320, 768, 1024, 1440]) {
-  test(`学生训练、报告与正式提交 ${width}`, async ({ page }) => {
+  test(`学生训练、报告与正式提交 ${width}`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 1000 })
     const errors = []
     page.on('pageerror', error => errors.push(error.message))
     const writes = await fixture(page, 'student')
     await page.goto('/student/experiments/3')
+    if (width <= 768) await page.getByRole('tab', { name: '运行记录' }).click()
     await expect(page.getByRole('heading', { name: '训练与评测' })).toBeVisible()
     await page.getByRole('button', { name: '保存并开始训练', exact: true }).click()
     await expect(page.getByRole('button', { name: '已有训练任务进行中' })).toBeDisabled()
+    if (width <= 768) await page.getByRole('tab', { name: '实验内容' }).click()
     await page.getByLabel('报告内容 report').fill('验证集误差较高，需要分析过拟合。')
+    if (width <= 768) await page.getByRole('tab', { name: '运行记录' }).click()
     await page.getByRole('button', { name: '保存并正式提交', exact: true }).click()
+    const confirmLabBtn = page.getByTestId('confirm-lab-submit-btn')
+    if (await confirmLabBtn.isVisible({ timeout: 2000 }).catch(() => false)) {
+      await confirmLabBtn.click()
+    }
     await expect(page.getByText('当前成绩 87 分')).toBeVisible()
     const submission = writes.filter(w => w.path.endsWith('/submit'))
     expect(submission).toHaveLength(1)
     expect(submission[0].body).toMatchObject({ artifact_id: 5, expected_record_revision: 2 })
-    await page.getByRole('button', { name: '第 1 次 · 87 分' }).click()
+    await page.getByRole('tab', { name: '第 1 次 · 87 分' }).click()
     await expect(page.getByText('实现完整，请继续分析误分类样本。')).toBeVisible()
     await checkPage(page)
     expect(errors).toEqual([])
     await page.evaluate(() => window.scrollTo(0, 0))
-    await page.screenshot({ path: `/tmp/lab-student-${width}.png`, fullPage: true })
+    await page.screenshot({ path: testInfo.outputPath(`lab-student-${width}.png`), fullPage: true })
   })
 }
 async function goWizardStep(page, index) {
@@ -169,9 +176,11 @@ test('教师复核记录原因并发布分数', async ({ page }) => {
 test('管理员查看生效资源预算', async ({ page }) => {
   await fixture(page, 'admin')
   await page.goto('/admin/environments')
-  await page.getByText('实验训练资源与队列', { exact: true }).click()
-  await expect(page.getByText('16384 MiB', { exact: true })).toBeVisible()
-  await expect(page.getByText('2 / 1', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '训练资源与队列', exact: true }).click()
+  await expect(page.getByText('16,384 MiB', { exact: true })).toBeVisible()
+  const stats = page.getByRole('region', { name: '队列与能力概览' })
+  await expect(stats.locator('.rt-stat', { hasText: '排队' }).locator('strong')).toHaveText('2')
+  await expect(stats.locator('.rt-stat', { hasText: '运行' }).locator('strong')).toHaveText('1')
   await checkPage(page)
 })
 

@@ -21,11 +21,11 @@ for (const width of [1440, 390]) {
     expect(calls).toBe(1)
     await expect(page.getByText('正在读取提交结果')).toHaveCount(0)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true)
-    await page.screenshot({ path: `/tmp/dai-step10-poll-error-${width}.png`, fullPage: true })
+
     available = true
     await page.getByRole('button', { name: '重试', exact: true }).click()
     await expect(page.getByRole('alert')).toHaveCount(0)
-    await expect(page.locator('.submission-panel')).toContainText('80')
+    await expect(page.locator('.score-cell')).toHaveText('得分：80')
     await page.clock.runFor(10000)
     expect(calls).toBe(2)
     expect(errors).toEqual([])

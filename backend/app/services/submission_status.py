@@ -3,6 +3,8 @@
 Dashboard 最近提交表与统一提交中心共用同一套判定规则，避免前端三套映射漂移。
 """
 
+from sqlalchemy import and_, exists, or_, select
+
 from app.models import CodeGrade, ExamSubmission, ExperimentSubmission, Submission
 
 PENDING = "pending_grading"
@@ -40,6 +42,26 @@ def has_manual_final(sub: Submission) -> bool:
     return isinstance(manual, dict) and manual.get("score") is not None
 
 
+def is_manual_review_pending(sub: Submission, code_grade: CodeGrade | None = None) -> bool:
+    """Python twin of the SQL manual-review bucket.
+
+    Only an explicit business state awaiting manual grading is eligible.
+    Effective manual finals (including 0), in-flight ordinary grading, system
+    failures and reviews covered by an active AI record keep their own state.
+    """
+    if sub.status != "review_required" or sub.grading_status != "completed":
+        return False
+    if has_manual_final(sub) and sub.score is not None:
+        return False
+    if (
+        code_grade is not None
+        and code_grade.mode == "active"
+        and bool(code_grade.needs_teacher_review)
+    ):
+        return False
+    return True
+
+
 def assignment_display(sub: Submission, code_grade: CodeGrade | None = None) -> tuple[str, str]:
     if sub.status == "system_error" or sub.grading_status == "system_error":
         return FAILED, TONES[FAILED]
@@ -49,6 +71,8 @@ def assignment_display(sub: Submission, code_grade: CodeGrade | None = None) -> 
             and not (code_grade is not None and code_grade.status in ("pending", "queued", "running")):
         return GRADED, TONES[GRADED]
     if code_grade is not None and code_grade.needs_teacher_review:
+        return REVIEW, TONES[REVIEW]
+    if is_manual_review_pending(sub, code_grade):
         return REVIEW, TONES[REVIEW]
     if sub.score is not None:
         return GRADED, TONES[GRADED]
@@ -71,9 +95,35 @@ def exam_display(sub: ExamSubmission) -> tuple[str, str]:
     return mapping.get(sub.status, (sub.status, "neutral"))
 
 
+def manual_final_record_condition():
+    """A persisted effective manual final, including a legitimate zero."""
+    return and_(
+        Submission.grading_status == "completed",
+        Submission.score.is_not(None),
+        Submission.result_details["manual_review"]["score"].as_float().is_not(None),
+    )
+
+
 def manual_final_condition():
     """SQL counterpart used before filtering/pagination of teacher work queues."""
-    from sqlalchemy import and_, or_
-    return and_(Submission.grading_status == "completed", Submission.score.is_not(None),
-                Submission.result_details["manual_review"]["score"].as_float().is_not(None),
-                or_(CodeGrade.id.is_(None), CodeGrade.status.notin_(("pending", "queued", "running"))))
+    return and_(
+        manual_final_record_condition(),
+        or_(CodeGrade.id.is_(None), CodeGrade.status.notin_(("pending", "queued", "running"))),
+    )
+
+
+def manual_review_pending_condition():
+    """Assignment rows awaiting manual grading without effective AI coverage."""
+    effective_ai_review = exists(
+        select(CodeGrade.id).where(
+            CodeGrade.submission_id == Submission.id,
+            CodeGrade.mode == "active",
+            CodeGrade.needs_teacher_review.is_(True),
+        ).correlate(Submission)
+    )
+    return and_(
+        Submission.status == "review_required",
+        Submission.grading_status == "completed",
+        ~manual_final_record_condition(),
+        ~effective_ai_review,
+    )

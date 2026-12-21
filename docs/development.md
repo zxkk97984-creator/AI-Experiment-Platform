@@ -216,7 +216,24 @@ npx playwright install chromium
 E2E_BASE_URL=http://localhost:5173 npx playwright test e2e/academic-dialog-ui.spec.js
 ```
 
-完整 E2E 中存在真实账号、提交、考试和进度写入，**只能运行在专用可丢弃环境**。先准备所需服务、真实执行镜像与 Worker，再使用 `scripts/seed_e2e.py` 播种；宿主机方式在 `backend/` 执行 `.venv/bin/python ../scripts/seed_e2e.py`。脚本的数据库 URL 必须和测试 API 相同。Compose 方式、basic 镜像构建和测试顺序以 [CI 的 E2E job](../.github/workflows/ci.yml)为准。
+完整 E2E 会写入答卷、作业、课时进度与实验记录。**只使用专用的可丢弃测试环境**。分别为浏览器测试和 pytest 准备数据库，避免 pytest 的清表夹具影响正在运行的 API。
+
+1. 准备临时 MySQL、独立 Redis、测试存储和本地执行镜像。检查 Docker 上的 `dai-kernel-rec-*` 容器和记录 ID，避免与同一 daemon 上的其他环境冲突。按 [CI 的 E2E job](../.github/workflows/ci.yml)完成 bootstrap 和 basic 环境绑定，启动 API、Judge、Kernel 及所需 Worker。
+2. 显式设置进程变量 `DAI_ENVIRONMENT=development`、`DAI_MIGRATION_MODE=disposable`、`DAI_DATABASE_URL`。最后一项指向测试 API 的专用库，不允许使用日常开发库。缺少上述设置时播种脚本会拒绝执行。进入 `backend/` 运行 `.venv/bin/python ../scripts/seed_e2e.py`，Windows CMD 下使用 `.venv\Scripts\python.exe ..\scripts\seed_e2e.py`。
+3. 播种会重置测试学生的历史提交、考试、进度和实验记录，另建仅教师可见的实验草稿来验证翻页。运行 `npm run e2e` 前确认 `E2E_BASE_URL` 指向测试前端。共享账号的用例串行执行，重跑整套用例前重新播种。
+4. 若需第二个前端，复用 `vite.config.js` 和环境变量。以下命令在 `frontend/` 的两个独立 CMD 窗口中执行，假设测试后端监听 8010，且已把前端来源加入测试环境 CORS。
+
+```bat
+set "VITE_API_PROXY_TARGET=http://127.0.0.1:8010"
+npm.cmd run dev -- --host 127.0.0.1 --port 5174 --strictPort
+```
+
+```bat
+set "E2E_BASE_URL=http://127.0.0.1:5174"
+npm.cmd run e2e
+```
+
+部分界面测试用 Playwright 拦截 API 来构造错误、长文本与迟到响应。验证真实执行链时，另核对 `assignment-flow.spec.js`、`exam-flow.spec.js`、`experiment-flow.spec.js` 的最终状态和 Worker 日志。
 
 ### 后端
 

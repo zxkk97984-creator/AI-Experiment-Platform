@@ -27,6 +27,10 @@ class UnifiedSubmissionRead(BaseModel):
     # ── 追加读模型：最终评分来源、尝试次数、班级/课程背景、绑定环境与规则 ──
     grading_source: str | None = None  # manual | ai | auto | pending | None(旧记录无法可信判定)
     grading_source_label: str | None = None
+    # review_required rows: manual = awaiting the teacher's own grading; ai = covered by an active AI review.
+    review_kind: str | None = None
+    teacher_review_action: str | None = None
+    original_ai_score: float | None = None
     attempt_number: int | None = None
     entry_id: int | None = None
     entry_type: str | None = None
@@ -121,6 +125,9 @@ class TeacherJudgeSubmissionRead(BaseModel):
     # ── 追加：最终评分来源、实际绑定环境/语言、绑定规则信息 ──
     grading_source: str | None = None
     grading_source_label: str | None = None
+    teacher_review_action: str | None = None
+    original_ai_score: float | None = None
+    review_history: list[dict] = Field(default_factory=list)
     language: str = "python"
     python_version: str | None = None
     runtime_label: str = "Python"

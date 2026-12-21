@@ -23,15 +23,19 @@ def effective_announcement_conditions(now: datetime) -> tuple:
 
 
 def effective_visible_conditions(user: User, now: datetime, *, course_id: int | None = None,
-                                 offering_id: int | None = None):
+                                 offering_id: int | None = None,
+                                 offering_ids: list[int] | None = None):
     """生效窗口 + 原有受众/可见权（课程、教学班、全局）的合取条件。"""
     return and_(
         *effective_announcement_conditions(now),
-        visible_conditions(user, course_id=course_id, offering_id=offering_id),
+        visible_conditions(
+            user, course_id=course_id, offering_id=offering_id, offering_ids=offering_ids,
+        ),
     )
 
 
-def visible_conditions(user: User, *, course_id: int | None = None, offering_id: int | None = None):
+def visible_conditions(user: User, *, course_id: int | None = None, offering_id: int | None = None,
+                       offering_ids: list[int] | None = None):
     from app.models.teaching import CourseOffering, OfferingEnrollment
     global_visible = Announcement.scope == 'global'
     if user.role == 'admin':
@@ -39,29 +43,45 @@ def visible_conditions(user: User, *, course_id: int | None = None, offering_id:
     if user.role == 'teacher':
         instances = select(CourseOffering.id).where(CourseOffering.teacher_id == user.id, CourseOffering.status.in_(['active', 'archived']))
         content = select(Course.id).where(or_(Course.teacher_id == user.id, Course.id.in_(select(CourseOffering.course_id).where(CourseOffering.id.in_(instances)))))
+        scoped_instances = instances
     elif user.role == 'student':
         instances = select(CourseOffering.id).join(OfferingEnrollment).where(
             OfferingEnrollment.student_id == user.id,
             OfferingEnrollment.status == 'active',
             CourseOffering.status == 'active',
         )
+        scoped_instances = instances
         # 课程页只显示当前选课范围内的课程公共公告及对应班级公告。
         # 从学生已选实例收窄，确保列表和未读数都先过滤再排序、截断。
         if course_id is not None or offering_id is not None:
             global_visible = sa_false()
-        if course_id is not None:
-            instances = instances.where(CourseOffering.course_id == course_id)
-        if offering_id is not None:
-            instances = instances.where(CourseOffering.id == offering_id)
-        content = select(CourseOffering.course_id).where(CourseOffering.id.in_(instances))
+        content = None
     else:
         return sa_false()
+    # Narrow instances before the query: dashboard scopes are offering IDs
+    # already authorized by the caller, never a caller-supplied expansion.
+    if course_id is not None:
+        scoped_instances = scoped_instances.where(CourseOffering.course_id == course_id)
+    if offering_id is not None:
+        scoped_instances = scoped_instances.where(CourseOffering.id == offering_id)
+    if offering_ids is not None:
+        normalized = sorted({int(value) for value in offering_ids if value is not None})
+        scoped_instances = scoped_instances.where(
+            CourseOffering.id.in_(normalized) if normalized else sa_false()
+        )
+    instances = scoped_instances
+    if user.role == 'teacher':
+        if course_id is not None or offering_id is not None or offering_ids is not None:
+            content = select(CourseOffering.course_id).where(CourseOffering.id.in_(instances))
+    else:
+        content = select(CourseOffering.course_id).where(CourseOffering.id.in_(instances))
     return or_(global_visible, and_(Announcement.scope == 'course', Announcement.course_id.in_(content)), and_(Announcement.scope == 'offering', Announcement.offering_id.in_(instances)))
 
 
 def list_visible_announcements(
     db: Session, user: User, now: datetime, limit: int = 8, *,
     course_id: int | None = None, offering_id: int | None = None,
+    offering_ids: list[int] | None = None,
 ) -> list[AnnouncementReadSchema]:
     """当前用户可见的公告：未归档、已到生效点且未过期，按优先级 + 发布时间倒序"""
     priority_order = case(
@@ -82,9 +102,11 @@ def list_visible_announcements(
         .join(User, User.id == Announcement.author_id)
         .where(
             *effective_announcement_conditions(now),
-            visible_conditions(user, course_id=course_id, offering_id=offering_id),
+            visible_conditions(
+                user, course_id=course_id, offering_id=offering_id, offering_ids=offering_ids,
+            ),
         )
-        .order_by(priority_order, Announcement.published_at.desc())
+        .order_by(priority_order, Announcement.published_at.desc(), Announcement.id.desc())
         .limit(limit)
     ).all()
     if not rows:
@@ -120,6 +142,7 @@ def list_visible_announcements(
 def unread_announcement_count(
     db: Session, user: User, now: datetime, *,
     course_id: int | None = None, offering_id: int | None = None,
+    offering_ids: list[int] | None = None,
 ) -> int:
     """当前用户可见但未标记已读的公告数（不受展示上限影响）"""
     read_ids = select(AnnouncementRead.announcement_id).where(
@@ -129,7 +152,10 @@ def unread_announcement_count(
         db.scalar(
             select(func.count(Announcement.id)).where(
                 *effective_announcement_conditions(now),
-                visible_conditions(user, course_id=course_id, offering_id=offering_id),
+                visible_conditions(
+                    user, course_id=course_id, offering_id=offering_id,
+                    offering_ids=offering_ids,
+                ),
                 ~Announcement.id.in_(read_ids),
             )
         )

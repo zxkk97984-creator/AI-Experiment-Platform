@@ -179,8 +179,9 @@ def test_announcement_published_at_uses_the_utc_request_clock(client, db_session
     course = _make_course(db_session_factory, teacher)
     _enroll(db_session_factory, student, course)
     token, _ = login(client, teacher.username)
-    published = datetime(2026, 8, 1, 16, 17, tzinfo=timezone.utc)
-    expiry = published + timedelta(minutes=30)
+    # MySQL DATETIME rounds a fractional second >= .5 up on INSERT.
+    published = datetime(2026, 8, 1, 16, 17, 59, 897000, tzinfo=timezone.utc)
+    expiry = published.replace(microsecond=0) + timedelta(minutes=30)
 
     class RequestClock(datetime):
         @classmethod
@@ -191,12 +192,16 @@ def test_announcement_published_at_uses_the_utc_request_clock(client, db_session
     response = _publish_course_notice(client, auth_header(token), course, expires_at=expiry.isoformat())
     assert response.status_code == 201, response.text
     result = response.json()
-    assert datetime.fromisoformat(result["published_at"]) == published
+    stored = datetime.fromisoformat(result["published_at"])
+    assert published.replace(microsecond=0) <= stored <= published
+    second = _publish_course_notice(client, auth_header(token), course)
+    assert second.status_code == 201, second.text
     with db_session_factory() as db:
         for viewer in (teacher, student):
-            visible = list_visible_announcements(db, viewer, published + timedelta(minutes=1))
+            visible = list_visible_announcements(db, viewer, published)
+            assert [item.id for item in visible] == [second.json()["id"], result["id"]]
             read = next(item for item in visible if item.id == result["id"])
-            assert read.published_at == published
+            assert read.published_at == stored
             assert read.expires_at == expiry
 
 

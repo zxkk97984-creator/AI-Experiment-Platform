@@ -40,3 +40,24 @@ it.each([
   expect(wrapper.get('.account-panel').text()).toContain('成绩：0')
   expect(wrapper.get('.account-panel').text()).toContain('请补充结果')
 })
+
+it('严格只读且拒绝不安全的外部返回路由', async () => {
+  historyDetail.mockResolvedValue({
+    data: { kind: 'assignment', entry_title: '二分查找', code: 'pass', score: 90, score_visible: false, task_route: 'https://evil.example/x' },
+  })
+  const wrapper = mount(HistoryView, {
+    global: {
+      stubs: {
+        AppLayout: { template: '<main><slot /></main>' },
+        RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
+      },
+    },
+  })
+  await flushPromises()
+  expect(wrapper.text()).toContain('只读')
+  expect(wrapper.text()).toContain('成绩：尚未公开')
+  expect(wrapper.text()).not.toContain('90')
+  expect(wrapper.findAll('input, textarea, select')).toHaveLength(0)
+  expect(wrapper.findAll('button, a').some(el => /重新提交|改分|编辑成绩/.test(el.text()))).toBe(false)
+  expect(wrapper.get('a').attributes('href')).toBe('/student/exams')
+})

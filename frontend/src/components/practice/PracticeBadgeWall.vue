@@ -46,11 +46,11 @@ function stateText(badge) {
 <style scoped>
 .badge-wall { display: flex; flex-direction: column; gap: var(--space-3); }
 .section-head { display: flex; flex-direction: column; gap: var(--space-1); }
-.section-title { margin: 0; font-size: var(--text-lg); }
+.section-title { margin: 0; font: 600 18px/1.35 var(--ws-font-title, var(--font-display)); color: var(--ws-ink, var(--fg)); }
 .section-sub { margin: 0; color: var(--muted); font-size: var(--text-sm); }
-.badges { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
-.practice-achievement { display: flex; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
-.practice-achievement.earned { border-color: var(--accent); background: var(--accent-soft); }
+.badges { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.practice-achievement { display: flex; gap: 12px; padding: 14px; border: 1px solid var(--ws-border, var(--border)); border-radius: var(--ws-radius, 4px); background: var(--ws-canvas, var(--surface)); }
+.practice-achievement.earned { border-color: var(--ws-primary, var(--accent)); background: var(--ws-selected, var(--accent-soft)); }
 .badge-icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: var(--radius-md); background: var(--surface-2, var(--surface)); color: var(--muted); }
 .practice-achievement.earned .badge-icon { color: var(--accent); }
 .badge-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

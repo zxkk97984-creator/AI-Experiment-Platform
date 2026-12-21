@@ -193,6 +193,10 @@ function goEdit() {
   navigate(area(`/exams/${examId}/edit`))
 }
 function goDashboard() {
+  if (isAdmin.value) {
+    router.push('/admin')
+    return
+  }
   const query = route.query?.offering_id ? { offering_id: String(route.query.offering_id) } : {}
   router.push(Object.keys(query).length ? { path: '/teacher', query } : '/teacher')
 }
@@ -216,7 +220,7 @@ function buildUrlQuery() {
 function syncUrl() {
   if (typeof router.replace !== 'function') return
   try {
-    const result = router.replace({ path: route.path || `/teacher/exams/${examId}/grades`, query: buildUrlQuery() })
+    const result = router.replace({ path: route.path || area(`/exams/${examId}/grades`), query: buildUrlQuery() })
     if (result?.catch) result.catch(() => {})
   } catch { /* optional */ }
 }
@@ -476,7 +480,7 @@ onBeforeUnmount(() => {
         <div class="grades-head-copy">
           <div class="grades-back-row">
             <button type="button" class="exam-back" @click="goExams"><AppIcon name="back" :size="16" />考试管理</button>
-            <button v-if="route.query?.from === 'dashboard'" type="button" class="ta-link" @click="goDashboard">返回工作台</button>
+            <button v-if="route.query?.from === 'dashboard'" type="button" class="ta-link" @click="goDashboard">{{ isAdmin ? '返回管理概览' : '返回工作台' }}</button>
           </div>
           <h1>{{ exam.title || '考试成绩' }} · 成绩</h1>
           <div class="exam-crumbs">

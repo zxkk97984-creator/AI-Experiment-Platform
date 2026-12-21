@@ -26,13 +26,14 @@ const router = createRouter({
   ],
 })
 
-async function mountView() {
-  router.push('/student/notifications')
+async function mountView(path = '/student/notifications') {
+  await router.push(path)
   await router.isReady()
   return mount(StudentNotificationsView, {
     global: {
       plugins: [router, createPinia()],
       stubs: {
+        Teleport: true,
         AppLayout: { template: '<div class="layout-stub"><slot /></div>' },
         AppIcon: { template: '<span class="icon-stub" />', props: ['name', 'size'] },
         DsSelect: { template: '<select><slot /></select>', props: ['modelValue'] },
@@ -194,5 +195,97 @@ describe('StudentNotificationsView', () => {
     const wrapper = await mountView()
     await flushPromises()
     expect(wrapper.text()).toContain('加载失败')
+    wrapper.unmount()
+  })
+
+  it('标记已读失败时回滚顶栏未读事件且不跳转详情，成功时同步新未读数', async () => {
+    const events = []
+    const onUnread = e => events.push(e.detail.count)
+    window.addEventListener('student:notifications-unread', onUnread)
+    try {
+      api.list.mockResolvedValue({
+        data: {
+          items: [{ id: 9, type: 'grading', title: '评分完成', route: '/student/submissions/9', is_read: false }],
+          unread_count: 2,
+        },
+      })
+      api.markRead.mockRejectedValueOnce(new Error('network')).mockResolvedValueOnce({ status: 204 })
+      const wrapper = await mountView()
+      await flushPromises()
+      expect(events.at(-1)).toBe(2)
+
+      await wrapper.get('.notice-link').trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.path).toBe('/student/notifications')
+      expect(wrapper.get('.unread-summary').text()).toContain('2 条未读')
+      expect(events.at(-1)).toBe(2)
+
+      await wrapper.get('.notice-link').trigger('click')
+      await flushPromises()
+      expect(events.at(-1)).toBe(1)
+      expect(router.currentRoute.value.path).toBe('/student/submissions/9')
+      wrapper.unmount()
+    } finally {
+      window.removeEventListener('student:notifications-unread', onUnread)
+    }
+  })
+
+  it('按 expires_at 过滤已过期公告', async () => {
+    api.list.mockResolvedValue({
+      data: {
+        items: [
+          { id: 1, type: 'announcement', title: '过期公告', expires_at: '2020-01-01T00:00:00Z', is_read: false },
+          { id: 2, type: 'announcement', title: '有效公告', expires_at: '2099-01-01T00:00:00Z', is_read: false },
+        ],
+        unread_count: 1,
+      },
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('过期公告')
+    expect(wrapper.text()).toContain('有效公告')
+    wrapper.unmount()
+  })
+
+  it('支持 ?tab=appeals、按后端能力隐藏操作，并校验 19/20/2001 字且不含课程总评', async () => {
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockResolvedValue({
+      data: {
+        items: [
+          { id: 1, target_kind: 'submission', target_id: 10, status: 'pending', reason: 'r', title: 'A', can_withdraw: false, can_reply: false },
+          { id: 2, target_kind: 'submission', target_id: 11, status: 'regrading', reason: 'r', title: 'B', can_withdraw: true },
+          { id: 3, target_kind: 'submission', target_id: 12, status: 'adjusted', reason: 'r', title: 'C', can_withdraw: false },
+          { id: 4, target_kind: 'submission', target_id: 13, status: 'upheld', reason: 'r', title: 'D', can_withdraw: false },
+          { id: 5, target_kind: 'submission', target_id: 14, status: 'rejected', reason: 'r', title: 'E', can_withdraw: false },
+          { id: 6, target_kind: 'submission', target_id: 15, status: 'withdrawn', reason: 'r', title: 'F', can_withdraw: false },
+        ],
+      },
+    })
+    appeals.create.mockResolvedValue({ data: { id: 99 } })
+    const wrapper = await mountView('/student/notifications?tab=appeals')
+    await flushPromises()
+    for (const label of ['待处理', '重评中', '已调整', '维持原分', '已驳回', '已撤回']) {
+      expect(wrapper.text()).toContain(label)
+    }
+    const cards = wrapper.findAll('.appeal-card')
+    expect(cards[0].find('.notice-foot').exists()).toBe(false)
+    expect(cards[1].find('.notice-foot').exists()).toBe(true)
+
+    await wrapper.findAll('button').find(b => b.text().includes('申请成绩异议')).trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('只有实际参与计分的 AI 评分结果可在公布后 7 天内申请。')
+    expect(wrapper.get('#manual-appeal-form').text()).not.toContain('课程总评')
+    await wrapper.get('#manual-appeal-id').setValue('88')
+    await wrapper.get('#manual-appeal-reason').setValue('a'.repeat(19))
+    await wrapper.get('#manual-appeal-form').trigger('submit')
+    expect(appeals.create).not.toHaveBeenCalled()
+    await wrapper.get('#manual-appeal-reason').setValue('a'.repeat(2001))
+    await wrapper.get('#manual-appeal-form').trigger('submit')
+    expect(appeals.create).not.toHaveBeenCalled()
+    await wrapper.get('#manual-appeal-reason').setValue('a'.repeat(20))
+    await wrapper.get('#manual-appeal-form').trigger('submit')
+    await flushPromises()
+    expect(appeals.create).toHaveBeenCalledWith({ target_kind: 'submission', target_id: 88, reason: 'a'.repeat(20) })
+    wrapper.unmount()
   })
 })

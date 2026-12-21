@@ -30,22 +30,27 @@ def _safe_items(ai: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return result
 
 
-def build_student_grading_breakdown(cg: Any) -> dict[str, Any]:
+def build_student_grading_breakdown(cg: Any, score_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     """从 CodeGrade 生成学生可见的 grading_breakdown。"""
     ai = cg.ai_result or {}
     feedback = ai.get("student_feedback", {}) or {}
     deterministic = cg.deterministic_details or {}
     groups = deterministic.get("groups", []) or []
 
+    snapshot = score_snapshot if isinstance(score_snapshot, dict) else {}
+
+    def score(name: str):
+        return snapshot[name] if name in snapshot else getattr(cg, name)
+
     return {
-        "functional_score": cg.functional_score,
-        "algorithm_score": cg.algorithm_score,
-        "robustness_score": cg.robustness_score,
-        "quality_score": cg.quality_score,
-        "raw_total": cg.raw_total,
-        "score_cap": cg.score_cap,
-        "final_score_100": cg.final_score_100,
-        "scaled_score": cg.scaled_score,
+        "functional_score": score("functional_score"),
+        "algorithm_score": score("algorithm_score"),
+        "robustness_score": score("robustness_score"),
+        "quality_score": score("quality_score"),
+        "raw_total": score("raw_total"),
+        "score_cap": score("score_cap"),
+        "final_score_100": score("final_score_100"),
+        "scaled_score": score("scaled_score"),
         "strengths": feedback.get("strengths", []),
         "issues": feedback.get("issues", []),
         "suggestions": feedback.get("suggestions", []),

@@ -56,6 +56,10 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
 
     返回 FinalizeResult，调用方按 outcome 统计真实状态转换。
     """
+    # Demo/fixture callers may own the outer business transaction and need
+    # validation plus commit/rollback to happen atomically as one unit. The
+    # normal service path keeps its original internal commit/rollback semantics.
+    external_transaction = bool(db.info.get("dai_external_transaction"))
     submission = db.scalar(
         select(ExamSubmission).where(ExamSubmission.id == submission_id)
     )
@@ -159,9 +163,13 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
             .values(status="review_required", review_reason=reason, review_required_at=now)
         )
         if result.rowcount == 0:
-            db.rollback()
+            if not external_transaction:
+                db.rollback()
             return FinalizeResult(FinalizeOutcome.NOOP, submission_id, "已被并发转换")
-        db.commit()
+        if external_transaction:
+            db.flush()
+        else:
+            db.commit()
         logger.warning("ExamSubmission %s 转 review_required: %s", submission_id, reason)
         return FinalizeResult(FinalizeOutcome.REVIEW_REQUIRED, submission_id, reason)
 
@@ -181,7 +189,8 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
         .values(status="graded", score=total, graded_at=now)
     )
     if result.rowcount == 0:
-        db.rollback()
+        if not external_transaction:
+            db.rollback()
         return FinalizeResult(FinalizeOutcome.NOOP, submission_id, "已被并发转换")
 
     existing_grade = db.scalar(
@@ -194,7 +203,10 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
         existing_grade.score = total
     else:
         db.add(ExamGrade(exam_id=submission.exam_id, student_id=submission.student_id, score=total))
-    db.commit()
+    if external_transaction:
+        db.flush()
+    else:
+        db.commit()
     logger.info("Submission %s 汇总完成: score=%.1f", submission_id, total)
     return FinalizeResult(FinalizeOutcome.GRADED, submission_id, f"score={total}")
 

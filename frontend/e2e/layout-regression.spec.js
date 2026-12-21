@@ -22,7 +22,7 @@ for (const [width, height] of sizes) {
     expect(editor.y + editor.height).toBeLessThanOrEqual(height)
     expect(actions.y + actions.height).toBeLessThanOrEqual(height)
     await page.locator('.action-bar').getByRole('button', { name: '自测', exact: true }).click()
-    await expect(page.getByText('全部测试通过', { exact: false })).toBeVisible()
+    await expect(page.locator('.bottom-section strong', { hasText: '15 条公开样例全部通过' })).toBeVisible()
     await noOverflow(page)
     await capture(page, testInfo)
   })
@@ -66,12 +66,13 @@ test('用户资料优先且输入框填满表单列', async ({ page }, testInfo)
   await page.setViewportSize({ width: 1280, height: 800 })
   await layoutFixture(page, 'admin')
   await page.goto('/admin/users/7/edit')
-  await expect(page.getByLabel('真实姓名')).toHaveValue('布局验收用户')
+  await expect(page.getByLabel('姓名')).toHaveValue('布局验收用户')
   const profile = await page.locator('.form-card').boundingBox()
-  const reset = await page.getByRole('heading', { name: '独立密码重置' }).boundingBox()
-  expect(reset.y).toBeGreaterThan(profile.y + profile.height)
-  const input = await page.getByLabel('真实姓名').boundingBox()
-  expect(input.width).toBeGreaterThan(350)
+  const reset = await page.getByRole('heading', { name: '账号安全' }).boundingBox()
+  expect(reset.x).toBeGreaterThanOrEqual(profile.x + profile.width)
+  const input = await page.getByLabel('姓名').boundingBox()
+  const field = await page.getByLabel('姓名').locator('..').boundingBox()
+  expect(input.width).toBeGreaterThanOrEqual(field.width - 1)
   await noOverflow(page)
   await capture(page, testInfo)
 })
@@ -120,7 +121,7 @@ test('首次改密短屏显示完整表单且无业务写入', async ({ page }, 
   await page.setViewportSize({ width: 1366, height: 768 })
   await layoutFixture(page, 'student', { mustChange: true })
   await page.goto('/account/password')
-  await expect(page.getByRole('heading', { name: '设置你的个人密码' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '设置个人密码' })).toBeVisible()
   await expect(page.getByRole('button', { name: '退出登录' })).toBeInViewport()
   await noOverflow(page)
   await capture(page, testInfo)
@@ -138,18 +139,20 @@ for (const state of ['empty', 'failed']) {
   })
 }
 
-test('教务选择班级后名单位于主栏且确认弹窗可取消', async ({ page }, testInfo) => {
+test('教务成员抽屉与编辑弹窗可以用键盘关闭', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1366, height: 768 })
   await layoutFixture(page, 'admin')
   await page.goto('/admin/academics')
-  await page.locator('.admin-row-title').first().click()
-  await expect(page.locator('.administrative-roster').getByText('验收学员 1', { exact: true })).toBeVisible()
-  await expect(page.locator('.admin-two-columns')).toHaveCount(0)
-  const roster = await page.locator('.administrative-roster').boundingBox()
-  expect(roster.y).toBeLessThan(300)
+  const row = page.getByRole('row', { name: /大数据1班/ })
+  await row.getByRole('button', { name: '成员', exact: true }).click()
+  const drawer = page.getByRole('dialog', { name: /大数据1班.*成员/ })
+  await expect(drawer.getByText('验收学员 1', { exact: true })).toBeVisible()
+  const roster = await drawer.boundingBox()
+  expect(roster.x + roster.width).toBeLessThanOrEqual(1367)
   await page.screenshot({ path: testInfo.outputPath('roster-detail.png'), fullPage: true })
-  await page.getByRole('button', { name: '← 返回行政班列表' }).click()
-  const edit = page.locator('.admin-class-list').getByRole('button', { name: '编辑 / 归档', exact: true }).first()
+  await page.keyboard.press('Escape')
+  await expect(drawer).toHaveCount(0)
+  const edit = row.getByRole('button', { name: '编辑', exact: true })
   await edit.click()
   const dialog = page.getByRole('dialog', { name: '编辑行政班' })
   await expect(dialog).toBeVisible()
@@ -158,7 +161,7 @@ test('教务选择班级后名单位于主栏且确认弹窗可取消', async ({
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
   await expect(edit).toBeFocused()
-  await expect(page.locator('.admin-two-columns')).toBeVisible()
+  await expect(row).toBeVisible()
   await noOverflow(page)
   await capture(page, testInfo)
 })
@@ -193,32 +196,19 @@ test('环境长列表滚动时不压缩重叠条目', async ({ page }, testInfo)
     draft: { revision: 1, state: 'editing', python_version: '3.12', minimum_memory_mb: 256, python_packages: [], system_packages: [] },
   } }))
   await page.goto('/admin/environments')
-  await expect(page.locator('.profile-row')).toHaveCount(12)
-  const rows = await page.locator('.profile-row').evaluateAll(elements => elements.map(el => {
-    const row = el.getBoundingClientRect()
-    const content = el.querySelector('.profile-row-main').getBoundingClientRect()
-    return { top: row.top, bottom: row.bottom, height: row.height, contentBottom: content.bottom }
-  }))
-  for (let i = 0; i < rows.length; i++) {
-    expect(rows[i].height).toBeGreaterThanOrEqual(84)
-    expect(rows[i].contentBottom).toBeLessThanOrEqual(rows[i].bottom)
-    if (i) expect(rows[i].top).toBeGreaterThanOrEqual(rows[i - 1].bottom)
-  }
-  const panel = await page.locator('.profile-list').boundingBox()
-  expect(panel.y + panel.height).toBeLessThanOrEqual(800)
-  expect(panel.y + panel.height).toBeGreaterThanOrEqual(774)
-  await page.evaluate(() => window.scrollTo(0, 400))
-  await expect.poll(() => page.locator('.profile-list').evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThan(650)
-  await expect.poll(() => page.locator('.profile-list').evaluate(el => Math.abs(el.getBoundingClientRect().bottom - (window.innerHeight - 24)))).toBeLessThanOrEqual(2)
-  await page.locator('.profile-row').last().scrollIntoViewIfNeeded()
-  await expect(page.locator('.profile-row').last()).toBeInViewport()
-  for (const [width, height] of [[1920, 1080], [1366, 768]]) {
-    await page.setViewportSize({ width, height })
-    await page.evaluate(() => window.scrollTo(0, 400))
-    await expect.poll(() => page.locator('.profile-list').evaluate(el => Math.abs(el.getBoundingClientRect().bottom - (window.innerHeight - 24)))).toBeLessThanOrEqual(2)
+  const rows = page.locator('.profile-table tbody tr')
+  await expect(rows).toHaveCount(12)
+  for (const height of [800, 980, 640]) {
+    await page.setViewportSize({ width: 1280, height })
+    const boxes = await rows.evaluateAll(list => list.map(row => row.getBoundingClientRect().toJSON()))
+    for (const [i, box] of boxes.entries()) {
+      expect(box.height).toBeGreaterThanOrEqual(36)
+      if (i) expect(box.y).toBeGreaterThanOrEqual(boxes[i - 1].bottom - 1)
+    }
+    await rows.last().scrollIntoViewIfNeeded()
+    await expect(rows.last()).toBeInViewport()
     await noOverflow(page)
   }
-  await noOverflow(page)
   await capture(page, testInfo)
 })
 
@@ -266,12 +256,15 @@ for (const [width, height] of [[1280, 800], [1920, 1080]]) {
       })),
     } }))
     await page.goto('/admin/logs')
+    await expect(page.locator('.log-table tbody tr')).toHaveCount(10)
+    await page.getByRole('button', { name: '每页显示条数' }).click()
+    await page.getByRole('option', { name: '每页 100 条' }).click()
     await expect(page.locator('.log-table tbody tr')).toHaveCount(80)
-    const card = page.locator('.log-card')
+    const card = page.locator('.log-table-wrap')
     for (const scroll of [0, 100, 580]) {
       await card.evaluate((el, top) => { el.scrollTop = top }, scroll)
       await expect.poll(() => page.locator('.log-table th').first().evaluate(el => {
-        const container = el.closest('.log-card')
+        const container = el.closest('.log-table-wrap')
         return Math.abs(el.getBoundingClientRect().top - container.getBoundingClientRect().top - container.clientTop)
       })).toBeLessThanOrEqual(1)
       const headersCoverContent = await page.locator('.log-table th').evaluateAll(headers => headers.every(el => {
@@ -285,7 +278,7 @@ for (const [width, height] of [[1280, 800], [1920, 1080]]) {
   })
 }
 
-test('920px 以内侧栏使用抽屉，不堆叠在主内容上方', async ({ page }, testInfo) => {
+test('900px 侧栏使用抽屉，不堆叠在主内容上方', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 900, height: 800 })
   await layoutFixture(page, 'admin')
   await page.route('**/api/v1/admin/logs?*', route => route.fulfill({ json: {
@@ -293,32 +286,21 @@ test('920px 以内侧栏使用抽屉，不堆叠在主内容上方', async ({ pa
     items: [{ ts: '2026-09-21T01:56:11Z', level: 'INFO', logger: 'dai.main', message: 'http_request' }],
   } }))
   await page.goto('/admin/logs')
-  await expect(page.locator('.header .menu-btn')).toBeVisible()
-
-  const shell = page.locator('.shell')
-  const sidebar = await page.locator('.sidebar').boundingBox()
-  expect(sidebar.x + sidebar.width).toBeLessThanOrEqual(1)
-  const main = await page.locator('.main').boundingBox()
-  expect(main.x).toBe(0)
-  expect(main.width).toBeGreaterThan(880)
-  const header = await page.locator('.header').boundingBox()
-  expect(header.y).toBeLessThan(2)
-
-  await page.locator('.header .menu-btn').click()
-  await expect(shell).toHaveClass(/mobile-nav-open/)
-  await expect(page.locator('.sidebar .nav-label').first()).toBeVisible()
-  await expect(page.locator('.sidebar-close')).toBeVisible()
-  await expect.poll(async () => (await page.locator('.sidebar').boundingBox()).x).toBeGreaterThanOrEqual(-1)
-
-  await page.locator('.sidebar-close').click()
-  await expect(shell).not.toHaveClass(/mobile-nav-open/)
-  await page.locator('.header .menu-btn').click()
-  await expect(shell).toHaveClass(/mobile-nav-open/)
-
-  await page.locator('.sidebar .nav-item').first().click()
-  await expect(shell).not.toHaveClass(/mobile-nav-open/)
-  await noOverflow(page)
+  const opener = page.getByRole('button', { name: '打开管理导航' })
+  const sidebar = page.getByRole('complementary', { name: '管理员目录导航' })
+  await expect(opener).toBeVisible()
+  await expect(sidebar).toBeHidden()
+  expect((await page.locator('main').boundingBox()).width).toBe(900)
+  await opener.click()
+  await expect(sidebar).toBeInViewport()
+  await expect(page.locator('main')).toHaveAttribute('inert', '')
   await capture(page, testInfo)
+  await page.keyboard.press('Escape')
+  await expect(sidebar).toBeHidden()
+  await opener.click()
+  await sidebar.getByRole('navigation', { name: '管理员主导航' }).getByRole('link').first().click()
+  await expect(sidebar).toBeHidden()
+  await noOverflow(page)
 })
 
 test('日志级别菜单向下展开并支持选择、键盘和外部关闭', async ({ page }, testInfo) => {
@@ -347,7 +329,9 @@ test('日志级别菜单向下展开并支持选择、键盘和外部关闭', as
   await trigger.press('ArrowDown')
   await expect(page.getByRole('option', { name: 'WARNING 及以上', exact: true })).toBeFocused()
   await page.keyboard.press('Home')
+  await expect(page.getByRole('option', { name: '全部级别', exact: true })).toBeFocused()
   await page.keyboard.press('ArrowDown')
+  await expect(page.getByRole('option', { name: 'ERROR 及以上', exact: true })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect.poll(() => levels.at(-1)).toBe('ERROR')
   await trigger.click()
@@ -367,40 +351,31 @@ test('日志级别菜单向下展开并支持选择、键盘和外部关闭', as
 
 const selectRouteGroups = {
   admin: [
-    ['/admin/users', 2], ['/admin/academics', 1], ['/admin/accounts', 3], ['/admin/environments', 0],
+    ['/admin/users', 1], ['/admin/academics', 2], ['/admin/accounts', 1], ['/admin/environments', 0],
   ],
   student: [
-    ['/student/assignments', 3], ['/student/feedback', 2], ['/student/courses', 0], ['/student/practice', 3], ['/student/experiments', 1],
+    ['/student/assignments', 3], ['/student/feedback', 2], ['/student/courses', 1], ['/student/practice', 2], ['/student/experiments', 1],
   ],
 }
 
-test('桌面侧栏右上角箭头可收起并展开', async ({ page }, testInfo) => {
+test('学生侧栏在桌面常驻，缩窄后从导航抽屉打开', async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1280, height: 800 })
   await layoutFixture(page, 'student')
   await page.goto('/student')
-  const shell = page.locator('.shell')
-  const close = page.locator('.sidebar-close')
-  await expect(close).toBeVisible()
-
-  const sidebar = await page.locator('.sidebar').boundingBox()
-  const closeBox = await close.boundingBox()
-  expect(closeBox.x).toBeGreaterThan(sidebar.x + sidebar.width / 2)
-  expect(closeBox.y).toBeLessThan(sidebar.y + 60)
-  await page.screenshot({ path: testInfo.outputPath('expanded-sidebar.png') })
-
-  await close.click()
-  await expect(shell).toHaveClass(/is-collapsed/)
-  const collapsed = await page.locator('.sidebar').boundingBox()
-  expect(collapsed.width).toBeLessThan(80)
-  const collapsedClose = await close.boundingBox()
-  expect(collapsedClose.x + collapsedClose.width).toBeLessThanOrEqual(collapsed.x + collapsed.width + 1)
-  expect(Math.abs(
-    (collapsedClose.x + collapsedClose.width / 2) - (collapsed.x + collapsed.width / 2),
-  )).toBeLessThanOrEqual(1)
-  await page.screenshot({ path: testInfo.outputPath('collapsed-sidebar.png') })
-
-  await close.click()
-  await expect(shell).not.toHaveClass(/is-collapsed/)
+  const sidebar = page.getByRole('complementary', { name: '学生学习上下文' })
+  await expect(sidebar).toBeVisible()
+  const left = await sidebar.boundingBox()
+  expect(left.x + left.width).toBeLessThanOrEqual((await page.locator('main').boundingBox()).x)
+  await page.setViewportSize({ width: 900, height: 800 })
+  await expect(sidebar).toBeHidden()
+  await page.getByRole('button', { name: '打开导航目录' }).click()
+  await expect(sidebar).toBeInViewport()
+  await expect(sidebar.getByRole('navigation', { name: '学生主导航' })).toBeVisible()
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expect(sidebar).toBeVisible()
+  await expect(page.locator('main')).not.toHaveAttribute('inert', '')
+  await noOverflow(page)
+  await capture(page, testInfo)
 })
 
 test('通知中心在平板宽度保持标题左对齐且卡片占满内容区', async ({ page }, testInfo) => {
@@ -418,13 +393,13 @@ test('通知中心在平板宽度保持标题左对齐且卡片占满内容区',
   await expect(page.getByRole('heading', { name: '通知中心' })).toBeVisible()
 
   const title = await page.locator('.notice-hero .ph-title').boundingBox()
-  const actions = await page.locator('.hero-actions').boundingBox()
+  const actions = await page.locator('.notice-hero .ws-page-actions').boundingBox()
   expect(title.x).toBeLessThan(40)
   expect(title.x).toBeLessThan(actions.x)
   expect(actions.x + actions.width).toBeLessThanOrEqual(884)
 
   const card = await page.locator('.notice-card').boundingBox()
-  const list = await page.locator('.notice-list-panel').boundingBox()
+  const list = await page.locator('.notice-list').boundingBox()
   expect(Math.abs(card.width - list.width)).toBeLessThanOrEqual(1)
   await noOverflow(page)
   await capture(page, testInfo)
@@ -434,7 +409,7 @@ test('通知中心在平板宽度保持标题左对齐且卡片占满内容区',
   await noOverflow(page)
 })
 
-test('练习作答页窄屏单列且结果区横跨整宽', async ({ page }) => {
+test('练习作答页窄屏单列，桌面反馈与代码列对齐', async ({ page }) => {
   const practiceProblem = {
     id: 2,
     title: '两数之和',
@@ -467,9 +442,11 @@ test('练习作答页窄屏单列且结果区横跨整宽', async ({ page }) => 
 
   await page.setViewportSize({ width: 1280, height: 800 })
   await expect.poll(columnCount).toBe(2)
-  const body = await page.locator('.problem-body').boundingBox()
+  const body = await page.locator('.answer-form').boundingBox()
   const desktopFeedback = await page.locator('.feedback-wrap').boundingBox()
-  expect(desktopFeedback.width).toBeGreaterThanOrEqual(body.width - 1)
+  expect(Math.abs(desktopFeedback.width - body.width)).toBeLessThanOrEqual(1)
+  expect(Math.abs(desktopFeedback.x - body.x)).toBeLessThanOrEqual(1)
+  expect(desktopFeedback.y).toBeGreaterThanOrEqual(body.y + body.height - 1)
 })
 
 // Teacher pages use native selects and status tabs. Native popups are rendered by the OS.
@@ -511,14 +488,18 @@ for (const [role, routes] of Object.entries(selectRouteGroups)) {
     for (const [path, expectedMinimum] of routes) {
       await test.step(path, async () => {
         await page.goto(path)
-        const triggers = page.locator('.ds-select-trigger:visible:not(:disabled)')
-        await expect.poll(() => triggers.count()).toBeGreaterThanOrEqual(expectedMinimum)
-        expect(await page.locator('select:not(.ds-select-native)').count()).toBe(0)
+        const triggers = page.locator('.ds-select-trigger:visible:not(:disabled), .ws-select-trigger:visible:not(:disabled)')
+        const native = page.locator('select:visible:not(.ds-select-native):enabled')
+        await expect.poll(async () => await triggers.count() + await native.count()).toBeGreaterThanOrEqual(expectedMinimum)
+        for (const control of await native.all()) {
+          await expect(control).toHaveAccessibleName(/.+/)
+          await expect(control.locator('option:enabled').first()).toBeAttached()
+        }
         const count = await triggers.count()
         for (let index = 0; index < count; index += 1) {
           const current = triggers.nth(index)
           await current.click()
-          const menu = page.locator('.ds-select-menu')
+          const menu = page.locator('.ds-select-menu:visible, .ws-select-menu:visible')
           await expect(menu).toBeVisible()
           const [anchor, popup] = await Promise.all([current.boundingBox(), menu.boundingBox()])
           expect(popup.x).toBeGreaterThanOrEqual(11)

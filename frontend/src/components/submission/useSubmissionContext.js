@@ -1,4 +1,5 @@
 import { computed } from 'vue'
+import { useAuthStore } from '../../stores/auth.js'
 import { useTeacherContext } from '../../stores/teacherContext.js'
 
 // Classroom context used by submission queues and grading headers. The global
@@ -15,17 +16,21 @@ export function offeringDisplay(offering) {
 }
 
 export function useSubmissionContext() {
-  const ctx = useTeacherContext()
-  const currentOffering = computed(() => ctx.currentOffering?.value ?? null)
-  const currentTerm = computed(() => ctx.currentTerm?.value ?? null)
-  const visibleOfferings = computed(() => ctx.visibleOfferings?.value || ctx.state?.offerings || [])
-  const isReadonly = computed(() => Boolean(ctx.isReadonly?.value))
-  const state = ctx.state || {}
+  const auth = useAuthStore()
+  const isAdmin = computed(() => auth.isAdmin || auth.role === 'admin')
+  const ctx = isAdmin.value ? null : useTeacherContext()
+  const currentOffering = computed(() => (!isAdmin.value ? (ctx?.currentOffering?.value ?? null) : null))
+  const currentTerm = computed(() => (!isAdmin.value ? (ctx?.currentTerm?.value ?? null) : null))
+  const visibleOfferings = computed(() => (!isAdmin.value ? (ctx?.visibleOfferings?.value || ctx?.state?.offerings || []) : []))
+  const isReadonly = computed(() => (!isAdmin.value ? Boolean(ctx?.isReadonly?.value) : false))
+  const state = ctx?.state || {}
   function load(force = false) {
-    return typeof ctx.load === 'function' ? ctx.load(force) : Promise.resolve()
+    if (isAdmin.value) return Promise.resolve()
+    return typeof ctx?.load === 'function' ? ctx.load(force) : Promise.resolve()
   }
   function setOffering(id) {
-    return typeof ctx.setOffering === 'function' ? ctx.setOffering(id) : undefined
+    if (isAdmin.value) return undefined
+    return typeof ctx?.setOffering === 'function' ? ctx.setOffering(id) : undefined
   }
   return { state, currentOffering, currentTerm, visibleOfferings, isReadonly, load, setOffering }
 }

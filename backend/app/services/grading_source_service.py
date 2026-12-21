@@ -19,9 +19,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models import (
+    AuditEvent,
     CodeGrade,
     EnvironmentProfile,
     EnvironmentVersion,
+    GradeOverride,
     JudgeGradingVersion,
 )
 
@@ -37,10 +39,193 @@ SOURCE_LABELS = {
     SOURCE_PENDING: "待处理",
 }
 UNKNOWN_SOURCE_LABEL = "评分完成"
+REVIEW_ACTION_LABELS = {
+    "confirmed": "教师已复核，分数未变",
+    "adjusted": "教师已调整评分",
+    "manual": "教师已人工评定",
+}
 
 
 def grading_source_label(source: str | None) -> str:
     return SOURCE_LABELS.get(source, UNKNOWN_SOURCE_LABEL)
+
+
+def _number(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number == number and abs(number) != float("inf") else None
+
+
+def _timestamp(value) -> str | None:
+    return value.isoformat() if hasattr(value, "isoformat") else None
+
+
+def _override_entry(override: GradeOverride) -> dict:
+    original = override.original_snapshot if isinstance(override.original_snapshot, dict) else {}
+    replacement = override.replacement_snapshot if isinstance(override.replacement_snapshot, dict) else {}
+    before = _number(original.get("final_score_100"))
+    after = _number(replacement.get("final_score_100"))
+    return {
+        "action": "adjusted",
+        "label": "教师调整",
+        "score_before": before,
+        "score_after": after,
+        "changed": before != after,
+        "at": _timestamp(override.created_at),
+        "result_revision": replacement.get("result_revision"),
+    }
+
+
+def assignment_review_context(
+    db: Session, submission, code_grade: CodeGrade | None = None,
+) -> dict:
+    """Resolve the current final source and a student-safe review provenance.
+
+    Effective manual finals, a teacher override chain ending at the current
+    CodeGrade revision, and an immutable "confirmed no change" event are
+    deliberately distinct. Old audit rows after a later AI regrade are not
+    allowed to impersonate the current final source.
+    """
+    details = submission.result_details if isinstance(submission.result_details, dict) else {}
+    manual = details.get("manual_review") if isinstance(details.get("manual_review"), dict) else None
+    manual_final = bool(
+        manual is not None and manual.get("score") is not None and submission.score is not None
+    )
+    official = code_grade if (code_grade is not None and code_grade.mode == "active") else None
+    base_source = resolve_assignment_grading_source(submission, official)
+    action: str | None = None
+    original_ai_score: float | None = None
+    history: list[dict] = []
+    override_chain: list[GradeOverride] = []
+    effective_confirm: AuditEvent | None = None
+    original_ai_snapshot: dict | None = None
+
+    if official is not None:
+        overrides = list(db.scalars(
+            select(GradeOverride)
+            .where(GradeOverride.code_grade_id == official.id)
+            .order_by(GradeOverride.id.asc())
+        ).all())
+        if overrides:
+            latest = overrides[-1]
+            replacement = latest.replacement_snapshot if isinstance(latest.replacement_snapshot, dict) else {}
+            if (
+                official.status == "completed"
+                and replacement.get("result_revision") is not None
+                and int(replacement.get("result_revision")) == int(official.result_revision or 0)
+            ):
+                override_chain = [latest]
+                for previous in reversed(overrides[:-1]):
+                    previous_replacement = (
+                        previous.replacement_snapshot
+                        if isinstance(previous.replacement_snapshot, dict) else {}
+                    )
+                    current_original = (
+                        override_chain[0].original_snapshot
+                        if isinstance(override_chain[0].original_snapshot, dict) else {}
+                    )
+                    if previous_replacement.get("result_revision") == current_original.get("result_revision"):
+                        override_chain.insert(0, previous)
+                    else:
+                        break
+                original = latest.original_snapshot if isinstance(latest.original_snapshot, dict) else {}
+                # The first snapshot of a contiguous chain is the AI result
+                # before any teacher edits; later originals are previous teacher values.
+                original_ai_score = _number(override_chain[0].original_snapshot.get("final_score_100"))
+                original_ai_snapshot = (
+                    override_chain[0].original_snapshot
+                    if isinstance(override_chain[0].original_snapshot, dict) else None
+                )
+                if original_ai_score is None:
+                    original_ai_score = _number(original.get("final_score_100"))
+        confirms = list(db.scalars(
+            select(AuditEvent)
+            .where(
+                AuditEvent.action == "ai_grade.review_confirmed",
+                AuditEvent.target_type == "code_grade",
+                AuditEvent.target_id == str(official.id),
+            )
+            .order_by(AuditEvent.id.asc())
+        ).all())
+        if confirms:
+            candidate = confirms[-1]
+            changes = candidate.changes if isinstance(candidate.changes, dict) else {}
+            if (
+                official.status == "completed"
+                and changes.get("result_revision_after") is not None
+                and int(changes.get("result_revision_after")) == int(official.result_revision or 0)
+                and not override_chain
+            ):
+                effective_confirm = candidate
+
+    if manual_final:
+        source = SOURCE_MANUAL
+        action = "manual"
+        history.extend(_override_entry(item) for item in override_chain)
+        raw_history = details.get("manual_review_history")
+        manual_entries = raw_history if isinstance(raw_history, list) and raw_history else [manual]
+        for record in manual_entries:
+            if not isinstance(record, dict) or record.get("score") is None:
+                continue
+            score = _number(record.get("score"))
+            if score is None:
+                continue
+            history.append({
+                "action": "manual",
+                "label": "教师人工评分",
+                "score_before": None,
+                "score_after": score,
+                "changed": True,
+                "reason": record.get("reason") if isinstance(record.get("reason"), str) else None,
+                "at": record.get("at") if isinstance(record.get("at"), str) else None,
+                "result_revision": None,
+            })
+        if original_ai_score is None and official is not None:
+            original_ai_score = _number(official.final_score_100)
+    elif override_chain:
+        source = SOURCE_MANUAL
+        action = "adjusted"
+        history = [_override_entry(item) for item in override_chain]
+    elif effective_confirm is not None:
+        source = SOURCE_MANUAL
+        action = "confirmed"
+        changes = effective_confirm.changes if isinstance(effective_confirm.changes, dict) else {}
+        original = changes.get("original_snapshot") if isinstance(changes.get("original_snapshot"), dict) else {}
+        replacement = changes.get("replacement_snapshot") if isinstance(changes.get("replacement_snapshot"), dict) else {}
+        before = _number(original.get("final_score_100"))
+        after = _number(replacement.get("final_score_100"))
+        original_ai_score = before if before is not None else _number(official.final_score_100 if official else None)
+        original_ai_snapshot = original or None
+        history = [{
+            "action": "confirmed",
+            "label": "教师核对无误",
+            "score_before": before,
+            "score_after": after,
+            "changed": before != after,
+            "at": _timestamp(effective_confirm.created_at),
+            "result_revision": changes.get("result_revision_after"),
+        }]
+    else:
+        source = base_source
+
+    if source == SOURCE_MANUAL:
+        label = REVIEW_ACTION_LABELS.get(action or "manual", SOURCE_LABELS[SOURCE_MANUAL])
+    else:
+        label = grading_source_label(source) if source is not None else None
+    return {
+        "grading_source": source,
+        "grading_source_label": label,
+        "teacher_review_action": action,
+        "original_ai_score": original_ai_score,
+        "review_history": history if source == SOURCE_MANUAL else [],
+        # Internal only: lets the result endpoint render the pre-teacher AI
+        # breakdown. Never serialized directly to a student response.
+        "_original_ai_snapshot": original_ai_snapshot if source == SOURCE_MANUAL else None,
+    }
 
 
 def official_ai_mode_condition():

@@ -34,7 +34,7 @@ from app.services.submission_status import has_manual_final
 from app.services.grading_mutation import lock_result_for_write
 from app.services.grading_source_service import (
     SOURCE_AI, SOURCE_AUTO, SOURCE_MANUAL, environment_binding, grading_rule_info,
-    grading_source_label, resolve_assignment_grading_source,
+    assignment_review_context, resolve_assignment_grading_source,
 )
 from app.services.audience_service import require_student_assignment_access
 from app.services.offering_service import require_student_task_write, task_content_manager
@@ -291,7 +291,8 @@ def get_teacher_submission_detail(
             CodeGrade.submission_id == submission.id, CodeGrade.mode == "active",
         )
     )
-    grading_source = resolve_assignment_grading_source(submission, code_grade)
+    review_context = assignment_review_context(db, submission, code_grade)
+    grading_source = review_context["grading_source"]
     env = environment_binding(db, submission.environment_version_id)
     rule = grading_rule_info(db, submission.grading_version_id)
     return TeacherJudgeSubmissionRead(
@@ -323,7 +324,10 @@ def get_teacher_submission_detail(
         ai_needs_review=code_grade.needs_teacher_review if code_grade else False,
         ai_review_reason=code_grade.review_reason if code_grade else None,
         grading_source=grading_source,
-        grading_source_label=grading_source_label(grading_source),
+        grading_source_label=review_context["grading_source_label"],
+        teacher_review_action=review_context["teacher_review_action"],
+        original_ai_score=review_context["original_ai_score"],
+        review_history=review_context["review_history"],
         language=env["language"],
         python_version=env["python_version"],
         runtime_label=env["runtime_label"],
@@ -362,7 +366,10 @@ def get_submission_result(
             )
         )
         if cg and cg.ai_result:
-            submission.grading_breakdown = build_student_grading_breakdown(cg)
+            review_context = assignment_review_context(db, submission, cg)
+            submission.grading_breakdown = build_student_grading_breakdown(
+                cg, review_context.get("_original_ai_snapshot"),
+            )
         return student_projection(submission, db)
 
     return _with_diagnostic(submission)
@@ -410,7 +417,13 @@ def student_projection(submission: Submission, db: Session | None = None, *,
         and not active_ai_pending and (manual_final or not active_ai_review)
     )
     # 与教师读模型共用同一来源判定；学生投影在未终结/待复核时保持 None（白名单不变）。
-    resolved_source = resolve_assignment_grading_source(submission, ai_grade)
+    if db is not None:
+        official_grade = ai_grade if (ai_grade is not None and ai_grade.mode == "active") else None
+        review_context = assignment_review_context(db, submission, official_grade)
+        resolved_source = review_context["grading_source"]
+    else:
+        review_context = {}
+        resolved_source = resolve_assignment_grading_source(submission, ai_grade)
     if resolved_source == SOURCE_MANUAL:
         grading_source = SOURCE_MANUAL
     elif resolved_source in (SOURCE_AI, SOURCE_AUTO) and score_finalized:
@@ -434,6 +447,10 @@ def student_projection(submission: Submission, db: Session | None = None, *,
         processing_terminal=processing_terminal,
         score_finalized=score_finalized,
         grading_source=grading_source,
+        grading_source_label=review_context.get("grading_source_label"),
+        teacher_review_action=review_context.get("teacher_review_action"),
+        original_ai_score=review_context.get("original_ai_score"),
+        review_history=review_context.get("review_history", []),
         created_at=submission.created_at,
         finished_at=submission.finished_at,
     )
@@ -635,14 +652,10 @@ def sample_run(
                 diagnostic=diagnostic,
             )
 
-    # 仅用公开样例构建测试文件
-    test_code = f"{payload.code}\n\n"
-    test_code += "def test_public_cases():\n"
-    for idx, case in enumerate(public_cases):
-        args = case.get("args", [])
-        expected = case.get("expected")
-        args_str = ", ".join(repr(a) for a in args)
-        test_code += f"    assert {question.function_name}({args_str}) == {repr(expected)}\n"
+    # 仅用公开样例构建测试文件；声明了 compare 的数组/浮点题与正式评分使用同一容差语义。
+    from app.services.public_case_assertions import render_public_case_suite
+
+    test_code = f"{payload.code}\n\n" + render_public_case_suite(question.function_name, public_cases)
     # All runtime inputs are resolved before releasing the short policy lock.
     # Self-tests persist no result and must not hold teaching locks during Docker.
     timeout_seconds = _get_timeout(question, settings)

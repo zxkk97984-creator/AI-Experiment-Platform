@@ -4,6 +4,8 @@ import { labsAPI } from '../../../api/labs.js'
 import { experimentsAPI } from '../../../api/experiments.js'
 import { environmentsAPI } from '../../../api/environments.js'
 import { useAppStore } from '../../../stores/app.js'
+import { useAuthStore } from '../../../stores/auth.js'
+import { areaPathForRole } from '../../../router/roleHome.js'
 import ConfirmDialog from '../../ui/ConfirmDialog.vue'
 import TeacherDialog from '../ui/TeacherDialog.vue'
 import LabDatasetPicker from '../../labs/LabDatasetPicker.vue'
@@ -43,6 +45,7 @@ const emit = defineEmits([
   'configured', 'environment', 'apply-cell-source', 'convert-report-cell', 'locate-cell', 'published', 'navigate',
 ])
 const app = useAppStore()
+const auth = useAuthStore()
 const entryArgs = () => (props.offeringId ? [props.kind, props.entryId, props.offeringId] : [props.kind, props.entryId])
 
 const loading = ref(true)
@@ -345,7 +348,7 @@ function offeringLabel(offering) {
 }
 function offeringRoute(offering) {
   if (!offering?.course_id) return null
-  return `/teacher/courses/${offering.course_id}/manage?offering_id=${offering.offering_id}`
+  return areaPathForRole(auth.role, `/courses/${offering.course_id}/manage?offering_id=${offering.offering_id}`)
 }
 function offeringVersionText(offering) {
   if (offering.assessment_id == null) return '未启用自动评测'

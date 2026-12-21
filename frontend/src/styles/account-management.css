@@ -55,3 +55,115 @@
   .account-grid--operations { grid-template-columns: minmax(0, 1fr); }
   .operation-heading { min-height: 0; }
 }
+
+/* ── Admin workspace editorial helpers (strictly scoped; .ta-shell untouched) ── */
+.ws-shell .account-page--admin,
+.ws-overlay-root .account-page--admin {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  min-width: 0;
+}
+
+.ws-shell .account-page--admin h1,
+.ws-shell .account-page--admin h2 {
+  margin: 0;
+}
+
+.ws-shell .adm-cred-embed .account-panel,
+.ws-overlay-root .adm-cred-embed .account-panel {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.ws-shell .adm-cred-embed .account-panel > h2,
+.ws-overlay-root .adm-cred-embed .account-panel > h2 {
+  margin: 0 0 8px;
+  font: 600 18px/1.35 var(--ws-font-title);
+  color: var(--ws-ink);
+}
+
+.ws-shell .adm-cred-embed .account-panel > p,
+.ws-overlay-root .adm-cred-embed .account-panel > p {
+  margin: 0 0 12px;
+  font-size: var(--ws-secondary-size);
+  line-height: 1.65;
+  color: var(--ws-muted);
+}
+
+.ws-shell .adm-cred-embed .account-error,
+.ws-overlay-root .adm-cred-embed .account-error {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border: 0;
+  border-left: 3px solid var(--ws-danger);
+  border-radius: var(--ws-radius);
+  background: var(--ws-danger-bg);
+  color: #7a3028;
+  font-size: var(--ws-secondary-size);
+}
+
+.ws-shell .adm-cred-embed .account-form,
+.ws-overlay-root .adm-cred-embed .account-form {
+  display: grid;
+  gap: 14px;
+  max-width: none;
+}
+
+.ws-shell .adm-cred-embed .account-form label,
+.ws-overlay-root .adm-cred-embed .account-form label {
+  display: grid;
+  gap: 6px;
+  font-size: var(--ws-secondary-size);
+  font-weight: 500;
+  color: var(--ws-ink);
+}
+
+.ws-shell .adm-cred-embed .account-form input[type="password"],
+.ws-overlay-root .adm-cred-embed .account-form input[type="password"] {
+  width: 100%;
+  min-height: var(--ws-input-h);
+  padding: 8px 12px;
+  border: 1px solid var(--ws-border-strong);
+  border-radius: var(--ws-radius);
+  background: var(--ws-canvas);
+  color: var(--ws-ink);
+  font-size: var(--ws-body-size);
+}
+
+.ws-shell .adm-cred-embed .account-form input[type="password"]:focus,
+.ws-overlay-root .adm-cred-embed .account-form input[type="password"]:focus {
+  border-color: var(--ws-primary);
+  outline: none;
+  box-shadow: 0 0 0 3px rgb(19 101 72 / 12%);
+}
+
+.ws-shell .adm-cred-embed .btn-primary,
+.ws-overlay-root .adm-cred-embed .btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--ws-btn-h);
+  padding: 0 16px;
+  border: 1px solid var(--ws-primary);
+  border-radius: var(--ws-radius);
+  background: var(--ws-primary);
+  color: #ffffff;
+  font-size: var(--ws-body-size);
+  font-weight: 500;
+  justify-self: start;
+}
+
+.ws-shell .adm-cred-embed .btn-primary:hover:not(:disabled),
+.ws-overlay-root .adm-cred-embed .btn-primary:hover:not(:disabled) {
+  border-color: var(--ws-hover);
+  background: var(--ws-hover);
+}
+
+.ws-shell .adm-cred-embed .btn-primary:disabled,
+.ws-overlay-root .adm-cred-embed .btn-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}

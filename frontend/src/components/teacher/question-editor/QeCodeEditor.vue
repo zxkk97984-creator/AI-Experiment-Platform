@@ -2,7 +2,7 @@
 // QeCodeEditor：题目编辑页使用的深色 Python 代码编辑器（CodeMirror 6 + oneDark）。
 // 能力：行号 / Python 语法高亮 / Tab 缩进 / 横向纵向滚动 / 右下角拖拽调高 / 全屏。
 // 固定高度（默认 360px，不随代码行数增长），内容过长时编辑器内部滚动。
-// 参考 CodeCell.vue 的动态加载与 v-model 同步方式；主题沿用 CodeViewer.vue 的 oneDark 深色。
+// 参考 CodeCell.vue 的动态加载与 v-model 同步方式。
 import { nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 const props = defineProps({

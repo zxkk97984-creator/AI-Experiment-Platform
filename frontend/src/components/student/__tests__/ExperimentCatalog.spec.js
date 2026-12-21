@@ -25,7 +25,6 @@ function makeProps(overrides = {}) {
 function mountCatalog(props = makeProps()) {
   return mount(ExperimentCatalog, {
     props,
-    global: { stubs: { UiStatusPill: { template: '<span class="pill-stub" />' } } },
   })
 }
 

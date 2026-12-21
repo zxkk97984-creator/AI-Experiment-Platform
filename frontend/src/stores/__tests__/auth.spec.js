@@ -145,4 +145,43 @@ describe('useAuthStore logout', () => {
     await expect(restoring).resolves.toBe(false)
     await transitionsSettled
   })
+
+  it('丢弃上一会话迟到的 fetchMe 成功，不覆盖当前账号', async () => {
+    let resolveMe
+    mocks.me.mockImplementation(() => new Promise((resolve) => { resolveMe = resolve }))
+    mocks.login.mockResolvedValue({
+      data: { access_token: 'token-b', user: { id: 2, role: 'teacher', username: 'teacher_b' } },
+    })
+    const auth = useAuthStore()
+    auth.setAccessToken('token-a')
+    auth.setUser({ id: 1, role: 'teacher', username: 'teacher_a' })
+
+    const staleFetch = auth.fetchMe()
+    await auth.login('teacher_b', 'secret')
+    resolveMe({ data: { id: 1, role: 'teacher', username: 'teacher_a' } })
+
+    await expect(staleFetch).resolves.toBeNull()
+    expect(auth.user).toMatchObject({ id: 2, username: 'teacher_b' })
+    expect(auth.accessToken).toBe('token-b')
+  })
+
+  it('迟到的旧会话 401 清理不会登出新账号', async () => {
+    let rejectMe
+    mocks.me.mockImplementation(() => new Promise((_, reject) => { rejectMe = reject }))
+    mocks.login.mockResolvedValue({
+      data: { access_token: 'token-b', user: { id: 2, role: 'student', username: 'student_b' } },
+    })
+    const auth = useAuthStore()
+    auth.setAccessToken('token-a')
+    auth.setUser({ id: 1, role: 'teacher', username: 'teacher_a' })
+
+    const staleFetch = auth.fetchMe()
+    await auth.login('student_b', 'secret')
+    rejectMe({ response: { status: 401 } })
+
+    await expect(staleFetch).resolves.toBeNull()
+    expect(auth.user).toMatchObject({ id: 2, username: 'student_b' })
+    expect(auth.accessToken).toBe('token-b')
+    expect(mocks.logout).not.toHaveBeenCalled()
+  })
 })

@@ -29,7 +29,7 @@ const app = useAppStore()
 const auth = useAuthStore()
 const teacherContext = useTeacherContext()
 
-const isAdmin = computed(() => String(route.path || '').startsWith('/admin'))
+const isAdmin = computed(() => String(route.path || '').startsWith('/admin') || auth.role === 'admin' || auth.isAdmin === true)
 const area = suffix => areaPathForRole(isAdmin.value ? 'admin' : 'teacher', suffix)
 
 const TABS = [
@@ -115,7 +115,7 @@ const hasFilter = computed(() => tab.value !== 'all' || kind.value !== 'all' || 
 
 function linkQuery(extra = {}) {
   const query = {}
-  const offeringId = contextOfferingId.value || defaultOfferingId
+  const offeringId = isAdmin.value ? defaultOfferingId : (contextOfferingId.value || defaultOfferingId)
   if (offeringId) query.offering_id = String(offeringId)
   if (route.query?.from) query.from = route.query.from
   if (route.query?.scope === 'all') query.scope = 'all'
@@ -141,8 +141,9 @@ function buildUrlQuery() {
   const base = { ...(route.query || {}) }
   for (const key of ['tab', 'kind', 'exam_kind', 'status', 'phase', 'sort', 'q', 'page', 'size', 'page_size', 'offering_id', 'scope', 'create']) delete base[key]
   const query = { ...base }
-  if (contextOfferingId.value || defaultOfferingId) query.offering_id = String(contextOfferingId.value || defaultOfferingId)
-  if (scopeAll.value && (contextOfferingId.value || defaultOfferingId)) query.scope = 'all'
+  const activeOfferingId = isAdmin.value ? defaultOfferingId : (contextOfferingId.value || defaultOfferingId)
+  if (activeOfferingId) query.offering_id = String(activeOfferingId)
+  if (scopeAll.value && activeOfferingId) query.scope = 'all'
   if (tab.value !== 'all') query.tab = tab.value
   if (kind.value !== 'all') query.kind = kind.value
   if (sort.value !== 'updated_desc') query.sort = sort.value
@@ -154,7 +155,7 @@ function buildUrlQuery() {
 function syncUrl() {
   if (typeof router.replace !== 'function') return
   try {
-    const result = router.replace({ path: route.path || '/teacher/exams', query: buildUrlQuery() })
+    const result = router.replace({ path: route.path || area('/exams'), query: buildUrlQuery() })
     if (result?.catch) result.catch(() => {})
   } catch { /* URL restoration still works on next load via API state */ }
 }
@@ -270,6 +271,7 @@ function goGrades(exam, status) {
   navigate(area(`/exams/${exam.id}/grades`), status ? { status } : {})
 }
 function goProctor(exam) {
+  if (isAdmin.value) return goGrades(exam)
   navigate(`/teacher/exams/${exam.id}/proctor`)
 }
 function primaryAction(exam) {

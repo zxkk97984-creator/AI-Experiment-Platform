@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -302,6 +303,57 @@ def verify_demo_data(db: Session) -> dict:
     if exam_syserr:
         errors.append(f"存在 {exam_syserr} 条 system_error 考试答案（不得生成 ExamGrade）")
 
+    # QA-004：演示答卷必须来自冻结快照，客观题分数由正式评分函数得出；
+    # 代码题必须绑定当时冻结的可信版本。不能靠今天题目的分值或固定满分回填。
+    from app.services.exam_service import score_non_code_answer
+    from app.services.grading_version_service import version_id_from_map_entry
+
+    demo_exam_submissions = list(db.scalars(
+        select(ExamSubmission).where(ExamSubmission.id.in_(marks.get("exam_submissions", [])))
+    ).all()) if marks.get("exam_submissions") else []
+    questions_by_exam: dict[int, dict[int, ExamQuestion]] = {}
+    for submission in demo_exam_submissions:
+        if submission.exam_id not in questions_by_exam:
+            questions_by_exam[submission.exam_id] = {
+                q.id: q for q in db.scalars(
+                    select(ExamQuestion).where(ExamQuestion.exam_id == submission.exam_id)
+                ).all()
+            }
+        questions = questions_by_exam[submission.exam_id]
+        mapping = submission.grading_version_map
+        if not isinstance(mapping, dict) or not mapping:
+            errors.append(f"考试提交 {submission.id} 缺少开始时冻结的评分/分值快照")
+            continue
+        for qid, question in questions.items():
+            entry = mapping.get(str(qid))
+            points = entry.get("points") if isinstance(entry, dict) else None
+            if points is None or not math.isfinite(float(points)) or float(points) <= 0:
+                errors.append(f"考试提交 {submission.id} 缺少题目 {qid} 的冻结分值")
+            if question.question_type == "code":
+                version_id = version_id_from_map_entry(entry)
+                if version_id is None:
+                    errors.append(f"自动评分代码题 {qid} 在提交 {submission.id} 缺少冻结可信版本")
+        for answer in db.scalars(
+            select(ExamAnswer).where(ExamAnswer.submission_id == submission.id)
+        ).all():
+            question = questions.get(answer.question_id)
+            if question is None:
+                continue
+            entry = mapping.get(str(answer.question_id))
+            if question.question_type == "code":
+                expected_version = version_id_from_map_entry(entry)
+                if expected_version is not None and answer.grading_version_id != expected_version:
+                    errors.append(
+                        f"考试答案 {answer.id} 的版本 {answer.grading_version_id} 与提交冻结版本 {expected_version} 不一致"
+                    )
+            elif answer.grading_status == "completed" and answer.score is not None:
+                frozen = float(entry.get("points")) if isinstance(entry, dict) and entry.get("points") is not None else question.points
+                expected_score = score_non_code_answer(question, answer, points=frozen)
+                if abs(float(answer.score) - float(expected_score)) > 0.001:
+                    errors.append(
+                        f"考试答案 {answer.id}（题 {answer.question_id}）得分 {answer.score} 与冻结分值正式评分 {expected_score} 不一致"
+                    )
+
     demo_exam_submission_ids = marks.get("exam_submissions", [])
     grade_missing = db.scalar(
         select(func.count()).select_from(ExamSubmission).where(
@@ -316,6 +368,38 @@ def verify_demo_data(db: Session) -> dict:
     ) or 0
     if grade_missing:
         errors.append(f"存在 {grade_missing} 条 graded 考试提交没有 ExamGrade 汇总")
+
+    for submission in demo_exam_submissions:
+        if submission.status not in ("graded", "submitted"):
+            continue
+        answers = list(db.scalars(
+            select(ExamAnswer).where(ExamAnswer.submission_id == submission.id)
+        ).all())
+        if submission.status == "graded":
+            if any(a.grading_status != "completed" or a.score is None for a in answers):
+                errors.append(f"graded 考试提交 {submission.id} 仍有未完成或无分的题目")
+                continue
+            # 与正式 finalizer 相同：先取 SQL FLOAT 合计，再十进制四舍五入到一位。
+            raw_total = db.scalar(
+                select(func.sum(ExamAnswer.score)).where(ExamAnswer.submission_id == submission.id)
+            )
+            from decimal import Decimal, ROUND_HALF_UP
+            total = float(Decimal(str(raw_total or 0)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+            if submission.score is None or abs(float(submission.score) - total) > 0.01:
+                errors.append(f"graded 考试提交 {submission.id} 总分 {submission.score} 与逐题合计 {total} 不一致")
+            grade = db.scalar(select(ExamGrade).where(
+                ExamGrade.exam_id == submission.exam_id, ExamGrade.student_id == submission.student_id,
+            ))
+            if grade is None or abs(float(grade.score) - total) > 0.01:
+                errors.append(f"graded 考试提交 {submission.id} 的 ExamGrade 与逐题合计 {total} 不一致")
+        elif submission.status == "submitted":
+            if submission.score is not None:
+                errors.append(f"submitted 考试提交 {submission.id} 不应提前暴露总分")
+            has_grade = db.scalar(select(ExamGrade.id).where(
+                ExamGrade.exam_id == submission.exam_id, ExamGrade.student_id == submission.student_id,
+            ))
+            if has_grade is not None:
+                errors.append(f"submitted 考试提交 {submission.id} 不应生成 ExamGrade")
 
     review_with_grade = db.scalar(
         select(func.count()).select_from(ExamSubmission)

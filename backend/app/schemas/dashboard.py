@@ -64,6 +64,10 @@ class RecentFeedback(BaseModel):
     feedback: str | None = None
     graded_at: datetime | None = None
     route: str
+    grading_source: str | None = None
+    grading_source_label: str | None = None
+    teacher_review_action: str | None = None
+    original_ai_score: float | None = None
 
 
 class StudentDashboardRead(BaseModel):
@@ -128,6 +132,7 @@ class WorkItem(BaseModel):
     task_type: str | None = None
     status_group: str | None = None
     total: int | None = None
+    pending_text: str | None = None
     filter: dict | None = None
     offering_id: int | None = None
     offering_title: str | None = None
@@ -173,6 +178,8 @@ class RecentSubmission(BaseModel):
     # 统一最终评分来源与提交绑定的环境/规则（追加字段）
     grading_source: str | None = None
     grading_source_label: str | None = None
+    teacher_review_action: str | None = None
+    original_ai_score: float | None = None
     attempt_number: int | None = None
     offering_id: int | None = None
     offering_name: str | None = None

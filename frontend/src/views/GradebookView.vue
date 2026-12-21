@@ -25,6 +25,7 @@ const router = useRouter()
 const props = defineProps({ courseId: { type: [String, Number], default: null } })
 const auth = useAuthStore()
 const isStudent = computed(() => auth.user?.role === 'student')
+const isAdmin = computed(() => auth.user?.role === 'admin' || auth.role === 'admin' || auth.isAdmin === true || String(route.path || '').startsWith('/admin'))
 const teacherKey = computed(() => String(auth.user?.id ?? auth.user?.username ?? 'anonymous'))
 const teacherName = computed(() => auth.user?.real_name || auth.user?.nickname || auth.user?.username || '')
 
@@ -328,11 +329,17 @@ const sheetTitle = computed(() => {
 })
 const pageTitle = computed(() => isStudent.value ? '我的已发布成绩' : '课程成绩簿')
 const courseTitle = computed(() => chosenOffering.value?.course_title || data.value?.course_title || '')
-const pageSubParts = computed(() => [
-  courseTitle.value,
-  chosenOffering.value ? offeringLabel(chosenOffering.value) : '',
-  teacherName.value ? `任课教师：${teacherName.value}` : '',
-].filter(Boolean))
+const pageSubParts = computed(() => {
+  const offeringTeacher = chosenOffering.value?.teacher_name || data.value?.teacher_name || ''
+  const rolePart = isAdmin.value
+    ? (offeringTeacher ? `任课教师：${offeringTeacher} · 管理员视图` : '管理员视图')
+    : (teacherName.value ? `任课教师：${teacherName.value}` : '')
+  return [
+    courseTitle.value,
+    chosenOffering.value ? offeringLabel(chosenOffering.value) : '',
+    rolePart,
+  ].filter(Boolean)
+})
 const canPublish = computed(() => !readOnly.value && !viewing.value && Boolean(data.value?.draft?.preview_hash)
   && rows.value.length > 0 && blockerSummary.value.total === 0 && !configDirty.value)
 const publishBlockedReason = computed(() => {
@@ -1347,7 +1354,7 @@ async function locateBlocker(item) {
       <AppIcon name="info" :size="18" />
       <div>
         <strong>当前课程暂无可访问的授课班级。</strong>
-        <p class="gb-hint">请联系管理员确认你的授课安排或班级归属。</p>
+        <p class="gb-hint">{{ isAdmin ? '请先在授课安排中为该课程创建教学班。' : '请联系管理员确认你的授课安排或班级归属。' }}</p>
       </div>
     </section>
     <section v-else-if="!offeringId" class="ta-panel gb-state">
@@ -1372,7 +1379,7 @@ async function locateBlocker(item) {
       <section v-if="!isStudent" class="gb-versionbar" aria-label="成绩版本状态">
         <div class="gb-versionbar-main">
           <div class="gb-version-pills">
-            <span class="gb-version-pill is-draft" data-version="draft">草稿 r{{ data.revision }} · 教师可见</span>
+            <span class="gb-version-pill is-draft" data-version="draft">草稿 r{{ data.revision }} · {{ isAdmin ? '仅教师与管理员可见' : '教师可见' }}</span>
             <span class="gb-version-pill is-official" :class="{ 'is-empty': !data.snapshot }" data-version="official">{{ data.snapshot ? `官方 v${data.snapshot.revision} · 学生可见` : '官方 尚未发布 · 学生不可见' }}</span>
             <span v-if="viewing" class="ta-badge is-info">正在查看历史 v{{ viewing.revision }} · 只读</span>
           </div>
@@ -1560,7 +1567,7 @@ async function locateBlocker(item) {
                   <span class="gb-col-title">{{ category.title }}</span>
                   <span class="gb-col-source">占总评 {{ formatWeight(category.weight || 0) }}% · {{ category.weight_mode === 'custom' ? '自定义' : '等权' }}</span>
                 </th>
-                <th class="gb-total-cell gb-overall-head" scope="col">总评草稿</th>
+                <th class="gb-total-cell gb-overall-head" scope="col">{{ sheetSnapshot ? (viewing ? `历史总评 v${viewing.revision}` : '官方总评') : '总评草稿' }}</th>
                 <th class="gb-action-cell" scope="col">操作</th>
               </tr>
             </thead>
@@ -1602,7 +1609,7 @@ async function locateBlocker(item) {
                       <small v-if="categoryDisplay(student, category).hint" class="gb-cell-hint">{{ categoryDisplay(student, category).hint }}</small>
                     </template>
                   </td>
-                  <td class="gb-total-cell gb-overall-cell" data-label="总评草稿" :title="rowMeta[student.student_id]?.tooltip">
+                  <td class="gb-total-cell gb-overall-cell" :data-label="sheetSnapshot ? (viewing ? `历史总评 v${viewing.revision}` : '官方总评') : '总评草稿'" :title="rowMeta[student.student_id]?.tooltip">
                     <span class="gb-final-score" :class="{ 'is-pending': overallPending(student) }">{{ overallText(student) }}</span>
                     <span class="gb-row-state gb-state-cell" :class="rowMeta[student.student_id]?.ready || sheetSnapshot ? 'is-ready' : 'is-pending'">{{ rowStatus(student) }}</span>
                     <span class="gb-time-cell" :title="formatDateTime(student.last_updated_at, { seconds: true })">{{ formatDateTime(student.last_updated_at) }}</span>

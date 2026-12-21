@@ -2,7 +2,7 @@
 
 权限矩阵：
 - admin：仅可发布 scope=global
-- teacher：仅可发布 scope=course 且 course.teacher_id == 当前用户
+- teacher：课程负责人发布 course 公告，授课教师可在可写的授课实例发布 offering 公告
 - student：不可发布
 可见性：全局公告所有人可见；课程公告仅任课教师、管理员、已选课学生可见。
 """
@@ -62,7 +62,9 @@ def publish_announcement(
         course_id=payload.course_id if payload.scope in ("course", "offering") else None,
         offering_id=payload.offering_id,
         author_id=current_user.id,
-        published_at=now,
+        # MySQL 的 DATETIME(0) 会把后半秒四舍五入到未来。即时发布应在
+        # 当前秒可见，不能放宽读取端的生效时间判断来补偿。
+        published_at=now.replace(microsecond=0) if db.get_bind().dialect.name == "mysql" else now,
         expires_at=payload.expires_at,
     )
     db.add(notice)

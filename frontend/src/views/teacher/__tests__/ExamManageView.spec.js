@@ -28,6 +28,7 @@ import { examsAPI } from '../../../api/exams.js'
 import { offeringsAPI } from '../../../api/offerings.js'
 import { coursesAPI } from '../../../api/courses.js'
 import { academicsAPI } from '../../../api/academics.js'
+import { useAuthStore } from '../../../stores/auth.js'
 import { resetTeacherContext, useTeacherContext } from '../../../stores/teacherContext.js'
 
 const courses = [{ id: 10001, title: '机器学习', code: 'CS101' }, { id: 10002, title: '深度学习', code: 'CS102' }]
@@ -69,6 +70,9 @@ function rowByTitle(wrapper, title) {
 describe('考试管理页 ExamManageView（E01）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    // QA-001：教师上下文必须绑定已认证教师；为独立的考试页单测提供正常登录身份。
+    useAuthStore().setAccessToken('qa-unit-token')
+    useAuthStore().setUser({ id: 1, username: 'teacher', real_name: '测试教师', role: 'teacher' })
     vi.resetAllMocks()
     resetTeacherContext()
     sessionStorage.clear()
@@ -414,6 +418,17 @@ describe('考试管理页 ExamManageView（E01）', () => {
     expect(options.length).toBeGreaterThan(0)
     expect(options.some(node => node.text().includes('大数据合班'))).toBe(true)
     expect(wrapper.find('.ta-error').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('管理员视图不泄露残留教师上下文 offering_id 到成绩跳转链接', async () => {
+    useTeacherContext().setOffering(501)
+    navigation.route = { path: '/admin/exams', params: {}, query: {} }
+    examsAPI.list.mockResolvedValue({ data: { items: [{ id: 10, title: '管理员考试', status: 'published', start_at: '2026-01-01T00:00:00Z', end_at: '2099-01-01T00:00:00Z', expected_count: 10, in_progress_count: 1 }], total: 1 } })
+    const wrapper = await mountPage()
+    const row = wrapper.findAll('tbody tr').find(tr => tr.text().includes('管理员考试'))
+    await row.get('.exam-row-action').trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith('/admin/exams/10/grades')
     wrapper.unmount()
   })
 })

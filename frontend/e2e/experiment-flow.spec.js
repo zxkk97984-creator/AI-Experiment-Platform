@@ -20,7 +20,7 @@ test.describe('Notebook 实验提交评分流程', () => {
     await expect(page.getByText('E2E 测试实验')).toBeVisible({ timeout: 10000 })
 
     // 运行 cell，按钮必须存在
-    const runBtn = page.locator('button').filter({ hasText: /▶|Run|运行/ }).first()
+    const runBtn = page.getByRole('button', { name: '运行', exact: true })
     await expect(runBtn).toBeVisible()
     await runBtn.click()
 
@@ -107,13 +107,12 @@ test.describe('实验模块管理（教师）', () => {
     await page.goto('/teacher/experiments')
     await expect(page.getByRole('heading', { name: '实验管理', exact: true })).toBeVisible({ timeout: 15000 })
 
-    // 数据量不足两页时跳过，避免 flaky
-    const totalText = await page.locator('.exam-pagination-total').first().textContent()
-    const total = parseInt((totalText || '').match(/\d+/)?.[0] || '0', 10)
-    test.skip(total < 11, `实验模块共 ${total} 条，不足两页，跳过分页断言`)
-
+    // seed_e2e.py 提供一个正式实验和十个分页草稿。
+    await expect(page.locator('tbody tr')).toHaveCount(10)
+    const firstPage = await page.locator('tbody tr').allTextContents()
     await page.locator('[aria-label="第 2 页"]').click()
     await expect(page.locator('[aria-label="第 2 页"]')).toHaveAttribute('aria-current', 'page')
-    await expect(page.locator('tbody tr').first()).toBeVisible()
+    await expect(page.locator('tbody tr').first()).toContainText('E2E 分页草稿')
+    expect(firstPage).not.toContain(await page.locator('tbody tr').first().textContent())
   })
 })

@@ -15,7 +15,7 @@ vi.mock('vue-router', () => ({
 
 vi.mock('../../../api/exams.js', () => ({
   examsAPI: {
-    getSession: vi.fn(), saveAnswers: vi.fn(), submit: vi.fn(), start: vi.fn(), takeover: vi.fn(), sampleRun: vi.fn(),
+    getSession: vi.fn(), getQuestions: vi.fn(), saveAnswers: vi.fn(), submit: vi.fn(), start: vi.fn(), takeover: vi.fn(), sampleRun: vi.fn(),
   },
 }))
 
@@ -52,7 +52,7 @@ function sessionFor(status, extra = {}) {
 
 async function mountExam(status, extra = {}) {
   examsAPI.getSession.mockResolvedValue({ data: sessionFor(status, extra) })
-  const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+  const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
   await flushPromises()
   return wrapper
 }
@@ -265,13 +265,20 @@ describe('ExamView 安全状态与结果展示', () => {
     await vi.advanceTimersByTimeAsync(801)
     await flushPromises()
     expect(wrapper.text()).toContain('本设备已失去答题写入权限')
-    // 失去权限后不再自动保存：再编辑一次也不会发出新的写入请求
+    // S53: 失去权限后移除可编辑输入控件，并立即停止自动保存、监考事件与自动交卷
+    expect(wrapper.find('input[type="radio"]').exists()).toBe(false)
+    expect(wrapper.find('textarea.code-editor').exists()).toBe(false)
+    expect(wrapper.find('.submit-button').exists()).toBe(false)
     examsAPI.saveAnswers.mockClear()
     examsAPI.saveAnswers.mockResolvedValue({ data: { server_now: SERVER_NOW, results: [] } })
-    await wrapper.get('input[type="radio"]').trigger('change')
-    await vi.advanceTimersByTimeAsync(2000)
+    wrapper.vm.stageAnswer(1, ['B'])
+    window.dispatchEvent(new Event('blur'))
+    window.dispatchEvent(new Event('focus'))
+    await wrapper.vm.submitExam({ forced: true })
+    await vi.advanceTimersByTimeAsync(12_000)
     await flushPromises()
     expect(examsAPI.saveAnswers).not.toHaveBeenCalled()
+    expect(examsAPI.submit).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
@@ -334,7 +341,7 @@ describe('ExamView 安全状态与结果展示', () => {
     const payload = sessionFor('started', { submission: { expires_at: null } })
     payload.expires_at = '2026-08-12T04:10:00Z'
     examsAPI.getSession.mockResolvedValue({ data: payload })
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
     expect(wrapper.get('.timer strong').text()).toBe('00:10:00')
     await vi.advanceTimersByTimeAsync(1000)
@@ -385,7 +392,7 @@ describe('ExamView 安全状态与结果展示', () => {
     vi.useFakeTimers()
     const firstPayload = sessionFor('started')
     examsAPI.getSession.mockResolvedValue({ data: firstPayload })
-    const first = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const first = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
     expect(first.get('.timer strong').text()).toBe('00:10:00')
     first.unmount()
@@ -395,7 +402,7 @@ describe('ExamView 安全状态与结果展示', () => {
     secondPayload.exam.server_now = secondPayload.server_now
     secondPayload.submission.expires_at = '2026-08-12T04:10:00Z'
     examsAPI.getSession.mockResolvedValue({ data: secondPayload })
-    const second = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const second = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
     expect(second.get('.timer strong').text()).toBe('00:05:00')
     second.unmount()
@@ -459,7 +466,7 @@ describe('ExamView 考试交互回归（批次二）', () => {
 
   it('活动期间会话同步不覆盖本地答案、版本与当前题', async () => {
     examsAPI.getSession.mockImplementation(() => Promise.resolve({ data: sessionFor('started') }))
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
 
     const codeArea = wrapper.get('textarea.code-editor')
@@ -488,7 +495,7 @@ describe('ExamView 考试交互回归（批次二）', () => {
     const first = deferred()
     examsAPI.saveAnswers.mockImplementationOnce(() => first.promise)
     examsAPI.getSession.mockImplementation(() => Promise.resolve({ data: sessionFor('started') }))
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await vi.advanceTimersByTimeAsync(0)
     await flushPromises()
 
@@ -524,7 +531,7 @@ describe('ExamView 考试交互回归（批次二）', () => {
           : { question_id: item.question_id, ok: true, version: 1 }),
       },
     }))
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
 
     await wrapper.get('input[name="q-1"]').setValue()
@@ -556,7 +563,7 @@ describe('ExamView 考试交互回归（批次二）', () => {
           : { question_id: item.question_id, ok: true, version: 1 }),
       },
     }))
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
 
     const radios = wrapper.findAll('input[name="q-1"]')
@@ -590,7 +597,7 @@ describe('ExamView 考试交互回归（批次二）', () => {
         submission: { expires_at: '2026-08-12T05:00:00Z' },   // 教师已延时
       }) })
     })
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
     await flushPromises()
 
@@ -609,7 +616,7 @@ describe('ExamView 考试交互回归（批次二）', () => {
       }
       return Promise.reject(new Error('offline'))
     })
-    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    const wrapper = mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
     await flushPromises()
     await flushPromises()
 
@@ -778,7 +785,7 @@ describe('ExamView 到时自动交卷重试', () => {
     examsAPI.getSession.mockImplementation(() => Promise.resolve({
       data: sessionFor('started', { submission: { expires_at: SERVER_NOW } }),
     }))
-    return mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+    return mount(ExamView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } } })
   }
 
   async function settle() {
@@ -963,5 +970,255 @@ describe('ExamView 离线草稿与服务器逐题合并', () => {
     expect(wrapper.vm.answers[1]).toEqual(['B'])
     expect(wrapper.vm.saveState).toBe('saved')
     expect(examsAPI.saveAnswers).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('ExamView Wave 2 契约回归（S26–S35 / S53 / S55 / S58 / S61）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.clearAllMocks()
+    localStorage.clear()
+    sessionStorage.clear()
+    class IsolatedBroadcastChannel { postMessage() {} close() {} }
+    vi.stubGlobal('BroadcastChannel', IsolatedBroadcastChannel)
+    examsAPI.saveAnswers.mockImplementation((_examId, items) => Promise.resolve({
+      data: { server_now: SERVER_NOW, results: items.map(item => ({ question_id: item.question_id, ok: true, version: 1 })) },
+    }))
+    examsAPI.sampleRun.mockResolvedValue({ data: { status: 'accepted', output: 'ok', execution_time_ms: 8 } })
+  })
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); document.body.style.overflow = '' })
+
+  it('S26/S55: 考前说明页不拉取试题也不启动计时；开考失败且核实失败时禁止盲目重发', async () => {
+    const wrapper = await mountExam(null, {
+      exam: { student_status: 'ready', start_at: '2026-08-12T03:00:00Z', end_at: '2026-08-12T05:00:00Z' },
+      access: { submission: null },
+    })
+    expect(examsAPI.start).not.toHaveBeenCalled()
+    expect(examsAPI.getQuestions).not.toHaveBeenCalled()
+    expect(wrapper.find('.timer').exists()).toBe(false)
+    expect(wrapper.find('.workspace').exists()).toBe(false)
+    expect(wrapper.text()).toContain('进入此页尚未开始计时')
+    expect(wrapper.text()).toContain('不自动认定作弊，也不自动扣分')
+
+    await wrapper.get('.start-button').trigger('click')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('确认开始考试？')
+
+    examsAPI.start.mockRejectedValueOnce(new Error('timeout'))
+    examsAPI.getSession.mockRejectedValueOnce(new Error('offline'))
+    const startConfirm = wrapper.findAll('[role="dialog"] button').find(b => b.text().includes('开始计时'))
+    await startConfirm.trigger('click')
+    await flushPromises()
+
+    expect(examsAPI.getSession).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('.start-button').element.disabled).toBe(true)
+    expect(wrapper.find('[data-testid="check-start-status"]').exists()).toBe(true)
+
+    // 核实服务器发现已创建答卷：直接进入作答，不重复调用 start
+    examsAPI.getSession.mockResolvedValueOnce({ data: sessionFor('started') })
+    await wrapper.get('[data-testid="check-start-status"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.workspace').exists()).toBe(true)
+    expect(examsAPI.start).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('S27: 倒计时不使用 aria-live 逐秒播报；支持清除本题选择与安全代码块渲染', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountExam('started', {
+      questions: [
+        {
+          id: 1,
+          question_type: 'single_choice',
+          prompt: '输出是什么？\n```python\nprint(1 + 2)\n```',
+          options: { A: '2', B: '3' },
+          points: 5,
+        },
+      ],
+    })
+    const timer = wrapper.get('.timer')
+    expect(timer.attributes('aria-live')).toBeUndefined()
+    expect(timer.attributes('role')).toBeUndefined()
+    expect(wrapper.find('.code-block').exists()).toBe(true)
+    expect(wrapper.find('.code-block .cb-copy').exists()).toBe(true)
+
+    await wrapper.get('input[name="q-1"]').setValue()
+    expect(wrapper.vm.answers[1]).toEqual(['A'])
+    await wrapper.get('.ex-clear-choice').trigger('click')
+    expect(wrapper.vm.answers[1]).toEqual([])
+    wrapper.unmount()
+  })
+
+  it('S28: 交卷弹窗支持点击未答题号跳转；保存失败阻止主动交卷', async () => {
+    const wrapper = await mountExam('started')
+    await wrapper.get('.submit-button').trigger('click')
+    const jump = wrapper.get('[data-testid="jump-unanswered-2"]')
+    await jump.trigger('click')
+    await flushPromises()
+    expect(wrapper.vm.currentQuestion).toBe(2)
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+
+    // 修改答案并模拟保存失败：主动交卷必须被阻止且不调用 submit
+    wrapper.vm.stageAnswer(1, ['A'])
+    examsAPI.saveAnswers.mockRejectedValueOnce(new Error('save failed'))
+    await wrapper.get('.submit-button').trigger('click')
+    await wrapper.get('[data-testid="confirm-submit-exam"]').trigger('click')
+    await flushPromises()
+    expect(examsAPI.submit).not.toHaveBeenCalled()
+    expect(wrapper.find('.result-panel').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('S29: 编程题展示公开样例表，保存答案不触发自测，且不渲染私测/参考解', async () => {
+    const wrapper = await mountExam('started', {
+      questions: [{
+        ...QUESTIONS[2],
+        reference_solution: 'SECRET_REFERENCE_SOLUTION',
+        hidden_tests: [{ input: 'secret_case', expected: 999 }],
+      }],
+    })
+    expect(wrapper.text()).toContain('输入与输出')
+    expect(wrapper.text()).toContain('1, 2')
+    expect(wrapper.text()).not.toContain('SECRET_REFERENCE_SOLUTION')
+    expect(wrapper.text()).not.toContain('secret_case')
+
+    await wrapper.get('textarea.code-editor').setValue('def add(a, b):\n    return a + b')
+    await wrapper.get('[data-action="save-code-3"]').trigger('click')
+    await flushPromises()
+    expect(examsAPI.saveAnswers).toHaveBeenCalledTimes(1)
+    expect(examsAPI.sampleRun).not.toHaveBeenCalled()
+
+    // sampleRun 返回 DEVICE_SUPERSEDED 时立即切换只读
+    examsAPI.sampleRun.mockRejectedValueOnce({
+      response: { status: 409, data: { detail: { code: 'DEVICE_SUPERSEDED' } } },
+    })
+    await wrapper.get('[data-action="run-code-3"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('本设备已切换为只读')
+    expect(wrapper.find('textarea.code-editor').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('S30: 离线且本机存储写入失败时，不得声称“仅本地暂存”或“已暂存在本机”', async () => {
+    vi.stubGlobal('navigator', { onLine: false })
+    const wrapper = await mountExam('started')
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('QuotaExceededError', 'QuotaExceededError')
+    })
+    try {
+      wrapper.vm.stageAnswer(1, ['A'])
+      await wrapper.vm.$nextTick()
+      expect(wrapper.text()).toContain('本机无法备份')
+      expect(wrapper.text()).not.toContain('仅本地暂存')
+      expect(wrapper.text()).not.toContain('已暂存在本机')
+    } finally {
+      spy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
+  it('S31: 换机密码不写入 localStorage/sessionStorage，取消与卸载立即清空', async () => {
+    const wrapper = await mountExam('started', { access: { can_write: false, takeover_required: true } })
+    await wrapper.get('.integrity-banner button').trigger('click')
+    await wrapper.get('[data-testid="takeover-password"]').setValue('TopSecret#123')
+    expect(JSON.stringify(localStorage)).not.toContain('TopSecret#123')
+    expect(JSON.stringify(sessionStorage)).not.toContain('TopSecret#123')
+    expect(wrapper.vm.dialog.password).toBeUndefined()
+
+    await wrapper.get('.confirm-actions .btn-ghost').trigger('click')
+    expect(wrapper.vm.takeoverPassword).toBe('')
+    wrapper.unmount()
+  })
+
+  it('S34: 讲评页严格按可见性开关控制 DOM，未授权字段不得渲染（含 CSS 隐藏）', async () => {
+    const wrapper = await mountExam('graded', {
+      visibility: { score: false, questions: true, answers: false, rubric: false, commentary: false, review_released: true },
+      submission: { score: 42, score_visible: true },
+      questions: [{
+        ...QUESTIONS[0],
+        correct_answer: { correct: ['B'] },
+        explanation: 'HIDDEN_COMMENTARY_TEXT',
+        rubric_breakdown: [{ label: 'HIDDEN_RUBRIC_ITEM', score: 5, max_score: 10 }],
+      }],
+      saved_answers: [{ question_id: 1, score: 8, manual_score_reason: 'HIDDEN_MANUAL_REASON', selected_options: ['A'] }],
+    })
+    const html = wrapper.html()
+    expect(html).not.toContain('42 / 60')
+    expect(html).not.toContain('正确答案')
+    expect(html).not.toContain('HIDDEN_COMMENTARY_TEXT')
+    expect(html).not.toContain('HIDDEN_RUBRIC_ITEM')
+    expect(html).not.toContain('HIDDEN_MANUAL_REASON')
+    wrapper.unmount()
+  })
+
+  it('S35: 交卷回执丢失时锁定页面，点击“重新查询交卷状态”先查服务器而不重发 submit', async () => {
+    const wrapper = await mountExam('started')
+    examsAPI.submit.mockRejectedValueOnce(new Error('timeout'))
+    examsAPI.getSession.mockRejectedValueOnce(new Error('timeout'))
+
+    await wrapper.vm.submitExam({ confirmed: true })
+    await flushPromises()
+    expect(wrapper.text()).toContain('未收到交卷回执')
+    expect(wrapper.find('input[type="radio"]').exists()).toBe(false)
+
+    examsAPI.getSession.mockResolvedValueOnce({ data: sessionFor('submitted') })
+    await wrapper.get('[data-testid="verify-receipt"]').trigger('click')
+    await flushPromises()
+    expect(examsAPI.submit).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('服务器已收到本次答卷')
+    wrapper.unmount()
+  })
+
+  it('S35b: 同浏览器副标签页展示独立只读页并停止自动保存与监考事件', async () => {
+    vi.useFakeTimers()
+    const channels = []
+    class SharedChannel {
+      constructor() { channels.push(this) }
+      postMessage() {}
+      close() {}
+    }
+    vi.stubGlobal('BroadcastChannel', SharedChannel)
+    const wrapper = await mountExam('started')
+    channels[0].onmessage({ data: { type: 'active', target: wrapper.vm.tabId, sender: 'primary-tab' } })
+    await wrapper.vm.$nextTick()
+
+    expect(wrapper.text()).toContain('此页面已切换为只读')
+    expect(wrapper.text()).toContain('同浏览器多标签页打开')
+    expect(wrapper.find('input[type="radio"]').exists()).toBe(false)
+    wrapper.vm.stageAnswer(1, ['A'])
+    window.dispatchEvent(new Event('blur'))
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(12_000)
+    await flushPromises()
+    expect(examsAPI.saveAnswers).not.toHaveBeenCalled()
+    expect(examsAPI.submit).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('S32: 冲突选择采用服务器答案且无待写草稿时，再次向服务器核对写入资格', async () => {
+    const wrapper = await mountExam('started', {
+      saved_answers: [{ question_id: 1, version: 3, selected_options: ['B'] }],
+    })
+    await wrapper.vm.openConflict(1)
+    await flushPromises()
+    const callsBefore = examsAPI.getSession.mock.calls.length
+    wrapper.vm.resolveConflict('server')
+    await flushPromises()
+    expect(examsAPI.getSession.mock.calls.length).toBeGreaterThan(callsBefore)
+    wrapper.unmount()
+  })
+
+  it('S58: 窄屏模式展示单份提交入口与答题卡抽屉，并列出未答题号', async () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+    const wrapper = await mountExam('started')
+    expect(wrapper.find('.ex-mobile-bar').exists()).toBe(true)
+    expect(wrapper.find('.ex-mobile-foot').exists()).toBe(true)
+    await wrapper.get('.ex-mobile-sheet-btn').trigger('click')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('未答题号')
+    expect(wrapper.get('[role="dialog"]').text()).toContain('第 2 题')
+    wrapper.unmount()
   })
 })

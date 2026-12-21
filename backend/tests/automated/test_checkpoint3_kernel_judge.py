@@ -186,9 +186,72 @@ def test_redis_lock_token_safe_release():
     assert fake_redis.eval.call_count >= 1, "must use eval for token-safe unlock"
 
 
+def test_runner_process_decodes_utf8_on_windows():
+    """Windows 默认 GBK 解码 UTF-8 runner JSON 会丢失观察证据；必须固定 UTF-8 文本管道。"""
+    from app.services.kernel_manager import PROCESS_TEXT_KWARGS
+
+    # 默认编码在 Windows 为 GBK，显式 UTF-8 才与实际编码一致。
+    sample = subprocess.run(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write('数据文件·校验'.encode('utf-8'))"],
+        capture_output=True, **PROCESS_TEXT_KWARGS,
+    )
+    assert sample.returncode == 0
+    assert sample.stdout == "数据文件·校验"
+
+    km = KernelManager()
+    km._sessions[1] = KernelSession(1, 'test-container', {
+        'shell_port': 1, 'iopub_port': 2, 'stdin_port': 3,
+        'control_port': 4, 'hb_port': 5, 'ip': '127.0.0.1',
+    })
+
+    fake_redis = MagicMock()
+    fake_redis.set.return_value = True
+    captured_kwargs = {}
+
+    class _RunnerProcess:
+        def __init__(self):
+            self.stdout = json.dumps({
+                "status": "succeeded",
+                "outputs": [{"msg_type": "stream",
+                             "content": {"name": "stdout", "text": "数据文件·校验"}}],
+                "observations": [{"id": "features", "kind": "table",
+                                  "ok": True, "value": {"columns": ["Sepal L"],
+                                                        "rows": 150,
+                                                        "dtypes": ["float64"]}}],
+                "execution_time_ms": 12,
+                "kernel_generation": 0,
+                "truncated": False,
+            }, ensure_ascii=False)
+            self.stderr = ''
+            self.returncode = 0
+
+        def communicate(self, input=None, timeout=None):
+            return self.stdout, self.stderr
+
+        def kill(self):
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        captured_kwargs.update(kwargs)
+        return _RunnerProcess()
+
+    with patch('redis.from_url', return_value=fake_redis), \
+         patch('subprocess.run', return_value=MagicMock(returncode=0, stdout='running\n')), \
+         patch.object(km, '_touch_session_activity'), \
+         patch('app.services.kernel_manager.subprocess.Popen', side_effect=fake_popen):
+        result = km.execute(1, "print('数据文件·校验')")
+
+    assert captured_kwargs.get("encoding") == "utf-8"
+    assert captured_kwargs.get("errors") == "replace"
+    assert captured_kwargs.get("text") is True
+    assert result["outcome"] == "succeeded"
+    assert result["observations"][0]["id"] == "features"
+
+
 # ═══════════════════════════════════════════════════════════════
 # Session Redis write failure → 回滚容器
 # ═══════════════════════════════════════════════════════════════
+
 
 def test_create_session_redis_write_failure_rolls_back():
     """Redis setex 失败必须 rm 容器并报错"""

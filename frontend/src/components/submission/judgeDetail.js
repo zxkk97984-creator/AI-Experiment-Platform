@@ -54,9 +54,14 @@ export function gradingSourceInfo(detail) {
   const completedLike = ['completed', 'graded', 'accepted', 'succeeded'].includes(status)
 
   if (rawSource === 'manual' || manual) {
+    const reviewHeader = d.teacher_review_action === 'confirmed'
+      ? '教师已复核，分数未变'
+      : d.teacher_review_action === 'adjusted' ? '教师已调整评分' : '教师已评定'
+    const original = d.original_ai_score != null ? `原始 AI 参考 ${d.original_ai_score} 分；` : ''
     return {
-      key: 'manual', headerLabel: '教师已评定', sourceLabel: backendLabel || '教师覆盖',
-      tone: 'is-green', description: '最终分以教师人工评分为准，自动判题与 AI 结果仅作依据保留。',
+      key: 'manual', headerLabel: reviewHeader, sourceLabel: backendLabel || '教师覆盖',
+      tone: 'is-green',
+      description: `${original}最终分以教师人工复核结果为准，自动判题与 AI 结果仅作依据保留。`,
     }
   }
   if (rawSource === 'ai' || rawSource === 'ai_active' || rawSource === 'active' || d.ai_applied === true || d.ai_effective === true) {

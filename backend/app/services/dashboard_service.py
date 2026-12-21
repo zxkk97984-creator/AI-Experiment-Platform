@@ -6,10 +6,10 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import and_, case, distinct, exists, func, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from app.services.submission_status import manual_final_condition
+from app.services.submission_status import manual_final_condition, manual_review_pending_condition
 
 from app.models import (
-    Assignment, Chapter, CodeGrade, Course, CourseTeachingClass, Exam, ExamAnswer,
+    AcademicTerm, Assignment, Chapter, CodeGrade, Course, CourseTeachingClass, Exam, ExamAnswer,
     ExamQuestion, ExamSubmission, ExperimentModule, ExperimentRecord,
     ExperimentSubmission, JudgeQuestion, Lesson, Submission, TeachingClass,
     TeachingClassStudent, User, LabSubmission, LabGradeRevision, LabRun,
@@ -17,7 +17,8 @@ from app.models import (
 from app.services.announcement_service import (
     list_visible_announcements, unread_announcement_count,
 )
-from app.services.course_access_service import active_course_roster_predicate, student_visible_course_predicate
+from app.errors import api_error
+from app.services.course_access_service import active_course_roster_predicate
 from app.schemas.dashboard import (
     ContinueLearning, CourseHealth, CourseSnapshot, ManagedCourse,
     PendingBreakdownItem, PriorityItem, RecentFeedback, RecentSubmission, StudentDashboardRead,
@@ -25,14 +26,18 @@ from app.schemas.dashboard import (
     WorkItem,
 )
 from app.services.grading_source_service import (
-    empty_environment_binding, environment_bindings, grading_rule_infos, grading_source_label,
-    offering_contexts, official_ai_review_condition, resolve_assignment_grading_source, resolve_exam_grading_source,
+    assignment_review_context, empty_environment_binding, environment_bindings,
+    grading_rule_infos, grading_source_label,
+    offering_contexts, official_ai_review_condition, resolve_exam_grading_source,
     resolve_experiment_grading_source,
 )
 from app.services.submission_status import (
     assignment_display, exam_display, exam_submitted_condition, experiment_display,
 )
-from app.services.offering_service import student_offering_ids, course_offering_summaries, teacher_course_condition
+from app.services.offering_service import (
+    course_offering_summaries, offering_read_only, student_offering_ids,
+    teacher_course_condition, teacher_offering_ids,
+)
 from app.models.teaching import CourseOffering, OfferingEnrollment, OfferingExperiment
 from app.services.audience_service import (
     assignment_visible_condition, exam_visible_condition,
@@ -99,8 +104,96 @@ def _assignment_feedback_time(submission: Submission) -> datetime | None:
     return submission.finished_at
 
 
+def _scope_reference_rows(db: Session, *, term_id=None, course_id=None):
+    term = db.get(AcademicTerm, term_id) if term_id is not None else None
+    if term_id is not None and term is None:
+        raise api_error(404, "TERM_NOT_FOUND", "学期不存在")
+    if course_id is not None and db.get(Course, course_id) is None:
+        raise api_error(404, "COURSE_NOT_FOUND", "课程不存在")
+    return term
+
+
+def _offering_read_only_rows(db: Session, offering_ids: list[int]) -> bool:
+    if not offering_ids:
+        return False
+    rows = db.execute(
+        select(CourseOffering, AcademicTerm, TeachingClass)
+        .outerjoin(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .where(CourseOffering.id.in_(offering_ids))
+    ).all()
+    return bool(rows) and all(offering_read_only(offering, term, klass) for offering, term, klass in rows)
+
+
+def _resolve_student_scope(
+    db: Session, user: User, *, term_id=None, course_id=None, offering_id=None,
+) -> tuple[list[int], bool, set[int]]:
+    """Return (authorized offering intersection, read-only, currently open owned IDs).
+
+    Explicit term/offering scopes are validated against the caller first. A
+    legitimate empty intersection (for example a term with no classes) is not
+    an error and yields an empty collection, never a fallback to other terms.
+    """
+    term = _scope_reference_rows(db, term_id=term_id, course_id=course_id)
+    authorized_all = set(student_offering_ids(db, user.id, current_only=False))
+    authorized_current = set(student_offering_ids(db, user.id, current_only=True))
+    if offering_id is not None:
+        offering = db.get(CourseOffering, offering_id)
+        if offering is None:
+            raise api_error(404, "OFFERING_NOT_FOUND", "授课实例不存在")
+        if offering_id not in authorized_all:
+            raise api_error(403, "FORBIDDEN", "无权访问该班级的教学数据")
+        if term is not None and offering.academic_term_id != term.id:
+            raise api_error(422, "INVALID_DASHBOARD_SCOPE", "所选学期与教学班不匹配")
+        if course_id is not None and offering.course_id != course_id:
+            raise api_error(422, "INVALID_DASHBOARD_SCOPE", "所选课程与教学班不匹配")
+        allowed = [offering_id]
+    else:
+        candidates = authorized_all if term_id is not None else authorized_current
+        if candidates:
+            stmt = select(CourseOffering.id).where(CourseOffering.id.in_(candidates))
+            if term_id is not None:
+                stmt = stmt.where(CourseOffering.academic_term_id == term_id)
+            if course_id is not None:
+                stmt = stmt.where(CourseOffering.course_id == course_id)
+            allowed = sorted(set(db.scalars(stmt).all()))
+        else:
+            allowed = []
+    read_only = _offering_read_only_rows(db, allowed)
+    if term is not None and term.status == "closed" and not allowed:
+        read_only = True
+    return allowed, read_only, authorized_current
+
+
+def _resolve_teacher_scope(
+    db: Session, user: User, *, term_id=None, course_id=None, offering_id=None,
+) -> list[int]:
+    """Authorize first, then intersect the teacher's offerings with the request."""
+    term = _scope_reference_rows(db, term_id=term_id, course_id=course_id)
+    authorized = set(teacher_offering_ids(db, user.id))
+    if offering_id is not None:
+        offering = db.get(CourseOffering, offering_id)
+        if offering is None:
+            raise api_error(404, "OFFERING_NOT_FOUND", "授课实例不存在")
+        if offering_id not in authorized:
+            raise api_error(403, "FORBIDDEN", "无权访问该班级的教学数据")
+        if term is not None and offering.academic_term_id != term.id:
+            raise api_error(422, "INVALID_DASHBOARD_SCOPE", "所选学期与教学班不匹配")
+        if course_id is not None and offering.course_id != course_id:
+            raise api_error(422, "INVALID_DASHBOARD_SCOPE", "所选课程与教学班不匹配")
+        return [offering_id]
+    if not authorized:
+        return []
+    stmt = select(CourseOffering.id).where(CourseOffering.id.in_(authorized))
+    if term_id is not None:
+        stmt = stmt.where(CourseOffering.academic_term_id == term_id)
+    if course_id is not None:
+        stmt = stmt.where(CourseOffering.course_id == course_id)
+    return sorted(set(db.scalars(stmt).all()))
+
+
 def build_student_dashboard(db: Session, user: User, now: datetime | None = None,
-                            *, scope_course=None, scope_offering=None):
+                            *, scope_course=None, scope_offering=None, scope_term=None):
     from app.services.exam_service import _frozen_exam_max_score
 
     def feedback_route(kind, submission_id, offering_id, route):
@@ -112,7 +205,9 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
         return ((scope_course is None or item.course_id == scope_course)
                 and (scope_offering is None or item.offering_id == scope_offering))
 
-    current = set(student_offering_ids(db, user.id, current_only=True))
+    allowed_offerings, read_only_scope, current = _resolve_student_scope(
+        db, user, term_id=scope_term, course_id=scope_course, offering_id=scope_offering,
+    )
     now = now or datetime.now(timezone.utc)
     summary = StudentSummary()
     priority_items: list[PriorityItem] = []
@@ -120,8 +215,9 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
     feedback: list[RecentFeedback] = []
     continue_learning: ContinueLearning | None = None
 
-    enrolled_ids = list(db.scalars(select(Course.id).where(
-        student_visible_course_predicate(user.id))).all())
+    enrolled_ids = sorted(set(db.scalars(
+        select(CourseOffering.course_id).where(CourseOffering.id.in_(allowed_offerings))
+    ).all())) if allowed_offerings else []
     summary.course_count = len(enrolled_ids)
 
     # ── 待交作业：限定当前班级、发布范围与截止时间 ──
@@ -131,7 +227,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
         .where(
             Course.status == "published",
             assignment_visible_condition(user.id),
-            Assignment.offering_id.in_(current),
+            Assignment.offering_id.in_(allowed_offerings) if allowed_offerings else False,
             or_(Assignment.due_at.is_(None), Assignment.due_at > now),
             exists().where(
                 and_(
@@ -144,7 +240,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             ),
         )
         .order_by(Assignment.due_at)
-    ).all()
+    ).all() if not read_only_scope else []
     summary.pending_assignment_count = len(pending_rows)
     for assignment, course_title in pending_rows:
         priority_items.append(
@@ -164,12 +260,13 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
         .outerjoin(ExamSubmission, and_(ExamSubmission.exam_id == Exam.id,
                                        ExamSubmission.student_id == user.id))
         .where(
-            Exam.offering_id.in_(current), exam_visible_condition(user.id),
+            Exam.offering_id.in_(allowed_offerings) if allowed_offerings else False,
+            exam_visible_condition(user.id),
             Exam.review_released_at.is_(None),
             or_(and_(ExamSubmission.id.is_(None), or_(Exam.end_at > now, Exam.start_at > now)),
                 and_(ExamSubmission.status == "started", ExamSubmission.expires_at > now)),
         )
-    ).all()
+    ).all() if not read_only_scope else []
     summary.upcoming_exam_count = len(exam_rows)
     for exam, course_title, attempt in exam_rows:
         time_at = attempt.expires_at if attempt else (
@@ -197,7 +294,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             .join(delivery, and_(delivery.offering_id == CourseOffering.id, or_(
                 and_(delivery.entry_kind == 'lesson', delivery.entry_id == Lesson.id),
                 and_(delivery.entry_kind == 'module', delivery.entry_id == ExperimentModule.id))))
-            .where(ExperimentRecord.student_id == user.id, CourseOffering.id.in_(current),
+            .where(ExperimentRecord.student_id == user.id, CourseOffering.id.in_(allowed_offerings),
                    delivery.status == 'published', or_(delivery.opens_at.is_(None), delivery.opens_at <= now))
             .order_by(ExperimentRecord.updated_at.desc())
         ).all()
@@ -206,14 +303,14 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 continue
             route = (f"/student/courses/{course_id}/notebook/{record.lesson_id}" if record.lesson_id
                      else f"/student/experiments/{record.module_id}") + f"?offering_id={record.offering_id}"
-            if record.status == 'started':
+            if not read_only_scope and record.status == 'started':
                 priority_items.append(PriorityItem(
                     course_id=course_id, offering_id=record.offering_id,
                     kind="experiment", id=record.id, title=lesson or module,
                     course_title=course_title, time_at=deadline,
                     urgency=_urgency(_hours_until(now, deadline)), route=route,
                 ))
-            if continue_learning is None:
+            if not read_only_scope and continue_learning is None:
                 continue_learning = ContinueLearning(
                     kind="lesson_experiment" if record.lesson_id else "module_experiment",
                     title=lesson or module, subtitle=course_title, updated_at=record.updated_at, route=route,
@@ -228,7 +325,11 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 .join(Lesson, Lesson.id == ExperimentRecord.lesson_id)
                 .join(Chapter, Chapter.id == Lesson.chapter_id)
                 .join(Course, Course.id == Chapter.course_id)
-                .where(ExperimentRecord.student_id == user.id, Course.id.in_(enrolled_ids))
+                .where(
+                    ExperimentRecord.student_id == user.id,
+                    ExperimentRecord.offering_id.in_(allowed_offerings),
+                    Course.id.in_(enrolled_ids),
+                )
                 .group_by(Course.id)
             ).all()
         )
@@ -236,7 +337,14 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             select(Course).options(selectinload(Course.academic_term))
             .where(Course.id.in_(enrolled_ids)).order_by(Course.title)
         ).scalars().all()
-        offering_map = course_offering_summaries(db, enrolled_ids, user)
+        # Include the selected historical/closed offerings so a closed term can
+        # render its own read-only course cards without leaking open-term ones.
+        offering_map = course_offering_summaries(db, enrolled_ids, user, student_current_only=False)
+        allowed_set = set(allowed_offerings)
+        offering_map = {
+            course_id: [item for item in items if item.get("id") in allowed_set]
+            for course_id, items in offering_map.items()
+        }
         for course in course_rows:
             courses.append(
                 CourseSnapshot(
@@ -270,8 +378,9 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             .where(
                 ExperimentRecord.student_id == user.id,
                 or_(LabGradeRevision.published_at.is_not(None), and_(LabSubmission.submission_id.is_(None), ExperimentSubmission.reviewed_at.is_not(None))),
-                # 课时实验反馈仅限当前已选 published 课程；独立模块实验（无课程）保留
-                or_(Course.id.is_(None), Course.id.in_(enrolled_ids)),
+                # Feedback follows the exact authorized offering intersection,
+                # including read-only history in a closed term.
+                ExperimentRecord.offering_id.in_(allowed_offerings),
             )
             .order_by(func.coalesce(LabGradeRevision.published_at, ExperimentSubmission.reviewed_at).desc())
         ).all()
@@ -292,20 +401,25 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 )
             )
         assign_fb = db.execute(
-            select(Submission, Assignment, Course.title)
+            select(Submission, Assignment, Course.title, CodeGrade)
             .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
             .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
             .join(Course, Course.id == Assignment.course_id)
+            .outerjoin(CodeGrade, and_(
+                CodeGrade.submission_id == Submission.id, CodeGrade.mode == "active",
+            ))
             .where(
                 Submission.student_id == user.id,
                 Submission.grading_status == "completed",
                 Submission.score.is_not(None),
+                Assignment.offering_id.in_(allowed_offerings),
                 Course.id.in_(enrolled_ids),
                 Course.status == "published",
             )
             .order_by(Submission.finished_at.desc())
         ).all()
-        for sub, task, course_title in assign_fb:
+        for sub, task, course_title, cg in assign_fb:
+            review_context = assignment_review_context(db, sub, cg)
             feedback.append(
                 RecentFeedback(
                     course_id=task.course_id, offering_id=task.offering_id,
@@ -313,6 +427,10 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                     course_title=course_title, score=sub.score, feedback=None,
                     graded_at=_assignment_feedback_time(sub), route=feedback_route(
                         'assignment', sub.id, task.offering_id, f"/student/submissions/{sub.id}"),
+                    grading_source=review_context["grading_source"],
+                    grading_source_label=review_context["grading_source_label"],
+                    teacher_review_action=review_context["teacher_review_action"],
+                    original_ai_score=review_context["original_ai_score"],
                 )
             )
         exam_fb = db.execute(
@@ -326,6 +444,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 ExamSubmission.status == "graded",
                 ExamSubmission.score.is_not(None),
                 Exam.show_score_after_grading.is_(True),
+                Exam.offering_id.in_(allowed_offerings),
                 Course.id.in_(enrolled_ids),
                 Course.status == "published",
             )
@@ -347,7 +466,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
         feedback.sort(key=lambda f: _desc_sort_key(f.graded_at))
         feedback = [item for item in feedback if in_scope(item)][:FEEDBACK_CAP]
 
-    if continue_learning is None and courses:
+    if not read_only_scope and continue_learning is None and courses:
         first = courses[0]
         continue_learning = ContinueLearning(
             kind="course", title=first.title, subtitle=None,
@@ -356,9 +475,11 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
 
     announcements = list_visible_announcements(
         db, user, now, limit=PRIORITY_CAP, course_id=scope_course, offering_id=scope_offering,
+        offering_ids=allowed_offerings,
     )
     summary.unread_announcement_count = unread_announcement_count(
         db, user, now, course_id=scope_course, offering_id=scope_offering,
+        offering_ids=allowed_offerings,
     )
     priority_items = sorted(filter(in_scope, priority_items),
                             key=lambda item: (not item.in_progress, _asc_sort_key(item.time_at),
@@ -385,6 +506,7 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
 EXPERIMENT_PENDING = "experiment_pending"
 EXPERIMENT_REVIEW = "experiment_review"
 ASSIGNMENT_PENDING = "assignment_pending"
+ASSIGNMENT_MANUAL_REVIEW = "assignment_manual_review"
 ASSIGNMENT_AI_REVIEW = "assignment_ai_review"
 EXAM_AI_REVIEW = "exam_ai_review"
 
@@ -428,7 +550,7 @@ def _official_ai_review_condition():
     return official_ai_review_condition()
 
 
-def _teacher_pending_experiment_rows(db: Session, owned_ids: list[int]):
+def _teacher_pending_experiment_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
     """教师课程内需要出现在待办中的实验提交（普通待评分与待复核两类）。"""
     resolved_course_id = _resolved_experiment_course_id()
     stmt = select(
@@ -441,12 +563,13 @@ def _teacher_pending_experiment_rows(db: Session, owned_ids: list[int]):
     stmt = _apply_experiment_pending_joins(stmt).join(User, User.id == ExperimentRecord.student_id)
     stmt = stmt.where(
         resolved_course_id.in_(owned_ids),
+        ExperimentRecord.offering_id.in_(offering_ids) if offering_ids else False,
         or_(_experiment_review_condition(), _experiment_pending_only_condition()),
     ).order_by(ExperimentSubmission.submitted_at)
     return db.execute(stmt).all()
 
 
-def _teacher_pending_ai_rows(db: Session, owned_ids: list[int]):
+def _teacher_pending_ai_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
     """正式 AI 待复核行：作业路径与考试路径；only active + 未被人工覆盖。"""
     ai_rows = db.execute(
         select(
@@ -458,7 +581,10 @@ def _teacher_pending_ai_rows(db: Session, owned_ids: list[int]):
         .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
         .join(Course, Course.id == Assignment.course_id)
         .join(User, User.id == Submission.student_id)
-        .where(*_official_ai_review_condition(), ~manual_final_condition(), Course.id.in_(owned_ids))
+        .where(
+            *_official_ai_review_condition(), ~manual_final_condition(), Course.id.in_(owned_ids),
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
+        )
     ).all()
     exam_ai_rows = db.execute(
         select(
@@ -475,12 +601,13 @@ def _teacher_pending_ai_rows(db: Session, owned_ids: list[int]):
             ExamAnswer.manual_score_at.is_(None),
             ExamSubmission.status == "review_required",
             Course.id.in_(owned_ids),
+            Exam.offering_id.in_(offering_ids) if offering_ids else False,
         )
     ).all()
     return ai_rows, exam_ai_rows
 
 
-def _teacher_pending_counts(db: Session, owned_ids: list[int]) -> dict[str, int]:
+def _teacher_pending_counts(db: Session, owned_ids: list[int], offering_ids: list[int]) -> dict[str, int]:
     """侧栏徽标只需要数量：与工作队列相同的 join/where，但不加载实体。"""
     resolved_course_id = _resolved_experiment_course_id()
     review_cond = _experiment_review_condition()
@@ -491,6 +618,7 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int]) -> dict[str, int]
     ).select_from(ExperimentSubmission)
     exp_stmt = _apply_experiment_pending_joins(exp_stmt).where(
         resolved_course_id.in_(owned_ids),
+        ExperimentRecord.offering_id.in_(offering_ids) if offering_ids else False,
         or_(review_cond, pending_cond),
     )
     exp_review_count, exp_pending_count = db.execute(exp_stmt).one()
@@ -504,6 +632,7 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int]) -> dict[str, int]
             *_official_ai_review_condition(),
             ~manual_final_condition(),
             Course.id.in_(owned_ids),
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
         )
     ) or 0
     exam_ai_count = db.scalar(
@@ -518,6 +647,7 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int]) -> dict[str, int]
             ExamAnswer.manual_score_at.is_(None),
             ExamSubmission.status == "review_required",
             Course.id.in_(owned_ids),
+            Exam.offering_id.in_(offering_ids) if offering_ids else False,
         )
     ) or 0
     assignment_pending = db.scalar(
@@ -528,6 +658,7 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int]) -> dict[str, int]
         .where(
             Course.id.in_(owned_ids),
             Assignment.status == "published",
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
             Submission.grading_status.in_(("pending", "queued", "running")),
         )
     ) or 0
@@ -546,14 +677,29 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int]) -> dict[str, int]
         .where(
             Course.id.in_(owned_ids),
             Assignment.status == "published",
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
             Submission.grading_status.in_(("pending", "queued", "running")),
             ~manual_final_condition(),
+        )
+    ) or 0
+    assignment_manual_review = db.scalar(
+        select(func.count(func.distinct(Submission.id)))
+        .select_from(Submission)
+        .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+        .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+        .join(Course, Course.id == Assignment.course_id)
+        .where(
+            Course.id.in_(owned_ids),
+            Assignment.status == "published",
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
+            manual_review_pending_condition(),
         )
     ) or 0
     return {
         EXPERIMENT_PENDING: int(exp_pending_count or 0),
         EXPERIMENT_REVIEW: int(exp_review_count or 0),
         ASSIGNMENT_PENDING: int(assignment_pending),
+        ASSIGNMENT_MANUAL_REVIEW: int(assignment_manual_review),
         ASSIGNMENT_AI_REVIEW: int(ai_count),
         EXAM_AI_REVIEW: int(exam_ai_count),
         "overlap": int(overlap),
@@ -566,20 +712,28 @@ def _pending_totals(counts: dict[str, int]) -> tuple[int, int, int, int]:
         counts.get(EXPERIMENT_REVIEW, 0)
         + counts.get(ASSIGNMENT_AI_REVIEW, 0)
         + counts.get(EXAM_AI_REVIEW, 0)
+        + counts.get(ASSIGNMENT_MANUAL_REVIEW, 0)
     )
     overlap = counts.get("overlap", 0)
     return pending, review, overlap, pending + review - overlap
 
 
-def _pending_breakdown(counts: dict[str, int], *, prefix: str = "/teacher") -> list[PendingBreakdownItem]:
+def _pending_breakdown(
+    counts: dict[str, int], *, prefix: str = "/teacher", offering_id: int | None = None,
+) -> list[PendingBreakdownItem]:
     """分组待办的真实计数与同一过滤范围入口（与统一提交/AI 列表口径一致）。"""
     def unified(kind: str, status: str) -> str:
-        return f"{prefix}/submissions/unified?kind={kind}&status={status}"
+        route = f"{prefix}/submissions/unified?kind={kind}&status={status}"
+        return route + (f"&offering_id={offering_id}" if offering_id is not None else "")
 
     definitions = [
         (EXPERIMENT_PENDING, "普通实验待评分", "experiment", "pending_grading", unified("experiment", "pending_grading")),
         (EXPERIMENT_REVIEW, "实验评测待复核", "experiment", "review_required", unified("experiment", "review_required")),
         (ASSIGNMENT_PENDING, "作业待评分", "assignment", "pending_grading", unified("assignment", "pending_grading")),
+        (
+            ASSIGNMENT_MANUAL_REVIEW, "作业待人工评定", "assignment", "review_required",
+            unified("assignment", "review_required") + "&review_kind=manual",
+        ),
         (ASSIGNMENT_AI_REVIEW, "作业 AI 待复核", "assignment", "review_required", unified("assignment", "review_required")),
         (EXAM_AI_REVIEW, "考试 AI 待复核", "exam", "review_required", unified("exam", "review_required")),
     ]
@@ -592,10 +746,11 @@ def _pending_breakdown(counts: dict[str, int], *, prefix: str = "/teacher") -> l
     ]
 
 
-def _pending_exam_release_conditions(owned_ids: list[int], now: datetime):
+def _pending_exam_release_conditions(owned_ids: list[int], now: datetime, offering_ids: list[int]):
     """入场截止不代表个人作答结束；徽标和工作台共用同一组条件。"""
     return (
         Exam.course_id.in_(owned_ids),
+        Exam.offering_id.in_(offering_ids) if offering_ids else False,
         Exam.status == "published",
         Exam.review_released_at.is_(None),
         Exam.end_at.is_not(None),
@@ -606,12 +761,12 @@ def _pending_exam_release_conditions(owned_ids: list[int], now: datetime):
 
 
 def _teacher_pending_exam_release_count(
-    db: Session, owned_ids: list[int], now: datetime
+    db: Session, owned_ids: list[int], now: datetime, offering_ids: list[int]
 ) -> int:
     return db.scalar(
         select(func.count(Exam.id))
         .join(Course, Course.id == Exam.course_id)
-        .where(*_pending_exam_release_conditions(owned_ids, now))
+        .where(*_pending_exam_release_conditions(owned_ids, now, offering_ids))
     ) or 0
 
 
@@ -682,7 +837,7 @@ def _exp_entry_route(lesson_id, module_id, course_id, status):
     return route
 
 
-def _teacher_pending_assignment_rows(db: Session, owned_ids: list[int]):
+def _teacher_pending_assignment_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
     """教师课程内仍在判题队列中的作业提交，按提交行返回供工作队列聚合。"""
     return db.execute(
         select(Submission, Assignment, JudgeQuestion.title, Course.id, Course.title, Assignment.offering_id)
@@ -692,23 +847,41 @@ def _teacher_pending_assignment_rows(db: Session, owned_ids: list[int]):
         .where(
             Course.id.in_(owned_ids),
             Assignment.status == "published",
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
             Submission.grading_status.in_(("pending", "queued", "running")),
         )
         .order_by(Submission.created_at)
     ).all()
 
 
-def _teacher_pending_exam_release_rows(db: Session, owned_ids: list[int], now: datetime):
+def _teacher_manual_review_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
+    """Business-state review waits not covered by an effective active AI review."""
+    return db.execute(
+        select(Submission, Assignment, Course.id, Course.title, Assignment.offering_id)
+        .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+        .join(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+        .join(Course, Course.id == Assignment.course_id)
+        .where(
+            Course.id.in_(owned_ids),
+            Assignment.status == "published",
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
+            manual_review_pending_condition(),
+        )
+        .order_by(Submission.created_at, Submission.id)
+    ).all()
+
+
+def _teacher_pending_exam_release_rows(db: Session, owned_ids: list[int], now: datetime, offering_ids: list[int]):
     """已结束、有交卷数据且未发布讲评/成绩的考试。"""
     return db.execute(
         select(Exam, Course.id, Course.title, Exam.offering_id)
         .join(Course, Course.id == Exam.course_id)
-        .where(*_pending_exam_release_conditions(owned_ids, now))
+        .where(*_pending_exam_release_conditions(owned_ids, now, offering_ids))
         .order_by(Exam.end_at)
     ).all()
 
 
-def _teacher_recent_experiments(db: Session, owned_ids: list[int]):
+def _teacher_recent_experiments(db: Session, owned_ids: list[int], offering_ids: list[int]):
     """同一个范围和时间截点供最近动态、最近提交使用；不加载 Notebook 快照。"""
     from sqlalchemy.orm import load_only
 
@@ -735,13 +908,18 @@ def _teacher_recent_experiments(db: Session, owned_ids: list[int]):
         .outerjoin(Chapter, Chapter.id == Lesson.chapter_id)
         .join(Course, Course.id == func.coalesce(CourseOffering.course_id, Chapter.course_id))
         .join(User, User.id == ExperimentRecord.student_id)
-        .where(Course.id.in_(owned_ids))
+        .where(
+            Course.id.in_(owned_ids),
+            ExperimentRecord.offering_id.in_(offering_ids) if offering_ids else False,
+        )
         .order_by(ExperimentSubmission.submitted_at.desc(), ExperimentSubmission.id.desc())
         .limit(max(ACTIVITY_CAP, RECENT_SUBMISSION_CAP))
     ).all()
 
 
-def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> list[RecentSubmission]:
+def _teacher_recent_submissions(
+    db: Session, owned_ids: list[int], exp_rows, offering_ids: list[int],
+) -> list[RecentSubmission]:
     """最近实验/作业/考试提交摘要；各源取最近 8 条后在 Python 中合并排序。
 
     统一补最终评分来源（仅正式 active AI）与提交绑定的环境/规则版本。
@@ -781,7 +959,10 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
         .outerjoin(CodeGrade, and_(
             CodeGrade.submission_id == Submission.id, CodeGrade.mode == "active",
         ))
-        .where(Course.id.in_(owned_ids))
+        .where(
+            Course.id.in_(owned_ids),
+            Assignment.offering_id.in_(offering_ids) if offering_ids else False,
+        )
         .order_by(Submission.created_at.desc(), Submission.id.desc())
         .limit(RECENT_SUBMISSION_CAP)
     ).all()
@@ -791,7 +972,8 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
     ) in assign_rows:
         status, tone = assignment_display(sub, cg)
         submitted_at = sub.created_at
-        source = resolve_assignment_grading_source(sub, cg)
+        review_context = assignment_review_context(db, sub, cg)
+        source = review_context["grading_source"]
         rows.append({
             "sort_at": submitted_at,
             "kind": "assignment", "id": sub.id, "student_name": name, "student_no": student_no,
@@ -802,6 +984,9 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
             "score": sub.score, "submitted_at": submitted_at,
             "route": f"/teacher/judge-submissions/{sub.id}",
             "grading_source": source, "attempt_number": None,
+            "grading_source_label": review_context["grading_source_label"],
+            "teacher_review_action": review_context["teacher_review_action"],
+            "original_ai_score": review_context["original_ai_score"],
             "offering_id": offering_id, "environment_version_id": env_version_id,
             "grading_version_id": grading_version_id,
         })
@@ -814,7 +999,10 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
         .join(Exam, Exam.id == ExamSubmission.exam_id)
         .join(Course, Course.id == Exam.course_id)
         .join(User, User.id == ExamSubmission.student_id)
-        .where(Course.id.in_(owned_ids), exam_submitted_condition())
+        .where(
+            Course.id.in_(owned_ids), exam_submitted_condition(),
+            Exam.offering_id.in_(offering_ids) if offering_ids else False,
+        )
         .order_by(ExamSubmission.submitted_at.desc(), ExamSubmission.id.desc())
         .limit(RECENT_SUBMISSION_CAP)
     ).all()
@@ -830,6 +1018,9 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
             "ai_score": None, "score": sub.score, "submitted_at": submitted_at,
             "route": f"/teacher/exams/{sub.exam_id}/grades/{sub.id}",
             "grading_source": source, "attempt_number": None,
+            "grading_source_label": grading_source_label(source),
+            "teacher_review_action": None,
+            "original_ai_score": None,
             "offering_id": offering_id, "environment_version_id": None,
             "grading_version_id": None,
         })
@@ -853,7 +1044,9 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
             tests_passed=row["tests_passed"], tests_total=row["tests_total"],
             ai_score=row["ai_score"], score=row["score"], submitted_at=row["submitted_at"],
             route=row["route"], grading_source=source,
-            grading_source_label=grading_source_label(source),
+            grading_source_label=row.get("grading_source_label") or grading_source_label(source),
+            teacher_review_action=row.get("teacher_review_action"),
+            original_ai_score=row.get("original_ai_score"),
             attempt_number=row["attempt_number"], offering_id=row["offering_id"],
             offering_name=offering.get("offering_name"),
             offering_code=offering.get("offering_code"),
@@ -871,28 +1064,41 @@ def _teacher_recent_submissions(db: Session, owned_ids: list[int], exp_rows) -> 
     return items
 
 
-def build_teacher_dashboard_counts(db: Session, user: User, now: datetime | None = None):
-    """侧栏徽标轻量计数；只统计数量，不组装工作队列与最近提交明细。"""
-    now = now or datetime.now(timezone.utc)
-    owned_ids = list(db.scalars(select(Course.id).where(teacher_course_condition(user.id))).all())
-    if not owned_ids:
-        unread = unread_announcement_count(db, user, now)
-        return TeacherDashboardCounts(
-            unread_announcement_count=unread, pending_breakdown=_pending_breakdown({}),
-        )
+def build_teacher_dashboard_counts(
+    db: Session, user: User, now: datetime | None = None, *,
+    scope_term=None, scope_course=None, scope_offering=None,
+):
+    """侧栏徽标轻量计数；只统计数量，不组装工作队列与最近提交明细。
 
-    bucket_counts = _teacher_pending_counts(db, owned_ids)
+    Every count uses the same authorized offering intersection as the full
+    dashboard. Preview truncation never applies to these complete totals.
+    """
+    now = now or datetime.now(timezone.utc)
+    offering_ids = _resolve_teacher_scope(
+        db, user, term_id=scope_term, course_id=scope_course, offering_id=scope_offering,
+    )
+    if not offering_ids:
+        unread = unread_announcement_count(db, user, now, offering_ids=[])
+        return TeacherDashboardCounts(
+            unread_announcement_count=unread,
+            pending_breakdown=_pending_breakdown({}, offering_id=scope_offering),
+        )
+    owned_ids = sorted(set(db.scalars(
+        select(CourseOffering.course_id).where(CourseOffering.id.in_(offering_ids))
+    ).all()))
+    bucket_counts = _teacher_pending_counts(db, owned_ids, offering_ids)
     pending_grading, pending_review, overlap, pending_total = _pending_totals(bucket_counts)
     upcoming_deadlines = db.scalar(
         select(func.count(Assignment.id))
         .where(
             Assignment.course_id.in_(owned_ids),
+            Assignment.offering_id.in_(offering_ids),
             Assignment.status == "published",
             Assignment.due_at > now,
             Assignment.due_at <= now + timedelta(hours=DEADLINE_WINDOW_HOURS),
         )
     ) or 0
-    pending_release = _teacher_pending_exam_release_count(db, owned_ids, now)
+    pending_release = _teacher_pending_exam_release_count(db, owned_ids, now, offering_ids)
     return TeacherDashboardCounts(
         pending_grading_count=pending_grading,
         pending_review_count=pending_review,
@@ -900,12 +1106,17 @@ def build_teacher_dashboard_counts(db: Session, user: User, now: datetime | None
         pending_overlap_count=overlap,
         upcoming_deadline_count=upcoming_deadlines,
         pending_release_count=pending_release,
-        unread_announcement_count=unread_announcement_count(db, user, now),
-        pending_breakdown=_pending_breakdown(bucket_counts),
+        unread_announcement_count=unread_announcement_count(
+            db, user, now, offering_ids=offering_ids,
+        ),
+        pending_breakdown=_pending_breakdown(bucket_counts, offering_id=scope_offering),
     )
 
 
-def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None):
+def build_teacher_dashboard(
+    db: Session, user: User, now: datetime | None = None, *,
+    scope_term=None, scope_course=None, scope_offering=None,
+):
     now = now or datetime.now(timezone.utc)
     summary = TeacherSummary()
     work_items: list[WorkItem] = []
@@ -915,13 +1126,19 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
     managed: list[ManagedCourse] = []
     bucket_counts: dict[str, int] = {
         EXPERIMENT_PENDING: 0, EXPERIMENT_REVIEW: 0, ASSIGNMENT_PENDING: 0,
-        ASSIGNMENT_AI_REVIEW: 0, EXAM_AI_REVIEW: 0, "overlap": 0,
+        ASSIGNMENT_MANUAL_REVIEW: 0, ASSIGNMENT_AI_REVIEW: 0, EXAM_AI_REVIEW: 0, "overlap": 0,
     }
     work_items_total = 0
-
+    scoped_offering_ids = _resolve_teacher_scope(
+        db, user, term_id=scope_term, course_id=scope_course, offering_id=scope_offering,
+    )
     courses = (
         db.scalars(
-            select(Course).where(teacher_course_condition(user.id)).order_by(Course.title)
+            select(Course).where(Course.id.in_(
+                select(CourseOffering.course_id).where(
+                    CourseOffering.id.in_(scoped_offering_ids) if scoped_offering_ids else False,
+                )
+            )).order_by(Course.title)
         ).all()
     )
     owned_ids = [course.id for course in courses]
@@ -936,12 +1153,16 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
             db.scalar(
                 select(func.count(distinct(OfferingEnrollment.student_id)))
                 .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
-                .where(CourseOffering.course_id.in_(owned_ids), active_course_roster_predicate(user))
+                .where(
+                    CourseOffering.course_id.in_(owned_ids),
+                    CourseOffering.id.in_(scoped_offering_ids) if scoped_offering_ids else False,
+                    active_course_roster_predicate(user),
+                )
             )
             or 0
         )
 
-        exp_all_rows = _teacher_pending_experiment_rows(db, owned_ids)
+        exp_all_rows = _teacher_pending_experiment_rows(db, owned_ids, scoped_offering_ids)
         pending_exp_rows, review_exp_rows = [], []
         for row in exp_all_rows:
             sub, _record = row[0], row[1]
@@ -953,9 +1174,12 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                 review_exp_rows.append(row)
             elif status == "pending_grading":
                 pending_exp_rows.append(row)
-        ai_rows, exam_ai_rows = _teacher_pending_ai_rows(db, owned_ids)
-        assignment_pending_rows = _teacher_pending_assignment_rows(db, owned_ids)
-        exam_release_rows = _teacher_pending_exam_release_rows(db, owned_ids, now)
+        ai_rows, exam_ai_rows = _teacher_pending_ai_rows(db, owned_ids, scoped_offering_ids)
+        assignment_pending_rows = _teacher_pending_assignment_rows(db, owned_ids, scoped_offering_ids)
+        assignment_manual_rows = _teacher_manual_review_rows(db, owned_ids, scoped_offering_ids)
+        exam_release_rows = _teacher_pending_exam_release_rows(
+            db, owned_ids, now, scoped_offering_ids,
+        )
 
         # 业务记录键：实验提交/作业提交/考试提交分别去重；同一作业提交既在判题队列
         # 又挂着正式 AI 待复核时只计一次，并单独给出 overlap。
@@ -963,6 +1187,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         pending_keys.update(("submission", row[0].id) for row in assignment_pending_rows)
         review_keys = {("experiment", row[0].id) for row in review_exp_rows}
         review_keys.update(("submission", cg.submission_id or sub.id) for cg, sub, *_ in ai_rows)
+        review_keys.update(("submission", sub.id) for sub, *_ in assignment_manual_rows)
         exam_review_submissions = {row[7] for row in exam_ai_rows if row[7] is not None}
         review_keys.update(("exam_submission", ident) for ident in exam_review_submissions)
         overlap_keys = pending_keys & review_keys
@@ -971,6 +1196,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
             EXPERIMENT_PENDING: len(pending_exp_rows),
             EXPERIMENT_REVIEW: len(review_exp_rows),
             ASSIGNMENT_PENDING: len(assignment_pending_rows),
+            ASSIGNMENT_MANUAL_REVIEW: len(assignment_manual_rows),
             ASSIGNMENT_AI_REVIEW: len(ai_rows),
             EXAM_AI_REVIEW: len(exam_review_submissions),
             "overlap": len(overlap_keys),
@@ -988,6 +1214,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
             .join(Course, Course.id == Assignment.course_id)
             .where(
                 Assignment.course_id.in_(owned_ids),
+                Assignment.offering_id.in_(scoped_offering_ids) if scoped_offering_ids else False,
                 Assignment.status == "published",
                 Assignment.due_at > now,
                 Assignment.due_at <= now + timedelta(hours=DEADLINE_WINDOW_HOURS),
@@ -996,26 +1223,29 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         ).all()
         summary.upcoming_deadline_count = len(deadline_rows)
 
-        offering_ids: set[int] = set()
+        context_offering_ids: set[int] = set()
         for row in exp_all_rows:
             if row[14] is not None:
-                offering_ids.add(row[14])
+                context_offering_ids.add(row[14])
         for row in assignment_pending_rows:
             if row[5] is not None:
-                offering_ids.add(row[5])
+                context_offering_ids.add(row[5])
+        for row in assignment_manual_rows:
+            if row[4] is not None:
+                context_offering_ids.add(row[4])
         for row in ai_rows:
             if row[6] is not None:
-                offering_ids.add(row[6])
+                context_offering_ids.add(row[6])
         for row in exam_ai_rows:
             if row[6] is not None:
-                offering_ids.add(row[6])
+                context_offering_ids.add(row[6])
         for row in exam_release_rows:
             if row[3] is not None:
-                offering_ids.add(row[3])
+                context_offering_ids.add(row[3])
         for row in deadline_rows:
             if row[3] is not None:
-                offering_ids.add(row[3])
-        offering_map = offering_contexts(db, offering_ids)
+                context_offering_ids.add(row[3])
+        offering_map = offering_contexts(db, context_offering_ids)
 
         def offering_title(offering_id):
             info = offering_map.get(offering_id) if offering_id else None
@@ -1115,6 +1345,53 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                         "kind": "assignment", "status": "pending_grading",
                         "course_id": bucket["course_id"], "entry_id": assignment_id,
                         "entry_type": None, "offering_id": group_offering,
+                    },
+                    offering_id=group_offering,
+                    offering_title=offering_title(group_offering),
+                )
+            )
+
+        # ── 作业待人工评定：无有效 AI 待办覆盖的业务态 review_required ──
+        manual_groups: dict[tuple[int, int | None], dict] = {}
+        for sub, assignment, course_id, course_title, row_offering_id in assignment_manual_rows:
+            key = (assignment.id, row_offering_id)
+            bucket = manual_groups.setdefault(key, {
+                "count": 0, "oldest": sub.created_at, "title": assignment.title,
+                "due_at": assignment.due_at, "course_id": course_id,
+                "course_title": course_title,
+            })
+            bucket["count"] += 1
+            if sub.created_at is not None and (
+                bucket["oldest"] is None or sub.created_at < bucket["oldest"]
+            ):
+                bucket["oldest"] = sub.created_at
+        for (assignment_id, group_offering), bucket in manual_groups.items():
+            route = (
+                "/teacher/submissions/unified?"
+                f"kind=assignment&status=review_required&review_kind=manual"
+                f"&entry_id={assignment_id}&course_id={bucket['course_id']}"
+            )
+            if group_offering is not None:
+                route += f"&offering_id={group_offering}"
+            work_items.append(
+                WorkItem(
+                    kind="assignment_manual_review",
+                    id=assignment_id,
+                    title=f"{bucket['title']} · {bucket['count']} 份待人工评定",
+                    course_id=bucket["course_id"],
+                    course_title=bucket["course_title"],
+                    detail=f"{bucket['count']} 份提交等待教师人工评定",
+                    count=bucket["count"], status="review_required",
+                    pending_text=f"{bucket['count']} 份待人工评定",
+                    due_at=bucket["due_at"],
+                    time_at=bucket["due_at"] or bucket["oldest"],
+                    urgency=_task_urgency(now, bucket["due_at"], bucket["oldest"]),
+                    route=route,
+                    task_type="assignment", status_group="review_required", total=bucket["count"],
+                    filter={
+                        "target": "unified", "kind": "assignment", "status": "review_required",
+                        "review_kind": "manual", "course_id": bucket["course_id"],
+                        "entry_id": assignment_id, "entry_type": None, "offering_id": group_offering,
                     },
                     offering_id=group_offering,
                     offering_title=offering_title(group_offering),
@@ -1233,12 +1510,15 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         # ── 课程概览：按课程聚合待复核（仅复核类）与截止数 ──
         exp_by_course: dict[int, int] = {}
         ai_by_course: dict[int, int] = {}
+        manual_by_course: dict[int, int] = {}
         exam_submissions_by_course: dict[int, set] = {}
         for row in review_exp_rows:
             course_id = row[10]
             exp_by_course[course_id] = exp_by_course.get(course_id, 0) + 1
         for _cg, _s, _a, course_id, _ct, _n, _oid in ai_rows:
             ai_by_course[course_id] = ai_by_course.get(course_id, 0) + 1
+        for _sub, _assignment, course_id, _ct, _oid in assignment_manual_rows:
+            manual_by_course[course_id] = manual_by_course.get(course_id, 0) + 1
         for _cg, _ans, _e, course_id, _ct, _uname, _oid, exam_submission_id in exam_ai_rows:
             exam_submissions_by_course.setdefault(course_id, set()).add(exam_submission_id)
         for course_id, ids in exam_submissions_by_course.items():
@@ -1254,6 +1534,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                 .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
                 .where(
                     CourseOffering.course_id.in_(owned_ids),
+                    CourseOffering.id.in_(scoped_offering_ids) if scoped_offering_ids else False,
                     active_course_roster_predicate(user),
                 )
                 .group_by(CourseOffering.course_id)
@@ -1270,7 +1551,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
                     course_id=cid, title=course.title,
                     student_count=enrolled_counts.get(cid, 0),
                     pending_review_count=exp_by_course.get(cid, 0)
-                    + ai_by_course.get(cid, 0),
+                    + ai_by_course.get(cid, 0) + manual_by_course.get(cid, 0),
                     upcoming_deadline_count=len(deadline_list),
                     at_risk_submitted_count=at_risk_submitted,
                     at_risk_expected_count=at_risk_expected,
@@ -1287,7 +1568,7 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
         )
 
         # ── 最近动态：真实实验提交（兼容旧客户端） ──
-        activity_rows = _teacher_recent_experiments(db, owned_ids)
+        activity_rows = _teacher_recent_experiments(db, owned_ids, scoped_offering_ids)
         for row in activity_rows[:ACTIVITY_CAP]:
             sub, student_name, _no, item_title, _cid, course_title = row[:6]
             activity.append(
@@ -1300,11 +1581,17 @@ def build_teacher_dashboard(db: Session, user: User, now: datetime | None = None
             )
 
         # ── 最近提交表格（混合实验/作业/考试，含来源/环境/规则） ──
-        recent_submissions = _teacher_recent_submissions(db, owned_ids, activity_rows)
+        recent_submissions = _teacher_recent_submissions(
+            db, owned_ids, activity_rows, scoped_offering_ids,
+        )
 
-    announcements = list_visible_announcements(db, user, now, limit=PRIORITY_CAP)
-    summary.unread_announcement_count = unread_announcement_count(db, user, now)
-    breakdown = _pending_breakdown(bucket_counts)
+    announcements = list_visible_announcements(
+        db, user, now, limit=PRIORITY_CAP, offering_ids=scoped_offering_ids,
+    )
+    summary.unread_announcement_count = unread_announcement_count(
+        db, user, now, offering_ids=scoped_offering_ids,
+    )
+    breakdown = _pending_breakdown(bucket_counts, offering_id=scope_offering)
     dashboard_counts = TeacherDashboardCounts(
         pending_grading_count=summary.pending_grading_count,
         pending_review_count=summary.pending_review_count,

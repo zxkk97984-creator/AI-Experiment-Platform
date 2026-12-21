@@ -92,7 +92,7 @@ const activeCount = computed(() => cells.value.filter((cell) => cell.active).len
 <style scoped>
 .checkin { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .section-head { display: flex; flex-direction: column; gap: var(--space-1); }
-.section-title { margin: 0; font-size: var(--text-lg); }
+.section-title { margin: 0; font: 600 18px/1.35 var(--ws-font-title, var(--font-display)); color: var(--ws-ink, var(--fg)); }
 .section-sub { margin: 0; color: var(--muted); font-size: var(--text-sm); }
 
 .calendar {
@@ -100,10 +100,10 @@ const activeCount = computed(() => cells.value.filter((cell) => cell.active).len
   flex-direction: column;
   gap: var(--space-3);
   width: 100%;
-  padding: var(--space-4) var(--space-5);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
+  padding: 18px 20px;
+  border: 1px solid var(--ws-border, var(--border));
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-canvas, var(--surface));
 }
 .calendar-head {
   display: flex;

@@ -114,7 +114,7 @@
 :where(.btn-outline):hover:not(:disabled) { border-color: var(--fg); }
 
 /* 旧裸 input / textarea / select → V2 输入视觉 */
-:where(input):not([type='checkbox']):not([type='radio']):not([type='file']):not([type='range']):not(.input),
+:where(input:not(.ws-input)):not([type='checkbox']):not([type='radio']):not([type='file']):not([type='range']):not(.input),
 :where(textarea):not(.textarea),
 :where(select) {
   height: var(--h-input);

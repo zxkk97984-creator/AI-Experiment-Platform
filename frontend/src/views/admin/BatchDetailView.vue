@@ -1,13 +1,17 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
+import AppIcon from '../../components/ui/AppIcon.vue'
 import TeacherPagination from '../../components/teacher/TeacherPagination.vue'
 import TeacherDialog from '../../components/teacher/ui/TeacherDialog.vue'
+import WsDialog from '../../components/workspace/WsDialog.vue'
+import WsPagination from '../../components/workspace/WsPagination.vue'
 import CredentialExportPanel from '../../components/admin/CredentialExportPanel.vue'
 import { accountAPI, batchKinds, batchStatuses, downloadBlob, errorMessage } from '../../api/accountManagement.js'
 import { areaPathForRole } from '../../router/roleHome.js'
 import { useAuthStore } from '../../stores/auth.js'
+import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
@@ -25,11 +29,22 @@ const reviewOpen = ref(false)
 const confirmOpen = ref(false)
 const rowFilter = ref('all')
 const reuploadInput = ref(null)
+const adminReuploadInput = ref(null)
+const staleReason = ref('')
+const highlightedRow = ref(null)
 let autoOpenedFor = null
 let timer
 let disposed = false
 let generation = 0
-const batchErrors = { PREVIEW_CHANGED: '名单或班级发生变化，请重新上传预检', ACTOR_UNAVAILABLE: '操作人的权限已变化，任务已停止', DATABASE_CONFLICT: '数据发生并发冲突，请核对结果后重新预检', RETRY_EXHAUSTED: '后台任务多次重试未成功，请联系管理员检查服务', ACCOUNT_SECRET_INVALID: '账号加密配置不可用，请联系系统维护人员' }
+const batchErrors = {
+  PREVIEW_CHANGED: '名单或班级发生变化，请重新上传预检',
+  PREVIEW_EXPIRED: '预检摘要已过期，系统没有执行本次操作，请重新预检',
+  POLICY_CHANGED: '临时凭据策略已变化，请重新预检后再确认',
+  ACTOR_UNAVAILABLE: '操作人的权限已变化，任务已停止',
+  DATABASE_CONFLICT: '数据发生并发冲突，请核对结果后重新预检',
+  RETRY_EXHAUSTED: '后台任务多次重试未成功，请联系管理员检查服务',
+  ACCOUNT_SECRET_INVALID: '账号加密配置不可用，请联系系统维护人员',
+}
 const names = { new_accounts: '新账号', new_classes: '新建行政班', reused_accounts: '复用账号', memberships: '班级关系', filled_departments: '补全院系', enrolled: '已入班', already_enrolled: '已在班', unchanged: '无变化', errors: '错误行', selected: '已选择', eligible: '可重置', skipped: '跳过', succeeded: '成功', create_class: '新教学班' }
 const fieldLabels = { student_no: '学号', real_name: '姓名', department: '院系', class_code: '行政班编码', class_name: '行政班名称', major_code: '专业编码', entry_year: '入学年份' }
 const summary = computed(() => {
@@ -94,6 +109,122 @@ const errorCount = computed(() => Math.max(
 ))
 const hasErrors = computed(() => errorCount.value > 0)
 const isPreview = computed(() => batch.value?.status === 'preview')
+const isExpiredByClock = computed(() => {
+  if (!isPreview.value || !batch.value?.expires_at) return false
+  const ts = parseApiDateTime(batch.value.expires_at).getTime()
+  return Number.isFinite(ts) && ts <= Date.now()
+})
+const isStale = computed(() => Boolean(batch.value) && (
+  ['expired', 'conflict'].includes(batch.value.status) || isExpiredByClock.value || Boolean(staleReason.value)
+))
+const staleBannerText = computed(() => {
+  if (staleReason.value) return staleReason.value
+  const code = batch.value?.error_code
+  if (code && batchErrors[code]) return `${batchErrors[code]}。`
+  if (batch.value?.status === 'conflict') {
+    return batch.value.kind === 'password_reset'
+      ? '从预检到确认期间，目标名单已变更。系统没有执行本次重置。'
+      : '从预检到确认期间，目标名单或行政班已变更。系统没有执行本次导入。'
+  }
+  return batch.value?.kind === 'password_reset'
+    ? '预检摘要已过期。系统没有执行本次重置，请重新预检。'
+    : '预检摘要已过期。系统没有执行本次导入，请重新预检。'
+})
+const isFileReuploadable = computed(() => {
+  if (!batch.value) return false
+  if (batch.value.kind !== 'password_reset') return true
+  return batch.value.scope?.selection === 'excel'
+})
+const repreviewTo = computed(() => {
+  const b = batch.value
+  if (!b) return area('/accounts')
+  const scope = b.scope || {}
+  if (b.kind === 'password_reset') {
+    const query = { tab: 'reset' }
+    if (scope.administrative_class_id) {
+      query.scope = 'class'
+      query.administrative_class_id = String(scope.administrative_class_id)
+    } else if (scope.all_matching) {
+      query.scope = 'filter'
+      query.mode = 'query'
+      if (scope.q) query.q = String(scope.q)
+    } else if (scope.selection === 'excel') {
+      query.scope = 'filter'
+      query.mode = 'file'
+    } else {
+      return '/admin/users'
+    }
+    return { path: area('/accounts'), query }
+  }
+  const query = { tab: 'import', kind: b.kind }
+  if (scope.administrative_class_id) query.administrative_class_id = String(scope.administrative_class_id)
+  return { path: area('/accounts'), query }
+})
+const adminStep = computed(() => {
+  const st = batch.value?.status
+  if (!st || st === 'preview') return 2
+  if (['queued', 'preparing', 'applying'].includes(st)) return 3
+  return 4
+})
+const adminSteps = computed(() => {
+  const isReset = batch.value?.kind === 'password_reset'
+  return [
+    { num: '01', label: isReset ? '选择范围' : '上传名单' },
+    { num: '02', label: '核对变更' },
+    { num: '03', label: '后台执行' },
+    { num: '04', label: isReset ? '下载凭据' : '下载结果' },
+  ]
+})
+const summaryDescriptions = {
+  new_accounts: () => '首次登录须修改密码',
+  reused_accounts: () => '原密码保留，不覆盖',
+  new_classes: () => '按预检档案自动建档',
+  memberships: () => '追加至目标行政班',
+  filled_departments: () => '仅补全空缺院系',
+  enrolled: () => '加入目标教学班',
+  already_enrolled: () => '已在教学班名单中',
+  unchanged: () => '资料无变动',
+  errors: () => (hasErrors.value ? '需修正后重新预检' : '校验通过'),
+  selected: () => (batch.value?.scope?.selection === 'excel' ? '上传名单行总数' : '纳入预检范围'),
+  eligible: () => '将生成独立随机临时密码',
+  skipped: () => '禁用或考试中账号跳过',
+  succeeded: () => '已写入结果',
+  create_class: () => '新建教学班',
+}
+function summaryUnit(key) {
+  if (['errors', 'new_classes', 'create_class'].includes(key)) return key === 'errors' ? '行' : '个'
+  if (key === 'selected' && batch.value?.scope?.selection === 'excel') return '行'
+  if (key === 'memberships') return '条'
+  return '人'
+}
+function summaryLabel(key) {
+  if (key === 'selected' && batch.value?.scope?.selection === 'excel') return '名单行'
+  return names[key] || key
+}
+function formatShortTime(value) {
+  if (!value) return '—'
+  const date = parseApiDateTime(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  const hh = String(date.getHours()).padStart(2, '0')
+  const mm = String(date.getMinutes()).padStart(2, '0')
+  return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${hh}:${mm}`
+}
+function firstConflictRow(row) {
+  const found = rowErrorDetails(row).find(d => d.conflict_with_row != null)
+  return found ? found.conflict_with_row : null
+}
+function jumpToRow(rowNum) {
+  if (rowNum == null) return
+  rowFilter.value = 'all'
+  highlightedRow.value = rowNum
+  nextTick(() => {
+    const el = document.querySelector(`[data-row-number="${rowNum}"]`)
+    el?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  })
+}
+function scrollToRows() {
+  document.getElementById('adm-batch-rows')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+}
 const isPreviewOwner = computed(() => Boolean(batch.value && batch.value.actor_id === auth.user?.id))
 const showTeacherResetDialog = computed(() => isTeacher.value && batch.value?.kind === 'password_reset' && isPreview.value && isPreviewOwner.value && !hasErrors.value)
 const eligibleCount = computed(() => { const s = batch.value?.summary || {}; return s.eligible ?? s.selected ?? batch.value?.total ?? 0 })
@@ -142,10 +273,32 @@ async function load() {
   catch (e) { if (request === generation && !disposed) error.value = errorMessage(e) }
   if (request === generation && !disposed && ['queued', 'preparing', 'applying'].includes(batch.value?.status)) timer = setTimeout(load, 3000)
 }
+watch(() => route.params.id, (nextId, prevId) => {
+  if (nextId === prevId) return
+  page.value = 1
+  rowFilter.value = 'all'
+  acknowledged.value = false
+  password.value = ''
+  reason.value = ''
+  error.value = ''
+  staleReason.value = ''
+  highlightedRow.value = null
+  reviewOpen.value = false
+  confirmOpen.value = false
+  autoOpenedFor = null
+  batch.value = null
+  load()
+})
+watch(() => [auth.user?.id ?? null, auth.role ?? null], () => {
+  clearTimeout(timer)
+  password.value = ''
+  acknowledged.value = false
+  load()
+})
 onMounted(load)
-onUnmounted(() => { disposed = true; clearTimeout(timer) })
+onUnmounted(() => { disposed = true; clearTimeout(timer); password.value = '' })
 async function confirm() {
-  if (busy.value || !acknowledged.value || hasErrors.value || batch.value?.status !== 'preview' || !reviewReady.value) return
+  if (busy.value || !acknowledged.value || hasErrors.value || isStale.value || batch.value?.status !== 'preview' || !reviewReady.value) return
   if (needsSecondConfirm.value) { reviewOpen.value = true; return }
   await submitConfirm()
 }
@@ -157,8 +310,13 @@ async function submitConfirm() {
     await accountAPI.confirm(batch.value.id, { preview_digest: batch.value.preview_digest, current_password: password.value || null, reason: reason.value || null })
     confirmOpen.value = false
     acknowledged.value = false
+    staleReason.value = ''
     await load()
   } catch (e) {
+    const code = e?.response?.data?.detail?.code
+    if (!isTeacher.value && ['PREVIEW_CHANGED', 'PREVIEW_EXPIRED', 'POLICY_CHANGED'].includes(code)) {
+      staleReason.value = e?.response?.data?.detail?.message || batchErrors[code]
+    }
     error.value = errorMessage(e)
     await load()
   } finally {
@@ -188,6 +346,10 @@ async function report() {
 function triggerReupload() {
   if (busy.value) return
   reuploadInput.value?.click?.()
+}
+function triggerAdminReupload() {
+  if (busy.value) return
+  adminReuploadInput.value?.click?.()
 }
 async function reupload(event) {
   const file = event?.target?.files?.[0]
@@ -390,43 +552,515 @@ function explanation(row) {
         </div>
       </template>
 
-      <!-- 管理员旧 UI 保持不变 -->
+      <!-- 管理员 AD07/AD08/AD12/AD75/AD78 -->
       <template v-else>
-        <RouterLink :to="area('/accounts')">← 返回名单与批次</RouterLink>
-        <p v-if="error" role="alert" class="account-error">{{ error }}</p>
-        <template v-if="batch">
-          <header><h1>{{ batchKinds[batch.kind] }}</h1><p role="status">{{ batchStatuses[batch.status] }} <span v-if="batch.status === 'preparing'"> · 已准备 {{ batch.prepared }} 份凭据，尚未代表账号已创建</span></p></header>
-          <p v-if="batch.offering" class="account-muted">目标教学班：{{ batch.offering.name }}<span v-if="batch.offering.code">（{{ batch.offering.code }}）</span><span v-if="batch.offering.read_only"> · 只读</span></p>
-          <div class="account-tags"><span v-for="[key, value] in summary" :key="key">{{ key === 'selected' && batch.scope?.selection === 'excel' ? '名单行' : names[key] }}：{{ value }}</span></div>
-          <p v-if="batch.progress?.pending" class="account-muted" role="status">
-            {{ ['failed', 'partially_succeeded'].includes(batch.status) ? '未执行' : '待执行' }}：{{ batch.progress.pending }}
-          </p>
-          <p v-if="batch.error_code" class="account-error">{{ batchErrors[batch.error_code] || '任务未完成，请核对结果并联系系统维护人员' }}。</p>
-          <CredentialExportPanel v-if="['succeeded', 'partially_succeeded'].includes(batch.status) && batch.kind !== 'classes'" :batch-id="batch.id" :deliveries="batch.credentials || []" />
-          <section v-if="batch.status === 'preview' && batch.actor_id === auth.user?.id" class="account-panel">
-            <h2>确认操作范围</h2>
-            <p class="account-notice">{{ batch.kind === 'password_reset' ? '执行后会撤销目标学生的旧登录，学生需使用临时密码重新设置个人密码。' : '有错误行时整批不执行。已有学生密码不变，名单只追加；需自动建班的行会在执行时创建行政班。' }}</p>
-            <form class="account-form" @submit.prevent="confirm">
-              <template v-if="needsReview"><label>{{ reasonLabel }}<textarea v-model="reason" maxlength="500" required /></label><label>{{ passwordLabel }}<input v-model="password" type="password" autocomplete="current-password" required /></label></template>
-              <label><span><input v-model="acknowledged" type="checkbox" required /> 我已核对本批次 {{ batch.total }} 行及上述影响</span></label>
-              <button class="btn-primary" :disabled="busy || !acknowledged || hasErrors || !reviewReady">{{ busy ? '正在确认…' : '确认并后台执行' }}</button>
-            </form>
-          </section>
-          <section class="account-panel"><div class="account-actions"><h2>逐行结果</h2><button class="btn-ghost" @click="report">下载结果</button><button class="btn-ghost" @click="load">刷新状态</button></div>
-            <table class="account-data"><thead><tr><th>行号</th><th>学号 / 班级</th><th>姓名 / 名称</th><th>结果</th></tr></thead><tbody><tr v-for="row in batch.items" :key="row.row_number"><td>{{ row.row_number }}</td><td>{{ row.data.student_no || row.data.class_code }}</td><td>{{ row.data.real_name || row.data.class_name }}</td><td>{{ explanation(row) }}</td></tr></tbody></table>
-            <TeacherPagination :current-page="page" :page-count="Math.max(1, Math.ceil(batch.total / 20))" :total="batch.total" :page-size="20" @change="page = $event; load()" />
-          </section>
-        </template><p v-else role="status">正在加载批次…</p>
-        <div v-if="reviewOpen" class="review-dialog-backdrop" @click.self="reviewOpen = false">
-          <section role="dialog" aria-modal="true" aria-labelledby="review-dialog-title" class="review-dialog">
-            <h2 id="review-dialog-title">确认执行本批次</h2>
-            <p>本次将创建 <strong>{{ newClassCount }}</strong> 个行政班、新建 <strong>{{ newAccountCount }}</strong> 个学生账号、复用 <strong>{{ reusedAccountCount }}</strong> 个已有账号。</p>
-            <p class="account-muted">执行后按预检结果写入账号、行政归属与名单；已有账号的密码不会被覆盖。请再次核对无误后执行。</p>
-            <div class="review-dialog-actions">
-              <button type="button" class="btn-ghost" @click="reviewOpen = false">返回核对</button>
-              <button type="button" class="btn-primary" :disabled="busy" @click="submitConfirm">确认执行</button>
+        <div class="ws-page account-page--admin bd-admin">
+          <p v-if="!batch && error" role="alert" class="ws-alert is-danger">{{ error }}</p>
+          <p v-if="!batch && !error" role="status" class="ws-muted">正在加载批次…</p>
+
+          <template v-else-if="batch">
+            <!-- AD75: 预检摘要已过期或范围已变化 -->
+            <template v-if="isStale">
+              <header class="ws-page-head bd-head">
+                <div>
+                  <h1 class="ws-page-title">{{ batch.kind === 'password_reset' ? '重置预览已失效' : '名单预检已失效' }}</h1>
+                  <p class="ws-page-sub bd-sub">
+                    <RouterLink class="ws-link" :to="area('/accounts?tab=batches')">
+                      <AppIcon name="back" :size="14" aria-hidden="true" />
+                      批次记录
+                    </RouterLink>
+                  </p>
+                </div>
+              </header>
+
+              <p class="ws-alert is-danger" role="alert">{{ staleBannerText }}</p>
+
+              <div class="bd-summary-strip" role="status">
+                <span>原预览 <strong class="ws-mono">{{ batch.total }}</strong> {{ batch.kind === 'password_reset' ? '人' : '行' }}</span>
+                <span>{{ batch.kind === 'password_reset' ? '实际重置' : '实际写入' }} <strong class="ws-mono">0</strong> 人</span>
+                <span>凭据 <strong class="ws-mono">0</strong> 份</span>
+              </div>
+
+              <section class="bd-readonly-scope" aria-labelledby="bd-stale-scope-title">
+                <div class="bd-section-head">
+                  <h2 id="bd-stale-scope-title" class="ws-section-title">原预检范围</h2>
+                  <span class="ws-muted bd-readonly-tag">只读</span>
+                </div>
+                <dl class="bd-kv">
+                  <div>
+                    <dt>操作类型</dt>
+                    <dd>{{ batchKinds[batch.kind] || batch.kind }}</dd>
+                  </div>
+                  <div>
+                    <dt>目标范围</dt>
+                    <dd>{{ scopeSummary }}</dd>
+                  </div>
+                  <div v-if="batch.offering">
+                    <dt>目标教学班</dt>
+                    <dd>{{ batch.offering.name }}<span v-if="batch.offering.code">（{{ batch.offering.code }}）</span></dd>
+                  </div>
+                  <div>
+                    <dt>预检时间</dt>
+                    <dd class="ws-mono">{{ formatShortTime(batch.created_at) }}</dd>
+                  </div>
+                  <div v-if="batch.expires_at">
+                    <dt>有效截止</dt>
+                    <dd class="ws-mono">{{ formatDateTime(batch.expires_at) }}</dd>
+                  </div>
+                </dl>
+              </section>
+
+              <div class="bd-bottom-bar">
+                <RouterLink class="ws-link" :to="area('/accounts?tab=batches')">返回批次记录</RouterLink>
+                <RouterLink class="ws-btn ws-btn-primary" :to="repreviewTo">重新预检</RouterLink>
+              </div>
+            </template>
+
+            <!-- AD07 & AD78: 有错误行，整批阻止，不渲染密码与确认控件 -->
+            <template v-else-if="isPreview && hasErrors">
+              <header class="ws-page-head bd-head">
+                <div>
+                  <h1 class="ws-page-title">
+                    <span class="bd-title-desktop">{{ batch.kind === 'password_reset' ? '重置预检' : '名单预检' }} · 有 {{ errorCount }} 行错误</span>
+                    <span class="bd-title-mobile">{{ batch.kind === 'password_reset' ? '重置预检' : '名单预检' }}</span>
+                  </h1>
+                  <p class="ws-page-sub bd-sub">
+                    <RouterLink class="ws-link" :to="area('/accounts?tab=batches')">
+                      <AppIcon name="back" :size="14" aria-hidden="true" />
+                      名单与批次
+                    </RouterLink>
+                    <span class="ws-muted">{{ scopeSummary }}</span>
+                  </p>
+                </div>
+                <div class="ws-page-actions bd-head-actions-desktop">
+                  <button type="button" class="ws-btn" :disabled="busy" @click="report">下载修正清单</button>
+                </div>
+              </header>
+
+              <p v-if="error" role="alert" class="ws-alert is-danger">{{ error }}</p>
+
+              <section class="ws-alert is-danger bd-error-callout" role="alert">
+                <ul v-if="topErrors.length" class="bd-error-list">
+                  <li v-for="(text, index) in topErrors" :key="`${index}-${text}`"><strong>{{ text }}</strong></li>
+                </ul>
+                <p>请先核对学籍信息。{{ batch.kind === 'password_reset' ? '当前没有重置任何账号。' : '当前没有写入任何账号。' }}存在错误行时整批不可执行。</p>
+              </section>
+
+              <div class="bd-summary-strip" role="status">
+                <span>上传 <strong class="ws-mono">{{ batch.total }}</strong> 行</span>
+                <span class="is-danger">错误 <strong class="ws-mono">{{ errorCount }}</strong> 行</span>
+                <template v-for="[key, value] in summary" :key="key">
+                  <span v-if="key !== 'errors' && key !== 'selected'">{{ summaryLabel(key) }}：<strong class="ws-mono">{{ value }}</strong></span>
+                </template>
+                <span>实际写入 <strong class="ws-mono">0</strong> 人</span>
+              </div>
+
+              <section class="bd-rows-section" aria-label="预检明细">
+                <div class="bd-rows-head">
+                  <div class="ws-tabs bd-filter-tabs" role="tablist" aria-label="预检行筛选">
+                    <button type="button" role="tab" class="ws-tab" :class="{ 'is-active': rowFilter === 'all' }" :aria-selected="rowFilter === 'all'" @click="rowFilter = 'all'">
+                      全部行 <span class="ws-mono">{{ batch.total }}</span>
+                    </button>
+                    <button type="button" role="tab" class="ws-tab" :class="{ 'is-active': rowFilter === 'errors' }" :aria-selected="rowFilter === 'errors'" @click="rowFilter = 'errors'">
+                      仅看错误 <span class="ws-mono">{{ errorCount }}</span>
+                    </button>
+                  </div>
+                  <button type="button" class="ws-btn ws-btn-sm bd-refresh-inline" :disabled="busy" @click="load">刷新状态</button>
+                </div>
+
+                <div v-if="!visibleItems.length" class="ws-empty">
+                  <strong>{{ rowFilter === 'errors' ? '当前页没有错误行' : '暂无预检明细' }}</strong>
+                  <p v-if="rowFilter === 'errors' && hasErrors">错误行可能位于其他页，请下载修正清单查看全部。</p>
+                </div>
+                <template v-else>
+                  <div class="ws-table-wrap bd-desktop-table">
+                    <table class="ws-table">
+                      <thead>
+                        <tr>
+                          <th scope="col" class="bd-col-rownum">原始行号</th>
+                          <th scope="col">学号 / 班级</th>
+                          <th scope="col">姓名 / 名称</th>
+                          <th scope="col">行政班</th>
+                          <th scope="col">预检结果</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr
+                          v-for="row in visibleItems"
+                          :key="row.row_number"
+                          :data-row-number="row.row_number"
+                          :class="{ 'is-error': rowErrorDetails(row).length, 'is-highlight': highlightedRow === row.row_number }"
+                        >
+                          <td class="is-numeric">{{ row.row_number }}</td>
+                          <td class="is-numeric">{{ row.data.student_no || row.data.class_code || '—' }}</td>
+                          <td>{{ row.data.real_name || row.data.class_name || '—' }}</td>
+                          <td>{{ row.data.class_name || row.data.class_code || '—' }}</td>
+                          <td>
+                            <span :class="{ 'bd-err-text': rowErrorDetails(row).length }">{{ rowErrorTexts(row).length ? rowErrorTexts(row).join('；') : explanation(row) }}</span>
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <ul class="bd-mobile-list" aria-label="预检行明细">
+                    <li
+                      v-for="row in visibleItems"
+                      :key="`${row.row_number}-m`"
+                      :data-row-number="row.row_number"
+                      class="bd-mobile-card"
+                      :class="{ 'is-highlight': highlightedRow === row.row_number }"
+                    >
+                      <h3 class="bd-mobile-card-title">第 {{ row.row_number }} 行 &nbsp; {{ row.data.real_name || row.data.class_name || '—' }}</h3>
+                      <dl class="bd-kv">
+                        <div>
+                          <dt>学号 / 编码</dt>
+                          <dd class="ws-mono">{{ row.data.student_no || row.data.class_code || '—' }}</dd>
+                        </div>
+                        <div v-if="row.data.class_name || row.data.class_code">
+                          <dt>行政班</dt>
+                          <dd>{{ row.data.class_name || row.data.class_code }}</dd>
+                        </div>
+                        <div>
+                          <dt>行内结果</dt>
+                          <dd :class="{ 'bd-err-text': rowErrorDetails(row).length }">
+                            {{ rowErrorTexts(row).length ? rowErrorTexts(row).join('；') : explanation(row) }}
+                          </dd>
+                        </div>
+                      </dl>
+                      <button
+                        v-if="firstConflictRow(row) != null"
+                        type="button"
+                        class="ws-link bd-conflict-jump"
+                        @click="jumpToRow(firstConflictRow(row))"
+                      >
+                        对照第 {{ firstConflictRow(row) }} 行
+                        <AppIcon name="chevron-right" :size="14" aria-hidden="true" />
+                      </button>
+                    </li>
+                  </ul>
+                  <p class="ws-alert bd-mobile-note">请更正后重新上传。暂未创建或修改任何账号。</p>
+                </template>
+
+                <WsPagination
+                  v-if="batch.total > 20"
+                  :page="page"
+                  :page-size="20"
+                  :show-page-size="false"
+                  :total="batch.total"
+                  aria-label="预检明细分页"
+                  @change="next => { page = next; load() }"
+                />
+              </section>
+
+              <input ref="adminReuploadInput" class="ws-sr-only" type="file" accept=".xlsx" aria-label="重新上传名单文件" @change="reupload" />
+              <div class="bd-bottom-bar bd-bottom-sticky">
+                <RouterLink class="ws-link bd-back-desktop" :to="repreviewTo">返回修改导入范围</RouterLink>
+                <button type="button" class="ws-btn bd-dl-mobile" :disabled="busy" @click="report">下载清单</button>
+                <button v-if="isFileReuploadable" type="button" class="ws-btn ws-btn-primary" :disabled="busy" @click="triggerAdminReupload">
+                  {{ busy ? '正在上传…' : '重新上传并预检' }}
+                </button>
+                <RouterLink v-else class="ws-btn ws-btn-primary" :to="repreviewTo">重新选择范围</RouterLink>
+              </div>
+            </template>
+
+            <!-- AD08 & AD12: 零错误预检，等待确认 -->
+            <template v-else-if="isPreview">
+              <header class="ws-page-head bd-head">
+                <div>
+                  <h1 class="ws-page-title">{{ batch.kind === 'password_reset' ? '重置预检 · 等待确认' : '名单预检 · 等待确认' }}</h1>
+                  <p class="ws-page-sub bd-sub">
+                    <RouterLink class="ws-link" :to="area('/accounts?tab=batches')">
+                      <AppIcon name="back" :size="14" aria-hidden="true" />
+                      名单与批次
+                    </RouterLink>
+                    <span class="ws-muted">{{ scopeSummary }}</span>
+                  </p>
+                </div>
+              </header>
+
+              <ol class="bd-stepper" aria-label="批次执行步骤">
+                <li
+                  v-for="(step, idx) in adminSteps"
+                  :key="step.num"
+                  :class="{ 'is-done': idx + 1 < adminStep, 'is-active': idx + 1 === adminStep }"
+                >
+                  <AppIcon v-if="idx + 1 < adminStep" name="check" :size="15" aria-hidden="true" />
+                  <span v-else class="ws-mono">{{ step.num }}</span>
+                  <span>{{ step.label }}</span>
+                </li>
+              </ol>
+
+              <p v-if="error" role="alert" class="ws-alert is-danger">{{ error }}</p>
+              <p v-if="batch.offering" class="ws-help">
+                目标教学班：{{ batch.offering.name }}<span v-if="batch.offering.code">（{{ batch.offering.code }}）</span><span v-if="batch.offering.read_only"> · 只读</span>
+              </p>
+
+              <div class="bd-two-col">
+                <section class="bd-main" aria-labelledby="bd-scope-title">
+                  <h2 id="bd-scope-title" class="ws-section-title bd-section-title">核对操作范围</h2>
+
+                  <div class="bd-summary-strip bd-summary-compact" role="status">
+                    <span v-for="[key, value] in summary" :key="key">
+                      {{ summaryLabel(key) }}：<strong class="ws-mono">{{ value }}</strong>
+                    </span>
+                  </div>
+
+                  <div class="ws-table-wrap">
+                    <table class="ws-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">变化</th>
+                          <th scope="col">数量</th>
+                          <th scope="col">说明</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <tr v-for="[key, value] in summary" :key="`${key}-row`">
+                          <td>{{ summaryLabel(key) }}</td>
+                          <td class="is-numeric">{{ value }} {{ summaryUnit(key) }}</td>
+                          <td class="ws-muted">{{ summaryDescriptions[key] ? summaryDescriptions[key]() : '—' }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <button type="button" class="ws-link bd-jump-rows" @click="scrollToRows">
+                    查看逐行结果
+                    <AppIcon name="chevron-right" :size="14" aria-hidden="true" />
+                  </button>
+
+                  <p class="ws-alert" :class="batch.kind === 'password_reset' ? 'is-danger' : 'bd-neutral-note'">
+                    {{ batch.kind === 'password_reset'
+                      ? '执行后会撤销目标学生的旧登录，学生需使用临时密码重新设置个人密码。页面不展示任何真实密码。'
+                      : '本批次不移出任何原有成员。已有账号的密码保留不变；有错误行时整批不执行。' }}
+                  </p>
+                </section>
+
+                <aside class="bd-rail" aria-labelledby="bd-confirm-title">
+                  <h2 id="bd-confirm-title" class="ws-section-title bd-section-title">确认本批次</h2>
+                  <form v-if="isPreviewOwner" class="bd-confirm-form" @submit.prevent="confirm">
+                    <template v-if="needsReview">
+                      <div class="ws-field">
+                        <label for="adm-batch-reason">{{ reasonLabel }} *</label>
+                        <textarea
+                          id="adm-batch-reason"
+                          v-model="reason"
+                          class="ws-textarea"
+                          rows="3"
+                          maxlength="500"
+                          required
+                          :disabled="busy"
+                          :placeholder="batch.kind === 'password_reset' ? '如：学生已核实身份，申请补发凭据。' : '说明本次操作原因'"
+                        />
+                      </div>
+                      <div class="ws-field">
+                        <label for="adm-batch-pwd">{{ passwordLabel }} *</label>
+                        <input
+                          id="adm-batch-pwd"
+                          v-model="password"
+                          class="ws-input"
+                          type="password"
+                          autocomplete="current-password"
+                          required
+                          :disabled="busy"
+                          placeholder="请验证管理员身份"
+                          @keydown.enter.prevent
+                        />
+                      </div>
+                    </template>
+
+                    <label class="bd-ack">
+                      <input v-model="acknowledged" type="checkbox" required :disabled="busy" />
+                      <span>我已核对本批次 {{ batch.total }} 行及上述影响</span>
+                    </label>
+
+                    <button
+                      type="submit"
+                      class="ws-btn"
+                      :class="batch.kind === 'password_reset' ? 'ws-btn-danger' : 'ws-btn-primary'"
+                      :disabled="busy || !acknowledged || hasErrors || !reviewReady"
+                    >
+                      {{ busy ? '正在确认…' : '确认并后台执行' }}
+                    </button>
+
+                    <p v-if="batch.expires_at" class="ws-help">
+                      预检有效至 <span class="ws-mono">{{ formatDateTime(batch.expires_at) }}</span>，过期后需重新预检。
+                    </p>
+                    <p class="ws-help">提交后仅生成一个后台任务；完成后仅本次操作人可再次验证身份下载临时凭据。</p>
+                  </form>
+                  <p v-else class="ws-alert bd-neutral-note">
+                    仅批次发起人可确认执行本批次，当前为只读查看。
+                  </p>
+                </aside>
+              </div>
+
+              <section id="adm-batch-rows" class="bd-rows-section bd-rows-spaced" aria-labelledby="bd-rows-title">
+                <div class="bd-rows-head">
+                  <h2 id="bd-rows-title" class="ws-section-title">逐行结果</h2>
+                  <div class="bd-rows-actions">
+                    <button type="button" class="ws-btn ws-btn-sm" :disabled="busy" @click="report">下载逐行结果</button>
+                    <button type="button" class="ws-btn ws-btn-sm" :disabled="busy" @click="load">刷新状态</button>
+                  </div>
+                </div>
+                <div class="ws-table-wrap">
+                  <table class="ws-table is-stackable">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="bd-col-rownum">行号</th>
+                        <th scope="col">学号 / 班级</th>
+                        <th scope="col">姓名 / 名称</th>
+                        <th scope="col">结果</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="row in batch.items" :key="row.row_number">
+                        <td data-label="行号" class="is-numeric">{{ row.row_number }}</td>
+                        <td data-label="学号 / 班级" class="is-numeric">{{ row.data.student_no || row.data.class_code || '—' }}</td>
+                        <td data-label="姓名 / 名称">{{ row.data.real_name || row.data.class_name || '—' }}</td>
+                        <td data-label="结果">{{ explanation(row) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <WsPagination
+                  v-if="batch.total > 20"
+                  :page="page"
+                  :page-size="20"
+                  :show-page-size="false"
+                  :total="batch.total"
+                  aria-label="逐行结果分页"
+                  @change="next => { page = next; load() }"
+                />
+              </section>
+            </template>
+
+            <!-- 执行中 / 已完成 / 部分完成 / 失败 -->
+            <template v-else>
+              <header class="ws-page-head bd-head">
+                <div>
+                  <h1 class="ws-page-title">{{ batchKinds[batch.kind] || '批次详情' }}</h1>
+                  <p class="ws-page-sub bd-sub" role="status">
+                    <RouterLink class="ws-link" :to="area('/accounts?tab=batches')">
+                      <AppIcon name="back" :size="14" aria-hidden="true" />
+                      批次记录
+                    </RouterLink>
+                    <span>{{ batchStatuses[batch.status] || batch.status }}</span>
+                    <span v-if="batch.status === 'preparing'" class="ws-muted">· 已准备 {{ batch.prepared }} 份凭据，尚未代表账号已创建</span>
+                  </p>
+                </div>
+                <div class="ws-page-actions">
+                  <button type="button" class="ws-btn" :disabled="busy" @click="report">下载结果清单</button>
+                  <button type="button" class="ws-btn" :disabled="busy" @click="load">刷新状态</button>
+                </div>
+              </header>
+
+              <ol class="bd-stepper" aria-label="批次执行步骤">
+                <li
+                  v-for="(step, idx) in adminSteps"
+                  :key="step.num"
+                  :class="{ 'is-done': idx + 1 < adminStep, 'is-active': idx + 1 === adminStep }"
+                >
+                  <AppIcon v-if="idx + 1 < adminStep" name="check" :size="15" aria-hidden="true" />
+                  <span v-else class="ws-mono">{{ step.num }}</span>
+                  <span>{{ step.label }}</span>
+                </li>
+              </ol>
+
+              <p v-if="error" role="alert" class="ws-alert is-danger">{{ error }}</p>
+              <p v-if="batch.error_code" role="alert" class="ws-alert is-danger">{{ batchErrors[batch.error_code] || '任务未完成，请核对结果并联系系统维护人员' }}。</p>
+              <p v-if="batch.offering" class="ws-help">
+                目标教学班：{{ batch.offering.name }}<span v-if="batch.offering.code">（{{ batch.offering.code }}）</span><span v-if="batch.offering.read_only"> · 只读</span>
+              </p>
+
+              <div class="bd-summary-strip" role="status">
+                <span v-for="[key, value] in summary" :key="key">
+                  {{ summaryLabel(key) }}：<strong class="ws-mono">{{ value }}</strong>
+                </span>
+                <span v-if="batch.progress?.pending">
+                  {{ ['failed', 'partially_succeeded'].includes(batch.status) ? '未执行' : '待执行' }}：<strong class="ws-mono">{{ batch.progress.pending }}</strong>
+                </span>
+              </div>
+
+              <div
+                v-if="['succeeded', 'partially_succeeded'].includes(batch.status) && !['classes', 'administrative_classes'].includes(batch.kind)"
+                class="bd-cred-section adm-cred-embed"
+              >
+                <CredentialExportPanel :batch-id="batch.id" :deliveries="batch.credentials || []" />
+              </div>
+
+              <section id="adm-batch-rows" class="bd-rows-section" aria-labelledby="bd-done-rows-title">
+                <div class="bd-rows-head">
+                  <h2 id="bd-done-rows-title" class="ws-section-title">逐行结果</h2>
+                  <div v-if="hasErrors" class="ws-tabs bd-filter-tabs" role="tablist" aria-label="结果行筛选">
+                    <button type="button" role="tab" class="ws-tab" :class="{ 'is-active': rowFilter === 'all' }" :aria-selected="rowFilter === 'all'" @click="rowFilter = 'all'">全部行 {{ batch.total }}</button>
+                    <button type="button" role="tab" class="ws-tab" :class="{ 'is-active': rowFilter === 'errors' }" :aria-selected="rowFilter === 'errors'" @click="rowFilter = 'errors'">仅看错误 {{ errorCount }}</button>
+                  </div>
+                </div>
+                <div class="ws-table-wrap">
+                  <table class="ws-table is-stackable">
+                    <thead>
+                      <tr>
+                        <th scope="col" class="bd-col-rownum">行号</th>
+                        <th scope="col">学号 / 班级</th>
+                        <th scope="col">姓名 / 名称</th>
+                        <th scope="col">状态</th>
+                        <th scope="col">结果</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="row in visibleItems" :key="row.row_number" :class="{ 'is-error': rowErrorDetails(row).length }">
+                        <td data-label="行号" class="is-numeric">{{ row.row_number }}</td>
+                        <td data-label="学号 / 班级" class="is-numeric">{{ row.data.student_no || row.data.class_code || '—' }}</td>
+                        <td data-label="姓名 / 名称">{{ row.data.real_name || row.data.class_name || '—' }}</td>
+                        <td data-label="状态">
+                          <span
+                            class="ws-badge"
+                            :class="rowErrorDetails(row).length || ['failed', 'error'].includes(row.status) ? 'is-danger' : ['skipped', 'skip'].includes(row.status) ? 'is-warning' : ['succeeded', 'success'].includes(row.status) ? 'is-primary' : ''"
+                          >
+                            {{ rowStatusLabel(row) }}
+                          </span>
+                        </td>
+                        <td data-label="结果">{{ explanation(row) }}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <WsPagination
+                  v-if="batch.total > 20"
+                  :page="page"
+                  :page-size="20"
+                  :show-page-size="false"
+                  :total="batch.total"
+                  aria-label="逐行结果分页"
+                  @change="next => { page = next; load() }"
+                />
+              </section>
+            </template>
+          </template>
+
+          <WsDialog
+            :model-value="reviewOpen"
+            title="确认执行本批次"
+            size="confirm"
+            danger
+            :busy="busy"
+            :close-on-backdrop="false"
+            @update:model-value="value => { if (!value && !busy) reviewOpen = false }"
+          >
+            <div class="review-dialog bd-review-body">
+              <p>
+                本次将创建 <strong class="ws-mono">{{ newClassCount }}</strong> 个行政班、新建
+                <strong class="ws-mono">{{ newAccountCount }}</strong> 个学生账号、复用
+                <strong class="ws-mono">{{ reusedAccountCount }}</strong> 个已有账号。
+              </p>
+              <p class="ws-help">执行后按预检结果写入账号、行政归属与名单；已有账号的密码不会被覆盖。请再次核对无误后执行。</p>
             </div>
-          </section>
+            <template #footer>
+              <button type="button" class="ws-btn" data-cancel :disabled="busy" @click="reviewOpen = false">返回核对</button>
+              <button type="button" class="ws-btn ws-btn-primary" :disabled="busy" @click="submitConfirm">确认执行</button>
+            </template>
+          </WsDialog>
         </div>
       </template>
     </div>
@@ -508,5 +1142,66 @@ function explanation(row) {
   .batch-filter-tabs { gap: 16px; overflow-x: auto; }
   .batch-page--teacher .batch-results-head { align-items: stretch; flex-direction: column; gap: 4px; }
   .batch-page--teacher .batch-results-actions { align-self: flex-end; }
+}
+
+/* ── 管理员 AD07/AD08/AD12/AD75/AD78（仅 .bd-* 生效） ────────────────── */
+.bd-admin { gap: 20px; }
+.bd-head { margin-bottom: 0; }
+.bd-sub { gap: 16px; font-size: var(--ws-secondary-size); }
+.bd-title-mobile { display: none; }
+.bd-error-callout { margin: 0; }
+.bd-error-list { margin: 0 0 6px; padding-left: 18px; line-height: 1.75; }
+.bd-error-callout p { margin: 0; }
+.bd-summary-strip { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 28px; padding: 13px 0; border-top: 1px solid var(--ws-border-strong); border-bottom: 1px solid var(--ws-border); font-size: var(--ws-body-size); color: var(--ws-ink); }
+.bd-summary-strip .is-danger, .bd-summary-strip .is-danger strong { color: var(--ws-danger); }
+.bd-summary-compact { padding: 10px 0; margin-bottom: 14px; font-size: var(--ws-secondary-size); gap: 8px 20px; }
+.bd-stepper { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; list-style: none; margin: 0; padding: 14px 0; border-top: 1px solid var(--ws-border); border-bottom: 1px solid var(--ws-border); font-size: var(--ws-body-size); color: var(--ws-muted); }
+.bd-stepper li { display: inline-flex; align-items: center; gap: 8px; }
+.bd-stepper li.is-done { color: var(--ws-ink); }
+.bd-stepper li.is-active { color: var(--ws-primary); font-weight: 600; }
+.bd-two-col { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 40px; align-items: start; padding-top: 4px; }
+.bd-main { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
+.bd-rail { min-width: 0; padding-left: 32px; border-left: 1px solid var(--ws-border); }
+.bd-section-title { margin-bottom: 14px; }
+.bd-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.bd-readonly-tag { font-size: var(--ws-secondary-size); }
+.bd-jump-rows { align-self: flex-start; font-size: var(--ws-secondary-size); }
+.bd-neutral-note { margin: 0; border-left-color: var(--ws-muted); background: var(--ws-surface-subtle); color: var(--ws-ink); }
+.bd-confirm-form { display: grid; gap: 16px; }
+.bd-ack { display: inline-flex; align-items: flex-start; gap: 8px; font-size: var(--ws-secondary-size); color: var(--ws-ink); line-height: 1.5; cursor: pointer; }
+.bd-ack input { flex: none; margin-top: 2px; }
+.bd-confirm-form .ws-btn { justify-self: start; }
+.bd-cred-section { padding: 20px 0; border-top: 1px solid var(--ws-border); border-bottom: 1px solid var(--ws-border); max-width: 640px; }
+.bd-rows-section { display: flex; flex-direction: column; gap: 12px; }
+.bd-rows-spaced { margin-top: 12px; padding-top: 24px; border-top: 1px solid var(--ws-border); }
+.bd-rows-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px; }
+.bd-filter-tabs { border-bottom: 0; }
+.bd-rows-actions { display: flex; align-items: center; gap: 8px; }
+.bd-col-rownum { width: 92px; }
+.bd-admin :deep(.ws-table tr.is-highlight td) { background: var(--ws-selected); }
+.bd-err-text { color: var(--ws-danger); font-weight: 500; }
+.bd-mobile-list, .bd-mobile-note, .bd-dl-mobile { display: none; }
+.bd-kv { margin: 0; border-top: 1px solid var(--ws-border); }
+.bd-kv > div { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; padding: 13px 0; border-bottom: 1px solid var(--ws-border); font-size: var(--ws-body-size); }
+.bd-kv dt { color: var(--ws-muted); font-size: var(--ws-secondary-size); }
+.bd-kv dd { margin: 0; color: var(--ws-ink); text-align: right; overflow-wrap: anywhere; }
+.bd-bottom-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-top: 10px; }
+.bd-review-body { width: auto; max-height: none; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; display: grid; gap: 10px; }
+@media (max-width: 980px) {
+  .bd-two-col { grid-template-columns: 1fr; gap: 28px; }
+  .bd-rail { padding-left: 0; padding-top: 24px; border-left: 0; border-top: 1px solid var(--ws-border); }
+}
+@media (max-width: 720px) {
+  .bd-admin { padding-bottom: 76px; }
+  .bd-title-desktop, .bd-head-actions-desktop, .bd-desktop-table, .bd-refresh-inline, .bd-back-desktop { display: none; }
+  .bd-title-mobile { display: inline; }
+  .bd-stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); font-size: var(--ws-secondary-size); }
+  .bd-mobile-list { display: grid; gap: 18px; list-style: none; margin: 4px 0 0; padding: 0; }
+  .bd-mobile-card-title { margin: 0 0 10px; font-size: 16px; font-weight: 600; color: var(--ws-ink); }
+  .bd-conflict-jump { margin-top: 10px; font-size: var(--ws-secondary-size); }
+  .bd-mobile-note { display: block; margin: 6px 0 0; border-left-color: var(--ws-muted); background: var(--ws-surface-subtle); color: var(--ws-ink); }
+  .bd-dl-mobile { display: inline-flex; }
+  .bd-bottom-sticky { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--ws-border); background: var(--ws-canvas); box-shadow: 0 -6px 20px rgb(20 36 29 / 8%); }
+  .bd-bottom-sticky .ws-btn { flex: 1; }
 }
 </style>

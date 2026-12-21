@@ -34,6 +34,7 @@ const router = createRouter({
     { path: '/admin/practice/problems', component: PracticeProblemsView },
     { path: '/admin/practice/problems/new', component: { template: '<div class="new" />' } },
     { path: '/admin/practice/problems/:id/edit', component: { template: '<div class="edit" />' } },
+    { path: '/admin/practice/settings', component: { template: '<div class="settings" />' } },
   ],
 })
 
@@ -54,9 +55,25 @@ async function mountView() {
   return mount(PracticeProblemsView, {
     global: {
       plugins: [router, createPinia()],
-      stubs: { AppLayout: { template: '<div class="layout"><slot /></div>' } },
+      stubs: {
+        teleport: true,
+        AppLayout: { template: '<div class="layout"><slot /></div>' },
+      },
     },
   })
+}
+
+async function triggerRowMenu(wrapper, label) {
+  await wrapper.get('button[aria-label^="更多操作"]').trigger('click')
+  const item = wrapper.findAll('[role="menuitem"]').find((el) => el.text().includes(label))
+  await item.trigger('click')
+}
+
+async function pickSelect(wrapper, ariaLabel, optionText) {
+  await wrapper.get(`button[aria-label="${ariaLabel}"]`).trigger('click')
+  const opt = wrapper.findAll('[role="option"]').find((el) => el.text().includes(optionText))
+  await opt.trigger('click')
+  await flushPromises()
 }
 
 describe('PracticeProblemsView', () => {
@@ -100,10 +117,9 @@ describe('PracticeProblemsView', () => {
     api.publishProblem.mockResolvedValue({ data: { ...problemRow, status: 'published' } })
     const wrapper = await mountView()
     await flushPromises()
-    const publishBtn = wrapper.findAll('button').find((btn) => btn.text() === '发布')
-    await publishBtn.trigger('click')
+    await triggerRowMenu(wrapper, '发布')
     expect(api.publishProblem).not.toHaveBeenCalled()
-    const confirmBtn = wrapper.findAll('button').find((btn) => btn.text() === '确认')
+    const confirmBtn = wrapper.findAll('[role="dialog"] button').find((btn) => btn.text().trim() === '确认')
     await confirmBtn.trigger('click')
     await flushPromises()
     expect(api.publishProblem).toHaveBeenCalledWith(4)
@@ -116,17 +132,24 @@ describe('PracticeProblemsView', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('今日额度已用完')
   })
+
+  it('存在未就绪已发布题时展示待补规则与可达路径', async () => {
+    api.listProblems.mockResolvedValue({ data: { items: [{ ...problemRow, status: 'published' }], total: 1, summary: {} } })
+    api.getAiPreflight.mockResolvedValue({ data: { ready: false, problems: [{ id: 4, missing: ['locked_rubric'] }] } })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('待补规则')
+    expect(wrapper.find('a[href="/admin/practice/problems/4/edit"]').exists()).toBe(true)
+    expect(wrapper.find('a[href="/admin/practice/settings"]').exists()).toBe(true)
+  })
 })
 
 describe('题库分页与从作业复制', () => {
-  const button = (wrapper, label) => wrapper.findAll('button').find(item => item.text() === label)
+  const button = (wrapper, label) => wrapper.findAll('button').find((item) => item.text().trim() === label)
   const page = (row, total) => ({ data: { items: row ? [row] : [], total } })
-  const pick = async (wrapper, label, id) => {
-    await wrapper.get('select[aria-label="' + label + '"]').setValue(String(id))
-    await flushPromises()
-  }
   async function openCopy() {
-    const wrapper = await mountView(); await flushPromises()
+    const wrapper = await mountView()
+    await flushPromises()
     await button(wrapper, '从作业复制').trigger('click')
     await flushPromises()
     return wrapper
@@ -140,12 +163,13 @@ describe('题库分页与从作业复制', () => {
   })
 
   it('从第二页搜索回第一页，过期搜索不能覆盖新结果', async () => {
-    const wrapper = await mountView(); await flushPromises()
+    const wrapper = await mountView()
+    await flushPromises()
     await wrapper.get('button[aria-label="下一页"]').trigger('click')
     await flushPromises()
     const search = wrapper.get('input[type="search"]')
     let finish
-    api.listProblems.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    api.listProblems.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
       .mockResolvedValueOnce(page({ ...problemRow, title: '当前搜索结果' }, 1))
     await search.setValue('旧')
     await wrapper.get('form').trigger('submit')
@@ -159,20 +183,21 @@ describe('题库分页与从作业复制', () => {
   })
 
   it('末页唯一草稿发布后退回有效页，避免误报没有题目', async () => {
-    const wrapper = await mountView(); await flushPromises()
-    await pick(wrapper, '按状态筛选', 'draft')
+    const wrapper = await mountView()
+    await flushPromises()
+    await pickSelect(wrapper, '按状态筛选', '草稿')
     await wrapper.get('button[aria-label="下一页"]').trigger('click')
     await flushPromises()
     api.listProblems.mockResolvedValueOnce(page(null, 10)).mockResolvedValueOnce(page(problemRow, 10))
-    await button(wrapper, '发布').trigger('click')
-    await button(wrapper, '确认').trigger('click')
+    await triggerRowMenu(wrapper, '发布')
+    await button(wrapper.get('[role="dialog"]'), '确认').trigger('click')
     await flushPromises()
     expect(api.listProblems.mock.calls.slice(-2).map(([params]) => params.page)).toEqual([2, 1])
     expect(wrapper.get('tbody').text()).toContain(problemRow.title)
   })
 
   it('第 51 份作业可以继续加载，切换题目不再沿用第一题的自动标题', async () => {
-    const rows = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, title: '作业' + i }))
+    const rows = Array.from({ length: 50 }, (_, i) => ({ id: i + 1, title: `作业${i}` }))
     assignments.list.mockResolvedValueOnce({ data: { items: rows, total: 51 } })
       .mockResolvedValueOnce(page({ id: 51, title: '最后一份作业' }, 51))
     api.copyFromAssignment.mockResolvedValue({ data: {} })
@@ -180,32 +205,44 @@ describe('题库分页与从作业复制', () => {
     await button(wrapper, '加载更多作业').trigger('click')
     await flushPromises()
     expect(assignments.list).toHaveBeenLastCalledWith({ page: 2, page_size: 50 })
-    await pick(wrapper, '选择作业', 51)
-    await pick(wrapper, '选择题目', 3)
-    await pick(wrapper, '选择题目', 4)
+    await pickSelect(wrapper, '选择作业', '最后一份作业')
+    await pickSelect(wrapper, '选择题目', '甲题')
+    await pickSelect(wrapper, '选择题目', '乙题')
     await button(wrapper, '复制为草稿').trigger('click')
     expect(api.copyFromAssignment.mock.lastCall[0]).toMatchObject({ assignment_id: 51, question_id: 4 })
     expect(api.copyFromAssignment.mock.lastCall[0].title || '乙题').toBe('乙题')
   })
 
-  it('切换作业后旧请求不能覆盖当前题目，复制中不能关闭弹窗或重复提交', async () => {
-    let first, complete
-    assignments.getQuestions.mockImplementationOnce(() => new Promise(resolve => { first = resolve }))
+  it('切换作业清空旧选中题且旧请求不能覆盖当前题目，复制中不能关闭弹窗或重复提交', async () => {
+    let firstReq, complete
+    assignments.getQuestions.mockResolvedValueOnce(page({ id: 9, title: '旧作业的题' }, 1))
+      .mockImplementationOnce(() => new Promise((resolve) => { firstReq = resolve }))
       .mockResolvedValueOnce(page({ id: 4, title: '乙作业的题目' }, 1))
-    api.copyFromAssignment.mockImplementationOnce(() => new Promise(resolve => { complete = resolve }))
+    api.copyFromAssignment.mockImplementationOnce(() => new Promise((resolve) => { complete = resolve }))
     const wrapper = await openCopy()
-    await pick(wrapper, '选择作业', 1)
-    await pick(wrapper, '选择作业', 2)
-    first(page({ id: 3, title: '甲作业的旧题目' }, 1))
+
+    await pickSelect(wrapper, '选择作业', '作业甲')
+    await pickSelect(wrapper, '选择题目', '旧作业的题')
+    expect(button(wrapper, '复制为草稿').element.disabled).toBe(false)
+
+    // 切换作业立即清空旧题目，提交按钮重新禁用
+    await pickSelect(wrapper, '选择作业', '作业乙')
+    expect(button(wrapper, '复制为草稿').element.disabled).toBe(true)
+
+    await pickSelect(wrapper, '选择作业', '作业甲')
+    firstReq(page({ id: 3, title: '滞后的题目' }, 1))
     await flushPromises()
-    expect(wrapper.get('select[aria-label="选择题目"]').text()).toContain('乙作业的题目')
-    await pick(wrapper, '选择题目', 4)
+    await wrapper.get('button[aria-label="选择题目"]').trigger('click')
+    expect(wrapper.get('[role="listbox"]').text()).toContain('乙作业的题目')
+    expect(wrapper.get('[role="listbox"]').text()).not.toContain('滞后的题目')
+    await wrapper.findAll('[role="option"]').find((o) => o.text().includes('乙作业的题目')).trigger('click')
+
     await wrapper.get('input[placeholder="留空则使用原题目标题"]').setValue('  定制标题  ')
     const submit = button(wrapper, '复制为草稿')
     await Promise.all([submit.trigger('click'), submit.trigger('click')])
-    await wrapper.get('.modal-backdrop').trigger('click')
+    await wrapper.get('.ws-dialog-backdrop').trigger('mousedown')
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
-    expect(api.copyFromAssignment).toHaveBeenCalledExactlyOnceWith({ assignment_id: 2, question_id: 4, title: '定制标题' })
+    expect(api.copyFromAssignment).toHaveBeenCalledExactlyOnceWith({ assignment_id: 1, question_id: 4, title: '定制标题' })
     complete({ data: {} })
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
