@@ -899,8 +899,9 @@ def test_a10_other_requests_outputs_are_not_attributed_to_current_execution(
         values_by_cell={"cell-pca": {"X_pca": [150, 2]}})
     first_id = _run_cell(client, db_session_factory, test_settings, row["id"], "cell-read",
                          "print('first-cell')", revision, staged.student, first)
+    _drain_stage_checks(db_session_factory, test_settings)
     second_id = _run_cell(client, db_session_factory, test_settings, row["id"], "cell-pca",
-                          "print('second-cell')", revision, staged.student, second)
+                          "print('second-cell')", _revision(db_session_factory, row["id"]), staged.student, second)
     with db_session_factory() as db:
         executions = {execution_id: db.get(KernelExecution, execution_id)
                       for execution_id in (first_id, second_id)}

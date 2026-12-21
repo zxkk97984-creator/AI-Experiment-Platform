@@ -281,6 +281,7 @@ def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
     随执行任务一起冻结在 ``context["observations"]``，worker 原样传给 runner。
     返回 (execution, created)；仅当 created 为 True 时调用方才需要唤醒 worker。
     """
+    client_request_id = (str(client_request_id).strip() or None) if client_request_id is not None else None
     if client_request_id:
         existing = db.scalar(select(KernelExecution).where(
             KernelExecution.record_id == record_id,

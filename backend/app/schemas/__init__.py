@@ -1240,6 +1240,14 @@ class ExperimentCellExecuteRequest(BaseModel):
     # 分关实验的乐观并发提示（不匹配时服务端以关卡权限/操作锁为准，见 §6.5）
     expected_record_revision: int | None = Field(default=None, ge=1)
 
+    @field_validator("client_request_id")
+    @classmethod
+    def _normalize_client_request_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
     @field_validator("code")
     @classmethod
     def _limit_code(cls, v: str) -> str:

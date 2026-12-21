@@ -1015,26 +1015,42 @@ def execute_cell(
         raise api_error(400, "CODE_TOO_LONG", "代码过长，最多 50000 字符")
 
     # 分关准入（规格 §3.5 / §6.5）：任何入口统一关卡权限；触发格声明观察证据。
+    from app.services import kernel_queue
     from app.services import lab_progression_service as progression
 
     ctx = progression.load_context(db, record)
+    # 幂等重放优先（无副作用）：同一 (record_id, client_request_id) 重试直接返回原执行，
+    # 不触发 NOTEBOOK_OPERATION_ACTIVE 409、不重复保存也不使下游通过结果失效。
+    if payload.client_request_id:
+        from app.models.kernel_exec import KernelExecution as _KernelExecution
+
+        existing_execution = db.scalar(select(_KernelExecution).where(
+            _KernelExecution.record_id == record_id,
+            _KernelExecution.client_request_id == payload.client_request_id))
+        if existing_execution is not None:
+            accepted = ExperimentCellExecutionAccepted(
+                execution_id=existing_execution.id,
+                cell_id=existing_execution.cell_id,
+                status=existing_execution.status,
+                timeout_seconds=existing_execution.timeout_seconds,
+                queue_position=kernel_queue.queue_position(db, existing_execution),
+            )
+            if ctx is not None:
+                accepted.record_revision = int(record.record_revision)
+                runtime_binding = db.get(LabRecord, record.id)
+                accepted.progression_revision = int(
+                    getattr(runtime_binding, "progression_revision", 0) or 0)
+            return accepted
+
     stage_id = None
     observations: list[dict] = []
     execution_input_digest = None
     if ctx is not None:
         stage_id = progression.assert_cell_executable(db, record, ctx, cell_id)
         # 执行的是编辑器当前内容：先按保存规则隐式落库（§3.3 第 1 步），
-        # 保证自动检查的输入摘要与当前作答一致；幂等键已存在的重试不重复保存。
-        existing_execution = None
-        if payload.client_request_id:
-            from app.models.kernel_exec import KernelExecution as _KernelExecution
-
-            existing_execution = db.scalar(select(_KernelExecution).where(
-                _KernelExecution.record_id == record_id,
-                _KernelExecution.client_request_id == payload.client_request_id))
-        if existing_execution is None:
-            progression.save_executed_cell(db, record, ctx, cell_id, payload.code)
-            ctx = progression.load_context(db, record)
+        # 保证自动检查的输入摘要与当前作答一致。
+        progression.save_executed_cell(db, record, ctx, cell_id, payload.code)
+        ctx = progression.load_context(db, record)
         observations = progression.validate_observations(
             progression.observations_for_execution(ctx, cell_id))
         executed_sources = dict(record.cells_sources or {})
@@ -1355,9 +1371,14 @@ def restart_kernel(
         raise api_error(409, "KERNEL_BUSY", str(exc))
     db.rollback()
     _require_record_accessible(record, current_user, db)
-    binding = db.get(LabRecord, record.id)
+    binding = db.scalar(
+        select(LabRecord).where(LabRecord.record_id == record.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
     if binding is not None:
-        # 重建内核后变量已清空：保留学习历史，运行环境标记需要恢复（§3.4）。
+        # 重建内核后变量已清空：推进内核代次使重启前的旧执行证据失效，
+        # 同时保留学习历史并标记需要恢复（§3.4）。
+        binding.kernel_generation = int(binding.kernel_generation or 0) + 1
         binding.runtime_state = "restore_required"
     db.commit()
     return {"status": "restarted"}

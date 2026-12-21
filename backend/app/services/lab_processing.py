@@ -718,24 +718,31 @@ def _evidence_stdout(evidence) -> str:
 
 
 def _run_python_stage_rule(session_factory, run, work, rule, settings, guard, on_log):
-    """隔离检查器执行私有 Python 规则；任何失败都只产生「证据不足」。"""
+    """隔离检查器执行私有 Python 规则；任何失败或不可信证据都只产生「证据不足」。"""
     if not work.get("image_ref"):
         return {"error": "runtime unavailable"}
+    raw_evidence = work.get("evidence")
+    if (not isinstance(raw_evidence, dict)
+            or raw_evidence.get("status") not in (None, "succeeded")
+            or bool(raw_evidence.get("truncated"))):
+        return {"error": "evidence unavailable"}
     directory = _stage_check_evidence_directory(
         Path(settings.lab_work_path), run, rule)
     try:
         evidence = directory / "evidence"
-        observations = (work.get("evidence") or {}).get("observations") or []
+        observations = raw_evidence.get("observations") or []
         values = {item.get("id"): item.get("value") for item in observations
                   if isinstance(item, dict) and item.get("ok")}
         (evidence / "evidence.json").write_text(json.dumps({
             "schema_version": 1,
             "stage_id": work["stage_id"],
             "cell_id": work.get("trigger_cell_id"),
+            "status": raw_evidence.get("status"),
+            "truncated": bool(raw_evidence.get("truncated")),
             "cells": work.get("cells") or [],
             "observations": observations,
             "values": values,
-            "stdout": _evidence_stdout(work.get("evidence")),
+            "stdout": _evidence_stdout(raw_evidence),
         }, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         resources = (work.get("config") or {}).get("evaluation_resources") or run.resources or {}
         result = execute_check(**_identity(run), image_ref=work["image_ref"], script=rule.script,

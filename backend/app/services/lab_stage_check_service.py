@@ -103,12 +103,18 @@ def _attempt_for_execution(db: Session, execution_id: int) -> LabStageAttempt | 
 
 
 def _run_for_execution(db: Session, record_id: int, execution_id: int) -> LabRun | None:
-    """按 snapshot.execution_id 查既有 stage_check 任务（跨方言，Python 侧过滤）。"""
-    rows = db.scalars(select(LabRun).where(
+    """按 request_key / snapshot.execution_id 查既有 stage_check 任务（不设固定近 20 条上限）。"""
+    direct = db.scalar(select(LabRun).where(
         LabRun.record_id == record_id,
         LabRun.kind == LAB_RUN_STAGE_CHECK,
-    ).order_by(LabRun.id.desc()).limit(20)).all()
-    for row in rows:
+        LabRun.request_key == _run_request_key(execution_id),
+    ).order_by(LabRun.id.desc()))
+    if direct is not None:
+        return direct
+    for row in db.scalars(select(LabRun).where(
+        LabRun.record_id == record_id,
+        LabRun.kind == LAB_RUN_STAGE_CHECK,
+    ).order_by(LabRun.id.desc()).execution_options(yield_per=100)):
         if int((row.snapshot or {}).get("execution_id") or 0) == int(execution_id):
             return row
     return None
@@ -427,7 +433,7 @@ def latest_valid_execution(db: Session, record: ExperimentRecord,
         KernelExecution.cell_id == trigger,
         KernelExecution.status == "succeeded",
         KernelExecution.evidence.is_not(None),
-    ).order_by(KernelExecution.id.desc()).limit(20)).all()
+    ).order_by(KernelExecution.id.desc()).execution_options(yield_per=50))
     from app.models.lab import LabRecord
 
     binding = db.get(LabRecord, record.id)
@@ -441,9 +447,12 @@ def latest_valid_execution(db: Session, record: ExperimentRecord,
         if frozen and digest and frozen != digest:
             continue
         generation = evidence.get("kernel_generation")
-        if isinstance(generation, int) and not isinstance(generation, bool):
-            if generation < current_generation:
+        has_valid_generation = isinstance(generation, int) and not isinstance(generation, bool)
+        if current_generation > 0:
+            if not has_valid_generation or generation < current_generation:
                 continue
+        elif has_valid_generation and generation < current_generation:
+            continue
         _ = effective_digest
         return execution
     return None
@@ -460,16 +469,12 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
     states = progression.computed_states(db, record, ctx)
     if states[stage_id].status == "locked":
         raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
-    if progression.has_active_operation(db, record.id):
-        raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
-                        "有执行、检查或恢复任务正在进行，请稍候")
-    progression.check_request_versions(db, record, payload)
     client_request_id = str(getattr(payload, "client_request_id", "") or "")
     existing = db.scalar(select(LabStageAttempt).where(
         LabStageAttempt.actor_id == user.id,
         LabStageAttempt.client_request_id == client_request_id))
     if existing is not None:
-        run = _run_for_attempt(db, existing.id)
+        run = _run_for_attempt(db, existing.id, record_id=existing.record_id)
         return {
             "id": existing.id,
             "attempt_id": existing.id,
@@ -478,6 +483,10 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
             "status": existing.status,
             "created": False,
         }
+    progression.check_request_versions(db, record, payload)
+    if progression.has_active_operation(db, record.id):
+        raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
+                        "有执行、检查或恢复任务正在进行，请稍候")
     execution = latest_valid_execution(db, record, ctx, stage_id)
     if execution is None:
         raise api_error(409, "STAGE_EVIDENCE_STALE",
@@ -513,7 +522,7 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
             LabStageAttempt.client_request_id == client_request_id))
         if existing is None:
             raise
-        run = _run_for_attempt(db, existing.id)
+        run = _run_for_attempt(db, existing.id, record_id=existing.record_id)
         return {"id": existing.id, "attempt_id": existing.id,
                 "run_id": run.id if run else None, "stage_id": stage_id,
                 "status": existing.status, "created": False}
@@ -525,11 +534,21 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
             "stage_id": stage_id, "status": "queued", "created": True}
 
 
-def _run_for_attempt(db: Session, attempt_id: int) -> LabRun | None:
-    rows = db.scalars(select(LabRun).where(
+def _run_for_attempt(db: Session, attempt_id: int, *, record_id: int | None = None) -> LabRun | None:
+    retry_key = f"stage_retry:{int(attempt_id)}"
+    direct_q = select(LabRun).where(
         LabRun.kind == LAB_RUN_STAGE_CHECK,
-    ).order_by(LabRun.id.desc()).limit(50)).all()
-    for row in rows:
+        LabRun.request_key == retry_key,
+    )
+    if record_id is not None:
+        direct_q = direct_q.where(LabRun.record_id == record_id)
+    direct = db.scalar(direct_q.order_by(LabRun.id.desc()))
+    if direct is not None:
+        return direct
+    scan_q = select(LabRun).where(LabRun.kind == LAB_RUN_STAGE_CHECK)
+    if record_id is not None:
+        scan_q = scan_q.where(LabRun.record_id == record_id)
+    for row in db.scalars(scan_q.order_by(LabRun.id.desc()).execution_options(yield_per=100)):
         if int((row.snapshot or {}).get("attempt_id") or 0) == int(attempt_id):
             return row
     return None
@@ -539,17 +558,18 @@ def _run_for_attempt(db: Session, attempt_id: int) -> LabRun | None:
 
 
 def _assert_teacher_authority(db: Session, record: ExperimentRecord, user) -> None:
-    """教师决定权限：任课教师、入口所有者或管理员（§6.5）。"""
+    """教师决定权限：任课教师、入口所有者或管理员，且授课班/学期必须可写（§6.5）。"""
+    from app.services.offering_service import require_offering
+    from app.services.teaching_query_policy import lock_current_actor
+
+    user = lock_current_actor(db, user)
+    if user.role not in ("teacher", "admin"):
+        raise api_error(403, "FORBIDDEN", "只有任课教师可以人工放行关卡")
+    if record.offering_id:
+        require_offering(db, record.offering_id, user, write=True)
+        return
     if user.role == "admin":
         return
-    if user.role != "teacher":
-        raise api_error(403, "FORBIDDEN", "只有任课教师可以人工放行关卡")
-    from app.models.teaching import CourseOffering
-
-    if record.offering_id:
-        offering = db.get(CourseOffering, record.offering_id)
-        if offering is not None and offering.teacher_id == user.id:
-            return
     from app.services import lab_assessment_service as authoring
 
     kind, ident = (("lesson", record.lesson_id) if record.lesson_id
@@ -562,8 +582,18 @@ def _assert_teacher_authority(db: Session, record: ExperimentRecord, user) -> No
 
 def teacher_decision(db: Session, record: ExperimentRecord, user,
                      stage_id: str, payload) -> dict:
-    """教师确认/撤销确认（追加独立记录，A21）。"""
+    """教师确认/撤销确认（加锁 CAS + 追加独立记录，A21）。"""
+    from app.models.lab import LabRecord
+
     _assert_teacher_authority(db, record, user)
+    record = db.scalar(
+        select(ExperimentRecord).where(ExperimentRecord.id == record.id)
+        .with_for_update().execution_options(populate_existing=True)
+    ) or record
+    binding = db.scalar(
+        select(LabRecord).where(LabRecord.record_id == record.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
     ctx = progression.load_context(db, record)
     if ctx is None:
         raise api_error(409, "LAB_NOT_ENABLED", "此实验未启用分关学习")
@@ -597,9 +627,7 @@ def teacher_decision(db: Session, record: ExperimentRecord, user,
         assessment_id=ctx.assessment.id,
         stage_id=stage_id,
         execution_id=None,
-        kernel_generation=int(getattr(db.get(
-            __import__("app.models.lab", fromlist=["LabRecord"]).LabRecord, record.id),
-            "kernel_generation", 0) or 0),
+        kernel_generation=int(getattr(binding, "kernel_generation", 0) or 0),
         source=STAGE_CHECK_SOURCE_TEACHER,
         status="pending",
         input_digest=current_digest,
@@ -707,12 +735,17 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
     if (run is None or run.status != "running"
             or run.lease_token != work.get("lease_token")):
         raise LeaseLost("The stage check run changed before publication")
+    def _finish_or_raise(status: str, **kwargs) -> None:
+        if not finish_run(db, run.id, run.lease_token, status, **kwargs):
+            db.rollback()
+            raise LeaseLost("The stage check run lost its lease before publication")
+
     attempt = db.get(LabStageAttempt, work["attempt_id"])
     record = db.get(ExperimentRecord, work["record_id"])
     if attempt is None or record is None:
-        finish_run(db, run.id, run.lease_token, "failed",
-                   error_code="STAGE_CHECK_MISSING",
-                   error_message="检查记录已丢失，请重新运行本关")
+        _finish_or_raise("failed",
+                         error_code="STAGE_CHECK_MISSING",
+                         error_message="检查记录已丢失，请重新运行本关")
         db.commit()
         return {"stage_status": "error"}
     stage_id = work["stage_id"]
@@ -722,9 +755,9 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
         ctx = None
     if ctx is None or stage_id not in ctx.stage_by_id:
         _mark_superseded(db, attempt, reason="configuration changed")
-        finish_run(db, run.id, run.lease_token, "succeeded",
-                   result={"stage_id": stage_id, "attempt_id": attempt.id,
-                           "stage_status": "superseded"})
+        _finish_or_raise("succeeded",
+                         result={"stage_id": stage_id, "attempt_id": attempt.id,
+                                 "stage_status": "superseded"})
         db.commit()
         return {"stage_status": "superseded"}
     # 1) 当前授权复核（A22：教师换任/退课/归档后完成回调不得写通过）
@@ -737,9 +770,9 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
     except Exception:
         _mark_superseded(db, attempt, reason="authorization changed",
                          judgement=judgement)
-        finish_run(db, run.id, run.lease_token, "failed",
-                   error_code="AUTHORIZATION_CHANGED",
-                   error_message="授课或选课关系已变化，本次检查结果未计入进度")
+        _finish_or_raise("failed",
+                         error_code="AUTHORIZATION_CHANGED",
+                         error_message="授课或选课关系已变化，本次检查结果未计入进度")
         db.commit()
         return {"stage_status": "superseded", "reason": "authorization"}
     # 2) 输入摘要与内核代次（旧结果晚到只写历史）
@@ -748,9 +781,9 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
     if current_digest and attempt_digest and attempt_digest != current_digest:
         _mark_superseded(db, attempt, reason="input digest changed",
                          judgement=judgement)
-        finish_run(db, run.id, run.lease_token, "succeeded",
-                   result={"stage_id": stage_id, "attempt_id": attempt.id,
-                           "stage_status": "superseded"})
+        _finish_or_raise("succeeded",
+                         result={"stage_id": stage_id, "attempt_id": attempt.id,
+                                 "stage_status": "superseded"})
         db.commit()
         return {"stage_status": "superseded", "reason": "input_digest"}
     from app.models.lab import LabRecord
@@ -768,18 +801,18 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
             and evidence_generation < record_generation):
         _mark_superseded(db, attempt, reason="kernel generation changed",
                          judgement=judgement)
-        finish_run(db, run.id, run.lease_token, "succeeded",
-                   result={"stage_id": stage_id, "attempt_id": attempt.id,
-                           "stage_status": "superseded"})
+        _finish_or_raise("succeeded",
+                         result={"stage_id": stage_id, "attempt_id": attempt.id,
+                                 "stage_status": "superseded"})
         db.commit()
         return {"stage_status": "superseded", "reason": "kernel_generation"}
-    # 3) 写入进度（同一事务）
+    # 3) 写入进度（同一事务，以 finish_run CAS 为提交栅栏）
     outcome = progression.apply_stage_attempt(
         db, record, ctx, stage_id, attempt, judgement,
         input_digest=current_digest or attempt_digest,
         kernel_generation=(evidence_generation if isinstance(evidence_generation, int)
                            else None))
-    finish_run(db, run.id, run.lease_token, "succeeded", result={
+    _finish_or_raise("succeeded", result={
         "stage_id": stage_id,
         "attempt_id": attempt.id,
         "attempt_status": attempt.status,
@@ -846,19 +879,41 @@ def _maybe_enqueue_feedback(db: Session, record: ExperimentRecord,
         feedback.error_code = "AI_NOT_READY"
         feedback.finished_at = _utcnow()
         return
+    base_key = f"stage_feedback:{stage_id}:{digest[:16]}:{feedback.id}"
+    existing_run = db.scalar(select(LabRun).where(
+        LabRun.owner_id == record.student_id,
+        LabRun.request_key == base_key,
+    ))
+    if existing_run is not None:
+        if existing_run.status in ("queued", "running", "recovering", "succeeded"):
+            feedback.run_id = existing_run.id
+            return
+        request_key = f"{base_key}:{attempt.id}"
+    else:
+        request_key = base_key
     run = LabRun(
         owner_id=record.student_id,
         kind="stage_feedback",
         status="queued",
         record_id=record.id,
         assessment_id=ctx.assessment.id,
-        request_key=f"stage_feedback:{stage_id}:{digest[:16]}:{feedback.id}",
+        request_key=request_key,
         snapshot={"stage_id": stage_id, "attempt_id": attempt.id,
                   "feedback_id": feedback.id, "input_digest": digest,
                   "assessment_config": copy.deepcopy(ctx.assessment.config or {})},
     )
-    db.add(run)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(run)
+            db.flush()
+    except IntegrityError:
+        existing_run = db.scalar(select(LabRun).where(
+            LabRun.owner_id == record.student_id,
+            LabRun.request_key == request_key,
+        ))
+        if existing_run is not None:
+            feedback.run_id = existing_run.id
+        return
     feedback.run_id = run.id
 
 
@@ -890,8 +945,11 @@ def complete_unavailable(db: Session, run_id: int, token: str, *,
                         input_digest=attempt.input_digest)
             except Exception:
                 db.rollback()
-    finish_run(db, run.id, token, "failed", error_code="STAGE_CHECK_UNAVAILABLE",
-               error_message="检查服务暂不可用，请稍后重试")
+                return
+    if not finish_run(db, run.id, token, "failed", error_code="STAGE_CHECK_UNAVAILABLE",
+                      error_message="检查服务暂不可用，请稍后重试"):
+        db.rollback()
+        return
     db.commit()
 
 

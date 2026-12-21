@@ -151,7 +151,7 @@ def stage_decision(
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
     """教师确认或撤销确认某关：必须填写原因、记录输入摘要并追加独立审计行。"""
-    record = _require_record(db, record_id, current_user)
+    record = _require_record(db, record_id, current_user, write=True)
     result = stage_checks.teacher_decision(db, record, current_user, stage_id, payload)
     return result
 

@@ -405,12 +405,20 @@ def judge_stage_rule(rule, evidence, python_result=None) -> dict:
     passed / failed / unavailable。``python_result`` 为隔离检查器结果：
     ``{"passed": bool, "message": str}``，缺失或异常时按证据不足处理。
     """
-    truncated = bool(isinstance(evidence, dict) and evidence.get("truncated"))
+    if not isinstance(evidence, dict):
+        return {"id": rule.id, "status": CHECK_UNAVAILABLE,
+                "message": UNAVAILABLE_EVIDENCE_MESSAGE,
+                "message_fail": rule.message_fail}
+    if evidence.get("status") not in (None, "succeeded"):
+        return {"id": rule.id, "status": CHECK_UNAVAILABLE,
+                "message": UNAVAILABLE_EVIDENCE_MESSAGE,
+                "message_fail": rule.message_fail}
+    truncated = bool(evidence.get("truncated"))
     status = CHECK_UNAVAILABLE
     specific = ""
     kind = rule.kind
     if kind == "python":
-        if not isinstance(python_result, dict) or python_result.get("error"):
+        if truncated or not isinstance(python_result, dict) or python_result.get("error"):
             status, specific = CHECK_UNAVAILABLE, ""
         else:
             passed = python_result.get("passed")
@@ -424,14 +432,6 @@ def judge_stage_rule(rule, evidence, python_result=None) -> dict:
             "message": _message_for(rule, status, specific_failed=rule.message_fail),
             "message_fail": rule.message_fail,
         }
-    if not isinstance(evidence, dict):
-        return {"id": rule.id, "status": CHECK_UNAVAILABLE,
-                "message": UNAVAILABLE_EVIDENCE_MESSAGE,
-                "message_fail": rule.message_fail}
-    if evidence.get("status") not in (None, "succeeded"):
-        return {"id": rule.id, "status": CHECK_UNAVAILABLE,
-                "message": UNAVAILABLE_EVIDENCE_MESSAGE,
-                "message_fail": rule.message_fail}
     if kind == "stdout":
         status, specific = _judge_stdout(rule, evidence)
     else:

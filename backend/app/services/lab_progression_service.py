@@ -190,22 +190,24 @@ def _ordered_cells(version_cells, sources: dict | None) -> list[dict]:
 
 def _stage_digest(identity: dict, cells: list[dict], stage: LabStage,
                   trigger_cell_id: str | None) -> str:
-    """关卡输入摘要：本关触发格（含）之前的代码/内容 + 配置身份。
+    """关卡输入摘要：本关触发格（含）之前的可执行代码 + 配置身份。
 
-    摘要覆盖「当前关及前置代码」，因此修改第 N 关代码会同时改变 N 与后续各关的
-    摘要；依赖配置（评测版本哈希、模板版本、环境、数据版本）一并冻结。
+    摘要仅覆盖 ``type == "code"`` 单元格与冻结配置，因此修改第 N 关代码会同时
+    改变 N 与后续各关的摘要，而修改 Markdown 分析/报告单元格不会使程序通过失效
+    （规格 §3.4：分析变化仅使 AI 反馈过期）。
     """
     prefix: list[list] = []
     if trigger_cell_id is not None:
         for cell in cells:
-            prefix.append([cell["id"], cell.get("type"), cell.get("source", "")])
+            if cell.get("type") == "code":
+                prefix.append([cell["id"], cell.get("type"), cell.get("source", "")])
             if cell["id"] == trigger_cell_id:
                 break
     else:
-        # 无效/未发布映射：退化为覆盖本关声明的单元格，保证摘要确定且可比较。
+        # 无效/未发布映射：退化为覆盖本关声明的可执行单元格，保证摘要确定且可比较。
         wanted = set(stage.cell_ids)
         for cell in cells:
-            if cell["id"] in wanted:
+            if cell["id"] in wanted and cell.get("type") == "code":
                 prefix.append([cell["id"], cell.get("type"), cell.get("source", "")])
     return canonical_digest({**identity, "stage_id": stage.id, "cells": prefix})
 
@@ -529,11 +531,24 @@ def active_execution(db: Session, record_id: int) -> KernelExecution | None:
 
 
 def active_stage_check(db: Session, record_id: int) -> LabRun | None:
-    return db.scalar(select(LabRun).where(
+    rows = db.scalars(select(LabRun).where(
         LabRun.record_id == record_id,
         LabRun.kind == LAB_RUN_STAGE_CHECK,
         LabRun.status.in_(ACTIVE_LAB_RUN_STATUSES),
-    ).order_by(LabRun.id.desc()))
+    ).order_by(LabRun.id.desc())).all()
+    for row in rows:
+        if row.status in ("running", "recovering"):
+            return row
+        # Pre-enqueued auto stage_check runs stay queued until their trigger
+        # KernelExecution finishes; if that execution was cancelled or failed,
+        # the dormant run must not lock the student out of editing/rerunning.
+        exec_id = (row.snapshot or {}).get("execution_id")
+        if not exec_id:
+            return row
+        execution = db.get(KernelExecution, int(exec_id))
+        if execution is None or execution.status in ("queued", "running", "succeeded"):
+            return row
+    return None
 
 
 def active_recovery(db: Session, record_id: int) -> LabRecovery | None:
@@ -555,11 +570,7 @@ def active_operation(db: Session, record_id: int) -> dict | None:
         return {"kind": "execution", "id": execution.id, "status": execution.status,
                 "cell_id": execution.cell_id,
                 "stage_id": getattr(execution, "stage_id", None)}
-    check = db.scalar(select(LabRun).where(
-        LabRun.record_id == record_id,
-        LabRun.kind == LAB_RUN_STAGE_CHECK,
-        LabRun.status == "running",
-    ).order_by(LabRun.id.desc()))
+    check = active_stage_check(db, record_id)
     if check is not None:
         return {"kind": "stage_check", "id": check.id, "status": check.status,
                 "stage_id": (check.snapshot or {}).get("stage_id"),
@@ -840,8 +851,7 @@ def assert_cell_executable(db: Session, record: ExperimentRecord,
     states = computed_states(db, record, ctx)
     stage_state = states.get(stage_id)
     if stage_state is None or stage_state.status == "locked":
-        if stage_state is None or not _upstream_triggers_executed(db, record, ctx, stage_id):
-            raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
+        raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
     operation = active_operation(db, record.id)
     if operation is not None:
         raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
@@ -1132,12 +1142,14 @@ def apply_stage_attempt(db: Session, record: ExperimentRecord,
     invalidated: list[str] = []
     if stage_status == "passed":
         digest = input_digest or ctx.digests.get(stage_id)
+        keep_confirmed = (
+            row.status == "teacher_confirmed"
+            and bool(row.input_digest)
+            and row.input_digest == digest
+        )
         row.input_digest = digest
         row.passed_attempt_id = attempt.id
-        if row.status == "teacher_confirmed" and row.input_digest == digest:
-            row.status = "teacher_confirmed"
-        else:
-            row.status = "passed"
+        row.status = "teacher_confirmed" if keep_confirmed else "passed"
         row.stale_reason = None
         db.flush()
         states = computed_states(db, record, ctx)
@@ -1230,8 +1242,9 @@ def apply_teacher_decision(db: Session, record: ExperimentRecord,
             row.input_digest = None
         row.stale_reason = None
         db.flush()
-        relocked = _relock_following_stages(db, record, ctx, ctx.index_of(stage_id))
-        invalidated = relocked
+        if row.status not in STAGE_EFFECTIVE_PASSED:
+            relocked = _relock_following_stages(db, record, ctx, ctx.index_of(stage_id))
+            invalidated = relocked
     else:  # pragma: no cover - schema 已限制
         raise api_error(422, "STAGE_CONFIGURATION_INVALID", "不支持的决定类型")
     db.flush()
