@@ -186,6 +186,9 @@ export function resetStudentContext() {
 
 export function useStudentContext() {
   const currentTerm = computed(() => state.terms.find(t => t.id === state.termId) || null)
+  // null waits for the term list. undefined lets the API use its default
+  // when no term is available, including installations without a term calendar.
+  const listTermId = computed(() => state.termId ?? (state.loading ? null : undefined))
   const courses = computed(() => state.allDashboard?.courses || [])
   const offerings = computed(() => buildEntries(courses.value, null))
   const visibleCourses = computed(() => buildEntries(courses.value, currentTerm.value))
@@ -508,6 +511,7 @@ export function useStudentContext() {
   return {
     state: readonly(state),
     currentTerm,
+    listTermId,
     courses,
     offerings,
     visibleCourses,

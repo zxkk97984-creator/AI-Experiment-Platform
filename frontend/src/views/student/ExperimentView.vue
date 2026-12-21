@@ -17,14 +17,14 @@ const router = useRouter()
 const studentContext = useStudentContext()
 
 const items = ref([])
-const summary = ref({ total: 0, not_started: 0, started: 0, submitted: 0, graded: 0 })
+const emptySummary = { total: 0, not_started: 0, started: 0, submitted: 0, graded: 0 }
+const summary = ref(emptySummary)
 const loading = ref(true)
 const failed = ref(false)
 const searchInput = ref('')
 const query = ref('')
 const activeStatus = ref('')
 const sortBy = ref('default')
-const selectedCourse = ref('')
 const selectedKind = ref('')
 const page = ref(1)
 const pageSize = 10
@@ -35,41 +35,46 @@ const requestGuard = createLatestRequestGuard()
 const routeCourseId = computed(() => positiveRouteId(route?.query?.course_id) || '')
 const routeOfferingId = computed(() => positiveRouteId(route?.query?.offering_id) || '')
 
+// Scope the server query before it computes status counts, totals and pages.
+const selectedCourse = computed(() => routeOfferingId.value
+  ? 'offering:' + routeOfferingId.value
+  : routeCourseId.value ? 'course:' + routeCourseId.value : '')
 const courseOptions = computed(() => {
-  const seen = new Map()
-  for (const item of items.value) {
-    if (item.course_title) {
-      seen.set(item.course_title, item.course_title)
-    }
+  const entries = studentContext.visibleCourses.value
+  const options = [{ value: '', label: '全部课程' }]
+  for (const entry of entries) {
+    const value = entry.offeringId ? 'offering:' + entry.offeringId : 'course:' + entry.courseId
+    options.push({
+      value, entry,
+      label: [entry.title, entry.className, entry.code].filter(Boolean).join(' · '),
+    })
   }
-  for (const entry of studentContext.visibleCourses.value || []) {
-    if (entry.title) seen.set(entry.title, entry.title)
+  if (selectedCourse.value && !options.some(option => option.value === selectedCourse.value)) {
+    const title = entries.find(entry => String(entry.courseId) === routeCourseId.value)?.title
+    options.push({ value: selectedCourse.value, label: routeOfferingId.value
+      ? '教学班 #' + routeOfferingId.value : title || '课程 #' + routeCourseId.value })
   }
-  return [
-    { value: '', label: '全部课程' },
-    ...[...seen.keys()].map((title) => ({ value: title, label: title })),
-  ]
+  return options
 })
+
+function changeCourse(value) {
+  const entry = courseOptions.value.find(option => option.value === value)?.entry
+  const nextQuery = { ...route.query }
+  delete nextQuery.course_id
+  delete nextQuery.offering_id
+  if (entry) {
+    nextQuery.course_id = String(entry.courseId)
+    if (entry.offeringId) nextQuery.offering_id = String(entry.offeringId)
+  } else {
+    studentContext.clearCourseSelection()
+  }
+  router.replace({ path: route.path, query: nextQuery })
+}
 
 const hasLessonItems = computed(() => items.value.some((item) => item.entry_kind === 'lesson' || item.lesson_id != null))
 
 const visibleItems = computed(() => {
   let list = items.value
-  if (routeOfferingId.value) {
-    list = list.filter((item) => item.offering_id != null && String(item.offering_id) === routeOfferingId.value)
-  } else if (routeCourseId.value) {
-    const matchedEntry = (studentContext.visibleCourses.value || []).find(
-      (entry) => String(entry.courseId) === routeCourseId.value,
-    )
-    list = list.filter((item) => {
-      if (item.course_id != null) return String(item.course_id) === routeCourseId.value
-      if (matchedEntry?.title) return item.course_title === matchedEntry.title
-      return true
-    })
-  }
-  if (selectedCourse.value) {
-    list = list.filter((item) => item.course_title === selectedCourse.value)
-  }
   if (selectedKind.value === 'module') {
     list = list.filter((item) => item.entry_kind !== 'lesson' && item.lesson_id == null)
   } else if (selectedKind.value === 'lesson') {
@@ -79,22 +84,7 @@ const visibleItems = computed(() => {
 })
 
 const scopeTermLabel = computed(() => studentContext.currentTerm.value?.name || '本学期')
-const scopeCourseLabel = computed(() => {
-  if (selectedCourse.value) return selectedCourse.value
-  if (routeOfferingId.value) {
-    const match = (studentContext.visibleCourses.value || []).find(
-      (entry) => String(entry.offeringId) === routeOfferingId.value,
-    )
-    if (match) return [match.title, match.className].filter(Boolean).join(' · ')
-  }
-  if (routeCourseId.value) {
-    const match = (studentContext.visibleCourses.value || []).find(
-      (entry) => String(entry.courseId) === routeCourseId.value,
-    )
-    if (match) return match.title
-  }
-  return '全部课程'
-})
+const scopeCourseLabel = computed(() => courseOptions.value.find(o => o.value === selectedCourse.value)?.label)
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 
@@ -102,8 +92,12 @@ async function loadCatalog() {
   const sequence = requestGuard.begin()
   loading.value = true
   failed.value = false
+  if (studentContext.listTermId.value === null) return
   try {
     const response = await experimentsAPI.listStudentCatalog({
+      academic_term_id: studentContext.listTermId.value,
+      course_id: routeCourseId.value || undefined,
+      offering_id: routeOfferingId.value || undefined,
       q: query.value || undefined,
       status: activeStatus.value || undefined,
       sort: sortBy.value,
@@ -113,7 +107,7 @@ async function loadCatalog() {
     if (!requestGuard.isLatest(sequence)) return
     const data = response.data
     items.value = data.items || []
-    summary.value = data.summary || summary.value
+    summary.value = data.summary || emptySummary
     total.value = data.total || 0
     if (page.value > Math.max(1, Math.ceil(total.value / pageSize))) {
       page.value = Math.max(1, Math.ceil(total.value / pageSize))
@@ -121,6 +115,8 @@ async function loadCatalog() {
   } catch {
     if (!requestGuard.isLatest(sequence)) return
     items.value = []
+    summary.value = emptySummary
+    total.value = 0
     failed.value = true
   } finally {
     if (requestGuard.isLatest(sequence)) loading.value = false
@@ -149,15 +145,8 @@ function enterExperiment(entry) {
 }
 
 function clearLocalFilters() {
-  selectedCourse.value = ''
   selectedKind.value = ''
-  if (typeof router.replace === 'function' && route?.path && (route.query?.course_id || route.query?.offering_id)) {
-    const nextQuery = { ...route.query }
-    delete nextQuery.course_id
-    delete nextQuery.offering_id
-    router.replace({ path: route.path, query: nextQuery }).catch?.(() => {})
-  }
-  studentContext.clearCourseSelection()
+  changeCourse('')
 }
 
 watch(searchInput, (value) => {
@@ -167,13 +156,24 @@ watch(searchInput, (value) => {
     if (query.value === nextQuery) return
     query.value = nextQuery
     page.value = 1
-    loadCatalog()
   }, 350)
 })
 
-watch([activeStatus, sortBy, page], loadCatalog)
-
-onMounted(loadCatalog)
+watch(sortBy, () => { page.value = 1 })
+onMounted(() => {
+  // The sidebar restores a saved term while mounting. Start both watchers
+  // together afterwards so that restoration cannot cancel the first page.
+  const scope = [routeCourseId, routeOfferingId, studentContext.listTermId]
+  watch(scope, () => {
+    items.value = []
+    total.value = 0
+    summary.value = emptySummary
+    selectedKind.value = ''
+    page.value = 1
+    requestGuard.invalidate()
+  })
+  watch([activeStatus, sortBy, page, query, ...scope], loadCatalog, { immediate: true, flush: 'post' })
+})
 onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
 </script>
 
@@ -229,7 +229,7 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
         @open="enterExperiment"
         @update:query="searchInput = $event"
         @update:sort-by="sortBy = $event"
-        @update:selected-course="selectedCourse = $event"
+        @update:selected-course="changeCourse"
         @update:selected-kind="selectedKind = $event"
         @select-status="selectStatus"
       />

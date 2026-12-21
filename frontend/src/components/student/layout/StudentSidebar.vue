@@ -34,6 +34,7 @@ const switcherMenu = ref(null)
 const resolvedMode = computed(() => resolveStudentSidebarMode(route, props.mode))
 const isHome = computed(() => route.name === 'StudentHome' || route.path === '/student')
 const isCourseFilterList = computed(() => STUDENT_COURSE_FILTER_ROUTES.has(route.name))
+const allCoursesSelected = computed(() => !route.query.course_id && !route.query.offering_id)
 const visibleCourses = computed(() => context.visibleCourses.value)
 const currentTermLabel = computed(() => (
   context.currentTerm.value?.name
@@ -80,6 +81,10 @@ function entryMeta(entry) {
 }
 
 function isEntryActive(entry) {
+  if (isCourseFilterList.value) {
+    if (route.query.offering_id) return String(entry.offeringId) === String(route.query.offering_id)
+    return String(entry.courseId) === String(route.query.course_id)
+  }
   if (context.state.courseId !== entry.courseId) return false
   if (entry.offeringId != null) return context.state.offeringId === entry.offeringId
   return context.state.offeringId == null
@@ -129,13 +134,14 @@ function onSwitcherKey(event) {
 }
 
 function chooseTerm(term) {
+  const changed = context.state.termId !== term.id
   context.setTerm(term.id)
   closeSwitcher({ restore: true })
-  if (isHome.value) {
+  if (changed && (isHome.value || isCourseFilterList.value)) {
     const query = { ...route.query }
     delete query.course_id
     delete query.offering_id
-    router.replace({ path: '/student', query })
+    router.replace({ path: route.path, query })
   }
 }
 
@@ -427,8 +433,8 @@ onBeforeUnmount(() => {
         type="button"
         class="ws-side-link"
         style="margin-top:6px"
-        :class="{ 'is-active': context.state.courseId == null }"
-        :aria-pressed="context.state.courseId == null"
+        :class="{ 'is-active': allCoursesSelected }"
+        :aria-pressed="allCoursesSelected"
         @click="chooseAllCourses"
       >
         全部课程

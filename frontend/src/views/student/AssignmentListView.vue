@@ -16,10 +16,12 @@ import { useStudentContext } from '../../stores/studentContext.js'
 import { fetchAllPages } from '../../utils/pagination.js'
 import { normalizeAssignmentTask, taskStatus } from '../../utils/studentUi.js'
 import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const route = useRoute()
 const router = useRouter()
 const studentContext = useStudentContext()
+const requests = createLatestRequestGuard()
 
 const DAY = 86400000
 const tasks = ref([])
@@ -52,6 +54,7 @@ let clock
 function refreshTime() { now.value = Date.now() }
 
 function toNonNegativeInt(value) {
+  if (value == null) return null
   const num = Number(value)
   return Number.isInteger(num) && num >= 0 ? num : null
 }
@@ -78,12 +81,16 @@ function enrichAssignmentTask(item, map, t) {
 }
 
 async function loadAssignments() {
+  const sequence = requests.begin()
+  const termId = studentContext.listTermId.value
   loading.value = true
   error.value = false
+  if (termId === null) return
   const [aRes, cRes] = await Promise.allSettled([
-    fetchAllPages((params) => assignmentsAPI.list(params)),
+    fetchAllPages((params) => assignmentsAPI.list({ ...params, academic_term_id: termId })),
     fetchAllPages((params) => coursesAPI.list(params)),
   ])
+  if (!requests.isLatest(sequence)) return
   const courses = cRes.status === 'fulfilled' ? cRes.value : []
   courseMap.value = Object.fromEntries(courses.map((c) => [c.id, c]))
 
@@ -101,10 +108,15 @@ async function loadAssignments() {
   loading.value = false
 }
 
+const scopedTasks = computed(() => tasks.value.filter(task => (
+  (!filters.courseId || String(task.courseId) === filters.courseId)
+  && (!filters.offeringId || String(task.offeringId) === filters.offeringId)
+)))
+
 const statusCounts = computed(() => {
-  const counts = { all: tasks.value.length, pending: 0, overdue: 0, submitted: 0 }
+  const counts = { all: scopedTasks.value.length, pending: 0, overdue: 0, submitted: 0 }
   const t = now.value
-  for (const task of tasks.value) {
+  for (const task of scopedTasks.value) {
     const s = taskStatus(task, t)
     if (s === 'overdue') counts.overdue++
     else if (s === 'submitted') counts.submitted++
@@ -118,7 +130,7 @@ const nearestDeadline = computed(() => {
   const t = now.value
   let next = null
   let missed = null
-  for (const task of tasks.value) {
+  for (const task of scopedTasks.value) {
     if (task.submitted || task.dueAt == null) continue
     if (task.dueAt >= t) next = Math.min(next ?? Infinity, task.dueAt)
     else missed = Math.max(missed ?? -Infinity, task.dueAt)
@@ -127,13 +139,9 @@ const nearestDeadline = computed(() => {
 })
 
 const filteredTasks = computed(() => {
-  let list = tasks.value
+  let list = scopedTasks.value
   const t = now.value
   if (filters.status !== 'all') list = list.filter((task) => taskStatus(task, t) === filters.status)
-  if (filters.courseId) list = list.filter((task) => String(task.courseId) === filters.courseId)
-  if (filters.offeringId) {
-    list = list.filter((task) => task.offeringId == null || String(task.offeringId) === filters.offeringId)
-  }
   const query = filters.query.trim().toLowerCase()
   if (query) list = list.filter((task) => task.title.toLowerCase().includes(query))
   if (filters.time === 'today') {
@@ -307,11 +315,16 @@ watch(pageCount, (count) => {
 })
 
 onMounted(() => {
-  loadAssignments()
+  watch(studentContext.listTermId, () => {
+    page.value = 1
+    tasks.value = []
+    loadAssignments()
+  }, { immediate: true })
   clock = window.setInterval(refreshTime, 30_000)
   window.addEventListener('focus', refreshTime)
 })
 onBeforeUnmount(() => {
+  requests.invalidate()
   window.clearInterval(clock)
   window.removeEventListener('focus', refreshTime)
 })

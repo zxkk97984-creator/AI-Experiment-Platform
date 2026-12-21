@@ -241,12 +241,13 @@ function scheduleRefresh() {
 }
 
 async function loadExams() {
-  if (loading.value) return
+  const termId = context.listTermId.value
+  if (loading.value || termId === null) return
   clearTimeout(refreshTimer)
   loading.value = true
   const seq = ++loadSeq
   try {
-    const items = await fetchAllPages((params) => examsAPI.list(params))
+    const items = await fetchAllPages((params) => examsAPI.list({ ...params, academic_term_id: termId }))
     if (disposed || seq !== loadSeq) return
     exams.value = items
     failed.value = false
@@ -272,12 +273,6 @@ function syncCourseFromRoute() {
   const oid = Number(route.query?.offering_id)
   if (Number.isSafeInteger(cid) && cid > 0) {
     selectedCourseKey.value = Number.isSafeInteger(oid) && oid > 0 ? `o:${cid}:${oid}` : `c:${cid}`
-    return
-  }
-  if (context.state.courseId != null) {
-    selectedCourseKey.value = context.state.offeringId != null
-      ? `o:${context.state.courseId}:${context.state.offeringId}`
-      : `c:${context.state.courseId}`
     return
   }
   selectedCourseKey.value = 'all'
@@ -363,7 +358,15 @@ watch(() => auth.user?.id ?? null, (nextId, prevId) => {
 
 onMounted(() => {
   syncCourseFromRoute()
-  loadExams()
+  watch(context.listTermId, () => {
+    loadSeq += 1
+    clearTimeout(refreshTimer)
+    exams.value = []
+    waitingExam.value = null
+    failed.value = false
+    loading.value = false
+    loadExams()
+  }, { immediate: true })
   document.addEventListener('visibilitychange', refreshIfVisible)
   window.addEventListener('online', refreshIfVisible)
 })
