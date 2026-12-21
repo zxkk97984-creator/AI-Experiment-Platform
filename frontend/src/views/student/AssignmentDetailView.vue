@@ -11,7 +11,10 @@ import { assignmentsAPI } from '../../api/assignments.js'
 import { judgeAPI } from '../../api/judge.js'
 import { useAppStore } from '../../stores/app.js'
 import { useStudentContext } from '../../stores/studentContext.js'
-import { hasPublishedScore, isSubmissionComplete, resultStatus, showGradingBreakdown } from '../../utils/submissionResult.js'
+import {
+  gradingSourceLabel, hasHistoricalAIGradingBreakdown, hasPublishedScore,
+  isSubmissionComplete, resultStatus, reviewHistoryText, showGradingBreakdown,
+} from '../../utils/submissionResult.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
@@ -195,12 +198,22 @@ const currentGradingMode = computed(() => currentQuestion.value?.grading_mode ||
 const displayStatus = computed(() => resultStatus(submitResult.value))
 const resultLabel = computed(() => {
   const status = displayStatus.value
+  if (status === 'manual' || submitResult.value?.grading_source === 'manual') {
+    return `✓ ${gradingSourceLabel(submitResult.value) || '教师已人工评定'}`
+  }
   if (status !== 'graded') return SUBMIT_STATUS_LABEL[status] || status
   const source = submitResult.value?.grading_source
   if (source === 'ai') return '✓ AI 评分完成'
   if (source === 'auto') return '✓ 自动判题完成'
   return '✓ 评分完成'
 })
+const teacherReviewHistory = computed(() => (
+  Array.isArray(submitResult.value?.review_history) ? submitResult.value.review_history : []
+))
+const showOriginalAiReference = computed(() => (
+  submitResult.value?.grading_source === 'manual'
+  && submitResult.value?.original_ai_score != null
+))
 const submitSucceeded = computed(() => ['accepted', 'graded', 'manual'].includes(displayStatus.value))
 
 const currentCompleted = computed(() => {
@@ -276,7 +289,12 @@ const envAllowedText = computed(() => {
   if (!summary || summary.import_policy_mode !== 'restricted') return ''
   return (summary.allowed_imports || []).join(' · ')
 })
-const submitDiagnostic = computed(() => submitResult.value?.diagnostic || null)
+const submitDiagnostic = computed(() => (
+  submitResult.value?.grading_source === 'manual' ? null : submitResult.value?.diagnostic || null
+))
+const historicalSubmitDiagnostic = computed(() => (
+  submitResult.value?.grading_source === 'manual' ? submitResult.value?.diagnostic || null : null
+))
 const testDiagnostic = computed(() => testResult.value?.diagnostic || null)
 
 const selfTestSummaryText = computed(() => {
@@ -1438,11 +1456,33 @@ function openSubmissionDetail(submissionId) {
                     <p v-if="submitDiagnostic" class="result-diagnostic">
                       {{ submitDiagnostic.message }}
                     </p>
+                    <details v-if="historicalSubmitDiagnostic" class="diagnostic-history">
+                      <summary>历史运行诊断（教师评定前）</summary>
+                      <p class="result-diagnostic">{{ historicalSubmitDiagnostic.message }}</p>
+                    </details>
                     <div class="result-meta ws-mono">
                       <span v-if="hasPublishedScore(submitResult) && submitResult.score != null && !showGradingBreakdown(submitResult)">
                         得分：{{ submitResult.score }}
                       </span>
                       <span v-if="submitResult?.execution_time_ms != null">{{ submitResult.execution_time_ms }} ms</span>
+                    </div>
+                    <div
+                      v-if="submitResult?.grading_source === 'manual' && (showOriginalAiReference || teacherReviewHistory.length)"
+                      class="teacher-review-evidence"
+                      data-testid="teacher-review-evidence"
+                    >
+                      <p v-if="showOriginalAiReference">
+                        原始 AI 参考：{{ submitResult.original_ai_score }} 分
+                        <template v-if="submitResult.score != null"> · 当前最终得分：{{ submitResult.score }} 分</template>
+                      </p>
+                      <details v-if="teacherReviewHistory.length">
+                        <summary>教师复核记录（{{ teacherReviewHistory.length }} 次）</summary>
+                        <ol>
+                          <li v-for="(entry, index) in teacherReviewHistory" :key="index">
+                            {{ reviewHistoryText(entry) }}
+                          </li>
+                        </ol>
+                      </details>
                     </div>
                   </template>
                 </div>
@@ -1452,6 +1492,18 @@ function openSubmissionDetail(submissionId) {
                   :breakdown="submitResult.grading_breakdown"
                   class="ai-breakdown-wrap"
                 />
+                <details
+                  v-if="!submitPolling && hasHistoricalAIGradingBreakdown(submitResult)"
+                  class="ai-history-details"
+                >
+                  <summary>原始 AI 评分详情（历史参考）</summary>
+                  <p class="ws-help">以下为教师复核前的 AI 建议与依据，最终成绩以教师复核结果为准。</p>
+                  <StudentAIGradingResult
+                    :breakdown="submitResult.grading_breakdown"
+                    heading="原始 AI 评分详情"
+                    score-label="原始 AI 参考"
+                  />
+                </details>
 
                 <div
                   v-if="!submitPolling && !submitResult?.grading_breakdown && currentGradingMode === 'shadow' && displayStatus === 'accepted'"

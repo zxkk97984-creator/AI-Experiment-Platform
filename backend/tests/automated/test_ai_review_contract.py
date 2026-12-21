@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
 from sqlalchemy import func, select
 
 from app.models import (
@@ -312,3 +313,190 @@ def test_confirm_fails_closed_for_inflight_missing_score_stale_and_outsiders(
         assert db.scalar(select(func.count()).select_from(AuditEvent).where(
             AuditEvent.action == "ai_grade.review_confirmed")) == 0
         assert db.get(CodeGrade, missing["grade_id"]).result_revision == 0
+
+
+def _student_result(client, submission_id):
+    token, _ = login(client, "student")
+    response = client.get(
+        f"/api/v1/judge/submissions/{submission_id}/result",
+        headers=auth_header(token),
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _unified_row(client, teacher_headers, course_id, submission_id, *, status="graded"):
+    response = client.get(
+        "/api/v1/submissions/unified",
+        headers=teacher_headers,
+        params={"kind": "assignment", "course_id": course_id, "status": status, "page_size": 50},
+    )
+    assert response.status_code == 200, response.text
+    return next(row for row in response.json()["items"] if row["id"] == submission_id)
+
+
+def test_student_result_reports_confirmed_teacher_review_not_ai_completion(client, db_session_factory):
+    ids = _setup_grade(db_session_factory, needs_review=True, result_revision=0, final_score=54.8037)
+    headers = _teacher_headers(client, db_session_factory)
+    confirmed = client.post(
+        f"{API}/grades/{ids['grade_id']}/confirm", headers=headers,
+        json={"expected_result_revision": 0, "reason": "逐项核对评分证据，确认不改分"},
+    )
+    assert confirmed.status_code == 200, confirmed.text
+
+    result = _student_result(client, ids["submission_id"])
+    assert result["grading_source"] == "manual"
+    assert result["grading_source_label"] == "教师已复核，分数未变"
+    assert result["teacher_review_action"] == "confirmed"
+    assert result["original_ai_score"] == pytest.approx(54.8037)
+    assert result["score"] == pytest.approx(54.8037)
+    assert result["score_finalized"] is True
+    assert len(result["review_history"]) == 1
+    entry = result["review_history"][0]
+    assert entry["action"] == "confirmed"
+    assert entry["score_before"] == entry["score_after"] == pytest.approx(54.8037)
+    assert entry["changed"] is False
+    # 学生侧只公开可核对的分数与动作，不返回教师内部审计理由。
+    assert "reason" not in entry
+    assert "逐项核对评分证据，确认不改分" not in str(result["review_history"])
+    assert "original_snapshot" not in str(result["review_history"])
+    assert "actor_id" not in str(result["review_history"])
+
+    teacher_detail = client.get(
+        f"/api/v1/judge/submissions/{ids['submission_id']}/teacher", headers=headers,
+    ).json()
+    assert teacher_detail["grading_source"] == "manual"
+    assert teacher_detail["grading_source_label"] == "教师已复核，分数未变"
+    assert teacher_detail["teacher_review_action"] == "confirmed"
+    assert teacher_detail["original_ai_score"] == pytest.approx(54.8037)
+
+    row = _unified_row(client, headers, ids["course_id"], ids["submission_id"])
+    assert row["grading_source"] == "manual"
+    assert row["grading_source_label"] == "教师已复核，分数未变"
+    assert row["teacher_review_action"] == "confirmed"
+    assert row["original_ai_score"] == pytest.approx(54.8037)
+
+
+def test_student_result_tracks_override_high_low_and_repeat_history(client, db_session_factory):
+    ids = _setup_grade(db_session_factory, needs_review=True, result_revision=0, final_score=44.5533)
+    headers = _teacher_headers(client, db_session_factory)
+    url = f"{API}/grades/{ids['grade_id']}/override"
+
+    for revision, target, reason in (
+        (0, "60", "教师复核后上调至 60"),
+        (1, "70", "再次复核上调至 70"),
+        (2, "35", "复核发现核心逻辑错误，下调至 35"),
+    ):
+        changed = client.post(url, headers=headers, json={
+            "expected_result_revision": revision, "final_score_100": target, "reason": reason,
+        })
+        assert changed.status_code == 200, changed.text
+
+    result = _student_result(client, ids["submission_id"])
+    assert result["grading_source"] == "manual"
+    assert result["grading_source_label"] == "教师已调整评分"
+    assert result["teacher_review_action"] == "adjusted"
+    assert result["original_ai_score"] == pytest.approx(44.5533)
+    assert result["score"] == pytest.approx(35.0)
+    # 历史 AI 详情保留原始建议分，不把教师最后一次调整值冒充 AI 分。
+    assert result["grading_breakdown"]["final_score_100"] == pytest.approx(44.5533)
+    assert result["grading_breakdown"]["algorithm_score"] == pytest.approx(14.68)
+    history = result["review_history"]
+    assert [(row["action"], row["score_before"], row["score_after"]) for row in history] == [
+        ("adjusted", pytest.approx(44.5533), pytest.approx(60.0)),
+        ("adjusted", pytest.approx(60.0), pytest.approx(70.0)),
+        ("adjusted", pytest.approx(70.0), pytest.approx(35.0)),
+    ]
+    assert all("reason" not in row for row in history)
+    assert "复核发现核心逻辑错误" not in str(result)
+    assert [row["result_revision"] for row in history] == [1, 2, 3]
+    assert all(row["changed"] is True for row in history)
+
+    row = _unified_row(client, headers, ids["course_id"], ids["submission_id"])
+    assert row["grading_source"] == "manual"
+    assert row["grading_source_label"] == "教师已调整评分"
+    assert row["teacher_review_action"] == "adjusted"
+    assert row["original_ai_score"] == pytest.approx(44.5533)
+    assert row["score"] == pytest.approx(35.0)
+
+
+def test_direct_manual_zero_and_ordinary_auto_keep_distinct_sources(client, db_session_factory):
+    from tests.automated.conftest import make_submission
+
+    manual_id = make_submission(
+        db_session_factory, status="review_required", grading_status="completed",
+        score=None, result_revision=0, result_details={"diagnostic": {"code": "MISSING_GRADING_BASELINE"}},
+    )
+    headers = _teacher_headers(client, db_session_factory)
+    graded = client.patch(
+        f"/api/v1/judge/submissions/{manual_id}/manual-score", headers=headers,
+        json={"score": 0, "reason": "缺可信基线，教师核阅后人工定为 0 分", "expected_result_revision": 0},
+    )
+    assert graded.status_code == 200, graded.text
+    manual = _student_result(client, manual_id)
+    assert manual["score"] == 0
+    assert manual["score_finalized"] is True
+    assert manual["grading_source"] == "manual"
+    assert manual["grading_source_label"] == "教师已人工评定"
+    assert manual["teacher_review_action"] == "manual"
+    assert manual["original_ai_score"] is None
+    assert manual["review_history"][-1]["action"] == "manual"
+    assert manual["review_history"][-1]["score_after"] == 0
+
+    auto_id = make_submission(
+        db_session_factory, status="graded", grading_status="completed",
+        score=88.0, result_revision=1, result_details={"tests": "passed"},
+    )
+    auto = _student_result(client, auto_id)
+    assert auto["grading_source"] == "auto"
+    assert auto["grading_source_label"] == "自动判题完成"
+    assert auto["teacher_review_action"] is None
+    assert auto["original_ai_score"] is None
+    assert auto["review_history"] == []
+
+    ai_ids = _setup_grade(db_session_factory, needs_review=False, result_revision=0, final_score=72.0)
+    with db_session_factory() as db:
+        target = db.get(Submission, ai_ids["submission_id"])
+        target.score = 72.0
+        target.status = "graded"
+        db.commit()
+    ai = _student_result(client, ai_ids["submission_id"])
+    assert ai["grading_source"] == "ai"
+    assert ai["grading_source_label"] == "AI 评分完成"
+    assert ai["teacher_review_action"] is None
+    assert ai["original_ai_score"] is None
+    assert ai["review_history"] == []
+
+
+def test_override_expires_after_later_ai_regrade_revision(client, db_session_factory):
+    ids = _setup_grade(db_session_factory, needs_review=False, result_revision=0, final_score=44.5533)
+    headers = _teacher_headers(client, db_session_factory)
+    changed = client.post(
+        f"{API}/grades/{ids['grade_id']}/override", headers=headers,
+        json={"expected_result_revision": 0, "final_score_100": "60", "reason": "首次教师调整"},
+    )
+    assert changed.status_code == 200, changed.text
+    # 模拟后续 AI 再次评分成功：修订号前进，旧 GradeOverride 仍留在审计表。
+    with db_session_factory() as db:
+        grade = db.get(CodeGrade, ids["grade_id"])
+        target = db.get(Submission, ids["submission_id"])
+        grade.result_revision = 2
+        grade.status = "completed"
+        grade.needs_teacher_review = False
+        grade.final_score_100 = 66.0
+        target.score = 66.0
+        target.status = "graded"
+        db.commit()
+
+    result = _student_result(client, ids["submission_id"])
+    assert result["score"] == pytest.approx(66.0)
+    assert result["grading_source"] == "ai"
+    assert result["grading_source_label"] == "AI 评分完成"
+    assert result["teacher_review_action"] is None
+    assert result["original_ai_score"] is None
+    assert result["review_history"] == []
+    row = _unified_row(client, headers, ids["course_id"], ids["submission_id"])
+    assert row["grading_source"] == "ai"
+    assert row["grading_source_label"] == "AI 评分完成"
+    assert row["teacher_review_action"] is None
+    assert row["original_ai_score"] is None

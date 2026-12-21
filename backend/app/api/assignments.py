@@ -12,6 +12,7 @@ from app.errors import api_error
 from app.models import (
     Assignment,
     Course,
+    CourseOffering,
     JudgeQuestion,
     JudgeGradingVersion,
     QuestionRubric,
@@ -185,6 +186,7 @@ def _assignment_with_summary(db: Session, assignment: Assignment) -> AssignmentR
 @router.get("", response_model=PaginatedResponse)
 def list_assignments(
     course_id: int | None = None,
+    academic_term_id: int | None = None,
     q: str | None = Query(default=None, max_length=120),
     status_filter: Literal["draft", "published"] | None = Query(default=None, alias="status"),
     deadline: Literal["open", "ended"] | None = Query(default=None),
@@ -208,6 +210,12 @@ def list_assignments(
     if offering_id is not None:
         query = query.where(Assignment.offering_id == offering_id)
         count_query = count_query.where(Assignment.offering_id == offering_id)
+    if academic_term_id is not None:
+        term_offering_ids = select(CourseOffering.id).where(
+            CourseOffering.academic_term_id == academic_term_id
+        )
+        query = query.where(Assignment.offering_id.in_(term_offering_ids))
+        count_query = count_query.where(Assignment.offering_id.in_(term_offering_ids))
     if status_filter is not None:
         query = query.where(Assignment.status == status_filter)
         count_query = count_query.where(Assignment.status == status_filter)

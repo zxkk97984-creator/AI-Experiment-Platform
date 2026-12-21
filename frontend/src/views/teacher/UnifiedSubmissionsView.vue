@@ -28,6 +28,7 @@ const context = useSubmissionContext()
 const PAGE_SIZE = 10
 const VALID_KINDS = ['all', 'experiment', 'assignment', 'exam']
 const VALID_STATUSES = ['all', 'pending', 'pending_grading', 'graded', 'review_required', 'failed']
+const VALID_REVIEW_KINDS = ['manual', 'ai']
 const VALID_SORTS = ['submitted_desc', 'submitted_asc']
 
 function parseQuery(query) {
@@ -41,12 +42,15 @@ function parseQuery(query) {
   if (!status && readString(raw.review_status, '')) status = 'pending_grading'
   if (!status) status = 'pending'
   if (!VALID_STATUSES.includes(status)) status = 'pending'
+  const reviewKind = VALID_REVIEW_KINDS.includes(readString(raw.review_kind, ''))
+    ? readString(raw.review_kind, '') : ''
   return {
     q: readString(raw.q, ''),
     courseId: readString(raw.course_id, ''),
     offeringId: readString(raw.offering_id, ''),
     kind,
     status,
+    reviewKind,
     entry: entryId ? submissionEntry({ id: entryId, kind, entry_type: entryType || undefined }) : null,
     sort: VALID_SORTS.includes(readString(raw.sort, '')) ? readString(raw.sort, '') : 'submitted_desc',
     page: positiveInt(raw.page) || 1,
@@ -57,7 +61,8 @@ function parseQuery(query) {
 const initial = parseQuery(route.query)
 const filters = reactive({
   q: initial.q, courseId: initial.courseId, offeringId: initial.offeringId,
-  kind: initial.kind, status: initial.status, entry: initial.entry, sort: initial.sort,
+  kind: initial.kind, status: initial.status, reviewKind: initial.reviewKind,
+  entry: initial.entry, sort: initial.sort,
 })
 const page = ref(initial.page)
 const originFrom = ref(initial.from)
@@ -107,6 +112,9 @@ function toneClass(tone) {
   return map[tone] || ''
 }
 function statusInfo(row) {
+  if (row.status === 'review_required' && row.review_kind === 'manual') {
+    return { label: '待人工评定', tone: 'is-warn' }
+  }
   const base = statusMap[row.status] || { label: row.status || '—', tone: '' }
   return { label: base.label, tone: row.status_tone ? toneClass(row.status_tone) : base.tone }
 }
@@ -224,7 +232,8 @@ const headingContext = computed(() => {
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / PAGE_SIZE)))
 const hasNarrowFilters = computed(() => Boolean(
-  filters.q.trim() || filters.courseId || filters.offeringId || filters.entry || filters.kind !== 'all',
+  filters.q.trim() || filters.courseId || filters.offeringId || filters.entry
+  || filters.kind !== 'all' || filters.reviewKind,
 ))
 const hasAnyFilter = computed(() => Boolean(hasNarrowFilters.value || filters.status !== 'pending'))
 const tabs = computed(() => [
@@ -256,6 +265,7 @@ function currentQueryObject() {
     offering_id: filters.offeringId,
     kind: filters.kind !== 'all' ? filters.kind : '',
     status: filters.status !== 'pending' ? filters.status : '',
+    review_kind: filters.reviewKind || '',
     entry_id: filters.entry ? filters.entry.id : '',
     entry_type: filters.entry?.entryType || '',
     sort: filters.sort !== 'submitted_desc' ? filters.sort : '',
@@ -297,6 +307,7 @@ async function load() {
       page_size: PAGE_SIZE,
       kind: filters.kind,
       status: filters.status,
+      review_kind: filters.reviewKind || undefined,
       sort: filters.sort,
     }
     if (filters.q.trim()) params.q = filters.q.trim()
@@ -365,8 +376,11 @@ watch(() => filters.q, () => {
 })
 
 function setStatus(status) {
-  if (!VALID_STATUSES.includes(status) || filters.status === status) return
+  if (!VALID_STATUSES.includes(status)) return
+  const sameStatus = filters.status === status
+  if (sameStatus && !(status === 'review_required' && filters.reviewKind)) return
   filters.status = status
+  if (status !== 'review_required' || sameStatus) filters.reviewKind = ''
   onFilterChange()
 }
 
@@ -388,6 +402,7 @@ function clearFilters() {
   filters.entry = null
   filters.kind = 'all'
   filters.status = 'pending'
+  filters.reviewKind = ''
   filters.sort = 'submitted_desc'
   if (!suppressNextSearch) suppressNextSearch = false
   reloadFromFirstPage()
@@ -406,6 +421,7 @@ function applyRouteQuery(query) {
   filters.offeringId = parsed.offeringId
   filters.kind = parsed.kind
   filters.status = parsed.status
+  filters.reviewKind = parsed.reviewKind
   filters.entry = parsed.entry
   filters.sort = parsed.sort
   page.value = parsed.page
@@ -459,6 +475,7 @@ function openRow(row) {
 
 function actionLabel(row) {
   if (isReadonly.value) return '查看'
+  if (row.status === 'review_required' && row.review_kind === 'manual') return '人工评定'
   if (row.status === 'pending_grading') return '批改'
   if (row.status === 'review_required') return '复核'
   return '查看'
@@ -516,6 +533,9 @@ onBeforeUnmount(() => {
           @click="setStatus(tab.key)"
         >{{ tab.label }} <span class="sm-tab-count">{{ tab.count }}</span></button>
       </nav>
+      <p v-if="filters.reviewKind === 'manual'" class="ta-help" role="status">
+        当前仅看“作业待人工评定”：业务状态待复核，且没有被有效 AI 待复核记录覆盖的作业提交。
+      </p>
 
       <section class="sm-filters" aria-label="提交筛选">
         <div class="sm-search">

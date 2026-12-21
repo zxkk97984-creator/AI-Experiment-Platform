@@ -1136,6 +1136,9 @@ onBeforeUnmount(() => {
                 >
                   <span class="aside-row-copy">
                     <span class="aside-row-title">{{ item.title }}</span>
+                    <span v-if="item.grading_source_label" class="aside-row-meta">
+                      {{ item.grading_source_label }}
+                    </span>
                     <span class="aside-row-meta">{{ item.feedback || '暂无文字反馈' }}</span>
                   </span>
                   <span class="ws-mono aside-score" :class="scoreTone(item)">

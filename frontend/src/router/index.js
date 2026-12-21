@@ -21,13 +21,13 @@ const routes = [
   { path: '/teacher/materials', name: 'TeacherCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials', 'teacher'), component: () => import('../views/teacher/CourseManageView.vue'), meta: { role: 'teacher' } },
   { path: '/teacher/offerings', name: 'TeacherOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'teacher' } },
   { path: '/teacher/offerings/:id', name: 'TeacherOfferingDetailView', component: () => import('../views/shared/OfferingDetailView.vue'), meta: { role: 'teacher' } },
-  { path: '/admin/materials', name: 'AdminCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials', 'admin'), component: () => import('../views/teacher/CourseManageView.vue'), meta: { role: 'admin' } },
+  { path: '/admin/materials', name: 'AdminCourseMaterialsView', beforeEnter: legacyCourseRedirect('materials', 'admin', { stayWhenEmpty: true }), component: () => import('../views/admin/AdminCourseContextChooser.vue'), meta: { role: 'admin', resourceTab: 'materials' } },
   { path: '/admin/offerings', name: 'AdminOfferingsView', component: () => import('../views/shared/OfferingsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/offerings/:id', name: 'AdminOfferingDetailView', component: () => import('../views/shared/OfferingDetailView.vue'), meta: { role: 'admin' } },
 
   { path: '/student/gradebook', name: 'StudentGradebook', beforeEnter: legacyCourseRedirect('grades'), component: () => import('../views/student/CourseListView.vue'), meta: { role: 'student' } },
   { path: '/teacher/gradebook', name: 'TeacherGradebook', beforeEnter: legacyCourseRedirect('grades', 'teacher'), component: () => import('../views/teacher/CourseManageView.vue'), meta: { role: 'teacher' } },
-  { path: '/admin/gradebook', name: 'AdminGradebook', beforeEnter: legacyCourseRedirect('grades', 'admin'), component: () => import('../views/teacher/CourseManageView.vue'), meta: { role: 'admin' } },
+  { path: '/admin/gradebook', name: 'AdminGradebook', beforeEnter: legacyCourseRedirect('grades', 'admin', { stayWhenEmpty: true }), component: () => import('../views/admin/AdminCourseContextChooser.vue'), meta: { role: 'admin', resourceTab: 'grades' } },
   // Student
   { path: '/student', name: 'StudentHome', component: () => import('../views/student/DashboardView.vue'), meta: { role: 'student' } },
   { path: '/student/courses', name: 'StudentCourses', component: () => import('../views/student/CourseListView.vue'), meta: { role: 'student' } },

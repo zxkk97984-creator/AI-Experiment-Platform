@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.models import (
     CodeGrade,
+    ExamQuestion,
     JudgeQuestion,
     QuestionRubric,
     Submission,
@@ -212,11 +213,10 @@ def create_assignment_ai_grades(
 
 
 def _task_for_ai_question(question: JudgeQuestion) -> dict:
-    from .tasks import BASIC_TASKS, DATA_TASKS
-    for task in BASIC_TASKS + DATA_TASKS:
-        if task["function_name"] == question.function_name:
-            return task
-    return BASIC_TASKS[0]
+    from .tasks import task_variant_for
+
+    variant = (question.teacher_constraints or {}).get("seed_task_variant")
+    return task_variant_for(question.function_name, variant)
 
 
 def _dimension_score(profile: dict, rng, max_score: int, archetype: str) -> float:
@@ -340,6 +340,13 @@ def create_exam_ai_grades(
                 # 需复核的 AI 场景由章节测验和作业承载。
                 if exam.exam_kind == "midterm":
                     needs_review = False
+                elif sub.status == "review_required":
+                    # 预留给讲评样例的人工复核提交必须有真实待复核 AI 记录；
+                    # 不能父级 review_required 而子 CodeGrade 已完成，制造假待办。
+                    needs_review = True
+                elif sub.status == "submitted":
+                    # 演示“已交卷待汇总”的中间态：AI 子结果可完成，父级尚无总分。
+                    needs_review = False
                 exam_kind = exam.exam_kind
 
                 released_at = (
@@ -391,6 +398,97 @@ def create_exam_ai_grades(
     return count
 
 
+def prepare_exam_grading_fixtures(db: Session, clock: DemoClock, users: dict, exams: dict) -> int:
+    """Ensure demo code questions have a credible active version before any exam starts.
+
+    Submissions freeze their version map at start, so these versions must exist
+    before ``create_exam_submissions``. All writes stay in the caller's seed
+    transaction (the grading-version service defaults to flush-only).
+    """
+    from app.services import grading_version_service as grading_versions
+    from app.services.grading_values import encode_value
+
+    prepared = 0
+    for exam in exams.values():
+        code_questions = db.scalars(
+            select(ExamQuestion).where(
+                ExamQuestion.exam_id == exam.id,
+                ExamQuestion.question_type == "code",
+            )
+        ).all()
+        for question in code_questions:
+            task = _task_for_exam_question(question)
+            rubric = _ensure_rubric(db, question, task, is_exam=True, clock=clock)
+            existing = grading_versions.active_version_for(
+                db, question_kind="exam", question_id=question.id,
+            )
+            if existing is None:
+                task_cases = list(task.get("cases") or [])
+                if not task_cases:
+                    raise RuntimeError(f"演示考试代码题 {question.id} 缺少可信用例")
+                functional_cases = []
+                for index, case in enumerate(task_cases):
+                    functional_cases.append({
+                        "id": f"EXAM-F-{index + 1}",
+                        "input": encode_value(tuple(case.get("args") or [])),
+                        "expected": encode_value(case.get("expected")),
+                        "compare": {"kind": "literal"},
+                    })
+                robustness_case = task_cases[-1]
+                robustness_cases = [{
+                    "id": "EXAM-R-1",
+                    "input": encode_value(tuple(robustness_case.get("args") or [])),
+                    "expected": encode_value(robustness_case.get("expected")),
+                    "compare": {"kind": "literal"},
+                }]
+                version = grading_versions.create_draft(
+                    db, question_kind="exam", question_id=question.id,
+                    payload={
+                        "schema_version": 2,
+                        "entry_function": task["function_name"],
+                        "execution_model": "data_v1",
+                        "binary_cases": [],
+                        "groups": [
+                            {"id": "F1", "name": "功能正确性", "dimension": "F",
+                             "max_score": 60, "cases": functional_cases},
+                            {"id": "R1", "name": "鲁棒性与边界", "dimension": "R",
+                             "max_score": 10, "cases": robustness_cases},
+                        ],
+                    },
+                    entry_function=task["function_name"],
+                    rubric_id=rubric.id,
+                    source_kind="manual",
+                    context_snapshot={
+                        "seed": True, "seed_exam_fixture": True,
+                        "purpose": "演示考试可信评分版本与冻结分值",
+                        "task_title": task.get("title"),
+                    },
+                    actor_id=exam.created_by_id or users["teacher_zhang"].id,
+                )
+                grading_versions.confirm_version(
+                    db, version, actor_id=exam.created_by_id or users["teacher_zhang"].id,
+                    confirm_isolated_case_v2=True,
+                )
+                grading_versions.activate_version(
+                    db, version, actor_id=exam.created_by_id or users["teacher_zhang"].id,
+                )
+                grading_versions.set_question_current_version(
+                    db, question_kind="exam", question_id=question.id, version_id=version.id,
+                )
+                mark(db, "judge_grading_versions", version.id)
+                prepared += 1
+                logger.info("[创建] 考试题可信评分版本 v%s：%s", version.version, task.get("title"))
+            elif (existing.context_snapshot or {}).get("seed_exam_fixture") is True:
+                mark(db, "judge_grading_versions", existing.id)
+                if question.current_grading_version_id != existing.id:
+                    grading_versions.set_question_current_version(
+                        db, question_kind="exam", question_id=question.id,
+                        version_id=existing.id,
+                    )
+    db.flush()
+    return prepared
+
+
 def _recompute_exam_submission_score(db: Session, submission_id: int) -> None:
     """重算考试提交总分：所有已完成答案的分数之和（编程题 AI 分计入）。"""
     from app.models import ExamAnswer, ExamSubmission as _ES
@@ -419,8 +517,12 @@ def _task_for_exam_question(question) -> dict:  # noqa: ANN001 —— ExamQuesti
         return BASIC_TASKS[1]
     if "线性预测" in prompt or "predict" in prompt:
         return {
-            "title": "线性拟合预测", "function_name": "predict_linear",
+            "title": "线性拟合预测", "function_name": "predict",
             "description": "对样本进行一次线性拟合，并预测目标值。",
-            "solution": "def predict_linear(x, y, target):\n    import numpy as np\n    slope, intercept = np.polyfit(np.asarray(x), np.asarray(y), 1)\n    return float(slope * target + intercept)",
+            "cases": [
+                {"args": [[1, 2, 3], [2, 4, 6], 4], "expected": 8.0},
+                {"args": [[0, 1, 2], [1, 3, 5], 3], "expected": 7.0},
+            ],
+            "solution": "def predict(x, y, target):\n    import numpy as np\n    slope, intercept = np.polyfit(np.asarray(x), np.asarray(y), 1)\n    return float(slope * target + intercept)",
         }
     return BASIC_TASKS[0]

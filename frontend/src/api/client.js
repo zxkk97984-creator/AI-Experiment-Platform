@@ -26,6 +26,11 @@ client.interceptors.request.use((config) => {
   if (auth.accessToken) {
     config.headers.Authorization = `Bearer ${auth.accessToken}`
   }
+  // Bind every request to the session that was actually active when it was
+  // sent. Late 401s from an old account must never be retried with a new one.
+  config._authGeneration = auth.sessionGeneration
+  config._authToken = auth.accessToken || ''
+  config._authUserId = auth.user?.id ?? null
   return config
 })
 
@@ -70,6 +75,12 @@ client.interceptors.response.use(
     }
 
     const auth = useAuthStore()
+    if (
+      config?._authGeneration !== undefined
+      && config._authGeneration !== auth.sessionGeneration
+    ) {
+      return Promise.reject(error)
+    }
     if (!auth.isAuthenticated) {
       const router = await getRouter()
       router.push('/login')
@@ -105,6 +116,9 @@ client.interceptors.response.use(
       })
 
       const newToken = data.access_token || data.accessToken
+      if (auth.sessionGeneration !== refreshGeneration || !auth.isAuthenticated) {
+        return Promise.reject(error)
+      }
       config.headers = { ...(config.headers || {}), Authorization: `Bearer ${newToken}` }
       return client(config)
     } catch (refreshError) {

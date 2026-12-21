@@ -73,6 +73,19 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     expect(wrapper.text()).toContain('推导清晰')
   })
 
+  it('教师复核过的反馈保留最终来源标签，不把调整分显示成普通自动判题', async () => {
+    const payload = feedbackData()
+    payload.data.recent_feedback[0] = {
+      ...payload.data.recent_feedback[0],
+      grading_source: 'manual', grading_source_label: '教师已调整评分',
+      teacher_review_action: 'adjusted', original_ai_score: 44.5533,
+    }
+    dashboardMock.student.mockResolvedValue(payload)
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.task-cell').text()).toContain('教师已调整评分')
+  })
+
   it('无后缀 UTC 评分时间与显式 UTC 显示一致，近七天按真实时间过滤', async ({ onTestFinished }) => {
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date(2031, 9, 11, 12))

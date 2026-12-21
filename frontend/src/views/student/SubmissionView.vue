@@ -14,7 +14,11 @@ import { judgeAPI } from '../../api/judge.js'
 import { appealsAPI } from '../../api/appeals.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { useAppStore } from '../../stores/app.js'
-import { hasPublishedScore, isSubmissionComplete, resultStatus, showGradingBreakdown } from '../../utils/submissionResult.js'
+import {
+  gradingSourceLabel as resolveGradingSourceLabel, hasHistoricalAIGradingBreakdown,
+  hasPublishedScore, isSubmissionComplete, resultStatus, reviewHistoryText,
+  showGradingBreakdown,
+} from '../../utils/submissionResult.js'
 import { statusBadge, JUDGE_STATUS_MAP } from '../../utils/status.js'
 import { formatDateTime } from '../../utils/format.js'
 
@@ -75,7 +79,9 @@ const badge = computed(() => {
   const result = submission.value
   const status = currentStatus.value
   if (!status) return { label: '读取中', color: 'neutral' }
-  if (status === 'manual') return { label: '教师已定分', color: 'success' }
+  if (status === 'manual' || result?.grading_source === 'manual') {
+    return { label: resolveGradingSourceLabel(result) || '教师已人工评定', color: 'success' }
+  }
   if (status === 'review_required') return { label: '待教师复核', color: 'warning' }
   if (status === 'system_error') return { label: '系统错误', color: 'danger' }
   if (status === 'graded') {
@@ -92,7 +98,9 @@ const gradingSourceLabel = computed(() => {
   const result = submission.value
   if (!result) return '—'
   const status = currentStatus.value
-  if (status === 'manual' || result.grading_source === 'manual') return '教师人工评定'
+  if (status === 'manual' || result.grading_source === 'manual') {
+    return resolveGradingSourceLabel(result) || '教师已人工评定'
+  }
   if (status === 'review_required') return '等待人工复核'
   if (status === 'system_error') return '系统异常'
   if (status === 'queued') return '排队等待判题'
@@ -102,6 +110,14 @@ const gradingSourceLabel = computed(() => {
   if (['accepted', 'wrong_answer', 'runtime_error', 'time_limit_exceeded'].includes(status)) return '自动判题'
   return '已完成评分'
 })
+
+const reviewHistory = computed(() => (
+  Array.isArray(submission.value?.review_history) ? submission.value.review_history : []
+))
+const originalAiReference = computed(() => (
+  submission.value?.grading_source === 'manual' && submission.value?.original_ai_score != null
+    ? submission.value.original_ai_score : null
+))
 
 const alertToneClass = computed(() => {
   const status = currentStatus.value
@@ -116,7 +132,11 @@ const alertToneClass = computed(() => {
 function gradingStateText(result) {
   if (!result) return ''
   const status = resultStatus(result)
-  if (status === 'manual') return '教师已人工评定最终分，无需等待自动判题。'
+  if (status === 'manual' || result.grading_source === 'manual') {
+    if (result.teacher_review_action === 'confirmed') return '教师已复核并确认原评分有效；最终成绩以教师复核为准，无需继续等待 AI 评分。'
+    if (result.teacher_review_action === 'adjusted') return '教师已调整评分并给出最终成绩；原始 AI 评分仅作为历史参考。'
+    return '教师已人工评定最终分，无需等待自动判题。'
+  }
   if (status === 'review_required') {
     return '已进入人工复核，教师处理后会更新结果，本页无需继续等待。'
   }
@@ -143,6 +163,13 @@ const scoreExplanation = computed(() => {
     const reason = sanitizeDiagnosticText(result.manual_review?.reason || '')
     return reason ? `教师复核说明：${reason}` : '本题最终得分由教师人工评定，替代此前的自动或 AI 评分。'
   }
+  if (result?.grading_source === 'manual') {
+    const reason = sanitizeDiagnosticText(result.manual_review?.reason || '')
+    if (reason) return `教师复核说明：${reason}`
+    return result.teacher_review_action === 'confirmed'
+      ? '教师已核对评分依据并确认原分，当前最终成绩以教师复核结果为准。'
+      : '教师已人工复核并给出最终成绩，原始 AI 参考仅作历史参考。'
+  }
   if (status === 'review_required') return '本次结果已转入教师人工复核，在教师确认前不展示最终分数。'
   if (status === 'system_error') return '判题系统异常，请联系授课教师核查，无需重复刷屏提交。'
   if (result.grading_source === 'ai') return '本次成绩按提交时绑定的评分版本由 AI 评分生成。如对 AI 评分有异议，可在规定期限内提交复核申请。'
@@ -150,6 +177,13 @@ const scoreExplanation = computed(() => {
 })
 
 const safeDiagnosticMessage = computed(() => {
+  if (currentStatus.value === 'manual' || submission.value?.grading_source === 'manual') return ''
+  const raw = submission.value?.diagnostic?.message
+  if (!raw) return ''
+  return sanitizeDiagnosticText(raw) || '运行时发生异常，请检查语法、导入规则与边界输入。'
+})
+const historicalDiagnosticMessage = computed(() => {
+  if (currentStatus.value !== 'manual' && submission.value?.grading_source !== 'manual') return ''
   const raw = submission.value?.diagnostic?.message
   if (!raw) return ''
   return sanitizeDiagnosticText(raw) || '运行时发生异常，请检查语法、导入规则与边界输入。'
@@ -419,6 +453,25 @@ onUnmounted(() => {
           </span>
         </div>
 
+        <div
+          v-if="submission.grading_source === 'manual' && (originalAiReference != null || reviewHistory.length)"
+          class="teacher-review-evidence ws-alert is-info"
+          data-testid="teacher-review-evidence"
+        >
+          <p v-if="originalAiReference != null" class="review-original">
+            <strong>原始 AI 参考：</strong>{{ originalAiReference }} 分
+            <template v-if="submission.score != null"> · <strong>教师最终评定：</strong>{{ submission.score }} 分</template>
+          </p>
+          <details v-if="reviewHistory.length">
+            <summary>教师复核记录（{{ reviewHistory.length }} 次）</summary>
+            <ol class="review-history-list">
+              <li v-for="(entry, index) in reviewHistory" :key="index">
+                {{ reviewHistoryText(entry) }}
+              </li>
+            </ol>
+          </details>
+        </div>
+
         <div v-if="polling" class="polling-hint" role="status">
           <span class="poll-dot" aria-hidden="true"></span>
           <span>判题进行中，自动刷新中…</span>
@@ -454,12 +507,28 @@ onUnmounted(() => {
                 <strong class="diag-title">运行诊断</strong>
                 <pre class="diag-body">{{ safeDiagnosticMessage }}</pre>
               </div>
+              <details v-if="historicalDiagnosticMessage" class="diagnostic-history">
+                <summary>历史运行诊断（教师评定前）</summary>
+                <pre class="diag-body">{{ historicalDiagnosticMessage }}</pre>
+              </details>
             </section>
 
             <StudentAIGradingResult
               v-if="showGradingBreakdown(submission)"
               :breakdown="submission.grading_breakdown"
             />
+            <details
+              v-if="hasHistoricalAIGradingBreakdown(submission)"
+              class="ai-history-details"
+            >
+              <summary>原始 AI 评分详情（历史参考）</summary>
+              <p class="ws-help">以下为教师复核前的 AI 建议与依据，不作为当前最终成绩。</p>
+              <StudentAIGradingResult
+                :breakdown="submission.grading_breakdown"
+                heading="原始 AI 评分详情"
+                score-label="原始 AI 参考"
+              />
+            </details>
           </div>
 
           <aside class="submission-aside" aria-label="本题成绩汇总">

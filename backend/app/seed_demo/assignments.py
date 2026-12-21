@@ -34,7 +34,9 @@ from .constants import (
 from .judge_real import judge_submission_real
 from .marks import mark
 from .rng import make_rng
-from .tasks import AI_ROBUSTNESS_TESTS, BASIC_TASKS, DATA_TASKS
+from .tasks import (
+    AI_ROBUSTNESS_TESTS, BASIC_TASKS, DATA_TASKS, resolve_data_task, task_variant_for,
+)
 from .timeline import DemoClock
 
 logger = logging.getLogger("dai.seed_demo.assignments")
@@ -43,14 +45,29 @@ logger = logging.getLogger("dai.seed_demo.assignments")
 # (course_title, key, title, ai, publish_offset, due_offset)
 ASSIGNMENT_DEFS = DemoClock.ASSIGNMENT_SPECS
 # 普通任务索引：ai=True 用 DATA_TASKS，否则轮换 BASIC_TASKS
-_TASK_INDEX = {key: idx for idx, key in enumerate(["hw1", "hw2", "hw3", "py1", "py2", "ds1", "ml1", "st1"])}
+_TASK_INDEX = {
+    **{key: idx for idx, key in enumerate(["hw1", "hw2", "hw3", "py1", "py2", "ds1", "ml1", "st1"])},
+    # ai1=缺失成绩填充（DATA_TASKS[1]），ai2=向量标准化（DATA_TASKS[0]）。
+    "ai1": 1,
+    "ai2": 0,
+}
 
 
-def _task_for(ai: bool, task_index: int) -> dict:
-    """按定义取任务：AI 作业用 DATA_TASKS，普通作业轮换 BASIC_TASKS。"""
+def _task_for(ai: bool, task_index: int, env_by_slug: dict):
+    """返回 (task, bound_environment)；AI 题仅在已验证原生依赖时用 NumPy/Pandas。"""
     if ai:
-        return DATA_TASKS[task_index % len(DATA_TASKS)]
-    return BASIC_TASKS[task_index % len(BASIC_TASKS)]
+        function_name = DATA_TASKS[task_index % len(DATA_TASKS)]["function_name"]
+        return resolve_data_task(function_name, env_by_slug)
+    return BASIC_TASKS[task_index % len(BASIC_TASKS)], env_by_slug["basic"]
+
+
+def _task_allowed_imports(task: dict) -> list[str]:
+    allowed = ["pytest"]
+    if task.get("variant") == "numpy":
+        allowed.append("numpy")
+    elif task.get("variant") == "pandas":
+        allowed.append("pandas")
+    return allowed
 
 
 def course_teacher_key(course_title: str) -> str:
@@ -70,14 +87,15 @@ def create_assignments_and_questions(
     - assignments_by_course: {course_title: {key: Assignment}}
     - questions_by_key: {(course_title, key): JudgeQuestion}（每题取第一个题目）
     """
-    env = env_by_slug["basic"]
     offerings = offerings or {}
+    basic_env = env_by_slug["basic"]
     assignments_by_course: dict[str, dict[str, Assignment]] = {}
     questions_by_key: dict = {}
 
     for (course_title, key, title, ai, _pub, _due) in ASSIGNMENT_DEFS:
         course = courses[course_title]
-        task = _task_for(ai, _TASK_INDEX.get(key, 0))
+        task, env = _task_for(ai, _TASK_INDEX.get(key, 0), env_by_slug)
+        allowed_imports = _task_allowed_imports(task)
 
         assignment = db.scalar(
             select(Assignment).where(
@@ -89,10 +107,7 @@ def create_assignments_and_questions(
             assignment = Assignment(
                 course_id=course.id,
                 title=title,
-                description=(
-                    f"【AI 评分作业】{task['description']}"
-                    if ai else task["description"]
-                ),
+                description=task["description"],
                 status="published",
                 due_at=clock.assignment_due(key),
                 published_at=clock.assignment_published(key),
@@ -100,16 +115,19 @@ def create_assignments_and_questions(
                 environment_version_id=env.id,
                 offering_id=offerings.get(course_title).id if offerings.get(course_title) else None,
                 import_policy_mode="restricted",
-                allowed_imports=["pytest"],
+                allowed_imports=allowed_imports,
             )
             db.add(assignment)
             db.flush()
             logger.info("[创建] 作业 %s", title)
         else:
             assignment.status = "published"
+            assignment.description = task["description"]
             assignment.due_at = clock.assignment_due(key)
             assignment.published_at = clock.assignment_published(key)
             assignment.environment_version_id = env.id
+            assignment.import_policy_mode = "restricted"
+            assignment.allowed_imports = allowed_imports
             if offerings.get(course_title):
                 assignment.offering_id = offerings[course_title].id
             db.flush()
@@ -120,7 +138,7 @@ def create_assignments_and_questions(
         # 题目：AI 作业 1 题；普通作业 1-2 题
         q_count = 1 if ai else (1 if _TASK_INDEX.get(key, 0) % 3 == 0 else 2)
         for q_index in range(q_count):
-            q_task = _task_for(ai, _TASK_INDEX.get(key, 0) + q_index)
+            q_task, _q_env = _task_for(ai, _TASK_INDEX.get(key, 0) + q_index, env_by_slug)
             q_title = f"{title} - {q_task['title']}" if q_count > 1 else title
             question = db.scalar(
                 select(JudgeQuestion).where(
@@ -150,6 +168,8 @@ def create_assignments_and_questions(
                     kwargs["teacher_constraints"] = {
                         "require_function": q_task["function_name"],
                         "seed_ai_demo": True,
+                        "seed_task_variant": q_task.get("variant"),
+                        "seed_environment_mode": q_task.get("environment_mode"),
                     }
                     kwargs["reference_solution"] = q_task["solution"]
                     kwargs["test_groups"] = _ai_test_groups(q_task)
@@ -166,6 +186,33 @@ def create_assignments_and_questions(
             else:
                 if ai:
                     question.grading_mode = "active"
+                # Demo任务定义是唯一事实源：重播时同步题面/模板/样例，修复旧版依赖错误。
+                question.description = q_task["description"]
+                question.function_name = q_task["function_name"]
+                question.signature = q_task["signature"]
+                question.starter_code = q_task["starter"]
+                question.public_cases = q_task["cases"]
+                question.hidden_tests = q_task["hidden"]
+                question.time_limit_ms = 10000
+                question.memory_limit_mb = 256
+                question.max_attempts = 5
+                if ai:
+                    question.reference_solution = q_task["solution"]
+                    question.test_groups = _ai_test_groups(q_task)
+                    question.score_cap_rules = [
+                        {"id": "CAP1", "condition_code": "off_topic", "cap": 0,
+                         "description": "明显偏离题意时总分上限为 0"},
+                        {"id": "CAP2", "condition_code": "hardcoded_public_examples", "cap": 20,
+                         "description": "硬编码公开样例时总分上限为 20"},
+                    ]
+                    constraints = dict(question.teacher_constraints or {})
+                    constraints.update({
+                        "require_function": q_task["function_name"],
+                        "seed_ai_demo": True,
+                        "seed_task_variant": q_task.get("variant"),
+                        "seed_environment_mode": q_task.get("environment_mode"),
+                    })
+                    question.teacher_constraints = constraints
                 db.flush()
             mark(db, "judge_questions", question.id)
             if ai:
@@ -173,11 +220,11 @@ def create_assignments_and_questions(
             if (course_title, key) not in questions_by_key:
                 questions_by_key[(course_title, key)] = question
     _ensure_draft_assignment(
-        db, users, courses, env, offerings.get("Web API 开发入门"),
+        db, users, courses, basic_env, offerings.get("Web API 开发入门"),
     )
     _ensure_extension_assignment(
         db, clock, users, courses[FLAGSHIP_COURSE_TITLE],
-        offerings.get(FLAGSHIP_COURSE_TITLE), env,
+        offerings.get(FLAGSHIP_COURSE_TITLE), basic_env,
         assignments_by_course, questions_by_key,
     )
     db.flush()
@@ -347,6 +394,113 @@ def _ai_test_groups(task: dict) -> list[dict]:
     ]
 
 
+def prepare_assignment_grading_fixtures(
+    db: Session, clock: DemoClock, env_by_slug: dict, assignments_by_course: dict,
+) -> int:
+    """Create credible active versions BEFORE seeded submissions (and their snapshots).
+
+    Legacy published tasks get binary_cases; active AI tasks get F=60/R=10,
+    an already-locked rubric, and a frozen data_v1 version bound to the
+    question. Rubric/version order is therefore rubric → version → submission.
+    """
+    from app.services import grading_version_service as grading_versions
+    from app.services.grading_values import encode_value
+    from .ai_grading import _ensure_rubric
+
+    def encoded_cases(prefix: str, cases: list[dict]) -> list[dict]:
+        result = []
+        for index, case in enumerate(cases):
+            result.append({
+                "id": f"{prefix}-{index + 1}",
+                "input": encode_value(tuple(case.get("args") or [])),
+                "expected": encode_value(case.get("expected")),
+                "compare": dict(case.get("compare") or {"kind": "literal"}),
+            })
+        return result
+
+    created = 0
+    for assignment_map in assignments_by_course.values():
+        for key, assignment in assignment_map.items():
+            if assignment.status != "published":
+                continue
+            questions = list(db.scalars(
+                select(JudgeQuestion).where(JudgeQuestion.assignment_id == assignment.id)
+                .order_by(JudgeQuestion.id)
+            ).all())
+            for question in questions:
+                active = grading_versions.active_version_for(
+                    db, question_kind="assignment", question_id=question.id,
+                )
+                if active is not None:
+                    context = active.context_snapshot or {}
+                    if context.get("seed") or context.get("seed_task_fixture"):
+                        mark(db, "judge_grading_versions", active.id)
+                        if question.current_grading_version_id != active.id:
+                            grading_versions.set_question_current_version(
+                                db, question_kind="assignment", question_id=question.id,
+                                version_id=active.id,
+                            )
+                    continue
+                task = task_for_question(question)
+                mode = question.grading_mode or "legacy"
+                rubric_id = None
+                if mode in ("active", "shadow"):
+                    rubric = _ensure_rubric(db, question, task, is_exam=False, clock=clock)
+                    rubric_id = rubric.id
+                    functional_cases = encoded_cases("F", task.get("cases") or [])
+                    robustness_cases = encoded_cases("R", task.get("robustness_cases") or (task.get("cases") or [])[-1:])
+                    if not functional_cases or not robustness_cases:
+                        raise RuntimeError(f"演示 AI 题 {question.id} 缺少可信用例")
+                    payload = {
+                        "schema_version": 2,
+                        "entry_function": task["function_name"],
+                        "execution_model": "data_v1",
+                        "binary_cases": [],
+                        "groups": [
+                            {"id": "F1", "name": "功能正确性", "dimension": "F",
+                             "max_score": 60, "cases": functional_cases},
+                            {"id": "R1", "name": "鲁棒性与边界", "dimension": "R",
+                             "max_score": 10, "cases": robustness_cases},
+                        ],
+                    }
+                else:
+                    binary_cases = encoded_cases("B", task.get("cases") or [])
+                    if not binary_cases:
+                        raise RuntimeError(f"演示自动判题作业 {question.id} 缺少可信用例")
+                    payload = {
+                        "schema_version": 2,
+                        "entry_function": task["function_name"],
+                        "execution_model": "data_v1",
+                        "binary_cases": binary_cases,
+                        "groups": [],
+                    }
+                actor_id = assignment.created_by_id
+                version = grading_versions.create_draft(
+                    db, question_kind="assignment", question_id=question.id,
+                    payload=payload, entry_function=task["function_name"],
+                    rubric_id=rubric_id, source_kind="manual", execution_mode="data_v1",
+                    context_snapshot={
+                        "seed": True, "seed_task_fixture": True,
+                        "purpose": "演示任务可信评分版本与冻结快照",
+                        "task_variant": task.get("variant"),
+                        "environment_mode": task.get("environment_mode"),
+                    },
+                    actor_id=actor_id,
+                )
+                grading_versions.confirm_version(
+                    db, version, actor_id=actor_id, confirm_isolated_case_v2=True,
+                )
+                grading_versions.activate_version(db, version, actor_id=actor_id)
+                grading_versions.set_question_current_version(
+                    db, question_kind="assignment", question_id=question.id, version_id=version.id,
+                )
+                mark(db, "judge_grading_versions", version.id)
+                created += 1
+                logger.info("[评分版本] %s v%s (%s)", question.title, version.version, task.get("variant") or mode)
+    db.flush()
+    return created
+
+
 def create_submissions(
     db: Session, clock: DemoClock, users: dict, assignments_by_course: dict,
     questions_by_key: dict, env: EnvironmentVersion, use_real_judge: bool,
@@ -358,6 +512,12 @@ def create_submissions(
 
     for (course_title, key), question in questions_by_key.items():
         assignment = assignments_by_course[course_title][key]
+        effective_env = db.get(
+            EnvironmentVersion,
+            question.environment_version_id or assignment.environment_version_id,
+        ) or env
+        snapshot_allowed = list(assignment.allowed_imports or [])
+        snapshot_mode = assignment.import_policy_mode or "restricted"
         ai = question.grading_mode == "active"
         audience_ids = None
         if getattr(assignment, "audience_mode", "all_enrolled") != "all_enrolled":
@@ -422,9 +582,10 @@ def create_submissions(
                     status="queued",
                     grading_status="pending",
                     attempt_count=attempt - 1,
-                    environment_version_id=env.id,
-                    import_policy_mode_snapshot="restricted",
-                    allowed_imports_snapshot=["pytest"],
+                    environment_version_id=effective_env.id,
+                    import_policy_mode_snapshot=snapshot_mode,
+                    allowed_imports_snapshot=snapshot_allowed,
+                    grading_version_id=question.current_grading_version_id,
                 )
                 db.add(sub)
                 db.flush()
@@ -450,10 +611,8 @@ def create_submissions(
 
 def task_for_question(question: JudgeQuestion) -> dict:
     """从题目字段反查任务字典（用于 Fixture 生成代码）。"""
-    for task in BASIC_TASKS + DATA_TASKS:
-        if task["function_name"] == question.function_name:
-            return task
-    return BASIC_TASKS[0]
+    variant = (question.teacher_constraints or {}).get("seed_task_variant")
+    return task_variant_for(question.function_name, variant)
 
 
 def _student_code(question: JudgeQuestion, wrong: bool, rng):

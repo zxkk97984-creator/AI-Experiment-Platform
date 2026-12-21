@@ -6,6 +6,7 @@ import {
   coordinatedRefresh,
   waitForPeerToken,
 } from '../api/authRefreshCoordinator.js'
+import { resetSessionScopes } from './authSessionBoundary.js'
 
 function safeGetJSON(key, fallback = null) {
   try {
@@ -45,7 +46,18 @@ export const useAuthStore = defineStore('auth', () => {
     accessToken.value = token
   }
 
-  function setUser(u) {
+  function identityKey(value) {
+    if (value?.id == null || !value?.role) return null
+    return `${value.id}:${value.role}`
+  }
+
+  function setUser(u, { resetBoundary = true } = {}) {
+    const previousIdentity = identityKey(user.value)
+    const nextIdentity = identityKey(u)
+    if (resetBoundary && previousIdentity !== nextIdentity && previousIdentity !== null) {
+      sessionGeneration.value += 1
+      resetSessionScopes('identity')
+    }
     user.value = u
     if (u) safeSetItem('user', JSON.stringify(u))
     else {
@@ -60,9 +72,10 @@ export const useAuthStore = defineStore('auth', () => {
       throw new Error('登录响应缺少 access_token')
     }
     sessionGeneration.value += 1
+    resetSessionScopes('login')
     // Access token 仅存内存，refresh token 已在 HttpOnly Cookie
     setAccessToken(data.access_token)
-    setUser(data.user || null)
+    setUser(data.user || null, { resetBoundary: false })
     return data.user
   }
 
@@ -113,13 +126,15 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   async function fetchMe() {
+    const startedGeneration = sessionGeneration.value
     try {
       const res = await authAPI.me()
+      if (sessionGeneration.value !== startedGeneration) return null
       setUser(res.data)
       return res.data
     } catch (e) {
-      if (e.response?.status === 401) {
-        logout()
+      if (e.response?.status === 401 && sessionGeneration.value === startedGeneration) {
+        void logout()
       }
       return null
     }
@@ -128,6 +143,7 @@ export const useAuthStore = defineStore('auth', () => {
   /** 只清本地会话，不调用后端 logout（避免撤销其他标签页刚轮换的会话）。 */
   function clearSession() {
     sessionGeneration.value += 1
+    resetSessionScopes('clearSession')
     accessToken.value = ''
     user.value = null
     try {

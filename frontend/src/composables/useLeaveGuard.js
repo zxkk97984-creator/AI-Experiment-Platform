@@ -1,4 +1,5 @@
 import { reactive, readonly } from 'vue'
+import { registerSessionResetter } from '../stores/authSessionBoundary.js'
 
 // Shared in-memory draft registry for teacher, admin, and student workspaces.
 // Sensitive values must never be registered here; entries only expose dirty/save callbacks.
@@ -28,6 +29,8 @@ export function clearDraftSources() {
   state.actionLabel = ''
   state.dirtyLabels = []
 }
+
+registerSessionResetter(() => clearDraftSources())
 
 export function requestNavigation(navigate, { actionLabel = '离开当前页面' } = {}) {
   const dirty = [...sources.values()].filter(source => {

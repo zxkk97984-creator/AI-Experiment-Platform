@@ -10,6 +10,10 @@ const props = defineProps({
     type: String,
     default: 'AI 评分详情',
   },
+  scoreLabel: {
+    type: String,
+    default: '最终得分',
+  },
 })
 
 const dimensions = computed(() => {
@@ -74,7 +78,7 @@ function diffClass(line) {
     <div class="ai-result-overview">
       <div class="ai-score">
         <div class="ai-score-value">{{ finalScore }}</div>
-        <div class="ai-score-label">最终得分</div>
+        <div class="ai-score-label">{{ scoreLabel }}</div>
         <div v-if="scaledScore != null" class="ai-score-scaled">本题折算 {{ scaledScore }}</div>
       </div>
 

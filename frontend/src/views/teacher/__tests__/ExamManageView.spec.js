@@ -28,6 +28,7 @@ import { examsAPI } from '../../../api/exams.js'
 import { offeringsAPI } from '../../../api/offerings.js'
 import { coursesAPI } from '../../../api/courses.js'
 import { academicsAPI } from '../../../api/academics.js'
+import { useAuthStore } from '../../../stores/auth.js'
 import { resetTeacherContext, useTeacherContext } from '../../../stores/teacherContext.js'
 
 const courses = [{ id: 10001, title: '机器学习', code: 'CS101' }, { id: 10002, title: '深度学习', code: 'CS102' }]
@@ -69,6 +70,9 @@ function rowByTitle(wrapper, title) {
 describe('考试管理页 ExamManageView（E01）', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+    // QA-001：教师上下文必须绑定已认证教师；为独立的考试页单测提供正常登录身份。
+    useAuthStore().setAccessToken('qa-unit-token')
+    useAuthStore().setUser({ id: 1, username: 'teacher', real_name: '测试教师', role: 'teacher' })
     vi.resetAllMocks()
     resetTeacherContext()
     sessionStorage.clear()

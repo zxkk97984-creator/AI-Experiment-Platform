@@ -91,14 +91,12 @@ export function scopedWorkItems(items, offering) {
 }
 
 export function scopedRecentSubmissions(rows, offering) {
-  if (!Array.isArray(rows)) return []
-  if (!offering) return rows
+  if (!Array.isArray(rows) || !offering) return []
   return rows.filter((row) => belongsToOffering(row, offering))
 }
 
 export function scopedAnnouncements(notices, offering) {
-  if (!Array.isArray(notices)) return []
-  if (!offering) return notices
+  if (!Array.isArray(notices) || !offering) return []
   return notices.filter((notice) => {
     if (!notice || typeof notice !== 'object') return false
     if (notice.scope === 'global') return true
@@ -159,7 +157,7 @@ export function taskName(item) {
     return title.replace(/\s*·\s*\d+\s*份?$/, '').trim() || '未命名任务'
   }
   return title
-    .replace(/\s*·\s*\d+\s*份(?:提交)?待(?:评分|复核)$/, '')
+    .replace(/\s*·\s*\d+\s*份(?:提交)?待(?:评分|复核|人工评定)$/, '')
     .replace(/\s*·\s*待发布成绩$/, '')
     .trim() || '未命名任务'
 }
@@ -179,7 +177,10 @@ export function submissionTextOf(item) {
   if (!item) return '—'
   if (item.submission_text) return String(item.submission_text)
   if (item.kind === 'deadline') {
-    if (item.detail) return String(item.detail)
+    if (item.detail) {
+      const detail = String(item.detail)
+      return detail.replace(/^(\d+)\s*\/\s*(\d+)\s*已提交$/, '$1/$2 人已交')
+    }
     if (item.submitted_count != null && item.expected_count != null) {
       return `${item.submitted_count}/${item.expected_count} 已提交`
     }
@@ -219,6 +220,10 @@ export function actionOf(item) {
   const status = taskStatus(item)
   if (item?.kind === 'deadline') return { kind: 'roster', label: '看名单' }
   if (status === 'pending_grading') return { kind: 'grade', label: '批改' }
+  if (
+    status === 'review_required'
+    && (item?.kind === 'assignment_manual_review' || item?.filter?.review_kind === 'manual')
+  ) return { kind: 'review', label: '人工评定' }
   if (status === 'review_required') return { kind: 'review', label: '复核' }
   if (status === 'pending_release' || item?.kind === 'exam_release') return { kind: 'view-grades', label: '查看成绩' }
   return { kind: 'view', label: '查看' }
@@ -404,6 +409,143 @@ export function buildTaskRow(item, { offering, readonly = false, index = 0 } = {
     actionTitle,
     menuItems: buildMoreMenu(item, { offering, readonly }),
   }
+}
+
+function taskEntryType(item) {
+  const filtered = item?.filter?.entry_type
+  if (filtered === 'lesson' || filtered === 'module') return filtered
+  const match = /[?&]entry_type=([^&]+)/.exec(String(item?.route || ''))
+  if (match) {
+    try {
+      const value = decodeURIComponent(match[1])
+      if (value === 'lesson' || value === 'module') return value
+    } catch { /* ignore malformed legacy route */ }
+  }
+  return ''
+}
+
+/** Stable identity for grouping workbench rows; titles are never identities. */
+export function taskGroupKey(item) {
+  const type = taskType(item) || 'task'
+  const targetId = ['deadline', 'assignment_grading', 'exam_release'].includes(item?.kind)
+    ? (positiveId(item?.id) || taskEntityId(item))
+    : taskEntityId(item)
+  if (item?.kind === 'experiment_review') {
+    return `${type}:${taskEntryType(item) || 'experiment'}:${targetId || `${item?.kind}-${item?.id ?? ''}`}`
+  }
+  return `${type}:${targetId || `${item?.kind}-${item?.id ?? ''}`}`
+}
+
+function taskActionRank(action) {
+  if (
+    action.kind === 'review'
+    && (action.raw?.kind === 'assignment_manual_review' || action.raw?.filter?.review_kind === 'manual')
+  ) return 0
+  return { grade: 1, review: 2, roster: 3, 'view-grades': 4, view: 5 }[action.kind] ?? 6
+}
+
+/**
+ * Build task rows for the teacher workbench. One row represents one stable
+ * teaching task (type + entry type + ID) and keeps every independent action
+ * as its own destination. Same-name tasks and lesson/module ID collisions are
+ * deliberately not merged.
+ */
+export function buildTaskRows(items, { offering, readonly = false } = {}) {
+  if (!Array.isArray(items) || !offering) return []
+  const groups = new Map()
+  items.forEach((item, index) => {
+    if (!item || typeof item !== 'object') return
+    const key = taskGroupKey(item)
+    if (!groups.has(key)) groups.set(key, { key, items: [] })
+    groups.get(key).items.push({ item, index })
+  })
+  const rows = []
+  for (const group of groups.values()) {
+    const rawItems = group.items.map(entry => entry.item)
+    const subrows = group.items.map(({ item, index }) => (
+      buildTaskRow(item, { offering, readonly, index })
+    ))
+    const gradingCount = sumWorkItems(rawItems, 'pending_grading')
+    const reviewItems = rawItems.filter(item => taskStatus(item) === 'review_required')
+    const manualItems = reviewItems.filter(item => (
+      item?.kind === 'assignment_manual_review' || item?.filter?.review_kind === 'manual'
+    ))
+    const manualReviewCount = sumWorkItems(manualItems)
+    const reviewCount = sumWorkItems(reviewItems)
+    const aiReviewCount = Math.max(0, reviewCount - manualReviewCount)
+    const deadlineItem = rawItems.find(item => item?.kind === 'deadline')
+    const submissionSource = subrows.find(row => row.raw?.kind === 'deadline')
+      || subrows.find(row => row.submissionText && row.submissionText !== '—')
+    const deadlineSource = subrows.find(row => row.deadlineText && row.deadlineText !== '—')
+
+    const pendingParts = []
+    if (gradingCount > 0) pendingParts.push(`${gradingCount} 份待批改`)
+    if (aiReviewCount > 0) pendingParts.push(`${aiReviewCount} 份待复核`)
+    if (manualReviewCount > 0) pendingParts.push(`${manualReviewCount} 份待人工评定`)
+    if (deadlineItem) {
+      const deadlinePending = pendingTextOf(deadlineItem)
+      if (deadlinePending && deadlinePending !== '—') pendingParts.push(deadlinePending)
+    }
+    if (rawItems.some(item => item?.kind === 'exam_release' || taskStatus(item) === 'pending_release')) {
+      pendingParts.push('待发布')
+    }
+
+    const actionList = subrows
+      .filter(row => row.target)
+      .map(row => ({
+        key: `${row.raw?.kind}-${row.raw?.id}-${row.actionKind}-${row.target}`,
+        label: row.actionLabel,
+        target: row.target,
+        disabled: row.actionDisabled,
+        title: row.actionTitle,
+        kind: row.actionKind,
+        raw: row.raw,
+      }))
+    const seenActions = new Set()
+    const actions = actionList
+      .sort((left, right) => taskActionRank(left) - taskActionRank(right))
+      .filter(action => {
+        const signature = `${action.kind}|${action.label}|${action.target}`
+        if (seenActions.has(signature)) return false
+        seenActions.add(signature)
+        return true
+      })
+    const seenMenu = new Set()
+    const menuItems = subrows.flatMap(row => row.menuItems || []).filter(choice => {
+      const signature = `${choice.key || choice.label}|${choice.target || ''}`
+      if (seenMenu.has(signature)) return false
+      seenMenu.add(signature)
+      return true
+    })
+    const primary = actions[0] || null
+    const nameSource = group.items.find(({ item }) => item?.kind !== 'ai_review')?.item
+      || rawItems[0]
+    const raw = deadlineItem || rawItems[0]
+    rows.push({
+      raw,
+      key: `group-${group.key}`,
+      groupKey: group.key,
+      typeLabel: taskTypeLabel(rawItems[0]),
+      name: taskName(nameSource),
+      deadlineText: deadlineSource?.deadlineText || '—',
+      submissionText: submissionSource?.submissionText || '—',
+      pendingText: pendingParts.length ? pendingParts.join(' · ') : '—',
+      status: primary?.raw?.status || taskStatus(rawItems[0]),
+      actionKind: primary?.kind || '',
+      actionLabel: primary?.label || '查看',
+      target: primary?.target || '',
+      actionDisabled: primary?.disabled ?? true,
+      actionTitle: primary?.title || '该任务暂无可用入口',
+      actions,
+      menuItems,
+      workItems: rawItems,
+      gradingCount,
+      reviewCount,
+      manualReviewCount,
+      aiReviewCount,
+    })
+  }
+  return rows
 }
 
 export function sumWorkItems(items, status = '') {

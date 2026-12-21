@@ -334,6 +334,9 @@ onBeforeUnmount(() => {
                 <td class="task-cell" data-label="任务">
                   <strong class="feedback-title">{{ item.title }}</strong>
                   <span class="feedback-course">{{ item.course_title || '—' }}</span>
+                  <span v-if="item.grading_source_label" class="feedback-source">
+                    {{ item.grading_source_label }}
+                  </span>
                   <p v-if="item.feedback && item.score_visible !== false" class="feedback-summary">
                     {{ item.feedback }}
                   </p>

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildMoreMenu,
   buildProgressCells,
+  buildTaskRows,
   buildTaskRow,
   examScheduleText,
   isEffectiveNotice,
@@ -43,6 +44,7 @@ describe('dashboardUi 工作台视图模型', () => {
     expect(scopedWorkItems(items, offering).map((item) => item.id)).toEqual([1, 4])
     expect(scopedWorkItems(items, null)).toEqual([])
     expect(scopedRecentSubmissions(items, offering).map((item) => item.id)).toEqual([1, 4])
+    expect(scopedRecentSubmissions(items, null)).toEqual([])
   })
 
   it('公告按当前课程的课程公告、当前教学班公告与全局公告收窄', () => {
@@ -58,7 +60,8 @@ describe('dashboardUi 工作台视图模型', () => {
     // Unattributed legacy class announcements (id 6) are withheld instead of
     // risking showing a sibling class's notice on this workbench.
     expect(scopedAnnouncements(notices, offering).map((item) => item.id)).toEqual([1, 3, 5])
-    expect(scopedAnnouncements(notices, null).map((item) => item.id)).toEqual([1, 2, 3, 4, 5, 6, 7])
+    // 没有当前教学班时不回退成全量，也不把全局公告冒充班级内容填充空页。
+    expect(scopedAnnouncements(notices, null)).toEqual([])
   })
 
   it('公告生效判断：未来不可见、到期点不可见、发布时刻可见', () => {
@@ -76,7 +79,7 @@ describe('dashboardUi 工作台视图模型', () => {
       route: '/teacher/assignments/7/edit',
     }, { offering, index: 0 })
     expect(deadline).toMatchObject({
-      typeLabel: '作业', name: '向量标准化', submissionText: '34/60 已提交', pendingText: '26 人未交',
+    typeLabel: '作业', name: '向量标准化', submissionText: '34/60 人已交', pendingText: '26 人未交',
       actionLabel: '看名单', actionDisabled: false,
     })
 
@@ -270,5 +273,67 @@ describe('dashboardUi 工作台视图模型', () => {
 
     const examRelease = { kind: 'exam_release', id: 31, status: 'pending_release', task_type: 'exam' }
     expect(buildMoreMenu(examRelease, { offering }).map((entry) => entry.label)).toEqual(['查看监考记录', '查看考试列表'])
+  })
+
+  it('同一作业的截止、待批改、待人工与 AI 待复核合并为同一行，动作去向各自独立', () => {
+    const items = [
+      {
+        kind: 'deadline', id: 10, title: '向量标准化', detail: '34/60 已提交',
+        course_id: 2, offering_id: 11, route: '/teacher/assignments/10/edit', task_type: 'assignment',
+      },
+      {
+        kind: 'assignment_grading', id: 10, title: '向量标准化 · 3 份提交待评分',
+        status: 'pending_grading', task_type: 'assignment', count: 3, total: 3,
+        course_id: 2, offering_id: 11, route: '/teacher/submissions/unified?kind=assignment&entry_id=10&status=pending_grading',
+      },
+      {
+        kind: 'assignment_manual_review', id: 10, title: '向量标准化 · 2 份待人工评定',
+        status: 'review_required', task_type: 'assignment', count: 2, total: 2,
+        pending_text: '2 份待人工评定', course_id: 2, offering_id: 11,
+        filter: { kind: 'assignment', status: 'review_required', review_kind: 'manual', entry_id: 10 },
+        route: '/teacher/submissions/unified?kind=assignment&status=review_required&review_kind=manual&entry_id=10',
+      },
+      {
+        kind: 'ai_review', id: 90, title: 'AI 评分待复核 · 6 份', detail: '向量标准化 · 模型已给出建议分',
+        status: 'review_required', task_type: 'assignment', count: 6, total: 6,
+        course_id: 2, offering_id: 11,
+        filter: { target: 'ai_grading', kind: 'assignment', status: 'review_required', entry_id: 10 },
+        route: '/teacher/ai-grading?kind=assignment',
+      },
+    ]
+    const rows = buildTaskRows(items, { offering })
+    expect(rows).toHaveLength(1)
+    const row = rows[0]
+    expect(row.name).toBe('向量标准化')
+    expect(row.gradingCount).toBe(3)
+    expect(row.manualReviewCount).toBe(2)
+    expect(row.aiReviewCount).toBe(6)
+    expect(row.submissionText).toContain('34/60 人已交')
+    expect(row.pendingText).toContain('3 份待批改')
+    expect(row.pendingText).toContain('2 份待人工评定')
+    expect(row.pendingText).toContain('6 份待复核')
+    expect(row.pendingText).toContain('26 人未交')
+    const actions = Object.fromEntries(row.actions.map((action) => [action.label, action.target]))
+    expect(actions['人工评定']).toContain('review_kind=manual')
+    expect(actions['人工评定']).toContain('entry_id=10')
+    expect(actions['批改']).toContain('status=pending_grading')
+    expect(actions['复核']).toContain('/teacher/ai-grading')
+    expect(actions['看名单']).toBe('/teacher/assignments/10/edit?from=dashboard&offering_id=11')
+    expect(row.menuItems.filter((item) => item.key === 'edit-assignment')).toHaveLength(1)
+  })
+
+  it('同名任务按稳定 ID 区分，同为实验的课时与独立模块同号也不合并', () => {
+    const sameTitle = [
+      { kind: 'assignment_grading', id: 101, title: '同名作业 · 2 份提交待评分', status: 'pending_grading', task_type: 'assignment', count: 2, offering_id: 11, course_id: 2, route: '/teacher/submissions/unified?kind=assignment&entry_id=101&status=pending_grading' },
+      { kind: 'assignment_grading', id: 102, title: '同名作业 · 3 份提交待评分', status: 'pending_grading', task_type: 'assignment', count: 3, offering_id: 11, course_id: 2, route: '/teacher/submissions/unified?kind=assignment&entry_id=102&status=pending_grading' },
+    ]
+    expect(buildTaskRows(sameTitle, { offering })).toHaveLength(2)
+    const experiments = [
+      { kind: 'experiment_review', id: 7, title: '同名实验 · 2 份提交待评分', status: 'pending_grading', task_type: 'experiment', count: 2, offering_id: 11, course_id: 2, filter: { entry_id: 7, entry_type: 'lesson' }, route: '/teacher/submissions/unified?kind=experiment&entry_id=7&entry_type=lesson&status=pending_grading' },
+      { kind: 'experiment_review', id: 7, title: '同名实验 · 4 份提交待复核', status: 'review_required', task_type: 'experiment', count: 4, offering_id: 11, course_id: 2, filter: { entry_id: 7, entry_type: 'module' }, route: '/teacher/submissions/unified?kind=experiment&entry_id=7&entry_type=module&status=review_required' },
+    ]
+    const rows = buildTaskRows(experiments, { offering })
+    expect(rows).toHaveLength(2)
+    expect(rows.map((row) => row.pendingText)).toEqual(['2 份待批改', '4 份待复核'])
   })
 })

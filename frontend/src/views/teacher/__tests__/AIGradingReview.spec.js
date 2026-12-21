@@ -236,7 +236,7 @@ describe('F06 AI 评分复核列表', () => {
     expect(noResult.text()).toContain('清除筛选')
   })
 
-  it('汇总失败回退到列表总数；管理员详情链接使用管理员路由', async () => {
+  it('汇总失败不再用列表局部总数伪装全量；提示单独重试且管理员详情路由不变', async () => {
     mockedAuth.isAdmin = true
     aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
       if (params.page_size === 1) throw new Error('summary failed')
@@ -244,7 +244,12 @@ describe('F06 AI 评分复核列表', () => {
     })
     const wrapper = mountList()
     await flushPromises()
-    expect(wrapper.findAll('[role="tab"]').at(-1).text()).toContain('全部记录 7')
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual([
+      '需复核 —', '已完成 —', '全部记录 —',
+    ])
+    expect(wrapper.text()).toContain('部分评分汇总暂不可用')
+    expect(wrapper.find('.ai-summary-warning [data-retry-summary]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('爱丽丝')
     const link = JSON.parse(wrapper.get('.row-action').attributes('href'))
     expect(link.path).toBe('/admin/ai-grading/9')
     expect(link.query.return_to).toBe('/admin/ai-grading?status=review_required')
@@ -267,7 +272,7 @@ describe('F06 AI 评分复核列表', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('评分记录加载失败')
     expect(aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 1)).toHaveLength(3)
-    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 0', '已完成 0', '全部记录 0'])
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 —', '已完成 —', '全部记录 —'])
 
     failing = false
     await wrapper.findAll('button').find((button) => button.text() === '重新加载').trigger('click')
@@ -276,6 +281,127 @@ describe('F06 AI 评分复核列表', () => {
     expect(wrapper.text()).not.toContain('评分记录加载失败')
     expect(aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 1)).toHaveLength(6)
     expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 13', '已完成 5', '全部记录 20'])
+  })
+
+  it('列表先返回而汇总仍在加载时不显示假零，汇总到齐后只更新页签数字', async () => {
+    let resolveAll
+    let resolveReview
+    let resolveCompleted
+    const pending = new Promise((resolve) => { resolveAll = resolve })
+    aiGradingAPI.listGrades.mockImplementation((params = {}) => {
+      if (params.page_size === 1) {
+        if (params.status === 'review_required') return new Promise((resolve) => { resolveReview = resolve })
+        if (params.status === 'completed') return new Promise((resolve) => { resolveCompleted = resolve })
+        return pending
+      }
+      return Promise.resolve({ data: { items: [listItem()], total: 13 } })
+    })
+    const wrapper = mountList()
+    await flushPromises()
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 —', '已完成 —', '全部记录 —'])
+    expect(wrapper.text()).toContain('林书瑶')
+    expect(wrapper.find('[aria-busy="true"]').exists()).toBe(true)
+    // 列表已经可读，不被汇总的等待阻塞。
+    expect(wrapper.findAll('.grade-table tbody tr')).toHaveLength(1)
+
+    resolveAll({ data: { items: [], total: 20 } })
+    resolveReview({ data: { items: [], total: 13 } })
+    resolveCompleted({ data: { items: [], total: 5 } })
+    await flushPromises()
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 13', '已完成 5', '全部记录 20'])
+    expect(wrapper.text()).toContain('林书瑶')
+  })
+
+  it('空列表在汇总未确定前显示核对中，不抢先宣告暂无记录', async () => {
+    let resolveAll
+    let resolveReview
+    let resolveCompleted
+    aiGradingAPI.listGrades.mockImplementation((params = {}) => {
+      if (params.page_size === 1) {
+        if (params.status === 'review_required') return new Promise((resolve) => { resolveReview = () => resolve({ data: { items: [], total: 0 } }) })
+        if (params.status === 'completed') return new Promise((resolve) => { resolveCompleted = () => resolve({ data: { items: [], total: 0 } }) })
+        return new Promise((resolve) => { resolveAll = () => resolve({ data: { items: [], total: 0 } }) })
+      }
+      return Promise.resolve({ data: { items: [], total: 0 } })
+    })
+    const wrapper = mountList()
+    await flushPromises()
+    expect(wrapper.text()).toContain('正在核对记录总数')
+    expect(wrapper.text()).not.toContain('暂无 AI 评分记录')
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 —', '已完成 —', '全部记录 —'])
+    resolveAll()
+    resolveReview()
+    resolveCompleted()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('正在核对记录总数')
+    expect(wrapper.text()).toContain('暂无 AI 评分记录')
+  })
+
+  it('部分汇总失败仅缺项显示—，可用数字保留且只重试汇总不重刷列表', async () => {
+    let failReview = true
+    aiGradingAPI.listGrades.mockImplementation(async (params = {}) => {
+      if (params.page_size === 1) {
+        if (params.status === 'review_required' && failReview) {
+          throw Object.assign(new Error('summary one failed'), { response: { status: 503 } })
+        }
+        if (params.status === 'review_required') return { data: { items: [], total: 13 } }
+        if (params.status === 'completed') return { data: { items: [], total: 5 } }
+        return { data: { items: [], total: 20 } }
+      }
+      return { data: { items: [listItem()], total: 13 } }
+    })
+    const wrapper = mountList()
+    await flushPromises()
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 —', '已完成 5', '全部记录 20'])
+    expect(wrapper.text()).toContain('部分评分汇总暂不可用')
+    expect(wrapper.text()).toContain('统计加载失败，重试')
+    expect(wrapper.findAll('.grade-table tbody tr')).toHaveLength(1)
+    const listCalls = aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 10).length
+    const summaryCalls = (key) => aiGradingAPI.listGrades.mock.calls.filter(([params]) => (
+      params.page_size === 1 && (
+        key === 'review' ? params.status === 'review_required'
+          : key === 'completed' ? params.status === 'completed'
+            : !params.status
+      )
+    )).length
+    const beforeRetry = { review: summaryCalls('review'), completed: summaryCalls('completed'), total: summaryCalls('total') }
+    failReview = false
+    await wrapper.get('[data-retry-summary]').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.listGrades.mock.calls.filter(([params]) => params.page_size === 10)).toHaveLength(listCalls)
+    expect(summaryCalls('review')).toBe(beforeRetry.review + 1)
+    expect(summaryCalls('completed')).toBe(beforeRetry.completed)
+    expect(summaryCalls('total')).toBe(beforeRetry.total)
+    expect(wrapper.findAll('[role="tab"]').map((tab) => tab.text().replace(/\s+/g, ' '))).toEqual(['需复核 13', '已完成 5', '全部记录 20'])
+    expect(wrapper.find('.ai-summary-warning').exists()).toBe(false)
+  })
+
+  it('切换范围的新查询立即撤下旧行并显示骨架，迟到或旧结果不得冒充新范围', async () => {
+    let resolveSecond
+    let call = 0
+    aiGradingAPI.listGrades.mockImplementation((params = {}) => {
+      if (params.page_size === 1) {
+        if (params.status === 'review_required') return Promise.resolve({ data: { items: [], total: 13 } })
+        if (params.status === 'completed') return Promise.resolve({ data: { items: [], total: 5 } })
+        return Promise.resolve({ data: { items: [], total: 20 } })
+      }
+      call += 1
+      if (call === 1) return Promise.resolve({ data: { items: [listItem()], total: 13 } })
+      return new Promise((resolve) => { resolveSecond = resolve })
+    })
+    const wrapper = mountList()
+    await flushPromises()
+    expect(wrapper.text()).toContain('林书瑶')
+    await wrapper.findAll('[role="tab"]')[1].trigger('click')
+    // flush only microtasks up to the pending request, not the request itself.
+    await Promise.resolve()
+    expect(wrapper.text()).not.toContain('林书瑶')
+    expect(wrapper.find('.ai-skeleton').exists()).toBe(true)
+    expect(wrapper.get('.ai-skeleton').attributes('aria-busy')).toBe('true')
+    resolveSecond({ data: { items: [listItem({ id: 8, student_name: '新范围同学' })], total: 1 } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('新范围同学')
+    expect(wrapper.text()).not.toContain('林书瑶')
   })
 
   it('人工零分在最终得分列生效并保留 AI 记录；0 与未评分不混淆', async () => {

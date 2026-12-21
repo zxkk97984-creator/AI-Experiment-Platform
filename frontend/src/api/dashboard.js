@@ -4,10 +4,10 @@ export const dashboardAPI = {
   student(params) {
     return client.get('/dashboard/student', { params })
   },
-  teacher() {
-    return client.get('/dashboard/teacher')
+  teacher(params) {
+    return client.get('/dashboard/teacher', { params })
   },
-  teacherCounts() {
-    return client.get('/dashboard/teacher/counts')
+  teacherCounts(params) {
+    return client.get('/dashboard/teacher/counts', { params })
   },
 }

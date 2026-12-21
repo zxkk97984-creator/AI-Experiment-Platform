@@ -159,6 +159,41 @@ describe('F01 统一提交与评分', () => {
     expect(query).not.toHaveProperty('entry_id')
   })
 
+  it('人工待评定筛选贯通 API、列表、分页回退地址与明确的详情标签', async () => {
+    routerState.query = {
+      kind: 'assignment', status: 'review_required', review_kind: 'manual',
+      offering_id: '3', entry_id: '11', page: '2',
+    }
+    unifiedMock.unified.mockResolvedValue({
+      data: response({
+        items: [row({
+          id: 11, status: 'review_required', status_tone: 'info', review_kind: 'manual',
+          grading_source: 'pending', grading_source_label: '待处理',
+        })],
+        total: 1,
+        page: 2,
+        summary: { total: 1, pending: 0, graded: 0, review: 1, failed: 0 },
+      }),
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(unifiedMock.unified.mock.calls[0][0]).toMatchObject({
+      kind: 'assignment', status: 'review_required', review_kind: 'manual',
+      offering_id: 3, entry_id: 11, page: 2, page_size: 10,
+    })
+    const body = wrapper.get('tbody').text()
+    expect(body).toContain('待人工评定')
+    expect(body).not.toContain('AI 复核')
+    expect(body).toContain('陈雨桐')
+    await wrapper.get('tbody tr').trigger('click')
+    await flushPromises()
+    const pushed = routerState.push.mock.lastCall[0]
+    expect(pushed.path).toBe('/teacher/judge-submissions/11')
+    expect(pushed.query.return_to).toContain('review_kind=manual')
+    expect(pushed.query.return_to).toContain('page=2')
+    expect(pushed.query.return_to).toContain('offering_id=3')
+  })
+
   it('深链只有任务编号时不猜来源；带课时/独立实验来源时按实验精确查询', async () => {
     routerState.query = { entry_id: '11' }
     const first = mountView()

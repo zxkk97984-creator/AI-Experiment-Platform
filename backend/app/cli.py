@@ -112,16 +112,22 @@ def import_practice_bank(path: str, *, admin_username: str, publish: bool,
 
 def seed_demo(reset: bool, reference_date: str | None, skip_env_check: bool, force_fixture: bool):
     """播种 Demo 演示数据（评审 3.3）：幂等、固定参考日期、仅清理 Demo 自有数据。"""
-    from app.seed_demo import run_demo_seed
+    import sys
+
+    from app.seed_demo import DemoSeedError, run_demo_seed
 
     with SessionLocal() as db:
-        summary = run_demo_seed(
-            db,
-            reference_date=reference_date,
-            reset=reset,
-            skip_env_check=skip_env_check,
-            force_fixture=force_fixture,
-        )
+        try:
+            summary = run_demo_seed(
+                db,
+                reference_date=reference_date,
+                reset=reset,
+                skip_env_check=skip_env_check,
+                force_fixture=force_fixture,
+            )
+        except DemoSeedError as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(1) from None
         print("=" * 64)
         print("人工智能基础实验平台 —— Demo 演示数据播种完成")
         print("=" * 64)
@@ -136,6 +142,14 @@ def seed_demo(reset: bool, reference_date: str | None, skip_env_check: bool, for
 
 
 def main():
+    import sys
+
+    # Windows consoles may default to GBK; diagnostics and Chinese seed output
+    # are explicitly UTF-8 even when redirected to a log file.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="DAI backend management commands")
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("audit-student-identities", help="只读列出缺失学号或登录名与学号不一致的旧学生")

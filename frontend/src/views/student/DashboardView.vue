@@ -143,6 +143,7 @@ const scopedMetaParts = computed(() => {
   } else {
     parts.push('待安排教学班')
   }
+  if (currentTerm.value?.name) parts.push(currentTerm.value.name)
   return parts
 })
 
@@ -787,6 +788,7 @@ async function loadTasksFor(cid, oid, scopeToken) {
   taskErrors.experiments = false
 
   const baseParams = {
+    ...(context.state.termId != null ? { academic_term_id: context.state.termId } : {}),
     ...(cid != null ? { course_id: cid } : {}),
     ...(oid != null ? { offering_id: oid } : {}),
   }
@@ -794,8 +796,8 @@ async function loadTasksFor(cid, oid, scopeToken) {
   const jobs = [
     fetchAllPages(params => assignmentsAPI.list({ ...baseParams, ...params })),
     fetchAllPages(params => examsAPI.list({ ...baseParams, ...params })),
-    fetchAllPages(params => experimentsAPI.listStudentCatalog(params)),
-    fetchAllPages(() => experimentsAPI.listRecords()),
+    fetchAllPages(params => experimentsAPI.listStudentCatalog({ ...baseParams, ...params })),
+    fetchAllPages(params => experimentsAPI.listRecords({ ...baseParams, ...params })),
     oid != null ? offeringsAPI.experiments(oid) : Promise.resolve({ data: { items: [] } }),
   ]
 
@@ -819,6 +821,48 @@ async function loadTasksFor(cid, oid, scopeToken) {
 }
 
 let currentScopeToken = 0
+let lastScopedLoadKey = ''
+
+function scopedLoadKey() {
+  return [
+    context.state.ownerUserId ?? auth.user?.id ?? '',
+    context.state.termId ?? '',
+    selectedCourseId.value ?? '',
+    selectedOfferingId.value ?? '',
+  ].join('|')
+}
+
+function clearScopedWorkData() {
+  scopeGuard.invalidate()
+  chaptersRetryGuard.invalidate()
+  progressRetryGuard.invalidate()
+  tasksRetryGuard.invalidate()
+  currentScopeToken = 0
+  focusChapters.value = []
+  focusProgress.value = null
+  focusChaptersState.value = 'idle'
+  focusProgressState.value = 'idle'
+  rawAssignments.value = []
+  rawExams.value = []
+  rawOfferingExperiments.value = []
+  rawExpRecords.value = []
+  rawExpCatalog.value = []
+  tasksLoading.value = false
+  taskErrors.assignments = false
+  taskErrors.exams = false
+  taskErrors.experiments = false
+  scopeDashboard.value = null
+  scopeDashboardState.value = 'idle'
+  noticeError.value = ''
+}
+
+function ensureScopedLoad() {
+  if (!context.state.ready) return Promise.resolve(null)
+  const key = scopedLoadKey()
+  if (key === lastScopedLoadKey) return Promise.resolve(null)
+  lastScopedLoadKey = key
+  return loadScopedData()
+}
 
 async function loadScopedData() {
   if (!context.state.ready) return
@@ -863,6 +907,7 @@ async function loadScopedData() {
   scopeDashboardState.value = 'loading'
 
   const dashPromise = dashboardAPI.student({
+    ...(context.state.termId != null ? { academic_term_id: context.state.termId } : {}),
     course_id: cid,
     ...(oid != null ? { offering_id: oid } : {}),
   }).then(({ data }) => {
@@ -895,7 +940,7 @@ async function initDashboard(force = false) {
     administrativeClass.value = profileRes.value?.data?.administrative_class || null
   }
   if (ctxRes.status === 'fulfilled' && context.state.ready) {
-    await loadScopedData()
+    await ensureScopedLoad()
   }
 }
 
@@ -1009,8 +1054,30 @@ watch(() => [route.query?.course_id, route.query?.offering_id], ([nextCourse], [
 })
 
 watch(() => [selectedCourseId.value, selectedOfferingId.value], () => {
-  if (context.state.ready) loadScopedData()
+  if (context.state.ready) ensureScopedLoad()
 })
+
+watch(() => context.state.termId, (next, previous) => {
+  if (next !== previous && previous != null) {
+    lastScopedLoadKey = ''
+    // 同步撤下上一学期的聚合、反馈与任务，等新范围就绪后再展示。
+    clearScopedWorkData()
+  }
+}, { flush: 'sync' })
+
+watch(
+  () => [
+    context.state.ready,
+    context.state.ownerUserId,
+    context.state.termId,
+    selectedCourseId.value,
+    selectedOfferingId.value,
+  ],
+  ([ready]) => {
+    if (ready) ensureScopedLoad()
+    else lastScopedLoadKey = ''
+  },
+)
 
 watch(() => auth.user?.id ?? null, (nextId, prevId) => {
   if (nextId !== prevId && nextId != null) {
@@ -1064,6 +1131,8 @@ onBeforeUnmount(() => {
                 </button>
               </template>
               <template v-else>
+                <span class="overview-scope-badge">全部课程</span>
+                <span class="meta-sep" aria-hidden="true">|</span>
                 <span class="meta-text">{{ currentTerm?.name || '暂无学期信息' }}</span>
                 <span class="meta-sep" aria-hidden="true">|</span>
                 <span class="meta-text ws-mono">{{ visibleCourses.length }} 个教学班</span>
@@ -1411,6 +1480,9 @@ onBeforeUnmount(() => {
                 </span>
                 <strong class="feedback-title">{{ item.title }}</strong>
                 <span v-if="!isScoped && item.course_title" class="ws-muted feedback-course">· {{ item.course_title }}</span>
+                <span v-if="item.grading_source_label" class="ws-muted feedback-source">
+                  · {{ item.grading_source_label }}
+                </span>
                 <span class="feedback-score ws-mono" :class="{ 'is-scored': item.score != null }">
                   {{ formatFeedbackScore(item) }}
                 </span>
@@ -1438,7 +1510,7 @@ onBeforeUnmount(() => {
         <!-- ── 未选单课时：简洁的本学期课程切换行（不折叠平行班） ── -->
         <section v-if="!isScoped" class="overview-courses" aria-label="本学期课程">
           <div class="section-head">
-            <h2 class="ws-section-title">本学期课程</h2>
+            <h2 class="ws-section-title">全部课程 · 本学期</h2>
             <RouterLink to="/student/courses" class="ws-link section-more">
               查看全部课程
               <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
@@ -1665,6 +1737,18 @@ onBeforeUnmount(() => {
 
 .dash-error {
   min-height: 260px;
+}
+
+.overview-scope-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ws-success-soft, #e7f4ed);
+  color: var(--ws-success-ink, #1d6549);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
 }
 
 /* ── 页头 ─────────────────────────────────────────────────────── */

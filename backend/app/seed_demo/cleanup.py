@@ -36,9 +36,9 @@ logger = logging.getLogger("dai.seed_demo.cleanup")
 DELETE_ORDER = [
     "grade_overrides",              # -> code_grades, users
     "code_grades",                  # -> submissions/exam_answers, question_rubrics
+    "judge_grading_versions",       # -> judge_questions/exam_questions/question_rubrics
     "question_rubrics",             # -> judge_questions/exam_questions
     "submissions",                  # -> judge_questions, users, environment_versions
-    "judge_grading_versions",       # -> judge_questions
     "exam_answers",                 # -> exam_submissions, exam_questions
     "exam_submissions",             # -> exams, users
     "exam_grades",                  # -> exams, users（API 派生汇总）

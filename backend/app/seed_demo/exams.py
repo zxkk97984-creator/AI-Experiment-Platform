@@ -30,6 +30,125 @@ from .timeline import DemoClock
 logger = logging.getLogger("dai.seed_demo.exams")
 
 
+def _ensure_frozen_snapshot(db: Session, exam: Exam, submission: ExamSubmission) -> dict:
+    """Freeze the same per-question version/points map at demo 'start exam' time.
+
+    Existing valid demo snapshots are preserved. Demo-owned historical rows
+    created before this fix have no map and are rebuilt from the deterministic
+    seed rules before any scoring/validation.
+    """
+    from app.services.exam_service import freeze_exam_shuffle
+    from app.services.grading_version_service import freeze_exam_versions
+
+    if not isinstance(submission.grading_version_map, dict) or not submission.grading_version_map:
+        freeze_exam_versions(db, submission)
+        freeze_exam_shuffle(exam, submission, db)
+    db.flush()
+    return submission.grading_version_map or {}
+
+
+def _repair_answer_versions(db: Session, submission: ExamSubmission, questions: list[ExamQuestion]) -> None:
+    """Copy frozen code versions to existing demo answers without rewriting snapshots."""
+    from app.services.grading_version_service import version_id_from_map_entry
+
+    mapping = submission.grading_version_map or {}
+    q_map = {question.id: question for question in questions}
+    for answer in submission.answers:
+        question = q_map.get(answer.question_id)
+        if question is None or question.question_type != "code":
+            continue
+        expected = version_id_from_map_entry(mapping.get(str(question.id)))
+        if expected is not None and answer.grading_version_id is None:
+            answer.grading_version_id = expected
+    db.flush()
+
+
+def _objective_fields(question: ExamQuestion, profile: dict, rng) -> dict:
+    """Build an answer first, then let the formal scorer decide its points."""
+    qtype = question.question_type
+    correct = list((question.correct_answer or {}).get("correct") or [])
+    if qtype == "single_choice":
+        correct_prob = max(0.05, min(0.95, (profile["score_lo"] + profile["score_hi"]) / 200.0))
+        if rng.random() < correct_prob and correct:
+            selected = [correct[0]]
+        else:
+            wrong_pool = [key for key in (question.options or {}) if key not in set(correct)]
+            selected = [rng.choice(wrong_pool)] if wrong_pool else correct[:1]
+        return {"selected_options": selected}
+    if qtype == "multi_choice":
+        correct_prob = max(0.05, min(0.95, (profile["score_lo"] + profile["score_hi"]) / 200.0))
+        correct_set = set(correct)
+        all_options = list((question.options or {}).keys())
+        roll = rng.random()
+        if roll < correct_prob:
+            selected = sorted(correct_set)
+        elif roll < correct_prob + 0.2 and len(correct_set) > 1:
+            # 少选：真实漏选仍交给正式评分（全对全错模式下为 0 分）。
+            selected = sorted(rng.sample(sorted(correct_set), len(correct_set) - 1))
+        else:
+            wrong_pool = [key for key in all_options if key not in correct_set]
+            if wrong_pool and correct:
+                # 错选：混入错误选项，正式评分为 0，绝不按“同名正确”虚增分。
+                selected = sorted(set(correct[:1] + [rng.choice(wrong_pool)]))
+            elif not correct:
+                selected = [rng.choice(all_options)] if all_options else []
+            elif len(correct_set) > 1:
+                # 没有错误备选项（例如四个选项全对）时只可能全选或少选。
+                selected = sorted(rng.sample(sorted(correct_set), len(correct_set) - 1))
+            else:
+                selected = sorted(correct_set)
+        return {"selected_options": selected}
+    if qtype == "fill_blank":
+        correct_prob = max(0.1, min(0.9, (profile["score_lo"] + profile["score_hi"]) / 200.0))
+        filled = {}
+        for blank in (question.correct_answer or {}).get("blanks", []):
+            blank_id = str(blank.get("id", ""))
+            accepted = list(blank.get("accepted_answers") or [])
+            if rng.random() < correct_prob and accepted:
+                filled[blank_id] = accepted[0]
+            elif accepted:
+                filled[blank_id] = f"{accepted[0]}__错误"
+            else:
+                filled[blank_id] = ""
+        return {"text_answers": filled}
+    if qtype == "true_false":
+        if rng.random() < 0.75 and correct:
+            selected = correct[:1]
+        else:
+            selected = ["F" if correct == ["T"] else "T"]
+        return {"selected_options": selected}
+    return {}
+
+
+def _formal_objective_answer(
+    db: Session, submission: ExamSubmission, question: ExamQuestion, profile: dict, rng,
+) -> ExamAnswer:
+    from app.services.exam_service import score_non_code_answer
+    from app.services.grading_version_service import frozen_points_for_question
+
+    fields = _objective_fields(question, profile, rng)
+    answer = ExamAnswer(
+        submission_id=submission.id, question_id=question.id,
+        score=None, grading_status="completed", **fields,
+    )
+    points = frozen_points_for_question(submission, question.id)
+    if points is None:
+        raise RuntimeError(
+            f"演示答卷缺少冻结分值: exam_submission={submission.id}, question={question.id}"
+        )
+    answer.score = score_non_code_answer(question, answer, points=points)
+    db.add(answer)
+    db.flush()
+    mark(db, "exam_answers", answer.id)
+    return answer
+
+
+def _code_version_for(submission: ExamSubmission, question: ExamQuestion) -> int | None:
+    from app.services.grading_version_service import version_id_from_map_entry
+
+    return version_id_from_map_entry((submission.grading_version_map or {}).get(str(question.id)))
+
+
 def create_exams(
     db: Session, clock: DemoClock, users: dict, courses: dict, offerings: dict | None = None,
 ) -> dict:
@@ -329,6 +448,8 @@ def _fill_midterm(db, clock, users, exam, students, archetype_map):
             )
         )
         if sub is not None:
+            _ensure_frozen_snapshot(db, exam, sub)
+            _repair_answer_versions(db, sub, questions)
             mark(db, "exam_submissions", sub.id)
             for ans in sub.answers:
                 mark(db, "exam_answers", ans.id)
@@ -351,6 +472,7 @@ def _fill_midterm(db, clock, users, exam, students, archetype_map):
         )
         db.add(sub)
         db.flush()
+        _ensure_frozen_snapshot(db, exam, sub)
         mark(db, "exam_submissions", sub.id)
 
         for question in questions:
@@ -364,57 +486,9 @@ def _fill_midterm(db, clock, users, exam, students, archetype_map):
             if ans is not None:
                 mark(db, "exam_answers", ans.id)
                 continue
-            if question.question_type == "single_choice":
-                correct_prob = (profile["score_lo"] + profile["score_hi"]) / 200.0
-                right = rng.random() < correct_prob
-                selected = [question.options and list(question.options.keys())[0]]
-                score = question.points if right else 0
-                grading = "completed"
-                ans = ExamAnswer(
-                    submission_id=sub.id, question_id=question.id,
-                    selected_options=selected, score=score, grading_status=grading,
-                )
-            elif question.question_type == "multi_choice":
-                # 部分给分：正确选项全部选中得满分；部分正确按比例；选错选项 0 分
-                correct_set = set((question.correct_answer or {}).get("correct", []))
-                all_options = list(question.options.keys())
-                correct_prob = (profile["score_lo"] + profile["score_hi"]) / 200.0
-                rng_sel = rng.random()
-                if rng_sel < correct_prob:
-                    selected = sorted(correct_set)
-                    score = question.points
-                elif rng_sel < correct_prob + 0.2:
-                    # 漏选：按选中正确项比例给分
-                    chosen_correct = rng.sample(sorted(correct_set), max(1, len(correct_set) - 1))
-                    selected = sorted(chosen_correct)
-                    score = round(question.points * len(chosen_correct) / max(1, len(correct_set)), 2)
-                else:
-                    # 错选：0 分（全部选项都正确时退化为漏选分支）
-                    wrong_pool = [o for o in all_options if o not in correct_set]
-                    if wrong_pool:
-                        selected = sorted(list(correct_set)[:1] + [rng.choice(wrong_pool)])
-                    else:
-                        chosen = rng.sample(sorted(correct_set), max(1, len(correct_set) - 1))
-                        selected = sorted(chosen)
-                    score = 0
-                ans = ExamAnswer(
-                    submission_id=sub.id, question_id=question.id,
-                    selected_options=selected, score=score, grading_status="completed",
-                )
-            elif question.question_type == "fill_blank":
-                # 学生答案格式：{blank_id: 填写内容}（与 score_fill_blank_answer 一致）
-                right = rng.random() < 0.8 if archetype != "struggling" else rng.random() < 0.4
-                blanks = (question.correct_answer or {}).get("blanks", [])
-                filled = {
-                    str(blank.get("id", "")): (blank.get("accepted_answers") or [""])[0]
-                    if right else "（未作答）"
-                    for blank in blanks
-                }
-                score = question.points if right else 0
-                ans = ExamAnswer(
-                    submission_id=sub.id, question_id=question.id,
-                    text_answers=filled, score=score, grading_status="completed",
-                )
+            if question.question_type != "code":
+                # 先构造真实作答内容，再统一走正式 score_non_code_answer + 冻结分值。
+                ans = _formal_objective_answer(db, sub, question, profile, rng)
             else:  # code：AI 评分题目，答案先记录，CodeGrade 在 ai_grading 模块创建
                 task = BASIC_TASKS[0]
                 score = None
@@ -422,6 +496,7 @@ def _fill_midterm(db, clock, users, exam, students, archetype_map):
                 ans = ExamAnswer(
                     submission_id=sub.id, question_id=question.id,
                     code_answer=task["solution"], score=score, grading_status=grading,
+                    grading_version_id=_code_version_for(sub, question),
                 )
             db.add(ans)
             db.flush()
@@ -444,6 +519,7 @@ def _fill_open(db, clock, users, exam, students):
         ExamSubmission.student_id == student.id,
     ))
     if existing is not None:
+        _ensure_frozen_snapshot(db, exam, existing)
         mark(db, "exam_submissions", existing.id)
         return
     now = datetime.now(timezone.utc)
@@ -455,6 +531,7 @@ def _fill_open(db, clock, users, exam, students):
     )
     db.add(sub)
     db.flush()
+    _ensure_frozen_snapshot(db, exam, sub)
     mark(db, "exam_submissions", sub.id)
 
 
@@ -491,6 +568,8 @@ def fill_makeup(db, clock, users, exams):
             ExamSubmission.student_id == student.id,
         ))
         if existing is not None:
+            _ensure_frozen_snapshot(db, exam, existing)
+            _repair_answer_versions(db, existing, questions)
             mark(db, "exam_submissions", existing.id)
             for ans in existing.answers:
                 mark(db, "exam_answers", ans.id)
@@ -504,8 +583,16 @@ def fill_makeup(db, clock, users, exams):
         )
         db.add(sub)
         db.flush()
+        _ensure_frozen_snapshot(db, exam, sub)
         mark(db, "exam_submissions", sub.id)
         for index, question in enumerate(questions):
+            from app.services.grading_version_service import frozen_points_for_question
+
+            frozen_points = frozen_points_for_question(sub, question.id)
+            if frozen_points is None:
+                raise RuntimeError(
+                    f"补考答卷缺少冻结分值: exam_submission={sub.id}, question={question.id}"
+                )
             score = None
             if question.question_type == "fill_blank":
                 blanks = (question.correct_answer or {}).get("blanks", [])
@@ -523,7 +610,7 @@ def fill_makeup(db, clock, users, exams):
             if index >= target:
                 ans.text_answers = {}
                 ans.selected_options = []
-            ans.score = score_non_code_answer(question, ans, points=question.points)
+            ans.score = score_non_code_answer(question, ans, points=frozen_points)
             db.add(ans)
             db.flush()
             mark(db, "exam_answers", ans.id)
@@ -541,11 +628,15 @@ def _fill_final(db, clock, users, exam, students, archetype_map):
 
 def _fill_quiz(db, clock, users, exam, students, archetype_map):
     """章节测验：混合状态（graded / submitted / review_required / missed）。"""
+    from .ai_grading import _task_for_exam_question
+
     questions = _exam_questions(db, exam)
     teacher = users["teacher_chen"]
     enrolled = [u for u in students if u.username.startswith("student_")][:12]
     for student in enrolled:
         rng = make_rng("exam_quiz", student.username, exam.title)
+        archetype = archetype_map.get(student.username, BACKGROUND_ARCHETYPE)
+        profile = ARCHETYPES[archetype]
         existing = db.scalar(
             select(ExamSubmission).where(
                 ExamSubmission.exam_id == exam.id,
@@ -553,6 +644,8 @@ def _fill_quiz(db, clock, users, exam, students, archetype_map):
             )
         )
         if existing is not None:
+            _ensure_frozen_snapshot(db, exam, existing)
+            _repair_answer_versions(db, existing, questions)
             mark(db, "exam_submissions", existing.id)
             for ans in existing.answers:
                 mark(db, "exam_answers", ans.id)
@@ -583,17 +676,21 @@ def _fill_quiz(db, clock, users, exam, students, archetype_map):
         )
         db.add(sub)
         db.flush()
+        _ensure_frozen_snapshot(db, exam, sub)
         mark(db, "exam_submissions", sub.id)
         for question in questions:
-            ans = ExamAnswer(
-                submission_id=sub.id, question_id=question.id,
-                selected_options=(list(question.options.keys())[:1] if question.options else None),
-                code_answer=(BASIC_TASKS[0]["solution"] if question.question_type == "code" else None),
-                score=(question.points if question.question_type != "code" and status == "grading" else None),
-                grading_status=("completed" if question.question_type != "code" and status == "grading" else "pending"),
-            )
-            db.add(ans)
-            db.flush()
-            mark(db, "exam_answers", ans.id)
+            if question.question_type == "code":
+                task = _task_for_exam_question(question)
+                ans = ExamAnswer(
+                    submission_id=sub.id, question_id=question.id,
+                    code_answer=task["solution"], score=None, grading_status="pending",
+                    grading_version_id=_code_version_for(sub, question),
+                )
+                db.add(ans)
+                db.flush()
+                mark(db, "exam_answers", ans.id)
+            else:
+                # 真实作答内容 + 冻结分值 + 正式非代码评分函数，不再固定选 A 虚增分。
+                _formal_objective_answer(db, sub, question, profile, rng)
         # ``grading`` is finalized after AI code grading below; ``submitted``
         # and ``review_required`` intentionally have no aggregate score.

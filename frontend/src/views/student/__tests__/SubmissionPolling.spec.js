@@ -96,6 +96,42 @@ it('人工定分（grading_source=manual）停止轮询并提示教师已定分'
   expect(wrapper.text()).toContain('88')
 })
 
+it.each([
+  ['adjusted', '教师已调整评分', '原始 AI 参考：', '教师调整：44.5533 → 60 分'],
+  ['confirmed', '教师已复核，分数未变', '原始 AI 参考：', '教师核对无误：44.5533 分（未改分）'],
+])('教师复核轨迹优先于旧 AI 完成文案：%s', async (action, label, reference, historyText) => {
+  judgeAPI.getResult.mockResolvedValue({ data: {
+    id: 1, question_id: 3, student_id: 9, code: 'def f(): pass',
+    status: 'graded', grading_status: 'completed',
+    score: action === 'adjusted' ? 60 : 44.5533,
+    processing_terminal: true, score_finalized: true,
+    grading_source: 'manual', grading_source_label: label,
+    teacher_review_action: action, original_ai_score: 44.5533,
+    review_history: [{
+      action, score_before: 44.5533, score_after: action === 'adjusted' ? 60 : 44.5533,
+      changed: action === 'adjusted', reason: '教师逐项复核',
+    }],
+    diagnostic: { code: 'MISSING_GRADING_BASELINE', message: '缺少可信评分版本，已转人工复核' },
+    grading_breakdown: { final_score_100: 44.5533, raw_total: 44.5533 },
+    manual_review: { score: action === 'adjusted' ? 60 : 44.5533, reason: '教师逐项复核' },
+  } })
+  await open()
+  expect(wrapper.get('.badge').text()).toContain(label)
+  const evidence = wrapper.get('[data-testid="teacher-review-evidence"]').text()
+  expect(evidence).toContain(reference)
+  expect(evidence).toContain(historyText)
+  expect(wrapper.text()).not.toContain('AI 评分完成')
+  expect(wrapper.get('[data-testid="grading-state"]').text()).not.toContain('缺少可信评分版本')
+  expect(wrapper.get('.diagnostic-history').text()).toContain('缺少可信评分版本')
+  const historical = wrapper.get('.ai-history-details').findComponent({ name: 'StudentAIGradingResult' })
+  expect(historical.exists()).toBe(true)
+  expect(historical.props()).toMatchObject({
+    heading: '原始 AI 评分详情', scoreLabel: '原始 AI 参考',
+    breakdown: { final_score_100: 44.5533 },
+  })
+  expect(wrapper.find('.appeal-trigger').exists()).toBe(false)
+})
+
 it('进入人工复核（终态但未定分）停止轮询并提示无需等待', async () => {
   judgeAPI.getResult.mockResolvedValue({ data: {
     id: 1, question_id: 3, student_id: 9, code: 'def f(): pass',

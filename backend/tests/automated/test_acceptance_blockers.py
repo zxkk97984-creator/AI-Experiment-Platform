@@ -29,7 +29,8 @@ STUDENT_WHITELIST = {
     "id", "question_id", "student_id", "code", "status", "grading_status", "score",
     "tests_passed", "tests_total", "execution_time_ms", "grading_breakdown",
     "diagnostic", "manual_review", "processing_terminal", "score_finalized",
-    "grading_source", "created_at", "finished_at",
+    "grading_source", "grading_source_label", "teacher_review_action",
+    "original_ai_score", "review_history", "created_at", "finished_at",
 }
 
 

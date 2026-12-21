@@ -17,7 +17,7 @@ import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.
 import DashboardExamCard from '../../components/dashboard/DashboardExamCard.vue'
 import {
   asItems,
-  buildTaskRow,
+  buildTaskRows,
   errorMessage,
   isWritableOffering,
   needsProctorCounts,
@@ -53,8 +53,9 @@ const currentOffering = computed(() => {
   const offerings = Array.isArray(context.state?.offerings) ? context.state.offerings : []
   const routeId = routeOfferingId.value
   if (routeId) {
-    const fromRoute = offerings.find((item) => sameId(item.id, routeId))
-    if (fromRoute) return fromRoute
+    // A supplied but stale/unauthorized route offering must not silently fall
+    // back to another class from context.
+    return offerings.find((item) => sameId(item.id, routeId)) || null
   }
   const active = context.currentOffering?.value
   if (active) return active
@@ -65,15 +66,23 @@ const currentOffering = computed(() => {
 
 const isReadonly = computed(() => Boolean(context.isReadonly?.value))
 const contextFailed = computed(() => Boolean(context.state?.failed) && !currentOffering.value)
+const invalidOfferingRoute = computed(() => Boolean(
+  routeOfferingId.value && context.state?.ready && !currentOffering.value,
+))
 const contextLoading = computed(() => Boolean(
   context.state?.loading || (!context.state?.ready && !contextFailed.value),
 ))
 
 // Route query is the deep-link authority: selecting it updates the shared context.
-watch(routeOfferingId, (id) => {
+function syncRouteOffering() {
+  const id = routeOfferingId.value
   if (!id) return
-  if (!sameId(context.state?.offeringId, id)) context.setOffering?.(Number(id))
-}, { immediate: true })
+  const options = Array.isArray(context.state?.offerings) ? context.state.offerings : []
+  if (options.some(item => sameId(item.id, id)) && !sameId(context.state?.offeringId, id)) {
+    context.setOffering?.(Number(id))
+  }
+}
+watch(routeOfferingId, syncRouteOffering, { immediate: true })
 
 const offeringTitle = computed(() => {
   const offering = currentOffering.value
@@ -168,21 +177,58 @@ function onTaskMenuState(event) {
 // ── Task table ──────────────────────────────────────────────────────────
 
 const scopedItems = computed(() => scopedWorkItems(dashboard.value?.work_items || [], currentOffering.value))
-const taskRows = computed(() => scopedItems.value.map((item, index) => (
-  buildTaskRow(item, { offering: currentOffering.value, readonly: isReadonly.value, index })
-)))
-const gradingTotal = computed(() => sumWorkItems(scopedItems.value, 'pending_grading'))
-const reviewTotal = computed(() => sumWorkItems(scopedItems.value, 'review_required'))
-const pendingTotal = computed(() => gradingTotal.value + reviewTotal.value)
+const taskRows = computed(() => buildTaskRows(scopedItems.value, {
+  offering: currentOffering.value, readonly: isReadonly.value,
+}))
+function serverCount(value) {
+  if (value == null || value === '') return null
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 ? number : null
+}
+const gradingTotal = computed(() => (
+  serverCount(dashboard.value?.summary?.pending_grading_count)
+  ?? sumWorkItems(scopedItems.value, 'pending_grading')
+))
+const reviewTotal = computed(() => (
+  serverCount(dashboard.value?.summary?.pending_review_count)
+  ?? sumWorkItems(scopedItems.value, 'review_required')
+))
+const pendingTotal = computed(() => {
+  const total = serverCount(dashboard.value?.summary?.pending_total_count)
+  if (total != null) return total
+  const overlap = serverCount(dashboard.value?.summary?.pending_overlap_count) ?? 0
+  return Math.max(0, gradingTotal.value + reviewTotal.value - overlap)
+})
+const manualReviewCount = computed(() => {
+  const row = (dashboard.value?.pending_breakdown || []).find(item => item.key === 'assignment_manual_review')
+  const count = serverCount(row?.count)
+  if (count != null) return count
+  return taskRows.value.reduce((total, item) => total + item.manualReviewCount, 0)
+})
+const aiReviewCount = computed(() => {
+  const rows = (dashboard.value?.pending_breakdown || []).filter(item => (
+    item.key === 'assignment_ai_review' || item.key === 'exam_ai_review'
+  ))
+  if (rows.length && rows.every(item => serverCount(item.count) != null)) {
+    return rows.reduce((total, item) => total + serverCount(item.count), 0)
+  }
+  return taskRows.value.reduce((total, item) => total + item.aiReviewCount, 0)
+})
 const tabs = computed(() => [
-  { key: 'pending', label: '待处理', count: pendingTotal.value },
-  { key: 'grading', label: '待批改', count: gradingTotal.value },
-  { key: 'review', label: '待复核', count: reviewTotal.value },
-  { key: 'all', label: '全部任务', count: taskRows.value.length },
+  { key: 'pending', label: '待处理', count: pendingTotal.value, unit: '份' },
+  { key: 'grading', label: '待批改', count: gradingTotal.value, unit: '份' },
+  { key: 'review', label: '待复核', count: reviewTotal.value, unit: '份' },
+  // The API currently returns a priority preview. Call it what it is and
+  // keep the complete paginated queues one click away in unified submissions.
+  { key: 'all', label: '近期事项', count: taskRows.value.length, unit: '项' },
 ])
 const tabRows = computed(() => {
-  if (activeTab.value === 'grading') return taskRows.value.filter((row) => row.status === 'pending_grading')
-  if (activeTab.value === 'review') return taskRows.value.filter((row) => row.status === 'review_required')
+  if (activeTab.value === 'pending') return taskRows.value.filter((row) => (
+    row.gradingCount > 0 || row.reviewCount > 0
+    || row.raw?.kind === 'deadline' || row.raw?.kind === 'exam_release'
+  ))
+  if (activeTab.value === 'grading') return taskRows.value.filter((row) => row.gradingCount > 0)
+  if (activeTab.value === 'review') return taskRows.value.filter((row) => row.reviewCount > 0)
   return taskRows.value
 })
 const visibleRows = computed(() => {
@@ -219,11 +265,6 @@ function onTabKeydown(event, index) {
   nextTick(() => document.getElementById(`task-tab-${nextTab.key}`)?.focus())
 }
 
-function openRow(row) {
-  if (!row || row.actionDisabled) return
-  go(row.target)
-}
-
 function showFeedback(message) {
   publishMessage.value = message
   if (publishTimer) window.clearTimeout(publishTimer)
@@ -240,6 +281,17 @@ function handleRowMenuSelect(row, choice) {
   }
   if (choice.target) go(choice.target)
 }
+
+const scopedUnifiedAllLink = computed(() => withDashboardContext(
+  '/teacher/submissions/unified?status=all', currentOffering.value,
+))
+const scopedManualReviewLink = computed(() => withDashboardContext(
+  '/teacher/submissions/unified?kind=assignment&status=review_required&review_kind=manual',
+  currentOffering.value,
+))
+const scopedAiReviewLink = computed(() => withDashboardContext(
+  '/teacher/ai-grading?status=review_required', currentOffering.value,
+))
 
 function closeUnpublish() {
   if (unpublishing.value) return
@@ -464,9 +516,14 @@ function onPublished() {
 
 // ── Loading orchestration with stale-response protection ────────────────
 
-async function fetchDashboard(generation) {
+async function fetchDashboard(generation, offering) {
+  if (!offering) return
+  const params = { offering_id: offering.id }
+  const termId = positiveId(offering.academic_term_id ?? offering.term_id ?? context.state?.termId)
+  if (termId) params.academic_term_id = Number(termId)
+  if (offering.course_id != null) params.course_id = Number(offering.course_id)
   try {
-    const { data } = await dashboardAPI.teacher()
+    const { data } = await dashboardAPI.teacher(params)
     if (disposed || generation !== scopeGeneration) return
     dashboard.value = data || {}
   } catch {
@@ -489,6 +546,8 @@ async function fetchExams(generation, offering) {
     sort: 'updated_desc',
   }
   if (offering.course_id != null) params.course_id = offering.course_id
+  const termId = positiveId(offering.academic_term_id ?? offering.term_id ?? context.state?.termId)
+  if (termId) params.academic_term_id = Number(termId)
   try {
     const { data } = await examsAPI.list(params)
     if (disposed || generation !== scopeGeneration) return
@@ -520,8 +579,14 @@ async function startScopedLoad() {
   examsError.value = false
   examsLoading.value = true
   const offering = currentOffering.value ? { ...currentOffering.value } : null
-  if (!offering) examsLoading.value = false
-  await Promise.allSettled([fetchDashboard(generation), fetchExams(generation, offering)])
+  if (!offering) {
+    // No class selected: only guidance is shown. Do not request or retain
+    // global recent submissions, announcements, counts or exam details.
+    dashboardLoading.value = false
+    examsLoading.value = false
+    return
+  }
+  await Promise.allSettled([fetchDashboard(generation, offering), fetchExams(generation, offering)])
 }
 
 function retryAll() {
@@ -543,6 +608,7 @@ onMounted(async () => {
     await context.load?.()
   } catch { /* store exposes failed state */ }
   if (disposed) return
+  syncRouteOffering()
   startScopedLoad()
   stopOfferingWatch = watch(
     () => currentOffering.value?.id ?? null,
@@ -598,7 +664,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
           <p v-else-if="!contextLoading" class="dash-meta dash-meta-empty">
-            <span>{{ contextFailed ? '未能读取你的教学班。' : '请先从左侧选择教学班，工作台会围绕该教学班展示任务、考试与公告。' }}</span>
+            <span>{{ invalidOfferingRoute ? '所选教学班不存在或无权访问，请重新选择。' : contextFailed ? '未能读取你的教学班。' : '请先从左侧选择教学班，工作台会围绕该教学班展示任务、考试与公告。' }}</span>
           </p>
         </div>
         <div class="dash-actions">
@@ -647,6 +713,11 @@ onBeforeUnmount(() => {
             <p>暂时无法读取你的学期与教学班，请重试。</p>
             <button type="button" class="ta-btn retry-context-btn" @click="retryContext">重试</button>
           </template>
+          <template v-else-if="invalidOfferingRoute">
+            <strong>所选教学班不存在或无权访问</strong>
+            <p>链接中的教学班已失效，或不属于当前教师账号。请从左侧重新选择。</p>
+            <button type="button" class="ta-btn" @click="go('/teacher/offerings')">重新选择教学班</button>
+          </template>
           <template v-else>
             <strong>请选择当前教学班</strong>
             <p>工作台的任务、考试与公告将围绕所选教学班展示。</p>
@@ -672,7 +743,7 @@ onBeforeUnmount(() => {
                   @click="activeTab = tab.key"
                   @keydown="onTabKeydown($event, index)"
                 >
-                  <span>{{ tab.label }}</span><span class="tab-count">{{ tab.count }}</span>
+                  <span>{{ tab.label }}</span><span class="tab-count">{{ tab.count }} {{ tab.unit }}</span>
                 </button>
               </div>
               <label class="task-search">
@@ -688,14 +759,18 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="dashboard?.work_items_truncated" class="truncation-note" role="status">
-              <span>后端仅返回优先展示的待办，以上数量按已返回的本班任务统计；更多待办请前往统一提交与评分中心。</span>
-              <button type="button" class="ta-link truncation-link" @click="go('/teacher/submissions/unified')">查看全部待办 →</button>
+              <span>后端仅返回优先展示的近期事项预览；上方待批改、待复核份数来自当前教学班的完整范围。更多事项请前往统一提交与评分中心。</span>
+              <button type="button" class="ta-link truncation-link" @click="go(scopedUnifiedAllLink)">查看完整待办列表 →</button>
             </div>
 
-            <div v-if="currentOffering && !dashboardLoading && !dashboardError && !isReadonly" class="review-queue-entry">
+            <div v-if="currentOffering && !dashboardLoading && !dashboardError && !isReadonly && (aiReviewCount > 0 || manualReviewCount > 0)" class="review-queue-entry">
+              <button v-if="manualReviewCount > 0" type="button" class="ta-link" data-testid="offering-manual-review-queue"
+                @click="go(scopedManualReviewLink)">
+                查看本班待人工评定（{{ manualReviewCount }} 份） →
+              </button>
               <button type="button" class="ta-link" data-testid="offering-review-queue"
-                @click="go(withDashboardContext('/teacher/ai-grading?status=review_required', currentOffering))">
-                查看本班全部待复核<span v-if="!dashboard?.work_items_truncated">（{{ reviewTotal }} 份）</span> →
+                v-if="aiReviewCount > 0" @click="go(scopedAiReviewLink)">
+                查看本班全部 AI 待复核（{{ aiReviewCount }} 份） →
               </button>
             </div>
             <div id="task-panel" role="tabpanel" :aria-labelledby="`task-tab-${activeTab}`">
@@ -728,14 +803,19 @@ onBeforeUnmount(() => {
                         <td data-label="提交情况" class="task-submit">{{ row.submissionText }}</td>
                         <td data-label="尚待处理" class="task-pending">{{ row.pendingText }}</td>
                         <td data-label="操作" class="col-action">
-                          <button
-                            type="button"
-                            class="row-action"
-                            :disabled="row.actionDisabled"
-                            :title="row.actionTitle"
-                            :aria-label="`${row.actionLabel}：${row.name}`"
-                            @click.stop="openRow(row)"
-                          >{{ row.actionLabel }}</button>
+                          <div class="row-actions">
+                            <button
+                              v-for="action in row.actions"
+                              :key="action.key"
+                              type="button"
+                              class="row-action"
+                              :class="{ 'is-manual': action.label === '人工评定' }"
+                              :disabled="action.disabled"
+                              :title="action.title"
+                              :aria-label="`${action.label}：${row.name}`"
+                              @click.stop="go(action.target)"
+                            >{{ action.label }}</button>
+                          </div>
                         </td>
                         <td class="col-more" data-label="更多操作" @click.stop>
                           <TeacherActionMenu
@@ -750,14 +830,17 @@ onBeforeUnmount(() => {
                   </table>
                 </div>
                 <div class="task-foot">
-                  <span>共 {{ visibleRows.length }} 项任务</span>
-                  <span>仅显示当前教学班</span>
+                  <span>
+                    {{ activeTab === 'all' ? '近期事项预览' : '当前筛选' }} {{ visibleRows.length }} 项
+                    <template v-if="activeTab === 'all' && dashboard?.work_items_total != null">· 范围内共 {{ dashboard.work_items_total }} 项</template>
+                  </span>
+                  <button type="button" class="ta-link task-foot-link" @click="go(scopedUnifiedAllLink)">完整任务列表 →</button>
                 </div>
               </DashboardAsyncState>
             </div>
         </section>
 
-        <div v-if="!contextLoading || currentOffering" class="dash-lower">
+        <div v-if="currentOffering" class="dash-lower">
           <section class="recent-section" aria-labelledby="recent-heading">
             <div class="section-head">
               <h2 id="recent-heading" class="section-title">最近提交</h2>
@@ -932,7 +1015,9 @@ onBeforeUnmount(() => {
 .task-time { color: #3d4a46; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .task-submit, .task-pending { color: #3d4a46; }
 .task-pending { white-space: nowrap; }
-.col-action { width: 86px; text-align: left; white-space: nowrap; }
+.col-action { min-width: 96px; text-align: left; white-space: nowrap; }
+.row-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+.row-actions .row-action.is-manual { color: #8a4b08; font-weight: 600; }
 .task-table th.col-more, .task-table td.col-more { width: 52px; padding-left: 0; padding-right: 10px; text-align: right; white-space: nowrap; }
 .row-action { display: inline-flex; align-items: center; height: 36px; min-height: 36px; padding: 0 2px; border: 0; background: transparent; color: var(--ta-green, #136548); font: inherit; font-size: 14px; font-weight: 500; line-height: 1; vertical-align: middle; cursor: pointer; }
 .row-action:hover:not(:disabled) { color: var(--ta-green-hover, #0e5239); text-decoration: underline; text-underline-offset: 4px; }
@@ -941,10 +1026,11 @@ onBeforeUnmount(() => {
 .col-more :deep(.row-more-btn) { width: 36px; height: 36px; display: inline-grid; place-items: center; padding: 0; color: #36433f; border-radius: 4px; }
 .col-more :deep(.row-more-btn:hover), .col-more :deep(.row-more-btn[aria-expanded="true"]) { background: #eef1ec; color: var(--ta-green, #136548); }
 .truncation-note { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; margin-top: 10px; padding: 9px 14px; border-left: 3px solid #b67b25; background: var(--ta-warm, #fff6df); color: #694817; font-size: 12px; line-height: 1.6; }
-.review-queue-entry { display: flex; justify-content: flex-end; margin: 8px 0; }
+.review-queue-entry { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 20px; margin: 8px 0; }
 .review-queue-entry .ta-link { min-height: 36px; }
 .truncation-link { min-height: 28px; padding: 0; font-size: 12px; white-space: nowrap; }
 .task-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px; color: var(--ta-muted, #66706c); font-size: 13px; }
+.task-foot-link { min-height: 32px; padding: 0; font-size: 13px; white-space: nowrap; }
 .task-table tbody tr:last-child td { border-bottom: 1px solid var(--ta-line, #e1e4df); }
 
 .dash-lower { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(320px, .85fr); gap: 34px; margin-top: 38px; padding-top: 28px; border-top: 1px solid var(--ta-line, #e1e4df); align-items: start; }
@@ -1010,6 +1096,7 @@ onBeforeUnmount(() => {
   .task-name { text-align: right; }
   .task-time { white-space: normal; }
   .row-action { min-height: 44px; min-width: 64px; text-align: right; }
+  .row-actions { justify-content: flex-end; }
   .col-more :deep(.row-more-btn) { width: 44px; height: 44px; }
   .task-foot { padding: 14px 2px; }
   .recent-table td strong, .recent-table td small { text-align: right; }

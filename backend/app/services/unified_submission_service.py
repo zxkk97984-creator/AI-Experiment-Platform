@@ -10,12 +10,14 @@
 
 from __future__ import annotations
 
-from sqlalchemy import and_, case, func, literal, literal_column, null, or_, select, union_all
+from sqlalchemy import (
+    String, and_, case, cast, exists, func, literal, literal_column, null, or_, select, union_all,
+)
 from sqlalchemy.orm import Session
 
 from app.models import (
-    AcademicTerm, Assignment, Chapter, CodeGrade, Course, CourseOffering, Exam, ExamSubmission,
-    ExperimentModule, ExperimentRecord, ExperimentSubmission, JudgeQuestion, LabGradeRevision,
+    AcademicTerm, Assignment, AuditEvent, Chapter, CodeGrade, Course, CourseOffering, Exam, ExamSubmission,
+    ExperimentModule, ExperimentRecord, ExperimentSubmission, GradeOverride, JudgeQuestion, LabGradeRevision,
     LabSubmission, LabRun, Lesson, Submission, TeachingClass, User,
 )
 from app.schemas.unified_submissions import (
@@ -23,11 +25,14 @@ from app.schemas.unified_submissions import (
     UnifiedSubmissionOfferingOption, UnifiedSubmissionRead, UnifiedSubmissionSummary,
 )
 from app.services.grading_source_service import (
-    empty_environment_binding, environment_bindings, grading_rule_infos, grading_source_label,
+    assignment_review_context, empty_environment_binding, environment_bindings,
+    grading_rule_infos, grading_source_label,
     offering_contexts,
 )
 from app.services.offering_service import teacher_course_condition
-from app.services.submission_status import exam_submitted_condition, manual_final_condition
+from app.services.submission_status import (
+    exam_submitted_condition, manual_final_condition, manual_review_pending_condition,
+)
 
 PAGE_SIZE_MAX = 50
 
@@ -109,6 +114,7 @@ def _experiment_stmt(db: Session, user: User):
             ExperimentSubmission.attempt_number.label("attempt_number"),
             ExperimentRecord.environment_version_id.label("environment_version_id"),
             literal_column("NULL").label("grading_version_id"),
+            literal_column("NULL").label("review_kind"),
         )
         .select_from(ExperimentSubmission)
         .outerjoin(LabSubmission, LabSubmission.submission_id == ExperimentSubmission.id)
@@ -145,6 +151,7 @@ def _assignment_status_expr():
             and_(CodeGrade.needs_teacher_review.is_(True)),
             "review_required",
         ),
+        (manual_review_pending_condition(), "review_required"),
         (Submission.score.is_not(None), "graded"),
         else_="pending_grading",
     )
@@ -165,9 +172,31 @@ def _assignment_tone_expr():
         ),
         (manual_final_condition(), "success"),
         (CodeGrade.needs_teacher_review.is_(True), "info"),
+        (manual_review_pending_condition(), "info"),
         (Submission.score.is_not(None), "success"),
         else_="warning",
     )
+
+
+def _effective_teacher_review_exists():
+    """A teacher override/confirmation is current only while its revision matches."""
+    override_current = exists(
+        select(GradeOverride.id).where(
+            GradeOverride.code_grade_id == CodeGrade.id,
+            GradeOverride.replacement_snapshot["result_revision"].as_integer()
+            == CodeGrade.result_revision,
+        ).correlate(CodeGrade)
+    )
+    confirmation_current = exists(
+        select(AuditEvent.id).where(
+            AuditEvent.action == "ai_grade.review_confirmed",
+            AuditEvent.target_type == "code_grade",
+            AuditEvent.target_id == cast(CodeGrade.id, String),
+            AuditEvent.changes["result_revision_after"].as_integer()
+            == CodeGrade.result_revision,
+        ).correlate(CodeGrade)
+    )
+    return and_(CodeGrade.status == "completed", or_(override_current, confirmation_current))
 
 
 def _assignment_grading_source_expr():
@@ -180,17 +209,33 @@ def _assignment_grading_source_expr():
         Submission.status != "system_error",
     )
     return case(
-        (manual_final_condition(), literal("manual")),
+        (or_(manual_final_condition(), _effective_teacher_review_exists()), literal("manual")),
         (CodeGrade.id.is_not(None), case((official_ai_ready, literal("ai")), else_=literal("pending"))),
         (
             or_(
                 Submission.grading_status.in_(("pending", "queued", "running", "system_error")),
                 Submission.status == "system_error",
                 Submission.score.is_(None),
+                manual_review_pending_condition(),
             ),
             literal("pending"),
         ),
         else_=literal("auto"),
+    )
+
+
+def _assignment_review_kind_expr():
+    return case(
+        (manual_review_pending_condition(), literal("manual")),
+        (
+            and_(
+                CodeGrade.id.is_not(None),
+                CodeGrade.needs_teacher_review.is_(True),
+                ~manual_final_condition(),
+            ),
+            literal("ai"),
+        ),
+        else_=None,
     )
 
 
@@ -220,6 +265,7 @@ def _assignment_stmt(db: Session, user: User):
             literal_column("NULL").label("attempt_number"),
             Submission.environment_version_id.label("environment_version_id"),
             Submission.grading_version_id.label("grading_version_id"),
+            _assignment_review_kind_expr().label("review_kind"),
         )
         .select_from(Submission)
         .join(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
@@ -280,6 +326,7 @@ def _exam_stmt(db: Session, user: User):
             literal_column("NULL").label("attempt_number"),
             literal_column("NULL").label("environment_version_id"),
             literal_column("NULL").label("grading_version_id"),
+            literal_column("NULL").label("review_kind"),
         )
         .select_from(ExamSubmission)
         .join(Exam, Exam.id == ExamSubmission.exam_id)
@@ -442,6 +489,7 @@ def list_unified_submissions(
     q: str | None = None,
     course_id: int | None = None,
     offering_id: int | None = None,
+    review_kind: str | None = None,
     kind: str | None = None,
     status: str | None = None,
     entry_id: int | None = None,
@@ -477,6 +525,8 @@ def list_unified_submissions(
         filters.append(sub.c.entry_id == entry_id)
     if entry_type is not None:
         filters.append(sub.c.entry_type == entry_type)
+    if review_kind is not None:
+        filters.append(sub.c.review_kind == review_kind)
     # status=pending 是「待处理」组合视图：待评分 ∪ 待复核，与 summary 同范围。
     status_values: list[str] | None = None
     if status == "pending":
@@ -529,6 +579,19 @@ def list_unified_submissions(
         total = db.scalar(select(func.count()).select_from(sub).where(*row_filters)) or 0
 
     offering_map, course_codes, env_map, rule_map = _row_offering_context(db, rows)
+    manual_review_contexts = {}
+    manual_submission_ids = [row.id for row in rows if row.kind == "assignment" and row.grading_source == "manual"]
+    if manual_submission_ids:
+        for submission, grade in db.execute(
+            select(Submission, CodeGrade)
+            .outerjoin(CodeGrade, and_(
+                CodeGrade.submission_id == Submission.id, CodeGrade.mode == "active",
+            ))
+            .where(Submission.id.in_(manual_submission_ids))
+        ).all():
+            manual_review_contexts[submission.id] = assignment_review_context(
+                db, submission, grade,
+            )
     prefix = "/admin" if user.role == "admin" else "/teacher"
     items = []
     for row in rows:
@@ -548,6 +611,7 @@ def list_unified_submissions(
             rule_map.get(row.grading_version_id)
             if row.grading_version_id is not None else None
         )
+        review_context = manual_review_contexts.get(row.id) if kind_value == "assignment" else None
         items.append(
             UnifiedSubmissionRead(
                 kind=kind_value,
@@ -566,7 +630,13 @@ def list_unified_submissions(
                 submitted_at=row.submitted_at,
                 route=route,
                 grading_source=row.grading_source,
-                grading_source_label=grading_source_label(row.grading_source),
+                grading_source_label=(
+                    review_context.get("grading_source_label")
+                    if review_context is not None else grading_source_label(row.grading_source)
+                ),
+                review_kind=row.review_kind,
+                teacher_review_action=review_context.get("teacher_review_action") if review_context else None,
+                original_ai_score=review_context.get("original_ai_score") if review_context else None,
                 attempt_number=row.attempt_number,
                 entry_id=row.entry_id,
                 entry_type=row.entry_type,

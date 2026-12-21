@@ -766,6 +766,10 @@ class StudentSubmissionRead(BaseModel):
     processing_terminal: bool = False
     score_finalized: bool = False
     grading_source: str | None = None
+    grading_source_label: str | None = None
+    teacher_review_action: str | None = None
+    original_ai_score: float | None = None
+    review_history: list[dict] = Field(default_factory=list)
     created_at: datetime | None = None
     finished_at: datetime | None = None
 

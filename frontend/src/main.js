@@ -1,4 +1,5 @@
 import './styles/account-management.css'
+import './stores/sessionScopeBindings.js'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import './style.css'

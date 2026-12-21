@@ -16,6 +16,7 @@ from app.dependencies import get_current_user, get_db, get_redis_client, require
 from app.errors import api_error
 from app.models import (
     CodeGrade, Course, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission,
+    CourseOffering,
     ManualScoreAudit, QuestionRubric, User,
 )
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
@@ -279,6 +280,7 @@ def list_exams(
     phase: str | None = None,
     exam_kind: str | None = None,
     course_id: int | None = None,
+    academic_term_id: int | None = None,
     offering_id: int | None = None,
     sort: str = "updated_desc",
     pagination: PaginationParams = Depends(pagination),
@@ -306,6 +308,10 @@ def list_exams(
         query = query.where(Exam.course_id == course_id)
     if offering_id is not None:
         query = query.where(Exam.offering_id == offering_id)
+    if academic_term_id is not None:
+        query = query.where(Exam.offering_id.in_(
+            select(CourseOffering.id).where(CourseOffering.academic_term_id == academic_term_id)
+        ))
     if exam_kind is not None and str(exam_kind).strip():
         normalized_kind = str(exam_kind).strip().lower()
         if normalized_kind not in ("quiz", "midterm", "final", "other"):
@@ -778,12 +784,10 @@ def run_exam_public_cases(
     if not function_name.isidentifier() or keyword.iskeyword(function_name):
         raise api_error(422, "PUBLIC_CASES_INVALID", "题目未配置有效的公开样例入口函数")
 
-    test_lines = [f"from user_code import {function_name}", "", "def test_public_cases():"]
-    for case in public_cases:
-        args = case.get("args", [])
-        expected = case.get("expected")
-        args_text = ", ".join(repr(arg) for arg in args)
-        test_lines.append(f"    assert {function_name}({args_text}) == {expected!r}")
+    from app.services.public_case_assertions import render_public_case_suite
+
+    test_lines = [f"from user_code import {function_name}", ""]
+    test_lines.extend(render_public_case_suite(function_name, public_cases).splitlines())
 
     timeout_seconds = max(
         min(math.ceil((question.time_limit_ms or 10_000) / 1000), settings.judge_timeout_seconds),

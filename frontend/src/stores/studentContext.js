@@ -3,6 +3,7 @@ import { academicsAPI } from '../api/academics.js'
 import { announcementsAPI } from '../api/announcements.js'
 import { dashboardAPI } from '../api/dashboard.js'
 import { fetchAllPages } from '../utils/pagination.js'
+import { registerSessionResetter } from './authSessionBoundary.js'
 
 // Student workspace context. Only non-sensitive identifiers are stored per user in sessionStorage.
 const STORAGE_PREFIX = 'dai.student.context.v1:'
@@ -19,6 +20,7 @@ const state = reactive({
   courseId: null,
   offeringId: null,
   hasExplicitSelection: false,
+  overviewExplicit: false,
   allDashboard: null,
   dashboard: null,
 })
@@ -33,16 +35,17 @@ function storageKey(userId) {
 
 function readSelection(userId) {
   const key = storageKey(userId)
-  if (!key) return { termId: null, courseId: null, offeringId: null }
+  if (!key) return { termId: null, courseId: null, offeringId: null, overviewExplicit: false }
   try {
     const raw = JSON.parse(sessionStorage.getItem(key) || '{}')
     return {
       termId: Number.isInteger(raw.termId) ? raw.termId : null,
       courseId: Number.isInteger(raw.courseId) ? raw.courseId : null,
       offeringId: Number.isInteger(raw.offeringId) ? raw.offeringId : null,
+      overviewExplicit: raw.overviewExplicit === true,
     }
   } catch {
-    return { termId: null, courseId: null, offeringId: null }
+    return { termId: null, courseId: null, offeringId: null, overviewExplicit: false }
   }
 }
 
@@ -54,6 +57,7 @@ function persistSelection() {
       termId: state.termId,
       courseId: state.courseId,
       offeringId: state.offeringId,
+      overviewExplicit: state.overviewExplicit,
     }))
   } catch { /* context still lives in memory */ }
 }
@@ -174,6 +178,7 @@ export function resetStudentContext() {
   state.courseId = null
   state.offeringId = null
   state.hasExplicitSelection = false
+  state.overviewExplicit = false
   state.allDashboard = null
   state.dashboard = null
   removePersistedSelection(prevUserId)
@@ -233,16 +238,43 @@ export function useStudentContext() {
       state.courseId = saved.courseId
       state.offeringId = saved.offeringId
       state.hasExplicitSelection = saved.courseId != null
+      state.overviewExplicit = saved.overviewExplicit === true
     }
+  }
+
+  function defaultContinueEntry(dashboard, termEntries) {
+    const target = dashboard?.continue_learning
+    if (!target || typeof target.route !== 'string') return null
+    const match = target.route.match(/^\/student\/courses\/(\d+)(?:[/?#]|$)/)
+    let courseId = normalizeId(target.course_id)
+    let offeringId = normalizeId(target.offering_id)
+    if (match) courseId = normalizeId(match[1]) ?? courseId
+    try {
+      const parsed = new URL(target.route, 'http://dai.local')
+      offeringId = normalizeId(parsed.searchParams.get('offering_id')) ?? offeringId
+    } catch { /* route was already validated by the caller for navigation; fall back to structured ids */ }
+    if (offeringId == null) return null
+    // 实验模块的继续学习路由常只带 offering_id；在本学期目录内唯一定位即可。
+    if (courseId == null) {
+      const matches = termEntries.filter(item => item.offeringId === offeringId)
+      return matches.length === 1 ? matches[0] : null
+    }
+    return termEntries.find(item => (
+      item.courseId === courseId && item.offeringId === offeringId
+    )) || null
   }
 
   function validateSelectionAgainstData() {
     if (!state.terms.some(t => t.id === state.termId)) {
       state.termId = resolveDefaultTerm(state.terms)?.id ?? null
     }
-    const allEntries = offerings.value
+    // Only choices belonging to the selected term may survive restoration.
+    // A stale route/storage offering from another term must never switch the
+    // term back or revive its class.
+    const term = state.terms.find(t => t.id === state.termId) || null
+    const termEntries = buildEntries(courses.value, term)
     if (state.courseId != null) {
-      const exists = allEntries.some(item => (
+      const exists = termEntries.some(item => (
         item.courseId === state.courseId
         && (state.offeringId == null || item.offeringId === state.offeringId)
       ))
@@ -250,11 +282,19 @@ export function useStudentContext() {
         state.courseId = null
         state.offeringId = null
         state.hasExplicitSelection = false
-      } else if (state.offeringId != null) {
-        const matched = allEntries.find(item => item.courseId === state.courseId && item.offeringId === state.offeringId)
-        if (matched?.termId != null && state.terms.some(t => t.id === matched.termId)) {
-          state.termId = matched.termId
-        }
+      } else if (state.offeringId == null) {
+        const matched = termEntries.find(item => item.courseId === state.courseId)
+        state.offeringId = matched?.offeringId ?? null
+      }
+    }
+    // 新用户仅有合法 continue_learning 时才定位到对应教学班；用户主动点过
+    // “全部课程概览”后 overviewExplicit=true，任何迟到/刷新响应都不得切回单课。
+    if (state.courseId == null && !state.overviewExplicit && term) {
+      const target = defaultContinueEntry(state.allDashboard, termEntries)
+      if (target) {
+        state.courseId = target.courseId
+        state.offeringId = target.offeringId
+        state.hasExplicitSelection = false
       }
     }
     persistSelection()
@@ -275,6 +315,7 @@ export function useStudentContext() {
     state.scopeLoading = true
     try {
       const params = {}
+      if (state.termId != null) params.academic_term_id = state.termId
       if (cid != null) params.course_id = cid
       if (oid != null) params.offering_id = oid
       const { data } = await dashboardAPI.student(params)
@@ -300,72 +341,100 @@ export function useStudentContext() {
     if (loadPromise && !force) return loadPromise
     const ticket = ++generation
     const owner = state.ownerUserId
+    scopeGeneration += 1
     state.loading = true
+    state.scopeLoading = false
     state.failed = false
     state.error = ''
-    const request = Promise.allSettled([
-      fetchAllPages(academicsAPI.listTerms),
-      dashboardAPI.student(),
-    ]).then(async ([termsResult, dashboardResult]) => {
-      if (ticket !== generation || state.ownerUserId !== owner) return null
-      if (termsResult.status === 'fulfilled') {
-        state.terms = Array.isArray(termsResult.value) ? termsResult.value : []
+    // Invalidate any older overview/term data before the new scope returns.
+    state.allDashboard = null
+    state.dashboard = null
+    const isCurrent = () => ticket === generation && state.ownerUserId === owner
+    const request = (async () => {
+      try {
+        let terms = []
+        try {
+          terms = await fetchAllPages(academicsAPI.listTerms)
+        } catch {
+          // 学期目录失败不阻断课程总览；无确定学期时使用服务端默认范围。
+          terms = []
+        }
+        if (!isCurrent()) return null
+        state.terms = Array.isArray(terms) ? terms : []
+        if (!state.terms.some(t => t.id === state.termId)) {
+          state.termId = resolveDefaultTerm(state.terms)?.id ?? null
+        }
+        const params = {}
+        if (state.termId != null) params.academic_term_id = state.termId
+        const { data } = await dashboardAPI.student(params)
+        if (!isCurrent()) return null
+        state.allDashboard = data || null
+        validateSelectionAgainstData()
+        if (state.courseId != null) {
+          await loadScope(state.courseId, state.offeringId)
+        } else {
+          state.dashboard = state.allDashboard
+        }
+        if (!isCurrent()) return null
+        state.ready = true
+        return state.allDashboard
+      } catch (error) {
+        if (isCurrent()) {
+          state.failed = true
+          state.error = error?.response?.data?.detail?.message || '课程上下文加载失败，请稍后重试。'
+        }
+        return null
+      } finally {
+        if (isCurrent()) {
+          state.loading = false
+          loadPromise = null
+        }
       }
-      if (dashboardResult.status === 'rejected') {
-        throw dashboardResult.reason
-      }
-      state.allDashboard = dashboardResult.value?.data || null
-      validateSelectionAgainstData()
-      if (state.courseId != null) {
-        await loadScope(state.courseId, state.offeringId)
-      } else {
-        state.dashboard = state.allDashboard
-      }
-      if (ticket !== generation || state.ownerUserId !== owner) return null
-      state.ready = true
-      return state.allDashboard
-    }).catch(error => {
-      if (ticket === generation && state.ownerUserId === owner) {
-        state.failed = true
-        state.error = error?.response?.data?.detail?.message || '课程上下文加载失败，请稍后重试。'
-      }
-      return null
-    }).finally(() => {
-      if (ticket === generation && state.ownerUserId === owner) {
-        state.loading = false
-        loadPromise = null
-      }
-    })
+    })()
     loadPromise = request
     return request
   }
 
   function setTerm(id) {
     const next = normalizeId(id)
-    if (state.termId === next) return
-    state.termId = next
-    const term = state.terms.find(t => t.id === next) || null
-    const inTerm = buildEntries(courses.value, term)
-    const stillValid = state.courseId != null && inTerm.some(item => (
-      item.courseId === state.courseId
-      && (state.offeringId == null || item.offeringId === state.offeringId)
-    ))
-    if (!stillValid) {
-      state.courseId = null
-      state.offeringId = null
-      state.hasExplicitSelection = false
-      state.dashboard = state.allDashboard
+    if (!state.terms.some(t => t.id === next) || state.termId === next) {
+      return Promise.resolve(state.allDashboard)
     }
+    state.termId = next
+    // Selections are term-local. Switching term clears them synchronously and
+    // invalidates any in-flight response before the new overview is fetched.
+    state.courseId = null
+    state.offeringId = null
+    state.hasExplicitSelection = false
+    state.overviewExplicit = false
+    state.ready = false
+    state.loading = true
+    state.scopeLoading = false
+    state.failed = false
+    state.error = ''
+    state.allDashboard = null
+    state.dashboard = null
+    scopeGeneration += 1
+    loadPromise = null
     persistSelection()
+    return load({ force: true })
   }
 
   function selectCourse(courseId, offeringId = null, { fetchScope = true } = {}) {
     const cid = normalizeId(courseId)
     const oid = normalizeId(offeringId)
+    if (state.ready) {
+      const term = state.terms.find(t => t.id === state.termId) || null
+      const matched = buildEntries(courses.value, term).some(item => (
+        item.courseId === cid && (oid == null || item.offeringId === oid)
+      ))
+      if (!matched) return Promise.resolve(null)
+    }
     const changed = state.courseId !== cid || state.offeringId !== oid
     state.courseId = cid
     state.offeringId = oid
     state.hasExplicitSelection = cid != null
+    state.overviewExplicit = false
     if (oid != null) {
       const matched = offerings.value.find(item => item.courseId === cid && item.offeringId === oid)
       if (matched?.termId != null && state.terms.some(t => t.id === matched.termId)) {
@@ -381,6 +450,7 @@ export function useStudentContext() {
     state.courseId = null
     state.offeringId = null
     state.hasExplicitSelection = false
+    state.overviewExplicit = true
     scopeGeneration += 1
     state.scopeLoading = false
     state.dashboard = state.allDashboard
@@ -459,3 +529,5 @@ export function useStudentContext() {
     reset: resetStudentContext,
   }
 }
+
+registerSessionResetter(() => resetStudentContext())

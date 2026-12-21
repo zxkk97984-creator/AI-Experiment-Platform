@@ -26,3 +26,43 @@ export function hasPublishedScore(result) {
 export function showGradingBreakdown(result) {
   return hasPublishedScore(result) && result.grading_source !== 'manual' && Boolean(result.grading_breakdown)
 }
+
+// A manual final source may still retain the immutable AI evidence as history.
+export function hasHistoricalAIGradingBreakdown(result) {
+  return Boolean(
+    result && result.grading_source === 'manual' && result.grading_breakdown
+    && (result.teacher_review_action || result.original_ai_score != null),
+  )
+}
+
+export function gradingSourceLabel(result) {
+  if (!result) return ''
+  if (result.grading_source === 'manual') {
+    if (result.teacher_review_action === 'confirmed') return '教师已复核，分数未变'
+    if (result.teacher_review_action === 'adjusted') return '教师已调整评分'
+    return '教师已人工评定'
+  }
+  if (result.grading_source === 'ai') return 'AI 评分完成'
+  if (result.grading_source === 'auto') return '自动判题完成'
+  return ''
+}
+
+export function reviewScoreText(value) {
+  if (value == null || value === '') return '—'
+  const number = Number(value)
+  if (!Number.isFinite(number)) return String(value)
+  return String(Math.round(number * 10000) / 10000)
+}
+
+export function reviewHistoryText(entry) {
+  if (!entry) return ''
+  const after = reviewScoreText(entry.score_after)
+  const text = entry.action === 'adjusted'
+    ? `教师调整：${reviewScoreText(entry.score_before)} → ${after} 分`
+    : entry.action === 'confirmed'
+      ? `教师核对无误：${after} 分（未改分）`
+      : `教师人工评定：${after} 分`
+  // 教师调整/确认的审计理由是内部信息；只有直接人工评分说明沿用既有
+  // manual_review 学生可见反馈。后端不下发审计 reason，前端再做一层兜底。
+  return entry.action === 'manual' && entry.reason ? `${text}；说明：${entry.reason}` : text
+}

@@ -292,19 +292,41 @@ afterEach(() => {
 })
 
 describe('学生学习首页 DashboardView（S01 / S56）', () => {
-  it('未显式选课时展示学习总览与真实学期，不静默代选课程且无营销问候', async () => {
+  it('新用户有有效继续学习目标时默认定位对应教学班，不显示营销问候', async () => {
     const wrapper = mountView()
     await flushPromises()
-    expect(dashboardMock.student).toHaveBeenCalledTimes(1)
+    // 一次本学期总览 + 自动定位后的范围校验，随后工作台使用同一范围。
+    expect(dashboardMock.student.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(dashboardMock.student.mock.calls.every(([params]) => params.academic_term_id === 2)).toBe(true)
     expect(academicsMock.listTerms).toHaveBeenCalledWith({ page: 1, page_size: 100 })
-    expect(wrapper.get('.dash-title').text()).toBe('学习总览')
+    expect(wrapper.get('.dash-title').text()).toBe('机器学习导论')
     expect(wrapper.text()).toContain('2026—2027 学年第一学期（秋季）')
+    expect(wrapper.text()).toContain('Python A班')
+    expect(wrapper.text()).toContain('ML-A')
     expect(wrapper.text()).not.toContain('你好，')
     expect(wrapper.text()).not.toContain('先完成今天最重要的一件事')
     expect(wrapper.get('main').attributes('data-student-class')).toBe('大数据1班')
     expect(wrapper.get('main').attributes('data-student-term')).toBe('2026—2027 学年第一学期（秋季）')
+    expect(wrapper.find('.overview-courses').exists()).toBe(false)
+  })
+
+  it('用户主动选择全部课程总览后，迟到响应与刷新都尊重总览，不再静默切回单课', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.get('.dash-title').text()).toBe('机器学习导论')
+    const overviewButton = wrapper.findAll('button').find(button => button.text().includes('全部课程概览'))
+    await overviewButton.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.dash-title').text()).toBe('学习总览')
     expect(wrapper.find('.overview-courses').text()).toContain('机器学习导论')
-    expect(wrapper.find('.overview-courses').text()).not.toContain('往期课程')
+    expect(wrapper.find('.overview-scope-badge').text()).toContain('全部课程')
+    expect(wrapper.text()).toContain('2026—2027 学年第一学期（秋季）')
+    const saved = JSON.parse(sessionStorage.getItem('dai.student.context.v1:1'))
+    expect(saved).toMatchObject({ courseId: null, offeringId: null, overviewExplicit: true })
+    // 再等待若干异步响应，不会被默认定位逻辑切回。
+    await flushPromises()
+    expect(wrapper.get('.dash-title').text()).toBe('学习总览')
+    expect(wrapper.find('.overview-courses').exists()).toBe(true)
   })
 
   it('学期接口失败时不阻断工作台并如实显示暂无学期信息', async () => {
@@ -332,6 +354,8 @@ describe('学生学习首页 DashboardView（S01 / S56）', () => {
         route: '/student/courses/2',
       },
     ]
+    // 本用例专测总览下的同名平行班展示：没有继续学习目标时不产生默认定位。
+    data.continue_learning = null
     dashboardMock.student.mockResolvedValue({ data })
     const wrapper = mountView()
     await flushPromises()
@@ -427,6 +451,7 @@ describe('学生学习首页 DashboardView（S01 / S56）', () => {
     expect(wUnknown.get('.continue-section').text()).toContain('进度未知')
     expect(wUnknown.get('.continue-section').text()).not.toMatch(/\d+%/)
     expect(wUnknown.findAll('.seg-cell')).toHaveLength(0)
+    wUnknown.unmount()
 
     resetStudentContext()
     sessionStorage.clear()
@@ -435,6 +460,7 @@ describe('学生学习首页 DashboardView（S01 / S56）', () => {
     await flushPromises()
     expect(wZero.get('.continue-section').text()).toContain('已完成 0 / 4 课时')
     expect(wZero.get('.continue-section').text()).toContain('学习进度 0%')
+    wZero.unmount()
 
     resetStudentContext()
     sessionStorage.clear()

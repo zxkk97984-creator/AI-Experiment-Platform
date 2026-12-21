@@ -1,6 +1,7 @@
 import { computed, reactive, readonly } from 'vue'
 import { academicsAPI } from '../api/academics.js'
 import { fetchAllPages } from '../utils/pagination.js'
+import { registerSessionResetter } from './authSessionBoundary.js'
 
 const state = reactive({
   ownerUserId: null,
@@ -118,3 +119,5 @@ export function useAdminContext() {
     reset: resetAdminContext,
   }
 }
+
+registerSessionResetter(() => resetAdminContext())
