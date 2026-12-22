@@ -1,23 +1,13 @@
 // 我的练习：统计卡、提交历史、空态与排队中的提交
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { createRouter, createWebHistory } from 'vue-router'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { createPinia } from 'pinia'
 
 const api = vi.hoisted(() => ({ getMine: vi.fn() }))
 vi.mock('../../../api/practice.js', () => ({ practiceAPI: api, adminPracticeAPI: {} }))
 
 import PracticeMineView from '../PracticeMineView.vue'
-
-const router = createRouter({
-  history: createWebHistory(),
-  routes: [
-    { path: '/', component: { template: '<div />' } },
-    { path: '/student/practice/mine', component: PracticeMineView },
-    { path: '/student/practice', component: { template: '<div class="center" />' } },
-    { path: '/student/practice/submissions/:id', component: { template: '<div class="submission" />' } },
-  ],
-})
 
 const historyRow = {
   id: 21,
@@ -31,8 +21,17 @@ const historyRow = {
   created_at: '2026-10-13T02:00:00Z',
 }
 
-async function mountView() {
-  router.push('/student/practice/mine')
+async function mountView(path = '/student/practice/mine') {
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      { path: '/', component: { template: '<div />' } },
+      { path: '/student/practice/mine', component: PracticeMineView },
+      { path: '/student/practice', component: { template: '<div class="center" />' } },
+      { path: '/student/practice/submissions/:id', component: { template: '<div class="submission" />' } },
+    ],
+  })
+  await router.push(path)
   await router.isReady()
   return mount(PracticeMineView, {
     global: {
@@ -120,6 +119,48 @@ describe('PracticeMineView', () => {
     await flushPromises()
     expect(wrapper2.text()).toContain('下次重置时间')
     wrapper2.unmount()
+  })
+
+  it('翻页时清除上一页的排队入口；新页加载失败后重试仍请求新页', async () => {
+    let failNextPage
+    const second = { ...historyRow, id: 32, problem_title: '第二页提交' }
+    api.getMine
+      .mockResolvedValueOnce({ data: { items: [{ ...historyRow, grading_status: 'queued' }], total: 12 } })
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { failNextPage = reject }))
+      .mockResolvedValueOnce({ data: { items: [second], total: 12 } })
+    const wrapper = await mountView()
+    try {
+      await flushPromises()
+      await wrapper.get('button[aria-label="下一页"]').trigger('click')
+      await flushPromises()
+      expect(api.getMine).toHaveBeenLastCalledWith({ page: 2, page_size: 10 })
+      expect(wrapper.text()).not.toContain(historyRow.problem_title)
+      failNextPage(new Error('offline'))
+      await flushPromises()
+      expect(wrapper.find('.mine-table').exists()).toBe(false)
+      await wrapper.get('.retry-btn').trigger('click')
+      await flushPromises()
+      expect(api.getMine).toHaveBeenLastCalledWith({ page: 2, page_size: 10 })
+      expect(wrapper.get('.mine-table').text()).toContain(second.problem_title)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('打开已超出范围的历史页时定位到最后一页，而非显示从未提交', async () => {
+    api.getMine.mockImplementation(async ({ page }) => ({
+      data: { total: 11, items: page === 2 ? [historyRow] : [] },
+    }))
+    const wrapper = await mountView('/student/practice/mine?page=5&from=profile')
+    try {
+      await flushPromises()
+      expect(api.getMine.mock.calls.map(([params]) => params.page)).toEqual([5, 2])
+      expect(wrapper.vm.$route.query).toEqual({ page: '2', from: 'profile' })
+      expect(wrapper.text()).not.toContain('还没有练习记录')
+      expect(wrapper.get('.mine-table').text()).toContain(historyRow.problem_title)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('展示提交版本与判题方式，卸载后停止轮询', async () => {

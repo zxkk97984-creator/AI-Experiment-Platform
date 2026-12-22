@@ -62,6 +62,13 @@ const { loading, error, forbidden, quotaExhausted, load, invalidate } = usePract
   meta.value = res.data?.meta || {}
   total.value = Number(res.data?.total ?? history.value.length)
   quotaResetAt.value = extractApiQuotaResetAt(meta.value, res.data, summary.value)
+  // An old bookmark may point beyond the remaining submissions. Do not report
+  // the whole history as empty just because this slice no longer exists.
+  const lastPage = Math.ceil(total.value / PAGE_SIZE)
+  if (!history.value.length && lastPage > 0 && page.value > lastPage) {
+    await router.replace({ path: route.path, query: { ...route.query, page: lastPage > 1 ? String(lastPage) : undefined } })
+    return res
+  }
   if (history.value.some(row => isActiveStatus(row.grading_status))) {
     schedulePolling()
   } else {
@@ -168,6 +175,9 @@ function openFeedback(row) {
 watch(() => route.query.page, (value) => {
   stopPolling()
   pollCount = 0
+  // These rows and their progress links belong only to the page that loaded
+  // them. Keep account-wide statistics, not the previous page's actions.
+  history.value = []
   const parsed = Number(value)
   page.value = Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 1
   load()
