@@ -484,7 +484,17 @@ jobs:
     name: 发布镜像到 GHCR（master / v* tag / 手动）
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    needs: [backend-test-sqlite, backend-test-mysql, backend-lint, frontend-test]
+    # Publish only after the source commit also passes real HTTP, Compose,
+    # browser and CPU sandbox verification; a skipped or failed gate blocks GHCR.
+    needs:
+      - backend-test-sqlite
+      - backend-test-mysql
+      - backend-test-native-http
+      - backend-lint
+      - frontend-test
+      - e2e-test
+      - docker-smoke
+      - lab-runtime
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))
