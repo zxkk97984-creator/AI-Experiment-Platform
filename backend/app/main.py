@@ -370,11 +370,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if db is not None:
                 db.close()
 
-        # Account credential features require valid independent Fernet keys.
+        # 生产就绪要求账号凭据密钥有效；开发环境允许未启用账号功能，但仍如实标记。
         account_ready = bool(getattr(settings, "account_security_ready", False))
-        details["account_security_keys"] = "ok" if account_ready else "unavailable"
-        if not account_ready:
-            ready = False
+        if settings.environment == "production":
+            details["account_security_keys"] = "ok" if account_ready else "unavailable"
+            if not account_ready:
+                ready = False
+        else:
+            details["account_security_keys"] = "ok" if account_ready else "unconfigured"
 
         # Redis
         redis_client = getattr(request.app.state, "redis_client", None)

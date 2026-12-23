@@ -164,3 +164,11 @@ def test_redis_dependency_reuses_app_scoped_client(monkeypatch):
 
     assert first is second
     assert created == [first]
+
+
+def test_development_ready_marks_unconfigured_account_keys_without_failing(
+        client, test_settings, healthy_deps):
+    test_settings.account_security_keys = ""
+    response = client.get("/api/v1/health/ready")
+    assert response.status_code == 200
+    assert response.json()["checks"]["account_security_keys"] == "unconfigured"
