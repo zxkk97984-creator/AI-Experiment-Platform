@@ -238,27 +238,9 @@
 }
 
 .ws-brand-mark {
-  position: relative;
-  display: grid;
-  place-items: center;
   width: 36px;
   height: 36px;
-  border-radius: 7px;
-  background: #101b1a;
-  color: #f4f3ee;
-  font: 700 24px/1 Georgia, "Times New Roman", serif;
   flex-shrink: 0;
-}
-
-.ws-brand-mark::after {
-  content: "";
-  position: absolute;
-  right: 6px;
-  top: 6px;
-  width: 3px;
-  height: 9px;
-  border-radius: 1px;
-  background: #d75d47;
 }
 
 .ws-brand-name {

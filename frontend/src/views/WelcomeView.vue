@@ -1,4 +1,5 @@
 <script setup>
+import PlatformMark from '../components/ui/PlatformMark.vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '../components/ui/AppIcon.vue'
 import { learningSteps, navLinks } from './welcome/welcomeContent.js'
@@ -24,7 +25,8 @@ function scrollTo(id) {
     <header class="w-nav">
       <div class="w-nav-inner">
         <button class="w-nav-brand" aria-label="返回欢迎页顶部" @click="scrollTo('welcome-top')">
-          <span class="w-brand-mark">D</span><span class="w-brand-copy"><strong>人工智能</strong><small>基础实验平台</small></span>
+          <PlatformMark class="w-brand-mark" />
+          <span class="w-brand-copy"><strong>人工智能</strong><small>基础实验平台</small></span>
         </button>
         <nav class="w-nav-links" aria-label="页面导航">
           <button v-for="link in navLinks" :key="link.id" @click="scrollTo(link.id)">{{ link.label }}</button>
@@ -54,7 +56,7 @@ function scrollTo(id) {
 .w-nav { position: sticky; top: 0; z-index: 20; height: 64px; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(14px); }
 .w-nav-inner { display: flex; align-items: center; gap: 30px; max-width: 1280px; height: 100%; margin: 0 auto; padding: 0 24px; }
 .w-nav-brand { display: flex; align-items: center; gap: 10px; padding: 0; border: 0; color: inherit; background: transparent; text-align: left; cursor: pointer; }
-.w-brand-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 4px; color: var(--surface); background: var(--accent); font-family: var(--font-display); font-size: 18px; }
+.w-brand-mark { width: 30px; height: 30px; flex-shrink: 0; }
 .w-brand-copy { display: flex; flex-direction: column; gap: 1px; }
 .w-brand-copy strong { color: var(--accent); font-family: var(--font-display); font-size: 17px; line-height: 1.1; }
 .w-brand-copy small { color: var(--muted); font-size: 9px; letter-spacing: .08em; }

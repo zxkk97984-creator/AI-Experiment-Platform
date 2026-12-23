@@ -1,4 +1,5 @@
 <script setup>
+import PlatformMark from '../ui/PlatformMark.vue'
 defineProps({
   to: { type: [String, Object], default: '/' },
   label: { type: String, default: '人工智能基础实验平台' },
@@ -8,7 +9,7 @@ defineProps({
 
 <template>
   <RouterLink :to="to" class="ws-brand" :aria-label="ariaLabel || label">
-    <span class="ws-brand-mark" aria-hidden="true">D</span>
+    <PlatformMark class="ws-brand-mark" />
     <span class="ws-brand-name">{{ label }}</span>
   </RouterLink>
 </template>

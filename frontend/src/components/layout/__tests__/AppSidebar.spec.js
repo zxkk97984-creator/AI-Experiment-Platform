@@ -72,7 +72,7 @@ describe('AppSidebar 角色首页导航', () => {
     expect(wrapper.get('.sidebar').classes()).toContain('student-workspace-sidebar')
     expect(wrapper.get('.sidebar').classes()).not.toContain('collapsed')
     expect(wrapper.findAll('.nav-item')[0].text()).toContain('工作台')
-    expect(wrapper.get('.workspace-brand-mark').text()).toBe('DAI')
+    expect(wrapper.get('img.workspace-brand-mark').attributes('src')).toBe('/favicon.svg?v=2')
     expect(wrapper.get('.workspace-brand-name').text()).toBe('人工智能基础实验平台')
     expect(wrapper.get('.workspace-brand-subtitle').text()).toBe('学生学习空间')
     expect(wrapper.find('.semester-note').exists()).toBe(false)

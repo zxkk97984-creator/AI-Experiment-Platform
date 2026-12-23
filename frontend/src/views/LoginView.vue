@@ -1,4 +1,5 @@
 <script setup>
+import PlatformMark from '../components/ui/PlatformMark.vue'
 import { ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth.js'
@@ -53,16 +54,7 @@ function goWelcome() { router.push('/welcome') }
     <div class="login-card">
       <!-- Brand -->
       <div class="card-brand">
-        <div class="brand-mark">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
-            <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
-            <circle cx="5" cy="6.5" r="1.6" stroke="currentColor" stroke-width="1.5"/>
-            <circle cx="5" cy="17.5" r="1.6" stroke="currentColor" stroke-width="1.5"/>
-            <circle cx="19" cy="6.5" r="1.6" stroke="currentColor" stroke-width="1.5"/>
-            <circle cx="19" cy="17.5" r="1.6" stroke="currentColor" stroke-width="1.5"/>
-            <path d="M6.3 7.5L10.1 10.5M6.3 16.5L10.1 13.5M17.7 7.5L13.9 10.5M17.7 16.5L13.9 13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>
-          </svg>
-        </div>
+        <PlatformMark class="brand-mark" />
         <span class="brand-name">人工智能基础实验平台</span>
       </div>
 
@@ -250,11 +242,7 @@ function goWelcome() { router.push('/welcome') }
 }
 .brand-mark {
   width: 40px; height: 40px;
-  border-radius: var(--radius-md);
-  background: var(--accent);
-  display: flex; align-items: center; justify-content: center;
-  color: var(--surface);
-  box-shadow: var(--shadow-sm);
+  flex-shrink: 0;
 }
 .brand-name {
   font-size: 16px;

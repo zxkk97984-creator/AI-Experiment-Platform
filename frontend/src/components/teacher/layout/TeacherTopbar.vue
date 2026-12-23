@@ -1,4 +1,5 @@
 <script setup>
+import PlatformMark from '../../ui/PlatformMark.vue'
 import { usePrimaryLinks } from './teacherNavigation.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -323,7 +324,7 @@ onBeforeUnmount(() => {
       <AppIcon name="drag" :size="22" />
     </button>
     <RouterLink to="/teacher" class="ta-brand" aria-label="人工智能基础实验平台 · 教师工作台">
-      <span class="ta-brand-mark" aria-hidden="true">D</span>
+      <PlatformMark class="ta-brand-mark" />
       <span class="ta-brand-name">人工智能基础实验平台</span>
     </RouterLink>
     <nav class="ta-primary-nav" aria-label="教师主导航">

@@ -1,4 +1,5 @@
 <script setup>
+import PlatformMark from '../ui/PlatformMark.vue'
 // AppSidebar：共享认证侧栏（Design System V2）。
 // 视觉遵循 dai-ds-v2.css：浅岩灰底、分组标签、44px 导航项、
 // 激活态为 2px 墨松绿左栏 + accent-faint 底；底部用户卡保留真实身份信息。
@@ -203,7 +204,7 @@ function navigate(path) {
       @click="navigate(homeForRole(auth.role))"
     >
       <template v-if="isWorkspace">
-        <span class="workspace-brand-mark" aria-hidden="true">DAI</span>
+        <PlatformMark class="workspace-brand-mark" />
         <span class="workspace-brand-copy">
           <strong class="workspace-brand-name">人工智能基础实验平台</strong>
           <small class="workspace-brand-subtitle">{{ isStudentWorkspace ? '学生学习空间' : '教师教学空间' }}</small>
@@ -316,13 +317,8 @@ function navigate(path) {
 
 .workspace-brand-mark {
   width: 38px;
+  height: 38px;
   flex: 0 0 38px;
-  font-family: var(--font-display);
-  font-size: 21px;
-  font-weight: 700;
-  line-height: 1;
-  letter-spacing: -0.06em;
-  color: var(--fg);
 }
 
 .workspace-brand-copy {

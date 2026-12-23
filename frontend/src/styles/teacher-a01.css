@@ -113,13 +113,7 @@
   padding: 0; border: 0; background: transparent; color: var(--ta-ink);
   text-decoration: none; text-align: left;
 }
-.ta-brand-mark {
-  position: relative; display: grid; place-items: center;
-  width: 36px; height: 36px; border-radius: 7px;
-  background: #101b1a; color: #f4f3ee;
-  font: 700 25px/1 Georgia, "Times New Roman", serif;
-}
-.ta-brand-mark::after { content: ""; position: absolute; right: 6px; top: 6px; width: 3px; height: 9px; border-radius: 1px; background: #d75d47; }
+.ta-brand-mark { width: 36px; height: 36px; flex-shrink: 0; }
 .ta-brand-name { font: 500 19px/1.2 var(--ta-title-font); letter-spacing: .01em; white-space: nowrap; }
 
 .ta-primary-nav { display: flex; align-items: stretch; gap: 2px; align-self: stretch; margin-left: 14px; }
@@ -391,7 +385,7 @@
 .ws-shell { --ta-header-h: 58px; --ta-pad-x: 18px; --ta-pad-top: 22px; }
   .ta-topbar { padding-inline: 9px; }
   .ta-brand { gap: 9px; margin-right: 0; }
-  .ta-brand-mark { width: 32px; height: 32px; flex-shrink: 0; font-size: 22px; }
+  .ta-brand-mark { width: 32px; height: 32px; }
   .ta-brand-name { font-size: 15px; max-width: 162px; white-space: normal; text-wrap: balance; line-height: 1.2; }
   .ta-user-name { max-width: 19vw; }
   .ta-top-tools { margin-left: auto; gap: 0; }

@@ -1,4 +1,5 @@
 <script setup>
+import PlatformMark from '../components/ui/PlatformMark.vue'
 import { computed, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth.js'
@@ -33,7 +34,7 @@ async function logout() {
     <main class="password-gate account-page">
       <section class="account-panel gate-panel" aria-labelledby="password-gate-title">
         <div class="gate-brand" aria-label="人工智能基础实验平台">
-          <span class="gate-brand-mark" aria-hidden="true">D</span>
+          <PlatformMark class="gate-brand-mark" />
           <span class="gate-brand-name">人工智能基础实验平台</span>
         </div>
 
@@ -105,27 +106,9 @@ async function logout() {
 }
 
 .gate-brand-mark {
-  position: relative;
-  display: grid;
-  place-items: center;
   width: 36px;
   height: 36px;
-  border-radius: 7px;
-  background: #101b1a;
-  color: #f4f3ee;
-  font: 700 24px/1 Georgia, "Times New Roman", serif;
   flex-shrink: 0;
-}
-
-.gate-brand-mark::after {
-  content: "";
-  position: absolute;
-  right: 6px;
-  top: 6px;
-  width: 3px;
-  height: 9px;
-  border-radius: 1px;
-  background: #d75d47;
 }
 
 .gate-brand-name {
