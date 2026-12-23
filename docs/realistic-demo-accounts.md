@@ -101,4 +101,4 @@ npm.cmd run dev -- --host 127.0.0.1 --port 5174 --strictPort
 
 打开 `http://127.0.0.1:5174/login`，使用上述账号和本地密码登录。
 
-> 说明：本次实际启动的隔离服务地址、进程与日志记录见最终交付说明；如服务已停止，可按上述命令重新启动。数据库一致性校验请使用 `python -m app.cli seed-realistic --verify-only`（需设置同一 `DAI_DATABASE_URL`）。
+> 说明：若使用自定义前端端口，请将对应地址加入 `DAI_CORS_ORIGINS`（登录刷新 Cookie 的 Origin 校验依赖该配置）；本次实际启动的隔离服务地址、进程与日志记录见最终交付说明。如服务已停止，可按上述命令重新启动。数据库一致性校验请使用 `python -m app.cli seed-realistic --verify-only`（需设置同一 `DAI_DATABASE_URL`）。
