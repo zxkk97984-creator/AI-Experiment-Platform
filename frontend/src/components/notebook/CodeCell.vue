@@ -115,14 +115,14 @@ async function initCodeMirror() {
 
     // ── 冷色浅色语法高亮：蓝/紫/青/绿/灰，无橙黄主导 ──
     const daiLightHighlight = HighlightStyle.define([
-      { tag: t.comment, color: 'var(--muted)', fontStyle: 'italic' },
+      { tag: t.comment, color: 'var(--muted)' },
       { tag: [t.keyword, t.modifier], color: 'var(--accent-hover)', fontWeight: '600' },
       { tag: [t.string, t.special(t.string), t.regexp], color: 'oklch(0.52 0.09 235)' },
-      { tag: [t.number, t.bool, t.null, t.atom], color: 'oklch(0.55 0.08 185)' },
+      { tag: [t.number, t.bool, t.null, t.atom], color: 'oklch(0.45 0.08 185)' },
       { tag: [t.function(t.variableName), t.function(t.propertyName)], color: 'oklch(0.52 0.09 235)' },
       { tag: [t.className, t.typeName], color: 'oklch(0.52 0.09 235)' },
       { tag: [t.propertyName, t.attributeName], color: 'oklch(0.52 0.09 235)' },
-      { tag: [t.operator, t.punctuation, t.bracket], color: 'oklch(0.62 0.015 155)' },
+      { tag: [t.operator, t.punctuation, t.bracket], color: 'oklch(0.45 0.015 155)' },
       { tag: [t.variableName, t.self], color: 'var(--fg)' },
       { tag: [t.meta, t.docComment], color: 'oklch(0.55 0.015 155)' },
       { tag: t.heading, color: 'var(--accent)', fontWeight: '600' },
@@ -326,10 +326,21 @@ watch(() => props.readonly, () => {
   min-height: 48px;
 }
 
-/* ── CodeMirror 样式（颜色全部由扩展层浅色主题管理，这里只保留布局） ── */
-.editor-wrap :deep(.cm-editor) {
-  font-family: var(--font-mono);
+/* CodeMirror 在滚动层指定 monospace，需在同一层覆盖，避免中文系统回退到新宋体。 */
+.editor-wrap :deep(.cm-editor .cm-scroller),
+.code-textarea {
+  font-family: "JetBrains Mono", "Cascadia Mono", Consolas, "SFMono-Regular", Menlo,
+    "DejaVu Sans Mono", "Liberation Mono", "Noto Sans SC", "Microsoft YaHei", "PingFang SC", monospace;
+  font-size: 15px;
+  font-weight: 450;
+  line-height: 1.6;
+}
+
+.editor-wrap :deep(.cm-editor .cm-lineNumbers .cm-gutterElement) {
+  padding: 0 8px;
   font-size: 13px;
+  font-weight: 400;
+  line-height: 24px;
 }
 
 .editor-wrap :deep(.cm-editor .cm-content) {
@@ -350,9 +361,6 @@ watch(() => props.readonly, () => {
   width: 100%;
   min-height: 80px;
   padding: var(--space-3) var(--space-4);
-  font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.6;
   background: var(--surface);
   color: var(--fg);
   caret-color: var(--accent);

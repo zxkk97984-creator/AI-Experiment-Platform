@@ -1247,6 +1247,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
 .cell-copy-btn {
   margin-left: auto;
   font-size: 13px;
+  white-space: nowrap;
 }
 
 .cell-error-callout {
