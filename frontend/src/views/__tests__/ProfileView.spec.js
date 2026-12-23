@@ -3,6 +3,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createRouter, createMemoryHistory } from 'vue-router'
 import { createPinia } from 'pinia'
 import ProfileView from '../ProfileView.vue'
+import { clearDraftSources, useLeaveGuard } from '../../composables/useLeaveGuard.js'
 
 const mocks = vi.hoisted(() => ({ profile: vi.fn(), updateProfile: vi.fn(), setUser: vi.fn(), role: 'student', overview: vi.fn() }))
 vi.mock('../../api/accountManagement.js', async (original) => ({ ...await original(), accountAPI: mocks }))
@@ -29,6 +30,7 @@ async function open(query = '') {
 
 describe('个人中心资料权限', () => {
   beforeEach(() => {
+    clearDraftSources()
     vi.clearAllMocks()
     mocks.role = 'student'
     mocks.overview.mockResolvedValue({ data: {} })
@@ -81,6 +83,62 @@ describe('个人中心资料权限', () => {
     expect(wrapper.text()).toContain('教务身份')
     expect(mocks.overview).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it.each(['teacher', 'student', 'admin'])('%s：资料保存中再选“保存后离开”，等待原请求，失败保留草稿且能够重试', async (role) => {
+    mocks.role = role
+    mocks.profile.mockResolvedValue({ data: { ...profile, role } })
+    let rejectSave
+    mocks.updateProfile.mockImplementationOnce(() => new Promise((_, reject) => { rejectSave = reject }))
+    const { wrapper, router } = await open()
+    try {
+      const input = wrapper.get('input[autocomplete="nickname"]')
+      await input.setValue('新昵称')
+      await wrapper.get('form').trigger('submit')
+      await wrapper.findAll('button').find(button => button.text().includes('账号安全')).trigger('click')
+      const guard = useLeaveGuard()
+      expect(guard.state.open).toBe(true)
+      const leave = guard.saveDirtyAndLeave()
+      await flushPromises()
+      expect(router.currentRoute.value.query.tab).toBeUndefined()
+      expect(guard.state.busy).toBe(true)
+      expect(mocks.updateProfile).toHaveBeenCalledTimes(1)
+
+      rejectSave({ response: { data: { detail: { message: '服务暂时不可用' } } } })
+      await leave
+      expect(guard.state.open).toBe(true)
+      expect(guard.state.busy).toBe(false)
+      expect(guard.state.error).toBe('服务暂时不可用')
+      expect(input.element.value).toBe('新昵称')
+      expect(mocks.setUser).not.toHaveBeenCalled()
+
+      mocks.updateProfile.mockResolvedValueOnce({ data: { ...profile, role, nickname: '新昵称' } })
+      await guard.saveDirtyAndLeave()
+      await flushPromises()
+      expect(guard.state.open).toBe(false)
+      expect(router.currentRoute.value.query.tab).toBe('security')
+      expect(mocks.updateProfile).toHaveBeenCalledTimes(2)
+      expect(mocks.updateProfile).toHaveBeenLastCalledWith({ nickname: '新昵称' })
+      expect(mocks.setUser).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('教师仅通过离开弹窗发起保存，失败时不执行导航', async () => {
+    mocks.role = 'teacher'
+    mocks.updateProfile.mockRejectedValueOnce({ response: { data: { detail: { message: '请稍后重试' } } } })
+    const { wrapper, router } = await open()
+    try {
+      const input = wrapper.get('input[autocomplete="nickname"]')
+      await input.setValue('草稿昵称')
+      await wrapper.findAll('button').find(button => button.text().includes('账号安全')).trigger('click')
+      const guard = useLeaveGuard()
+      await guard.saveDirtyAndLeave()
+      await flushPromises()
+      expect(router.currentRoute.value.query.tab).toBeUndefined()
+      expect(guard.state.error).toBe('请稍后重试')
+      expect(guard.state.open).toBe(true)
+      expect(input.element.value).toBe('草稿昵称')
+    } finally { wrapper.unmount() }
   })
 
   it('管理员安全页明确区分个人改密与全局策略/重置他人密码入口', async () => {
