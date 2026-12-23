@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.orm import Session
 
@@ -846,9 +846,13 @@ def list_records(
     for r in records:
         try:
             _require_record_accessible(r, current_user, db)
-            visible.append(r)
-        except Exception:
-            pass
+        except HTTPException as exc:
+            # Only missing / inaccessible records may be omitted. A failed lookup
+            # must fail the response, not present a partial history as complete.
+            if exc.status_code not in (403, 404):
+                raise
+            continue
+        visible.append(r)
 
     return PaginatedResponse(
         items=[_record_read(r) for r in visible],
