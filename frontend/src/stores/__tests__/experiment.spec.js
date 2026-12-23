@@ -471,3 +471,36 @@ describe('Phase 5: environment summary and import diagnostics', () => {
     expect(out.outputs[0].content.text).not.toMatch(/Traceback|ModuleNotFoundError/)
   })
 })
+
+
+describe('响应丢失后的执行请求幂等键', () => {
+  it('网络失败保留原键，但代码改变后再次执行必须换新键', async () => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    const store = useExperimentStore()
+    experimentsAPI.ensureForLesson.mockResolvedValue(ensureResponse)
+    experimentsAPI.getRecordDetail.mockResolvedValue(detailResponse)
+    experimentsAPI.listSubmissions.mockResolvedValue({ data: { items: [] } })
+    experimentsAPI.getExecution = vi.fn().mockResolvedValue({
+      data: { id: 99, status: 'succeeded', outputs: [], execution_time_ms: 1, execution_count: 1 },
+    })
+    await store.openLesson(10, 5)
+    experimentsAPI.executeCell.mockRejectedValueOnce(new Error('lost reply'))
+    await store.executeCell('editable')
+    expect(experimentsAPI.executeCell).toHaveBeenCalledTimes(1)
+    const firstId = experimentsAPI.executeCell.mock.calls[0][3]
+    expect(firstId).toBeTruthy()
+
+    store.updateCellSource('editable', 'x = 2')
+    experimentsAPI.executeCell.mockResolvedValueOnce({
+      data: { execution_id: 99, timeout_seconds: 10 },
+    })
+    await store.executeCell('editable')
+    expect(experimentsAPI.executeCell).toHaveBeenCalledTimes(2)
+    const secondId = experimentsAPI.executeCell.mock.calls[1][3]
+    expect(secondId).toBeTruthy()
+    expect(secondId).not.toBe(firstId)
+    expect(experimentsAPI.executeCell.mock.calls[1][2]).toBe('x = 2')
+    store.destroy()
+  })
+})

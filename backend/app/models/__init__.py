@@ -1,6 +1,7 @@
 from datetime import date, datetime
 
 from sqlalchemy import BigInteger, Boolean, CHAR, CheckConstraint, Computed, Date, DateTime, Float, ForeignKey, ForeignKeyConstraint, Index, Integer, JSON, String, Text, UniqueConstraint, text
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from sqlalchemy.sql import func
 
@@ -13,6 +14,8 @@ from app.storage.object_metadata import (
 
 # 控制面主键：MySQL 使用 BIGINT（计划 4.x），SQLite 测试库回退 INTEGER（rowid 别名，可自增）
 BIGINT_PK = BigInteger().with_variant(Integer, "sqlite")
+# MySQL TEXT 上限 65,535 字节；课时正文、题干与代码需要 16 MiB 存储。
+MEDIUM_TEXT = Text().with_variant(MEDIUMTEXT(), "mysql")
 
 
 def resolve_basic_env_version_id(context) -> int | None:
@@ -355,7 +358,7 @@ class Lesson(TimestampMixin, Base):
     chapter_id: Mapped[int] = mapped_column(ForeignKey("chapters.id"), index=True)
     title: Mapped[str] = mapped_column(String(200))
     content_type: Mapped[str] = mapped_column(String(30), default="markdown")
-    content: Mapped[str | None] = mapped_column(Text, nullable=True)
+    content: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)
     template_id: Mapped[int | None] = mapped_column(ForeignKey("notebook_templates.id"), nullable=True)
     notebook_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
     video_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -557,16 +560,16 @@ class JudgeQuestion(TimestampMixin, Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     function_name: Mapped[str] = mapped_column(String(120))
     signature: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    starter_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    starter_code: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)
     public_cases: Mapped[list] = mapped_column(JSON, default=list)
-    hidden_tests: Mapped[str] = mapped_column(Text)
+    hidden_tests: Mapped[str] = mapped_column(MEDIUM_TEXT)
     time_limit_ms: Mapped[int] = mapped_column(Integer, default=10000)
     memory_limit_mb: Mapped[int] = mapped_column(Integer, default=256)
     max_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     # ── AI 评分配置 ──────────────────────────────────────────
     grading_mode: Mapped[str] = mapped_column(String(20), default="legacy", index=True)
     teacher_constraints: Mapped[dict] = mapped_column(JSON, default=dict)
-    reference_solution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reference_solution: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)
     test_groups: Mapped[list] = mapped_column(JSON, default=list)
     score_cap_rules: Mapped[list] = mapped_column(JSON, default=list)
     # ── 环境档位绑定（Phase 3：迁移 B） ────────────────────────
@@ -601,7 +604,7 @@ class Submission(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     question_id: Mapped[int] = mapped_column(ForeignKey("judge_questions.id"), index=True)
     student_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    code: Mapped[str] = mapped_column(Text)
+    code: Mapped[str] = mapped_column(MEDIUM_TEXT)
     status: Mapped[str] = mapped_column(String(40), default="queued", index=True)
     # ── 判题队列状态机（Task 1） ──────────────────────────────
     grading_status: Mapped[str] = mapped_column(String(20), default="pending")
@@ -893,20 +896,20 @@ class ExamQuestion(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     exam_id: Mapped[int] = mapped_column(ForeignKey("exams.id"), index=True)
     question_type: Mapped[str] = mapped_column(String(20))  # single_choice / multi_choice / fill_blank / code
-    prompt: Mapped[str] = mapped_column(Text)
+    prompt: Mapped[str] = mapped_column(MEDIUM_TEXT)
     options: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     correct_answer: Mapped[dict] = mapped_column(JSON)  # {"correct":["A"]} 或 {"test_file":"..."}
     points: Mapped[float] = mapped_column(Float, default=0)
     order_index: Mapped[int] = mapped_column(Integer, default=0)
-    starter_code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    starter_code: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)
     public_cases: Mapped[list | None] = mapped_column(JSON, nullable=True)
-    hidden_tests: Mapped[str | None] = mapped_column(Text, nullable=True)
+    hidden_tests: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)
     time_limit_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     memory_limit_mb: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # ── AI 评分配置 ──────────────────────────────────────────
     grading_mode: Mapped[str] = mapped_column(String(20), default="legacy", index=True)
     teacher_constraints: Mapped[dict] = mapped_column(JSON, default=dict)
-    reference_solution: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reference_solution: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)
     test_groups: Mapped[list] = mapped_column(JSON, default=list)
     score_cap_rules: Mapped[list] = mapped_column(JSON, default=list)
     # 当前启用的评分版本（同 JudgeQuestion.current_grading_version_id）
@@ -927,7 +930,7 @@ class ExamAnswer(TimestampMixin, Base):
     submission_id: Mapped[int] = mapped_column(ForeignKey("exam_submissions.id"), index=True)
     question_id: Mapped[int] = mapped_column(ForeignKey("exam_questions.id"), index=True)
     selected_options: Mapped[list | None] = mapped_column(JSON, nullable=True)  # 选择题答案
-    code_answer: Mapped[str | None] = mapped_column(Text, nullable=True)  # 编程题答案
+    code_answer: Mapped[str | None] = mapped_column(MEDIUM_TEXT, nullable=True)  # 编程题答案
     text_answers: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # 填空题答案：blank id -> text
     version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -1443,6 +1446,8 @@ class CodeGrade(TimestampMixin, Base):
     deterministic_details: Mapped[dict] = mapped_column(JSON, default=dict)
     static_analysis: Mapped[dict] = mapped_column(JSON, default=dict)
     ai_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # AI 接口返回的实际 token 用量（成功响应后与评分终态同一事务落库）
+    ai_token_usage: Mapped[int | None] = mapped_column(Integer, nullable=True)
     raw_response: Mapped[str | None] = mapped_column(Text, nullable=True)
     needs_teacher_review: Mapped[bool] = mapped_column(default=False)
     review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)

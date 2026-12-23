@@ -2213,7 +2213,7 @@ async function locateBlocker(item) {
 .gb-row-state { display: inline-flex; align-items: center; margin-top: 3px; padding: 1px 6px; border-radius: 3px; font-family: var(--ta-body-font, "Microsoft YaHei", sans-serif); font-size: 11px; font-weight: 500; white-space: nowrap; }
 .gb-row-state.is-ready { color: var(--ta-green, #136548); background: var(--ta-selected, #e1ebe3); }
 .gb-row-state.is-pending { color: var(--ta-warn, #9a5a16); background: var(--ta-warm, #fff6df); }
-.gb-overall-cell .gb-time-cell { display: block; margin-top: 3px; font-family: var(--ta-mono, Consolas, monospace); font-size: 10.5px; color: #8a938f; }
+.gb-overall-cell .gb-time-cell { display: block; margin-top: 3px; font-family: var(--ta-mono, Consolas, monospace); font-size: 11px; color: #596862; }
 .gb-overall-cell .adjustment-reason { display: block; max-width: 100%; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ta-muted, #66706c); font-family: var(--ta-body-font, "Microsoft YaHei", sans-serif); font-size: 11px; font-weight: 400; }
 .gb-action-cell { width: 126px; white-space: nowrap; }
 .gb-row-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
@@ -2362,7 +2362,7 @@ async function locateBlocker(item) {
   .gb-table:not(.gb-student-grade-table) thead { display: none; }
   .gb-table:not(.gb-student-grade-table) tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; padding: 14px 4px; border-bottom: 1px solid var(--ta-line, #e1e4df); }
   .gb-table:not(.gb-student-grade-table) tbody tr:last-child { border-bottom: 0; }
-  .gb-table:not(.gb-student-grade-table) td { display: block; width: auto; min-width: 0; padding: 0; border: 0; white-space: normal; text-align: left !important; }
+  .gb-table:not(.gb-student-grade-table) td { display: block; width: auto; min-width: 0; height: auto; min-height: 42px; padding: 0; border: 0; white-space: normal; text-align: left !important; }
   .gb-table:not(.gb-student-grade-table) .gb-student-cell { grid-column: 1 / -1; }
   .gb-table:not(.gb-student-grade-table) .gb-col-source { display: none; }
   .gb-table:not(.gb-student-grade-table) td::before { content: attr(data-label); display: block; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ta-muted, #66706c); font-family: var(--ta-body-font, "Microsoft YaHei", sans-serif); font-size: 12px; font-weight: 500; }

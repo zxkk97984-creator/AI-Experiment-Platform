@@ -227,6 +227,7 @@ def grade_code_submission(
 
     # 调用 AI（TASK-028：ai_grading 预算 1500 completion tokens）
     raw_response = client.chat_json(messages, operation="ai_grading")
+    usage_tokens = int(getattr(client, "usage_tokens", 0) or 0)
     raw_json_str = json.dumps(raw_response, ensure_ascii=False)
 
     # Pydantic 校验
@@ -304,6 +305,7 @@ def grade_code_submission(
         "final_score_100": merged.final_score_100,
         "scaled_score": merged.scaled_score,
         "ai_result": ai_result.model_dump(),
+        "ai_token_usage": usage_tokens,
         "raw_response": raw_json_str,
         "static_analysis": static,
         "needs_teacher_review": ai_result.needs_teacher_review or len(validation_errors) > 0,

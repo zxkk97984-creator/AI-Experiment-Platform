@@ -51,9 +51,13 @@ def worker_queue_names(settings: Settings) -> tuple[str, ...]:
     return (settings.practice_judge_queue_name, settings.practice_ai_queue_name)
 
 
+MAX_PRACTICE_WORKERS = 16
+
+
 def _concurrency(db) -> int:
     row = db.get(PracticeSettings, 1)
-    return max(1, int(row.max_concurrent_practice_jobs)) if row is not None else 1
+    raw = int(row.max_concurrent_practice_jobs) if row is not None else 1
+    return max(1, min(MAX_PRACTICE_WORKERS, raw))
 
 
 def _case_timeout_seconds(problem: PracticeProblem) -> int:
@@ -317,18 +321,23 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
         with closing(_get_redis()) as client:
             process_ai_grade(db, client, settings, code_grade_id, metrics_sink=sink)
         if submission_id is not None:
-            actual = totals["prompt_tokens"] + totals["completion_tokens"]
-            cg_after = db.get(CodeGrade, code_grade_id)
-            if actual or (not settings.ai_ready and cg_after is not None and cg_after.status == "review_required"):
-                from app.services.practice_service import settle_ai_usage
+            cg_after = db.scalar(select(CodeGrade).where(
+                CodeGrade.id == code_grade_id).execution_options(populate_existing=True))
+            terminal = cg_after is not None and cg_after.status in ("completed", "review_required")
+            current_usage = int(totals["prompt_tokens"] + totals["completion_tokens"])
+            stored_usage = cg_after.ai_token_usage if cg_after is not None else None
+            actual = max(int(stored_usage or 0), current_usage)
+            # A replay of a legacy completed row with unknown usage must not refund
+            # the whole reservation as zero tokens. Review-required/no-call rows may
+            # legitimately settle to zero once.
+            if terminal and not (cg_after.status == "completed" and stored_usage is None):
+                from app.services.practice_service import settle_practice_ai_usage
 
-                submission = db.get(PracticeSubmission, submission_id)
-                if submission is not None:
-                    settle_ai_usage(
-                        db, reserved_tokens=settings.practice_ai_token_estimate,
-                        actual_tokens=actual, on_date=submission.created_at.date(),
-                        allow_zero=not settings.ai_ready,
-                    )
+                settle_practice_ai_usage(
+                    db, submission_id, actual_tokens=actual,
+                    fallback_reserved_tokens=settings.practice_ai_token_estimate,
+                    allow_zero=(cg_after.status == "review_required"),
+                )
             from app.services.practice_service import reconcile_after_ai
 
             reconcile_after_ai(db, submission_id)
@@ -347,7 +356,7 @@ def main(force: bool = False) -> None:
     logging.basicConfig(level=logging.INFO)
     client = _get_redis()
     queues = list(worker_queue_names(settings))
-    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="practice-job")
+    pool = ThreadPoolExecutor(max_workers=MAX_PRACTICE_WORKERS, thread_name_prefix="practice-job")
     futures: set = set()
     next_recovery = time.monotonic()
     logger.info("practice worker 启动（队列隔离：%s）", queues)
@@ -380,6 +389,11 @@ def main(force: bool = False) -> None:
                     claimed_any = True
                 if claimed_any:
                     continue
+                if len(futures) >= limit:
+                    # Capacity is full. Do not pull another Redis message only to
+                    # requeue it or bypass the configured limit through the pool.
+                    time.sleep(min(0.2, settings.practice_queue_poll_seconds))
+                    continue
                 message = client.blpop(queues, timeout=min(5, settings.practice_queue_poll_seconds))
                 if message is None:
                     continue
@@ -400,6 +414,10 @@ def main(force: bool = False) -> None:
                     with SessionLocal() as db:
                         run_trial_deterministic(db, client, settings, payload["id"])
                 elif payload.get("type") == "ai_grade":
+                    if len(futures) >= limit:
+                        client.rpush(queue_name, raw)
+                        time.sleep(0.2)
+                        continue
                     # 无论 settings.ai_ready 是否开启都交由 process_ai_grade_message 处理：
                     # AI 关闭时会零外呼将提交转成明确的未完成终态并退还预扣额度，不丢弃消息。
                     futures.add(pool.submit(process_ai_grade_message, SessionLocal,

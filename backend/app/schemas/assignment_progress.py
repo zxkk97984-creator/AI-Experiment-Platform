@@ -8,7 +8,14 @@ class AssignmentQuestionProgress(BaseModel):
     question_id: int
     latest_submission_id: int | None
     status: str | None
+    # Historical contract: at least one submission ever reached accepted/graded.
     completed: bool
+    # Whether a submission has actually passed (accepted or graded with a positive score).
+    passed: bool = False
+    attempts_used: int = 0
+    max_attempts: int | None = None
+    # Server-computed from published state, remaining attempts and assignment deadline.
+    can_submit: bool = True
 
 
 class AssignmentProgressRead(BaseModel):

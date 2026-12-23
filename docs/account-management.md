@@ -81,7 +81,7 @@
 
 1. 备份数据库、Storage文件和独立加密密钥；先在隔离副本迁移、验证恢复。
 2. 本地更新后端虚拟环境的依赖；生产使用与当前迁移及脚本匹配、已验证的后端镜像，不在部署机另外安装宿主机运行依赖。
-3. 生成独立 Fernet 密钥，设置 `DAI_ACCOUNT_SECURITY_KEYS`；不要使用 JWT 密钥或提交到 Git。API 与 Account Worker 使用同一组解密密钥，恢复备份时也须保留所需历史密钥。
+3. 生成独立 Fernet 密钥，设置 `DAI_ACCOUNT_SECURITY_KEYS`；不要使用 JWT 密钥或提交到 Git。生产环境未设置或包含无效 Fernet 密钥会在启动校验失败，就绪检查也会反映密钥不可用。API 与 Account Worker 使用同一组解密密钥，恢复备份时也须保留所需历史密钥。
    本地写入自己的 `backend/.env`；生产由部署环境向API和account-worker注入相同值。
 4. 通过 `scripts/bootstrap_database.py` 升级至待发布版本的 head，使用 `alembic current` / `alembic heads` 核对，不把历史行政班迁移 `20261019_0003` 当成固定终点；按[教学指南](teaching-guide.md#6-旧数据归属与生产切换)核对旧绑定候选。总体发布顺序见[部署指南](deployment.md)。
 5. 启动 `python -m app.worker.account_worker`；生产Compose已包含 `account-worker`，本地dev-up/dev-down也包含它。

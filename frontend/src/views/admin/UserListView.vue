@@ -558,15 +558,15 @@ onBeforeUnmount(() => {
 
         <ul class="ul-mobile-list" aria-label="用户列表">
           <li v-for="u in users" :key="`${u.id}-m`" class="ul-mobile-item">
-            <div class="ul-mobile-item-check">
+            <label v-if="u.role === 'student'" class="ul-mobile-item-check">
               <input
-                v-if="u.role === 'student'"
                 type="checkbox"
                 :checked="selected.includes(u.id)"
                 :aria-label="`选择 ${u.real_name || u.username}`"
                 @change="toggleStudent(u.id, $event.target.checked)"
               />
-            </div>
+            </label>
+            <div v-else class="ul-mobile-item-check" aria-hidden="true"></div>
             <div class="ul-mobile-item-body">
               <strong class="ul-mobile-name">{{ u.real_name || u.username }}</strong>
               <span class="ul-mobile-meta">
@@ -973,7 +973,7 @@ onBeforeUnmount(() => {
   }
   .ul-mobile-item {
     display: grid;
-    grid-template-columns: 28px minmax(0, 1fr) auto;
+    grid-template-columns: 44px minmax(0, 1fr) auto;
     align-items: center;
     gap: 10px;
     min-height: 68px;
@@ -984,6 +984,14 @@ onBeforeUnmount(() => {
     display: flex;
     align-items: center;
     justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    cursor: pointer;
+  }
+  .ul-mobile-item-check input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+    margin: 0;
   }
   .ul-mobile-item-body {
     display: flex;

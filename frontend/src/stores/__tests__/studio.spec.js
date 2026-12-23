@@ -682,4 +682,27 @@ describe('useStudioStore publish（实验模块联动发布）', () => {
     expect(result).toBeNull()
     expect(mocks.publishModule).not.toHaveBeenCalled()
   })
+
+  it('保存草稿时完整提交 Markdown 单元格内联图片附件', async () => {
+    const store = useStudioStore()
+    const attachments = { 'guide.png': { 'image/png': 'iVBORw0KGgo=' } }
+    const base = { id: 1, name: '模板1', draft_revision: 1, module_id: 1, status: 'draft',
+      draft_environment_version_id: 9 }
+    mocks.getTemplate.mockResolvedValueOnce({
+      data: {
+        ...base,
+        draft_cells: [codeCell({
+          id: 'md-attachment', type: 'markdown', source: '![图](attachment:guide.png)', attachments,
+        })],
+      },
+    })
+    mocks.saveDraft.mockImplementationOnce(async (_id, payload) => ({
+      data: { ...base, draft_revision: payload.draft_revision + 1, draft_cells: payload.cells },
+    }))
+    await store.open(1)
+    expect(await store.saveDraft()).toBe(true)
+    const [, payload] = mocks.saveDraft.mock.calls.at(-1)
+    expect(payload.cells[0].attachments).toEqual(attachments)
+    expect(store.cells[0].attachments).toEqual(attachments)
+  })
 })

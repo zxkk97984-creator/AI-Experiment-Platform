@@ -62,7 +62,7 @@ const currentDraftDirty = computed(() => {
 })
 const canResetCode = computed(() => {
   const q = currentQuestion.value
-  if (!q || currentCompleted.value || deadlineClosed.value) return false
+  if (!q || currentSubmitBlocked.value || deadlineClosed.value) return false
   return code.value !== (q.starter_code || '')
 })
 
@@ -180,9 +180,9 @@ const SUBMIT_STATUS_LABEL = {
   accepted: '✓ 全部通过',
   manual: '✓ 教师已人工评定',
   review_required: '待教师复核',
-  wrong_answer: '答案错误',
-  runtime_error: '运行错误',
-  time_limit_exceeded: '执行超时',
+  wrong_answer: '未通过：答案错误',
+  runtime_error: '未通过：运行错误',
+  time_limit_exceeded: '未通过：执行超时',
   system_error: '系统错误',
 }
 
@@ -190,18 +190,40 @@ const submitResult = ref(null)
 const submitPolling = ref(false)
 const readingResult = ref(false)
 const resultError = ref('')
+// 已完成/已通过（历史成功）；已提交（任意提交）；次数用尽的题单独阻止重交。
 const completedQuestions = ref(new Set())
 const submittedQuestions = ref(new Set())
+const submitBlockedQuestions = ref(new Set())
 const latestSubmissionByQuestion = reactive(new Map())
 
 const currentGradingMode = computed(() => currentQuestion.value?.grading_mode || 'legacy')
+function submissionPassed(result) {
+  if (!result) return false
+  const status = resultStatus(result)
+  if (status === 'accepted') return true
+  if (status === 'graded' || status === 'manual') {
+    if (typeof result.score === 'number') return result.score > 0
+    if (typeof result.tests_passed === 'number' && typeof result.tests_total === 'number') {
+      return result.tests_total > 0 && result.tests_passed > 0
+    }
+    return status === 'manual'
+  }
+  return false
+}
+
 const displayStatus = computed(() => resultStatus(submitResult.value))
+const resultPassed = computed(() => submissionPassed(submitResult.value))
 const resultLabel = computed(() => {
   const status = displayStatus.value
   if (status === 'manual' || submitResult.value?.grading_source === 'manual') {
-    return `✓ ${gradingSourceLabel(submitResult.value) || '教师已人工评定'}`
+    const label = gradingSourceLabel(submitResult.value) || '教师已人工评定'
+    return resultPassed.value ? `✓ ${label}` : label
   }
   if (status !== 'graded') return SUBMIT_STATUS_LABEL[status] || status
+  if (!resultPassed.value) {
+    const score = submitResult.value?.score
+    return Number.isFinite(Number(score)) ? `未通过（${score} 分）` : '已评分，未通过'
+  }
   const source = submitResult.value?.grading_source
   if (source === 'ai') return '✓ AI 评分完成'
   if (source === 'auto') return '✓ 自动判题完成'
@@ -214,11 +236,15 @@ const showOriginalAiReference = computed(() => (
   submitResult.value?.grading_source === 'manual'
   && submitResult.value?.original_ai_score != null
 ))
-const submitSucceeded = computed(() => ['accepted', 'graded', 'manual'].includes(displayStatus.value))
+const submitSucceeded = computed(() => ['accepted', 'graded', 'manual'].includes(displayStatus.value) && resultPassed.value)
 
 const currentCompleted = computed(() => {
   const qid = currentQuestion.value?.id
   return qid != null && completedQuestions.value.has(qid)
+})
+const currentSubmitBlocked = computed(() => {
+  const qid = currentQuestion.value?.id
+  return qid != null && submitBlockedQuestions.value.has(qid)
 })
 
 const currentLatestSubmission = computed(() => {
@@ -248,7 +274,7 @@ const questionSelectOptions = computed(() => questions.value.map((q, index) => {
   return {
     value: index,
     label: `${num} ${q.title || `第 ${index + 1} 题`}${done ? ' ✓' : ''}`,
-    description: completedQuestions.value.has(q.id) ? '已完成' : submittedQuestions.value.has(q.id) ? '已提交' : '未提交',
+    description: completedQuestions.value.has(q.id) ? '已通过' : submittedQuestions.value.has(q.id) ? '已提交' : '未提交',
   }
 }))
 
@@ -269,9 +295,9 @@ const contextIdentity = computed(() => {
 })
 
 const draftStatusLabel = computed(() => {
-  if (currentCompleted.value) return '本题已完成'
-  if (deadlineClosed.value) return currentDraftDirty.value ? '本地草稿已保留（未提交）' : '只读'
-  if (currentDraftDirty.value) return '草稿已保存'
+  if (currentSubmitBlocked.value) return currentCompleted.value ? '已通过（提交次数已用完）' : '未通过（提交次数已用完）'
+  if (deadlineClosed.value) return currentDraftDirty.value ? '本地草稿仅在当前页面（未提交）' : '只读'
+  if (currentDraftDirty.value) return '仅当前页面暂存（未提交）'
   if (currentLatestSubmission.value) return '与最近提交一致'
   return '初始模板'
 })
@@ -367,7 +393,7 @@ async function refreshAssignment(isRelevant = () => true, { manual = false } = {
       applyServerAssignment(response.data)
       if (manual) {
         if (wasClosed && !deadlineClosed.value) app.showToast('截止时间已延长，可继续自测和提交', 'success')
-        else if (deadlineClosed.value) app.showToast('当前仍处于截止状态，本地草稿已保留', 'info')
+        else if (deadlineClosed.value) app.showToast('当前仍处于截止状态，修改仅保留在当前页面', 'info')
         else app.showToast('已同步最新截止时间', 'success')
       }
     }
@@ -422,9 +448,10 @@ async function confirmLeave() {
 }
 
 function applyProgressItems(subs) {
-  const nextCompleted = new Set(completedQuestions.value)
-  const nextSubmitted = new Set(submittedQuestions.value)
-  for (const s of subs) {
+  const nextCompleted = new Set()
+  const nextSubmitted = new Set()
+  const nextBlocked = new Set()
+  for (const s of subs || []) {
     if (s.latest_submission_id != null) {
       latestSubmissionByQuestion.set(s.question_id, {
         id: s.latest_submission_id,
@@ -433,13 +460,18 @@ function applyProgressItems(subs) {
       })
       nextSubmitted.add(s.question_id)
     }
-    if (s.completed) {
+    const passed = typeof s.passed === 'boolean' ? s.passed : Boolean(s.completed)
+    if (passed) {
       nextCompleted.add(s.question_id)
       nextSubmitted.add(s.question_id)
     }
+    // 新版后端总是返回 can_submit；旧测试/夹具没有该字段时沿用历史 completed 锁定。
+    const blocked = typeof s.can_submit === 'boolean' ? !s.can_submit : Boolean(s.completed)
+    if (blocked) nextBlocked.add(s.question_id)
   }
   completedQuestions.value = nextCompleted
   submittedQuestions.value = nextSubmitted
+  submitBlockedQuestions.value = nextBlocked
 }
 
 async function loadPage() {
@@ -602,7 +634,7 @@ async function restoreLatestSubmission(question) {
     if (!isCurrent()) return
     submitResult.value = res.data
     const complete = isSubmissionComplete(res.data, question.grading_mode || 'legacy')
-    if (complete && ['accepted', 'graded'].includes(res.data.status)) {
+    if (complete && submissionPassed(res.data)) {
       const next = new Set(completedQuestions.value)
       next.add(question.id)
       completedQuestions.value = next
@@ -658,7 +690,7 @@ function syncScroll() {
 }
 
 function applyIndentation(outdent = false) {
-  if (currentCompleted.value || deadlineClosed.value) return
+  if (currentSubmitBlocked.value || deadlineClosed.value) return
   const el = codeEditorRef.value
   const value = code.value || ''
   if (!el) {
@@ -706,7 +738,7 @@ function onEditorKeydown(event) {
 }
 
 function execHistory(command) {
-  if (currentCompleted.value || deadlineClosed.value) return
+  if (currentSubmitBlocked.value || deadlineClosed.value) return
   const el = codeEditorRef.value
   if (!el) return
   el.focus()
@@ -739,7 +771,7 @@ function confirmResetCode() {
   const q = currentQuestion.value
   const draft = currentDraft.value
   resetConfirmOpen.value = false
-  if (!q || !draft || currentCompleted.value || deadlineClosed.value) return
+  if (!q || !draft || currentSubmitBlocked.value || deadlineClosed.value) return
   const starter = q.starter_code || ''
   draft.code = starter
   draft.edited = starter !== draft.baseline
@@ -792,7 +824,7 @@ async function handleSelfTest() {
 // ── Submit (S15: 二次确认弹窗，明确仅提交当前题) ─────────────────────
 function openSubmitConfirm() {
   const q = currentQuestion.value
-  if (!q || submitting.value || testing.value || submitInFlight || submitConfirmOpen.value) return
+  if (!q || currentSubmitBlocked.value || submitting.value || testing.value || submitInFlight || submitConfirmOpen.value) return
   tickDeadlineClock()
   if (deadlineClosed.value) {
     app.showToast('作业已截止，请联系教师延长截止时间后再试', 'error')
@@ -808,7 +840,7 @@ function closeSubmitConfirm() {
 
 async function handleSubmit() {
   const q = currentQuestion.value
-  if (!q || submitInFlight || submitting.value) return
+  if (!q || currentSubmitBlocked.value || submitInFlight || submitting.value) return
   submitConfirmOpen.value = false
   tickDeadlineClock()
   if (deadlineClosed.value) {
@@ -965,7 +997,7 @@ function pollSubmitResult(submissionId, questionId, gradingMode, isCurrent) {
         stopSubmitPolling()
         submitting.value = false
         submitPolling.value = false
-        if (['accepted', 'graded'].includes(res.data.status) && questionId != null) {
+        if (questionId != null && submissionPassed(res.data)) {
           const next = new Set(completedQuestions.value)
           next.add(questionId)
           completedQuestions.value = next
@@ -1080,7 +1112,7 @@ function openSubmissionDetail(submissionId) {
           <strong>作业已截止</strong>
           <span>
             {{ assignment.due_at ? `${formatDateTime(assignment.due_at)} 已截止。` : '当前作业已截止。' }}
-            <template v-if="currentDraftDirty">第 {{ activeQ + 1 }} 题的本地草稿还未提交。</template>
+            <template v-if="currentDraftDirty">第 {{ activeQ + 1 }} 题的修改仅保留在当前页面，尚未提交。</template>
             <template v-else-if="hasUnsavedDrafts">存在未提交的本地草稿，已保留在当前页面。</template>
             教师延长截止时间后，重新聚焦或刷新截止时间即可继续。
           </span>
@@ -1248,7 +1280,7 @@ function openSubmissionDetail(submissionId) {
                 <div class="file-tabs">
                   <span class="file-name">
                     {{ currentQuestion?.title || 'solution' }}.py
-                    <template v-if="deadlineClosed || currentCompleted"> · 只读</template>
+                    <template v-if="deadlineClosed || currentSubmitBlocked"> · 只读</template>
                   </span>
                   <div class="file-meta">
                     <span class="file-lang">Python</span>
@@ -1273,12 +1305,12 @@ function openSubmissionDetail(submissionId) {
                     ref="codeEditorRef"
                     v-model="code"
                     class="editor-textarea"
-                    :class="{ completed: currentCompleted, 'is-readonly': deadlineClosed && !currentCompleted }"
+                    :class="{ completed: currentCompleted, 'is-readonly': deadlineClosed }"
                     spellcheck="false"
                     aria-label="Python 作答代码"
-                    :placeholder="currentCompleted ? '该题目已完成' : '# 在这里编写 Python 代码…'"
-                    :disabled="currentCompleted"
-                    :readonly="deadlineClosed && !currentCompleted"
+                    :placeholder="currentSubmitBlocked ? (currentCompleted ? '该题目已完成' : '已用完提交次数') : '# 在这里编写 Python 代码…'"
+                    :disabled="currentSubmitBlocked"
+                    :readonly="deadlineClosed"
                     @scroll="syncScroll"
                     @keydown="onEditorKeydown"
                   ></textarea>
@@ -1289,8 +1321,8 @@ function openSubmissionDetail(submissionId) {
                 </div>
 
                 <div class="action-bar">
-                  <div v-if="currentCompleted" class="completed-row">
-                    <span class="completed-badge">✓ 已完成</span>
+                  <div v-if="currentSubmitBlocked" class="completed-row">
+                    <span class="completed-badge">{{ currentCompleted ? '✓ 已完成' : '提交次数已用完' }}</span>
                     <button
                       v-if="currentLatestSubmission?.id != null"
                       type="button"
@@ -1331,7 +1363,7 @@ function openSubmissionDetail(submissionId) {
               </div>
 
               <!-- S57: Mobile quick edit tools -->
-              <div v-if="!currentCompleted && !deadlineClosed" class="mobile-edit-tools" aria-label="代码快捷编辑">
+              <div v-if="!currentSubmitBlocked && !deadlineClosed" class="mobile-edit-tools" aria-label="代码快捷编辑">
                 <button type="button" class="ws-link" @click="applyIndentation(false)">缩进</button>
                 <button type="button" class="ws-link" @click="applyIndentation(true)">取消缩进</button>
                 <button type="button" class="ws-link" @click="execHistory('undo')">撤销</button>
@@ -1356,7 +1388,7 @@ function openSubmissionDetail(submissionId) {
                   <div>
                     <strong>第 {{ entry.index + 1 }} 题 {{ entry.question.title }}</strong>
                     <span class="record-meta">
-                      {{ completedQuestions.has(entry.question.id) ? '已完成' : '已提交' }}
+                      {{ completedQuestions.has(entry.question.id) ? '已通过' : '已提交' }}
                     </span>
                   </div>
                   <button
@@ -1534,7 +1566,7 @@ function openSubmissionDetail(submissionId) {
             <span v-else class="ws-help">共 1 题</span>
           </div>
           <div class="mobile-bar-actions">
-            <span v-if="currentCompleted" class="completed-badge">✓ 已完成</span>
+            <span v-if="currentSubmitBlocked" class="completed-badge">{{ currentCompleted ? '✓ 已完成' : '提交次数已用完' }}</span>
             <template v-else>
               <button
                 type="button"
@@ -2291,6 +2323,11 @@ function openSubmissionDetail(submissionId) {
   }
   .problem-pane {
     padding-right: 0;
+  }
+  .context-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--ws-touch-h);
   }
   .editor-pane {
     padding-left: 0;

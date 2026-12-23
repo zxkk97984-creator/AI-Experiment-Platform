@@ -512,6 +512,7 @@ def test_p1_6_production_cors_accepts_real_domains():
         env_base_image="python:3.12-slim@sha256:" + "0" * 64,
         judge_image="dai-judge-python@sha256:" + "a" * 64,
         kernel_image="dai-kernel-python@sha256:" + "b" * 64,
+        account_security_keys="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     )
     assert s.cors_origin_list == ["https://myapp.example.com"]
 

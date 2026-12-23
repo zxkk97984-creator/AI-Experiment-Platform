@@ -17,6 +17,8 @@ MAX_CODE_CHARS = 50_000  # 代码/隐藏测试：字符数上限
 MAX_CODE_BYTES = 64 * 1024  # 代码/隐藏测试：UTF-8 字节上限
 MAX_TEXT_ANSWER_CHARS = 20_000  # 考试文本答案单项：字符数上限
 MAX_TEXT_ANSWER_BYTES = 64 * 1024  # 考试文本答案单项：UTF-8 字节上限
+MAX_RICH_TEXT_CHARS = 500_000  # 课时正文 / 考试题干：字符数上限
+MAX_RICH_TEXT_BYTES = 2 * 1024 * 1024  # 课时正文 / 考试题干：UTF-8 字节上限（MEDIUMTEXT 可存）
 
 
 def _utf8_bytes(v: str) -> int:
@@ -37,6 +39,10 @@ def validate_code_size(v: str) -> str:
 
 def validate_text_answer_size(v: str) -> str:
     return _bounded(v, "文本答案", MAX_TEXT_ANSWER_CHARS, MAX_TEXT_ANSWER_BYTES)
+
+
+def validate_rich_text(v: str) -> str:
+    return _bounded(v, "正文/题干", MAX_RICH_TEXT_CHARS, MAX_RICH_TEXT_BYTES)
 
 
 def _reject_null_update(value: Any) -> Any:
@@ -416,6 +422,11 @@ class LessonCreate(BaseModel):
         """外链校验：空白归一为 None，只允许 http(s) 地址，拒绝 javascript:/data:/本地路径/无 scheme"""
         return normalize_video_url(v)
 
+    @field_validator("content")
+    @classmethod
+    def _limit_content(cls, v: str | None) -> str | None:
+        return validate_rich_text(v) if v is not None else v
+
 
 class LessonUpdate(BaseModel):
     """更新课时：全部字段可选；chapter_id 用于移动到其他章节"""
@@ -438,6 +449,11 @@ class LessonUpdate(BaseModel):
     def _normalize_video_url(cls, v: str | None) -> str | None:
         """外链校验：空白归一为 None，只允许 http(s) 地址，拒绝 javascript:/data:/本地路径/无 scheme"""
         return normalize_video_url(v)
+
+    @field_validator("content")
+    @classmethod
+    def _limit_content(cls, v: str | None) -> str | None:
+        return validate_rich_text(v) if v is not None else v
 
 
 class LessonRead(BaseModel):
@@ -982,6 +998,11 @@ class ExamQuestionCreate(BaseModel):
     memory_limit_mb: int | None = None
     grading_mode: Literal["legacy", "shadow", "active"] | None = None
 
+    @field_validator("prompt")
+    @classmethod
+    def _limit_prompt(cls, v: str) -> str:
+        return validate_rich_text(v)
+
 
 class ExamQuestionUpdate(BaseModel):
     """考试题目更新——所有字段可选，仅更新传入的字段"""
@@ -1000,6 +1021,11 @@ class ExamQuestionUpdate(BaseModel):
     _check_required_fields = field_validator(
         "question_type", "prompt", "correct_answer", "points", "order_index",
     )(_reject_null_update)
+
+    @field_validator("prompt")
+    @classmethod
+    def _limit_prompt(cls, v: str | None) -> str | None:
+        return validate_rich_text(v) if v is not None else v
 
 
 class ExamQuestionRead(BaseModel):

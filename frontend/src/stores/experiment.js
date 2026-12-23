@@ -69,7 +69,8 @@ export const useExperimentStore = defineStore('experiment', () => {
   const executionResolvers = new Map()
   // 自动轮询到达截止后暂停的执行：{ executionId, cellId, execRecordId, timeoutSeconds }
   const executionPollingPaused = ref(null)
-  // 网络失败时保留 client_request_id，重试同一份代码不会创建第二个任务（后端唯一约束兜底）
+  // 网络失败时保留同一份代码的 client_request_id；代码改变后必须换新键，
+  // 不能把新代码误当成旧网络重试而被服务端幂等返回旧结果。
   const pendingExecutionRequests = new Map()
 
   // ── 提交状态 ──
@@ -499,8 +500,12 @@ export const useExperimentStore = defineStore('experiment', () => {
     _setExecutionNotice(cellId, null)
     const execRecordId = recordId.value
     const execGen = executionGeneration
-    if (!pendingExecutionRequests.has(cellId)) pendingExecutionRequests.set(cellId, randomUuid())
-    const clientRequestId = pendingExecutionRequests.get(cellId)
+    let pendingRequest = pendingExecutionRequests.get(cellId)
+    if (!pendingRequest || pendingRequest.code !== cell.source) {
+      pendingRequest = { id: randomUuid(), code: cell.source }
+      pendingExecutionRequests.set(cellId, pendingRequest)
+    }
+    const clientRequestId = pendingRequest.id
     try {
       const res = await experimentsAPI.executeCell(execRecordId, cellId, cell.source, clientRequestId)
       if (recordId.value !== execRecordId || execGen !== executionGeneration) return null

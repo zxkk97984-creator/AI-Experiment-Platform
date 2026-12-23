@@ -1221,4 +1221,66 @@ describe('ExamView Wave 2 契约回归（S26–S35 / S53 / S55 / S58 / S61）', 
     expect(wrapper.get('[role="dialog"]').text()).toContain('第 2 题')
     wrapper.unmount()
   })
+
+  it('窄屏跳题等待抽屉关闭并按吸顶栏实际高度设置滚动留白', async () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    examsAPI.getSession.mockResolvedValue({ data: sessionFor('started') })
+    const wrapper = mount(ExamView, {
+      attachTo: host,
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } },
+    })
+    await flushPromises()
+    const card = wrapper.get('#question-2').element
+    const bar = wrapper.get('.ex-mobile-bar').element
+    bar.getBoundingClientRect = () => ({ height: 74 })
+    card.scrollIntoView = vi.fn()
+    const originalRaf = window.requestAnimationFrame
+    window.requestAnimationFrame = (callback) => { callback(0); return 1 }
+    try {
+      wrapper.vm.scrollToQuestion(2, { closeDrawer: true })
+      await flushPromises()
+      await wrapper.vm.$nextTick()
+      expect(card.scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+      expect(parseFloat(card.style.scrollMarginTop)).toBeGreaterThanOrEqual(132)
+    } finally {
+      window.requestAnimationFrame = originalRaf
+      wrapper.unmount()
+      host.remove()
+    }
+  })
+
+  it('大量长代码答案分块顺序保存，全部完成前不向调用方报告成功', async () => {
+    const questions = Array.from({ length: 9 }, (_, i) => ({
+      id: i + 1, question_type: 'code', prompt: `Q${i}`, starter_code: '',
+      public_cases: [], points: 1,
+    }))
+    examsAPI.getSession.mockResolvedValue({ data: sessionFor('started', { questions }) })
+    const batches = []
+    examsAPI.saveAnswers.mockImplementation((_examId, items) => {
+      batches.push(items)
+      return Promise.resolve({
+        data: { server_now: SERVER_NOW, results: items.map(item => ({
+          question_id: item.question_id, ok: true, version: 1,
+        })) },
+      })
+    })
+    const wrapper = mount(ExamView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, teleport: true } },
+    })
+    await flushPromises()
+    for (let id = 1; id <= 9; id += 1) wrapper.vm.stageAnswer(id, 'a'.repeat(60000) + id)
+    const result = await wrapper.vm.flushPending()
+    await flushPromises()
+    expect(result.ok).toBe(true)
+    expect(batches.length).toBeGreaterThan(1)
+    expect(batches.reduce((total, items) => total + items.length, 0)).toBe(9)
+    expect(Object.keys(wrapper.vm.pending)).toHaveLength(0)
+    wrapper.unmount()
+  })
 })

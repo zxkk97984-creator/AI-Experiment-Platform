@@ -294,7 +294,7 @@ onBeforeUnmount(() => {
 
     <section class="acad-note-block">
       <h3>关闭前检查</h3>
-      <p class="admin-muted">仍有考试未收卷时不能关闭。关闭后该学期教学数据只读，已有成绩保留；行政班跨学期延续，不会被归档。</p>
+      <p class="admin-muted">仍有考试未收卷，或教学班还有未发布的成绩草稿时不能关闭。关闭后该学期教学数据只读，已有成绩保留；行政班跨学期延续，不会被归档。</p>
     </section>
 
     <WsDialog
@@ -406,7 +406,7 @@ onBeforeUnmount(() => {
 
             <template v-else>
               <div class="ws-alert is-warning">
-                关闭 <strong>{{ action.row.name }}</strong> 后，该学期教学数据将进入只读状态，已有成绩保留。若仍有考试未完成收卷，系统将阻止关闭；行政班不会被归档。
+                关闭 <strong>{{ action.row.name }}</strong> 后，该学期教学数据将进入只读状态，已有成绩保留。若仍有考试未完成收卷或未发布成绩草稿，系统将阻止关闭；行政班不会被归档。
               </div>
             </template>
           </template>

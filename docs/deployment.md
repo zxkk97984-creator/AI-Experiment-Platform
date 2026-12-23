@@ -181,7 +181,7 @@ BASE_URL=http://localhost:8080 ./scripts/check_security_headers.sh
 ./scripts/verify_host_isolation.sh
 ```
 
-ready 成功只证明 API、MySQL 和 Redis 就绪。还需真实账号走通单元执行、正式提交、自主练习、实验、账号批次与成绩发布。在受控终端使用 `app.cli create-admin` 创建管理员。同名管理员将被启用、更新姓名并重置密码，同名学生或教师会阻止操作。不要向生产播种固定密码的 Demo / E2E 账号。
+ready 成功证明 API、MySQL、Redis 和账号凭据加密密钥就绪。还需真实账号走通单元执行、正式提交、自主练习、实验、账号批次与成绩发布。在受控终端使用 `app.cli create-admin` 创建管理员。同名管理员将被启用、更新姓名并重置密码，同名学生或教师会阻止操作。不要向生产播种固定密码的 Demo / E2E 账号。
 
 ## 5. 升级、备份与回滚
 

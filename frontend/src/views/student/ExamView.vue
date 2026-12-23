@@ -34,6 +34,7 @@ import { useAuthStore } from '../../stores/auth.js'
 import { useStudentContext } from '../../stores/studentContext.js'
 import { useServerClock } from '../../composables/useServerClock.js'
 import { formatDateTime } from '../../utils/format.js'
+import { selectExamSaveBatch } from '../../utils/examSaveBatch.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -113,6 +114,7 @@ const isCompactViewport = ref(Boolean(compactMedia?.matches))
 const joinedAt = performance.now()
 const tabId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`
 const TERMINAL_STATUSES = ['submitted', 'grading', 'graded', 'review_required']
+
 
 const queueKey = computed(() => `exam-answer-queue:${examId}:${submission.value?.id || 'pending'}`)
 const codeRunKey = computed(() => `exam-code-runs:${examId}:${submission.value?.id || 'pending'}`)
@@ -603,10 +605,20 @@ function hasChoiceValue(question) {
   return Array.isArray(val) && val.length > 0
 }
 
-/** 所有保存触发的唯一入口：同一时刻最多一个批量请求在途。 */
+/** 所有保存触发的唯一入口：同一时刻最多一个批量请求在途；分块顺序发送。 */
 function flushPending() {
   if (saveInFlight) return saveInFlight
-  saveInFlight = drainPending().finally(() => { saveInFlight = null })
+  saveInFlight = (async () => {
+    let last
+    for (;;) {
+      last = await drainPending()
+      if (!last.ok) return last
+      const pendingIds = Object.keys(pending.value)
+      const sendable = pendingIds.some(id => !conflicted.value.has(Number(id)))
+      if (sendable || monitorEvents.value.length) continue
+      return pendingIds.length ? { ...last, ok: false, blocked: true } : last
+    }
+  })().finally(() => { saveInFlight = null })
   return saveInFlight
 }
 
@@ -629,21 +641,30 @@ async function drainPending() {
     return { ok: false, offline: true }
   }
   saveState.value = 'saving'
-  const entries = entryIds.map(id => [id, pending.value[id]])
+  // Select a bounded chunk by item count AND serialized bytes, so long code
+  // answers and monitoring events cannot exceed the proxy/validation caps.
+  const chosen = selectExamSaveBatch({
+    entryIds,
+    pending: pending.value,
+    events: queuedEvents,
+    makePayload: answerPayload,
+  })
+  const chosenEvents = chosen.events
+  const entries = chosen.entries.map(({ id, value }) => [id, value])
   const snapshot = Object.fromEntries(entries)
   const seqs = Object.fromEntries(entries.map(([id]) => [id, editSeq.value[id] || 0]))
   try {
     const response = await examsAPI.saveAnswers(
       examId,
-      entries.map(([id, value]) => answerPayload(id, value)),
+      chosen.entries.map(item => item.payload),
       writeGeneration.value,
-      queuedEvents,
+      chosenEvents,
     )
     isOffline.value = false
     calibrate(response.data.server_now)
     // 事件已确认送达（服务端按 client_ts 幂等去重），只清掉本批发送的那些
-    if (queuedEvents.length) {
-      const sent = new Set(queuedEvents)
+    if (chosenEvents.length) {
+      const sent = new Set(chosenEvents)
       monitorEvents.value = monitorEvents.value.filter(event => !sent.has(event))
       persistLocalQueue()
     }
@@ -688,12 +709,14 @@ async function drainPending() {
     }
     saveState.value = Object.keys(nextPending).length ? (allOk ? 'pending' : 'error') : 'saved'
     persistLocalQueue()
-    if (allOk && Object.keys(nextPending).length) {
-      // 保存期间产生了新编辑：它们是排队中的下一批，立即续跑。
+    if (allOk && (Object.keys(nextPending).length || monitorEvents.value.length)) {
+      // 保存期间产生了新编辑或还有后续分块：排入下一批，立即续跑。
       // 失败（!allOk）时不自动重试，避免对持续失败的服务器空转。
       window.setTimeout(flushPending, 0)
     }
-    return { ok: allOk && Object.keys(nextPending).length === 0, stopped: !allOk, snapshot }
+    const more = allOk && (Object.keys(nextPending).length > 0 || monitorEvents.value.length > 0)
+    // One drain sends one bounded batch; flushPending loops while more is true.
+    return { ok: allOk, more, stopped: !allOk, snapshot }
   } catch (error) {
     if (isDeviceSuperseded(error)) {
       markDeviceSuperseded()
@@ -1246,10 +1269,31 @@ async function confirmTakeover() {
   }
 }
 
+function questionScrollMargin() {
+  if (typeof window === 'undefined' || !window.matchMedia?.('(max-width: 860px)').matches) return 12
+  const topbar = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--ws-topbar-h')) || 58
+  const bar = document.querySelector('.ex-mobile-bar')
+  const barHeight = bar && bar.getBoundingClientRect ? bar.getBoundingClientRect().height : 0
+  return Math.ceil(topbar + barHeight + 12)
+}
+
+function revealQuestion(id) {
+  const el = document.getElementById(`question-${id}`)
+  if (!el) return
+  el.style.scrollMarginTop = `${questionScrollMargin()}px`
+  el.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+}
+
 function scrollToQuestion(id, { closeDrawer = false, flush = false } = {}) {
   currentQuestion.value = id
   if (closeDrawer) sheetDrawerOpen.value = false
-  document.getElementById(`question-${id}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+  const schedule = window.requestAnimationFrame
+    ? (callback) => window.requestAnimationFrame(callback)
+    : (callback) => window.setTimeout(callback, 0)
+  nextTick(() => {
+    if (closeDrawer) schedule(() => schedule(() => revealQuestion(id)))
+    else schedule(() => revealQuestion(id))
+  })
   if (flush && canEdit.value && hasPendingAnswers.value && navigator.onLine) {
     window.clearTimeout(debounceTimer)
     flushPending()

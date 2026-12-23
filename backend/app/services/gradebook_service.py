@@ -1056,7 +1056,11 @@ def update_entries(db, offering_id, actor, payload):
             if column.id not in audiences:
                 audiences[column.id] = effective_student_ids(db, task_type=column.source_kind,
                     task_id=column.source_id, course=None, current=True)
-            if change.student_id not in audiences[column.id]:
+            assigned = change.student_id in audiences[column.id]
+            if not assigned and column.source_kind == 'exam':
+                target = source_target(db, 'exam', column.source_id, offering_id, lock=True)
+                assigned = _assigned_makeup(db, target, change.student_id, None, True) is not None
+            if not assigned:
                 raise api_error(422, 'GRADE_NOT_ASSIGNED', '未安排此任务，不能录入成绩或确认缺交')
         if change.state == 'auto' and column.source_kind == 'manual':
             raise api_error(422, 'GRADEBOOK_SOURCE_REQUIRED', '人工栏目不能自动取分')
@@ -1167,6 +1171,14 @@ def _assigned_makeup(db, target, student_id, source_rows, lock):
     return None
 
 
+def _source_assigned(db, kind, ident, target, student_id, source_rows, lock):
+    """原考试或该原考试的补考安排包含该学生时，均视为已安排。"""
+    if student_id in _audience(db, kind, ident, source_rows, lock):
+        return True
+    return kind == 'exam' and target is not None and _assigned_makeup(
+        db, target, student_id, source_rows, lock) is not None
+
+
 def source_score(db, column, offering_id, student_id, *, lock=False, missing_confirmed=False, target=None, source_rows=None):
     def fetch(bucket, key, query):
         return source_rows[bucket].get(key, []) if source_rows is not None else query_rows(db, query, lock)
@@ -1237,17 +1249,27 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
                 'score': str(submission.score), 'max_score': str(full),
                 'updated_at': str(submission.updated_at), 'graded_at': str(submission.graded_at)})
 
+        original_assigned = student_id in _audience(db, 'exam', target.id, source_rows, lock)
         rows = fetch('exams', (target.id, student_id), select(ExamSubmission).where(
-            ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id))
-        original = result_for(target, rows[0] if rows else None)
+            ExamSubmission.exam_id == target.id, ExamSubmission.student_id == student_id)) if original_assigned else []
+        original = result_for(target, rows[0] if rows else None) if original_assigned else {
+            'state': 'pending', 'score': None, 'message': '', 'source': None}
         makeup = _assigned_makeup(db, target, student_id, source_rows, lock)
         if not makeup:
-            return original
+            if original_assigned:
+                return original
+            return pending('未安排，不计入本栏权重', 'not_assigned')
         attempts = fetch('exams', (makeup.id, student_id), select(ExamSubmission).where(
             ExamSubmission.exam_id == makeup.id, ExamSubmission.student_id == student_id))
         if not attempts:
             if not makeup.end_at or as_utc(makeup.end_at) > utc_now():
                 return pending('等待补考')
+            if not original_assigned:
+                if not missing_confirmed:
+                    return pending('补考未参加，需要教师确认缺交', 'missing_pending')
+                return source_result(0, {'kind': 'exam', 'id': makeup.id,
+                                         'submission_id': None, 'confirmed_missing': True,
+                                         'makeup_for_id': target.id, 'original_assigned': False})
             if original['source']:
                 original['source']['makeup'] = {'id': makeup.id, 'status': 'absent'}
                 original['message'] = '补考缺考，保留正考成绩'
@@ -1255,6 +1277,13 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
         retake = result_for(makeup, attempts[0])
         if retake['score'] is None:
             return retake
+        if not original_assigned:
+            retake_percent = decimal(retake['score'])
+            score = Decimal(60) if makeup.makeup_rule == 'capped' and retake_percent >= 60 else retake_percent
+            evidence = dict(retake['source'] or {'kind': 'exam', 'id': makeup.id})
+            evidence.update(original_assigned=False, makeup_for_id=target.id,
+                            rule=makeup.makeup_rule, makeup_percent=retake['score'])
+            return source_result(score, evidence)
         if original['score'] is None:
             return original
         first, second = decimal(original['score']), decimal(retake['score'])
@@ -1472,7 +1501,8 @@ def calculate(db, book, *, lock=False):
                 if col.source_kind != 'manual' and targets.get(col.id) is None:
                     item = pending('原成绩来源不可用，请重新确认分项；官方历史版本保留')
                 elif (col.source_kind in ('assignment', 'exam') and
-                      student.id not in _audience(db, col.source_kind, col.source_id, source_rows, lock)):
+                      not _source_assigned(db, col.source_kind, col.source_id, targets.get(col.id),
+                                           student.id, source_rows, lock)):
                     item = pending('未安排，不计入本栏权重', 'not_assigned')
                     item['source'] = {'kind': col.source_kind, 'id': col.source_id,
                                       'offering_id': book.offering_id, 'assigned': False}
@@ -1642,17 +1672,72 @@ def snapshot_read(db, snapshot, actor):
         own_rows = [deepcopy(r) for r in raw_payload['rows'] if r['student_id'] == actor.id]
         if not own_rows:
             raise api_error(403, 'FORBIDDEN', '只能查看自己的已发布成绩')
+        own_blockers = [deepcopy(b) for b in raw_payload.get('blockers', [])
+                        if b.get('student_id') == actor.id]
+        status_summary = _summarize_status(own_rows)
+        blocker_summary = _summarize_blockers(own_blockers)
         payload = {
             k: deepcopy(v)
             for k, v in raw_payload.items()
-            if k not in {'rows', 'blockers'}
+            if k not in {'rows', 'blockers', 'blocker_summary', 'blocker_groups',
+                         'status_summary', 'status_groups', 'warnings'}
         }
-        payload['rows'] = own_rows
+        payload.update({
+            'rows': own_rows,
+            'blockers': own_blockers,
+            'blocker_summary': blocker_summary,
+            'blocker_groups': blocker_summary['groups'],
+            'status_summary': status_summary,
+            'status_groups': status_summary['groups'],
+            # Class-wide pending appeal counts are teacher operational data.
+            'warnings': [],
+        })
     else:
         require_offering(db, book.offering_id, actor)
         payload = deepcopy(raw_payload)
     return {'id': snapshot.id, 'revision': snapshot.revision, 'kind': snapshot.kind, 'created_at': snapshot.created_at,
             'reason': snapshot.reason, 'payload_hash': snapshot.payload_hash, 'source_snapshot_id': snapshot.source_snapshot_id, 'payload': payload}
+
+
+def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_id=None) -> list[dict]:
+    """Gradebooks whose current draft revision has never been published (or has newer edits)."""
+    query = (select(Gradebook, CourseOffering)
+             .join(CourseOffering, CourseOffering.id == Gradebook.offering_id)
+             .order_by(Gradebook.id))
+    if term_id is not None:
+        query = query.where(CourseOffering.academic_term_id == term_id)
+    if class_id is not None:
+        query = query.where(CourseOffering.teaching_class_id == class_id)
+    if offering_id is not None:
+        query = query.where(Gradebook.offering_id == offering_id)
+    items = []
+    for book, offering in db.execute(query).all():
+        snapshot = db.get(GradebookSnapshot, book.published_snapshot_id) if book.published_snapshot_id else None
+        published_revision = (snapshot.payload or {}).get('book_revision') if snapshot else None
+        if snapshot is None or published_revision != book.revision:
+            items.append({
+                'gradebook_id': book.id,
+                'offering_id': offering.id,
+                'code': offering.code,
+                'name': offering.name,
+                'revision': book.revision,
+                'published_revision': published_revision,
+            })
+    return items
+
+
+def require_no_unpublished_gradebooks(db, *, term_id=None, class_id=None, offering_id=None) -> None:
+    items = unpublished_gradebook_changes(
+        db, term_id=term_id, class_id=class_id, offering_id=offering_id)
+    if not items:
+        return
+    labels = '、'.join(str(item['name'] or item['code'] or item['offering_id']) for item in items[:8])
+    more = f' 等 {len(items)} 个教学班' if len(items) > 8 else ''
+    raise api_error(
+        409, 'UNPUBLISHED_GRADEBOOKS',
+        f'以下教学班存在未发布或未归档的成绩草稿，请先完成核对发布或明确恢复原配置后再操作：{labels}{more}',
+        fields={'items': items, 'count': len(items)},
+    )
 
 
 def publish(db, offering_id, actor, payload):

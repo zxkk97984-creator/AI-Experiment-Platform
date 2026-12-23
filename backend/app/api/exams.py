@@ -1794,63 +1794,23 @@ def put_answers_batch(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("student")),
 ):
-    from app.services.exam_service import require_exam_device_write
-    from app.services.time_utils import utc_now
+    from app.services.exam_service import save_answers_batch
     exam = require_exam(exam_id, db)
     # Reject closed or unauthorized teaching scopes before revealing device
-    # credential state. The scope check is read/write-authority validation;
-    # device and generation are still checked once, before any batch item/event.
+    # credential state. Device/generation and every answer are validated in one
+    # service transaction so a batch does not commit once per answer.
     exam = require_student_task_write(db, exam, current_user)
     if exam.status != "published" or not can_access_course_content(exam.course, current_user, db):
         raise api_error(403, "EXAM_NOT_AVAILABLE", "考试未发布或无权参加")
     ip_hash, ua_hash = _client_fingerprint(request, settings)
-    sub = db.scalar(select(ExamSubmission).where(
-        ExamSubmission.exam_id == exam_id,
-        ExamSubmission.student_id == current_user.id,
-    ))
-    if sub is not None and sub.status == "started":
-        # 循环和事件写入前整体校验，不能让旧设备部分写入批次。
-        require_exam_device_write(
-            db, sub, expected_write_generation=payload.expected_write_generation,
-            device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
-            source="save_answer_batch",
-        )
-    events_recorded = 0
-    if sub is not None and sub.status == "started" and payload.events:
-        events_recorded = record_exam_events(
-            db, sub, [item.model_dump() for item in payload.events], ip_hash=ip_hash, ua_hash=ua_hash,
-        )
-        db.commit()
-        db.refresh(sub)
-    results = []
-    for item in payload.answers:
-        try:
-            answer = save_answer(
-                db, exam_id, item.question_id, current_user, item.model_dump(exclude_none=True),
-                expected_write_generation=payload.expected_write_generation,
-                device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
-                ip_hash=ip_hash, ua_hash=ua_hash,
-            )
-            results.append({
-                "question_id": item.question_id,
-                "ok": True,
-                "version": answer.version,
-                "saved_at": answer.updated_at,
-            })
-        except HTTPException as exc:
-            db.rollback()
-            results.append({
-                "question_id": item.question_id,
-                "ok": False,
-                "code": exc.detail.get("code", "SAVE_FAILED") if isinstance(exc.detail, dict) else "SAVE_FAILED",
-                "message": exc.detail.get("message", str(exc.detail)) if isinstance(exc.detail, dict) else str(exc.detail),
-            })
-    return {
-        "results": results,
-        "server_now": utc_now(),
-        "events_recorded": events_recorded,
-        "write_generation": int(sub.write_generation) if sub is not None else None,
-    }
+    return save_answers_batch(
+        db, exam, current_user, payload.answers,
+        expected_write_generation=payload.expected_write_generation,
+        device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
+        ip_hash=ip_hash, ua_hash=ua_hash,
+        events=[item.model_dump() for item in payload.events],
+    )
+
 
 @router.get("/{exam_id}/my-grade")
 def my_grade(exam_id: int, db: Session = Depends(get_db), current_user: User = Depends(require_roles("student"))):

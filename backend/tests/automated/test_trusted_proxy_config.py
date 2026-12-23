@@ -16,6 +16,7 @@ def production_settings(**overrides):
         judge_image="dai-judge-python@sha256:" + "b" * 64,
         kernel_image="dai-kernel-python@sha256:" + "c" * 64,
         trusted_proxy_cidrs="172.16.0.0/12",
+        account_security_keys="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)

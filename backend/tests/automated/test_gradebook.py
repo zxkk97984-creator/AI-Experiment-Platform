@@ -595,12 +595,16 @@ def test_makeup_and_binding_business_rules(client, db_session_factory, case, mon
     base = f'{API}/offerings/{case.offering}'
     rows = saved['draft']['rows']
     assert rows[0]['cells']['main']['score'] == '60.00'
-    assert rows[1]['cells']['main']['state'] == 'not_assigned'
-    assert rows[1]['categories'][0]['effective_weights'] == {'other': '100.0000'}
-    invalid = client.patch(base + '/entries', headers=case.headers, json={
+    # The second student is outside the original exam but assigned to its makeup:
+    # the makeup is now part of this category and awaits confirmed absence.
+    assert rows[1]['cells']['main']['state'] == 'missing_pending'
+    assert rows[1]['cells']['main']['status_code'] == 'missing_confirmation_pending'
+    assert rows[1]['categories'][0]['effective_weights'] == {'main': '60.0000', 'other': '40.0000'}
+    marked = client.patch(base + '/entries', headers=case.headers, json={
         'expected_revision': saved['revision'], 'entries': [{'student_id': case.second.id,
         'column_key': 'main', 'state': 'missing', 'reason': 'absent'}]})
-    assert invalid.status_code == 422 and invalid.json()['detail']['code'] == 'GRADE_NOT_ASSIGNED'
+    assert marked.status_code == 200, marked.text
+    saved = marked.json()
 
     def current():
         return client.get(base, params={'include_draft': True}, headers=case.headers).json()['draft']['rows'][0]['cells']['main']
@@ -947,3 +951,103 @@ def test_official_export_headers_freeze_empty_as_blank_and_real_zero_as_zero(cli
     historic = client.get(f"{API}/snapshots/{snapshot['id']}", headers=case.headers).json()
     assert historic['payload'] == frozen_before
     assert historic['payload_hash'] == snapshot['payload_hash']
+
+def _fractional_exam_source(factory, case, *, points=(1.2, 1.2, 1.2), scores=(3.6, 0.0)):
+    """Build an exam whose frozen total exposes binary-float sums."""
+    from app.models import Exam, ExamQuestion, ExamSubmission
+
+    with factory() as db:
+        exam = Exam(course_id=case.course, offering_id=case.offering, title='Fractional exam',
+                    status='published', show_score_after_grading=True)
+        db.add(exam)
+        db.flush()
+        questions = []
+        for index, point in enumerate(points):
+            question = ExamQuestion(
+                exam_id=exam.id, question_type='single_choice', prompt=f'Q{index}',
+                options={'A': 'yes', 'B': 'no'}, correct_answer={'correct': ['A']},
+                points=point,
+            )
+            db.add(question)
+            db.flush()
+            questions.append(question.id)
+        mapping = {str(qid): {'version_id': None, 'points': point}
+                   for qid, point in zip(questions, points)}
+        db.add(ExamSubmission(
+            exam_id=exam.id, student_id=case.student.id, status='graded',
+            score=scores[0], grading_version_map=mapping,
+        ))
+        db.add(ExamSubmission(
+            exam_id=exam.id, student_id=case.second.id, status='graded',
+            score=scores[1], grading_version_map=mapping,
+        ))
+        db.commit()
+        return exam.id
+
+
+@pytest.mark.parametrize('points', [(1.2, 1.2, 1.2), (1.4, 1.4, 1.4), (1.25, 1.25, 1.25)])
+def test_fractional_exam_points_publish_without_invalid_source_score(client, db_session_factory, case, points):
+    exam_id = _fractional_exam_source(db_session_factory, case, points=points,
+                                      scores=(round(sum(points), 2), 0.0))
+    save(client, case, single_config([column(source_kind='exam', source_id=exam_id)]))
+    published = publish(client, case, 1)
+    assert published.status_code == 201, published.text
+    rows = {row['student_id']: row for row in published.json()['payload']['rows']}
+    assert rows[case.student.id]['cells']['main']['score'] == '100.00'
+    assert rows[case.second.id]['cells']['main']['score'] == '0.00'
+
+
+def test_student_snapshot_does_not_reveal_class_status_summary(client, db_session_factory, case):
+    save(client, case, single_config([column()]))
+    edited = edit(client, case, scored(case, {'main': '80'}), 1)
+    published = publish(client, case, edited['revision'])
+    assert published.status_code == 201, published.text
+    snapshot_id = published.json()['id']
+    teacher = client.get(f'{API}/snapshots/{snapshot_id}', headers=case.headers).json()
+    assert teacher['payload']['status_summary']['total'] == 2
+    student = client.get(f'{API}/snapshots/{snapshot_id}', headers=case.student_headers).json()
+    payload = student['payload']
+    assert [row['student_id'] for row in payload['rows']] == [case.student.id]
+    assert payload['status_summary']['total'] == 1
+    assert payload['status_summary']['by_code'] == {'scored': 1}
+    assert payload['status_summary']['groups'] == payload['status_groups']
+    assert all(item['student_count'] <= 1 and item['count'] <= 1 for item in payload['status_groups'])
+    assert payload['warnings'] == []
+
+
+def test_makeup_only_student_is_scored_in_original_exam_column(client, db_session_factory, case):
+    from app.models import Exam, ExamAudienceStudent, ExamSubmission
+
+    first, _ = exam_source(db_session_factory, case)
+    retake, _ = exam_source(db_session_factory, case)
+    with db_session_factory() as db:
+        db.add(ExamAudienceStudent(exam_id=first, student_id=case.second.id, kind='exclude',
+                                   created_by_id=case.teacher.id))
+        makeup = db.get(Exam, retake)
+        makeup.makeup_for_id = first
+        makeup.makeup_rule = 'highest'
+        makeup.end_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        db.add(ExamSubmission(exam_id=retake, student_id=case.second.id, status='graded', score=120))
+        db.commit()
+    saved = save(client, case, single_config([column(source_kind='exam', source_id=first)]))
+    rows = {row['student_id']: row for row in saved['draft']['rows']}
+    cell = rows[case.second.id]['cells']['main']
+    assert cell['status_code'] == 'scored', cell
+    assert cell['score'] == '60.00'
+    published = publish(client, case, saved['revision'])
+    assert published.status_code == 201, published.text
+
+
+def test_closing_term_with_unpublished_gradebook_draft_is_blocked(client, db_session_factory, case):
+    from app.models import AcademicTerm, CourseOffering
+
+    save(client, case, single_config([column()]))
+    admin = create_user(db_session_factory, 'gb-term-close-admin', 'admin')
+    with db_session_factory() as db:
+        term_id = db.get(CourseOffering, case.offering).academic_term_id
+    headers = auth_header(login(client, admin.username)[0])
+    response = client.delete(f'/api/v1/academic-terms/{term_id}', headers=headers)
+    assert response.status_code == 409, response.text
+    assert response.json()['detail']['code'] == 'UNPUBLISHED_GRADEBOOKS'
+    with db_session_factory() as db:
+        assert db.get(AcademicTerm, term_id).status == 'active'

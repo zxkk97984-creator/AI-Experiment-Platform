@@ -1822,6 +1822,8 @@ onBeforeUnmount(() => {
 .mobile-course-trigger {
   display: none;
   margin-left: auto;
+  min-height: 36px;
+  padding-inline: 6px;
   font-size: 14px;
 }
 

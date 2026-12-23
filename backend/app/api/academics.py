@@ -84,6 +84,8 @@ def update_term(term_id: int, payload: AcademicTermUpdate, db: Session = Depends
         raise api_error(422, "INVALID_TERM_DATES", "学期结束日期不能早于开始日期")
     if updates.get('status') == 'closed':
         require_no_started_exams(db, term_id=term_id)
+        from app.services.gradebook_service import require_no_unpublished_gradebooks
+        require_no_unpublished_gradebooks(db, term_id=term_id)
     audit(db, _.id, 'term.update', 'academic_term', term_id, changes=updates)
     for key, value in updates.items():
         setattr(term, key, value)
@@ -104,6 +106,8 @@ def close_term(term_id: int, db: Session = Depends(get_db), _: User = Depends(re
     if not term:
         raise api_error(404, "ACADEMIC_TERM_NOT_FOUND", "学期不存在")
     require_no_started_exams(db, term_id=term_id)
+    from app.services.gradebook_service import require_no_unpublished_gradebooks
+    require_no_unpublished_gradebooks(db, term_id=term_id)
     audit(db, _.id, "term.close", "academic_term", term_id)
     term.status = "closed"
     db.commit(); db.refresh(term)
@@ -188,6 +192,8 @@ def update_class(class_id: int, payload: TeachingClassUpdate, db: Session = Depe
         raise api_error(409, 'TEACHING_CLASS_ARCHIVED', '已归档教学班不可修改')
     if payload.status == 'archived':
         require_no_started_exams(db, class_id=class_id)
+        from app.services.gradebook_service import require_no_unpublished_gradebooks
+        require_no_unpublished_gradebooks(db, class_id=class_id)
     audit(db, _.id, 'class.update', 'teaching_class', class_id, changes=payload.model_dump(exclude_unset=True))
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(row, key, value)
@@ -205,6 +211,8 @@ def archive_class(class_id: int, db: Session = Depends(get_db), _: User = Depend
     _ = lock_current_actor(db, _)
     row = _lock_class_context(db, class_id)[0]
     require_no_started_exams(db, class_id=class_id)
+    from app.services.gradebook_service import require_no_unpublished_gradebooks
+    require_no_unpublished_gradebooks(db, class_id=class_id)
     audit(db, _.id, "class.archive", "teaching_class", class_id)
     row.status = "archived"
     db.commit(); db.refresh(row)

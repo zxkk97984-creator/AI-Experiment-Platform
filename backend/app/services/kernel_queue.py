@@ -272,6 +272,16 @@ def execution_read(db, execution: KernelExecution) -> dict:
     }
 
 
+def _ensure_same_execution(existing, *, cell_id: str, code: str) -> None:
+    if existing.cell_id == cell_id and existing.code == code:
+        return
+    from app.errors import api_error
+    raise api_error(
+        409, "IDEMPOTENCY_KEY_REUSED",
+        "该执行请求标识已用于其他单元格或代码，请重新运行以生成新的请求标识",
+    )
+
+
 def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
                       client_request_id=None, context=None, node_id=None,
                       observations=None, stage_id=None, commit=True):
@@ -288,6 +298,7 @@ def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
             KernelExecution.client_request_id == client_request_id,
         ))
         if existing is not None:
+            _ensure_same_execution(existing, cell_id=cell_id, code=code)
             return existing, False
     frozen_observations = normalize_observations(observations)
     frozen_context = dict(context or {})
@@ -329,6 +340,7 @@ def enqueue_execution(db, *, record_id, cell_id, code, timeout_seconds,
         ))
         if existing is None:
             raise
+        _ensure_same_execution(existing, cell_id=cell_id, code=code)
         return existing, False
     db.refresh(execution)
     return execution, True

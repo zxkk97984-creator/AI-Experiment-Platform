@@ -310,7 +310,7 @@ p { text-wrap: pretty; }
 }
 .input-lg { height: var(--h-input-lg); }
 .textarea { height: auto; min-height: 88px; padding: 9px 11px; resize: vertical; line-height: var(--lh-body); }
-.input::placeholder, .textarea::placeholder { color: var(--faint); }
+.input::placeholder, .textarea::placeholder { color: var(--muted); opacity: 1; }
 .input:hover, .textarea:hover { border-color: var(--fg); }
 .input:focus, .textarea:focus {
   outline: none; border-color: var(--accent);

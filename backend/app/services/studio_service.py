@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import io
+import re
 import json
 import stat
 import zipfile
@@ -545,12 +546,26 @@ def bind_template(
         raise
 
 
+_ATTACHMENT_REF_RE = re.compile(r"attachment:([^\s)\"'<>]+)")
+
+
 def normalize_cells(cells: list[StudioCell]) -> list[dict]:
     ordered = sorted(cells, key=lambda cell: (cell.order, cell.id))
-    return [
-        {**cell.model_dump(exclude_none=True), "order": index}
-        for index, cell in enumerate(ordered)
-    ]
+    normalized = []
+    for index, cell in enumerate(ordered):
+        item = {**cell.model_dump(exclude_none=True), "order": index}
+        if cell.type == "markdown":
+            attached = set((item.get("attachments") or {}).keys())
+            missing = sorted({ref for ref in _ATTACHMENT_REF_RE.findall(cell.source or "")
+                              if ref not in attached})
+            if missing:
+                raise api_error(
+                    422, "ATTACHMENT_MISSING",
+                    f"单元格「{cell.id}」引用了不存在的内联图片附件：{'、'.join(missing[:3])}",
+                    {"cell_id": cell.id, "missing": missing[:32]},
+                )
+        normalized.append(item)
+    return normalized
 
 
 def _revision_conflict(db: Session, template_id: int):

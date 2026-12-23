@@ -27,6 +27,7 @@ ALLOWED_ATTACHMENT_MIMES = frozenset(
     {"image/png", "image/jpeg", "image/gif", "image/webp"}
 )
 MAX_CELL_ATTACHMENTS_BYTES = 5 * 1024 * 1024
+MAX_TEMPLATE_ATTACHMENTS_BYTES = 40 * 1024 * 1024
 
 
 class StudioCell(BaseModel):
@@ -162,6 +163,14 @@ class StudioDraftUpdate(BaseModel):
         ids = [cell.id for cell in self.cells]
         if len(ids) != len(set(ids)):
             raise ValueError("cell ids must be unique")
+        total_attachments = sum(
+            len(payload.encode("utf-8"))
+            for cell in self.cells
+            for mime_map in (cell.attachments or {}).values()
+            for payload in mime_map.values()
+        )
+        if total_attachments > MAX_TEMPLATE_ATTACHMENTS_BYTES:
+            raise ValueError("template inline attachments exceed 40 MiB limit")
         return self
 
 

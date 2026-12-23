@@ -241,4 +241,41 @@ describe('作业页面内草稿与离开保护', () => {
     wrapper = null
     expect(beforeUnload()).toBe(false)
   })
+
+  it('自动判题0分但后端仍允许重交时保持编辑与重交，并显示未通过', async () => {
+    mocks.myProgress.mockResolvedValue({ data: { items: [{
+      question_id: 10, latest_submission_id: 7, status: 'graded', completed: true,
+      passed: false, attempts_used: 1, max_attempts: null, can_submit: true,
+    }] } })
+    mocks.getResult.mockResolvedValue({ data: {
+      id: 7, question_id: 10, status: 'graded', score: 0, grading_source: 'auto',
+      processing_terminal: true, score_finalized: true, code: 'def wrong(): return 0',
+    } })
+    await open()
+    await flushPromises()
+    expect(wrapper.get('#code-editor').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.btn-submit-code').exists()).toBe(true)
+    expect(wrapper.text()).toContain('未通过')
+    expect(wrapper.text()).not.toContain('✓ 自动判题完成')
+    expect(wrapper.find('.completed-badge').exists()).toBe(false)
+    await wrapper.get('#code-editor').setValue('def add(a, b): return a + b')
+    expect(wrapper.get('.draft-status').text()).toContain('仅当前页面暂存（未提交）')
+    expect(wrapper.get('.draft-status').text()).not.toContain('草稿已保存')
+  })
+
+  it('次数用完时后端拒绝重交，编辑器锁定并提示剩余次数为零', async () => {
+    mocks.myProgress.mockResolvedValue({ data: { items: [{
+      question_id: 10, latest_submission_id: 7, status: 'graded', completed: true,
+      passed: false, attempts_used: 1, max_attempts: 1, can_submit: false,
+    }] } })
+    mocks.getResult.mockResolvedValue({ data: {
+      id: 7, question_id: 10, status: 'graded', score: 0, grading_source: 'auto',
+      processing_terminal: true, score_finalized: true, code: 'def wrong(): return 0',
+    } })
+    await open()
+    await flushPromises()
+    expect(wrapper.get('#code-editor').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('.completed-badge').text()).toContain('提交次数已用完')
+    expect(wrapper.find('.btn-submit-code').exists()).toBe(false)
+  })
 })

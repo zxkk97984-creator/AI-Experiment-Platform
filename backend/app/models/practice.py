@@ -20,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
-from app.models import TimestampMixin
+from app.models import MEDIUM_TEXT, TimestampMixin
 
 PRACTICE_DIFFICULTIES = ("easy", "medium", "hard")
 PRACTICE_STATUSES = ("draft", "published", "archived")
@@ -129,7 +129,7 @@ class PracticeSubmission(TimestampMixin, Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     problem_id: Mapped[int] = mapped_column(ForeignKey("practice_problems.id"), index=True)
     student_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
-    code: Mapped[str] = mapped_column(Text)
+    code: Mapped[str] = mapped_column(MEDIUM_TEXT)
     client_request_id: Mapped[str] = mapped_column(String(64), nullable=False)
     # 代码摘要：同一幂等键但代码变了要显式报冲突，不能静默返回旧结果
     request_digest: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -169,6 +169,11 @@ class PracticeSubmission(TimestampMixin, Base):
     queued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # ── AI 额度结算快照（受理时固化，重放不重复退款或换价） ──
+    ai_reserved_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_price_per_1k: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ai_actual_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ai_settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class PracticeStudentStat(TimestampMixin, Base):

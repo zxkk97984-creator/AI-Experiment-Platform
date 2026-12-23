@@ -322,8 +322,8 @@ function goWelcome() { router.push('/welcome') }
   transition: border-color var(--duration-fast) var(--ease-out),
               box-shadow var(--duration-fast) var(--ease-out);
 }
-.field input.login-password { padding-right: 42px !important; }
-.field input::placeholder { color: var(--faint); }
+.field input.login-password { padding-right: 50px !important; }
+.field input::placeholder { color: var(--muted); opacity: 1; }
 .field input:focus {
   outline: none;
   border-color: var(--accent);
@@ -333,13 +333,15 @@ function goWelcome() { router.push('/welcome') }
 /* Password toggle */
 .pwd-toggle {
   position: absolute;
-  right: 10px;
+  right: 4px;
+  width: 44px;
+  height: 44px;
   background: none;
   border: none;
-  padding: 4px;
-  color: var(--faint);
+  padding: 0;
+  color: var(--muted);
   cursor: pointer;
-  display: flex; align-items: center;
+  display: inline-flex; align-items: center; justify-content: center;
   border-radius: var(--radius-sm);
   transition: color var(--duration-fast) var(--ease-out);
 }

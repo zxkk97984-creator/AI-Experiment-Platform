@@ -52,9 +52,16 @@ def require_exam_editable(exam, user, db: Session | None = None):
     if exam.status != "draft":
         raise api_error(403, "EXAM_LOCKED", "考试已发布，不能修改题目")
 
-def round_score(value: float) -> float:
+def _decimal_points(question, points: float | None = None) -> Decimal:
+    """用十进制分值计算，避免 1.2 * 3 变成 3.5999999999999996。"""
+    raw = question.points if points is None else points
+    return Decimal(str(raw or 0))
+
+
+def round_score(value: float | Decimal) -> float:
     """正式考试题目得分统一按十进制四舍五入保留一位。"""
-    return float(Decimal(str(value)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    return float(dec.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
 
 def score_choice_answer(question, selected_options, *, points: float | None = None) -> float:
@@ -62,13 +69,13 @@ def score_choice_answer(question, selected_options, *, points: float | None = No
     answer_config = question.correct_answer or {}
     correct = set(answer_config.get("correct", []))
     selected = set(selected_options or [])
+    base = _decimal_points(question, points)
     if question.question_type == "multi_choice" \
             and answer_config.get("scoring_mode", "all_or_nothing") == "partial_no_wrong":
         if selected - correct or not correct:
             return 0.0
-        return round_score(float(question.points if points is None else points)
-                           * len(selected & correct) / len(correct))
-    return round_score(float(question.points if points is None else points)) if correct == selected else 0.0
+        return round_score(base * Decimal(len(selected & correct)) / Decimal(len(correct)))
+    return round_score(base) if correct == selected else 0.0
 
 
 def score_true_false_answer(question, selected_options, *, points: float | None = None) -> float:
@@ -79,7 +86,7 @@ def score_true_false_answer(question, selected_options, *, points: float | None 
     """
     correct = set((question.correct_answer or {}).get("correct", []))
     selected = set(selected_options or [])
-    return round_score(float(question.points if points is None else points)) if correct == selected else 0.0
+    return round_score(_decimal_points(question, points)) if correct == selected else 0.0
 
 
 def score_non_code_answer(question, answer, *, points: float | None = None) -> float:
@@ -100,8 +107,9 @@ def score_fill_blank_answer(question, text_answers, *, points: float | None = No
     blanks = (question.correct_answer or {}).get("blanks", [])
     if not blanks:
         return 0.0
-    per_blank = float(question.points if points is None else points) / len(blanks)
-    earned = 0.0
+    total = _decimal_points(question, points)
+    per_blank = total / Decimal(len(blanks))
+    earned = Decimal(0)
     provided = text_answers or {}
     for blank in blanks:
         blank_id = str(blank.get("id", ""))
@@ -509,6 +517,114 @@ def save_answer(db, exam_id, question_id, student, payload, *, expected_write_ge
     return ans
 
 
+def save_answers_batch(db, exam, student, items, *, expected_write_generation,
+                        device_token=None, ip_hash=None, ua_hash=None, events=None):
+    """一次锁定事务内保存整批答案，不再逐题提交。"""
+    from app.services.time_utils import as_utc, utc_now
+
+    raw_items = [item.model_dump(exclude_none=True) if hasattr(item, 'model_dump') else dict(item)
+                 for item in (items or [])]
+    now = utc_now()
+    sub = db.scalar(select(ExamSubmission).where(
+        ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id,
+    ).with_for_update().execution_options(populate_existing=True))
+    events_recorded = 0
+    if sub is None or sub.status != "started":
+        results = [{'question_id': int(item['question_id']), 'ok': False,
+                    'code': 'EXAM_NOT_STARTED', 'message': '考试未开始或已结束'}
+                   for item in raw_items]
+        return {'results': results, 'server_now': now, 'events_recorded': 0,
+                'write_generation': int(sub.write_generation) if sub is not None else None}
+
+    require_exam_device_write(
+        db, sub, expected_write_generation=expected_write_generation,
+        device_token=device_token, source="save_answer_batch",
+    )
+    if events:
+        events_recorded = record_exam_events(
+            db, sub, list(events), ip_hash=ip_hash, ua_hash=ua_hash)
+    if sub.expires_at and as_utc(sub.expires_at) <= now:
+        _auto_submit(sub, db, now)
+        results = [{'question_id': int(item['question_id']), 'ok': False,
+                    'code': 'EXAM_EXPIRED', 'message': '考试已过期'}
+                   for item in raw_items]
+        return {'results': results, 'server_now': now, 'events_recorded': events_recorded,
+                'write_generation': int(sub.write_generation)}
+
+    qids = sorted({int(item['question_id']) for item in raw_items})
+    questions = {q.id: q for q in db.scalars(select(ExamQuestion).where(
+        ExamQuestion.exam_id == exam.id, ExamQuestion.id.in_(qids),
+    )).all()} if qids else {}
+    answers = {a.question_id: a for a in db.scalars(select(ExamAnswer).where(
+        ExamAnswer.submission_id == sub.id, ExamAnswer.question_id.in_(qids),
+    ).order_by(ExamAnswer.question_id).with_for_update().execution_options(
+        populate_existing=True)).all()} if qids else {}
+    mapping = sub.grading_version_map if isinstance(sub.grading_version_map, dict) else {}
+    results, saved_any = [], False
+
+    def failed(question_id, code, message):
+        results.append({'question_id': question_id, 'ok': False, 'code': code, 'message': message})
+
+    for item in raw_items:
+        qid = int(item['question_id'])
+        question = questions.get(qid)
+        if question is None:
+            failed(qid, 'QUESTION_NOT_FOUND', '题目不存在')
+            continue
+        ans = answers.get(qid)
+        expected_version = item.get('expected_version')
+        if ans is None:
+            if expected_version not in (None, 0):
+                failed(qid, 'ANSWER_VERSION_CONFLICT', '答案版本已变化，请刷新后重试')
+                continue
+            ans = ExamAnswer(submission_id=sub.id, question_id=qid, version=1)
+            entry = mapping.get(str(qid))
+            if isinstance(entry, dict):
+                ans.grading_version_id = entry.get('version_id')
+            elif isinstance(entry, int):
+                ans.grading_version_id = entry
+            db.add(ans)
+            answers[qid] = ans
+        else:
+            incoming_matches = (
+                (question.question_type == 'code' and ans.code_answer == item.get('code_answer', ''))
+                or (question.question_type == 'fill_blank'
+                    and (ans.text_answers or {}) == (item.get('text_answers') or {}))
+                or (question.question_type in ('single_choice', 'multi_choice', 'true_false')
+                    and (ans.selected_options or []) == (item.get('selected_options') or []))
+            )
+            if expected_version is not None and expected_version != ans.version:
+                if incoming_matches:
+                    results.append({'question_id': qid, 'ok': True, 'version': ans.version,
+                                    'saved_at': ans.updated_at or now})
+                    continue
+                failed(qid, 'ANSWER_VERSION_CONFLICT', '答案已在其他页面更新，请刷新后重试')
+                continue
+            ans.version += 1
+
+        if question.question_type == 'code':
+            ans.code_answer = item.get('code_answer', '')
+        elif question.question_type == 'fill_blank':
+            raw_answers = item.get('text_answers') or {}
+            configured_ids = {str(blank.get('id')) for blank in
+                              (question.correct_answer or {}).get('blanks', [])}
+            ans.text_answers = {str(key): str(value) for key, value in raw_answers.items()
+                                if str(key) in configured_ids}
+        else:
+            ans.selected_options = item.get('selected_options', [])
+        answers[qid] = ans
+        saved_any = True
+        results.append({'question_id': qid, 'ok': True, 'version': ans.version,
+                        'saved_at': now})
+
+    if saved_any:
+        sub.last_saved_at = now
+    db.flush()
+    db.commit()
+    return {'results': results, 'server_now': now, 'events_recorded': events_recorded,
+            'write_generation': int(sub.write_generation)}
+
+
 def submit_exam(exam, student, db, *, expected_write_generation, device_token=None,
                 ip_hash=None, ua_hash=None):
     """交卷：CAS 认领 → 评分准备 → 入队 Redis → 汇总成绩。
@@ -797,6 +913,13 @@ def get_my_grade(exam_id, student, db):
 
     score_visible = is_exam_score_visible(exam, sub)
     grading_details_visible = bool(score_visible and exam.review_released_at and exam.show_answers_after_review)
+    grades_by_answer = {}
+    if grading_details_visible and answers:
+        for grade in db.scalars(select(CodeGrade).where(
+            CodeGrade.exam_answer_id.in_([a.id for a in answers]),
+            CodeGrade.mode == "active", CodeGrade.status == "completed",
+        )).all():
+            grades_by_answer[grade.exam_answer_id] = grade
     answer_list = []
     for a in answers:
         # 安全返回：system_error 只暴露通用状态，绝不返回内部错误原文
@@ -807,13 +930,7 @@ def get_my_grade(exam_id, student, db):
         if grading_details_visible:
             item["manual_score_reason"] = a.manual_score_reason
             item["manual_score_at"] = a.manual_score_at
-            cg = db.scalar(
-                select(CodeGrade).where(
-                    CodeGrade.exam_answer_id == a.id,
-                    CodeGrade.mode == "active",
-                    CodeGrade.status == "completed",
-                )
-            )
+            cg = grades_by_answer.get(a.id)
             if cg and cg.ai_result:
                 item["grading_breakdown"] = build_student_grading_breakdown(cg)
         answer_list.append(item)
@@ -830,23 +947,31 @@ def get_my_grade(exam_id, student, db):
 
 
 def exam_max_score(exam_id: int, db: Session) -> float:
-    return float(db.scalar(select(func.sum(ExamQuestion.points)).where(ExamQuestion.exam_id == exam_id)) or 0)
+    values = db.scalars(select(ExamQuestion.points).where(ExamQuestion.exam_id == exam_id)).all()
+    total = Decimal(0)
+    for value in values:
+        if value is not None:
+            total += Decimal(str(value))
+    return float(total)
 
 
 def _frozen_exam_max_score(submission: ExamSubmission | None) -> float | None:
-    """Return a complete frozen maximum; never substitute today's question points."""
+    """用十进制求和返回冻结满分；绝不回退到当前题目分值。"""
     mapping = submission.grading_version_map if submission else None
     if not isinstance(mapping, dict) or not mapping:
         return None
-    points = []
+    total = Decimal(0)
     for entry in mapping.values():
         if not isinstance(entry, dict) or entry.get("points") is None:
             return None
         try:
-            points.append(float(entry["points"]))
-        except (TypeError, ValueError):
+            point = Decimal(str(entry["points"]))
+        except Exception:
             return None
-    return sum(points)
+        if not point.is_finite():
+            return None
+        total += point
+    return float(total)
 
 
 def student_exam_status(exam: Exam, submission: ExamSubmission | None, now=None) -> tuple[str, bool, bool]:

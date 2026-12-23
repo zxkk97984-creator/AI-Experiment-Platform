@@ -16,6 +16,7 @@ def production_settings(**overrides):
         judge_image="dai-judge-python@sha256:" + "b" * 64,
         kernel_image="dai-kernel-python@sha256:" + "c" * 64,
         trusted_proxy_cidrs="172.16.0.0/12",
+        account_security_keys="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)
@@ -35,6 +36,18 @@ def production_settings(**overrides):
 def test_production_rejects_placeholder_or_weak_secret(secret):
     with pytest.raises(ValueError, match="DAI_SECRET_KEY"):
         production_settings(secret_key=secret)
+
+
+def test_account_security_ready_requires_valid_fernet_material():
+    assert Settings(_env_file=None, account_security_keys="").account_security_ready is False
+    assert Settings(_env_file=None, account_security_keys="not-a-fernet-key").account_security_ready is False
+    assert Settings(_env_file=None, account_security_keys="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").account_security_ready is True
+
+
+def test_production_rejects_missing_or_invalid_account_security_keys():
+    for value in ("", "not-a-fernet-key"):
+        with pytest.raises(ValueError, match="DAI_ACCOUNT_SECURITY_KEYS"):
+            production_settings(account_security_keys=value)
 
 
 def test_production_accepts_high_entropy_secret_and_hides_it_from_repr():

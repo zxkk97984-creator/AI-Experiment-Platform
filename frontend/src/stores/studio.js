@@ -262,14 +262,20 @@ export const useStudioStore = defineStore('studio', () => {
   function draftPayload() {
     return {
       draft_revision: draftRevision.value,
-      cells: cells.value.map(c => ({
-        id: c.id,
-        type: c.type,
-        source: c.source,
-        order: c.order,
-        student_editable: c.student_editable !== false,
-        source_hidden: c.source_hidden === true,
-      })),
+      cells: cells.value.map(c => {
+        const payload = {
+          id: c.id,
+          type: c.type,
+          source: c.source,
+          order: c.order,
+          student_editable: c.student_editable !== false,
+          source_hidden: c.source_hidden === true,
+        }
+        if (c.type === 'markdown' && c.attachments && Object.keys(c.attachments).length) {
+          payload.attachments = c.attachments
+        }
+        return payload
+      }),
       environment_version_id: environmentVersionId.value,
       import_policy_mode: importPolicyMode.value,
       allowed_imports: [...allowedImports.value],

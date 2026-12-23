@@ -120,7 +120,7 @@ def read_policy(db: Session = Depends(get_db), settings: Settings = Depends(get_
             'version': policy.version if policy else 1, 'temporary_days': policy.temporary_days if policy else 7,
             'generation_method': 'independent_random',
             'credential_export_hours': getattr(settings, 'account_credential_export_hours', 24),
-            'encryption_ready': bool(settings.account_security_keys)}
+            'encryption_ready': bool(getattr(settings, 'account_security_ready', False))}
 
 
 @router.put('/account-security')

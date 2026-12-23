@@ -1028,6 +1028,11 @@ def execute_cell(
             _KernelExecution.record_id == record_id,
             _KernelExecution.client_request_id == payload.client_request_id))
         if existing_execution is not None:
+            if existing_execution.cell_id != cell_id or existing_execution.code != payload.code:
+                raise api_error(
+                    409, "IDEMPOTENCY_KEY_REUSED",
+                    "该执行请求标识已用于其他单元格或代码，请重新运行以生成新的请求标识",
+                )
             accepted = ExperimentCellExecutionAccepted(
                 execution_id=existing_execution.id,
                 cell_id=existing_execution.cell_id,

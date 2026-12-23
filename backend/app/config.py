@@ -26,6 +26,21 @@ _WEAK_SECRET_MARKERS = (
 _TRUSTED_PROXY_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253})$")
 
 
+def account_security_keys_valid(raw: str) -> bool:
+    """Validate actual Fernet key material, not just a non-empty setting string."""
+    parts = [part.strip() for part in str(raw or "").split(",") if part.strip()]
+    if not parts:
+        return False
+    try:
+        from cryptography.fernet import Fernet
+
+        for part in parts:
+            Fernet(part.encode("ascii"))
+    except Exception:
+        return False
+    return True
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -166,6 +181,10 @@ class Settings(BaseSettings):
         """AI 评分是否就绪：启用且已配置 API Key"""
         return self.ai_enabled and bool(self.ai_api_key.get_secret_value().strip())
 
+    @property
+    def account_security_ready(self) -> bool:
+        return account_security_keys_valid(self.account_security_keys)
+
     @model_validator(mode="after")
     def _validate_production(self):
         """生产环境安全校验——不通过直接抛异常阻止启动"""
@@ -184,6 +203,12 @@ class Settings(BaseSettings):
             errors.append("DAI_SECRET_KEY 长度不足（至少 32 字符，建议 openssl rand -hex 32）")
         elif len(set(self.secret_key)) < 8:
             errors.append("DAI_SECRET_KEY 字符多样性不足，疑似弱密钥")
+
+        if not self.account_security_ready:
+            errors.append(
+                "DAI_ACCOUNT_SECURITY_KEYS 未设置或包含无效 Fernet 密钥，"
+                "生产环境必须设置至少一个有效独立密钥"
+            )
 
         # 数据库密码校验
         if "dai_password" in self.database_url or "change_me" in self.database_url:

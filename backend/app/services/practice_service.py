@@ -346,7 +346,8 @@ def consume_quota(db: Session, redis_client, *, student_id: int,
     today = on_date or utcnow().date()
     price = (settings.ai_amount_per_1k_tokens if amount_price_per_1k is None
              else amount_price_per_1k)
-    consumed = {"submissions": 0.0, "ai_tokens": 0.0, "ai_amount": 0.0}
+    consumed = {"submissions": 0.0, "ai_tokens": 0.0, "ai_amount": 0.0,
+                "reserved_tokens": 0, "price_per_1k": float(price or 0.0)}
 
     cap = int(settings.daily_submission_cap_per_student or 0)
     _ledger_consume(db, today=today, metric="submissions", scope="student",
@@ -361,6 +362,7 @@ def consume_quota(db: Session, redis_client, *, student_id: int,
         _ledger_consume(db, today=today, metric="ai_tokens", scope="platform",
                         student_id=0, limit=token_budget, amount=tokens)
         consumed["ai_tokens"] = float(tokens)
+        consumed["reserved_tokens"] = tokens
         if amount > 0:
             _ledger_consume(db, today=today, metric="ai_amount", scope="platform",
                             student_id=0, limit=amount_budget, amount=amount)
@@ -368,17 +370,15 @@ def consume_quota(db: Session, redis_client, *, student_id: int,
     return consumed
 
 
-def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
-                    on_date: date_cls, price_per_1k: float | None = None,
-                    allow_zero: bool = False) -> None:
-    """AI 结束后按**实际** token 用量结算：多退少补，日台账反映真实用量。"""
-    if (actual_tokens < 0 or (actual_tokens == 0 and not allow_zero)
-            or actual_tokens == reserved_tokens):
-        return
+def _apply_ai_usage_settlement(db: Session, *, reserved_tokens: int, actual_tokens: int,
+                                on_date: date_cls, price_per_1k: float | None = None) -> None:
+    """Apply one reservation delta to the durable ledger without committing."""
     settings = settings_row(db, for_update=True)
     price = float(settings.ai_amount_per_1k_tokens if price_per_1k is None
                   else price_per_1k)
-    delta_tokens = float(actual_tokens - reserved_tokens)
+    delta_tokens = float(int(actual_tokens) - int(reserved_tokens))
+    if delta_tokens == 0:
+        return
     row = db.scalar(
         select(PracticeUsageLog)
         .where(PracticeUsageLog.date == on_date, PracticeUsageLog.scope == "platform",
@@ -395,8 +395,59 @@ def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
         .with_for_update()
     )
     if amount_row is not None:
+        # Keep the ledger identity consistent: amount follows token delta * frozen price.
         amount_row.amount = max(0.0, float(amount_row.amount or 0.0) + delta_amount)
+    db.flush()
+
+
+def settle_ai_usage(db: Session, *, reserved_tokens: int, actual_tokens: int,
+                    on_date: date_cls, price_per_1k: float | None = None,
+                    allow_zero: bool = False) -> None:
+    """AI 结束后按**实际** token 用量结算：多退少补，日台账反映真实用量。"""
+    if (actual_tokens < 0 or (actual_tokens == 0 and not allow_zero)
+            or actual_tokens == reserved_tokens):
+        return
+    _apply_ai_usage_settlement(
+        db, reserved_tokens=reserved_tokens, actual_tokens=actual_tokens,
+        on_date=on_date, price_per_1k=price_per_1k,
+    )
     db.commit()
+
+
+def settle_practice_ai_usage(db: Session, submission_id: int, *, actual_tokens: int,
+                             fallback_reserved_tokens: int,
+                             allow_zero: bool = False) -> bool:
+    """Settle one AI practice submission at most once using its admission quote.
+
+    Stored reservation/price make replay safe and keep the amount calculation
+    independent from later administrator price changes. Ledger and marker commit
+    in one transaction; a retry after a crash sees ai_settled_at and becomes a no-op.
+    """
+    submission = db.scalar(select(PracticeSubmission).where(
+        PracticeSubmission.id == submission_id).with_for_update().execution_options(
+            populate_existing=True))
+    if submission is None or submission.grading_mode != "ai":
+        db.rollback()
+        return False
+    if submission.ai_settled_at is not None:
+        db.rollback()
+        return False
+    reserved = (int(submission.ai_reserved_tokens)
+                if submission.ai_reserved_tokens is not None else int(fallback_reserved_tokens))
+    actual = max(0, int(actual_tokens or 0))
+    if actual == 0 and not allow_zero and reserved > 0:
+        db.rollback()
+        return False
+    if actual != reserved:
+        _apply_ai_usage_settlement(
+            db, reserved_tokens=reserved, actual_tokens=actual,
+            on_date=submission.created_at.date(),
+            price_per_1k=submission.ai_price_per_1k,
+        )
+    submission.ai_actual_tokens = actual
+    submission.ai_settled_at = utcnow()
+    db.commit()
+    return True
 
 
 def usage_summary(db: Session, *, on_date: date_cls | None = None) -> dict:
@@ -508,9 +559,9 @@ def create_submission(db: Session, redis_client, *, student: User, problem: Prac
     # Capture a single UTC timestamp after admission. queued_at can move on
     # recovery, so the worker uses the immutable created_at for settlement.
     admitted_at = utcnow()
-    consume_quota(db, redis_client, student_id=student.id, settings=settings,
-                  on_date=admitted_at.date(),
-                  want_ai=(mode == "ai"), token_estimate=token_estimate)
+    quota = consume_quota(db, redis_client, student_id=student.id, settings=settings,
+                          on_date=admitted_at.date(),
+                          want_ai=(mode == "ai"), token_estimate=token_estimate)
 
     submission = PracticeSubmission(
         problem_id=problem.id,
@@ -524,6 +575,8 @@ def create_submission(db: Session, redis_client, *, student: User, problem: Prac
         max_score=100.0,
         created_at=admitted_at,
         queued_at=admitted_at,
+        ai_reserved_tokens=(int(quota["reserved_tokens"]) if mode == "ai" else None),
+        ai_price_per_1k=(float(quota["price_per_1k"]) if mode == "ai" else None),
     )
     db.add(submission)
     problem.total_attempts = int(problem.total_attempts or 0) + 1

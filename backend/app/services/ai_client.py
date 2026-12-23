@@ -110,6 +110,8 @@ class DeepSeekClient:
         # metrics_sink：TASK-029 用量指标回调（op_metrics.ai_metrics_sink），
         # 只接收 {operation, prompt_tokens, completion_tokens}，不含任何原文。
         self._metrics_sink = metrics_sink
+        # 累计供应方返回的 token 用量（含重试成功响应），供练习结算持久化。
+        self.usage_tokens = 0
         # trust_env=False：出站 AI 调用不读环境代理变量（socks/http 代理注入会
         # 导致请求失败甚至构造期崩溃）；如需代理应作为显式配置项提供。
         self._client = httpx.Client(
@@ -233,6 +235,11 @@ class DeepSeekClient:
                     },
                 )
 
+                try:
+                    self.usage_tokens += int(usage.get("prompt_tokens") or 0) + int(
+                        usage.get("completion_tokens") or 0)
+                except (TypeError, ValueError):
+                    pass
                 if self._metrics_sink is not None:
                     try:
                         self._metrics_sink({

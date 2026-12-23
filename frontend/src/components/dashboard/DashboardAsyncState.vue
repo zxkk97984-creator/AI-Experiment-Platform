@@ -34,7 +34,7 @@ defineEmits(['retry'])
 .skeleton-line { width: 80%; height: 14px; }
 .skeleton-line.short { width: 55%; height: 12px; }
 .state-title { margin: 0 0 8px; font-weight: 600; color: var(--muted); }
-.state-body { margin: 0; font-size: var(--text-sm); color: var(--faint); }
+.state-body { margin: 0; font-size: var(--text-sm); color: var(--muted); }
 .retry-btn { margin-top: 8px; height: 28px; padding: 0 12px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--surface); color: var(--fg); font-size: var(--text-base); cursor: pointer; }
 .retry-btn:hover { border-color: var(--fg); }
 </style>

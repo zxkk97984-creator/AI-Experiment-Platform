@@ -2,7 +2,7 @@ from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import case, delete, func, select
+from sqlalchemy import and_, case, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.courses import can_access_course_content, require_course
@@ -40,7 +40,7 @@ from app.schemas import (
     JudgeQuestionUpdate,
     PaginatedResponse,
 )
-from app.services.time_utils import utc_now
+from app.services.time_utils import as_utc, utc_now
 from app.services import assignment_progress_service as assignment_progress
 from app.services import assignment_publish_service as assignment_publish
 from app.services.audience_service import (
@@ -50,7 +50,6 @@ from app.services.audience_service import (
 )
 
 from app.services.offering_service import teacher_task_condition
-from sqlalchemy import and_, or_
 
 router = APIRouter(prefix="/assignments", tags=["assignments"])
 
@@ -358,17 +357,37 @@ def my_progress(
         Submission.question_id,
         func.max(Submission.id).label("latest_submission_id"),
         func.max(case((Submission.status.in_(("accepted", "graded")), 1), else_=0)).label("completed"),
+        func.max(case((or_(
+            Submission.status == "accepted",
+            and_(Submission.status == "graded", Submission.score.is_not(None), Submission.score > 0),
+        ), 1), else_=0)).label("passed"),
+        func.sum(case((func.coalesce(Submission.grading_status, "") != "system_error", 1), else_=0)
+                 ).label("attempts_used"),
     ).join(JudgeQuestion, Submission.question_id == JudgeQuestion.id)
         .where(JudgeQuestion.assignment_id == assignment_id, Submission.student_id == current_user.id)
         .group_by(Submission.question_id).subquery())
     rows = db.execute(select(JudgeQuestion.id, progress.c.latest_submission_id,
-                             Submission.status, progress.c.completed)
+                             Submission.status, progress.c.completed, progress.c.passed,
+                             progress.c.attempts_used, JudgeQuestion.max_attempts)
                       .outerjoin(progress, progress.c.question_id == JudgeQuestion.id)
                       .outerjoin(Submission, Submission.id == progress.c.latest_submission_id)
                       .where(JudgeQuestion.assignment_id == assignment_id).order_by(JudgeQuestion.id))
-    return {"items": [{"question_id": qid, "latest_submission_id": sid,
-                       "status": state, "completed": bool(completed)}
-                      for qid, sid, state, completed in rows]}
+    now = utc_now()
+    deadline_closed = assignment.due_at is not None and as_utc(assignment.due_at) <= now
+    items = []
+    for qid, sid, state, completed, passed, attempts_used, max_attempts in rows:
+        attempts = int(attempts_used or 0)
+        can_submit = (
+            assignment.status == "published" and not deadline_closed
+            and (max_attempts is None or attempts < int(max_attempts))
+        )
+        items.append({
+            "question_id": qid, "latest_submission_id": sid, "status": state,
+            "completed": bool(completed), "passed": bool(passed),
+            "attempts_used": attempts, "max_attempts": max_attempts,
+            "can_submit": bool(can_submit),
+        })
+    return {"items": items}
 
 
 @router.get("/{assignment_id}/progress", response_model=TeacherAssignmentProgressRead)

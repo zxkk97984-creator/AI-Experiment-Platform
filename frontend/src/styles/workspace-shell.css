@@ -1965,6 +1965,7 @@
     width: 100%;
   }
   .ws-btn,
+  .ws-link,
   .ws-input:not([type="checkbox"]):not([type="radio"]),
   .ws-select-trigger,
   .ws-tab,

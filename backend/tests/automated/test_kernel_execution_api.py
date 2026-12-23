@@ -481,3 +481,37 @@ def test_worker_passes_frozen_observations_and_persists_evidence(exec_case, monk
         canonical = json.dumps(row.evidence, ensure_ascii=False, sort_keys=True,
                                separators=(",", ":"), allow_nan=False)
         assert row.evidence_digest == hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def test_duplicate_request_key_rejects_changed_code(exec_case):
+    from kernel_test_support import post_execute
+
+    request_id = str(uuid.uuid4())
+    first = post_execute(exec_case.client, exec_case.record_id, "code", "print(1)",
+                         exec_case.headers, client_request_id=request_id)
+    changed = exec_case.client.post(
+        f"/api/v1/experiments/records/{exec_case.record_id}/cells/code/execute",
+        headers=exec_case.headers,
+        json={"code": "print(2)", "client_request_id": request_id},
+    )
+    assert changed.status_code == 409, changed.text
+    assert changed.json()["detail"]["code"] == "IDEMPOTENCY_KEY_REUSED"
+    with exec_case.session_factory() as db:
+        rows = db.scalars(select(KernelExecution).where(
+            KernelExecution.record_id == exec_case.record_id)).all()
+        assert len(rows) == 1 and rows[0].id == first["execution_id"] and rows[0].code == "print(1)"
+
+
+def test_studio_draft_rejects_unresolved_inline_attachment():
+    from fastapi import HTTPException
+
+    missing = StudioCell(id="md-missing", type="markdown", source="![图](attachment:guide.png)", order=0)
+    with pytest.raises(HTTPException) as exc:
+        studio_service.normalize_cells([missing])
+    assert exc.value.status_code == 422 and exc.value.detail["code"] == "ATTACHMENT_MISSING"
+    present = StudioCell(
+        id="md-present", type="markdown", source="![图](attachment:guide.png)", order=0,
+        attachments={"guide.png": {"image/png": "iVBORw0KGgo="}},
+    )
+    cells = studio_service.normalize_cells([present])
+    assert cells[0]["attachments"] == {"guide.png": {"image/png": "iVBORw0KGgo="}}
