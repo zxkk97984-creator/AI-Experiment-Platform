@@ -1780,18 +1780,16 @@ def _recover_stale(db, redis_client, owner_id: str) -> bool:
 def _worker_queue_names(settings: Settings) -> tuple[str, ...]:
     """Return only the queues owned by this worker role.
 
-    The deterministic worker is deliberately the default.  An AI worker is
-    opt-in and has no consumption queues at all while AI is disabled.
-    The AI worker additionally consumes the one-click AI setup queue
-    (rubric/test-group generation and draft trial runs).
+    With AI ready, only the AI worker owns formal AI grades and setup jobs.
+    Otherwise the judge drains formal grades to manual review without model
+    calls; setup jobs stay queued for a configured AI worker.
     """
     if settings.worker_role == "judge":
-        ai_ready = getattr(settings, "ai_ready", bool(getattr(settings, "ai_enabled", False)))
-        if not ai_ready:
+        if not settings.ai_ready:
             return settings.judge_queue_name, EXAM_JUDGE_QUEUE, settings.ai_queue_name
         return settings.judge_queue_name, EXAM_JUDGE_QUEUE
     if settings.worker_role == "ai":
-        if not settings.ai_enabled:
+        if not settings.ai_ready:
             return ()
         return settings.ai_queue_name, settings.ai_setup_queue_name
     if settings.worker_role == "practice":
@@ -1808,7 +1806,7 @@ def run_worker_loop():
     worker_role = settings.worker_role
     queues = list(_worker_queue_names(settings))
     if not queues:
-        logger.info("AI worker 未启用，退出消费循环")
+        logger.info("%s worker 无可消费队列，退出消费循环", worker_role)
         return
 
     redis_client = _redis.Redis.from_url(
