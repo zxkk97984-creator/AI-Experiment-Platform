@@ -1,0 +1,293 @@
+# -*- coding: utf-8 -*-
+"""仿真数据的内容素材：专业、人物、课程体系、实验主题、试题与文本模板。"""
+from __future__ import annotations
+
+from urllib.parse import quote
+
+# ── 专业 ─────────────────────────────────────────────────────────────
+MAJORS = [
+    {"code": "AI", "name": "人工智能", "college": "人工智能学院", "short": "AI"},
+    {"code": "CS", "name": "计算机科学与技术", "college": "计算机学院", "short": "CS"},
+    {"code": "DS", "name": "数据科学与大数据技术", "college": "数据科学学院", "short": "DS"},
+    {"code": "SE", "name": "软件工程", "college": "计算机学院", "short": "SE"},
+    {"code": "IS", "name": "智能科学与技术", "college": "人工智能学院", "short": "IS"},
+    {"code": "IOT", "name": "物联网工程", "college": "信息工程学院", "short": "IOT"},
+    {"code": "NET", "name": "网络工程", "college": "信息工程学院", "short": "NET"},
+]
+
+# ── 管理员 / 教师 ────────────────────────────────────────────────────
+ADMIN_DEFS = [
+    ("admin_ops", "韩立诚", "平台日常运维、账号与公告管理"),
+    ("admin_academic", "顾文静", "教务管理、专业班级与学期安排"),
+    ("admin_lab", "唐启航", "实验环境、课程资源与题库管理"),
+    ("admin_audit", "邵云舒", "成绩复核、审计与数据治理"),
+]
+
+# (username, real_name, style, department, focus_keywords, main_major)
+TEACHER_DEFS = [
+    ("prof_zhou", "周明远", "balanced", "人工智能学院", "Python 机器学习 综合实践", "AI"),
+    ("prof_sun", "孙晓岚", "practice", "人工智能学院", "实验 Notebook 深度学习 计算机视觉", "AI"),
+    ("prof_wu", "吴嘉禾", "balanced", "计算机学院", "程序设计 数据结构 Web API", "CS"),
+    ("prof_he", "何清源", "new", "计算机学院", "Web API 软件工程", "SE"),
+    ("t_lin", "林若溪", "strict", "计算机学院", "Python 程序设计 算法", "CS"),
+    ("t_chen", "陈景行", "practice", "数据科学学院", "Pandas 数据清洗 可视化", "DS"),
+    ("t_yang", "杨书宁", "balanced", "数据科学学院", "统计学习 概率论 数据分析", "DS"),
+    ("t_zhao", "赵清和", "lenient", "人工智能学院", "人工智能导论 机器学习", "AI"),
+    ("t_huang", "黄思齐", "strict", "计算机学院", "数据结构 算法设计", "CS"),
+    ("t_liu", "刘婉清", "balanced", "数据科学学院", "NumPy Pandas 数据处理", "DS"),
+    ("t_xu", "徐明哲", "practice", "人工智能学院", "机器学习 深度学习", "IS"),
+    ("t_ma", "马文博", "strict", "计算机学院", "Python 高级 程序设计", "SE"),
+    ("t_gao", "高雨萱", "lenient", "人工智能学院", "自然语言处理 人工智能导论", "AI"),
+    ("t_song", "宋知远", "balanced", "数据科学学院", "数据挖掘 特征工程", "DS"),
+    ("t_zheng", "郑雅楠", "practice", "人工智能学院", "神经网络 深度学习实验", "IS"),
+    ("t_han", "韩子墨", "new", "物联网工程学院" if False else "信息工程学院", "物联网 网络工程", "IOT"),
+    ("t_feng", "冯清扬", "balanced", "计算机学院", "软件工程 机器学习综合实践", "SE"),
+    ("t_deng", "邓诗涵", "strict", "数据科学学院", "概率论 数理统计", "DS"),
+    ("t_cao", "曹俊熙", "lenient", "人工智能学院", "计算机视觉 图像分类", "AI"),
+    ("t_peng", "彭雅雯", "balanced", "计算机学院", "Web API 软件测试", "SE"),
+    ("t_lu", "陆景明", "practice", "信息工程学院", "计算机网络 物联网", "NET"),
+    ("t_wang", "王书意", "balanced", "数据科学学院", "数据处理 可视化", "DS"),
+    ("t_tang", "唐语桐", "strict", "人工智能学院", "机器学习 模型评估", "IS"),
+    ("t_qin", "秦朗", "new", "计算机学院", "人工智能导论", "CS"),
+]
+
+SURNAMES = ("王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘蔡蒋余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤")
+COMPOUND_SURNAMES = ("欧阳", "司马", "上官", "诸葛", "东方", "皇甫", "尉迟", "公孙", "慕容", "令狐", "宇文", "长孙")
+GIVEN_CHARS = ("伟芳娜敏静丽强磊军洋勇艳杰娟涛明超兰霞平刚桂华慧巧美健峰文鹏飞鑫玲丹倩雪宁婷欢宇浩然子涵梓轩雨桐思远清禾明远知行若安嘉言景行书瑶沐阳星河芷晴安然可欣亦凡向晨语嫣昊天心怡博文佳宁晨曦逸凡念慈舒雅承泽锦程乐言予安一诺景明思齐婉清雅楠子墨清扬诗涵俊熙雅雯景明书意语桐朗云舒立诚文静启航云舒嘉禾晓岚清源若溪")
+NICKNAME_CN = ("小星", "阿远", "木子", "清风", "知行", "晚风", "书页", "南风", "北辰", "青禾", "浮光", "听雨", "朝雾", "云杉", "小满", "麦穗", "白露", "半夏", "拾光", "星河", "晓风", "远山", "松果", "阿哲", "小鹿", "轻舟")
+NICKNAME_EN = ("Luna", "Echo", "Kiki", "Momo", "Nova", "Leo", "Iris", "Kaden", "Yuki", "Coco", "Mia", "Ryan", "Zoe", "Evan", "Chloe", "Ben", "Sunny", "Dora", "Kai", "Amy")
+
+# ── 课程体系 ─────────────────────────────────────────────────────────
+# majors 使用专业 code；env 为环境档位 slug；keywords 决定题目/实验/考试匹配
+COURSES = [
+    {
+        "code": "AI101", "title": "Python 与 AI 实验全流程", "env": "basic", "status": "published",
+        "flagship": True, "level": 1, "credits": 4, "majors": ["AI", "CS", "DS", "IS", "SE", "IOT"],
+        "keywords": ("Python", "列表", "字典", "算法", "NumPy", "Pandas", "数据清洗", "可视化", "机器学习", "线性回归", "分类", "模型评估"),
+        "summary": "面向人工智能与数据科学专业的程序设计入门到机器学习项目实战旗舰课程。",
+        "prereq": "无先修要求，适合大学一年级或转专业学生。",
+        "assessment": "章节练习与正式作业 30%、实验与课程项目 30%、期中考试 20%、期末考试 20%。",
+        "chapters": [
+            "Python 环境与基础语法", "变量、数据类型与运算符", "条件判断与循环结构", "函数与模块化编程",
+            "列表、元组、字典与集合", "字符串处理与文件操作", "排序与查找算法", "NumPy 数组及向量运算",
+            "Pandas 数据处理", "数据清洗与缺失值处理", "数据可视化", "机器学习基本流程",
+            "线性回归", "分类算法", "模型评估与优化", "综合实验与课程项目",
+        ],
+    },
+    {
+        "code": "PY101", "title": "Python 程序设计基础", "env": "basic", "status": "published",
+        "level": 1, "credits": 3, "majors": ["AI", "CS", "SE", "DS", "IS", "IOT"],
+        "keywords": ("Python", "循环", "条件", "函数", "列表", "字符串", "字典"),
+        "summary": "系统学习 Python 基本语法、流程控制、函数与常用容器，建立程序设计思维。",
+        "prereq": "计算机基础或同等入门基础。",
+        "assessment": "平时编程作业 40%、上机考试 30%、综合练习 30%。",
+        "chapters": ["Python 开发环境与程序结构", "变量与数据类型", "条件判断与循环", "函数与模块", "列表、元组与字典", "字符串处理", "文件读写基础", "综合程序设计"],
+    },
+    {
+        "code": "PY201", "title": "Python 高级程序设计", "env": "basic", "status": "published",
+        "level": 2, "credits": 3, "majors": ["CS", "SE", "AI", "DS"],
+        "keywords": ("Python", "函数", "递归", "排序", "字典", "集合", "算法"),
+        "summary": "深入学习 Python 高级特性、算法实现与工程化编程技巧，提升代码质量与性能意识。",
+        "prereq": "Python 程序设计基础或同等编程经历。",
+        "assessment": "编程作业 35%、阶段测试 25%、课程项目 40%。",
+        "chapters": ["迭代器与生成器", "装饰器与上下文管理器", "面向对象编程深化", "异常处理与日志", "常用标准库", "算法与复杂度分析", "代码质量与测试", "性能优化实践"],
+    },
+    {
+        "code": "DS201", "title": "数据结构与算法实战", "env": "basic", "status": "published",
+        "level": 2, "credits": 4, "majors": ["CS", "SE", "AI", "IS", "IOT"],
+        "keywords": ("数据结构", "列表", "栈与队列", "哈希", "递归", "排序", "查找", "动态规划", "双指针"),
+        "summary": "以编程实战为主，覆盖线性表、树、图、查找与排序、动态规划等经典数据结构与算法。",
+        "prereq": "Python 程序设计基础。",
+        "assessment": "线上编程作业 45%、阶段测验 15%、期中与期末 40%。",
+        "chapters": ["算法复杂度分析", "线性表与链表思想", "栈与队列", "哈希表与集合", "递归与分治", "排序算法", "二分查找", "动态规划入门", "贪心算法", "综合算法训练"],
+    },
+    {
+        "code": "AL301", "title": "算法设计与分析", "env": "basic", "status": "published",
+        "level": 3, "credits": 3, "majors": ["CS", "SE", "AI"],
+        "keywords": ("算法", "动态规划", "贪心算法", "双指针", "递归", "排序", "查找", "复杂度"),
+        "summary": "从分治、贪心、动态规划到图论基础，强调算法设计策略与复杂度分析能力。",
+        "prereq": "数据结构与算法实战。",
+        "assessment": "算法作业 40%、期中 20%、期末 40%。",
+        "chapters": ["算法基础与渐进分析", "分治策略", "动态规划进阶", "贪心算法", "回溯与搜索", "图论基础", "字符串算法", "复杂度与近似分析"],
+    },
+    {
+        "code": "NU201", "title": "NumPy 科学计算", "env": "data", "status": "published",
+        "level": 2, "credits": 2, "majors": ["DS", "AI", "CS"],
+        "keywords": ("NumPy", "向量计算", "矩阵", "统计计算", "归一化"),
+        "summary": "掌握 NumPy 多维数组、向量化运算、矩阵操作与数值计算常用方法。",
+        "prereq": "Python 程序设计基础。",
+        "assessment": "实验作业 50%、课堂测验 20%、综合实验 30%。",
+        "chapters": ["数组创建与形状操作", "索引切片与广播", "向量化计算", "矩阵运算", "统计函数与随机数", "综合数值实验"],
+    },
+    {
+        "code": "PD202", "title": "Pandas 数据分析", "env": "data", "status": "published",
+        "level": 2, "credits": 3, "majors": ["DS", "AI", "SE"],
+        "keywords": ("Pandas", "数据处理", "数据清洗", "分组", "记录", "统计计算"),
+        "summary": "使用 Pandas 完成数据读取、清洗、变换、分组聚合与探索性分析。",
+        "prereq": "Python 程序设计基础。",
+        "assessment": "实验报告 40%、数据分析作业 30%、综合项目 30%。",
+        "chapters": ["Series 与 DataFrame 基础", "数据索引与筛选", "数据变换与映射", "分组聚合", "缺失值与重复值处理", "时间序列基础", "数据分析综合案例"],
+    },
+    {
+        "code": "DV203", "title": "数据处理与可视化", "env": "data", "status": "published",
+        "level": 2, "credits": 3, "majors": ["DS", "AI", "SE", "IS"],
+        "keywords": ("数据处理", "可视化", "统计计算", "数据清洗", "滑动窗口", "归一化"),
+        "summary": "围绕数据预处理、统计汇总与可视化表达，培养从数据到结论的完整分析能力。",
+        "prereq": "Python 程序设计基础。",
+        "assessment": "课程项目 40%、实验作业 35%、阶段测验 25%。",
+        "chapters": ["数据分析流程与指标设计", "数据清洗与缺失值处理", "探索性数据分析", "统计图表选择", "Matplotlib 绘图基础", "可视化叙事与报告", "综合数据分析项目"],
+    },
+    {
+        "code": "FE303", "title": "数据清洗与特征工程", "env": "data", "status": "published",
+        "level": 3, "credits": 3, "majors": ["DS", "AI", "IS"],
+        "keywords": ("数据清洗", "特征工程", "归一化", "标准化", "缺失值", "记录", "统计计算"),
+        "summary": "系统训练缺失值、异常值与重复值处理，以及特征缩放、构造与选择方法。",
+        "prereq": "Pandas 数据分析或数据处理与可视化。",
+        "assessment": "实验作业 40%、特征工程案例 30%、期末项目 30%。",
+        "chapters": ["数据质量评估", "缺失值处理策略", "异常值检测与处理", "特征缩放与编码", "特征构造与组合", "特征选择与降维基础", "综合清洗项目"],
+    },
+    {
+        "code": "ST201", "title": "概率论与数理统计实验", "env": "basic", "status": "published",
+        "level": 2, "credits": 3, "majors": ["AI", "DS", "CS", "IS"],
+        "keywords": ("统计计算", "概率", "均值", "方差", "相关系数", "百分位数", "分布"),
+        "summary": "将概率论与数理统计知识落到编程实验：描述统计、分布模拟、参数估计与假设检验。",
+        "prereq": "高等数学、线性代数基础。",
+        "assessment": "统计实验 50%、期中 20%、期末 30%。",
+        "chapters": ["随机变量与概率分布", "描述性统计", "抽样分布与中心极限定理", "参数估计", "假设检验基础", "相关与回归分析实验"],
+    },
+    {
+        "code": "ST302", "title": "统计学习基础", "env": "data", "status": "published",
+        "level": 3, "credits": 3, "majors": ["AI", "DS", "IS"],
+        "keywords": ("统计", "模型评估", "线性回归", "分类", "机器学习", "特征", "过拟合"),
+        "summary": "从统计学习视角理解偏差方差、模型评估、正则化与经典监督学习方法。",
+        "prereq": "概率论与数理统计实验。",
+        "assessment": "平时作业 30%、实验 30%、期末 40%。",
+        "chapters": ["统计学习基本问题", "线性回归与最小二乘", "分类与逻辑回归", "模型评估与交叉验证", "正则化方法", "树模型与集成学习", "无监督学习初步"],
+    },
+    {
+        "code": "AI102", "title": "人工智能导论", "env": "basic", "status": "published",
+        "level": 1, "credits": 2, "majors": ["AI", "CS", "IS", "DS", "SE", "IOT"],
+        "keywords": ("人工智能", "机器学习", "搜索", "知识表示", "Python", "模型"),
+        "summary": "介绍人工智能发展脉络、典型研究领域与基础方法，帮助学生建立专业认知。",
+        "prereq": "无。",
+        "assessment": "课程报告 30%、课堂测验 20%、期末 50%。",
+        "chapters": ["人工智能发展简史", "智能体与问题求解", "搜索算法基础", "知识表示与推理", "机器学习概览", "计算机视觉与自然语言处理概览", "人工智能伦理与安全"],
+    },
+    {
+        "code": "ML301", "title": "机器学习基础", "env": "data", "status": "published",
+        "level": 3, "credits": 4, "majors": ["AI", "DS", "IS", "CS"],
+        "keywords": ("机器学习", "线性回归", "分类", "模型评估", "KNN", "特征", "过拟合", "正则化", "监督学习"),
+        "summary": "系统学习监督学习与无监督学习核心算法，强调数据预处理、模型训练与评估全流程。",
+        "prereq": "Python 程序设计基础、线性代数与概率统计。",
+        "assessment": "编程作业 30%、实验 30%、期中 15%、期末 25%。",
+        "chapters": ["机器学习问题与流程", "特征工程与数据准备", "线性回归", "逻辑回归与分类", "KNN 与朴素贝叶斯", "决策树与集成学习", "模型评估与调参", "无监督学习与聚类"],
+    },
+    {
+        "code": "ML401", "title": "机器学习综合实践", "env": "data", "status": "published",
+        "level": 4, "credits": 3, "majors": ["AI", "DS", "IS"],
+        "keywords": ("机器学习", "线性回归", "分类", "模型评估", "特征工程", "项目", "实验"),
+        "summary": "以真实教学数据集为载体完成从问题定义、特征处理、建模到评估报告的完整项目。",
+        "prereq": "机器学习基础。",
+        "assessment": "阶段实验 40%、课程项目 40%、答辩 20%。",
+        "chapters": ["项目选题与数据理解", "特征工程与基线模型", "模型训练与验证", "误差分析与模型优化", "结果可视化与报告撰写", "项目答辩与复盘"],
+    },
+    {
+        "code": "DL302", "title": "深度学习基础", "env": "torch-cpu", "status": "published",
+        "level": 3, "credits": 3, "majors": ["AI", "IS", "CS"],
+        "keywords": ("深度学习", "神经网络", "梯度下降", "反向传播", "激活函数", "模型评估"),
+        "summary": "学习神经网络基础、训练技巧与常见网络结构，为计算机视觉和自然语言处理打基础。",
+        "prereq": "机器学习基础、微积分与线性代数。",
+        "assessment": "实验 40%、期中 20%、期末 40%。",
+        "chapters": ["神经网络基础", "激活函数与损失函数", "前向传播与反向传播", "优化器与学习率", "正则化与训练技巧", "卷积神经网络入门", "循环神经网络入门"],
+    },
+    {
+        "code": "CV303", "title": "计算机视觉入门", "env": "torch-cpu", "status": "published",
+        "level": 3, "credits": 3, "majors": ["AI", "IS"],
+        "keywords": ("计算机视觉", "图像", "卷积", "分类", "特征", "模型评估"),
+        "summary": "介绍图像表示、卷积神经网络与图像分类基础，完成小型图像识别实验。",
+        "prereq": "深度学习基础。",
+        "assessment": "实验 45%、项目 25%、期末 30%。",
+        "chapters": ["图像数据与预处理", "卷积与池化", "经典图像分类网络", "训练与数据增强", "目标检测概览", "图像分类综合实验"],
+    },
+    {
+        "code": "NLP304", "title": "自然语言处理基础", "env": "torch-cpu", "status": "published",
+        "level": 3, "credits": 3, "majors": ["AI", "IS", "DS"],
+        "keywords": ("自然语言处理", "文本", "词向量", "分类", "序列", "注意力机制"),
+        "summary": "涵盖文本预处理、词向量、文本分类与序列建模的基础理论与实践。",
+        "prereq": "Python 程序设计基础、深度学习基础。",
+        "assessment": "实验 40%、文本分类项目 30%、期末 30%。",
+        "chapters": ["文本预处理与分词", "语言模型基础", "词向量表示", "文本分类", "序列模型与注意力机制", "预训练模型概览"],
+    },
+    {
+        "code": "DM305", "title": "数据挖掘实践", "env": "data", "status": "published",
+        "level": 3, "credits": 3, "majors": ["DS", "AI", "IS"],
+        "keywords": ("数据挖掘", "聚类", "关联规则", "分类", "特征", "数据清洗", "统计计算"),
+        "summary": "通过案例学习数据挖掘流程：数据预处理、聚类、关联分析与模式发现。",
+        "prereq": "Pandas 数据分析、机器学习基础。",
+        "assessment": "实验 45%、项目 25%、期末 30%。",
+        "chapters": ["数据挖掘流程与任务", "数据预处理与探索", "关联规则挖掘", "聚类分析", "分类与预测建模", "异常检测与模式发现", "数据挖掘综合案例"],
+    },
+    {
+        "code": "DL401", "title": "神经网络与深度学习实验", "env": "torch-cpu", "status": "published",
+        "level": 4, "credits": 2, "majors": ["AI", "IS"],
+        "keywords": ("深度学习", "神经网络", "实验", "训练", "模型评估", "过拟合"),
+        "summary": "以实验课形式完成多层感知机、卷积网络与训练调参实验，强调实验记录与分析。",
+        "prereq": "深度学习基础。",
+        "assessment": "实验报告 60%、实验展示 20%、期末实验 20%。",
+        "chapters": ["实验环境与随机种子", "多层感知机分类实验", "卷积网络图像分类实验", "过拟合与正则化实验", "实验报告写作与复现"],
+    },
+    {
+        "code": "AI402", "title": "人工智能综合课程设计", "env": "data", "status": "published",
+        "level": 4, "credits": 4, "majors": ["AI", "IS", "DS"],
+        "keywords": ("人工智能", "机器学习", "数据处理", "可视化", "模型评估", "项目"),
+        "summary": "围绕真实教学场景完成人工智能综合项目，覆盖选题、数据、模型、评估与展示。",
+        "prereq": "机器学习基础与至少一门专业方向课程。",
+        "assessment": "过程检查 30%、项目成果 50%、答辩 20%。",
+        "chapters": ["课程设计选题与规范", "数据采集与合规", "模型方案设计与迭代", "系统集成与测试", "成果展示与答辩准备"],
+    },
+    {
+        "code": "AI403", "title": "AI 创新实践", "env": "data", "status": "published",
+        "level": 3, "credits": 2, "majors": ["AI", "IS"],
+        "keywords": ("人工智能", "创新", "项目", "实验", "可视化", "模型"),
+        "summary": "面向有较好基础的学生开展小班研讨与创新实践，以项目驱动完成原型验证。",
+        "prereq": "机器学习基础，需通过选课审核。",
+        "assessment": "项目过程 50%、成果演示 30%、学习反思 20%。",
+        "visibility": "whitelist",
+        "chapters": ["创新选题与文献调研", "方案设计与数据准备", "快速原型实现", "实验评估与展示"],
+    },
+    {
+        "code": "WEB201", "title": "Web API 开发入门", "env": "basic", "status": "draft",
+        "level": 2, "credits": 2, "majors": ["SE", "CS", "IOT"],
+        "keywords": ("Web", "API", "HTTP", "REST", "FastAPI", "接口"),
+        "summary": "从 HTTP 基础到 RESTful API 设计，使用 Python Web 框架完成小型接口服务。",
+        "prereq": "Python 程序设计基础。",
+        "assessment": "作业 40%、接口项目 40%、测验 20%。",
+        "chapters": ["HTTP 与 Web 基础", "RESTful API 设计", "FastAPI 快速入门", "数据校验与错误处理", "接口测试与文档"],
+    },
+]
+
+FLAGSHIP_NOTES = {
+    "Python 环境与基础语法": ("解释器、缩进、注释与 print 输出是 Python 程序的第一步；理解源代码如何被解释执行，有助于快速定位语法错误。", "print(\"Hello, DAI\")"),
+    "变量、数据类型与运算符": ("变量是对象的引用，整数、浮点数、字符串与布尔值是最常见的内置类型；注意整除 //、取余 % 与类型转换。", "age = 18\nscore = 92.5\nprint(age + 1, int(score))"),
+    "条件判断与循环结构": ("if/elif/else 决定分支，for 与 while 负责重复执行；边界条件与循环终止条件最容易出错。", "total = 0\nfor i in range(1, 6):\n    total += i\nprint(total)"),
+    "函数与模块化编程": ("函数把一段可复用逻辑封装起来，参数传递、默认参数与返回值设计决定了代码的可读性和测试性。", "def average(values):\n    return sum(values) / len(values) if values else 0"),
+    "列表、元组、字典与集合": ("列表有序可变，元组不可变，字典按键访问，集合用于去重与成员判断；按业务语义选择容器能显著简化代码。", "seen = set()\nresult = []\nfor x in [3, 1, 3, 2]:\n    if x not in seen:\n        seen.add(x); result.append(x)"),
+    "字符串处理与文件操作": ("字符串不可变，split/join/strip 等方法是文本处理的基础；读写文件时要显式指定编码并关闭资源。", "words = 'data science'.split()\nprint('-'.join(w.upper() for w in words))"),
+    "排序与查找算法": ("排序是许多算法的基础，二分查找能在有序数据上把查找复杂度降到 O(log n)；务必处理空列表与找不到的情况。", "def binary_search(a, x):\n    lo, hi = 0, len(a) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if a[mid] == x: return mid\n        if a[mid] < x: lo = mid + 1\n        else: hi = mid - 1\n    return -1"),
+    "NumPy 数组及向量运算": ("NumPy 的 ndarray 支持整体运算与广播，避免 Python 层循环；shape、dtype 与轴方向是调试向量化代码的关键。", "import numpy as np\na = np.array([1, 2, 3])\nprint(a * 2, a.mean())"),
+    "Pandas 数据处理": ("DataFrame 适合表格数据分析：loc/iloc 选择、分组聚合、缺失值处理与合并连接是最常用操作。", "import pandas as pd\ndf = pd.DataFrame({'score': [80, None, 90]})\nprint(df['score'].fillna(df['score'].mean()))"),
+    "数据清洗与缺失值处理": ("真实数据常含缺失值、重复值、异常值和格式不一致；清洗前要记录处理策略，避免信息泄漏或误删有效样本。", "values = [80, None, 90]\navg = sum(x for x in values if x is not None) / 2\nprint([avg if x is None else x for x in values])"),
+    "数据可视化": ("图表服务于结论表达：选择合适图形、标注坐标轴与单位、避免误导性截断，才能让读者快速理解数据。", "import matplotlib.pyplot as plt\nplt.plot([1, 2, 3], [2, 4, 6])\nplt.xlabel('x'); plt.ylabel('y'); plt.show()"),
+    "机器学习基本流程": ("机器学习流程包括问题定义、数据划分、特征处理、模型训练、评估与迭代；训练集与测试集必须严格隔离。", "from sklearn.model_selection import train_test_split\nX_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)"),
+    "线性回归": ("线性回归用最小二乘法拟合 y=wx+b，常用 MSE 衡量误差；特征缩放和异常值会显著影响拟合结果。", "def mse(y_true, y_pred):\n    return sum((a-b)**2 for a, b in zip(y_true, y_pred)) / len(y_true)"),
+    "分类算法": ("分类任务预测离散标签，KNN、逻辑回归与决策树是入门算法；准确率之外还要关注精确率、召回率和 F1。", "pred = [1 if p >= 0.5 else 0 for p in [0.2, 0.7, 0.9]]"),
+    "模型评估与优化": ("通过训练集/验证集/测试集划分、交叉验证与误差分析评估模型，结合正则化与特征工程缓解过拟合。", "def accuracy(y_true, y_pred):\n    return sum(a == b for a, b in zip(y_true, y_pred)) / len(y_true)"),
+    "综合实验与课程项目": ("综合项目把课程知识串联起来：明确需求、管理数据、迭代模型、撰写报告并复现实验，是检验学习成果的关键环节。", "# 项目结构：data/  models/  notebooks/  report.md\nprint('按实验报告模板记录数据版本、参数与指标')"),
+}
+
+LESSON_KINDS = (
+    ("概念导读", "markdown"),
+    ("核心讲解", "markdown"),
+    ("动手实验", "notebook"),
+    ("易错点与练习", "markdown"),
+)

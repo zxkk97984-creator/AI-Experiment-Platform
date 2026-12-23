@@ -141,6 +141,39 @@ def seed_demo(reset: bool, reference_date: str | None, skip_env_check: bool, for
         print("  背景学生: student_24621601_01 .. student_24621606_10")
 
 
+def seed_realistic(args):
+    """仿真测试数据生成 / 预览 / 校验 / 安全清理入口。"""
+    import sys
+
+    from app.seed_realistic import (
+        RealisticSeedError, print_summary, reset_realistic_data,
+        run_realistic_seed, verify_existing,
+    )
+
+    with SessionLocal() as db:
+        try:
+            if args.verify_only:
+                report = verify_existing(db, args.batch_id)
+                print_summary(report)
+                raise SystemExit(0 if report.get("passed") else 1)
+            summary = run_realistic_seed(
+                db,
+                scale=args.scale, seed=args.seed, reference_date=args.reference_date,
+                dry_run=args.dry_run, verify=args.verify, reset=args.reset_realistic,
+                reset_only=args.reset_only, force_fixture=args.force_fixture,
+                batch_id=args.batch_id,
+                progress=(lambda step, msg: print(f"[seed-realistic] {step}: {msg}", flush=True)),
+            )
+            if args.verify and summary.get("batch_id") and not summary.get("dry_run") and not args.reset_only:
+                # run_verify 始终执行；--verify 额外调用一次只读校验展示细节
+                if "verification" not in summary:
+                    summary["verification"] = verify_existing(db, summary.get("batch_id"))
+            print_summary(summary)
+        except RealisticSeedError as exc:
+            print(str(exc), file=sys.stderr)
+            raise SystemExit(1) from None
+
+
 def main():
     import sys
 
@@ -168,6 +201,30 @@ def main():
                              help="跳过 basic 环境版本前置校验（仅供测试）")
     demo_parser.add_argument("--force-fixture", action="store_true",
                              help="强制全部提交使用 seed_fixture（不做真实 Docker 判题）")
+    realistic_parser = subparsers.add_parser(
+        "seed-realistic",
+        help="仿真测试数据：可配置规模/种子/参考日期；隔离库生成、校验与安全清理",
+    )
+    realistic_parser.add_argument("--scale", choices=["small", "standard", "large"], default="standard",
+                                  help="规模档位：small / standard（默认）/ large")
+    realistic_parser.add_argument("--seed", type=int, default=20261223,
+                                  help="固定随机种子（默认 20261223）")
+    realistic_parser.add_argument("--reference-date", default="now",
+                                  help="参考时间锚点：now（默认，取当前时间）或 YYYY-MM-DD（固定可复现）")
+    realistic_parser.add_argument("--dry-run", action="store_true",
+                                  help="只预览规模/批次/将清理内容，不写数据库")
+    realistic_parser.add_argument("--verify", action="store_true",
+                                  help="生成后输出完整一致性校验报告（生成前始终校验，失败回滚）")
+    realistic_parser.add_argument("--reset-realistic", action="store_true",
+                                  help="先按所有权 marks 清理既有 realistic 批次再生成")
+    realistic_parser.add_argument("--reset-only", action="store_true",
+                                  help="只安全清理 realistic 批次，不生成数据")
+    realistic_parser.add_argument("--verify-only", action="store_true",
+                                  help="只读校验已有 realistic 批次，不生成")
+    realistic_parser.add_argument("--batch-id", default=None,
+                                  help="配合 --verify-only / --reset-only 指定批次")
+    realistic_parser.add_argument("--force-fixture", action="store_true",
+                                  help="显式标记历史判题/AI 评分使用合成 Fixture（realistic 生成默认即 Fixture）")
     bank_parser = subparsers.add_parser(
         "import-practice-bank",
         help="导入外部 Python 题库 JSON（solve(data: str) -> str）")
@@ -191,6 +248,8 @@ def main():
         seed_environments(args.enqueue)
     elif args.command == "seed-demo":
         seed_demo(args.reset_demo, args.reference_date, args.skip_env_check, args.force_fixture)
+    elif args.command == "seed-realistic":
+        seed_realistic(args)
     elif args.command == "import-practice-bank":
         import_practice_bank(args.file, admin_username=args.admin,
                              publish=not args.draft, dry_run=args.dry_run)

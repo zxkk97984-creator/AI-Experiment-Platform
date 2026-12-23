@@ -81,6 +81,10 @@ Demo 用于隔离开发、跨机器演示和页面联调。真实模型关系会
 
 当前 seed 主要写数据库与明确的 data URI，不负责复制另一台机器的上传文件、镜像、Registry Secret 或真实数据库。手工上传的封面、视频、Studio 资源不因账号像 Demo 就自动成为可清理对象。行政班的既有其他归属也不会在重复 seed 时被静默覆盖。
 
+## 4.1 仿真测试数据（seed-realistic）
+
+除轻量 Demo 外，仓库提供独立的多学期大规模仿真数据生成器 `python -m app.cli seed-realistic`，只写隔离测试库，支持 small/standard/large、固定种子与参考日期、dry-run、只读校验和按所有权 marks 安全清理；详见[仿真测试数据](realistic-demo-data.md)与[重点演示账号索引](realistic-demo-accounts.md)。该生成器的历史判题/AI 成绩同样为显式 `seed_fixture` 合成数据，不替代真实执行证据。
+
 ## 5. 验证边界
 
 按[隔离测试命令](development.md#测试与质量检查)运行 `backend/tests/automated/test_seed_demo.py`。演示时另核对账号登录、授课名单、页面状态、未授权拒绝和实际模式；使用 `--reference-date now` 时日期与默认样例不同属于正常行为。

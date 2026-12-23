@@ -43,12 +43,13 @@ def _urgency_priority(urgency: str) -> str:
     return {"urgent": "urgent", "soon": "important"}.get(urgency, "normal")
 
 
-def sync_user_notifications(db: Session, user: User, now: datetime | None = None) -> None:
+def sync_user_notifications(db: Session, user: User, now: datetime | None = None, *,
+                            commit: bool = True) -> None:
     """按角色派生物化通知：学生只看自己的成绩与异议，教师只看所教范围。"""
     if user.role == "student":
-        sync_student_notifications(db, user, now=now)
+        sync_student_notifications(db, user, now=now, commit=commit)
     else:
-        sync_teacher_notifications(db, user, now=now)
+        sync_teacher_notifications(db, user, now=now, commit=commit)
 
 
 def _materialize(db: Session, user: User, current: dict[str, dict], *, commit: bool = True) -> None:
@@ -126,7 +127,8 @@ def _write_notifications(db: Session, recipient_id: int, current: dict[str, dict
             db.rollback()
 
 
-def sync_teacher_notifications(db: Session, user: User, now: datetime | None = None) -> None:
+def sync_teacher_notifications(db: Session, user: User, now: datetime | None = None, *,
+                               commit: bool = True) -> None:
     """物化当前可见通知；仅查询工作项与公告，不重建完整工作台，无变更时不提交写事务。"""
     from app.services.dashboard_service import build_teacher_notification_sources
 
@@ -166,7 +168,7 @@ def sync_teacher_notifications(db: Session, user: User, now: datetime | None = N
 
     current.update(teacher_pending_appeal_items(db, user))
 
-    _materialize(db, user, current)
+    _materialize(db, user, current, commit=commit)
 
 
 def _student_published_assignments(student_id: int):
