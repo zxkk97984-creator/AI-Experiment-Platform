@@ -416,9 +416,6 @@ def test_f06_offering_freezes_initial_gradebook_config_from_course_template(clie
         )
         db.add(term)
         db.flush()
-        klass = TeachingClass(academic_term_id=term.id, code="f06-c1", name="一班", status="active")
-        db.add(klass)
-        db.flush()
         course = Course(
             title="算法 F06",
             status="published",
@@ -431,24 +428,21 @@ def test_f06_offering_freezes_initial_gradebook_config_from_course_template(clie
         )
         db.add(course)
         db.commit()
-        course_id, term_id, klass_id = course.id, term.id, klass.id
+        course_id, term_id = course.id, term.id
 
     admin_token, _ = login(client, admin.username)
-    create_res = client.post(
-        "/api/v1/offerings",
-        json={
-            "course_id": course_id,
-            "academic_term_id": term_id,
-            "teaching_class_id": klass_id,
-            "teacher_id": teacher.id,
-            "code": "ALG-F06-01",
-            "name": "算法一班",
-        },
-        headers=auth_header(admin_token),
-    )
-    assert create_res.status_code == 201, create_res.text
-    offering_id = create_res.json()["id"]
+    def open_class(code, name):
+        result = client.post(
+            "/api/v1/offerings",
+            json={"course_id": course_id, "academic_term_id": term_id, "teacher_id": teacher.id,
+                  "code": code, "name": name},
+            headers=auth_header(admin_token),
+        )
+        assert result.status_code == 201, result.text
+        assert result.json()["teaching_class_id"] is None
+        return result.json()["id"]
 
+    first_id = open_class("ALG-F06-01", "算法一班")
     # 开班后再修改课程默认模板（平时 40/期末 60 -> 平时 10/期末 90）
     with db_session_factory() as db:
         course_obj = db.get(Course, course_id)
@@ -457,10 +451,14 @@ def test_f06_offering_freezes_initial_gradebook_config_from_course_template(clie
             {"key": "final", "title": "期末", "weight": 90},
         ]
         db.commit()
-        cfg = gradebook_service.book_config_for(db, offering_id)
-        weights = {item["key"]: item["weight"] for item in cfg}
-        # 已开班级读取冻结快照 40/60，不受课程后续模板变更漂移影响
-        assert weights == {"regular": "40", "final": "60"}
+
+    second_id = open_class("ALG-F06-02", "算法二班")
+    with db_session_factory() as db:
+        def weights(offering_id):
+            return {item["key"]: item["weight"] for item in gradebook_service.book_config_for(db, offering_id)}
+
+        assert weights(first_id) == {"regular": "40", "final": "60"}
+        assert weights(second_id) == {"regular": "10", "final": "90"}
 
 
 def test_f07_cross_term_retake_resolves_active_term_offering(db_session_factory):

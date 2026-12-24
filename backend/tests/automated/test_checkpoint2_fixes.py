@@ -154,6 +154,17 @@ def test_dropped_enrollment_blocks_record_access(client, db_session_factory):
     assert r.status_code in (200, 201)
     rid = r.json()["id"]
 
+    detail_url = f"/api/v1/experiments/records/{rid}"
+    student_headers = auth_header(s_tok)
+    assert client.get(detail_url, headers=student_headers).status_code == 200
+    listed = client.get("/api/v1/experiments/records", headers=student_headers)
+    assert listed.status_code == 200
+    assert rid in {item["id"] for item in listed.json()["items"]}
+    with db_session_factory() as db:
+        record = db.get(models.ExperimentRecord, rid)
+        previous_sources = dict(record.cells_sources)
+        previous_revision = record.record_revision
+
     # 班级学生不能自行退课；管理员移出后立即失去执行权。
     dropped = client.delete(f"/api/v1/courses/{cid}/enroll", headers=auth_header(s_tok))
     assert dropped.status_code == 409
@@ -168,21 +179,57 @@ def test_dropped_enrollment_blocks_record_access(client, db_session_factory):
                              headers=auth_header(admin_token), json={'reason': '退课权限回归'})
     assert removed.status_code == 200, removed.text
 
-    # GET detail 应拒绝
-    r = client.get(f"/api/v1/experiments/records/{rid}", headers=auth_header(s_tok))
+    # 已有记录先检查本班资格；与首次打开未授权课时的 LESSON_NOT_AVAILABLE 不同。
+    r = client.get(detail_url, headers=student_headers)
     assert r.status_code == 403, f"退课后应 403 实际 {r.status_code}"
-    assert r.json()["detail"]["code"] == "LESSON_NOT_AVAILABLE"
+    assert r.json()["detail"]["code"] == "FORBIDDEN"
 
     # PUT cells 应拒绝
-    r = client.put(f"/api/v1/experiments/records/{rid}/cells", headers=auth_header(s_tok), json={
-        "cells": {"c1": "print(2)"}, "record_revision": 1,
+    r = client.put(f"{detail_url}/cells", headers=student_headers, json={
+        "cells": {"c1": "print(2)"}, "record_revision": previous_revision,
     })
     assert r.status_code == 403
+    assert r.json()["detail"]["code"] == "FORBIDDEN"
+    with db_session_factory() as db:
+        record = db.get(models.ExperimentRecord, rid)
+        assert record.cells_sources == previous_sources
+        assert record.record_revision == previous_revision
 
     # 列表不应泄露
-    r = client.get("/api/v1/experiments/records", headers=auth_header(s_tok))
+    r = client.get("/api/v1/experiments/records", headers=student_headers)
+    assert r.status_code == 200
     ids = [item["id"] for item in r.json()["items"]]
     assert rid not in ids, "退课后 record 不应出现在列表"
+
+
+@pytest.mark.parametrize("failure,expected_status,expected_code", [
+    ("service", 503, "SERVICE_UNAVAILABLE"),
+    ("database", 500, "INTERNAL_ERROR"),
+])
+def test_record_list_does_not_turn_lookup_failures_into_empty_success(
+    client, app, db_session_factory, monkeypatch, failure, expected_status, expected_code
+):
+    from app.errors import api_error
+    from app.services import offering_service
+    from sqlalchemy.exc import OperationalError
+
+    _, token, _, lesson_id, _, _ = _setup_lesson_with_template(client, db_session_factory)
+    headers = auth_header(token)
+    record = client.post(f"/api/v1/experiments/records/ensure-for-lesson/{lesson_id}", headers=headers)
+    assert record.status_code in (200, 201), record.text
+
+    def unavailable(*args, **kwargs):
+        if failure == "service":
+            raise api_error(503, "SERVICE_UNAVAILABLE", "暂时不可用")
+        raise OperationalError("record scope lookup", {}, RuntimeError("database unavailable"))
+
+    monkeypatch.setattr(offering_service, "record_teaching_access", unavailable)
+    # Exercise the normal ASGI error handler, including production-style 500 responses.
+    with TestClient(app, raise_server_exceptions=False) as http:
+        result = http.get("/api/v1/experiments/records", headers=headers)
+    assert result.status_code == expected_status, result.text
+    assert result.json()["detail"]["code"] == expected_code
+    assert "items" not in result.json()
 
 
 def test_draft_course_blocks_ensure(client, db_session_factory):
