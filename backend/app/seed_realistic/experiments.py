@@ -459,7 +459,6 @@ def create_experiment_records(db: Session, cfg, ctx, people: dict) -> dict:
     record_counter = 0
     submission_counter = 0
     history_counter = 0
-    from sqlalchemy import func as sa_func
     next_record_id = int(db.scalar(select(sa_func.coalesce(sa_func.max(ExperimentRecord.id), 0))) or 0) + 1
     next_sub_id = int(db.scalar(select(sa_func.coalesce(sa_func.max(ExperimentSubmission.id), 0))) or 0) + 1
     next_hist_id = int(db.scalar(select(sa_func.coalesce(sa_func.max(ExperimentReviewHistory.id), 0))) or 0) + 1
