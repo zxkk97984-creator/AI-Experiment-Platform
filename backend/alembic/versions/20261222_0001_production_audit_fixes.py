@@ -70,17 +70,25 @@ def downgrade():
     bind = op.get_bind()
     inspector = sa.inspect(bind)
     if bind.dialect.name == "mysql":
+        # TEXT is capped at 65,535 bytes, not characters. MySQL DDL implicitly
+        # commits, so verify every candidate before altering the first column.
+        narrow = []
         for table, column, nullable in reversed(_WIDE_TEXT_COLUMNS):
-            maximum = bind.scalar(sa.text(f"SELECT COALESCE(MAX(CHAR_LENGTH(`{column}`)), 0) FROM `{table}`"))
-            if maximum and int(maximum) > 65535:
-                raise RuntimeError(f"{table}.{column} contains text longer than 65535 characters")
             existing = _columns(inspector, table).get(column)
-            if existing is not None and "mediumtext" in str(existing["type"]).lower():
-                op.alter_column(
-                    table, column,
-                    existing_type=mysql.MEDIUMTEXT(), type_=sa.Text(),
-                    existing_nullable=nullable,
-                )
+            if existing is None or "mediumtext" not in str(existing["type"]).lower():
+                continue
+            oversized = bind.scalar(sa.text(
+                f"SELECT 1 FROM `{table}` WHERE OCTET_LENGTH(`{column}`) > 65535 LIMIT 1"
+            ))
+            if oversized:
+                raise RuntimeError(f"{table}.{column} contains text longer than 65535 bytes")
+            narrow.append((table, column, nullable))
+        for table, column, nullable in narrow:
+            op.alter_column(
+                table, column,
+                existing_type=mysql.MEDIUMTEXT(), type_=sa.Text(),
+                existing_nullable=nullable,
+            )
     inspector = sa.inspect(bind)
     for table, name, _column in reversed(_NEW_COLUMNS):
         if name in _columns(inspector, table):

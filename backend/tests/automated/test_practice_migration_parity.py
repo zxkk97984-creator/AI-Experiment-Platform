@@ -1,9 +1,4 @@
-"""批次 5 迁移 0005 与模型的零漂移对拍（不依赖 alembic CLI）。
-
-做法：用记录式桩 ``op`` 执行 `upgrade()`/`downgrade()`，把迁移实际建的表/列/具名约束/
-索引与 `Base.metadata` 逐项比对。这样在没有 disposable 库的环境里也能证明
-「model 与迁移一致」，等价于 alembic check 对这批表/约束的判定。
-"""
+"""Exercise the real practice schema at head and retain the 0005 DDL contract checks."""
 from __future__ import annotations
 
 import importlib.util
@@ -127,16 +122,47 @@ def test_revision_chain_is_declared():
     assert module.down_revision == "20261013_0004"
 
 
-def test_upgrade_creates_every_practice_table_with_matching_columns():
-    stub = _run_migration("upgrade")
-    assert set(PRACTICE_TABLES) <= set(stub.created_tables)
-    for table_name in PRACTICE_TABLES:
-        model = _model_table(table_name)
-        args = stub.created_tables[table_name]
-        columns = {arg.name for arg in args if isinstance(arg, sa.Column)}
-        assert columns == model.columns, (
-            f"{table_name} 列不一致: 迁移多 {columns - model.columns} / 模型多 "
-            f"{model.columns - columns}")
+def test_upgrade_creates_every_practice_table_with_matching_columns(tmp_path):
+    from app.database import create_engine_from_url
+    from migration_stage_support import historical_schema, migrate_file
+
+    # 0005 created the domain, but Dec 22 added the AI accounting columns.
+    # Compare the *deployed chain*, not the original CREATE TABLE, to today's ORM.
+    path = tmp_path / "practice.db"
+    historical_schema(path, "20261221_0001")
+    engine = create_engine_from_url(f"sqlite:///{path}")
+    billing = {"ai_reserved_tokens", "ai_price_per_1k", "ai_actual_tokens", "ai_settled_at"}
+    try:
+        with engine.begin() as conn:
+            assert billing.isdisjoint(c["name"] for c in sa.inspect(conn).get_columns("practice_submissions"))
+            conn.exec_driver_sql("""INSERT INTO users (id, username, password_hash, real_name, role)
+                VALUES (901, 'historical-author', 'fixture', 'Author', 'teacher'),
+                       (902, 'historical-student', 'fixture', 'Student', 'student')""")
+            conn.exec_driver_sql("""INSERT INTO practice_problems
+                (id,title,difficulty,tags,prompt,public_cases,hidden_tests,test_groups,time_limit_ms,
+                 memory_limit_kb,grading_mode,teacher_constraints,score_cap_rules,function_name,source_kind,
+                 status,total_attempts,distinct_solvers,created_by_id)
+                VALUES (903,'Legacy','easy','[]','Test','[]','[]','[]',100,1024,'ai','{}','{}',
+                        'solve','admin_made','published',1,1,901)""")
+            conn.exec_driver_sql("""INSERT INTO practice_submissions
+                (id,problem_id,student_id,code,client_request_id,request_digest,grading_mode,
+                 grading_status,attempt_count,score,max_score,result_details,counted_for_rank)
+                VALUES (904,903,902,'return 7','legacy-request','legacy-digest','ai',
+                        'completed',1,7,10,'{}',1)""")
+
+        migrate_file(path, "upgrade", "head")
+        with engine.connect() as conn:
+            inspector = sa.inspect(conn)
+            assert set(PRACTICE_TABLES) <= set(inspector.get_table_names())
+            for table in PRACTICE_TABLES:
+                assert {c["name"] for c in inspector.get_columns(table)} == _model_table(table).columns, table
+            assert conn.exec_driver_sql("""SELECT problem_id,student_id,code,score,client_request_id,
+                ai_reserved_tokens,ai_price_per_1k,ai_actual_tokens,ai_settled_at
+                FROM practice_submissions WHERE id=904""").one() == (
+                    903, 902, "return 7", 7, "legacy-request", None, None, None, None)
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
+    finally:
+        engine.dispose()
 
 
 def test_upgrade_matches_named_constraints():
