@@ -45,7 +45,7 @@ class Loop:
         self.session_calls = 0
         self.recovery_results = list(recovery_results or [])
         # 批次 2：AI worker 还会消费一键 AI 配置队列，假 settings 必须提供该字段
-        self.settings = SimpleNamespace(worker_role=role, ai_enabled=enabled,
+        self.settings = SimpleNamespace(worker_role=role, ai_enabled=enabled, ai_ready=enabled,
                                         judge_queue_name="judge:queue", ai_queue_name="judge:ai:queue",
                                         ai_setup_queue_name="judge:ai-setup:queue",
                                         redis_url="redis://unused.invalid/0")

@@ -879,11 +879,7 @@ def test_practice_queue_backlog_does_not_touch_formal_judge_queues(
                                   settings.ai_setup_queue_name,
                                   judge_worker.EXAM_JUDGE_QUEUE}
     # 1) 角色隔离：正式 worker 不监听练习队列
-    judge_queues = judge_worker._worker_queue_names(SimpleNamespace(
-        worker_role="judge", judge_queue_name=settings.judge_queue_name,
-        ai_queue_name=settings.ai_queue_name, ai_setup_queue_name=settings.ai_setup_queue_name,
-        ai_enabled=True, practice_judge_queue_name=settings.practice_judge_queue_name,
-        practice_ai_queue_name=settings.practice_ai_queue_name))
+    judge_queues = judge_worker._worker_queue_names(settings.model_copy(update={"worker_role": "judge"}))
     assert settings.practice_judge_queue_name not in judge_queues
     assert settings.practice_ai_queue_name not in judge_queues
 

@@ -2,33 +2,82 @@
 
 from pathlib import Path
 
+import pytest
+import redis
 import yaml
 
 from app.config import Settings
+from app.models import CodeGrade
+from app.worker import judge_worker as worker
+from conftest import make_rubric, make_submission
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_worker_roles_consume_disjoint_queues():
-    from app.worker.judge_worker import EXAM_JUDGE_QUEUE, _worker_queue_names
+@pytest.mark.parametrize(("enabled", "key", "ready"), [
+    pytest.param(False, "unused", False, id="off-with-key"),
+    pytest.param(True, "", False, id="on-without-key"),
+    pytest.param(True, "   ", False, id="on-with-blank-key"),
+    pytest.param(True, "test-only", True, id="ready"),
+])
+def test_worker_roles_consume_disjoint_queues(enabled, key, ready):
+    # Give both roles the *same* deployment settings. Use custom names to
+    # verify ownership of the actual configured queues, not default literals.
+    judge = Settings(_env_file=None, worker_role="judge", ai_enabled=enabled, ai_api_key=key,
+                     judge_queue_name="school:judge", ai_queue_name="school:grades",
+                     ai_setup_queue_name="school:setup")
+    ai = judge.model_copy(update={"worker_role": "ai"})
+    assert judge.ai_ready is ready
+    deterministic = (judge.judge_queue_name, worker.EXAM_JUDGE_QUEUE)
+    judge_queues = worker._worker_queue_names(judge)
+    ai_queues = worker._worker_queue_names(ai)
+    assert judge_queues == (deterministic if ready else (*deterministic, judge.ai_queue_name))
+    assert ai_queues == ((ai.ai_queue_name, ai.ai_setup_queue_name) if ready else ())
+    assert set(judge_queues).isdisjoint(ai_queues)
 
-    judge = Settings(_env_file=None, worker_role="judge")
-    ai = Settings(_env_file=None, worker_role="ai", ai_enabled=True)
 
-    assert _worker_queue_names(judge) == (judge.judge_queue_name, EXAM_JUDGE_QUEUE)
-    # 批次 2：AI worker 同时消费一键 AI 配置队列（草稿生成/试判），仍与判题队列完全隔离
-    assert _worker_queue_names(ai) == (ai.ai_queue_name, ai.ai_setup_queue_name)
-    assert ai.ai_queue_name not in _worker_queue_names(judge)
-    assert ai.ai_setup_queue_name not in _worker_queue_names(judge)
+def test_missing_key_leaves_setup_queued_and_judge_settles_formal_grade(
+    monkeypatch, db_session_factory,
+):
+    from app.services import ai_client
+    from test_judge_worker_fifo import _message, _redis_loop
 
+    # Model a transient credential loss with both services explicitly enabled.
+    # Neither Redis nor the model provider is external: only the real consumer,
+    # durable grading path and isolated test database are exercised here.
+    ai = Settings(_env_file=None, worker_role="ai", ai_enabled=True, ai_api_key="")
+    monkeypatch.setattr(worker, "get_settings", lambda: ai)
+    monkeypatch.setattr(redis.Redis, "from_url", lambda *a, **k: pytest.fail("AI worker connected"))
+    monkeypatch.setattr(ai_client, "DeepSeekClient", lambda *a, **k: pytest.fail("model client created"))
+    worker.run_worker_loop()
 
-def test_disabled_ai_worker_has_no_consumption_queues():
-    from app.worker.judge_worker import _worker_queue_names
+    submission_id = make_submission(db_session_factory, status="queued", grading_status="queued")
+    rubric_id = make_rubric(db_session_factory)
+    with db_session_factory() as db:
+        grade = CodeGrade(submission_id=submission_id, rubric_id=rubric_id,
+                          mode="active", status="queued")
+        db.add(grade)
+        db.commit()
+        grade_id = grade.id
 
-    settings = Settings(_env_file=None, worker_role="ai", ai_enabled=False)
+    real_process_ai_grade = worker.process_ai_grade
+    loop, client, popped = _redis_loop(monkeypatch)
+    loop.settings = ai.model_copy(update={"worker_role": "judge"})
+    monkeypatch.setattr(worker, "SessionLocal", db_session_factory)
+    monkeypatch.setattr(worker, "process_ai_grade", real_process_ai_grade)
+    setup = _message(3, "ai_setup")
+    client.rpush(ai.ai_setup_queue_name, setup)
+    client.rpush(ai.ai_queue_name, _message(grade_id, "ai_grade"))
+    loop.run()
 
-    assert _worker_queue_names(settings) == ()
+    assert [result[0] for _method, _queues, result in popped] == [ai.ai_queue_name]
+    assert client.lrange(ai.ai_setup_queue_name, 0, -1) == [setup]
+    assert client.llen(ai.ai_queue_name) == 0
+    with db_session_factory() as db:
+        saved = db.get(CodeGrade, grade_id)
+        assert saved.status == "review_required"
+        assert "AI 服务未启用" in saved.last_error
 
 
 def test_production_compose_declares_optional_ai_worker():
