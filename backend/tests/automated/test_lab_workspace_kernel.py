@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from app.models import (EnvironmentVersion, ExperimentModule, ExperimentRecord, LabAssessment,
                         LabRecord, LabResourceLease, NotebookTemplate, NotebookTemplateVersion,
                         StudioAssetManifest, StudioAssetManifestEntry)
-from app.services.kernel_manager import KernelManager
+from app.services.kernel_manager import KernelManager, KernelSession
 from app.services.lab_data_service import register_dataset_upload, validate_dataset
 from app.services.lab_workspace import ensure_preview_kernel, ensure_record_kernel, prepare_course_workspace
 from app.services.storage_object_binding_service import register_active_object
@@ -47,8 +48,10 @@ def docker(monkeypatch):
             stdout = name
         elif cmd[1] == "ps":
             filters = [p for p in cmd if p.startswith("name=")]
-            if filters and filters[0][5:] in state.containers:
-                stdout = filters[0][5:]
+            if filters:
+                # Docker matches a name pattern against the slash-prefixed container name.
+                pattern = filters[0].removeprefix("name=")
+                stdout = "\n".join(name for name in state.containers if re.search(pattern, "/" + name))
         elif cmd[1] == "exec":
             stdout = '{"outputs": []}'
         return subprocess.CompletedProcess(cmd, code, stdout, stderr)
@@ -58,6 +61,18 @@ def docker(monkeypatch):
     monkeypatch.setattr("redis.from_url", lambda *args, **kwargs: redis)
     state.redis = redis
     return state
+
+
+def test_only_the_matching_kernel_is_alive(docker):
+    current = KernelSession(1, "dai-kernel-rec-1", {})
+    other = KernelSession(10, "dai-kernel-rec-10", {})
+    docker.containers[other.container_name] = []
+
+    assert other.is_alive
+    assert not current.is_alive
+
+    docker.containers[current.container_name] = []
+    assert current.is_alive
 
 
 def _template(db, owner_id):

@@ -9,10 +9,11 @@ from urllib.parse import unquote, urlsplit
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOC_FILES = sorted(
-    [REPO_ROOT / "README.md", REPO_ROOT / "DAI智能代码评分方案_V1.md"]
-    + [p for p in (REPO_ROOT / "docs").rglob("*.md")]
-)
+# Required published entry points still fail if deleted; rglob alone would silently
+# stop collecting a missing document. A set avoids testing the same file twice.
+DOCS_DIR = REPO_ROOT / "docs"
+GRADING_GUIDE = DOCS_DIR / "ai-code-grading-v1.md"
+DOC_FILES = sorted({REPO_ROOT / "README.md", DOCS_DIR / "README.md", GRADING_GUIDE, *DOCS_DIR.rglob("*.md")})
 
 LINK_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+)\)")
 
@@ -76,6 +77,18 @@ def _link_errors(doc: Path) -> list[str]:
 @pytest.mark.parametrize("doc", DOC_FILES, ids=lambda p: str(p.relative_to(REPO_ROOT)))
 def test_relative_links_resolve(doc: Path):
     assert not (broken := _link_errors(doc)), f"{doc.relative_to(REPO_ROOT)} 断链: {broken}"
+
+
+def test_grading_guide_is_reachable_from_readme():
+    # A valid but orphaned document cannot be found from the public docs entry point.
+    index = DOCS_DIR / "README.md"
+    for source, destination in [(REPO_ROOT / "README.md", index), (index, GRADING_GUIDE)]:
+        links = LINK_RE.findall(_outside_fences(source.read_text(encoding="utf-8")))
+        paths = [urlsplit(link) for link in links]
+        assert destination in {
+            (source.parent / unquote(link.path)).resolve()
+            for link in paths if link.path and not (link.scheme or link.netloc)
+        }, f"{source.relative_to(REPO_ROOT)} does not link to {destination.relative_to(REPO_ROOT)}"
 
 
 def test_links_check_chinese_duplicate_and_explicit_anchors(tmp_path):
