@@ -27,3 +27,41 @@ def test_rich_text_accepts_72kb_and_rejects_above_two_mib():
         pass
     else:
         raise AssertionError("oversized rich text must be rejected before writing")
+
+
+def test_mysql_downgrade_checks_every_text_in_bytes_before_first_alter(db_session_factory, monkeypatch):
+    from uuid import uuid4
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    import pytest
+    import sqlalchemy as sa
+
+    from migration_stage_support import load_revision
+
+    engine = db_session_factory.kw["bind"]
+    if engine.dialect.name != "mysql":
+        pytest.skip("Requires the disposable MySQL test database")
+    migration = load_revision("20261222_0001")
+    # Only short-lived, randomly named connection-local tables are touched.
+    table = "tmp_text_guard_" + uuid4().hex
+    monkeypatch.setattr(migration, "_NEW_COLUMNS", ())
+    monkeypatch.setattr(migration, "_WIDE_TEXT_COLUMNS", ((table, "later", True), (table, "first", True)))
+    ceiling = "汉" * 21845  # 65535 bytes; add one ASCII byte to cross the real TEXT limit
+    with engine.connect() as conn, Operations.context(MigrationContext.configure(conn)):
+        conn.exec_driver_sql(f"CREATE TEMPORARY TABLE `{table}` (first MEDIUMTEXT, later MEDIUMTEXT) CHARACTER SET utf8mb4")
+        conn.execute(sa.text(f"INSERT INTO `{table}` (first, later) VALUES (:fits, :oversize)"),
+                     {"fits": ceiling, "oversize": ceiling + "!"})
+        with pytest.raises(RuntimeError, match="later.*65535 bytes"):
+            migration.downgrade()
+
+        def types():
+            return {c["name"]: str(c["type"]).upper() for c in sa.inspect(conn).get_columns(table)}
+
+        assert types() == {"first": "MEDIUMTEXT", "later": "MEDIUMTEXT"}
+        assert conn.exec_driver_sql(f"SELECT OCTET_LENGTH(first), OCTET_LENGTH(later) FROM `{table}`").one() == (65535, 65536)
+        conn.execute(sa.text(f"UPDATE `{table}` SET later=:fits"), {"fits": ceiling})
+        migration.downgrade()
+        assert types() == {"first": "TEXT", "later": "TEXT"}
+        assert conn.exec_driver_sql(f"SELECT first, later FROM `{table}`").one() == (ceiling, ceiling)
+        conn.exec_driver_sql(f"DROP TEMPORARY TABLE `{table}`")
