@@ -71,6 +71,26 @@ const appealKindLabels = {
   practice_submission: '练习提交',
 }
 
+const appealTarget = computed(() => {
+  const { target_kind: kind, target_id: id } = route.query
+  if (typeof kind !== 'string' || !Object.hasOwn(appealKindLabels, kind) ||
+      typeof id !== 'string' || !/^[1-9]\d*$/.test(id)) return null
+  return { kind, id }
+})
+
+const visibleAppeals = computed(() => {
+  const target = appealTarget.value
+  if (!target) return appeals.value
+  return appeals.value.filter(row => row.target_kind === target.kind && String(row.target_id) === target.id)
+})
+
+function showAllAppeals() {
+  const query = { ...route.query }
+  delete query.target_kind
+  delete query.target_id
+  return router.replace({ path: route.path, query })
+}
+
 const typeLabels = {
   grading: '评分',
   appeal: '成绩异议',
@@ -492,17 +512,21 @@ onBeforeUnmount(() => { appealsSeq += 1 })
 
       <template v-else>
         <section aria-label="我的成绩异议" class="appeals-section">
+          <p v-if="appealTarget" class="ws-page-sub">
+            当前查看：{{ appealKindLabel(appealTarget.kind) }} #{{ appealTarget.id }}。
+            <button type="button" class="ws-link" @click="showAllAppeals">查看全部异议</button>
+          </p>
           <DashboardAsyncState
             :loading="appealsLoading"
             :error="appealsFailed"
-            :empty="appeals.length === 0"
-            empty-title="还没有提交过成绩异议"
-            empty-body="点击右上角「申请成绩异议」或在可申诉的提交详情页发起复核。"
+            :empty="visibleAppeals.length === 0"
+            :empty-title="appealTarget ? '最近的记录中未找到本次提交的异议' : '还没有提交过成绩异议'"
+            :empty-body="appealTarget ? '' : '点击右上角「申请成绩异议」或在可申诉的提交详情页发起复核。'"
             @retry="loadAppeals"
           >
             <div class="appeal-list">
               <article
-                v-for="appeal in appeals"
+                v-for="appeal in visibleAppeals"
                 :key="appeal.id"
                 class="appeal-card"
                 :data-status="appeal.status"
