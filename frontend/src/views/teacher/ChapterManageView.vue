@@ -1309,7 +1309,7 @@ onBeforeUnmount(() => {
                       @click="toggleChapter(chapter.id)"
                     >
                       <AppIcon :name="expanded[chapter.id] ? 'chevron-down' : 'chevron-right'" :size="17" />
-                      <span class="chapter-label">第 {{ index + 1 }} 章</span>
+                      <span v-if="!/^第\s*[0-9一二三四五六七八九十百零〇]+\s*章/.test(chapter.title)" class="chapter-label">第 {{ index + 1 }} 章</span>
                       <span class="chapter-title-text">{{ chapter.title }}</span>
                     </button>
                   </h3>

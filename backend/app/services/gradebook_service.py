@@ -1847,6 +1847,7 @@ def read_book(db, offering_id, actor, *, include_draft=False):
     term = db.get(AcademicTerm, offering.academic_term_id)
     klass = db.get(TeachingClass, offering.teaching_class_id) if offering.teaching_class_id else None
     return {'offering_id': offering_id, 'revision': book.revision if book else 0,
+            'config_saved': book is not None,
             'read_only': offering_read_only(offering, term, klass),
             'roster_count': db.scalar(select(func.count()).select_from(OfferingEnrollment).where(
                 OfferingEnrollment.offering_id == offering_id,

@@ -103,15 +103,16 @@ const donutStyle = computed(() => {
   return { background: `conic-gradient(var(--ta-green) 0 ${rate}%, var(--ta-danger) ${rate}% 100%)` }
 })
 const statusTabs = computed(() => {
+  const ready = !loading.value && !loadError.value
   const c = counts.value
   const tabs = [
-    { key: 'all', label: '全部', count: c.totalPeople ?? total.value },
-    { key: 'not_entered', label: '未入场', count: c.notEntered },
-    { key: 'in_progress', label: '作答中', count: c.inProgress },
-    { key: 'submitted_total', label: '已交卷', count: c.submittedTotal },
-    { key: 'review_required', label: '待复核', count: c.reviewRequired },
+    { key: 'all', label: '全部', count: ready ? (c.totalPeople ?? total.value) : null },
+    { key: 'not_entered', label: '未入场', count: ready ? c.notEntered : null },
+    { key: 'in_progress', label: '作答中', count: ready ? c.inProgress : null },
+    { key: 'submitted_total', label: '已交卷', count: ready ? c.submittedTotal : null },
+    { key: 'review_required', label: '待复核', count: ready ? c.reviewRequired : null },
   ]
-  if ((c.outOfRoster || 0) > 0) tabs.push({ key: 'out_of_roster', label: '名单外', count: c.outOfRoster })
+  if (ready && (c.outOfRoster || 0) > 0) tabs.push({ key: 'out_of_roster', label: '名单外', count: c.outOfRoster })
   return tabs
 })
 function isTabActive(key) {

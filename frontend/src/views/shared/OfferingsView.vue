@@ -132,22 +132,49 @@ function closedTerm(row) {
 }
 function readonlyText(row) {
   if (closedTerm(row)) return '学期已关闭 · 只读'
+  if (row.status === 'pending_assignment') return '待确认 · 未激活'
+  if (row.status === 'archived') return '已归档 · 只读'
   if (row.read_only || row.readonly) return '只读'
   return ''
 }
-function syncUrl() {
-  if (!auth.isTeacher || typeof router.replace !== 'function') return
+function buildListQuery() {
   const query = {}
   if (filters.value.q.trim()) query.q = filters.value.q.trim()
-  if (filters.value.status && filters.value.status !== 'active') query.status = filters.value.status
+  if (auth.isTeacher) {
+    if (filters.value.status && filters.value.status !== 'active') query.status = filters.value.status
+  } else {
+    if (filters.value.status) query.status = filters.value.status
+    if (adminFilters.value.term_id) query.term_id = String(adminFilters.value.term_id)
+    if (adminFilters.value.teacher_name) query.teacher_name = adminFilters.value.teacher_name
+    if (route?.query?.create === '1') query.create = '1'
+  }
   if (page.value > 1) query.page = String(page.value)
-  router.replace({ query })
+  return query
+}
+function currentListReturnPath() {
+  const base = areaPath('/offerings')
+  const params = new URLSearchParams()
+  const query = buildListQuery()
+  for (const [k, v] of Object.entries(query)) {
+    if (k !== 'create' && v) params.set(k, String(v))
+  }
+  const qs = params.toString()
+  return qs ? `${base}?${qs}` : base
+}
+function syncUrl() {
+  if ((!auth.isTeacher && !auth.isAdmin) || typeof router.replace !== 'function') return
+  router.replace({ query: buildListQuery() })
 }
 function restoreFromQuery() {
-  if (!auth.isTeacher) return
   const query = route?.query || {}
   if (typeof query.q === 'string') filters.value.q = query.q.slice(0, 100)
-  if (teacherTabs.some(tab => tab.value === query.status)) filters.value.status = query.status
+  if (auth.isTeacher) {
+    if (teacherTabs.some(tab => tab.value === query.status)) filters.value.status = query.status
+  } else if (auth.isAdmin) {
+    if (adminTabs.some(tab => tab.value === query.status)) filters.value.status = query.status
+    if (typeof query.term_id === 'string') adminFilters.value.term_id = query.term_id
+    if (typeof query.teacher_name === 'string') adminFilters.value.teacher_name = query.teacher_name
+  }
   const restoredPage = Number(query.page)
   if (Number.isInteger(restoredPage) && restoredPage > 1) page.value = restoredPage
 }
@@ -184,15 +211,15 @@ async function load({ keepNotice = false } = {}) {
 async function changePage(next) {
   if (creating.value) return
   page.value = next
-  if (useAdminOptionFilter.value) return
   syncUrl()
+  if (useAdminOptionFilter.value) return
   await load()
 }
 async function applyFilters() {
   clearTimeout(adminSearchTimer)
   page.value = 1
-  if (useAdminOptionFilter.value) return
   syncUrl()
+  if (useAdminOptionFilter.value) return
   await load()
 }
 async function resetFilters() {
@@ -206,6 +233,7 @@ async function resetFilters() {
 }
 function onAdminOptionFilterChange() {
   page.value = 1
+  syncUrl()
   if (!useAdminOptionFilter.value) load()
 }
 function onAdminSearchInput() {
@@ -213,6 +241,7 @@ function onAdminSearchInput() {
   clearTimeout(adminSearchTimer)
   adminSearchTimer = setTimeout(() => {
     page.value = 1
+    syncUrl()
     if (!useAdminOptionFilter.value) load()
   }, 250)
 }
@@ -413,7 +442,13 @@ async function create() {
   }
 }
 function openOffering(row) {
-  router.push(areaPath(`/offerings/${row.id}`))
+  const returnTo = currentListReturnPath()
+  const base = areaPath(`/offerings/${row.id}`)
+  if (returnTo !== areaPath('/offerings')) {
+    router.push({ path: base, query: { return_to: returnTo } })
+  } else {
+    router.push(base)
+  }
 }
 function openGrades(row) {
   router.push(areaPath(`/courses/${row.course_id}/manage?tab=grades&offering_id=${row.id}`))
@@ -426,7 +461,7 @@ function openMaterials(row) {
   }
 }
 function openRoster(row) {
-  router.push(areaPath(`/offerings/${row.id}`))
+  openOffering(row)
 }
 function rowActions() {
   return [

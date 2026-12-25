@@ -15,10 +15,12 @@ const props = defineProps({
   hiddenTests: { type: String, default: '' },
   /** 当前题目函数名（生成 pytest 时使用） */
   functionName: { type: String, default: 'solution' },
-  /** 题目 id（新建题目为 null，运行测试按钮禁用） */
+  /** 新建题目尚未保存时为 null */
   questionId: { type: Number, default: null },
   /** 运行测试结果（父组件调用 sample-run 后传入） */
   runResult: { type: Object, default: null },
+  /** 当前题目是否有未保存到服务端的草稿修改（含行内暂存的公开样例） */
+  questionDirty: { type: Boolean, default: false },
   /** 是否展示公开样例运行按钮（考试题暂不提供 sample-run 端点） */
   showRun: { type: Boolean, default: true },
 })
@@ -371,23 +373,68 @@ watch(privatePytestText, (v) => {
   if (privateTab.value === 'pytest') emitHidden(v)
 })
 
-// ── 运行测试结果文案 ────────────────────────────────────────────────
+// ── 运行测试结果文案（兼容全部 AssignmentSampleRunResponse 状态） ────
 const runStatusText = computed(() => {
   const r = props.runResult
   if (!r) return ''
-  switch (r.status) {
-    case 'running': return '运行中…'
-    case 'passed': return `✓ 全部通过${r.execution_time_ms ? `（${r.execution_time_ms}ms）` : ''}`
-    case 'failed': return '✗ 测试失败'
-    case 'no_public_cases': return '暂无公开样例，无法运行'
-    case 'import_not_allowed': return `导入被拦截：${r.diagnostic?.message || '包含未允许的导入'}`
-    case 'import_not_installed': return `环境未安装：${r.diagnostic?.message || ''}`
-    case 'error': return r.message || '运行失败'
-    default: return r.message || r.status || ''
+  const passed = r.tests_passed ?? r.passed
+  const total = r.tests_total ?? r.total
+  const ratio = passed != null && total != null ? `（${passed}/${total} 通过）` : ''
+  const ms = r.execution_time_ms ? ` · ${r.execution_time_ms}ms` : ''
+  const detail = r.error_message || r.message || r.diagnostic?.message || ''
+  switch (String(r.status || '').toLowerCase()) {
+    case 'running': return '正在运行公开样例…'
+    case 'accepted':
+    case 'passed':
+    case 'pass':
+    case 'success':
+      return `✓ 全部通过${ratio}${ms}`
+    case 'wrong_answer':
+    case 'failed':
+    case 'fail':
+      return `✗ 测试未通过${ratio}${detail ? `：${detail}` : ''}`
+    case 'empty_code':
+      return detail || '代码为空，请先填写可运行代码后再试跑公开样例'
+    case 'compile_error':
+      return `✗ 语法 / 编译错误${detail ? `：${detail}` : ''}`
+    case 'runtime_error':
+      return `✗ 运行错误${ratio}${detail ? `：${detail}` : ''}`
+    case 'time_limit_exceeded':
+      return `✗ 运行超时${detail ? `：${detail}` : ''}`
+    case 'no_public_cases':
+      return detail || '暂无公开样例，无法运行'
+    case 'import_not_allowed':
+      return `导入被拦截：${detail || '包含未允许的导入'}`
+    case 'import_not_installed':
+      return `环境未安装：${detail || ''}`
+    case 'system_error':
+    case 'error':
+      return detail || '运行失败'
+    default:
+      return detail || r.status || ''
   }
 })
 
-const runStatusClass = computed(() => props.runResult?.status || '')
+const runStatusClass = computed(() => {
+  const s = String(props.runResult?.status || '').toLowerCase()
+  if (['accepted', 'passed', 'pass', 'success'].includes(s)) return 'passed'
+  if (s === 'running') return 'running'
+  if (['wrong_answer', 'failed', 'fail', 'compile_error', 'runtime_error', 'time_limit_exceeded'].includes(s)) return 'failed'
+  if (s) return 'error'
+  return ''
+})
+
+const runFailedCases = computed(() => {
+  const list = Array.isArray(props.runResult?.cases) ? props.runResult.cases : []
+  return list.filter((c) => c && c.passed === false)
+})
+
+const showRunOutput = computed(() => {
+  const r = props.runResult
+  if (!r || !r.output) return false
+  const s = String(r.status || '').toLowerCase()
+  return !['running', 'accepted', 'passed', 'pass', 'success'].includes(s)
+})
 
 // 私有导入面板 state
 const privateImportOpen = ref(false)
@@ -425,18 +472,28 @@ const privateImportError = ref('')
             v-if="showRun"
             type="button"
             class="btn btn-sm qe-cases__run"
-            :disabled="!questionId"
-            :title="questionId ? '运行全部公开样例' : '请先保存题目后再运行测试'"
+            :disabled="!!editingKey || runResult?.status === 'running' || (!questionId && !rows.length)"
+            :title="editingKey ? '请先暂存或取消当前行' : (questionDirty || !questionId ? '将先保存当前题目再运行全部公开样例' : '运行全部公开样例')"
             @click="emit('run-sample')"
           >▶ 运行测试</button>
         </div>
         <div class="qe-cases__count-hint">共 {{ rows.length }} 条 / 显示 {{ rangeStart }}–{{ rangeEnd }}</div>
       </div>
 
+      <p v-if="showRun && editingKey" class="qe-cases__stage-hint" role="status">请先暂存或取消当前行，再运行测试。</p>
+      <p v-else-if="showRun && questionDirty && rows.length" class="qe-cases__stage-hint" role="status">
+        行内修改仅暂存于当前草稿；点击「运行测试」会自动保存题目后试跑，或点击「保存题目」统一提交。
+      </p>
+
       <!-- 运行结果条 -->
       <div v-if="runResult" class="qe-cases__result" :class="'qe-cases__result--' + runStatusClass">
-        {{ runStatusText }}
-        <pre v-if="runResult.status === 'failed' && runResult.output" class="qe-cases__result-output">{{ runResult.output }}</pre>
+        <span>{{ runStatusText }}</span>
+        <ul v-if="runFailedCases.length" class="qe-cases__result-cases">
+          <li v-for="(item, idx) in runFailedCases.slice(0, 5)" :key="idx">
+            样例 #{{ item.index ?? idx + 1 }}：{{ item.error || (item.actual !== undefined ? `期望 ${JSON.stringify(item.expected)}，实际 ${JSON.stringify(item.actual)}` : '未通过') }}
+          </li>
+        </ul>
+        <pre v-if="showRunOutput" class="qe-cases__result-output">{{ runResult.output }}</pre>
       </div>
 
       <!-- 批量导入面板 -->
@@ -492,7 +549,7 @@ const privateImportError = ref('')
                 </td>
                 <td class="qe-cases__ops">
                   <button type="button" class="qe-cases__op" title="添加一个参数" @click="addArgInput">+ 参数</button>
-                  <button type="button" class="qe-cases__op qe-cases__op--save" @click="saveEdit">保存</button>
+                  <button type="button" class="qe-cases__op qe-cases__op--save" title="暂存本行到当前题目草稿" @click="saveEdit">暂存行</button>
                   <button type="button" class="qe-cases__op" @click="cancelEdit">取消</button>
                 </td>
               </template>
@@ -750,6 +807,19 @@ const privateImportError = ref('')
 .qe-cases__result--failed { background: var(--danger-bg); color: var(--danger); }
 .qe-cases__result--error { background: var(--warning-bg); color: var(--warning); }
 .qe-cases__result--running { background: var(--info-bg); color: var(--info); }
+
+.qe-cases__stage-hint {
+  margin: 0 0 10px;
+  font-size: var(--text-xs);
+  color: var(--muted);
+}
+
+.qe-cases__result-cases {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  font-weight: 400;
+}
 
 .qe-cases__result-output {
   margin: 0;

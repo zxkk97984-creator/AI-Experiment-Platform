@@ -141,6 +141,14 @@ describe('课程管理页 ChapterManageView', () => {
     expect(wrapper.findAll('.course-sections .tab').map(tab => tab.text())).toEqual(['课程内容', '课程资料', '成绩管理', '课程设置'])
   })
 
+  it('已有编号的章节标题只展示一个章号', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({ data: [{ ...chapterData(), title: '第1章 Python 环境与基本语法' }] })
+    const wrapper = await mountPage()
+    await flushPromises()
+    expect(wrapper.get('.chapter-toggle').text()).toBe('第1章 Python 环境与基本语法')
+  })
+
   it('从批改进入时定位对应章节并保留返回路径，拒绝跨角色的返回地址', async () => {
     coursesAPI.get.mockResolvedValue({ data: courseData })
     coursesAPI.getChapters.mockResolvedValue({

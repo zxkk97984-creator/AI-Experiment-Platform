@@ -39,6 +39,7 @@ const meta = ref({})
 const busyId = ref(null)
 const pendingAction = ref(null)
 const preflightProblems = ref([])
+const preflightReady = ref(false)
 let composing = false
 
 const STATUS_TABS = [
@@ -81,7 +82,10 @@ const { loading, error, forbidden, quotaExhausted, load } = usePracticeLoad(asyn
 
 const preflightGuard = createLatestRequestGuard()
 async function loadPreflightSummary() {
-  if (typeof adminPracticeAPI.getAiPreflight !== 'function') return
+  if (typeof adminPracticeAPI.getAiPreflight !== 'function') {
+    preflightReady.value = true
+    return
+  }
   const request = preflightGuard.begin()
   try {
     const res = await Promise.resolve(adminPracticeAPI.getAiPreflight())
@@ -89,8 +93,12 @@ async function loadPreflightSummary() {
     preflightProblems.value = Array.isArray(res?.data?.problems) ? res.data.problems : []
   } catch {
     if (preflightGuard.isLatest(request)) preflightProblems.value = []
+  } finally {
+    if (preflightGuard.isLatest(request)) preflightReady.value = true
   }
 }
+
+const listBusy = computed(() => loading.value || (!preflightReady.value && !forbidden.value && !error.value))
 
 const unreadyMap = computed(() => {
   const map = new Map()
@@ -355,7 +363,7 @@ onBeforeUnmount(() => {
           练习使用独立队列，不会挤占正式作业与考试的判题容量；学生端会看到「排队中（第 N 位）」。
         </PracticeNotice>
 
-        <div v-if="preflightProblems.length" class="ws-alert is-warning preflight-bar" role="status">
+        <div v-if="preflightReady && !listBusy && preflightProblems.length" class="ws-alert is-warning preflight-bar" role="status">
           <span>
             当前有 <strong class="ws-mono">{{ preflightProblems.length }}</strong> 道已发布题目缺少 AI 评分规则，切换为 AI 综合判题前需补齐。
           </span>
@@ -415,7 +423,7 @@ onBeforeUnmount(() => {
         </form>
 
         <DashboardAsyncState
-          :loading="loading"
+          :loading="listBusy"
           :error="listErrorVisible(error, forbidden)"
           :empty="!problems.length"
           :empty-title="hasFilters ? '没有符合条件的题目' : '题库还没有题目'"
@@ -487,7 +495,7 @@ onBeforeUnmount(() => {
         </DashboardAsyncState>
 
         <WsPagination
-          v-if="!loading && problems.length"
+          v-if="!listBusy && problems.length"
           :page="page"
           :page-size="PAGE_SIZE"
           :total="total"

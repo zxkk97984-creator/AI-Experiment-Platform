@@ -362,8 +362,8 @@ function submissionScore(row) {
   return '—'
 }
 function testsText(row) {
-  if (row?.tests_total == null) return '—'
-  return `${row.tests_passed ?? 0} / ${row.tests_total}`
+  if (!(row?.tests_total > 0)) return '—'
+  return `${row.tests_passed ?? '—'} / ${row.tests_total}`
 }
 function formatSubmissionTime(value) {
   if (!value) return ''
@@ -743,7 +743,7 @@ onBeforeUnmount(() => {
                   @click="activeTab = tab.key"
                   @keydown="onTabKeydown($event, index)"
                 >
-                  <span>{{ tab.label }}</span><span class="tab-count">{{ tab.count }} {{ tab.unit }}</span>
+                  <span>{{ tab.label }}</span><span class="tab-count">{{ dashboardLoading || dashboardError ? '—' : `${tab.count} ${tab.unit}` }}</span>
                 </button>
               </div>
               <label class="task-search">

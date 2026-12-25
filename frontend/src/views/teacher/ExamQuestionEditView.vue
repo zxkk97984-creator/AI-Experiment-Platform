@@ -863,10 +863,15 @@ onBeforeUnmount(() => {
             <span v-if="exam" class="ta-badge" :class="exam.status === 'draft' ? '' : 'is-green'">{{ exam.status === 'draft' ? '草稿' : '已发布' }}</span>
           </div>
           <div class="exam-crumbs">
-            <template v-if="exam?.course_title"><span>{{ exam.course_title }}</span><span class="exam-crumb-sep">/</span></template>
-            <span>{{ exam?.offering_id ? '本班考试' : '课程考试' }}</span>
-            <span class="exam-crumb-sep">/</span>
-            <span>{{ questions.length }} 道题，满分 {{ formatScore(totalPoints) }} 分</span>
+            <template v-if="loading && !exam">
+              <span>正在加载试卷信息…</span>
+            </template>
+            <template v-else-if="exam">
+              <template v-if="exam.course_title"><span>{{ exam.course_title }}</span><span class="exam-crumb-sep">/</span></template>
+              <span>{{ exam.offering_id ? '本班考试' : '课程考试' }}</span>
+              <span class="exam-crumb-sep">/</span>
+              <span>{{ questions.length }} 道题，满分 {{ formatScore(totalPoints) }} 分</span>
+            </template>
           </div>
         </div>
         <div class="ta-page-actions">

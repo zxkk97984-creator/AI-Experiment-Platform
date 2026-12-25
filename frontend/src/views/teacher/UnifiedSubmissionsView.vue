@@ -70,6 +70,7 @@ const originFrom = ref(initial.from)
 const items = ref([])
 const loading = ref(true)
 const loadError = ref(false)
+const summaryLoaded = ref(false)
 const total = ref(0)
 const payloadReadonly = ref(false)
 const summary = reactive({ total: 0, pending: 0, graded: 0, review: 0, failed: 0 })
@@ -237,13 +238,13 @@ const hasNarrowFilters = computed(() => Boolean(
 ))
 const hasAnyFilter = computed(() => Boolean(hasNarrowFilters.value || filters.status !== 'pending'))
 const tabs = computed(() => [
-  { key: 'pending', label: '待处理', count: Number(summary.pending || 0) + Number(summary.review || 0) },
-  { key: 'pending_grading', label: '待评分', count: Number(summary.pending || 0) },
-  { key: 'review_required', label: '需复核', count: Number(summary.review || 0) },
-  { key: 'graded', label: '已评分', count: Number(summary.graded || 0) },
-  ...(Number(summary.failed || 0) > 0 || filters.status === 'failed'
-    ? [{ key: 'failed', label: '失败', count: Number(summary.failed || 0) }] : []),
-  { key: 'all', label: '全部记录', count: Number(summary.total || 0) },
+  { key: 'pending', label: '待处理', count: summaryLoaded.value ? Number(summary.pending || 0) + Number(summary.review || 0) : '—' },
+  { key: 'pending_grading', label: '待评分', count: summaryLoaded.value ? Number(summary.pending || 0) : '—' },
+  { key: 'review_required', label: '需复核', count: summaryLoaded.value ? Number(summary.review || 0) : '—' },
+  { key: 'graded', label: '已评分', count: summaryLoaded.value ? Number(summary.graded || 0) : '—' },
+  ...((summaryLoaded.value && Number(summary.failed || 0) > 0) || filters.status === 'failed'
+    ? [{ key: 'failed', label: '失败', count: summaryLoaded.value ? Number(summary.failed || 0) : '—' }] : []),
+  { key: 'all', label: '全部记录', count: summaryLoaded.value ? Number(summary.total || 0) : '—' },
 ])
 const currentTabLabel = computed(() => tabs.value.find((tab) => tab.key === filters.status)?.label || '提交')
 const footerSummary = computed(() => `${currentTabLabel.value} ${total.value} 份`)
@@ -299,6 +300,7 @@ function syncUrl() {
 
 async function load() {
   const token = requestGuard.begin()
+  summaryLoaded.value = false
   loading.value = true
   loadError.value = false
   try {
@@ -322,6 +324,7 @@ async function load() {
     items.value = Array.isArray(res.data?.items) ? res.data.items : []
     total.value = Number(res.data?.total || 0)
     Object.assign(summary, { total: 0, pending: 0, graded: 0, review: 0, failed: 0 }, res.data?.summary || {})
+    summaryLoaded.value = res.data?.summary != null
     payloadReadonly.value = Boolean(res.data?.read_only ?? res.data?.readonly ?? false)
     if (restoreScrollOnLoad) {
       restoreScrollOnLoad = false

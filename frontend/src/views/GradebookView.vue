@@ -47,6 +47,7 @@ const adjustmentReason = ref('')
 const adjustError = ref('')
 const busy = ref(false)
 const loading = ref(false)
+const offeringsLoading = ref(true)
 const draftLoading = ref(false)
 const error = ref('')
 const message = ref('')
@@ -126,8 +127,10 @@ const weightTotal = computed(() => formatWeight(weightTotalRaw.value))
 const blockers = computed(() => data.value?.draft?.blockers || [])
 const canEditSheet = computed(() => !isStudent.value && !readOnly.value && !viewing.value && Boolean(data.value?.draft))
 const savedConfig = computed(() => normalizeLoadedConfig(data.value?.config))
+const configSaved = computed(() => Boolean(data.value && (data.value.config_saved ?? Number(data.value.revision || 0) > 0)))
 const configDirty = computed(() => !isStudent.value && data.value
   && JSON.stringify(canonicalConfig(config.value)) !== JSON.stringify(canonicalConfig(savedConfig.value)))
+const configReady = computed(() => configSaved.value && !configDirty.value)
 const pendingColumns = computed(() => (isStudent.value || viewing.value ? [] : config.value
   .flatMap(category => (category.columns || [])
     .filter(column => category.weight_mode === 'custom'
@@ -353,12 +356,13 @@ const pageSubParts = computed(() => {
     rolePart,
   ].filter(Boolean)
 })
-const canPublish = computed(() => !readOnly.value && !viewing.value && Boolean(data.value?.draft?.preview_hash)
-  && rows.value.length > 0 && blockerSummary.value.total === 0 && !configDirty.value)
+const canPublish = computed(() => !readOnly.value && !viewing.value && configReady.value
+  && Boolean(data.value?.draft?.preview_hash) && rows.value.length > 0 && blockerSummary.value.total === 0)
 const publishBlockedReason = computed(() => {
   if (isStudent.value) return ''
   if (readOnly.value) return '该授课班级或学期已归档，成绩只读，不能发布。'
   if (viewing.value) return '正在查看历史版本，请先返回当前草稿后再发布。'
+  if (!configSaved.value) return '当前仍为默认计分模板，请先在「计分设置」保存栏目与比例以生成成绩汇总。'
   if (configDirty.value) return '计分设置尚未保存，请先保存或放弃修改后再发布。'
   if (draftLoading.value) return '正在汇总成绩，请稍候。'
   if (!data.value?.draft?.preview_hash) return '成绩预览尚未就绪，暂时不能发布。'
@@ -686,8 +690,9 @@ function cancelSwitchOffering() {
   if (route?.path && String(route.query?.offering_id || '') !== String(offeringId.value)) syncOfferingQuery(offeringId.value)
 }
 
-onMounted(async () => {
-  window.addEventListener('beforeunload', onBeforeUnload)
+async function loadOfferings() {
+  error.value = ''
+  offeringsLoading.value = true
   try {
     const result = await gradebookAPI.offerings()
     if (!pageActive) return
@@ -702,6 +707,11 @@ onMounted(async () => {
     syncOfferingQuery(offeringId.value)
     await load()
   } catch (e) { if (pageActive) error.value = errorMessage(e) }
+  finally { if (pageActive) offeringsLoading.value = false }
+}
+onMounted(() => {
+  window.addEventListener('beforeunload', onBeforeUnload)
+  void loadOfferings()
 })
 onBeforeUnmount(() => {
   pageActive = false
@@ -1360,12 +1370,15 @@ async function locateBlocker(item) {
       <span>{{ message }}</span>
     </div>
 
-    <section v-if="loading" class="ta-panel gb-state" role="status">
+    <section v-if="loading || offeringsLoading" class="ta-panel gb-state" role="status">
       <span class="gb-spinner" aria-hidden="true"><AppIcon name="refresh" :size="18" /></span>
       <div>
         <strong>正在加载成绩簿…</strong>
         <p class="gb-hint">正在同步班级名单、栏目草稿与官方版本。</p>
       </div>
+    </section>
+    <section v-else-if="error && !offerings.length" class="ta-panel gb-state">
+      <button class="ta-btn" type="button" @click="loadOfferings">重新加载授课班级</button>
     </section>
     <section v-else-if="!offerings.length" class="ta-panel gb-state">
       <AppIcon name="info" :size="18" />
@@ -1773,7 +1786,7 @@ async function locateBlocker(item) {
             <div class="gb-config-actions">
               <span v-if="data.revision > 0 && !configDirty" class="gb-hint">没有需要保存的修改</span>
               <button v-if="configDirty" type="button" class="ta-btn ta-btn-ghost" :disabled="busy" @click="discardConfig">放弃修改</button>
-              <button type="submit" class="ta-btn ta-btn-primary gb-save-config" :disabled="busy || (data.revision > 0 && !configDirty)">
+              <button type="submit" class="ta-btn ta-btn-primary gb-save-config" :disabled="busy || configReady">
                 <AppIcon name="save" :size="14" /><span>保存栏目与比例</span>
               </button>
             </div>
@@ -1808,8 +1821,9 @@ async function locateBlocker(item) {
             </div>
             <span v-if="readOnly" class="ta-badge">只读</span>
             <span v-else-if="draftLoading" class="ta-badge">正在汇总成绩</span>
-            <span v-else-if="!data.draft?.preview_hash" class="ta-badge is-warn">成绩预览未就绪</span>
+            <span v-else-if="!configSaved" class="ta-badge is-warn">计分设置未保存</span>
             <span v-else-if="configDirty" class="ta-badge is-warn">计分设置未保存</span>
+            <span v-else-if="!data.draft?.preview_hash" class="ta-badge is-warn">成绩预览未就绪</span>
             <span v-else-if="!rows.length" class="ta-badge is-warn">班级暂无学生</span>
             <span v-else class="ta-badge" :class="blockerSummary.total ? 'is-warn' : 'is-green'">{{ blockerSummary.total ? `${blockerSummary.total} 项待处理` : '成绩已就绪' }}</span>
           </header>
@@ -1846,10 +1860,23 @@ async function locateBlocker(item) {
               </details>
 
               <ul class="gb-checklist">
-                <li :class="{ ok: !configDirty }"><AppIcon :name="configDirty ? 'warning' : 'check'" :size="15" />计分设置{{ configDirty ? '有未保存修改' : '已保存' }}</li>
-                <li :class="{ ok: Boolean(data.draft?.preview_hash) }"><AppIcon :name="data.draft?.preview_hash ? 'check' : 'warning'" :size="15" />{{ draftLoading ? '正在汇总成绩' : data.draft?.preview_hash ? '成绩汇总已就绪' : '成绩汇总尚未完成' }}</li>
-                <li :class="{ ok: blockerSummary.total === 0 }"><AppIcon :name="blockerSummary.total ? 'warning' : 'check'" :size="15" />待处理项 {{ data.draft ? blockerSummary.total : '—' }} 项</li>
-                <li :class="{ ok: rows.length > 0 }"><AppIcon :name="rows.length ? 'check' : 'warning'" :size="15" />班级名单 {{ rows.length }} 人</li>
+                <li :class="{ ok: configReady }">
+                  <AppIcon :name="configReady ? 'check' : 'warning'" :size="15" />
+                  <span>{{ !configSaved ? '计分设置尚未保存（当前为默认模板）' : configDirty ? '计分设置有未保存修改' : '计分设置已保存' }}</span>
+                  <button v-if="!configReady" type="button" class="ta-link" @click="goToConfig">去设置计分</button>
+                </li>
+                <li :class="{ ok: Boolean(data.draft?.preview_hash) }">
+                  <AppIcon :name="data.draft?.preview_hash ? 'check' : 'warning'" :size="15" />
+                  <span>{{ draftLoading ? '正在汇总成绩' : data.draft?.preview_hash ? '成绩汇总已就绪' : !configSaved ? '保存计分设置后将自动生成成绩汇总' : '成绩汇总尚未完成' }}</span>
+                </li>
+                <li :class="{ ok: Boolean(data.draft) && blockerSummary.total === 0 }">
+                  <AppIcon :name="data.draft && blockerSummary.total === 0 ? 'check' : 'warning'" :size="15" />
+                  <span>待处理项 {{ data.draft ? blockerSummary.total : '—' }} 项</span>
+                </li>
+                <li :class="{ ok: (rosterCount ?? rows.length) > 0 }">
+                  <AppIcon :name="(rosterCount ?? rows.length) > 0 ? 'check' : 'warning'" :size="15" />
+                  <span>班级名单 {{ rosterCount ?? rows.length }} 人</span>
+                </li>
               </ul>
 
               <p v-if="!readOnly && configDirty" class="gb-hint gb-hint--warn">栏目与比例有未保存的修改，请先保存后再发布成绩。</p>
@@ -2303,6 +2330,7 @@ async function locateBlocker(item) {
 .gb-checklist { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 16px; margin: 0; padding: 0; list-style: none; }
 .gb-checklist li { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 7px 0; border-bottom: 1px solid var(--ta-line, #e1e4df); color: var(--ta-muted, #66706c); font-size: 13px; }
 .gb-checklist li .app-icon { color: #b67b25; flex: none; }
+.gb-checklist li .ta-link { flex: none; white-space: nowrap; }
 .gb-checklist li.ok { color: #202827; }
 .gb-checklist li.ok .app-icon { color: var(--ta-green, #136548); }
 .gb-form { display: grid; gap: 10px; }

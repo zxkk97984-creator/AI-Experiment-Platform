@@ -7,8 +7,28 @@ export const useAppStore = defineStore('app', () => {
   const mobileNavOpen = ref(false)
   const toastMessage = ref('')
   const toastType = ref('info')
+  const routeNavigating = ref(false)
+  const routeProgressVisible = ref(false)
   let toastTimer
-  onScopeDispose(() => clearTimeout(toastTimer))
+  let routeProgressTimer
+  onScopeDispose(() => {
+    clearTimeout(toastTimer)
+    clearTimeout(routeProgressTimer)
+  })
+
+  function startRouteNavigation() {
+    routeNavigating.value = true
+    clearTimeout(routeProgressTimer)
+    routeProgressTimer = setTimeout(() => {
+      if (routeNavigating.value) routeProgressVisible.value = true
+    }, 120)
+  }
+
+  function finishRouteNavigation() {
+    clearTimeout(routeProgressTimer)
+    routeNavigating.value = false
+    routeProgressVisible.value = false
+  }
 
   function toggleSidebar() {
     sidebarCollapsed.value = !sidebarCollapsed.value
@@ -29,6 +49,8 @@ export const useAppStore = defineStore('app', () => {
   return {
     sidebarCollapsed, mobileNavOpen,
     toastMessage, toastType,
+    routeNavigating, routeProgressVisible,
+    startRouteNavigation, finishRouteNavigation,
     toggleSidebar, openMobileNav, closeMobileNav, toggleMobileNav,
     showToast,
   }

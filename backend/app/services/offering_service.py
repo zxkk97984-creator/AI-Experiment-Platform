@@ -173,6 +173,10 @@ def require_offering(db, ident, user, write=False):
     if not allowed:
         raise api_error(403, 'FORBIDDEN', '无权访问该班级的教学数据')
     if write and offering_read_only(offering, term, klass):
+        if term is not None and term.status == 'closed':
+            raise api_error(409, 'OFFERING_READ_ONLY', '所属学期已关闭，当前教学班只读')
+        if offering.status == 'pending_assignment':
+            raise api_error(409, 'OFFERING_READ_ONLY', '教学班尚待确认激活，当前不可修改名单或任务')
         raise api_error(409, 'OFFERING_READ_ONLY', '授课实例、班级或学期已归档，当前只读')
     return offering
 

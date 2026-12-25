@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
 
 import { homeForRole, ROLE_HOME } from '../roleHome.js'
 
@@ -17,6 +18,8 @@ vi.mock('../../stores/auth.js', () => ({
 }))
 
 import router from '../index.js'
+
+beforeEach(() => setActivePinia(createPinia()))
 
 async function navigate(path) {
   await router.push(path)

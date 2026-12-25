@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { installLeaveGuard } from '../composables/useLeaveGuard.js'
+import { useAppStore } from '../stores/app.js'
 import { useAuthStore } from '../stores/auth.js'
 import { homeForRole } from './roleHome.js'
 import { legacyCourseRedirect } from './studentCourseNavigation.js'
@@ -125,8 +126,13 @@ const router = createRouter({
 
 let fetchMePromise = null
 
+let navigatingTo = null
 router.beforeEach(async (to, from, next) => {
   const auth = useAuthStore()
+  if (to.fullPath !== from.fullPath) {
+    navigatingTo = to
+    useAppStore().startRouteNavigation()
+  }
 
   // Guest-only pages (login/welcome)
   if (to.meta.guest) {
@@ -168,5 +174,14 @@ router.beforeEach(async (to, from, next) => {
 })
 
 installLeaveGuard(router)
+
+function finishNavigation(to) {
+  // 较慢的旧导航被取消时，不能提前解除新导航对旧页面的交互锁。
+  if (to !== navigatingTo) return
+  navigatingTo = null
+  useAppStore().finishRouteNavigation()
+}
+router.afterEach(finishNavigation)
+router.onError((_error, to) => finishNavigation(to))
 
 export default router

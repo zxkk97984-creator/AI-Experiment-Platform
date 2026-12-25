@@ -6,6 +6,7 @@ import StudentSidebar from './StudentSidebar.vue'
 import WsDialog from '../../workspace/WsDialog.vue'
 import { hasOpenOverlayLayer } from '../../workspace/overlayStack.js'
 import { useAuthStore } from '../../../stores/auth.js'
+import { useAppStore } from '../../../stores/app.js'
 import { resetStudentContext } from '../../../stores/studentContext.js'
 import {
   clearDraftSources,
@@ -26,6 +27,7 @@ const props = defineProps({
 const route = useRoute()
 const router = useRouter()
 const auth = useAuthStore()
+const app = useAppStore()
 const topbarRef = ref(null)
 const navOpen = ref(false)
 const mobile = typeof window !== 'undefined' ? window.matchMedia?.('(max-width: 1120px)') : null
@@ -158,7 +160,12 @@ onBeforeUnmount(() => {
           <slot name="sidebar" v-bind="slotProps" />
         </template>
       </StudentSidebar>
-      <main class="ws-main" :inert="navOpen" :class="{ 'is-full': isFull }">
+      <main
+        class="ws-main"
+        :inert="navOpen || app.routeNavigating"
+        :aria-busy="app.routeNavigating || undefined"
+        :class="{ 'is-full': isFull, 'is-route-leaving': app.routeProgressVisible }"
+      >
         <div class="ws-content">
           <slot />
         </div>

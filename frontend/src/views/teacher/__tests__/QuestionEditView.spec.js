@@ -2,6 +2,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { webcrypto } from 'node:crypto'
+import { useAuthStore } from '../../../stores/auth.js'
 import { formatTeachingDateTime, fromTeachingLocal } from '../../../utils/teacherTime.js'
 
 const navigation = vi.hoisted(() => ({
@@ -642,6 +644,54 @@ describe('C03 作业题目编辑页', () => {
     expect(judgeAPI.sampleRun).toHaveBeenCalledWith(55, { question_id: 55, code: baseQuestion.starter_code })
     expect(wrapper.get('.qe-publish-rail').text()).toContain('通过 1 / 1')
     expect(wrapper.getComponent({ name: 'QeTestCases' }).text()).toContain('全部通过')
+  })
+
+  it('同一教师刷新后只恢复匹配的试跑计数，缓存不含代码与原始输出', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    const key = 'dai.sampleCheck.72.7.55'
+    try {
+      useAuthStore().user = { id: 72, role: 'teacher' }
+      assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [baseQuestion] } })
+      judgeAPI.sampleRun.mockResolvedValueOnce({ data: {
+        status: 'accepted', tests_passed: 1, tests_total: 1, output: 'private-output',
+      } })
+      const wrapper = await mountPage()
+      await flushPromises()
+      await clickText(wrapper, '▶ 运行测试')
+      await vi.waitFor(() => expect(sessionStorage.getItem(key)).toBeTruthy())
+      const saved = sessionStorage.getItem(key)
+      expect(saved).not.toContain('count_items')
+      expect(saved).not.toContain('private-output')
+      wrapper.unmount()
+      const refreshed = await mountPage()
+      await vi.waitFor(() => expect(refreshed.get('.qe-publish-rail').text()).toContain('通过 1 / 1（本次会话）'))
+      refreshed.unmount()
+      useAuthStore().user = { id: 73, role: 'teacher' }
+      const other = await mountPage()
+      await flushPromises()
+      expect(other.get('.qe-publish-rail').text()).toContain('待运行')
+      other.unmount()
+    } finally {
+      sessionStorage.removeItem(key)
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('修改样例后作废上一次试跑，迟到的成功结果不能覆盖新草稿', async () => {
+    assignmentsAPI.getQuestions.mockResolvedValue({ data: { items: [baseQuestion] } })
+    let finish
+    judgeAPI.sampleRun.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const wrapper = await mountPage()
+    await flushPromises()
+    await clickText(wrapper, '▶ 运行测试')
+    const cases = wrapper.getComponent({ name: 'QeTestCases' })
+    expect(cases.get('.qe-cases__run').attributes('disabled')).toBeDefined()
+    cases.vm.$emit('update:publicCases', [...baseQuestion.public_cases, { args: [[1]], expected: 1 }])
+    await flushPromises()
+    finish({ data: { status: 'accepted', tests_total: 1, tests_passed: 1 } })
+    await flushPromises()
+    expect(wrapper.get('.qe-publish-rail').text()).toContain('已添加 2 项，待运行')
+    expect(cases.text()).not.toContain('全部通过')
   })
 
   it('运行环境与导入规则变更汇总并保存；已发布作业环境只读', async () => {

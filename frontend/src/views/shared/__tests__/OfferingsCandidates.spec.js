@@ -102,7 +102,10 @@ describe('授课安排完整候选', () => {
     expect(mocks.list).toHaveBeenLastCalledWith({ page: 2, page_size: 20 })
     expect(wrapper.findAll('.class-card')).toHaveLength(5)
     await wrapper.findAll('.class-card')[0].trigger('click')
-    expect(mocks.routerPush).toHaveBeenCalledWith('/admin/offerings/21')
+    expect(mocks.routerPush).toHaveBeenCalledWith({
+      path: '/admin/offerings/21',
+      query: { return_to: '/admin/offerings?page=2' },
+    })
     expect(wrapper.find('.workspace-panel').exists()).toBe(false)
   })
 
@@ -137,7 +140,10 @@ describe('授课安排完整候选', () => {
     expect(wrapper.get('.directory-total').text()).toContain('1')
     expect(wrapper.get('.class-card').text()).toContain('已结束班')
     await wrapper.get('.class-card').trigger('click')
-    expect(mocks.routerPush).toHaveBeenCalledWith('/admin/offerings/2')
+    expect(mocks.routerPush).toHaveBeenCalledWith({
+      path: '/admin/offerings/2',
+      query: { return_to: '/admin/offerings?status=archived' },
+    })
   })
 
   it('筛选失败不再展示可操作的旧班级，查询可重试；过期请求也不能解除最新请求的忙状态', async () => {

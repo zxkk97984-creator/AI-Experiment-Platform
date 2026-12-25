@@ -300,6 +300,7 @@ onBeforeUnmount(() => {
         <div class="ws-page-actions">
           <RouterLink class="ws-link as-self-link" to="/account/profile?tab=security">
             修改本人密码
+            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </RouterLink>
         </div>
       </header>

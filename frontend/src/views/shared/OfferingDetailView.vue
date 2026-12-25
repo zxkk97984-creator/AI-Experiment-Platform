@@ -17,6 +17,7 @@ import { offeringsAPI } from '../../api/offerings.js'
 import client from '../../api/client.js'
 import { administrativeAPI } from '../../api/administrative.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { safeInternalPath } from '../../components/submission/queryState.js'
 
 const auth = useAuthStore()
 const route = useRoute()
@@ -110,11 +111,64 @@ function statusLabel(status) {
 function statusTone(status) {
   return status === 'active' ? 'is-active' : status === 'archived' ? 'is-muted' : 'is-warn'
 }
+function termStatusLabel(status) {
+  const key = String(status || '').toLowerCase()
+  if (key === 'planned') return '计划中'
+  if (key === 'active') return '进行中'
+  if (['closed', 'archived', 'ended'].includes(key)) return '已关闭'
+  return ''
+}
+function isClosedTerm(row) {
+  return ['closed', 'archived', 'ended'].includes(String(row?.term_status || '').toLowerCase())
+}
 function readonlyText(row) {
   if (!row) return ''
-  if (['closed', 'archived', 'ended'].includes(String(row.term_status || '').toLowerCase())) return '学期已关闭 · 只读'
+  if (isClosedTerm(row)) return '学期已关闭 · 只读'
+  if (row.status === 'pending_assignment') return '待确认 · 未激活'
+  if (row.status === 'archived') return '已归档 · 只读'
   return row.read_only ? '只读' : ''
 }
+const readonlyDescriptor = computed(() => {
+  const row = selected.value
+  if (!row || rosterWritable.value) return null
+  const termClosed = isClosedTerm(row)
+  const termNote = termStatusLabel(row.term_status)
+  if (termClosed) {
+    return {
+      title: '本教学班当前只读',
+      banner: '所属学期已关闭，当前教学班不可变更名单或任务，历史数据仍可查看。',
+      tasksTitle: '所属学期已关闭',
+      tasksBody: '所属学期已关闭，不可复制共享任务或发布本班实验。',
+      canActivate: false,
+    }
+  }
+  if (row.status === 'pending_assignment') {
+    const termSuffix = termNote ? `（当前学期状态：${termNote}）` : ''
+    return {
+      title: '教学班待确认，暂未激活',
+      banner: `当前教学班处于「待确认」状态${termSuffix}，激活后才能维护学生名单、复制共享任务或发布本班实验。`,
+      tasksTitle: '教学班尚未激活',
+      tasksBody: `当前教学班状态为「待确认」${termSuffix}，需先确认并激活教学班，再复制共享任务或发布本班实验。`,
+      canActivate: auth.isAdmin,
+    }
+  }
+  if (row.status === 'archived') {
+    return {
+      title: '本教学班已归档',
+      banner: '教学班已归档，当前处于只读状态，历史名单、提交与成绩仍可查看。',
+      tasksTitle: '当前教学班已归档',
+      tasksBody: '教学班已归档，不可复制共享任务或发布本班实验。',
+      canActivate: false,
+    }
+  }
+  return {
+    title: '本教学班当前只读',
+    banner: '当前教学班暂不可编辑，历史数据仍可查看。',
+    tasksTitle: '当前教学班处于只读状态',
+    tasksBody: '当前教学班暂不可复制共享任务或发布本班实验。',
+    canActivate: false,
+  }
+})
 function memberStatusLabel(status) {
   return status === 'active' ? '在班' : status === 'removed' ? '已移出' : '已转出'
 }
@@ -493,8 +547,16 @@ async function release() {
     if (auth.isAdmin) loadAdminDeliveries()
   })
 }
+const backLocation = computed(() => {
+  const base = areaPath('/offerings')
+  const candidate = safeInternalPath(route.query?.return_to)
+  if (candidate && (candidate === base || candidate.startsWith(`${base}?`))) {
+    return candidate
+  }
+  return base
+})
 function goBack() {
-  router.push(areaPath('/offerings'))
+  router.push(backLocation.value)
 }
 
 watch(activeSection, section => {
@@ -534,6 +596,9 @@ onBeforeUnmount(() => {
       </header>
       <header v-else class="ws-page-head offering-detail-head admin-detail-head">
         <div>
+          <button v-if="auth.isAdmin" type="button" class="ws-link admin-back-link" @click="goBack">
+            <AppIcon name="back" :size="14" aria-hidden="true" />返回教学班列表
+          </button>
           <h1 class="ws-page-title">{{ selected?.class_name || '教学班管理' }}</h1>
           <p v-if="selected" class="ws-page-sub">
             <span>{{ selected.course_title }}</span>
@@ -594,7 +659,7 @@ onBeforeUnmount(() => {
               <span class="workspace-teacher"><AppIcon name="user" :size="14" />{{ selected.teacher_name || '待分配教师' }}</span>
             </div>
           </div>
-          <div v-if="!rosterWritable" class="ta-alert is-warning readonly-banner" role="status"><AppIcon name="lock" :size="16" /><div><strong>本教学班当前只读</strong><p>学期已关闭或教学班未处于教学中，历史数据仍可查看。</p></div></div>
+          <div v-if="readonlyDescriptor" class="ta-alert is-warning readonly-banner" role="status"><AppIcon name="lock" :size="16" /><div><strong>{{ readonlyDescriptor.title }}</strong><p>{{ readonlyDescriptor.banner }}</p></div></div>
           <label v-if="!auth.isStudent" class="ta-field teacher-audit-reason"><span>操作与变更原因</span><input v-model="reason" class="ta-input" placeholder="授权、转班或负责人变更原因" maxlength="500" :disabled="busy || !rosterWritable" /><small class="ta-help">名单加入、移出或转班需填写原因，作为审计依据。</small></label>
 
           <div v-show="activeSection === 'roster'" class="workspace-section">
@@ -626,7 +691,12 @@ onBeforeUnmount(() => {
             </section>
           </div>
 
-          <div v-if="!auth.isStudent && rosterWritable" v-show="activeSection === 'tasks'" class="workspace-section task-section">
+          <div v-if="!auth.isStudent" v-show="activeSection === 'tasks'" class="workspace-section task-section">
+            <div v-if="!rosterWritable" class="ta-empty readonly-tasks-empty">
+              <strong>{{ readonlyDescriptor?.tasksTitle || '当前教学班处于只读状态' }}</strong>
+              <p>{{ readonlyDescriptor?.tasksBody || '当前暂不可复制共享任务或发布本班实验。' }}</p>
+            </div>
+            <template v-else>
             <section ref="copyTaskRef" class="management-block">
               <header class="block-head"><div><h3>复制共享任务</h3><p>从课程共享模板生成属于本班的作业或考试草稿。</p></div><span class="block-icon"><AppIcon name="copy" :size="17" /></span></header>
               <div class="inline-form"><label class="grow">共享任务模板<select v-model="taskKey"><option value="">请选择作业或考试模板</option><option v-for="t in templates.tasks" :key="`${t.kind}:${t.id}`" :value="`${t.kind}:${t.id}`">{{ t.kind === 'exam' ? '考试' : '作业' }} · {{ t.title }}</option></select></label><button type="button" class="btn btn-secondary" :disabled="busy || !taskKey" @click="copyTask">复制为本班任务</button></div>
@@ -667,6 +737,7 @@ onBeforeUnmount(() => {
             </section>
             <LabAssessmentPanel v-if="selectedExperiment" :key="`${selected.id}:${assessmentEditor}`" :offering-id="selected.id" :kind="selectedExperiment.kind" :entry-id="selectedExperiment.id" :cells="selectedExperiment.cells" :environment-id="selectedExperiment.environment_version_id" :save-template="saveSharedTemplate" :template-signature="String(selectedExperiment.template_version_id)" />
             <StageClassProgressPanel v-if="selectedExperiment" :key="'progress:' + selected.id + ':' + assessmentEditor" :offering-id="selected.id" :kind="selectedExperiment.kind" :entry-id="selectedExperiment.id" />
+            </template>
           </div>
 
         </section>
@@ -688,8 +759,16 @@ onBeforeUnmount(() => {
             </button>
           </nav>
 
-          <div v-if="!rosterWritable" class="ws-alert is-warning admin-readonly-alert" role="status">
-            <strong>本教学班当前只读</strong>：学期已关闭或教学班未处于教学中，历史数据仍可查看。
+          <div v-if="readonlyDescriptor" class="ws-alert is-warning admin-readonly-alert" role="status">
+            <strong>{{ readonlyDescriptor.title }}</strong>：{{ readonlyDescriptor.banner }}
+            <button
+              v-if="readonlyDescriptor.canActivate && activeSection !== 'settings'"
+              type="button"
+              class="ws-link admin-activate-jump"
+              @click="activeSection = 'settings'"
+            >
+              前往授课设置激活
+            </button>
           </div>
 
           <!-- AD22: 学生名单 -->
@@ -875,8 +954,16 @@ onBeforeUnmount(() => {
           <!-- AD24: 教学任务与本班实验 -->
           <div v-if="!auth.isStudent" v-show="activeSection === 'tasks'" class="admin-section">
             <div v-if="!rosterWritable" class="ws-empty">
-              <strong>当前教学班处于只读状态</strong>
-              <p>学期已关闭或教学班已归档，不可复制共享任务或发布本班实验。</p>
+              <strong>{{ readonlyDescriptor?.tasksTitle || '当前教学班处于只读状态' }}</strong>
+              <p>{{ readonlyDescriptor?.tasksBody || '当前暂不可复制共享任务或发布本班实验。' }}</p>
+              <button
+                v-if="readonlyDescriptor?.canActivate"
+                type="button"
+                class="ws-btn ws-btn-primary ws-btn-sm"
+                @click="activeSection = 'settings'"
+              >
+                前往授课设置确认并激活
+              </button>
             </div>
             <div v-else class="admin-two-col admin-tasks-split">
               <div class="admin-col-main">
@@ -1756,7 +1843,7 @@ onBeforeUnmount(() => {
 .teacher-workspace-panel .member-table.ta-table tbody tr:hover { background: #fafaf7; }
 .teacher-workspace-panel .member-table .teacher-avatar { border-color: #e1e4df; background: #f7f7f3; color: #66706c; }
 .teacher-workspace-panel .member-actions-head { width: 210px; }
-.teacher-workspace-panel .member-actions { display: flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.teacher-workspace-panel .member-actions .btn + .btn { margin-left: 4px; }
 .teacher-workspace-panel .member-actions .btn { min-height: 32px; }
 .teacher-workspace-panel .member-help { margin-top: 12px; color: #66706c; font-size: 12px; }
 .teacher-workspace-panel .task-form-grid { gap: 16px 18px; }
@@ -1776,6 +1863,10 @@ onBeforeUnmount(() => {
 .member-detail-list > div { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 12px; padding: 10px 0; border-bottom: 1px solid #eef0ec; }
 .member-detail-list dt { color: #66706c; font-size: 13px; }
 .member-detail-list dd { margin: 0; color: #222a29; font-size: 14px; }
+
+.admin-back-link { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 8px; padding: 0; font-size: 13px; }
+.admin-activate-jump { margin-left: 10px; }
+.readonly-tasks-empty { display: grid; gap: 8px; justify-items: start; padding: 28px 24px; }
 
 @keyframes offering-reveal { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes offering-skeleton { from { background-position: 100% 0; } to { background-position: -100% 0; } }

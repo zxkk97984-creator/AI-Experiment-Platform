@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import TeacherTopbar from './TeacherTopbar.vue'
 import TeacherSidebar from './TeacherSidebar.vue'
 import TeacherDialog from '../ui/TeacherDialog.vue'
+import { useAppStore } from '../../../stores/app.js'
 import { hasDirtyDrafts, requestTeacherNavigation, useTeacherLeaveGuard } from '../../../composables/useTeacherLeaveGuard.js'
 
 const props = defineProps({
@@ -12,6 +13,7 @@ const props = defineProps({
 })
 const route = useRoute()
 const router = useRouter()
+const app = useAppStore()
 const navOpen = ref(false)
 const mobile = window.matchMedia?.('(max-width: 1120px)')
 function handleResize() {
@@ -93,7 +95,12 @@ onBeforeUnmount(() => {
     <button v-if="navOpen" type="button" class="ta-mobile-scrim" aria-label="关闭导航目录" @click="closeNav()"></button>
     <div class="ta-body" :style="hideSidebar ? 'grid-template-columns:minmax(0,1fr)' : ''">
       <TeacherSidebar v-if="!hideSidebar || navOpen" :nav-open="navOpen" @dismiss="closeNav()" />
-      <main class="ta-main" :inert="navOpen" :class="{ 'is-full': isFull }">
+      <main
+        class="ta-main"
+        :inert="navOpen || app.routeNavigating"
+        :aria-busy="app.routeNavigating || undefined"
+        :class="{ 'is-full': isFull, 'is-route-leaving': app.routeProgressVisible }"
+      >
         <div class="ta-content"><slot /></div>
       </main>
     </div>

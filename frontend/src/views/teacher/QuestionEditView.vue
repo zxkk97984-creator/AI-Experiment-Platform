@@ -37,6 +37,7 @@ import { gradebookAPI } from '../../api/gradebook.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { coursesAPI } from '../../api/courses.js'
 import { useAppStore } from '../../stores/app.js'
+import { useAuthStore } from '../../stores/auth.js'
 import { parseApiDateTime } from '../../utils/format.js'
 import { formatTeachingDateTime } from '../../utils/teacherTime.js'
 import { taskEditorReturn } from '../../utils/taskEditorNavigation.js'
@@ -47,6 +48,7 @@ import { assignmentWorkflowApi, isNotFound } from '../../components/grading/assi
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+const auth = useAuthStore()
 const leaveGuard = useTeacherLeaveGuard()
 
 const assignment = ref(null)
@@ -77,6 +79,11 @@ const saveNotice = ref('')
 const savedAtTimer = ref(null)
 
 const assignmentDraft = computed(() => assignment.value?.status === 'draft')
+const assignmentPublished = computed(() => assignment.value?.status === 'published')
+const assignmentStatusText = computed(() => {
+  if (!assignment.value) return '加载中…'
+  return assignmentDraft.value ? '草稿' : '已发布'
+})
 const questionBusy = computed(() => saving.value || publishing.value || publishFlowBusy.value
   || scheduleSaving.value || audienceSaving.value || envSaving.value || questionSwitchBusy.value)
 
@@ -852,17 +859,77 @@ const wholeChecks = computed(() => preflight.value?.items || [])
 const wholeCheckBlockers = computed(() => (preflight.value?.items || []).filter((item) => item.status === 'block'))
 const targetCount = computed(() => preflight.value?.targetCount ?? currentTargetFallback())
 const excludedCount = computed(() => preflight.value?.excludedCount ?? 0)
+const publicCasesArr = computed({
+  get: () => {
+    try { return JSON.parse(form.value.public_cases) } catch { return [] }
+  },
+  set: (arr) => { form.value.public_cases = JSON.stringify(arr) },
+})
+
+// 试跑仅是当前标签页的编辑辅助。缓存摘要和计数，避免持久化教师代码、输入与输出。
+const sampleInputs = computed(() => JSON.stringify([
+  route.params.id, editingId.value, form.value.function_name, form.value.starter_code,
+  publicCasesArr.value, form.value.time_limit_ms, form.value.memory_limit_mb,
+  activeQuestion.value?.environment_version_id, assignmentEnvId.value,
+  assignmentPolicy.value, assignmentAllowedImports.value, activeQuestion.value?.import_policy_mode,
+  activeQuestion.value?.allowed_imports,
+]))
+const sampleCacheKey = computed(() => auth.user?.id && editingId.value
+  ? `dai.sampleCheck.${auth.user.id}.${route.params.id}.${editingId.value}` : '')
+let sampleRequest = 0
+const sampleSuccess = (status) => ['accepted', 'passed', 'pass', 'success'].includes(String(status || '').toLowerCase())
+
+async function sampleDigest(inputs) {
+  const bytes = new TextEncoder().encode(inputs)
+  const digest = await crypto.subtle.digest('SHA-256', bytes)
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+}
+async function restoreSampleResult(request) {
+  const key = sampleCacheKey.value
+  if (!key || !globalThis.crypto?.subtle) return
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key))
+    if (!sampleSuccess(saved?.status) || saved.digest !== await sampleDigest(sampleInputs.value)) return
+    if (request === sampleRequest) runResult.value = { ...saved, restored: true }
+  } catch { /* 浏览器禁用存储时仍可正常试跑 */ }
+}
+watch(sampleInputs, () => {
+  ++sampleRequest
+  runResult.value = null
+}, { flush: 'sync' })
+
+async function storeSampleResult(request, result) {
+  const key = sampleCacheKey.value
+  if (!key || !globalThis.crypto?.subtle || !sampleSuccess(result.status)) return
+  try {
+    const digest = await sampleDigest(sampleInputs.value)
+    if (request !== sampleRequest) return
+    const { status, tests_passed, tests_total } = result
+    sessionStorage.setItem(key, JSON.stringify({ digest, status, tests_passed, tests_total }))
+  } catch { /* 存储不可用不影响当前试跑结果 */ }
+}
+
 const publicSampleCheck = computed(() => {
   const count = publicCasesArr.value.length
   if (!count) return { tone: 'warn', text: '待添加' }
   const status = String(runResult.value?.status || '').toLowerCase()
-  if (['passed', 'pass', 'success'].includes(status)) {
-    const total = toCount(runResult.value?.total ?? runResult.value?.total_count ?? runResult.value?.cases_total) ?? count
-    const passed = toCount(runResult.value?.passed ?? runResult.value?.passed_count ?? runResult.value?.passed_cases) ?? total
-    return { tone: 'pass', text: `通过 ${passed} / ${total}` }
+  if (['accepted', 'passed', 'pass', 'success'].includes(status)) {
+    const total = toCount(
+      runResult.value?.tests_total ?? runResult.value?.total ?? runResult.value?.total_count ?? runResult.value?.cases_total,
+    ) ?? count
+    const passed = toCount(
+      runResult.value?.tests_passed ?? runResult.value?.passed ?? runResult.value?.passed_count ?? runResult.value?.passed_cases,
+    ) ?? total
+    if (total !== count || passed !== total) return { tone: 'warn', text: '样例结果不一致，请重新运行' }
+    return { tone: 'pass', text: `通过 ${passed} / ${total}${runResult.value.restored ? '（本次会话）' : ''}` }
   }
   if (status === 'running') return { tone: 'warn', text: '正在运行样例…' }
-  if (['error', 'failed', 'fail'].includes(status)) return { tone: 'danger', text: '未通过，请检查' }
+  if ([
+    'error', 'failed', 'fail', 'wrong_answer', 'runtime_error', 'compile_error',
+    'empty_code', 'time_limit_exceeded', 'import_not_allowed', 'import_not_installed', 'system_error',
+  ].includes(status)) {
+    return { tone: 'danger', text: '未通过，请检查' }
+  }
   return { tone: 'warn', text: `已添加 ${count} 项，待运行` }
 })
 const serverGradingRules = computed(() => (Array.isArray(preflight.value?.gradingRules) ? preflight.value.gradingRules : []))
@@ -903,12 +970,14 @@ const railChecks = computed(() => [
   { key: 'rule', label: '正式判题规则', value: railRuleText.value, tone: railRuleTone.value, target: 'rules' },
 ])
 const publishButtonText = computed(() => {
+  if (!assignment.value) return '加载中…'
   if (!assignmentDraft.value) return '已发布'
   if (preflightLoading.value) return '正在预检…'
   if (targetCount.value != null) return `确认并发布给 ${targetCount.value} 人`
   return '确认并发布'
 })
 const publishButtonHelp = computed(() => {
+  if (!assignment.value) return '正在读取作业信息…'
   if (!assignmentDraft.value) return '作业已发布，学生可在发布范围内查看与提交。'
   if (dirtyItems.value.length) return '存在未保存的变更：点击发布将先保存、重新预检，全部通过后才进入发布确认。'
   return '完成所有检查后即可发布；发布前不会直接提交。'
@@ -951,6 +1020,7 @@ function applyQuestion(q) {
   }
   formKey.value += 1
   runResult.value = null
+  void restoreSampleResult(++sampleRequest)
   fieldErrors.value = {}
   markFormClean()
 }
@@ -1074,13 +1144,6 @@ watch(() => form.value.signature, (sig) => {
     fnParseState.value = ''
   }
 })
-const publicCasesArr = computed({
-  get: () => {
-    try { return JSON.parse(form.value.public_cases) } catch { return [] }
-  },
-  set: (arr) => { form.value.public_cases = JSON.stringify(arr) },
-})
-
 // ── 题目切换与保存 ───────────────────────────────────────────────────────
 const lastSaveError = ref('')
 function clearError(key) {
@@ -1701,13 +1764,48 @@ async function confirmDeleteQuestion(q) {
   }
 }
 async function runSample() {
-  const qid = Number(editingId.value)
+  if (questionBusy.value || runResult.value?.status === 'running') return
+  if (envDirty.value) {
+    runResult.value = { status: 'error', message: '请先保存运行环境与导入规则，再运行公开样例。' }
+    return
+  }
+  if (!publicCasesArr.value.length) {
+    runResult.value = { status: 'no_public_cases', error_message: '请先添加至少一条公开样例后再运行测试。' }
+    return
+  }
+  if (!String(form.value.starter_code || '').trim()) {
+    runResult.value = { status: 'empty_code', error_message: '代码模板为空，请先填写可运行代码后再试跑公开样例。' }
+    return
+  }
+  let qid = Number(editingId.value)
+  // 若当前题目未保存（例如刚在行内暂存了公开样例或修改了代码），先保存整题再运行，避免服务端读取到旧样例报“暂无公开样例”
+  if (!qid || questionDirty.value) {
+    if (!assignmentDraft.value && !qid) {
+      app.showToast('请先保存题目后再运行测试', 'error')
+      return
+    }
+    if (assignmentDraft.value) {
+      const saved = await submitQuestion({ keepActive: true })
+      if (!saved) {
+        runResult.value = { status: 'error', message: '请先完善并保存当前题目，再运行公开样例。' }
+        return
+      }
+      qid = Number(editingId.value)
+    }
+  }
   if (!qid) { app.showToast('请先保存题目后再运行测试', 'error'); return }
+  const request = ++sampleRequest
+  if (sampleCacheKey.value) {
+    try { sessionStorage.removeItem(sampleCacheKey.value) } catch { /* 存储不可用 */ }
+  }
   runResult.value = { status: 'running' }
   try {
     const res = await judgeAPI.sampleRun(qid, { question_id: qid, code: form.value.starter_code })
+    if (request !== sampleRequest) return
     runResult.value = res.data || {}
+    void storeSampleResult(request, runResult.value)
   } catch (e) {
+    if (request !== sampleRequest) return
     runResult.value = {
       status: 'error',
       message: e.response?.data?.detail?.message || e.response?.data?.message || e.message || '运行失败',
@@ -1763,6 +1861,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  ++sampleRequest
   window.removeEventListener('beforeunload', handleBeforeUnload)
   stopLeaveWatch?.()
   unregisterDraft?.()
@@ -1788,7 +1887,12 @@ defineExpose({
         <button type="button" class="ta-btn ta-btn-primary" @click="fetch()">重新加载</button>
       </section>
 
-      <div v-else class="qe-workspace" :class="{ 'is-loading': loading && !assignment }">
+      <section v-else-if="loading && !assignment" class="ta-panel qe-loading" role="status" aria-label="正在加载作业">
+        <strong>正在加载作业信息…</strong>
+        <p class="ta-help">正在读取题目列表、草稿状态与发布检查项。</p>
+      </section>
+
+      <div v-else class="qe-workspace">
         <!-- 左侧：作业编辑目录（题目列表 + 作业级设置入口） -->
         <aside class="qe-editor-nav" aria-label="作业编辑目录">
           <div class="qe-nav-head">作业编辑</div>
@@ -1841,7 +1945,7 @@ defineExpose({
               <p class="qe-assignment-sub">
                 <span>{{ assignmentScopeLabel }}</span>
                 <span class="qe-sub-sep">/</span>
-                <span class="qe-status-text" :class="{ 'is-draft': assignmentDraft }">{{ assignmentDraft ? '草稿' : '已发布' }}</span>
+                <span class="qe-status-text" :class="{ 'is-draft': assignmentDraft }">{{ assignmentStatusText }}</span>
               </p>
             </div>
             <div class="qe-head-actions">
@@ -1952,6 +2056,7 @@ defineExpose({
                   :hidden-tests="form.hidden_tests"
                   :function-name="form.function_name"
                   :question-id="editingId ? Number(editingId) : null"
+                  :question-dirty="questionDirty"
                   :run-result="runResult"
                   @update:public-cases="publicCasesArr = $event"
                   @update:hidden-tests="form.hidden_tests = $event"
@@ -2131,7 +2236,7 @@ defineExpose({
             <section class="qe-section">
               <h3 class="qe-section-title">时间安排</h3>
               <dl class="qe-kv">
-                <div><dt>发布状态</dt><dd>{{ assignmentDraft ? '草稿（尚未发布）' : '已发布' }}</dd></div>
+                <div><dt>发布状态</dt><dd>{{ !assignment ? '加载中…' : assignmentDraft ? '草稿（尚未发布）' : '已发布' }}</dd></div>
                 <div><dt>首次发布时间</dt><dd>{{ assignment?.published_at ? formatTeachingDateTime(assignment.published_at) : '尚未发布' }}</dd></div>
                 <div><dt>当前已保存截止</dt><dd>{{ formatTeachingDateTime(assignment?.due_at) || '长期开放' }}</dd></div>
               </dl>
@@ -2498,7 +2603,7 @@ defineExpose({
         v-model="previewOpen"
         :question="previewQuestion"
         :assignment-title="assignment?.title || ''"
-        :published="!assignmentDraft"
+        :published="assignmentPublished"
       />
 
       <!-- 已发布作业的环境/范围只读提示等由按钮禁用与后端 409 兜底 -->
@@ -2509,6 +2614,7 @@ defineExpose({
 
 <style scoped>
 .qe-page { min-width: 0; color: #222a29; }
+.qe-loading { padding: 36px 28px; display: grid; gap: 6px; }
 .qe-workspace { display: grid; grid-template-columns: 220px minmax(0, 1fr) 300px; align-items: start; gap: 0; min-width: 0; }
 .qe-editor-nav { position: sticky; top: 86px; align-self: start; padding: 6px 18px 20px 0; min-width: 0; }
 .qe-nav-head { font: 600 18px/1.4 var(--ta-title-font, Georgia, "Songti SC", serif); color: #202827; margin-bottom: 22px; }

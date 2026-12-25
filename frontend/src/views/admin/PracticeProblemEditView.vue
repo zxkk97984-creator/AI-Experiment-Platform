@@ -344,7 +344,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <AppLayout content-mode="detail" :mobile-title="isNew ? '新建练习题' : '编辑练习题'">
+  <AppLayout content-mode="form" :mobile-title="isNew ? '新建练习题' : '编辑练习题'">
     <section class="ws-page problem-edit">
       <PracticeNotice v-if="forbidden" tone="danger" title="权限不足" assertive>
         练习题库仅管理员可维护；教师账号只能查看只读排行榜。

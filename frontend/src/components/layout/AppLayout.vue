@@ -115,7 +115,7 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
     ></button>
     <div class="main">
       <AppHeader :variant="variant" />
-      <main class="content">
+      <main class="content" :inert="app.routeNavigating" :aria-busy="app.routeNavigating || undefined" :class="{ 'is-route-leaving': app.routeProgressVisible }">
         <div class="content-inner">
           <slot />
         </div>
