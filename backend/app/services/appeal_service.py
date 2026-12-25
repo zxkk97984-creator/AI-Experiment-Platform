@@ -23,6 +23,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from redis import Redis
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.errors import api_error
@@ -234,6 +235,17 @@ def check_daily_appeal_limit(redis_client: Redis, student_id: int) -> None:
                         f"每天最多提交 {APPEAL_DAILY_LIMIT} 次成绩异议，请明天再试")
 
 
+def _duplicate_appeal(existing_id: int):
+    return api_error(409, "APPEAL_DUPLICATE", "该次结果已提交过异议，请等待处理",
+                     fields={"existing_appeal_id": existing_id})
+
+
+def _is_dedupe_conflict(exc: IntegrityError) -> bool:
+    msg = str(exc.orig)
+    return (msg == "UNIQUE constraint failed: grade_appeals.dedupe_key"
+            or (exc.orig.args[:1] == (1062,) and "uq_grade_appeal_dedupe" in msg))
+
+
 def create_appeal(
     db: Session, redis_client: Redis, *, student: User, target_kind: str, target_id: int,
     reason: str, window_days: int,
@@ -262,12 +274,11 @@ def create_appeal(
                         f"异议申请窗口已关闭（成绩公布后 {window_days} 天内可申请）")
 
     dedupe_key = appeal_dedupe_key(target_kind, target_id, target.result_revision)
-    existing = db.scalar(select(GradeAppeal).where(GradeAppeal.dedupe_key == dedupe_key))
-    if existing is not None:
-        raise api_error(409, "APPEAL_DUPLICATE", "该次结果已提交过异议，请等待处理",
-                        fields={"existing_appeal_id": existing.id})
-
-    check_daily_appeal_limit(redis_client, student.id)
+    by_key = select(GradeAppeal.id).where(
+        GradeAppeal.dedupe_key == dedupe_key, GradeAppeal.student_id == student.id)
+    existing_id = db.scalar(by_key)
+    if existing_id is not None:
+        raise _duplicate_appeal(existing_id)
 
     appeal = GradeAppeal(
         target_kind=target_kind, target_id=target_id, student_id=student.id,
@@ -281,8 +292,23 @@ def create_appeal(
         visible_at=visible_at,
         dedupe_key=dedupe_key,
     )
-    db.add(appeal)
-    db.flush()
+    # Claim the unique result revision before consuming one of the student's
+    # five slots. A daily-limit or Redis failure rolls back the claim as well.
+    try:
+        with db.begin_nested():
+            db.add(appeal)
+            db.flush()
+            check_daily_appeal_limit(redis_client, student.id)
+    except IntegrityError as exc:
+        if not _is_dedupe_conflict(exc):
+            raise
+        # InnoDB's repeatable-read snapshot can predate the winning INSERT.
+        winner_id = db.scalar(by_key.with_for_update(read=True))
+        if winner_id is not None:
+            raise _duplicate_appeal(winner_id) from exc
+        # A concurrent withdrawal may have released the key already.
+        raise api_error(409, "APPEAL_CHANGED", "该次结果的异议已变更，请刷新后重试",
+                        retryable=True) from exc
     db.add(AuditEvent(
         actor_id=student.id, action="appeal.created",
         target_type="grade_appeal", target_id=str(appeal.id),
