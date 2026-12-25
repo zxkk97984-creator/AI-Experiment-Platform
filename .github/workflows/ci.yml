@@ -15,8 +15,8 @@ jobs:
   backend-test-sqlite:
     name: 后端 pytest (SQLite)
     runs-on: ubuntu-latest
-    # 实际 CI 全量回归 30 分钟仅完成 73%，为慢用例保留余量。
-    timeout-minutes: 60
+    # 2026-12-24：三次在 60 分钟上限被撤销 (90–96%)。仍只运行一次完整套件。
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: backend
@@ -40,7 +40,14 @@ jobs:
           pip install pip-audit
           python ../scripts/check_sca.py
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --durations=20
+        # 预留收尾时间；中断时也能按日志中的 node ID 找到已执行/卡住的用例。
+        timeout-minutes: 80
+        run: python -m pytest -v --tb=short --durations=20 --junitxml=sqlite-suite-junit.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: sqlite-suite-results
+          path: backend/sqlite-suite-junit.xml
 
   backend-test-mysql:
     name: 后端 pytest (MySQL)
