@@ -43,6 +43,7 @@ def processing_case(db_session_factory, test_settings, tmp_path):
             for i, split in enumerate(["train", "train", "validation", "validation", "test", "test"], 1))
         dataset = register_dataset_upload(db, owner.id, "test data", "tabular_classification",
             {"split_column": "split"}, "samples.csv", io.BytesIO(rows.encode()), settings)
+        db.commit()
         validate_dataset(db, dataset.id, settings)
         assert dataset.status == "ready", dataset.error
         config = {"task_type": "tabular_classification", "dataset_id": dataset.id,

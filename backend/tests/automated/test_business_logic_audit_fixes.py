@@ -416,9 +416,6 @@ def test_f06_offering_freezes_initial_gradebook_config_from_course_template(clie
         )
         db.add(term)
         db.flush()
-        klass = TeachingClass(academic_term_id=term.id, code="f06-c1", name="一班", status="active")
-        db.add(klass)
-        db.flush()
         course = Course(
             title="算法 F06",
             status="published",
@@ -431,7 +428,7 @@ def test_f06_offering_freezes_initial_gradebook_config_from_course_template(clie
         )
         db.add(course)
         db.commit()
-        course_id, term_id, klass_id = course.id, term.id, klass.id
+        course_id, term_id = course.id, term.id
 
     admin_token, _ = login(client, admin.username)
     create_res = client.post(
@@ -439,7 +436,6 @@ def test_f06_offering_freezes_initial_gradebook_config_from_course_template(clie
         json={
             "course_id": course_id,
             "academic_term_id": term_id,
-            "teaching_class_id": klass_id,
             "teacher_id": teacher.id,
             "code": "ALG-F06-01",
             "name": "算法一班",

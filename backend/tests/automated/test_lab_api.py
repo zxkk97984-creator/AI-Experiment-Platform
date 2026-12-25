@@ -186,6 +186,8 @@ def add_dataset(factory, settings, case):
     with factory() as db:
         data = register_dataset_upload(db, case.teacher.id, "Dataset", "tabular_classification",
             {"split_column": "split"}, "data.csv", io.BytesIO(rows.encode()), settings)
+        # 与真实上传及后续校验任务一致，校验前先提交上传记录。
+        db.commit()
         validate_dataset(db, data.id, settings)
         assert data.status == "ready", data.error
         assessment = db.get(LabAssessment, case.assessment_id)

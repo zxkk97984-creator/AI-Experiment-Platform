@@ -37,6 +37,7 @@ def test_teaching_starter_trains_and_predicts_in_separate_sandbox(kind,db_sessio
         stream=io.BytesIO(text.encode());filename='table.csv'
     with db_session_factory() as db:
         dataset=register_dataset_upload(db,teacher.id,kind,kind,{},filename,stream,settings)
+        db.commit()
         validate_dataset(db,dataset.id,settings);db.commit()
         assert dataset.status=='ready',dataset.error
         for split in ('train','validation'):
@@ -72,6 +73,7 @@ def test_public_export_bundles_never_contain_test_partition(db_session_factory,t
     content='sample_id,x,label\n'+''.join(f'{i},{i},{i%2}\n' for i in range(40))
     with db_session_factory() as db:
         dataset=register_dataset_upload(db,teacher.id,'CSV','tabular_classification',{},'samples.csv',io.BytesIO(content.encode()),test_settings)
+        db.commit()
         validate_dataset(db,dataset.id,test_settings);db.commit()
         assert dataset.status=='ready',dataset.error
         materialize_dataset(db,dataset.id,'test',tmp_path/'test',test_settings,include_labels=True)

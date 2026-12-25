@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 def test_worker_roles_consume_disjoint_queues():
     from app.worker.judge_worker import EXAM_JUDGE_QUEUE, _worker_queue_names
 
-    judge = Settings(_env_file=None, worker_role="judge")
+    judge = Settings(_env_file=None, worker_role="judge", ai_enabled=True, ai_api_key="test-only")
     ai = Settings(_env_file=None, worker_role="ai", ai_enabled=True)
 
     assert _worker_queue_names(judge) == (judge.judge_queue_name, EXAM_JUDGE_QUEUE)
@@ -21,6 +21,9 @@ def test_worker_roles_consume_disjoint_queues():
     assert _worker_queue_names(ai) == (ai.ai_queue_name, ai.ai_setup_queue_name)
     assert ai.ai_queue_name not in _worker_queue_names(judge)
     assert ai.ai_setup_queue_name not in _worker_queue_names(judge)
+    # 关闭 AI 时普通判题进程负责结清遗留评分，仍不消费 AI 配置任务。
+    disabled = Settings(_env_file=None, worker_role="judge", ai_enabled=False)
+    assert _worker_queue_names(disabled) == (disabled.judge_queue_name, EXAM_JUDGE_QUEUE, disabled.ai_queue_name)
 
 
 def test_disabled_ai_worker_has_no_consumption_queues():

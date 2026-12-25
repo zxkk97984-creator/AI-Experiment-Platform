@@ -9,10 +9,12 @@ from urllib.parse import unquote, urlsplit
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-DOC_FILES = sorted(
-    [REPO_ROOT / "README.md", REPO_ROOT / "DAI智能代码评分方案_V1.md"]
-    + [p for p in (REPO_ROOT / "docs").rglob("*.md")]
-)
+DOC_FILES = sorted({
+    REPO_ROOT / "README.md",
+    REPO_ROOT / "docs" / "ai-code-grading-v1.md",
+    *REPO_ROOT.glob("*.md"),
+    *(REPO_ROOT / "docs").rglob("*.md"),
+})
 
 LINK_RE = re.compile(r"\[[^\]\n]*\]\(([^)\n]+)\)")
 

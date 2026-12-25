@@ -1,8 +1,6 @@
-"""批次 5 迁移 0005 与模型的零漂移对拍（不依赖 alembic CLI）。
+"""练习域迁移与模型一致性检查。
 
-做法：用记录式桩 ``op`` 执行 `upgrade()`/`downgrade()`，把迁移实际建的表/列/具名约束/
-索引与 `Base.metadata` 逐项比对。这样在没有 disposable 库的环境里也能证明
-「model 与迁移一致」，等价于 alembic check 对这批表/约束的判定。
+记录 0005 迁移的建表、约束、索引与回滚操作，在临时 SQLite 库运行完整迁移链核对最终列集合。
 """
 from __future__ import annotations
 
@@ -127,16 +125,27 @@ def test_revision_chain_is_declared():
     assert module.down_revision == "20261013_0004"
 
 
-def test_upgrade_creates_every_practice_table_with_matching_columns():
+def test_upgrade_creates_every_practice_table_with_matching_columns(tmp_path):
+    from migration_stage_support import historical_schema
+
     stub = _run_migration("upgrade")
     assert set(PRACTICE_TABLES) <= set(stub.created_tables)
-    for table_name in PRACTICE_TABLES:
-        model = _model_table(table_name)
-        args = stub.created_tables[table_name]
-        columns = {arg.name for arg in args if isinstance(arg, sa.Column)}
-        assert columns == model.columns, (
-            f"{table_name} 列不一致: 迁移多 {columns - model.columns} / 模型多 "
-            f"{model.columns - columns}")
+    # 最初版本创建表，后续迁移增加 AI 结算列。用完整迁移链检查最终列集合。
+    path = tmp_path / "practice-parity.db"
+    historical_schema(path, "head")
+    engine = sa.create_engine(f"sqlite:///{path}")
+    try:
+        inspector = sa.inspect(engine)
+        for table_name in PRACTICE_TABLES:
+            model = _model_table(table_name)
+            initial = {arg.name for arg in stub.created_tables[table_name] if isinstance(arg, sa.Column)}
+            columns = {item["name"] for item in inspector.get_columns(table_name)}
+            assert initial <= columns
+            assert columns == model.columns, (
+                f"{table_name} 列不一致: 迁移多 {columns - model.columns} / 模型多 "
+                f"{model.columns - columns}")
+    finally:
+        engine.dispose()
 
 
 def test_upgrade_matches_named_constraints():

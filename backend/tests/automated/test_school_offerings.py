@@ -277,8 +277,12 @@ def test_parallel_class_transfer_makeup_and_term_close_keep_history(client, scho
 
     old = create_exam(client, scope(source, owner), exam_kind="midterm", title="A 班正考")
     new = create_exam(client, scope(destination, instructor), exam_kind="midterm", title="B 班正考")
+    # A 班转出后将空班，考试独立计分。B 班通过计入总评的正考安排补考。
     for exam_id, header in [(old, owner), (new, instructor)]:
-        published = client.patch(f"{api}/exams/{exam_id}", headers=header, json={"status": "published"})
+        published = client.patch(f"{api}/exams/{exam_id}", headers=header, json={
+            "status": "published", "show_score_after_grading": True,
+            "gradebook_binding": {"enabled": exam_id == new, "category_key": "midterm"},
+        })
         assert published.status_code == 200, published.text
     with db_session_factory.begin() as db:
         completion = ExamSubmission(exam_id=old, student_id=a.id, status="graded", score=4,
@@ -301,6 +305,7 @@ def test_parallel_class_transfer_makeup_and_term_close_keep_history(client, scho
     makeup = create_exam(client, scope(destination, instructor), exam_kind="midterm", title="B 班补考")
     response = client.patch(f"{api}/exams/{makeup}", headers=instructor, json={
         "status": "published", "makeup_for_id": new, "makeup_rule": "highest",
+        "show_score_after_grading": True,
         "audience_mode": "whitelist_only", "whitelist_student_ids": targets.json()["student_ids"],
     })
     assert response.status_code == 200, response.text
@@ -310,6 +315,26 @@ def test_parallel_class_transfer_makeup_and_term_close_keep_history(client, scho
         displayed = {item["id"] for item in listing.json()["items"]}
         assert old not in displayed and (makeup in displayed) == (who == "a")
 
+    from test_gradebook import column, edit, publish, save, single_config
+
+    blocked = client.delete(f"{api}/academic-terms/{school['term']}", headers=admin)
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "UNPUBLISHED_GRADEBOOKS"
+    pending = blocked.json()["detail"]["fields"]["items"]
+    assert [row["offering_id"] for row in pending] == [destination]
+    with db_session_factory.begin() as db:
+        db.get(Exam, makeup).end_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+        db.add(ExamSubmission(exam_id=makeup, student_id=a.id, status="graded", score=6,
+                              grading_version_map={"1": {"points": 10}}))
+    book = scope(destination, instructor)
+    saved = save(client, book, single_config([column(source_kind="exam", source_id=new)]),
+                 revision=pending[0]["revision"])
+    confirmed = edit(client, book, [{"student_id": a.id, "column_key": "main",
+                                    "state": "missing", "reason": "转班后未参加 B 班正考"}], saved["revision"])
+    scores = {row["student_id"]: row["cells"]["main"]["score"] for row in confirmed["draft"]["rows"]}
+    assert scores == {a.id: "60.00", b.id: "80.00"}
+    published = publish(client, book, confirmed["revision"])
+    assert published.status_code == 201, published.text
     closed = client.delete(f"{api}/academic-terms/{school['term']}", headers=admin)
     assert closed.status_code == 200, closed.text
     options = client.get(f"{api}/offerings/options", headers=instructor).json()["items"]

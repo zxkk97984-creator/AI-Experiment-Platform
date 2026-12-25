@@ -1,6 +1,8 @@
 """评分修订与历史迁移：线性 head、历史基线初始化、时间列与可回滚。"""
 from datetime import datetime, timezone
+from pathlib import Path
 
+from alembic.script import ScriptDirectory
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
@@ -142,6 +144,8 @@ def test_review_revision_migration_chain_and_historical_baseline(tmp_path):
             version = connection.execute(
                 sa.text("SELECT version_num FROM alembic_version")
             ).scalar()
-            assert version == NEW_REVISION
+            scripts = ScriptDirectory(str(Path(__file__).resolve().parents[2] / "alembic"))
+            assert version == scripts.get_current_head()
+            assert NEW_REVISION in {r.revision for r in scripts.walk_revisions()}
     finally:
         engine.dispose()

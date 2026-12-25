@@ -47,8 +47,8 @@ def docker(monkeypatch):
             stdout = name
         elif cmd[1] == "ps":
             filters = [p for p in cmd if p.startswith("name=")]
-            if filters and filters[0][5:] in state.containers:
-                stdout = filters[0][5:]
+            if filters:
+                stdout = next((name for name in state.containers if filters[0] == f"name=^/{name}$"), "")
         elif cmd[1] == "exec":
             stdout = '{"outputs": []}'
         return subprocess.CompletedProcess(cmd, code, stdout, stderr)
@@ -94,6 +94,7 @@ def _asset(db, settings, owner_id, version, *, legacy=False):
 def _dataset(db, settings, owner_id):
     row = register_dataset_upload(db, owner_id, "data", "tabular_classification", {}, "data.csv",
         BytesIO(("sample_id,value,label\n" + "".join(f"s{i},{i},{i % 2}\n" for i in range(20))).encode()), settings)
+    db.commit()
     validate_dataset(db, row.id, settings)
     assert row.status == "ready", row.error
     return row
@@ -294,6 +295,7 @@ def test_notebook_preview_and_training_mount_same_uploaded_csv(
         db.add(module)
         db.flush()
         data = register_dataset_upload(db, owner.id, "Iris", "notebook", {}, "iris.csv", BytesIO(content), kernel_settings)
+        db.commit()
         validate_dataset(db, data.id, kernel_settings)
         assert data.status == "ready", data.error
         key = f"module:{module.id}"
