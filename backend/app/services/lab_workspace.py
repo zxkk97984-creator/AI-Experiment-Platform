@@ -174,7 +174,7 @@ def _preview_dataset_id(db, template):
     from app.services.lab_assessment_service import entry_key, get_assessments
     from app.services.studio_service import _binding_ids
 
-    lesson_id, module_id = _binding_ids(db, template.id)
+    lesson_id, module_id, _ = _binding_ids(db, template.id)
     if not (lesson_id or module_id):
         return None
     kind, ident = ("lesson", lesson_id) if lesson_id else ("module", module_id)

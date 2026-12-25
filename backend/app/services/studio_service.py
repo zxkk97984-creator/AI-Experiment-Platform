@@ -194,16 +194,15 @@ def version_read(
 
 
 def _binding_ids(db: Session, template_id: int) -> tuple[int | None, int | None, int]:
-    lesson_ids = list(db.scalars(
-        select(Lesson.id).where(Lesson.template_id == template_id).order_by(Lesson.id)
-    ).all())
-    lesson_id = lesson_ids[0] if lesson_ids else None
+    lesson_id, lesson_count = db.execute(
+        select(func.min(Lesson.id), func.count(Lesson.id)).where(Lesson.template_id == template_id)
+    ).one()
     module_id = db.scalar(
         select(ExperimentModule.id)
         .where(ExperimentModule.template_id == template_id)
         .limit(1)
     )
-    return lesson_id, module_id, len(lesson_ids)
+    return lesson_id, module_id, lesson_count
 
 
 def _draft_missing_packages(db: Session, template: NotebookTemplate, cells: list[dict]) -> list[str]:
