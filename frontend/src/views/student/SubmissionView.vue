@@ -230,6 +230,12 @@ const canAppeal = computed(() => {
 
 const appealTrimmedLength = computed(() => appealForm.reason.trim().length)
 
+watch(() => appealForm.reason, () => {
+  if (!appealError.value) return
+  const len = appealForm.reason.trim().length
+  if (len >= 20 && len <= 2000) appealError.value = ''
+})
+
 async function copyCode() {
   const text = submission.value?.code
   if (typeof text !== 'string') return

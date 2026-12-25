@@ -390,6 +390,7 @@ def ai_preflight(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
     app_settings: Settings = Depends(get_settings),
+    redis_client=Depends(get_redis_client),
 ):
     report = practice_service.ai_preflight(db)
     settings_row = practice_service.settings_row(db)
@@ -401,7 +402,7 @@ def ai_preflight(
     }
     tokens_budget = int(settings_row.daily_ai_budget_tokens or 0)
     amount_budget = float(settings_row.daily_ai_budget_amount or 0.0)
-    today_usage = practice_service.usage_summary(db)
+    today_usage = practice_service.usage_summary(db, redis_client=redis_client)
     tokens_used = int(today_usage["ai_tokens_used"] or 0)
     amount_used = float(today_usage["ai_amount_used"] or 0.0)
     exhausted = (
@@ -425,12 +426,13 @@ def usage(
     date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
+    redis_client=Depends(get_redis_client),
 ):
     try:
         on_date = date_cls.fromisoformat(date) if date else None
     except ValueError as exc:
         raise api_error(422, "PRACTICE_USAGE_DATE_INVALID", "请选择有效的查询日期") from exc
-    return practice_service.usage_summary(db, on_date=on_date)
+    return practice_service.usage_summary(db, on_date=on_date, redis_client=redis_client)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -489,12 +491,15 @@ def get_submission_detail(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
     settings: Settings = Depends(get_settings),
+    redis_client=Depends(get_redis_client),
 ):
     """管理员复核用：含源码与 AI 明细（教师无权访问，且不在教师端任何列表出现）。"""
     submission = db.get(PracticeSubmission, submission_id)
     if submission is None:
         raise api_error(404, "NOT_FOUND", "提交记录不存在")
-    payload = practice_service.submission_read(db, submission, settings=settings)
+    payload = practice_service.submission_read(
+        db, submission, settings=settings, redis_client=redis_client,
+    )
     problem = db.get(PracticeProblem, submission.problem_id)
     payload["source"] = {
         "grading_mode": submission.grading_mode,

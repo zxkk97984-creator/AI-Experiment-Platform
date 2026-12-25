@@ -13,7 +13,8 @@ import PracticeSubmissionFeedback from '../../components/practice/PracticeSubmis
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
 import { usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
 import {
-  gradingModeMeta, gradingStatusMeta, isActiveStatus, practiceErrorMessage, scoreText,
+  computeClockOffsetMs, formatDurationSeconds, gradingModeMeta, gradingStatusMeta,
+  isActiveStatus, practiceErrorMessage, scoreText, submissionElapsedSeconds,
 } from '../../components/practice/practiceHelpers.js'
 import { extractApiQuotaResetAt, practiceReturnLocation } from '../../components/practice/practiceNavigation.js'
 import { practiceAPI } from '../../api/practice.js'
@@ -55,10 +56,15 @@ let pollTimer = null
 let pollCount = 0
 let pollFailureCount = 0
 let alive = true
+let elapsedTimer = null
 const POLL_MS = 3000
 const POLL_MAX_BACKOFF_MS = 15000
 const MAX_POLLS = 200
 const pollError = ref('')
+const pollingPaused = ref(false)
+const refreshing = ref(false)
+const nowTick = ref(Date.now())
+const clockOffsetMs = ref(0)
 
 const { loading, error, notFound: missing, forbidden, quotaExhausted, load, invalidate } = usePracticeLoad(async ({ isCurrent }) => {
   const res = await practiceAPI.getSubmission(route.params.id)
@@ -67,10 +73,21 @@ const { loading, error, notFound: missing, forbidden, quotaExhausted, load, inva
   pollFailureCount = 0
   pollError.value = ''
   submission.value = res.data
+  const localNow = Date.now()
+  clockOffsetMs.value = computeClockOffsetMs(res.data?.server_time, localNow)
+  nowTick.value = localNow
   quotaResetAt.value = extractApiQuotaResetAt(res.data?.meta, res.data)
-  if (isActiveStatus(res.data?.grading_status) && pollCount < MAX_POLLS) {
-    pollCount += 1
-    schedule()
+  if (isActiveStatus(res.data?.grading_status)) {
+    if (pollCount < MAX_POLLS) {
+      pollingPaused.value = false
+      pollCount += 1
+      schedule()
+    } else {
+      pollingPaused.value = true
+      pollError.value = '判题等待时间较长，自动刷新已暂停。请点击「立即刷新」查看最新状态。'
+    }
+  } else {
+    pollingPaused.value = false
   }
   return res
 }, { fallbackMessage: '提交详情加载失败，请稍后重试' })
@@ -81,6 +98,13 @@ const failed = computed(() => submission.value?.grading_status === 'failed')
 const quota = computed(() => submission.value?.grading_status === 'quota_exhausted')
 const status = computed(() => gradingStatusMeta(submission.value?.grading_status))
 const mode = computed(() => gradingModeMeta(submission.value?.grading_mode))
+const railElapsedSeconds = computed(() => (
+  active.value ? submissionElapsedSeconds(submission.value, nowTick.value, clockOffsetMs.value) : null
+))
+const railElapsedLabel = computed(() => (
+  railElapsedSeconds.value !== null ? formatDurationSeconds(railElapsedSeconds.value) : ''
+))
+const failureReason = computed(() => String(submission.value?.failure_reason || submission.value?.last_error || '').trim())
 
 const scoreVisible = computed(() => {
   if (!submission.value || active.value || failed.value || quota.value) return false
@@ -144,11 +168,35 @@ function stopPolling() {
   }
 }
 
-function refresh() {
+function stopElapsedTimer() {
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+watch(active, (isActive) => {
+  stopElapsedTimer()
+  if (isActive) {
+    nowTick.value = Date.now()
+    elapsedTimer = window.setInterval(() => {
+      nowTick.value = Date.now()
+    }, 1000)
+  }
+}, { immediate: true })
+
+async function refresh() {
+  if (refreshing.value) return
+  refreshing.value = true
+  pollingPaused.value = false
   pollCount = 0
   pollFailureCount = 0
   pollError.value = ''
-  load()
+  try {
+    await load()
+  } finally {
+    if (alive) refreshing.value = false
+  }
 }
 
 function openAppealDrawer() {
@@ -233,6 +281,7 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
 onBeforeUnmount(() => {
   alive = false
   stopPolling()
+  stopElapsedTimer()
 })
 </script>
 
@@ -254,8 +303,17 @@ onBeforeUnmount(() => {
             <span v-if="submission" class="ws-mono">练习提交 #{{ submission.id }}</span>
           </nav>
         </div>
-        <div v-if="problemId" class="ws-page-actions">
-          <button type="button" class="ws-btn ws-btn-primary" @click="retryProblem">
+        <div v-if="problemId || active" class="ws-page-actions">
+          <button
+            v-if="active"
+            type="button"
+            class="ws-btn"
+            :disabled="refreshing"
+            @click="refresh"
+          >
+            {{ refreshing ? '刷新中…' : '刷新状态' }}
+          </button>
+          <button v-if="problemId" type="button" class="ws-btn ws-btn-primary" @click="retryProblem">
             再做一次
           </button>
         </div>
@@ -299,7 +357,11 @@ onBeforeUnmount(() => {
                 hide-header
                 hide-score
                 :show-code-tab="false"
+                :polling-paused="pollingPaused"
+                :refreshing="refreshing"
+                :show-refresh="true"
                 @changed="refresh"
+                @refresh="refresh"
               />
             </section>
           </div>
@@ -328,6 +390,14 @@ onBeforeUnmount(() => {
               <div class="rail-row">
                 <dt>评分状态</dt>
                 <dd :class="statusToneClass()">{{ status.label }}</dd>
+              </div>
+              <div v-if="active && railElapsedLabel" class="rail-row">
+                <dt>{{ submission.grading_status === 'running' ? '已判题时长' : '已等待时长' }}</dt>
+                <dd class="ws-mono">{{ railElapsedLabel }}</dd>
+              </div>
+              <div v-if="(failed || submission.grading_status === 'review_required') && failureReason" class="rail-row">
+                <dt>状态说明</dt>
+                <dd>{{ failureReason }}</dd>
               </div>
               <div v-if="submission.created_at" class="rail-row">
                 <dt>提交时间</dt>

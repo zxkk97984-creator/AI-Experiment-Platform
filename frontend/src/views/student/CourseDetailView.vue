@@ -12,6 +12,7 @@ import StudentCourseHero from '../../components/student/StudentCourseHero.vue'
 import StudentCourseTabs from '../../components/student/StudentCourseTabs.vue'
 import StudentCourseGrades from '../../components/student/StudentCourseGrades.vue'
 import CourseMaterialsView from '../shared/CourseMaterialsView.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import { announcementsAPI } from '../../api/announcements.js'
 import { assignmentsAPI } from '../../api/assignments.js'
@@ -26,6 +27,7 @@ import { useStudentContext } from '../../stores/studentContext.js'
 import { getCourseCoverUrl } from '../../utils/courseCover.js'
 import { parseApiDateTime } from '../../utils/format.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
+import { renderMarkdown } from '../../utils/markdown.js'
 import { fetchAllPages } from '../../utils/pagination.js'
 import { feedbackStatus } from '../../utils/studentUi.js'
 
@@ -82,6 +84,7 @@ const dashboardGuard = createLatestRequestGuard()
 const courseId = computed(() => route.params.id)
 const canEnroll = computed(() => course.value?.can_enroll === true)
 const courseCoverUrl = computed(() => (course.value ? getCourseCoverUrl(course.value) : ''))
+const courseDescriptionHtml = computed(() => renderMarkdown(course.value?.description))
 const courseOfferings = computed(() => course.value?.course_offerings || [])
 
 const experimentsLoadFailed = computed(() => experimentsState.value === 'error')
@@ -832,7 +835,8 @@ onBeforeUnmount(() => {
       <div class="unenrolled-grid">
         <div class="unenrolled-main">
           <h2 class="ws-section-title">课程简介</h2>
-          <p class="unenrolled-desc">{{ course.description || '该课程暂未填写简介。' }}</p>
+          <SafeHtml v-if="courseDescriptionHtml" class="unenrolled-desc" :html="courseDescriptionHtml" />
+          <p v-else class="unenrolled-desc">该课程暂未填写简介。</p>
           <div class="unenrolled-notice">
             你还未选这门课，加入后即可查看对你开放的课程内容。
           </div>
@@ -1582,6 +1586,85 @@ onBeforeUnmount(() => {
   font-size: 14px;
   line-height: 1.75;
   color: var(--ws-ink, #222a29);
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.unenrolled-desc :deep(> :first-child) {
+  margin-top: 0;
+}
+
+.unenrolled-desc :deep(> :last-child) {
+  margin-bottom: 0;
+}
+
+.unenrolled-desc :deep(h1),
+.unenrolled-desc :deep(h2),
+.unenrolled-desc :deep(h3),
+.unenrolled-desc :deep(h4) {
+  margin: 14px 0 6px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ws-ink, #222a29);
+}
+
+.unenrolled-desc :deep(h1),
+.unenrolled-desc :deep(h2) {
+  font-size: 16px;
+}
+
+.unenrolled-desc :deep(h3),
+.unenrolled-desc :deep(h4) {
+  font-size: 14.5px;
+}
+
+.unenrolled-desc :deep(p) {
+  margin: 8px 0;
+}
+
+.unenrolled-desc :deep(ul),
+.unenrolled-desc :deep(ol) {
+  margin: 8px 0;
+  padding-left: 22px;
+}
+
+.unenrolled-desc :deep(li) {
+  margin: 4px 0;
+}
+
+.unenrolled-desc :deep(code:not(pre code)) {
+  padding: 1px 5px;
+  border: 1px solid var(--ws-border, #e1e4df);
+  border-radius: 3px;
+  background: var(--ws-surface-subtle, #f6f6f2);
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 0.9em;
+}
+
+.unenrolled-desc :deep(pre) {
+  margin: 10px 0;
+  padding: 12px 14px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--ws-border, #e1e4df);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.unenrolled-desc :deep(pre code) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 .unenrolled-notice {

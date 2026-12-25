@@ -801,6 +801,18 @@ class ManualScoreRequest(BaseModel):
     expected_result_revision: int = Field(ge=0)
 
 
+class SampleCaseResultRead(BaseModel):
+    """单条公开样例的自测结果（绝不包含隐藏测试用例）"""
+    index: int
+    passed: bool
+    input: str = ""
+    expected: str = ""
+    actual: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+    detail: str | None = None
+
+
 class SampleRunResponse(BaseModel):
     """sample-run 响应"""
     output: str = ""
@@ -808,6 +820,15 @@ class SampleRunResponse(BaseModel):
     execution_time_ms: int = 0
     # Phase 5：结构化 import 诊断（IMPORT_NOT_ALLOWED 等），None 表示无诊断
     diagnostic: ImportDiagnosticRead | None = None
+
+
+class AssignmentSampleRunResponse(SampleRunResponse):
+    # S06：公开样例逐例诊断与错误归类（仅覆盖公开样例，不计入正式成绩）
+    tests_passed: int | None = None
+    tests_total: int | None = None
+    error_category: str | None = None
+    error_message: str | None = None
+    cases: list[SampleCaseResultRead] = Field(default_factory=list)
 
 
 class ExamSampleRunRequest(BaseModel):

@@ -1,4 +1,6 @@
+import ast
 import math
+import secrets
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +17,7 @@ from app.models import (
     Assignment, CodeGrade, Course, JudgeQuestion, ManualScoreAudit, Submission, User,
 )
 from app.schemas import (
-    ImportDiagnosticRead, ManualScoreRequest, PaginatedResponse, SampleRunResponse,
+    AssignmentSampleRunResponse, ImportDiagnosticRead, ManualScoreRequest, PaginatedResponse,
     StudentSubmissionRead, SubmissionCreate, SubmissionRead,
 )
 from app.schemas.unified_submissions import TeacherJudgeSubmissionRead
@@ -575,7 +577,7 @@ def manual_score_submission(
     return get_teacher_submission_detail(submission_id, db, current_user)
 
 
-@router.post("/questions/{question_id}/sample-run", response_model=SampleRunResponse)
+@router.post("/questions/{question_id}/sample-run", response_model=AssignmentSampleRunResponse)
 def sample_run(
     question_id: int,
     payload: SubmissionCreate,
@@ -602,26 +604,13 @@ def sample_run(
         # 教师/管理员用同一端点验证公开样例；仍受课程/学期只读状态约束。
         task_content_manager(db, assignment, current_user)
 
-    # 幂等查询**先于**次数与截止限制：重放一个已接收的请求不应因"之后到点/用完次数"而失败。
-    request_key = str(payload.client_request_id) if payload.client_request_id else None
-    digest = submission_request_digest(payload.question_id, payload.code) if request_key else None
-    if is_student and request_key:
-        existing, conflict = _existing_idempotent_submission(
-            db, current_user.id, request_key, digest
-        )
-        if conflict:
-            raise api_error(409, "IDEMPOTENCY_KEY_REUSED",
-                            "同一请求键已用于不同的提交内容，请使用新的请求键")
-        if existing is not None:
-            # A02：同键重放同样返回学生白名单投影，绝不回传 stdout/stderr/result_details
-            return student_projection(existing, db)
-
+    # 自测只使用当前代码和公开样例，不能复用正式提交的判题结果。
     if is_student:
         require_assignment_before_deadline(assignment)
 
     public_cases = question.public_cases or []
     if not public_cases:
-        return SampleRunResponse(output="", status="no_public_cases", execution_time_ms=0)
+        return AssignmentSampleRunResponse(output="", status="no_public_cases", execution_time_ms=0)
 
     # Phase 5（计划 8.3）：解析题目有效环境（题目覆盖优先，否则作业默认），
     # sample-run 与正式判题使用同一 digest 镜像，不再默认 settings.judge_image。
@@ -643,19 +632,43 @@ def sample_run(
         if diagnostics:
             diagnostic = diagnostics[0]
             if diagnostic.code == "IMPORT_NOT_ALLOWED":
-                return SampleRunResponse(
+                return AssignmentSampleRunResponse(
                     output="", status="import_not_allowed", execution_time_ms=0,
                     diagnostic=diagnostic,
+                    tests_passed=0, tests_total=len(public_cases),
+                    error_category="import_error", error_message=diagnostic.message,
                 )
-            return SampleRunResponse(
+            return AssignmentSampleRunResponse(
                 output="", status="import_not_installed", execution_time_ms=0,
                 diagnostic=diagnostic,
+                tests_passed=0, tests_total=len(public_cases),
+                error_category="import_error", error_message=diagnostic.message,
             )
 
-    # 仅用公开样例构建测试文件；声明了 compare 的数组/浮点题与正式评分使用同一容差语义。
-    from app.services.public_case_assertions import render_public_case_suite
+    # 静态语法预检（不执行代码）：直接给出精确行号与编译/语法错误分类
+    try:
+        ast.parse(payload.code)
+    except SyntaxError as exc:
+        loc = f"第 {exc.lineno} 行" + (f"第 {exc.offset} 列" if exc.offset else "") if exc.lineno else ""
+        detail_msg = f"语法错误（{loc}）：{exc.msg}" if loc else f"语法错误：{exc.msg}"
+        return AssignmentSampleRunResponse(
+            output=detail_msg,
+            status="compile_error",
+            execution_time_ms=0,
+            tests_passed=0,
+            tests_total=len(public_cases),
+            error_category="compile_error",
+            error_message=detail_msg,
+            cases=[],
+        )
 
-    test_code = f"{payload.code}\n\n" + render_public_case_suite(question.function_name, public_cases)
+    # 仅用公开样例构建带结构化诊断的测试文件；声明了 compare 的数组/浮点题与正式评分使用同一容差语义。
+    from app.services.public_case_assertions import parse_sample_run_result, render_sample_run_suite
+
+    marker = f"__DAI_SAMPLE_REPORT_{secrets.token_hex(6)}__:"
+    test_code = render_sample_run_suite(
+        payload.code, question.function_name, public_cases, marker=marker,
+    )
     # All runtime inputs are resolved before releasing the short policy lock.
     # Self-tests persist no result and must not hold teaching locks during Docker.
     timeout_seconds = _get_timeout(question, settings)
@@ -668,14 +681,22 @@ def sample_run(
         try:
             stdout, stderr, returncode, elapsed_ms = _run_docker_pytest(
                 workdir, settings, timeout_seconds, memory_mb, test_filename="test_sample.py",
-                image_ref=image_ref,
+                image_ref=image_ref, extra_args=["-s", "--tb=short"],
             )
         except FileNotFoundError:
             raise api_error(503, "JUDGE_UNAVAILABLE", "判题服务不可用（Docker 未就绪）")
 
-    status, _score = _status_from_pytest(returncode, stdout, stderr)
-    return SampleRunResponse(
-        output=f"{stdout}\n{stderr}",
-        status=status,
+    fallback_status, _score = _status_from_pytest(returncode, stdout, stderr)
+    parsed = parse_sample_run_result(
+        stdout,
+        stderr,
+        returncode,
+        marker=marker,
+        public_cases=public_cases,
+        timeout_seconds=timeout_seconds,
+        fallback_status=fallback_status,
+    )
+    return AssignmentSampleRunResponse(
         execution_time_ms=elapsed_ms,
+        **parsed,
     )

@@ -1226,3 +1226,49 @@ def test_appeal_status_groups_and_counts_are_server_side(
     assert other_kind["status_counts"] == {
         "pending": 0, "regrading": 0, "processed": 0, "withdrawn": 0, "open": 0, "all": 0,
     }
+
+
+def test_student_appeal_candidates_endpoint_filters_and_enforces_isolation(
+    client, db_session_factory, student_headers,
+):
+    """S07：学生可搜索选择本人的已评分 AI 记录；屏蔽他人记录、超期与重复状态准确标注。"""
+    make_student_fixture(db_session_factory, "other_candidate_stu")
+    _, open_sub_id = _simple_grade(db_session_factory, student_username="student", finished_days_ago=1.0, score=72.0)
+    _, expired_sub_id = _simple_grade(db_session_factory, student_username="student", finished_days_ago=9.0, score=65.0)
+    _, appealed_sub_id = _simple_grade(db_session_factory, student_username="student", finished_days_ago=0.5, score=58.0)
+    _, other_sub_id = _simple_grade(db_session_factory, student_username="other_candidate_stu", finished_days_ago=0.5, score=88.0)
+
+    created = client.post(
+        API,
+        headers=student_headers,
+        json={"target_kind": "submission", "target_id": appealed_sub_id, "reason": REASON},
+    )
+    assert created.status_code == 201, created.text
+
+    res = client.get(f"{API}/candidates?kind=submission", headers=student_headers)
+    assert res.status_code == 200, res.text
+    items = res.json()["items"]
+    ids = [item["target_id"] for item in items]
+    assert open_sub_id in ids
+    assert expired_sub_id in ids
+    assert appealed_sub_id in ids
+    assert other_sub_id not in ids, "绝不能返回其他学生的成绩记录"
+
+    by_id = {item["target_id"]: item for item in items}
+    assert by_id[open_sub_id]["eligible"] is True
+    assert by_id[open_sub_id]["score"] == 72.0
+    assert by_id[expired_sub_id]["eligible"] is False
+    assert "申请期" in (by_id[expired_sub_id]["ineligible_reason"] or "")
+    assert by_id[appealed_sub_id]["eligible"] is False
+    assert by_id[appealed_sub_id]["ineligible_reason"] == "已提交异议"
+    # 可申请记录排在不可申请记录前面
+    assert items[0]["target_id"] == open_sub_id
+
+    # 支持按记录 ID 关键词搜索
+    searched = client.get(f"{API}/candidates?kind=submission&q={open_sub_id}", headers=student_headers)
+    assert searched.status_code == 200
+    assert [item["target_id"] for item in searched.json()["items"]] == [open_sub_id]
+
+    # 教师不可访问学生候选接口
+    teacher_denied = client.get(f"{API}/candidates", headers=_headers(client, "teacher"))
+    assert teacher_denied.status_code == 403

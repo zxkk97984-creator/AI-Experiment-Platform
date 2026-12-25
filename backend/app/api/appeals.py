@@ -108,6 +108,25 @@ def list_my_appeals(
                                    teacher_view=False) for row in rows]}
 
 
+@router.get("/candidates")
+def list_my_appeal_candidates(
+    kind: Literal["submission", "exam_answer", "lab_submission", "practice_submission"] | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=120),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("student")),
+    settings: Settings = Depends(get_settings),
+):
+    """返回学生本人可申诉的已评分记录列表，支持按类型与关键字筛选（S07）。"""
+    items = appeal_service.list_student_appeal_candidates(
+        db,
+        student=current_user,
+        target_kind=kind,
+        query=q,
+        window_days=settings.appeal_window_days,
+    )
+    return {"items": items}
+
+
 @router.post("/{appeal_id}/withdraw")
 def withdraw_appeal(
     appeal_id: int,

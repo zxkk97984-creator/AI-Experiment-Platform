@@ -36,7 +36,7 @@ def _published_problem(db: Session, problem_id: int) -> PracticeProblem:
 
 
 def _quota_meta(db: Session, *, student_id: int, settings: Settings,
-                settings_row) -> dict:
+                settings_row, redis_client=None) -> dict:
     """额度/队列元信息：前端据此显示「今日额度已用完」「排队中」两态。"""
     today = datetime.now(timezone.utc).date()
     used = float(db.scalar(
@@ -53,14 +53,21 @@ def _quota_meta(db: Session, *, student_id: int, settings: Settings,
             PracticeSubmission.grading_status.in_(("queued", "running")),
         ).order_by(PracticeSubmission.id).limit(20)
     ).all()
+    queue_info = {
+        "queued": practice_queue.queued_count(db),
+        "running": practice_queue.running_count(db),
+        "max_concurrent": int(settings_row.max_concurrent_practice_jobs or 1),
+    }
+    if redis_client is not None:
+        worker = practice_queue.worker_health_snapshot(redis_client)
+        queue_info["worker_online"] = (
+            worker["active_workers"] > 0 if worker["redis_available"] else None
+        )
+        queue_info["active_workers"] = worker["active_workers"]
     return {
         "quota_exhausted": bool(cap > 0 and used >= cap),
         "quota": {"metric": "submissions", "limit": cap, "used": used},
-        "queue": {
-            "queued": practice_queue.queued_count(db),
-            "running": practice_queue.running_count(db),
-            "max_concurrent": int(settings_row.max_concurrent_practice_jobs or 1),
-        },
+        "queue": queue_info,
         "active_submissions": list(active),
         "ai_budget": {
             "tokens_used": float(db.scalar(
@@ -94,6 +101,7 @@ def list_problems(
     current_user: User = Depends(require_roles("student")),
     page: PaginationParams = Depends(pagination),
     settings: Settings = Depends(get_settings),
+    redis_client=Depends(get_redis_client),
 ):
     query = select(PracticeProblem).where(PracticeProblem.status == "published")
     count_q = select(func.count()).select_from(PracticeProblem).where(
@@ -135,7 +143,10 @@ def list_problems(
     # filters/page. Draft and archived tags must not leak into student options.
     tag_sets = db.scalars(select(PracticeProblem.tags).where(PracticeProblem.status == "published"))
     available_tags = sorted({tag for tags in tag_sets for tag in (tags or []) if isinstance(tag, str) and tag})
-    meta = _quota_meta(db, student_id=current_user.id, settings=settings, settings_row=settings_row)
+    meta = _quota_meta(
+        db, student_id=current_user.id, settings=settings,
+        settings_row=settings_row, redis_client=redis_client,
+    )
     meta["available_tags"] = available_tags
     return {
         "items": items, "total": total, "page": page.page, "page_size": page.page_size,
@@ -179,7 +190,9 @@ def submit_solution(
     )
     if created:
         practice_queue.push_submission(redis_client, submission.id)
-    return practice_service.submission_read(db, submission, settings=settings)
+    return practice_service.submission_read(
+        db, submission, settings=settings, redis_client=redis_client,
+    )
 
 
 @router.get("/submissions/{submission_id}")
@@ -188,6 +201,7 @@ def get_submission(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student", "admin")),
     settings: Settings = Depends(get_settings),
+    redis_client=Depends(get_redis_client),
 ):
     submission = db.get(PracticeSubmission, submission_id)
     if submission is None:
@@ -195,7 +209,9 @@ def get_submission(
     if current_user.role != "admin" and submission.student_id != current_user.id:
         # 与"不存在"同形：不泄漏他人提交是否存在
         raise api_error(404, "NOT_FOUND", "提交记录不存在")
-    return practice_service.submission_read(db, submission, settings=settings)
+    return practice_service.submission_read(
+        db, submission, settings=settings, redis_client=redis_client,
+    )
 
 
 @router.get("/me")
@@ -204,6 +220,7 @@ def my_practice(
     current_user: User = Depends(require_roles("student")),
     page: PaginationParams = Depends(pagination),
     settings: Settings = Depends(get_settings),
+    redis_client=Depends(get_redis_client),
 ):
     settings_row = practice_service.settings_row(db)
     summary = practice_service.student_summary(db, student_id=current_user.id,
@@ -216,14 +233,28 @@ def my_practice(
             PracticeSubmission.score, PracticeSubmission.deterministic_score,
             PracticeSubmission.max_score, PracticeSubmission.grading_status,
             PracticeSubmission.grading_mode, PracticeSubmission.created_at,
+            PracticeSubmission.queued_at, PracticeSubmission.started_at,
+            PracticeSubmission.last_error, PracticeSubmission.attempt_count,
         )
         .outerjoin(PracticeProblem, PracticeProblem.id == PracticeSubmission.problem_id)
         .where(PracticeSubmission.student_id == current_user.id)
         .order_by(PracticeSubmission.id.desc())
         .offset((page.page - 1) * page.page_size).limit(page.page_size)
     ).all()
+    queued_ids = [row.id for row in rows if row.grading_status == "queued"]
+    positions: dict[int, int] = {}
+    if queued_ids:
+        all_queued = db.scalars(
+            select(PracticeSubmission.id)
+            .where(PracticeSubmission.grading_status == "queued")
+            .order_by(PracticeSubmission.id.asc())
+        ).all()
+        positions = {sub_id: idx for idx, sub_id in enumerate(all_queued, start=1)}
     items = []
     for submission in rows:
+        created_utc = practice_service._as_utc(submission.created_at)
+        queued_utc = practice_service._as_utc(submission.queued_at)
+        started_utc = practice_service._as_utc(submission.started_at)
         items.append({
             "id": submission.id,
             "problem_id": submission.problem_id,
@@ -234,14 +265,24 @@ def my_practice(
             "max_score": submission.max_score,
             "grading_status": submission.grading_status,
             "grading_mode": submission.grading_mode,
-            "created_at": (submission.created_at.isoformat()
-                           if submission.created_at else None),
+            "queue_position": positions.get(submission.id),
+            "attempt_count": int(submission.attempt_count or 0),
+            "failure_reason": practice_service.student_safe_failure_reason(
+                submission.last_error, grading_status=submission.grading_status,
+            ),
+            "created_at": created_utc.isoformat() if created_utc else None,
+            "queued_at": queued_utc.isoformat() if queued_utc else None,
+            "started_at": started_utc.isoformat() if started_utc else None,
         })
+    meta = _quota_meta(
+        db, student_id=current_user.id, settings=settings,
+        settings_row=settings_row, redis_client=redis_client,
+    )
+    meta["server_time"] = practice_service.utcnow().isoformat()
     return {
         "summary": summary, "items": items, "total": total,
         "page": page.page, "page_size": page.page_size,
-        "meta": _quota_meta(db, student_id=current_user.id, settings=settings,
-                            settings_row=settings_row),
+        "meta": meta,
     }
 
 

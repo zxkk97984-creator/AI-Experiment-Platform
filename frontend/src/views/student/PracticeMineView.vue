@@ -11,8 +11,9 @@ import WsPagination from '../../components/workspace/WsPagination.vue'
 import WsActionMenu from '../../components/workspace/WsActionMenu.vue'
 import { listErrorVisible, usePracticeLoad } from '../../components/practice/usePracticeLoad.js'
 import {
-  difficultyMeta, formatScore, gradingModeMeta, gradingStatusMeta,
-  isActiveStatus, listOf, queuePositionText,
+  computeClockOffsetMs, difficultyMeta, formatDurationSeconds, formatScore,
+  gradingModeMeta, gradingStatusMeta, isActiveStatus, listOf,
+  queuePositionText, submissionElapsedSeconds,
 } from '../../components/practice/practiceHelpers.js'
 import { extractApiQuotaResetAt } from '../../components/practice/practiceNavigation.js'
 import { practiceAPI } from '../../api/practice.js'
@@ -33,9 +34,19 @@ const meta = ref({})
 const total = ref(0)
 const page = ref(1)
 const quotaResetAt = ref(null)
+const nowTick = ref(Date.now())
+const clockOffsetMs = ref(0)
 
 let pollTimer = null
+let elapsedTimer = null
 let pollCount = 0
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
 
 function stopPolling() {
   if (pollTimer) {
@@ -60,6 +71,9 @@ const { loading, error, forbidden, quotaExhausted, load, invalidate } = usePract
   summary.value = res.data?.summary || {}
   history.value = listOf(res.data)
   meta.value = res.data?.meta || {}
+  const localNow = Date.now()
+  clockOffsetMs.value = computeClockOffsetMs(meta.value.server_time, localNow)
+  nowTick.value = localNow
   total.value = Number(res.data?.total ?? history.value.length)
   quotaResetAt.value = extractApiQuotaResetAt(meta.value, res.data, summary.value)
   if (history.value.some(row => isActiveStatus(row.grading_status))) {
@@ -102,10 +116,28 @@ const queueSummary = computed(() => {
   const running = Number(meta.value.queue?.running)
   if (!Number.isFinite(queued) && !Number.isFinite(running)) return ''
   if ((queued || 0) <= 0 && (running || 0) <= 0) return ''
-  return `练习独立队列：排队 ${Number.isFinite(queued) ? queued : 0} / 判题中 ${Number.isFinite(running) ? running : 0}`
+  const offlineSuffix = meta.value.queue?.worker_online === false && queued > 0 ? '（判题服务暂未响应）' : ''
+  return `练习独立队列：排队 ${Number.isFinite(queued) ? queued : 0} / 判题中 ${Number.isFinite(running) ? running : 0}${offlineSuffix}`
 })
 
 const activeRows = computed(() => history.value.filter(row => isActiveStatus(row.grading_status)))
+
+function inflightElapsedLabel(row) {
+  const secs = submissionElapsedSeconds(row, nowTick.value, clockOffsetMs.value)
+  if (secs === null) return ''
+  const prefix = row.grading_status === 'running' ? '已判题' : '已等待'
+  return `${prefix} ${formatDurationSeconds(secs)}`
+}
+
+watch(() => activeRows.value.length > 0, (hasActive) => {
+  stopElapsedTimer()
+  if (hasActive) {
+    nowTick.value = Date.now()
+    elapsedTimer = window.setInterval(() => {
+      nowTick.value = Date.now()
+    }, 1000)
+  }
+}, { immediate: true })
 
 const hasMixedModesOrVersions = computed(() => {
   const modes = new Set(history.value.map(row => row.grading_mode).filter(Boolean))
@@ -187,7 +219,10 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
   }
 })
 
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  stopPolling()
+  stopElapsedTimer()
+})
 </script>
 
 <template>
@@ -230,6 +265,9 @@ onBeforeUnmount(stopPolling)
             <div class="inflight-status">
               <span class="inflight-state" :class="row.grading_status === 'running' ? 'is-info' : 'is-warning'">
                 {{ row.grading_status === 'running' ? '判题中' : (queuePositionText(row) || '排队中') }}
+              </span>
+              <span v-if="inflightElapsedLabel(row)" class="inflight-elapsed ws-mono">
+                {{ inflightElapsedLabel(row) }}
               </span>
               <RouterLink class="ws-link" :to="`/student/practice/submissions/${row.id}`">查看进度</RouterLink>
             </div>
@@ -423,6 +461,11 @@ onBeforeUnmount(stopPolling)
 
 .inflight-state.is-warning { color: var(--ws-warning); }
 .inflight-state.is-info { color: var(--ws-info); }
+
+.inflight-elapsed {
+  font-size: 12px;
+  color: var(--ws-muted);
+}
 
 .summary-bar {
   display: flex;

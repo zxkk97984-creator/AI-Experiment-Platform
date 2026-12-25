@@ -4,6 +4,7 @@ import client from './client.js'
 export const appealsAPI = {
   create(data) { return client.post('/appeals', data) },
   mine() { return client.get('/appeals/mine') },
+  candidates(params) { return client.get('/appeals/candidates', { params }) },
   withdraw(id) { return client.post(`/appeals/${id}/withdraw`) },
   reply(id, message) { return client.post(`/appeals/${id}/reply`, { message }) },
   list(params) { return client.get('/appeals', { params }) },

@@ -158,4 +158,59 @@ describe('PracticeSubmissionFeedback', () => {
     expect(wrapper.find('.appeal-form').exists()).toBe(false)
     expect(wrapper.text()).toContain('已撤回')
   })
+
+  it('排队中实时更新已等待时长，Worker 离线与超时暂停时给出明确说明并支持手动刷新', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-23T16:30:10Z'))
+      const wrapper = mount(PracticeSubmissionFeedback, {
+        props: {
+          submission: {
+            ...baseSubmission,
+            grading_status: 'queued',
+            queue_position: 1,
+            score: null,
+            deterministic: null,
+            created_at: '2026-12-23T16:30:00Z',
+            server_time: '2026-12-23T16:30:10Z',
+            queue_health: {
+              worker_online: false,
+              active_workers: 0,
+              diagnostic_code: 'NO_ACTIVE_WORKER',
+              diagnostic_message: '当前练习判题服务暂未响应或未启动，你的提交已保存，服务恢复后将自动完成判题；如持续排队请联系管理员。',
+            },
+          },
+          showRefresh: true,
+        },
+        global: { plugins: [createPinia()] },
+      })
+      expect(wrapper.text()).toContain('已等待 10 秒')
+      expect(wrapper.text()).toContain('当前练习判题服务暂未响应或未启动')
+      await vi.advanceTimersByTimeAsync(25000)
+      expect(wrapper.text()).toContain('已等待 35 秒')
+      await wrapper.get('.notice-refresh-btn').trigger('click')
+      expect(wrapper.emitted('refresh')).toHaveLength(1)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('判题失败展示脱敏失败原因并支持点击重新提交', async () => {
+    const wrapper = mount(PracticeSubmissionFeedback, {
+      props: {
+        submission: {
+          ...baseSubmission,
+          grading_status: 'failed',
+          score: null,
+          failure_reason: '判题运行环境暂时异常，本次不计分，请稍后重试。',
+        },
+        canRetry: true,
+      },
+      global: { plugins: [createPinia()] },
+    })
+    expect(wrapper.text()).toContain('失败原因：判题运行环境暂时异常，本次不计分，请稍后重试。')
+    await wrapper.get('.notice-retry-btn').trigger('click')
+    expect(wrapper.emitted('retry')).toHaveLength(1)
+  })
 })

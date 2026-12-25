@@ -7,6 +7,7 @@ import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import WsDialog from '../../components/workspace/WsDialog.vue'
 import CodeBlock from '../../components/common/CodeBlock.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
 import PracticeCodeEditor from '../../components/practice/PracticeCodeEditor.vue'
@@ -16,12 +17,14 @@ import {
   difficultyMeta, gradingModeMeta, isActiveStatus, newClientRequestId,
   isQuotaError, nextPracticeReset, practiceErrorMessage, practiceResetTime,
 } from '../../components/practice/practiceHelpers.js'
+import { formatSampleInput, formatSampleOutput } from '../../components/practice/practiceSampleFormat.js'
 import { extractApiQuotaResetAt, practiceReturnLocation } from '../../components/practice/practiceNavigation.js'
 import { useLeaveGuard } from '../../composables/useLeaveGuard.js'
 import { practiceAPI } from '../../api/practice.js'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { formatDateTime } from '../../utils/format.js'
+import { renderMarkdown } from '../../utils/markdown.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -43,6 +46,9 @@ const problem = ref(null)
 const submission = ref(null)
 const feedbackError = ref('')
 const feedbackId = ref(null)
+const pollingPaused = ref(false)
+const refreshingFeedback = ref(false)
+const activeSubmittedCode = ref(null)
 const code = ref('')
 const submitting = ref(false)
 const submitError = ref('')
@@ -176,6 +182,12 @@ const modeSwitched = computed(() => Boolean(
 ))
 const archived = computed(() => problem.value?.status === 'archived')
 const isQuotaBlocked = computed(() => Boolean(quotaExhausted.value || quotaBlocked.value || quotaUntil.value))
+const hasActiveSubmission = computed(() => isActiveStatus(submission.value?.grading_status))
+const isDuplicateActiveCode = computed(() => {
+  if (!hasActiveSubmission.value) return false
+  if (activeSubmittedCode.value !== null) return code.value === activeSubmittedCode.value
+  return typeof submission.value?.code === 'string' && submission.value.code === code.value
+})
 const canSubmit = computed(() => (
   Boolean(problem.value)
   && !archived.value
@@ -183,8 +195,26 @@ const canSubmit = computed(() => (
   && !forbidden.value
   && !quotaBlocked.value
   && !quotaUntil.value
+  && !isDuplicateActiveCode.value
   && code.value.trim().length > 0
 ))
+const canRetryFeedback = computed(() => (
+  Boolean(problem.value)
+  && !archived.value
+  && !submitting.value
+  && !forbidden.value
+  && !isQuotaBlocked.value
+  && !hasActiveSubmission.value
+  && code.value.trim().length > 0
+))
+const renderedPrompt = computed(() => renderMarkdown(problem.value?.prompt || ''))
+const submitButtonLabel = computed(() => {
+  if (submitting.value) return '提交中…'
+  if (isDuplicateActiveCode.value) {
+    return submission.value?.grading_status === 'running' ? '判题中…' : '排队中，无需重复提交'
+  }
+  return '提交作答'
+})
 
 const starterSignature = computed(() => {
   const raw = problem.value?.starter_code || ''
@@ -221,9 +251,12 @@ const draftStatusText = computed(() => (
     : (submission.value ? '有新修改，尚未正式提交' : '已编辑代码，未正式提交')
 ))
 
-function formatCaseValue(value) {
-  if (value === null || value === undefined) return '—'
-  return typeof value === 'string' ? value : JSON.stringify(value)
+function formatCaseInput(value) {
+  return formatSampleInput(value)
+}
+
+function formatCaseOutput(value) {
+  return formatSampleOutput(value)
 }
 
 function stopPolling() {
@@ -244,11 +277,16 @@ async function loadSubmission(id, expected = generation) {
     submission.value = res.data
     if (isActiveStatus(res.data?.grading_status)) {
       if (pollCount < MAX_POLLS) {
+        pollingPaused.value = false
         pollCount += 1
         pollTimer = window.setTimeout(() => loadSubmission(id, expected), POLL_MS)
       } else {
+        pollingPaused.value = true
         feedbackError.value = '判题仍在进行，自动刷新已暂停。请手动刷新结果。'
       }
+    } else {
+      pollingPaused.value = false
+      activeSubmittedCode.value = null
     }
   } catch (e) {
     if (expected !== generation || request !== submissionSequence) return
@@ -257,9 +295,21 @@ async function loadSubmission(id, expected = generation) {
 }
 
 async function refreshSubmission() {
-  if (!feedbackId.value) return
+  if (!feedbackId.value || refreshingFeedback.value) return
+  refreshingFeedback.value = true
+  pollingPaused.value = false
   pollCount = 0
-  await loadSubmission(feedbackId.value)
+  try {
+    await loadSubmission(feedbackId.value)
+  } finally {
+    refreshingFeedback.value = false
+  }
+}
+
+async function retrySubmission() {
+  if (!canRetryFeedback.value) return
+  lastPayload.value = null
+  await submit()
 }
 
 /** 同一份作答连点只发一次：client_request_id 在成功前保持不变，成功后换新的 */
@@ -284,6 +334,8 @@ async function submit() {
     mobilePane.value = 'results'
     lastPayload.value = null
     submission.value = res.data
+    activeSubmittedCode.value = isActiveStatus(res.data?.grading_status) ? payload.code : null
+    pollingPaused.value = false
     feedbackError.value = ''
     pollCount = 0
     app.showToast('已提交，正在排队判题', 'success')
@@ -336,6 +388,9 @@ function resetViewState() {
   pollCount = 0
   feedbackId.value = null
   feedbackError.value = ''
+  pollingPaused.value = false
+  refreshingFeedback.value = false
+  activeSubmittedCode.value = null
   mobilePane.value = 'code'
   problem.value = null
   submission.value = null
@@ -457,7 +512,7 @@ onBeforeUnmount(() => {
             <article class="statement">
               <div class="stmt-block">
                 <h2 class="ws-section-title stmt-title">题目描述</h2>
-                <p v-if="problem.prompt" class="prompt-text">{{ problem.prompt }}</p>
+                <SafeHtml v-if="renderedPrompt" class="prompt-markdown" :html="renderedPrompt" />
                 <p v-else class="prompt-text is-faint">该题暂未填写描述。</p>
               </div>
 
@@ -480,8 +535,8 @@ onBeforeUnmount(() => {
                     </thead>
                     <tbody>
                       <tr v-for="sample in publicCases" :key="sample.key">
-                        <td class="ws-mono sample-cell">{{ formatCaseValue(sample.input) }}</td>
-                        <td class="ws-mono sample-cell">{{ formatCaseValue(sample.output) }}</td>
+                        <td class="ws-mono sample-cell">{{ formatCaseInput(sample.input) }}</td>
+                        <td class="ws-mono sample-cell">{{ formatCaseOutput(sample.output) }}</td>
                       </tr>
                     </tbody>
                   </table>
@@ -529,15 +584,31 @@ onBeforeUnmount(() => {
 
               <div class="answer-actions">
                 <span class="answer-hint">
-                  仅展示本人代码与反馈；使用独立练习判题队列，不计入课程总评。
+                  <template v-if="isDuplicateActiveCode">
+                    当前代码已有在途提交 <span class="ws-mono">#{{ submission?.id }}</span>，请等待判题结果或刷新状态；修改代码后可提交新版本。
+                  </template>
+                  <template v-else>
+                    仅展示本人代码与反馈；使用独立练习判题队列，不计入课程总评。
+                  </template>
                 </span>
-                <button
-                  type="submit"
-                  class="ws-btn ws-btn-primary"
-                  :disabled="!canSubmit"
-                >
-                  {{ submitting ? '提交中…' : '提交作答' }}
-                </button>
+                <div class="answer-action-btns">
+                  <button
+                    v-if="hasActiveSubmission && feedbackId"
+                    type="button"
+                    class="ws-btn"
+                    :disabled="refreshingFeedback"
+                    @click="refreshSubmission"
+                  >
+                    {{ refreshingFeedback ? '刷新中…' : '刷新状态' }}
+                  </button>
+                  <button
+                    type="submit"
+                    class="ws-btn ws-btn-primary"
+                    :disabled="!canSubmit"
+                  >
+                    {{ submitButtonLabel }}
+                  </button>
+                </div>
               </div>
             </form>
 
@@ -554,7 +625,17 @@ onBeforeUnmount(() => {
               <PracticeNotice v-if="feedbackError" tone="warning" :title="feedbackError">
                 <button type="button" class="ws-btn ws-btn-sm" @click="refreshSubmission">刷新结果</button>
               </PracticeNotice>
-              <PracticeSubmissionFeedback v-if="submission" :submission="submission" @changed="refreshSubmission" />
+              <PracticeSubmissionFeedback
+                v-if="submission"
+                :submission="submission"
+                :polling-paused="pollingPaused"
+                :refreshing="refreshingFeedback"
+                :show-refresh="true"
+                :can-retry="canRetryFeedback"
+                @changed="refreshSubmission"
+                @refresh="refreshSubmission"
+                @retry="retrySubmission"
+              />
               <p v-else class="answer-hint">提交正式代码后，在这里查看评测进度或反馈。</p>
             </section>
           </section>
@@ -728,6 +809,115 @@ onBeforeUnmount(() => {
 
 .prompt-text.is-faint {
   color: var(--ws-muted);
+}
+
+.prompt-markdown {
+  color: var(--ws-ink);
+  font-size: 14px;
+  line-height: 1.75;
+  overflow-wrap: break-word;
+}
+
+.prompt-markdown :deep(> :first-child) {
+  margin-top: 0;
+}
+
+.prompt-markdown :deep(> :last-child) {
+  margin-bottom: 0;
+}
+
+.prompt-markdown :deep(h1),
+.prompt-markdown :deep(h2),
+.prompt-markdown :deep(h3),
+.prompt-markdown :deep(h4) {
+  margin: 18px 0 8px;
+  font-weight: 600;
+  color: var(--ws-ink);
+  line-height: 1.4;
+}
+
+.prompt-markdown :deep(h1) { font-size: 18px; }
+.prompt-markdown :deep(h2) { font-size: 16px; }
+.prompt-markdown :deep(h3) { font-size: 15px; }
+.prompt-markdown :deep(h4) { font-size: 14px; }
+
+.prompt-markdown :deep(p) {
+  margin: 0 0 10px;
+}
+
+.prompt-markdown :deep(ul),
+.prompt-markdown :deep(ol) {
+  margin: 8px 0 12px;
+  padding-left: 20px;
+}
+
+.prompt-markdown :deep(li) {
+  margin: 4px 0;
+}
+
+.prompt-markdown :deep(code:not(pre code)) {
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 0.88em;
+  padding: 1px 6px;
+  border-radius: var(--ws-radius);
+  background: var(--ws-surface-subtle);
+  color: var(--ws-primary);
+}
+
+.prompt-markdown :deep(pre) {
+  margin: 10px 0 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-surface-subtle);
+  overflow-x: auto;
+  line-height: 1.6;
+}
+
+.prompt-markdown :deep(pre code) {
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 13px;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  background: transparent;
+  color: var(--ws-ink);
+  padding: 0;
+}
+
+.prompt-markdown :deep(blockquote) {
+  margin: 10px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--ws-border-strong);
+  background: var(--ws-surface-subtle);
+  color: var(--ws-muted);
+}
+
+.prompt-markdown :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 13px;
+  display: block;
+  overflow-x: auto;
+}
+
+.prompt-markdown :deep(th),
+.prompt-markdown :deep(td) {
+  padding: 6px 10px;
+  border: 1px solid var(--ws-border);
+  text-align: left;
+}
+
+.prompt-markdown :deep(a) {
+  color: var(--ws-primary);
+}
+
+.answer-action-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .sig-code :deep(.code-block) {

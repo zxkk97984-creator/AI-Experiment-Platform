@@ -487,6 +487,58 @@ describe('C03 作业题目编辑页', () => {
     expect(wrapper.get('#qe-title-input').element.value).toBe('两数之和')
   })
 
+  it('T06：空草稿新建第 1 题后点击顶部“保存修改”停留在第 1 题，不生成或跳到空白“新题目草稿”；仅“保存并添加下一题”才切新题', async () => {
+    const savedQ1 = {
+      ...baseQuestion, id: 1865, title: '测试：两数相加', function_name: 'add',
+      signature: 'def add(a: int, b: int) -> int', description: '返回两数之和。',
+    }
+    assignmentsAPI.getQuestions
+      .mockResolvedValueOnce({ data: { items: [] } })
+      .mockResolvedValue({ data: { items: [savedQ1] } })
+    assignmentsAPI.createQuestion.mockResolvedValue({ data: { id: 1865 } })
+
+    const wrapper = await mountPage()
+    await flushPromises()
+    expect(wrapper.find('.qe-nav-new-draft').exists()).toBe(true)
+    await wrapper.get('#qe-title-input').setValue('测试：两数相加')
+    await wrapper.get('#qe-signature-input').setValue('def add(a: int, b: int) -> int')
+    await flushPromises()
+
+    // 点击顶部“保存修改”
+    await wrapper.get('[data-testid="save-all"]').trigger('click')
+    await flushPromises()
+
+    expect(assignmentsAPI.createQuestion).toHaveBeenCalledTimes(1)
+    expect(appStore.showToast).toHaveBeenCalledWith('第 1 题已保存', 'success')
+    expect(wrapper.get('[data-testid="save-status"]').text()).toContain('第 1 题已保存')
+    // 绝不跳到空白第 2 题“新题目草稿”
+    expect(wrapper.find('.qe-nav-new-draft').exists()).toBe(false)
+    expect(wrapper.findAll('.qe-nav-question')).toHaveLength(1)
+    expect(wrapper.get('.qe-nav-question.is-active').text()).toContain('测试：两数相加')
+    expect(wrapper.get('#qe-title-input').element.value).toBe('测试：两数相加')
+    expect(wrapper.vm.activeId).toBe(1865)
+    expect(wrapper.vm.editingId).toBe(1865)
+    expect(wrapper.find('[data-testid="dirty-bar"]').exists()).toBe(false)
+
+    // 显式点击“保存并添加下一题”才切到下一道空白草稿
+    await wrapper.get('#qe-title-input').setValue('测试：两数相加（已修订）')
+    await wrapper.get('[data-testid="save-and-add-next"]').trigger('click')
+    await flushPromises()
+    expect(assignmentsAPI.updateQuestion).toHaveBeenCalledWith('7', 1865, expect.objectContaining({ title: '测试：两数相加（已修订）' }))
+    expect(appStore.showToast).toHaveBeenCalledWith('第 1 题已保存，已进入下一题', 'success')
+    expect(wrapper.vm.activeId).toBe('new')
+    expect(wrapper.find('.qe-nav-new-draft').exists()).toBe(true)
+    expect(wrapper.get('#qe-title-input').element.value).toBe('')
+    wrapper.unmount(); wrappers.pop()
+
+    // 模拟刷新页面：只呈现服务端已保存的 1 道题，无幻影空白题
+    const refreshed = await mountPage()
+    await flushPromises()
+    expect(refreshed.findAll('.qe-nav-question')).toHaveLength(1)
+    expect(refreshed.find('.qe-nav-new-draft').exists()).toBe(false)
+    expect(refreshed.get('#qe-title-input').element.value).toBe('测试：两数相加')
+  })
+
   it('签名无法解析或标题为空时阻止保存，定位字段且保留输入', async () => {
     const wrapper = await mountPage()
     await flushPromises()

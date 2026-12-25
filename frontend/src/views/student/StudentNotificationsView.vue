@@ -1,7 +1,7 @@
 <script setup>
 // 学生通知中心（S44）与我的成绩异议（S45）：
 // 标记已读失败时回滚红点与项状态，并通过 emitStudentUnreadCount 同步顶栏徽标。
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -41,10 +41,17 @@ const withdrawBusy = ref(false)
 
 const applyDrawerOpen = ref(false)
 const applying = ref(false)
-const applyError = ref('')
+const applySubmitError = ref('')
+const applyFieldErrors = reactive({ target_kind: '', target_id: '', reason: '' })
 const applyForm = reactive({ target_kind: 'submission', target_id: '', reason: '' })
 
+const appealCandidates = ref([])
+const candidatesLoading = ref(false)
+const candidatesError = ref('')
+const candidateSearch = ref('')
+
 let appealsSeq = 0
+let candidatesSeq = 0
 let loadedOnce = false
 
 const appealStatusMeta = {
@@ -90,6 +97,127 @@ const visibleItems = computed(() => {
 })
 
 const applyReasonLength = computed(() => applyForm.reason.trim().length)
+
+const filteredCandidates = computed(() => {
+  const kw = candidateSearch.value.trim().toLowerCase()
+  const list = appealCandidates.value
+  if (!kw) return list
+  return list.filter((item) => {
+    const hay = `${item.title || ''} ${item.subtitle || ''} ${item.course_title || ''} #${item.target_id} ${item.target_id}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const selectedCandidate = computed(() => {
+  const tid = parsePositiveIntId(applyForm.target_id)
+  if (tid == null) return null
+  return appealCandidates.value.find(
+    (item) => item.target_kind === applyForm.target_kind && Number(item.target_id) === tid,
+  ) || null
+})
+
+function parsePositiveIntId(raw) {
+  const text = String(raw ?? '').trim()
+  if (!/^[1-9]\d*$/.test(text)) return null
+  const num = Number(text)
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
+
+function firstQueryValue(value) {
+  if (Array.isArray(value)) return value[0] ?? ''
+  return value == null ? '' : String(value)
+}
+
+function clearApplyErrors() {
+  applyFieldErrors.target_kind = ''
+  applyFieldErrors.target_id = ''
+  applyFieldErrors.reason = ''
+  applySubmitError.value = ''
+}
+
+function validateTargetKindField() {
+  if (!appealKindLabels[applyForm.target_kind]) {
+    applyFieldErrors.target_kind = '请选择有效的成绩类型。'
+    return false
+  }
+  applyFieldErrors.target_kind = ''
+  return true
+}
+
+function validateTargetIdField() {
+  if (parsePositiveIntId(applyForm.target_id) == null) {
+    applyFieldErrors.target_id = '请填写有效的正整数成绩记录 ID。'
+    return false
+  }
+  applyFieldErrors.target_id = ''
+  return true
+}
+
+function validateReasonField() {
+  const len = applyForm.reason.trim().length
+  if (len === 0) {
+    applyFieldErrors.reason = '请填写异议说明（20–2000 字）。'
+    return false
+  }
+  if (len < 20 || len > 2000) {
+    applyFieldErrors.reason = '异议说明需 20–2000 字。'
+    return false
+  }
+  applyFieldErrors.reason = ''
+  return true
+}
+
+function applyRoutePrefill(query, { openIfRequested = false } = {}) {
+  const kind = firstQueryValue(query?.target_kind).trim()
+  const rawId = firstQueryValue(query?.target_id).trim()
+  if (kind && appealKindLabels[kind]) {
+    applyForm.target_kind = kind
+    applyFieldErrors.target_kind = ''
+  }
+  if (rawId && parsePositiveIntId(rawId) != null) {
+    applyForm.target_id = rawId
+    applyFieldErrors.target_id = ''
+  }
+  const shouldOpen = firstQueryValue(query?.apply) === '1' || firstQueryValue(query?.apply) === 'true'
+  if (openIfRequested && shouldOpen) {
+    tab.value = 'appeals'
+    openApplyDrawer()
+  }
+}
+
+async function loadCandidates() {
+  if (typeof appealsAPI.candidates !== 'function') {
+    appealCandidates.value = []
+    candidatesError.value = ''
+    candidatesLoading.value = false
+    return
+  }
+  const req = ++candidatesSeq
+  candidatesLoading.value = true
+  candidatesError.value = ''
+  try {
+    const res = await appealsAPI.candidates({ kind: applyForm.target_kind })
+    if (req !== candidatesSeq) return
+    appealCandidates.value = Array.isArray(res?.data?.items)
+      ? res.data.items.filter(item => item.target_kind === applyForm.target_kind)
+      : []
+  } catch {
+    if (req === candidatesSeq) {
+      appealCandidates.value = []
+      candidatesError.value = '暂无法加载可申诉记录，你仍可手动输入成绩记录 ID。'
+    }
+  } finally {
+    if (req === candidatesSeq) candidatesLoading.value = false
+  }
+}
+
+function selectCandidate(item) {
+  if (!item || item.eligible === false) return
+  applyForm.target_kind = item.target_kind
+  applyForm.target_id = String(item.target_id)
+  applyFieldErrors.target_id = ''
+  applySubmitError.value = ''
+}
 
 function appealKindLabel(kind) {
   return appealKindLabels[kind] || kind
@@ -262,36 +390,52 @@ async function confirmWithdraw() {
 }
 
 function openApplyDrawer() {
-  applyError.value = ''
+  clearApplyErrors()
+  candidateSearch.value = ''
+  if (!applyForm.target_id) applyRoutePrefill(route.query)
   applyDrawerOpen.value = true
+  loadCandidates()
 }
 
 function closeApplyDrawer() {
   if (applying.value) return
   applyDrawerOpen.value = false
-  applyError.value = ''
+  clearApplyErrors()
 }
 
-async function submitApply() {
+function changeAppealKind(kind) {
+  if (kind === applyForm.target_kind) return
+  applyForm.target_kind = kind
+  // 各类型的记录编号独立分配，切换后不能沿用刚才选择的编号。
+  applyForm.target_id = ''
+  applyFieldErrors.target_id = ''
+  appealCandidates.value = []
+  candidateSearch.value = ''
+}
+
+function focusFirstInvalidField(form) {
+  nextTick(() => {
+    const first = form.querySelector('[aria-invalid="true"]:not(:disabled)')
+    first?.focus({ preventScroll: true })
+    first?.closest('.ws-field')?.scrollIntoView?.({ block: 'nearest' })
+  })
+}
+
+async function submitApply(event) {
   if (applying.value) return
-  const targetId = Number(applyForm.target_id)
+  const form = event.currentTarget
+  applySubmitError.value = ''
+  const kindOk = validateTargetKindField()
+  const idOk = validateTargetIdField()
+  const reasonOk = validateReasonField()
+  if (!kindOk || !idOk || !reasonOk) {
+    focusFirstInvalidField(form)
+    return
+  }
+  const targetId = parsePositiveIntId(applyForm.target_id)
   const reason = applyForm.reason.trim()
-  if (!Number.isSafeInteger(targetId) || targetId <= 0) {
-    applyError.value = '请填写有效的正整数成绩记录 ID。'
-    app.showToast('请填写成绩记录 ID', 'error')
-    return
-  }
-  if (reason.length < 20 || reason.length > 2000) {
-    applyError.value = '异议说明需 20–2000 字。'
-    app.showToast('异议说明需 20-2000 字', 'error')
-    return
-  }
-  if (!appealKindLabels[applyForm.target_kind]) {
-    applyError.value = '请选择有效的成绩类型。'
-    return
-  }
   applying.value = true
-  applyError.value = ''
+  applySubmitError.value = ''
   try {
     await appealsAPI.create({
       target_kind: applyForm.target_kind,
@@ -301,12 +445,22 @@ async function submitApply() {
     app.showToast('异议已提交，处理结果会在这里更新', 'success')
     applyForm.target_id = ''
     applyForm.reason = ''
+    clearApplyErrors()
     applyDrawerOpen.value = false
     await loadAppeals()
   } catch (e) {
     const detail = e?.response?.data?.detail
-    applyError.value = detail?.message || '提交失败，请稍后重试'
-    app.showToast(applyError.value, 'error')
+    const message = detail?.message || (typeof detail === 'string' ? detail : '提交失败，请稍后重试')
+    const code = detail?.code
+    if (['APPEAL_TARGET_NOT_FOUND', 'APPEAL_NOT_SCORED', 'MANUAL_SCORE_FINAL', 'APPEAL_WINDOW_CLOSED', 'APPEAL_DUPLICATE', 'EXAM_SCORE_NOT_PUBLISHED', 'APPEAL_TARGET_UNSUPPORTED'].includes(code)) {
+      applyFieldErrors.target_id = message
+      focusFirstInvalidField(form)
+    } else if (code === 'APPEAL_REASON_INVALID') {
+      applyFieldErrors.reason = message
+      focusFirstInvalidField(form)
+    } else {
+      applySubmitError.value = message
+    }
   } finally {
     applying.value = false
   }
@@ -321,20 +475,46 @@ watch(() => [loading.value, unreadCount.value], ([isLoading, count]) => {
   }
 })
 
-watch(() => route.query?.tab, (value) => {
-  const next = value === 'appeals' ? 'appeals' : 'notifications'
+watch(() => applyForm.target_kind, () => {
+  applyFieldErrors.target_kind = ''
+  applySubmitError.value = ''
+  if (applyDrawerOpen.value) loadCandidates()
+})
+
+watch(() => applyForm.target_id, () => {
+  applySubmitError.value = ''
+  if (applyFieldErrors.target_id && parsePositiveIntId(applyForm.target_id) != null) {
+    applyFieldErrors.target_id = ''
+  }
+})
+
+watch(() => applyForm.reason, () => {
+  applySubmitError.value = ''
+  const len = applyForm.reason.trim().length
+  if (len > 2000) {
+    applyFieldErrors.reason = '异议说明需 20–2000 字。'
+  } else if (applyFieldErrors.reason && len >= 20 && len <= 2000) {
+    applyFieldErrors.reason = ''
+  }
+})
+
+watch(() => [route.query?.tab, route.query?.target_kind, route.query?.target_id, route.query?.apply], ([tabVal]) => {
+  const next = tabVal === 'appeals' ? 'appeals' : 'notifications'
   if (tab.value !== next) {
     tab.value = next
     if (next === 'appeals' && appeals.value.length === 0 && !appealsLoading.value) {
       loadAppeals()
     }
   }
+  applyRoutePrefill(route.query, { openIfRequested: true })
 })
 
 watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, prevRole]) => {
   if (nextId !== prevId || nextRole !== prevRole) {
     appealsSeq += 1
+    candidatesSeq += 1
     appeals.value = []
+    appealCandidates.value = []
     expandedAppeals.value = {}
     replyTarget.value = null
     replyText.value = ''
@@ -342,7 +522,8 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
     applyDrawerOpen.value = false
     applyForm.target_id = ''
     applyForm.reason = ''
-    applyError.value = ''
+    candidateSearch.value = ''
+    clearApplyErrors()
     if (nextId != null) {
       load()
       loadAppeals()
@@ -350,8 +531,14 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
   }
 })
 
-onMounted(loadAppeals)
-onBeforeUnmount(() => { appealsSeq += 1 })
+onMounted(() => {
+  loadAppeals()
+  applyRoutePrefill(route.query, { openIfRequested: true })
+})
+onBeforeUnmount(() => {
+  appealsSeq += 1
+  candidatesSeq += 1
+})
 </script>
 
 <template>
@@ -658,11 +845,74 @@ onBeforeUnmount(() => { appealsSeq += 1 })
           <label for="manual-appeal-kind">成绩类型</label>
           <WsSelect
             id="manual-appeal-kind"
-            v-model="applyForm.target_kind"
+            :model-value="applyForm.target_kind"
+            @update:model-value="changeAppealKind"
             :options="appealKindOptions"
             :disabled="applying"
             aria-label="成绩类型"
           />
+          <p v-if="applyFieldErrors.target_kind" class="ws-error field-error" role="alert">
+            {{ applyFieldErrors.target_kind }}
+          </p>
+        </div>
+
+        <div class="ws-field candidate-picker" data-testid="appeal-candidate-picker">
+          <div class="candidate-picker-head">
+            <label for="appeal-candidate-search">选择已评分记录（推荐）</label>
+            <span v-if="selectedCandidate" class="ws-badge is-primary">
+              已选 #{{ selectedCandidate.target_id }}
+            </span>
+          </div>
+          <div class="candidate-search-wrap">
+            <AppIcon name="search" :size="14" class="candidate-search-icon" aria-hidden="true" />
+            <input
+              id="appeal-candidate-search"
+              v-model="candidateSearch"
+              type="search"
+              class="ws-input candidate-search-input"
+              :disabled="applying || candidatesLoading"
+              placeholder="按题目、课程或记录 ID 搜索可申诉记录…"
+              aria-label="搜索可申诉的成绩记录"
+            />
+          </div>
+          <p v-if="candidatesLoading" class="ws-help" role="status">正在加载可申诉的成绩记录…</p>
+          <p v-else-if="candidatesError" class="ws-help">{{ candidatesError }}</p>
+          <div v-else-if="filteredCandidates.length" class="candidate-list" role="listbox" aria-label="可申诉成绩记录列表">
+            <button
+              v-for="item in filteredCandidates"
+              :key="`${item.target_kind}-${item.target_id}`"
+              type="button"
+              class="candidate-option"
+              role="option"
+              :aria-selected="String(applyForm.target_id) === String(item.target_id) && applyForm.target_kind === item.target_kind"
+              :class="{
+                'is-selected': String(applyForm.target_id) === String(item.target_id) && applyForm.target_kind === item.target_kind,
+                'is-disabled': item.eligible === false,
+              }"
+              :disabled="applying || item.eligible === false"
+              @click="selectCandidate(item)"
+            >
+              <div class="candidate-option-main">
+                <strong class="candidate-option-title">{{ item.title }}</strong>
+                <span class="candidate-option-meta">
+                  <span class="ws-mono">#{{ item.target_id }}</span>
+                  <template v-if="item.subtitle"> · {{ item.subtitle }}</template>
+                  <template v-if="item.graded_at"> · {{ formatDateTime(item.graded_at) }}</template>
+                </span>
+              </div>
+              <div class="candidate-option-right">
+                <span v-if="item.score != null" class="ws-mono candidate-option-score">
+                  {{ item.score }}<template v-if="item.score_max"> / {{ item.score_max }}</template>
+                </span>
+                <span v-if="item.eligible === false && item.ineligible_reason" class="ws-badge is-warning">
+                  {{ item.ineligible_reason }}
+                </span>
+              </div>
+            </button>
+          </div>
+          <p v-else class="ws-help">
+            {{ candidateSearch.trim() ? '未找到匹配的成绩记录，请调整关键词或直接输入记录 ID。' : '当前类型下暂无可快速选择的 AI 评分记录，可手动输入记录 ID。' }}
+          </p>
         </div>
 
         <div class="ws-field">
@@ -671,13 +921,25 @@ onBeforeUnmount(() => { appealsSeq += 1 })
             id="manual-appeal-id"
             v-model="applyForm.target_id"
             class="ws-input ws-mono"
-            type="number"
-            min="1"
-            step="1"
+            :class="{ 'is-invalid': Boolean(applyFieldErrors.target_id) }"
+            type="text"
+            inputmode="numeric"
+            pattern="[1-9][0-9]*"
             :disabled="applying"
-            placeholder="填写对应提交的记录 ID（非题目 ID）"
+            :aria-invalid="Boolean(applyFieldErrors.target_id) || undefined"
+            :aria-describedby="applyFieldErrors.target_id ? 'manual-appeal-id-error' : 'manual-appeal-id-help'"
+            placeholder="从上方选择记录，或手动填写提交记录 ID"
           />
-          <p class="ws-help">请填写具体提交记录 ID；建议直接从提交详情页发起以自动带入。</p>
+          <p
+            v-if="applyFieldErrors.target_id"
+            id="manual-appeal-id-error"
+            class="ws-error field-error"
+            role="alert"
+            data-testid="appeal-id-error"
+          >
+            {{ applyFieldErrors.target_id }}
+          </p>
+          <p id="manual-appeal-id-help" class="ws-help">可从上方列表直接点选带入，或从提交详情页发起自动填充。</p>
         </div>
 
         <div class="ws-field">
@@ -686,17 +948,30 @@ onBeforeUnmount(() => { appealsSeq += 1 })
             id="manual-appeal-reason"
             v-model="applyForm.reason"
             class="ws-textarea"
+            :class="{ 'is-invalid': Boolean(applyFieldErrors.reason) || applyReasonLength > 2000 }"
             rows="5"
             :disabled="applying"
-            :aria-invalid="applyReasonLength > 2000 || Boolean(applyError) || undefined"
+            :aria-invalid="Boolean(applyFieldErrors.reason) || applyReasonLength > 2000 || undefined"
+            :aria-describedby="applyFieldErrors.reason ? 'manual-appeal-reason-error' : 'manual-appeal-reason-help'"
             placeholder="说明你认为评分有误的具体理由，例如：某组测试的边界条件与预期一致。"
           ></textarea>
-          <p class="ws-help" :class="{ 'ws-error': applyReasonLength > 2000 }">
+          <p
+            v-if="applyFieldErrors.reason"
+            id="manual-appeal-reason-error"
+            class="ws-error field-error"
+            role="alert"
+            data-testid="appeal-reason-error"
+          >
+            {{ applyFieldErrors.reason }}
+          </p>
+          <p id="manual-appeal-reason-help" class="ws-help" :class="{ 'ws-error': applyReasonLength > 2000 }">
             20–2000 字。请写明希望核对的评分项和依据（已输入 {{ applyReasonLength }} / 2000）。
           </p>
         </div>
 
-        <p v-if="applyError" class="ws-alert is-danger" role="alert">{{ applyError }}</p>
+        <p v-if="applySubmitError" class="ws-alert is-danger" role="alert" data-testid="appeal-submit-error">
+          {{ applySubmitError }}
+        </p>
 
         <div class="ws-alert is-warning">
           只有实际参与计分的 AI 评分结果可在公布后 7 天内申请。
@@ -1006,6 +1281,125 @@ onBeforeUnmount(() => { appealsSeq += 1 })
 
 .required-mark {
   color: var(--ws-danger);
+}
+
+.field-error {
+  font-weight: 500;
+}
+
+.ws-input.is-invalid,
+.ws-textarea.is-invalid {
+  border-color: var(--ws-danger);
+}
+
+.ws-input.is-invalid:focus,
+.ws-textarea.is-invalid:focus {
+  border-color: var(--ws-danger);
+  box-shadow: 0 0 0 3px rgb(162 62 51 / 14%);
+}
+
+.candidate-picker {
+  gap: 8px;
+}
+
+.candidate-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.candidate-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.candidate-search-icon {
+  position: absolute;
+  left: 11px;
+  color: var(--ws-muted);
+  pointer-events: none;
+}
+
+.candidate-search-input {
+  padding-left: 32px;
+}
+
+.candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 196px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-surface-subtle);
+}
+
+.candidate-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-canvas);
+  color: var(--ws-ink);
+  text-align: left;
+}
+
+.candidate-option:hover:not(:disabled) {
+  border-color: var(--ws-primary);
+  background: #f5f9f6;
+}
+
+.candidate-option.is-selected {
+  border-color: var(--ws-primary);
+  background: var(--ws-selected);
+}
+
+.candidate-option.is-disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.candidate-option-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.candidate-option-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ws-ink);
+  overflow-wrap: anywhere;
+}
+
+.candidate-option-meta {
+  font-size: 12px;
+  color: var(--ws-muted);
+  overflow-wrap: anywhere;
+}
+
+.candidate-option-right {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.candidate-option-score {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ws-primary);
+  white-space: nowrap;
 }
 
 @media (max-width: 720px) {

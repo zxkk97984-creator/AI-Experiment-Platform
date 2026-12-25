@@ -4,11 +4,13 @@
 // 仅当后端显式允许自助加入（canEnroll === true）时展示选课按钮。
 
 import { computed, ref, watch } from 'vue'
+import SafeHtml from '../common/SafeHtml.vue'
 import AppIcon from '../ui/AppIcon.vue'
 import UiProgress from '../ui/UiProgress.vue'
 import WsSelect from '../workspace/WsSelect.vue'
 import { getCourseCoverUrl } from '../../utils/courseCover.js'
 import { courseOfferingLabel } from '../../utils/courseOffering.js'
+import { renderMarkdown } from '../../utils/markdown.js'
 import { clampProgress } from '../../utils/studentUi.js'
 
 const props = defineProps({
@@ -35,6 +37,7 @@ const hasKnownProgress = computed(() => props.progressKnown && props.progress !=
 const safeProgress = computed(() => (hasKnownProgress.value ? clampProgress(props.progress) : 0))
 
 const coverUrl = computed(() => getCourseCoverUrl(props.course))
+const descriptionHtml = computed(() => renderMarkdown(props.course?.description))
 const courseOfferings = computed(() => props.course?.course_offerings || [])
 const offeringLabels = computed(() => courseOfferings.value.map(item => {
   const base = courseOfferingLabel(item)
@@ -84,7 +87,7 @@ function onOfferingChange(value) {
       <div class="hero-main">
         <div class="hero-identity">
           <h1 class="hero-title">{{ heading || course.title }}</h1>
-          <p v-if="course.description" class="hero-desc">{{ course.description }}</p>
+          <SafeHtml v-if="descriptionHtml" class="hero-desc" :html="descriptionHtml" />
         </div>
 
         <div class="hero-meta">
@@ -260,11 +263,120 @@ function onOfferingChange(value) {
 }
 
 .hero-desc {
-  margin: 6px 0 0;
+  margin: 8px 0 0;
   font-size: var(--ws-body-size, 14px);
   color: var(--ws-muted, #596862);
-  line-height: 1.55;
-  overflow-wrap: anywhere;
+  line-height: 1.65;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.hero-desc :deep(> :first-child) {
+  margin-top: 0;
+}
+
+.hero-desc :deep(> :last-child) {
+  margin-bottom: 0;
+}
+
+.hero-desc :deep(h1),
+.hero-desc :deep(h2),
+.hero-desc :deep(h3),
+.hero-desc :deep(h4) {
+  margin: 12px 0 6px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ws-ink, #222a29);
+}
+
+.hero-desc :deep(h1),
+.hero-desc :deep(h2) {
+  font-size: 15px;
+}
+
+.hero-desc :deep(h3),
+.hero-desc :deep(h4) {
+  font-size: 14px;
+}
+
+.hero-desc :deep(p) {
+  margin: 6px 0;
+}
+
+.hero-desc :deep(ul),
+.hero-desc :deep(ol) {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.hero-desc :deep(li) {
+  margin: 3px 0;
+}
+
+.hero-desc :deep(blockquote) {
+  margin: 8px 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--ws-border-strong, #cfd5cf);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-ink, #222a29);
+}
+
+.hero-desc :deep(code:not(pre code)) {
+  padding: 1px 5px;
+  border: 1px solid var(--ws-border, #e1e4df);
+  border-radius: 3px;
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-ink, #222a29);
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 0.9em;
+}
+
+.hero-desc :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--ws-border, #e1e4df);
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-surface-subtle, #f6f6f2);
+  color: var(--ws-ink, #222a29);
+  font-family: var(--ws-font-mono, monospace);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.hero-desc :deep(pre code) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.hero-desc :deep(a) {
+  color: var(--ws-primary, #136548);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.hero-desc :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0;
+  font-size: 13px;
+}
+
+.hero-desc :deep(th),
+.hero-desc :deep(td) {
+  padding: 6px 10px;
+  border: 1px solid var(--ws-border, #e1e4df);
+  text-align: left;
 }
 
 .hero-meta {

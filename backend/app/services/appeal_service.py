@@ -36,12 +36,14 @@ from app.models import (
     ExamAnswer,
     ExamQuestion,
     ExamSubmission,
+    ExperimentModule,
     ExperimentRecord,
     ExperimentSubmission,
     GradeAppeal,
     JudgeQuestion,
     LabGradeRevision,
     LabSubmission,
+    Lesson,
     Submission,
     User,
 )
@@ -833,3 +835,251 @@ def count_offering_pending_appeals(db: Session, offering_id: int) -> int:
             ),
         )
     ) or 0)
+
+
+def list_student_appeal_candidates(
+    db: Session,
+    *,
+    student: User,
+    target_kind: str | None = None,
+    query: str | None = None,
+    window_days: int = 7,
+    limit: int = 50,
+) -> list[dict]:
+    """列出学生本人可搜索选择的已评分记录，避免手动输入原始 ID（S07）。
+
+    严格遵守单次成绩异议边界：
+    - 仅返回学生本人记录；
+    - 绝不包含课程总评，绝不泄露未向学生公开的考试成绩；
+    - 标明是否在异议窗口内、是否已提交过同版本异议。
+    """
+    if target_kind is not None and target_kind not in APPEAL_TARGET_KINDS:
+        raise api_error(400, "INVALID_TARGET_KIND", "不支持的成绩异议目标类型")
+
+    now = datetime.now(timezone.utc)
+    keyword = (query or "").strip().lower()
+    kinds = [target_kind] if target_kind else list(APPEAL_TARGET_KINDS)
+
+    existing_keys = set(
+        db.scalars(
+            select(GradeAppeal.dedupe_key).where(
+                GradeAppeal.student_id == student.id,
+                GradeAppeal.dedupe_key.is_not(None),
+            )
+        ).all()
+    )
+
+    candidates: list[tuple[bool, float, int, dict]] = []
+
+    def _add_candidate(
+        *,
+        kind: str,
+        target_id: int,
+        title: str,
+        subtitle: str,
+        course_title: str | None,
+        score: float | None,
+        score_max: float,
+        visible_at: datetime | None,
+        result_revision: int,
+        route: str | None,
+    ) -> None:
+        vis = _as_utc(visible_at) or now
+        expires_at = vis + timedelta(days=window_days)
+        dedupe = appeal_dedupe_key(kind, target_id, result_revision)
+        already_appealed = dedupe in existing_keys
+        within_window = now <= expires_at
+        eligible = within_window and not already_appealed
+        ineligible_reason = None
+        if already_appealed:
+            ineligible_reason = "已提交异议"
+        elif not within_window:
+            ineligible_reason = f"已超过 {window_days} 天申请期"
+
+        if keyword:
+            haystack = " ".join(
+                part for part in (title, subtitle, course_title or "", str(target_id), f"#{target_id}") if part
+            ).lower()
+            if keyword not in haystack:
+                return
+
+        item = {
+            "target_kind": kind,
+            "target_id": target_id,
+            "title": title,
+            "subtitle": subtitle,
+            "course_title": course_title,
+            "score": score,
+            "score_max": score_max,
+            "graded_at": vis.isoformat(),
+            "window_expires_at": expires_at.isoformat(),
+            "eligible": eligible,
+            "ineligible_reason": ineligible_reason,
+            "route": route,
+        }
+        candidates.append((not eligible, -vis.timestamp(), -target_id, item))
+
+    if "submission" in kinds:
+        rows = db.execute(
+            select(Submission, CodeGrade, JudgeQuestion, Assignment, Course)
+            .join(CodeGrade, CodeGrade.submission_id == Submission.id)
+            .outerjoin(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
+            .outerjoin(Assignment, Assignment.id == JudgeQuestion.assignment_id)
+            .outerjoin(Course, Course.id == Assignment.course_id)
+            .where(
+                Submission.student_id == student.id,
+                CodeGrade.mode == "active",
+                CodeGrade.status == "completed",
+                CodeGrade.needs_teacher_review.is_(False),
+            )
+            .order_by(
+                func.coalesce(CodeGrade.finished_at, Submission.finished_at, Submission.created_at).desc(),
+                Submission.id.desc(),
+            )
+            .limit(80)
+        ).all()
+        for submission, grade, question, assignment, course in rows:
+            if has_manual_final(submission):
+                continue
+            visible_at = grade.finished_at or submission.finished_at or submission.created_at
+            title = question.title if question is not None else f"作业提交 #{submission.id}"
+            subtitle = " · ".join(
+                p for p in (course.title if course else None, assignment.title if assignment else None) if p
+            )
+            _add_candidate(
+                kind="submission",
+                target_id=submission.id,
+                title=title,
+                subtitle=subtitle,
+                course_title=course.title if course else None,
+                score=grade.final_score_100 if grade.final_score_100 is not None else submission.score,
+                score_max=100.0,
+                visible_at=visible_at,
+                result_revision=grade.result_revision or 0,
+                route=f"/student/submissions/{submission.id}",
+            )
+
+    if "exam_answer" in kinds:
+        from app.services.exam_service import exam_score_visible_at, is_exam_score_visible
+        from app.services.grading_version_service import frozen_points_for_question
+
+        rows = db.execute(
+            select(ExamAnswer, ExamSubmission, CodeGrade, ExamQuestion, Exam, Course)
+            .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
+            .join(CodeGrade, CodeGrade.exam_answer_id == ExamAnswer.id)
+            .outerjoin(ExamQuestion, ExamQuestion.id == ExamAnswer.question_id)
+            .outerjoin(Exam, Exam.id == func.coalesce(ExamQuestion.exam_id, ExamSubmission.exam_id))
+            .outerjoin(Course, Course.id == Exam.course_id)
+            .where(
+                ExamSubmission.student_id == student.id,
+                CodeGrade.mode == "active",
+                CodeGrade.status == "completed",
+                CodeGrade.needs_teacher_review.is_(False),
+            )
+            .order_by(ExamAnswer.id.desc())
+            .limit(80)
+            .execution_options(teaching_history=True)
+        ).all()
+        for answer, parent, grade, question, exam, course in rows:
+            if exam is None or not is_exam_score_visible(exam, parent):
+                continue
+            if answer.manual_score_at is not None or answer.manual_score_reason is not None:
+                continue
+            score_max = frozen_points_for_question(parent, answer.question_id)
+            if score_max is None or score_max <= 0:
+                continue
+            visible_at = exam_score_visible_at(exam, parent, grade=grade, answer=answer)
+            raw_prompt = (question.prompt if question is not None else "") or ""
+            first_line = next((ln.strip() for ln in raw_prompt.splitlines() if ln.strip()), "")
+            title = (first_line[:60] + "…") if len(first_line) > 60 else (first_line or f"考试编程题 #{answer.id}")
+            subtitle = " · ".join(
+                p for p in (course.title if course else None, exam.title if exam else None) if p
+            )
+            _add_candidate(
+                kind="exam_answer",
+                target_id=answer.id,
+                title=title,
+                subtitle=subtitle,
+                course_title=course.title if course else None,
+                score=answer.score if answer.score is not None else grade.scaled_score,
+                score_max=float(score_max),
+                visible_at=visible_at,
+                result_revision=grade.result_revision or 0,
+                route=f"/student/exams/{exam.id}",
+            )
+
+    if "lab_submission" in kinds:
+        rows = db.execute(
+            select(LabSubmission, ExperimentSubmission, ExperimentRecord, LabGradeRevision, Lesson, ExperimentModule, CourseOffering, Course)
+            .join(ExperimentSubmission, ExperimentSubmission.id == LabSubmission.submission_id)
+            .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
+            .join(LabGradeRevision, LabGradeRevision.id == LabSubmission.published_grade_id)
+            .outerjoin(Lesson, Lesson.id == ExperimentRecord.lesson_id)
+            .outerjoin(ExperimentModule, ExperimentModule.id == ExperimentRecord.module_id)
+            .outerjoin(CourseOffering, CourseOffering.id == ExperimentRecord.offering_id)
+            .outerjoin(Course, Course.id == CourseOffering.course_id)
+            .where(
+                ExperimentRecord.student_id == student.id,
+                LabSubmission.published_grade_id.is_not(None),
+            )
+            .order_by(
+                func.coalesce(LabGradeRevision.published_at, ExperimentSubmission.submitted_at).desc(),
+                ExperimentSubmission.id.desc(),
+            )
+            .limit(80)
+            .execution_options(teaching_history=True)
+        ).all()
+        for state, exp_sub, _record, grade, lesson, module, _offering, course in rows:
+            visible_at = grade.published_at or exp_sub.submitted_at or exp_sub.created_at
+            title = (lesson.title if lesson else None) or (module.name if module else None) or f"实验提交 #{state.submission_id}"
+            _add_candidate(
+                kind="lab_submission",
+                target_id=state.submission_id,
+                title=title,
+                subtitle=course.title if course else "独立实验",
+                course_title=course.title if course else None,
+                score=grade.total,
+                score_max=100.0,
+                visible_at=visible_at,
+                result_revision=state.published_grade_id or 0,
+                route=f"/student/history/experiment/{state.submission_id}",
+            )
+
+    if "practice_submission" in kinds:
+        from app.models.practice import PracticeProblem, PracticeSubmission
+
+        rows = db.execute(
+            select(PracticeSubmission, CodeGrade, PracticeProblem)
+            .join(CodeGrade, CodeGrade.practice_submission_id == PracticeSubmission.id)
+            .outerjoin(PracticeProblem, PracticeProblem.id == PracticeSubmission.problem_id)
+            .where(
+                PracticeSubmission.student_id == student.id,
+                PracticeSubmission.grading_mode == "ai",
+                CodeGrade.mode == "active",
+                CodeGrade.status == "completed",
+                CodeGrade.needs_teacher_review.is_(False),
+            )
+            .order_by(
+                func.coalesce(CodeGrade.finished_at, PracticeSubmission.finished_at, PracticeSubmission.created_at).desc(),
+                PracticeSubmission.id.desc(),
+            )
+            .limit(80)
+        ).all()
+        for sub, grade, problem in rows:
+            visible_at = grade.finished_at or sub.finished_at or sub.created_at
+            title = problem.title if problem is not None else f"练习提交 #{sub.id}"
+            _add_candidate(
+                kind="practice_submission",
+                target_id=sub.id,
+                title=title,
+                subtitle="自主练习",
+                course_title=None,
+                score=grade.final_score_100 if grade.final_score_100 is not None else sub.score,
+                score_max=100.0,
+                visible_at=visible_at,
+                result_revision=grade.result_revision or 0,
+                route=f"/student/practice/submissions/{sub.id}",
+            )
+
+    candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
+    return [entry[3] for entry in candidates[:limit]]

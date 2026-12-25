@@ -545,4 +545,50 @@ describe('课程概览 CourseDetailView（参考图 03）', () => {
     expect(wrapper.get('.notice-read-state').text()).toBe('已读')
     expect(wrapper.find('.mark-read-btn').exists()).toBe(false)
   })
+
+  it('S02：已选课与未选课视图均安全渲染 Markdown 课程简介，不暴露原始 ## 或执行脚本', async () => {
+    const mdDesc = [
+      '## 课程简介',
+      '',
+      '系统学习概率论与数理统计仿真方法：',
+      '',
+      '- 大数定律与中心极限定理',
+      '- 参数估计与假设检验',
+      '',
+      '```python',
+      'import numpy as np',
+      'samples = np.random.normal(0, 1, size=1000)',
+      '```',
+      '',
+      '<script>window.__courseXss = 1</script><img src="x" onerror="alert(1)">',
+    ].join('\n')
+
+    // 1) 已选课（StudentCourseHero）
+    mockOk()
+    coursesMock.get.mockResolvedValue({ data: { ...course, title: '概率论与数理统计实验', description: mdDesc } })
+    const enrolledWrapper = mountView()
+    await flushPromises()
+    const heroDesc = enrolledWrapper.get('.hero-desc')
+    expect(heroDesc.find('h2').text()).toBe('课程简介')
+    expect(heroDesc.findAll('ul li')).toHaveLength(2)
+    expect(heroDesc.find('pre code').text()).toContain('np.random.normal')
+    expect(heroDesc.text()).not.toContain('## 课程简介')
+    expect(heroDesc.find('script').exists()).toBe(false)
+    expect(heroDesc.find('[onerror]').exists()).toBe(false)
+    enrolledWrapper.unmount()
+
+    // 2) 未选课（unenrolled-desc）
+    coursesMock.get.mockResolvedValue({
+      data: { ...course, title: '概率论与数理统计实验', description: mdDesc, is_enrolled: false, can_enroll: false },
+    })
+    const unenrolledWrapper = mountView()
+    await flushPromises()
+    const unenrolledDesc = unenrolledWrapper.get('.unenrolled-desc')
+    expect(unenrolledDesc.find('h2').text()).toBe('课程简介')
+    expect(unenrolledDesc.findAll('ul li')).toHaveLength(2)
+    expect(unenrolledDesc.text()).not.toContain('## 课程简介')
+    expect(unenrolledDesc.find('script').exists()).toBe(false)
+    expect(unenrolledDesc.find('[onerror]').exists()).toBe(false)
+    unenrolledWrapper.unmount()
+  })
 })

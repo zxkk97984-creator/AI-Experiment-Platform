@@ -1192,7 +1192,8 @@ async function refreshQuestions() {
 }
 async function submitQuestion(options = {}) {
   const opts = typeof options === 'boolean' ? { fromPublish: options } : (options || {})
-  const { fromPublish = false, keepActive = false, confirmedReplace = false } = opts
+  const { fromPublish = false, keepActive = true, addNext = false, confirmedReplace = false } = opts
+  const stayOnCurrent = keepActive && !addNext
   if (saving.value || (publishing.value && !fromPublish) || !assignmentDraft.value || activeId.value === null) return false
   fieldErrors.value = {}
   lastSaveError.value = ''
@@ -1270,15 +1271,25 @@ async function submitQuestion(options = {}) {
       ? questions.value.findIndex((q) => q.id === savedQuestionId)
       : positionBefore
     const position = savedIndex >= 0 ? savedIndex : positionBefore
-    app.showToast(`第 ${position + 1} 题已保存`, 'success')
+    const savedMessage = addNext ? `第 ${position + 1} 题已保存，已进入下一题` : `第 ${position + 1} 题已保存`
+    saveNotice.value = savedMessage
+    app.showToast(savedMessage, 'success')
     if (savedQuestionId) void loadRuleState(savedQuestionId)
-    if (wasNew && !keepActive) {
+    if (!stayOnCurrent) {
       aiDraftDirty.value = false
       resetToNextQuestion()
     } else {
+      aiDraftDirty.value = false
       const saved = savedQuestionId ? questions.value.find((q) => q.id === savedQuestionId) : null
-      if (wasNew && keepActive && saved) applyQuestion(saved)
-      else markFormClean()
+      if (wasNew && saved) {
+        applyQuestion(saved)
+      } else if (wasNew && savedQuestionId) {
+        editingId.value = savedQuestionId
+        activeId.value = savedQuestionId
+        markFormClean()
+      } else {
+        markFormClean()
+      }
     }
     return true
   } catch (e) {
@@ -1464,7 +1475,7 @@ async function saveAllDirty({ fromPublish = false, fromLeave = false, dueConfirm
   }
   // 4) 当前题目（及 AI 草稿）
   if (questionDirty.value) {
-    const ok = await submitQuestion({ fromPublish, keepActive: fromPublish || fromLeave })
+    const ok = await submitQuestion({ fromPublish, keepActive: true })
     if (!ok) return false
   }
   lastSaveError.value = ''
@@ -1525,7 +1536,7 @@ async function confirmSaveBeforePublish() {
   publishFlowBusy.value = true
   publishDialogError.value = ''
   try {
-    const saved = await saveAllDirty({ forPublish: true, dueConfirmed: true })
+    const saved = await saveAllDirty({ fromPublish: true, dueConfirmed: true })
     if (!saved) {
       saveBeforePublishOpen.value = false
       publishNotice.value = `保存未完成，本次没有发布。${lastSaveError.value ? `请处理：${lastSaveError.value}` : '请修正标出的字段后重试。'}`
@@ -1834,8 +1845,8 @@ defineExpose({
               </p>
             </div>
             <div class="qe-head-actions">
-              <span v-if="lastSavedAt" class="qe-saved" role="status" aria-live="polite">
-                <AppIcon name="check" :size="14" /> {{ savedAtText }}
+              <span v-if="lastSavedAt" class="qe-saved" role="status" aria-live="polite" data-testid="save-status">
+                <AppIcon name="check" :size="14" /> {{ saveNotice ? `${saveNotice} · ${savedAtText}` : savedAtText }}
               </span>
               <button type="button" class="ta-btn" :disabled="!assignment" @click="previewOpen = true">
                 <AppIcon name="eye" :size="16" /> 学生预览
@@ -2031,8 +2042,8 @@ defineExpose({
 
               <div class="qe-question-foot">
                 <div class="qe-question-foot-left">
-                  <button type="button" class="ta-link qe-save-next" :disabled="questionBusy || !assignmentDraft" @click="submitQuestion()">
-                    保存并新增一题
+                  <button type="button" class="ta-link qe-save-next" data-testid="save-and-add-next" :disabled="questionBusy || !assignmentDraft" @click="submitQuestion({ keepActive: false, addNext: true })">
+                    保存并添加下一题
                   </button>
                   <button
                     v-if="editingId && assignmentDraft"

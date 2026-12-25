@@ -1,9 +1,12 @@
 // 练习域展示逻辑：六态判定、额度与权限错误映射、AI 未完成判定
 import { describe, expect, it } from 'vitest'
 import {
-  aiIncomplete, aiStatusText, difficultyMeta, formatAmount, formatScore, formatTokenCount, gradingModeMeta, gradingStatusMeta,
-  missingRequirementsText, isActiveStatus, isPermissionError, isQuotaError, isTerminalStatus, listOf, newClientRequestId,
-  practiceErrorMessage, problemStatusMeta, queuePositionText, scoreText, testSummary,
+  aiIncomplete, aiStatusText, computeClockOffsetMs, difficultyMeta, elapsedSecondsSince,
+  formatAmount, formatDurationSeconds, formatScore, formatTokenCount, gradingModeMeta,
+  gradingStatusMeta, missingRequirementsText, isActiveStatus, isPermissionError,
+  isQuotaError, isTerminalStatus, listOf, newClientRequestId, practiceErrorMessage,
+  problemStatusMeta, queuePositionText, resolveQueueDiagnosis, scoreText,
+  submissionElapsedSeconds, testSummary,
 } from '../practiceHelpers.js'
 
 const quotaError = { response: { status: 429, data: { detail: { code: 'QUOTA_EXHAUSTED', message: '今日额度已用完' } } } }
@@ -122,5 +125,46 @@ describe('practiceHelpers 用量展示', () => {
     expect(formatAmount(0.0043)).toBe('0.0043')
     expect(formatAmount(0.0001)).toBe('0.0001')
     expect(formatAmount(null)).toBe('0')
+  })
+})
+
+describe('practiceHelpers 排队耗时与队列诊断（S04 / A03）', () => {
+  it('formatDurationSeconds 覆盖秒/分/小时与非法值', () => {
+    expect(formatDurationSeconds(0)).toBe('0 秒')
+    expect(formatDurationSeconds(33)).toBe('33 秒')
+    expect(formatDurationSeconds(64)).toBe('1 分 04 秒')
+    expect(formatDurationSeconds(3665)).toBe('1 小时 1 分 05 秒')
+    expect(formatDurationSeconds(null)).toBe('—')
+    expect(formatDurationSeconds(-5)).toBe('—')
+  })
+
+  it('按服务端时间偏差与任务阶段计算已耗时', () => {
+    const localNow = Date.parse('2026-12-23T16:31:00Z')
+    const offset = computeClockOffsetMs('2026-12-23T16:31:10Z', localNow)
+    expect(offset).toBe(10000)
+    expect(elapsedSecondsSince('2026-12-23T16:30:07Z', localNow, offset)).toBe(63)
+    expect(submissionElapsedSeconds({
+      grading_status: 'queued',
+      created_at: '2026-12-23T16:30:07Z',
+    }, localNow, offset)).toBe(63)
+    expect(submissionElapsedSeconds({
+      grading_status: 'running',
+      created_at: '2026-12-23T16:30:00Z',
+      started_at: '2026-12-23T16:30:50Z',
+    }, localNow, offset)).toBe(20)
+  })
+
+  it('resolveQueueDiagnosis 优先服务端诊断，无服务端结论时按 worker 与容量兜底', () => {
+    const serverDiag = { code: 'NO_ACTIVE_WORKER', severity: 'danger', title: '无活跃判题 Worker 心跳', message: 'msg' }
+    expect(resolveQueueDiagnosis({ diagnosis: serverDiag })).toEqual(serverDiag)
+    expect(resolveQueueDiagnosis({ queued: 1, running: 0, max_concurrent: 2 })).toBeNull()
+    expect(resolveQueueDiagnosis({
+      queued: 1, running: 0, max_concurrent: 2,
+      worker: { active_workers: 0, redis_available: true, last_heartbeat_at: null },
+    })?.code).toBe('NO_ACTIVE_WORKER')
+    expect(resolveQueueDiagnosis({
+      queued: 2, running: 2, max_concurrent: 2,
+      worker: { active_workers: 1, redis_available: true },
+    })?.code).toBe('AT_CAPACITY')
   })
 })

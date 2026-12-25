@@ -113,4 +113,58 @@ describe('PracticeSubmissionView (S40 / S46)', () => {
     expect(wrapper2.get('#appeal-reason-input').element.value).toBe(draft)
     expect(wrapper2.text()).toContain('已存在有效异议')
   })
+
+  it('S04: 排队中展示实时等待时长、Worker 离线说明和手动刷新；失败时展示原因', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-23T16:31:00Z'))
+      practiceApi.getSubmission
+        .mockResolvedValueOnce({
+          data: makeSubmission({
+            id: 62128,
+            grading_mode: 'deterministic',
+            grading_status: 'queued',
+            queue_position: 1,
+            score: null,
+            deterministic: null,
+            can_appeal: false,
+            created_at: '2026-12-23T16:30:07Z',
+            server_time: '2026-12-23T16:31:00Z',
+            queue_health: {
+              worker_online: false,
+              active_workers: 0,
+              diagnostic_code: 'NO_ACTIVE_WORKER',
+              diagnostic_message: '当前练习判题服务暂未响应或未启动，你的提交已保存，服务恢复后将自动完成判题；如持续排队请联系管理员。',
+            },
+          }),
+        })
+        .mockResolvedValueOnce({
+          data: makeSubmission({
+            id: 62128,
+            grading_mode: 'deterministic',
+            grading_status: 'failed',
+            score: null,
+            deterministic: null,
+            can_appeal: false,
+            failure_reason: '代码运行或判题服务响应超时，本次不计分，请检查死循环或稍后重试。',
+          }),
+        })
+
+      const { wrapper } = await mountView(62128)
+      expect(wrapper.text()).toContain('排队中（第 1 位）')
+      expect(wrapper.text()).toContain('53 秒')
+      expect(wrapper.text()).toContain('当前练习判题服务暂未响应或未启动')
+
+      await vi.advanceTimersByTimeAsync(11000)
+      expect(wrapper.text()).toContain('1 分 04 秒')
+
+      await wrapper.findAll('button').find((b) => b.text() === '刷新状态').trigger('click')
+      await flushPromises()
+      expect(practiceApi.getSubmission).toHaveBeenCalledTimes(2)
+      expect(wrapper.text()).toContain('代码运行或判题服务响应超时')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

@@ -111,6 +111,12 @@ function codeReferenceSolution(question) {
   return question.reference_solution || ''
 }
 
+function isCodeLikeText(value) {
+  const text = String(value || '').trim()
+  if (!text) return false
+  return /[A-Za-z_][A-Za-z0-9_]*\s*\(|\.[A-Za-z_][A-Za-z0-9_]*|==|!=|<=|>=|=>|::|\[.*\]|\n/.test(text)
+}
+
 function isStudentSelected(question, key) {
   const selected = savedFor(question.id)?.selected_options
   return Array.isArray(selected) && selected.map(String).includes(String(key))
@@ -269,6 +275,7 @@ watch(() => props.questions, (list) => {
           :id="`review-question-${question.id}`"
           :key="question.id"
           class="review-card ex-review-item"
+          :class="{ 'is-code-question': question.question_type === 'code' }"
           @focusin="activeQuestionId = question.id"
           @click="activeQuestionId = question.id"
         >
@@ -357,22 +364,38 @@ watch(() => props.questions, (list) => {
             </template>
 
             <dl class="ex-review-kv">
-              <div>
+              <div class="ex-kv-row" :class="{ 'is-stacked': isCodeLikeText(formatStudentAnswerSummary(question, savedFor(question.id))) }">
                 <dt>你的答案</dt>
-                <dd>{{ formatStudentAnswerSummary(question, savedFor(question.id)) }}</dd>
+                <dd>
+                  <pre
+                    v-if="isCodeLikeText(formatStudentAnswerSummary(question, savedFor(question.id)))"
+                    class="ex-answer-code"
+                  ><code>{{ formatStudentAnswerSummary(question, savedFor(question.id)) }}</code></pre>
+                  <span v-else>{{ formatStudentAnswerSummary(question, savedFor(question.id)) }}</span>
+                </dd>
               </div>
-              <div v-if="visibility.answers && question.question_type !== 'code'" class="standard-answer">
+              <div v-if="visibility.answers && question.question_type !== 'code'" class="standard-answer ex-kv-row is-stacked">
                 <dt>标准答案</dt>
                 <dd>
-                  <strong v-if="['single_choice', 'multi_choice'].includes(question.question_type)">
-                    {{ correctOptionLabels(question).join('、') || '未配置' }}
-                  </strong>
+                  <template v-if="['single_choice', 'multi_choice'].includes(question.question_type)">
+                    <pre
+                      v-if="correctOptionLabels(question).length && isCodeLikeText(correctOptionLabels(question).join('、'))"
+                      class="ex-answer-code"
+                    ><code>{{ correctOptionLabels(question).join('\n') }}</code></pre>
+                    <strong v-else>
+                      {{ correctOptionLabels(question).join('、') || '未配置' }}
+                    </strong>
+                  </template>
                   <strong v-else-if="question.question_type === 'true_false'">
                     {{ trueFalseLabel(question) }}
                   </strong>
                   <ul v-else-if="question.question_type === 'fill_blank'" class="ex-blank-ans-list">
                     <li v-for="blank in blankAnswers(question)" :key="blank.id">
-                      <span>{{ blank.accepted.join(' / ') || '未配置' }}</span>
+                      <pre
+                        v-if="blank.accepted.length && isCodeLikeText(blank.accepted.join(' / '))"
+                        class="ex-answer-code"
+                      ><code>{{ blank.accepted.join(' / ') }}</code></pre>
+                      <span v-else>{{ blank.accepted.join(' / ') || '未配置' }}</span>
                     </li>
                   </ul>
                 </dd>
@@ -580,8 +603,8 @@ watch(() => props.questions, (list) => {
 
 .ex-review-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 290px;
-  gap: 32px;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 380px);
+  gap: 28px;
   padding: 28px 0;
   border-bottom: 1px solid var(--ws-border, #e1e4df);
   scroll-margin-top: calc(var(--ws-topbar-h, 70px) + 16px);
@@ -710,22 +733,49 @@ watch(() => props.questions, (list) => {
 }
 
 .ex-student-code,
-.review-code {
+.review-code,
+.ex-answer-code {
+  display: block;
+  max-width: 100%;
   margin: 0;
   padding: 12px 14px;
   border: 1px solid var(--ws-border, #e1e4df);
   border-radius: var(--ws-radius, 4px);
   background: var(--ws-surface-subtle, #f6f6f2);
   color: var(--ws-ink, #222a29);
-  font: 12px/1.65 var(--ws-font-mono, monospace);
+  font: 12.5px/1.65 var(--ws-font-mono, monospace);
   overflow-x: auto;
-  white-space: pre-wrap;
-  word-break: break-word;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+  text-align: left;
+}
+
+.ex-answer-code {
+  padding: 8px 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.ex-student-code code,
+.review-code code,
+.ex-answer-code code {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 .ex-review-col-right {
   min-width: 0;
-  padding-left: 28px;
+  padding-left: 24px;
   border-left: 1px solid var(--ws-border, #e1e4df);
   display: flex;
   flex-direction: column;
@@ -758,26 +808,40 @@ watch(() => props.questions, (list) => {
   border-top: 1px solid var(--ws-border, #e1e4df);
 }
 
-.ex-review-kv > div {
+.ex-review-kv > .ex-kv-row {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 16px;
+  gap: 12px 16px;
   padding: 12px 0;
   border-bottom: 1px solid var(--ws-border, #e1e4df);
   font-size: 13px;
 }
 
+.ex-review-kv > .ex-kv-row.is-stacked {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
 .ex-review-kv dt {
   color: var(--ws-ink, #222a29);
+  font-weight: 500;
   flex-shrink: 0;
 }
 
 .ex-review-kv dd {
   margin: 0;
+  min-width: 0;
   color: var(--ws-muted, #596862);
   text-align: right;
-  word-break: break-word;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.ex-review-kv > .ex-kv-row.is-stacked dd {
+  text-align: left;
+  width: 100%;
 }
 
 .ex-review-kv dd strong {
@@ -859,6 +923,25 @@ watch(() => props.questions, (list) => {
   font-size: 12px;
 }
 
+@media (max-width: 1280px) {
+  .ex-review-item {
+    grid-template-columns: minmax(0, 1fr) minmax(300px, 360px);
+    gap: 24px;
+  }
+
+  .ex-review-item.is-code-question {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .ex-review-item.is-code-question .ex-review-col-right {
+    padding-left: 0;
+    padding-top: 16px;
+    border-left: 0;
+    border-top: 1px solid var(--ws-border, #e1e4df);
+  }
+}
+
 @media (max-width: 1120px) {
   .ex-review-shell {
     grid-template-columns: minmax(0, 1fr);
@@ -878,7 +961,7 @@ watch(() => props.questions, (list) => {
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 1080px) {
   .ex-review-item {
     grid-template-columns: minmax(0, 1fr);
     gap: 20px;

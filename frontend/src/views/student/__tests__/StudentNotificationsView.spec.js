@@ -1,6 +1,6 @@
 // 学生通知中心（批次 2）：加载、空态、未读标记与跳转
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { mount, flushPromises } from '@vue/test-utils'
+import { DOMWrapper, mount, flushPromises } from '@vue/test-utils'
 import { createRouter, createWebHistory } from 'vue-router'
 import { createPinia } from 'pinia'
 
@@ -26,14 +26,15 @@ const router = createRouter({
   ],
 })
 
-async function mountView(path = '/student/notifications') {
+async function mountView(path = '/student/notifications', { realDrawer = false } = {}) {
   await router.push(path)
   await router.isReady()
   return mount(StudentNotificationsView, {
+    ...(realDrawer ? { attachTo: document.body } : {}),
     global: {
       plugins: [router, createPinia()],
       stubs: {
-        Teleport: true,
+        Teleport: !realDrawer,
         AppLayout: { template: '<div class="layout-stub"><slot /></div>' },
         AppIcon: { template: '<span class="icon-stub" />', props: ['name', 'size'] },
         DsSelect: { template: '<select><slot /></select>', props: ['modelValue'] },
@@ -286,6 +287,124 @@ describe('StudentNotificationsView', () => {
     await wrapper.get('#manual-appeal-form').trigger('submit')
     await flushPromises()
     expect(appeals.create).toHaveBeenCalledWith({ target_kind: 'submission', target_id: 88, reason: 'a'.repeat(20) })
+    wrapper.unmount()
+  })
+
+  it('S07：空提交将记录ID错误和红框精确指向记录ID输入框并聚焦，输入有效ID立即清除', async ({ onTestFinished }) => {
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockResolvedValue({ data: { items: [] } })
+    // 真实 Teleport 保持抽屉输入节点与 DOM 焦点，避免 stub 更新时替换输入节点。
+    const view = await mountView('/student/notifications?tab=appeals', { realDrawer: true })
+    onTestFinished(() => view.unmount())
+    const wrapper = new DOMWrapper(document.body)
+    await flushPromises()
+
+    await wrapper.findAll('button').find((b) => b.text().includes('申请成绩异议')).trigger('click')
+    await flushPromises()
+
+    // 先填入合法理由，仅留空记录 ID -> 仅记录 ID 标红，理由文本框绝不误标红或显示 ID 错误
+    await wrapper.get('#manual-appeal-reason').setValue('这是大于二十个字的有效异议说明，请教师核对边界用例。')
+    const idField = wrapper.get('#manual-appeal-id').element
+    const focusSpy = vi.spyOn(idField, 'focus')
+    await wrapper.get('#manual-appeal-form').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.get('#manual-appeal-id').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('#manual-appeal-id').classes()).toContain('is-invalid')
+    expect(wrapper.get('[data-testid="appeal-id-error"]').text()).toContain('请填写有效的正整数成绩记录 ID')
+    expect(focusSpy).toHaveBeenCalled()
+    expect(document.activeElement).toBe(idField)
+    expect(wrapper.get('#manual-appeal-reason').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.find('[data-testid="appeal-reason-error"]').exists()).toBe(false)
+
+    // 填入有效正整数 ID 后，记录 ID 错误与红框立即清除
+    await wrapper.get('#manual-appeal-id').setValue('105')
+    await flushPromises()
+    expect(wrapper.get('#manual-appeal-id').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.find('[data-testid="appeal-id-error"]').exists()).toBe(false)
+
+    // 清空整张表单提交 -> 两个字段各自显示自身错误，理由区不显示 ID 错误
+    await wrapper.get('#manual-appeal-id').setValue('')
+    await wrapper.get('#manual-appeal-reason').setValue('')
+    await wrapper.get('#manual-appeal-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('#manual-appeal-id').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('[data-testid="appeal-id-error"]').text()).toContain('请填写有效的正整数成绩记录 ID')
+    expect(wrapper.get('[data-testid="appeal-reason-error"]').text()).toContain('异议说明')
+    expect(wrapper.get('[data-testid="appeal-reason-error"]').text()).not.toContain('成绩记录 ID')
+    for (const value of ['1.5', '1e3', '0', '-2', '9007199254740992']) {
+      await wrapper.get('#manual-appeal-id').setValue(value)
+      await wrapper.get('#manual-appeal-form').trigger('submit')
+      await flushPromises()
+      expect(wrapper.get('#manual-appeal-id').attributes('aria-invalid')).toBe('true')
+    }
+    expect(appeals.create).not.toHaveBeenCalled()
+    const reasonFocus = vi.spyOn(wrapper.get('#manual-appeal-reason').element, 'focus')
+    await wrapper.get('#manual-appeal-id').setValue('105')
+    await wrapper.get('#manual-appeal-form').trigger('submit')
+    await flushPromises()
+    expect(reasonFocus).toHaveBeenCalled()
+    expect(document.activeElement).toBe(wrapper.get('#manual-appeal-reason').element)
+  })
+
+  it('S07：支持按关键词搜索并点选可申诉记录，以及路由参数自动预填', async () => {
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockResolvedValue({ data: { items: [] } })
+    appeals.candidates = vi.fn().mockResolvedValue({
+      data: {
+        items: [
+          {
+            target_kind: 'submission',
+            target_id: 301,
+            title: '向量标准化',
+            subtitle: '概率论与数理统计实验 · 项目模块作业',
+            course_title: '概率论与数理统计实验',
+            score: 76,
+            score_max: 100,
+            graded_at: '2026-12-22T08:00:00Z',
+            eligible: true,
+            ineligible_reason: null,
+          },
+          {
+            target_kind: 'submission',
+            target_id: 302,
+            title: '旧作业提交',
+            subtitle: '已超期课程',
+            course_title: '已超期课程',
+            score: 60,
+            score_max: 100,
+            graded_at: '2026-11-01T08:00:00Z',
+            eligible: false,
+            ineligible_reason: '已超过 7 天申请期',
+          },
+        ],
+      },
+    })
+
+    // 1) 从详情页携带 query 自动预填并打开抽屉
+    const wrapper = await mountView('/student/notifications?tab=appeals&apply=1&target_kind=submission&target_id=77')
+    await flushPromises()
+    expect(wrapper.get('#manual-appeal-id').element.value).toBe('77')
+    expect(appeals.candidates).toHaveBeenCalledWith({ kind: 'submission' })
+
+    // 2) 搜索并选择候选项，自动带入记录 ID
+    await wrapper.get('#appeal-candidate-search').setValue('向量')
+    const options = wrapper.findAll('.candidate-option')
+    expect(options).toHaveLength(1)
+    expect(options[0].text()).toContain('向量标准化')
+    await options[0].trigger('click')
+    expect(wrapper.get('#manual-appeal-id').element.value).toBe('301')
+
+    // 3) 清空搜索查看超期不可选项处于禁用态
+    await wrapper.get('#appeal-candidate-search').setValue('')
+    const allOptions = wrapper.findAll('.candidate-option')
+    expect(allOptions).toHaveLength(2)
+    expect(allOptions[1].element.disabled).toBe(true)
+    expect(allOptions[1].text()).toContain('已超过 7 天申请期')
+    wrapper.getComponent({ name: 'WsSelect' }).vm.$emit('update:modelValue', 'exam_answer')
+    await flushPromises()
+    expect(wrapper.get('#manual-appeal-id').element.value).toBe('')
+    expect(appeals.candidates).toHaveBeenLastCalledWith({ kind: 'exam_answer' })
     wrapper.unmount()
   })
 })

@@ -2,10 +2,9 @@
 // QeMarkdownEditor：题目描述 Markdown 编辑器（编辑 / 预览 切换）。
 // 工具栏支持加粗/斜体/标题/列表/代码块/链接/表格，操作当前选区。
 // 编辑区固定高度（默认 180px），内容过长内部滚动，不撑高页面。
-// 预览使用项目已有 marked + sanitizeHtml（与讲义编辑页同款渲染管线）。
+// 与学生预览、学生作答共用正文渲染和安全清洗。
 import { computed, ref } from 'vue'
-import { marked } from 'marked'
-import { sanitizeHtml } from '../../../utils/sanitize.js'
+import { renderMarkdown } from '../../../utils/markdown.js'
 import SafeHtml from '../../common/SafeHtml.vue'
 
 const props = defineProps({
@@ -19,11 +18,7 @@ const emit = defineEmits(['update:modelValue'])
 const mode = ref('edit') // edit | preview
 const taEl = ref(null)
 
-// ── 预览：marked → sanitize（与 ChapterManageView / 讲义编辑页同款） ─
-const previewHtml = computed(() => {
-  const raw = marked.parse(props.modelValue || '', { async: false })
-  return sanitizeHtml(typeof raw === 'string' ? raw : '')
-})
+const previewHtml = computed(() => renderMarkdown(props.modelValue))
 
 // ── 工具栏：在选区前后插入 markdown 语法 ────────────────────────────
 function insertWrapper(prefix, suffix, placeholder) {

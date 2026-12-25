@@ -144,4 +144,36 @@ describe('PracticeMineView', () => {
       vi.useRealTimers()
     }
   })
+
+  it('S04: 在途排队项展示已等待时长，且在 Worker 离线时标明服务暂未响应', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] })
+    try {
+      vi.setSystemTime(new Date('2026-12-23T16:31:00Z'))
+      api.getMine.mockResolvedValue({
+        data: {
+          summary: { solved_count: 0, submission_count: 1 },
+          items: [{
+            ...historyRow,
+            id: 62128,
+            grading_status: 'queued',
+            queue_position: 1,
+            score: null,
+            created_at: '2026-12-23T16:30:07Z',
+          }],
+          total: 1,
+          meta: {
+            server_time: '2026-12-23T16:31:00Z',
+            queue: { queued: 1, running: 0, max_concurrent: 2, worker_online: false, active_workers: 0 },
+          },
+        },
+      })
+      const wrapper = await mountView()
+      await flushPromises()
+      expect(wrapper.text()).toContain('已等待 53 秒')
+      expect(wrapper.text()).toContain('判题服务暂未响应')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

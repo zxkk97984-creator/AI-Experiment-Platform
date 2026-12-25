@@ -14,8 +14,11 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import secrets
+import socket
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -347,6 +350,54 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
 # 主循环
 # ─────────────────────────────────────────────────────────────
 
+def _make_worker_id() -> str:
+    return f"practice:{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(4)}"
+
+
+def _prune_futures(in_flight_submissions: dict[Future, int], ai_futures: dict[Future, int]) -> None:
+    # 线程池不会主动报告认领失败或写回异常；保留定位信息，避免记录原始异常中的凭据。
+    for kind, tasks in (("submission", in_flight_submissions), ("ai_grade", ai_futures)):
+        for future in list(tasks):
+            if not future.done():
+                continue
+            task_id = tasks.pop(future)
+            if future.cancelled():
+                logger.warning("练习判题任务已取消: %s=%s", kind, task_id)
+            elif error := future.exception():
+                logger.error("练习判题任务异常退出: %s=%s error=%s", kind, task_id, type(error).__name__)
+
+
+def _dispatch_queued_submissions(
+    session_factory,
+    pool: ThreadPoolExecutor,
+    in_flight_submissions: dict[Future, int],
+    *,
+    limit: int,
+    active_other: int,
+    settings: Settings,
+    redis_client,
+) -> int:
+    """按并发余量拉取未在途的 queued 提交，避免同一 submission 被重复派发到线程池。"""
+    available = max(0, limit - (len(in_flight_submissions) + active_other))
+    if available <= 0:
+        return 0
+    active_ids = set(in_flight_submissions.values())
+    with session_factory() as db:
+        query = select(PracticeSubmission.id).where(
+            PracticeSubmission.grading_status == "queued"
+        )
+        if active_ids:
+            query = query.where(PracticeSubmission.id.notin_(active_ids))
+        ids = list(db.scalars(query.order_by(PracticeSubmission.id).limit(available)).all())
+    dispatched = 0
+    for submission_id in ids:
+        future = pool.submit(grade_submission, session_factory, submission_id,
+                             settings, redis_client)
+        in_flight_submissions[future] = submission_id
+        dispatched += 1
+    return dispatched
+
+
 def main(force: bool = False) -> None:
     settings = get_settings()
     if settings.worker_role != "practice" and not force:
@@ -356,45 +407,67 @@ def main(force: bool = False) -> None:
     logging.basicConfig(level=logging.INFO)
     client = _get_redis()
     queues = list(worker_queue_names(settings))
+    worker_id = _make_worker_id()
     pool = ThreadPoolExecutor(max_workers=MAX_PRACTICE_WORKERS, thread_name_prefix="practice-job")
-    futures: set = set()
+    in_flight_submissions: dict[Future, int] = {}
+    ai_futures: dict[Future, int] = {}
     next_recovery = time.monotonic()
-    logger.info("practice worker 启动（队列隔离：%s）", queues)
+    next_heartbeat = 0.0
+    last_limit = 1
+    logger.info("practice worker 启动（worker=%s，队列隔离：%s）", worker_id, queues)
     try:
         while True:
-            futures = {future for future in futures if not future.done()}
+            _prune_futures(in_flight_submissions, ai_futures)
+            active_total = len(in_flight_submissions) + len(ai_futures)
             try:
                 with SessionLocal() as db:
                     limit = _concurrency(db)
-                if time.monotonic() >= next_recovery:
+                last_limit = limit
+                now_mono = time.monotonic()
+                if now_mono >= next_heartbeat:
+                    practice_queue.publish_worker_heartbeat(
+                        client,
+                        worker_id=worker_id,
+                        active_jobs=active_total,
+                        max_concurrent=limit,
+                        queues=queues,
+                    )
+                    next_heartbeat = now_mono + practice_queue.WORKER_HEARTBEAT_INTERVAL_SECONDS
+                if now_mono >= next_recovery:
                     with SessionLocal() as db:
                         practice_queue.recover_stale_submissions(db, client)
                         from app.services.ai_grading_setup_service import recover_durable_setup_work
 
                         recover_durable_setup_work(
                             db, client, deterministic_kinds={"practice_problem"}, include_ai=False)
-                    next_recovery = time.monotonic() + 60
-                claimed_any = False
-                while len(futures) < limit:
-                    with SessionLocal() as db:
-                        row = db.scalars(
-                            select(PracticeSubmission)
-                            .where(PracticeSubmission.grading_status == "queued")
-                            .order_by(PracticeSubmission.id).limit(1)
-                        ).first()
-                    if row is None:
-                        break
-                    futures.add(pool.submit(grade_submission, SessionLocal, row.id,
-                                            settings, client))
-                    claimed_any = True
-                if claimed_any:
+                    next_recovery = now_mono + 60
+                dispatched = _dispatch_queued_submissions(
+                    SessionLocal,
+                    pool,
+                    in_flight_submissions,
+                    limit=limit,
+                    active_other=len(ai_futures),
+                    settings=settings,
+                    redis_client=client,
+                )
+                active_total = len(in_flight_submissions) + len(ai_futures)
+                if dispatched > 0:
+                    practice_queue.publish_worker_heartbeat(
+                        client,
+                        worker_id=worker_id,
+                        active_jobs=active_total,
+                        max_concurrent=limit,
+                        queues=queues,
+                    )
+                    next_heartbeat = time.monotonic() + practice_queue.WORKER_HEARTBEAT_INTERVAL_SECONDS
                     continue
-                if len(futures) >= limit:
+                if active_total >= limit:
                     # Capacity is full. Do not pull another Redis message only to
                     # requeue it or bypass the configured limit through the pool.
                     time.sleep(min(0.2, settings.practice_queue_poll_seconds))
                     continue
-                message = client.blpop(queues, timeout=min(5, settings.practice_queue_poll_seconds))
+                # 阻塞等待必须短于 Redis 客户端的 3 秒读取超时。
+                message = client.blpop(queues, timeout=min(2, settings.practice_queue_poll_seconds))
                 if message is None:
                     continue
                 queue_name, raw = message
@@ -403,7 +476,7 @@ def main(force: bool = False) -> None:
                 payload = json.loads(raw)
                 if (payload.get("type") == "trial_deterministic"
                         and type(payload.get("id")) is int and payload["id"] > 0):
-                    if len(futures) >= limit:
+                    if active_total >= limit:
                         # Student submissions already own the configured practice
                         # capacity; leave this advisory trial queued for later.
                         client.rpush(queue_name, raw)
@@ -414,15 +487,17 @@ def main(force: bool = False) -> None:
                     with SessionLocal() as db:
                         run_trial_deterministic(db, client, settings, payload["id"])
                 elif payload.get("type") == "ai_grade":
-                    if len(futures) >= limit:
+                    if active_total >= limit:
                         client.rpush(queue_name, raw)
                         time.sleep(0.2)
                         continue
                     # 无论 settings.ai_ready 是否开启都交由 process_ai_grade_message 处理：
                     # AI 关闭时会零外呼将提交转成明确的未完成终态并退还预扣额度，不丢弃消息。
-                    futures.add(pool.submit(process_ai_grade_message, SessionLocal,
-                                            settings, int(payload["id"])))
-            except redis.exceptions.RedisError:
+                    grade_id = int(payload["id"])
+                    future = pool.submit(process_ai_grade_message, SessionLocal, settings, grade_id)
+                    ai_futures[future] = grade_id
+            except redis.exceptions.RedisError as exc:
+                logger.warning("练习 Worker 读取 Redis 队列失败，将继续轮询数据库: %s", type(exc).__name__)
                 time.sleep(min(5, settings.practice_queue_poll_seconds))
             except Exception:
                 logger.exception("练习 worker 轮询异常；任务仍留在库内")
@@ -431,7 +506,11 @@ def main(force: bool = False) -> None:
         logger.info("practice worker 正在退出（等待当前任务结束）")
     finally:
         try:
+            practice_queue.mark_worker_stopped(
+                client, worker_id=worker_id, max_concurrent=last_limit, queues=queues
+            )
             pool.shutdown(wait=True)
+            _prune_futures(in_flight_submissions, ai_futures)
         finally:
             client.close()
 

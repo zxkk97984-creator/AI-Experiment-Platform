@@ -1,15 +1,19 @@
 <script setup>
-// 管理员练习用量页：按 UTC 日期查看提交量、AI token / 金额消耗与练习队列占用。
-// 六态：加载 / 空数据（所选日期没有用量）/ 失败 / 排队（队列积压）/ 额度耗尽 / 权限不足。
+// 管理员练习用量页：按 UTC 日期查看提交量、AI token / 金额消耗与练习队列/Worker 诊断。
+// 六态：加载 / 空数据（所选日期没有用量）/ 失败 / 排队（队列积压与原因诊断）/ 额度耗尽 / 权限不足。
 import { computed, onMounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import PracticeNotice from '../../components/practice/PracticeNotice.vue'
-import { formatAmount, formatTokenCount, practiceErrorMessage } from '../../components/practice/practiceHelpers.js'
+import {
+  formatAmount, formatDurationSeconds, formatTokenCount,
+  practiceErrorMessage, resolveQueueDiagnosis,
+} from '../../components/practice/practiceHelpers.js'
 import { adminPracticeAPI } from '../../api/practice.js'
 import { useAppStore } from '../../stores/app.js'
+import { formatDateTime } from '../../utils/format.js'
 
 const app = useAppStore()
 
@@ -24,6 +28,11 @@ const error = ref('')
 const forbidden = ref(false)
 
 const queue = computed(() => usage.value?.queue || {})
+const worker = computed(() => queue.value?.worker || null)
+const diagnosis = computed(() => resolveQueueDiagnosis(queue.value))
+const activeTasks = computed(() => (Array.isArray(queue.value?.active_tasks) ? queue.value.active_tasks : []))
+const hasDiagnostics = computed(() => Boolean(worker.value || diagnosis.value || activeTasks.value.length))
+
 const tokensUsed = computed(() => Number(usage.value?.ai_tokens_used || 0))
 const tokensBudget = computed(() => Number(usage.value?.ai_budget_tokens || 0))
 const amountUsed = computed(() => Number(usage.value?.ai_amount_used || 0))
@@ -45,6 +54,76 @@ const rangeTitle = computed(() => {
   return dates.length === 1 ? `${dates[0]} 用量（UTC）` : `${dates[0]} 至 ${dates.at(-1)} 用量（UTC）`
 })
 const pendingJobs = computed(() => Number(queue.value.pending_ai_jobs ?? 0))
+
+const queuedNoticeTone = computed(() => (diagnosis.value?.severity === 'danger' ? 'danger' : 'warning'))
+const queuedNoticeTitle = computed(() => {
+  const base = `练习队列排队 ${queue.value.queued} 项`
+  if (diagnosis.value?.title && diagnosis.value.code !== 'IDLE') {
+    return `${base} · ${diagnosis.value.title}`
+  }
+  return base
+})
+const showIdleWorkerAlert = computed(() => (
+  !forbidden.value
+  && Boolean(usage.value)
+  && Number(queue.value.queued || 0) === 0
+  && Boolean(diagnosis.value)
+  && ['NO_ACTIVE_WORKER', 'WORKER_HEARTBEAT_STALE', 'REDIS_UNAVAILABLE'].includes(diagnosis.value.code)
+))
+
+const oldestWaitingText = computed(() => (
+  queue.value?.oldest_waiting_seconds != null
+    ? formatDurationSeconds(queue.value.oldest_waiting_seconds)
+    : '—'
+))
+
+const workerStatusMeta = computed(() => {
+  const w = worker.value
+  if (!w) return { label: '未上报', tone: 'neutral' }
+  if (w.status === 'healthy' || Number(w.active_workers || 0) > 0) {
+    return { label: `在线（${w.active_workers ?? 0} 个）`, tone: 'primary' }
+  }
+  if (w.status === 'unknown' || w.redis_available === false) {
+    return { label: '状态未知（Redis 不可用）', tone: 'danger' }
+  }
+  if (w.status === 'stale') {
+    return { label: '心跳超时 / 已停止（0 个在线）', tone: 'danger' }
+  }
+  return { label: '离线（0 个在线）', tone: 'danger' }
+})
+
+const lastHeartbeatText = computed(() => {
+  const w = worker.value
+  if (!w) return '—'
+  if (!w.last_heartbeat_at) return '暂无心跳记录'
+  const ts = formatDateTime(w.last_heartbeat_at, { seconds: true })
+  if (w.heartbeat_age_seconds != null) {
+    return `${ts}（${formatDurationSeconds(w.heartbeat_age_seconds)}前）`
+  }
+  return ts
+})
+
+const redisDepthText = computed(() => {
+  if (queue.value?.redis_depth === undefined || queue.value?.redis_depth === null) return '—'
+  return Number(queue.value.redis_depth) < 0 ? '不可用' : String(queue.value.redis_depth)
+})
+
+function taskStatusLabel(task) {
+  if (task.grading_status === 'running') return '判题中'
+  if (task.grading_status === 'queued') {
+    return task.queue_position ? `排队中 #${task.queue_position}` : '排队中'
+  }
+  return task.grading_status || '未知'
+}
+
+function taskDurationText(task) {
+  if (task.grading_status === 'running') {
+    const run = formatDurationSeconds(task.running_seconds)
+    const total = formatDurationSeconds(task.wait_seconds)
+    return task.wait_seconds != null ? `运行 ${run}（总计 ${total}）` : `运行 ${run}`
+  }
+  return `等待 ${formatDurationSeconds(task.wait_seconds)}`
+}
 
 function shortUtcDate(iso) {
   const parts = String(iso || '').split('-')
@@ -86,7 +165,7 @@ onMounted(load)
       <header class="ws-page-head">
         <div>
           <h1 class="ws-page-title">练习用量</h1>
-          <p class="ws-page-sub">用量按 UTC 日期汇总，预算上限和练习队列显示当前值。</p>
+          <p class="ws-page-sub">用量按 UTC 日期汇总，预算上限、练习队列与 Worker 心跳显示当前实时状态。</p>
         </div>
         <div class="ws-page-actions">
           <label class="date-field">
@@ -110,10 +189,27 @@ onMounted(load)
 
       <PracticeNotice
         v-if="!forbidden && Number(queue.queued) > 0"
-        tone="warning"
-        :title="`练习队列排队 ${queue.queued} 项`"
+        :tone="queuedNoticeTone"
+        :title="queuedNoticeTitle"
+        :assertive="queuedNoticeTone === 'danger'"
       >
-        运行中 {{ queue.running ?? 0 }} / 上限 {{ queue.max_concurrent ?? '—' }}，超额部分会明确排队并展示名次。
+        <template v-if="diagnosis?.message">
+          {{ diagnosis.message }}
+          <template v-if="queue.oldest_waiting_seconds != null">
+            （最久等待 {{ oldestWaitingText }}）
+          </template>
+        </template>
+        <template v-else>
+          运行中 {{ queue.running ?? 0 }} / 上限 {{ queue.max_concurrent ?? '—' }}，超额部分会明确排队并展示名次。
+        </template>
+      </PracticeNotice>
+
+      <PracticeNotice
+        v-else-if="showIdleWorkerAlert"
+        :tone="diagnosis.severity === 'danger' ? 'danger' : 'warning'"
+        :title="diagnosis.title"
+      >
+        {{ diagnosis.message }}
       </PracticeNotice>
 
       <PracticeNotice
@@ -132,7 +228,84 @@ onMounted(load)
         @retry="load"
       >
         <div v-if="usage" class="usage-split">
-          <section class="usage-main" aria-label="历史用量统计">
+          <section class="usage-main" aria-label="历史用量与队列诊断">
+            <section v-if="hasDiagnostics" class="diag-panel" aria-label="练习队列与 Worker 诊断">
+              <div class="diag-head">
+                <h2 class="ws-section-title">队列与 Worker 诊断</h2>
+                <span class="ws-badge" :class="`is-${workerStatusMeta.tone}`">
+                  {{ workerStatusMeta.label }}
+                </span>
+              </div>
+
+              <p
+                v-if="diagnosis"
+                class="ws-alert diag-reason"
+                :class="diagnosis.severity === 'danger' ? 'is-danger' : (diagnosis.severity === 'warning' ? 'is-warning' : '')"
+                role="status"
+              >
+                <strong>{{ diagnosis.title }}：</strong>{{ diagnosis.message }}
+              </p>
+
+              <dl class="diag-summary-grid">
+                <div class="diag-stat">
+                  <dt>活跃 Worker</dt>
+                  <dd class="ws-mono">{{ worker ? `${worker.active_workers ?? 0} 个` : '—' }}</dd>
+                </div>
+                <div class="diag-stat">
+                  <dt>最近心跳</dt>
+                  <dd class="ws-mono">{{ lastHeartbeatText }}</dd>
+                </div>
+                <div class="diag-stat">
+                  <dt>最久等待时长</dt>
+                  <dd class="ws-mono">
+                    {{ oldestWaitingText }}
+                    <span v-if="queue.oldest_waiting_submission_id"> · #{{ queue.oldest_waiting_submission_id }}</span>
+                  </dd>
+                </div>
+                <div class="diag-stat">
+                  <dt>排队 / 运行 / 上限</dt>
+                  <dd class="ws-mono">{{ queue.queued ?? 0 }} / {{ queue.running ?? 0 }} / {{ queue.max_concurrent ?? '—' }}</dd>
+                </div>
+              </dl>
+
+              <div v-if="activeTasks.length" class="ws-table-wrap" tabindex="0" role="region" aria-label="在途练习判题任务">
+                <table class="ws-table is-stackable diag-task-table">
+                  <caption class="ws-sr-only">当前排队中或运行中的练习判题任务</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">提交 ID</th>
+                      <th scope="col">题目</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">等待 / 运行时长</th>
+                      <th scope="col">重试</th>
+                      <th scope="col">最近错误</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="task in activeTasks" :key="task.submission_id">
+                      <td data-label="提交 ID" class="ws-mono">#{{ task.submission_id }}</td>
+                      <td data-label="题目" class="task-problem-cell">
+                        <span class="ws-mono">#{{ task.problem_id }}</span>
+                        <span v-if="task.problem_title"> {{ task.problem_title }}</span>
+                      </td>
+                      <td data-label="状态">
+                        <span
+                          class="task-status"
+                          :class="task.grading_status === 'running' ? 'is-info' : 'is-warning'"
+                        >
+                          {{ taskStatusLabel(task) }}
+                        </span>
+                      </td>
+                      <td data-label="等待 / 运行时长" class="ws-mono">{{ taskDurationText(task) }}</td>
+                      <td data-label="重试" class="is-numeric ws-mono">{{ task.retry_count ?? Math.max(0, (task.attempt_count || 0) - (task.grading_status === 'running' ? 1 : 0)) }}</td>
+                      <td data-label="最近错误" class="task-error-cell">{{ task.last_error || '—' }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-else class="ws-help diag-empty-note">当前没有排队中或判题中的练习任务。</p>
+            </section>
+
             <h2 class="ws-section-title panel-title">{{ rangeTitle }}</h2>
 
             <div v-if="chartRows.length" class="usage-chart" role="img" :aria-label="`${rangeTitle}柱状图`">
@@ -217,6 +390,24 @@ onMounted(load)
                 并发上限 <span class="ws-mono">{{ queue.max_concurrent ?? '—' }}</span>。
               </p>
               <dl class="rail-kv">
+                <div v-if="worker">
+                  <dt>判题 Worker</dt>
+                  <dd :class="workerStatusMeta.tone === 'danger' ? 'is-danger' : 'is-primary'">
+                    {{ workerStatusMeta.label }}
+                  </dd>
+                </div>
+                <div v-if="worker">
+                  <dt>最近心跳</dt>
+                  <dd class="ws-mono">{{ lastHeartbeatText }}</dd>
+                </div>
+                <div v-if="queue.oldest_waiting_seconds != null || Number(queue.queued) > 0">
+                  <dt>最久等待</dt>
+                  <dd class="ws-mono">{{ oldestWaitingText }}</dd>
+                </div>
+                <div v-if="queue.redis_depth !== undefined">
+                  <dt>Redis 队列深度</dt>
+                  <dd class="ws-mono">{{ redisDepthText }}</dd>
+                </div>
                 <div>
                   <dt>配置任务</dt>
                   <dd class="ws-mono">{{ pendingJobs }} 项排队</dd>
@@ -247,6 +438,67 @@ onMounted(load)
   border-top: 1px solid var(--ws-border);
 }
 .usage-main { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+
+.diag-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 20px;
+  border-bottom: 1px solid var(--ws-border);
+}
+.diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.diag-reason { margin: 0; }
+.diag-summary-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 20px;
+  padding: 12px 14px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-surface-subtle);
+}
+.diag-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.diag-stat dt {
+  color: var(--ws-muted);
+  font-size: 12px;
+}
+.diag-stat dd {
+  margin: 0;
+  color: var(--ws-ink);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.task-problem-cell,
+.task-error-cell {
+  max-width: 240px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.task-error-cell {
+  color: var(--ws-muted);
+  font-size: 12px;
+}
+.task-status {
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.task-status.is-warning { color: var(--ws-warning); }
+.task-status.is-info { color: var(--ws-info); }
+.diag-empty-note { margin: 0; }
 
 .usage-chart {
   display: flex;
@@ -306,8 +558,10 @@ onMounted(load)
   border-bottom: 1px solid var(--ws-border-soft);
 }
 .rail-kv > div.rail-progress-row { padding: 2px 0 12px; border-bottom: 1px solid var(--ws-border); }
-.rail-kv dt { color: var(--ws-muted); font-size: var(--ws-secondary-size); }
+.rail-kv dt { color: var(--ws-muted); font-size: var(--ws-secondary-size); flex-shrink: 0; }
 .rail-kv dd { margin: 0; color: var(--ws-ink); font-size: var(--ws-body-size); font-weight: 500; text-align: right; overflow-wrap: anywhere; }
+.rail-kv dd.is-primary { color: var(--ws-primary); }
+.rail-kv dd.is-danger { color: var(--ws-danger); }
 .rail-progress-track { width: 100%; height: 5px; border-radius: 999px; background: var(--ws-border); overflow: hidden; }
 .rail-progress-fill { display: block; height: 100%; background: var(--ws-primary); border-radius: 999px; }
 .rail-progress-fill.is-danger { background: var(--ws-danger); }
@@ -319,5 +573,9 @@ onMounted(load)
 @media (max-width: 960px) {
   .usage-split { grid-template-columns: 1fr; gap: 24px; }
   .usage-rail { padding-left: 0; padding-top: 20px; border-left: 0; border-top: 1px solid var(--ws-border); }
+}
+
+@media (max-width: 640px) {
+  .diag-summary-grid { grid-template-columns: 1fr; }
 }
 </style>

@@ -1,5 +1,6 @@
 // 自主练习（批次 5）共享展示逻辑：状态枚举 → 文案/色调、六态判定与错误映射。
 // 页面与组件只从这里取文案，避免同一状态在多个视图里各写一套。
+import { parseApiDateTime } from '../../utils/format.js'
 
 export const DIFFICULTY_META = {
   easy: { label: '简单', tone: 'success' },
@@ -240,4 +241,109 @@ export function missingRequirementsText(missing) {
 export function newClientRequestId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   return `practice-${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+/** 将秒数格式化为可读中文耗时（用于排队等待、判题耗时与最久积压时长）。 */
+export function formatDurationSeconds(seconds) {
+  if (seconds === null || seconds === undefined) return '—'
+  const num = Number(seconds)
+  if (!Number.isFinite(num) || num < 0) return '—'
+  const total = Math.floor(num)
+  if (total < 60) return `${total} 秒`
+  const hours = Math.floor(total / 3600)
+  const mins = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  const padSecs = String(secs).padStart(2, '0')
+  if (hours > 0) return `${hours} 小时 ${mins} 分 ${padSecs} 秒`
+  return `${mins} 分 ${padSecs} 秒`
+}
+
+/** 计算服务端时间与本地时钟偏差（毫秒），避免客户端时钟偏移导致负耗时。 */
+export function computeClockOffsetMs(serverTimeIso, localNowMs = Date.now()) {
+  if (!serverTimeIso) return 0
+  const parsed = parseApiDateTime(serverTimeIso)
+  const ms = parsed.getTime()
+  return Number.isFinite(ms) ? ms - localNowMs : 0
+}
+
+/** 计算某个 UTC/ISO 时间戳至今已过去的秒数。 */
+export function elapsedSecondsSince(iso, nowMs = Date.now(), offsetMs = 0) {
+  if (!iso) return null
+  const parsed = parseApiDateTime(iso)
+  const ms = parsed.getTime()
+  if (!Number.isFinite(ms)) return null
+  return Math.max(0, Math.floor((nowMs + offsetMs - ms) / 1000))
+}
+
+/** 计算在途提交的等待/运行已耗时（秒）。 */
+export function submissionElapsedSeconds(submission, nowMs = Date.now(), offsetMs = 0) {
+  if (!submission) return null
+  const status = submission.grading_status
+  if (status === 'running') {
+    const anchor = submission.started_at || submission.queued_at || submission.created_at
+    return elapsedSecondsSince(anchor, nowMs, offsetMs)
+  }
+  if (status === 'queued' || status === 'pending') {
+    const anchor = submission.created_at || submission.queued_at
+    return elapsedSecondsSince(anchor, nowMs, offsetMs)
+  }
+  return null
+}
+
+/** 当管理端接口仅返回基础队列字段时的诊断兜底（有服务端 diagnosis 时直接使用服务端结论）。 */
+export function resolveQueueDiagnosis(queue) {
+  if (!queue || typeof queue !== 'object') return null
+  if (queue.diagnosis && queue.diagnosis.code) return queue.diagnosis
+  const worker = queue.worker
+  if (!worker || typeof worker !== 'object') return null
+  const queued = Number(queue.queued ?? 0)
+  const running = Number(queue.running ?? 0)
+  const maxConcurrent = Number(queue.max_concurrent ?? 1)
+  const activeWorkers = Number(worker.active_workers ?? 0)
+  if (worker.redis_available === false) {
+    return {
+      code: 'REDIS_UNAVAILABLE',
+      severity: queued > 0 ? 'danger' : 'warning',
+      title: 'Redis 不可用，无法确认判题 Worker 状态',
+      message: '无法连接 Redis 读取队列与 Worker 心跳。',
+    }
+  }
+  if (queued > 0 && activeWorkers <= 0) {
+    return {
+      code: worker.last_heartbeat_at ? 'WORKER_HEARTBEAT_STALE' : 'NO_ACTIVE_WORKER',
+      severity: 'danger',
+      title: worker.last_heartbeat_at ? '无活跃判题 Worker 心跳（心跳已超时或已停止）' : '无活跃判题 Worker 心跳',
+      message: `队列有 ${queued} 项等待、运行 ${running} / 上限 ${maxConcurrent}，未检测到在线练习 Worker。`,
+    }
+  }
+  if (queued > 0 && running >= maxConcurrent) {
+    return {
+      code: 'AT_CAPACITY',
+      severity: 'warning',
+      title: '超过并发上限排队',
+      message: `当前运行 ${running} / 上限 ${maxConcurrent}，剩余 ${queued} 项按顺序等待释放并发槽位。`,
+    }
+  }
+  if (queued > 0 && running < maxConcurrent && activeWorkers > 0) {
+    return {
+      code: 'WORKER_IDLE_WITH_BACKLOG',
+      severity: 'warning',
+      title: '存在空闲并发但排队任务尚未被认领',
+      message: `活跃 Worker ${activeWorkers} 个、运行 ${running} / 上限 ${maxConcurrent}，但仍有 ${queued} 项排队。`,
+    }
+  }
+  if (queued === 0 && running === 0 && activeWorkers <= 0) {
+    return {
+      code: 'NO_ACTIVE_WORKER',
+      severity: 'warning',
+      title: '无活跃判题 Worker 心跳（当前无积压）',
+      message: '当前队列空闲，但未检测到在线练习 Worker，新提交将会持续排队。',
+    }
+  }
+  return {
+    code: 'IDLE',
+    severity: 'info',
+    title: '练习判题队列与 Worker 正常',
+    message: `当前无积压，${activeWorkers} 个练习 Worker 心跳正常。`,
+  }
 }

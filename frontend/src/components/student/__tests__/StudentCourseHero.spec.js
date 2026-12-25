@@ -80,6 +80,38 @@ describe('StudentCourseHero', () => {
     const chip = wrapper.get('.hero-chip')
     expect(chip.classes()).toContain('hero-chip')
   })
+
+  it('S02：课程简介安全渲染 Markdown 标题、列表、代码块并过滤 XSS，不暴露原始 ##', () => {
+    const wrapper = mountHero({
+      course: {
+        ...course,
+        title: '概率论与数理统计实验',
+        description: [
+          '## 课程简介',
+          '',
+          '结合 Python 完成统计推断实验：',
+          '',
+          '- 随机变量与分布模拟',
+          '- 假设检验与置信区间',
+          '',
+          '```python',
+          'import numpy as np',
+          'print(np.mean([1, 2, 3]))',
+          '```',
+          '',
+          '<script>alert("xss")</script><img src="x" onerror="alert(1)">',
+        ].join('\n'),
+      },
+    })
+    const desc = wrapper.get('.hero-desc')
+    expect(desc.find('h2').text()).toBe('课程简介')
+    expect(desc.findAll('ul li')).toHaveLength(2)
+    expect(desc.find('pre code').text()).toContain('np.mean([1, 2, 3])')
+    expect(desc.text()).not.toContain('## 课程简介')
+    expect(desc.text()).not.toContain('```')
+    expect(desc.find('script').exists()).toBe(false)
+    expect(desc.find('[onerror]').exists()).toBe(false)
+  })
 })
 
 describe('StudentCourseHero 课程封面', () => {

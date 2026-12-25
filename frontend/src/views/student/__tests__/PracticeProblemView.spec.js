@@ -303,4 +303,124 @@ describe('PracticeProblemView', () => {
     expect(wrapper.get('.answer-form button[type=submit]').element.disabled).toBe(true)
   })
 
+  it('S02: 安全渲染题面 Markdown（标题/列表/代码块）并剥离 XSS 脚本与危险属性', async () => {
+    api.getProblem.mockResolvedValue({
+      data: {
+        ...problemDetail,
+        prompt: [
+          '## 题目描述',
+          '给定整数列表 `values`，统计严格大于 0 的元素个数。',
+          '',
+          '- 忽略负数与 0',
+          '- 空列表返回 0',
+          '',
+          '```python',
+          'count_above([1, 2, 3])  # -> 3',
+          '```',
+          '',
+          '<script>window.__xss = 1</script><img src="x" onerror="alert(1)"><a href="javascript:alert(2)">危险链接</a>',
+        ].join('\n'),
+      },
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+    const md = wrapper.get('.prompt-markdown')
+    expect(md.find('h2').text()).toBe('题目描述')
+    expect(md.findAll('li')).toHaveLength(2)
+    expect(md.find('pre code').text()).toContain('count_above([1, 2, 3])')
+    expect(md.text()).not.toContain('## 题目描述')
+    expect(md.text()).not.toContain('```python')
+    expect(md.html()).not.toContain('<script')
+    expect(md.html()).not.toContain('onerror')
+    expect(md.html()).not.toContain('javascript:')
+  })
+
+  it('S03: 公开样例将类型化 AST/JSON 编码解码为可读展示且不改动原始数据', async () => {
+    const rawCases = [
+      {
+        id: 'p1',
+        input: { t: 'tuple', v: [{ t: 'list', v: [{ t: 'int', v: 1 }, { t: 'int', v: 2 }, { t: 'int', v: 3 }] }] },
+        expected: { t: 'int', v: 3 },
+      },
+      {
+        id: 'p2',
+        input: { t: 'tuple', v: [{ t: 'list', v: [] }] },
+        expected: { t: 'int', v: 0 },
+      },
+    ]
+    const snapshot = JSON.stringify(rawCases)
+    api.getProblem.mockResolvedValue({ data: { ...problemDetail, public_cases: rawCases } })
+    const wrapper = await mountView()
+    await flushPromises()
+    const cells = wrapper.findAll('.sample-table tbody td').map((td) => td.text())
+    expect(cells).toEqual(['[1, 2, 3]', '3', '[]', '0'])
+    expect(wrapper.text()).not.toContain('"t":"tuple"')
+    expect(wrapper.text()).not.toContain('"t":"int"')
+    expect(JSON.stringify(rawCases)).toBe(snapshot)
+  })
+
+  it('S04: 同一代码正在排队时阻止重复提交刷屏，修改代码后允许新提交；失败后支持安全重试', async () => {
+    api.submit
+      .mockResolvedValueOnce({ data: { id: 62128, grading_status: 'queued', queue_position: 1 } })
+      .mockResolvedValueOnce({ data: { id: 62129, grading_status: 'queued', queue_position: 2 } })
+    api.getSubmission
+      .mockResolvedValueOnce({
+        data: {
+          id: 62128,
+          code: problemDetail.starter_code,
+          grading_status: 'queued',
+          grading_mode: 'deterministic',
+          queue_position: 1,
+          created_at: '2026-12-23T16:30:07Z',
+          server_time: '2026-12-23T16:30:40Z',
+          queue_health: { worker_online: false, active_workers: 0, diagnostic_code: 'NO_ACTIVE_WORKER' },
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          id: 62128,
+          code: problemDetail.starter_code,
+          grading_status: 'failed',
+          grading_mode: 'deterministic',
+          failure_reason: '判题运行环境暂时异常，本次不计分，请稍后重试。',
+        },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          id: 62129,
+          code: problemDetail.starter_code,
+          grading_status: 'completed',
+          grading_mode: 'deterministic',
+          score: 100,
+          max_score: 100,
+        },
+      })
+
+    const wrapper = await mountView()
+    await flushPromises()
+    const submitBtn = wrapper.get('.answer-form button[type=submit]')
+    await wrapper.get('form.answer-form').trigger('submit')
+    await flushPromises()
+
+    expect(api.submit).toHaveBeenCalledTimes(1)
+    expect(submitBtn.element.disabled).toBe(true)
+    expect(submitBtn.text()).toContain('排队中')
+    // 再次触发表单提交不会发出重复请求
+    await wrapper.get('form.answer-form').trigger('submit')
+    await flushPromises()
+    expect(api.submit).toHaveBeenCalledTimes(1)
+
+    // 手动点击刷新状态，拉回 failed 并展示失败原因与重新提交按钮
+    await wrapper.get('.feedback-wrap .notice-refresh-btn').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('判题运行环境暂时异常')
+    expect(submitBtn.element.disabled).toBe(false)
+
+    // 点击失败提示中的「重新提交」使用全新的 client_request_id
+    await wrapper.get('.feedback-wrap .notice-retry-btn').trigger('click')
+    await flushPromises()
+    expect(api.submit).toHaveBeenCalledTimes(2)
+    expect(api.submit.mock.calls[1][2]).not.toBe(api.submit.mock.calls[0][2])
+  })
+
 })

@@ -96,6 +96,14 @@ def test_real_teacher_sample_pass_does_not_activate_private_assignment_rules(cli
     run = client.post(f"/api/v1/judge/questions/{target}/sample-run", headers=header,
                       json={"question_id": target, "code": "def add(a, b):\n    return a + b\n"})
     assert run.status_code == 200 and run.json()["status"] == "accepted", run.text
+    assert run.json()["cases"][0]["actual"] == "42"
+    assert run.json()["tests_passed"] == 1
+    wrong = client.post(f"/api/v1/judge/questions/{target}/sample-run", headers=header,
+                        json={"question_id": target, "code": "def add(a, b):\n    return a - b\n"})
+    assert wrong.status_code == 200 and wrong.json()["status"] == "wrong_answer", wrong.text
+    case = wrong.json()["cases"][0]
+    assert (case["input"], case["expected"], case["actual"]) == ("20, 22", "42", "-2")
+    assert "__DAI_SAMPLE_REPORT_" not in wrong.json()["output"]
     preflight = _preflight(client, header, task["id"])
     blocker = next(b for b in preflight["blockers"] if b.get("question_id") == target)
     assert (blocker["question_index"], blocker["reason_code"]) == (2, "GRADING_VERSION_MISSING")

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -39,10 +40,18 @@ def _grade(db_session_factory, submission_id):
     from app.worker import practice_worker
 
     settings = get_settings()
-    practice_worker.grade_submission(db_session_factory, submission_id, settings, None)
+    # 即使 Redis 唤醒丢失，Worker 也应从库里捞到待判记录且只派发一次。
+    pending = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        dispatched = practice_worker._dispatch_queued_submissions(
+            db_session_factory, pool, pending, limit=2, active_other=0, settings=settings, redis_client=None,
+        )
+        assert dispatched == 1 and list(pending.values()) == [submission_id]
+        next(iter(pending)).result(timeout=60)
     with db_session_factory() as db:
         row = db.get(PracticeSubmission, submission_id)
         assert row.grading_status == "completed", row.last_error
+        assert row.attempt_count == 1
         assert row.code_grade_id is None, "普通判题不应创建 AI 评分记录"
         assert db.query(CodeGrade).count() == 0
         return row.score

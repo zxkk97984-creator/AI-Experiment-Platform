@@ -450,7 +450,8 @@ def settle_practice_ai_usage(db: Session, submission_id: int, *, actual_tokens: 
     return True
 
 
-def usage_summary(db: Session, *, on_date: date_cls | None = None) -> dict:
+def usage_summary(db: Session, *, on_date: date_cls | None = None,
+                  redis_client=None) -> dict:
     from app.services import practice_queue
 
     today = on_date or utcnow().date()
@@ -474,6 +475,10 @@ def usage_summary(db: Session, *, on_date: date_cls | None = None) -> dict:
             "date": day.isoformat(),
             **{metric: totals.get((day, metric), 0.0) for metric in metrics},
         })
+    max_concurrent = int(settings.max_concurrent_practice_jobs or 1)
+    queue_info = practice_queue.queue_diagnostics(
+        db, redis_client, max_concurrent=max_concurrent,
+    )
     return {
         "date": today.isoformat(),
         "submissions_today": daily[-1]["submissions"],
@@ -481,11 +486,7 @@ def usage_summary(db: Session, *, on_date: date_cls | None = None) -> dict:
         "ai_budget_tokens": int(settings.daily_ai_budget_tokens or 0),
         "ai_amount_used": daily[-1]["ai_amount"],
         "ai_budget_amount": float(settings.daily_ai_budget_amount or 0.0),
-        "queue": {
-            "queued": practice_queue.queued_count(db),
-            "running": practice_queue.running_count(db),
-            "max_concurrent": int(settings.max_concurrent_practice_jobs or 1),
-        },
+        "queue": queue_info,
         "daily": daily,
     }
 
@@ -1064,7 +1065,75 @@ def _latest_version_ids(db: Session, *, pairs: set[tuple[int, str]]) -> dict[tup
     return latest
 
 
-def submission_read(db: Session, submission: PracticeSubmission, *, settings) -> dict:
+def student_safe_failure_reason(last_error: str | None, *,
+                                grading_status: str | None = None) -> str | None:
+    """将内部错误摘要归一化为学生可读、无敏感路径/堆栈的失败说明。"""
+    if grading_status == "completed":
+        return None
+    raw = (last_error or "").strip()
+    if not raw:
+        if grading_status == "failed":
+            return "判题过程发生异常，本次不计分，请稍后重试。"
+        return None
+    if "AI 评分未完成" in raw:
+        return "AI 评分未完成，当前保留已完成的确定性测试结果。"
+    if "题目或评分版本不存在" in raw or "评分版本配置错误" in raw:
+        return "本题评分配置暂不可用，请联系管理员检查后再试。"
+    if "判题结果不可验证" in raw:
+        return "判题结果校验未通过，本次不计分，已转为人工复核。"
+    if "超时" in raw or "exit 124" in raw or "退出码 124" in raw:
+        return "代码运行或判题服务响应超时，本次不计分，请检查死循环或稍后重试。"
+    if "Docker" in raw or "runner 退出码" in raw or "判题异常" in raw:
+        return "判题运行环境暂时异常，本次不计分，请稍后重试。"
+    if grading_status in ("queued", "running"):
+        return "前一次判题未完成，系统正在重试，无需重复提交。"
+    return "判题服务处理异常，本次不计分，请稍后重试。"
+
+
+def _student_queue_health(db: Session, redis_client, submission: PracticeSubmission) -> dict | None:
+    """仅在排队/判题中返回脱敏队列健康状态，不暴露节点/主机名等内部细节。"""
+    if submission.grading_status not in ("queued", "running") or redis_client is None:
+        return None
+    from app.services import practice_queue
+
+    worker = practice_queue.worker_health_snapshot(redis_client)
+    settings_obj = settings_row(db)
+    max_concurrent = int(settings_obj.max_concurrent_practice_jobs or 1)
+    queued = practice_queue.queued_count(db)
+    running = practice_queue.running_count(db)
+    anchor = _as_utc(submission.created_at) or _as_utc(submission.queued_at)
+    wait_seconds = max(0, int((utcnow() - anchor).total_seconds())) if anchor else None
+    diag = practice_queue.diagnose_queue(
+        queued=queued,
+        running=running,
+        max_concurrent=max_concurrent,
+        worker=worker,
+        oldest_waiting_seconds=wait_seconds,
+        redis_depth=practice_queue.queue_depth(redis_client),
+    )
+    worker_online = (
+        worker["active_workers"] > 0 if worker.get("redis_available") else None
+    )
+    if diag["code"] in ("NO_ACTIVE_WORKER", "WORKER_HEARTBEAT_STALE"):
+        student_msg = "当前练习判题服务暂未响应或未启动，你的提交已保存，服务恢复后将自动完成判题；如持续排队请联系管理员。"
+    elif diag["code"] == "REDIS_UNAVAILABLE":
+        student_msg = "当前判题队列状态暂时无法核验，你的提交已保存，请稍后点击刷新查看进度。"
+    elif diag["code"] == "AT_CAPACITY":
+        student_msg = f"当前判题并发已满（{running}/{max_concurrent}），正在按提交顺序依次处理。"
+    elif diag["code"] == "WORKER_IDLE_WITH_BACKLOG":
+        student_msg = "排队等待时间较长，系统正在自动重试拉取任务；请稍后刷新查看，无需重复提交。"
+    else:
+        student_msg = None
+    return {
+        "worker_online": worker_online,
+        "active_workers": int(worker.get("active_workers") or 0),
+        "diagnostic_code": diag["code"],
+        "diagnostic_message": student_msg,
+    }
+
+
+def submission_read(db: Session, submission: PracticeSubmission, *, settings,
+                    redis_client=None) -> dict:
     """提交序列化（学生本人可见）：AI 未完成时 ai_result 为空、分数只放确定性分。"""
     problem = db.get(PracticeProblem, submission.problem_id)
     grade = completed_ai_grade(db, submission)
@@ -1109,6 +1178,7 @@ def submission_read(db: Session, submission: PracticeSubmission, *, settings) ->
         }
     # 与练习异议写入端使用同一成绩公布时间和窗口。仅撤回会释放本次申请；
     # 驳回不是撤回，AI 失败时展示的确定性分也不是正式 AI 成绩。
+    now_utc = utcnow()
     visible_at = _as_utc((grade.finished_at if grade else None) or submission.finished_at or submission.created_at)
     can_appeal = bool(
         submission.grading_mode == "ai" and submission.grading_status == "completed"
@@ -1116,8 +1186,12 @@ def submission_read(db: Session, submission: PracticeSubmission, *, settings) ->
         and grade is not None and grade.mode == "active" and grade.status == "completed"
         and grade.final_score_100 is not None and not grade.needs_teacher_review
         and (appeal_row is None or appeal_row.status == "withdrawn")
-        and visible_at is not None and utcnow() <= visible_at + timedelta(days=settings.appeal_window_days)
+        and visible_at is not None and now_utc <= visible_at + timedelta(days=settings.appeal_window_days)
     )
+    created_utc = _as_utc(submission.created_at)
+    queued_utc = _as_utc(submission.queued_at)
+    started_utc = _as_utc(submission.started_at)
+    finished_utc = _as_utc(submission.finished_at)
     return {
         "id": submission.id,
         "problem": ({
@@ -1134,8 +1208,16 @@ def submission_read(db: Session, submission: PracticeSubmission, *, settings) ->
         "grading_mode": submission.grading_mode,
         "grading_version_id": submission.grading_version_id,
         "grading_version_stale": grading_standard_updated(db, submission),
-        "created_at": submission.created_at.isoformat() if submission.created_at else None,
-        "finished_at": submission.finished_at.isoformat() if submission.finished_at else None,
+        "attempt_count": int(submission.attempt_count or 0),
+        "failure_reason": student_safe_failure_reason(
+            submission.last_error, grading_status=submission.grading_status,
+        ),
+        "queue_health": _student_queue_health(db, redis_client, submission),
+        "created_at": created_utc.isoformat() if created_utc else None,
+        "queued_at": queued_utc.isoformat() if queued_utc else None,
+        "started_at": started_utc.isoformat() if started_utc else None,
+        "finished_at": finished_utc.isoformat() if finished_utc else None,
+        "server_time": now_utc.isoformat(),
         "deterministic": {
             "groups": groups,
             "passed_count": submission.tests_passed,

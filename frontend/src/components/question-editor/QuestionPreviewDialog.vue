@@ -2,10 +2,9 @@
 // C03 学生预览（只读）：按学生可见范围预览当前正在编辑的题目内容。
 // 不调用学生提交接口，不展示私有测试 / 教师参考解 / AI 配置。
 import { computed } from 'vue'
-import { marked } from 'marked'
 import SafeHtml from '../common/SafeHtml.vue'
 import TeacherDialog from '../teacher/ui/TeacherDialog.vue'
-import { sanitizeHtml } from '../../utils/sanitize.js'
+import { renderMarkdown } from '../../utils/markdown.js'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -15,10 +14,7 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:modelValue'])
 
-const descriptionHtml = computed(() => {
-  const raw = marked.parse(props.question?.description || '', { async: false })
-  return sanitizeHtml(typeof raw === 'string' ? raw : '')
-})
+const descriptionHtml = computed(() => renderMarkdown(props.question?.description))
 const publicCases = computed(() => (Array.isArray(props.question?.public_cases) ? props.question.public_cases : []))
 function formatValue(value) {
   if (value === null || value === undefined) return '—'
@@ -50,7 +46,7 @@ function close() {
       <p class="preview-assignment">{{ assignmentTitle || '作业' }}</p>
       <h2 class="preview-title">{{ question?.title || '未命名题目' }}</h2>
       <p v-if="question?.signature" class="preview-signature"><code>{{ question.signature }}</code></p>
-      <SafeHtml v-if="question?.description" class="preview-desc markdown-body" :html="descriptionHtml" />
+      <SafeHtml v-if="descriptionHtml" class="preview-desc markdown-body" :html="descriptionHtml" />
       <p v-else class="ta-help">暂无题目描述。</p>
 
       <section class="preview-section">
@@ -82,14 +78,33 @@ function close() {
 </template>
 
 <style scoped>
-.preview { display: grid; gap: 12px; color: #222a29; }
+.preview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; color: #222a29; overflow-wrap: anywhere; }
 .preview-note { margin: 0; }
 .preview-assignment { margin: 4px 0 0; color: #6b7772; font-size: 13px; }
 .preview-title { margin: 0; font: 600 24px/1.35 Georgia, "Noto Serif SC", "Songti SC", serif; }
 .preview-signature { margin: 0; }
 .preview-signature code { padding: 3px 8px; border-radius: 4px; background: #f3f4ef; font-family: var(--ta-mono, Consolas, monospace); font-size: 13px; }
 .preview-desc { font-size: 14px; line-height: 1.75; }
-.preview-section { display: grid; gap: 8px; }
+.preview-desc :deep(pre) {
+  margin: 12px 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border: 1px solid #e1e4df;
+  border-radius: 4px;
+  background: #f3f4ef;
+  font: 13px/1.65 var(--ta-mono, Consolas, monospace);
+}
+.preview-desc :deep(pre code) {
+  display: block;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.preview-desc :deep(img) { max-width: 100%; }
+.preview-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; overflow-x: auto; }
 .preview-section h3 { margin: 4px 0 0; font-size: 15px; font-weight: 600; }
 .preview-code { margin: 0; padding: 14px 16px; border: 1px solid #e1e4df; border-radius: 4px; background: #1f2523; color: #eef2ed; font: 13px/1.7 var(--ta-mono, Consolas, monospace); overflow: auto; max-height: 300px; white-space: pre; }
 .preview-table { min-width: 520px; }

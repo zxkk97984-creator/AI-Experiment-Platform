@@ -2,7 +2,7 @@
 // 练习作答反馈：排队 → 判题 → 确定性测试结果 → AI 四维反馈 → 异议入口。
 // 硬约束：AI 未完成时只展示已完成的确定性分 + 「AI 评分未完成」，
 // 不显示 0 分、不显示完整 AI 成绩；判题失败同样不折算成分数。
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../ui/AppIcon.vue'
 import StudentAIGradingResult from '../ai/StudentAIGradingResult.vue'
 import PracticeNotice from './PracticeNotice.vue'
@@ -10,11 +10,15 @@ import PracticeTestResults from './PracticeTestResults.vue'
 import PracticeAppealPanel from './PracticeAppealPanel.vue'
 import PracticeCodeEditor from './PracticeCodeEditor.vue'
 import {
-  aiIncomplete, aiStatusText, gradingModeMeta, gradingStatusMeta,
-  isActiveStatus, queuePositionText, scoreText, testSummary,
+  aiIncomplete, aiStatusText, computeClockOffsetMs, formatDurationSeconds,
+  gradingModeMeta, gradingStatusMeta, isActiveStatus, queuePositionText,
+  scoreText, submissionElapsedSeconds, testSummary,
 } from './practiceHelpers.js'
 import { extractApiQuotaResetAt } from './practiceNavigation.js'
 import { formatDateTime } from '../../utils/format.js'
+
+const QUEUED_DELAY_WARN_SECONDS = 30
+const RUNNING_DELAY_WARN_SECONDS = 60
 
 const props = defineProps({
   submission: { type: Object, required: true },
@@ -23,11 +27,23 @@ const props = defineProps({
   hideHeader: { type: Boolean, default: false },
   hideScore: { type: Boolean, default: false },
   showCodeTab: { type: Boolean, default: true },
+  /** 自动轮询是否因等待超时而暂停 */
+  pollingPaused: { type: Boolean, default: false },
+  /** 是否正在手动刷新状态 */
+  refreshing: { type: Boolean, default: false },
+  /** 是否在排队/判题提示中提供手动刷新按钮 */
+  showRefresh: { type: Boolean, default: false },
+  /** 是否在失败/待复核时提供安全的重新提交按钮 */
+  canRetry: { type: Boolean, default: false },
 })
 
 const selectedPanel = ref('tests')
 watch(() => props.submission.id, () => { selectedPanel.value = 'tests' })
-const emit = defineEmits(['changed'])
+const emit = defineEmits(['changed', 'refresh', 'retry'])
+
+const nowTick = ref(Date.now())
+const clockOffsetMs = ref(0)
+let elapsedTimer = null
 
 const status = computed(() => gradingStatusMeta(props.submission.grading_status))
 const mode = computed(() => gradingModeMeta(props.submission.grading_mode))
@@ -41,12 +57,76 @@ const aiResult = computed(() => props.submission.ai_result || null)
 const deterministic = computed(() => props.submission.deterministic || null)
 const versionStale = computed(() => props.submission.grading_version_stale === true)
 const quotaResetAt = computed(() => extractApiQuotaResetAt(props.submission, props.submission.meta))
+const queueHealth = computed(() => props.submission.queue_health || null)
+const failureReason = computed(() => String(props.submission.failure_reason || props.submission.last_error || '').trim())
 const scoreVisible = computed(() => {
   if (active.value || failed.value || quota.value) return false
   return props.submission.score !== null && props.submission.score !== undefined
 })
 const tests = computed(() => testSummary(props.submission))
 const code = computed(() => props.submission.code || '')
+
+const elapsedSeconds = computed(() => (
+  active.value ? submissionElapsedSeconds(props.submission, nowTick.value, clockOffsetMs.value) : null
+))
+const elapsedLabel = computed(() => (
+  elapsedSeconds.value !== null ? formatDurationSeconds(elapsedSeconds.value) : ''
+))
+const workerOffline = computed(() => (
+  queueHealth.value?.worker_online === false
+  || ['NO_ACTIVE_WORKER', 'WORKER_HEARTBEAT_STALE'].includes(queueHealth.value?.diagnostic_code)
+))
+const queueDelayed = computed(() => (
+  elapsedSeconds.value !== null && elapsedSeconds.value >= QUEUED_DELAY_WARN_SECONDS
+))
+const runningDelayed = computed(() => (
+  elapsedSeconds.value !== null && elapsedSeconds.value >= RUNNING_DELAY_WARN_SECONDS
+))
+const queuedTone = computed(() => (workerOffline.value ? 'danger' : 'warning'))
+const queuedExplanation = computed(() => {
+  if (props.pollingPaused) {
+    return '等待时间较长，自动刷新已暂停。你的提交仍在队列中，请点击「刷新状态」核对最新进度，无需重复提交。'
+  }
+  if (workerOffline.value) {
+    return queueHealth.value?.diagnostic_message
+      || '当前练习判题服务暂未响应或未启动，你的提交已保存，服务恢复后将自动完成判题；如持续排队请联系管理员。'
+  }
+  if (queueHealth.value?.diagnostic_message && queueDelayed.value) {
+    return queueHealth.value.diagnostic_message
+  }
+  if (queueDelayed.value) {
+    return '当前排队等待时间较长，可能由于判题队列繁忙或判题 Worker 暂未响应。你的提交已保存，可点击「刷新状态」核对，无需重复提交。'
+  }
+  if (queueHealth.value?.diagnostic_message) {
+    return queueHealth.value.diagnostic_message
+  }
+  return '练习使用独立判题队列，前方的提交判完后会自动开始，本页会自动刷新。'
+})
+
+function stopElapsedTimer() {
+  if (elapsedTimer !== null) {
+    window.clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+watch(() => props.submission?.server_time, (serverTime) => {
+  const localNow = Date.now()
+  clockOffsetMs.value = computeClockOffsetMs(serverTime, localNow)
+  nowTick.value = localNow
+}, { immediate: true })
+
+watch(active, (isActive) => {
+  stopElapsedTimer()
+  if (isActive) {
+    nowTick.value = Date.now()
+    elapsedTimer = window.setInterval(() => {
+      nowTick.value = Date.now()
+    }, 1000)
+  }
+}, { immediate: true })
+
+onBeforeUnmount(stopElapsedTimer)
 
 const statusToneClass = computed(() => {
   const tone = status.value.tone
@@ -79,19 +159,62 @@ function onAppealChanged() {
 
     <PracticeNotice
       v-if="queuedText"
-      tone="warning"
+      :tone="queuedTone"
       :title="queuedText"
       assertive
     >
-      练习使用独立判题队列，前方的提交判完后会自动开始，本页会自动刷新。
+      <div class="notice-status-body">
+        <p v-if="elapsedLabel" class="notice-elapsed">
+          已等待 <strong class="ws-mono">{{ elapsedLabel }}</strong>
+          <template v-if="submission.attempt_count > 0">
+            · 已尝试 <span class="ws-mono">{{ submission.attempt_count }}</span> 次
+          </template>
+        </p>
+        <p class="notice-copy">{{ queuedExplanation }}</p>
+        <div v-if="showRefresh" class="notice-actions">
+          <button
+            type="button"
+            class="ws-btn ws-btn-sm notice-refresh-btn"
+            :disabled="refreshing"
+            @click="emit('refresh')"
+          >
+            {{ refreshing ? '刷新中…' : '刷新状态' }}
+          </button>
+        </div>
+      </div>
     </PracticeNotice>
 
     <PracticeNotice
       v-else-if="submission.grading_status === 'running'"
-      tone="info"
+      :tone="runningDelayed || pollingPaused ? 'warning' : 'info'"
       title="判题中"
     >
-      正在运行公开与隐藏测试，完成后自动刷新结果。
+      <div class="notice-status-body">
+        <p v-if="elapsedLabel" class="notice-elapsed">
+          已判题 <strong class="ws-mono">{{ elapsedLabel }}</strong>
+        </p>
+        <p class="notice-copy">
+          <template v-if="pollingPaused">
+            判题耗时较长，自动刷新已暂停；请点击「刷新状态」获取最新结果。
+          </template>
+          <template v-else-if="runningDelayed">
+            判题已运行较长时间，可能正在执行复杂用例或等待资源释放；完成后将自动更新，也可手动刷新。
+          </template>
+          <template v-else>
+            正在运行公开与隐藏测试，完成后自动刷新结果。
+          </template>
+        </p>
+        <div v-if="showRefresh" class="notice-actions">
+          <button
+            type="button"
+            class="ws-btn ws-btn-sm notice-refresh-btn"
+            :disabled="refreshing"
+            @click="emit('refresh')"
+          >
+            {{ refreshing ? '刷新中…' : '刷新状态' }}
+          </button>
+        </div>
+      </div>
     </PracticeNotice>
 
     <PracticeNotice
@@ -109,7 +232,17 @@ function onAppealChanged() {
       title="判题失败，本次不计分"
       assertive
     >
-      判题过程出错，成绩按未完成处理，不会记为 0 分；可稍后重新提交。
+      <div class="notice-status-body">
+        <p class="notice-copy">
+          <template v-if="failureReason">失败原因：{{ failureReason }}</template>
+          <template v-else>判题过程出错，成绩按未完成处理，不会记为 0 分；可稍后重新提交。</template>
+        </p>
+        <div v-if="canRetry" class="notice-actions">
+          <button type="button" class="ws-btn ws-btn-sm notice-retry-btn" @click="emit('retry')">
+            重新提交
+          </button>
+        </div>
+      </div>
     </PracticeNotice>
 
     <PracticeNotice
@@ -118,7 +251,16 @@ function onAppealChanged() {
       title="待人工复核"
       assertive
     >
-      本次评分需要人工确认后才会计入排名。
+      <div class="notice-status-body">
+        <p class="notice-copy">
+          本次评分需要人工确认后才会计入排名。<template v-if="failureReason">原因：{{ failureReason }}</template>
+        </p>
+        <div v-if="canRetry" class="notice-actions">
+          <button type="button" class="ws-btn ws-btn-sm notice-retry-btn" @click="emit('retry')">
+            重新提交
+          </button>
+        </div>
+      </div>
     </PracticeNotice>
 
     <PracticeNotice
@@ -205,6 +347,30 @@ function onAppealChanged() {
 .feedback :deep(.practice-notice.is-success) {
   border-left-color: var(--ws-primary, #136548);
   background: #eef4ef;
+}
+
+.notice-status-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.notice-elapsed,
+.notice-copy {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.notice-elapsed {
+  font-size: 13px;
+  color: var(--ws-ink, var(--fg));
+}
+
+.notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 .feedback-head {

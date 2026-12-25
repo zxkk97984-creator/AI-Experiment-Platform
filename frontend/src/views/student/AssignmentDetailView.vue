@@ -15,7 +15,7 @@ import {
   gradingSourceLabel, hasHistoricalAIGradingBreakdown, hasPublishedScore,
   isSubmissionComplete, resultStatus, reviewHistoryText, showGradingBreakdown,
 } from '../../utils/submissionResult.js'
-import { sanitizeHtml } from '../../utils/sanitize.js'
+import { renderMarkdown } from '../../utils/markdown.js'
 import { formatDateTime, parseApiDateTime } from '../../utils/format.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
@@ -118,11 +118,7 @@ const lineNumbers = computed(() => {
   return nums.join('\n')
 })
 
-const descriptionHtml = computed(() => {
-  const desc = currentQuestion.value?.description
-  if (!desc) return ''
-  return sanitizeHtml(desc.replace(/\n/g, '<br>'))
-})
+const descriptionHtml = computed(() => renderMarkdown(currentQuestion.value?.description))
 
 const signatureText = computed(() => currentQuestion.value?.signature || currentQuestion.value?.function_name || '')
 
@@ -157,8 +153,11 @@ const TEST_STATUS_LABEL = {
   running: '正在判题中…',
   accepted: '全部测试通过',
   wrong_answer: '答案错误',
+  compile_error: '语法 / 编译错误',
   runtime_error: '运行错误',
   time_limit_exceeded: '执行超时',
+  import_not_allowed: '导入受限',
+  import_not_installed: '环境缺少依赖',
   system_error: '系统错误',
   no_public_cases: '无公开样例',
 }
@@ -168,10 +167,22 @@ const TEST_STATUS_ALERT = {
   running: 'is-info',
   accepted: '',
   wrong_answer: 'is-danger',
+  compile_error: 'is-danger',
   runtime_error: 'is-danger',
   time_limit_exceeded: 'is-warning',
+  import_not_allowed: 'is-danger',
+  import_not_installed: 'is-warning',
   system_error: 'is-danger',
   no_public_cases: 'is-info',
+}
+
+const TEST_ERROR_CATEGORY_LABEL = {
+  compile_error: '编译 / 语法错误',
+  runtime_error: '运行错误',
+  wrong_answer: '答案错误',
+  time_limit_exceeded: '执行超时',
+  import_error: '导入限制',
+  system_error: '系统错误',
 }
 
 const SUBMIT_STATUS_LABEL = {
@@ -322,6 +333,64 @@ const historicalSubmitDiagnostic = computed(() => (
   submitResult.value?.grading_source === 'manual' ? submitResult.value?.diagnostic || null : null
 ))
 const testDiagnostic = computed(() => testResult.value?.diagnostic || null)
+
+const selfTestCases = computed(() => (
+  Array.isArray(testResult.value?.cases) ? testResult.value.cases : []
+))
+
+const failedSelfTestCases = computed(() => selfTestCases.value.filter((item) => !item.passed))
+
+const selfTestCategoryLabel = computed(() => {
+  const res = testResult.value
+  if (!res || res.status === 'accepted' || res.status === 'no_public_cases') return ''
+  const key = res.error_category || res.status
+  return TEST_ERROR_CATEGORY_LABEL[key] || ''
+})
+
+function sanitizeSelfTestOutput(raw) {
+  if (!raw || typeof raw !== 'string') return ''
+  return raw
+    .split('\n')
+    .filter((line) => !/__DAI_[A-Z0-9_]+__/i.test(line))
+    .map((line) => line
+      .replace(/File\s+"[^"]+"/g, 'File "<submission>"')
+      .replace(/(?:\/(?:work|app|opt|var|tmp|home|usr|srv|etc|root|Users|sandbox)\/[^\s:'",)]+)/g, '<path>')
+      .replace(/[A-Za-z]:\\[^\s:'",)]+/g, '<path>')
+      .trimEnd())
+    .filter((line) => line.trim().length > 0)
+    .slice(0, 8)
+    .join('\n')
+    .trim()
+}
+
+const selfTestErrorMessage = computed(() => {
+  const res = testResult.value
+  if (!res || res.status === 'accepted' || res.status === 'no_public_cases') return ''
+  if (res.error_message) return res.error_message
+  if (testDiagnostic.value?.message) return ''
+  if (failedSelfTestCases.value.length > 0) return ''
+  if (res.status === 'time_limit_exceeded') {
+    return '代码执行超过时间限制，请检查是否存在死循环或过高时间复杂度。'
+  }
+  const fallback = sanitizeSelfTestOutput(res.output)
+  if (fallback) return fallback
+  if (res.status === 'wrong_answer') return '公开样例输出与预期不符，请检查函数返回值与边界条件。'
+  if (res.status === 'runtime_error') return '代码在运行公开样例时发生异常，请检查语法、变量与类型处理。'
+  return ''
+})
+
+const selfTestPassBadge = computed(() => {
+  const res = testResult.value
+  if (!res) return ''
+  if (res.tests_passed != null && res.tests_total != null) {
+    return `公开样例 ${res.tests_passed} / ${res.tests_total} 通过`
+  }
+  if (selfTestCases.value.length > 0) {
+    const passed = selfTestCases.value.filter((item) => item.passed).length
+    return `公开样例 ${passed} / ${selfTestCases.value.length} 通过`
+  }
+  return ''
+})
 
 const selfTestSummaryText = computed(() => {
   const res = testResult.value
@@ -1374,7 +1443,9 @@ function openSubmissionDetail(submissionId) {
               <div v-if="testResult && !testing" class="mobile-last-test">
                 <h3 class="spec-heading">上次自测</h3>
                 <div class="ws-alert" :class="TEST_STATUS_ALERT[testResult.status] || 'is-info'">
-                  {{ selfTestBannerText }}
+                  <strong>{{ selfTestBannerText }}</strong>
+                  <span v-if="selfTestPassBadge" class="ws-mono result-ms">{{ selfTestPassBadge }}</span>
+                  <p v-if="selfTestErrorMessage" class="self-test-error-msg">{{ selfTestErrorMessage }}</p>
                 </div>
                 <p class="ws-help" style="margin-top:6px">自测结果不会计入最终成绩。</p>
               </div>
@@ -1438,13 +1509,82 @@ function openSubmissionDetail(submissionId) {
                   <div v-if="testDiagnostic" class="ws-alert is-danger diag-alert" role="alert">
                     {{ testDiagnostic.message }}
                   </div>
-                  <div class="ws-alert" :class="TEST_STATUS_ALERT[testResult.status] || 'is-info'" role="status">
-                    <strong>{{ selfTestBannerText }}</strong>
-                    <span v-if="testResult.execution_time_ms != null" class="ws-mono result-ms">
-                      {{ testResult.execution_time_ms }} ms
-                    </span>
+                  <div
+                    class="ws-alert self-test-banner"
+                    :class="TEST_STATUS_ALERT[testResult.status] || 'is-info'"
+                    role="status"
+                    data-testid="self-test-banner"
+                  >
+                    <div class="self-test-banner-head">
+                      <strong>{{ selfTestBannerText }}</strong>
+                      <span v-if="selfTestCategoryLabel && testResult.status !== 'accepted'" class="ws-badge is-danger">
+                        {{ selfTestCategoryLabel }}
+                      </span>
+                      <span v-if="selfTestPassBadge" class="ws-mono self-test-ratio">
+                        {{ selfTestPassBadge }}
+                      </span>
+                      <span v-if="testResult.execution_time_ms != null" class="ws-mono result-ms">
+                        {{ testResult.execution_time_ms }} ms
+                      </span>
+                    </div>
+                    <p
+                      v-if="selfTestErrorMessage"
+                      class="self-test-error-msg"
+                      data-testid="self-test-error-message"
+                    >
+                      {{ selfTestErrorMessage }}
+                    </p>
                   </div>
-                  <p class="ws-help result-footnote">自测结果不会计入正式成绩。确认代码后，请提交本题。</p>
+
+                  <div
+                    v-if="selfTestCases.length"
+                    class="self-test-cases"
+                    aria-label="公开样例自测诊断"
+                    data-testid="self-test-cases"
+                  >
+                    <article
+                      v-for="item in selfTestCases"
+                      :key="item.index"
+                      class="self-test-case"
+                      :class="item.passed ? 'is-passed' : 'is-failed'"
+                      :data-testid="`self-test-case-${item.index}`"
+                    >
+                      <header class="self-test-case-head">
+                        <span class="ws-mono self-test-case-title">公开样例 #{{ item.index }}</span>
+                        <span class="ws-badge" :class="item.passed ? 'is-primary' : 'is-danger'">
+                          {{ item.passed ? '通过' : (item.error_type ? '运行错误' : '答案不符') }}
+                        </span>
+                      </header>
+                      <dl v-if="!item.passed" class="self-test-diff">
+                        <div class="self-test-diff-row">
+                          <dt>输入</dt>
+                          <dd><pre class="self-test-val"><code>{{ item.input || '—' }}</code></pre></dd>
+                        </div>
+                        <div class="self-test-diff-row">
+                          <dt>预期输出</dt>
+                          <dd><pre class="self-test-val"><code>{{ item.expected || '—' }}</code></pre></dd>
+                        </div>
+                        <div v-if="item.error_type || item.error_message" class="self-test-diff-row is-err">
+                          <dt>异常信息</dt>
+                          <dd>
+                            <pre class="self-test-val is-err"><code>{{ item.error_type ? `${item.error_type}: ` : '' }}{{ item.error_message || '' }}</code></pre>
+                          </dd>
+                        </div>
+                        <div v-else class="self-test-diff-row is-err">
+                          <dt>实际输出</dt>
+                          <dd><pre class="self-test-val is-err"><code>{{ item.actual ?? 'None' }}</code></pre></dd>
+                        </div>
+                        <div v-if="item.detail" class="self-test-diff-row">
+                          <dt>对比说明</dt>
+                          <dd class="self-test-detail-note">{{ item.detail }}</dd>
+                        </div>
+                      </dl>
+                    </article>
+                  </div>
+
+                  <p class="ws-help result-footnote">
+                    自测仅运行公开样例，自测结果不会计入正式成绩。隐藏测试用例仅在正式提交时评测。
+                  </p>
                 </template>
                 <p v-else class="ws-help">点击“自测”使用公开样例运行当前代码。自测结果不会计入正式成绩。</p>
               </div>
@@ -1802,16 +1942,130 @@ function openSubmissionDetail(submissionId) {
   color: var(--ws-ink);
   font-size: 14px;
   line-height: 1.75;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  min-width: 0;
 }
 
-.problem-desc :deep(code) {
+.problem-desc :deep(> :first-child) {
+  margin-top: 0;
+}
+
+.problem-desc :deep(> :last-child) {
+  margin-bottom: 0;
+}
+
+.problem-desc :deep(h1),
+.problem-desc :deep(h2),
+.problem-desc :deep(h3),
+.problem-desc :deep(h4) {
+  margin: 18px 0 8px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--ws-ink);
+}
+
+.problem-desc :deep(h1) { font-size: 19px; }
+.problem-desc :deep(h2) { font-size: 16px; }
+.problem-desc :deep(h3) { font-size: 15px; }
+.problem-desc :deep(h4) { font-size: 14px; }
+
+.problem-desc :deep(p) {
+  margin: 10px 0;
+}
+
+.problem-desc :deep(ul),
+.problem-desc :deep(ol) {
+  margin: 10px 0;
+  padding-left: 22px;
+}
+
+.problem-desc :deep(li) {
+  margin: 4px 0;
+}
+
+.problem-desc :deep(blockquote) {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--ws-border-strong);
+  background: var(--ws-surface-subtle);
+  color: var(--ws-ink);
+}
+
+.problem-desc :deep(blockquote p) {
+  margin: 0;
+}
+
+.problem-desc :deep(code:not(pre code)) {
   padding: 1px 5px;
+  border: 1px solid var(--ws-border);
   border-radius: 3px;
   background: var(--ws-sidebar);
   font-family: var(--ws-font-mono);
   font-size: 0.9em;
   color: var(--ws-ink);
+}
+
+.problem-desc :deep(pre) {
+  margin: 12px 0;
+  padding: 12px 14px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-surface-subtle);
+  color: var(--ws-ink);
+  font-family: var(--ws-font-mono);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.problem-desc :deep(pre code) {
+  display: block;
+  width: max-content;
+  min-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.problem-desc :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 12px 0;
+  font-size: 13px;
+}
+
+.problem-desc :deep(th),
+.problem-desc :deep(td) {
+  padding: 7px 10px;
+  border: 1px solid var(--ws-border);
+  text-align: left;
+}
+
+.problem-desc :deep(th) {
+  background: var(--ws-surface-subtle);
+  font-weight: 500;
+}
+
+.problem-desc :deep(a) {
+  color: var(--ws-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.problem-desc :deep(hr) {
+  border: 0;
+  height: 1px;
+  margin: 16px 0;
+  background: var(--ws-border);
 }
 
 .spec-block {
@@ -2193,6 +2447,134 @@ function openSubmissionDetail(submissionId) {
 
 .diag-alert {
   margin-bottom: 10px;
+}
+
+.self-test-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.self-test-banner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.self-test-ratio {
+  font-size: 12px;
+  color: var(--ws-muted);
+}
+
+.self-test-error-msg {
+  margin: 4px 0 0;
+  font-family: var(--ws-font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.self-test-cases {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.self-test-case {
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-canvas);
+  overflow: hidden;
+}
+
+.self-test-case.is-failed {
+  border-color: rgb(162 62 51 / 32%);
+}
+
+.self-test-case-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--ws-surface-subtle);
+}
+
+.self-test-case.is-failed .self-test-case-head {
+  border-bottom: 1px solid var(--ws-border);
+}
+
+.self-test-case-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ws-ink);
+}
+
+.self-test-diff {
+  margin: 0;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.self-test-diff-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px 12px;
+  font-size: 12.5px;
+}
+
+.self-test-diff-row dt {
+  color: var(--ws-muted);
+  font-weight: 500;
+  padding-top: 4px;
+}
+
+.self-test-diff-row dd {
+  margin: 0;
+  min-width: 0;
+}
+
+.self-test-val {
+  margin: 0;
+  padding: 5px 8px;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--ws-border);
+  border-radius: 3px;
+  background: var(--ws-surface-subtle);
+  color: var(--ws-ink);
+  font-family: var(--ws-font-mono);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.self-test-val.is-err {
+  border-color: rgb(162 62 51 / 30%);
+  background: var(--ws-danger-bg);
+  color: #7a3028;
+}
+
+.self-test-val code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.self-test-detail-note {
+  color: var(--ws-muted);
+  line-height: 1.55;
+  padding-top: 4px;
 }
 
 .result-ms {
