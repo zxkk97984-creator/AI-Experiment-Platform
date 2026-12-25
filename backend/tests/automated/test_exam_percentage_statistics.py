@@ -143,3 +143,61 @@ def test_nonfinite_snapshot_or_total_is_unclassified(client, db_session_factory,
     body = client.get(f"/api/v1/exams/{eid}/grades", headers=headers).json()
     assert body["summary"]["classified_count"] == 5
     assert body["summary"]["unclassified_count"] == 11
+
+
+def test_grade_list_items_expose_consistent_percentage_and_frozen_max_score(client, db_session_factory):
+    """T01：成绩列表每行返回与详情/汇总一致的 percentage、max_score 与快照完整标记。"""
+    teacher = create_user(db_session_factory, "t01_teacher", "teacher")
+    cid = create_course_db(db_session_factory, teacher_username=teacher.username, title="T01 课程", status="published")
+    students = [create_user(db_session_factory, f"t01_s{i}", "student") for i in range(6)]
+    with db_session_factory() as db:
+        offering = grant_teaching_fixture(db, db.get(Course, cid), [s.id for s in students])
+        exam = Exam(course_id=cid, offering_id=offering.id, title="T01 测验", status="published")
+        db.add(exam)
+        db.flush()
+        db.add(ExamQuestion(exam_id=exam.id, question_type="single_choice", prompt="题1", correct_answer={}, points=100))
+        db.add_all([
+            # 100 满分得分 50 -> 50.0%
+            ExamSubmission(exam_id=exam.id, student_id=students[0].id, status="graded", score=50.0, grading_version_map=_snapshot([25, 25, 25, 25])),
+            # 非 100 满分（80）得分 50 -> 62.5%
+            ExamSubmission(exam_id=exam.id, student_id=students[1].id, status="graded", score=50.0, grading_version_map=_snapshot([30, 50])),
+            # 真实 0 分 -> 0.0%
+            ExamSubmission(exam_id=exam.id, student_id=students[2].id, status="graded", score=0.0, grading_version_map=_snapshot([100])),
+            # 待复核（非 graded） -> percentage 为 None，且不进入分数段筛选
+            ExamSubmission(exam_id=exam.id, student_id=students[3].id, status="review_required", score=50.0, grading_version_map=_snapshot([100])),
+            # 缺冻结满分基线 -> max_score/percentage 为 None，保留原始分
+            ExamSubmission(exam_id=exam.id, student_id=students[4].id, status="graded", score=50.0, grading_version_map=None),
+            # 已交未评分（score 为 None） -> percentage 为 None
+            ExamSubmission(exam_id=exam.id, student_id=students[5].id, status="submitted", score=None, grading_version_map=_snapshot([100])),
+        ])
+        db.commit()
+        eid = exam.id
+    token, _ = login(client, teacher.username)
+    headers = auth_header(token)
+    body = client.get(f"/api/v1/exams/{eid}/grades", headers=headers, params={"page_size": 20}).json()
+    by_student = {row["student_id"]: row for row in body["items"]}
+    assert by_student[students[0].id]["percentage"] == 50.0
+    assert by_student[students[0].id]["max_score"] == 100.0
+    assert by_student[students[0].id]["frozen_total_score"] == 100.0
+    assert by_student[students[0].id]["points_snapshot_complete"] is True
+
+    assert by_student[students[1].id]["percentage"] == 62.5
+    assert by_student[students[1].id]["max_score"] == 80.0
+
+    assert by_student[students[2].id]["percentage"] == 0.0
+    assert by_student[students[2].id]["max_score"] == 100.0
+
+    assert by_student[students[3].id]["percentage"] is None
+    assert by_student[students[3].id]["score"] == 50.0
+
+    assert by_student[students[4].id]["percentage"] is None
+    assert by_student[students[4].id]["max_score"] is None
+    assert by_student[students[4].id]["points_snapshot_complete"] is False
+    assert by_student[students[4].id]["score"] == 50.0
+
+    assert by_student[students[5].id]["percentage"] is None
+    assert by_student[students[5].id]["score"] is None
+
+    # 分数段 fail(0-59) 仅包含已评分的 students[0](50%) 与 students[2](0%)，不包含待复核的 students[3]
+    fail_rows = client.get(f"/api/v1/exams/{eid}/grades", headers=headers, params={"score": "fail"}).json()["items"]
+    assert {row["student_id"] for row in fail_rows} == {students[0].id, students[2].id}

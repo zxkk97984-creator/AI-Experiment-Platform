@@ -4,7 +4,7 @@
  * 不再嵌套课程弹窗或手输课程 ID；课程与教学班用两行识别信息。
  * 短窗口提醒按模式动态计算，允许教师改短时长、延后收卷或明确保留短窗口。
  */
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import AppIcon from '../../ui/AppIcon.vue'
 import TeacherDialog from '../ui/TeacherDialog.vue'
 import TeacherSelect from '../ui/TeacherSelect.vue'
@@ -36,6 +36,7 @@ function blankForm() {
   }
 }
 const form = ref(blankForm())
+const formEl = ref(null)
 const touched = reactive({ title: false, course: false, duration: false, start: false, end: false })
 const submitted = ref(false)
 
@@ -115,6 +116,14 @@ const fieldErrors = computed(() => {
   return errors
 })
 const canSave = computed(() => Object.keys(fieldErrors.value).length === 0)
+const FIELD_ORDER = ['title', 'course', 'end', 'duration']
+const firstVisibleError = computed(() => {
+  for (const field of FIELD_ORDER) {
+    const message = showError(field)
+    if (message) return { field, message }
+  }
+  return null
+})
 
 function showError(field) {
   // 只在真正提交后展示字段错误：失焦即插入错误文本会挤动下方“课程与教学班”，吞掉首次点击。
@@ -124,6 +133,31 @@ function showError(field) {
   if (field === 'end') return touched.start || touched.end || submitted.value ? fieldErrors.value[field] : ''
   return submitted.value ? fieldErrors.value[field] : ''
 }
+
+function focusAndScrollField(field, { focus = false } = {}) {
+  const root = formEl.value
+  if (!root) return
+  const errorSelector = field === 'end' ? '[data-testid="exam-time-error"]' : `[data-field="${field}"] .ta-error`
+  const fieldContainer = root.querySelector(`[data-field="${field}"]`)
+  const errorNode = root.querySelector(errorSelector)
+  const targetScroll = fieldContainer || errorNode
+  targetScroll?.scrollIntoView?.({ block: 'center', behavior: 'instant' })
+  if (!focus) return
+  const focusSelectors = {
+    title: '#exam-create-title',
+    course: '[data-testid="exam-course"] button.ta-input',
+    end: '#exam-create-end',
+    duration: '#exam-create-duration',
+  }
+  root.querySelector(focusSelectors[field])?.focus?.({ preventScroll: true })
+}
+
+// 时间范围错误出现时立即滚入视口，避免在 1024x576 等紧凑视口中被折叠在弹窗底部。
+watch(() => showError('end'), (next, prev) => {
+  if (next && next !== prev) {
+    nextTick(() => focusAndScrollField('end', { focus: false }))
+  }
+})
 
 // Any change to timing inputs invalidates a previous "保留短窗口" acknowledgement.
 watch(
@@ -187,7 +221,11 @@ function save() {
   if (props.saving) return
   submitted.value = true
   for (const key of Object.keys(touched)) touched[key] = true
-  if (!canSave.value) return
+  if (!canSave.value) {
+    const firstInvalid = FIELD_ORDER.find(field => fieldErrors.value[field])
+    if (firstInvalid) nextTick(() => focusAndScrollField(firstInvalid, { focus: true }))
+    return
+  }
   const selected = selectedOption.value
   emit('save', {
     ...(selected.offeringId ? { offering_id: selected.offeringId } : {}),
@@ -216,9 +254,9 @@ function onDialogToggle(value) {
     busy-message="正在创建考试草稿…"
     @update:model-value="onDialogToggle"
   >
-    <div class="exam-a01 create-form">
+    <form ref="formEl" id="exam-create-form" class="exam-a01 create-form" novalidate @submit.prevent="save">
       <p v-if="error" class="ta-alert is-danger create-server-error" role="alert">{{ error }}</p>
-      <div class="exam-field">
+      <div class="exam-field" data-field="title">
         <label for="exam-create-title">考试名称<span class="exam-required" aria-hidden="true">*</span></label>
         <input
           id="exam-create-title"
@@ -235,7 +273,7 @@ function onDialogToggle(value) {
         <p v-if="showError('title')" class="ta-error" role="alert">{{ showError('title') }}</p>
       </div>
 
-      <div class="exam-field">
+      <div class="exam-field" data-field="course">
         <span id="exam-create-course-label" class="exam-field-label">课程与教学班<span class="exam-required" aria-hidden="true">*</span></span>
         <TeacherSelect
           :model-value="form.courseKey"
@@ -281,8 +319,9 @@ function onDialogToggle(value) {
             @update:model-value="value => { form.start_at = value; touched.start = true }"
           />
         </div>
-        <div class="exam-field">
+        <div class="exam-field" data-field="end">
           <label for="exam-create-end">{{ endFieldLabel(form.timing_mode) }}</label>
+          <p v-if="showError('end')" id="exam-create-end-error" class="ta-error time-error-inline" role="alert" data-testid="exam-time-error">{{ showError('end') }}</p>
           <TeacherDateTimeField
             id="exam-create-end"
             data-testid="exam-create-end-field"
@@ -293,11 +332,10 @@ function onDialogToggle(value) {
             :disabled="saving"
             @update:model-value="value => { form.end_at = value; touched.end = true }"
           />
-          <p v-if="showError('end')" class="ta-error" role="alert">{{ showError('end') }}</p>
         </div>
       </div>
 
-      <div class="exam-field">
+      <div class="exam-field" data-field="duration">
         <label for="exam-create-duration">最长答题时长<span class="exam-required" aria-hidden="true">*</span></label>
         <div class="duration-row">
           <input
@@ -340,10 +378,20 @@ function onDialogToggle(value) {
         <label class="order-toggle"><input v-model="form.shuffle_options" type="checkbox" data-testid="shuffle-options" :disabled="saving" /><span>选项乱序</span></label>
       </fieldset>
       <p class="ta-help">乱序默认关闭，开启后在学生开考时固定顺序，刷新不变。新考试先保存为草稿，成绩、题目和答案默认不公开。</p>
-    </div>
+    </form>
 
     <template #footer>
       <div class="exam-a01 overlay-actions">
+        <button
+          v-if="firstVisibleError"
+          type="button"
+          class="create-footer-error is-leading"
+          data-testid="create-footer-error"
+          @click="focusAndScrollField(firstVisibleError.field, { focus: true })"
+        >
+          <AppIcon name="warning" :size="14" />
+          <span>{{ firstVisibleError.message }}</span>
+        </button>
         <button type="button" class="ta-btn ta-btn-ghost" :disabled="saving" @click="emit('close')">取消</button>
         <button type="button" class="ta-btn ta-btn-primary" data-action="save-exam" :disabled="!canSave || saving" :aria-busy="saving" @click="save">
           <AppIcon v-if="!saving" name="plus" :size="16" />
@@ -358,6 +406,12 @@ function onDialogToggle(value) {
 .create-form { display: grid; gap: 16px; }
 .create-form .ta-help { margin-top: 5px; }
 .create-server-error { margin: 0; }
+.time-error-inline { padding: 5px 8px; border-left: 3px solid var(--ta-danger); background: var(--ta-danger-bg); font-weight: 500; }
+.create-footer-error { display: inline-flex; align-items: center; gap: 6px; padding: 4px 8px; border: 0; border-radius: 3px; background: var(--ta-danger-bg); color: var(--ta-danger); font-size: 12px; font-weight: 500; text-align: left; }
+.create-footer-error:hover { text-decoration: underline; }
+@media (max-height: 680px) {
+  .create-form { gap: 11px; }
+}
 .duration-row { display: flex; align-items: center; gap: 8px; }
 .duration-row .ta-input { max-width: 150px; }
 .duration-unit { color: var(--ta-muted); font-size: 13px; }

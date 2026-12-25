@@ -8,7 +8,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { formatDateTime } from '../../utils/format.js'
 import {
   exactText, feedbackSummaryText, hasHiddenPrecision, modeText, previewAdjustedTotal,
-  resultRevision, reviewDimensions, reviewHistoryRows, reviewImpact, reviewReason, toFiniteScore,
+  resolveRawScore, resultRevision, reviewDimensions, reviewHistoryRows, reviewImpact, reviewReason, toFiniteScore,
 } from './aiReview.js'
 
 const props = defineProps({
@@ -45,7 +45,9 @@ const origA = computed(() => toFiniteScore(props.detail?.algorithm_score))
 const origQ = computed(() => toFiniteScore(props.detail?.quality_score))
 const origF = computed(() => toFiniteScore(props.detail?.functional_score))
 const origR = computed(() => toFiniteScore(props.detail?.robustness_score))
+const origRaw = computed(() => resolveRawScore(props.detail))
 const origFinal = computed(() => toFiniteScore(props.detail?.final_score_100))
+const scoreCap = computed(() => toFiniteScore(props.detail?.score_cap))
 const oracleMissing = computed(() => expectedRevision.value == null)
 const blocked = computed(() => Boolean(props.blockedReason) || manualScore.value != null)
 const draftKey = computed(() => `ai_grade_draft_v1_${props.teacherId ?? 'anon'}_${props.detail?.id}`)
@@ -226,12 +228,13 @@ function buildOverridePayload() {
 }
 
 function summaryFor(kind) {
+  const baselineScore = origFinal.value ?? origRaw.value
   return {
     kind,
     studentName: props.detail?.student_name || '未命名学生',
     taskTitle: props.detail?.question_title || props.detail?.task_title || `评分记录 #${props.detail?.id ?? ''}`,
-    scoreBefore: origFinal.value,
-    scoreAfter: kind === 'confirm' ? origFinal.value : preview.value,
+    scoreBefore: baselineScore,
+    scoreAfter: kind === 'confirm' ? baselineScore : preview.value,
     changes: kind === 'confirm' ? [] : buildChanges(),
     reason: reasonText.value,
     impactVersion: `结果修订 r${expectedRevision.value ?? 0} → r${(expectedRevision.value ?? 0) + 1}`,
@@ -331,6 +334,13 @@ function fmtTime(value) { return value ? formatDateTime(value) : '' }
         </ul>
         <div class="ai-original-row">
           <span>原始分</span>
+          <span class="ai-original-value" data-testid="ai-raw-score">
+            {{ exactText(origRaw) }}
+            <small v-if="scoreCap != null" class="ai-score-cap">（上限 {{ exactText(scoreCap) }}）</small>
+          </span>
+        </div>
+        <div v-if="origFinal != null && origRaw != null && origFinal !== origRaw" class="ai-original-row ai-final-row">
+          <span>当前最终分</span>
           <span class="ai-original-value">{{ exactText(origFinal) }}</span>
         </div>
       </section>
@@ -467,7 +477,9 @@ function fmtTime(value) { return value ? formatDateTime(value) : '' }
 .ai-exact summary { cursor: pointer; display: inline; color: var(--ta-green, #136548); }
 .ai-exact-value { display: block; margin-top: 2px; color: #3f4d48; font-family: var(--ta-mono, Consolas, monospace); }
 .ai-original-row { display: flex; justify-content: space-between; gap: 10px; padding-top: 9px; font-size: 13px; color: #2e3835; }
+.ai-original-row.ai-final-row { padding-top: 5px; color: var(--ta-muted, #66706c); font-size: 12.5px; }
 .ai-original-value { font-family: var(--ta-mono, Consolas, monospace); font-weight: 600; color: #202827; }
+.ai-score-cap { font-weight: 400; color: var(--ta-muted, #66706c); font-size: 11.5px; }
 .ai-panel-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .ai-panel-actions .ta-btn { flex: 1; min-width: 130px; }
 .ai-form { display: flex; flex-direction: column; gap: 11px; }

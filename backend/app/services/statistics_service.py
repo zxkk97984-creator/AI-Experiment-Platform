@@ -16,7 +16,7 @@ from __future__ import annotations
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
-from app.models import Course, Exam, ExamSubmission, User
+from app.models import AcademicTerm, Course, Exam, ExamSubmission, TeachingClass, User
 from app.models.teaching import CourseOffering, OfferingEnrollment
 from app.schemas.statistics import ExamStatisticsRead, TeacherGradeStatisticsRead
 from app.services.course_access_service import active_course_roster_predicate
@@ -191,17 +191,38 @@ def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStati
     )
 
     exam_rows = db.execute(
-        select(Exam, Course.title)
+        select(
+            Exam,
+            Course.title,
+            Course.code,
+            CourseOffering.code,
+            CourseOffering.name,
+            TeachingClass.name,
+            AcademicTerm.id,
+            AcademicTerm.name,
+        )
         .join(Course, Course.id == Exam.course_id)
+        .outerjoin(CourseOffering, CourseOffering.id == Exam.offering_id)
+        .outerjoin(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
         .where(Exam.course_id.in_(course_ids))
         .order_by(Exam.start_at.desc(), Exam.id.desc())
     ).all()
     result.exam_count = len(exam_rows)
-    exam_ids = [exam.id for exam, _title in exam_rows]
+    exam_ids = [row[0].id for row in exam_rows]
     snapshots = exam_roster_summaries(db, exam_ids, now=now)
     aggregates = exam_score_aggregates(db, exam_ids)
     metric_pairs: list[tuple[dict, dict]] = []
-    for exam, course_title in exam_rows:
+    for (
+        exam,
+        course_title,
+        course_code,
+        offering_code,
+        offering_name,
+        teaching_class_name,
+        term_id,
+        term_name,
+    ) in exam_rows:
         snapshot = snapshots[exam.id]
         aggregate = aggregates.get(exam.id, {})
         metrics = score_metrics(snapshot, aggregate)
@@ -212,6 +233,14 @@ def build_teacher_grade_statistics(db: Session, user: User) -> TeacherGradeStati
                 title=exam.title,
                 course_id=exam.course_id,
                 course_title=course_title,
+                course_code=course_code,
+                offering_id=exam.offering_id,
+                offering_code=offering_code,
+                offering_name=offering_name,
+                class_name=offering_name or teaching_class_name,
+                term_id=term_id,
+                term_name=term_name,
+                start_at=exam.start_at,
                 status=exam.status,
                 review_released=exam.review_released_at is not None,
                 expected_count=snapshot["eligible_count"],

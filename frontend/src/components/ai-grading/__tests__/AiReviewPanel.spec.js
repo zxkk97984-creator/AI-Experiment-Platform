@@ -138,6 +138,60 @@ describe('AiReviewPanel（F07 分项与人工复核）', () => {
     await legacy.get('.review-submit').trigger('click')
     expect(legacy.emitted('submit')[0][0].payload.expected_result_revision).toBe(0)
   })
+
+  it('A02：待复核记录 final_score_100 为空时，右侧“原始分”仍准确显示 raw_total（如 96.91 / 26.15 / 0）而非“—”', () => {
+    const rec16824 = mountPanel({
+      detail: makeDetail({
+        id: 16824, status: 'review_required',
+        functional_score: 60, algorithm_score: 18.88, robustness_score: 10, quality_score: 8.03,
+        raw_total: 96.91, final_score_100: null, score_cap: null,
+      }),
+    })
+    expect(rec16824.get('[data-testid="ai-raw-score"]').text()).toBe('96.91')
+    rec16824.unmount()
+
+    const rec16816 = mountPanel({
+      detail: makeDetail({
+        id: 16816, status: 'review_required',
+        functional_score: 12, algorithm_score: 6.56, robustness_score: 0, quality_score: 7.59,
+        raw_total: 26.15, final_score_100: null, score_cap: null,
+      }),
+    })
+    expect(rec16816.get('[data-testid="ai-raw-score"]').text()).toBe('26.15')
+    rec16816.unmount()
+
+    const zeroRaw = mountPanel({
+      detail: makeDetail({
+        id: 16900, status: 'review_required',
+        functional_score: 0, algorithm_score: 0, robustness_score: 0, quality_score: 0,
+        raw_total: 0, final_score_100: null, score_cap: null,
+      }),
+    })
+    expect(zeroRaw.get('[data-testid="ai-raw-score"]').text()).toBe('0')
+    zeroRaw.unmount()
+
+    const capped = mountPanel({
+      detail: makeDetail({
+        id: 16901, status: 'completed',
+        functional_score: 50, algorithm_score: 15, robustness_score: 10, quality_score: 10,
+        raw_total: 85, score_cap: 60, final_score_100: 60,
+      }),
+    })
+    expect(capped.get('[data-testid="ai-raw-score"]').text()).toContain('85')
+    expect(capped.get('[data-testid="ai-raw-score"]').text()).toContain('上限 60')
+    expect(capped.text()).toContain('当前最终分')
+    expect(capped.text()).toContain('60')
+    capped.unmount()
+
+    const ungraded = mountPanel({
+      detail: makeDetail({
+        id: 16902, status: 'pending',
+        functional_score: null, algorithm_score: null, robustness_score: null, quality_score: null,
+        raw_total: null, final_score_100: null,
+      }),
+    })
+    expect(ungraded.get('[data-testid="ai-raw-score"]').text()).toBe('—')
+  })
 })
 
 describe('AiReviewConfirmDialog（F08 唯一一层生效确认）', () => {

@@ -45,6 +45,27 @@ export function decimalSum(...values) {
   return Math.round((total + Number.EPSILON) * 1e6) / 1e6
 }
 
+/**
+ * Derive raw score (原始分) consistently between list and detail views.
+ * - Uses explicit raw_total (including 0) whenever available.
+ * - Falls back to exact F+A+R+Q sum when all four dimension scores exist and grading is not in-flight.
+ * - Returns null only when genuinely ungraded / missing scores (rendered as "—").
+ */
+export function resolveRawScore(record) {
+  if (!record || typeof record !== 'object') return null
+  const explicit = toFiniteScore(record.raw_total)
+  if (explicit != null) return explicit
+  if (['pending', 'queued', 'running'].includes(record.status)) return null
+  const parts = [
+    toFiniteScore(record.functional_score),
+    toFiniteScore(record.algorithm_score),
+    toFiniteScore(record.robustness_score),
+    toFiniteScore(record.quality_score),
+  ]
+  if (parts.every((value) => value != null)) return decimalSum(...parts)
+  return null
+}
+
 function aiItems(dimension) {
   return Array.isArray(dimension?.items) ? dimension.items : []
 }

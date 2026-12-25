@@ -265,3 +265,73 @@ class TestDetailContextIncomplete:
         assert data["submitted_at"] == expected["submitted_at"]
         assert data["execution_time_ms"] == 120
         assert data["student_name"] == student.real_name
+
+
+class TestRawTotalConsistency:
+    """A02：列表与详情的 raw_total 口径一致（待复核无最终分、缺失 raw_total 时由 F+A+R+Q 派生、0 分与未评分区分）"""
+
+    def test_list_and_detail_raw_total_consistent_when_final_score_null(self, client, db_session_factory):
+        teacher = create_user(db_session_factory, "raw_cons_t", "teacher")
+        student = create_user(db_session_factory, "raw_cons_s", "student")
+        with db_session_factory() as db:
+            grade_id, _ = _seed_assignment_grade(db, teacher, student, status="review_required")
+            cg = db.get(CodeGrade, grade_id)
+            cg.functional_score = 60.0
+            cg.algorithm_score = 18.88
+            cg.robustness_score = 10.0
+            cg.quality_score = 8.03
+            cg.raw_total = 96.91
+            cg.final_score_100 = None
+            cg.scaled_score = None
+            cg.needs_teacher_review = True
+            db.commit()
+
+        headers = auth_header(login(client, teacher.username)[0])
+        listing = client.get("/api/v1/ai-grading/grades", headers=headers, params={"status": "review_required"}).json()
+        detail = client.get(f"/api/v1/ai-grading/grades/{grade_id}", headers=headers).json()
+        assert listing["items"][0]["raw_total"] == 96.91
+        assert detail["raw_total"] == 96.91
+        assert detail["final_score_100"] is None
+
+    def test_list_and_detail_derive_raw_total_from_dimensions_and_preserve_zero_or_pending_none(
+        self, client, db_session_factory,
+    ):
+        teacher = create_user(db_session_factory, "raw_der_t", "teacher")
+        student = create_user(db_session_factory, "raw_der_s", "student")
+        with db_session_factory() as db:
+            derived_id, _ = _seed_assignment_grade(db, teacher, student, status="review_required")
+            cg = db.get(CodeGrade, derived_id)
+            cg.functional_score = 12.0
+            cg.algorithm_score = 6.56
+            cg.robustness_score = 0.0
+            cg.quality_score = 7.59
+            cg.raw_total = None
+            cg.final_score_100 = None
+            cg.needs_teacher_review = True
+            db.commit()
+
+        headers = auth_header(login(client, teacher.username)[0])
+        listing = client.get("/api/v1/ai-grading/grades", headers=headers, params={"status": "review_required"}).json()
+        detail = client.get(f"/api/v1/ai-grading/grades/{derived_id}", headers=headers).json()
+        assert listing["items"][0]["raw_total"] == 26.15
+        assert detail["raw_total"] == 26.15
+
+        # Genuine 0 raw_total stays 0.0; pending without raw_total returns None
+        with db_session_factory() as db:
+            cg = db.get(CodeGrade, derived_id)
+            cg.functional_score = 0.0
+            cg.algorithm_score = 0.0
+            cg.robustness_score = 0.0
+            cg.quality_score = 0.0
+            cg.raw_total = 0.0
+            db.commit()
+        zero_detail = client.get(f"/api/v1/ai-grading/grades/{derived_id}", headers=headers).json()
+        assert zero_detail["raw_total"] == 0.0
+
+        with db_session_factory() as db:
+            cg = db.get(CodeGrade, derived_id)
+            cg.status = "pending"
+            cg.raw_total = None
+            db.commit()
+        pending_detail = client.get(f"/api/v1/ai-grading/grades/{derived_id}", headers=headers).json()
+        assert pending_detail["raw_total"] is None

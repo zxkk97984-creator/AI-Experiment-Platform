@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
@@ -17,6 +18,7 @@ from app.services import credential_delivery_service as credentials
 from app.models.credential_delivery import CredentialDelivery
 from app.services.offering_service import offering_read_only
 from app.services.roster_import_service import parse_xlsx, spreadsheet
+from app.services.time_utils import as_utc
 
 router = APIRouter(prefix='/admin', tags=['account-management'])
 
@@ -344,6 +346,8 @@ def report(batch_id: str, db: Session = Depends(get_db),
 def _audit_items(db, rows):
     ids = set()
     for row in rows:
+        if row.actor_id is not None:
+            ids.add(row.actor_id)
         if row.target_type == 'user':
             try:
                 ids.add(int(row.target_id))
@@ -355,7 +359,9 @@ def _audit_items(db, rows):
         item = {k: getattr(row, k) for k in ('id', 'actor_id', 'action', 'target_type', 'target_id',
                                              'batch_id', 'reason', 'changes', 'created_at')}
         changes = row.changes or {}
-        item['actor_role'] = changes.get('actor_role')
+        actor = users.get(row.actor_id) if row.actor_id is not None else None
+        item['actor_role'] = changes.get('actor_role') or (actor.role if actor is not None else None)
+        item['actor_name'] = (actor.real_name or actor.username) if actor is not None else None
         target = None
         if row.target_type == 'user':
             try:
@@ -370,17 +376,34 @@ def _audit_items(db, rows):
 
 @router.get('/audit-events')
 def list_audit(action: str | None = None, target_id: str | None = None,
+               sort: Literal['time_desc', 'time_asc', 'id_desc', 'id_asc'] = 'time_desc',
+               start_at: datetime | None = None,
+               end_at: datetime | None = None,
                page: PaginationParams = Depends(pagination), db: Session = Depends(get_db),
                actor: User = Depends(require_roles(*ACCOUNT_MANAGER_ROLES))):
+    start_dt = as_utc(start_at)
+    end_dt = as_utc(end_at)
+    if start_dt and end_dt and start_dt > end_dt:
+        raise api_error(422, 'INVALID_TIME_RANGE', '结束时间不能早于开始时间')
     filters = []
     if action:
         filters.append(AuditEvent.action == action)
     if target_id:
         filters.append(AuditEvent.target_id == target_id)
+    if start_dt is not None:
+        filters.append(AuditEvent.created_at >= start_dt)
+    if end_dt is not None:
+        filters.append(AuditEvent.created_at <= end_dt)
     if actor.role == 'teacher':
         filters.append(AuditEvent.actor_id == actor.id)
+    sort_expressions = {
+        'time_desc': (AuditEvent.created_at.desc(), AuditEvent.id.desc()),
+        'time_asc': (AuditEvent.created_at.asc(), AuditEvent.id.asc()),
+        'id_desc': (AuditEvent.id.desc(),),
+        'id_asc': (AuditEvent.id.asc(),),
+    }
     total = db.scalar(select(func.count()).select_from(AuditEvent).where(*filters))
-    rows = db.scalars(select(AuditEvent).where(*filters).order_by(AuditEvent.id.desc())
+    rows = db.scalars(select(AuditEvent).where(*filters).order_by(*sort_expressions[sort])
                       .offset((page.page - 1) * page.page_size).limit(page.page_size)).all()
     return {'items': _audit_items(db, rows),
-            'total': total, 'page': page.page, 'page_size': page.page_size}
+            'total': total, 'page': page.page, 'page_size': page.page_size, 'sort': sort}

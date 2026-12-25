@@ -20,7 +20,7 @@ import { formatDateTime } from '../../utils/format.js'
 import {
   buildPath, cleanQuery, consumeFocusHint, positiveInt, querySignature, readString, rememberScroll, restoreScroll,
 } from '../../components/submission/queryState.js'
-import { appealStatusLabel, modeText, statusText } from '../../components/ai-grading/aiReview.js'
+import { appealStatusLabel, modeText, resolveRawScore, statusText } from '../../components/ai-grading/aiReview.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -708,7 +708,7 @@ onBeforeUnmount(() => {
                       <div class="ai-cell-sub">{{ modeText(item.mode) }}<template v-if="item.created_at"> · {{ formatDateTime(item.created_at) }}</template></div>
                     </td>
                     <td class="is-numeric">
-                      <span class="raw-score">{{ displayScore(item.raw_total) }}</span>
+                      <span class="raw-score">{{ displayScore(resolveRawScore(item)) }}</span>
                       <div v-if="item.score_cap != null" class="ai-cell-sub">上限 {{ item.score_cap }}</div>
                     </td>
                     <td class="is-numeric final-score">

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
+import { createPinia, setActivePinia } from 'pinia'
 
 const nav = vi.hoisted(() => ({ route: null, replace: vi.fn() }))
 vi.mock('vue-router', async original => ({ ...await original(), useRoute: () => nav.route, useRouter: () => nav }))
@@ -13,6 +14,7 @@ vi.mock('../../../api/users.js', () => ({ usersAPI: users }))
 vi.mock('../../../api/administrative.js', () => ({ administrativeAPI: admin }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast: toast }) }))
 
+import { resetTeacherContext, useTeacherContext } from '../../../stores/teacherContext.js'
 import ClassRosterView from '../ClassRosterView.vue'
 
 const offerings = [
@@ -25,8 +27,14 @@ const students = [
 ]
 const RouterLinkStub = { props: ['to'], template: '<a :href="to"><slot /></a>' }
 
+let activePinia = null
 function mountPage() {
-  return mount(ClassRosterView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, AppIcon: true, CredentialExportPanel: { template: '<div class="credential-panel-stub" />' }, RouterLink: RouterLinkStub, Teleport: true } } })
+  return mount(ClassRosterView, {
+    global: {
+      plugins: activePinia ? [activePinia] : [],
+      stubs: { AppLayout: { template: '<div><slot /></div>' }, AppIcon: true, CredentialExportPanel: { template: '<div class="credential-panel-stub" />' }, RouterLink: RouterLinkStub, Teleport: true },
+    },
+  })
 }
 function buttonByText(wrapper, text) {
   return wrapper.findAll('button').find(node => node.text() === text)
@@ -41,6 +49,9 @@ const resetDialog = wrapper => wrapper.get('.ta-dialog')
 describe('教师课程教学班名单', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    activePinia = createPinia()
+    setActivePinia(activePinia)
+    resetTeacherContext()
     nav.route = reactive({ query: {} })
     api.list.mockResolvedValue({ data: { items: offerings } })
     api.students.mockImplementation(id => Promise.resolve({ data: { items: Number(id) === 11 ? students : [students[0]] } }))
@@ -373,5 +384,84 @@ describe('教师课程教学班名单', () => {
     expect(resetButton.element.disabled).toBe(true)
     const credentialButton = wrapper.findAll('tbody tr')[0].findAll('button').find(node => node.text() === '下载凭据')
     expect(credentialButton.element.disabled).toBe(false)
+  })
+
+  it('T10：继承教师工作台当前教学班上下文（2024重修班 36 人），不默认落到下学期 0 人计划班', async () => {
+    const realisticOfferings = [
+      { id: 204, course_title: 'Python 与 AI 实验全流程', class_name: '2025级人工智能1-2班（下学期计划）', code: 'AI101-2026-2027-2-01', term_name: '2026-2027 学年第二学期（春季）', term_status: 'planned', student_count: 0, status: 'active' },
+      { id: 184, course_title: 'Python 与 AI 实验全流程', class_name: '2024级人工智能重修与平行班', code: 'AI101-2026-2027-1-04', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', student_count: 36, status: 'active' },
+    ]
+    const roster36 = Array.from({ length: 36 }, (_, i) => ({ id: 500 + i, real_name: `学员${i + 1}`, student_no: `2024${String(i + 1).padStart(4, '0')}`, status: 'active' }))
+    api.list.mockResolvedValue({ data: { items: realisticOfferings } })
+    api.students.mockImplementation(id => Promise.resolve({ data: { items: Number(id) === 184 ? roster36 : [] } }))
+
+    const teacherContext = useTeacherContext()
+    teacherContext.setOffering(184)
+
+    const wrapper = mountPage(); await flushPromises()
+    expect(api.students).toHaveBeenCalledWith(184)
+    expect(wrapper.get('.class-row.active').text()).toContain('AI101-2026-2027-1-04')
+    const contextBar = wrapper.get('[data-testid="roster-class-context"]').text()
+    expect(contextBar).toContain('2024级人工智能重修与平行班')
+    expect(contextBar).toContain('AI101-2026-2027-1-04')
+    expect(contextBar).toContain('2026-2027 学年第一学期（秋季）')
+    expect(contextBar).toContain('当前工作台班级')
+    expect(wrapper.get('.roster-summary').text()).toContain('36')
+  })
+
+  it('T10：无工作台上下文时优先当前活跃学期教学班而非下学期计划班；支持仅带 offering_id 的路由上下文', async () => {
+    const realisticOfferings = [
+      { id: 204, course_title: 'Python 与 AI 实验全流程', class_name: '下学期计划班', code: 'AI101-2026-2027-2-01', term_name: '2026-2027 学年第二学期（春季）', term_status: 'planned', student_count: 0, status: 'active' },
+      { id: 184, course_title: 'Python 与 AI 实验全流程', class_name: '2024级重修与平行班', code: 'AI101-2026-2027-1-04', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', student_count: 36, status: 'active' },
+    ]
+    api.list.mockResolvedValue({ data: { items: realisticOfferings } })
+    api.students.mockResolvedValue({ data: { items: students } })
+
+    const noContext = mountPage(); await flushPromises()
+    expect(api.students).toHaveBeenCalledWith(184)
+    expect(noContext.get('.class-row.active').text()).toContain('AI101-2026-2027-1-04')
+    noContext.unmount()
+
+    api.students.mockClear()
+    nav.route.query = { offering_id: '204' }
+    const queryContext = mountPage(); await flushPromises()
+    expect(api.students).toHaveBeenCalledWith(204)
+    expect(queryContext.get('.class-row.active').text()).toContain('AI101-2026-2027-2-01')
+  })
+
+  it('T10：补录学生表单标注必填星号、失焦即时校验并在修正后清除、明确说明提交禁用原因', async () => {
+    const wrapper = mountPage(); await flushPromises()
+    await buttonByText(wrapper, '补录学生').trigger('click'); await flushPromises()
+
+    const dialog = createDialog(wrapper)
+    const labels = dialog.findAll('.roster-form label').map(l => l.text())
+    expect(labels[0]).toContain('学号')
+    expect(labels[0]).toContain('*')
+    expect(labels[1]).toContain('姓名')
+    expect(labels[1]).toContain('*')
+    expect(labels[2]).toContain('院系（可选）')
+    expect(labels[2]).not.toContain('*')
+    expect(labels[3]).toContain('行政班')
+    expect(labels[3]).toContain('*')
+    expect(labels[4]).toContain('操作原因')
+    expect(labels[4]).toContain('*')
+
+    // 空表单明确展示禁用原因与缺失项列表
+    expect(dialog.get('[data-testid="create-missing-hint"]').text()).toContain('学号、姓名、行政班、操作原因')
+    expect(buttonByText(wrapper, '创建并加入本班').attributes('title')).toContain('学号')
+
+    // 失焦空学号 -> 显示行内报错与 aria-invalid；填入后立即清除
+    const studentNoInput = dialog.get('input[placeholder="学生登录账号，须全校唯一"]')
+    await studentNoInput.trigger('blur')
+    await flushPromises()
+    expect(createDialog(wrapper).get('[data-testid="create-error-student_no"]').text()).toContain('请填写学号')
+    expect(createDialog(wrapper).get('input[placeholder="学生登录账号，须全校唯一"]').attributes('aria-invalid')).toBe('true')
+    await createDialog(wrapper).get('input[placeholder="学生登录账号，须全校唯一"]').setValue('20249999')
+    await flushPromises()
+    expect(createDialog(wrapper).find('[data-testid="create-error-student_no"]').exists()).toBe(false)
+    expect(createDialog(wrapper).get('input[placeholder="学生登录账号，须全校唯一"]').attributes('aria-invalid')).toBeUndefined()
+    // 缺失项提示同步缩减，仅剩未填写字段
+    expect(createDialog(wrapper).get('[data-testid="create-missing-hint"]').text()).not.toContain('学号')
+    expect(createDialog(wrapper).get('[data-testid="create-missing-hint"]').text()).toContain('姓名、行政班、操作原因')
   })
 })

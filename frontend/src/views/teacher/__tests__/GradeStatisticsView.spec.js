@@ -194,4 +194,62 @@ describe('跨课程成绩统计 G05', () => {
     expect(wrapper.get('.gb-stats-export').element.disabled).toBe(true)
     expect(wrapper.find('.donut').exists()).toBe(false)
   })
+
+  it('T08：同课程同名考试展示学期、教学班名称与编码，并支持按学期/教学班筛选与关键词搜索', async () => {
+    const exam1 = {
+      id: 369, title: 'Python 与 AI 实验全流程 章节测验', course_id: 118, course_title: 'Python 与 AI 实验全流程', course_code: 'AI101',
+      offering_id: 169, offering_code: 'AI101-2026-2027-1-01', class_name: 'Python 与 AI 实验全流程 · 2025级人工智能1-2班旗舰班',
+      term_id: 11, term_name: '2026-2027 学年第一学期（秋季）', status: 'published',
+      expected_count: 52, graded_count: 50, classified_count: 50, valid_count: 50, pass_count: 45,
+      average_percentage: 82, pass_rate: 90, calculable: true, route: '/teacher/exams/369/grades',
+    }
+    const exam2 = {
+      id: 405, title: 'Python 与 AI 实验全流程 章节测验', course_id: 118, course_title: 'Python 与 AI 实验全流程', course_code: 'AI101',
+      offering_id: 184, offering_code: 'AI101-2026-2027-1-04', class_name: 'Python 与 AI 实验全流程 · 2024级人工智能重修与平行班',
+      term_id: 12, term_name: '2025-2026 学年第二学期（春季）', status: 'published',
+      expected_count: 36, graded_count: 36, classified_count: 36, valid_count: 36, pass_count: 27,
+      average_percentage: 70, pass_rate: 75, calculable: true, route: '/teacher/exams/405/grades',
+    }
+    const wrapper = await open(overviewData({
+      course_count: 1, exam_count: 2, graded_count: 86, classified_count: 86, valid_count: 86,
+      pass_count: 72, average_percentage: 77, pass_rate: 83.7, calculable: true, reason: null,
+    }, [exam1, exam2]))
+    const trs = wrapper.findAll('.gb-stats-table tbody tr')
+    expect(trs).toHaveLength(2)
+    expect(trs[0].text()).toContain('AI101-2026-2027-1-01')
+    expect(trs[0].text()).toContain('2025级人工智能1-2班旗舰班')
+    expect(trs[0].text()).toContain('2026-2027 学年第一学期（秋季）')
+    expect(trs[1].text()).toContain('AI101-2026-2027-1-04')
+    expect(trs[1].text()).toContain('2024级人工智能重修与平行班')
+    expect(trs[1].text()).toContain('2025-2026 学年第二学期（春季）')
+
+    // 按教学班筛选
+    await chooseOption(wrapper, '按教学班筛选', 'AI101-2026-2027-1-04')
+    expect(wrapper.findAll('.gb-stats-table tbody tr')).toHaveLength(1)
+    expect(wrapper.get('.gb-stats-table tbody tr').text()).toContain('36')
+    await wrapper.get('.gb-stats-clear').trigger('click'); await nextTick()
+
+    // 按学期筛选
+    await chooseOption(wrapper, '按学期筛选', '2026-2027 学年第一学期（秋季）')
+    expect(wrapper.findAll('.gb-stats-table tbody tr')).toHaveLength(1)
+    expect(wrapper.get('.gb-stats-table tbody tr').text()).toContain('AI101-2026-2027-1-01')
+    await wrapper.get('.gb-stats-clear').trigger('click'); await nextTick()
+
+    // 按教学班编码搜索
+    await wrapper.get('input[aria-label="搜索考试名称"]').setValue('1-04')
+    expect(wrapper.findAll('.gb-stats-table tbody tr')).toHaveLength(1)
+    expect(wrapper.get('.gb-stats-table tbody tr').text()).toContain('2024级人工智能重修与平行班')
+
+    // CSV 导出包含学期与教学班编码
+    await wrapper.get('.gb-stats-export').trigger('click')
+    const blob = mocks.downloadBlob.mock.calls.at(-1)[0]
+    const csvText = await new Promise((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result))
+      reader.onerror = () => reject(reader.error)
+      reader.readAsText(blob)
+    })
+    expect(csvText).toContain('学期,教学班,教学班编码')
+    expect(csvText).toContain('AI101-2026-2027-1-04')
+  })
 })

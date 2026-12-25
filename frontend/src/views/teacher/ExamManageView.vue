@@ -16,10 +16,12 @@ import { useTeacherContext } from '../../stores/teacherContext.js'
 import { areaPathForRole } from '../../router/roleHome.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { fetchAllPages } from '../../utils/pagination.js'
+import { buildExamListReturnQuery } from '../../utils/taskEditorNavigation.js'
+import { DEFAULT_TEACHING_TIMEZONE } from '../../utils/teacherTime.js'
 import { useExamSearch } from '../../components/teacher/exam/useExamSearch.js'
 import {
-  EXAM_KIND_OPTIONS, examDisplayPhase, examKindLabel, examPhaseLabel, formatExamCompact,
-  normalizeExamCounts, timingShortLabel,
+  EXAM_KIND_OPTIONS, examDisplayPhase, examKindLabel, examPhaseLabel, formatExamDateTime,
+  normalizeExamCounts, teachingTimeZoneOffsetLabel, timingShortLabel,
 } from '../../components/teacher/exam/examMeta.js'
 import '../../components/teacher/exam/examA01.css'
 
@@ -112,6 +114,36 @@ const contextLabel = computed(() => {
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const hasFilter = computed(() => tab.value !== 'all' || kind.value !== 'all' || Boolean(search.applied.value))
+const timeZoneOffset = teachingTimeZoneOffsetLabel(DEFAULT_TEACHING_TIMEZONE)
+const timeZoneSummary = `${timeZoneOffset} · ${DEFAULT_TEACHING_TIMEZONE}`
+
+function examContextParts(exam) {
+  const offering = exam.offering_id != null
+    ? offerings.value.find(item => Number(item.id) === Number(exam.offering_id))
+    : null
+  const course = exam.course_id != null
+    ? courses.value.find(item => Number(item.id) === Number(exam.course_id))
+    : null
+  const courseTitle = exam.course_title || offering?.course_title || course?.title || ''
+  const offeringCode = exam.offering_code || offering?.code || offering?.offering_code || ''
+  const rawClassName = exam.class_name || exam.offering_name || offering?.class_name || offering?.name || ''
+  const className = courseTitle && rawClassName.startsWith(`${courseTitle} · `)
+    ? rawClassName.slice(courseTitle.length + 3)
+    : rawClassName
+  const termName = exam.term_name || offering?.term_name || ''
+  const parts = []
+  if (courseTitle) parts.push(courseTitle)
+  if (offeringCode) parts.push(offeringCode)
+  if (className && className !== courseTitle) parts.push(className)
+  if (termName) parts.push(termName)
+  return parts
+}
+function examContextText(exam) {
+  return examContextParts(exam).join(' · ')
+}
+function examListReturnQuery() {
+  return buildExamListReturnQuery(buildUrlQuery())
+}
 
 function linkQuery(extra = {}) {
   const query = {}
@@ -265,7 +297,7 @@ function examCounts(exam) {
   return normalizeExamCounts(exam)
 }
 function goEdit(exam) {
-  navigate(area(`/exams/${exam.id}/edit`))
+  navigate(area(`/exams/${exam.id}/edit`), examListReturnQuery())
 }
 function goGrades(exam, status) {
   navigate(area(`/exams/${exam.id}/grades`), status ? { status } : {})
@@ -328,7 +360,7 @@ async function handleSave(payload) {
     app.showToast('考试草稿已创建，请继续编辑试卷', 'success')
     createOpen.value = false
     await fetchExams()
-    if (res?.data?.id) navigate(area(`/exams/${res.data.id}/edit`))
+    if (res?.data?.id) navigate(area(`/exams/${res.data.id}/edit`), examListReturnQuery())
   } catch (error) {
     createError.value = error?.response?.data?.detail?.message || error?.message || '创建失败，请检查网络后重试。表单内容已保留。'
   } finally {
@@ -449,7 +481,7 @@ onBeforeUnmount(() => {
               <tr>
                 <th>考试名称</th>
                 <th>状态</th>
-                <th>开考时间</th>
+                <th :title="`教学时区：${timeZoneSummary}`">开考时间（{{ timeZoneOffset }}）</th>
                 <th class="count-col">未入场</th>
                 <th class="count-col">作答中</th>
                 <th class="count-col">累计已交</th>
@@ -461,6 +493,7 @@ onBeforeUnmount(() => {
               <tr v-for="exam in exams" :key="exam.id" :data-exam-id="exam.id">
                 <td>
                   <strong class="exam-cell-title">{{ exam.title }}</strong>
+                  <span v-if="examContextText(exam)" class="exam-cell-context">{{ examContextText(exam) }}</span>
                   <span class="exam-cell-sub">
                     {{ exam.makeup_for_id ? '补考' : examKindLabel(exam.exam_kind) }} · {{ timingShortLabel(exam.timing_mode) }}
                     <template v-if="exam.makeup_for_id"> · 关联正考 #{{ exam.makeup_for_id }}</template>
@@ -471,8 +504,11 @@ onBeforeUnmount(() => {
                     <span class="state-mark" aria-hidden="true"></span>{{ examPhaseLabel(displayPhase(exam)) }}
                   </span>
                 </td>
-                <td class="start-cell">
-                  <template v-if="exam.start_at">{{ formatExamCompact(exam.start_at, { now: exam.server_now || exam.as_of }) }}</template>
+                <td class="start-cell" :title="exam.start_at ? `${formatExamDateTime(exam.start_at)} (${DEFAULT_TEACHING_TIMEZONE})` : ''">
+                  <template v-if="exam.start_at">
+                    <span class="ta-mono start-datetime">{{ formatExamDateTime(exam.start_at, { showZone: false }) }}</span>
+                    <span class="exam-cell-sub ta-mono start-tz">{{ timeZoneSummary }}</span>
+                  </template>
                   <span v-else class="ta-muted">未设置</span>
                 </td>
                 <td class="is-numeric count-cell">
@@ -561,8 +597,11 @@ onBeforeUnmount(() => {
 .exam-manage-table th.count-col, .exam-manage-table td.count-cell { text-align: left; width: 92px; }
 .exam-manage-table th:first-child { min-width: 260px; }
 .exam-manage-table th:nth-child(2) { width: 96px; }
-.exam-manage-table th:nth-child(3) { width: 150px; }
+.exam-manage-table th:nth-child(3) { width: 192px; }
 .exam-manage-table th:last-child { width: 170px; }
+.exam-cell-context { display: block; margin-top: 3px; color: #37433f; font-size: 12px; line-height: 1.45; }
+.start-datetime { display: block; font-size: 13px; color: var(--ta-ink); }
+.start-tz { font-size: 11px; }
 .exam-state .state-mark { width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .75; }
 .exam-state.is-draft .state-mark { background: transparent; border: 1px solid currentColor; }
 .count-sub { color: var(--ta-faint); font-variant-numeric: tabular-nums; }

@@ -570,7 +570,11 @@ function csvCell(value) {
 
 /** 跨课程统计导出（当前筛选结果）。不可计算的均分/及格率写成空或「暂不可算」，绝不写成 0。 */
 export function buildStatisticsCsv(exams = [], { includeHeader = true } = {}) {
-  const headers = ['场次', '课程', '状态', '应考人数', '已评分', '有效成绩', '缺满分/基线份数', '百分制均分', '及格率', '通过人数', '统计说明']
+  const hasOfferingCols = (exams || []).some(exam => Boolean(exam?.term_name || exam?.offering_code || exam?.class_name || exam?.offering_name))
+  const headers = [
+    '场次', '课程', '状态', '应考人数', '已评分', '有效成绩', '缺满分/基线份数', '百分制均分', '及格率', '通过人数', '统计说明',
+    ...(hasOfferingCols ? ['学期', '教学班', '教学班编码'] : []),
+  ]
   const lines = []
   if (includeHeader) lines.push(headers.map(csvCell).join(','))
   for (const exam of exams || []) {
@@ -579,7 +583,7 @@ export function buildStatisticsCsv(exams = [], { includeHeader = true } = {}) {
     if (!view.computable) notes.push(view.reasonLabel || '暂不可统计')
     if (view.missingCount > 0 && view.computable) notes.push(`${view.missingCount} 份缺满分基线未计入`)
     if (view.zeroPass) notes.push('有有效样本且无人及格，及格率 0%')
-    lines.push([
+    const row = [
       exam.title || '',
       exam.course_title || '',
       STATISTICS_STATUS_LABELS[exam.status] || exam.status || '',
@@ -591,7 +595,15 @@ export function buildStatisticsCsv(exams = [], { includeHeader = true } = {}) {
       view.passRateValue !== null ? `${view.passRateValue}%` : '暂不可算',
       view.passCount,
       notes.join('；'),
-    ].map(csvCell).join(','))
+    ]
+    if (hasOfferingCols) {
+      row.push(
+        exam.term_name || '',
+        exam.class_name || exam.offering_name || '',
+        exam.offering_code || '',
+      )
+    }
+    lines.push(row.map(csvCell).join(','))
   }
   return lines.join('\r\n')
 }

@@ -1,7 +1,7 @@
 // Exam-only presentation helpers shared by E01–E10 views and components.
 // New backend snapshot fields (task-06) are preferred; legacy fields stay as fallbacks.
 import { parseApiDateTime } from '../../../utils/format.js'
-import { formatTeachingDateTime, zonedParts } from '../../../utils/teacherTime.js'
+import { DEFAULT_TEACHING_TIMEZONE, formatTeachingDateTime, zonedParts } from '../../../utils/teacherTime.js'
 
 export const EXAM_KIND_LABELS = Object.freeze({ quiz: '测验', midterm: '期中', final: '期末', other: '其他' })
 export const EXAM_KIND_OPTIONS = Object.freeze([
@@ -298,6 +298,31 @@ export function examPhaseLabel(phase) {
 }
 
 const pad2 = value => String(value).padStart(2, '0')
+
+export function teachingTimeZoneOffsetLabel(timeZone = DEFAULT_TEACHING_TIMEZONE, referenceDate = new Date()) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      timeZoneName: 'shortOffset',
+    }).formatToParts(referenceDate)
+    const tzName = parts.find(part => part.type === 'timeZoneName')?.value || ''
+    if (tzName === 'GMT' || tzName === 'UTC') return 'UTC+0'
+    const normalized = tzName.replace(/^GMT/, 'UTC')
+    if (/^UTC[+-]\d{1,2}(?::\d{2})?$/.test(normalized)) return normalized
+  } catch { /* fallback below */ }
+  return timeZone === 'Asia/Shanghai' ? 'UTC+8' : timeZone
+}
+
+/** Full teaching-timezone date/time with explicit year and optional UTC offset label. */
+export function formatExamDateTime(value, { seconds = false, timeZone = DEFAULT_TEACHING_TIMEZONE, showZone = true } = {}) {
+  if (!value) return '—'
+  const parsed = parseApiDateTime(value)
+  if (Number.isNaN(parsed.getTime())) return '—'
+  const text = formatTeachingDateTime(value, { timeZone, seconds })
+  if (!text) return '—'
+  if (!showZone) return text
+  return `${text} ${teachingTimeZoneOffsetLabel(timeZone, parsed)}`
+}
 
 /** Teaching-timezone compact label such as "今天 20:29" / "12月18日 09:00". */
 export function formatExamCompact(value, { now = null, timeZone } = {}) {

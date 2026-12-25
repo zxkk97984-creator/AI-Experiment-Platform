@@ -12,14 +12,18 @@ import { offeringsAPI } from '../../api/offerings.js'
 import { usersAPI } from '../../api/users.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { useAppStore } from '../../stores/app.js'
+import { useTeacherContext } from '../../stores/teacherContext.js'
 
 const app = useAppStore()
 const route = useRoute()
 const router = useRouter()
+const teacherContext = useTeacherContext()
 const targetStudentId = ref(null)
 const targetUnavailable = ref(false)
 const classes = ref([])
 const selectedClassId = ref(null)
+const contextInherited = ref(false)
+const userManuallySelected = ref(false)
 const roster = ref([])
 const classPage = ref(1)
 const studentPage = ref(1)
@@ -35,6 +39,8 @@ const createOpen = ref(false)
 const createBusy = ref(false)
 const createError = ref('')
 const createForm = ref({ student_no: '', real_name: '', department: '', administrative_class_id: '', reason: '' })
+const createTouched = ref({ student_no: false, real_name: false, administrative_class_id: false, reason: false })
+const createSubmitAttempted = ref(false)
 const administrativeClasses = ref([])
 const classesLoading = ref(false)
 const classesError = ref('')
@@ -69,16 +75,58 @@ const visibleStudents = computed(() => filteredStudents.value.slice((studentPage
 const activeStudents = computed(() => roster.value.filter(student => student.status === 'active').length)
 // 只读教学班（学期关闭或档案只读）不开放建号与重置；下载既有凭据不受影响。
 const writable = computed(() => selectedClass.value?.status === 'active' && !selectedClass.value?.read_only)
-const canCreateStudent = computed(() => [createForm.value.student_no, createForm.value.real_name, createForm.value.administrative_class_id, createForm.value.reason].every(value => String(value ?? '').trim()))
+const CREATE_REQUIRED_FIELDS = [
+  { key: 'student_no', label: '学号', message: '请填写学号' },
+  { key: 'real_name', label: '姓名', message: '请填写姓名' },
+  { key: 'administrative_class_id', label: '行政班', message: '请选择行政班' },
+  { key: 'reason', label: '操作原因', message: '请填写操作原因' },
+]
+const createFieldErrors = computed(() => {
+  const errors = {}
+  for (const field of CREATE_REQUIRED_FIELDS) {
+    if (!String(createForm.value[field.key] ?? '').trim()) errors[field.key] = field.message
+  }
+  return errors
+})
+const missingCreateFields = computed(() => CREATE_REQUIRED_FIELDS
+  .filter(field => Boolean(createFieldErrors.value[field.key]))
+  .map(field => field.label))
+const canCreateStudent = computed(() => missingCreateFields.value.length === 0)
+const createSubmitDisabledReason = computed(() => {
+  if (!writable.value) return '当前教学班只读或未处于教学中，无法补录学生'
+  if (missingCreateFields.value.length) return `请先填写必填项：${missingCreateFields.value.join('、')}`
+  return ''
+})
+function showCreateFieldError(key) {
+  return (createTouched.value[key] || createSubmitAttempted.value) ? (createFieldErrors.value[key] || '') : ''
+}
+function touchCreateField(key) {
+  createTouched.value = { ...createTouched.value, [key]: true }
+}
 const classDialogReady = computed(() => [classForm.value.major_id, classForm.value.entry_year, classForm.value.code, classForm.value.name, classForm.value.reason].every(value => String(value ?? '').trim()))
 const resetReady = computed(() => Boolean(resetForm.value.reason.trim()) && Boolean(resetForm.value.current_password) && resetAcknowledged.value)
 
 // TeacherDialog 只在自身渲染时刷新插槽；用不可见字符计数驱动标题，保证表单与按钮即时更新。
-const createTick = ref(0), classTick = ref(0), resetTick = ref(0)
-watch([createForm, createError, createBusy, () => administrativeClasses.value.length, classesLoading, classesError], () => { createTick.value += 1 }, { deep: true })
+let createRenderSeq = 0
+const classTick = ref(0), resetTick = ref(0)
 watch([classForm, classDialogError, classDialogBusy, () => majors.value.length, majorsLoading, majorsError], () => { classTick.value += 1 }, { deep: true })
 watch([resetForm, resetAcknowledged, resetError, resetBusy], () => { resetTick.value += 1 }, { deep: true })
-const createTitle = computed(() => `补录学生并加入本班${'\u200B'.repeat(createTick.value % 10 + 1)}`)
+const createTitle = computed(() => {
+  void createForm.value.student_no
+  void createForm.value.real_name
+  void createForm.value.department
+  void createForm.value.administrative_class_id
+  void createForm.value.reason
+  void createTouched.value
+  void createSubmitAttempted.value
+  void createError.value
+  void createBusy.value
+  void administrativeClasses.value.length
+  void classesLoading.value
+  void classesError.value
+  createRenderSeq = (createRenderSeq + 1) % 10
+  return `补录学生并加入本班${'\u200B'.repeat(createRenderSeq + 1)}`
+})
 const classTitleText = computed(() => `新建行政班${'\u200B'.repeat(classTick.value % 10 + 1)}`)
 const resetTitle = computed(() => `重置学生密码${'\u200B'.repeat(resetTick.value % 10 + 1)}`)
 
@@ -130,11 +178,16 @@ function clearTarget() {
   delete next.student_id
   router.replace({ query: next })
 }
-async function selectClass(item, studentId = null) {
-  if (item && !studentId) clearTarget()
+async function selectClass(item, studentId = null, { manual = true, keepQuery = false, inherited = false } = {}) {
+  if (manual) userManuallySelected.value = true
+  contextInherited.value = inherited
+  if (item && !studentId && !keepQuery) clearTarget()
   targetStudentId.value = studentId
   targetUnavailable.value = !item
   selectedClassId.value = item ? String(item.id) : null
+  if (item && manual && teacherContext.state?.ownerKey && typeof teacherContext.setOffering === 'function') {
+    try { teacherContext.setOffering(Number(item.id)) } catch { /* context sync optional */ }
+  }
   query.value = ''
   statusFilter.value = ''
   createOpen.value = false
@@ -146,19 +199,66 @@ async function selectClass(item, studentId = null) {
   roster.value = []
   rosterLoading.value = false
 }
+function firstQueryText(value) {
+  if (Array.isArray(value)) return value[0]
+  return value
+}
+function positiveOfferingId(value) {
+  if (value == null || value === '') return null
+  const text = String(value).trim()
+  if (!/^[1-9]\d*$/.test(text)) return null
+  const num = Number(text)
+  return Number.isSafeInteger(num) && num > 0 ? num : null
+}
 function openSearchTarget() {
-  const { offering_id: offeringId, student_id: studentId } = route.query
+  const offeringId = firstQueryText(route.query.offering_id)
+  const studentId = firstQueryText(route.query.student_id)
   if (offeringId === undefined && studentId === undefined) return false
   // Resolve only against the teacher's loaded offerings. Never fall back to the
   // first roster for a stale link, or fetch a class directly by the URL ID.
-  const index = classes.value.findIndex(item => String(item.id) === offeringId)
-  if (index < 0 || typeof studentId !== 'string' || !/^[1-9]\d*$/.test(studentId)) {
-    selectClass(null)
+  const index = classes.value.findIndex(item => String(item.id) === String(offeringId))
+  if (studentId !== undefined) {
+    if (index < 0 || typeof studentId !== 'string' || !/^[1-9]\d*$/.test(studentId)) {
+      selectClass(null, null, { manual: false })
+      return true
+    }
+    classPage.value = Math.floor(index / pageSize) + 1
+    selectClass(classes.value[index], studentId, { manual: false, keepQuery: true })
+    return true
+  }
+  // 仅带 offering_id 的上下文跳转（例如从工作台或教学班跳转）
+  if (index < 0) {
+    selectClass(null, null, { manual: false })
     return true
   }
   classPage.value = Math.floor(index / pageSize) + 1
-  selectClass(classes.value[index], studentId)
+  if (teacherContext.state?.ownerKey && typeof teacherContext.setOffering === 'function') {
+    try { teacherContext.setOffering(Number(classes.value[index].id)) } catch { /* optional */ }
+  }
+  selectClass(classes.value[index], null, { manual: false, keepQuery: true, inherited: true })
   return true
+}
+function pickDefaultClass() {
+  if (!classes.value.length) return { item: null, index: -1, inherited: false }
+  const contextOfferingId = positiveOfferingId(
+    teacherContext.state?.offeringId ?? teacherContext.currentOffering?.value?.id,
+  )
+  if (contextOfferingId != null) {
+    const idx = classes.value.findIndex(item => Number(item.id) === contextOfferingId)
+    if (idx >= 0) return { item: classes.value[idx], index: idx, inherited: true }
+  }
+  // 无工作台上下文时，优先当前可写/进行中学期的教学班，避免默认落到下学期 0 人计划班。
+  const preferredActiveIdx = classes.value.findIndex(
+    item => item.status === 'active' && !item.read_only && item.term_status !== 'planned',
+  )
+  if (preferredActiveIdx >= 0) {
+    return { item: classes.value[preferredActiveIdx], index: preferredActiveIdx, inherited: false }
+  }
+  const activeTermIdx = classes.value.findIndex(item => item.term_status === 'active')
+  if (activeTermIdx >= 0) {
+    return { item: classes.value[activeTermIdx], index: activeTermIdx, inherited: false }
+  }
+  return { item: classes.value[0], index: 0, inherited: false }
 }
 async function load() {
   classesFailed.value = false
@@ -175,7 +275,14 @@ async function load() {
     }
     classes.value = items
     if (openSearchTarget()) return
-    if (!selectedClassId.value && visibleClasses.value.length) selectedClassId.value = String(visibleClasses.value[0].id)
+    if (!selectedClassId.value && classes.value.length) {
+      const picked = pickDefaultClass()
+      if (picked.item) {
+        classPage.value = Math.floor(picked.index / pageSize) + 1
+        selectedClassId.value = String(picked.item.id)
+        contextInherited.value = picked.inherited
+      }
+    }
     if (selectedClassId.value) loadRoster(selectedClassId.value)
   } catch {
     classes.value = []
@@ -236,11 +343,14 @@ async function createAdministrativeClass() {
 async function openCreate() {
   if (!writable.value) return
   createForm.value = { student_no: '', real_name: '', department: '', administrative_class_id: '', reason: '' }
+  createTouched.value = { student_no: false, real_name: false, administrative_class_id: false, reason: false }
+  createSubmitAttempted.value = false
   createError.value = ''
   createOpen.value = true
   await loadAdministrativeClasses()
 }
 async function submitCreate() {
+  createSubmitAttempted.value = true
   if (createBusy.value || !writable.value || !selectedClass.value || !canCreateStudent.value) return
   const form = createForm.value
   createBusy.value = true
@@ -319,6 +429,16 @@ watch(() => [route.query.offering_id, route.query.student_id], () => {
     targetUnavailable.value = false
   }
 })
+watch(() => teacherContext.state?.offeringId, (nextOfferingId) => {
+  if (loading.value || classesFailed.value || userManuallySelected.value) return
+  if (route.query.offering_id !== undefined || route.query.student_id !== undefined) return
+  const targetId = positiveOfferingId(nextOfferingId)
+  if (targetId == null || String(targetId) === String(selectedClassId.value)) return
+  const index = classes.value.findIndex(item => Number(item.id) === targetId)
+  if (index < 0) return
+  classPage.value = Math.floor(index / pageSize) + 1
+  selectClass(classes.value[index], null, { manual: false, keepQuery: true, inherited: true })
+})
 onMounted(load)
 onBeforeUnmount(() => rosterRequest.invalidate())
 </script>
@@ -329,11 +449,12 @@ onBeforeUnmount(() => rosterRequest.invalidate())
       <header class="ta-page-head">
         <div>
           <h1 class="ta-page-title">班级与学员</h1>
-          <p v-if="selectedClass" class="ta-page-sub">
+          <p v-if="selectedClass" class="ta-page-sub" data-testid="roster-class-context">
             <span>{{ selectedClass.course_title }}</span><span class="ta-sep">/</span>
             <span>{{ selectedClass.class_name || selectedClass.name }}</span>
             <template v-if="selectedClass.code"><span class="ta-sep">·</span><span class="ta-mono">{{ selectedClass.code }}</span></template>
             <template v-if="selectedClass.term_name"><span class="ta-sep">/</span><span>{{ selectedClass.term_name }}</span></template>
+            <span v-if="contextInherited" class="ta-badge is-green roster-context-badge">当前工作台班级</span>
           </p>
           <p v-else class="ta-page-sub">按课程教学班查看授课名单，补录学生、重置密码并下载有效临时凭据。</p>
         </div>
@@ -443,38 +564,53 @@ onBeforeUnmount(() => rosterRequest.invalidate())
 
     <TeacherDialog :model-value="createOpen" :title="createTitle" size="form" :busy="createBusy" :close-on-backdrop="!createBusy" @update:model-value="value => { if (!value && !createBusy) createOpen = false }">
       <div class="roster-dialog--create">
-        <p v-if="selectedClass" class="roster-dialog-lead">{{ classTitle(selectedClass) }} · 学生账号立即生效，首次登录须修改密码。</p>
-        <form id="roster-create-form" class="roster-form" @submit.prevent="submitCreate">
-          <label>学号<input v-model="createForm.student_no" required maxlength="40" placeholder="学生登录账号，须全校唯一" :disabled="createBusy" /></label>
-          <label>姓名<input v-model="createForm.real_name" required maxlength="80" :disabled="createBusy" /></label>
-          <label>院系（可选）<input v-model="createForm.department" maxlength="120" :disabled="createBusy" /></label>
-          <div class="roster-class-field">
-            <label>行政班<DsSelect v-model="createForm.administrative_class_id" required :disabled="createBusy || classesLoading || !!classesError"><option value="">{{ classesLoading ? '正在加载行政班…' : '请选择行政班' }}</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
-            <button type="button" class="ta-btn ta-btn-ghost" :disabled="createBusy || classesLoading || !!classesError" @click="openClassDialog">新建行政班</button>
+        <p v-if="selectedClass" class="roster-dialog-lead">{{ classTitle(selectedClass) }} · 学生账号立即生效，首次登录须修改密码。带 <span class="req-mark" aria-hidden="true">*</span> 为必填项。</p>
+        <form id="roster-create-form" class="roster-form" novalidate @submit.prevent="submitCreate">
+          <div class="roster-field">
+            <label><span>学号 <span class="req-mark" aria-hidden="true">*</span></span><input v-model="createForm.student_no" required maxlength="40" placeholder="学生登录账号，须全校唯一" :aria-invalid="showCreateFieldError('student_no') ? 'true' : undefined" :class="{ 'is-invalid': Boolean(showCreateFieldError('student_no')) }" :disabled="createBusy" @blur="touchCreateField('student_no')" /></label>
+            <p v-if="showCreateFieldError('student_no')" role="alert" class="ta-error" data-testid="create-error-student_no">{{ showCreateFieldError('student_no') }}</p>
           </div>
-          <p v-if="classesError" role="alert" class="ta-error">{{ classesError }} <button type="button" class="ta-link" @click="loadAdministrativeClasses">重试加载行政班</button></p>
-          <label>操作原因<input v-model="createForm.reason" required maxlength="500" placeholder="如：本学期补录学生" :disabled="createBusy" /></label>
+          <div class="roster-field">
+            <label><span>姓名 <span class="req-mark" aria-hidden="true">*</span></span><input v-model="createForm.real_name" required maxlength="80" :aria-invalid="showCreateFieldError('real_name') ? 'true' : undefined" :class="{ 'is-invalid': Boolean(showCreateFieldError('real_name')) }" :disabled="createBusy" @blur="touchCreateField('real_name')" /></label>
+            <p v-if="showCreateFieldError('real_name')" role="alert" class="ta-error" data-testid="create-error-real_name">{{ showCreateFieldError('real_name') }}</p>
+          </div>
+          <div class="roster-field">
+            <label><span>院系（可选）</span><input v-model="createForm.department" maxlength="120" :disabled="createBusy" /></label>
+          </div>
+          <div class="roster-field">
+            <div class="roster-class-field">
+              <label><span>行政班 <span class="req-mark" aria-hidden="true">*</span></span><DsSelect v-model="createForm.administrative_class_id" required :host-class="{ 'is-invalid': Boolean(showCreateFieldError('administrative_class_id')) }" :aria-invalid="showCreateFieldError('administrative_class_id') ? 'true' : undefined" :disabled="createBusy || classesLoading || !!classesError" @change="touchCreateField('administrative_class_id')" @focusout="touchCreateField('administrative_class_id')"><option value="">{{ classesLoading ? '正在加载行政班…' : '请选择行政班' }}</option><option v-for="c in administrativeClasses" :key="c.id" :value="c.id">{{ administrativeClassLabel(c) }}</option></DsSelect></label>
+              <button type="button" class="ta-btn ta-btn-ghost" :disabled="createBusy || classesLoading || !!classesError" @click="openClassDialog">新建行政班</button>
+            </div>
+            <p v-if="showCreateFieldError('administrative_class_id')" role="alert" class="ta-error" data-testid="create-error-administrative_class_id">{{ showCreateFieldError('administrative_class_id') }}</p>
+            <p v-if="classesError" role="alert" class="ta-error">{{ classesError }} <button type="button" class="ta-link" @click="loadAdministrativeClasses">重试加载行政班</button></p>
+          </div>
+          <div class="roster-field">
+            <label><span>操作原因 <span class="req-mark" aria-hidden="true">*</span></span><input v-model="createForm.reason" required maxlength="500" placeholder="如：本学期补录学生" :aria-invalid="showCreateFieldError('reason') ? 'true' : undefined" :class="{ 'is-invalid': Boolean(showCreateFieldError('reason')) }" :disabled="createBusy" @blur="touchCreateField('reason')" /></label>
+            <p v-if="showCreateFieldError('reason')" role="alert" class="ta-error" data-testid="create-error-reason">{{ showCreateFieldError('reason') }}</p>
+          </div>
+          <p v-if="createSubmitDisabledReason && !createBusy" class="roster-required-hint" data-testid="create-missing-hint" role="status">{{ createSubmitDisabledReason }}</p>
           <p v-if="createError" role="alert" class="ta-error">{{ createError }}</p>
         </form>
       </div>
       <template #footer>
         <button type="button" class="ta-btn ta-btn-ghost" :disabled="createBusy" @click="createOpen = false">取消</button>
-        <button type="submit" form="roster-create-form" class="ta-btn ta-btn-primary" :disabled="createBusy || !writable || !canCreateStudent">{{ createBusy ? '正在创建…' : '创建并加入本班' }}</button>
+        <button type="submit" form="roster-create-form" class="ta-btn ta-btn-primary" :title="createSubmitDisabledReason || undefined" :disabled="createBusy || !writable || !canCreateStudent">{{ createBusy ? '正在创建…' : '创建并加入本班' }}</button>
       </template>
     </TeacherDialog>
 
     <TeacherDialog :model-value="classDialogOpen" :title="classTitleText" size="form" :busy="classDialogBusy" :close-on-backdrop="!classDialogBusy" @update:model-value="value => { if (!value && !classDialogBusy) classDialogOpen = false }">
       <div class="roster-dialog--class">
-        <p class="roster-dialog-lead">行政班跨学期延续；专业须已建档并启用，编码全校唯一。</p>
+        <p class="roster-dialog-lead">行政班跨学期延续；专业须已建档并启用，编码全校唯一。带 <span class="req-mark" aria-hidden="true">*</span> 为必填项。</p>
         <form id="roster-class-form" class="roster-form" @submit.prevent="createAdministrativeClass">
-          <label>专业<DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading || !!majorsError"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
+          <label><span>专业 <span class="req-mark" aria-hidden="true">*</span></span><DsSelect v-model="classForm.major_id" required :disabled="classDialogBusy || majorsLoading || !!majorsError"><option value="">{{ majorsLoading ? '正在加载专业…' : '请选择专业' }}</option><option v-for="m in majors" :key="m.id" :value="m.id">{{ m.name }}</option></DsSelect></label>
           <p v-if="majorsError" role="alert" class="ta-error">{{ majorsError }} <button type="button" class="ta-link" @click="loadMajors">重试加载专业</button></p>
           <div class="roster-class-grid">
-            <label>入学年份<input v-model.number="classForm.entry_year" type="number" min="1900" max="9999" required placeholder="如 2026" :disabled="classDialogBusy" /></label>
-            <label>行政班编码<input v-model="classForm.code" required maxlength="80" placeholder="如 24621601" :disabled="classDialogBusy" /></label>
+            <label><span>入学年份 <span class="req-mark" aria-hidden="true">*</span></span><input v-model.number="classForm.entry_year" type="number" min="1900" max="9999" required placeholder="如 2026" :disabled="classDialogBusy" /></label>
+            <label><span>行政班编码 <span class="req-mark" aria-hidden="true">*</span></span><input v-model="classForm.code" required maxlength="80" placeholder="如 24621601" :disabled="classDialogBusy" /></label>
           </div>
-          <label>行政班名称<input v-model="classForm.name" required maxlength="160" placeholder="如 2026级1班" :disabled="classDialogBusy" /></label>
-          <label>原因<input v-model="classForm.reason" required maxlength="500" placeholder="如：新生分班" :disabled="classDialogBusy" /></label>
+          <label><span>行政班名称 <span class="req-mark" aria-hidden="true">*</span></span><input v-model="classForm.name" required maxlength="160" placeholder="如 2026级1班" :disabled="classDialogBusy" /></label>
+          <label><span>原因 <span class="req-mark" aria-hidden="true">*</span></span><input v-model="classForm.reason" required maxlength="500" placeholder="如：新生分班" :disabled="classDialogBusy" /></label>
           <p v-if="classDialogError" role="alert" class="ta-error">{{ classDialogError }}</p>
         </form>
       </div>
@@ -569,9 +705,16 @@ onBeforeUnmount(() => rosterRequest.invalidate())
 .roster-head-actions { display: flex; align-items: center; gap: 10px; }
 .roster-dialog-lead { margin: 0 0 16px; color: #66706c; font-size: 13px; line-height: 1.65; }
 .roster-form { display: grid; gap: 15px; }
+.roster-field { display: grid; gap: 6px; min-width: 0; }
 .roster-form label { display: grid; gap: 7px; color: #222a29; font-size: 13px; font-weight: 500; }
 .roster-form input { width: 100%; min-width: 0; min-height: 40px; padding: 8px 11px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font: inherit; font-size: 14px; font-weight: 400; }
 .roster-form input:focus { border-color: #136548; outline: 0; box-shadow: 0 0 0 3px rgb(19 101 72 / 10%); }
+.roster-form input.is-invalid,
+.roster-form input[aria-invalid="true"] { border-color: #a23e33; }
+.roster-form :deep(.ds-select.is-invalid .ds-select-trigger) { border-color: #a23e33; }
+.req-mark { color: #a23e33; font-weight: 600; }
+.roster-required-hint { margin: 0; padding: 9px 12px; border-left: 3px solid #b67b25; background: #fff6df; color: #694817; font-size: 12.5px; line-height: 1.55; }
+.roster-context-badge { margin-left: 4px; }
 .roster-form .ta-error { margin: 0; font-size: 12.5px; }
 .roster-class-field { display: flex; align-items: flex-end; gap: 8px; }
 .roster-class-field label { flex: 1; min-width: 0; }

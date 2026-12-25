@@ -128,4 +128,103 @@ describe('C02 布置作业弹窗：两列表单与长文本环境选择不溢出
     // 窄屏回落为单列时也使用 minmax(0,1fr)
     expect(style).toContain('grid-template-columns: minmax(0, 1fr);')
   })
+
+  it('T05：空提交报错后，选择课程 ID 118 立即清除红框与错误提示，同时保留未解决的其他字段错误', async () => {
+    coursesAPI.list.mockResolvedValue({ data: { items: [
+      { id: 118, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active' },
+    ], total: 1 } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: [
+      { id: 184, course_id: 118, status: 'active', term_name: '2026-2027 学年第一学期（秋季）', class_name: '2024级重修与平行班', code: 'AI101-2026-2027-1-04', student_count: 36 },
+    ] } })
+    const wrapper = mountDialog()
+    await flushPromises()
+
+    // 空提交触发双错误
+    await wrapper.get('[data-testid="create-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#create-title').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('[data-testid="create-course"] button').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('[data-testid="create-course-error"]').text()).toContain('请选择课程，或手动输入课程 ID')
+
+    // 先选课程 118：课程红框与错误立即消失，但空标题错误仍保留
+    const courseSelect = wrapper.get('[data-testid="create-course"]')
+    await courseSelect.get('button').trigger('click')
+    await flushPromises()
+    await courseSelect.findAll('[role="option"]').find((btn) => btn.text().includes('ID 118')).trigger('click')
+    await wrapper.get('[data-testid="create-course-wrap"]').trigger('focusout')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="create-course"] button').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.find('[data-testid="create-course-error"]').exists()).toBe(false)
+    expect(wrapper.get('#create-title').attributes('aria-invalid')).toBe('true')
+
+    // 输入纯空白不清除标题错误；输入有效标题立即清除
+    await wrapper.get('#create-title').setValue('   ')
+    await wrapper.get('#create-title').trigger('blur')
+    await flushPromises()
+    expect(wrapper.get('#create-title').attributes('aria-invalid')).toBe('true')
+    await wrapper.get('#create-title').setValue('实验一作业')
+    await flushPromises()
+    expect(wrapper.get('#create-title').attributes('aria-invalid')).toBeUndefined()
+
+    // 切到教学班归属但不选教学班提交 -> 报错；选定教学班后立即清除
+    await wrapper.findAll('.create-scope-option').find((btn) => btn.text() === '教学班').trigger('click')
+    await wrapper.get('[data-testid="create-submit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="assignment-offering"] button').attributes('aria-invalid')).toBe('true')
+    const offeringSelect = wrapper.get('[data-testid="assignment-offering"]')
+    await offeringSelect.get('button').trigger('click')
+    await flushPromises()
+    await offeringSelect.findAll('[role="option"]').find((btn) => btn.text().includes('AI101-2026-2027-1-04')).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="assignment-offering"] button').attributes('aria-invalid')).toBeUndefined()
+  })
+
+  it('T08：三门同名“Python 与 AI 实验全流程”展示学期、编码、教学班与人数，并支持关键词搜索筛选', async () => {
+    coursesAPI.list.mockResolvedValue({ data: { items: [
+      { id: 118, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', student_count: 149 },
+      { id: 140, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2025-2026 学年第二学期（春季）', term_status: 'closed', student_count: 70 },
+      { id: 152, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2026-2027 学年第二学期（春季）', term_status: 'planned', student_count: 0 },
+    ], total: 3 } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: [
+      { id: 184, course_id: 118, status: 'active', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', class_name: '2024级重修与平行班', code: 'AI101-2026-2027-1-04', student_count: 36 },
+      { id: 169, course_id: 118, status: 'active', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', class_name: '2025级旗舰班', code: 'AI101-2026-2027-1-01', student_count: 52 },
+      { id: 157, course_id: 140, status: 'active', term_name: '2025-2026 学年第二学期（春季）', term_status: 'closed', class_name: '2024级合班', code: 'AI101-2025-2026-2-01', student_count: 70 },
+      { id: 204, course_id: 152, status: 'active', term_name: '2026-2027 学年第二学期（春季）', term_status: 'planned', class_name: '下学期计划班', code: 'AI101-2026-2027-2-01', student_count: 0 },
+    ] } })
+    const wrapper = mountDialog()
+    await flushPromises()
+
+    const courseSelect = wrapper.get('[data-testid="create-course"]')
+    await courseSelect.get('button').trigger('click')
+    await flushPromises()
+    const options = courseSelect.findAll('[role="option"]').map((o) => o.text())
+    expect(options).toHaveLength(3)
+    expect(options[0]).toContain('2026-2027 学年第一学期（秋季）')
+    expect(options[0]).toContain('AI101-2026-2027-1-04')
+    expect(options[0]).toContain('88 人')
+    expect(options[0]).toContain('ID 118')
+    expect(options[1]).toContain('已结课')
+    expect(options[1]).toContain('AI101-2025-2026-2-01')
+    expect(options[1]).toContain('70 人')
+    expect(options[2]).toContain('下学期/待开课')
+    expect(options[2]).toContain('0 人')
+
+    // 按教学班编号关键词搜索可精确过滤出课程 118
+    const searchInput = courseSelect.get('input[type="search"]')
+    await searchInput.setValue('AI101-2026-2027-1-04')
+    await flushPromises()
+    const filtered = courseSelect.findAll('[role="option"]')
+    expect(filtered).toHaveLength(1)
+    expect(filtered[0].text()).toContain('ID 118')
+
+    // 选中后展示摘要与提交的 course_id 完全一致
+    await filtered[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="selected-course-summary"]').text()).toContain('2026-2027 学年第一学期（秋季）')
+    expect(wrapper.get('[data-testid="selected-course-summary"]').text()).toContain('课程 ID：118')
+    await wrapper.get('#create-title').setValue('同名课程测试作业')
+    await wrapper.get('[data-testid="create-submit"]').trigger('click')
+    await flushPromises()
+    expect(assignmentsAPI.create).toHaveBeenCalledWith(expect.objectContaining({ course_id: 118, title: '同名课程测试作业' }))
+  })
 })

@@ -299,3 +299,25 @@ def test_exam_list_entry_deadline_is_exclusive(client, db_session_factory, exam_
     assert ended.json()["items"][0]["student_status"] == "missed"
     assert published.json()["total"] == 19
     assert all(row["id"] != exam_id for row in published.json()["items"])
+
+
+def test_teacher_exam_list_includes_offering_and_term_metadata(client, db_session_factory, exam_seed):
+    """A05：考试列表返回课程/教学班编码与学期信息，便于同名考试区分。"""
+    from app.models.teaching import CourseOffering
+
+    with db_session_factory() as db:
+        offering = db.scalar(select(CourseOffering).order_by(CourseOffering.id))
+        offering.code = "AGG-2026-01"
+        offering.name = "聚合课 · 2026测试班"
+        db.commit()
+    token, _ = login(client, "agg-teacher")
+    resp = client.get(f"{API}/exams", headers=auth_header(token), params={"page": 1, "page_size": 5})
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["items"]
+    assert items
+    first = items[0]
+    assert first["course_title"] == "聚合课"
+    assert first["offering_id"] is not None
+    assert first["offering_code"] == "AGG-2026-01"
+    assert first["class_name"] == "聚合课 · 2026测试班"
+    assert first["term_name"]

@@ -3,12 +3,14 @@
 // （标题、描述、课程选择/手输课程 ID、截止、环境、导入规则与白名单、教学班归属）。
 import { computed, nextTick, ref, watch } from 'vue'
 import TeacherDialog from '../teacher/ui/TeacherDialog.vue'
+import TeacherSelect from '../teacher/ui/TeacherSelect.vue'
 import TeacherDateTimeField from '../teacher/ui/TeacherDateTimeField.vue'
 import EnvironmentProfilePicker from '../common/EnvironmentProfilePicker.vue'
 import { assignmentsAPI } from '../../api/assignments.js'
 import { coursesAPI } from '../../api/courses.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { fetchAllPages } from '../../utils/pagination.js'
+import { offeringClassLabel } from '../../utils/offeringLabel.js'
 import { useAppStore } from '../../stores/app.js'
 import { DEFAULT_TEACHING_TIMEZONE } from '../../utils/teacherTime.js'
 
@@ -34,8 +36,8 @@ const allowedImports = ref([])
 const errors = ref({})
 const saving = ref(false)
 const titleInput = ref(null)
-const courseSelect = ref(null)
-const offeringSelect = ref(null)
+const courseSelectWrap = ref(null)
+const offeringSelectWrap = ref(null)
 
 const selectedCourse = computed(() => courses.value.find((c) => String(c.id) === String(form.value.course_id)) || null)
 const selectedOffering = computed(() => offerings.value.find((o) => String(o.id) === String(offeringId.value)) || null)
@@ -58,17 +60,111 @@ const importMismatchWarning = computed(() => {
   return missing.length ? `注意：${missing.join('、')} 未在当前环境安装，学生运行时会提示环境配置问题` : ''
 })
 const canCreate = computed(() => envOptions.value.length > 0)
+
+function termStatusTag(status) {
+  if (status === 'closed') return '已结课'
+  if (status === 'planned') return '下学期/待开课'
+  return ''
+}
+
+function offeringsForCourse(course) {
+  const fromFeed = offerings.value.filter((o) => String(o.course_id) === String(course.id))
+  if (fromFeed.length) return fromFeed
+  return Array.isArray(course.course_offerings) ? course.course_offerings : []
+}
+
+function courseMetaParts(course) {
+  const courseOffs = offeringsForCourse(course)
+  const termName = course.term_name || courseOffs.find((o) => o.term_name)?.term_name || ''
+  const termStatus = course.term_status || courseOffs.find((o) => o.term_status)?.term_status || ''
+  const statusTag = termStatusTag(termStatus)
+  const code = course.code || courseOffs.find((o) => o.course_code)?.course_code || ''
+  const offeringCodes = courseOffs.map((o) => o.code || o.offering_code).filter(Boolean)
+  let offeringSummary = ''
+  if (courseOffs.length === 1) {
+    const only = courseOffs[0]
+    const cls = offeringClassLabel(only)
+    offeringSummary = [only.code || only.offering_code, cls].filter(Boolean).join(' · ')
+  } else if (courseOffs.length > 1) {
+    offeringSummary = offeringCodes.length
+      ? `${courseOffs.length} 个教学班（${offeringCodes.join('、')}）`
+      : `${courseOffs.length} 个教学班`
+  }
+  let headcount = null
+  if (courseOffs.some((o) => o.student_count != null && Number.isFinite(Number(o.student_count)))) {
+    headcount = courseOffs.reduce((sum, o) => sum + (Number.isFinite(Number(o.student_count)) ? Number(o.student_count) : 0), 0)
+  } else if (course.student_count != null && Number.isFinite(Number(course.student_count))) {
+    headcount = Number(course.student_count)
+  }
+  return {
+    termName,
+    statusTag,
+    code,
+    offeringSummary,
+    headcount,
+    teacherName: course.teacher_name || courseOffs.find((o) => o.teacher_name)?.teacher_name || '',
+  }
+}
+
+function formatCourseOption(course) {
+  const meta = courseMetaParts(course)
+  const label = [
+    course.title || `课程 ${course.id}`,
+    meta.termName ? `${meta.termName}${meta.statusTag ? `（${meta.statusTag}）` : ''}` : (meta.statusTag || ''),
+  ].filter(Boolean).join(' · ')
+  const description = [
+    meta.code ? `课程 ${meta.code}` : `课程 ID ${course.id}`,
+    meta.offeringSummary,
+    meta.headcount != null ? `${meta.headcount} 人` : '',
+    meta.teacherName ? `授课 ${meta.teacherName}` : '',
+    `ID ${course.id}`,
+  ].filter(Boolean).join(' · ')
+  return { value: String(course.id), label, description }
+}
+
 const courseOptionList = computed(() => {
-  const list = courses.value.map((c) => ({ id: String(c.id), label: `${c.title} · 课程 ${c.id}` }))
-  if (form.value.course_id && !list.some((c) => c.id === String(form.value.course_id))) {
-    list.push({ id: String(form.value.course_id), label: `课程 ID：${form.value.course_id}（手动填写）` })
+  const list = courses.value.map(formatCourseOption)
+  if (form.value.course_id && !list.some((c) => c.value === String(form.value.course_id))) {
+    list.push({
+      value: String(form.value.course_id),
+      label: `课程 ID：${form.value.course_id}（手动填写）`,
+      description: `手动输入的课程编号 · ID ${form.value.course_id}`,
+    })
   }
   return list
 })
+
+const selectedCourseSummary = computed(() => {
+  if (!form.value.course_id) return ''
+  if (!selectedCourse.value) return `已选课程 ID：${form.value.course_id}（手动填写）`
+  const meta = courseMetaParts(selectedCourse.value)
+  return [
+    selectedCourse.value.title,
+    meta.code ? `课程 ${meta.code}` : '',
+    meta.termName ? `${meta.termName}${meta.statusTag ? `（${meta.statusTag}）` : ''}` : '',
+    meta.offeringSummary,
+    meta.headcount != null ? `${meta.headcount} 人` : '',
+    `课程 ID：${selectedCourse.value.id}`,
+  ].filter(Boolean).join(' · ')
+})
+
+const offeringOptionList = computed(() => courseOfferings.value.map((o) => {
+  const cls = offeringClassLabel(o) || o.class_name || o.name || '教学班'
+  const label = [cls, o.code || o.offering_code].filter(Boolean).join(' · ')
+  const description = [
+    o.term_name,
+    o.student_count != null && Number.isFinite(Number(o.student_count)) ? `${Number(o.student_count)} 人` : '',
+    o.teacher_name ? `授课 ${o.teacher_name}` : '',
+  ].filter(Boolean).join(' · ')
+  return { value: String(o.id), label, description }
+}))
 const inheritanceHint = computed(() => {
   if (scopeKind.value === 'offering') {
     if (!selectedOffering.value) return '请选择本班的教学班；题目、时间和成绩将在本班独立设置。'
-    return `已选教学班「${selectedOffering.value.term_name || '当前学期'} · ${selectedOffering.value.class_name || selectedOffering.value.code || '教学班'}」：本班独立设置题目、时间和成绩；运行环境默认沿用该班基础环境，可在下方调整。`
+    const headcount = selectedOffering.value.student_count != null && Number.isFinite(Number(selectedOffering.value.student_count))
+      ? ` · ${Number(selectedOffering.value.student_count)} 人`
+      : ''
+    return `已选教学班「${selectedOffering.value.term_name || '当前学期'} · ${offeringClassLabel(selectedOffering.value) || selectedOffering.value.class_name || selectedOffering.value.code || '教学班'}${selectedOffering.value.code ? ` · ${selectedOffering.value.code}` : ''}${headcount}」：本班独立设置题目、时间和成绩；运行环境默认沿用该班基础环境，可在下方调整。`
   }
   return '共享课程模板不绑定教学班，不会直接面向学生发布；后续为教学班安排任务时再确认范围与截止。运行环境默认使用基础环境，可在此调整。'
 })
@@ -123,20 +219,89 @@ function onEnvLoaded(options) {
   }
 }
 
-watch(() => form.value.course_id, () => {
-  offeringId.value = ''
-  delete errors.value.offering
+function setFieldError(key, message) {
+  if (message) {
+    if (errors.value[key] === message) return
+    errors.value = { ...errors.value, [key]: message }
+  } else if (errors.value[key]) {
+    const next = { ...errors.value }
+    delete next[key]
+    errors.value = next
+  }
+}
+
+function validateField(key, { onlyClearIfUnset = false } = {}) {
+  if (key === 'title') {
+    const valid = Boolean(form.value.title.trim())
+    if (valid) setFieldError('title', '')
+    else if (!onlyClearIfUnset || errors.value.title) setFieldError('title', '请输入作业名称')
+    return valid
+  }
+  if (key === 'course') {
+    const valid = Boolean(form.value.course_id) && /^\d+$/.test(String(form.value.course_id))
+    if (valid) setFieldError('course', '')
+    else if (!onlyClearIfUnset || errors.value.course) setFieldError('course', '请选择课程，或手动输入课程 ID')
+    return valid
+  }
+  if (key === 'offering') {
+    const valid = scopeKind.value !== 'offering' || Boolean(offeringId.value)
+    if (valid) setFieldError('offering', '')
+    else if (!onlyClearIfUnset || errors.value.offering) setFieldError('offering', '请选择教学班，或切换为共享课程模板')
+    return valid
+  }
+  if (key === 'environment') {
+    const valid = Boolean(form.value.environment_version_id)
+    if (valid) setFieldError('environment', '')
+    return valid
+  }
+  return true
+}
+
+function onTitleInput() {
+  if (errors.value.title) validateField('title')
+}
+function onTitleBlur() {
+  if (errors.value.title) validateField('title')
+}
+function onCourseChange(value) {
+  form.value.course_id = value == null ? '' : String(value)
+  validateField('course', { onlyClearIfUnset: true })
+}
+function onCourseBlur() {
+  if (errors.value.course) validateField('course')
+}
+function onOfferingChange(value) {
+  offeringId.value = value == null ? '' : String(value)
+  validateField('offering', { onlyClearIfUnset: true })
+}
+function onOfferingBlur() {
+  if (errors.value.offering) validateField('offering')
+}
+
+watch(() => form.value.course_id, (nextCourseId) => {
+  const currentOff = offerings.value.find((o) => String(o.id) === String(offeringId.value))
+  if (!currentOff || String(currentOff.course_id) !== String(nextCourseId)) {
+    offeringId.value = ''
+  }
+  setFieldError('offering', '')
+  validateField('course', { onlyClearIfUnset: true })
 })
-watch(() => form.value.title, () => { delete errors.value.title })
-watch(() => offeringId.value, () => { if (scopeKind.value === 'offering') delete errors.value.offering })
-watch(() => form.value.environment_version_id, () => { delete errors.value.environment })
+watch(() => form.value.title, () => {
+  validateField('title', { onlyClearIfUnset: true })
+})
+watch(() => offeringId.value, () => {
+  if (scopeKind.value === 'offering') validateField('offering', { onlyClearIfUnset: true })
+})
+watch(() => form.value.environment_version_id, () => {
+  validateField('environment', { onlyClearIfUnset: true })
+})
 
 function chooseScope(kind) {
   if (kind === 'offering' && !courseOfferings.value.length) return
   scopeKind.value = kind
   if (kind === 'template') {
     offeringId.value = ''
-    delete errors.value.offering
+    setFieldError('offering', '')
   }
 }
 
@@ -155,7 +320,7 @@ function applyManualCourse() {
   form.value.course_id = id
   manualCourseError.value = ''
   manualOpen.value = false
-  delete errors.value.course
+  validateField('course')
 }
 
 function toggleAllowedImport(name) {
@@ -165,14 +330,14 @@ function toggleAllowedImport(name) {
 }
 
 function clearError(key) {
-  delete errors.value[key]
+  setFieldError(key, '')
 }
 
 function focusFirstError() {
   nextTick(() => {
     if (errors.value.title) titleInput.value?.focus?.()
-    else if (errors.value.course) courseSelect.value?.focus?.()
-    else if (errors.value.offering) offeringSelect.value?.focus?.()
+    else if (errors.value.course) courseSelectWrap.value?.querySelector?.('button, select')?.focus?.()
+    else if (errors.value.offering) offeringSelectWrap.value?.querySelector?.('button, select')?.focus?.()
   })
 }
 
@@ -252,25 +417,30 @@ defineExpose({ submit, onEnvLoaded, applyManualCourse })
           placeholder="输入作业名称"
           data-autofocus
           maxlength="120"
+          @input="onTitleInput"
+          @blur="onTitleBlur"
         />
         <p v-if="errors.title" class="ta-error" role="alert">{{ errors.title }}</p>
       </div>
 
       <div class="ta-field create-field">
-        <label for="create-course">课程 <span class="req">*</span></label>
-        <select
-          id="create-course"
-          ref="courseSelect"
-          v-model="form.course_id"
-          class="ta-select"
-          :aria-invalid="Boolean(errors.course) || undefined"
-        >
-          <option value="" disabled>请选择课程</option>
-          <option v-for="course in courseOptionList" :key="course.id" :value="course.id">{{ course.label }}</option>
-        </select>
-        <p v-if="errors.course" class="ta-error" role="alert">{{ errors.course }}</p>
+        <span id="create-course-label" class="ta-label">课程 <span class="req">*</span></span>
+        <div ref="courseSelectWrap" data-testid="create-course-wrap" @focusout="onCourseBlur">
+          <TeacherSelect
+            :model-value="form.course_id"
+            :options="courseOptionList"
+            placeholder="请选择课程（支持按课程名、学期、编码、教学班搜索）"
+            aria-label="选择课程"
+            filterable
+            :disabled="saving || !courseOptionList.length"
+            :invalid="Boolean(errors.course)"
+            data-testid="create-course"
+            @update:model-value="onCourseChange"
+          />
+        </div>
+        <p v-if="errors.course" class="ta-error" role="alert" data-testid="create-course-error">{{ errors.course }}</p>
         <p v-if="coursesFailed || courses.length === 0" class="ta-help">课程列表暂不可用，可手动输入课程 ID 继续创建。</p>
-        <button type="button" class="ta-link create-manual-toggle" aria-expanded="manualOpen" @click="toggleManual">
+        <button type="button" class="ta-link create-manual-toggle" :aria-expanded="manualOpen" @click="toggleManual">
           {{ manualOpen ? '收起手动输入' : '找不到课程？手动输入课程 ID' }}
         </button>
         <div v-if="manualOpen" class="create-manual-row">
@@ -281,12 +451,13 @@ defineExpose({ submit, onEnvLoaded, applyManualCourse })
             inputmode="numeric"
             placeholder="输入课程 ID"
             aria-label="手动输入课程 ID"
+            @input="manualCourseError = ''"
             @keydown.enter.prevent="applyManualCourse"
           />
           <button type="button" class="ta-btn ta-btn-sm manual-confirm" @click="applyManualCourse">使用此 ID</button>
         </div>
         <p v-if="manualCourseError" class="ta-error" role="alert">{{ manualCourseError }}</p>
-        <p v-else-if="selectedCourse" class="ta-help">课程编号：{{ selectedCourse.id }}</p>
+        <p v-else-if="selectedCourseSummary" class="ta-help" data-testid="selected-course-summary">{{ selectedCourseSummary }}</p>
       </div>
 
       <fieldset class="ta-field create-field create-scope">
@@ -311,17 +482,19 @@ defineExpose({ submit, onEnvLoaded, applyManualCourse })
           >课程共享模板</button>
         </div>
         <template v-if="scopeKind === 'offering'">
-          <select
-            id="assignment-offering"
-            ref="offeringSelect"
-            v-model="offeringId"
-            class="ta-select"
-            aria-label="选择教学班"
-            :aria-invalid="Boolean(errors.offering) || undefined"
-          >
-            <option value="" disabled>请选择教学班</option>
-            <option v-for="o in courseOfferings" :key="o.id" :value="String(o.id)">{{ o.term_name }} · {{ o.class_name }}<template v-if="o.code"> · {{ o.code }}</template></option>
-          </select>
+          <div ref="offeringSelectWrap" @focusout="onOfferingBlur">
+            <TeacherSelect
+              :model-value="offeringId"
+              :options="offeringOptionList"
+              placeholder="请选择教学班（支持按班级名、编号、学期搜索）"
+              aria-label="选择教学班"
+              filterable
+              :disabled="saving || !offeringOptionList.length"
+              :invalid="Boolean(errors.offering)"
+              data-testid="assignment-offering"
+              @update:model-value="onOfferingChange"
+            />
+          </div>
           <p v-if="errors.offering" class="ta-error" role="alert">{{ errors.offering }}</p>
         </template>
         <p v-else-if="form.course_id && !courseOfferings.length" class="ta-help">所选课程暂无可用的教学班，可保存为共享模板，或先到教学班管理创建教学班。</p>

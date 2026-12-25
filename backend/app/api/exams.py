@@ -15,9 +15,9 @@ from app.config import Settings, get_settings
 from app.dependencies import get_current_user, get_db, get_redis_client, require_roles, PaginationParams, pagination
 from app.errors import api_error
 from app.models import (
-    CodeGrade, Course, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission,
+    AcademicTerm, CodeGrade, Course, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission,
     CourseOffering,
-    ManualScoreAudit, QuestionRubric, User,
+    ManualScoreAudit, QuestionRubric, TeachingClass, User,
 )
 from app.schemas import CourseStudentImportResult, CourseStudentImportRow, ExamAnswerBatchRequest, ExamAnswerScoreUpdate, ExamCreate, ExamGradeRead, ExamQuestionCreate, ExamQuestionRead, ExamQuestionTeacherRead, ExamQuestionUpdate, ExamRead, ExamRetryRequest, ExamSampleRunRequest, ExamSessionRead, ExamSubmitPayload, ExamSubmitRequest, ExamSubmissionRead, ExamTakeoverRequest, ExamTimeExtensionRequest, PaginatedResponse, SampleRunResponse
 from app.schemas.gradebook import ExamUpdateWithGradebook
@@ -289,7 +289,13 @@ def list_exams(
 ):
     page, page_size = pagination.page, pagination.page_size
     server_now = utc_now()
-    query = select(Exam).join(Course, Exam.course_id == Course.id)
+    query = (
+        select(Exam)
+        .join(Course, Exam.course_id == Course.id)
+        .outerjoin(CourseOffering, Exam.offering_id == CourseOffering.id)
+        .outerjoin(AcademicTerm, CourseOffering.academic_term_id == AcademicTerm.id)
+        .outerjoin(TeachingClass, CourseOffering.teaching_class_id == TeachingClass.id)
+    )
     if current_user.role == "student":
         query = (
             query.where(Exam.status == "published")
@@ -303,7 +309,16 @@ def list_exams(
         query = query.where(Exam.id == -1)
     if q and q.strip():
         like = f"%{q.strip()}%"
-        query = query.where(or_(Exam.title.ilike(like), Course.title.ilike(like)))
+        if current_user.role == "student":
+            query = query.where(or_(Exam.title.ilike(like), Course.title.ilike(like)))
+        else:
+            query = query.where(or_(
+                Exam.title.ilike(like),
+                Course.title.ilike(like),
+                CourseOffering.code.ilike(like),
+                CourseOffering.name.ilike(like),
+                AcademicTerm.name.ilike(like),
+            ))
     if course_id is not None:
         query = query.where(Exam.course_id == course_id)
     if offering_id is not None:
@@ -362,7 +377,13 @@ def list_exams(
     # joinedload 预取 course，避免逐项惰性加载
     rows = db.execute(
         query.options(joinedload(Exam.course))
-        .add_columns(func.count().over().label("_total"))
+        .add_columns(
+            CourseOffering.code.label("_offering_code"),
+            CourseOffering.name.label("_offering_name"),
+            TeachingClass.name.label("_teaching_class_name"),
+            AcademicTerm.name.label("_term_name"),
+            func.count().over().label("_total"),
+        )
         .order_by(*sort_expressions[sort])
         .offset((page - 1) * page_size)
         .limit(page_size)
@@ -372,6 +393,15 @@ def list_exams(
         # 越界空页没有窗口计数；沿用原查询的角色范围与筛选条件，避免误报总数为零。
         total = db.scalar(query.with_only_columns(func.count(Exam.id))) or 0
     exams = [row.Exam for row in rows]
+    offering_meta = {
+        row.Exam.id: {
+            "offering_code": row._offering_code,
+            "offering_name": row._offering_name,
+            "class_name": row._offering_name or row._teaching_class_name,
+            "term_name": row._term_name,
+        }
+        for row in rows
+    }
     populate_audience_cache(db, task_type="exam", tasks=exams)
     student_submissions = {}
     if current_user.role == "student" and exams:
@@ -411,8 +441,14 @@ def list_exams(
             )
         else:
             data = ExamRead.model_validate(exam).model_dump()
+            meta = offering_meta.get(exam.id, {})
             data.update({
                 "course_title": exam.course.title if exam.course else "",
+                "course_code": exam.course.code if exam.course else None,
+                "offering_code": meta.get("offering_code"),
+                "offering_name": meta.get("offering_name"),
+                "class_name": meta.get("class_name"),
+                "term_name": meta.get("term_name"),
                 "question_count": agg_maps.get("question", {}).get(exam.id, 0),
                 "created_at": exam.created_at,
                 "updated_at": exam.updated_at,
@@ -1149,7 +1185,7 @@ def exam_grades(
             "fail": (0, 60),
         }
         low, high = score_ranges[score_filter]
-        score_filter_clause = [percentage.is_not(None), percentage >= low]
+        score_filter_clause = [ExamSubmission.status == "graded", percentage.is_not(None), percentage >= low]
         if high is not None:
             score_filter_clause.append(percentage < high)
         filters.extend(score_filter_clause)
@@ -1178,6 +1214,8 @@ def exam_grades(
             User, ExamSubmission,
             in_roster_expr.label("in_roster"),
             derived_status.label("derived_status"),
+            frozen_totals.c.max_score.label("frozen_max_score"),
+            percentage.label("score_percentage"),
         )
         .select_from(User)
         .join(Exam, Exam.id == exam_id)
@@ -1198,8 +1236,21 @@ def exam_grades(
     ).all()
 
     def _grade_item(student: User, submission: ExamSubmission | None,
-                    in_roster: bool, derived: str) -> dict:
+                    in_roster: bool, derived: str,
+                    frozen_max_score: float | None,
+                    score_percentage: float | None) -> dict:
         score = submission.score if submission else None
+        frozen_total = (
+            float(frozen_max_score)
+            if submission is not None and frozen_max_score is not None and float(frozen_max_score) > 0
+            else None
+        )
+        is_graded = submission is not None and submission.status == "graded"
+        pct = (
+            round(float(score_percentage), 2)
+            if is_graded and score is not None and frozen_total is not None and score_percentage is not None
+            else None
+        )
         return {
             "id": submission.id if submission else f"absent-{student.id}",
             "exam_id": exam.id,
@@ -1212,6 +1263,10 @@ def exam_grades(
             "out_of_roster": not bool(in_roster),
             "submission_status": submission.status if submission else None,
             "score": score,
+            "max_score": frozen_total,
+            "frozen_total_score": frozen_total,
+            "points_snapshot_complete": (frozen_total is not None) if submission is not None else None,
+            "percentage": pct,
             "started_at": submission.started_at if submission else None,
             "expires_at": submission.expires_at if submission else None,
             "last_saved_at": submission.last_saved_at if submission else None,
@@ -1241,8 +1296,8 @@ def exam_grades(
     if metrics["unclassified_count"]:
         distribution.append({"label": "满分未知", "count": metrics["unclassified_count"]})
     items = [
-        _grade_item(student, submission, in_roster, row_status)
-        for student, submission, in_roster, row_status in rows
+        _grade_item(student, submission, in_roster, row_status, frozen_max_score, score_percentage)
+        for student, submission, in_roster, row_status, frozen_max_score, score_percentage in rows
     ]
 
     question_count = db.scalar(

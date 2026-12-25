@@ -166,3 +166,40 @@ def test_roster_changes_do_not_add_absent_students(
     assert detail["total"] == detail["summary"]["total_people_count"] == 1
     assert [row["student_id"] for row in detail["items"]] == [graded.id]
     assert detail["items"][0]["in_roster"] is (not archive)
+
+
+def test_grade_statistics_exposes_offering_and_term_for_duplicate_titles(
+    client, db_session_factory, school,  # noqa: F811
+):
+    """T08：同课程同名考试在统计总览中携带学期、教学班名称与编码以便区分。"""
+    from app.models.teaching import CourseOffering
+
+    source, _destination = school["offerings"]
+    teacher = school["headers"]["owner"]
+    with db_session_factory.begin() as db:
+        first_offering = db.get(CourseOffering, source)
+        first_offering.code = "AI101-2026-1-01"
+        first_offering.name = "2025级旗舰一班"
+        second_offering = CourseOffering(
+            course_id=school["course"],
+            academic_term_id=first_offering.academic_term_id,
+            teacher_id=first_offering.teacher_id,
+            code="AI101-2026-1-04",
+            name="2024级重修平行班",
+            status="active",
+        )
+        db.add(second_offering)
+        db.flush()
+        second_id = second_offering.id
+        db.add_all([
+            Exam(course_id=school["course"], offering_id=source, title="章节测验", status="published"),
+            Exam(course_id=school["course"], offering_id=second_id, title="章节测验", status="published"),
+        ])
+    response = client.get("/api/v1/teacher/grade-statistics", headers=teacher)
+    assert response.status_code == 200, response.text
+    exams = [row for row in response.json()["exams"] if row["title"] == "章节测验"]
+    assert len(exams) == 2
+    assert {row["offering_id"] for row in exams} == {source, second_id}
+    assert {row["offering_code"] for row in exams} == {"AI101-2026-1-01", "AI101-2026-1-04"}
+    assert {row["class_name"] for row in exams} == {"2025级旗舰一班", "2024级重修平行班"}
+    assert all(row["term_name"] for row in exams)

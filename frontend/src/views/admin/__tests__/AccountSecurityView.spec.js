@@ -137,4 +137,73 @@ describe('管理员账号安全与审计（AD13）', () => {
     expect(mocks.audit).toHaveBeenLastCalledWith({ page: 1, action: 'password.reset', target_id: '5' })
     wrapper.unmount()
   })
+
+  it('A05：审计时间展示完整年份与时区，明确显示排序规则并支持按时间排序与日期筛选', async () => {
+    mocks.audit.mockResolvedValue({
+      data: {
+        total: 2,
+        items: [
+          {
+            id: 6116,
+            actor_id: 1908,
+            actor_role: 'student',
+            action: 'password.change',
+            target_type: 'user',
+            target_id: '1908',
+            batch_id: null,
+            reason: null,
+            created_at: '2025-09-12T15:59:45Z',
+          },
+          {
+            id: 6120,
+            actor_id: 1928,
+            actor_role: 'student',
+            action: 'password.change',
+            target_type: 'user',
+            target_id: '1928',
+            batch_id: null,
+            reason: null,
+            created_at: '2023-08-23T17:32:08Z',
+          },
+        ],
+      },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-testid="audit-sort-meta"]').text()).toContain('当前排序：按操作时间倒序（最新在前）')
+    expect(wrapper.get('[data-testid="audit-sort-meta"]').text()).toContain('UTC+8')
+    expect(wrapper.get('.ws-table thead').text()).toContain('时间（UTC+8）')
+    const rows = wrapper.findAll('.ws-table tbody tr')
+    expect(rows[0].text()).toContain('2025-09-12')
+    expect(rows[0].text()).toContain('23:59 UTC+8')
+    expect(rows[0].text()).toContain('修改本人密码')
+    expect(rows[1].text()).toContain('2023-08-24')
+    expect(rows[1].text()).toContain('01:32 UTC+8')
+
+    // 切换排序为时间正序
+    await wrapper.get('button[aria-label="按时间排序"]').trigger('click')
+    await wrapper.findAll('[role="option"]').find(o => o.text().includes('按操作时间正序')).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="audit-sort-meta"]').text()).toContain('按操作时间正序（最早在前）')
+    expect(mocks.audit).toHaveBeenLastCalledWith({ page: 1, action: undefined, target_id: undefined, sort: 'time_asc' })
+
+    // 有效日期范围筛选传递 UTC 边界
+    await wrapper.get('input[aria-label="开始日期"]').setValue('2025-09-01')
+    await wrapper.get('input[aria-label="结束日期"]').setValue('2025-09-30')
+    await flushPromises()
+    expect(mocks.audit).toHaveBeenLastCalledWith(expect.objectContaining({
+      page: 1,
+      sort: 'time_asc',
+      start_at: '2025-08-31T16:00:00.000Z',
+      end_at: '2025-09-30T15:59:59.999Z',
+    }))
+
+    // 结束日期早于开始日期时阻断请求并提示
+    const countBefore = mocks.audit.mock.calls.length
+    await wrapper.get('input[aria-label="开始日期"]').setValue('2025-10-05')
+    await flushPromises()
+    expect(mocks.audit.mock.calls.length).toBe(countBefore)
+    expect(wrapper.get('.as-time-error').text()).toContain('结束日期不能早于开始日期')
+    wrapper.unmount()
+  })
 })

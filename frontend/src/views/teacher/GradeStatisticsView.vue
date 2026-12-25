@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -19,20 +19,98 @@ const error = ref('')
 const exporting = ref(false)
 const exportError = ref('')
 const courseFilter = ref('all')
+const termFilter = ref('all')
+const offeringFilter = ref('all')
 const statusFilter = ref('all')
 const search = ref('')
 
+function examClassLabel(exam) {
+  const courseTitle = String(exam?.course_title || '').trim()
+  const raw = String(exam?.class_name || exam?.offering_name || '').trim()
+  if (!raw) return ''
+  if (courseTitle && raw.startsWith(`${courseTitle} · `)) return raw.slice(courseTitle.length + 3).trim()
+  return raw
+}
+function examOfferingKey(exam) {
+  if (exam?.offering_id != null) return `offering:${exam.offering_id}`
+  if (exam?.offering_code) return `code:${exam.offering_code}`
+  const cls = examClassLabel(exam)
+  if (cls) return `class:${cls}`
+  return 'shared'
+}
+
 const exams = computed(() => (Array.isArray(data.value?.exams) ? data.value.exams : []))
+const hasTermMetadata = computed(() => exams.value.some(exam => Boolean(exam.term_name)))
+const hasOfferingMetadata = computed(() => exams.value.some(exam => Boolean(exam.offering_id != null || exam.offering_code || exam.class_name || exam.offering_name)))
+
 const courseOptions = computed(() => {
   const courses = new Map()
   for (const exam of exams.value) {
     const key = String(exam.course_id ?? exam.course_title ?? 'unknown')
-    if (!courses.has(key)) courses.set(key, { value: key, title: exam.course_title || '未命名课程', count: 0 })
+    if (!courses.has(key)) {
+      courses.set(key, { value: key, title: exam.course_title || '未命名课程', code: exam.course_code || '', count: 0 })
+    }
     courses.get(key).count += 1
   }
   return [
     { value: 'all', label: '全部课程', description: `权限内 ${exams.value.length} 场考试` },
-    ...[...courses.values()].map(course => ({ value: course.value, label: course.title, description: `${course.count} 场考试` })),
+    ...[...courses.values()].map(course => ({
+      value: course.value,
+      label: course.title,
+      description: [course.code ? `课程 ${course.code}` : '', `${course.count} 场考试`].filter(Boolean).join(' · '),
+    })),
+  ]
+})
+const termOptions = computed(() => {
+  const terms = new Map()
+  for (const exam of exams.value) {
+    if (!exam.term_name) continue
+    const key = String(exam.term_id ?? exam.term_name)
+    if (!terms.has(key)) terms.set(key, { value: key, label: exam.term_name, count: 0 })
+    terms.get(key).count += 1
+  }
+  return [
+    { value: 'all', label: '全部学期', description: `共 ${exams.value.length} 场考试` },
+    ...[...terms.values()].map(term => ({ value: term.value, label: term.label, description: `${term.count} 场考试` })),
+  ]
+})
+const offeringOptions = computed(() => {
+  const scoped = exams.value.filter(exam => {
+    if (courseFilter.value !== 'all' && String(exam.course_id ?? exam.course_title ?? 'unknown') !== courseFilter.value) return false
+    if (termFilter.value !== 'all' && String(exam.term_id ?? exam.term_name ?? '') !== termFilter.value) return false
+    return true
+  })
+  const map = new Map()
+  for (const exam of scoped) {
+    const key = examOfferingKey(exam)
+    if (!map.has(key)) {
+      const classLabel = examClassLabel(exam)
+      const label = key === 'shared'
+        ? '共享课程模板（未绑定教学班）'
+        : [classLabel || `教学班 #${exam.offering_id}`, exam.offering_code].filter(Boolean).join(' · ')
+      map.set(key, {
+        value: key,
+        label,
+        courseTitle: exam.course_title || '',
+        termName: exam.term_name || '',
+        expectedCount: exam.expected_count ?? exam.eligible_count ?? null,
+        count: 0,
+      })
+    }
+    map.get(key).count += 1
+  }
+  return [
+    { value: 'all', label: '全部教学班', description: `${scoped.length} 场考试` },
+    ...[...map.values()].map(item => ({
+      value: item.value,
+      label: item.label,
+      description: [
+        item.courseTitle,
+        item.termName,
+        item.expectedCount != null ? `应考 ${item.expectedCount} 人` : '',
+        `${item.count} 场考试`,
+      ].filter(Boolean).join(' · '),
+    })),
   ]
 })
 const statusOptions = computed(() => {
@@ -50,15 +128,32 @@ const filteredExams = computed(() => {
   const keyword = search.value.trim().toLocaleLowerCase()
   return exams.value.filter(exam => {
     if (courseFilter.value !== 'all' && String(exam.course_id ?? exam.course_title ?? 'unknown') !== courseFilter.value) return false
+    if (termFilter.value !== 'all' && String(exam.term_id ?? exam.term_name ?? '') !== termFilter.value) return false
+    if (offeringFilter.value !== 'all' && examOfferingKey(exam) !== offeringFilter.value) return false
     if (statusFilter.value !== 'all' && String(exam.status || 'unknown') !== statusFilter.value) return false
     if (keyword) {
-      const haystack = `${exam.title || ''} ${exam.course_title || ''}`.toLocaleLowerCase()
+      const haystack = [
+        exam.title,
+        exam.course_title,
+        exam.course_code,
+        exam.term_name,
+        exam.class_name,
+        exam.offering_name,
+        exam.offering_code,
+        exam.offering_id != null ? String(exam.offering_id) : '',
+      ].filter(Boolean).join(' ').toLocaleLowerCase()
       if (!haystack.includes(keyword)) return false
     }
     return true
   })
 })
-const hasActiveFilters = computed(() => courseFilter.value !== 'all' || statusFilter.value !== 'all' || Boolean(search.value.trim()))
+const hasActiveFilters = computed(() => (
+  courseFilter.value !== 'all'
+  || termFilter.value !== 'all'
+  || offeringFilter.value !== 'all'
+  || statusFilter.value !== 'all'
+  || Boolean(search.value.trim())
+))
 const hasServerSummary = computed(() => Boolean(data.value) && (
   data.value.average_percentage !== undefined || data.value.pass_rate !== undefined
   || data.value.classified_count !== undefined || data.value.valid_count !== undefined || data.value.calculable !== undefined
@@ -112,10 +207,29 @@ const missingNote = computed(() => {
   if (!view || !view.computable || !view.missingCount) return ''
   return `有效样本 ${view.validCount} 份，另有 ${view.missingCount} 份缺满分未计入比率；及格 ${view.passCount}/${view.validCount} 人。`
 })
-const rows = computed(() => filteredExams.value.map(exam => ({ ...exam, view: statisticsAvailability(exam) })))
+const rows = computed(() => filteredExams.value.map(exam => ({
+  ...exam,
+  classLabel: examClassLabel(exam),
+  view: statisticsAvailability(exam),
+})))
 const exportScopeText = computed(() => {
-  if (courseFilter.value === 'all') return '全部课程'
-  return courseOptions.value.find(option => option.value === courseFilter.value)?.label || '所选课程'
+  const parts = []
+  if (courseFilter.value !== 'all') {
+    parts.push(courseOptions.value.find(option => option.value === courseFilter.value)?.label || '所选课程')
+  }
+  if (termFilter.value !== 'all') {
+    parts.push(termOptions.value.find(option => option.value === termFilter.value)?.label || '所选学期')
+  }
+  if (offeringFilter.value !== 'all') {
+    parts.push(offeringOptions.value.find(option => option.value === offeringFilter.value)?.label || '所选教学班')
+  }
+  return parts.length ? parts.join('-') : '全部课程'
+})
+
+watch([courseFilter, termFilter], () => {
+  if (offeringFilter.value !== 'all' && !offeringOptions.value.some(option => option.value === offeringFilter.value)) {
+    offeringFilter.value = 'all'
+  }
 })
 
 async function load() {
@@ -126,6 +240,8 @@ async function load() {
     const res = await statisticsAPI.teacherGrades()
     data.value = res.data
     if (courseFilter.value !== 'all' && !courseOptions.value.some(option => option.value === courseFilter.value)) courseFilter.value = 'all'
+    if (termFilter.value !== 'all' && !termOptions.value.some(option => option.value === termFilter.value)) termFilter.value = 'all'
+    if (offeringFilter.value !== 'all' && !offeringOptions.value.some(option => option.value === offeringFilter.value)) offeringFilter.value = 'all'
     if (statusFilter.value !== 'all' && !statusOptions.value.some(option => option.value === statusFilter.value)) statusFilter.value = 'all'
   } catch (e) {
     failed.value = true
@@ -140,8 +256,18 @@ function statusLabel(status) {
 }
 function clearFilters() {
   courseFilter.value = 'all'
+  termFilter.value = 'all'
+  offeringFilter.value = 'all'
   statusFilter.value = 'all'
   search.value = ''
+}
+function examMetaText(row) {
+  return [
+    row.course_title,
+    row.term_name,
+    row.classLabel || (!row.offering_id && hasOfferingMetadata.value ? '共享课程模板' : ''),
+    statusLabel(row.status),
+  ].filter(Boolean).join(' · ')
 }
 function goExam(exam) {
   if (exam.route) router.push(exam.route)
@@ -217,12 +343,18 @@ onMounted(load)
         <p v-for="(line, index) in warnings" :key="index" class="ta-alert is-warning gb-stats-warning" role="status">{{ line }}</p>
 
         <div v-if="exams.length" class="gb-stats-toolbar">
+          <div v-if="hasTermMetadata" class="gb-stats-filter gb-stats-term">
+            <TeacherSelect v-model="termFilter" :options="termOptions" aria-label="按学期筛选" placeholder="全部学期" />
+          </div>
+          <div v-if="hasOfferingMetadata" class="gb-stats-filter gb-stats-offering">
+            <TeacherSelect v-model="offeringFilter" :options="offeringOptions" aria-label="按教学班筛选" placeholder="全部教学班" filterable />
+          </div>
           <div class="gb-stats-filter">
             <TeacherSelect v-model="statusFilter" :options="statusOptions" aria-label="按考试状态筛选" placeholder="全部状态" />
           </div>
           <div class="searchbox gb-stats-search">
             <AppIcon name="search" :size="15" />
-            <input v-model="search" class="ta-input" type="search" placeholder="搜索考试名称" aria-label="搜索考试名称" />
+            <input v-model="search" class="ta-input" type="search" placeholder="搜索考试名称、学期或教学班编码" aria-label="搜索考试名称" />
           </div>
           <button v-if="hasActiveFilters" type="button" class="ta-link gb-stats-clear" @click="clearFilters">清除筛选</button>
           <span class="gb-stats-count">共 {{ filteredExams.length }} / {{ exams.length }} 场</span>
@@ -255,8 +387,11 @@ onMounted(load)
             <tbody>
               <tr v-for="row in rows" :key="row.id">
                 <td class="gb-stats-exam" data-label="场次">
-                  <button type="button" class="gb-stats-exam-link" @click="goExam(row)">{{ row.title || '未命名考试' }}</button>
-                  <small class="gb-stats-exam-meta">{{ [row.course_title, statusLabel(row.status)].filter(Boolean).join(' · ') }}</small>
+                  <div class="gb-stats-exam-head">
+                    <button type="button" class="gb-stats-exam-link" @click="goExam(row)">{{ row.title || '未命名考试' }}</button>
+                    <span v-if="row.offering_code" class="gb-stats-code">{{ row.offering_code }}</span>
+                  </div>
+                  <small class="gb-stats-exam-meta">{{ examMetaText(row) }}</small>
                 </td>
                 <td class="is-num" data-label="应考">{{ row.expected_count ?? row.eligible_count ?? '—' }}</td>
                 <td class="is-num" data-label="已评分">{{ row.view.gradedCount }}</td>
@@ -304,7 +439,9 @@ onMounted(load)
 .gb-stats-warning { margin: 0; padding: 13px 16px; border-left: 3px solid #b67b25; border-radius: 0; background: var(--ta-warm, #fff6df); color: #694817; font-size: 13px; line-height: 1.65; }
 
 .gb-stats-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 2px; }
-.gb-stats-filter { width: 180px; max-width: 100%; }
+.gb-stats-filter { width: 170px; max-width: 100%; }
+.gb-stats-term { width: 210px; }
+.gb-stats-offering { width: 230px; }
 .gb-stats-filter :deep(.ta-input) { min-height: 38px; padding: 7px 11px; font-size: 13px; }
 .gb-stats-search { position: relative; display: flex; align-items: center; margin-left: auto; flex: 0 1 260px; min-width: 170px; }
 .gb-stats-search > .app-icon { position: absolute; left: 11px; color: var(--ta-muted, #66706c); pointer-events: none; }
@@ -320,10 +457,12 @@ onMounted(load)
 .gb-stats-table .is-num { text-align: right; font-family: var(--ta-mono, Consolas, monospace); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .gb-stats-table .is-actions { text-align: right; white-space: nowrap; }
 .gb-stats-table th.is-num, .gb-stats-table th.is-actions { font-family: var(--ta-body-font, "Microsoft YaHei", sans-serif); }
-.gb-stats-exam { min-width: 220px; }
+.gb-stats-exam { min-width: 240px; }
+.gb-stats-exam-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 8px; }
 .gb-stats-exam-link { padding: 0; border: 0; background: transparent; color: #202827; font-size: 14.5px; font-weight: 600; text-align: left; }
 .gb-stats-exam-link:hover { color: var(--ta-green, #136548); text-decoration: underline; }
-.gb-stats-exam-meta { display: block; margin-top: 3px; color: var(--ta-muted, #66706c); font-size: 12px; }
+.gb-stats-code { display: inline-block; padding: 1px 6px; border-radius: 3px; background: #eef2ee; color: #355046; font-family: var(--ta-mono, Consolas, monospace); font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.gb-stats-exam-meta { display: block; margin-top: 3px; color: var(--ta-muted, #66706c); font-size: 12px; line-height: 1.5; }
 .gb-stats-table .is-missing { color: var(--ta-muted, #66706c); font-family: var(--ta-body-font, "Microsoft YaHei", sans-serif); font-size: 13px; }
 .gb-stats-open { font-size: 13px; white-space: nowrap; }
 

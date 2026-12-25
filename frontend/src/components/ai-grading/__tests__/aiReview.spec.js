@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   appealStatusLabel, collectedEvidenceLines, decimalSum, exactText, formatTwo, hasHiddenPrecision,
-  openAppeal, overrideDiff, previewAdjustedTotal, reviewDimensions, reviewHistoryRows, reviewImpact,
+  openAppeal, overrideDiff, previewAdjustedTotal, resolveRawScore, reviewDimensions, reviewHistoryRows, reviewImpact,
 } from '../aiReview.js'
 
 const DETAIL = {
@@ -72,5 +72,23 @@ describe('AI 复核展示纯函数', () => {
     expect(openAppeal({ status: 'completed' })).toBe(false)
     expect(reviewImpact({ mode: 'shadow' })).toContain('不影响正式成绩')
     expect(reviewImpact({ mode: 'active', assignment_manual_score_100: 0 })).toContain('人工评分（0）')
+  })
+
+  it('A02：resolveRawScore 统一派生原始分，保留 0 与四维求和，仅未评分时返回 null', () => {
+    expect(resolveRawScore({ raw_total: 96.91, final_score_100: null })).toBe(96.91)
+    expect(resolveRawScore({ raw_total: 0, final_score_100: null })).toBe(0)
+    expect(resolveRawScore({
+      status: 'review_required', raw_total: null, final_score_100: null,
+      functional_score: 60, algorithm_score: 18.88, robustness_score: 10, quality_score: 8.03,
+    })).toBe(96.91)
+    expect(resolveRawScore({
+      status: 'review_required', raw_total: null, final_score_100: null,
+      functional_score: 12, algorithm_score: 6.56, robustness_score: 0, quality_score: 7.59,
+    })).toBe(26.15)
+    expect(resolveRawScore({
+      status: 'pending', raw_total: null,
+      functional_score: 0, algorithm_score: 0, robustness_score: 0, quality_score: 0,
+    })).toBeNull()
+    expect(resolveRawScore({ status: 'review_required', raw_total: null, functional_score: 60, algorithm_score: null })).toBeNull()
   })
 })

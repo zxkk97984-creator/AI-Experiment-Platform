@@ -39,6 +39,14 @@ class ExamStatisticsRead(_ExamGradeMetrics):
     title: str
     course_id: int
     course_title: str | None = None
+    course_code: str | None = None
+    offering_id: int | None = None
+    offering_code: str | None = None
+    offering_name: str | None = None
+    class_name: str | None = None
+    term_id: int | None = None
+    term_name: str | None = None
+    start_at: datetime | None = None
     status: str
     review_released: bool = False
     expected_count: int = 0

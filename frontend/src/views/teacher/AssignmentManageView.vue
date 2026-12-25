@@ -286,13 +286,55 @@ const pageNumbers = computed(() => {
 })
 const hasActiveFilters = computed(() => Boolean(appliedQuery.value) || activeTab.value !== 'all' || courseFilter.value !== 'all' || sortOrder.value !== 'updated' || Boolean(offeringFilter.value))
 
+function courseTermStatusTag(status) {
+  if (status === 'closed') return '已结课'
+  if (status === 'planned') return '下学期/待开课'
+  return ''
+}
+
+function courseFilterOptionLabel(course) {
+  const courseOffs = offerings.value.filter((o) => String(o.course_id) === String(course.id))
+  const termName = course.term_name || courseOffs.find((o) => o.term_name)?.term_name || ''
+  const statusTag = courseTermStatusTag(course.term_status || courseOffs.find((o) => o.term_status)?.term_status || '')
+  const code = course.code || courseOffs.find((o) => o.course_code)?.course_code || ''
+  let offeringPart = ''
+  if (courseOffs.length === 1) {
+    offeringPart = courseOffs[0].code || offeringClassLabel(courseOffs[0]) || ''
+  } else if (courseOffs.length > 1) {
+    offeringPart = `${courseOffs.length} 个班`
+  }
+  let headcount = null
+  if (courseOffs.some((o) => o.student_count != null && Number.isFinite(Number(o.student_count)))) {
+    headcount = courseOffs.reduce((sum, o) => sum + (Number.isFinite(Number(o.student_count)) ? Number(o.student_count) : 0), 0)
+  } else if (course.student_count != null && Number.isFinite(Number(course.student_count))) {
+    headcount = Number(course.student_count)
+  }
+  return [
+    course.title,
+    termName ? `${termName}${statusTag ? `（${statusTag}）` : ''}` : statusTag,
+    code || `课程 ${course.id}`,
+    offeringPart,
+    headcount != null ? `${headcount} 人` : '',
+    code ? `ID ${course.id}` : '',
+  ].filter(Boolean).join(' · ')
+}
+
 const courseTitleFor = (assignment) => assignment.course_title
   || courses.value.find((c) => String(c.id) === String(assignment.course_id))?.title || '未关联课程'
 const scopeLabelFor = (assignment) => {
-  if (!assignment.offering_id) return '共享课程模板'
+  if (!assignment.offering_id) {
+    const course = courses.value.find((c) => String(c.id) === String(assignment.course_id))
+    const term = course?.term_name || ''
+    const code = course?.code || ''
+    return [term, code, '共享课程模板'].filter(Boolean).join(' · ')
+  }
   const offering = offerings.value.find((o) => String(o.id) === String(assignment.offering_id))
   if (!offering) return assignment.offering_label || assignment.class_name || '教学班'
-  return [offeringClassLabel(offering) || offering.title, offering.code].filter(Boolean).join(' · ') || '教学班'
+  const classCode = [offeringClassLabel(offering) || offering.title, offering.code].filter(Boolean).join(' · ')
+  const headcount = offering.student_count != null && Number.isFinite(Number(offering.student_count))
+    ? `${Number(offering.student_count)} 人`
+    : ''
+  return [offering.term_name, classCode, headcount].filter(Boolean).join(' · ') || '教学班'
 }
 const rowSubline = (assignment) => `${courseTitleFor(assignment)} · ${scopeLabelFor(assignment)}`
 const decorateRosterTarget = (assignment) => ({ ...assignment, _scopeLabel: `${courseTitleFor(assignment)} · ${scopeLabelFor(assignment)}` })
@@ -696,7 +738,7 @@ defineExpose({ fetchAssignments, applySearchNow, openRoster, closeRoster, select
             @change="onCourseFilterChange"
           >
             <option value="all">全部课程</option>
-            <option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ course.title }} · 课程 {{ course.id }}</option>
+            <option v-for="course in courses" :key="course.id" :value="String(course.id)">{{ courseFilterOptionLabel(course) }}</option>
           </select>
           <label class="sr-only" for="assignment-sort">排序</label>
           <select

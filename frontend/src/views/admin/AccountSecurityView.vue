@@ -1,5 +1,5 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -7,6 +7,8 @@ import WsSelect from '../../components/workspace/WsSelect.vue'
 import WsPagination from '../../components/workspace/WsPagination.vue'
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
 import { parseApiDateTime } from '../../utils/format.js'
+import { DEFAULT_TEACHING_TIMEZONE, fromTeachingLocal, zonedParts } from '../../utils/teacherTime.js'
+import { teachingTimeZoneOffsetLabel } from '../../components/teacher/exam/examMeta.js'
 
 const route = useRoute()
 
@@ -27,6 +29,23 @@ const page = ref(1)
 const total = ref(0)
 const actionFilter = ref('')
 const target = ref(typeof route?.query?.target_id === 'string' ? route.query.target_id : '')
+const sortOrder = ref('time_desc')
+const dateFrom = ref('')
+const dateTo = ref('')
+const timeFilterError = ref('')
+
+const timeZoneOffset = teachingTimeZoneOffsetLabel(DEFAULT_TEACHING_TIMEZONE)
+const timeZoneDisplay = `${timeZoneOffset} (${DEFAULT_TEACHING_TIMEZONE})`
+
+const SORT_OPTIONS = [
+  { value: 'time_desc', label: '按操作时间倒序（最新在前）' },
+  { value: 'time_asc', label: '按操作时间正序（最早在前）' },
+  { value: 'id_desc', label: '按记录编号倒序' },
+]
+const activeSortLabel = computed(() => SORT_OPTIONS.find(item => item.value === sortOrder.value)?.label || SORT_OPTIONS[0].label)
+const hasAuditFilters = computed(() => Boolean(
+  actionFilter.value || target.value.trim() || dateFrom.value || dateTo.value || sortOrder.value !== 'time_desc',
+))
 
 let disposed = false
 let auditSeq = 0
@@ -37,6 +56,7 @@ const ACTION_LABELS = {
   'user.update': '更新用户资料',
   'user.department_fill': '补全院系',
   'user.status_update': '变更账号状态',
+  'password.change': '修改本人密码',
   'password.reset': '重置学生密码',
   'password.cli_reset': '重置账号密码',
   'credential.export': '导出临时凭据',
@@ -64,6 +84,7 @@ const actionOptions = [
   { value: '', label: '全部操作' },
   { value: 'user.create', label: '创建账号' },
   { value: 'user.update', label: '更新用户资料' },
+  { value: 'password.change', label: '修改本人密码' },
   { value: 'password.reset', label: '重置学生密码' },
   { value: 'credential.export', label: '导出临时凭据' },
   { value: 'roster_import.confirm', label: '学生名单导入' },
@@ -87,18 +108,31 @@ function actorLabel(event) {
   return '系统'
 }
 
+const pad2 = value => String(value).padStart(2, '0')
+
 function formatDatePart(value) {
   if (!value) return '—'
   const date = parseApiDateTime(value)
   if (Number.isNaN(date.getTime())) return '—'
-  return `${date.getMonth() + 1} 月 ${date.getDate()} 日`
+  const parts = zonedParts(date, DEFAULT_TEACHING_TIMEZONE)
+  if (!parts) return '—'
+  return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`
 }
 
 function formatTimePart(value) {
   if (!value) return ''
   const date = parseApiDateTime(value)
   if (Number.isNaN(date.getTime())) return ''
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  const parts = zonedParts(date, DEFAULT_TEACHING_TIMEZONE)
+  if (!parts) return ''
+  return `${pad2(parts.hour)}:${pad2(parts.minute)}`
+}
+
+function formatFullTimestamp(value) {
+  const datePart = formatDatePart(value)
+  if (datePart === '—') return '—'
+  const timePart = formatTimePart(value)
+  return `${datePart}${timePart ? ` ${timePart}` : ''} ${timeZoneOffset}`
 }
 
 async function loadPolicy() {
@@ -116,16 +150,35 @@ async function loadPolicy() {
   }
 }
 
+function buildAuditParams() {
+  const params = {
+    page: page.value,
+    action: actionFilter.value || undefined,
+    target_id: target.value.trim() || undefined,
+  }
+  if (sortOrder.value !== 'time_desc') params.sort = sortOrder.value
+  if (dateFrom.value) {
+    const startIso = fromTeachingLocal(`${dateFrom.value} 00:00`, DEFAULT_TEACHING_TIMEZONE)
+    if (startIso) params.start_at = startIso
+  }
+  if (dateTo.value) {
+    const endStartIso = fromTeachingLocal(`${dateTo.value} 23:59`, DEFAULT_TEACHING_TIMEZONE)
+    if (endStartIso) params.end_at = new Date(new Date(endStartIso).getTime() + 59_999).toISOString()
+  }
+  return params
+}
+
 async function loadAudit() {
+  if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
+    timeFilterError.value = '结束日期不能早于开始日期'
+    return
+  }
+  timeFilterError.value = ''
   const seq = ++auditSeq
   auditLoading.value = true
   auditError.value = ''
   try {
-    const { data } = await accountAPI.audit({
-      page: page.value,
-      action: actionFilter.value || undefined,
-      target_id: target.value.trim() || undefined,
-    })
+    const { data } = await accountAPI.audit(buildAuditParams())
     if (disposed || seq !== auditSeq) return
     events.value = data.items || []
     total.value = data.total || 0
@@ -145,6 +198,33 @@ function searchAudit() {
 
 function onActionChange(value) {
   actionFilter.value = value ?? ''
+  page.value = 1
+  loadAudit()
+}
+
+function onSortChange(value) {
+  sortOrder.value = value || 'time_desc'
+  page.value = 1
+  loadAudit()
+}
+
+function onDateRangeChange() {
+  if (dateFrom.value && dateTo.value && dateFrom.value > dateTo.value) {
+    timeFilterError.value = '结束日期不能早于开始日期'
+    return
+  }
+  timeFilterError.value = ''
+  page.value = 1
+  loadAudit()
+}
+
+function clearAuditFilters() {
+  actionFilter.value = ''
+  target.value = ''
+  dateFrom.value = ''
+  dateTo.value = ''
+  sortOrder.value = 'time_desc'
+  timeFilterError.value = ''
   page.value = 1
   loadAudit()
 }
@@ -227,6 +307,34 @@ onBeforeUnmount(() => {
               />
             </div>
 
+            <div class="as-sort-select">
+              <WsSelect
+                :model-value="sortOrder"
+                :options="SORT_OPTIONS"
+                aria-label="按时间排序"
+                :min-width="206"
+                @change="onSortChange"
+              />
+            </div>
+
+            <div class="as-date-range" role="group" aria-label="按日期范围筛选">
+              <input
+                v-model="dateFrom"
+                type="date"
+                class="ws-input ws-mono as-date-input"
+                aria-label="开始日期"
+                @change="onDateRangeChange"
+              />
+              <span class="as-date-sep" aria-hidden="true">至</span>
+              <input
+                v-model="dateTo"
+                type="date"
+                class="ws-input ws-mono as-date-input"
+                aria-label="结束日期"
+                @change="onDateRangeChange"
+              />
+            </div>
+
             <div class="as-search-group">
               <label class="as-searchbox">
                 <AppIcon name="search" :size="15" class="as-search-icon" aria-hidden="true" />
@@ -250,13 +358,22 @@ onBeforeUnmount(() => {
                 </button>
               </label>
               <button type="submit" class="ws-btn">查询</button>
+              <button v-if="hasAuditFilters" type="button" class="ws-link as-clear-filters" @click="clearAuditFilters">重置</button>
             </div>
           </form>
+
+          <p v-if="timeFilterError" role="alert" class="ws-alert is-danger as-time-error">{{ timeFilterError }}</p>
+
+          <p class="as-audit-meta" data-testid="audit-sort-meta">
+            <span>当前排序：<strong>{{ activeSortLabel }}</strong></span>
+            <span class="as-meta-sep" aria-hidden="true">·</span>
+            <span>显示时区：<span class="ws-mono">{{ timeZoneDisplay }}</span></span>
+          </p>
 
           <div v-if="auditError" role="alert" class="ws-alert is-danger as-err-row">
             <span>
               {{ auditError }}
-              <template v-if="auditLastOkAt">（上次成功：{{ formatDatePart(auditLastOkAt) }} {{ formatTimePart(auditLastOkAt) }}）</template>
+              <template v-if="auditLastOkAt">（上次成功：{{ formatFullTimestamp(auditLastOkAt) }}）</template>
             </span>
             <button type="button" class="ws-link" @click="loadAudit">重试</button>
           </div>
@@ -264,13 +381,13 @@ onBeforeUnmount(() => {
           <p v-if="auditLoading && !events.length && !auditError" class="ws-muted" role="status">正在加载操作记录…</p>
           <div v-else-if="!events.length && !auditError" class="ws-empty">
             <strong>暂无符合条件的操作记录</strong>
-            <button v-if="actionFilter || target.trim()" type="button" class="ws-btn" @click="actionFilter = ''; target = ''; searchAudit()">清空筛选</button>
+            <button v-if="hasAuditFilters" type="button" class="ws-btn" @click="clearAuditFilters">清空筛选</button>
           </div>
           <div v-else-if="events.length" class="ws-table-wrap">
             <table class="ws-table is-stackable">
               <thead>
                 <tr>
-                  <th scope="col" class="as-col-time">时间</th>
+                  <th scope="col" class="as-col-time" :title="`时区：${timeZoneDisplay}`">时间（{{ timeZoneOffset }}）</th>
                   <th scope="col" class="as-col-actor">操作人</th>
                   <th scope="col">操作与原因</th>
                   <th scope="col" class="is-actions">详情</th>
@@ -278,9 +395,9 @@ onBeforeUnmount(() => {
               </thead>
               <tbody>
                 <tr v-for="event in events" :key="event.id">
-                  <td data-label="时间">
-                    <strong class="as-date">{{ formatDatePart(event.created_at) }}</strong>
-                    <span class="as-sub ws-mono">{{ formatTimePart(event.created_at) }}</span>
+                  <td data-label="时间" :title="formatFullTimestamp(event.created_at)">
+                    <strong class="as-date ws-mono">{{ formatDatePart(event.created_at) }}</strong>
+                    <span class="as-sub ws-mono">{{ formatTimePart(event.created_at) }} {{ timeZoneOffset }}</span>
                   </td>
                   <td data-label="操作人">{{ actorLabel(event) }}</td>
                   <td data-label="操作与原因">
@@ -390,17 +507,26 @@ onBeforeUnmount(() => {
 .as-grid { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 40px; align-items: start; }
 .as-main { min-width: 0; display: flex; flex-direction: column; gap: 16px; }
 .as-section-title { margin-bottom: 14px; }
-.as-toolbar { justify-content: space-between; gap: 12px; }
+.as-toolbar { flex-wrap: wrap; justify-content: flex-start; gap: 10px 12px; }
 .as-action-select { min-width: 156px; }
-.as-search-group { display: flex; align-items: center; gap: 8px; max-width: 100%; }
-.as-searchbox { position: relative; display: flex; align-items: center; width: 220px; max-width: 100%; }
+.as-sort-select { min-width: 206px; }
+.as-date-range { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.as-date-input { width: 142px; min-height: 36px; padding: 6px 8px; font-size: 13px; }
+.as-date-sep { color: var(--ws-muted); font-size: 12px; }
+.as-search-group { display: flex; align-items: center; gap: 8px; max-width: 100%; margin-left: auto; }
+.as-clear-filters { font-size: 13px; white-space: nowrap; }
+.as-time-error { margin: 0; }
+.as-audit-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: -4px 0 0; color: var(--ws-muted); font-size: 12.5px; }
+.as-audit-meta strong { color: var(--ws-ink); font-weight: 500; }
+.as-meta-sep { color: var(--ws-border-strong, #cfd5cf); }
+.as-searchbox { position: relative; display: flex; align-items: center; width: 200px; max-width: 100%; }
 .as-search-icon { position: absolute; left: 12px; color: var(--ws-muted); pointer-events: none; }
 .as-search-input { -webkit-appearance: none; appearance: none; padding-left: 34px; padding-right: 30px; }
 .as-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .as-search-clear { position: absolute; right: 6px; display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--ws-radius); background: transparent; color: var(--ws-muted); }
 .as-err-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0; }
 .as-err-row .ws-link { flex: none; color: #7a3028; text-decoration: underline; }
-.as-col-time { width: 132px; }
+.as-col-time { width: 164px; }
 .as-col-actor { width: 130px; }
 .as-date, .as-action { display: block; color: var(--ws-ink); font-weight: 600; }
 .as-sub { display: block; margin-top: 2px; color: var(--ws-muted); font-size: 12px; overflow-wrap: anywhere; }

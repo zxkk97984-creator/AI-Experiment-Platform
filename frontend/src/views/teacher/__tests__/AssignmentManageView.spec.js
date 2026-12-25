@@ -519,14 +519,25 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     await flushPromises()
   }
   async function selectCourse(wrapper, id) {
-    await wrapper.get('#create-course').setValue(String(id))
+    const selectWrap = wrapper.get('[data-testid="create-course"]')
+    await selectWrap.get('button').trigger('click')
+    await flushPromises()
+    const option = selectWrap.findAll('[role="option"]').find((btn) => btn.text().includes(`ID ${id}`) || btn.text().includes(`课程 ${id}`))
+    expect(option, `应能找到课程 ID ${id}`).toBeDefined()
+    await option.trigger('click')
     await flushPromises()
   }
   async function chooseOfferingScope(wrapper, offeringId) {
     const offeringScope = wrapper.findAll('.create-scope-option').find((b) => b.text() === '教学班')
     await offeringScope.trigger('click')
     await flushPromises()
-    await wrapper.get('#assignment-offering').setValue(String(offeringId))
+    const selectWrap = wrapper.get('[data-testid="assignment-offering"]')
+    await selectWrap.get('button').trigger('click')
+    await flushPromises()
+    const target = offerings.find((o) => String(o.id) === String(offeringId))
+    const option = selectWrap.findAll('[role="option"]').find((btn) => target && btn.text().includes(target.code))
+    expect(option, `应能找到教学班 ${offeringId}`).toBeDefined()
+    await option.trigger('click')
     await flushPromises()
   }
   async function submit(wrapper) {
@@ -546,7 +557,10 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     const dialog = wrapper.get('[data-testid="create-assignment-dialog"]')
     expect(wrapper.findAll('.ta-dialog').some((d) => d.text().includes('布置作业'))).toBe(true)
     expect(wrapper.find('#create-title').exists()).toBe(true)
-    expect(wrapper.find('#create-course').text()).toContain('深度学习')
+    const courseSelect = wrapper.get('[data-testid="create-course"]')
+    await courseSelect.get('button').trigger('click')
+    await flushPromises()
+    expect(courseSelect.text()).toContain('深度学习')
     expect(wrapper.findAll('.create-scope-option').map((b) => b.text())).toEqual(['教学班', '课程共享模板'])
     expect(wrapper.find('.create-scope-switch').text()).toContain('教学班')
     expect(wrapper.find('.create-advanced').text()).toContain('导入规则')
@@ -585,7 +599,7 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     await wrapper.get('#create-title').setValue('本班作业')
     await selectCourse(wrapper, 10001)
     await chooseOfferingScope(wrapper, 5)
-    expect(wrapper.get('#assignment-offering').text()).not.toContain('另一个课程班')
+    expect(wrapper.get('[data-testid="assignment-offering"]').text()).not.toContain('另一个课程班')
     expect(wrapper.get('[data-testid="create-assignment-dialog"]').text()).toContain('本班独立设置题目、时间和成绩')
     await submit(wrapper)
     expect(assignmentsAPI.create).toHaveBeenLastCalledWith(expect.objectContaining({ course_id: 10001, offering_id: 5 }))
@@ -597,8 +611,7 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     await flushPromises()
     await second.get('[data-testid="create-assignment"]').trigger('click')
     await flushPromises()
-    await second.get('#create-course').setValue('10002')
-    await flushPromises()
+    await selectCourse(second, 10002)
     const offeringScope = second.findAll('.create-scope-option').find((b) => b.text() === '教学班')
     expect(offeringScope.attributes('disabled')).toBeDefined()
     expect(second.get('[data-testid="create-assignment-dialog"]').text()).toContain('暂无可用的教学班')
@@ -685,5 +698,66 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     await flushPromises()
     expect(wrapper.find('[data-testid="create-assignment-dialog"]').exists()).toBe(false)
     expect(assignmentsAPI.create).not.toHaveBeenCalled()
+  })
+
+  it('T05：空提交报错后，填标题和选课程立即清除对应字段错误与红框且保留其他未修正错误', async () => {
+    const wrapper = await mountPage()
+    await flushPromises()
+    await openCreate(wrapper)
+    await submit(wrapper)
+    expect(wrapper.get('#create-title').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('[data-testid="create-course"] button').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('[data-testid="create-course-error"]').text()).toContain('请选择课程，或手动输入课程 ID')
+
+    // 先填标题：标题错误立即清除，但课程错误仍保留
+    await wrapper.get('#create-title').setValue('新作业草稿')
+    await wrapper.get('#create-title').trigger('blur')
+    await flushPromises()
+    expect(wrapper.get('#create-title').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.get('[data-testid="create-course"] button').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.find('[data-testid="create-course-error"]').exists()).toBe(true)
+
+    // 选择课程后：课程红框与错误文案立即清除（失焦后也保持清除，无需再次点提交）
+    await selectCourse(wrapper, 10001)
+    await wrapper.get('[data-testid="create-course-wrap"]').trigger('focusout')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="create-course"] button').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.find('[data-testid="create-course-error"]').exists()).toBe(false)
+  })
+
+  it('T08：同名课程在筛选下拉与列表副行中展示学期、课程编码、教学班与人数', async () => {
+    const dupCourses = [
+      { id: 118, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', student_count: 149 },
+      { id: 140, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2025-2026 学年第二学期（春季）', term_status: 'closed', student_count: 70 },
+      { id: 152, code: 'AI101', title: 'Python 与 AI 实验全流程', term_name: '2026-2027 学年第二学期（春季）', term_status: 'planned', student_count: 0 },
+    ]
+    const dupOfferings = [
+      { id: 184, course_id: 118, status: 'active', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', class_name: '2024级人工智能重修与平行班', code: 'AI101-2026-2027-1-04', student_count: 36 },
+      { id: 169, course_id: 118, status: 'active', term_name: '2026-2027 学年第一学期（秋季）', term_status: 'active', class_name: '2025级人工智能1-2班旗舰班', code: 'AI101-2026-2027-1-01', student_count: 52 },
+      { id: 157, course_id: 140, status: 'active', term_name: '2025-2026 学年第二学期（春季）', term_status: 'closed', class_name: '2024级人工智能与计算机合班', code: 'AI101-2025-2026-2-01', student_count: 70 },
+      { id: 204, course_id: 152, status: 'active', term_name: '2026-2027 学年第二学期（春季）', term_status: 'planned', class_name: '2025级人工智能1-2班（下学期计划）', code: 'AI101-2026-2027-2-01', student_count: 0 },
+    ]
+    coursesAPI.list.mockResolvedValue({ data: { items: dupCourses, total: 3 } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: dupOfferings } })
+    assignmentsAPI.list.mockResolvedValue({ data: { items: [
+      listRow({ id: 661, title: '测试用作业', status: 'draft', course_id: 118, offering_id: null, progress: undefined }),
+      listRow({ id: 662, title: '重修班作业', status: 'published', course_id: 118, offering_id: 184 }),
+    ], total: 2 } })
+    const wrapper = await mountPage()
+    await flushPromises()
+    const filterOptions = wrapper.findAll('#assignment-course-filter option').map((o) => o.text())
+    expect(filterOptions[1]).toContain('2026-2027 学年第一学期（秋季）')
+    expect(filterOptions[1]).toContain('AI101')
+    expect(filterOptions[1]).toContain('2 个班')
+    expect(filterOptions[1]).toContain('88 人')
+    expect(filterOptions[2]).toContain('已结课')
+    expect(filterOptions[2]).toContain('AI101-2025-2026-2-01')
+    expect(filterOptions[3]).toContain('下学期/待开课')
+    expect(filterOptions[3]).toContain('0 人')
+    // 列表副行也包含学期/编码/人数辨识信息
+    expect(wrapper.get('tr[data-assignment-id="661"] .assignment-subline').text()).toContain('2026-2027 学年第一学期（秋季）')
+    expect(wrapper.get('tr[data-assignment-id="661"] .assignment-subline').text()).toContain('AI101')
+    expect(wrapper.get('tr[data-assignment-id="662"] .assignment-subline').text()).toContain('AI101-2026-2027-1-04')
+    expect(wrapper.get('tr[data-assignment-id="662"] .assignment-subline').text()).toContain('36 人')
   })
 })

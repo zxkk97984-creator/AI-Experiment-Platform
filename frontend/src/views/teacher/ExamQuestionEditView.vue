@@ -2,7 +2,7 @@
 // E03 / E04 试卷编辑与发布检查：
 // 编辑目录侧栏 + 主试卷区 + 考试设置/发布检查；保存草稿与确认发布分开；
 // 选择题/判断题/填空题使用单层 TeacherDialog 编辑，编程题与长测试配置使用整页编辑。
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -22,7 +22,7 @@ import { gradebookAPI } from '../../api/gradebook.js'
 import { examsAPI } from '../../api/exams.js'
 import { useAppStore } from '../../stores/app.js'
 import { taskEditorReturn } from '../../utils/taskEditorNavigation.js'
-import { parseStoredTime } from '../../utils/teacherTime.js'
+import { formatTeachingDateTime, parseStoredTime } from '../../utils/teacherTime.js'
 import {
   EXAM_KIND_OPTIONS, analyzeExamTiming, endFieldLabel, formatExamTime, formatScore, timingShortLabel,
 } from '../../components/teacher/exam/examMeta.js'
@@ -38,19 +38,14 @@ const loading = ref(true)
 const loadError = ref(false)
 const isAdmin = computed(() => route.meta?.role === 'admin' || String(route.path || '').startsWith('/admin'))
 const effectiveRole = computed(() => (isAdmin.value ? 'admin' : route.meta?.role))
-const returnNavigation = computed(() => taskEditorReturn({ role: effectiveRole.value, kind: 'exam', task: exam.value, query: route.query }))
-// From the A01 dashboard row action: keep the class context on the way back.
-const editorReturn = computed(() => {
-  if (route.query?.from === 'dashboard') {
-    if (isAdmin.value) return { destination: '/admin', label: '返回管理概览' }
-    const offeringId = route.query.offering_id
-    return {
-      destination: offeringId ? { path: '/teacher', query: { offering_id: String(offeringId) } } : '/teacher',
-      label: '返回工作台',
-    }
-  }
-  return returnNavigation.value
-})
+const initialHistoryBack = typeof window !== 'undefined' ? (window.history?.state?.back || '') : ''
+const editorReturn = computed(() => taskEditorReturn({
+  role: effectiveRole.value,
+  kind: 'exam',
+  task: exam.value,
+  query: route.query,
+  historyBack: initialHistoryBack,
+}))
 
 const settings = ref({
   title: '', duration_minutes: 60, start_at: null, end_at: null,
@@ -93,7 +88,17 @@ const csv = useTaskAudienceImport(exam, examsAPI, audienceWhitelistIds, audience
 const showForm = ref(false)
 const editingQ = ref(null)
 const questionSaving = ref(false)
-const questionError = ref('')
+const questionSubmitError = ref('')
+const questionFieldErrors = ref({})
+const questionSubmitted = ref(false)
+const QUESTION_FIELD_ORDER = ['prompt', 'points', 'choice', 'fill_blanks']
+const questionError = computed(() => {
+  if (questionSubmitError.value) return questionSubmitError.value
+  for (const field of QUESTION_FIELD_ORDER) {
+    if (questionFieldErrors.value[field]) return questionFieldErrors.value[field]
+  }
+  return ''
+})
 const creationCheck = ref(null)
 const aiConfigQid = ref(null)
 const choiceEditor = ref(null)
@@ -149,56 +154,144 @@ const editingIndex = computed(() => {
   return index >= 0 ? index + 1 : questions.value.length + 1
 })
 
-function applyExamToSettings(data) {
+const FALLBACK_GRADEBOOK_CATEGORY_KEYS = ['regular', 'labs', 'midterm', 'final']
+
+function normalizeIdList(values) {
+  return [...(values || [])]
+    .map(value => Number(value))
+    .filter(Number.isFinite)
+    .sort((a, b) => a - b)
+}
+
+function normalizeDurationValue(value) {
+  if (value === '' || value === null || value === undefined) return ''
+  const num = Number(value)
+  return Number.isFinite(num) ? num : value
+}
+
+function normalizeGradebookBinding(binding) {
+  const enabled = binding?.enabled !== false
+  return {
+    enabled,
+    category_key: enabled ? (binding?.category_key || null) : null,
+  }
+}
+
+function resolveInitialGradebookBinding(examData, bindingOptionsData) {
+  const defaultKey = EXAM_CATEGORY_BY_KIND[examData.exam_kind || 'quiz'] || ''
+  const requireChoice = (examData.exam_kind || 'quiz') === 'other'
+  const rawCategories = Array.isArray(bindingOptionsData?.categories) && bindingOptionsData.categories.length
+    ? bindingOptionsData.categories.map(item => item.key)
+    : FALLBACK_GRADEBOOK_CATEGORY_KEYS
+  const bindings = Array.isArray(bindingOptionsData?.bindings) ? bindingOptionsData.bindings : []
+  const bound = bindings.find(item => item.kind === 'exam' && Number(item.id) === Number(examId))
+  if (bound || examData.status === 'published') {
+    const category = bound?.category_key || (requireChoice ? null : defaultKey) || null
+    return { enabled: Boolean(bound?.enabled), category_key: category }
+  }
+  if (requireChoice && !rawCategories.includes(defaultKey)) {
+    return { enabled: true, category_key: null }
+  }
+  const preferred = rawCategories.includes(defaultKey) ? defaultKey : (rawCategories[0] || null)
+  return { enabled: true, category_key: preferred }
+}
+
+function onDateSettingUpdate(field, nextValue) {
+  const normalizedNext = canonicalIso(nextValue)
+  const original = exam.value?.[field]
+  if (normalizedNext && original) {
+    const nextMinute = formatTeachingDateTime(normalizedNext)
+    const origMinute = formatTeachingDateTime(original)
+    if (nextMinute && nextMinute === origMinute) {
+      settings.value[field] = canonicalIso(original)
+      return
+    }
+  }
+  settings.value[field] = normalizedNext
+}
+
+function onAudienceModeUpdate(value) {
+  // 已发布试卷的名单只读。选择器异步加载时的默认值不能改写考生范围。
+  if (exam.value?.status === 'draft') audienceMode.value = value
+}
+
+function applyExamToSettings(data, bindingOptionsData = null) {
   settings.value = {
-    title: data.title || '', duration_minutes: data.duration_minutes || 60,
+    title: data.title || '', duration_minutes: Number(data.duration_minutes ?? 60) || 60,
     start_at: canonicalIso(data.start_at), end_at: canonicalIso(data.end_at),
     exam_kind: data.exam_kind || 'quiz', timing_mode: data.timing_mode || 'unified',
     shuffle_questions: Boolean(data.shuffle_questions), shuffle_options: Boolean(data.shuffle_options),
     show_score_after_grading: Boolean(data.show_score_after_grading),
-    show_questions_after_review: Boolean(data.show_questions_after_review),
+    show_questions_after_review: Boolean(data.show_questions_after_review || data.show_answers_after_review),
     show_answers_after_review: Boolean(data.show_answers_after_review),
   }
-  gradebookBinding.value = { enabled: true, category_key: bindingDefaultKey.value || null }
-  makeupFor.value = data.makeup_for_id || null
+  gradebookBinding.value = resolveInitialGradebookBinding(data, bindingOptionsData)
+  makeupFor.value = data.makeup_for_id ? Number(data.makeup_for_id) : null
   makeupRule.value = data.makeup_rule || 'highest'
   audienceMode.value = data.audience_mode || 'all_enrolled'
   audienceClassIds.value = [...(data.audience_class_ids || [])]
   audienceWhitelistIds.value = [...(data.whitelist_student_ids || [])]
   audienceExcludedIds.value = [...(data.excluded_student_ids || [])]
 }
-function snapshotSettings() {
-  return JSON.stringify({
-    settings: settings.value,
-    audienceMode: audienceMode.value,
-    audienceClassIds: audienceClassIds.value,
-    audienceWhitelistIds: audienceWhitelistIds.value,
-    audienceExcludedIds: audienceExcludedIds.value,
-    makeupFor: makeupFor.value,
-    makeupRule: makeupRule.value,
-    gradebookBinding: gradebookBinding.value,
-  })
+function snapshotSettings(status = exam.value?.status) {
+  const s = settings.value
+  const snap = {
+    settings: {
+      title: String(s.title ?? ''),
+      duration_minutes: normalizeDurationValue(s.duration_minutes),
+      start_at: canonicalIso(s.start_at),
+      end_at: canonicalIso(s.end_at),
+      exam_kind: s.exam_kind || 'quiz',
+      timing_mode: s.timing_mode || 'unified',
+      shuffle_questions: Boolean(s.shuffle_questions),
+      shuffle_options: Boolean(s.shuffle_options),
+      show_score_after_grading: Boolean(s.show_score_after_grading),
+      show_questions_after_review: Boolean(s.show_questions_after_review),
+      show_answers_after_review: Boolean(s.show_answers_after_review),
+    },
+    audienceMode: audienceMode.value || 'all_enrolled',
+    audienceClassIds: normalizeIdList(audienceClassIds.value),
+    makeupFor: makeupFor.value == null || makeupFor.value === '' ? null : Number(makeupFor.value),
+    makeupRule: makeupFor.value ? (makeupRule.value || 'highest') : 'highest',
+  }
+  // 只有未发布且非补考的草稿会在本页保存/发布时提交 gradebook_binding；
+  // 已发布考试的计分归属由 GradebookBindingField 独立保存，不污染考试设置脏状态。
+  if (status === 'draft' && !snap.makeupFor) {
+    snap.gradebookBinding = normalizeGradebookBinding(gradebookBinding.value)
+  }
+  return JSON.stringify(snap)
 }
-const settingsDirty = computed(() => settingsReady.value && snapshotSettings() !== baseline.value)
+// CSV 导入会直接写入并回读名单；白名单和排除名单以最新回读结果为准。
+const settingsDirty = computed(() => settingsReady.value && (csv.dirty || snapshotSettings() !== baseline.value))
 
 async function load() {
   loading.value = true
   loadError.value = false
   try {
     const [eR, qR] = await Promise.all([examsAPI.get(examId), examsAPI.getQuestions(examId)])
-    exam.value = eR.data
-    questions.value = qR.data.items || []
+    const examData = eR.data
+    const questionItems = qR.data.items || []
     if (!settingsReady.value) {
-      applyExamToSettings(exam.value)
-      if (exam.value.offering_id) {
-        gradebookAPI.bindingOptions(exam.value.offering_id).then(({ data }) => {
-          originals.value = (data.exams || []).filter(e =>
-            e.id !== Number(examId) && (!e.has_makeup || e.id === exam.value.makeup_for_id),
+      let bindingOptionsData = null
+      if (examData?.offering_id) {
+        try {
+          const { data } = await gradebookAPI.bindingOptions(examData.offering_id)
+          bindingOptionsData = data || null
+          originals.value = (data?.exams || []).filter(e =>
+            e.id !== Number(examId) && (!e.has_makeup || e.id === examData.makeup_for_id),
           )
-        }).catch(() => { originals.value = [] })
+        } catch {
+          originals.value = []
+        }
       }
+      exam.value = examData
+      questions.value = questionItems
+      applyExamToSettings(examData, bindingOptionsData)
       settingsReady.value = true
       baseline.value = snapshotSettings()
+    } else {
+      exam.value = examData
+      questions.value = questionItems
     }
   } catch {
     if (!exam.value) loadError.value = true
@@ -249,10 +342,73 @@ function blankFormOrExisting(q) {
     grading_mode: q.grading_mode || (q.question_type === 'code' ? 'active' : 'legacy'),
   }
 }
+function resetQuestionValidation() {
+  questionSubmitError.value = ''
+  questionFieldErrors.value = {}
+  questionSubmitted.value = false
+}
+
+function validateChoiceOptions(choice, questionType) {
+  const options = choice?.options || []
+  if (options.length < 2) return '至少需要两个选项'
+  const keys = options.map(row => String(row.key || '').trim())
+  if (keys.some(key => !key)) return '选项标识不能为空'
+  if (new Set(keys).size !== keys.length) return '选项标识不能重复'
+  if (options.some(row => !String(row.text || '').trim())) return '选项内容不能为空'
+  const correctCount = options.filter(row => row.correct).length
+  if (questionType === 'single_choice' && correctCount !== 1) return '单选题必须设置一个正确答案'
+  if (questionType === 'multi_choice' && correctCount < 1) return '多选题至少需要一个正确答案'
+  return ''
+}
+
+function validateQuestionFields(current = form.value) {
+  const errors = {}
+  if (!String(current.prompt || '').trim()) errors.prompt = '请输入题目内容'
+  if (!(Number(current.points) > 0)) errors.points = '分值必须大于 0'
+  if (['single_choice', 'multi_choice'].includes(current.question_type)) {
+    const choiceErr = validateChoiceOptions(current.choice, current.question_type)
+    if (choiceErr) errors.choice = choiceErr
+  } else if (current.question_type === 'fill_blank') {
+    if (!current.fill_blanks?.length) {
+      errors.fill_blanks = '请至少插入一个空格'
+    } else if (current.fill_blanks.some(blank => !blank.accepted_answers?.length || blank.accepted_answers.some(answer => !String(answer || '').trim()))) {
+      errors.fill_blanks = '每个空格都必须填写至少一个标准答案'
+    }
+  }
+  return errors
+}
+
+function revalidateQuestionField(field) {
+  const all = validateQuestionFields()
+  const next = { ...questionFieldErrors.value }
+  if (all[field]) next[field] = all[field]
+  else delete next[field]
+  questionFieldErrors.value = next
+}
+
+function onQuestionFieldBlur(field) {
+  revalidateQuestionField(field)
+}
+
+function focusInvalidQuestionField(field) {
+  if (typeof document === 'undefined' || !field) return
+  const selectors = isCodeEditing.value
+    ? { prompt: '#exam-question-prompt-page', points: '#exam-question-points-page' }
+    : {
+      prompt: form.value.question_type === 'fill_blank' ? '.fill-editor textarea' : '#exam-question-prompt',
+      points: '#exam-question-points',
+      choice: '.choice-editor input',
+      fill_blanks: '.fill-editor input, .fill-editor button',
+    }
+  const target = document.querySelector(selectors[field])
+  target?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+  target?.focus?.()
+}
+
 function openAdd() {
   if (questionSaving.value) return
   creationCheck.value = null
-  questionError.value = ''
+  resetQuestionValidation()
   discardHint.value = false
   editingQ.value = null
   form.value = blankForm()
@@ -264,7 +420,7 @@ function openAdd() {
 function openEdit(q) {
   if (questionSaving.value) return
   creationCheck.value = null
-  questionError.value = ''
+  resetQuestionValidation()
   discardHint.value = false
   editingQ.value = q.id
   form.value = blankFormOrExisting(q)
@@ -276,6 +432,15 @@ function openEdit(q) {
 }
 function onQuestionTypeChange() {
   form.value.grading_mode = form.value.question_type === 'code' ? 'active' : 'legacy'
+  questionSubmitError.value = ''
+  if (questionSubmitted.value) {
+    questionFieldErrors.value = validateQuestionFields()
+  } else {
+    const next = { ...questionFieldErrors.value }
+    delete next.choice
+    delete next.fill_blanks
+    questionFieldErrors.value = next
+  }
 }
 function discardQuestion() {
   if (questionSaving.value) return
@@ -283,7 +448,7 @@ function discardQuestion() {
   showForm.value = false
   creationCheck.value = null
   editingQ.value = null
-  questionError.value = ''
+  resetQuestionValidation()
 }
 function requestCloseQuestion() {
   if (questionSaving.value) return
@@ -297,6 +462,22 @@ function finishEditing() {
   requestCloseQuestion()
 }
 watch(form, () => { if (discardHint.value) discardHint.value = false }, { deep: true })
+watch(() => form.value.prompt, () => {
+  questionSubmitError.value = ''
+  if (questionSubmitted.value || questionFieldErrors.value.prompt) revalidateQuestionField('prompt')
+})
+watch(() => form.value.points, () => {
+  questionSubmitError.value = ''
+  if (questionSubmitted.value || questionFieldErrors.value.points) revalidateQuestionField('points')
+})
+watch(() => form.value.choice, () => {
+  questionSubmitError.value = ''
+  if (questionSubmitted.value || questionFieldErrors.value.choice) revalidateQuestionField('choice')
+}, { deep: true })
+watch(() => form.value.fill_blanks, () => {
+  questionSubmitError.value = ''
+  if (questionSubmitted.value || questionFieldErrors.value.fill_blanks) revalidateQuestionField('fill_blanks')
+}, { deep: true })
 
 const functionName = computed(() => {
   const match = /^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/m.exec(form.value.starter_code || '')
@@ -343,17 +524,23 @@ async function reviewCreate() {
 
 async function save() {
   if (questionSaving.value || creationCheck.value || !showForm.value) return
+  questionSubmitError.value = ''
+  questionSubmitted.value = true
+  const fieldErrors = validateQuestionFields()
+  questionFieldErrors.value = fieldErrors
+  if (Object.keys(fieldErrors).length > 0) {
+    const firstField = QUESTION_FIELD_ORDER.find(field => fieldErrors[field])
+    const firstMessage = fieldErrors[firstField] || Object.values(fieldErrors)[0]
+    app.showToast(firstMessage, 'error')
+    nextTick(() => focusInvalidQuestionField(firstField))
+    return
+  }
   questionSaving.value = true
-  questionError.value = ''
   let pendingCreate = null
   const questionTypeAtSave = form.value.question_type
   try {
-    if (!form.value.prompt.trim()) throw new Error('请输入题目内容')
-    if (!(Number(form.value.points) > 0)) throw new Error('分值必须大于 0')
     const p = { question_type: form.value.question_type, prompt: form.value.prompt.trim(), points: form.value.points, order_index: editingQ.value ? undefined : questions.value.length }
     if (['single_choice', 'multi_choice'].includes(form.value.question_type)) {
-      const validationError = choiceEditor.value?.validate()
-      if (validationError) throw new Error(validationError)
       p.options = Object.fromEntries(form.value.choice.options.map(row => [row.key.trim(), row.text.trim()]))
       p.correct_answer = {
         correct: form.value.choice.options.filter(row => row.correct).map(row => row.key.trim()),
@@ -366,8 +553,6 @@ async function save() {
       p.correct_answer = { correct: [form.value.true_false_answer === 'F' ? 'F' : 'T'] }
       p.grading_mode = 'legacy'
     } else if (form.value.question_type === 'fill_blank') {
-      if (!form.value.fill_blanks.length) throw new Error('请至少插入一个空格')
-      if (form.value.fill_blanks.some(blank => !blank.accepted_answers.length || blank.accepted_answers.some(answer => !answer.trim()))) throw new Error('每个空格都必须填写至少一个标准答案')
       p.options = null
       p.correct_answer = {
         blanks: form.value.fill_blanks.map(blank => ({
@@ -394,6 +579,7 @@ async function save() {
       pendingCreate = null
     }
     creationCheck.value = null
+    resetQuestionValidation()
     await load()
     formSnapshot.value = JSON.stringify(form.value)
     app.showToast(questionTypeAtSave === 'code' ? '基础信息已保存，可继续配置测试与 AI 评分' : '题目已保存', 'success')
@@ -409,7 +595,7 @@ async function save() {
       await reviewCreate()
     } else {
       const message = e.response?.data?.detail?.message || e.message || '保存失败'
-      questionError.value = message
+      questionSubmitError.value = message
       app.showToast(message, 'error')
     }
   } finally {
@@ -522,24 +708,28 @@ async function saveSettings({ publish = false, unpublish = false } = {}) {
   try {
     const s = settings.value
     const payload = {
-      title: s.title.trim(), duration_minutes: Number(s.duration_minutes),
-      exam_kind: s.exam_kind, timing_mode: s.timing_mode,
-      shuffle_questions: Boolean(s.shuffle_questions),
-      shuffle_options: Boolean(s.shuffle_options),
       show_score_after_grading: s.show_score_after_grading,
       show_questions_after_review: s.show_questions_after_review || s.show_answers_after_review,
       show_answers_after_review: s.show_answers_after_review,
-      audience_mode: audienceMode.value,
-      audience_class_ids: audienceClassIds.value,
-      whitelist_student_ids: audienceWhitelistIds.value,
-      excluded_student_ids: audienceExcludedIds.value,
     }
-    // 日期只在语义上真正变化时回写，避免 TeacherDateTimeField 的格式/时区显示差异误提交旧时间。
-    if (canonicalIso(s.start_at) !== canonicalIso(exam.value?.start_at)) payload.start_at = s.start_at || null
-    if (canonicalIso(s.end_at) !== canonicalIso(exam.value?.end_at)) payload.end_at = s.end_at || null
-    if (makeupFor.value || exam.value?.makeup_for_id) {
-      payload.makeup_for_id = makeupFor.value
-      payload.makeup_rule = makeupFor.value ? makeupRule.value : null
+    if (exam.value?.status === 'draft') {
+      Object.assign(payload, {
+        title: s.title.trim(), duration_minutes: Number(s.duration_minutes),
+        exam_kind: s.exam_kind, timing_mode: s.timing_mode,
+        shuffle_questions: Boolean(s.shuffle_questions),
+        shuffle_options: Boolean(s.shuffle_options),
+        audience_mode: audienceMode.value,
+        audience_class_ids: [...audienceClassIds.value],
+        whitelist_student_ids: [...audienceWhitelistIds.value],
+        excluded_student_ids: [...audienceExcludedIds.value],
+      })
+      // 日期只在语义上真正变化时回写，避免显示精度和时区差异误提交旧时间。
+      if (canonicalIso(s.start_at) !== canonicalIso(exam.value?.start_at)) payload.start_at = s.start_at || null
+      if (canonicalIso(s.end_at) !== canonicalIso(exam.value?.end_at)) payload.end_at = s.end_at || null
+      if (makeupFor.value || exam.value?.makeup_for_id) {
+        payload.makeup_for_id = makeupFor.value
+        payload.makeup_rule = makeupFor.value ? makeupRule.value : null
+      }
     }
     if (publish) {
       payload.status = 'published'
@@ -547,27 +737,26 @@ async function saveSettings({ publish = false, unpublish = false } = {}) {
       if (!makeupFor.value && exam.value?.status !== 'published') payload.gradebook_binding = gradebookBinding.value
     }
     if (unpublish) payload.status = 'draft'
+    // 只确认本次发出的设置，更新或回读请求在途时教师仍可继续编辑。
+    const submitted = snapshotSettings(payload.status)
     const response = await examsAPI.update(examId, payload)
     const updated = response?.data
     if (updated) {
-      exam.value = updated
-      if (updated.show_questions_after_review != null) settings.value.show_questions_after_review = Boolean(updated.show_questions_after_review)
-      if (updated.show_answers_after_review != null) settings.value.show_answers_after_review = Boolean(updated.show_answers_after_review)
+      exam.value = { ...(exam.value || {}), ...updated }
     }
     if (publish && updated?.status !== 'published') {
       publishError.value = '服务端尚未确认发布，已重新读取当前生效版本，请核对发布检查后重试。'
       await load()
-      baseline.value = snapshotSettings()
       return false
     }
-    baseline.value = snapshotSettings()
+    baseline.value = submitted
     await load()
     if (publish) {
       app.showToast('考试已发布，学生将按服务器时间看到考试', 'success')
     } else if (unpublish) {
       app.showToast('已取消发布，可以继续编辑试题', 'success')
     } else {
-      app.showToast('考试草稿已保存', 'success')
+      app.showToast(settingsDirty.value ? '已保存提交时的设置，后续修改仍需保存' : '考试设置已保存', 'success')
     }
     return true
   } catch (error) {
@@ -749,12 +938,14 @@ onBeforeUnmount(() => {
               </div>
               <div class="ta-field">
                 <label for="exam-question-points-page">分值</label>
-                <input id="exam-question-points-page" v-model.number="form.points" class="ta-input" type="number" min="0.1" step="0.1" :disabled="questionSaving" />
+                <input id="exam-question-points-page" v-model.number="form.points" class="ta-input" type="number" min="0.1" step="0.1" :aria-invalid="questionFieldErrors.points ? 'true' : undefined" :disabled="questionSaving" @blur="onQuestionFieldBlur('points')" />
+                <p v-if="questionFieldErrors.points" class="ta-error" role="alert" data-testid="question-points-error">{{ questionFieldErrors.points }}</p>
               </div>
             </div>
             <div class="ta-field">
               <label for="exam-question-prompt-page">题目内容</label>
-              <textarea id="exam-question-prompt-page" v-model="form.prompt" class="ta-textarea" rows="3" placeholder="输入题目内容" :disabled="questionSaving"></textarea>
+              <textarea id="exam-question-prompt-page" v-model="form.prompt" class="ta-textarea" rows="3" placeholder="输入题目内容" :aria-invalid="questionFieldErrors.prompt ? 'true' : undefined" :disabled="questionSaving" @blur="onQuestionFieldBlur('prompt')"></textarea>
+              <p v-if="questionFieldErrors.prompt" class="ta-error" role="alert" data-testid="question-prompt-error">{{ questionFieldErrors.prompt }}</p>
             </div>
             <ExamCodeQuestionForm
               :form="form"
@@ -874,11 +1065,11 @@ onBeforeUnmount(() => {
               </div>
               <div class="form-group">
                 <label for="exam-start">开始时间</label>
-                <TeacherDateTimeField id="exam-start" :model-value="settings.start_at" aria-label="开始时间" placeholder="例如 2026-12-18 09:00" :disabled="exam?.status !== 'draft' || settingsSaving" @update:model-value="settings.start_at = $event" />
+                <TeacherDateTimeField id="exam-start" :model-value="settings.start_at" aria-label="开始时间" placeholder="例如 2026-12-18 09:00" :disabled="exam?.status !== 'draft' || settingsSaving" @update:model-value="onDateSettingUpdate('start_at', $event)" />
               </div>
               <div class="form-group">
                 <label for="exam-end">{{ endFieldLabel(settings.timing_mode) }}</label>
-                <TeacherDateTimeField id="exam-end" :model-value="settings.end_at" :aria-label="endFieldLabel(settings.timing_mode)" placeholder="例如 2026-12-18 09:15" :invalid="!timingCheck.valid" :disabled="exam?.status !== 'draft' || settingsSaving" @update:model-value="settings.end_at = $event" />
+                <TeacherDateTimeField id="exam-end" :model-value="settings.end_at" :aria-label="endFieldLabel(settings.timing_mode)" placeholder="例如 2026-12-18 09:15" :invalid="!timingCheck.valid" :disabled="exam?.status !== 'draft' || settingsSaving" @update:model-value="onDateSettingUpdate('end_at', $event)" />
                 <p v-if="!timingCheck.valid" class="ta-error" role="alert">{{ timingCheck.error }}</p>
               </div>
               <div class="form-group">
@@ -936,7 +1127,7 @@ onBeforeUnmount(() => {
                 :excluded-ids="audienceExcludedIds"
                 :disabled="exam?.status !== 'draft' || settingsSaving || loadingCandidates"
                 :csv="csv"
-                @update:audience-mode="audienceMode = $event"
+                @update:audience-mode="onAudienceModeUpdate"
                 @update:class-ids="audienceClassIds = $event"
                 @update:whitelist-ids="audienceWhitelistIds = $event"
                 @update:excluded-ids="audienceExcludedIds = $event"
@@ -1030,16 +1221,19 @@ onBeforeUnmount(() => {
           </div>
           <div class="ta-field">
             <label for="exam-question-points">分值</label>
-            <input id="exam-question-points" v-model.number="form.points" class="ta-input modal-field" type="number" min="0.1" step="0.1" :disabled="questionSaving" />
+            <input id="exam-question-points" v-model.number="form.points" class="ta-input modal-field" type="number" min="0.1" step="0.1" :aria-invalid="questionFieldErrors.points ? 'true' : undefined" :disabled="questionSaving" @blur="onQuestionFieldBlur('points')" />
+            <p v-if="questionFieldErrors.points" class="ta-error" role="alert" data-testid="question-points-error">{{ questionFieldErrors.points }}</p>
           </div>
         </div>
         <div v-if="form.question_type !== 'fill_blank'" class="ta-field">
           <label for="exam-question-prompt">题目内容</label>
-          <textarea id="exam-question-prompt" v-model="form.prompt" rows="3" class="ta-textarea modal-field" placeholder="输入题目内容" :disabled="questionSaving"></textarea>
+          <textarea id="exam-question-prompt" v-model="form.prompt" rows="3" class="ta-textarea modal-field" placeholder="输入题目内容" :aria-invalid="questionFieldErrors.prompt ? 'true' : undefined" :disabled="questionSaving" @blur="onQuestionFieldBlur('prompt')"></textarea>
+          <p v-if="questionFieldErrors.prompt" class="ta-error" role="alert" data-testid="question-prompt-error">{{ questionFieldErrors.prompt }}</p>
         </div>
 
         <template v-if="['single_choice', 'multi_choice'].includes(form.question_type)">
           <ChoiceOptionsEditor ref="choiceEditor" v-model="form.choice" :question-type="form.question_type" />
+          <p v-if="questionFieldErrors.choice" class="ta-error" role="alert" data-testid="question-choice-error">{{ questionFieldErrors.choice }}</p>
         </template>
 
         <template v-else-if="form.question_type === 'true_false'">
@@ -1055,6 +1249,8 @@ onBeforeUnmount(() => {
 
         <template v-else-if="form.question_type === 'fill_blank'">
           <FillBlankEditor v-model="form.fill_blanks" :prompt="form.prompt" @update:prompt="form.prompt = $event" />
+          <p v-if="questionFieldErrors.prompt" class="ta-error" role="alert" data-testid="question-prompt-error">{{ questionFieldErrors.prompt }}</p>
+          <p v-if="questionFieldErrors.fill_blanks" class="ta-error" role="alert" data-testid="question-blanks-error">{{ questionFieldErrors.fill_blanks }}</p>
         </template>
 
         <div v-if="creationCheck" class="creation-check ta-alert is-warning" role="alert">

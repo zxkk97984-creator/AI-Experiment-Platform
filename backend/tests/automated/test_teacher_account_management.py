@@ -620,3 +620,63 @@ def test_worker_class_unique_conflict_aborts_whole_import(
         assert db.scalar(select(AdministrativeClass).where(
             AdministrativeClass.code == 'AUTO-DUP')).name == '抢先重复班'
     assert audit_rows(db_session_factory, action='batch.complete') == []
+
+
+def test_audit_events_sort_by_created_at_and_filter_by_time_range(client, db_session_factory, test_settings):
+    """A05：审计事件默认按操作时间倒序，支持时间正序/编号倒序与时间范围筛选。"""
+    from datetime import datetime, timezone
+    from app.models import AuditEvent
+
+    school = school_setup(client, db_session_factory, test_settings)
+    with db_session_factory() as db:
+        # 刻意让更大 id 对应更早年份，复现跨年种子记录按 id 排序导致时间乱序的问题
+        e_2025 = AuditEvent(
+            actor_id=school.admin.id, action='password.change', target_type='user',
+            target_id='9001', created_at=datetime(2025, 9, 12, 15, 59, 45, tzinfo=timezone.utc),
+        )
+        e_2024 = AuditEvent(
+            actor_id=school.admin.id, action='password.change', target_type='user',
+            target_id='9002', created_at=datetime(2024, 8, 30, 14, 39, 7, tzinfo=timezone.utc),
+        )
+        e_2023 = AuditEvent(
+            actor_id=school.admin.id, action='password.change', target_type='user',
+            target_id='9003', created_at=datetime(2023, 8, 23, 17, 32, 8, tzinfo=timezone.utc),
+        )
+        db.add_all([e_2025, e_2024, e_2023])
+        db.commit()
+        ids = (e_2025.id, e_2024.id, e_2023.id)
+
+    base = f'{API}/admin/audit-events'
+    # 默认 time_desc：2025 -> 2024 -> 2023（即使 2023 的 id 最大）
+    desc = client.get(base, headers=school.admin_headers, params={'action': 'password.change'})
+    assert desc.status_code == 200, desc.text
+    assert desc.json()['sort'] == 'time_desc'
+    assert [item['target_id'] for item in desc.json()['items']] == ['9001', '9002', '9003']
+    assert desc.json()['items'][0]['actor_name']
+
+    # time_asc：2023 -> 2024 -> 2025
+    asc = client.get(base, headers=school.admin_headers, params={'action': 'password.change', 'sort': 'time_asc'})
+    assert asc.status_code == 200, asc.text
+    assert [item['target_id'] for item in asc.json()['items']] == ['9003', '9002', '9001']
+
+    # id_desc：按记录编号倒序（最大 id 在前）
+    by_id = client.get(base, headers=school.admin_headers, params={'action': 'password.change', 'sort': 'id_desc'})
+    assert by_id.status_code == 200, by_id.text
+    assert [item['id'] for item in by_id.json()['items']] == sorted(ids, reverse=True)
+
+    # 时间范围筛选：仅 2024 年记录
+    ranged = client.get(base, headers=school.admin_headers, params={
+        'action': 'password.change',
+        'start_at': '2024-01-01T00:00:00Z',
+        'end_at': '2024-12-31T23:59:59Z',
+    })
+    assert ranged.status_code == 200, ranged.text
+    assert [item['target_id'] for item in ranged.json()['items']] == ['9002']
+
+    # 非法时间范围：start_at > end_at 返回 422
+    invalid = client.get(base, headers=school.admin_headers, params={
+        'start_at': '2025-10-01T00:00:00Z',
+        'end_at': '2025-09-01T00:00:00Z',
+    })
+    assert invalid.status_code == 422
+    assert invalid.json()['detail']['code'] == 'INVALID_TIME_RANGE'

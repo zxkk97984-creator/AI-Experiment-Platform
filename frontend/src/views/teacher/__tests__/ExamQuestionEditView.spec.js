@@ -39,6 +39,7 @@ vi.mock('../../../api/offerings.js', () => ({
 import { examsAPI } from '../../../api/exams.js'
 import { gradingVersionsAPI } from '../../../api/gradingVersions.js'
 import { gradebookAPI } from '../../../api/gradebook.js'
+import { offeringsAPI } from '../../../api/offerings.js'
 import { useAppStore } from '../../../stores/app.js'
 import { fromTeachingLocal } from '../../../utils/teacherTime.js'
 import ExamQuestionEditView from '../ExamQuestionEditView.vue'
@@ -115,11 +116,23 @@ describe('ExamQuestionEditView（E03/E04）', () => {
       expect(wrapper.text()).toContain('第 3 行')
       expect(wrapper.text()).toContain('学生不在本班')
       expect(wrapper.text()).toContain('学生 #3')
+      expect(wrapper.find('.unsaved-hint').exists()).toBe(true)
       await wrapper.get('.save-settings').trigger('click')
       await flushPromises()
       expect(examsAPI.update).toHaveBeenCalledWith('8', expect.objectContaining({
         title: '未保存标题', whitelist_student_ids: [1, 3],
       }))
+    })
+
+    it('名单已写入并回读后无需再次保存，随后手动移除学生仍提示未保存', async () => {
+      const wrapper = await openEditor()
+      examsAPI.importAudienceStudents.mockResolvedValueOnce({ data: { created: 1 } })
+      examsAPI.get.mockResolvedValueOnce({ data: draftExam({ whitelist_student_ids: [1, 3] }) })
+      await upload(wrapper)
+      expect(wrapper.text()).toContain('学生 #3')
+      expect(wrapper.find('.unsaved-hint').exists()).toBe(false)
+      await wrapper.get('.student-tag button').trigger('click')
+      expect(wrapper.find('.unsaved-hint').exists()).toBe(true)
     })
 
     for (const skipped of [0, 2]) it(`没有有效行（跳过 ${skipped} 行）不报成功、不刷新编辑器`, async () => {
@@ -369,8 +382,11 @@ describe('ExamQuestionEditView（E03/E04）', () => {
     binding.mockRestore()
 
     for (const [role, query, destination, label] of [
-      ['admin', {}, '/admin/offerings', '返回授课安排'],
+      ['admin', {}, '/admin/exams', '返回考试列表'],
+      ['admin', { from: 'offerings' }, '/admin/offerings', '返回授课安排'],
+      ['admin', { from: 'exams', return_tab: 'upcoming', return_page: '2', return_q: '期末' }, { path: '/admin/exams', query: { tab: 'upcoming', page: '2', q: '期末' } }, '返回考试列表'],
       ['teacher', {}, '/teacher/exams', '返回考试列表'],
+      ['teacher', { from: 'exams', return_tab: 'draft', return_page: '2', offering_id: '184' }, { path: '/teacher/exams', query: { tab: 'draft', page: '2', offering_id: '184' } }, '返回考试列表'],
     ]) {
       navigation.route = { params: { id: '8' }, query, meta: { role } }
       examsAPI.get.mockRejectedValueOnce(new Error('unavailable'))
@@ -638,6 +654,161 @@ describe('ExamQuestionEditView（E03/E04）', () => {
     await wrapper.get('.ta-dialog-foot .ta-btn-ghost').trigger('click')
     await nextTick()
     expect(wrapper.find('.ta-dialog').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each(['admin', 'teacher'])('T02/A01：%s 已发布考试的名单延迟加载不会抹掉刚改的公开策略', async (role) => {
+    navigation.route.meta.role = role
+    const exam = draftExam({ status: 'published', course_id: 101, offering_id: 109, audience_mode: 'selected_classes', audience_class_ids: [1] })
+    examsAPI.get.mockResolvedValue({ data: exam })
+    const binding = vi.spyOn(gradebookAPI, 'bindingOptions').mockResolvedValue({ data: { exams: [] } })
+    let resolveStudents
+    offeringsAPI.students.mockReturnValueOnce(new Promise(resolve => { resolveStudents = resolve }))
+    const wrapper = mountEditor()
+    await flushPromises()
+    expect(offeringsAPI.students).toHaveBeenCalledWith(109)
+    expect(window.__daiTeacherDirty).toBe(false)
+    await wrapper.get('#score-visibility').setValue('after_grading')
+    expect(window.__daiTeacherDirty).toBe(true)
+    resolveStudents({ data: { items: [] } })
+    await flushPromises()
+    expect(window.__daiTeacherDirty).toBe(true)
+    expect(wrapper.find('.unsaved-hint').exists()).toBe(true)
+    await wrapper.get('#score-visibility').setValue('hidden')
+    expect(window.__daiTeacherDirty).toBe(false)
+    await wrapper.get('#review-visibility').setValue('questions_only')
+    await wrapper.get('.save-settings').trigger('click')
+    await flushPromises()
+    const payload = examsAPI.update.mock.calls[0][1]
+    expect(payload.show_questions_after_review).toBe(true)
+    expect(payload).not.toHaveProperty('audience_mode')
+    expect(payload).not.toHaveProperty('whitelist_student_ids')
+    binding.mockRestore()
+  })
+
+  it('T02：保存和回读期间的编辑不被旧响应覆盖，恢复到已提交版本才清除提示', async () => {
+    examsAPI.get.mockResolvedValueOnce({ data: draftExam() })
+    const wrapper = mountEditor()
+    await flushPromises()
+    let resolveSave, resolveRefresh
+    examsAPI.update.mockReturnValueOnce(new Promise(resolve => { resolveSave = resolve }))
+    examsAPI.get.mockReturnValueOnce(new Promise(resolve => { resolveRefresh = resolve }))
+    await wrapper.get('#exam-title').setValue('已提交的标题')
+    await wrapper.get('.save-settings').trigger('click')
+    const saved = draftExam({ ...examsAPI.update.mock.calls[0][1] })
+    await wrapper.get('#review-visibility').setValue('questions_and_answers')
+    resolveSave({ data: saved })
+    await flushPromises()
+    expect(wrapper.get('#review-visibility').element.value).toBe('questions_and_answers')
+    expect(window.__daiTeacherDirty).toBe(true)
+    await wrapper.get('#exam-title').setValue('回读期间的新标题')
+    resolveRefresh({ data: saved })
+    await flushPromises()
+    expect(wrapper.get('#exam-title').element.value).toBe('回读期间的新标题')
+    expect(window.__daiTeacherDirty).toBe(true)
+    await wrapper.get('#review-visibility').setValue('hidden')
+    expect(window.__daiTeacherDirty).toBe(true)
+    await wrapper.get('#exam-title').setValue('已提交的标题')
+    expect(window.__daiTeacherDirty).toBe(false)
+  })
+
+  it('T02/A01：已发布与草稿考试在异步加载并规范化后初始干净，不误报未保存；修改后标脏，改回或保存后清除', async () => {
+    const bindingSpy = vi.spyOn(gradebookAPI, 'bindingOptions').mockResolvedValue({
+      data: {
+        exams: [],
+        bindings: [],
+        categories: [{ key: 'custom_cat', title: '自定义分类' }],
+      },
+    })
+    // 复现线上 405/430：已发布且带 offering_id、gradebook_columns 无绑定记录、时间含秒数
+    examsAPI.get.mockResolvedValue({
+      data: {
+        id: 405, title: 'Python 与 AI 实验全流程 章节测验', status: 'published',
+        exam_kind: 'quiz', timing_mode: 'unified', course_id: 118, offering_id: 184,
+        duration_minutes: 45, start_at: '2026-12-25T14:15:38', end_at: '2026-12-26T14:15:38',
+        audience_mode: 'all_enrolled', whitelist_student_ids: [], excluded_student_ids: [],
+      },
+    })
+    const publishedWrapper = mountEditor()
+    await flushPromises()
+    await nextTick()
+    await flushPromises()
+    expect(publishedWrapper.find('.unsaved-hint').exists()).toBe(false)
+    expect(window.__daiTeacherDirty).toBe(false)
+    // 真实修改公开策略 -> 标脏；改回原值 -> 恢复干净
+    await publishedWrapper.get('#score-visibility').setValue('after_grading')
+    await nextTick()
+    expect(publishedWrapper.find('.unsaved-hint').exists()).toBe(true)
+    expect(window.__daiTeacherDirty).toBe(true)
+    await publishedWrapper.get('#score-visibility').setValue('hidden')
+    await nextTick()
+    expect(publishedWrapper.find('.unsaved-hint').exists()).toBe(false)
+    expect(window.__daiTeacherDirty).toBe(false)
+    publishedWrapper.unmount()
+
+    // 草稿带自定义成绩册分类：加载完成锁定基线后仍为干净；聚焦并失焦未改动日期不误标脏；编辑后保存清除脏状态
+    examsAPI.get.mockResolvedValue({
+      data: {
+        id: 457, title: '测试考试（勿发布）', status: 'draft',
+        exam_kind: 'quiz', timing_mode: 'unified', course_id: 118, offering_id: 184,
+        duration_minutes: 60, start_at: '2026-12-30T02:00:38Z', end_at: '2026-12-30T03:00:38Z',
+        audience_mode: 'all_enrolled', whitelist_student_ids: [], excluded_student_ids: [],
+      },
+    })
+    const draftWrapper = mountEditor()
+    await flushPromises()
+    await nextTick()
+    await flushPromises()
+    expect(draftWrapper.find('.unsaved-hint').exists()).toBe(false)
+    expect(window.__daiTeacherDirty).toBe(false)
+    await draftWrapper.get('#exam-start').trigger('blur')
+    await nextTick()
+    expect(draftWrapper.find('.unsaved-hint').exists()).toBe(false)
+    await draftWrapper.get('#exam-title').setValue('新标题')
+    await nextTick()
+    expect(draftWrapper.find('.unsaved-hint').exists()).toBe(true)
+    await draftWrapper.get('.save-settings').trigger('click')
+    await flushPromises()
+    expect(draftWrapper.find('.unsaved-hint').exists()).toBe(false)
+    expect(window.__daiTeacherDirty).toBe(false)
+    draftWrapper.unmount()
+    bindingSpy.mockRestore()
+  })
+
+  it('T05：新建空题目保存报错后，输入题干与完善选项立即清除对应错误且保留未解决错误', async () => {
+    const wrapper = mountEditor()
+    await flushPromises()
+    await wrapper.get('.add-question').trigger('click')
+    await nextTick()
+    // 默认单选题，空题干 + 空选项 -> 点击保存触发完整校验
+    await wrapper.get('.ta-dialog-foot .save-question').trigger('click')
+    await nextTick()
+    expect(examsAPI.createQuestion).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="question-prompt-error"]').text()).toContain('请输入题目内容')
+    expect(wrapper.get('[data-testid="question-choice-error"]').text()).toContain('选项内容不能为空')
+    expect(wrapper.get('.question-error').text()).toContain('请输入题目内容')
+
+    // 输入题干 -> 题干错误立即消失，底部不再残留「请输入题目内容」，同时保留选项未解决错误
+    await wrapper.get('#exam-question-prompt').setValue('Python 中用于定义函数的关键字是？')
+    await nextTick()
+    expect(wrapper.find('[data-testid="question-prompt-error"]').exists()).toBe(false)
+    expect(wrapper.get('#exam-question-prompt').attributes('aria-invalid')).toBeUndefined()
+    expect(wrapper.get('[data-testid="question-choice-error"]').text()).toContain('选项内容不能为空')
+    expect(wrapper.get('.question-error').text()).toContain('选项内容不能为空')
+    expect(wrapper.get('.question-error').text()).not.toContain('请输入题目内容')
+
+    // 填写两个选项内容 -> 校验即时更新为「单选题必须设置一个正确答案」
+    await wrapper.findAll('.choice-editor input[aria-label="选项内容"]')[0].setValue('def')
+    await nextTick()
+    await wrapper.findAll('.choice-editor input[aria-label="选项内容"]')[1].setValue('func')
+    await nextTick()
+    expect(wrapper.get('[data-testid="question-choice-error"]').text()).toContain('单选题必须设置一个正确答案')
+
+    // 勾选正确答案 -> 所有校验错误立即清空，无需再次点击保存
+    await wrapper.findAll('.choice-editor input[type="radio"]')[0].setValue(true)
+    await nextTick()
+    expect(wrapper.find('[data-testid="question-choice-error"]').exists()).toBe(false)
+    expect(wrapper.find('.question-error').exists()).toBe(false)
     wrapper.unmount()
   })
 })

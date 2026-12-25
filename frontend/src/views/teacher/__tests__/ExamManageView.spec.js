@@ -393,7 +393,7 @@ describe('考试管理页 ExamManageView（E01）', () => {
     await flushPromises()
     expect(examsAPI.create).toHaveBeenCalledTimes(2)
     expect(wrapper.find('.ta-dialog').exists()).toBe(false)
-    expect(pushMock).toHaveBeenCalledWith('/teacher/exams/23/edit')
+    expect(pushMock).toHaveBeenCalledWith({ path: '/teacher/exams/23/edit', query: { from: 'exams' } })
     expect(showToastMock).toHaveBeenCalledWith(expect.stringContaining('考试草稿已创建'), 'success')
     wrapper.unmount()
   })
@@ -429,6 +429,64 @@ describe('考试管理页 ExamManageView（E01）', () => {
     const row = wrapper.findAll('tbody tr').find(tr => tr.text().includes('管理员考试'))
     await row.get('.exam-row-action').trigger('click')
     expect(pushMock).toHaveBeenLastCalledWith('/admin/exams/10/grades')
+    wrapper.unmount()
+  })
+
+  it('A04/A05：列表展示完整年份与时区及课程教学班标识，进入编辑页携带来源与筛选分页参数', async () => {
+    navigation.route = {
+      path: '/admin/exams',
+      params: {},
+      query: { tab: 'upcoming', kind: 'final', q: '期末', page: '2', size: '20' },
+    }
+    examsAPI.list.mockResolvedValue({
+      data: {
+        total: 25,
+        items: [{
+          id: 430,
+          title: '人工智能导论 期末考试',
+          status: 'published',
+          exam_kind: 'final',
+          timing_mode: 'unified',
+          course_id: 129,
+          course_title: '人工智能导论',
+          offering_id: 200,
+          offering_code: 'AI102-2026-2027-1-02',
+          class_name: '人工智能导论 · 2026级人工智能与计算机合班',
+          term_name: '2026-2027 学年第一学期（秋季）',
+          start_at: '2027-01-04T09:00:00Z',
+          end_at: '2027-01-06T15:00:00Z',
+          server_now: '2026-12-24T00:00:00Z',
+          eligible_count: 45,
+          expected_count: 45,
+          not_entered_count: 45,
+          in_progress_count: 0,
+          submitted_total: 0,
+          submitted_breakdown: { submitted: 0, grading: 0, review_required: 0, graded: 0 },
+        }],
+      },
+    })
+    const wrapper = await mountPage()
+    expect(wrapper.get('.exam-manage-table thead').text()).toContain('开考时间（UTC+8）')
+    const row = rowByTitle(wrapper, '人工智能导论 期末考试')
+    expect(row.get('.start-datetime').text()).toBe('2027-01-04 17:00')
+    expect(row.get('.start-tz').text()).toContain('UTC+8')
+    expect(row.get('.exam-cell-context').text()).toContain('人工智能导论')
+    expect(row.get('.exam-cell-context').text()).toContain('AI102-2026-2027-1-02')
+    expect(row.get('.exam-cell-context').text()).toContain('2026级人工智能与计算机合班')
+    expect(row.get('.exam-cell-context').text()).toContain('2026-2027 学年第一学期（秋季）')
+
+    await row.get('.exam-row-action').trigger('click')
+    expect(pushMock).toHaveBeenLastCalledWith({
+      path: '/admin/exams/430/edit',
+      query: {
+        from: 'exams',
+        return_tab: 'upcoming',
+        return_kind: 'final',
+        return_q: '期末',
+        return_page: '2',
+        return_size: '20',
+      },
+    })
     wrapper.unmount()
   })
 })

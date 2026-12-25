@@ -3,7 +3,7 @@
  * TeacherDialog 单层 + TeacherSelect 两行识别（无嵌套课程弹窗/手输 ID）+ TeacherDateTimeField；
  * 动态字段名/示例、短窗口解释与三种纠正方式、失败保留、提交防重入、键盘/直接输入/月切换/时区。
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import ExamCreateDialog from '../ExamCreateDialog.vue'
@@ -217,14 +217,26 @@ describe('ExamCreateDialog 创建考试（E02/E10）', () => {
   })
 
   it('结束时间早于开始时间时字段旁报错并禁止提交', async () => {
+    const scrollSpy = vi.fn()
+    Element.prototype.scrollIntoView = scrollSpy
     mountDialog()
     await wrapper.get('#exam-create-title').setValue('倒序时间')
     await pickCourse('大数据合班')
     await typeDate('exam-create-start', '2026-12-18 10:00')
     await typeDate('exam-create-end', '2026-12-18 09:00')
-    expect(wrapper.text()).toContain('统一收卷时间必须晚于开始时间')
+    await nextTick()
+    const inlineError = wrapper.get('[data-testid="exam-time-error"]')
+    expect(inlineError.text()).toContain('统一收卷时间必须晚于开始时间')
+    expect(wrapper.get('[data-field="end"]').element.contains(inlineError.element)).toBe(true)
+    expect(scrollSpy).toHaveBeenCalled()
+    const footerCue = wrapper.get('[data-testid="create-footer-error"]')
+    expect(footerCue.text()).toContain('统一收卷时间必须晚于开始时间')
+    await footerCue.trigger('click')
+    expect(document.activeElement).toBe(wrapper.get('#exam-create-end').element)
     expect(wrapper.get('[data-action="save-exam"]').attributes('disabled')).toBeDefined()
-    await wrapper.get('[data-action="save-exam"]').trigger('click')
+    await wrapper.get('#exam-create-form').trigger('submit')
+    await nextTick()
+    expect(document.activeElement).toBe(wrapper.get('#exam-create-end').element)
     expect(wrapper.emitted('save')).toBeUndefined()
   })
 

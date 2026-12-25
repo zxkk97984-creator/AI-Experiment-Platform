@@ -316,15 +316,28 @@ function remainingTime(item) {
 }
 function originalScoreText(item) {
   if (item.score == null) return '—'
+  const rawFrozen = item.frozen_total_score ?? item.max_score
+  const frozenMax = Number(rawFrozen)
+  if (rawFrozen != null && Number.isFinite(frozenMax) && frozenMax > 0) {
+    return `${formatScore(item.score)} / ${formatScore(frozenMax)}`
+  }
+  const hasSnapshotMetadata = item.points_snapshot_complete === false
+    || Object.prototype.hasOwnProperty.call(item, 'frozen_total_score')
+    || Object.prototype.hasOwnProperty.call(item, 'max_score')
+  if (hasSnapshotMetadata) return formatScore(item.score)
   const totalScore = Number(exam.value?.total_score)
   return Number.isFinite(totalScore) && totalScore > 0 ? `${formatScore(item.score)} / ${formatScore(totalScore)}` : formatScore(item.score)
 }
 function percentageText(item) {
+  const status = item.submission_status ?? item.status
+  if (status && status !== 'graded') return '—'
+  if (item.score == null) return '—'
   const direct = item.percentage ?? item.percent
-  if (direct != null && Number.isFinite(Number(direct))) return formatMetric(Number(direct))
-  const maxScore = Number(item.max_score ?? item.frozen_total_score)
-  if (item.score != null && Number.isFinite(maxScore) && maxScore > 0) {
-    return formatMetric(Number((Number(item.score) * 100 / maxScore).toFixed(1)))
+  if (direct != null && Number.isFinite(Number(direct))) return formatScore(Number(direct))
+  const rawMax = item.frozen_total_score ?? item.max_score
+  const maxScore = Number(rawMax)
+  if (rawMax != null && Number.isFinite(maxScore) && maxScore > 0) {
+    return formatScore(Number((Number(item.score) * 100 / maxScore).toFixed(2)))
   }
   return '—'
 }
@@ -445,8 +458,13 @@ async function exportGrades() {
     // 评分进度变化时，分页排序可能漂移；不交付漏行或重复学生的成绩单。
     const students = new Set(allItems.map(item => item.student_id ?? item.id))
     if (allItems.length !== exportTotal || students.size !== exportTotal) return changed()
-    const rows = [['学生姓名', '学号', '状态', '得分', '提交时间'], ...allItems.map(item => [
-      item.student_name, item.student_number, gradeStatusLabel(item.status), item.score ?? '', formatExamFull(item.submitted_at),
+    const rows = [['学生姓名', '学号', '状态', '得分', '百分制', '提交时间'], ...allItems.map(item => [
+      item.student_name,
+      item.student_number,
+      gradeStatusLabel(item.status),
+      item.score ?? '',
+      percentageText(item) === '—' ? '' : percentageText(item),
+      formatExamFull(item.submitted_at),
     ])]
     const csv = `\ufeff${rows.map(row => row.map(cell => `"${String(cell ?? '').replaceAll('"', '""')}"`).join(',')).join('\n')}`
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))

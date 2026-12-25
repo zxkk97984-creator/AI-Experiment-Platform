@@ -763,6 +763,42 @@ describe('F07/F08 AI 复核详情与生效确认', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('缺失成绩填充 · 评分复核')
   })
+
+  it('A02：#16824 与 #16816 列表与详情原始分完全一致（final_score_100 为空时不误显“—”）', async () => {
+    const rec16824 = {
+      ...DETAIL_FIXTURE,
+      id: 16824,
+      status: 'review_required',
+      functional_score: 60, algorithm_score: 18.88, robustness_score: 10, quality_score: 8.03,
+      raw_total: 96.91, final_score_100: null, scaled_score: null,
+    }
+    const rec16816 = {
+      ...DETAIL_FIXTURE,
+      id: 16816,
+      status: 'review_required',
+      functional_score: 12, algorithm_score: 6.56, robustness_score: 0, quality_score: 7.59,
+      raw_total: 26.15, final_score_100: null, scaled_score: null,
+    }
+    installListGrades({ reviewItems: [listItem(rec16824), listItem(rec16816)] })
+    const listWrapper = mountList()
+    await flushPromises()
+    expect(listWrapper.findAll('.raw-score').map((node) => node.text())).toEqual(['96.91', '26.15'])
+    listWrapper.unmount()
+
+    routeState.params = { id: '16824' }
+    routeState.path = '/admin/ai-grading/16824'
+    mockedAuth.isAdmin = true
+    const detail16824 = mountDetailWith(rec16824)
+    await flushPromises()
+    expect(detail16824.get('[data-testid="ai-raw-score"]').text()).toBe('96.91')
+    detail16824.unmount()
+
+    routeState.params = { id: '16816' }
+    routeState.path = '/admin/ai-grading/16816'
+    const detail16816 = mountDetailWith(rec16816)
+    await flushPromises()
+    expect(detail16816.get('[data-testid="ai-raw-score"]').text()).toBe('26.15')
+  })
 })
 
 function mountDetailWith(fixture) {

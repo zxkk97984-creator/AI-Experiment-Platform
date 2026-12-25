@@ -784,6 +784,18 @@ def _score_text(value) -> str | None:
         return str(value)
 
 
+def _effective_raw_total(cg: CodeGrade) -> float | None:
+    """统一原始分派生：优先返回落库 raw_total（含 0）；缺失时若四维分项齐全且非在途状态，则按 F+A+R+Q 求和。"""
+    if cg.raw_total is not None:
+        return cg.raw_total
+    if cg.status in ("pending", "queued", "running"):
+        return None
+    parts = (cg.functional_score, cg.algorithm_score, cg.robustness_score, cg.quality_score)
+    if all(v is not None for v in parts):
+        return round(sum(float(v) for v in parts), 4)
+    return None
+
+
 def _grade_review_snapshot(db: Session, cg: CodeGrade, target, target_kind: str, *,
                             result_revision: int | None = None) -> dict:
     """完整、不可变的前后分项/换算/规则快照；不改写未调整的分数。"""
@@ -998,7 +1010,7 @@ def list_grades(
             "entry_title": context.get("task_title"),
             "functional_score": cg.functional_score, "algorithm_score": cg.algorithm_score,
             "robustness_score": cg.robustness_score, "quality_score": cg.quality_score,
-            "raw_total": cg.raw_total, "score_cap": cg.score_cap,
+            "raw_total": _effective_raw_total(cg), "score_cap": cg.score_cap,
             "assignment_manual_score_100": assignment_manual_scores.get(cg.submission_id),
             "final_score_100": cg.final_score_100,
             "needs_teacher_review": cg.needs_teacher_review,
@@ -1127,7 +1139,7 @@ def get_grade_detail(
         "task_id": task_id, "task_title": task_title, "entry_title": task_title,
         "functional_score": cg.functional_score, "algorithm_score": cg.algorithm_score,
         "robustness_score": cg.robustness_score, "quality_score": cg.quality_score,
-        "raw_total": cg.raw_total, "score_cap": cg.score_cap,
+        "raw_total": _effective_raw_total(cg), "score_cap": cg.score_cap,
         "final_score_100": cg.final_score_100, "scaled_score": cg.scaled_score,
         "deterministic_details": cg.deterministic_details,
         "static_analysis": cg.static_analysis,

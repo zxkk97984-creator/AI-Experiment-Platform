@@ -676,4 +676,28 @@ describe('单场成绩 GradesView（E06/E07/E09）', () => {
     expect(pushMock).toHaveBeenLastCalledWith('/admin')
     wrapper.unmount()
   })
+
+  it('T01 原始成绩与百分制口径一致：覆盖 100 满分、非 100 满分、0 分、未评分/待复核、缺分值快照', async () => {
+    getGradesMock.mockResolvedValue(baseData({
+      exam: { total_score: 100 },
+      items: [
+        { id: 11015, submission_id: 11015, student_id: 10, student_name: '学生甲', student_number: '2026010', status: 'graded', submission_status: 'graded', score: 50, max_score: 100, frozen_total_score: 100, points_snapshot_complete: true, percentage: 50 },
+        { id: 11016, submission_id: 11016, student_id: 11, student_name: '学生乙', student_number: '2026011', status: 'graded', submission_status: 'graded', score: 50, max_score: 80, frozen_total_score: 80, points_snapshot_complete: true, percentage: null },
+        { id: 11017, submission_id: 11017, student_id: 12, student_name: '学生丙', student_number: '2026012', status: 'graded', submission_status: 'graded', score: 0, max_score: 100, frozen_total_score: 100, points_snapshot_complete: true, percentage: 0 },
+        { id: 11018, submission_id: 11018, student_id: 13, student_name: '学生丁', student_number: '2026013', status: 'review_required', submission_status: 'review_required', score: 40, max_score: 100, frozen_total_score: 100, points_snapshot_complete: true, percentage: null },
+        { id: 11019, submission_id: 11019, student_id: 14, student_name: '学生戊', student_number: '2026014', status: 'graded', submission_status: 'graded', score: 50, max_score: null, frozen_total_score: null, points_snapshot_complete: false, percentage: null },
+        { id: 'absent-15', submission_id: null, student_id: 15, student_name: '学生己', student_number: '2026015', status: 'submitted', submission_status: 'submitted', score: null, max_score: 100, frozen_total_score: 100, points_snapshot_complete: true, percentage: null },
+      ],
+    }))
+    const wrapper = mountView()
+    await flushPromises()
+    const cellsOf = name => rowByText(wrapper, name).findAll('td').slice(4, 6).map(td => td.text())
+    expect(cellsOf('学生甲')).toEqual(['50 / 100', '50'])
+    expect(cellsOf('学生乙')).toEqual(['50 / 80', '62.5'])
+    expect(cellsOf('学生丙')).toEqual(['0 / 100', '0'])
+    expect(cellsOf('学生丁')).toEqual(['40 / 100', '—'])
+    expect(cellsOf('学生戊')).toEqual(['50', '—'])
+    expect(cellsOf('学生己')).toEqual(['—', '—'])
+    wrapper.unmount()
+  })
 })
