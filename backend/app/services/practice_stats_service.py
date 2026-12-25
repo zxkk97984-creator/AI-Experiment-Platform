@@ -141,9 +141,12 @@ def activity_state(rows: list[dict], *, today: date_cls | None = None) -> dict:
     """打卡状态：活跃日 = 某题**首次通过**的日期（同日多次通关只算一天）。"""
     today = today or _today()
     first_solve: dict[int, datetime] = {}
+    solved_ids: set[int] = set()
     for row in rows:
         if row["score"] < practice_service.PRACTICE_SOLVED_SCORE:
             continue
+        # 老提交缺少完成时间时仍可计题数，但不能凭空产生打卡日期。
+        solved_ids.add(row["problem_id"])
         finished = row["finished_at"]
         if finished is None:
             continue
@@ -165,7 +168,7 @@ def activity_state(rows: list[dict], *, today: date_cls | None = None) -> dict:
         "active_dates": active_dates,
         "streak_days": streak,
         "last_active_date": active_dates[-1] if active_dates else None,
-        "solved_problem_ids": sorted(first_solve),
+        "solved_problem_ids": sorted(solved_ids),
     }
 
 
@@ -223,7 +226,7 @@ def recompute_student_stats(db: Session, *, student_id: int, commit: bool = Fals
         "rows": platform_rows + offering_rows,
         "platform_rows": platform_rows,
         "offering_rows": offering_rows,
-        "solved_count": snapshot["deterministic"]["solved_count"],
+        "solved_count": len(snapshot["activity"]["solved_problem_ids"]),
         "streak_days": snapshot["activity"]["streak_days"],
         "last_active_date": snapshot["activity"]["last_active_date"],
         "active_dates": snapshot["activity"]["active_dates"],

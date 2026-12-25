@@ -1476,16 +1476,8 @@ def _exam_grade_detail_payload(exam: Exam, submission: ExamSubmission, db: Sessi
 
 
 def _tests_counts_from_details(details: dict | None) -> tuple[int | None, int | None]:
-    """从确定性判题明细归一化样例通过数（与作业工作台口径一致）。"""
-    groups = (details or {}).get("groups") or []
-    if not groups:
-        return None, None
-    passed = total = 0
-    for group in groups:
-        counts = group.get("counts") or {}
-        passed += int(counts.get("passed", 0) or 0)
-        total += sum(int(counts.get(key, 0) or 0) for key in ("passed", "failed", "errors", "skipped"))
-    return passed, total
+    from app.services.grading_evidence import tests_from_groups
+    return tests_from_groups(details)
 
 
 def _ai_grading_payload(code_grade: CodeGrade | None) -> dict | None:

@@ -59,6 +59,8 @@ class RecentFeedback(BaseModel):
     kind: str
     id: int
     title: str
+    question_title: str | None = None
+    attempt_count: int | None = None
     course_title: str | None = None
     score: float | None = None
     feedback: str | None = None

@@ -1,5 +1,6 @@
 <script setup>
 import { computed } from 'vue'
+import { normalizeTestGroup } from '../../utils/testGroupNormalize.js'
 
 const props = defineProps({
   breakdown: {
@@ -32,7 +33,28 @@ const strengths = computed(() => props.breakdown.strengths || [])
 const issues = computed(() => props.breakdown.issues || [])
 const suggestions = computed(() => props.breakdown.suggestions || [])
 const codeSuggestions = computed(() => props.breakdown.code_suggestions || [])
-const testGroups = computed(() => props.breakdown.test_groups || [])
+const testGroups = computed(() => (props.breakdown.test_groups || []).map((raw, idx) => {
+  const ng = normalizeTestGroup(raw)
+  const hasCounts = ng.hasCounts
+  return {
+    id: ng.id || `group-${idx}`,
+    name: ng.name || ng.id || `测试组 ${idx + 1}`,
+    score: ng.score,
+    maxScore: ng.maxScore,
+    hasCounts,
+    counts: hasCounts
+      ? { passed: ng.passed ?? 0, failed: ng.failed ?? 0, errors: ng.errors ?? 0, skipped: ng.skipped ?? 0 }
+      : null,
+  }
+}))
+const breakdownSourceMeta = computed(() => {
+  const parts = []
+  if (props.breakdown?.grading_version_id != null) parts.push(`评分版本 #${props.breakdown.grading_version_id}`)
+  if (Number.isInteger(props.breakdown?.result_revision) && props.breakdown.result_revision > 0) {
+    parts.push(`结果修订 r${props.breakdown.result_revision}`)
+  }
+  return parts.join(' · ')
+})
 
 const deductions = computed(() => {
   const items = [
@@ -143,18 +165,21 @@ function diffClass(line) {
     </details>
 
     <details v-if="testGroups.length" class="ai-collapse">
-      <summary>测试用例结果</summary>
+      <summary>测试用例结果<span v-if="breakdownSourceMeta" class="ai-test-source">（{{ breakdownSourceMeta }}）</span></summary>
       <div class="ai-collapse-body">
         <div v-for="group in testGroups" :key="group.id" class="ai-test-group">
           <div class="ai-test-group-head">
-            <span class="ai-test-group-name">{{ group.name || group.id }}</span>
-            <span class="ai-test-group-score">{{ group.score }} / {{ group.max_score }}</span>
+            <span class="ai-test-group-name">{{ group.name }}</span>
+            <span class="ai-test-group-score">{{ group.score != null ? group.score : '—' }} / {{ group.maxScore != null ? group.maxScore : '—' }}</span>
           </div>
-          <div class="ai-test-counts">
-            <span class="test-pass">通过 {{ group.counts?.passed ?? 0 }}</span>
-            <span v-if="(group.counts?.failed ?? 0) > 0" class="test-fail">失败 {{ group.counts.failed }}</span>
-            <span v-if="(group.counts?.errors ?? 0) > 0" class="test-fail">错误 {{ group.counts.errors }}</span>
-            <span v-if="(group.counts?.skipped ?? 0) > 0" class="test-muted">跳过 {{ group.counts.skipped }}</span>
+          <div v-if="group.hasCounts && group.counts" class="ai-test-counts">
+            <span class="test-pass">通过 {{ group.counts.passed }}</span>
+            <span v-if="group.counts.failed > 0" class="test-fail">失败 {{ group.counts.failed }}</span>
+            <span v-if="group.counts.errors > 0" class="test-fail">错误 {{ group.counts.errors }}</span>
+            <span v-if="group.counts.skipped > 0" class="test-muted">跳过 {{ group.counts.skipped }}</span>
+          </div>
+          <div v-else class="ai-test-counts">
+            <span class="test-muted">暂无用例明细</span>
           </div>
         </div>
       </div>

@@ -856,9 +856,15 @@ def rubric_binding_ok(db: Session, version: JudgeGradingVersion) -> bool:
     if version.rubric_id is None:
         return False
     rubric = db.get(QuestionRubric, version.rubric_id)
+    return frozen_rubric_matches(version, rubric)
+
+
+def frozen_rubric_matches(version: JudgeGradingVersion, rubric: QuestionRubric | None) -> bool:
+    """单题校验和批量预检共用冻结规则，避免两处对所属题目或版本的判断不同。"""
     context = version.context_snapshot or {}
-    return bool(rubric and rubric.status == "locked"
+    return bool(rubric and rubric.id == version.rubric_id and rubric.status == "locked"
                 and _rubric_matches_version(rubric, version)
+                and isinstance(context, dict)
                 and isinstance(context.get("rubric_snapshot"), dict)
                 and context.get("rubric_version") == rubric.version)
 

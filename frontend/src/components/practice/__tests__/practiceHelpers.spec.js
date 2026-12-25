@@ -85,7 +85,10 @@ describe('practiceHelpers AI 未完成与得分展示', () => {
   })
 
   it('测试摘要只在后端给出计数时展示', () => {
-    expect(testSummary({ deterministic: { passed_count: 3, total_count: 5 } })).toBe('3 / 5 组测试通过')
+    expect(testSummary({ deterministic: { passed_count: 3, total_count: 5 } })).toBe('3 / 5 个测试用例通过')
+    expect(testSummary({ deterministic: { passed_count: null, total_count: 5 } })).toBe('')
+    expect(testSummary({ deterministic: { passed_count: 0, total_count: 0 } })).toBe('')
+    expect(testSummary({ deterministic: { passed_count: 0, total_count: 5 } })).toBe('0 / 5 个测试用例通过')
     expect(testSummary({ deterministic: { groups: [] } })).toBe('')
     expect(testSummary({})).toBe('')
   })

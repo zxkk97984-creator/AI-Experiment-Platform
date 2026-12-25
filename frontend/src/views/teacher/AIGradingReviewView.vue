@@ -33,7 +33,7 @@ const PAGE_SIZE = 10
 const APPEAL_PAGE_SIZE = 20
 const GRADE_STATUSES = ['review_required', 'completed', 'all']
 const APPEAL_GROUPS = ['pending', 'regrading', 'processed', 'withdrawn']
-const APPEAL_KINDS = ['submission', 'exam_answer', 'lab_submission', 'practice_submission']
+const APPEAL_KINDS = ['submission', 'exam_answer', 'lab_submission']
 
 function parseGradeQuery(query) {
   const raw = query && typeof query === 'object' ? query : {}
@@ -332,7 +332,6 @@ const appealKindOptions = [
   { value: 'submission', label: '作业提交' },
   { value: 'exam_answer', label: '考试编程题' },
   { value: 'lab_submission', label: '实验提交' },
-  { value: 'practice_submission', label: '自主练习' },
 ]
 const targetKindMap = { submission: '作业提交', exam_answer: '考试编程题', lab_submission: '实验提交', practice_submission: '自主练习' }
 const handleActionMap = { uphold: '维持', adjust: '改分', regrade: '重评' }
@@ -438,7 +437,7 @@ function clearAppealKind() {
 }
 
 function openHandle(appeal, action) {
-  if (!appeal || appeal.status !== 'pending') return
+  if (!appeal || appeal.status !== 'pending' || appeal.target_kind === 'practice_submission') return
   handleTarget.value = appeal
   handleAction.value = action
   handleComment.value = ''
@@ -823,7 +822,10 @@ onBeforeUnmount(() => {
                       <div v-if="appeal.status === 'regrading'" class="ai-appeal-lock">重评进行中，完成前不可提前关闭或处理</div>
                     </td>
                     <td class="is-actions">
-                      <template v-if="appeal.status === 'pending'">
+                      <template v-if="appeal.target_kind === 'practice_submission'">
+                        <router-link class="ta-link" to="/admin/practice/appeals">前往练习复核</router-link>
+                      </template>
+                      <template v-else-if="appeal.status === 'pending'">
                         <div class="ai-appeal-actions">
                           <button type="button" class="ta-link ai-appeal-action" @click="openHandle(appeal, 'uphold')">维持</button>
                           <button type="button" class="ta-link ai-appeal-action" @click="openHandle(appeal, 'adjust')">改分</button>

@@ -1,6 +1,7 @@
 // Pure presentation helpers for F06–F09 AI review & appeals.
 // Display rounds to two decimals only; the exact server value is preserved and
 // shown in an expandable element. Preview arithmetic is decimal-safe to 6 dp.
+import { normalizeTestGroup } from '../../utils/testGroupNormalize.js'
 
 export const AI_STATUS_LABELS = {
   pending: '等待中', queued: '排队中', running: '评分中', completed: '已完成',
@@ -85,12 +86,21 @@ export function reviewDimensions(detail) {
     let locations = []
     if (groupLetter) {
       const matched = groupItems(groups, groupLetter)
-      items = matched.map((group) => ({
-        criterion: group.name || group.id || `${fullName}测试组`,
-        score: group.score, max: group.max_score,
-        evidence: `通过 ${group.counts?.passed ?? 0} · 失败 ${group.counts?.failed ?? 0} · 错误 ${group.counts?.errors ?? 0}`,
-        lines: [], level: (Number(group.counts?.failed || 0) + Number(group.counts?.errors || 0)) > 0 ? 'partial' : 'complete',
-      }))
+      items = matched.map((group) => {
+        const ng = normalizeTestGroup(group)
+        const evidence = ng.hasCounts
+          ? `通过 ${ng.passed ?? 0} · 失败 ${ng.failed ?? 0} · 错误 ${ng.errors ?? 0}`
+          : '暂无测试明细'
+        const hasFailure = ng.hasCounts && ((ng.failed || 0) + (ng.errors || 0)) > 0
+        return {
+          criterion: ng.name || `${fullName}测试组`,
+          score: ng.score,
+          max: ng.maxScore,
+          evidence,
+          lines: [],
+          level: !ng.hasCounts ? '' : hasFailure ? 'partial' : 'complete',
+        }
+      })
       if (matched.length) {
         explanation = matched.map((group) => group.name || group.id).filter(Boolean).join('、') || `${matched.length} 个测试组`
         locations = ['测试组']

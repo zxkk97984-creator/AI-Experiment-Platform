@@ -42,6 +42,7 @@ logger = logging.getLogger("dai.ai_grading")
 from app.services.ai_grading_queue import enqueue_ai_grade
 from app.services.score_merger import merge_scores
 from app.services.ai_grading_source import source_revision, accept_legacy_publication
+from app.services.grading_evidence import evidence_version, tests_from_groups, valid_test_counts
 from app.services.grading_mutation import lock_grade_for_write, lock_result_for_write, lock_exam_parent
 
 router = APIRouter(prefix="/ai-grading", tags=["AI 评分"])
@@ -1081,6 +1082,11 @@ def get_grade_detail(
                   else "practice" if cg.practice_submission_id else None)
     submitted_at = None
     execution_time_ms = None
+    tests_passed = None
+    tests_total = None
+    grading_version_id = None
+    evidence_source = None
+    evidence_target = None
     assignment_manual_score = None
     if cg.submission_id:
         sub = db.get(Submission, cg.submission_id)
@@ -1088,6 +1094,8 @@ def get_grade_detail(
             student_code = sub.code
             submitted_at = sub.created_at
             execution_time_ms = sub.execution_time_ms
+            evidence_target = sub
+            evidence_source = "submission"
             # Preserve the AI evidence. Only the separate manual-score path
             # makes an assignment score authoritative over this grade record.
             manual = (sub.result_details or {}).get("manual_review")
@@ -1111,6 +1119,8 @@ def get_grade_detail(
         ans = db.get(ExamAnswer, cg.exam_answer_id)
         if ans:
             student_code = ans.code_answer
+            evidence_target = ans
+            evidence_source = "exam_answer"
             es = db.get(ExamSubmission, ans.submission_id)
             # 保存草稿时已创建答案。按试卷交卷时间展示，历史数据缺失时沿用原回退。
             submitted_at = (es.submitted_at if es else None) or ans.created_at
@@ -1129,6 +1139,40 @@ def get_grade_detail(
                     c = db.get(Course, ex.course_id)
                     course_id = c.id if c else ex.course_id
                     course_title = c.title if c else None
+    elif cg.practice_submission_id:
+        from app.models.practice import PracticeProblem, PracticeSubmission
+        ps = db.get(PracticeSubmission, cg.practice_submission_id)
+        if ps:
+            student_code = ps.code
+            submitted_at = ps.created_at
+            execution_time_ms = ps.execution_time_ms
+            evidence_target = ps
+            evidence_source = "practice_submission"
+            student = db.get(User, ps.student_id)
+            if student:
+                student_name = student.real_name
+                student_username = student.username
+            pp = db.get(PracticeProblem, ps.problem_id)
+            if pp:
+                question_id = pp.id
+                question_title = pp.title
+                task_id, task_title = pp.id, pp.title
+
+    # 复核的是这一次评分。重评后提交上的新版本和耗时不能拼到旧评分的确定性证据中。
+    details = cg.deterministic_details
+    recorded_version = evidence_version(details)
+    if evidence_target is not None:
+        grading_version_id = evidence_target.grading_version_id
+        tests_passed, tests_total = valid_test_counts(evidence_target.tests_passed, evidence_target.tests_total)
+    recorded_revision = source_revision(details)
+    version_changed = recorded_version is not None and recorded_version != grading_version_id
+    revision_changed = recorded_revision is not None and recorded_revision != getattr(evidence_target, "result_revision", None)
+    if version_changed or revision_changed:
+        execution_time_ms = None
+    if tests_total is None or version_changed or revision_changed:
+        tests_passed, tests_total = tests_from_groups(details)
+        evidence_source = "deterministic_details" if tests_total is not None else None
+        grading_version_id = recorded_version
 
     return {
         "id": cg.id, "submission_id": cg.submission_id, "exam_answer_id": cg.exam_answer_id,
@@ -1153,6 +1197,11 @@ def get_grade_detail(
         "submitted_at": submitted_at.isoformat() if submitted_at else None,
         "finished_at": cg.finished_at.isoformat() if cg.finished_at else None,
         "execution_time_ms": execution_time_ms,
+        "tests_passed": tests_passed,
+        "tests_total": tests_total,
+        "grading_version_id": grading_version_id,
+        "evidence_source": evidence_source,
+        "evidence_snapshot_changed": version_changed or revision_changed,
         "assignment_manual_score_100": assignment_manual_score,
         "overrides": [{
             "id": o.id, "original_snapshot": o.original_snapshot,

@@ -161,6 +161,9 @@ def reply_appeal(
                                    teacher_view=False)}
 
 
+FORMAL_APPEAL_TARGET_KINDS = ("submission", "exam_answer", "lab_submission")
+
+
 @router.get("")
 def list_appeals(
     status: str | None = Query(default=None),
@@ -171,9 +174,13 @@ def list_appeals(
     page: PaginationParams = Depends(pagination),
     settings: Settings = Depends(get_settings),
 ):
+    if kind == "practice_submission":
+        raise api_error(422, "PRACTICE_APPEAL_USE_PRACTICE_REVIEW",
+                        "自主练习异议请前往「练习复核」查看与处理")
     condition = appeal_service.appeal_scope_condition(db, current_user)
-    # 页签计数只受权限范围和 kind 影响，不受当前 status/status_group/分页影响。
-    counts_q = select(GradeAppeal.status, func.count()).select_from(GradeAppeal)
+    formal_only = GradeAppeal.target_kind.in_(FORMAL_APPEAL_TARGET_KINDS)
+    # 页签计数只受正式教学域边界、权限范围和 kind 影响，不受当前 status/status_group/分页影响。
+    counts_q = select(GradeAppeal.status, func.count()).select_from(GradeAppeal).where(formal_only)
     if condition is not None:
         counts_q = counts_q.where(condition)
     if kind:
@@ -183,8 +190,8 @@ def list_appeals(
         key: sum(int(raw_counts.get(s, 0)) for s in statuses)
         for key, statuses in appeal_service.APPEAL_STATUS_GROUPS.items()
     }
-    query = select(GradeAppeal)
-    count_q = select(func.count()).select_from(GradeAppeal)
+    query = select(GradeAppeal).where(formal_only)
+    count_q = select(func.count()).select_from(GradeAppeal).where(formal_only)
     if condition is not None:
         query = query.where(condition)
         count_q = count_q.where(condition)
@@ -223,6 +230,9 @@ def handle_appeal(
     appeal = db.get(GradeAppeal, appeal_id)
     if appeal is None:
         raise api_error(404, "NOT_FOUND", "异议记录不存在")
+    if appeal.target_kind == "practice_submission":
+        raise api_error(409, "PRACTICE_APPEAL_USE_PRACTICE_REVIEW",
+                        "自主练习异议请前往「练习复核」处理，不可在正式成绩异议入口重复处理")
     result = appeal_service.handle_appeal(
         db, redis_client, appeal=appeal, actor=current_user, action=data.action,
         comment=data.comment, score=data.score, functional_score=data.functional_score,

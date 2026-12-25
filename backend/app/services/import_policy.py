@@ -123,6 +123,39 @@ STDLIB_MODULES = frozenset(
 )
 
 
+def diagnose_syntax_error(source: str | None) -> ImportDiagnosticRead | None:
+    """仅解析学生提交代码本身，生成脱敏的语法/编译错误诊断（绝不涉及隐藏测试用例或宿主机路径）。"""
+    if not isinstance(source, str) or not source.strip():
+        return None
+    try:
+        ast.parse(source)
+    except SyntaxError as exc:
+        loc_parts = []
+        if exc.lineno:
+            loc_parts.append(f"第 {exc.lineno} 行")
+            if exc.offset:
+                loc_parts.append(f"第 {exc.offset} 列")
+        loc = "".join(loc_parts)
+        # 只返回已知错误类别，不转发解释器消息里的源码片段或路径。
+        msg = exc.msg or ""
+        if isinstance(exc, IndentationError):
+            reason = "请检查缩进是否一致"
+        elif "never closed" in msg or "unmatched" in msg or "does not match" in msg:
+            reason = "请检查括号是否成对闭合"
+        elif "unterminated" in msg:
+            reason = "请检查字符串引号是否闭合"
+        elif "expected ':'" in msg:
+            reason = "请检查是否缺少冒号"
+        else:
+            reason = "请检查该位置附近的 Python 语法"
+        message = f"语法错误（{loc}）：{reason}" if loc else f"语法错误：{reason}"
+        return ImportDiagnosticRead(code="SYNTAX_ERROR", module="", message=message)
+    except (RecursionError, ValueError):
+        # 深层表达式或无效字符导致解析器无法诊断时，仍允许读取原提交。
+        return None
+    return None
+
+
 def inspect_student_imports(source: str) -> set[str]:
     """静态分析学生代码中的 import（AST），返回归一化顶级模块名集合。
 

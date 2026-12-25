@@ -55,6 +55,7 @@ def test_badge_progress_does_not_fall_back_to_non_ranking_solves(client, db_sess
         assert response.status_code == 200, response.text
         body = response.json()
         assert body["summary"]["solved_count"] == 1
+        assert body["summary"]["ranked_solved_count"] == 0
         assert body["boards"]["deterministic"]["solved_count"] == 0
         badge = next(item for item in body["badges"] if item["key"] == "first_solved")
         assert badge["earned"] is False
@@ -78,6 +79,17 @@ def test_streak_expires_without_another_submission(client, db_session_factory, m
     assert overview["checkin"]["streak_days"] == 0
     assert overview["checkin"]["last_active_date"] == last.isoformat()
     assert overview["summary"]["last_active_date"] == last.isoformat()
+
+
+def test_practice_history_paginates_by_submission_time_then_id(client, db_session_factory):
+    _, headers = _history(client, db_session_factory, [
+        ("本日先提交", 0, 100, True), ("本日后提交", 0, 70, True), ("早期补录", 2, 60, True),
+    ])
+    rows = [
+        client.get("/api/v1/practice/me", headers=headers, params={"page_size": 1, "page": page}).json()["items"][0]
+        for page in range(1, 4)
+    ]
+    assert [row["problem_title"] for row in rows] == ["本日后提交", "本日先提交", "早期补录"]
 
 
 def test_submission_history_pages_do_not_lookup_each_problem(client, db_session_factory):

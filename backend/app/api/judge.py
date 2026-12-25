@@ -465,6 +465,10 @@ def _diagnostic_of(submission: Submission) -> ImportDiagnosticRead | None:
             return ImportDiagnosticRead.model_validate(diag)
         except Exception:
             return None
+    # 安全回退：已判题且得 0 分的历史/正式提交若自身源码存在语法错误，仅解析学生源码本身返回脱敏定位
+    if submission.grading_status == "completed" and submission.score == 0:
+        from app.services.import_policy import diagnose_syntax_error
+        return diagnose_syntax_error(submission.code)
     return None
 
 
@@ -611,6 +615,19 @@ def sample_run(
     public_cases = question.public_cases or []
     if not public_cases:
         return AssignmentSampleRunResponse(output="", status="no_public_cases", execution_time_ms=0)
+
+    if not (payload.code or "").strip():
+        msg = "代码为空，请先填写可运行代码后再运行公开样例。"
+        return AssignmentSampleRunResponse(
+            output=msg,
+            status="compile_error",
+            execution_time_ms=0,
+            tests_passed=0,
+            tests_total=len(public_cases),
+            error_category="empty_code",
+            error_message=msg,
+            cases=[],
+        )
 
     # Phase 5（计划 8.3）：解析题目有效环境（题目覆盖优先，否则作业默认），
     # sample-run 与正式判题使用同一 digest 镜像，不再默认 settings.judge_image。

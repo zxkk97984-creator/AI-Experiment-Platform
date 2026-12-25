@@ -147,7 +147,7 @@ test.describe('学生：作答与反馈', () => {
     await page.goto('/student/practice/submissions/11')
     await expect(page.getByText('AI 评分未完成').first()).toBeVisible()
     await expect(page.locator('.score-value')).toHaveText('60 / 100')
-    await expect(page.getByLabel('测试结果').getByText('4 / 5 组测试通过')).toBeVisible()
+    await expect(page.getByLabel('测试结果').getByText('4 / 5 个测试用例通过')).toBeVisible()
     await expect(page.getByText('功能正确性 F')).toHaveCount(0)
     await expect(page.getByLabel('测试结果').getByText('边界条件', { exact: true })).toBeVisible()
     await shot(page, 'student-practice-feedback-ai-incomplete')

@@ -32,6 +32,7 @@ from app.models.practice import (
 )
 from app.schemas.practice import PracticeCase
 from app.services import grading_version_service as versions
+from app.services.grading_evidence import group_counts, valid_test_counts
 
 logger = logging.getLogger("dai.practice")
 
@@ -660,32 +661,64 @@ def completed_ai_grade(db: Session, submission: PracticeSubmission):
 # AI 预检（开启 AI 前列出未就绪题目）
 # ─────────────────────────────────────────────────────────────
 
-def missing_ai_requirements(db: Session, problem: PracticeProblem) -> list[str]:
-    """AI 未就绪的判据（与规格一致）：没有已启用版本，或版本缺少 locked Rubric。"""
+def _missing_ai_for_version(version: JudgeGradingVersion | None,
+                            rubric: QuestionRubric | None) -> list[str]:
     missing: list[str] = []
-    version = latest_version_for_mode(db, problem_id=problem.id, mode="ai")
     if version is None or version.status != "active":
         missing.append("active_version")
     if version is not None:
-        if version.rubric_id is None:
+        if version.rubric_id is None or rubric is None or rubric.status != "locked":
             missing.append("locked_rubric")
-        else:
-            rubric = db.get(QuestionRubric, version.rubric_id)
-            if rubric is None or rubric.status != "locked":
-                missing.append("locked_rubric")
-            elif not versions.rubric_binding_ok(db, version):
-                missing.append("frozen_rubric")
+        elif not versions.frozen_rubric_matches(version, rubric):
+            missing.append("frozen_rubric")
     return sorted(set(missing))
 
 
+def missing_ai_requirements(db: Session, problem: PracticeProblem) -> list[str]:
+    """AI 未就绪的判据（与规格一致）：没有已启用版本，或版本缺少 locked Rubric。"""
+    version = latest_version_for_mode(db, problem_id=problem.id, mode="ai")
+    rubric = (db.get(QuestionRubric, version.rubric_id)
+              if version is not None and version.rubric_id is not None else None)
+    return _missing_ai_for_version(version, rubric)
+
+
 def ai_preflight(db: Session) -> dict:
-    problems = db.scalars(
-        select(PracticeProblem).where(PracticeProblem.status == "published")
+    problems = db.execute(
+        select(PracticeProblem.id, PracticeProblem.title, PracticeProblem.status)
+        .where(PracticeProblem.status == "published")
         .order_by(PracticeProblem.id)
     ).all()
+    if not problems:
+        return {"ready": True, "problems": [], "checked_at": utcnow().isoformat()}
+    problem_ids = [problem.id for problem in problems]
+    # 只载入各题最新的 AI 版本，避免预检把所有历史用例和评分正文搬进内存。
+    version = JudgeGradingVersion
+    latest = (
+        select(version.practice_problem_id.label("problem_id"), func.max(version.version).label("number"))
+        .where(
+            version.practice_problem_id.in_(problem_ids),
+            version.grading_mode_snapshot == version_mode_for("ai"),
+        )
+        .group_by(version.practice_problem_id)
+        .subquery()
+    )
+    rows = db.execute(
+        select(version, QuestionRubric)
+        .join(latest, and_(version.practice_problem_id == latest.c.problem_id, version.version == latest.c.number))
+        .outerjoin(QuestionRubric, version.rubric_id == QuestionRubric.id)
+        .where(version.grading_mode_snapshot == version_mode_for("ai"))
+        .options(
+            load_only(version.status, version.rubric_id, version.practice_problem_id, version.judge_question_id,
+                      version.exam_question_id, version.context_snapshot),
+            load_only(QuestionRubric.status, QuestionRubric.version, QuestionRubric.practice_problem_id,
+                      QuestionRubric.judge_question_id, QuestionRubric.exam_question_id),
+        )
+    )
+    latest_by_problem = {ver.practice_problem_id: (ver, rubric) for ver, rubric in rows}
     pending = []
     for problem in problems:
-        missing = missing_ai_requirements(db, problem)
+        ver, rubric = latest_by_problem.get(problem.id, (None, None))
+        missing = _missing_ai_for_version(ver, rubric)
         if missing:
             pending.append({
                 "id": problem.id, "title": problem.title,
@@ -806,7 +839,7 @@ def student_summary_with_activity(db: Session, *, student_id: int,
             PracticeSubmission.counted_for_rank, PracticeSubmission.finished_at,
         ).where(PracticeSubmission.student_id == student_id)
     )
-    best: dict[tuple[int, str], float] = {}
+    best: dict[int, float] = {}
     submission_count = 0
     counted = []
     for row in rows:
@@ -817,11 +850,11 @@ def student_summary_with_activity(db: Session, *, student_id: int,
         eligible_map = eligible.get(board) or {}
         if eligible_map.get(row.problem_id) != row.grading_version_id:
             continue
-        key = (row.problem_id, board)
-        best[key] = max(best.get(key, 0.0), float(row.score))
+        pid = int(row.problem_id)
+        best[pid] = max(best.get(pid, 0.0), float(row.score))
         if row.counted_for_rank:
             counted.append({
-                "problem_id": row.problem_id,
+                "problem_id": pid,
                 "score": row.score,
                 "finished_at": _as_utc(row.finished_at),
             })
@@ -839,6 +872,7 @@ def student_summary_with_activity(db: Session, *, student_id: int,
     ) or 0.0
     return {
         "solved_count": solved,
+        "ranked_solved_count": len(activity["solved_problem_ids"]),
         "total_score": total_score,
         "avg_score": round(total_score / attempted, 4) if attempted else None,
         "accuracy": round(solved / attempted, 4) if attempted else None,
@@ -1153,19 +1187,26 @@ def submission_read(db: Session, submission: PracticeSubmission, *, settings,
         breakdown["test_groups"] = breakdown.get("test_groups") or []
         ai_result = breakdown
         ai_status = "completed"
-    deterministic = submission.result_details or {}
-    groups = [
-        {
+    deterministic = submission.result_details if isinstance(submission.result_details, dict) else {}
+    groups = []
+    raw_groups = deterministic.get("groups")
+    for group in raw_groups if isinstance(raw_groups, list) else []:
+        if not isinstance(group, dict):
+            continue
+        counts = group_counts(group)
+        state = "unknown"
+        if counts:
+            state = ("error" if counts["errors"] else "failed" if counts["failed"]
+                     else "skipped" if counts["skipped"] else "passed")
+        groups.append({
             "name": group.get("name") or group.get("id"),
-            "status": ("passed" if not group.get("failed") and not group.get("platform_errors")
-                       and group.get("passed") else
-                       "error" if group.get("platform_errors") else "failed"),
-            "passed": group.get("passed", 0),
-            "total": group.get("case_total") or (group.get("passed", 0) + group.get("failed", 0)),
-            "detail": (group.get("platform_errors") or [None])[0],
-        }
-        for group in (deterministic.get("groups") or [])
-    ]
+            "status": state,
+            "passed": counts["passed"] if counts else None,
+            "total": sum(counts.values()) if counts else None,
+            # 不向学生转发内部错误、路径或隐藏用例标识。
+            "detail": "部分用例未能完成评测" if state == "error" else None,
+        })
+    passed, total = valid_test_counts(submission.tests_passed, submission.tests_total)
     appeal_row = _grade_appeal_row(db, submission.id)
     appeal = None
     if appeal_row is not None:
@@ -1220,8 +1261,8 @@ def submission_read(db: Session, submission: PracticeSubmission, *, settings,
         "server_time": now_utc.isoformat(),
         "deterministic": {
             "groups": groups,
-            "passed_count": submission.tests_passed,
-            "total_count": submission.tests_total,
+            "passed_count": passed,
+            "total_count": total,
         },
         "ai_result": ai_result,
         "ai_status": ai_status,

@@ -96,11 +96,17 @@ def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission
         raise api_error(404, 'SUBMISSION_NOT_FOUND', '提交记录不存在')
     result = {**row, 'score_visible': row['score'] is not None}
     if kind == 'assignment':
+        from app.api.judge import _diagnostic_of
         submission = db.get(Submission, submission_id)
         question = db.get(JudgeQuestion, submission.question_id)
         result['task_route'] = f'/student/assignments/{question.assignment_id}'
-        result.update(code=submission.code, tests_passed=submission.tests_passed if row['score'] is not None else None,
-                      tests_total=submission.tests_total if row['score'] is not None else None)
+        diagnostic = _diagnostic_of(submission) if row['score'] is not None else None
+        result.update(
+            code=submission.code,
+            tests_passed=submission.tests_passed if row['score'] is not None else None,
+            tests_total=submission.tests_total if row['score'] is not None else None,
+            diagnostic=diagnostic.model_dump() if diagnostic is not None else None,
+        )
         # Do not expose raw judge stdout, stderr or hidden-test details.
     elif kind == 'exam':
         exam_submission = db.get(ExamSubmission, submission_id)

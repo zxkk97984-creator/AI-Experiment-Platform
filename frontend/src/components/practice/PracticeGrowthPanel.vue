@@ -16,9 +16,10 @@ const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).fo
 onMounted(load)
 </script>
 <template>
-  <section class="growth-panel"><h2>成长记录</h2><p>打卡、徽章与成长曲线来自自主练习，不计入课程总评。</p>
+  <section class="growth-panel"><h2>成长记录</h2><p>徽章只统计计榜练习。普通判题和 AI 综合判题按当前有效版本合并，同题达 60 分只计一次。自主练习不计入课程总评。</p>
     <p v-if="forbidden" role="alert">仅学生账号可以查看个人成长记录。</p>
     <DashboardAsyncState v-else :loading="loading" :error="error" :empty="false" @retry="load">
+      <p v-if="overview.summary?.ranked_solved_count != null">已通过 {{ overview.summary.solved_count }} 道，其中 {{ overview.summary.ranked_solved_count }} 道计入徽章进度。</p>
       <PracticeCheckinCalendar :active-dates="overview.checkin?.active_dates || []" :streak-days="overview.summary?.streak_days || 0" :today="today" />
       <PracticeBadgeWall :badges="overview.badges || []" />
       <PracticeGrowthChart :points="overview.growth || []" />

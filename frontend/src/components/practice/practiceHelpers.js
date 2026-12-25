@@ -1,6 +1,7 @@
 // 自主练习（批次 5）共享展示逻辑：状态枚举 → 文案/色调、六态判定与错误映射。
 // 页面与组件只从这里取文案，避免同一状态在多个视图里各写一套。
 import { parseApiDateTime } from '../../utils/format.js'
+import { validTestCounts } from '../../utils/testGroupNormalize.js'
 
 export const DIFFICULTY_META = {
   easy: { label: '简单', tone: 'success' },
@@ -198,10 +199,8 @@ export function formatAmount(value) {
 export function testSummary(submission) {
   const deterministic = submission?.deterministic
   if (!deterministic) return ''
-  const passed = Number(deterministic.passed_count)
-  const total = Number(deterministic.total_count)
-  if (!Number.isFinite(passed) || !Number.isFinite(total)) return ''
-  return `${passed} / ${total} 组测试通过`
+  const counts = validTestCounts(deterministic.passed_count, deterministic.total_count)
+  return counts ? `${counts.passed} / ${counts.total} 个测试用例通过` : ''
 }
 
 /** 完成状态筛选（学生视角） */

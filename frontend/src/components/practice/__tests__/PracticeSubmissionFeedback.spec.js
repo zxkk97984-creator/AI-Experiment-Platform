@@ -98,7 +98,7 @@ describe('PracticeSubmissionFeedback', () => {
     })
     expect(wrapper.text()).toContain('AI 评分未完成')
     expect(wrapper.text()).toContain('60 / 100')
-    expect(wrapper.text()).toContain('3 / 3 组测试通过')
+    expect(wrapper.text()).toContain('3 / 3 个测试用例通过')
     expect(wrapper.text()).not.toContain('功能正确性 F')
     // 未完成评分绝不以 0 分顶替：得分区块只出现确定性分
     expect(wrapper.find('.score-value').text()).toBe('60 / 100')

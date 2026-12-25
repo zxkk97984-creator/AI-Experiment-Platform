@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.grading_evidence import evidence_version, group_counts
+
 
 def _safe_items(ai: dict[str, Any], key: str) -> list[dict[str, Any]]:
     dimension = ai.get(key) if isinstance(ai, dict) else None
@@ -30,12 +32,40 @@ def _safe_items(ai: dict[str, Any], key: str) -> list[dict[str, Any]]:
     return result
 
 
+def _safe_test_groups(deterministic: dict[str, Any]) -> list[dict[str, Any]]:
+    """归一化测试分组，兼容 legacy (score + counts) 与 data_v1 (earned + passed/failed/platform_errors)。
+
+    仅返回学生可见的脱敏汇总字段，不暴露 raw cases / platform_errors 内部细节。
+    """
+    raw_groups = deterministic.get("groups", []) if isinstance(deterministic, dict) else []
+    if not isinstance(raw_groups, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            continue
+        counts = group_counts(group)
+        score_val = group.get("score")
+        if score_val is None:
+            score_val = group.get("earned")
+        result.append({
+            "id": group.get("id"),
+            "name": group.get("name") or group.get("id"),
+            "dimension": group.get("dimension"),
+            "score": score_val,
+            "max_score": group.get("max_score"),
+            "counts": counts,
+            "has_counts": counts is not None,
+        })
+    return result
+
+
 def build_student_grading_breakdown(cg: Any, score_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
     """从 CodeGrade 生成学生可见的 grading_breakdown。"""
     ai = cg.ai_result or {}
     feedback = ai.get("student_feedback", {}) or {}
     deterministic = cg.deterministic_details or {}
-    groups = deterministic.get("groups", []) or []
+    groups = _safe_test_groups(deterministic)
 
     snapshot = score_snapshot if isinstance(score_snapshot, dict) else {}
 
@@ -58,4 +88,6 @@ def build_student_grading_breakdown(cg: Any, score_snapshot: dict[str, Any] | No
         "algorithm_items": _safe_items(ai, "algorithm"),
         "quality_items": _safe_items(ai, "code_quality"),
         "test_groups": groups,
+        "grading_version_id": evidence_version(deterministic),
+        "result_revision": int(getattr(cg, "result_revision", 0) or 0),
     }

@@ -440,7 +440,7 @@ onBeforeUnmount(() => {
               返回实验列表
             </button>
             <span v-if="fromExperiments" class="sub-sep" aria-hidden="true">/</span>
-            <span>{{ filters.type === 'experiment' ? '当前正在查看实验提交与教师反馈' : '最近一次提交和教师反馈' }}</span>
+            <span>{{ filters.type === 'experiment' ? '当前正在查看实验提交与教师反馈' : '每题展示最近一次评分或教师复核。全部尝试可在「往期提交」查看。' }}</span>
           </p>
         </div>
         <div class="ws-page-actions">
@@ -495,7 +495,7 @@ onBeforeUnmount(() => {
             :value="searchDraft"
             type="search"
             class="ws-input search-input"
-            placeholder="任务名称或课程"
+            placeholder="题目、课程或提交 ID"
             aria-label="搜索反馈"
             @input="onSearchInput"
             @compositionstart="onCompositionStart"
@@ -538,7 +538,7 @@ onBeforeUnmount(() => {
                 <th scope="col" class="col-task">任务</th>
                 <th scope="col" class="col-score">得分</th>
                 <th scope="col" class="col-status">状态</th>
-                <th scope="col" class="col-time">提交时间</th>
+                <th scope="col" class="col-time">反馈时间</th>
                 <th scope="col" class="col-action">操作</th>
               </tr>
             </thead>
@@ -552,8 +552,15 @@ onBeforeUnmount(() => {
                   <span class="kind-badge">{{ kindLabel[item.kind] || item.kind }}</span>
                 </td>
                 <td class="task-cell" data-label="任务">
-                  <strong class="feedback-title">{{ item.title }}</strong>
-                  <span class="feedback-course">{{ item.course_title || '—' }}</span>
+                  <strong class="feedback-title">
+                    {{ item.question_title?.startsWith(item.title) ? item.question_title : item.title }}
+                    <template v-if="item.question_title && !item.question_title.startsWith(item.title)"> · {{ item.question_title }}</template>
+                  </strong>
+                  <span class="feedback-course">
+                    {{ item.course_title || '—' }}
+                    <template v-if="item.id"> · <span class="ws-mono">#{{ item.id }}</span></template>
+                    <template v-if="item.attempt_count > 1"> · 已评分 {{ item.attempt_count }} 次</template>
+                  </span>
                   <span v-if="item.grading_source_label" class="feedback-source">
                     {{ item.grading_source_label }}
                   </span>
@@ -569,7 +576,7 @@ onBeforeUnmount(() => {
                     {{ displayStatusText(item) }}
                   </span>
                 </td>
-                <td class="feedback-time ws-mono" data-label="提交时间">
+                <td class="feedback-time ws-mono" data-label="反馈时间">
                   {{ formatTime(item.graded_at) }}
                 </td>
                 <td class="is-actions" data-label="操作">

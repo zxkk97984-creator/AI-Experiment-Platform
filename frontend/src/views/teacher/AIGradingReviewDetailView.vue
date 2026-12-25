@@ -21,6 +21,7 @@ import {
   aiResultState, collectedEvidenceLines, exactText, hasHiddenPrecision, openAppeal,
   resultRevision, reviewDimensions, reviewHistoryRows, statusText, modeText,
 } from '../../components/ai-grading/aiReview.js'
+import { aggregateNormalizedGroups, validTestCounts } from '../../utils/testGroupNormalize.js'
 import { parseApiError } from '../../components/submission/experimentReview.js'
 import { readString, rememberFocusHint, safeReturnTo } from '../../components/submission/queryState.js'
 
@@ -116,20 +117,34 @@ const feedbackBlocks = computed(() => {
 })
 const summaryLine = computed(() => {
   const d = detail.value
-  const groups = d?.deterministic_details?.groups || []
-  if (!groups.length) return ''
-  let passed = 0
-  let failed = 0
-  let errors = 0
-  for (const group of groups) {
-    passed += Number(group.counts?.passed || 0)
-    failed += Number(group.counts?.failed || 0)
-    errors += Number(group.counts?.errors || 0)
+  if (!d) return ''
+  const parts = []
+  const snapshot = validTestCounts(d.tests_passed, d.tests_total)
+  const groups = aggregateNormalizedGroups(d.deterministic_details?.groups)
+  const counts = snapshot || (groups.hasCounts ? groups : null)
+  const source = snapshot ? d.evidence_source : 'deterministic_details'
+  if (counts) {
+    parts.push(`测试通过 ${counts.passed} / ${counts.total}`)
+    const sourceLabels = {
+      submission: '提交快照', exam_answer: '考试答卷', practice_submission: '练习提交',
+      deterministic_details: '测试分组',
+    }
+    if (sourceLabels[source]) parts.push(`来源：${sourceLabels[source]}`)
+    if (snapshot && groups.hasCounts && (snapshot.passed !== groups.passed || snapshot.total !== groups.total)) {
+      const repeated = d.deterministic_details.groups.flatMap(group =>
+        Array.isArray(group.cases) ? group.cases.map(c => c?.id) : []).filter(Boolean)
+      const unique = new Set(repeated).size
+      const note = repeated.length === groups.total && unique === snapshot.total && unique < groups.total
+        ? '同一用例用于多个维度' : '请核对两处记录'
+      parts.push(`各维度合计 ${groups.passed} / ${groups.total}（${note}）`)
+    }
+  } else {
+    parts.push('测试通过 未知（分组明细缺失）')
   }
-  const parts = [`测试通过 ${passed} / ${passed + failed + errors}`]
-  if (failed) parts.push(`失败 ${failed}`)
-  if (errors) parts.push(`错误 ${errors}`)
   if (d.execution_time_ms != null) parts.push(`运行时间 ${d.execution_time_ms} ms`)
+  if (d.grading_version_id != null) parts.push(`评分版本 #${d.grading_version_id}`)
+  if (Number.isInteger(d.result_revision)) parts.push(`结果修订 r${d.result_revision}`)
+  if (d.evidence_snapshot_changed) parts.push('提交已更新，此处仅展示原评分证据')
   return parts.join(' · ')
 })
 const currentIndex = computed(() => queueItems.value.findIndex((item) => String(item.id) === String(gradeId.value)))

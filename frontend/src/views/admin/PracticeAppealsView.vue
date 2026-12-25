@@ -158,7 +158,12 @@ async function submitHandle() {
   handleError.value = ''
   try {
     const payload = { action: form.value.action, comment: form.value.comment.trim() }
-    if (form.value.action === 'adjust') payload.score = Number(form.value.score)
+    if (form.value.action === 'adjust') {
+      payload.score = Number(form.value.score)
+      if (active.value.result_revision_snapshot != null) {
+        payload.expected_result_revision = Number(active.value.result_revision_snapshot)
+      }
+    }
     await adminPracticeAPI.handleAppeal(targetId, payload)
     // 重评在任务完成前不提前关闭；仅在服务端确认后关闭抽屉并刷新。
     app.showToast(

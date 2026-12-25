@@ -382,9 +382,19 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 # including read-only history in a closed term.
                 ExperimentRecord.offering_id.in_(allowed_offerings),
             )
-            .order_by(func.coalesce(LabGradeRevision.published_at, ExperimentSubmission.reviewed_at).desc())
+            .order_by(
+                func.coalesce(LabGradeRevision.published_at, ExperimentSubmission.reviewed_at).desc(),
+                ExperimentSubmission.id.desc(),
+            )
         ).all()
-        for sub, record, lesson_title, module_name, course_id, course_title, published_at in exp_fb:
+        exp_latest_by_record: dict[int, tuple] = {}
+        exp_attempts_by_record: dict[int, int] = {}
+        for row in exp_fb:
+            record_id = row[1].id
+            exp_attempts_by_record[record_id] = exp_attempts_by_record.get(record_id, 0) + 1
+            if record_id not in exp_latest_by_record:
+                exp_latest_by_record[record_id] = row
+        for sub, record, lesson_title, module_name, course_id, course_title, published_at in exp_latest_by_record.values():
             title = lesson_title or module_name
             route = (
                 f"/student/courses/{course_id}/notebook/{record.lesson_id}"
@@ -395,13 +405,14 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 RecentFeedback(
                     course_id=course_id, offering_id=record.offering_id,
                     kind="experiment", id=sub.id, title=f"{title} 反馈",
+                    attempt_count=exp_attempts_by_record.get(record.id, 1),
                     course_title=course_title, score=sub.score, feedback=sub.feedback,
                     graded_at=published_at, route=feedback_route('experiment', sub.id, record.offering_id,
                         route + (f"?offering_id={record.offering_id}" if record.offering_id else "")),
                 )
             )
         assign_fb = db.execute(
-            select(Submission, Assignment, Course.title, CodeGrade)
+            select(Submission, Assignment, JudgeQuestion.title, Course.title, CodeGrade)
             .options(
                 load_only(
                     Submission.id, Submission.question_id, Submission.student_id,
@@ -431,17 +442,37 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 Course.id.in_(enrolled_ids),
                 Course.status == "published",
             )
-            .order_by(Submission.finished_at.desc())
+            .order_by(Submission.finished_at.desc(), Submission.id.desc())
         ).all()
+        # 每题仅保留“最近一次有效反馈”（按反馈时间含人工改分时间降序，同时间按提交 ID 降序），
+        # 旧尝试留在「往期提交」历史中，避免同一题的旧 0 分记录与最新通过记录并列误导学生。
+        assign_latest_by_question: dict[int, tuple] = {}
+        assign_attempts_by_question: dict[int, int] = {}
+        for row in assign_fb:
+            sub = row[0]
+            qid = sub.question_id
+            assign_attempts_by_question[qid] = assign_attempts_by_question.get(qid, 0) + 1
+            prev = assign_latest_by_question.get(qid)
+            if prev is None:
+                assign_latest_by_question[qid] = row
+            else:
+                prev_sub = prev[0]
+                cur_key = (_desc_sort_key(_assignment_feedback_time(sub)), -sub.id)
+                prev_key = (_desc_sort_key(_assignment_feedback_time(prev_sub)), -prev_sub.id)
+                if cur_key < prev_key:
+                    assign_latest_by_question[qid] = row
+        deduped_assign_fb = list(assign_latest_by_question.values())
         assign_review_contexts = assignment_review_contexts(
-            db, [(sub, cg) for sub, _task, _ct, cg in assign_fb],
+            db, [(sub, cg) for sub, _task, _qt, _ct, cg in deduped_assign_fb],
         )
-        for sub, task, course_title, cg in assign_fb:
+        for sub, task, question_title, course_title, cg in deduped_assign_fb:
             review_context = assign_review_contexts[sub.id]
             feedback.append(
                 RecentFeedback(
                     course_id=task.course_id, offering_id=task.offering_id,
                     kind="assignment", id=sub.id, title=task.title,
+                    question_title=question_title,
+                    attempt_count=assign_attempts_by_question.get(sub.question_id, 1),
                     course_title=course_title, score=sub.score, feedback=None,
                     graded_at=_assignment_feedback_time(sub), route=feedback_route(
                         'assignment', sub.id, task.offering_id, f"/student/submissions/{sub.id}"),
@@ -466,9 +497,14 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                 Course.id.in_(enrolled_ids),
                 Course.status == "published",
             )
-            .order_by(ExamSubmission.graded_at.desc())
+            .order_by(ExamSubmission.graded_at.desc(), ExamSubmission.id.desc())
         ).all()
-        for sub, task, course_title, live_max in exam_fb:
+        exam_latest_by_exam: dict[int, tuple] = {}
+        for row in exam_fb:
+            exam_id = row[0].exam_id
+            if exam_id not in exam_latest_by_exam:
+                exam_latest_by_exam[exam_id] = row
+        for sub, task, course_title, live_max in exam_latest_by_exam.values():
             maximum = _frozen_exam_max_score(sub) if sub.grading_version_map else live_max
             feedback.append(
                 RecentFeedback(

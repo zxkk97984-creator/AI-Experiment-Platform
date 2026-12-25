@@ -893,7 +893,7 @@ onBeforeUnmount(() => {
               @click="selectCandidate(item)"
             >
               <div class="candidate-option-main">
-                <strong class="candidate-option-title">{{ item.title }}</strong>
+                <strong class="candidate-option-title" :title="item.title">{{ item.title }}</strong>
                 <span class="candidate-option-meta">
                   <span class="ws-mono">#{{ item.target_id }}</span>
                   <template v-if="item.subtitle"> · {{ item.subtitle }}</template>
@@ -1329,9 +1329,11 @@ onBeforeUnmount(() => {
 .candidate-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 196px;
+  gap: 8px;
+  max-height: 240px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
   padding: 6px;
   border: 1px solid var(--ws-border);
   border-radius: var(--ws-radius);
@@ -1340,16 +1342,21 @@ onBeforeUnmount(() => {
 
 .candidate-option {
   display: flex;
-  align-items: center;
+  flex: 0 0 auto;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 8px 10px;
+  min-height: auto;
+  height: auto;
+  padding: 10px 12px;
   border: 1px solid var(--ws-border);
   border-radius: var(--ws-radius);
   background: var(--ws-canvas);
   color: var(--ws-ink);
   text-align: left;
+  white-space: normal;
+  line-height: 1.45;
 }
 
 .candidate-option:hover:not(:disabled) {
@@ -1368,31 +1375,43 @@ onBeforeUnmount(() => {
 }
 
 .candidate-option-main {
-  min-width: 0;
+  flex: 1 1 auto;
+  min-inline-size: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
 }
 
 .candidate-option-title {
+  display: block;
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.45;
   color: var(--ws-ink);
   overflow-wrap: anywhere;
 }
 
 .candidate-option-meta {
   font-size: 12px;
+  line-height: 1.4;
   color: var(--ws-muted);
   overflow-wrap: anywhere;
 }
 
 .candidate-option-right {
-  flex-shrink: 0;
+  flex: 0 0 auto;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
+  max-width: 42%;
+  text-align: right;
+}
+
+.candidate-option-right .ws-badge {
+  white-space: normal;
+  text-align: right;
+  line-height: 1.3;
 }
 
 .candidate-option-score {

@@ -149,7 +149,7 @@ export function filterFeedback(items, filters) {
       if (own == null || String(own) !== String(f.courseId)) return false
     }
     if (query) {
-      const hay = `${item?.title || ''} ${item?.courseTitle || item?.course_title || ''}`.toLowerCase()
+      const hay = `${item?.title || ''} ${item?.question_title || ''} ${item?.courseTitle || item?.course_title || ''} #${item?.id ?? ''}`.toLowerCase()
       if (!hay.includes(query)) return false
     }
     return true

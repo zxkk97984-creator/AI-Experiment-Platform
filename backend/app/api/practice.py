@@ -238,7 +238,7 @@ def my_practice(
         )
         .outerjoin(PracticeProblem, PracticeProblem.id == PracticeSubmission.problem_id)
         .where(PracticeSubmission.student_id == current_user.id)
-        .order_by(PracticeSubmission.id.desc())
+        .order_by(PracticeSubmission.created_at.desc(), PracticeSubmission.id.desc())
         .offset((page.page - 1) * page.page_size).limit(page.page_size)
     ).all()
     queued_ids = [row.id for row in rows if row.grading_status == "queued"]

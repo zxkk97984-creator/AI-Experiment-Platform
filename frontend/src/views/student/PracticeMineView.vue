@@ -29,6 +29,7 @@ const POLL_MS = 3000
 const MAX_POLLS = 200
 
 const summary = ref({})
+const summaryLoaded = ref(false)
 const history = ref([])
 const meta = ref({})
 const total = ref(0)
@@ -69,6 +70,7 @@ const { loading, error, forbidden, quotaExhausted, load, invalidate } = usePract
   if (!isCurrent()) return res
   stopPolling()
   summary.value = res.data?.summary || {}
+  summaryLoaded.value = true
   history.value = listOf(res.data)
   meta.value = res.data?.meta || {}
   const localNow = Date.now()
@@ -92,8 +94,8 @@ const accuracyPercent = computed(() => {
 
 // Keep exact 4 `.metric` / `.m-value` order (best-score aggregates separated from submission count below).
 const metrics = computed(() => [
-  { label: '已通过题目', value: summary.value.solved_count ?? 0, unit: '道' },
-  { label: '累计总分', value: formatScore(summary.value.total_score ?? 0), unit: '' },
+  { label: '已通过题目', value: summary.value.solved_count ?? '—', unit: summary.value.solved_count == null ? '' : '道' },
+  { label: '累计总分', value: summary.value.total_score == null ? '—' : formatScore(summary.value.total_score), unit: '' },
   { label: '平均分', value: summary.value.avg_score == null ? '—' : formatScore(summary.value.avg_score), unit: '' },
   { label: '正确率', value: accuracyPercent.value ?? '—', unit: accuracyPercent.value == null ? '' : '%' },
 ])
@@ -211,6 +213,7 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
     invalidate()
     pollCount = 0
     summary.value = {}
+    summaryLoaded.value = false
     history.value = []
     meta.value = {}
     total.value = 0
@@ -228,7 +231,7 @@ onBeforeUnmount(() => {
 <template>
   <AppLayout content-mode="list">
     <section class="ws-page practice-mine">
-      <PracticePageHeader title="我的练习记录" description="本页仅展示本人自主练习的提交。">
+      <PracticePageHeader title="我的练习记录" description="普通判题和 AI 综合判题按当前有效版本合并，同题达 60 分只计一次。个人记录包含不计榜练习，成长徽章只统计计榜练习。">
         <button
           v-if="!forbidden && (quotaExhausted || activeRows.length)"
           type="button"
@@ -274,7 +277,8 @@ onBeforeUnmount(() => {
           </article>
         </div>
 
-        <div class="summary-bar" aria-label="练习统计">
+        <div v-if="loading && !summaryLoaded" class="summary-bar" role="status">正在加载练习统计…</div>
+        <div v-else-if="summaryLoaded" class="summary-bar" aria-label="练习统计">
           <div class="summary-metrics">
             <div v-for="metric in metrics" :key="metric.label" class="metric">
               <span class="m-label">{{ metric.label }}</span>
@@ -282,6 +286,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="summary-side">
+            <span v-if="summary.ranked_solved_count != null" class="quota-line">其中 {{ summary.ranked_solved_count }} 道计入徽章进度</span>
             <span class="summary-count">共 <strong class="ws-mono">{{ submissionCount }}</strong> 次提交</span>
             <span v-if="hasCap && !quotaExhausted" class="quota-line">{{ quotaText }}</span>
             <span v-if="queueSummary" class="quota-line">{{ queueSummary }}</span>

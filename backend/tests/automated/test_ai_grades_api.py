@@ -103,6 +103,46 @@ class TestGradesQueryDedup:
             assert total >= 1
             assert any(g.submission_id == sub.id for g in grades)
 
+    def test_grade_detail_uses_matching_submission_or_original_groups(self, db_session_factory):
+        from app.api.ai_grading import get_grade_detail
+
+        with db_session_factory.begin() as db:
+            admin = _make_user(db, "snapshot-admin", "admin")
+            student = _make_user(db, "snapshot-student", "student")
+            course = Course(title="快照课程", status="published", teacher_id=admin.id)
+            db.add(course)
+            db.flush()
+            assignment = Assignment(title="快照作业", course_id=course.id, status="published")
+            db.add(assignment)
+            db.flush()
+            q = JudgeQuestion(assignment_id=assignment.id, title="快照题", function_name="f", hidden_tests="")
+            db.add(q)
+            db.flush()
+            rubric = QuestionRubric(judge_question_id=q.id, version=1, status="locked",
+                                    source_hash="a", source_snapshot={}, rubric_json={}, model_name="m")
+            sub = Submission(question_id=q.id, student_id=student.id, code="def f(): pass",
+                             status="graded", grading_status="completed", score=100,
+                             result_revision=1, tests_passed=4, tests_total=4, execution_time_ms=104)
+            db.add_all([rubric, sub])
+            db.flush()
+            grade = CodeGrade(submission_id=sub.id, rubric_id=rubric.id, mode="active", status="completed",
+                              deterministic_details={"source": {"accepted_result_revision": 1},
+                                                     "groups": [{"passed": 4, "case_total": 4}]})
+            db.add(grade)
+            db.flush()
+            current = get_grade_detail(grade.id, db, admin)
+            assert (current["tests_passed"], current["tests_total"], current["execution_time_ms"]) == (4, 4, 104)
+            assert current["evidence_source"] == "submission"
+            sub.result_revision, sub.tests_passed, sub.tests_total, sub.execution_time_ms = 2, 1, 8, 301
+            db.flush()
+            old = get_grade_detail(grade.id, db, admin)
+            assert (old["tests_passed"], old["tests_total"], old["execution_time_ms"]) == (4, 4, None)
+            assert old["evidence_source"] == "deterministic_details"
+            assert old["evidence_snapshot_changed"]
+            grade.deterministic_details = {"source": {"result_revision": 1}, "groups": [{"counts": {}}]}
+            missing = get_grade_detail(grade.id, db, admin)
+            assert missing["tests_passed"] is missing["tests_total"] is missing["evidence_source"] is None
+
     def test_kind_exam_uses_single_path(self, db_session_factory):
         from app.api.ai_grading import _build_grade_base_query
 

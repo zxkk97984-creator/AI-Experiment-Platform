@@ -974,6 +974,11 @@ def _data_v1_judge_submission(db, redis_client, settings, submission, question,
                       "grading_version_id": version.id,
                       "f_score": graded["f_score"], "r_score": graded["r_score"],
                       "binary_score": graded["binary_score"]}
+    if graded.get("tests_passed", 0) == 0:
+        from app.services.import_policy import diagnose_syntax_error
+        syntax_diag = diagnose_syntax_error(submission.code)
+        if syntax_diag is not None:
+            result_details["diagnostic"] = syntax_diag.model_dump()
     if mode == "legacy":
         from app.services.judge_queue import complete_job
 

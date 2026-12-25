@@ -140,7 +140,7 @@ def my_overview(
             }
             for board in practice_stats_service.BOARD_KINDS
         }
-    deterministic = platform.get("deterministic") or {}
+    unified_counted_solved = len(activity["solved_problem_ids"])
     streak_days = activity["streak_days"]
     summary["last_active_date"] = activity["last_active_date"]
     return {
@@ -156,8 +156,9 @@ def my_overview(
         },
         "badges": practice_badge_service.badge_wall(
             db, student_id=current_user.id,
-            # 与徽章结算一致：确定性计榜题数为 0 时，也不能用全部个人通关数替代。
-            solved_count=int(deterministic.get("solved_count") or 0),
+            # 与徽章结算一致：统计所有当前有效版本且计榜通过的不重复题目（含普通判题与 AI 综合），
+            # 仍不回落到非计榜提交。
+            solved_count=unified_counted_solved,
             streak_days=streak_days,
         ),
         "checkin": {

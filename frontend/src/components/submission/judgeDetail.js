@@ -1,6 +1,7 @@
 // Pure presentation helpers for the assignment submission detail (F05).
 // Source, runtime and diagnostics come ONLY from structured fields returned by
 // the judge backend; student stdout/stderr are never parsed to derive a score.
+import { aggregateNormalizedGroups, normalizeTestGroup, validTestCounts } from '../../utils/testGroupNormalize.js'
 
 const STATUS_LABELS = {
   pending: '等待中', queued: '排队中', running: '判题中', completed: '已完成',
@@ -19,6 +20,7 @@ const DIAGNOSTIC_STAGE = {
   RUBRIC_REQUIRED: '评分规则核对',
   MANUAL_REVIEW_REQUIRED: '人工复核判断',
   DATA_VERSION_MODE_MISMATCH: '数据评分规则校验',
+  SYNTAX_ERROR: '语法 / 编译检查',
 }
 
 const DIAGNOSTIC_SUGGESTION = {
@@ -121,27 +123,10 @@ export function runtimeInfo(detail) {
 }
 
 function summaryNumbers(d) {
-  const details = d.result_details || {}
-  let passed = d.tests_passed
-  let total = d.tests_total
-  if ((passed == null || total == null) && Array.isArray(details.groups)) {
-    let groupPassed = 0
-    let groupTotal = 0
-    for (const group of details.groups) {
-      const counts = group?.counts || {}
-      const p = Number(counts.passed || 0)
-      const f = Number(counts.failed || 0)
-      const e = Number(counts.errors || 0)
-      groupPassed += p
-      groupTotal += p + f + e
-    }
-    if (passed == null) passed = groupPassed
-    if (total == null) total = groupTotal
-  }
-  return {
-    passed: passed == null ? null : Number(passed),
-    total: total == null ? null : Number(total),
-  }
+  const snapshot = validTestCounts(d.tests_passed, d.tests_total)
+  if (snapshot) return snapshot
+  const { passed, total } = aggregateNormalizedGroups(d.result_details?.groups ?? d.groups)
+  return { passed, total }
 }
 
 export function resultSummary(detail) {
@@ -179,7 +164,18 @@ export function resultSummary(detail) {
   if (!explicit && ['pending', 'queued', 'running'].includes(status)) addSuggestion('判题尚未完成，请稍后刷新页面查看结构化结果。')
   if (!suggestions.length && ['completed', 'graded', 'accepted', 'succeeded'].includes(status)) addSuggestion('自动判题已完成；如需调整最终分，请填写改分原因并保存人工评分。')
   const elapsed = d.execution_time_ms ?? details.execution_time_ms ?? d.elapsed_ms ?? null
-  const groups = Array.isArray(details.groups) ? details.groups : Array.isArray(d.groups) ? d.groups : []
+  const rawGroups = Array.isArray(details.groups) ? details.groups : Array.isArray(d.groups) ? d.groups : []
+  const groups = rawGroups.map((group) => {
+    const ng = normalizeTestGroup(group)
+    return {
+      ...group,
+      score: ng.score,
+      max_score: ng.maxScore,
+      counts: ng.hasCounts
+        ? { passed: ng.passed, failed: ng.failed, errors: ng.errors, skipped: ng.skipped }
+        : null,
+    }
+  })
   return {
     ...summaryNumbers(d),
     elapsedMs: elapsed == null ? null : Number(elapsed),

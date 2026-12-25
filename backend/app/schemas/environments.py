@@ -414,6 +414,7 @@ class ImportDiagnosticRead(BaseModel):
         "MANUAL_REVIEW_REQUIRED",
         "DATA_VERSION_MODE_MISMATCH",
         "RUBRIC_REQUIRED",
+        "SYNTAX_ERROR",
     ]
     module: str
     message: str

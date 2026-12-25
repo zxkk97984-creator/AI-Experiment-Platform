@@ -116,3 +116,4 @@ class PracticeAppealHandle(BaseModel):
     action: Literal["uphold", "adjust", "regrade", "reject"]
     comment: str = Field(default="", max_length=2000)
     score: float | None = Field(default=None, ge=0, le=100)
+    expected_result_revision: int | None = Field(default=None, ge=0)

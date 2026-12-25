@@ -449,6 +449,8 @@ def _appeal_read(db: Session, appeal: GradeAppeal) -> dict:
     student = db.get(User, appeal.student_id)
     return {
         "id": appeal.id, "target_kind": appeal.target_kind, "target_id": appeal.target_id,
+        "code_grade_id": appeal.code_grade_id,
+        "result_revision_snapshot": int(appeal.result_revision_snapshot or 0),
         "problem_title": problem_title,
         "student_name": student.real_name if student else None,
         "student_no": student.student_no if student else None,
@@ -537,6 +539,7 @@ def handle_appeal(
     result = appeal_service.handle_appeal(
         db, redis_client, appeal=appeal, actor=current_user, action=data.action,
         comment=data.comment, score=data.score,
+        expected_result_revision=data.expected_result_revision,
     )
     result["appeal"] = _appeal_read(db, db.get(GradeAppeal, appeal_id))
     return result

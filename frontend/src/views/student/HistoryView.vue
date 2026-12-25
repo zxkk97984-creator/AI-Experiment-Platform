@@ -99,6 +99,16 @@ onBeforeUnmount(() => { generation += 1 })
               <CodeBlock :code="detail.code || ''" language="python" filename="" />
             </div>
 
+            <div
+              v-if="detail.diagnostic?.message"
+              class="ws-alert"
+              :class="detail.diagnostic.code === 'SYNTAX_ERROR' ? 'is-danger' : 'is-warning'"
+              role="status"
+            >
+              <strong>{{ detail.diagnostic.code === 'SYNTAX_ERROR' ? '语法 / 编译错误（脱敏定位）' : '运行诊断' }}：</strong>
+              <span>{{ detail.diagnostic.message }}</span>
+            </div>
+
             <article v-for="answer in detail.answers" :key="answer.question_id" class="history-block">
               <header class="history-block-head">
                 <h3>题目 #{{ answer.question_id }}</h3>

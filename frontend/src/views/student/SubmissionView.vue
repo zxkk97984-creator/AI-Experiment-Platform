@@ -82,6 +82,9 @@ const badge = computed(() => {
   if (status === 'manual' || result?.grading_source === 'manual') {
     return { label: resolveGradingSourceLabel(result) || '教师已人工评定', color: 'success' }
   }
+  if (result?.diagnostic?.code === 'SYNTAX_ERROR') {
+    return { label: '语法 / 编译错误', color: 'danger' }
+  }
   if (status === 'review_required') return { label: '待教师复核', color: 'warning' }
   if (status === 'system_error') return { label: '系统错误', color: 'danger' }
   if (status === 'graded') {
@@ -121,6 +124,8 @@ const originalAiReference = computed(() => (
 
 const alertToneClass = computed(() => {
   const status = currentStatus.value
+  const isManual = status === 'manual' || submission.value?.grading_source === 'manual'
+  if (!isManual && submission.value?.diagnostic?.code === 'SYNTAX_ERROR') return 'is-danger'
   if (['accepted', 'graded', 'manual'].includes(status)) return ''
   if (status === 'queued') return 'is-info'
   if (['running', 'review_required', 'time_limit_exceeded'].includes(status)) return 'is-warning'
@@ -136,6 +141,9 @@ function gradingStateText(result) {
     if (result.teacher_review_action === 'confirmed') return '教师已复核并确认原评分有效；最终成绩以教师复核为准，无需继续等待 AI 评分。'
     if (result.teacher_review_action === 'adjusted') return '教师已调整评分并给出最终成绩；原始 AI 评分仅作为历史参考。'
     return '教师已人工评定最终分，无需等待自动判题。'
+  }
+  if (result.diagnostic?.code === 'SYNTAX_ERROR') {
+    return '代码存在语法或编译错误，未通过语法解析；请根据下方脱敏定位修正后重新提交。'
   }
   if (status === 'review_required') {
     return '已进入人工复核，教师处理后会更新结果，本页无需继续等待。'
@@ -509,8 +517,8 @@ onUnmounted(() => {
             <section class="sub-block" aria-label="测试结果">
               <h3 class="block-heading">测试结果</h3>
               <p class="block-copy">{{ testSummaryText }}</p>
-              <div v-if="safeDiagnosticMessage" class="ws-alert is-warning diagnostic-card" role="status">
-                <strong class="diag-title">运行诊断</strong>
+              <div v-if="safeDiagnosticMessage" class="ws-alert diagnostic-card" :class="submission?.diagnostic?.code === 'SYNTAX_ERROR' ? 'is-danger' : 'is-warning'" role="status">
+                <strong class="diag-title">{{ submission?.diagnostic?.code === 'SYNTAX_ERROR' ? '语法 / 编译错误（脱敏定位）' : '运行诊断' }}</strong>
                 <pre class="diag-body">{{ safeDiagnosticMessage }}</pre>
               </div>
               <details v-if="historicalDiagnosticMessage" class="diagnostic-history">

@@ -29,11 +29,11 @@ logger = logging.getLogger("dai.practice")
 # 徽章定义（顺序即徽章墙顺序）；metric 说明进度取自通过题数还是连续天数
 BADGE_DEFINITIONS = (
     {"key": "first_solved", "label": "首题通关", "metric": "solved_count",
-     "description": "通过第一道练习题"},
+     "description": "通过第一道计榜练习题"},
     {"key": "solved_10", "label": "十题达成", "metric": "solved_count",
-     "description": "累计通过 10 道练习题"},
+     "description": "累计通过 10 道计榜练习题"},
     {"key": "solved_50", "label": "五十题达成", "metric": "solved_count",
-     "description": "累计通过 50 道练习题"},
+     "description": "累计通过 50 道计榜练习题"},
     {"key": "streak_7", "label": "连续打卡 7 天", "metric": "streak_days",
      "description": "连续 7 天每天都有新增通关"},
 )
@@ -143,12 +143,12 @@ def badge_wall(db: Session, *, student_id: int, solved_count: int | None = None,
     from app.services import practice_stats_service
 
     if solved_count is None or streak_days is None:
-        snapshot = practice_stats_service.stats_snapshot(db, student_id=student_id)
-        platform = snapshot["platform"].get("deterministic") or {}
+        computed = practice_stats_service.compute_student_snapshot(db, student_id=student_id)
+        activity = computed.get("activity") or {}
         if solved_count is None:
-            solved_count = int(platform.get("solved_count") or 0)
+            solved_count = len(activity.get("solved_problem_ids") or [])
         if streak_days is None:
-            streak_days = int(platform.get("streak_days") or 0)
+            streak_days = int(activity.get("streak_days") or 0)
     awards = {
         row.badge_key: row
         for row in db.scalars(
