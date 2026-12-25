@@ -4,6 +4,7 @@ import { reactive } from 'vue'
 import UserEditView from '../UserEditView.vue'
 import { usersAPI } from '../../../api/users.js'
 import { administrativeAPI } from '../../../api/administrative.js'
+import { clearDraftSources, hasDirtyDrafts, registerDraftSource, useLeaveGuard } from '../../../composables/useLeaveGuard.js'
 
 const pushMock = vi.hoisted(() => vi.fn())
 const replaceMock = vi.hoisted(() => vi.fn(() => Promise.resolve()))
@@ -47,6 +48,7 @@ async function pickRole(wrapper, label) {
 
 describe('管理员用户创建与编辑（AD03/AD04）', () => {
   beforeEach(() => {
+    clearDraftSources()
     vi.clearAllMocks()
     sessionStorage.clear()
     routeParams.id = '17'
@@ -57,6 +59,31 @@ describe('管理员用户创建与编辑（AD03/AD04）', () => {
     usersAPI.update.mockResolvedValue({
       data: { id: 17, username: '007', student_no: '007', role: 'student', real_name: '张同学', department: '工程学院', status: 'active' },
     })
+  })
+
+  it('临时加载失败时不谎报用户不存在，可原地重试且不显示可提交的空表单', async () => {
+    usersAPI.get.mockRejectedValueOnce({ response: { status: 503 } })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      expect(pushMock).not.toHaveBeenCalled()
+      expect(wrapper.get('[role="alert"]').text()).toContain('用户资料加载失败')
+      expect(wrapper.find('.form-card').exists()).toBe(false)
+      await wrapper.get('[role="alert"] button').trigger('click')
+      await flushPromises()
+      expect(usersAPI.get).toHaveBeenCalledTimes(2)
+      expect(wrapper.get('#user-real_name').element.value).toBe('张同学')
+    } finally { wrapper.unmount() }
+  })
+
+  it.each([[403, '无权查看该用户资料'], [404, '用户不存在']])('只有已确认的 %s 结果才提示后返回目录', async (status, message) => {
+    usersAPI.get.mockRejectedValueOnce({ response: { status } })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      expect(showToastMock).toHaveBeenCalledWith(message, 'error')
+      expect(pushMock).toHaveBeenCalledWith('/admin/users')
+    } finally { wrapper.unmount() }
   })
 
   it('只更正院系时不回写旧角色、姓名或登录学号，也不提交密码', async () => {
@@ -101,6 +128,89 @@ describe('管理员用户创建与编辑（AD03/AD04）', () => {
     }))
     expect(usersAPI.create.mock.calls[0][0]).not.toHaveProperty('administrative_class_id')
     wrapper.unmount()
+  })
+
+  it.each([['教师', 'teacher'], ['管理员', 'admin']])('创建%s后只提交一次，不把已落库的资料当作未保存草稿', async (label, role) => {
+    routeParams.id = 'new'
+    sessionStorage.setItem('adm_users_return_query', JSON.stringify({ q: '许', role }))
+    const saved = { id: 88, username: 'new_user', real_name: '许老师', role, status: 'active' }
+    let finish
+    usersAPI.create.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await pickRole(wrapper, label)
+      await wrapper.get('#user-real_name').setValue(' 许老师 ')
+      await wrapper.get('#user-username').setValue('new_user')
+      await wrapper.get('#user-password').setValue('FixtureOnly123!')
+      await wrapper.get('.form-card').trigger('submit')
+      await wrapper.get('.form-card').trigger('submit')
+      expect(usersAPI.create).toHaveBeenCalledTimes(1)
+      expect(hasDirtyDrafts()).toBe(true)
+      expect(pushMock).not.toHaveBeenCalled()
+      finish({ data: saved })
+      await flushPromises()
+      expect(hasDirtyDrafts()).toBe(false)
+      expect(useLeaveGuard().state.open).toBe(false)
+      expect(pushMock).toHaveBeenCalledWith({ path: '/admin/users', query: { q: '许', role } })
+    } finally { wrapper.unmount() }
+  })
+
+  it('创建学生后以接口确认的学号、姓名和院系为准，能进入该学生的初始凭据交付页面', async () => {
+    routeParams.id = 'new'
+    usersAPI.create.mockResolvedValueOnce({ data: { id: 88, role: 'student', username: '2026088', student_no: '2026088', real_name: '许同学', department: '工程学院' } })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await wrapper.get('#user-real_name').setValue(' 许同学 ')
+      await wrapper.get('#user-student_no').setValue(' 2026088 ')
+      await wrapper.get('#user-department').setValue(' 工程学院 ')
+      await wrapper.get('.form-card').trigger('submit')
+      await flushPromises()
+      expect(replaceMock).toHaveBeenCalledWith('/admin/users/88/edit')
+      expect(hasDirtyDrafts()).toBe(false)
+      expect(wrapper.get('#user-student_no').element.value).toBe('2026088')
+    } finally { wrapper.unmount() }
+  })
+
+  it('更新后以接口确认的资料为准，不把同时更新的姓名误当未保存修改，其他草稿仍受保护', async () => {
+    const wrapper = mountPage()
+    const unregister = registerDraftSource('unrelated', { label: '另一份草稿', isDirty: () => true })
+    try {
+      await flushPromises()
+      usersAPI.update.mockResolvedValueOnce({ data: { id: 17, username: '007', student_no: '007', role: 'student', real_name: '新姓名', department: '工程学院' } })
+      await wrapper.get('#user-department').setValue('工程学院')
+      await wrapper.get('.form-card').trigger('submit')
+      await flushPromises()
+      expect(usersAPI.update).toHaveBeenCalledWith(17, { department: '工程学院', reason: null })
+      expect(wrapper.get('#user-real_name').element.value).toBe('新姓名')
+      expect(pushMock).not.toHaveBeenCalled()
+      expect(useLeaveGuard().state.dirtyLabels).toEqual(['另一份草稿'])
+    } finally { unregister(); wrapper.unmount() }
+  })
+
+  it('保存被拒绝时保留原表单和离开保护，修正后还能重试', async () => {
+    routeParams.id = 'new'
+    usersAPI.create.mockRejectedValueOnce({ response: { data: { detail: { message: '学号已存在' } } } })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await wrapper.get('#user-real_name').setValue('许同学')
+      await wrapper.get('#user-student_no').setValue('007')
+      await wrapper.get('.form-card').trigger('submit')
+      await flushPromises()
+      expect(wrapper.text()).toContain('学号已存在')
+      expect(hasDirtyDrafts()).toBe(true)
+      expect(wrapper.get('#user-student_no').element.value).toBe('007')
+      expect(pushMock).not.toHaveBeenCalled()
+      expect(replaceMock).not.toHaveBeenCalled()
+      usersAPI.create.mockResolvedValueOnce({ data: { id: 88, role: 'student', student_no: '008', username: '008', real_name: '许同学' } })
+      await wrapper.get('#user-student_no').setValue('008')
+      await wrapper.get('.form-card').trigger('submit')
+      await flushPromises()
+      expect(replaceMock).toHaveBeenCalledWith('/admin/users/88/edit')
+      expect(hasDirtyDrafts()).toBe(false)
+    } finally { wrapper.unmount() }
   })
 
   it('编辑模式调整角色必须填写原因并经独立 danger 确认弹窗', async () => {
