@@ -77,6 +77,25 @@ def test_realistic_small_generate_verify_idempotent_and_reset(db_session_factory
     with db_session_factory() as db:
         marks = int(db.execute(text(f"SELECT COUNT(*) FROM {MARKS_TABLE}")).scalar() or 0)
         assert marks > 1000
+        from app.models import Chapter, Course, Lesson, NotebookTemplate, NotebookTemplateVersion
+        from app.services.studio_service import _draft_missing_packages
+        lessons = db.execute(
+            select(Lesson, Course, NotebookTemplate, NotebookTemplateVersion)
+            .join(Chapter, Chapter.id == Lesson.chapter_id)
+            .join(Course, Course.id == Chapter.course_id)
+            .join(NotebookTemplate, NotebookTemplate.id == Lesson.template_id)
+            .join(NotebookTemplateVersion, NotebookTemplateVersion.id == NotebookTemplate.current_version_id)
+            .where(Lesson.content_type == "notebook")
+        ).all()
+        assert lessons and len({row[0].template_id for row in lessons}) == len(lessons)
+        for lesson, course, template, version in lessons:
+            assert template.owner_id == course.teacher_id
+            assert template.draft_cells == version.cells
+            assert template.draft_environment_version_id == version.environment_version_id
+            assert _draft_missing_packages(db, template, template.draft_cells) == []
+            if "缺失值" in lesson.title:
+                assert "缺失值" in version.cells[0]["source"]
+                assert "sklearn" not in str(version.cells)
         from app.models import ExperimentRecord
         cell_outputs = [cell for outputs in db.scalars(select(ExperimentRecord.cells_outputs))
                         for cell in outputs.values()]

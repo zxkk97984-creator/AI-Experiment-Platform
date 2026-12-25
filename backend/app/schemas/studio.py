@@ -272,4 +272,6 @@ class StudioTemplateRead(BaseModel):
     draft_kernel_idle_seconds: int = 900
     lesson_id: int | None = None
     module_id: int | None = None
+    bound_lesson_count: int = 0
+    missing_packages: list[str] = Field(default_factory=list)
     current_version: StudioVersionRead | None = None

@@ -288,7 +288,7 @@ def _ensure_course_publishable(db: Session, course: Course) -> None:
         )
 
 
-@router.post("/courses", response_model=CourseRead, status_code=status.HTTP_201_CREATED)
+@router.post("/courses", response_model=CourseContextRead, status_code=status.HTTP_201_CREATED)
 def create_course(
     payload: CourseCreate,
     db: Session = Depends(get_db),
@@ -326,14 +326,14 @@ def create_course(
     return _course_detail(course.id, db, current_user, settings)
 
 
-@router.get("/courses/{course_id}", response_model=CourseRead)
+@router.get("/courses/{course_id}", response_model=CourseContextRead)
 def get_course(course_id: int, db: Session = Depends(get_db),
                settings: Settings = Depends(get_settings),
                current_user: User = Depends(get_current_user)):
     return _course_detail(course_id, db, current_user, settings)
 
 
-def _course_detail(course_id: int, db: Session, current_user: User, settings: Settings) -> CourseRead:
+def _course_detail(course_id: int, db: Session, current_user: User, settings: Settings) -> CourseContextRead:
     course = require_course(course_id, db)
     if not can_view_course(course, current_user, db):
         raise api_error(403, "FORBIDDEN", "没有权限查看该课程")
@@ -350,8 +350,25 @@ def _course_detail(course_id: int, db: Session, current_user: User, settings: Se
             .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)
             .where(CourseOffering.course_id == course.id, active_course_roster_predicate(current_user))) or 0,
     }
-    return serialize_course(course, is_enrolled, can_enroll, origin, counts,
+    base = serialize_course(course, is_enrolled, can_enroll, origin, counts,
                             course_offerings=offerings, settings=settings)
+    term = course.academic_term
+    read_only = bool(term is not None and term.status == "closed")
+    can_manage = bool(
+        current_user.role == "admin"
+        or (current_user.role == "teacher" and course.teacher_id == current_user.id)
+    )
+    owner = db.get(User, course.teacher_id) if course.teacher_id else None
+    data = base.model_dump()
+    data.update(
+        teacher_name=(owner.real_name or owner.username) if owner is not None else None,
+        term_name=term.name if term is not None else None,
+        term_status=term.status if term is not None else None,
+        can_manage=can_manage,
+        can_write=can_manage and not read_only,
+        read_only=read_only,
+    )
+    return CourseContextRead.model_validate(data)
 
 
 def _ensure_no_active_exams_for_course(db: Session, course_id: int) -> None:
@@ -379,7 +396,7 @@ def _ensure_no_active_exams_for_course(db: Session, course_id: int) -> None:
         )
 
 
-@router.patch("/courses/{course_id}", response_model=CourseRead)
+@router.patch("/courses/{course_id}", response_model=CourseContextRead)
 def update_course(
     course_id: int,
     payload: CourseUpdate,

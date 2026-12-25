@@ -289,19 +289,68 @@ def create_templates_and_modules(db: Session, cfg, ctx, people: dict) -> None:
     ctx["templates"] = templates
     ctx["modules"] = modules
     ctx["module_by_id"] = {m["module_id"]: m for m in modules}
-    # 绑定课时 Notebook 模板（notebook 类型课时循环使用已发布 regular 模板）
-    published_regular = [m for m in templates if m["type"] == "regular" and m["status"] == "published"]
-    lesson_tpl_idx = 0
-    for course_id, lessons in ctx["lessons_by_course"].items():
-        for lesson in lessons:
+    # 课时预览、草稿和发布版使用同一主题。独立模板由课程负责人维护。
+    from app.services.environment_service import installed_imports_for_version
+    from app.services.import_policy import STDLIB_MODULES, inspect_student_imports
+    from .content_courses import FLAGSHIP_NOTES
+
+    available = {
+        version.id: installed_imports_for_version(db, version.id)
+        for version in ctx["env_by_id"].values()
+    }
+
+    def lesson_content(lesson):
+        topic = lesson.title.removesuffix("：动手实验")
+        # 优先复用本章讲解代码，其次只使用确实匹配主题且环境可用的示例。
+        candidates = []
+        if topic in FLAGSHIP_NOTES:
+            note, snippet = FLAGSHIP_NOTES[topic]
+            candidates.append((topic, note, "", snippet, [], (), "普通实验"))
+        matches = [
+            (sum(len(kw) for kw in theme[5] if kw.lower() in topic.lower()), theme)
+            for theme in EXPERIMENT_THEMES
+        ]
+        candidates.extend(theme for weight, theme in sorted(matches, key=lambda pair: -pair[0]) if weight)
+        for theme in candidates:
+            required = inspect_student_imports(theme[2] + "\n" + theme[3]) - STDLIB_MODULES
+            env = next((v for v in envs.values() if required <= available[v.id]), None)
+            if env is not None:
+                imports = sorted(required)
+                return _regular_cells((topic, *theme[1:4], imports, *theme[5:])), env, imports
+        # 仅有基础环境时保留本课任务，让学生在空白代码格中完成，不借用其他主题的代码。
+        return [
+            {"id": "intro", "type": "markdown", "order": 0, "student_editable": False,
+             "source_hidden": False, "source": lesson.content},
+            {"id": "exercise", "type": "code", "order": 1, "student_editable": True,
+             "source_hidden": False, "source": f"# {topic}：实现本节示例，再补充一个边界输入并验证结果。\n"},
+        ], envs["basic"], []
+
+    for course in ctx["courses"].values():
+        for lesson in ctx["lessons_by_course"].get(course.id, []):
             if lesson.content_type != "notebook":
                 continue
-            if not published_regular:
-                break
-            chosen = published_regular[lesson_tpl_idx % len(published_regular)]
-            lesson_tpl_idx += 1
-            lesson.template_id = chosen["template_id"]
-    db.flush()
+            cells, env, allowed = lesson_content(lesson)
+            meta = {"seed_realistic": True, "theme": lesson.title, "lesson_id": lesson.id}
+            created_at = anchor - timedelta(days=180)
+            template = NotebookTemplate(
+                name=f"课时实验：{lesson.title}", description=lesson.title, status="published",
+                owner_id=course.teacher_id, draft_cells=cells, draft_revision=1, draft_metadata=meta,
+                draft_environment_version_id=env.id, draft_import_policy_mode="restricted",
+                draft_allowed_imports=allowed, created_at=created_at, updated_at=created_at,
+            )
+            db.add(template)
+            db.flush()
+            version = NotebookTemplateVersion(
+                template_id=template.id, version_number=1,
+                sha256=hashlib.sha256(json.dumps(cells, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
+                cells=cells, cell_order=[c["id"] for c in cells], metadata=meta,
+                published_at=created_at + timedelta(days=1), published_by_id=course.teacher_id,
+                environment_version_id=env.id, import_policy_mode="restricted", allowed_imports=allowed,
+            )
+            db.add(version)
+            db.flush()
+            template.current_version_id = version.id
+            lesson.template_id = template.id
     logger.info("Notebook 模板 %s（分关 %s），实验模块 %s（分关 %s）", len(templates), n_staged, len(modules), n_staged)
 
 

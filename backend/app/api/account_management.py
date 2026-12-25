@@ -358,6 +358,7 @@ def _audit_items(db, rows):
     for row in rows:
         item = {k: getattr(row, k) for k in ('id', 'actor_id', 'action', 'target_type', 'target_id',
                                              'batch_id', 'reason', 'changes', 'created_at')}
+        item['created_at'] = as_utc(row.created_at)
         changes = row.changes or {}
         actor = users.get(row.actor_id) if row.actor_id is not None else None
         item['actor_role'] = changes.get('actor_role') or (actor.role if actor is not None else None)

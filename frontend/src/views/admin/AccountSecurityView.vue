@@ -71,7 +71,22 @@ const ACTION_LABELS = {
   'offering.students.add': '加入课程名单',
   'offering.student.remove': '移出课程名单',
   'offering.student.transfer': '课程转班',
+  'offering.experiment.release': '发布本班实验',
   'practice.settings_updated': '更新练习设置',
+  'practice.bank_imported': '导入练习题库',
+  'appeal.created': '提交成绩异议',
+  'appeal.resolved': '处理成绩异议',
+  'appeal.withdrawn': '撤回成绩异议',
+  'appeal.regrade': '触发异议重评',
+  'ai_grade.review_confirmed': '确认 AI 复核结果',
+  'term.create': '创建学期',
+  'term.update': '更新学期设置',
+  'gradebook.config': '保存计分设置',
+  'gradebook.entry': '更新成绩簿录入',
+  'gradebook.adjust': '调整总评成绩',
+  'gradebook.publish': '发布成绩簿',
+  'gradebook.archive': '归档成绩簿',
+  'gradebook.bind': '绑定成绩簿栏目',
 }
 
 const ACTOR_ROLES = {
@@ -125,7 +140,7 @@ function formatTimePart(value) {
   if (Number.isNaN(date.getTime())) return ''
   const parts = zonedParts(date, DEFAULT_TEACHING_TIMEZONE)
   if (!parts) return ''
-  return `${pad2(parts.hour)}:${pad2(parts.minute)}`
+  return `${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}`
 }
 
 function formatFullTimestamp(value) {
@@ -155,8 +170,8 @@ function buildAuditParams() {
     page: page.value,
     action: actionFilter.value || undefined,
     target_id: target.value.trim() || undefined,
+    sort: sortOrder.value || 'time_desc',
   }
-  if (sortOrder.value !== 'time_desc') params.sort = sortOrder.value
   if (dateFrom.value) {
     const startIso = fromTeachingLocal(`${dateFrom.value} 00:00`, DEFAULT_TEACHING_TIMEZONE)
     if (startIso) params.start_at = startIso
@@ -285,7 +300,6 @@ onBeforeUnmount(() => {
         <div class="ws-page-actions">
           <RouterLink class="ws-link as-self-link" to="/account/profile?tab=security">
             修改本人密码
-            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </RouterLink>
         </div>
       </header>
@@ -396,8 +410,8 @@ onBeforeUnmount(() => {
               <tbody>
                 <tr v-for="event in events" :key="event.id">
                   <td data-label="时间" :title="formatFullTimestamp(event.created_at)">
-                    <strong class="as-date ws-mono">{{ formatDatePart(event.created_at) }}</strong>
-                    <span class="as-sub ws-mono">{{ formatTimePart(event.created_at) }} {{ timeZoneOffset }}</span>
+                    <strong class="as-date as-ts-num">{{ formatDatePart(event.created_at) }}</strong>
+                    <span class="as-sub as-time as-ts-num">{{ formatTimePart(event.created_at) }} {{ timeZoneOffset }}</span>
                   </td>
                   <td data-label="操作人">{{ actorLabel(event) }}</td>
                   <td data-label="操作与原因">
@@ -526,10 +540,12 @@ onBeforeUnmount(() => {
 .as-search-clear { position: absolute; right: 6px; display: inline-grid; place-items: center; width: 26px; height: 26px; padding: 0; border: 0; border-radius: var(--ws-radius); background: transparent; color: var(--ws-muted); }
 .as-err-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin: 0; }
 .as-err-row .ws-link { flex: none; color: #7a3028; text-decoration: underline; }
-.as-col-time { width: 164px; }
+.as-col-time { width: 176px; }
 .as-col-actor { width: 130px; }
 .as-date, .as-action { display: block; color: var(--ws-ink); font-weight: 600; }
+.as-ts-num { font-family: var(--font-body, system-ui, -apple-system, sans-serif); font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 1, "zero" 0; letter-spacing: 0.01em; }
 .as-sub { display: block; margin-top: 2px; color: var(--ws-muted); font-size: 12px; overflow-wrap: anywhere; }
+.as-time { font-size: 12.5px; color: var(--ws-ink-muted, var(--ws-ink)); opacity: 0.84; white-space: nowrap; }
 .as-rail { min-width: 0; padding-left: 32px; border-left: 1px solid var(--ws-border); display: flex; flex-direction: column; gap: 16px; }
 .as-rail .ws-alert { margin: 0; }
 .as-kv { margin: 0; border-top: 1px solid var(--ws-border); }

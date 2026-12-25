@@ -17,6 +17,8 @@ import '../teacher/experiment/experimentA01.css'
 
 const props = defineProps({
   templateId: { type: [Number, String], required: true },
+  /** 关联课时标题（由 LessonEditView 传入，用于提示课时与模板主题是否匹配） */
+  lessonTitle: { type: String, default: '' },
   /** 返回路径；不传时回退浏览器历史（Studio 返回路径兼容行为） */
   backTo: { type: [String, Object], default: null },
 })
@@ -174,6 +176,91 @@ const envMismatch = computed(() => {
   const installed = new Set(envImportCandidates.value)
   const missing = envDraftAllowed.value.filter((name) => !installed.has(name))
   return missing.length ? `注意：${missing.join('、')} 未在当前环境安装` : ''
+})
+
+// 常见标准库（用于在浏览器端快速识别代码格中引用的第三方库；最终以服务端 missing_packages 兜底）
+const COMMON_STDLIB = new Set([
+  'abc', 'argparse', 'array', 'ast', 'asyncio', 'base64', 'bisect', 'builtins',
+  'calendar', 'collections', 'concurrent', 'contextlib', 'copy', 'csv', 'ctypes',
+  'dataclasses', 'datetime', 'decimal', 'difflib', 'enum', 'errno', 'fnmatch',
+  'fractions', 'functools', 'gc', 'getopt', 'getpass', 'glob', 'gzip', 'hashlib',
+  'heapq', 'hmac', 'html', 'http', 'importlib', 'inspect', 'io', 'ipaddress',
+  'itertools', 'json', 'keyword', 'linecache', 'locale', 'logging', 'math',
+  'mimetypes', 'multiprocessing', 'numbers', 'operator', 'os', 'pathlib', 'pickle',
+  'platform', 'pprint', 'queue', 'random', 're', 'secrets', 'shlex', 'shutil',
+  'signal', 'socket', 'sqlite3', 'ssl', 'stat', 'statistics', 'string', 'struct',
+  'subprocess', 'sys', 'tarfile', 'tempfile', 'textwrap', 'threading', 'time',
+  'timeit', 'traceback', 'types', 'typing', 'unicodedata', 'unittest', 'urllib',
+  'uuid', 'warnings', 'weakref', 'xml', 'zipfile', 'zlib', '__future__',
+])
+
+function extractCodeImports(cells) {
+  const found = new Set()
+  const importRe = /^[ \t]*(?:from[ \t]+([A-Za-z_]\w*)(?:\.\w+)*[ \t]+import\b|import[ \t]+([^#;\r\n]+))/gm
+  for (const cell of cells || []) {
+    if ((cell?.type ?? cell?.cell_type) !== 'code') continue
+    const src = Array.isArray(cell.source) ? cell.source.join('') : String(cell.source || '')
+    let m
+    importRe.lastIndex = 0
+    while ((m = importRe.exec(src)) !== null) {
+      if (m[1]) {
+        found.add(m[1])
+      } else if (m[2]) {
+        for (const seg of m[2].split(',')) {
+          const pkg = seg.trim().split(/\s+as\s+/i)[0].trim().split('.')[0]
+          if (pkg && /^[A-Za-z_][A-Za-z0-9_]*$/.test(pkg)) found.add(pkg)
+        }
+      }
+    }
+  }
+  return [...found]
+}
+
+const activeMissingPackages = computed(() => {
+  const missing = new Set()
+  if (selectedEnv.value) {
+    const installed = new Set()
+    for (const p of selectedEnv.value.packages || []) {
+      for (const name of p.import_names || []) installed.add(name)
+    }
+    const referenced = new Set(extractCodeImports(store.sortedCells))
+    if (store.importPolicyMode === 'restricted') {
+      for (const name of store.allowedImports || []) referenced.add(name)
+    }
+    for (const name of referenced) {
+      if (!COMMON_STDLIB.has(name) && !installed.has(name)) missing.add(name)
+    }
+  } else {
+    for (const name of store.missingPackages || []) missing.add(name)
+  }
+  return [...missing].sort()
+})
+
+const envDependencyWarning = computed(() => {
+  if (!activeMissingPackages.value.length) return ''
+  const envLabel = selectedEnv.value ? `${selectedEnv.value.display_name} v${selectedEnv.value.version_number}` : '当前运行环境'
+  return `当前草稿的运行环境 ${envLabel} 未安装 ${activeMissingPackages.value.join('、')}。请核对代码和导入白名单，或选择包含这些库的环境。`
+})
+
+const templateBindingWarning = computed(() => {
+  const shared = Number(store.boundLessonCount || 0)
+  const parts = []
+  if (shared > 1) {
+    parts.push(`当前模板被 ${shared} 个课时共享，修改草稿并发布将影响所有关联课时`)
+  }
+  const lessonTitle = String(props.lessonTitle || '').trim()
+  const tplName = String(store.name || '').trim()
+  if (lessonTitle && tplName) {
+    const clean = (s) => s.replace(/Notebook\s*模板[：:]|课时实验[：:]|实验模块[：:]|动手实验|[：:（）()·\s]/g, '').toLowerCase()
+    const a = clean(lessonTitle)
+    const b = clean(tplName)
+    const tokens = (a.match(/[\u4e00-\u9fa5]{2,}|[a-z0-9]{2,}/g) || [])
+    const hasOverlap = !a || !b || a.includes(b) || b.includes(a) || tokens.some((tok) => b.includes(tok))
+    if (!hasOverlap) {
+      parts.push(`当前课时「${lessonTitle}」关联的模板名称为「${tplName}」，请核对课时与模板绑定是否一致`)
+    }
+  }
+  return parts.join('；')
 })
 const publishSummary = computed(() => {
   const env = envOptions.value.find((o) => o.environment_version_id === store.environmentVersionId) || null
@@ -1138,6 +1225,19 @@ onBeforeUnmount(() => {
           <button type="button" class="conflict-reload" @click="init">刷新</button>
         </div>
 
+        <div v-if="envDependencyWarning" class="ta-alert is-warning studio-dep-warning" role="alert" data-testid="studio-env-warning">
+          <span>{{ envDependencyWarning }}</span>
+          <button
+            type="button"
+            class="ta-link"
+            @click="store.lessonId || store.moduleId ? openSettings('', 1) : openEnvPanel()"
+          >切换运行环境</button>
+        </div>
+
+        <div v-if="templateBindingWarning" class="ta-alert is-warning studio-binding-warning" role="status" data-testid="studio-binding-warning">
+          <span>{{ templateBindingWarning }}</span>
+        </div>
+
         <template v-if="activeTab === 'content'">
           <div v-if="store.studentPreview" class="preview-notice" role="status">学生预览视角 — 隐藏格不显示，学生只读的单元格不可编辑；这是学生将会看到的起始内容，不会发布模板。</div>
           <div v-else-if="store.lessonId || store.moduleId" class="wizard-help" style="margin-top:14px">编辑内容（草稿）— 教师可编辑模板；点击“运行”只会在当前草稿中试运行，不是正式参考试跑。</div>
@@ -1390,6 +1490,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="modal-body">
           <p class="publish-summary">{{ publishMessage }}</p>
+          <p v-if="envDependencyWarning" class="ta-alert is-warning" role="alert">{{ envDependencyWarning }}</p>
           <div class="run-config">
             <label class="rc-field">
               <span class="rc-label">单格执行超时（秒）</span>

@@ -38,7 +38,7 @@ vi.mock('vue-router', () => ({
 }))
 
 vi.mock('../../../api/courses.js', () => ({
-  coursesAPI: { getChapters: vi.fn() },
+  coursesAPI: { get: vi.fn(), getChapters: vi.fn() },
 }))
 
 vi.mock('../../../api/studio.js', () => ({
@@ -97,6 +97,7 @@ describe('LessonEditView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.clearAllMocks()
+    coursesAPI.get.mockResolvedValue({ data: { can_manage: true, can_write: true } })
     coursesAPI.getChapters.mockReset()
     routeState.params = { courseId: '1', lessonId: '2' }
     routeState.query = {}
@@ -154,6 +155,29 @@ describe('LessonEditView', () => {
     )
     wrapper = await mountPage()
     expect(wrapper.findComponent({ name: 'LessonVideoEditor' }).exists()).toBe(true)
+  })
+
+  it('课时实际绑定优先于过期链接的模板编号', async () => {
+    routeState.query = { template: '137' }
+    coursesAPI.getChapters.mockResolvedValue({
+      data: chapterWith({ id: 2, title: '缺失值处理', content_type: 'notebook', template_id: 156 }),
+    })
+    const wrapper = await mountPage()
+    expect(wrapper.getComponent({ name: 'StudioEditor' }).props('templateId')).toBe(156)
+  })
+
+  it('课程权限获取失败或仅有授课权限时不挂载编辑器', async () => {
+    coursesAPI.getChapters.mockResolvedValue({
+      data: chapterWith({ id: 2, title: '只读', content_type: 'notebook', template_id: 7 }),
+    })
+    coursesAPI.get.mockRejectedValueOnce(new Error('network'))
+    const failed = await mountPage()
+    expect(failed.text()).toContain('课时加载失败')
+    expect(failed.findComponent({ name: 'StudioEditor' }).exists()).toBe(false)
+    coursesAPI.get.mockResolvedValueOnce({ data: { can_write: false, teacher_name: '负责人' } })
+    const readonly = await mountPage()
+    expect(readonly.text()).toContain('当前课时为只读')
+    expect(readonly.findComponent({ name: 'StudioEditor' }).exists()).toBe(false)
   })
 
   it('notebook 带 ?template 直接渲染 StudioEditor', async () => {

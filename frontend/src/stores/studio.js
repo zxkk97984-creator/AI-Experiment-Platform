@@ -19,6 +19,8 @@ export const useStudioStore = defineStore('studio', () => {
   const lessonId = ref(null)
   const moduleId = ref(null)
   const ownerId = ref(null)
+  const boundLessonCount = ref(0)
+  const missingPackages = ref([])
   // ── 草稿环境绑定（Phase 4：教师选择） ─────────────────────
   const environmentVersionId = ref(null)
   const importPolicyMode = ref('unrestricted')
@@ -121,6 +123,8 @@ export const useStudioStore = defineStore('studio', () => {
     lessonId.value = d.lesson_id
     moduleId.value = d.module_id
     ownerId.value = d.owner_id
+    boundLessonCount.value = Number(d.bound_lesson_count || 0)
+    missingPackages.value = Array.isArray(d.missing_packages) ? [...d.missing_packages] : []
     environmentVersionId.value = d.draft_environment_version_id ?? null
     importPolicyMode.value = d.draft_import_policy_mode || 'unrestricted'
     allowedImports.value = [...(d.draft_allowed_imports || [])]
@@ -832,6 +836,7 @@ export const useStudioStore = defineStore('studio', () => {
   return {
     templateId, name, description, status, draftRevision, draftRevisionSaved,
     cells, sortedCells, currentVersionId, lessonId, moduleId, ownerId,
+    boundLessonCount, missingPackages,
     environmentVersionId, importPolicyMode, allowedImports,
     cellTimeoutSeconds, kernelIdleSeconds,
     dirty, saving, saveQueued, saved, conflict, conflictMessage, error, studentPreview,

@@ -15,6 +15,7 @@ import { studioAPI } from '../../api/studio.js'
 import EnvironmentProfilePicker from '../../components/common/EnvironmentProfilePicker.vue'
 import SafeHtml from '../../components/common/SafeHtml.vue'
 import { useAppStore } from '../../stores/app.js'
+import { useAuthStore } from '../../stores/auth.js'
 import { getCoursePublishMissingFields } from '../../utils/coursePublish.js'
 import { fetchAllPages } from '../../utils/pagination.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
@@ -23,6 +24,7 @@ import { safeInternalPath } from '../../components/submission/queryState.js'
 const route = useRoute()
 const router = useRouter()
 const app = useAppStore()
+const auth = useAuthStore()
 const CourseGrades = defineAsyncComponent(() => import('../GradebookView.vue'))
 const CourseMaterials = defineAsyncComponent(() => import('../shared/CourseMaterialsView.vue'))
 const gradesActive = computed(() => route.query?.tab === 'grades')
@@ -90,6 +92,9 @@ const previewVideoError = ref('')
 const settingsOpen = ref(false)
 const archiveImpactOpen = ref(false)
 const whitelistPanel = ref(null)
+const whitelistManagerOpen = ref(false)
+const whitelistState = ref({ count: null, loading: false, failed: false })
+const settingsConfirmPayload = ref(null)
 const savingSettings = ref(false)
 const settings = ref({})
 let settingsBaseline = {}
@@ -111,9 +116,23 @@ const sourceLessonId = computed(() => {
   return gradingReturn.value && typeof id === 'string' && /^[1-9]\d*$/.test(id) ? id : ''
 })
 const isAdmin = computed(() => rolePrefix.value === '/admin')
+const canManageCourse = computed(() => {
+  if (!course.value) return false
+  if (course.value.can_manage !== undefined) return Boolean(course.value.can_manage)
+  if (isAdmin.value) return true
+  if (course.value.teacher_id != null && auth.user?.id != null) {
+    return Number(course.value.teacher_id) === Number(auth.user.id)
+  }
+  return true
+})
+const canEditCourseContent = computed(() => (
+  canManageCourse.value && course.value?.can_write !== false && !course.value?.read_only
+))
+const courseOwnerText = computed(() => course.value?.teacher_name || '课程负责人')
 const materialsActive = computed(() => route.query?.tab === 'materials')
-const settingsVisible = computed(() => settingsActive.value || settingsOpen.value)
-const contentActive = computed(() => !gradesActive.value && !materialsActive.value && !settingsVisible.value)
+const settingsVisible = computed(() => canEditCourseContent.value && (settingsActive.value || settingsOpen.value))
+const settingsBlocked = computed(() => Boolean(course.value) && !canEditCourseContent.value && settingsActive.value)
+const contentActive = computed(() => !gradesActive.value && !materialsActive.value && !settingsVisible.value && !settingsBlocked.value)
 const pageTitle = computed(() => {
   if (settingsVisible.value) return '课程设置'
   if (materialsActive.value) return '课程资料'
@@ -139,7 +158,7 @@ function courseTabLocation(tab) {
 const courseStatusLabel = computed(
   () => ({ published: '已发布', draft: '草稿', archived: '已归档' })[course.value?.status] || '待发布',
 )
-const canPublishCourse = computed(() => course.value?.status === 'draft')
+const canPublishCourse = computed(() => canEditCourseContent.value && course.value?.status === 'draft')
 function settingsFromCourse(value) {
   return {
     title: value?.title || '',
@@ -500,6 +519,10 @@ async function createLesson() {
 // ── 课时操作 ──────────────────────────────────────────────────────────
 function openEditLesson(lesson) {
   closeMenus()
+  if (!canEditCourseContent.value) {
+    openPreview(lesson)
+    return
+  }
   // 统一跳转专属编辑页（Notebook 模板解析由编辑页负责，不再依赖 template_id）
   router.push(`${rolePrefix.value}/courses/${courseId.value}/lessons/${lesson.id}/edit`)
 }
@@ -531,9 +554,8 @@ async function fetchPreviewVideoUrl(lessonId) {
 }
 
 function openStudioForPreview(lesson) {
-  if (lesson.template_id) {
-    router.push(`${rolePrefix.value}/courses/${courseId.value}/studio/${lesson.template_id}`)
-  }
+  // 经课时入口重新读取当前绑定，Studio 同时拿到课时标题以核对草稿。
+  if (lesson.template_id && canEditCourseContent.value) openEditLesson(lesson)
 }
 
 async function copyLesson(lesson) {
@@ -727,10 +749,31 @@ async function confirmMoveLesson() {
 }
 
 // ── 课程设置 ──────────────────────────────────────────────────────────
+const VISIBILITY_LABELS = {
+  private: '仅自己可见',
+  class: '教学班可见',
+  whitelist: '指定学生可见',
+}
+const COURSE_STATUS_LABELS = {
+  draft: '草稿',
+  published: '已发布',
+  archived: '已归档',
+}
+function visibilityLabel(value) {
+  return VISIBILITY_LABELS[value] || '教学班可见'
+}
+function termNameById(id) {
+  if (id == null || id === '') return '未设置学期'
+  return academicTerms.value.find(t => Number(t.id) === Number(id))?.name || `学期 #${id}`
+}
+
 function resetSettingsDraft() {
   // Compare against what the editor opened, not a later cover-upload response.
   settingsBaseline = settingsFromCourse(course.value)
   settings.value = { ...settingsBaseline }
+  whitelistManagerOpen.value = false
+  whitelistState.value = { count: null, loading: false, failed: false }
+  settingsConfirmPayload.value = null
 }
 
 function changedSettings() {
@@ -748,15 +791,60 @@ function changedSettings() {
   return payload
 }
 
-async function saveSettings() {
-  if (savingSettings.value || coverBusy.value) return
+const pendingSettingsChanges = computed(() => {
   const payload = changedSettings()
-  if (!Object.keys(payload).length) {
-    closeCourseSettings()
-    return
-  }
+  const items = []
+  const pushItem = (label, before, after) => items.push({ label, before, after })
+  if ('title' in payload) pushItem('课程名称', settingsBaseline.title || '未设置', payload.title || '未设置')
+  if ('code' in payload) pushItem('课程编号', settingsBaseline.code || '未设置', payload.code || '未设置')
+  if ('status' in payload) pushItem('课程状态', COURSE_STATUS_LABELS[settingsBaseline.status] || settingsBaseline.status, COURSE_STATUS_LABELS[payload.status] || payload.status)
+  if ('description' in payload) pushItem('课程简介', settingsBaseline.description ? '已修改' : '未填写', payload.description ? '已更新' : '清空')
+  if ('academic_term_id' in payload) pushItem('所属学期', termNameById(settingsBaseline.academic_term_id), termNameById(payload.academic_term_id))
+  if ('start_time' in payload) pushItem('开课时间', settingsBaseline.start_time || '未设置', payload.start_time || '未设置')
+  if ('visibility' in payload) pushItem('可见范围', visibilityLabel(settingsBaseline.visibility), visibilityLabel(payload.visibility))
+  if ('default_score' in payload) pushItem('默认评分', String(settingsBaseline.default_score ?? 100), String(payload.default_score))
+  return items
+})
+
+const showWhitelistPanel = computed(() => settings.value.visibility === 'whitelist' || whitelistManagerOpen.value)
+const switchingToEmptyWhitelist = computed(() => (
+  settings.value.visibility === 'whitelist'
+  && !whitelistState.value.loading
+  && !whitelistState.value.failed
+  && whitelistState.value.count === 0
+))
+
+function onWhitelistStateChange(next) {
+  whitelistState.value = next || { count: null, loading: false, failed: false }
+}
+
+async function commitSaveSettings(payload, emptyConfirmed = false) {
+  if (!canEditCourseContent.value || savingSettings.value || coverBusy.value) return
+  const id = courseId.value
   savingSettings.value = true
   try {
+    if (payload.visibility === 'whitelist' && !emptyConfirmed) {
+      // 切换可见范围时重新核实名单，避免沿用打开设置时的旧人数。
+      let count
+      try {
+        const { data } = await coursesAPI.listWhitelist(id, { page: 1, page_size: 1 })
+        count = data?.total
+        if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid whitelist total')
+      } catch {
+        app.showToast('未能核实指定学生名单，设置未保存。请重试。', 'error')
+        return
+      }
+      if (courseId.value !== id || !settingsVisible.value || !canEditCourseContent.value) return
+      if (JSON.stringify(changedSettings()) !== JSON.stringify(payload)) {
+        app.showToast('设置已变化，请核对后重新保存。', 'warning')
+        return
+      }
+      whitelistState.value = { count, loading: false, failed: false }
+      if (count === 0) {
+        settingsConfirmPayload.value = payload
+        return
+      }
+    }
     if (payload.status === 'published' && course.value?.status !== 'published') {
       publishMissingFields.value = getCoursePublishMissingFields({
         ...course.value,
@@ -783,7 +871,25 @@ async function saveSettings() {
   }
 }
 
+async function saveSettings() {
+  if (savingSettings.value || coverBusy.value) return
+  const payload = changedSettings()
+  if (!Object.keys(payload).length) {
+    closeCourseSettings()
+    return
+  }
+  await commitSaveSettings(payload)
+}
+
+async function confirmEmptyWhitelistSave() {
+  const payload = settingsConfirmPayload.value
+  settingsConfirmPayload.value = null
+  if (!payload || !settingsVisible.value || JSON.stringify(payload) !== JSON.stringify(changedSettings())) return
+  await commitSaveSettings(payload, true)
+}
+
 function openCourseSettings() {
+  if (!canEditCourseContent.value) return
   publishMissingFields.value = []
   resetSettingsDraft()
   archiveImpactOpen.value = false
@@ -808,7 +914,8 @@ function closeCourseSettings() {
 }
 
 function focusWhitelistManager() {
-  settings.value.visibility = 'whitelist'
+  // 仅展开并定位到名单管理区，不暗改当前课程可见范围设置
+  whitelistManagerOpen.value = true
   nextTick(() => {
     whitelistPanel.value?.scrollIntoView?.({ block: 'center' })
     whitelistPanel.value?.querySelector?.('button, input, select')?.focus?.()
@@ -854,6 +961,7 @@ function handleCoverUpdated(updatedCourse) {
 
 watch(() => route.query?.tab, (tab) => {
   if (tab !== 'settings') {
+    settingsConfirmPayload.value = null
     settingsOpen.value = false
     archiveImpactOpen.value = false
   }
@@ -921,7 +1029,7 @@ onBeforeUnmount(() => {
           >
             <AppIcon name="send" :size="15" />{{ publishingCourse ? '发布中…' : '发布课程' }}
           </button>
-          <button v-if="contentActive" class="ta-btn ta-btn-primary" type="button" :disabled="loading || !course" @click="chapterDialog = true">
+          <button v-if="contentActive && canEditCourseContent" class="ta-btn ta-btn-primary" type="button" :disabled="loading || !course" @click="chapterDialog = true">
             <AppIcon name="plus" :size="15" />新增章节
           </button>
           <button
@@ -934,6 +1042,12 @@ onBeforeUnmount(() => {
         </div>
       </header>
 
+      <div v-if="!gradesActive && course && !canEditCourseContent" class="ta-alert is-warning course-readonly-banner" role="status" data-testid="course-readonly-banner">
+        <span>
+          当前课程为只读查看（课程负责人：{{ courseOwnerText }}）。你可查看课程目录、预览课时，并在「课程资料」与「成绩管理」中管理本人授课班级；共享课程结构、课时与设置由课程负责人维护。
+        </span>
+      </div>
+
       <nav v-if="!gradesActive" class="course-sections tabs ta-tabs" aria-label="课程管理栏目">
         <RouterLink :to="courseTabLocation('')" :aria-current="contentActive ? 'page' : undefined" class="tab ta-tab" :class="{ active: contentActive, 'is-active': contentActive }">
           课程内容
@@ -945,6 +1059,7 @@ onBeforeUnmount(() => {
           成绩管理
         </RouterLink>
         <button
+          v-if="canEditCourseContent"
           type="button"
           class="tab ta-tab settings-tab"
           :class="{ active: settingsVisible, 'is-active': settingsVisible }"
@@ -957,15 +1072,21 @@ onBeforeUnmount(() => {
           <RouterLink :to="courseTabLocation('')" class="tab ta-tab">课程内容</RouterLink>
           <RouterLink :to="courseTabLocation('materials')" class="tab ta-tab">课程资料</RouterLink>
           <RouterLink :to="courseTabLocation('grades')" aria-current="page" class="tab ta-tab active is-active">成绩管理</RouterLink>
-          <button type="button" class="tab ta-tab settings-tab" @click="openCourseSettings">课程设置</button>
+          <button v-if="canEditCourseContent" type="button" class="tab ta-tab settings-tab" @click="openCourseSettings">课程设置</button>
         </nav>
-        <button class="ta-btn" type="button" :disabled="loading || !course" @click="templateOpen = true">
+        <button v-if="canEditCourseContent" class="ta-btn" type="button" :disabled="loading || !course" @click="templateOpen = true">
           <AppIcon name="book" :size="15" />新开班默认模板
         </button>
       </div>
 
+      <section v-if="settingsBlocked" class="empty-card ta-empty" role="status">
+        <h2>当前课程设置为只读</h2>
+        <p>课程设置仅由课程负责人（{{ courseOwnerText }}）或管理员维护，请返回课程内容或管理本人教学班资料与成绩。</p>
+        <RouterLink class="ta-btn ta-btn-primary" :to="courseTabLocation('')">返回课程内容</RouterLink>
+      </section>
+
       <!-- 课程设置（?tab=settings 或页签进入；原设置弹窗的全部字段与能力保留） -->
-      <template v-if="settingsVisible">
+      <template v-else-if="settingsVisible">
         <form id="course-settings-form" class="side-panel course-settings-form" novalidate @submit.prevent="saveSettings">
           <div class="settings-layout">
             <section class="settings-main" aria-label="基本信息">
@@ -1055,6 +1176,18 @@ onBeforeUnmount(() => {
                   <button type="button" class="ta-link" @click="chooseArchiveStatus">将状态设为已归档</button>
                 </div>
               </div>
+              <div v-if="pendingSettingsChanges.length" class="settings-change-summary" role="status" data-testid="settings-change-summary">
+                <strong>待保存变更（{{ pendingSettingsChanges.length }} 项）</strong>
+                <ul>
+                  <li v-for="item in pendingSettingsChanges" :key="item.label">
+                    <span>{{ item.label }}：</span>
+                    <span>{{ item.before }} → <strong>{{ item.after }}</strong></span>
+                  </li>
+                </ul>
+                <p v-if="switchingToEmptyWhitelist" class="settings-empty-wl-warn" role="alert">
+                  当前指定学生名单为 0 人，保存为「指定学生可见」后学生将无法看到本课程。
+                </p>
+              </div>
               <div class="settings-actions">
                 <button class="ta-btn ta-btn-ghost button-secondary" type="button" :disabled="savingSettings || coverBusy" @click="closeCourseSettings">取消</button>
                 <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="savingSettings || coverBusy">
@@ -1064,7 +1197,7 @@ onBeforeUnmount(() => {
             </aside>
           </div>
 
-          <div class="settings-visibility-panel" :class="{ 'is-open': settings.visibility === 'whitelist' }">
+          <div class="settings-visibility-panel" :class="{ 'is-open': showWhitelistPanel }">
             <div class="settings-subsection-title">
               <h3 class="settings-subtitle">可见范围与默认评分</h3>
               <p class="ta-help">课程共享权限由课程负责人维护，指定学生名单仅对「指定学生可见」生效。</p>
@@ -1092,8 +1225,12 @@ onBeforeUnmount(() => {
             <div v-else class="settings-note">
               只有指定学生可发现并选课；切换离开本范围不会删除已有名单。
             </div>
-            <div v-if="settings.visibility === 'whitelist'" ref="whitelistPanel" class="settings-whitelist">
-              <CourseWhitelistManager :course-id="courseId" />
+            <div v-if="showWhitelistPanel" ref="whitelistPanel" class="settings-whitelist">
+              <div v-if="settings.visibility !== 'whitelist'" class="settings-whitelist-preview-note ta-alert" role="status">
+                <span>当前可见范围仍为「{{ visibilityLabel(settings.visibility) }}」，查看或增删名单不会自动切换可见范围；如需按此名单开放课程，请在上方切换为「指定学生可见」后保存。</span>
+                <button type="button" class="ta-link" @click="whitelistManagerOpen = false">收起名单</button>
+              </div>
+              <CourseWhitelistManager :course-id="courseId" @state-change="onWhitelistStateChange" />
             </div>
           </div>
         </form>
@@ -1143,7 +1280,7 @@ onBeforeUnmount(() => {
               <h2 class="content-heading">课程目录</h2>
               <p class="catalog-summary">
                 {{ chapters.length }} 章 · {{ lessons.length }} 课时 · {{ experimentCount }} 实验 · {{ publishedLessonCount }} / {{ lessons.length }} 已发布
-                <template v-if="lessons.length"> · 点击课时标题编辑</template>
+                <template v-if="lessons.length"> · {{ canEditCourseContent ? '点击课时标题编辑' : '点击课时标题预览' }}</template>
               </p>
             </div>
             <div class="catalog-actions">
@@ -1156,8 +1293,8 @@ onBeforeUnmount(() => {
           <p v-else-if="chapterResult" class="chapter-result ta-alert is-warning" role="alert">{{ chapterResult }}</p>
           <section v-if="chapters.length === 0" class="empty-card ta-empty course-empty-card">
             <h3>尚未创建课程章节</h3>
-            <p>创建章节后，可以在章节中添加讲义、Notebook 和实验内容。</p>
-            <button class="ta-btn ta-btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
+            <p>{{ canEditCourseContent ? '创建章节后，可以在章节中添加讲义、Notebook 和实验内容。' : '课程负责人尚未添加章节内容。' }}</p>
+            <button v-if="canEditCourseContent" class="ta-btn ta-btn-primary" type="button" @click="chapterDialog = true">创建第一个章节</button>
           </section>
           <section v-else class="chapter-stack" aria-label="课程章节">
             <article v-for="(chapter, index) in chapters" :key="chapter.id" class="chapter-card">
@@ -1179,10 +1316,11 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="chapter-actions">
                   <span class="chapter-meta">{{ chapterSummary(chapter) }}</span>
-                  <button class="ta-btn ta-btn-text ta-btn-sm chapter-add-lesson" type="button" @click="openAddLesson(chapter.id)">
+                  <button v-if="canEditCourseContent" class="ta-btn ta-btn-text ta-btn-sm chapter-add-lesson" type="button" @click="openAddLesson(chapter.id)">
                     <AppIcon name="plus" :size="14" />添加课时
                   </button>
                   <TeacherActionMenu
+                    v-if="canEditCourseContent"
                     :items="chapterMenuItems(chapter, index)"
                     label="章节更多操作"
                     :disabled="unpublishing"
@@ -1209,7 +1347,7 @@ onBeforeUnmount(() => {
                       @click="openEditLesson(lesson)"
                     >
                       <span class="lesson-index">{{ index + 1 }}.{{ lessonIndex + 1 }}</span>
-                      <button class="lesson-title" type="button" :aria-label="`编辑课时：${lesson.title}`" title="点击编辑课时" @click.stop="openEditLesson(lesson)">
+                      <button class="lesson-title" type="button" :aria-label="`${canEditCourseContent ? '编辑' : '预览'}课时：${lesson.title}`" :title="canEditCourseContent ? '点击编辑课时' : '点击预览课时'" @click.stop="openEditLesson(lesson)">
                         {{ lesson.title }}
                       </button>
                       <div class="lesson-meta">
@@ -1223,8 +1361,9 @@ onBeforeUnmount(() => {
                       </div>
                       <div class="lesson-actions" @click.stop>
                         <button class="ta-link row-action" type="button" @click="openPreview(lesson)">预览</button>
-                        <button class="ta-link row-edit" type="button" :aria-label="`编辑课时：${lesson.title}`" @click="openEditLesson(lesson)">编辑</button>
+                        <button v-if="canEditCourseContent" class="ta-link row-edit" type="button" :aria-label="`编辑课时：${lesson.title}`" @click="openEditLesson(lesson)">编辑</button>
                         <TeacherActionMenu
+                          v-if="canEditCourseContent"
                           :items="lessonMenuItems(lesson)"
                           label="更多操作"
                           :disabled="unpublishing"
@@ -1236,8 +1375,8 @@ onBeforeUnmount(() => {
                 </template>
                 <div v-else class="chapter-empty">
                   <h4>本章节暂无课时</h4>
-                  <p>添加讲义、Notebook 或实验，开始构建课程内容。</p>
-                  <button class="ta-btn ta-btn-sm" type="button" @click="openAddLesson(chapter.id)">添加课时</button>
+                  <p>{{ canEditCourseContent ? '添加讲义、Notebook 或实验，开始构建课程内容。' : '课程负责人尚未在本章节添加课时。' }}</p>
+                  <button v-if="canEditCourseContent" class="ta-btn ta-btn-sm" type="button" @click="openAddLesson(chapter.id)">添加课时</button>
                 </div>
               </div>
             </article>
@@ -1395,11 +1534,32 @@ onBeforeUnmount(() => {
           <p v-else>该课时尚未设置视频地址。</p>
         </div>
         <SafeHtml v-else class="preview-body lesson-content" :html="previewHtml" />
-        <footer v-if="previewLesson.content_type === 'notebook' && previewLesson.template_id" class="preview-footer">
+        <footer v-if="canEditCourseContent && previewLesson.content_type === 'notebook' && previewLesson.template_id" class="preview-footer">
           <button class="ta-btn ta-btn-primary" type="button" @click="openStudioForPreview(previewLesson)">
             在 Studio 中打开
           </button>
         </footer>
+      </div>
+    </div>
+
+    <!-- 空名单保存为「指定学生可见」二次确认弹窗 -->
+    <div v-if="settingsConfirmPayload" class="modal-backdrop confirm-backdrop" @click.self="!savingSettings && (settingsConfirmPayload = null)">
+      <div class="confirm-panel" v-dialog-focus role="dialog" aria-modal="true" aria-labelledby="empty-wl-confirm-title">
+        <h2 id="empty-wl-confirm-title">指定学生名单当前为空</h2>
+        <p>
+          当前指定学生名单为 <strong>0 人</strong>。将课程可见范围保存为「指定学生可见」后，学生将无法发现或访问本课程。
+        </p>
+        <ul v-if="pendingSettingsChanges.length" class="confirm-change-list">
+          <li v-for="item in pendingSettingsChanges" :key="item.label">
+            {{ item.label }}：{{ item.before }} → <strong>{{ item.after }}</strong>
+          </li>
+        </ul>
+        <div class="confirm-actions">
+          <button class="ta-btn ta-btn-ghost button-secondary" type="button" :disabled="savingSettings" @click="settingsConfirmPayload = null">返回调整</button>
+          <button class="ta-btn ta-btn-primary button-primary" type="button" :disabled="savingSettings" @click="confirmEmptyWhitelistSave">
+            {{ savingSettings ? '保存中…' : '仍要保存' }}
+          </button>
+        </div>
       </div>
     </div>
 
@@ -1667,6 +1827,13 @@ onBeforeUnmount(() => {
 .lesson-content :deep(code) { background: #f7f7f3; color: #222a29; }
 .lesson-content :deep(a) { color: #136548; }
 .lesson-content :deep(blockquote) { margin: 0 0 12px; padding-left: 12px; border-left: 3px solid #e1e4df; color: #66706c; }
+
+.settings-change-summary { padding: 12px 14px; border: 1px solid #d7e2da; border-radius: 6px; background: #f5f9f6; font-size: 13px; color: #222a29; }
+.settings-change-summary strong { display: block; margin-bottom: 6px; font-weight: 600; }
+.settings-change-summary ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: #47534e; }
+.settings-empty-wl-warn { margin: 8px 0 0; color: #9a3412; font-weight: 500; }
+.settings-whitelist-preview-note { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.confirm-change-list { margin: 10px 0 0; padding-left: 18px; font-size: 13px; color: #47534e; display: grid; gap: 4px; }
 
 /* A01 buttons inside local panels (also keeps admin reuse pages consistent). */
 .create-panel .ta-btn, .confirm-panel .ta-btn, .side-panel .ta-btn, .preview-panel .ta-btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-height: 37px; padding: 0 16px; border: 1px solid #cfd5cf; border-radius: 4px; background: #fff; color: #222a29; font-family: inherit; font-size: 14px; font-weight: 500; line-height: 1.2; white-space: nowrap; cursor: pointer; }

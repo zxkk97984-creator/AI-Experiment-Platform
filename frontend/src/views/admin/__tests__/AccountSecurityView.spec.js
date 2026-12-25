@@ -127,14 +127,14 @@ describe('管理员账号安全与审计（AD13）', () => {
     mocks.policy.mockRejectedValueOnce({ response: { data: { detail: { message: '策略服务暂不可用' } } } })
     const wrapper = mountPage()
     await flushPromises()
-    expect(mocks.audit).toHaveBeenCalledWith({ page: 1, action: undefined, target_id: '5' })
+    expect(mocks.audit).toHaveBeenCalledWith({ page: 1, action: undefined, target_id: '5', sort: 'time_desc' })
     expect(wrapper.text()).toContain('策略服务暂不可用')
     expect(wrapper.text()).toContain('学生名单导入')
 
     await wrapper.get('button[aria-label="按操作类型筛选"]').trigger('click')
     await wrapper.findAll('[role="option"]').find(o => o.text().includes('重置学生密码')).trigger('click')
     await flushPromises()
-    expect(mocks.audit).toHaveBeenLastCalledWith({ page: 1, action: 'password.reset', target_id: '5' })
+    expect(mocks.audit).toHaveBeenLastCalledWith({ page: 1, action: 'password.reset', target_id: '5', sort: 'time_desc' })
     wrapper.unmount()
   })
 
@@ -175,10 +175,10 @@ describe('管理员账号安全与审计（AD13）', () => {
     expect(wrapper.get('.ws-table thead').text()).toContain('时间（UTC+8）')
     const rows = wrapper.findAll('.ws-table tbody tr')
     expect(rows[0].text()).toContain('2025-09-12')
-    expect(rows[0].text()).toContain('23:59 UTC+8')
+    expect(rows[0].text()).toContain('23:59:45 UTC+8')
     expect(rows[0].text()).toContain('修改本人密码')
     expect(rows[1].text()).toContain('2023-08-24')
-    expect(rows[1].text()).toContain('01:32 UTC+8')
+    expect(rows[1].text()).toContain('01:32:08 UTC+8')
 
     // 切换排序为时间正序
     await wrapper.get('button[aria-label="按时间排序"]').trigger('click')

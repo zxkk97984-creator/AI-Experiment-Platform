@@ -193,16 +193,41 @@ def version_read(
     return _version_read(version, manifest_id=manifest_id, assets=assets)
 
 
-def _binding_ids(db: Session, template_id: int) -> tuple[int | None, int | None]:
-    lesson_id = db.scalar(
-        select(Lesson.id).where(Lesson.template_id == template_id).limit(1)
-    )
+def _binding_ids(db: Session, template_id: int) -> tuple[int | None, int | None, int]:
+    lesson_ids = list(db.scalars(
+        select(Lesson.id).where(Lesson.template_id == template_id).order_by(Lesson.id)
+    ).all())
+    lesson_id = lesson_ids[0] if lesson_ids else None
     module_id = db.scalar(
         select(ExperimentModule.id)
         .where(ExperimentModule.template_id == template_id)
         .limit(1)
     )
-    return lesson_id, module_id
+    return lesson_id, module_id, len(lesson_ids)
+
+
+def _draft_missing_packages(db: Session, template: NotebookTemplate, cells: list[dict]) -> list[str]:
+    """检查草稿代码格及导入白名单是否引用了当前环境未安装的第三方库。"""
+    env_id = template.draft_environment_version_id
+    if env_id is None:
+        return []
+    from app.services.environment_service import installed_imports_for_version
+    from app.services.import_policy import STDLIB_MODULES, inspect_student_imports
+
+    installed = installed_imports_for_version(db, env_id)
+    referenced: set[str] = set()
+    if template.draft_import_policy_mode == "restricted":
+        referenced.update(str(name).strip() for name in (template.draft_allowed_imports or []) if str(name).strip())
+    for cell in cells:
+        if cell.get("type", cell.get("cell_type")) != "code":
+            continue
+        source = cell.get("source")
+        if isinstance(source, list):
+            source = "".join(str(x) for x in source)
+        if not isinstance(source, str) or not source.strip():
+            continue
+        referenced.update(inspect_student_imports(source))
+    return sorted(referenced.difference(STDLIB_MODULES, installed))
 
 
 def template_read(
@@ -212,13 +237,15 @@ def template_read(
 ) -> StudioTemplateRead:
     settings = settings or Settings()
     assets_service = StudioAssetManifestService.from_settings(settings)
-    lesson_id, module_id = _binding_ids(db, template.id)
+    lesson_id, module_id, bound_lesson_count = _binding_ids(db, template.id)
     current = None
     if template.current_version_id:
         version = db.get(NotebookTemplateVersion, template.current_version_id)
         if version and version.template_id == template.id:
             current = version_read(db, settings, version)
     draft_manifest_id, draft_assets = assets_service.draft_assets(db, template)
+    normalized_cells = _normalize_cells(template.draft_cells)
+    missing_packages = _draft_missing_packages(db, template, normalized_cells)
     return StudioTemplateRead(
         id=template.id,
         name=template.name,
@@ -226,7 +253,7 @@ def template_read(
         status=template.status,
         current_version_id=template.current_version_id,
         owner_id=template.owner_id,
-        draft_cells=_normalize_cells(template.draft_cells),
+        draft_cells=normalized_cells,
         draft_revision=template.draft_revision,
         draft_metadata=template.draft_metadata or {},
         draft_assets_dir=StudioAssetManifestService.public_legacy_prefix(
@@ -241,6 +268,8 @@ def template_read(
         draft_kernel_idle_seconds=template.draft_kernel_idle_seconds,
         lesson_id=lesson_id,
         module_id=module_id,
+        bound_lesson_count=bound_lesson_count,
+        missing_packages=missing_packages,
         current_version=current,
     )
 

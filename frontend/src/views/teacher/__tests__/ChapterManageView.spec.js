@@ -924,6 +924,8 @@ describe('添加课时两步弹窗', () => {
 
 // ── 课程可见范围设置（private / class / whitelist） ──
 describe('课程可见范围设置', () => {
+  beforeEach(() => vi.clearAllMocks())
+
   async function mountWithSettings(visibility = 'private') {
     coursesAPI.get.mockResolvedValue({
       data: { ...courseData, visibility, default_score: 100 },
@@ -972,15 +974,44 @@ describe('课程可见范围设置', () => {
     expect(wrapper.find('.whitelist-manager').exists()).toBe(false)
   })
 
-  it('保存时提交所选 visibility', async () => {
+  it('保存为指定学生可见且名单为空时先弹确认警告，确认后才提交 visibility', async () => {
     const wrapper = await mountWithSettings()
     await visSelect(wrapper).setValue('whitelist')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="settings-change-summary"]').text()).toContain('可见范围')
+    expect(wrapper.get('[data-testid="settings-change-summary"]').text()).toContain('名单为 0 人')
     await wrapper.find('form.side-panel').trigger('submit')
+    await flushPromises()
+    // 尚未确认时不直接提交，弹出空名单二次确认
+    expect(coursesAPI.update).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('指定学生名单当前为空')
+    const confirmBtn = wrapper.findAll('.confirm-panel button').find((b) => b.text().includes('仍要保存'))
+    await confirmBtn.trigger('click')
     await flushPromises()
     expect(coursesAPI.update).toHaveBeenCalledWith(
       '1',
       expect.objectContaining({ visibility: 'whitelist' }),
     )
+  })
+
+  it('切换名单范围重新核实人数，名单请求失败或响应不完整时不提交', async () => {
+    const wrapper = await mountWithSettings('class')
+    coursesAPI.listWhitelist.mockResolvedValueOnce({ data: { items: [], total: 1 } })
+    await visSelect(wrapper).setValue('whitelist')
+    await flushPromises()
+    coursesAPI.listWhitelist.mockRejectedValueOnce(new Error('network'))
+    const form = wrapper.get('form.side-panel')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).not.toHaveBeenCalled()
+    coursesAPI.listWhitelist.mockResolvedValueOnce({ data: {} })
+    await form.trigger('submit')
+    await flushPromises()
+    expect(coursesAPI.update).not.toHaveBeenCalled()
+    await form.trigger('submit')
+    await flushPromises()
+    expect(wrapper.text()).toContain('指定学生名单当前为空')
+    expect(coursesAPI.update).not.toHaveBeenCalled()
   })
 
   it('后端返回 whitelist 时正确回填并显示组件', async () => {
@@ -1148,15 +1179,16 @@ describe('课程设置页签与分组（B03/B06）', () => {
     expect(direct.text()).toContain('课程共享权限由课程负责人维护')
   })
 
-  it('指定学生名单管理仅影响可见范围并显示白名单组件；新班计分模板可打开默认模板配置', async () => {
+  it('指定学生名单管理只展开名单而不暗改可见范围；新班计分模板可打开默认模板配置', async () => {
     const wrapper = await mountPage({ query: { tab: 'settings' } })
     await flushPromises()
     expect(wrapper.find('.whitelist-manager').exists()).toBe(false)
     const manage = wrapper.findAll('.settings-side .ta-link').find(button => button.text() === '管理')
     await manage.trigger('click')
     await flushPromises()
-    expect(wrapper.get('[data-testid="visibility-select"]').element.value).toBe('whitelist')
+    expect(wrapper.get('[data-testid="visibility-select"]').element.value).toBe('private')
     expect(wrapper.find('.whitelist-manager').exists()).toBe(true)
+    expect(wrapper.text()).toContain('查看或增删名单不会自动切换可见范围')
 
     await wrapper.findAll('.settings-side .ta-link').find(button => button.text() === '配置').trigger('click')
     await flushPromises()

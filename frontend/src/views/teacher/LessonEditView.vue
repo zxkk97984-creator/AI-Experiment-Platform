@@ -1,7 +1,7 @@
 <script setup>
 // 课时编辑分派壳：加载课时 → 按 content_type 渲染对应编辑器。
 // URL 唯一（/teacher/courses/:courseId/lessons/:lessonId/edit），刷新可恢复，不复制四份路由表。
-// notebook 模板 id：query.template 优先 → 课时自身 template_id → 首次进入时初始化。
+// 已绑定课时以最新的 template_id 为准，刚创建的课时可从 query.template 恢复。
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
@@ -27,9 +27,11 @@ const managePath = computed(() => `${rolePrefix.value}/courses/${courseId.value}
 
 const loading = ref(true)
 const loadError = ref('')
+const readOnlyDenied = ref(false)
+const courseOwnerName = ref('')
 const lesson = ref(null)
 const catalogChapters = ref([])
-const showCatalog = computed(() => !loading.value && !loadError.value && catalogChapters.value.length > 0)
+const showCatalog = computed(() => !loading.value && !loadError.value && !readOnlyDenied.value && catalogChapters.value.length > 0)
 
 function contentTypeLabel(type) {
   return { markdown: '讲义', notebook: 'Notebook实验', experiment: '普通实验', video: '视频' }[type] || '讲义'
@@ -39,12 +41,12 @@ function contentTypeLabel(type) {
  * A01 课程目录：一次分页读取当前课程章节与课时，同时用于定位当前课时。
  * 保留原 findCourseLesson 的分页与失败语义（找不到＝不存在，读取异常＝加载失败）。
  */
-async function fetchCourseCatalog() {
+async function fetchCourseCatalog(id) {
   let page = 1
   let pageSize = 100
   const collected = []
   for (;;) {
-    const { data } = await coursesAPI.getChapters(courseId.value, { page, page_size: pageSize })
+    const { data } = await coursesAPI.getChapters(id, { page, page_size: pageSize })
     if (Array.isArray(data)) {
       collected.push(...data)
       break
@@ -111,15 +113,30 @@ function toggleFallbackImport(name) {
   else fallbackAllowedImports.value.push(name)
 }
 
+let lessonRequest = 0
 async function loadLesson() {
+  const request = ++lessonRequest
+  const id = courseId.value
   loading.value = true
   loadError.value = ''
+  readOnlyDenied.value = false
+  courseOwnerName.value = ''
   lesson.value = null
   catalogChapters.value = []
   templateId.value = null
   noTemplate.value = false
   try {
-    const chapters = await fetchCourseCatalog()
+    const [courseCheck, chapters] = await Promise.all([
+      coursesAPI.get(id),
+      fetchCourseCatalog(id),
+    ])
+    if (request !== lessonRequest) return
+    const courseData = courseCheck.data
+    if (!courseData?.can_write || courseData.can_manage === false || courseData.read_only) {
+      courseOwnerName.value = courseData?.teacher_name || '课程负责人'
+      readOnlyDenied.value = true
+      return
+    }
     catalogChapters.value = chapters
     const found = chapters
       .flatMap(chapter => chapter.lessons || [])
@@ -133,26 +150,25 @@ async function loadLesson() {
       await resolveTemplate(found)
     }
   } catch (err) {
+    if (request !== lessonRequest) return
     loadError.value = '课时加载失败，请稍后重试'
     console.error('[LessonEditView] 加载课时失败', err)
   } finally {
-    loading.value = false
+    if (request === lessonRequest) loading.value = false
   }
 }
 
-/** notebook 模板 id 解析：query → 课时自身字段 → 首次初始化 */
+/** 旧链接的模板编号不能覆盖课时实际绑定。 */
 function resolveTemplate(ls) {
   resolvingTemplate.value = true
   try {
-    // 1. 创建链路刚建的模板：query.template 数字有效直接使用
-    const queryId = route.query.template
-    if (queryId && /^\d+$/.test(String(queryId))) {
-      templateId.value = Number(queryId)
-      return
-    }
-    // 2. 课时返回的 template_id 是绑定关系的唯一来源，直接进入 Studio
     if (ls.template_id) {
       templateId.value = Number(ls.template_id)
+      return
+    }
+    const queryId = route.query.template
+    if (queryId && /^[1-9]\d*$/.test(String(queryId))) {
+      templateId.value = Number(queryId)
       return
     }
     // 3. 历史孤立课时：首次进入时选择环境并自动完成初始化
@@ -241,6 +257,13 @@ watch(() => [route.params?.courseId, route.params?.lessonId], ([nextCourse, next
             <div v-for="i in 4" :key="i" class="skeleton skeleton-line"></div>
           </div>
 
+          <!-- 无权编辑共享课程课时 -->
+          <div v-else-if="readOnlyDenied" class="error-card" role="status">
+            <h2>当前课时为只读</h2>
+            <p>该课程由 {{ courseOwnerName }} 维护，你无权编辑共享课程内容；请返回课程目录使用只读预览。</p>
+            <button class="ta-btn ta-btn-primary" type="button" @click="goBack">返回课程目录</button>
+          </div>
+
           <!-- 加载失败 / 课时不存在 -->
           <div v-else-if="loadError" class="error-card">
             <h2>{{ loadError }}</h2>
@@ -325,6 +348,7 @@ watch(() => [route.params?.courseId, route.params?.lessonId], ([nextCourse, next
             v-else-if="lesson?.content_type === 'notebook' && templateId"
             :key="`studio-${lessonId}-${templateId}`"
             :template-id="templateId"
+            :lesson-title="lesson?.title || ''"
             :back-to="managePath"
           />
         </section>

@@ -3,7 +3,7 @@
 // 增删即时生效；可见范围本身需在课程设置中保存。
 // 仅当课程 visibility === 'whitelist' 时由设置抽屉渲染。
 
-import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import AppIcon from '../ui/AppIcon.vue'
@@ -17,7 +17,7 @@ const props = defineProps({
   modelValue: { type: Array, default: () => [] },
 })
 
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'state-change'])
 
 const app = useAppStore()
 
@@ -49,6 +49,14 @@ const visibleEntries = computed(() => (
     : entries.value
 ))
 const visibleTotal = computed(() => (isDraftMode.value ? props.modelValue.length : total.value))
+
+watch(
+  [visibleTotal, loading, listFailed],
+  ([count, isLoading, failed]) => {
+    emit('state-change', { count, loading: isLoading, failed })
+  },
+  { immediate: true },
+)
 
 async function loadWhitelist(reset = true) {
   const request = listRequests.begin()
