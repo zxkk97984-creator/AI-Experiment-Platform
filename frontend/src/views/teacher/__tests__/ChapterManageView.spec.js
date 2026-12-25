@@ -141,6 +141,25 @@ describe('课程管理页 ChapterManageView', () => {
     expect(wrapper.findAll('.course-sections .tab').map(tab => tab.text())).toEqual(['课程内容', '课程资料', '成绩管理', '课程设置'])
   })
 
+  it('从批改进入时定位对应章节并保留返回路径，拒绝跨角色的返回地址', async () => {
+    coursesAPI.get.mockResolvedValue({ data: courseData })
+    coursesAPI.getChapters.mockResolvedValue({
+      data: [chapterData([]), { id: 12, title: '第二章', lessons: [lessonData(222, '对应实验')] }],
+    })
+    const target = '/teacher/submissions/42?return_to=%2Fteacher%2Fsubmissions'
+    const wrapper = await mountPage({ query: { return_to: target, lesson_id: '222' } })
+    await flushPromises()
+    expect(wrapper.get('.course-back').attributes('data-target')).toBe(JSON.stringify(target))
+    expect(wrapper.get('.is-grading-source').text()).toContain('对应实验')
+    expect(wrapper.get('#chapter-lessons-12').isVisible()).toBe(true)
+    wrapper.unmount()
+    const other = await mountPage({ query: { return_to: '/admin/submissions/42', lesson_id: '222' } })
+    await flushPromises()
+    expect(other.get('.course-back').attributes('data-target')).toBe(JSON.stringify('/teacher/courses'))
+    expect(other.find('.is-grading-source').exists()).toBe(false)
+    other.unmount()
+  })
+
   it('目录集中展示课程统计，时长仅在已设置时显示', async () => {
     coursesAPI.get.mockResolvedValue({ data: courseData })
     coursesAPI.getChapters.mockResolvedValue({

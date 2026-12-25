@@ -584,13 +584,20 @@ def test_preview_initializes_hidden_cells_once_and_draft_save_destroys_stale_ses
     ]
     assert _save_draft(client, ctx, template["id"], 1, cells).status_code == 200
 
-    for _ in range(2):
+    preview_url = f"/api/v1/studio/templates/{template['id']}/preview/run"
+    stale = client.post(preview_url, headers=_headers(ctx, "studio_teacher"),
+                        json={"cell_id": "visible", "draft_revision": 1})
+    assert stale.status_code == 409
+    assert stale.json()["detail"]["code"] == "REVISION_CONFLICT"
+    assert all(event[0] != "execute" for event in fake.events)
+    for extra in ({"draft_revision": 2}, {}):
         response = client.post(
-            f"/api/v1/studio/templates/{template['id']}/preview/run",
+            preview_url,
             headers=_headers(ctx, "studio_teacher"),
-            json={"cell_id": "visible"},
+            json={"cell_id": "visible", **extra},
         )
         assert response.status_code == 200, response.text
+        assert response.json()["draft_revision"] == 2
 
     execute_sources = [event[2] for event in fake.events if event[0] == "execute"]
     assert execute_sources == [

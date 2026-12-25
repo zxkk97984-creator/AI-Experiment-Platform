@@ -695,8 +695,6 @@ class Verifier:
         active7 = set(self.db.scalars(select(PracticeSubmission.student_id).where(PracticeSubmission.finished_at >= self.anchor - timedelta(days=7)).distinct()))
         stats["practice_active_7d"] = len(active7)
         stats["practice_active_30d"] = len(active30)
-        # 班级人数
-        class_sizes = list(self.db.execute(select(AdminClassSizeHelper.class_name, AdminClassSizeHelper.cnt) if False else text("SELECT 1")).all()) if False else []
         stats["badge_counts"] = dict(self.db.execute(select(PracticeBadgeAward.badge_key, sa_func.count()).group_by(PracticeBadgeAward.badge_key)).all())
         stats["appeal_status"] = dict(self.db.execute(select(GradeAppeal.status, sa_func.count()).group_by(GradeAppeal.status)).all())
         stats["read_rate"] = {

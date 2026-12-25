@@ -97,6 +97,7 @@ const routes = [
   { path: '/admin/courses/:courseId/lessons/:lessonId/edit', name: 'AdminLessonEdit', component: () => import('../views/teacher/LessonEditView.vue'), meta: { role: 'admin' } },
   { path: '/admin/courses/:id/studio/:lid', name: 'AdminCourseStudio', component: () => import('../views/teacher/StudioView.vue'), meta: { role: 'admin' } },
   { path: '/admin/experiments', name: 'AdminExperiments', component: () => import('../views/admin/ExperimentManageView.vue'), meta: { role: 'admin' } },
+  { path: '/admin/experiments/:id/studio/:lid', name: 'AdminExperimentModuleStudio', component: () => import('../views/teacher/ExperimentModuleStudioView.vue'), meta: { role: 'admin' } },
   { path: '/admin/environments', name: 'AdminEnvironments', component: () => import('../views/admin/EnvironmentManageView.vue'), meta: { role: 'admin' } },
   { path: '/admin/submissions', name: 'AdminExperimentSubmissions', component: () => import('../views/teacher/ExperimentSubmissionsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/submissions/unified', name: 'AdminUnifiedSubmissions', component: () => import('../views/teacher/UnifiedSubmissionsView.vue'), meta: { role: 'admin' } },

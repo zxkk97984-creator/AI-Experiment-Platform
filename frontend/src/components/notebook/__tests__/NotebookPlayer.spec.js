@@ -429,4 +429,90 @@ describe('NotebookPlayer', () => {
     expect(execSpy).toHaveBeenCalledWith('work')
     wrapper.unmount()
   })
+
+  it('S01：服务器 500 展示友好提示、请求编号（不泄露内部细节）与重试按钮并可恢复', async () => {
+    experimentsAPI.getRecordDetail
+      .mockRejectedValueOnce({
+        response: {
+          status: 500,
+          headers: { 'x-request-id': 'req-s01-xyz' },
+          data: { detail: { code: 'INTERNAL_ERROR', message: 'Traceback SQL error', request_id: 'req-s01-xyz' } },
+        },
+      })
+      .mockResolvedValueOnce(detailResponse({ entry_name: 'Pandas 缺失值处理·基础实验' }))
+
+    const wrapper = await mountPlayer({ mode: 'module', entryId: 108 })
+    expect(wrapper.text()).toContain('服务器暂时不可用')
+    expect(wrapper.text()).toContain('请求编号：req-s01-xyz')
+    expect(wrapper.text()).not.toContain('Traceback')
+    expect(wrapper.text()).not.toContain('SQL')
+
+    const retryBtn = wrapper.findAll('button').find((b) => b.text() === '重新加载')
+    expect(retryBtn).toBeDefined()
+    await retryBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.player-title').text()).toBe('Pandas 缺失值处理·基础实验')
+    wrapper.unmount()
+  })
+
+  it('S05：开放窗口受限展示明确状态与开放起止时间，已截止只读记录锁定编辑与提交', async () => {
+    experimentsAPI.ensureForModule.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          detail: {
+            code: 'EXPERIMENT_OUTSIDE_WINDOW',
+            message: '实验已过开放截止时间',
+            fields: {
+              window_status: 'ended',
+              opens_at: '2026-11-11T05:15:38+00:00',
+              deadline: '2026-12-21T04:15:38+00:00',
+            },
+          },
+        },
+      },
+    })
+    const blocked = await mountPlayer({ mode: 'module', entryId: 103 })
+    expect(blocked.text()).toContain('实验已截止')
+    expect(blocked.text()).toContain('开放时间：')
+    expect(blocked.text()).toContain('已过开放截止时间')
+    expect(blocked.findAll('button').some((b) => b.text().includes('返回实验目录'))).toBe(true)
+    blocked.unmount()
+
+    experimentsAPI.ensureForModule.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          detail: {
+            code: 'EXPERIMENT_OUTSIDE_WINDOW',
+            message: '实验尚未到达开放时间',
+            fields: {
+              window_status: 'not_open',
+              opens_at: '2027-01-01T00:00:00+00:00',
+              deadline: '2027-02-01T00:00:00+00:00',
+            },
+          },
+        },
+      },
+    })
+    const notOpen = await mountPlayer({ mode: 'module', entryId: 104 })
+    expect(notOpen.text()).toContain('实验尚未开放')
+    expect(notOpen.text()).toContain('开放时间：')
+    expect(notOpen.findAll('button').some((b) => b.text() === '刷新状态')).toBe(true)
+    notOpen.unmount()
+
+    experimentsAPI.ensureForModule.mockResolvedValueOnce({ data: { id: 1019, record_revision: 1 } })
+    experimentsAPI.getRecordDetail.mockResolvedValueOnce(detailResponse({
+      id: 1019,
+      entry_name: '历史已评分实验',
+      opens_at: '2026-10-01T00:00:00Z',
+      due_at: '2026-11-01T00:00:00Z',
+      window_status: 'ended',
+      read_only: true,
+    }))
+    const readonlyView = await mountPlayer({ mode: 'module', entryId: 141 })
+    expect(readonlyView.text()).toContain('只读')
+    expect(readonlyView.findAll('.code-cell-stub').every((el) => el.attributes('data-readonly') === 'true')).toBe(true)
+    readonlyView.unmount()
+  })
 })

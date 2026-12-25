@@ -33,8 +33,11 @@ export const useExperimentStore = defineStore('experiment', () => {
     if (Number.isInteger(nextProgression) && nextProgression > progressionRevision.value) progressionRevision.value = nextProgression
   }
   const cells = ref([])
+  const opensAt = ref(null)
   const deadline = ref(null)
   const deadlineSource = ref(null)
+  const windowStatus = ref('open')
+  const recordReadOnly = ref(false)
   const entryName = ref('')
   const entryDescription = ref('')
   // Phase 5：学生可见环境摘要（NotebookPlayer 标题下提示；不含 digest/tag）
@@ -128,6 +131,11 @@ export const useExperimentStore = defineStore('experiment', () => {
 
     error.value = null
     conflict.value = false
+    opensAt.value = null
+    deadline.value = null
+    deadlineSource.value = null
+    windowStatus.value = 'open'
+    recordReadOnly.value = false
     progressionRevision.value = 0
     dirty.value = false
     saved.value = false
@@ -165,8 +173,11 @@ export const useExperimentStore = defineStore('experiment', () => {
       }))
       raw.sort((a, b) => a.order - b.order)
       cells.value = raw
+      opensAt.value = d.opens_at ?? null
       deadline.value = d.deadline
       deadlineSource.value = d.deadline_source
+      windowStatus.value = d.window_status || 'open'
+      recordReadOnly.value = d.read_only === true
       entryName.value = d.entry_name || ''
       entryDescription.value = d.entry_description || ''
       environmentSummary.value = d.environment_summary || null
@@ -180,14 +191,41 @@ export const useExperimentStore = defineStore('experiment', () => {
       resumeActiveExecution()
     } catch (e) {
       if (generation !== recordGeneration) return
-      const code = e.response?.data?.detail?.code
-      const message = e.response?.data?.detail?.message
-      if (e.response?.status === 404) {
-        error.value = { code: code || 'NOT_FOUND', message: message || '实验资源不存在或已被删除' }
-      } else if (e.response?.status === 403) {
-        error.value = { code: code || 'FORBIDDEN', message: message || '无权访问该实验' }
+      const status = e.response?.status ?? null
+      const detail = e.response?.data?.detail
+      const code = detail?.code
+      const rawMessage = typeof detail === 'string' ? detail : detail?.message
+      const fields = detail?.fields && typeof detail.fields === 'object' ? detail.fields : null
+      const headers = e.response?.headers || {}
+      const requestId = detail?.request_id
+        || fields?.request_id
+        || headers['x-request-id']
+        || headers['X-Request-ID']
+        || null
+      if (status === 404) {
+        error.value = { code: code || 'NOT_FOUND', message: rawMessage || '实验资源不存在或已被删除', requestId, fields, status, retryable: false }
+      } else if (status === 403) {
+        error.value = { code: code || 'FORBIDDEN', message: rawMessage || '无权访问该实验', requestId, fields, status, retryable: false }
+      } else if (status === 409 && code === 'EXPERIMENT_OUTSIDE_WINDOW') {
+        error.value = { code, message: rawMessage || '当前不在本班实验开放时间内', requestId, fields, status, retryable: false }
+      } else if (status != null && status >= 500) {
+        error.value = {
+          code: code || 'INTERNAL_ERROR',
+          message: '实验加载失败，服务器暂时不可用，请稍后重试。',
+          requestId,
+          fields,
+          status,
+          retryable: true,
+        }
       } else {
-        error.value = { code: code || 'LOAD_FAILED', message: message || '加载实验失败，请稍后重试' }
+        error.value = {
+          code: code || 'LOAD_FAILED',
+          message: rawMessage || '加载实验失败，请检查网络后重试。',
+          requestId,
+          fields,
+          status,
+          retryable: status == null || status >= 500 || status === 429,
+        }
       }
       throw error.value
     }
@@ -195,6 +233,7 @@ export const useExperimentStore = defineStore('experiment', () => {
 
   // ── 编辑 ──
   function updateCellSource(cellId, source) {
+    if (recordReadOnly.value) return
     const cell = cells.value.find(c => c.id === cellId)
     if (!cell || !cell.student_editable) return
     cell.source = source
@@ -492,6 +531,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function executeCell(cellId, checkFeedback = true, options = {}) {
+    if (recordReadOnly.value) return null
     const cell = cells.value.find(c => c.id === cellId)
     if (!cell || cell.type !== 'code') return
     if (executingCellId.value) return
@@ -663,7 +703,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function submitExperiment(options) {
-    if (!recordId.value || submitting.value || conflict.value) return false
+    if (!recordId.value || submitting.value || conflict.value || recordReadOnly.value) return false
     const generation = recordGeneration
     submitting.value = true
 
@@ -766,7 +806,8 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   return {
-    context, recordId, recordRevision, progressionRevision, cells, entryName, entryDescription, deadline, deadlineSource,
+    context, recordId, recordRevision, progressionRevision, cells, entryName, entryDescription,
+    opensAt, deadline, deadlineSource, windowStatus, recordReadOnly,
     environmentSummary, labEnabled, progressionEnabled, cellCheckTargets, cellCheckResults,
     dirty, saving, saved, error, conflict, executingCellId,
     executionNotices, activeExecutionId, kernelStateLost, executionPollingPaused,

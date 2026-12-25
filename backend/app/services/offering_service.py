@@ -407,6 +407,27 @@ def check_submission_deadline(db, record, delivery):
         raise api_error(403, 'LAB_DEADLINE_PASSED', '实验提交已截止')
 
 
+def experiment_window_info(delivery=None, *, opens_at=None, deadline=None, now=None):
+    """Unified open-window calculation shared between catalog list and entry guards."""
+    current = as_utc(now) if now is not None else utc_now()
+    raw_open = opens_at if opens_at is not None else (delivery.opens_at if delivery else None)
+    raw_deadline = deadline if deadline is not None else (delivery.deadline if delivery else None)
+    open_utc = as_utc(raw_open) if raw_open else None
+    deadline_utc = as_utc(raw_deadline) if raw_deadline else None
+    if open_utc and current < open_utc:
+        window_status = 'not_open'
+    elif deadline_utc and current >= deadline_utc:
+        window_status = 'ended'
+    else:
+        window_status = 'open'
+    return {
+        'opens_at': open_utc,
+        'deadline': deadline_utc,
+        'window_status': window_status,
+        'is_open': window_status == 'open',
+    }
+
+
 def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False):
     from app.models.teaching import OfferingExperiment
     offering = require_offering(db, offering_id, user, write=write)
@@ -419,9 +440,15 @@ def require_delivery(db, offering_id, kind, ident, user, write=True, lock=False)
     row = db.scalar(query)
     if not row or row.status != 'published':
         raise api_error(403, 'EXPERIMENT_NOT_RELEASED', '该实验尚未向本班发布')
-    now = utc_now()
-    if write and ((row.opens_at and as_utc(row.opens_at) > now) or (row.deadline and as_utc(row.deadline) <= now)):
-        raise api_error(409, 'EXPERIMENT_OUTSIDE_WINDOW', '当前不在本班实验开放时间内')
+    window = experiment_window_info(row, now=utc_now())
+    if write and not window['is_open']:
+        fields = {
+            'window_status': window['window_status'],
+            'opens_at': window['opens_at'].isoformat() if window['opens_at'] else None,
+            'deadline': window['deadline'].isoformat() if window['deadline'] else None,
+        }
+        message = '实验尚未到达开放时间' if window['window_status'] == 'not_open' else '实验已过开放截止时间'
+        raise api_error(409, 'EXPERIMENT_OUTSIDE_WINDOW', message, fields=fields)
     return offering, row
 
 

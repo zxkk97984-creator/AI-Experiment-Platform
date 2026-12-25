@@ -68,6 +68,77 @@ function actionLabel(value) {
   return '继续实验'
 }
 
+function isBlocked(entry) {
+  return entry?.can_enter === false
+}
+
+function accessStatus(entry) {
+  return entry?.access_status || entry?.window_status || 'open'
+}
+
+function displayStatus(entry) {
+  const base = statusMeta(entry.learning_status)
+  if (isBlocked(entry)) {
+    const access = accessStatus(entry)
+    if (access === 'not_open') {
+      return {
+        label: '未开放',
+        toneClass: 'is-warning',
+        subLabel: base.label,
+      }
+    }
+    if (access === 'ended') {
+      return {
+        label: '已截止',
+        toneClass: 'is-warning',
+        subLabel: entry.learning_status === 'started' ? '进行中 · 不可继续' : base.label,
+      }
+    }
+    if (access === 'read_only') {
+      return {
+        label: '已归档',
+        toneClass: 'is-muted',
+        subLabel: base.label,
+      }
+    }
+  }
+  return {
+    label: base.label,
+    toneClass: statusToneClass(entry.learning_status),
+    subLabel: entry.window_status === 'ended' && entry.learning_status === 'graded' ? '已截止 · 可查看' : '',
+  }
+}
+
+function actionState(entry) {
+  if (isBlocked(entry)) {
+    const access = accessStatus(entry)
+    if (access === 'not_open') {
+      return {
+        disabled: true,
+        label: '未开放',
+        reason: entry.unavailable_reason || '尚未到达开放时间',
+      }
+    }
+    if (access === 'ended') {
+      return {
+        disabled: true,
+        label: '已截止',
+        reason: entry.unavailable_reason || '已过开放截止时间',
+      }
+    }
+    return {
+      disabled: true,
+      label: '不可进入',
+      reason: entry.unavailable_reason || '当前不可进入',
+    }
+  }
+  return {
+    disabled: false,
+    label: actionLabel(entry.learning_status),
+    reason: '',
+  }
+}
+
 function kindLabel(entry) {
   if (entry.entry_kind === 'lesson' || entry.lesson_id != null) return '课时实验 · Notebook'
   if (entry.progression_enabled) return '分关实验'
@@ -76,11 +147,11 @@ function kindLabel(entry) {
 }
 
 function windowText(entry) {
-  const close = entry.close_at || entry.deadline
-  const open = entry.open_at
-  if (open && close) return `${formatDateTime(open)} – ${formatDateTime(close)}`
-  if (close) return `截止 ${formatDateTime(close)}`
-  if (open) return `${formatDateTime(open)} 开放`
+  const close = entry.deadline || entry.close_at
+  const open = entry.opens_at || entry.open_at
+  if (open && close) return `开放时间：${formatDateTime(open)} – ${formatDateTime(close)}`
+  if (close) return `截止时间：${formatDateTime(close)}`
+  if (open) return `${formatDateTime(open)} 起开放`
   return ''
 }
 
@@ -206,14 +277,28 @@ function rowKey(entry) {
               <small v-if="module.submission_count > 0" class="sub-count">已提交 {{ module.submission_count }} 次</small>
             </td>
             <td data-label="状态">
-              <span class="status-label" :class="statusToneClass(module.learning_status)">
-                {{ statusMeta(module.learning_status).label }}
+              <span class="status-label" :class="displayStatus(module).toneClass">
+                {{ displayStatus(module).label }}
               </span>
+              <small v-if="displayStatus(module).subLabel" class="status-sub">
+                {{ displayStatus(module).subLabel }}
+              </small>
             </td>
             <td data-label="操作" class="is-actions">
-              <button type="button" class="ws-link enter-button" @click="emit('open', module)">
-                {{ actionLabel(module.learning_status) }}
+              <button
+                type="button"
+                class="ws-link enter-button"
+                :class="{ 'is-disabled': actionState(module).disabled }"
+                :disabled="actionState(module).disabled"
+                :aria-disabled="actionState(module).disabled ? 'true' : undefined"
+                :title="actionState(module).reason || undefined"
+                @click="!actionState(module).disabled && emit('open', module)"
+              >
+                {{ actionState(module).label }}
               </button>
+              <small v-if="actionState(module).reason" class="action-hint">
+                {{ actionState(module).reason }}
+              </small>
             </td>
           </tr>
         </tbody>
@@ -357,11 +442,29 @@ function rowKey(entry) {
 
 .status-label.is-primary { color: var(--ws-primary); }
 .status-label.is-ink { color: var(--ws-ink); }
+.status-label.is-warning { color: var(--ws-warning, #9a5a16); }
 .status-label.is-muted { color: var(--ws-muted); }
+
+.status-sub,
+.action-hint {
+  display: block;
+  margin-top: 2px;
+  color: var(--ws-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
 
 .enter-button {
   font-size: 14px;
   white-space: nowrap;
+}
+
+.enter-button.is-disabled,
+.enter-button:disabled {
+  color: var(--ws-muted);
+  cursor: not-allowed;
+  text-decoration: none;
+  opacity: 0.75;
 }
 
 .loading-shell {

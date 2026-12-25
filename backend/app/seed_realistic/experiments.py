@@ -412,7 +412,10 @@ def _student_cells(version_cells: list[dict], profile: dict, rng, flags: tuple) 
                 elif rng.chance(0.5):
                     src = src.rstrip() + "\n# TODO: 补充边界处理\n"
                 if rng.random() < min(0.9, ability + 0.08):
-                    outputs[cid] = [{"type": "stream", "name": "stdout", "text": "运行完成：结果已输出\n"}]
+                    outputs[cid] = {
+                        "outputs": [{"msg_type": "stream", "content": {"name": "stdout", "text": "运行完成：结果已输出\n"}}],
+                        "execution_count": len(outputs) + 1,
+                    }
             sources[cid] = src
         else:
             sources[cid] = cell.get("source") or ""
@@ -459,7 +462,6 @@ def create_experiment_records(db: Session, cfg, ctx, people: dict) -> dict:
     record_counter = 0
     submission_counter = 0
     history_counter = 0
-    from sqlalchemy import func as sa_func
     next_record_id = int(db.scalar(select(sa_func.coalesce(sa_func.max(ExperimentRecord.id), 0))) or 0) + 1
     next_sub_id = int(db.scalar(select(sa_func.coalesce(sa_func.max(ExperimentSubmission.id), 0))) or 0) + 1
     next_hist_id = int(db.scalar(select(sa_func.coalesce(sa_func.max(ExperimentReviewHistory.id), 0))) or 0) + 1

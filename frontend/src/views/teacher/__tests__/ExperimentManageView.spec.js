@@ -83,7 +83,7 @@ describe('实验管理页 ExperimentManageView（A01）', () => {
     vi.useRealTimers()
   })
 
-  it('A01 页面结构、主操作与创建实验弹窗：填写完整后才创建并进入编辑器', async () => {
+  it('A01 页面结构、主操作与创建实验弹窗：名称必填、描述可留空，行内校验并自动聚焦', async () => {
     const wrapper = await mountPage()
     expect(wrapper.get('h1').text()).toBe('实验管理')
     expect(wrapper.text()).toContain('编辑模板后，选择评测版本并安排到教学班')
@@ -99,26 +99,55 @@ describe('实验管理页 ExperimentManageView（A01）', () => {
     expect(wrapper.find('#experiment-name').exists()).toBe(true)
     expect(wrapper.find('#experiment-description').exists()).toBe(true)
     expect(wrapper.find('#experiment-due-at').exists()).toBe(true)
+    // T03：必填/可选标记与占位文案保持一致
+    expect(dialog.text()).toContain('必填')
+    expect(dialog.text()).toContain('可选')
+    expect(wrapper.get('#experiment-name').attributes('aria-required')).toBe('true')
+    expect(wrapper.get('#experiment-description').attributes('placeholder')).toContain('可留空于编辑时')
 
+    // 空名称提交：行内展示字段错误、不发请求、自动聚焦到名称输入框
     await wrapper.get('#experiment-module-form').trigger('submit')
     await flushPromises()
     expect(experimentsAPI.createModule).not.toHaveBeenCalled()
-    expect(showToastMock).toHaveBeenCalledWith('请输入实验名称', 'error')
-    expect(wrapper.get('.exp-form-error').text()).toContain('请输入实验名称')
+    expect(wrapper.get('#experiment-name-error').text()).toContain('请输入实验名称')
+    expect(wrapper.get('#experiment-name').attributes('aria-invalid')).toBe('true')
 
+    // 补填合法名称后立即清除名称字段错误，且允许描述留空直接创建（与“可留空于编辑时”一致）
     await wrapper.get('#experiment-name').setValue('拟合直线与预测')
+    await flushPromises()
+    expect(wrapper.find('#experiment-name-error').exists()).toBe(false)
+    expect(wrapper.get('#experiment-name').attributes('aria-invalid')).toBeUndefined()
+
     await wrapper.get('#experiment-module-form').trigger('submit')
     await flushPromises()
-    expect(experimentsAPI.createModule).not.toHaveBeenCalled()
-    expect(showToastMock).toHaveBeenCalledWith('请输入实验描述', 'error')
+    expect(experimentsAPI.createModule).toHaveBeenCalledWith(expect.objectContaining({
+      name: '拟合直线与预测', description: null, due_at: null,
+    }))
+    expect(pushMock).toHaveBeenCalledWith('/teacher/experiments/11/studio/20')
+  })
 
+  it('T03：创建实验填写描述时保留描述，且弹窗关闭后重新打开不残留旧校验错误', async () => {
+    const wrapper = await mountPage()
+    await wrapper.get('[data-action="create-module"]').trigger('click')
+    await flushPromises()
+
+    await wrapper.get('#experiment-module-form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.find('#experiment-name-error').exists()).toBe(true)
+
+    await buttonByText(wrapper, '取消').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-action="create-module"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('#experiment-name-error').exists()).toBe(false)
+
+    await wrapper.get('#experiment-name').setValue('回归分析实践')
     await wrapper.get('#experiment-description').setValue('根据三个样本点拟合一条经过原点的直线并预测')
     await wrapper.get('#experiment-module-form').trigger('submit')
     await flushPromises()
     expect(experimentsAPI.createModule).toHaveBeenCalledWith(expect.objectContaining({
-      name: '拟合直线与预测', description: '根据三个样本点拟合一条经过原点的直线并预测', due_at: null,
+      name: '回归分析实践', description: '根据三个样本点拟合一条经过原点的直线并预测', due_at: null,
     }))
-    expect(pushMock).toHaveBeenCalledWith('/teacher/experiments/11/studio/20')
   })
 
   it('列表按真实内容更新时间展示，区分模板草稿、评测版本与班级安排同步状态', async () => {

@@ -22,12 +22,23 @@ const storeState = vi.hoisted(() => ({
   draftRevision: 1,
   dirty: false,
   saving: false,
+  saveQueued: false,
   conflict: false,
   conflictMessage: '',
   studentPreview: false,
   sortedCells: [],
   cells: [],
   runningCellId: null,
+  runState: {
+    cellId: null,
+    stage: 'idle',
+    startedAt: null,
+    elapsedSeconds: 0,
+    error: null,
+    timedOut: false,
+    cancelled: false,
+    canRetry: false,
+  },
   // Phase 4：环境状态（环境面板与发布确认使用）
   environmentVersionId: null,
   importPolicyMode: 'unrestricted',
@@ -40,6 +51,10 @@ const storeState = vi.hoisted(() => ({
   exportDraft: vi.fn(),
   exportVersion: vi.fn(),
   previewRun: vi.fn(),
+  cancelPreviewRun: vi.fn(),
+  retryPreviewRun: vi.fn(),
+  resetAndRetryPreviewRun: vi.fn(),
+  clearRunNotice: vi.fn(),
   updateCellSource: vi.fn(),
   addCell: vi.fn(),
   moveCell: vi.fn(),
@@ -103,9 +118,22 @@ describe('StudioEditor', () => {
     vi.clearAllMocks()
     routerState.leaveHook = null
     storeState.dirty = false
+    storeState.saving = false
+    storeState.saveQueued = false
     storeState.conflict = false
     storeState.conflictMessage = ''
     storeState.error = null
+    storeState.runningCellId = null
+    storeState.runState = {
+      cellId: null,
+      stage: 'idle',
+      startedAt: null,
+      elapsedSeconds: 0,
+      error: null,
+      timedOut: false,
+      cancelled: false,
+      canRetry: false,
+    }
     storeState.name = '测试模板'
     storeState.environmentVersionId = null
     storeState.lessonId = null
@@ -796,6 +824,77 @@ describe('StudioEditor', () => {
       // 滚动后再次移动：位移 = 230 + scrollDelta，模块视口中心 = 50 - scrollDelta + (230 + scrollDelta) + 50 = 330 不变
       window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientY: 290 }))
       expect(c1.element.style.transform).toBe(`translate3d(0px, ${230 + scrollState.scrollTop}px, 0px)`)
+    })
+  })
+
+  describe('T09：排队保存状态与运行阶段/耗时/取消/超时重试提示', () => {
+    const codeCells = [
+      { id: 'c1', type: 'code', source: 'print(1)', order: 0, student_editable: true, source_hidden: false },
+    ]
+    beforeEach(() => {
+      storeState.sortedCells = codeCells
+      storeState.cells = codeCells.map((c) => ({ ...c }))
+    })
+    afterEach(() => {
+      storeState.sortedCells = []
+      storeState.cells = []
+    })
+
+    it('保存中存在排队修改时展示明确提示，运行按钮在保存期间不禁用且展示启动阶段与耗时', async () => {
+      storeState.saving = true
+      storeState.saveQueued = true
+      storeState.dirty = true
+      const wrapper = await mountEditor()
+      expect(wrapper.get('.save-state').text()).toBe('保存中（已排队最新修改）…')
+      const runBtn = wrapper.get('[data-cell-id="c1"] .cell-run-btn')
+      expect(runBtn.element.disabled).toBe(false)
+      await runBtn.trigger('click')
+      expect(storeState.previewRun).toHaveBeenCalledWith('c1')
+
+      wrapper.unmount()
+      mountedWrappers.pop()
+
+      storeState.saving = false
+      storeState.saveQueued = false
+      storeState.runningCellId = 'c1'
+      storeState.runState = {
+        cellId: 'c1',
+        stage: 'starting',
+        startedAt: Date.now() - 14000,
+        elapsedSeconds: 14,
+        error: null,
+        timedOut: false,
+        cancelled: false,
+        canRetry: false,
+      }
+      const runningWrapper = await mountEditor()
+      expect(runningWrapper.get('[data-cell-id="c1"] .cell-run-btn').text()).toBe('启动环境中…')
+      expect(runningWrapper.get('[data-cell-id="c1"] .cell-run-status').text()).toContain('正在启动运行环境与内核')
+      expect(runningWrapper.get('[data-cell-id="c1"] .cell-run-status').text()).toContain('14s')
+      await runningWrapper.get('[data-cell-id="c1"] .cell-cancel-run-btn').trigger('click')
+      expect(storeState.cancelPreviewRun).toHaveBeenCalledTimes(1)
+    })
+
+    it('运行超时后提供重试与重置内核并重试操作', async () => {
+      storeState.runningCellId = null
+      storeState.runState = {
+        cellId: 'c1',
+        stage: 'timeout',
+        startedAt: null,
+        elapsedSeconds: 135,
+        error: '运行已等待 135 秒并超时，已请求中断内核，可点击重试或重置内核',
+        timedOut: true,
+        cancelled: false,
+        canRetry: true,
+      }
+      const wrapper = await mountEditor()
+      const banner = wrapper.get('[data-cell-id="c1"] .cell-run-status')
+      expect(banner.classes()).toContain('is-warning')
+      expect(banner.text()).toContain('135')
+      await banner.findAll('button').find((b) => b.text() === '重试').trigger('click')
+      expect(storeState.retryPreviewRun).toHaveBeenCalledWith('c1')
+      await banner.findAll('button').find((b) => b.text() === '重置内核并重试').trigger('click')
+      expect(storeState.resetAndRetryPreviewRun).toHaveBeenCalledWith('c1')
     })
   })
 })

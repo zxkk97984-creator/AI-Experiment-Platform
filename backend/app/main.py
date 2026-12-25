@@ -219,6 +219,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def request_id_middleware(request: Request, call_next):
         from app.logging_config import _request_id_var
         rid = request.headers.get("X-Request-ID", "") or str(uuid.uuid4())[:8]
+        request.state.request_id = rid
         token = set_request_id(rid)
         start = time.perf_counter()
         status_code = 500
@@ -335,9 +336,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.exception_handler(Exception)
-    async def general_exception_handler(_: Request, exc: Exception):
-        logger.exception("未处理的服务器异常: %s", exc)
-        return JSONResponse(status_code=500, content={"detail": {"code": "INTERNAL_ERROR", "message": "服务器内部错误", "fields": {}}})
+    async def general_exception_handler(request: Request, exc: Exception):
+        rid = getattr(request.state, "request_id", None) or request.headers.get("X-Request-ID", "") or str(uuid.uuid4())[:8]
+        logger.exception("未处理的服务器异常 [request_id=%s]: %s", rid, exc)
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "服务器内部错误",
+                    "fields": {"request_id": rid},
+                }
+            },
+            headers={"X-Request-ID": rid},
+        )
 
     @app.get("/api/v1/health/live", tags=["health"])
     async def health_live():

@@ -504,3 +504,93 @@ describe('响应丢失后的执行请求幂等键', () => {
     store.destroy()
   })
 })
+
+describe('S01/S05：加载错误脱敏与关联编号、开放窗口字段与只读保护', () => {
+  it('S01：500 加载失败保留 requestId 并隐藏底层异常文本', async () => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    const store = useExperimentStore()
+    experimentsAPI.ensureForModule.mockResolvedValue({ data: { id: 2012, record_revision: 1 } })
+    experimentsAPI.getRecordDetail.mockRejectedValue({
+      response: {
+        status: 500,
+        headers: { 'x-request-id': 'req-s01-header' },
+        data: { detail: { code: 'INTERNAL_ERROR', message: 'pydantic ValidationError: SQLAlchemy trace', request_id: 'req-s01-body' } },
+      },
+    })
+
+    await expect(store.openModule(108, 172)).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+      status: 500,
+      requestId: 'req-s01-body',
+    })
+
+    expect(store.error).toMatchObject({
+      code: 'INTERNAL_ERROR',
+      status: 500,
+      requestId: 'req-s01-body',
+    })
+    expect(store.error.message).toContain('服务器暂时不可用')
+    expect(store.error.message).not.toContain('pydantic')
+    expect(store.error.message).not.toContain('SQLAlchemy')
+    store.destroy()
+  })
+
+  it('S05：开放窗口受限保留 opens_at/deadline/window_status；只读记录禁止编辑与运行', async () => {
+    setActivePinia(createPinia())
+    vi.resetAllMocks()
+    const store = useExperimentStore()
+    experimentsAPI.ensureForModule.mockRejectedValueOnce({
+      response: {
+        status: 409,
+        data: {
+          detail: {
+            code: 'EXPERIMENT_OUTSIDE_WINDOW',
+            message: '实验已过开放截止时间',
+            fields: {
+              window_status: 'ended',
+              opens_at: '2026-11-11T05:15:38+00:00',
+              deadline: '2026-12-21T04:15:38+00:00',
+            },
+          },
+        },
+      },
+    })
+
+    await expect(store.openModule(103, 170)).rejects.toMatchObject({
+      code: 'EXPERIMENT_OUTSIDE_WINDOW',
+    })
+    expect(store.error.code).toBe('EXPERIMENT_OUTSIDE_WINDOW')
+    expect(store.error.fields).toEqual({
+      window_status: 'ended',
+      opens_at: '2026-11-11T05:15:38+00:00',
+      deadline: '2026-12-21T04:15:38+00:00',
+    })
+
+    experimentsAPI.ensureForModule.mockResolvedValueOnce({ data: { id: 1019, record_revision: 1 } })
+    experimentsAPI.getRecordDetail.mockResolvedValueOnce({
+      data: {
+        ...detailResponse.data,
+        id: 1019,
+        opens_at: '2026-10-01T00:00:00Z',
+        due_at: '2026-11-01T00:00:00Z',
+        window_status: 'ended',
+        read_only: true,
+      },
+    })
+    experimentsAPI.listSubmissions.mockResolvedValueOnce({ data: { items: [] } })
+
+    await store.openModule(141, 169)
+    expect(store.opensAt).toBe('2026-10-01T00:00:00Z')
+    expect(store.windowStatus).toBe('ended')
+    expect(store.recordReadOnly).toBe(true)
+
+    const before = store.cells.find((c) => c.id === 'editable').source
+    store.updateCellSource('editable', 'x = 999')
+    expect(store.cells.find((c) => c.id === 'editable').source).toBe(before)
+    expect(store.dirty).toBe(false)
+    await store.executeCell('editable')
+    expect(experimentsAPI.executeCell).not.toHaveBeenCalled()
+    store.destroy()
+  })
+})

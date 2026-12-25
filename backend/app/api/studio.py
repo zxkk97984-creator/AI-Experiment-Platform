@@ -319,10 +319,14 @@ def run_preview(
     current_user: User = Depends(studio_user),
 ):
     template = studio_service.get_managed_template(db, template_id, current_user)
+    revision = template.draft_revision
+    if payload.draft_revision is not None and payload.draft_revision != revision:
+        raise api_error(409, "REVISION_CONFLICT", "草稿已在其他窗口更新，请刷新核对后再运行",
+                        {"current_revision": revision})
     result = studio_service.preview_run(
         template, current_user, payload.cell_id, get_kernel_manager(), db
     )
-    return StudioPreviewRunResponse(**result)
+    return StudioPreviewRunResponse(draft_revision=revision, **result)
 
 
 @router.post("/templates/{template_id}/preview/interrupt")

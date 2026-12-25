@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
@@ -291,6 +291,9 @@ const editingModuleId = ref(null)
 const originalDue = ref(null)
 const formError = ref('')
 const dateError = ref('')
+const fieldErrors = reactive({ name: '', due_at: '' })
+const nameInputRef = ref(null)
+const dueFieldWrapRef = ref(null)
 const form = reactive({ name: '', description: '', due_at: null })
 const modalTitle = computed(() => (modalMode.value === 'create' ? '创建实验' : '编辑实验信息'))
 
@@ -303,6 +306,8 @@ function openCreateModal() {
   form.due_at = null
   formError.value = ''
   dateError.value = ''
+  fieldErrors.name = ''
+  fieldErrors.due_at = ''
   showModuleModal.value = true
 }
 function openInfoModal(module) {
@@ -314,11 +319,27 @@ function openInfoModal(module) {
   form.due_at = module.due_at || null
   formError.value = ''
   dateError.value = ''
+  fieldErrors.name = ''
+  fieldErrors.due_at = ''
   showModuleModal.value = true
 }
 function closeModuleModal() {
   if (!modalBusy.value) showModuleModal.value = false
 }
+function clearNameErrorIfValid() {
+  if (fieldErrors.name && form.name.trim()) {
+    fieldErrors.name = ''
+  }
+}
+function onDateError(message) {
+  dateError.value = message || ''
+  fieldErrors.due_at = message || ''
+}
+watch(() => form.name, (value) => {
+  if (fieldErrors.name && String(value || '').trim()) {
+    fieldErrors.name = ''
+  }
+})
 function buildModulePayload() {
   const payload = { name: form.name.trim(), description: form.description.trim() || null }
   if (modalMode.value === 'create' || (form.due_at || null) !== (originalDue.value || null)) {
@@ -326,21 +347,35 @@ function buildModulePayload() {
   }
   return payload
 }
-function validateCreateForm() {
-  if (!form.name.trim()) { formError.value = '请输入实验名称'; app.showToast('请输入实验名称', 'error'); return false }
-  if (!form.description.trim()) { formError.value = '请输入实验描述'; app.showToast('请输入实验描述', 'error'); return false }
-  if (dateError.value) { formError.value = dateError.value; return false }
-  formError.value = ''
-  return true
+function focusFirstInvalidField(field) {
+  nextTick(() => {
+    const target = field === 'name'
+      ? nameInputRef.value
+      : dueFieldWrapRef.value?.querySelector?.('input')
+    target?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    target?.focus?.()
+  })
 }
-function validateEditForm() {
-  if (!form.name.trim()) { formError.value = '请输入实验名称'; app.showToast('请输入实验名称', 'error'); return false }
-  if (dateError.value) { formError.value = dateError.value; return false }
+function validateModuleForm() {
+  fieldErrors.name = ''
+  fieldErrors.due_at = ''
   formError.value = ''
+  if (!form.name.trim()) {
+    fieldErrors.name = '请输入实验名称'
+    app.showToast('请输入实验名称', 'error')
+    focusFirstInvalidField('name')
+    return false
+  }
+  if (dateError.value) {
+    fieldErrors.due_at = dateError.value
+    app.showToast(dateError.value, 'error')
+    focusFirstInvalidField('due_at')
+    return false
+  }
   return true
 }
 async function submitCreateModal() {
-  if (modalBusy.value || !validateCreateForm()) return
+  if (modalBusy.value || !validateModuleForm()) return
   modalBusy.value = true
   formError.value = ''
   try {
@@ -362,7 +397,7 @@ async function submitCreateModal() {
   }
 }
 async function saveEditModal() {
-  if (modalBusy.value || !validateEditForm()) return
+  if (modalBusy.value || !validateModuleForm()) return
   modalBusy.value = true
   formError.value = ''
   try {
@@ -597,18 +632,42 @@ onBeforeUnmount(() => {
       <TeacherDialog :model-value="showModuleModal" :title="modalTitle" size="form" :busy="modalBusy" @update:model-value="(value) => { if (!value) closeModuleModal() }">
         <div class="exp-wizard">
         <form id="experiment-module-form" class="wizard-form" novalidate @submit.prevent="modalMode === 'create' ? submitCreateModal() : saveEditModal()">
-          <p v-if="formError" class="exp-form-error" role="alert">{{ formError }}</p>
-          <label class="wizard-field" for="experiment-name">
-            <span>实验名称</span>
-            <input id="experiment-name" v-model="form.name" type="text" maxlength="200" placeholder="例如：拟合直线与预测" :aria-invalid="formError === '请输入实验名称' || undefined" />
-          </label>
-          <label class="wizard-field" for="experiment-description">
-            <span>实验描述</span>
-            <textarea id="experiment-description" v-model="form.description" rows="3" placeholder="说明实验目标和步骤，可留空于编辑时"></textarea>
-          </label>
+          <p v-if="formError" class="exp-form-error exp-submit-error" role="alert">{{ formError }}</p>
           <div class="wizard-field">
-            <label for="experiment-due-at">截止时间（可选）</label>
-            <TeacherDateTimeField id="experiment-due-at" v-model="form.due_at" optional clearable :disabled="modalBusy" :invalid="Boolean(dateError)" aria-label="截止时间（可选）" @error="dateError = $event" />
+            <label class="field-label" for="experiment-name">
+              <span>实验名称</span>
+              <span class="exp-required" aria-hidden="true">*</span>
+              <span class="exp-required-tag">必填</span>
+            </label>
+            <input
+              id="experiment-name"
+              ref="nameInputRef"
+              v-model="form.name"
+              type="text"
+              maxlength="200"
+              required
+              aria-required="true"
+              placeholder="例如：拟合直线与预测"
+              :aria-invalid="Boolean(fieldErrors.name) || undefined"
+              :aria-describedby="fieldErrors.name ? 'experiment-name-error' : undefined"
+              @input="clearNameErrorIfValid"
+              @blur="clearNameErrorIfValid"
+            />
+            <p v-if="fieldErrors.name" id="experiment-name-error" class="exp-form-error exp-field-error" role="alert">{{ fieldErrors.name }}</p>
+          </div>
+          <div class="wizard-field">
+            <label class="field-label" for="experiment-description">
+              <span>实验描述</span>
+              <span class="exp-optional">可选</span>
+            </label>
+            <textarea id="experiment-description" v-model="form.description" rows="3" placeholder="说明实验目标和步骤，可留空于编辑时"></textarea>
+          </div>
+          <div ref="dueFieldWrapRef" class="wizard-field">
+            <label class="field-label" for="experiment-due-at">
+              <span>截止时间</span>
+              <span class="exp-optional">可选</span>
+            </label>
+            <TeacherDateTimeField id="experiment-due-at" v-model="form.due_at" optional clearable :disabled="modalBusy" :invalid="Boolean(fieldErrors.due_at)" aria-label="截止时间（可选）" @error="onDateError" />
           </div>
           <p class="ta-help">{{ modalMode === 'create' ? '创建后会生成实验 Notebook 草稿并进入编辑器，之后可在编辑器内发布模板。' : '修改名称或描述会刷新列表的最近内容更新时间；不会产生新的评测版本。' }}</p>
         </form>
@@ -643,4 +702,10 @@ onBeforeUnmount(() => {
 .exp-manage .exp-sync-hint { display: block; }
 .exp-manage .exp-actions :deep(.ta-action-menu-anchor) { display: inline-flex; }
 .exp-manage .ta-icon-button:disabled { opacity: .45; }
+.exp-wizard .field-label { display: inline-flex; align-items: center; gap: 5px; }
+.exp-required { color: var(--ta-danger, #a23e33); font-weight: 700; }
+.exp-required-tag { color: var(--ta-danger, #a23e33); font-size: 12px; font-weight: 500; }
+.exp-optional { color: var(--ta-muted, #66706c); font-size: 12px; font-weight: 400; }
+.exp-field-error { margin: 2px 0 0; font-size: 12px; color: var(--ta-danger, #a23e33); line-height: 1.5; }
+.exp-submit-error { margin: 0; padding: 9px 12px; border-left: 3px solid var(--ta-danger, #a23e33); background: var(--ta-danger-bg, #faeae6); color: #7a3028; font-size: 13px; }
 </style>

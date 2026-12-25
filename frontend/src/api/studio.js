@@ -39,7 +39,11 @@ export const studioAPI = {
   },
 
   // 预览
-  previewRun(id, data) { return client.post(`/studio/templates/${id}/preview/run`, data) },
+  previewRun(id, data, config) {
+    return config
+      ? client.post(`/studio/templates/${id}/preview/run`, data, config)
+      : client.post(`/studio/templates/${id}/preview/run`, data)
+  },
   previewInterrupt(id) { return client.post(`/studio/templates/${id}/preview/interrupt`) },
   previewReset(id) { return client.post(`/studio/templates/${id}/preview/reset`) },
 }

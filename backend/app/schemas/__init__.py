@@ -1230,6 +1230,15 @@ class StudentExperimentModuleRead(BaseModel):
     class_name: str | None = None
     learning_status: Literal["not_started", "started", "submitted", "graded"]
     last_learning_at: datetime | None = None
+    # S05：统一列表与详情的开放时间窗口及可进入状态
+    opens_at: UTCDateTime | None = None
+    open_at: UTCDateTime | None = None
+    deadline: UTCDateTime | None = None
+    close_at: UTCDateTime | None = None
+    window_status: Literal["not_open", "open", "ended"] = "open"
+    access_status: Literal["open", "not_open", "ended", "read_only"] = "open"
+    can_enter: bool = True
+    unavailable_reason: str | None = None
 
 
 class StudentExperimentCatalogSummary(BaseModel):
@@ -1423,12 +1432,30 @@ class ExperimentCellMetadata(BaseModel):
     order: int
 
 
+class ExperimentTaskPromptCell(BaseModel):
+    """冻结模板版本中教师编写的只读任务说明块（绝不含学生可编辑单元格）。"""
+
+    id: str
+    order: int = 0
+    source: str = ""
+
+
 class ExperimentSubmissionDetailRead(ExperimentSubmissionRead):
     """不可变提交快照及其展示上下文。"""
 
     # 模型层允许 NULL（历史数据 outputs_snapshot 为 NULL），端点归一化为 {} 后返回
     outputs_snapshot: dict | None = None
     cell_metadata: dict[str, ExperimentCellMetadata] = Field(default_factory=dict)
+    # T04：原始实验任务要求与来源实验跳转元数据（严格来自教师定义/冻结模板，不含学生单元格）
+    entry_description: str | None = None
+    task_requirement: str | None = None
+    task_requirement_source: Literal["lesson", "module", "assessment", "template", "none"] | None = None
+    assessment_requirements: str | None = None
+    task_prompt_cells: list[ExperimentTaskPromptCell] = Field(default_factory=list)
+    template_id: int | None = None
+    source_experiment_status: Literal["available", "missing", "deleted", "unauthorized"] = "missing"
+    source_experiment_target: Literal["studio", "module_studio", "course_manage"] | None = None
+    source_experiment_unavailable_reason: str | None = None
 
 
 class ExperimentSubmitRequest(BaseModel):
@@ -1480,8 +1507,11 @@ class ExperimentReviewHistoryRead(BaseModel):
 
 
 class ExperimentRecordDetailResponse(BaseModel):
+    opens_at: UTCDateTime | None = None
     deadline: datetime | None = None
     deadline_source: str | None = None
+    window_status: Literal["not_open", "open", "ended"] = "open"
+    read_only: bool = False
     offering_id: int | None = None
     """GET /records/{id} 完整响应（学生不含 source_hidden cells）"""
     id: int

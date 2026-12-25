@@ -77,6 +77,11 @@ def test_realistic_small_generate_verify_idempotent_and_reset(db_session_factory
     with db_session_factory() as db:
         marks = int(db.execute(text(f"SELECT COUNT(*) FROM {MARKS_TABLE}")).scalar() or 0)
         assert marks > 1000
+        from app.models import ExperimentRecord
+        cell_outputs = [cell for outputs in db.scalars(select(ExperimentRecord.cells_outputs))
+                        for cell in outputs.values()]
+        assert cell_outputs and all(isinstance(cell, dict) and isinstance(cell["outputs"], list)
+                                    for cell in cell_outputs)
         # 关键数据特征：并非所有学生分数相同，存在未提交/缺交/多选题型等
         counts = db.execute(text("SELECT COUNT(DISTINCT score) FROM submissions WHERE score IS NOT NULL")).scalar()
         assert counts and counts > 5

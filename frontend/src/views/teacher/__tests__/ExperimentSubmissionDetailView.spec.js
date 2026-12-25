@@ -399,4 +399,90 @@ describe('F03/F04 普通实验评分工作台', () => {
     await adminPage.findAll('button').find((button) => button.text().includes('返回提交与评分')).trigger('click')
     expect(routerState.push).toHaveBeenLastCalledWith('/admin/submissions/unified')
   })
+
+  it('T04：任务要求页签渲染原始实验要求与只读提示格（不含学生作答），提供保留批改返回上下文的源实验链接', async () => {
+    setupRoute({
+      id: '3630',
+      path: '/teacher/submissions/3630',
+      query: { return_to: '/teacher/submissions/unified?offering_id=184' },
+    })
+    experimentsAPI.getSubmission.mockResolvedValue({
+      data: makeDetail({
+        id: 3630,
+        entry_name: '条件判断与循环结构：动手实验',
+        entry_type: 'lesson',
+        entry_id: 1367,
+        course_id: 118,
+        offering_id: 184,
+        template_id: 105,
+        task_requirement: '## 实验目标\n完成 `for` 循环统计。',
+        task_requirement_source: 'lesson',
+        assessment_requirements: '所有边界测试用例均须通过。',
+        task_prompt_cells: [
+          { id: 'intro', source: '### 步骤一\n阅读数据并编写循环。', order: 0 },
+        ],
+        source_experiment_status: 'available',
+        source_experiment_target: 'course_manage',
+        cells_snapshot: {
+          intro: '### 步骤一\n阅读数据并编写循环。',
+          exercise: 'print("STUDENT_SECRET_ANSWER")',
+        },
+        cell_metadata: {
+          intro: { type: 'markdown', order: 0, student_editable: false },
+          exercise: { type: 'code', order: 1, student_editable: true },
+        },
+        // 兼容历史列表格式 outputs_snapshot
+        outputs_snapshot: {
+          exercise: [{ type: 'stream', name: 'stdout', text: 'STUDENT_SECRET_ANSWER\n' }],
+        },
+      }),
+    })
+
+    const wrapper = mountPage()
+    await flushPromises()
+
+    // 兼容列表格式输出正常展示
+    expect(wrapper.text()).toContain('STUDENT_SECRET_ANSWER')
+
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '任务要求').trigger('click')
+    await flushPromises()
+    const taskPanel = wrapper.get('[aria-label="原始实验任务要求"]')
+    expect(taskPanel.text()).toContain('实验目标')
+    expect(taskPanel.text()).toContain('完成 for 循环统计。')
+    expect(taskPanel.text()).toContain('所有边界测试用例均须通过。')
+    expect(taskPanel.text()).toContain('步骤一')
+    expect(taskPanel.text()).not.toContain('STUDENT_SECRET_ANSWER')
+    expect(taskPanel.text()).not.toContain('提交详情未返回任务要求')
+
+    const sourceBtn = taskPanel.get('.sm-source-exp-link')
+    await sourceBtn.trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({
+      path: '/teacher/courses/118/manage',
+      query: expect.objectContaining({
+        offering_id: '184',
+        lesson_id: '1367',
+        return_to: '/teacher/submissions/3630?return_to=%2Fteacher%2Fsubmissions%2Funified%3Foffering_id%3D184',
+      }),
+    })
+  })
+
+  it('T04：源实验缺失或无权访问时给出可执行说明而非空白回退', async () => {
+    experimentsAPI.getSubmission.mockResolvedValue({
+      data: makeDetail({
+        entry_description: null,
+        task_requirement: null,
+        task_prompt_cells: [],
+        source_experiment_status: 'deleted',
+        source_experiment_target: null,
+        source_experiment_unavailable_reason: '原始实验或模板已被删除，无法跳转查看。',
+      }),
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '任务要求').trigger('click')
+    await flushPromises()
+    const taskPanel = wrapper.get('[aria-label="原始实验任务要求"]')
+    expect(taskPanel.text()).toContain('原始实验或模板已被删除，无法跳转查看。')
+    expect(taskPanel.find('.sm-source-exp-link').exists()).toBe(false)
+  })
 })

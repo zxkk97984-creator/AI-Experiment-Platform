@@ -1,18 +1,23 @@
 // 提交与反馈（参考图 01）：recent_feedback 列表 + 状态标签 + 组合筛选 + 分页页脚
 import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { useAuthStore } from '../../../stores/auth.js'
 
-const routerState = vi.hoisted(() => ({ push: vi.fn() }))
+const routerState = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), query: {} }))
 
 vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal()
+  const { reactive } = await import('vue')
+  const route = reactive({ path: '/student/feedback', query: routerState.query })
+  routerState.route = route
   return {
     ...actual,
-    useRouter: () => ({ push: routerState.push }),
-    useRoute: () => ({ path: '/student/feedback' }),
+    useRouter: () => ({ push: routerState.push, replace: routerState.replace }),
+    useRoute: () => route,
   }
 })
 
@@ -60,6 +65,9 @@ function mountView() {
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
+  routerState.query = {}
+  if (routerState.route) routerState.route.query = routerState.query
+  routerState.replace.mockResolvedValue(undefined)
 })
 
 describe('提交与反馈 FeedbackListView（参考图 01）', () => {
@@ -269,5 +277,79 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     expect(rows[1].text()).toContain('尚未公开')
     expect(rows[1].text()).not.toContain('95')
     expect(rows[1].text()).not.toContain('隐藏评语')
+  })
+
+  it('S09：从实验中心携带 ?type=experiment&from=experiments 进入时默认仅显示实验、展示筛选提示与返回实验链接，并可清除筛选', async () => {
+    routerState.query = { type: 'experiment', from: 'experiments', course_id: '12', offering_id: '99' }
+    routerState.route.query = routerState.query
+    const data = feedbackData().data
+    data.recent_feedback = [
+      { kind: 'assignment', id: 1, course_id: 12, title: '线性回归作业', course_title: '机器学习导论', score: 88, feedback: '推导清晰', graded_at: recent(1), route: '/student/submissions/11' },
+      { kind: 'experiment', id: 3, course_id: 12, title: 'Pandas 缺失值实验', course_title: '机器学习导论', score: 90, feedback: '完成规范', graded_at: recent(2), route: '/student/experiments/7' },
+    ]
+    dashboardMock.student.mockResolvedValue({ data })
+    accountMock.history.mockResolvedValue({
+      data: {
+        total: 1,
+        items: [{ kind: 'experiment', submission_id: 3, course_id: 12, course_title: '机器学习导论', entry_title: 'Pandas 缺失值实验', submitted_at: recent(2), score: 90, score_visible: true }],
+      },
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    // 仅展示实验记录
+    expect(wrapper.findAll('.feedback-row')).toHaveLength(1)
+    expect(wrapper.text()).toContain('Pandas 缺失值实验')
+    expect(wrapper.text()).not.toContain('线性回归作业')
+
+    // 展示激活筛选栏与返回实验列表入口
+    const filterBar = wrapper.get('[data-testid="active-filter-bar"]')
+    expect(filterBar.text()).toContain('类型：实验')
+    const backBtn = wrapper.get('[data-testid="back-to-experiments"]')
+    await backBtn.trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({
+      path: '/student/experiments',
+      query: { course_id: '12', offering_id: '99' },
+    })
+
+    // 往期提交同样透传实验类型与课程筛选
+    await wrapper.findAll('button').find((button) => button.text() === '查看往期提交与反馈').trigger('click')
+    await flushPromises()
+    expect(accountMock.history).toHaveBeenCalledWith({ page: 1, page_size: 10, kind: 'experiment', course_id: 12 })
+
+    // 清除筛选后恢复全部记录
+    await wrapper.get('[data-testid="clear-filters-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.feedback-row')).toHaveLength(2)
+    expect(wrapper.text()).toContain('线性回归作业')
+    expect(wrapper.find('[data-testid="active-filter-bar"]').exists()).toBe(false)
+  })
+
+  it('S09：实验筛选无结果时显示明确的“暂无实验提交记录”空态', async () => {
+    routerState.query = { type: 'experiment', from: 'experiments' }
+    routerState.route.query = routerState.query
+    dashboardMock.student.mockResolvedValue({
+      data: {
+        recent_feedback: [
+          { kind: 'assignment', id: 1, title: '线性回归作业', course_title: '机器学习导论', score: 88, graded_at: recent(1), route: '/student/submissions/11' },
+        ],
+      },
+    })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('暂无实验提交记录')
+    expect(wrapper.text()).toContain('清除筛选')
+    expect(wrapper.text()).toContain('返回实验列表')
+  })
+
+  it('S08：类型列和表格具有防竖排拆字与横向滚动约束', () => {
+    const source = readFileSync(
+      resolve(process.cwd(), 'src/views/student/FeedbackListView.vue'),
+      'utf8',
+    )
+    expect(source).toMatch(/\.fb-table,\s*\.history-table\s*\{[^}]*min-width:\s*720px/s)
+    expect(source).toMatch(/\.col-kind\s*\{[^}]*min-width:\s*72px[^}]*white-space:\s*nowrap/s)
+    expect(source).toMatch(/\.kind-badge\s*\{[^}]*white-space:\s*nowrap[^}]*word-break:\s*keep-all/s)
   })
 })

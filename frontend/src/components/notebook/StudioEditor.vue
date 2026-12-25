@@ -139,6 +139,7 @@ const markdownEditSource = ref('')
 const saveTimeText = computed(() => savedAt.value ? formatClock(savedAt.value) : '')
 const saveText = computed(() => {
   if (store.conflict) return '保存冲突，请刷新核对'
+  if (store.saving && store.saveQueued) return '保存中（已排队最新修改）…'
   if (store.saving) return '保存中…'
   if (store.dirty) return '有未保存修改'
   return saveTimeText.value ? `${saveTimeText.value} 已保存` : '已保存'
@@ -563,10 +564,10 @@ init()
 
 async function handleSave() {
   if (editingMarkdownCell.value) handleMarkdownEdit(editingMarkdownCell.value)
-  if (store.conflict || store.saving) return false
+  if (store.conflict) return false
   // Browsing/preview must never write back an identical draft: that would bump
   // the backend revision/manifest and invalidate a matched reference trial.
-  if (!store.dirty) return true
+  if (!store.dirty && !store.saving) return true
   const ok = await store.saveDraft()
   if (ok) {
     savedAt.value = new Date()
@@ -575,8 +576,8 @@ async function handleSave() {
   return ok
 }
 async function handleSaveClicked() {
-  if (store.conflict || store.saving) return
-  if (!store.dirty) { app.showToast('草稿已是最新', 'success'); return }
+  if (store.conflict) return
+  if (!store.dirty && !store.saving) { app.showToast('草稿已是最新', 'success'); return }
   const ok = await handleSave()
   if (ok) app.showToast('草稿已保存', 'success')
 }
@@ -764,7 +765,100 @@ function cellTitle(cell) {
 }
 function handleRun(cellId) {
   if (store.runningCellId !== null) return
-  store.previewRun(cellId)
+  if (editingMarkdownCell.value) handleMarkdownEdit(editingMarkdownCell.value)
+  clearTimeout(autoSaveTimer)
+  autoSaveTimer = null
+  void Promise.resolve(store.previewRun(cellId)).then((result) => {
+    if (result && !store.dirty) savedAt.value = new Date()
+  })
+}
+function handleCancelRun() {
+  store.cancelPreviewRun?.()
+}
+function handleRetryRun(cellId) {
+  if (store.runningCellId !== null) return
+  if (typeof store.retryPreviewRun === 'function') void store.retryPreviewRun(cellId)
+  else handleRun(cellId)
+}
+function handleResetAndRetryRun(cellId) {
+  if (store.runningCellId !== null) return
+  if (typeof store.resetAndRetryPreviewRun === 'function') void store.resetAndRetryPreviewRun(cellId)
+  else handleRun(cellId)
+}
+function runButtonLabel(cellId) {
+  if (store.runningCellId !== cellId) return '运行'
+  const stage = store.runState?.stage
+  if (stage === 'saving') return '保存中…'
+  if (stage === 'starting') return '启动环境中…'
+  return '运行中…'
+}
+function cellRunBanner(cellId) {
+  const rs = store.runState
+  if (!rs || rs.cellId !== cellId || !rs.stage || rs.stage === 'idle' || rs.stage === 'completed') {
+    return null
+  }
+  const elapsed = Number.isFinite(rs.elapsedSeconds) ? rs.elapsedSeconds : 0
+  if (rs.stage === 'saving') {
+    return {
+      tone: 'is-info',
+      active: true,
+      text: `正在保存最新修改，保存完成后自动运行…${elapsed > 0 ? `（已等待 ${elapsed}s）` : ''}`,
+      canCancel: true,
+      canRetry: false,
+      canReset: false,
+    }
+  }
+  if (rs.stage === 'starting') {
+    return {
+      tone: 'is-info',
+      active: true,
+      text: `正在启动运行环境与内核（保存后重建容器通常需 10–40 秒）… 已等待 ${elapsed}s`,
+      canCancel: true,
+      canRetry: false,
+      canReset: false,
+    }
+  }
+  if (rs.stage === 'running') {
+    return {
+      tone: 'is-info',
+      active: true,
+      text: `代码运行中… 已耗时 ${elapsed}s`,
+      canCancel: true,
+      canRetry: false,
+      canReset: false,
+    }
+  }
+  if (rs.stage === 'stale') {
+    return { tone: 'is-warning', text: rs.error, canRetry: rs.canRetry }
+  }
+  if (rs.stage === 'timeout') {
+    return {
+      tone: 'is-warning',
+      active: false,
+      text: rs.error || `运行超时（已等待 ${elapsed}s），可重试或重置内核后重试`,
+      canCancel: false,
+      canRetry: true,
+      canReset: true,
+    }
+  }
+  if (rs.stage === 'cancelled') {
+    return {
+      tone: 'is-warning',
+      active: false,
+      text: rs.error || '已取消本次运行',
+      canCancel: false,
+      canRetry: true,
+      canReset: false,
+    }
+  }
+  return {
+    tone: 'is-danger',
+    active: false,
+    text: rs.error || '预览执行失败',
+    canCancel: false,
+    canRetry: Boolean(rs.canRetry),
+    canReset: Boolean(rs.canRetry),
+  }
 }
 function handleUpdateSource(cellId, source) {
   const cell = store.cells.find((item) => item.id === cellId)
@@ -1033,7 +1127,7 @@ onBeforeUnmount(() => {
             <p v-if="!envImportCandidates.length" class="wizard-help">当前环境未提供教学库，可留空白名单（仅标准库）</p>
           </div>
           <p v-if="envMismatch" class="wizard-error">{{ envMismatch }}</p>
-          <div class="wizard-inline-actions" style="margin-top:12px;justify-content:flex-end">
+          <div class="studio-inline-actions">
             <button type="button" class="tb-btn" @click="showEnvPanel = false">取消</button>
             <button type="button" class="tb-btn tb-btn-accent" @click="applyEnvSettings">应用（保存后生效）</button>
           </div>
@@ -1083,9 +1177,14 @@ onBeforeUnmount(() => {
                   <button
                     type="button" class="cell-action-btn cell-run-btn"
                     :disabled="cell.source_hidden || store.runningCellId !== null || store.conflict"
-                    :title="cell.source_hidden ? '隐藏格不参与试运行' : '运行当前草稿（教师预览，不是正式参考试跑）'"
+                    :title="cell.source_hidden ? '隐藏格不参与试运行' : '运行当前草稿（自动等待最新修改保存后再运行）'"
                     @click="handleRun(cell.id)"
-                  >{{ store.runningCellId === cell.id ? '运行中…' : '运行' }}</button>
+                  >{{ runButtonLabel(cell.id) }}</button>
+                  <button
+                    v-if="store.runningCellId === cell.id"
+                    type="button" class="cell-action-btn cell-cancel-run-btn"
+                    @click="handleCancelRun"
+                  >取消</button>
                 </template>
                 <TeacherActionMenu
                   :items="insertItems"
@@ -1126,6 +1225,45 @@ onBeforeUnmount(() => {
                 <span>Python</span><span>/</span>
                 <span class="meta-flag" :class="{ 'is-hidden': cell.source_hidden }">{{ cell.source_hidden ? '隐藏初始化格 · 学生不可见' : (cell.student_editable === false ? '学生只读' : '学生可编辑') }}</span>
                 <span v-if="cell.student_editable === false && !cell.source_hidden" class="meta-flag">只读</span>
+                <span v-if="store.runState?.cellId === cell.id && store.runState.revision" class="meta-flag" role="status">
+                  草稿第 {{ store.runState.revision }} 版{{ store.runState.stage === 'completed' ? ' · 运行完成' : '' }}
+                </span>
+              </div>
+              <div
+                v-if="cellRunBanner(cell.id)"
+                class="cell-run-status"
+                :class="cellRunBanner(cell.id).tone"
+                :role="cellRunBanner(cell.id).active ? 'status' : 'alert'"
+                aria-live="polite"
+              >
+                <span class="cell-run-status-text">{{ cellRunBanner(cell.id).text }}</span>
+                <div class="cell-run-status-actions">
+                  <button
+                    v-if="cellRunBanner(cell.id).canCancel"
+                    type="button"
+                    class="tb-btn tb-btn-sm"
+                    @click="handleCancelRun"
+                  >取消运行</button>
+                  <button
+                    v-if="cellRunBanner(cell.id).canRetry"
+                    type="button"
+                    class="tb-btn tb-btn-sm tb-btn-accent"
+                    @click="handleRetryRun(cell.id)"
+                  >重试</button>
+                  <button
+                    v-if="cellRunBanner(cell.id).canReset"
+                    type="button"
+                    class="tb-btn tb-btn-sm"
+                    @click="handleResetAndRetryRun(cell.id)"
+                  >重置内核并重试</button>
+                  <button
+                    v-if="!cellRunBanner(cell.id).active"
+                    type="button"
+                    class="cell-run-dismiss"
+                    aria-label="关闭运行状态提示"
+                    @click="store.clearRunNotice?.()"
+                  >✕</button>
+                </div>
               </div>
               <CodeCell
                 :cell="{ id: cell.id, type: 'code', source: cell.source, outputs: cell._previewOutputs || null, student_editable: cell.student_editable !== false }"
@@ -1184,12 +1322,11 @@ onBeforeUnmount(() => {
             </div>
           </template>
           <div v-else class="studio-empty" style="margin-top:12px">
-            <p>尚未设置参考解答。</p>
-            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn" @click="openSettings('publishing')">去实验设置配置参考实现</button>
+            <p>尚未设置参考解答。<span v-if="store.lessonId || store.moduleId">可在实验设置的“确认与试跑”中配置参考实现。</span></p>
           </div>
-          <div class="wizard-inline-actions" style="margin-top:14px">
-            <button type="button" class="tb-btn" @click="loadReference">刷新参考解答</button>
-            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn tb-btn-accent" @click="openSettings('publishing')">实验设置 · 确认与试跑</button>
+          <div class="studio-inline-actions">
+            <button type="button" class="tb-btn" :disabled="referenceLoading" @click="loadReference"><AppIcon name="refresh" :size="16" />刷新参考解答</button>
+            <button v-if="store.lessonId || store.moduleId" type="button" class="tb-btn tb-btn-accent" @click="openSettings('publishing')"><AppIcon name="settings" :size="16" />确认与试跑</button>
           </div>
         </section>
 
@@ -1314,4 +1451,18 @@ onBeforeUnmount(() => {
 .exp-studio .cell-actions :deep(.ta-action-menu-anchor) { display: inline-flex; }
 .exp-studio .studio-side :deep(.ta-action-menu-anchor) { display: inline-flex; }
 .exp-studio .md-show-wrap :deep(.markdown-cell) { border: 0; padding: 0; background: transparent; }
+.exp-studio .cell-cancel-run-btn { color: var(--ta-warn, #9a5a16); }
+.exp-studio .cell-run-status {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 9px 14px; border-bottom: 1px solid var(--ta-line, #e1e4df); font-size: 13px; line-height: 1.5;
+}
+.exp-studio .cell-run-status.is-info { background: var(--ta-info-bg, #edf4fa); color: #274a70; }
+.exp-studio .cell-run-status.is-warning { background: var(--ta-warm, #fff6df); color: #6d4a17; }
+.exp-studio .cell-run-status.is-danger { background: var(--ta-danger-bg, #faeae6); color: #7a3028; }
+.exp-studio .cell-run-status-text { flex: 1 1 220px; min-width: 0; }
+.exp-studio .cell-run-status-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
+.exp-studio .cell-run-dismiss {
+  border: 0; background: transparent; color: inherit; opacity: .7; padding: 2px 6px; font-size: 13px;
+}
+.exp-studio .cell-run-dismiss:hover { opacity: 1; }
 </style>

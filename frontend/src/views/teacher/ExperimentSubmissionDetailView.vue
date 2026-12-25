@@ -7,18 +7,21 @@
 // - LabSubmission 继续使用原专用复核组件，绝不走普通评分 PATCH。
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { marked } from 'marked'
 import { experimentsAPI } from '../../api/experiments.js'
 import { submissionsAPI } from '../../api/submissions.js'
 import { useAppStore } from '../../stores/app.js'
 import { useAuthStore } from '../../stores/auth.js'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
+import SafeHtml from '../../components/common/SafeHtml.vue'
 import SubmissionSnapshotCell from '../../components/teacher/SubmissionSnapshotCell.vue'
 import ExperimentGradingPanel from '../../components/submission/ExperimentGradingPanel.vue'
 import ReviewConflictDialog from '../../components/submission/ReviewConflictDialog.vue'
 import LabReviewPanel from '../../components/labs/LabReviewPanel.vue'
 import StageClassProgressPanel from '../../components/labs/StageClassProgressPanel.vue'
 import { formatDateTime } from '../../utils/format.js'
+import { sanitizeHtml } from '../../utils/sanitize.js'
 import {
   fetchExperimentReviewHistory, newOperationId, normalizeReviewHistory, parseApiError, parseReviewConflict, reviewSnapshot,
 } from '../../components/submission/experimentReview.js'
@@ -86,6 +89,31 @@ const draftForDialog = ref({ scoreText: '未填写', feedback: '' })
 let pendingPublish = null
 let reconfirmOperation = null
 
+function normalizeSnapshotOutputs(raw) {
+  if (!raw) return null
+  if (Array.isArray(raw)) {
+    return {
+      outputs: raw.map((item) => (
+        item && typeof item === 'object' && !item.msg_type && !item.output_type && item.type
+          ? { ...item, msg_type: item.type }
+          : item
+      )),
+    }
+  }
+  return raw
+}
+
+function renderTaskMarkdown(source) {
+  const raw = String(source || '')
+  if (!raw.trim()) return ''
+  try {
+    const html = marked.parse(raw, { async: false })
+    return sanitizeHtml(typeof html === 'string' ? html : '')
+  } catch {
+    return sanitizeHtml(raw)
+  }
+}
+
 const cells = computed(() => {
   const detail = submission.value
   if (!detail?.cells_snapshot) return []
@@ -99,7 +127,7 @@ const cells = computed(() => {
       source: typeof source === 'string' ? source : '',
       type: meta.type || 'code',
       order: meta.order ?? index,
-      outputs: outputs[cellId] || null,
+      outputs: normalizeSnapshotOutputs(outputs[cellId]),
     }
   }).sort((a, b) => a.order - b.order)
 })
@@ -114,10 +142,103 @@ const taskRequirement = computed(() => {
   const detail = submission.value || {}
   for (const key of ['task_requirement', 'entry_description', 'task_description', 'description', 'requirements', 'requirement', 'prompt']) {
     const value = detail[key]
-    if (typeof value === 'string' && value.trim()) return value
+    if (typeof value === 'string' && value.trim()) return value.trim()
   }
   return ''
 })
+const taskRequirementHtml = computed(() => renderTaskMarkdown(taskRequirement.value))
+const taskRequirementSourceLabel = computed(() => {
+  const source = submission.value?.task_requirement_source
+  if (source === 'lesson') return '来自课时实验说明'
+  if (source === 'module') return '来自实验模块说明'
+  if (source === 'assessment') return '来自自动评测任务要求'
+  if (source === 'template') return '来自冻结 Notebook 模板讲解'
+  return ''
+})
+const extraAssessmentRequirements = computed(() => {
+  const raw = String(submission.value?.assessment_requirements || '').trim()
+  if (!raw || raw === taskRequirement.value) return ''
+  return raw
+})
+const extraAssessmentHtml = computed(() => renderTaskMarkdown(extraAssessmentRequirements.value))
+const templatePromptCells = computed(() => {
+  const detail = submission.value || {}
+  const list = Array.isArray(detail.task_prompt_cells) ? detail.task_prompt_cells : []
+  // When primary task_requirement already came from the template prompt cells, avoid duplicating them.
+  if (detail.task_requirement_source === 'template') return []
+  return list
+    .filter((cell) => cell && typeof cell.source === 'string' && cell.source.trim())
+    .map((cell, idx) => ({
+      id: cell.id || `prompt-${idx}`,
+      order: cell.order ?? idx,
+      source: cell.source.trim(),
+      html: renderTaskMarkdown(cell.source.trim()),
+    }))
+})
+const currentGradingReturnPath = computed(() => {
+  if (route.fullPath && route.fullPath.startsWith(prefix.value)) return route.fullPath
+  const basePath = `${prefix.value}/submissions/${submission.value?.id ?? id.value}`
+  return returnTo.value && returnTo.value !== defaultReturn.value
+    ? `${basePath}?return_to=${encodeURIComponent(returnTo.value)}`
+    : basePath
+})
+const sourceExperimentLink = computed(() => {
+  const detail = submission.value
+  if (!detail) return null
+  const status = detail.source_experiment_status
+  const target = detail.source_experiment_target
+  const returnQuery = { return_to: currentGradingReturnPath.value }
+  if (status === 'available' || (!status && (detail.template_id || detail.course_id))) {
+    if (target === 'module_studio' || (!target && detail.entry_type === 'module' && detail.entry_id && detail.template_id)) {
+      if (detail.entry_id && detail.template_id) {
+        return {
+          label: '查看原实验模板',
+          to: { path: `${prefix.value}/experiments/${detail.entry_id}/studio/${detail.template_id}`, query: returnQuery },
+        }
+      }
+    }
+    if (target === 'studio' || (!target && detail.entry_type === 'lesson' && detail.course_id && detail.template_id)) {
+      if (detail.course_id && detail.template_id) {
+        return {
+          label: '查看原实验模板',
+          to: { path: `${prefix.value}/courses/${detail.course_id}/studio/${detail.template_id}`, query: returnQuery },
+        }
+      }
+    }
+    if (target === 'course_manage' && detail.course_id) {
+      const query = { ...returnQuery }
+      if (detail.offering_id) query.offering_id = String(detail.offering_id)
+      if (detail.entry_id) query.lesson_id = String(detail.entry_id)
+      return {
+        label: '查看所属课程实验',
+        to: { path: `${prefix.value}/courses/${detail.course_id}/manage`, query },
+      }
+    }
+  }
+  return null
+})
+const sourceExperimentNotice = computed(() => {
+  const detail = submission.value
+  if (!detail) return ''
+  if (sourceExperimentLink.value) return ''
+  if (detail.source_experiment_unavailable_reason) return detail.source_experiment_unavailable_reason
+  const status = detail.source_experiment_status
+  if (status === 'deleted') return '原实验已删除，无法跳转查看原页面；下方展示提交时冻结的原始任务说明（若有）。'
+  if (status === 'unauthorized') return '当前账号无权打开原实验编辑页，可直接在下方核对原始任务要求。'
+  if (status === 'missing') return '该提交未关联可打开的原实验模板。'
+  return ''
+})
+const taskEmptyReason = computed(() => {
+  const status = submission.value?.source_experiment_status
+  if (status === 'deleted') return '原实验已被删除，且冻结模板中未包含只读任务说明单元格。'
+  if (status === 'unauthorized') return '原实验未配置公开任务要求，且当前账号无权编辑原实验模板。'
+  if (sourceExperimentLink.value) return '该实验暂未填写任务要求说明，可点击右上角前往原实验补充或核对实验正文。'
+  return '原实验未配置任务要求或只读任务说明单元格。'
+})
+function openSourceExperiment() {
+  if (!sourceExperimentLink.value) return
+  router.push(sourceExperimentLink.value.to)
+}
 const isReadonly = computed(() => (!isAdmin.value && Boolean(context.isReadonly.value)) || payloadReadonly.value)
 const blockedReason = computed(() => {
   if (accessLost.value) return '你已无权查看或修改这份提交的最新评分；本页草稿仅保留在本机，不会自动上传。'
@@ -575,11 +696,42 @@ onBeforeUnmount(() => { /* route navigation aborts late state naturally */ })
             </template>
 
             <template v-else-if="activeTab === 'task'">
-              <div class="sm-prose-card">
-                <h2>任务要求</h2>
-                <p v-if="taskRequirement" class="sm-prose">{{ taskRequirement }}</p>
-                <p v-else class="sm-empty-inline">提交详情未返回任务要求，可在实验内容页核对学生任务说明。</p>
-                <p class="ta-help">提交快照为只读内容，教师评分只记录分数与反馈，不会改动学生代码或运行结果。</p>
+              <div class="sm-prose-card" aria-label="原始实验任务要求">
+                <div class="sm-task-head">
+                  <div>
+                    <h2>任务要求</h2>
+                    <span v-if="taskRequirementSourceLabel" class="sm-muted-inline">{{ taskRequirementSourceLabel }}</span>
+                  </div>
+                  <button
+                    v-if="sourceExperimentLink"
+                    type="button"
+                    class="ta-btn ta-btn-ghost ta-btn-sm sm-source-exp-link"
+                    @click="openSourceExperiment"
+                  >
+                    {{ sourceExperimentLink.label }} →
+                  </button>
+                </div>
+
+                <div v-if="sourceExperimentNotice" class="ta-alert is-warning" role="status">
+                  {{ sourceExperimentNotice }}
+                </div>
+
+                <SafeHtml v-if="taskRequirementHtml" class="sm-prose sm-task-markdown" :html="taskRequirementHtml" />
+                <p v-else class="sm-empty-inline">{{ taskEmptyReason }}</p>
+
+                <div v-if="extraAssessmentHtml" class="sm-task-section">
+                  <h3>自动评测评分要求</h3>
+                  <SafeHtml class="sm-prose sm-task-markdown" :html="extraAssessmentHtml" />
+                </div>
+
+                <div v-if="templatePromptCells.length" class="sm-task-section" aria-label="原始模板任务说明">
+                  <h3>原始 Notebook 任务说明（只读模板）</h3>
+                  <div v-for="promptCell in templatePromptCells" :key="promptCell.id" class="sm-prompt-block">
+                    <SafeHtml class="sm-prose sm-task-markdown" :html="promptCell.html" />
+                  </div>
+                </div>
+
+                <p class="ta-help">以上仅展示教师发布的原始实验任务要求与只读模板说明，不含学生填写的单元格；提交快照为只读内容，评分不会改动学生代码或运行结果。</p>
               </div>
             </template>
 
@@ -682,7 +834,25 @@ onBeforeUnmount(() => { /* route navigation aborts late state naturally */ })
 .sm-snapshot-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 2px 0; color: var(--ta-muted, #66706c); font-size: 12px; }
 .sm-prose-card { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; padding: 20px 22px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fff; }
 .sm-prose-card h2 { margin: 0; font: 600 19px/1.35 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); color: #202827; }
+.sm-prose-card h3 { margin: 0 0 8px; font: 600 15px/1.4 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); color: #202827; }
+.sm-task-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 14px; }
+.sm-source-exp-link { flex: none; }
+.sm-task-section { margin-top: 12px; padding-top: 14px; border-top: 1px solid var(--ta-line, #e1e4df); }
+.sm-prompt-block { padding: 12px 14px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #fafaf7; }
+.sm-prompt-block + .sm-prompt-block { margin-top: 10px; }
 .sm-prose { margin: 0; color: #2e3835; font-size: 14px; line-height: 1.85; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sm-task-markdown { white-space: normal; }
+.sm-task-markdown :deep(:first-child) { margin-top: 0; }
+.sm-task-markdown :deep(:last-child) { margin-bottom: 0; }
+.sm-task-markdown :deep(h1) { margin: 0 0 10px; font-size: 19px; line-height: 1.4; }
+.sm-task-markdown :deep(h2) { margin: 14px 0 8px; font-size: 16px; line-height: 1.45; }
+.sm-task-markdown :deep(h3) { margin: 12px 0 6px; font-size: 15px; line-height: 1.45; }
+.sm-task-markdown :deep(p),
+.sm-task-markdown :deep(ul),
+.sm-task-markdown :deep(ol) { margin: 8px 0; }
+.sm-task-markdown :deep(ul),
+.sm-task-markdown :deep(ol) { padding-left: 20px; }
+.sm-task-markdown :deep(pre) { overflow-x: auto; padding: 10px 12px; border: 1px solid var(--ta-line, #e1e4df); border-radius: 4px; background: #f6f7f4; font-family: var(--ta-mono, Consolas, monospace); font-size: 12.5px; }
 .sm-empty-inline { margin: 0; color: var(--ta-muted, #66706c); font-size: 13px; line-height: 1.7; }
 .sm-history-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .sm-history-list { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }

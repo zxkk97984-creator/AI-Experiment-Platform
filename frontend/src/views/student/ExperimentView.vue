@@ -135,6 +135,7 @@ function goToPage(value) {
 }
 
 function enterExperiment(entry) {
+  if (entry?.can_enter === false) return
   const offeringSuffix = entry.offering_id ? `?offering_id=${entry.offering_id}` : ''
   if ((entry.entry_kind === 'lesson' || entry.lesson_id != null) && entry.course_id != null) {
     const lid = entry.lesson_id ?? entry.id
@@ -142,6 +143,13 @@ function enterExperiment(entry) {
     return
   }
   router.push(`/student/experiments/${entry.id}${offeringSuffix}`)
+}
+
+function openSubmissionHistory() {
+  const feedbackQuery = { type: 'experiment', from: 'experiments' }
+  if (routeCourseId.value) feedbackQuery.course_id = String(routeCourseId.value)
+  if (routeOfferingId.value) feedbackQuery.offering_id = String(routeOfferingId.value)
+  router.push({ path: '/student/feedback', query: feedbackQuery })
 }
 
 function clearLocalFilters() {
@@ -203,7 +211,7 @@ onBeforeUnmount(() => { clearTimeout(searchTimer); requestGuard.invalidate() })
           <button type="button" class="ws-btn" @click="router.push('/student/courses')">
             课时实验目录
           </button>
-          <button type="button" class="ws-btn" @click="router.push('/student/feedback')">
+          <button type="button" class="ws-btn" @click="openSubmissionHistory">
             提交记录
           </button>
         </div>

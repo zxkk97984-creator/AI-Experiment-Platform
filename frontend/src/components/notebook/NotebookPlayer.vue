@@ -145,22 +145,56 @@ const kernelStatusTone = computed(() => {
 
 const backLabel = computed(() => (props.mode === 'lesson' ? '课程章节' : '实验目录'))
 
+const errorWindowText = computed(() => {
+  const fields = loadError.value?.fields
+  if (!fields) return ''
+  const open = fields.opens_at
+  const close = fields.deadline
+  if (open && close) return `开放时间：${formatDateTime(open)} 至 ${formatDateTime(close)}`
+  if (open) return `开放开始时间：${formatDateTime(open)}`
+  if (close) return `开放截止时间：${formatDateTime(close)}`
+  return ''
+})
+
 const errorView = computed(() => {
   const code = loadError.value?.code
+  const windowStatus = loadError.value?.fields?.window_status
+  const backTargetLabel = props.mode === 'module' ? '返回实验目录' : '返回课程'
   if (code === 'EXPERIMENT_NOT_RELEASED') {
     return {
       icon: 'lock',
       title: '实验尚未发布',
       hint: '请联系授课教师将本实验发布到本班后再进入。',
-      back: '返回课程',
+      back: backTargetLabel,
+      showRetry: false,
     }
   }
   if (code === 'EXPERIMENT_OUTSIDE_WINDOW') {
+    if (windowStatus === 'not_open') {
+      return {
+        icon: 'clock',
+        title: '实验尚未开放',
+        hint: '当前尚未到达开放时间，请在开放窗口内进入实验。',
+        back: backTargetLabel,
+        showRetry: true,
+        retryLabel: '刷新状态',
+      }
+    }
+    if (windowStatus === 'ended') {
+      return {
+        icon: 'clock',
+        title: '实验已截止（不在开放时间）',
+        hint: '该实验已过开放截止时间，当前无法继续作答。如需补交请联系授课教师。',
+        back: backTargetLabel,
+        showRetry: false,
+      }
+    }
     return {
       icon: 'clock',
       title: '不在开放时间',
       hint: '请在教师设置的开放时间内完成实验。',
-      back: '返回课程',
+      back: backTargetLabel,
+      showRetry: false,
     }
   }
   if (code === 'NOT_FOUND' || code === 'LESSON_NOT_FOUND') {
@@ -169,6 +203,7 @@ const errorView = computed(() => {
       title: '资源不存在',
       hint: '该内容可能已被删除或下架。',
       back: '返回上一页',
+      showRetry: false,
     }
   }
   if (code === 'FORBIDDEN' || code === 'LESSON_NOT_AVAILABLE' || code === 'COURSE_NOT_AVAILABLE') {
@@ -176,16 +211,25 @@ const errorView = computed(() => {
       icon: 'lock',
       title: '无权访问',
       hint: '请联系授课教师确认选课与发布状态。',
-      back: '返回课程',
+      back: backTargetLabel,
+      showRetry: false,
     }
   }
   return {
     icon: 'warning',
     title: '加载失败',
-    hint: '请稍后重试，或返回课程查看其他内容。',
-    back: '返回上一页',
+    hint: loadError.value?.requestId
+      ? '请点击重试；如问题持续存在，请将下方请求编号反馈给教师或管理员。'
+      : '请稍后点击重试，或返回查看其他内容。',
+    back: backTargetLabel,
+    showRetry: true,
+    retryLabel: '重新加载',
   }
 })
+
+function retryLoad() {
+  void loadNotebook(props.mode, props.entryId, props.courseId, router.currentRoute?.value?.query)
+}
 
 // 分关模式：未启用时所有判断恒为 false，原整份 Notebook 行为不变。
 const staged = computed(() => progression.enabled)
@@ -201,13 +245,13 @@ const activeStageIndex = computed(() => {
 // 自动轮询截止但服务端执行仍在进行：整份作答保持只读（规格 §5.6 / D15）。
 const executionPaused = computed(() => Boolean(store.executionPollingPaused))
 function cellLocked(cell) {
-  return executionPaused.value || (staged.value && (progression.notebookReadonly || progression.isCellLocked(cell.id)))
+  return store.recordReadOnly || executionPaused.value || (staged.value && (progression.notebookReadonly || progression.isCellLocked(cell.id)))
 }
 function cellExecuteBlocked(cell) {
-  return staged.value && progression.executeBlocked(cell.id)
+  return store.recordReadOnly || (staged.value && progression.executeBlocked(cell.id))
 }
 const submitBlocked = computed(() => {
-  if (store.submitting) return true
+  if (store.recordReadOnly || store.submitting) return true
   if (staged.value) return !progression.canSubmit || progression.busy
   return Boolean(store.labEnabled && !labPanel.value?.canSubmit)
 })
@@ -505,15 +549,22 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
     <div v-for="i in 4" :key="i" class="skeleton-bar" :style="{ width: `${55 + i * 10}%` }"></div>
   </div>
 
-  <div v-else-if="loadError" class="ws-empty player-error">
+  <div v-else-if="loadError" class="ws-empty player-error" role="alert">
     <div class="error-icon"><AppIcon :name="errorView.icon" :size="36" aria-hidden="true" /></div>
     <h2 class="error-title">{{ errorView.title }}</h2>
     <p class="error-msg">{{ loadError.message }}</p>
+    <p v-if="errorWindowText" class="error-window ws-mono">{{ errorWindowText }}</p>
     <p class="error-hint">{{ errorView.hint }}</p>
-    <button type="button" class="ws-btn player-error-back" @click="goBack">
-      <AppIcon name="back" :size="14" aria-hidden="true" />
-      {{ errorView.back }}
-    </button>
+    <p v-if="loadError.requestId" class="error-request-id ws-mono">请求编号：{{ loadError.requestId }}</p>
+    <div class="error-actions">
+      <button v-if="errorView.showRetry" type="button" class="ws-btn ws-btn-primary player-error-retry" @click="retryLoad">
+        {{ errorView.retryLabel || '重试' }}
+      </button>
+      <button type="button" class="ws-btn player-error-back" @click="goBack">
+        <AppIcon name="back" :size="14" aria-hidden="true" />
+        {{ errorView.back }}
+      </button>
+    </div>
   </div>
 
   <!-- 明确启用了分关的记录不能因临时断线退回普通编辑器。 -->
@@ -556,11 +607,21 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
             <span class="sub-sep" aria-hidden="true">/</span>
             <span>第 {{ activeStageIndex + 1 }} 关 · {{ activeStage.title || activeStage.id }}</span>
           </template>
-          <template v-if="store.deadline">
+          <template v-if="store.opensAt && store.deadline">
+            <span class="sub-sep" aria-hidden="true">·</span>
+            <span class="ws-mono">
+              开放 {{ formatDateTime(store.opensAt) }} – 截止 {{ formatDateTime(store.deadline) }}（{{ store.deadlineSource === 'offering' ? '本班设置' : '共享实验设置' }}）
+            </span>
+          </template>
+          <template v-else-if="store.deadline">
             <span class="sub-sep" aria-hidden="true">·</span>
             <span class="ws-mono">
               提交截止 {{ formatDateTime(store.deadline) }}（{{ store.deadlineSource === 'offering' ? '本班设置' : '共享实验设置' }}）
             </span>
+          </template>
+          <template v-else-if="store.opensAt">
+            <span class="sub-sep" aria-hidden="true">·</span>
+            <span class="ws-mono">开放时间 {{ formatDateTime(store.opensAt) }}</span>
           </template>
         </p>
       </div>
@@ -755,6 +816,9 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
     </div>
 
     <!-- ── Global Status & Conflict Banners ───────────────────────── -->
+    <div v-if="store.recordReadOnly" class="ws-alert is-warning player-readonly-banner" role="status">
+      当前实验已过开放时间或所属教学班已归档，现处于只读查看模式，无法保存或重新提交。
+    </div>
     <div v-if="store.conflict" class="ws-alert is-danger player-conflict" role="alert">
       <span>{{ store.error?.message || '作答已在其他页面更新，请刷新页面后重试' }}</span>
       <button class="ws-btn ws-btn-sm ws-btn-ghost" type="button" @click="reloadPage">刷新页面</button>
@@ -1011,6 +1075,26 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
   margin: 0;
   color: var(--ws-muted, var(--muted));
   font-size: 14px;
+}
+
+.error-window {
+  margin: 4px 0 0;
+  padding: 8px 14px;
+  border: 1px solid var(--ws-border, var(--border));
+  border-radius: var(--ws-radius, 4px);
+  background: var(--ws-sidebar, #f7f7f3);
+  color: var(--ws-ink, var(--fg));
+  font-size: 13px;
+}
+
+.error-request-id {
+  margin: 4px 0 0;
+  color: var(--ws-faint, var(--faint));
+  font-size: 12px;
+}
+
+.player-readonly-banner {
+  margin-bottom: 14px;
 }
 
 .error-actions {

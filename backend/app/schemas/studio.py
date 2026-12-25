@@ -209,9 +209,11 @@ class StudioPreviewRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cell_id: CellId
+    draft_revision: int | None = Field(default=None, ge=1)
 
 
 class StudioPreviewRunResponse(BaseModel):
+    draft_revision: int
     outputs: list[dict] = Field(default_factory=list)
     execution_time_ms: int | None = None
 

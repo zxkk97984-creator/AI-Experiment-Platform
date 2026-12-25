@@ -155,3 +155,46 @@ it('routes lesson experiments to their notebook entry distinct from module exper
   await wrapper.find('.enter-button').trigger('click')
   expect(mocks.push).toHaveBeenCalledWith('/student/courses/9/notebook/30?offering_id=15')
 })
+
+it('S09：点击提交记录携带实验筛选上下文跳转到反馈记录页', async () => {
+  mocks.push.mockClear()
+  mocks.listStudentCatalog.mockResolvedValue(response())
+  const wrapper = mountView()
+  await flushPromises()
+  const historyBtn = wrapper.findAll('button').find((btn) => btn.text().includes('提交记录'))
+  expect(historyBtn).toBeDefined()
+  await historyBtn.trigger('click')
+  expect(mocks.push).toHaveBeenCalledWith({
+    path: '/student/feedback',
+    query: { type: 'experiment', from: 'experiments' },
+  })
+})
+
+it('S05：未开放或已截止且不可进入的实验不会触发跳转', async () => {
+  mocks.push.mockClear()
+  mocks.listStudentCatalog.mockResolvedValue(response({
+    items: [
+      {
+        id: 103,
+        offering_id: 170,
+        name: '列表数据统计·基础实验',
+        learning_status: 'started',
+        window_status: 'ended',
+        access_status: 'ended',
+        can_enter: false,
+        unavailable_reason: '已过开放截止时间',
+        opens_at: '2026-11-11T05:15:38Z',
+        deadline: '2026-12-21T04:15:38Z',
+      },
+    ],
+    total: 1,
+  }))
+  const wrapper = mountView()
+  await flushPromises()
+  const btn = wrapper.get('.enter-button')
+  expect(btn.attributes('disabled')).toBeDefined()
+  expect(btn.text()).toBe('已截止')
+  expect(wrapper.text()).toContain('已过开放截止时间')
+  await btn.trigger('click')
+  expect(mocks.push).not.toHaveBeenCalled()
+})

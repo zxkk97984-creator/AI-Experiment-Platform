@@ -2,7 +2,7 @@
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import and_, case, func, or_, select, update
@@ -52,6 +52,7 @@ from app.schemas import (
     ExperimentSubmissionRead,
     ExperimentSubmissionSummary,
     ExperimentSubmitRequest,
+    ExperimentTaskPromptCell,
     PaginatedResponse,
     StudentExperimentCatalogRead,
     StudentExperimentCatalogSummary,
@@ -69,6 +70,97 @@ router = APIRouter(prefix="/experiments", tags=["experiments"])
 logger = logging.getLogger("dai.experiments")
 
 # ── 工具函数 ──────────────────────────────────────────────────
+
+
+def _normalize_output_item(item: Any) -> dict:
+    """将单条单元格输出归一化为前端可渲染的 dict（兼容旧数据使用 type 键）。"""
+    if isinstance(item, dict):
+        normalized = dict(item)
+        if (
+            "msg_type" not in normalized
+            and "output_type" not in normalized
+            and isinstance(normalized.get("type"), str)
+        ):
+            normalized["msg_type"] = normalized["type"]
+        return normalized
+    return {"msg_type": "stream", "name": "stdout", "text": str(item)}
+
+
+def _normalize_cell_outputs(raw_output: Any) -> dict | None:
+    """兼容历史/种子数据：将 list 或单条 dict 形态的单元格输出统一为 {outputs: [...]} 字典。"""
+    if raw_output is None:
+        return None
+    if isinstance(raw_output, list):
+        return {
+            "outputs": [_normalize_output_item(item) for item in raw_output],
+            "execution_count": None,
+            "execution_time_ms": None,
+        }
+    if isinstance(raw_output, dict):
+        if isinstance(raw_output.get("outputs"), list):
+            normalized = dict(raw_output)
+            normalized["outputs"] = [_normalize_output_item(item) for item in raw_output["outputs"]]
+            return normalized
+        if any(key in raw_output for key in ("msg_type", "output_type", "type", "text", "data", "content")):
+            return {
+                "outputs": [_normalize_output_item(raw_output)],
+                "execution_count": raw_output.get("execution_count"),
+                "execution_time_ms": raw_output.get("execution_time_ms"),
+            }
+        return dict(raw_output)
+    return {
+        "outputs": [_normalize_output_item(raw_output)],
+        "execution_count": None,
+        "execution_time_ms": None,
+    }
+
+
+def _normalize_outputs_map(raw_map: Any) -> dict[str, dict]:
+    if not isinstance(raw_map, dict):
+        return {}
+    result: dict[str, dict] = {}
+    for cell_id, value in raw_map.items():
+        normalized = _normalize_cell_outputs(value)
+        if normalized is not None:
+            result[str(cell_id)] = normalized
+    return result
+
+
+def _is_graded_record(db: Session, record: ExperimentRecord | None) -> bool:
+    if record is None:
+        return False
+    if record.status in ("graded", "completed"):
+        return True
+    selected = db.scalar(
+        select(LabRecord.selected_submission_id).where(LabRecord.record_id == record.id)
+    )
+    return selected is not None
+
+
+def _extract_template_prompt_cells(version: NotebookTemplateVersion | None) -> list[ExperimentTaskPromptCell]:
+    """仅提取冻结模板版本中教师编写的只读、非隐藏 Markdown 任务说明块（绝不含学生可编辑格）。"""
+    if not version or not isinstance(version.cells, list):
+        return []
+    prompt_cells: list[ExperimentTaskPromptCell] = []
+    for index, cell in enumerate(version.cells):
+        if not isinstance(cell, dict):
+            continue
+        if cell.get("type") != "markdown":
+            continue
+        if cell.get("student_editable", False):
+            continue
+        if cell.get("source_hidden", False):
+            continue
+        source = str(cell.get("source") or "").strip()
+        if not source:
+            continue
+        prompt_cells.append(ExperimentTaskPromptCell(
+            id=str(cell.get("id") or f"prompt-{index}"),
+            order=int(cell.get("order", index) or 0),
+            source=source,
+        ))
+    prompt_cells.sort(key=lambda item: item.order)
+    return prompt_cells
 
 
 def _record_read(record: ExperimentRecord) -> ExperimentRecordRead:
@@ -93,13 +185,23 @@ def _require_owner(record: ExperimentRecord, current_user: User) -> None:
         raise api_error(403, "FORBIDDEN", "无权操作此实验记录")
 
 
-def _require_record_accessible(record: ExperimentRecord, current_user: User, db: Session) -> None:
+def _require_record_accessible(
+    record: ExperimentRecord,
+    current_user: User,
+    db: Session,
+    *,
+    write: bool | None = None,
+) -> None:
     _require_owner(record, current_user)
-    writing = db.info.get("teaching_request_method") not in ("GET", "HEAD")
+    writing = (db.info.get("teaching_request_method") not in ("GET", "HEAD")) if write is None else write
+    # 退课后的只读访问与课时入口使用同一错误码。写操作仍按教学班、课时的顺序加锁。
+    if record.lesson_id and not writing:
+        _check_lesson_access(record.lesson_id, current_user.id, db)
     offering_scope.record_teaching_access(db, record, current_user, write=writing)
     offering_scope.require_delivery(db, record.offering_id, 'lesson' if record.lesson_id else 'module', record.lesson_id or record.module_id, current_user, write=writing)
     if record.lesson_id:
-        _check_lesson_access(record.lesson_id, current_user.id, db)
+        if writing:
+            _check_lesson_access(record.lesson_id, current_user.id, db)
     else:
         _check_module_access(record.module_id, db)
 
@@ -390,7 +492,15 @@ def list_student_module_catalog(
         select(
             ExperimentModule.id,
             ExperimentModule.name,
+            ExperimentModule.due_at.label("module_due_at"),
             OfferingExperiment.offering_id,
+            OfferingExperiment.opens_at.label("opens_at"),
+            OfferingExperiment.deadline.label("delivery_deadline"),
+            CourseOffering.status.label("offering_status"),
+            CourseOffering.academic_term_id.label("offering_term_id"),
+            AcademicTerm.status.label("term_status"),
+            TeachingClass.status.label("class_status"),
+            TeachingClass.academic_term_id.label("class_term_id"),
             Course.title.label("course_title"),
             AcademicTerm.name.label("term_name"),
             func.coalesce(CourseOffering.name, TeachingClass.name).label("class_name"),
@@ -460,20 +570,63 @@ def list_student_module_catalog(
     rows = db.execute(
         base_query.offset((page - 1) * page_size).limit(page_size)
     ).all()
-    return StudentExperimentCatalogRead(
-        items=[
-            StudentExperimentModuleRead(
-                id=row.id,
-                name=row.name,
-                offering_id=row.offering_id,
-                course_title=row.course_title,
-                term_name=row.term_name,
-                class_name=row.class_name,
-                learning_status=row.learning_status,
-                last_learning_at=row.last_learning_at,
+    now = utc_now()
+    catalog_items: list[StudentExperimentModuleRead] = []
+    for row in rows:
+        window = offering_scope.experiment_window_info(
+            opens_at=row.opens_at,
+            deadline=row.delivery_deadline,
+            now=now,
+        )
+        effective_deadline = window["deadline"] or (as_utc(row.module_due_at) if row.module_due_at else None)
+        is_offering_ro = (
+            row.offering_status != "active"
+            or row.term_status == "closed"
+            or (
+                row.class_status is not None
+                and (row.class_status == "archived" or row.class_term_id != row.offering_term_id)
             )
-            for row in rows
-        ],
+        )
+        if row.learning_status == "graded":
+            can_enter = True
+            access_status = "read_only" if (is_offering_ro or not window["is_open"]) else "open"
+            unavailable_reason = None
+        elif is_offering_ro:
+            can_enter = False
+            access_status = "read_only"
+            unavailable_reason = "当前学期或教学班已归档，不可继续作答"
+        elif window["window_status"] == "not_open":
+            can_enter = False
+            access_status = "not_open"
+            unavailable_reason = "尚未到达开放时间"
+        elif window["window_status"] == "ended":
+            can_enter = False
+            access_status = "ended"
+            unavailable_reason = "已过开放截止时间"
+        else:
+            can_enter = True
+            access_status = "open"
+            unavailable_reason = None
+        catalog_items.append(StudentExperimentModuleRead(
+            id=row.id,
+            name=row.name,
+            offering_id=row.offering_id,
+            course_title=row.course_title,
+            term_name=row.term_name,
+            class_name=row.class_name,
+            learning_status=row.learning_status,
+            last_learning_at=row.last_learning_at,
+            opens_at=window["opens_at"],
+            open_at=window["opens_at"],
+            deadline=effective_deadline,
+            close_at=effective_deadline,
+            window_status=window["window_status"],
+            access_status=access_status,
+            can_enter=can_enter,
+            unavailable_reason=unavailable_reason,
+        ))
+    return StudentExperimentCatalogRead(
+        items=catalog_items,
         page=page,
         page_size=page_size,
         total=total,
@@ -637,8 +790,9 @@ def ensure_record_for_lesson(
     from app.services.teaching_query_policy import lock_current_actor
     lock_current_actor(db, current_user)
     lesson = _check_lesson_access(lesson_id, current_user.id, db)
-    offering = offering_scope.resolve_student_offering(db, lesson.chapter.course_id, current_user, offering_id)
-    _, delivery = offering_scope.require_delivery(db, offering.id, "lesson", lesson_id, current_user)
+    offering = offering_scope.resolve_student_offering(
+        db, lesson.chapter.course_id, current_user, offering_id, write=False
+    )
 
     existing = db.scalar(
         select(ExperimentRecord).where(
@@ -647,6 +801,12 @@ def ensure_record_for_lesson(
             ExperimentRecord.offering_id == offering.id,
         )
     )
+    if existing and _is_graded_record(db, existing):
+        offering_scope.require_delivery(db, offering.id, "lesson", lesson_id, current_user, write=False)
+        return _record_read(existing)
+
+    offering = offering_scope.require_offering(db, offering.id, current_user, write=True)
+    _, delivery = offering_scope.require_delivery(db, offering.id, "lesson", lesson_id, current_user, write=True)
     if existing:
         return _record_read(existing)
     _, delivery = offering_scope.require_delivery(db, offering.id, "lesson", lesson_id, current_user, lock=True)
@@ -693,16 +853,21 @@ def ensure_record_for_module(
         offering_id = candidates[0]
     if offering_id not in candidates:
         raise api_error(409, "OFFERING_REQUIRED", "请选择已发布本实验的授课实例")
-    offering = offering_scope.require_offering(db, offering_id, current_user, write=True)
-    _, delivery = offering_scope.require_delivery(db, offering.id, "module", module_id, current_user)
 
     existing = db.scalar(
         select(ExperimentRecord).where(
             ExperimentRecord.module_id == module_id,
             ExperimentRecord.student_id == current_user.id,
-            ExperimentRecord.offering_id == offering.id,
+            ExperimentRecord.offering_id == offering_id,
         )
     )
+    if existing and _is_graded_record(db, existing):
+        offering_scope.require_offering(db, offering_id, current_user, write=False)
+        offering_scope.require_delivery(db, offering_id, "module", module_id, current_user, write=False)
+        return _record_read(existing)
+
+    offering = offering_scope.require_offering(db, offering_id, current_user, write=True)
+    _, delivery = offering_scope.require_delivery(db, offering.id, "module", module_id, current_user, write=True)
     if existing:
         return _record_read(existing)
     _, delivery = offering_scope.require_delivery(db, offering.id, "module", module_id, current_user, lock=True)
@@ -746,7 +911,7 @@ def get_record_detail(
     record = db.get(ExperimentRecord, record_id)
     if not record:
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
-    _require_record_accessible(record, current_user, db)
+    _require_record_accessible(record, current_user, db, write=False)
 
     version = db.get(NotebookTemplateVersion, record.template_version_id)
     if not version:
@@ -757,15 +922,17 @@ def get_record_detail(
 
     active = kernel_queue.active_execution(db, record.id)
     running_cell_id = active.cell_id if active else None
+    raw_sources = record.cells_sources if isinstance(record.cells_sources, dict) else {}
+    raw_outputs = record.cells_outputs if isinstance(record.cells_outputs, dict) else {}
     for cell in version.cells:
         if cell.get("source_hidden"):
             continue
         cell_id = cell["id"]
-        outputs = record.cells_outputs.get(cell_id)
+        outputs = _normalize_cell_outputs(raw_outputs.get(cell_id))
         cells_out.append(ExperimentCellOut(
             id=cell_id,
             type=cell.get("type", "code"),
-            source=record.cells_sources.get(cell_id, cell.get("source", "")),
+            source=raw_sources.get(cell_id, cell.get("source", "")),
             order=cell.get("order", 0),
             student_editable=cell.get("student_editable", cell.get("type", "code") == "code"),
             outputs=outputs,
@@ -777,13 +944,14 @@ def get_record_detail(
     entry_description = None
     if record.lesson_id and record.lesson:
         entry_name = record.lesson.title
+        entry_description = record.lesson.content
     elif record.module_id and record.module:
         entry_name = record.module.name
         entry_description = record.module.description
 
     visible_count = sum(
         1 for cell in cells_out
-        if cell.id in record.cells_outputs
+        if cell.id in raw_outputs
         and not any(c.get("id") == cell.id and c.get("source_hidden") for c in version.cells)
     )
 
@@ -806,8 +974,19 @@ def get_record_detail(
         OfferingExperiment.entry_kind == ('lesson' if record.lesson_id else 'module'),
         OfferingExperiment.entry_id == (record.lesson_id or record.module_id)))
     deadline, source = offering_scope.submission_deadline(db, record, delivery)
+    window = offering_scope.experiment_window_info(delivery)
+    offering_obj = db.get(CourseOffering, record.offering_id) if record.offering_id else None
+    term_obj = db.get(AcademicTerm, offering_obj.academic_term_id) if offering_obj else None
+    klass_obj = db.get(TeachingClass, offering_obj.teaching_class_id) if (offering_obj and offering_obj.teaching_class_id) else None
+    is_read_only = bool(
+        (offering_obj is not None and offering_scope.offering_read_only(offering_obj, term_obj, klass_obj))
+        or not window["is_open"]
+    )
     return ExperimentRecordDetailResponse(
+        opens_at=window["opens_at"],
         deadline=deadline, deadline_source=source,
+        window_status=window["window_status"],
+        read_only=is_read_only,
         id=record.id, offering_id=record.offering_id, lesson_id=record.lesson_id, module_id=record.module_id,
         lab_enabled=binding is not None, progression_enabled=progression_enabled,
         student_id=record.student_id, status=record.status,
@@ -966,10 +1145,10 @@ def _visible_execution_count(record: ExperimentRecord, version) -> int:
         return 0
     hidden_ids = {c["id"] for c in version.cells if c.get("source_hidden")}
     max_count = 0
-    for cid, output in record.cells_outputs.items():
+    for cid, output in _normalize_outputs_map(record.cells_outputs).items():
         if cid not in hidden_ids and isinstance(output, dict):
             cnt = output.get("execution_count", 0)
-            if cnt > max_count:
+            if isinstance(cnt, int) and cnt > max_count:
                 max_count = cnt
     return max_count
 
@@ -1199,7 +1378,7 @@ def get_active_execution(
     record = db.get(ExperimentRecord, record_id)
     if not record:
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
-    _require_record_accessible(record, current_user, db)
+    _require_record_accessible(record, current_user, db, write=False)
 
     from app.services import kernel_queue
 
@@ -1229,7 +1408,7 @@ def get_execution(
     record = db.get(ExperimentRecord, record_id)
     if not record:
         raise api_error(404, "RECORD_NOT_FOUND", "实验记录不存在")
-    _require_record_accessible(record, current_user, db)
+    _require_record_accessible(record, current_user, db, write=False)
     execution = _get_owned_execution(db, record_id, execution_id)
 
     from app.services import kernel_queue
@@ -1954,7 +2133,7 @@ def get_submission(
     run = db.get(LabRun, lab.current_run_id) if lab and lab.current_run_id else None
     detail.lab_status = "needs_review" if lab and lab.review_requested else run.status if run else None
     detail.cells_snapshot = snapshot
-    detail.outputs_snapshot = submission.outputs_snapshot or {}
+    detail.outputs_snapshot = _normalize_outputs_map(submission.outputs_snapshot)
     detail.cell_metadata = metadata
     student = db.get(User, record.student_id)
     if student:
@@ -1969,12 +2148,21 @@ def get_submission(
         detail.offering_name = context["offering_name"]
         detail.class_name = context["class_name"]
         detail.teaching_class_id = context["teaching_class_id"]
+
+    # T04：仅从原始课时/模块、评分配置与冻结模板只读讲解块提取任务要求（绝不混入学生作答单元格）
+    entry_description: str | None = None
+    entry_source: Literal["lesson", "module"] | None = None
+    resolved_template_id: int | None = version.template_id if version else None
+
     if record.lesson_id:
+        detail.entry_id = record.lesson_id
+        detail.entry_type = "lesson"
         lesson = db.get(Lesson, record.lesson_id)
         if lesson:
-            detail.entry_id = lesson.id
-            detail.entry_type = "lesson"
             detail.entry_name = lesson.title
+            if current_user.role != "student" and lesson.content and lesson.content.strip():
+                entry_description = lesson.content.strip()
+                entry_source = "lesson"
             chapter = db.get(Chapter, lesson.chapter_id)
             course = db.get(Course, chapter.course_id) if chapter else None
             if course:
@@ -1983,16 +2171,87 @@ def get_submission(
             elif context:
                 detail.course_id = context["course_id"]
                 detail.course_name = context["course_title"]
-    elif record.module_id:
-        module = db.get(ExperimentModule, record.module_id)
-        if module:
-            detail.entry_id = module.id
-            detail.entry_type = "module"
-            detail.entry_name = module.name
-            # 独立模板/模块已安排到班时补齐所属课程与授课班背景。
+            if current_user.role == "student":
+                return detail
+            resolved_template_id = resolved_template_id or lesson.template_id
+            template = db.get(NotebookTemplate, resolved_template_id) if resolved_template_id else None
+            detail.template_id = template.id if template else None
+            if template and (current_user.role == "admin" or template.owner_id == current_user.id) and detail.course_id:
+                detail.source_experiment_status = "available"
+                detail.source_experiment_target = "studio"
+            elif course and offering_scope.can_edit_course_content(db, course, current_user):
+                detail.source_experiment_status = "available"
+                detail.source_experiment_target = "course_manage"
+            elif template is None and course is None:
+                detail.source_experiment_status = "missing"
+                detail.source_experiment_unavailable_reason = "原课时未关联可打开的课程或实验模板，可直接在上方核对冻结任务要求。"
+            else:
+                detail.source_experiment_status = "unauthorized"
+                detail.source_experiment_unavailable_reason = "当前账号无权打开原实验编辑页（课程或模板归属其他教师），可直接在上方核对冻结任务要求。"
+        else:
             if context:
                 detail.course_id = context["course_id"]
                 detail.course_name = context["course_title"]
+            detail.source_experiment_status = "deleted"
+            detail.source_experiment_unavailable_reason = "原课时实验已被删除，无法跳转查看原实验页面；如模板已冻结，上方仍保留原始任务说明。"
+    elif record.module_id:
+        detail.entry_id = record.module_id
+        detail.entry_type = "module"
+        if context:
+            detail.course_id = context["course_id"]
+            detail.course_name = context["course_title"]
+        module = db.get(ExperimentModule, record.module_id)
+        if module:
+            detail.entry_name = module.name
+            if current_user.role == "student":
+                return detail
+            if module.description and module.description.strip():
+                entry_description = module.description.strip()
+                entry_source = "module"
+            resolved_template_id = resolved_template_id or module.template_id
+            template = db.get(NotebookTemplate, resolved_template_id) if resolved_template_id else None
+            detail.template_id = template.id if template else None
+            if template and (current_user.role == "admin" or template.owner_id == current_user.id):
+                detail.source_experiment_status = "available"
+                detail.source_experiment_target = "module_studio"
+            elif template is None:
+                detail.source_experiment_status = "missing"
+                detail.source_experiment_unavailable_reason = "原实验尚未关联 Notebook 模板，可在上方核对实验说明。"
+            else:
+                detail.source_experiment_status = "unauthorized"
+                detail.source_experiment_unavailable_reason = "原实验模板归属其他教师，当前账号无权进入编辑页；可在上方直接核对任务要求。"
+        else:
+            detail.source_experiment_status = "deleted"
+            detail.source_experiment_unavailable_reason = "原实验模块已被删除，无法跳转查看原实验；如模板已冻结，上方仍保留原始任务说明。"
+    else:
+        detail.source_experiment_status = "missing"
+        detail.source_experiment_unavailable_reason = "该提交未关联具体实验入口。"
+
+    if current_user.role == "student":
+        return detail
+
+    # 补充自动评测配置中的教师任务/评分要求（若已绑定）
+    lab_record = db.get(LabRecord, record.id)
+    assessment = db.get(LabAssessment, lab_record.assessment_id) if lab_record else None
+    raw_assessment_req = (assessment.config or {}).get("requirements") if assessment else None
+    assessment_req = raw_assessment_req.strip() if isinstance(raw_assessment_req, str) and raw_assessment_req.strip() else None
+
+    prompt_cells = _extract_template_prompt_cells(version)
+    detail.entry_description = entry_description
+    detail.assessment_requirements = assessment_req
+    detail.task_prompt_cells = prompt_cells
+    if entry_description:
+        detail.task_requirement = entry_description
+        detail.task_requirement_source = entry_source
+    elif assessment_req:
+        detail.task_requirement = assessment_req
+        detail.task_requirement_source = "assessment"
+    elif prompt_cells:
+        detail.task_requirement = "\n\n---\n\n".join(cell.source for cell in prompt_cells)
+        detail.task_requirement_source = "template"
+    else:
+        detail.task_requirement = None
+        detail.task_requirement_source = "none"
     return detail
 
 

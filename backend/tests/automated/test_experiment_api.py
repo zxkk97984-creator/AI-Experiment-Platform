@@ -580,3 +580,335 @@ def test_p0_4b_teacher_sees_own_module_submissions(client, db_session_factory):
     assert r_b.status_code == 200
     assert all(it["id"] != sub_id for it in r_b.json()["items"]), \
         "教师 B 不应看到其他教师模块的提交"
+
+
+def test_s01_graded_record_normalizes_legacy_list_outputs_and_500_includes_request_id(
+    client, db_session_factory
+):
+    """S01：历史列表格式 cells_outputs 不再触发 500；未预期 500 返回 X-Request-ID 且不泄露异常细节。"""
+    seed_basic_environment(db_session_factory)
+    create_user(db_session_factory, "s01_teacher", "teacher")
+    student = create_user(db_session_factory, "s01_student", "student")
+    t_tok, _ = login(client, "s01_teacher")
+    s_tok, _ = login(client, "s01_student")
+
+    mod = client.post(
+        "/api/v1/experiments/modules",
+        headers=auth_header(t_tok),
+        json={"name": "Pandas 缺失值处理·基础实验", "description": "验证旧输出兼容"},
+    )
+    assert mod.status_code == 201, mod.text
+    mod_id = mod.json()["id"]
+    tpl_id = mod.json()["template_id"]
+
+    saved = client.put(
+        f"/api/v1/studio/templates/{tpl_id}/draft",
+        headers=auth_header(t_tok),
+        json={
+            "draft_revision": 1,
+            "cells": [
+                {"id": "exercise", "type": "code", "source": "print(1)", "order": 0, "student_editable": True},
+            ],
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    assert client.post(f"/api/v1/studio/templates/{tpl_id}/publish", headers=auth_header(t_tok)).status_code == 201
+    assert client.post(f"/api/v1/experiments/modules/{mod_id}/publish", headers=auth_header(t_tok)).status_code == 200
+
+    offering_id = grant_experiment(db_session_factory, "module", mod_id, ["s01_student"])
+    ensured = client.post(
+        f"/api/v1/experiments/records/ensure-for-module/{mod_id}?offering_id={offering_id}",
+        headers=auth_header(s_tok),
+    )
+    assert ensured.status_code == 200, ensured.text
+    record_id = ensured.json()["id"]
+
+    # 模拟 dai_realistic_demo 历史数据：cells_outputs 的 cell 值为 list 而非 {outputs: [...]}
+    with db_session_factory() as db:
+        rec = db.get(ExperimentRecord, record_id)
+        rec.status = "graded"
+        rec.cells_outputs = {
+            "exercise": [
+                {"type": "stream", "name": "stdout", "text": "missing=3\n"},
+            ]
+        }
+        db.commit()
+
+    detail = client.get(
+        f"/api/v1/experiments/records/{record_id}",
+        headers=auth_header(s_tok),
+    )
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["status"] == "graded"
+    exercise_cell = next(c for c in body["cells"] if c["id"] == "exercise")
+    assert isinstance(exercise_cell["outputs"], dict)
+    assert exercise_cell["outputs"]["outputs"][0]["text"] == "missing=3\n"
+
+    # 验证全局 500 处理器附带 X-Request-ID 与 detail.fields.request_id 且不泄露堆栈/内部消息
+    import asyncio
+    from starlette.requests import Request
+    from app.main import app as fastapi_app
+
+    general_exception_handler = fastapi_app.exception_handlers[Exception]
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/api/v1/experiments/records/999",
+        "headers": [(b"x-request-id", b"req-s01-trace-id")],
+    }
+    req = Request(scope)
+    req.state.request_id = "req-s01-trace-id"
+    resp = asyncio.run(general_exception_handler(req, RuntimeError("SECRET_DB_PASSWORD_LEAK")))
+    assert resp.status_code == 500
+    assert resp.headers.get("X-Request-ID") == "req-s01-trace-id"
+    import json as _json
+    err_body = _json.loads(resp.body.decode("utf-8"))
+    assert err_body["detail"]["fields"]["request_id"] == "req-s01-trace-id"
+    assert "SECRET_DB_PASSWORD_LEAK" not in resp.body.decode("utf-8")
+
+
+def test_s05_catalog_and_detail_unify_open_window_status_and_allow_graded_readonly(
+    client, db_session_factory
+):
+    """S05：列表与详情统一计算开放窗口（未开放/开放中/已截止），并在已截止时允许已评分记录只读查看。"""
+    from datetime import datetime, timedelta, timezone
+    from app.models.teaching import OfferingExperiment
+
+    seed_basic_environment(db_session_factory)
+    create_user(db_session_factory, "s05_teacher", "teacher")
+    student = create_user(db_session_factory, "s05_student", "student")
+    t_tok, _ = login(client, "s05_teacher")
+    s_tok, _ = login(client, "s05_student")
+
+    def _create_published_module(name: str) -> int:
+        res = client.post(
+            "/api/v1/experiments/modules",
+            headers=auth_header(t_tok),
+            json={"name": name, "description": "窗口测试"},
+        )
+        assert res.status_code == 201, res.text
+        mid = res.json()["id"]
+        tid = res.json()["template_id"]
+        assert client.post(f"/api/v1/studio/templates/{tid}/publish", headers=auth_header(t_tok)).status_code == 201
+        assert client.post(f"/api/v1/experiments/modules/{mid}/publish", headers=auth_header(t_tok)).status_code == 200
+        return mid
+
+    m_ended_started = _create_published_module("列表数据统计·已截止进行中")
+    m_not_open = _create_published_module("未来开放实验")
+    m_ended_graded = _create_published_module("历史已评分实验")
+
+    off_ended = grant_experiment(db_session_factory, "module", m_ended_started, ["s05_student"])
+    off_future = grant_experiment(db_session_factory, "module", m_not_open, ["s05_student"])
+    off_graded = grant_experiment(db_session_factory, "module", m_ended_graded, ["s05_student"])
+
+    # 先在窗口开放时创建 started / graded 两条记录，再把窗口调整为已截止/未开放
+    r1 = client.post(
+        f"/api/v1/experiments/records/ensure-for-module/{m_ended_started}?offering_id={off_ended}",
+        headers=auth_header(s_tok),
+    )
+    assert r1.status_code == 200, r1.text
+    r3 = client.post(
+        f"/api/v1/experiments/records/ensure-for-module/{m_ended_graded}?offering_id={off_graded}",
+        headers=auth_header(s_tok),
+    )
+    assert r3.status_code == 200, r3.text
+    rec_graded_id = r3.json()["id"]
+
+    now = datetime.now(timezone.utc)
+    past_open = now - timedelta(days=20)
+    past_due = now - timedelta(days=2)
+    future_open = now + timedelta(days=3)
+    future_due = now + timedelta(days=10)
+
+    with db_session_factory() as db:
+        db.get(ExperimentRecord, rec_graded_id).status = "graded"
+        oe_ended = db.scalar(
+            select(OfferingExperiment).where(
+                OfferingExperiment.offering_id == off_ended,
+                OfferingExperiment.entry_kind == "module",
+                OfferingExperiment.entry_id == m_ended_started,
+            )
+        )
+        oe_ended.opens_at = past_open
+        oe_ended.deadline = past_due
+
+        oe_future = db.scalar(
+            select(OfferingExperiment).where(
+                OfferingExperiment.offering_id == off_future,
+                OfferingExperiment.entry_kind == "module",
+                OfferingExperiment.entry_id == m_not_open,
+            )
+        )
+        oe_future.opens_at = future_open
+        oe_future.deadline = future_due
+
+        oe_graded = db.scalar(
+            select(OfferingExperiment).where(
+                OfferingExperiment.offering_id == off_graded,
+                OfferingExperiment.entry_kind == "module",
+                OfferingExperiment.entry_id == m_ended_graded,
+            )
+        )
+        oe_graded.opens_at = past_open
+        oe_graded.deadline = past_due
+        db.commit()
+
+    catalog = client.get("/api/v1/experiments/modules/student-catalog", headers=auth_header(s_tok))
+    assert catalog.status_code == 200, catalog.text
+    by_id = {item["id"]: item for item in catalog.json()["items"]}
+
+    # 已截止 + 进行中：列表与详情一致判定不可进入，并返回起止时间
+    assert by_id[m_ended_started]["window_status"] == "ended"
+    assert by_id[m_ended_started]["access_status"] == "ended"
+    assert by_id[m_ended_started]["can_enter"] is False
+    assert by_id[m_ended_started]["opens_at"] is not None
+    assert by_id[m_ended_started]["deadline"] is not None
+    blocked_ended = client.post(
+        f"/api/v1/experiments/records/ensure-for-module/{m_ended_started}?offering_id={off_ended}",
+        headers=auth_header(s_tok),
+    )
+    assert blocked_ended.status_code == 409
+    assert blocked_ended.json()["detail"]["code"] == "EXPERIMENT_OUTSIDE_WINDOW"
+    assert blocked_ended.json()["detail"]["fields"]["window_status"] == "ended"
+    assert blocked_ended.json()["detail"]["fields"]["opens_at"] is not None
+    assert blocked_ended.json()["detail"]["fields"]["deadline"] is not None
+
+    # 未开放：列表与详情一致判定 not_open
+    assert by_id[m_not_open]["window_status"] == "not_open"
+    assert by_id[m_not_open]["access_status"] == "not_open"
+    assert by_id[m_not_open]["can_enter"] is False
+    blocked_future = client.post(
+        f"/api/v1/experiments/records/ensure-for-module/{m_not_open}?offering_id={off_future}",
+        headers=auth_header(s_tok),
+    )
+    assert blocked_future.status_code == 409
+    assert blocked_future.json()["detail"]["code"] == "EXPERIMENT_OUTSIDE_WINDOW"
+    assert blocked_future.json()["detail"]["fields"]["window_status"] == "not_open"
+
+    # 已截止 + 已评分：列表可进入（read_only），详情返回 read_only=True
+    assert by_id[m_ended_graded]["window_status"] == "ended"
+    assert by_id[m_ended_graded]["access_status"] == "read_only"
+    assert by_id[m_ended_graded]["can_enter"] is True
+    ok_graded = client.post(
+        f"/api/v1/experiments/records/ensure-for-module/{m_ended_graded}?offering_id={off_graded}",
+        headers=auth_header(s_tok),
+    )
+    assert ok_graded.status_code == 200, ok_graded.text
+    detail_graded = client.get(
+        f"/api/v1/experiments/records/{ok_graded.json()['id']}",
+        headers=auth_header(s_tok),
+    )
+    assert detail_graded.status_code == 200, detail_graded.text
+    assert detail_graded.json()["read_only"] is True
+    assert detail_graded.json()["window_status"] == "ended"
+
+
+def test_t04_submission_detail_returns_original_task_requirements_and_contextual_source(
+    client, db_session_factory
+):
+    """T04：批改提交详情返回原始实验任务要求、只读模板提示格（不含学生可编辑格）与有权限的源实验入口。"""
+    from app.models import ExperimentSubmission, Lesson, NotebookTemplateVersion
+
+    seed_basic_environment(db_session_factory)
+    course_teacher = create_user(db_session_factory, "t04_course_teacher", "teacher")
+    template_owner = create_user(db_session_factory, "t04_tpl_owner", "teacher")
+    create_user(db_session_factory, "t04_student", "student")
+    t_tok, _ = login(client, "t04_course_teacher")
+    s_tok, _ = login(client, "t04_student")
+
+    cid = create_course_db(
+        db_session_factory,
+        teacher_username="t04_course_teacher",
+        title="Python 程序设计",
+        status="published",
+        visibility="public",
+    )
+    ch = client.post(f"/api/v1/courses/{cid}/chapters", headers=auth_header(t_tok), json={"title": "第 2 章"})
+    les = client.post(
+        f"/api/v1/chapters/{ch.json()['id']}/lessons",
+        headers=auth_header(t_tok),
+        json={
+            "title": "条件判断与循环结构：动手实验",
+            "content_type": "notebook",
+            "content": "## 任务要求\n实现 1 到 n 的偶数求和。",
+            "order_index": 1,
+        },
+    )
+    lid = les.json()["id"]
+
+    # 模板由另一位教师拥有（复现 #3630 场景：课程教师不能访问他人 Studio，但可进入自己课程管理页）
+    with db_session_factory() as db:
+        tpl = NotebookTemplate(name="循环结构模板", status="published", owner_id=template_owner.id)
+        db.add(tpl)
+        db.flush()
+        ver = NotebookTemplateVersion(
+            template_id=tpl.id,
+            version_number=1,
+            sha256="t04-v1",
+            cells=[
+                {"id": "intro", "type": "markdown", "source": "### 背景说明\n仅教师只读说明", "order": 0, "student_editable": False, "source_hidden": False},
+                {"id": "student_report", "type": "markdown", "source": "学生作答报告模板", "order": 1, "student_editable": True, "source_hidden": False},
+                {"id": "hidden_init", "type": "markdown", "source": "隐藏说明", "order": 2, "student_editable": False, "source_hidden": True},
+                {"id": "exercise", "type": "code", "source": "ans = 0", "order": 3, "student_editable": True, "source_hidden": False},
+            ],
+            published_by_id=template_owner.id,
+        )
+        db.add(ver)
+        db.flush()
+        tpl.current_version_id = ver.id
+        lesson = db.get(Lesson, lid)
+        lesson.template_id = tpl.id
+        lesson.status = "published"
+        db.commit()
+        tpl_id = tpl.id
+
+    offering_id = grant_experiment(db_session_factory, "lesson", lid, ["t04_student"], course_id=cid)
+    rec = client.post(
+        f"/api/v1/experiments/records/ensure-for-lesson/{lid}?offering_id={offering_id}",
+        headers=auth_header(s_tok),
+    )
+    assert rec.status_code == 200, rec.text
+    rid = rec.json()["id"]
+    sub = client.post(
+        f"/api/v1/experiments/records/{rid}/submit",
+        headers=auth_header(s_tok),
+        json={"client_request_id": "00000000-0000-0000-0000-000000000404"},
+    )
+    assert sub.status_code == 201, sub.text
+    sub_id = sub.json()["id"]
+
+    # 同时验证历史列表格式 outputs_snapshot 的归一化
+    with db_session_factory() as db:
+        row = db.get(ExperimentSubmission, sub_id)
+        row.outputs_snapshot = {"exercise": [{"type": "stream", "name": "stdout", "text": "ok\n"}]}
+        db.commit()
+
+    detail = client.get(f"/api/v1/experiments/submissions/{sub_id}", headers=auth_header(t_tok))
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["task_requirement"] == "## 任务要求\n实现 1 到 n 的偶数求和。"
+    assert body["task_requirement_source"] == "lesson"
+    assert [c["id"] for c in body["task_prompt_cells"]] == ["intro"]
+    assert body["template_id"] == tpl_id
+    # 课程教师无权管理他人模板 Studio，应落到有权限的课程管理入口
+    assert body["source_experiment_status"] == "available"
+    assert body["source_experiment_target"] == "course_manage"
+    assert isinstance(body["outputs_snapshot"]["exercise"], dict)
+    assert body["outputs_snapshot"]["exercise"]["outputs"][0]["text"] == "ok\n"
+
+    student_view = client.get(f"/api/v1/experiments/submissions/{sub_id}", headers=auth_header(s_tok))
+    assert student_view.status_code == 200
+    assert student_view.json()["template_id"] is None
+    assert student_view.json()["assessment_requirements"] is None
+    assert student_view.json()["task_prompt_cells"] == []
+    assert student_view.json()["entry_id"] == lid
+
+    # 若模板归课程教师本人所有，则返回直接进入 Studio 的目标
+    with db_session_factory() as db:
+        db.get(NotebookTemplate, tpl_id).owner_id = course_teacher.id
+        db.commit()
+    detail_own = client.get(f"/api/v1/experiments/submissions/{sub_id}", headers=auth_header(t_tok))
+    assert detail_own.status_code == 200, detail_own.text
+    assert detail_own.json()["source_experiment_status"] == "available"
+    assert detail_own.json()["source_experiment_target"] == "studio"

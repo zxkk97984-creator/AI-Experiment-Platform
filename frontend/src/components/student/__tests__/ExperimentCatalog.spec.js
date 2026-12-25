@@ -76,4 +76,69 @@ describe('ExperimentCatalog', () => {
     await wrapper.get('[aria-label="第 2 页"]').trigger('click')
     expect(wrapper.emitted('page')[0][0]).toBe(2)
   })
+
+  it('S05：展示开放起止时间，并在未开放/已截止时禁用入口与说明原因；已评分过期仍可只读查看', async () => {
+    const wrapper = mountCatalog(makeProps({
+      items: [
+        {
+          id: 103,
+          name: '列表数据统计·基础实验',
+          learning_status: 'started',
+          window_status: 'ended',
+          access_status: 'ended',
+          can_enter: false,
+          unavailable_reason: '已过开放截止时间',
+          opens_at: '2026-11-11T05:15:38Z',
+          deadline: '2026-12-21T04:15:38Z',
+        },
+        {
+          id: 104,
+          name: '未开始开放窗口实验',
+          learning_status: 'not_started',
+          window_status: 'not_open',
+          access_status: 'not_open',
+          can_enter: false,
+          unavailable_reason: '尚未到达开放时间',
+          opens_at: '2027-01-01T00:00:00Z',
+          deadline: '2027-02-01T00:00:00Z',
+        },
+        {
+          id: 141,
+          name: '已评分历史实验',
+          learning_status: 'graded',
+          window_status: 'ended',
+          access_status: 'read_only',
+          can_enter: true,
+          opens_at: '2026-10-01T00:00:00Z',
+          deadline: '2026-11-01T00:00:00Z',
+        },
+      ],
+      total: 3,
+    }))
+
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(3)
+
+    // 已截止进行中实验：显示开放时间与已截止状态，禁用按钮
+    expect(rows[0].text()).toContain('开放时间：')
+    expect(rows[0].text()).toContain('已截止')
+    expect(rows[0].text()).toContain('进行中')
+    expect(rows[0].text()).toContain('已过开放截止时间')
+    const endedBtn = rows[0].get('.enter-button')
+    expect(endedBtn.attributes('disabled')).toBeDefined()
+    await endedBtn.trigger('click')
+    expect(wrapper.emitted('open')).toBeUndefined()
+
+    // 未开放实验：禁用按钮
+    expect(rows[1].text()).toContain('未开放')
+    expect(rows[1].text()).toContain('尚未到达开放时间')
+    expect(rows[1].get('.enter-button').attributes('disabled')).toBeDefined()
+
+    // 已评分历史实验：保留可进入查看
+    const gradedBtn = rows[2].get('.enter-button')
+    expect(gradedBtn.attributes('disabled')).toBeUndefined()
+    expect(gradedBtn.text()).toBe('查看实验')
+    await gradedBtn.trigger('click')
+    expect(wrapper.emitted('open')[0][0].id).toBe(141)
+  })
 })

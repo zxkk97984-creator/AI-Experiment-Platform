@@ -18,6 +18,7 @@ import { useAppStore } from '../../stores/app.js'
 import { getCoursePublishMissingFields } from '../../utils/coursePublish.js'
 import { fetchAllPages } from '../../utils/pagination.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
+import { safeInternalPath } from '../../components/submission/queryState.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -100,6 +101,15 @@ const publishingCourse = ref(false)
 
 const courseId = computed(() => route.params.courseId || route.params.id)
 const rolePrefix = computed(() => route.path?.startsWith('/admin') ? '/admin' : '/teacher')
+const gradingReturn = computed(() => {
+  const path = safeInternalPath(route.query?.return_to)
+  return path.startsWith(rolePrefix.value + '/') && /^\/(teacher|admin)\/submissions\/[1-9]\d*(?:\?|$)/.test(path)
+    ? path : ''
+})
+const sourceLessonId = computed(() => {
+  const id = route.query?.lesson_id
+  return gradingReturn.value && typeof id === 'string' && /^[1-9]\d*$/.test(id) ? id : ''
+})
 const isAdmin = computed(() => rolePrefix.value === '/admin')
 const materialsActive = computed(() => route.query?.tab === 'materials')
 const settingsVisible = computed(() => settingsActive.value || settingsOpen.value)
@@ -120,6 +130,8 @@ function courseTabLocation(tab) {
     query: {
       ...(tab ? { tab } : {}),
       ...(route.query?.offering_id ? { offering_id: route.query.offering_id } : {}),
+      ...(gradingReturn.value ? { return_to: gradingReturn.value } : {}),
+      ...(sourceLessonId.value ? { lesson_id: sourceLessonId.value } : {}),
     },
   }
 }
@@ -853,7 +865,14 @@ onMounted(() => {
   academicsAPI.listTerms({ page_size: 100 }).then((termsRes) => {
     academicTerms.value = termsRes.data.items || []
   }).catch(() => {})
-  loadPage()
+  loadPage().then(async () => {
+    if (!sourceLessonId.value) return
+    const chapter = chapters.value.find(row => row.lessons?.some(lesson => String(lesson.id) === sourceLessonId.value))
+    if (!chapter) return
+    expanded.value[chapter.id] = true
+    await nextTick()
+    document.querySelector('.lesson-row.is-grading-source')?.scrollIntoView?.({ block: 'center' })
+  })
 })
 
 onBeforeUnmount(() => {
@@ -867,8 +886,8 @@ onBeforeUnmount(() => {
     <div class="catalog-page ta-page" :class="{ 'is-gradebook': gradesActive }">
       <header v-if="!gradesActive" class="course-overview ta-page-head">
         <div class="overview-heading">
-          <RouterLink class="course-back ta-link" :to="`${rolePrefix}/courses`">
-            <AppIcon name="back" :size="14" />返回课程列表
+          <RouterLink class="course-back ta-link" :to="gradingReturn || `${rolePrefix}/courses`">
+            <AppIcon name="back" :size="14" />{{ gradingReturn ? '返回实验批改' : '返回课程列表' }}
           </RouterLink>
           <h1 class="ta-page-title course-title">{{ pageTitle }}</h1>
           <p class="ta-page-sub course-meta">
@@ -1186,6 +1205,7 @@ onBeforeUnmount(() => {
                       v-for="(lesson, lessonIndex) in chapter.lessons"
                       :key="lesson.id"
                       class="lesson-row"
+                      :class="{ 'is-grading-source': String(lesson.id) === sourceLessonId }"
                       @click="openEditLesson(lesson)"
                     >
                       <span class="lesson-index">{{ index + 1 }}.{{ lessonIndex + 1 }}</span>
@@ -1453,6 +1473,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.lesson-row.is-grading-source { background: #edf7f1; box-shadow: inset 3px 0 #136548; }
 /* DAI 教师端 A01：课程章节课时与课程设置。白底细线、衬线标题、主绿按钮、无卡片墙。 */
 .catalog-page { min-width: 0; color: #222a29; }
 .course-overview { align-items: flex-start; gap: 24px; margin-bottom: 0; }

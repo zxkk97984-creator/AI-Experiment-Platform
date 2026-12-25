@@ -40,12 +40,12 @@ const codeCell = (overrides = {}) => ({
   ...overrides,
 })
 
-describe('Studio 草稿与模板会话隔离', () => {
-  const template = (id, revision = 1) => ({
-    data: { id, name: '模板' + id, draft_revision: revision, module_id: id, status: 'draft',
-      draft_cells: [codeCell({ source: '模板' + id })], draft_environment_version_id: 9 },
-  })
+const template = (id, revision = 1) => ({
+  data: { id, name: '模板' + id, draft_revision: revision, module_id: id, status: 'draft',
+    draft_cells: [codeCell({ source: '模板' + id })], draft_environment_version_id: 9 },
+})
 
+describe('Studio 草稿与模板会话隔离', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     setActivePinia(createPinia())
@@ -111,50 +111,107 @@ describe('Studio 草稿与模板会话隔离', () => {
     expect(store.cells[0]._previewOutputs).toBeUndefined()
   })
 
-  it('保存响应只确认提交时的草稿，之后的内容和设置保留到下一版', async () => {
+  it('T09：保存期间的新修改自动合并排队并紧接着保存下一版，不丢内容也不弹出误导错误', async () => {
     const store = useStudioStore()
     await store.open(1)
     store.updateCellSource('cell-abc12345', '第一版')
-    let finish
-    mocks.saveDraft.mockImplementationOnce((_, payload) => new Promise(resolve => {
-      finish = () => resolve({ data: { ...template(1, 2).data, draft_cells: payload.cells } })
-    }))
+    let finishFirst
+    let finishSecond
+    mocks.saveDraft
+      .mockImplementationOnce((_, payload) => new Promise(resolve => {
+        finishFirst = () => resolve({ data: { ...template(1, 2).data, draft_cells: payload.cells } })
+      }))
+      .mockImplementationOnce((_, payload) => new Promise(resolve => {
+        finishSecond = () => resolve({ data: { ...template(1, 3).data, draft_cells: payload.cells, draft_environment_version_id: 10 } })
+      }))
     const first = store.saveDraft()
     store.updateCellSource('cell-abc12345', '第二版')
     store.addCell('markdown', 'cell-abc12345')
     store.setEnvironment(10, 'restricted', ['numpy'])
     store.setKernelConfig({ cellTimeoutSeconds: 240 })
-    finish()
-    expect(await first).toBe(false)
+
+    finishFirst()
+    await vi.waitFor(() => {
+      expect(mocks.saveDraft).toHaveBeenCalledTimes(2)
+    })
     expect(store.cells).toHaveLength(2)
     expect(store.cells[0].source).toBe('第二版')
-    expect(store.dirty).toBe(true)
-    expect(store.saved).toBe(false)
     expect(store.draftRevision).toBe(2)
-    mocks.saveDraft.mockImplementationOnce(async (_, payload) => ({
-      data: { ...template(1, 3).data, draft_cells: payload.cells, draft_environment_version_id: 10 },
-    }))
-    expect(await store.saveDraft()).toBe(true)
+
+    finishSecond()
+    expect(await first).toBe(true)
     expect(mocks.saveDraft).toHaveBeenLastCalledWith(1, expect.objectContaining({
       draft_revision: 2, environment_version_id: 10, allowed_imports: ['numpy'], cell_timeout_seconds: 240,
       cells: expect.arrayContaining([expect.objectContaining({ source: '第二版' })]),
     }))
     expect(store.dirty).toBe(false)
+    expect(store.saved).toBe(true)
+    expect(store.draftRevision).toBe(3)
+    expect(useAppStore().toastMessage).not.toContain('保存期间有新修改')
   })
 
-  it.each(['publish', 'previewRun'])('自动保存期间修改配置，中止 %s 而不继续使用过时版本', async action => {
+  it('T09：自动保存期间修改配置时，publish 自动保存新修改但中止发布以便教师核对', async () => {
     const store = useStudioStore()
     await store.open(1)
     store.setKernelConfig({ cellTimeoutSeconds: 180 })
-    let finish
-    mocks.saveDraft.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
-    const pending = action === 'publish' ? store.publish() : store.previewRun('cell-abc12345')
+    let finishFirst
+    mocks.saveDraft
+      .mockImplementationOnce((_, payload) => new Promise(resolve => {
+        finishFirst = () => resolve({ data: { ...template(1, 2).data, draft_cells: payload.cells } })
+      }))
+      .mockImplementationOnce(async (_, payload) => ({
+        data: { ...template(1, 3).data, draft_cells: payload.cells, draft_environment_version_id: payload.environment_version_id },
+      }))
+    const pending = store.publish()
     store.setEnvironment(12)
-    finish(template(1, 2))
-    await pending
-    expect(mocks[action]).not.toHaveBeenCalled()
+    finishFirst()
+    expect(await pending).toBeNull()
+    expect(mocks.publish).not.toHaveBeenCalled()
+    expect(mocks.saveDraft).toHaveBeenCalledTimes(2)
     expect(store.environmentVersionId).toBe(12)
-    expect(store.dirty).toBe(true)
+    expect(store.dirty).toBe(false)
+  })
+
+  it('T09：自动保存期间继续编辑并点击运行，等待最新修改保存完毕后运行最新代码', async () => {
+    const store = useStudioStore()
+    await store.open(1)
+    store.updateCellSource('cell-abc12345', 'print(1)')
+    let finishFirst
+    let finishSecond
+    const events = []
+    mocks.saveDraft
+      .mockImplementationOnce((_, payload) => new Promise(resolve => {
+        events.push(`save1:${payload.cells[0].source}`)
+        finishFirst = () => resolve({ data: { ...template(1, 2).data, draft_cells: payload.cells } })
+      }))
+      .mockImplementationOnce((_, payload) => new Promise(resolve => {
+        events.push(`save2:${payload.cells[0].source}`)
+        finishSecond = () => resolve({ data: { ...template(1, 3).data, draft_cells: payload.cells } })
+      }))
+    mocks.previewRun.mockImplementationOnce(async (_id, body) => {
+      events.push(`run:${body.cell_id}:rev${store.draftRevision}`)
+      return { data: { outputs: [{ output_type: 'stream', text: '2\n' }], execution_time_ms: 42 } }
+    })
+
+    const autosave = store.saveDraft()
+    store.updateCellSource('cell-abc12345', 'print(2)')
+    const running = store.previewRun('cell-abc12345')
+    expect(store.runState.stage).toBe('saving')
+    expect(mocks.previewRun).not.toHaveBeenCalled()
+
+    finishFirst()
+    await vi.waitFor(() => {
+      expect(mocks.saveDraft).toHaveBeenCalledTimes(2)
+    })
+    expect(mocks.previewRun).not.toHaveBeenCalled()
+
+    finishSecond()
+    const [saveOk, runRes] = await Promise.all([autosave, running])
+    expect(saveOk).toBe(true)
+    expect(runRes.outputs).toEqual([{ output_type: 'stream', text: '2\n' }])
+    expect(events).toEqual(['save1:print(1)', 'save2:print(2)', 'run:cell-abc12345:rev3'])
+    expect(store.cells[0]._previewOutputs.outputs).toEqual([{ output_type: 'stream', text: '2\n' }])
+    expect(store.runState.stage).toBe('completed')
   })
 
   it('先打开的模板迟到，不污染后打开的内容与保存目标', async () => {
@@ -234,8 +291,114 @@ describe('useStudioStore previewRun', () => {
     // 必须先保存：后端 preview_run 只查数据库 draft_cells，未保存时必然 404
     expect(mocks.saveDraft).toHaveBeenCalledTimes(1)
     expect(mocks.previewRun).toHaveBeenCalledTimes(1)
-    expect(mocks.previewRun).toHaveBeenCalledWith(11, { cell_id: cell.id })
+    expect(mocks.previewRun).toHaveBeenCalledWith(
+      11,
+      { cell_id: cell.id, draft_revision: 2 },
+      expect.objectContaining({ timeout: 135000, signal: expect.any(AbortSignal) }),
+    )
     expect(result.outputs).toEqual([])
+  })
+
+  it('运行期间修改代码后丢弃上一版输出，跨窗口版本冲突不覆盖本地草稿', async () => {
+    const store = useStudioStore()
+    mocks.getTemplate.mockResolvedValueOnce(template(11, 2))
+    await store.open(11)
+    const id = store.cells[0].id
+    let finish
+    mocks.previewRun.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const pending = store.previewRun(id)
+    store.updateCellSource(id, 'print(42)')
+    finish({ data: { outputs: [{ text: '旧输出' }], draft_revision: 2 } })
+    expect(await pending).toBeNull()
+    expect(store.runState.stage).toBe('stale')
+    expect(store.cells[0]._previewOutputs).toBeFalsy()
+    expect(store.cells[0].source).toBe('print(42)')
+    expect(store.dirty).toBe(true)
+    mocks.saveDraft.mockImplementationOnce(async (_, payload) => ({
+      data: { ...template(11, 3).data, draft_cells: payload.cells },
+    }))
+    mocks.previewRun.mockRejectedValueOnce({ response: { data: { detail: { code: 'REVISION_CONFLICT' } } } })
+    await store.retryPreviewRun(id)
+    expect(store.conflict).toBe(true)
+    expect(store.runState.canRetry).toBe(false)
+    expect(store.cells[0].source).toBe('print(42)')
+  })
+
+  it('T09：预览运行汇报启动/运行阶段与耗时，并支持取消、超时中断、重试与重置内核重试', async () => {
+    vi.useFakeTimers()
+    try {
+      const store = useStudioStore()
+      store.templateId = 11
+      store.dirty = false
+      store.cells = [codeCell()]
+      let resolveRun
+      let capturedSignal
+      mocks.previewRun.mockImplementationOnce((_id, _body, config) => new Promise((resolve) => {
+        capturedSignal = config.signal
+        resolveRun = resolve
+      }))
+
+      const firstRun = store.previewRun('cell-abc12345')
+      expect(store.runState.stage).toBe('starting')
+      expect(store.runState.elapsedSeconds).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(3000)
+      expect(store.runState.stage).toBe('running')
+      expect(store.runState.elapsedSeconds).toBeGreaterThanOrEqual(3)
+
+      // 取消运行：中止请求并中断内核，可重试
+      await store.cancelPreviewRun()
+      expect(capturedSignal.aborted).toBe(true)
+      expect(mocks.previewInterrupt).toHaveBeenCalledWith(11)
+      expect(store.runningCellId).toBeNull()
+      expect(store.runState.stage).toBe('cancelled')
+      expect(store.runState.canRetry).toBe(true)
+      resolveRun({ data: { outputs: ['晚到输出'] } })
+      await firstRun
+      expect(store.cells[0]._previewOutputs).toBeUndefined()
+
+      // 超时处理：标记 timeout 并请求中断内核，允许重试或重置后重试
+      mocks.previewRun.mockRejectedValueOnce({ code: 'ECONNABORTED', message: 'timeout of 135000ms exceeded' })
+      expect(await store.retryPreviewRun()).toBeNull()
+      expect(store.runState.stage).toBe('timeout')
+      expect(store.runState.timedOut).toBe(true)
+      expect(store.runState.canRetry).toBe(true)
+      expect(mocks.previewInterrupt).toHaveBeenCalledTimes(2)
+
+      // 重置内核并重试
+      mocks.previewReset.mockResolvedValueOnce({ data: {} })
+      mocks.previewRun.mockResolvedValueOnce({ data: { outputs: [{ output_type: 'stream', text: 'ok' }], execution_time_ms: 8 } })
+      const retried = await store.resetAndRetryPreviewRun()
+      expect(mocks.previewReset).toHaveBeenCalledWith(11)
+      expect(retried.outputs).toEqual([{ output_type: 'stream', text: 'ok' }])
+      expect(store.runState.stage).toBe('completed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('T09：等待保存阶段取消运行，不发起运行但让草稿继续保存完成', async () => {
+    const store = useStudioStore()
+    store.templateId = 11
+    store.draftRevision = 1
+    store.dirty = true
+    store.cells = [codeCell({ source: 'x = 42' })]
+    let finishSave
+    mocks.saveDraft.mockImplementationOnce((_, payload) => new Promise((resolve) => {
+      finishSave = () => resolve({ data: { draft_revision: 2, draft_cells: payload.cells, status: 'draft', name: 'T' } })
+    }))
+
+    const pendingRun = store.previewRun('cell-abc12345')
+    expect(store.runState.stage).toBe('saving')
+    await store.cancelPreviewRun()
+    expect(store.runState.stage).toBe('cancelled')
+    expect(store.runState.error).toContain('草稿修改仍会继续保存')
+
+    finishSave()
+    expect(await pendingRun).toBeNull()
+    expect(mocks.previewRun).not.toHaveBeenCalled()
+    expect(store.dirty).toBe(false)
+    expect(store.draftRevision).toBe(2)
   })
 
   it('保存失败时中止预览，不发送运行请求', async () => {

@@ -1,7 +1,8 @@
 <script setup>
-// 提交与反馈（S42）：以 dashboardAPI.student().recent_feedback 为最近反馈来源，
+// 提交与反馈（S42 / S08 / S09）：以 dashboardAPI.student().recent_feedback 为最近反馈来源，
 // 以 accountAPI.history 为往期只读提交来源，当前与往期明确分离；
-// 成绩未知/待评分与 0 分严格区分，绝不外泄未发布成绩或答案。
+// 成绩未知/待评分与 0 分严格区分，绝不外泄未发布成绩或答案；
+// 支持从 /student/experiments 携带 ?type=experiment&from=experiments（及可选 course_id/offering_id）进入并清晰展示筛选上下文与返回路径。
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
@@ -21,11 +22,39 @@ const route = useRoute()
 const auth = useAuthStore()
 
 const DAY = 86400000
+const VALID_TYPES = new Set(['all', 'assignment', 'exam', 'experiment'])
+
+function firstQueryValue(value) {
+  if (Array.isArray(value)) return value[0] ?? ''
+  return value == null ? '' : String(value)
+}
+
+function normalizeTypeQuery(query) {
+  const raw = firstQueryValue(query?.type ?? query?.kind).trim().toLowerCase()
+  return VALID_TYPES.has(raw) ? raw : 'all'
+}
+
+function normalizeCourseQuery(query) {
+  const raw = firstQueryValue(query?.course_id).trim()
+  return /^\d+$/.test(raw) && Number(raw) > 0 ? raw : ''
+}
+
+function normalizeOfferingQuery(query) {
+  const raw = firstQueryValue(query?.offering_id).trim()
+  return /^\d+$/.test(raw) && Number(raw) > 0 ? raw : ''
+}
+
 const items = ref([])
 const loading = ref(true)
 const error = ref(false)
 
-const filters = reactive({ status: 'all', courseId: '', query: '', time: 'all' })
+const filters = reactive({
+  type: normalizeTypeQuery(route?.query),
+  status: 'all',
+  courseId: normalizeCourseQuery(route?.query),
+  query: '',
+  time: 'all',
+})
 const searchDraft = ref('')
 const page = ref(1)
 const pageSize = ref(10)
@@ -43,7 +72,9 @@ const loadingHistory = ref(false)
 const historyError = ref(false)
 const historySection = ref(null)
 
-const isHistoryScope = computed(() => route?.query?.scope === 'history')
+const isHistoryScope = computed(() => firstQueryValue(route?.query?.scope) === 'history')
+const fromExperiments = computed(() => firstQueryValue(route?.query?.from) === 'experiments')
+const sourceOfferingId = computed(() => normalizeOfferingQuery(route?.query))
 
 function isScorePublished(item) {
   if (!item || item.score_visible === false) return false
@@ -74,12 +105,21 @@ function actionText(item) {
   return '查看批改'
 }
 
+function buildHistoryParams(number) {
+  const params = { page: number, page_size: 10 }
+  if (filters.type !== 'all') params.kind = filters.type
+  if (/^\d+$/.test(String(filters.courseId)) && Number(filters.courseId) > 0) {
+    params.course_id = Number(filters.courseId)
+  }
+  return params
+}
+
 async function loadHistory(number) {
   const req = ++historySeq
   loadingHistory.value = true
   historyError.value = false
   try {
-    const { data } = await accountAPI.history({ page: number, page_size: 10 })
+    const { data } = await accountAPI.history(buildHistoryParams(number))
     if (req !== historySeq) return
     history.value = { ...data, page: number }
   } catch {
@@ -104,18 +144,31 @@ async function loadFeedback() {
   }
 }
 
+const typeScopedItems = computed(() => {
+  if (filters.type === 'all') return items.value
+  return items.value.filter((item) => item?.kind === filters.type)
+})
+
 const courseOptions = computed(() => {
   const seen = new Map()
   for (const item of items.value) {
-    if (item.course_id != null) seen.set(item.course_id, item.course_title)
-    else if (item.course_title) seen.set(item.course_title, item.course_title)
+    if (item.course_id != null) seen.set(String(item.course_id), item.course_title)
+    else if (item.course_title) seen.set(String(item.course_title), item.course_title)
   }
-  return [...seen.entries()].map(([id, title]) => ({ id: String(id), title }))
+  if (filters.courseId && !seen.has(String(filters.courseId))) {
+    seen.set(String(filters.courseId), `课程 #${filters.courseId}`)
+  }
+  return [...seen.entries()].map(([id, title]) => ({ id, title }))
+})
+
+const selectedCourseTitle = computed(() => {
+  if (!filters.courseId) return ''
+  return courseOptions.value.find((c) => c.id === String(filters.courseId))?.title || `课程 #${filters.courseId}`
 })
 
 const statusCounts = computed(() => {
-  const counts = { all: items.value.length, unclassified: 0, pending: 0, needs_revision: 0, passed: 0 }
-  for (const item of items.value) {
+  const counts = { all: typeScopedItems.value.length, unclassified: 0, pending: 0, needs_revision: 0, passed: 0 }
+  for (const item of typeScopedItems.value) {
     const st = normalizedStatus(item)
     if (counts[st] !== undefined) counts[st] += 1
   }
@@ -123,7 +176,7 @@ const statusCounts = computed(() => {
 })
 
 const filteredItems = computed(() => {
-  const safeList = items.value.map(item => (
+  const safeList = typeScopedItems.value.map(item => (
     item?.score_visible === false ? { ...item, score: null } : item
   ))
   let list = filterFeedback(safeList, {
@@ -142,6 +195,61 @@ const filteredItems = computed(() => {
   return list
 })
 
+const activeFilterChips = computed(() => {
+  const chips = []
+  if (filters.type !== 'all') {
+    chips.push({ key: 'type', label: `类型：${kindLabel[filters.type] || filters.type}` })
+  }
+  if (filters.courseId) {
+    chips.push({ key: 'course', label: `课程：${selectedCourseTitle.value}` })
+  }
+  if (filters.time === 'week') {
+    chips.push({ key: 'time', label: '时间：近 7 天' })
+  }
+  if (filters.status !== 'all') {
+    chips.push({ key: 'status', label: `状态：${statusLabel[filters.status] || filters.status}` })
+  }
+  if (filters.query.trim()) {
+    chips.push({ key: 'query', label: `关键词：${filters.query.trim()}` })
+  }
+  return chips
+})
+
+const hasActiveFilters = computed(() => activeFilterChips.value.length > 0)
+
+const emptyStateCopy = computed(() => {
+  if (filters.type === 'experiment') {
+    return {
+      title: '暂无实验提交记录',
+      body: hasActiveFilters.value
+        ? '当前筛选条件下暂无实验反馈记录。你可以清除筛选查看全部记录，或查看下方往期提交。'
+        : '提交实验并获得批改后，实验记录与反馈会出现在这里。',
+    }
+  }
+  if (filters.type === 'assignment') {
+    return {
+      title: '暂无作业提交记录',
+      body: '当前筛选条件下暂无作业批改反馈，可点击“清除筛选”查看全部类型。',
+    }
+  }
+  if (filters.type === 'exam') {
+    return {
+      title: '暂无考试反馈记录',
+      body: '当前筛选条件下暂无考试反馈，可点击“清除筛选”查看全部类型。',
+    }
+  }
+  if (hasActiveFilters.value && items.value.length > 0) {
+    return {
+      title: '没有符合筛选条件的反馈',
+      body: '可调整筛选条件或点击“清除筛选”查看全部记录。',
+    }
+  }
+  return {
+    title: '暂无反馈',
+    body: '获得批改后，反馈会出现在这里。',
+  }
+})
+
 const totalPages = computed(() => Math.max(1, Math.ceil(filteredItems.value.length / pageSize.value)))
 
 const pageItems = computed(() => {
@@ -149,6 +257,54 @@ const pageItems = computed(() => {
   const start = (clamped - 1) * pageSize.value
   return filteredItems.value.slice(start, start + pageSize.value)
 })
+
+function syncQueryParams() {
+  if (typeof router.replace !== 'function') return
+  const nextQuery = { ...(route?.query || {}) }
+  if (filters.type !== 'all') nextQuery.type = filters.type
+  else {
+    delete nextQuery.type
+    delete nextQuery.kind
+  }
+  if (/^\d+$/.test(String(filters.courseId)) && Number(filters.courseId) > 0) {
+    nextQuery.course_id = String(filters.courseId)
+  } else {
+    delete nextQuery.course_id
+  }
+  router.replace({ path: route?.path || '/student/feedback', query: nextQuery }).catch?.(() => {})
+}
+
+function onTypeChange() {
+  page.value = 1
+  syncQueryParams()
+  if (history.value) loadHistory(1)
+}
+
+function onCourseChange() {
+  page.value = 1
+  syncQueryParams()
+  if (history.value) loadHistory(1)
+}
+
+function clearFilters() {
+  filters.type = 'all'
+  filters.status = 'all'
+  filters.courseId = ''
+  filters.query = ''
+  filters.time = 'all'
+  searchDraft.value = ''
+  page.value = 1
+  syncQueryParams()
+  if (history.value) loadHistory(1)
+}
+
+function backToExperiments() {
+  const query = {}
+  const cid = normalizeCourseQuery(route?.query)
+  if (cid) query.course_id = cid
+  if (sourceOfferingId.value) query.offering_id = sourceOfferingId.value
+  router.push(Object.keys(query).length ? { path: '/student/experiments', query } : '/student/experiments')
+}
 
 function selectStatus(status) {
   filters.status = status
@@ -205,6 +361,30 @@ function formatTime(value) {
   return Number.isNaN(date.getTime()) ? '—' : timeFmt.format(date)
 }
 
+watch(
+  () => [route?.query?.type, route?.query?.kind, route?.query?.course_id],
+  () => {
+    const nextType = normalizeTypeQuery(route?.query)
+    const nextCourse = normalizeCourseQuery(route?.query)
+    let changed = false
+    if (filters.type !== nextType) {
+      filters.type = nextType
+      changed = true
+    }
+    if (nextCourse && filters.courseId !== nextCourse) {
+      filters.courseId = nextCourse
+      changed = true
+    } else if (!nextCourse && /^\d+$/.test(String(filters.courseId)) && route?.query && !('course_id' in route.query)) {
+      filters.courseId = ''
+      changed = true
+    }
+    if (changed) {
+      page.value = 1
+      if (history.value) loadHistory(1)
+    }
+  },
+)
+
 watch(isHistoryScope, (active) => {
   if (active && !history.value && !loadingHistory.value) {
     loadHistory(1)
@@ -217,8 +397,9 @@ watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, pr
     historySeq += 1
     items.value = []
     history.value = null
+    filters.type = normalizeTypeQuery(route?.query)
     filters.status = 'all'
-    filters.courseId = ''
+    filters.courseId = normalizeCourseQuery(route?.query)
     filters.query = ''
     filters.time = 'all'
     searchDraft.value = ''
@@ -247,7 +428,20 @@ onBeforeUnmount(() => {
       <header class="ws-page-head">
         <div class="ph-title">
           <h1 class="ws-page-title page-title">提交与反馈</h1>
-          <p class="ws-page-sub">最近一次提交和教师反馈</p>
+          <p class="ws-page-sub">
+            <button
+              v-if="fromExperiments"
+              type="button"
+              class="ws-link back-experiments-link"
+              data-testid="back-to-experiments"
+              @click="backToExperiments"
+            >
+              <AppIcon name="back" :size="14" aria-hidden="true" />
+              返回实验列表
+            </button>
+            <span v-if="fromExperiments" class="sub-sep" aria-hidden="true">/</span>
+            <span>{{ filters.type === 'experiment' ? '当前正在查看实验提交与教师反馈' : '最近一次提交和教师反馈' }}</span>
+          </p>
         </div>
         <div class="ws-page-actions">
           <button type="button" class="ws-btn" :disabled="loadingHistory" @click="openHistoryHeader">
@@ -278,7 +472,14 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="ws-toolbar filter-row">
-        <DsSelect v-model="filters.courseId" class="filter-course" host-class="fb-select" aria-label="按课程筛选" @change="page = 1">
+        <DsSelect v-model="filters.type" class="filter-type" host-class="fb-select fb-type-select" aria-label="按类型筛选" @change="onTypeChange">
+          <option value="all">全部类型</option>
+          <option value="assignment">作业</option>
+          <option value="experiment">实验</option>
+          <option value="exam">考试</option>
+        </DsSelect>
+
+        <DsSelect v-model="filters.courseId" class="filter-course" host-class="fb-select" aria-label="按课程筛选" @change="onCourseChange">
           <option value="">全部课程</option>
           <option v-for="c in courseOptions" :key="c.id" :value="c.id">{{ c.title }}</option>
         </DsSelect>
@@ -303,12 +504,29 @@ onBeforeUnmount(() => {
         </label>
       </div>
 
+      <div v-if="hasActiveFilters" class="active-filter-bar" data-testid="active-filter-bar" role="status">
+        <span class="active-filter-label">当前筛选：</span>
+        <div class="active-filter-chips">
+          <span v-for="chip in activeFilterChips" :key="chip.key" class="ws-badge is-primary filter-chip">
+            {{ chip.label }}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="ws-link clear-filters-btn"
+          data-testid="clear-filters-btn"
+          @click="clearFilters"
+        >
+          清除筛选
+        </button>
+      </div>
+
       <DashboardAsyncState
         :loading="loading"
         :error="error"
         :empty="filteredItems.length === 0"
-        empty-title="暂无反馈"
-        empty-body="获得批改后，反馈会出现在这里。"
+        :empty-title="emptyStateCopy.title"
+        :empty-body="emptyStateCopy.body"
         @retry="loadFeedback"
       >
         <div class="ws-table-wrap">
@@ -330,7 +548,9 @@ onBeforeUnmount(() => {
                 :key="`${item.kind}-${item.id}`"
                 class="feedback-row"
               >
-                <td data-label="类型">{{ kindLabel[item.kind] || item.kind }}</td>
+                <td class="kind-cell" data-label="类型">
+                  <span class="kind-badge">{{ kindLabel[item.kind] || item.kind }}</span>
+                </td>
                 <td class="task-cell" data-label="任务">
                   <strong class="feedback-title">{{ item.title }}</strong>
                   <span class="feedback-course">{{ item.course_title || '—' }}</span>
@@ -344,7 +564,7 @@ onBeforeUnmount(() => {
                 <td class="is-numeric feedback-score" :class="`is-${statusTone[normalizedStatus(item)]}`" data-label="得分">
                   {{ displayScore(item) }}
                 </td>
-                <td data-label="状态">
+                <td class="status-cell" data-label="状态">
                   <span class="feedback-status" :class="`is-${statusTone[normalizedStatus(item)]}`">
                     {{ displayStatusText(item) }}
                   </span>
@@ -383,10 +603,24 @@ onBeforeUnmount(() => {
         </footer>
       </DashboardAsyncState>
 
+      <div v-if="!loading && !error && filteredItems.length === 0 && (hasActiveFilters || fromExperiments)" class="empty-context-actions">
+        <button v-if="hasActiveFilters" type="button" class="ws-btn ws-btn-sm" @click="clearFilters">
+          清除筛选，查看全部记录
+        </button>
+        <button v-if="fromExperiments" type="button" class="ws-btn ws-btn-sm ws-btn-primary" @click="backToExperiments">
+          返回实验列表
+        </button>
+      </div>
+
       <section ref="historySection" class="history-section" aria-label="往期提交">
         <div class="history-head">
           <div>
-            <h2 class="ws-section-title">往期提交</h2>
+            <h2 class="ws-section-title">
+              往期提交
+              <span v-if="filters.type !== 'all'" class="history-scope-tag ws-badge is-primary">
+                仅{{ kindLabel[filters.type] || filters.type }}
+              </span>
+            </h2>
             <p class="ws-help">本人历史只读提交记录（与上方最近反馈分开展示），未公开成绩不予显示。</p>
           </div>
           <button
@@ -403,23 +637,27 @@ onBeforeUnmount(() => {
         <p v-if="loadingHistory && !history" class="ws-help" role="status">正在加载往期提交…</p>
 
         <template v-if="history">
-          <p v-if="!history.total" class="ws-empty">暂无提交记录。</p>
+          <p v-if="!history.total" class="ws-empty">
+            {{ filters.type === 'experiment' ? '暂无实验往期提交记录。' : '暂无提交记录。' }}
+          </p>
           <div v-else class="ws-table-wrap">
             <table class="ws-table is-stackable history-table">
               <thead>
                 <tr>
-                  <th scope="col">类型</th>
-                  <th scope="col">任务与提交</th>
-                  <th scope="col">课程</th>
-                  <th scope="col">成绩</th>
-                  <th scope="col">提交时间</th>
+                  <th scope="col" class="col-kind">类型</th>
+                  <th scope="col" class="col-history-task">任务与提交</th>
+                  <th scope="col" class="col-course">课程</th>
+                  <th scope="col" class="col-score">成绩</th>
+                  <th scope="col" class="col-time">提交时间</th>
                   <th scope="col" class="col-action">操作</th>
                 </tr>
               </thead>
               <tbody>
                 <tr v-for="row in history.items" :key="`${row.kind}-${row.submission_id}`">
-                  <td data-label="类型">{{ kindLabel[row.kind] || row.kind }}</td>
-                  <td data-label="任务与提交">
+                  <td class="kind-cell" data-label="类型">
+                    <span class="kind-badge">{{ kindLabel[row.kind] || row.kind }}</span>
+                  </td>
+                  <td class="history-task-cell" data-label="任务与提交">
                     <button
                       type="button"
                       class="ws-link history-row-btn"
@@ -428,15 +666,15 @@ onBeforeUnmount(() => {
                       {{ row.entry_title }} · 提交 #{{ row.submission_id }}
                     </button>
                   </td>
-                  <td class="ws-muted" data-label="课程">{{ row.course_title || '独立实验' }}</td>
-                  <td class="is-numeric" data-label="成绩">
+                  <td class="ws-muted history-course" data-label="课程">{{ row.course_title || '独立实验' }}</td>
+                  <td class="is-numeric history-score" data-label="成绩">
                     {{ row.score_visible && row.score !== null && row.score !== undefined ? row.score : '尚未公开' }}
                   </td>
-                  <td class="ws-muted ws-mono" data-label="提交时间">{{ formatTime(row.submitted_at) }}</td>
+                  <td class="ws-muted ws-mono history-time" data-label="提交时间">{{ formatTime(row.submitted_at) }}</td>
                   <td class="is-actions" data-label="操作">
                     <button
                       type="button"
-                      class="ws-link"
+                      class="ws-link detail-link"
                       @click="go(`/student/history/${row.kind}/${row.submission_id}`)"
                     >
                       查看记录
@@ -471,6 +709,10 @@ onBeforeUnmount(() => {
   align-items: center;
 }
 
+.sub-sep {
+  color: var(--ws-border-strong);
+}
+
 .tab-count {
   color: var(--ws-muted);
   font-size: 12px;
@@ -488,6 +730,10 @@ onBeforeUnmount(() => {
 .fb-select {
   width: 156px;
   flex: 0 0 auto;
+}
+
+.fb-type-select {
+  width: 132px;
 }
 
 .fb-search {
@@ -509,12 +755,94 @@ onBeforeUnmount(() => {
   padding-left: 34px;
 }
 
-.col-kind { width: 10%; }
-.col-task { width: 38%; }
-.col-score { width: 13%; }
-.col-status { width: 14%; }
-.col-time { width: 14%; }
-.col-action { width: 11%; text-align: right; }
+.active-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--ws-border);
+  border-radius: var(--ws-radius);
+  background: var(--ws-surface-subtle);
+  font-size: 13px;
+}
+
+.active-filter-label {
+  color: var(--ws-muted);
+  white-space: nowrap;
+}
+
+.active-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.clear-filters-btn {
+  margin-left: auto;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.empty-context-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: -8px;
+}
+
+.fb-table,
+.history-table {
+  min-width: 720px;
+}
+
+.col-kind {
+  min-width: 72px;
+  width: 78px;
+  white-space: nowrap;
+}
+
+.col-task {
+  min-width: 220px;
+  width: 36%;
+}
+
+.col-history-task {
+  min-width: 210px;
+  width: 32%;
+}
+
+.col-course {
+  min-width: 132px;
+  width: 18%;
+}
+
+.col-score {
+  min-width: 88px;
+  width: 12%;
+  white-space: nowrap;
+}
+
+.col-status {
+  min-width: 96px;
+  width: 13%;
+  white-space: nowrap;
+}
+
+.col-time {
+  min-width: 118px;
+  width: 14%;
+  white-space: nowrap;
+}
+
+.col-action {
+  min-width: 86px;
+  width: 11%;
+  text-align: right;
+  white-space: nowrap;
+}
 
 .fb-table thead th.col-action,
 .history-table thead th.col-action {
@@ -522,11 +850,37 @@ onBeforeUnmount(() => {
 }
 
 .fb-table tbody td {
-  height: 64px;
+  min-height: 60px;
+  height: auto;
 }
 
-.task-cell {
+.kind-cell,
+.status-cell,
+.feedback-score,
+.history-score,
+.feedback-time,
+.history-time {
+  white-space: nowrap;
+}
+
+.kind-badge {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  word-break: keep-all;
+}
+
+.task-cell,
+.history-task-cell {
   white-space: normal;
+  min-width: 200px;
+}
+
+.history-course {
+  min-width: 120px;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
 }
 
 .feedback-title {
@@ -534,7 +888,7 @@ onBeforeUnmount(() => {
   color: var(--ws-ink);
   font-size: 14px;
   font-weight: 600;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .feedback-course {
@@ -544,12 +898,19 @@ onBeforeUnmount(() => {
   font-size: 12px;
 }
 
+.feedback-source {
+  display: inline-block;
+  margin-top: 3px;
+  color: var(--ws-primary);
+  font-size: 12px;
+}
+
 .feedback-summary {
   margin: 4px 0 0;
   color: var(--ws-muted);
   font-size: 12px;
   line-height: 1.5;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .feedback-score {
@@ -558,17 +919,24 @@ onBeforeUnmount(() => {
 }
 
 .feedback-status {
+  display: inline-block;
   font-size: 13px;
   color: var(--ws-muted);
+  white-space: nowrap;
 }
 
 .feedback-status.is-primary { color: var(--ws-primary); font-weight: 500; }
 .feedback-status.is-warning { color: var(--ws-muted); }
 .feedback-status.is-danger { color: var(--ws-warning); font-weight: 500; }
 
-.feedback-time {
+.feedback-time,
+.history-time {
   color: var(--ws-muted);
   font-size: 13px;
+  white-space: nowrap;
+}
+
+.detail-link {
   white-space: nowrap;
 }
 
@@ -629,9 +997,18 @@ onBeforeUnmount(() => {
   gap: 12px;
 }
 
+.history-scope-tag {
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
 .history-row-btn {
   text-align: left;
   font-weight: 500;
+  white-space: normal;
+  word-break: normal;
+  overflow-wrap: break-word;
+  line-height: 1.45;
 }
 
 .history-pager {
@@ -643,8 +1020,31 @@ onBeforeUnmount(() => {
   font-size: 13px;
 }
 
+@container (width < 600px) {
+  .fb-table,
+  .history-table {
+    min-width: 0;
+  }
+  .task-cell,
+  .history-task-cell,
+  .history-course {
+    min-width: 0;
+  }
+}
+
+@media (max-width: 1120px) {
+  .fb-table th,
+  .fb-table td,
+  .history-table th,
+  .history-table td {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+}
+
 @media (max-width: 720px) {
-  .fb-select {
+  .fb-select,
+  .fb-type-select {
     flex: 1 1 140px;
     width: auto;
   }
