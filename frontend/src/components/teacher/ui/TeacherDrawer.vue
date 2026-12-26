@@ -43,7 +43,9 @@ function close({ restore = true } = {}) {
 }
 function onKeydown(event) {
   if (!active) return
-  if (event.key === 'Escape' && !event.target?.closest?.('.ta-select-menu, .ta-date-popover')) {
+  if ((event.key === 'Escape' || event.key === 'Tab') && event.target?.closest?.('.ds-select-menu, .ta-select-menu, .ta-date-popover')) return
+  if (event.key === 'Escape') {
+    if (event.defaultPrevented) return
     event.preventDefault()
     event.stopPropagation()
     requestClose('escape')

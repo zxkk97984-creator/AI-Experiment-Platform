@@ -263,7 +263,7 @@ onBeforeUnmount(() => {
 .select:has(> .ds-select) { background-image: none; }
 .select > .ds-select { height: 100%; border-radius: inherit; }
 .select > .ds-select .ds-select-trigger { border: 0; background: transparent; box-shadow: none; }
-.ds-select-menu { z-index: 1000; overflow: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / 12%); color: var(--fg); }
+.ds-select-menu { z-index: 1200; overflow: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / 12%); color: var(--fg); }
 .ds-select-menu button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 36px; gap: 8px; padding: 7px 10px; border: 0; border-radius: calc(var(--radius-md) - 2px); background: transparent; color: inherit; font: inherit; text-align: left; white-space: normal; }
 .ds-select-menu button > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .ds-select-menu button[aria-selected="true"] { color: var(--accent); background: var(--accent-soft); }

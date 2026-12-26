@@ -38,20 +38,31 @@ async function load() {
   }
 }
 async function saveProfile() {
-  if (saving.value) return
+  if (saving.value) return false
   error.value = ''
   saved.value = false
   saving.value = true
   try {
     const { data } = await accountAPI.updateProfile({ nickname: nickname.value })
-    profile.value = data
-    auth.setUser(data)
-    originalNickname.value = data.nickname || ''
+    const merged = { ...(profile.value || {}), ...(data || {}) }
+    profile.value = merged
+    auth.setUser(merged)
+    nickname.value = merged.nickname || ''
+    originalNickname.value = nickname.value
     saved.value = true
+    return true
   } catch (e) {
     error.value = errorMessage(e)
+    throw e
   } finally {
     saving.value = false
+  }
+}
+async function handleSaveSubmit() {
+  try {
+    await saveProfile()
+  } catch {
+    // Error message is already rendered inline.
   }
 }
 function goSecurity() {
@@ -98,7 +109,7 @@ onBeforeUnmount(unregister)
             <div><dt>登录名</dt><dd>{{ profile?.username || '—' }}</dd></div>
             <div><dt>所属院系</dt><dd>{{ profile?.department || '—' }}</dd></div>
           </dl>
-          <form class="teacher-profile-form" @submit.prevent="saveProfile">
+          <form class="teacher-profile-form" @submit.prevent="handleSaveSubmit">
             <label class="ta-field">
               <span>界面昵称</span>
               <input id="teacher-nickname" v-model="nickname" class="ta-input" type="text" maxlength="80" autocomplete="nickname" :readonly="saving" aria-describedby="nickname-help" />

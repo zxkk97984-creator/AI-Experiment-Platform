@@ -35,6 +35,7 @@ export const useAuthStore = defineStore('auth', () => {
   const isRefreshing = ref(false)
   // 每次登录/退出都会推进代际，用于丢弃旧会话中迟到的刷新响应。
   const sessionGeneration = ref(0)
+  let restorePromise = null
 
   const isAuthenticated = computed(() => !!accessToken.value)
   const role = computed(() => user.value?.role || '')
@@ -82,47 +83,60 @@ export const useAuthStore = defineStore('auth', () => {
   /** 页面刷新时通过 cookie 恢复登录 */
   async function tryRestoreSession() {
     if (accessToken.value) return true  // 已有有效 token
-    if (isRefreshing.value) return false
+    if (restorePromise) return restorePromise
 
     isRefreshing.value = true
     const restoreGeneration = sessionGeneration.value
+    let appliedGeneration = restoreGeneration
     const finishSessionRestore = beginAuthRefresh()
     const applySession = (data) => {
       const token = data?.access_token || data?.accessToken
       if (token) setAccessToken(token)
       if (data?.user) setUser(data.user)
     }
-    try {
-      const data = await coordinatedRefresh({
-        refresh: () => authAPI.refresh().then((res) => res.data),
-        apply: applySession,
-        isCurrent: () => sessionGeneration.value === restoreGeneration,
-      })
-      if (data.user) setUser(data.user)
-      else await fetchMe()
-      return !!accessToken.value
-    } catch (error) {
-      if (error.sessionChanged) {
-        // 退出期间服务端可能刚轮换 Cookie；使用迟到响应中的 token 再清理一次。
-        if (error.data?.access_token) {
-          await authAPI.logout(error.data.access_token).catch(() => {})
-        }
-        return false
-      }
-      // 另一个标签页可能刚好完成刷新；短暂等待广播，避免重复消费一次性
-      // refresh cookie 后被判定为未登录。
-      const peer = await waitForPeerToken()
-      if (peer && sessionGeneration.value === restoreGeneration) {
-        applySession(peer)
-        if (!peer.user) await fetchMe()
+    let pending
+    pending = (async () => {
+      try {
+        const data = await coordinatedRefresh({
+          refresh: () => authAPI.refresh().then((res) => res.data),
+          apply: (payload) => {
+            applySession(payload)
+            appliedGeneration = sessionGeneration.value
+          },
+          isCurrent: () => sessionGeneration.value === restoreGeneration,
+          isPeerCurrent: () => sessionGeneration.value === appliedGeneration && isAuthenticated.value,
+        })
+        if (data.user) setUser(data.user)
+        else await fetchMe()
         return !!accessToken.value
+      } catch (error) {
+        if (error.sessionChanged) {
+          // 退出期间服务端可能刚轮换 Cookie；使用迟到响应中的 token 再清理一次。
+          if (error.data?.access_token) {
+            await authAPI.logout(error.data.access_token).catch(() => {})
+          }
+          return false
+        }
+        // 另一个标签页可能刚好完成刷新；短暂等待广播，避免重复消费一次性
+        // refresh cookie 后被判定为未登录。
+        const peer = await waitForPeerToken()
+        if (peer && sessionGeneration.value === restoreGeneration) {
+          applySession(peer)
+          if (!peer.user) await fetchMe()
+          return !!accessToken.value
+        }
+        // Cookie 中没有有效 refresh token
+        return false
+      } finally {
+        if (restorePromise === pending) {
+          restorePromise = null
+          isRefreshing.value = false
+        }
+        finishSessionRestore()
       }
-      // Cookie 中没有有效 refresh token
-      return false
-    } finally {
-      isRefreshing.value = false
-      finishSessionRestore()
-    }
+    })()
+    restorePromise = pending
+    return pending
   }
 
   async function fetchMe() {

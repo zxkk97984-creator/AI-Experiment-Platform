@@ -55,6 +55,7 @@ let disposed = false
 let loadSeq = 0
 let unregisterDraft = null
 let hydrating = false
+let leaveBypassed = false
 
 const roleOptions = [
   { value: 'student', label: '学生' },
@@ -133,7 +134,39 @@ async function ensureClassesLoaded() {
   } catch { /* optional field; do not block creation */ }
 }
 
-function goBackToList() {
+function syncFormFromUser(data) {
+  if (!data) return
+  hydrating = true
+  user.value = data
+  form.value = {
+    username: data.username || '',
+    student_no: data.student_no || '',
+    real_name: data.real_name || '',
+    role: data.role || form.value.role,
+    department: data.department || '',
+    administrative_class_id: '',
+    reason: '',
+    password: '',
+  }
+  hydrating = false
+}
+
+function resetFormClean() {
+  hydrating = true
+  form.value = {
+    username: '',
+    student_no: '',
+    real_name: '',
+    role: 'student',
+    password: '',
+    department: '',
+    administrative_class_id: '',
+    reason: '',
+  }
+  hydrating = false
+}
+
+function goBackToList({ bypassGuard = false } = {}) {
   let savedQuery = null
   try {
     const raw = sessionStorage.getItem('adm_users_return_query')
@@ -146,11 +179,17 @@ function goBackToList() {
     }
   }
   const target = Object.keys(clean).length ? { path: '/admin/users', query: clean } : '/admin/users'
+  if (bypassGuard) {
+    leaveBypassed = true
+    return Promise.resolve(router.push(target)).finally(() => {
+      leaveBypassed = false
+    })
+  }
   requestNavigation(() => router.push(target), { actionLabel: '返回用户目录' })
 }
 
 onBeforeRouteLeave((to) => {
-  if (isNavigationApproved()) return true
+  if (leaveBypassed || isNavigationApproved()) return true
   if (!isDirty.value) return true
   requestNavigation(() => router.push(to.fullPath), { actionLabel: '离开用户编辑页' })
   return false
@@ -289,19 +328,20 @@ async function submitCreate() {
     }
     const result = await usersAPI.create(payload)
     if (disposed) return
-    form.value.password = ''
     app.showToast('用户已创建', 'success')
     if (result.data.role === 'student') {
-      hydrating = true
-      user.value = result.data
       isNew.value = false
-      form.value.username = result.data.username
-      form.value.reason = ''
-      hydrating = false
-      await router.replace?.(`/admin/users/${result.data.id}/edit`)
+      syncFormFromUser(result.data)
+      leaveBypassed = true
+      try {
+        await router.replace?.(`/admin/users/${result.data.id}/edit`)
+      } finally {
+        leaveBypassed = false
+      }
       return
     }
-    goBackToList()
+    resetFormClean()
+    await goBackToList({ bypassGuard: true })
   } catch (e) {
     if (!disposed) {
       const msg = e?.response?.data?.detail?.message || '保存失败'
@@ -320,12 +360,12 @@ async function submitUpdate(patch) {
     // Never include password in profile update payload.
     const { data } = await usersAPI.update(user.value.id, { ...patch, reason: form.value.reason.trim() || null })
     if (disposed) return
-    if (data) user.value = data
+    if (data) syncFormFromUser(data)
+    else syncFormFromUser({ ...user.value, ...patch })
     roleConfirmOpen.value = false
     pendingPatch.value = null
-    form.value.reason = ''
     app.showToast('用户已更新', 'success')
-    goBackToList()
+    await goBackToList({ bypassGuard: true })
   } catch (e) {
     if (!disposed) {
       const msg = e?.response?.data?.detail?.message || '保存失败'
@@ -399,6 +439,7 @@ onMounted(() => {
   unregisterDraft = registerDraftSource('admin-user-edit', {
     label: isNew.value ? '新建用户表单' : '编辑用户资料',
     isDirty: () => isDirty.value,
+    handlesRouteGuard: true,
   })
 })
 

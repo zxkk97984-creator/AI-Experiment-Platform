@@ -337,6 +337,7 @@ async function save() {
     detail.value = { ...detail.value, draft: res.data }
     hydrateDraft(res.data)
     conflict.value = null
+    emit('refresh')
     app.showToast('草稿已保存', 'success')
   } catch (error) {
     showApiError(error, '保存草稿失败')
@@ -402,9 +403,14 @@ async function abandonDraft() {
 async function refreshDetail({ preserveEdits = true, silent = true } = {}) {
   if (!selectedId.value || pollInFlight) return
   pollInFlight = true
+  const prevState = detail.value?.draft?.state
   try {
     await loadDetail(selectedId.value, { preserveEdits, silent })
-    if (detail.value?.draft?.state !== 'building') stopPolling()
+    const nextState = detail.value?.draft?.state
+    if (nextState !== 'building' && nextState !== 'queued') stopPolling()
+    if ((prevState === 'building' || prevState === 'queued') && nextState !== 'building' && nextState !== 'queued') {
+      emit('refresh')
+    }
   } finally {
     pollInFlight = false
   }
@@ -418,6 +424,7 @@ async function build() {
     await environmentsAPI.buildDraft(selectedId.value)
     app.showToast('构建已入队，完成后请核对报告再发布', 'success')
     await refreshDetail()
+    emit('refresh')
     startPolling()
   } catch (error) {
     showApiError(error, '构建提交失败')
@@ -483,6 +490,7 @@ async function retry() {
     await environmentsAPI.retryBuild(job.id)
     app.showToast('已重新入队', 'success')
     await refreshDetail()
+    emit('refresh')
     startPolling()
   } catch (error) {
     showApiError(error, '重试失败')
@@ -539,21 +547,36 @@ function useServerDraft() {
 }
 
 async function reapplyLocalDraft() {
-  if (!conflict.value || !detail.value?.draft) return
-  const serverRevision = detail.value.draft.revision
-  conflict.value = null
+  const targetId = selectedId.value
+  if (!conflict.value || !detail.value?.draft || !targetId || saving.value) return
+  saving.value = true
+  clearError()
   try {
-    const res = await environmentsAPI.saveDraft(selectedId.value, {
+    const latestRes = await environmentsAPI.getDraft(targetId)
+    if (selectedId.value !== targetId) return
+    const serverDraft = latestRes?.data
+    const serverRevision = serverDraft?.revision
+    if (!serverRevision) {
+      throw new Error('无法获取最新草稿版本，请先刷新后重试')
+    }
+    detail.value = { ...detail.value, draft: { ...detail.value.draft, ...serverDraft } }
+    draftForm.revision = serverRevision
+    conflict.value = null
+    const res = await environmentsAPI.saveDraft(targetId, {
       revision: serverRevision,
       python_version: draftForm.python_version,
       minimum_memory_mb: draftForm.minimum_memory_mb,
       requested_spec: draftSpec.value,
     })
+    if (selectedId.value !== targetId) return
     detail.value = { ...detail.value, draft: res.data }
     hydrateDraft(res.data)
+    emit('refresh')
     app.showToast('已基于最新版本重新保存草稿', 'success')
   } catch (error) {
-    showApiError(error, '重新应用本地修改失败')
+    if (selectedId.value === targetId) showApiError(error, '重新应用本地修改失败')
+  } finally {
+    saving.value = false
   }
 }
 
@@ -763,8 +786,8 @@ onBeforeUnmount(() => {
       <div v-if="conflict" class="ws-alert is-warning conflict-box" role="alert">
         <span>草稿已被其他管理员更新，你的本地修改仍保留。</span>
         <div class="conflict-actions">
-          <button class="ws-btn ws-btn-sm" type="button" @click="useServerDraft">使用服务器草稿</button>
-          <button class="ws-btn ws-btn-primary ws-btn-sm" type="button" @click="reapplyLocalDraft">基于最新 revision 重新应用</button>
+          <button class="ws-btn ws-btn-sm" type="button" :disabled="saving" @click="useServerDraft">使用服务器草稿</button>
+          <button class="ws-btn ws-btn-primary ws-btn-sm" type="button" :disabled="saving" @click="reapplyLocalDraft">基于最新 revision 重新应用</button>
         </div>
       </div>
 

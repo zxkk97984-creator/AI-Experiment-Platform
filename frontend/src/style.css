@@ -61,9 +61,6 @@
 
   /* 旧阴影 → V2：卡片无阴影，发光改为 accent-soft */
   --shadow-xs: var(--shadow-sm);
-  --shadow-sm: var(--shadow-sm);
-  --shadow-md: var(--shadow-md);
-  --shadow-lg: var(--shadow-lg);
   --shadow-xl: var(--shadow-lg);
   --shadow-card: none;
   --shadow-glow-primary: 0 0 0 3px var(--accent-soft);

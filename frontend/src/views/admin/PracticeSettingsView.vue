@@ -165,7 +165,7 @@ onBeforeUnmount(unregisterDraft)
 </script>
 
 <template>
-  <AppLayout content-mode="detail" mobile-title="练习设置">
+  <AppLayout content-mode="form" mobile-title="练习设置">
     <section class="ws-page practice-settings">
       <header class="ws-page-head">
         <div>
