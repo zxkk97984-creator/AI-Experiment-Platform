@@ -347,39 +347,76 @@ describe('StudentNotificationsView', () => {
     expect(document.activeElement).toBe(wrapper.get('#manual-appeal-reason').element)
   })
 
-  it('S07：支持按关键词搜索并点选可申诉记录，以及路由参数自动预填', async () => {
+  it('搜索默认列表外的记录：只请求最终关键词、忽略旧结果且清空后重取默认列表', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => vi.useRealTimers())
     api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
     appeals.mine.mockResolvedValue({ data: { items: [] } })
-    appeals.candidates = vi.fn().mockResolvedValue({
-      data: {
-        items: [
-          {
-            target_kind: 'submission',
-            target_id: 301,
-            title: '向量标准化',
-            subtitle: '概率论与数理统计实验 · 项目模块作业',
-            course_title: '概率论与数理统计实验',
-            score: 76,
-            score_max: 100,
-            graded_at: '2026-12-22T08:00:00Z',
-            eligible: true,
-            ineligible_reason: null,
-          },
-          {
-            target_kind: 'submission',
-            target_id: 302,
-            title: '旧作业提交',
-            subtitle: '已超期课程',
-            course_title: '已超期课程',
-            score: 60,
-            score_max: 100,
-            graded_at: '2026-11-01T08:00:00Z',
-            eligible: false,
-            ineligible_reason: '已超过 7 天申请期',
-          },
-        ],
-      },
+    const row = (id, title) => ({ target_id: id, target_kind: 'submission', title, eligible: true })
+    let finishSlow
+    appeals.candidates = vi.fn(({ q }) => {
+      if (q === '旧关键词') return new Promise(resolve => { finishSlow = resolve })
+      const items = q === '早期项目' ? [row(81, '早期项目')] : [row(1, '最近条目')]
+      return Promise.resolve({ data: { items } })
     })
+    const wrapper = await mountView('/student/notifications?tab=appeals&apply=1')
+    onTestFinished(() => wrapper.unmount())
+    await flushPromises()
+    const search = wrapper.get('#appeal-candidate-search')
+    await search.setValue('旧关键词')
+    await vi.advanceTimersByTimeAsync(350)
+    expect(appeals.candidates).toHaveBeenLastCalledWith({ kind: 'submission', q: '旧关键词' })
+    expect(search.element.disabled).toBe(false)
+    await search.setValue('早')
+    await search.setValue('早期项目')
+    await vi.advanceTimersByTimeAsync(350)
+    await flushPromises()
+    expect(appeals.candidates).not.toHaveBeenCalledWith(expect.objectContaining({ q: '早' }))
+    finishSlow({ data: { items: [row(2, '过期响应')] } })
+    await flushPromises()
+    expect(wrapper.get('.candidate-option').text()).toContain('早期项目')
+    await wrapper.get('.candidate-option').trigger('click')
+    expect(wrapper.get('#manual-appeal-id').element.value).toBe('81')
+    await search.setValue('')
+    await flushPromises()
+    expect(appeals.candidates).toHaveBeenLastCalledWith({ kind: 'submission' })
+    expect(wrapper.get('.candidate-option').text()).toContain('最近条目')
+  })
+
+  it('S07：支持按关键词搜索并点选可申诉记录，以及路由参数自动预填', async ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    onTestFinished(() => vi.useRealTimers())
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockResolvedValue({ data: { items: [] } })
+    const items = [
+      {
+        target_kind: 'submission',
+        target_id: 301,
+        title: '向量标准化',
+        subtitle: '概率论与数理统计实验 · 项目模块作业',
+        course_title: '概率论与数理统计实验',
+        score: 76,
+        score_max: 100,
+        graded_at: '2026-12-22T08:00:00Z',
+        eligible: true,
+        ineligible_reason: null,
+      },
+      {
+        target_kind: 'submission',
+        target_id: 302,
+        title: '旧作业提交',
+        subtitle: '已超期课程',
+        course_title: '已超期课程',
+        score: 60,
+        score_max: 100,
+        graded_at: '2026-11-01T08:00:00Z',
+        eligible: false,
+        ineligible_reason: '已超过 7 天申请期',
+      },
+    ]
+    appeals.candidates = vi.fn(({ q }) => Promise.resolve({ data: {
+      items: q ? items.filter(item => item.title.includes(q)) : items,
+    } }))
 
     // 1) 从详情页携带 query 自动预填并打开抽屉
     const wrapper = await mountView('/student/notifications?tab=appeals&apply=1&target_kind=submission&target_id=77')
@@ -389,6 +426,9 @@ describe('StudentNotificationsView', () => {
 
     // 2) 搜索并选择候选项，自动带入记录 ID
     await wrapper.get('#appeal-candidate-search').setValue('向量')
+    await vi.advanceTimersByTimeAsync(350)
+    await flushPromises()
+    expect(appeals.candidates).toHaveBeenLastCalledWith({ kind: 'submission', q: '向量' })
     const options = wrapper.findAll('.candidate-option')
     expect(options).toHaveLength(1)
     expect(options[0].text()).toContain('向量标准化')
@@ -397,6 +437,7 @@ describe('StudentNotificationsView', () => {
 
     // 3) 清空搜索查看超期不可选项处于禁用态
     await wrapper.get('#appeal-candidate-search').setValue('')
+    await flushPromises()
     const allOptions = wrapper.findAll('.candidate-option')
     expect(allOptions).toHaveLength(2)
     expect(allOptions[1].element.disabled).toBe(true)
