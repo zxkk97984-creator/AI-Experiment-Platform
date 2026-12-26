@@ -1,7 +1,4 @@
-"""练习域迁移与模型一致性检查。
-
-记录 0005 迁移的建表、约束、索引与回滚操作，在临时 SQLite 库运行完整迁移链核对最终列集合。
-"""
+"""Exercise the real practice schema at head and retain the 0005 DDL contract checks."""
 from __future__ import annotations
 
 import importlib.util
@@ -126,24 +123,49 @@ def test_revision_chain_is_declared():
 
 
 def test_upgrade_creates_every_practice_table_with_matching_columns(tmp_path):
-    from migration_stage_support import historical_schema
+    from app.database import create_engine_from_url
+    from migration_stage_support import historical_schema, migrate_file
 
     stub = _run_migration("upgrade")
     assert set(PRACTICE_TABLES) <= set(stub.created_tables)
-    # 最初版本创建表，后续迁移增加 AI 结算列。用完整迁移链检查最终列集合。
-    path = tmp_path / "practice-parity.db"
-    historical_schema(path, "head")
-    engine = sa.create_engine(f"sqlite:///{path}")
+    # 0005 created the domain, but Dec 22 added the AI accounting columns.
+    # Compare the *deployed chain*, not the original CREATE TABLE, to today's ORM.
+    path = tmp_path / "practice.db"
+    historical_schema(path, "20261221_0001")
+    engine = create_engine_from_url(f"sqlite:///{path}")
+    billing = {"ai_reserved_tokens", "ai_price_per_1k", "ai_actual_tokens", "ai_settled_at"}
     try:
-        inspector = sa.inspect(engine)
-        for table_name in PRACTICE_TABLES:
-            model = _model_table(table_name)
-            initial = {arg.name for arg in stub.created_tables[table_name] if isinstance(arg, sa.Column)}
-            columns = {item["name"] for item in inspector.get_columns(table_name)}
-            assert initial <= columns
-            assert columns == model.columns, (
-                f"{table_name} 列不一致: 迁移多 {columns - model.columns} / 模型多 "
-                f"{model.columns - columns}")
+        with engine.begin() as conn:
+            assert billing.isdisjoint(c["name"] for c in sa.inspect(conn).get_columns("practice_submissions"))
+            conn.exec_driver_sql("""INSERT INTO users (id, username, password_hash, real_name, role)
+                VALUES (901, 'historical-author', 'fixture', 'Author', 'teacher'),
+                       (902, 'historical-student', 'fixture', 'Student', 'student')""")
+            conn.exec_driver_sql("""INSERT INTO practice_problems
+                (id,title,difficulty,tags,prompt,public_cases,hidden_tests,test_groups,time_limit_ms,
+                 memory_limit_kb,grading_mode,teacher_constraints,score_cap_rules,function_name,source_kind,
+                 status,total_attempts,distinct_solvers,created_by_id)
+                VALUES (903,'Legacy','easy','[]','Test','[]','[]','[]',100,1024,'ai','{}','{}',
+                        'solve','admin_made','published',1,1,901)""")
+            conn.exec_driver_sql("""INSERT INTO practice_submissions
+                (id,problem_id,student_id,code,client_request_id,request_digest,grading_mode,
+                 grading_status,attempt_count,score,max_score,result_details,counted_for_rank)
+                VALUES (904,903,902,'return 7','legacy-request','legacy-digest','ai',
+                        'completed',1,7,10,'{}',1)""")
+
+        migrate_file(path, "upgrade", "head")
+        with engine.connect() as conn:
+            inspector = sa.inspect(conn)
+            assert set(PRACTICE_TABLES) <= set(inspector.get_table_names())
+            for table in PRACTICE_TABLES:
+                initial = {arg.name for arg in stub.created_tables[table] if isinstance(arg, sa.Column)}
+                columns = {c["name"] for c in inspector.get_columns(table)}
+                assert initial <= columns
+                assert columns == _model_table(table).columns, table
+            assert conn.exec_driver_sql("""SELECT problem_id,student_id,code,score,client_request_id,
+                ai_reserved_tokens,ai_price_per_1k,ai_actual_tokens,ai_settled_at
+                FROM practice_submissions WHERE id=904""").one() == (
+                    903, 902, "return 7", 7, "legacy-request", None, None, None, None)
+            assert conn.exec_driver_sql("PRAGMA foreign_key_check").all() == []
     finally:
         engine.dispose()
 
