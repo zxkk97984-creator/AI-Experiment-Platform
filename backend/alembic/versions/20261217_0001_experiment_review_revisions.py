@@ -95,6 +95,15 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     if _has_table(bind, _TABLE):
+        # The old schema can retain the current score, but cannot represent
+        # grade changes, their reasons, or idempotency receipts. Check before
+        # any DDL (MySQL implicitly commits DDL); see the quiesced migration
+        # procedure in docs/backup-restore.md.
+        if bind.scalar(sa.select(1).select_from(sa.table(_TABLE)).limit(1)) is not None:
+            raise RuntimeError(
+                "Cannot downgrade 20261217_0001: experiment review history exists. "
+                "Use a forward migration or restore a verified pre-upgrade backup."
+            )
         op.drop_table(_TABLE)
     if "review_revision" in _column_names(bind, _SUBMISSION_TABLE):
         with op.batch_alter_table(_SUBMISSION_TABLE) as batch:
