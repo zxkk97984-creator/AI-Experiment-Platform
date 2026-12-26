@@ -55,7 +55,10 @@ const areaPath = path => {
   if (auth.isStudent) return `/student${normalized}`
   return areaPathForRole(auth.isAdmin ? 'admin' : 'teacher', normalized)
 }
-const rosterWritable = computed(() => selected.value?.status === 'active' && !selected.value?.read_only)
+const selectedTermClosed = computed(() => isClosedTerm(selected.value))
+const rosterWritable = computed(() => selected.value?.status === 'active' && !selected.value?.read_only && !selectedTermClosed.value)
+const canChangeOfferingTeacher = computed(() => !selectedTermClosed.value && selected.value?.status !== 'archived' && !selected.value?.read_only)
+const canChangeOfferingStatus = computed(() => !selectedTermClosed.value)
 const releaseLocked = computed(() => !rosterWritable.value || busy.value || !experimentKey.value
   || deliveryLoading.value || deliveryError.value || !bindingReady.value || bindingSaving.value)
 const canRelease = computed(() => !releaseLocked.value
@@ -591,7 +594,7 @@ onBeforeUnmount(() => {
         </div>
         <div v-if="selected" class="ta-page-actions">
           <button v-if="activeSection === 'roster'" type="button" class="ta-btn ta-btn-primary" :disabled="!rosterWritable || !membersReady" @click="focusRosterAdd"><AppIcon name="plus" :size="15" />添加学生</button>
-          <button v-else-if="activeSection === 'tasks' && !auth.isStudent" type="button" class="ta-btn ta-btn-primary" :disabled="busy" @click="focusCopyTask">复制共享任务</button>
+          <button v-else-if="activeSection === 'tasks' && !auth.isStudent" type="button" class="ta-btn ta-btn-primary" :disabled="!rosterWritable || busy" @click="focusCopyTask">复制共享任务</button>
         </div>
       </header>
       <header v-else class="ws-page-head offering-detail-head admin-detail-head">
@@ -1101,6 +1104,9 @@ onBeforeUnmount(() => {
 
           <!-- AD25 & AD73: 授课设置与授权 -->
           <div v-if="auth.isAdmin" v-show="activeSection === 'settings'" class="admin-section admin-settings-section">
+            <div v-if="selectedTermClosed" class="ws-alert is-warning" role="status">
+              当前学期已关闭，教学班处于只读状态，不能变更授课教师、归档或激活。
+            </div>
             <div class="ws-field">
               <label for="admin-settings-reason">操作原因 <span class="req-mark" aria-hidden="true">*</span></label>
               <textarea
@@ -1124,7 +1130,7 @@ onBeforeUnmount(() => {
                       type="button"
                       class="ws-select-trigger admin-picker-btn"
                       aria-label="选择负责教师"
-                      :disabled="busy"
+                      :disabled="busy || !canChangeOfferingTeacher"
                       @click="openPicker('assigned')"
                     >
                       <span>{{ choiceText('assigned') }}</span>
@@ -1138,7 +1144,7 @@ onBeforeUnmount(() => {
                     <button
                       type="button"
                       class="ws-btn"
-                      :disabled="busy || !reason.trim() || !assignmentTeacher"
+                      :disabled="busy || !canChangeOfferingTeacher || !reason.trim() || !assignmentTeacher"
                       @click="update()"
                     >
                       变更授课教师
@@ -1161,7 +1167,7 @@ onBeforeUnmount(() => {
                       v-if="selected.status === 'active'"
                       type="button"
                       class="ws-btn"
-                      :disabled="busy || !reason.trim()"
+                      :disabled="busy || !canChangeOfferingStatus || selected.read_only || !reason.trim()"
                       @click="error = ''; archiveConfirmOpen = true"
                     >
                       归档教学班
@@ -1170,7 +1176,7 @@ onBeforeUnmount(() => {
                       v-else
                       type="button"
                       class="ws-btn ws-btn-primary"
-                      :disabled="busy || !reason.trim()"
+                      :disabled="busy || !canChangeOfferingStatus || !reason.trim()"
                       @click="update('active')"
                     >
                       确认并激活

@@ -99,8 +99,12 @@ const reasonError = computed(() => {
   return ''
 })
 const preview = computed(() => previewAdjustedTotal(props.detail, {
-  a: numericOrShifted(a.value, origA.value), q: numericOrShifted(q.value, origQ.value),
-  useFinal: useFinal.value, final: final.value,
+  f: numericOrShifted(f.value, origF.value),
+  r: numericOrShifted(r.value, origR.value),
+  a: numericOrShifted(a.value, origA.value),
+  q: numericOrShifted(q.value, origQ.value),
+  useFinal: useFinal.value,
+  final: final.value,
 }))
 const previewText = computed(() => {
   const value = preview.value
@@ -357,7 +361,7 @@ function fmtTime(value) { return value ? formatDateTime(value) : '' }
         <form v-else-if="mode === 'adjust'" class="ai-form" @submit.prevent="requestOverride">
           <div class="ai-form-head">
             <h3>调整评分</h3>
-            <button type="button" class="ta-link ai-switch-mode" @click="switchToConfirm">核对无误（不改分）</button>
+            <button v-if="isReview" type="button" class="ta-link ai-switch-mode" @click="switchToConfirm">核对无误（不改分）</button>
           </div>
           <div class="ai-form-grid">
             <label class="ai-field" for="ov-a">

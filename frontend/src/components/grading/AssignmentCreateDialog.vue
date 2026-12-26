@@ -39,9 +39,17 @@ const titleInput = ref(null)
 const courseSelectWrap = ref(null)
 const offeringSelectWrap = ref(null)
 
+function isWritableOffering(o) {
+  if (!o || o.status !== 'active') return false
+  if (o.read_only || o.readonly || o.is_readonly || o.can_write === false) return false
+  const termStatus = String(o.term_status || '').toLowerCase()
+  if (['closed', 'archived', 'ended'].includes(termStatus)) return false
+  return true
+}
+
 const selectedCourse = computed(() => courses.value.find((c) => String(c.id) === String(form.value.course_id)) || null)
 const selectedOffering = computed(() => offerings.value.find((o) => String(o.id) === String(offeringId.value)) || null)
-const courseOfferings = computed(() => offerings.value.filter((o) => String(o.course_id) === String(form.value.course_id) && o.status === 'active'))
+const courseOfferings = computed(() => offerings.value.filter((o) => String(o.course_id) === String(form.value.course_id) && isWritableOffering(o)))
 const selectedEnv = computed(() => envOptions.value.find((o) => Number(o.environment_version_id) === Number(form.value.environment_version_id)) || null)
 const envImportCandidates = computed(() => {
   const seen = new Set()
@@ -186,7 +194,7 @@ async function loadOfferings() {
     offerings.value = []
   }
   if (props.initialOfferingId) {
-    const preset = offerings.value.find((o) => String(o.id) === String(props.initialOfferingId) && o.status === 'active')
+    const preset = offerings.value.find((o) => String(o.id) === String(props.initialOfferingId) && isWritableOffering(o))
     if (preset) {
       form.value.course_id = String(preset.course_id)
       offeringId.value = String(preset.id)
@@ -353,6 +361,9 @@ async function submit() {
   if (!form.value.title.trim()) errors.value.title = '请输入作业名称'
   if (!form.value.course_id || !/^\d+$/.test(String(form.value.course_id))) errors.value.course = '请选择课程，或手动输入课程 ID'
   if (scopeKind.value === 'offering' && !offeringId.value) errors.value.offering = '请选择教学班，或切换为共享课程模板'
+  else if (scopeKind.value === 'offering' && !isWritableOffering(selectedOffering.value)) {
+    errors.value.offering = '所选教学班处于只读或已关闭学期，不能布置作业'
+  }
   if (!canCreate.value) app.showToast('暂无可用环境，请联系管理员', 'error')
   if (Object.keys(errors.value).length) {
     app.showToast(Object.values(errors.value)[0], 'error')

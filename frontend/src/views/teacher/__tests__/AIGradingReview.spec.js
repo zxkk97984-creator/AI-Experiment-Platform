@@ -142,7 +142,7 @@ describe('F06 AI 评分复核列表', () => {
     expect(link.query.return_to).toBe('/teacher/ai-grading?status=review_required&kind=exam&course_id=3&question_id=17&student=%E6%9E%97&page=2')
   })
 
-  it('更改课程/题目/数字学号重置 page=1 并写回 URL；数字学号作为 student_id 发送', async () => {
+  it('更改课程/题目/数字学号重置 page=1 并写回 URL；数字学号作为 student_name 发送以匹配学号/用户名', async () => {
     routeState.query = { page: '3' }
     const wrapper = mountList()
     await flushPromises()
@@ -158,8 +158,8 @@ describe('F06 AI 评分复核列表', () => {
     await wrapper.get('form.filter-bar').trigger('submit')
     await flushPromises()
     listCalls = aiGradingAPI.listGrades.mock.calls.filter(([p]) => p.page_size === 10)
-    expect(listCalls.at(-1)[0]).toMatchObject({ page: 1, student_id: 2462160101 })
-    expect(listCalls.at(-1)[0]).not.toHaveProperty('student_name')
+    expect(listCalls.at(-1)[0]).toMatchObject({ page: 1, student_name: '2462160101' })
+    expect(listCalls.at(-1)[0]).not.toHaveProperty('student_id')
     expect(routerReplace.mock.lastCall[0].query.student).toBe('2462160101')
 
     await wrapper.get('input[aria-label="按题目筛选"]').setValue('19')

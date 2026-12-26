@@ -237,6 +237,10 @@ describe('F03/F04 普通实验评分工作台', () => {
     expect(wrapper.text()).toContain('修订号 4')
     expect(wrapper.text()).toContain('李老师')
     expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(2)
+    // 当前已存在生效分数 88.3，草稿改为 70 且未填改分原因时，须填写改分原因后才允许确认提交
+    expect(wrapper.get('.sm-reconfirm-submit').attributes('disabled')).toBeDefined()
+    await wrapper.get('#conflict-reconfirm-reason').setValue('核对边界条件后调整分数')
+    expect(wrapper.get('.sm-reconfirm-submit').attributes('disabled')).toBeUndefined()
 
     const updated = makeDetail({ score: 70, feedback: '请补全函数，并补充空列表的处理。', review_revision: 5 })
     experimentsAPI.updateReview.mockResolvedValueOnce({ data: updated })
@@ -247,7 +251,9 @@ describe('F03/F04 普通实验评分工作台', () => {
     const firstPayload = experimentsAPI.updateReview.mock.calls[0][1]
     const reconfirmPayload = experimentsAPI.updateReview.mock.calls[2][1]
     expect(firstPayload.expected_revision).toBe(3)
-    expect(reconfirmPayload).toMatchObject({ expected_revision: 4, score: 70, feedback: '请补全函数，并补充空列表的处理。' })
+    expect(reconfirmPayload).toMatchObject({
+      expected_revision: 4, score: 70, feedback: '请补全函数，并补充空列表的处理。', reason: '核对边界条件后调整分数',
+    })
     expect(reconfirmPayload.operation_id).toEqual(expect.any(String))
     expect(reconfirmPayload.operation_id).not.toBe(firstPayload.operation_id)
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
@@ -321,7 +327,17 @@ describe('F03/F04 普通实验评分工作台', () => {
     expect(JSON.stringify(localStorage)).toContain('离线下仍要保留的草稿')
     wrapper.unmount()
 
+    // 侧栏选中只读教学班但详情本身为在教教学班（read_only=false）时不误锁
     contextState.readonly = true
+    experimentsAPI.getSubmission.mockResolvedValueOnce({ data: makeDetail({ read_only: false }) })
+    const activeWithArchivedSidebar = mountPage()
+    await flushPromises()
+    expect(activeWithArchivedSidebar.text()).not.toContain('当前学期已关闭或教学班只读')
+    expect(activeWithArchivedSidebar.get('#review-score').attributes('disabled')).toBeUndefined()
+    activeWithArchivedSidebar.unmount()
+
+    // 详情返回 read_only=true 时禁用全部评分控件
+    experimentsAPI.getSubmission.mockResolvedValueOnce({ data: makeDetail({ read_only: true }) })
     const readonly = mountPage()
     await flushPromises()
     expect(readonly.text()).toContain('当前学期已关闭或教学班只读')

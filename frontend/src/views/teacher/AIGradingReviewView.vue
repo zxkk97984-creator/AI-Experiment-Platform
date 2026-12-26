@@ -183,10 +183,7 @@ function gradeScope() {
   if (filters.kind && filters.entryId) params.entry_id = Number(filters.entryId)
   if (filters.questionId) params.question_id = Number(filters.questionId)
   const student = filters.student.trim()
-  if (student) {
-    if (/^\d+$/.test(student)) params.student_id = Number(student)
-    else params.student_name = student
-  }
+  if (student) params.student_name = student
   return params
 }
 
@@ -578,7 +575,6 @@ onMounted(async () => {
     restoreScroll(`ai-grades:${buildPath(basePath.value, gradeQuery.value)}`)
   }
   restoreGradeFocus()
-  rememberScroll(`ai-grades:${buildPath(basePath.value, gradeQuery.value)}`)
 })
 onBeforeUnmount(() => {
   mounted = false

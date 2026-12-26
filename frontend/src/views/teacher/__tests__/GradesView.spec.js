@@ -503,8 +503,8 @@ describe('单场成绩 GradesView（E06/E07/E09）', () => {
     const confirm = wrapper.get('[data-testid="confirm-force"]')
     confirm.element.click()
     await flushPromises()
-    // 先重读该生最新状态（q=学号），确认仍是同一份作答中的 submission 才发起强交
-    expect(getGradesMock).toHaveBeenCalledWith('5', { page: 1, page_size: 10, q: '2026002' })
+    // 先重读该生最新状态（status=in_progress + q=学号），确认仍是同一份作答中的 submission 才发起强交
+    expect(getGradesMock).toHaveBeenCalledWith('5', { page: 1, page_size: 100, status: 'in_progress', q: '2026002' })
     expect(forceSubmitMock).toHaveBeenCalledTimes(1)
     expect(forceSubmitMock).toHaveBeenCalledWith('5', 12)
     expect(wrapper.get('[data-testid="confirm-force"]').attributes('disabled')).toBeDefined()

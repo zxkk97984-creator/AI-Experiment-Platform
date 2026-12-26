@@ -9,7 +9,7 @@ import TeacherSelect from '../components/teacher/ui/TeacherSelect.vue'
 import GradebookEntryDrawer from '../components/teacher/gradebook/GradebookEntryDrawer.vue'
 import GradebookImpactDialog from '../components/teacher/gradebook/GradebookImpactDialog.vue'
 import { preflightFromError, requestGradebookPreflight } from '../components/teacher/gradebook/preflight.js'
-import { isNavigationApproved, registerDraftSource, useTeacherLeaveGuard } from '../composables/useTeacherLeaveGuard.js'
+import { isNavigationApproved, registerDraftSource } from '../composables/useTeacherLeaveGuard.js'
 import { useAuthStore } from '../stores/auth.js'
 import { gradebookAPI } from '../api/gradebook.js'
 import { downloadBlob, errorMessage } from '../api/accountManagement.js'
@@ -76,10 +76,9 @@ let exportRequestVersion = 0
 let requestedSnapshotId = null
 let configOfferingId = null
 let pendingLeaveNext = null
-let shellResetTimer = null
 let leaveApprovedByShell = false
+let restoringOfferingQuery = false
 
-const { state: leaveState } = useTeacherLeaveGuard()
 const hasAnyEntryDrafts = computed(() => entryDrafts.size > 0)
 const dirtyStudentNames = computed(() => {
   if (!entryDrafts.size) return []
@@ -550,12 +549,12 @@ function returnToDraft() {
   error.value = ''
 }
 function syncOfferingQuery(value) {
-  if (!route?.path || typeof router?.replace !== 'function') return
-  if (String(route.query?.offering_id || '') === String(value || '')) return
+  if (!route?.path || typeof router?.replace !== 'function') return Promise.resolve()
+  if (String(route.query?.offering_id || '') === String(value || '')) return Promise.resolve()
   const query = { ...(route.query || {}) }
   if (value) query.offering_id = String(value)
   else delete query.offering_id
-  router.replace({ path: route.path, query })?.catch?.(() => {})
+  return Promise.resolve(router.replace({ path: route.path, query })).catch(() => {})
 }
 function clearFilters() {
   search.value = ''
@@ -645,12 +644,18 @@ async function loadDraft() {
     if (isCurrentBook(current, selectedOffering)) draftLoading.value = false
   }
 }
+function clearEntryDrafts() {
+  entryDrafts.clear()
+  entryDirty.value = false
+}
 function refresh() {
-  if (configDirty.value) { refreshConfirm.value = true; return }
+  if (configDirty.value || hasAnyEntryDrafts.value) { refreshConfirm.value = true; return }
+  clearEntryDrafts()
   return load({ includeDraft: Boolean(data.value?.draft) })
 }
 function confirmRefresh() {
   refreshConfirm.value = false
+  clearEntryDrafts()
   return load({ includeDraft: Boolean(data.value?.draft) })
 }
 function requestOfferingChange(value) {
@@ -680,14 +685,17 @@ function confirmSwitchOffering() {
   const next = pendingOffering.value
   switchConfirm.value = false
   pendingOffering.value = ''
-  entryDrafts.clear()
-  entryDirty.value = false
+  config.value = normalizeLoadedConfig(data.value?.config)
+  clearEntryDrafts()
   void applyOffering(next)
 }
 function cancelSwitchOffering() {
   switchConfirm.value = false
   pendingOffering.value = ''
-  if (route?.path && String(route.query?.offering_id || '') !== String(offeringId.value)) syncOfferingQuery(offeringId.value)
+  if (route?.path && String(route.query?.offering_id || '') !== String(offeringId.value)) {
+    restoringOfferingQuery = true
+    syncOfferingQuery(offeringId.value).finally(() => { restoringOfferingQuery = false })
+  }
 }
 
 async function loadOfferings() {
@@ -719,7 +727,6 @@ onBeforeUnmount(() => {
   snapshotRequestVersion++
   window.removeEventListener('beforeunload', onBeforeUnload)
   unregisterDraft()
-  if (shellResetTimer) clearTimeout(shellResetTimer)
 })
 function onBeforeUnload(event) {
   if (!configDirty.value && !hasAnyEntryDrafts.value) return
@@ -727,7 +734,7 @@ function onBeforeUnload(event) {
   event.returnValue = ''
 }
 function guardNavigation(next) {
-  if (leaveApprovedByShell || isNavigationApproved() || (!configDirty.value && !hasAnyEntryDrafts.value)) { next(); return }
+  if (restoringOfferingQuery || leaveApprovedByShell || isNavigationApproved() || (!configDirty.value && !hasAnyEntryDrafts.value)) { next(); return }
   pendingLeaveNext = next
   leaveDialogOpen.value = true
 }
@@ -745,19 +752,12 @@ function discardAndLeavePage() {
   leaveDialogOpen.value = false
   const next = pendingLeaveNext
   pendingLeaveNext = null
-  entryDrafts.clear()
-  entryDirty.value = false
+  config.value = normalizeLoadedConfig(data.value?.config)
+  clearEntryDrafts()
   leaveApprovedByShell = true
   next?.()
   setTimeout(() => { leaveApprovedByShell = false }, 300)
 }
-watch(() => leaveState.open, (open, wasOpen) => {
-  if (wasOpen && !open) {
-    leaveApprovedByShell = true
-    if (shellResetTimer) clearTimeout(shellResetTimer)
-    shellResetTimer = setTimeout(() => { leaveApprovedByShell = false; shellResetTimer = null }, 300)
-  }
-})
 watch(() => route.query?.offering_id, value => {
   const requested = String(value || '')
   if (!requested || requested === offeringId.value) return
@@ -798,6 +798,7 @@ async function mutate(action, success, allowReadOnly = false, { refreshDraft = f
 }
 
 function afterConfigSaved() {
+  clearEntryDrafts()
   clearFilters()
   view.value = 'sheet'
   expandedCategories.value = {}
@@ -812,7 +813,7 @@ function commitConfigDirect(payload) {
 function commitRestoreDirect(payload) {
   return mutate(() => gradebookAPI.restoreDefault(offeringId.value, payload),
     '已按课程默认模板重建本班栏目与比例，请重新核对分项。', false, { refreshDraft: true }).then(saved => {
-    if (saved) { restoreReason.value = ''; clearFilters() }
+    if (saved) { clearEntryDrafts(); restoreReason.value = ''; clearFilters() }
     return saved
   })
 }
@@ -1034,6 +1035,7 @@ async function confirmImpact() {
       afterConfigSaved()
     } else {
       message.value = '已按课程默认模板重建本班栏目与比例，请重新核对分项。'
+      clearEntryDrafts()
       restoreReason.value = ''
       clearFilters()
       expandedCategories.value = {}
@@ -1215,7 +1217,10 @@ async function publish(archive = false) {
   const saved = await mutate(() => gradebookAPI[archive ? 'archive' : 'publish'](offeringId.value,
     { expected_revision: data.value.revision, expected_preview_hash: archive ? undefined : data.value.draft?.preview_hash,
       reason: reason.value }), archive ? '当前官方成绩已生成独立归档。' : '成绩已发布，学生现在可查看本人版本。', archive)
-  if (saved && pageActive && offeringId.value === selectedOffering && reason.value === submittedReason) reason.value = ''
+  if (saved && pageActive && offeringId.value === selectedOffering) {
+    if (!archive) clearEntryDrafts()
+    if (reason.value === submittedReason) reason.value = ''
+  }
   return saved
 }
 function openPublishPreview() {
@@ -2060,8 +2065,8 @@ async function locateBlocker(item) {
         <button type="button" class="ta-btn ta-btn-danger" :disabled="busy" @click="confirmRefresh">刷新并放弃</button>
       </template>
     </TeacherDialog>
-    <TeacherDialog :model-value="switchConfirm" title="切换班级前保存计分设置？" size="confirm" :busy="busy" :close-on-backdrop="false" @close="cancelSwitchOffering">
-      <p>当前班级的计分设置尚未保存。切换班级会丢弃这些修改；已发布成绩和分项草稿不受影响。</p>
+    <TeacherDialog :model-value="switchConfirm" :title="configDirty ? '切换班级前保存计分设置？' : '切换班级前保存分项草稿？'" size="confirm" :busy="busy" :close-on-backdrop="false" @close="cancelSwitchOffering">
+      <p>当前班级有未保存的{{ configDirty && hasAnyEntryDrafts ? '计分设置和分项录入草稿' : configDirty ? '计分设置' : '分项录入草稿' }}。切换班级会丢弃这些未保存的修改；已保存的草稿与已发布成绩不受影响。</p>
       <template #footer>
         <button type="button" class="ta-btn ta-btn-ghost" data-cancel :disabled="busy" @click="cancelSwitchOffering">留在本班</button>
         <button type="button" class="ta-btn ta-btn-danger" :disabled="busy" @click="confirmSwitchOffering">放弃并切换</button>

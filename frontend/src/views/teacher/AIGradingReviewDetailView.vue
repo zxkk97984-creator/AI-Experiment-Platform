@@ -88,7 +88,7 @@ const appealOpen = computed(() => openAppeal(detail.value))
 const blockedReason = computed(() => {
   if (accessLost.value) return '你已无权继续复核该评分；草稿仍保留在本机。'
   if (appealOpen.value) return '该评分已有成绩异议正在处理或重评中，请前往“成绩异议”专属流程处理；不能在这里核对无误或调整评分来顺带关闭。'
-  if (detail.value?.read_only || detail.value?.readonly) return '当前成绩为只读，不能调整评分。'
+  if (detail.value?.read_only || detail.value?.readonly || detail.value?.is_readonly) return '当前成绩为只读，不能调整评分。'
   return ''
 })
 const codeLanguageLabel = computed(() => {
@@ -261,9 +261,8 @@ function queueScope(search) {
   for (const key of ['course_id', 'offering_id', 'entry_id', 'question_id']) {
     if (search.get(key)) params[key] = Number(search.get(key))
   }
-  const student = search.get('student')
-  if (student && /^\d+$/.test(student)) params.student_id = Number(student)
-  else if (student) params.student_name = student
+  const student = (search.get('student') || '').trim()
+  if (student) params.student_name = student
   return params
 }
 

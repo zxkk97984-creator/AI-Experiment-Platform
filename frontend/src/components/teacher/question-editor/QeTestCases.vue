@@ -23,6 +23,8 @@ const props = defineProps({
   questionDirty: { type: Boolean, default: false },
   /** 是否展示公开样例运行按钮（考试题暂不提供 sample-run 端点） */
   showRun: { type: Boolean, default: true },
+  /** 只读模式（如已发布作业查看题目详情时） */
+  readonly: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['update:publicCases', 'update:hiddenTests', 'run-sample', 'parse-failed'])
@@ -79,35 +81,94 @@ function generatePytest(rows, fn) {
   return lines.join('\n')
 }
 
-// pytest 代码 → 可视化行（尽力解析；含嵌套参数/复杂断言的行跳过）
+function parsePytestScalar(raw) {
+  const s = String(raw ?? '').trim()
+  if (!s) return { ok: false, value: null }
+  if (s === 'None') return { ok: true, value: null }
+  if (s === 'True') return { ok: true, value: true }
+  if (s === 'False') return { ok: true, value: false }
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) {
+    const num = Number(s)
+    if (Number.isFinite(num)) return { ok: true, value: num }
+  }
+  return { ok: false, value: null }
+}
+
+function parsePytestExpected(raw) {
+  const scalar = parsePytestScalar(raw)
+  if (scalar.ok) return scalar
+  const s = String(raw ?? '').trim()
+  if (/^["[{]/.test(s)) {
+    try {
+      return { ok: true, value: JSON.parse(s) }
+    } catch {
+      return { ok: false, value: null }
+    }
+  }
+  return { ok: false, value: null }
+}
+
+// pytest 代码 → 可视化行（严格无损解析；任何无法完整解析的非空非注释语句都会回退 pytest 模式）
 function parsePytest(code, fn) {
   if (!code || !code.trim()) return { parsed: true, rows: [] }
   const name = fn || 'solution'
-  const lines = code.split('\n')
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const assertRe = new RegExp(`^assert\\s+${escapedName}\\s*\\((.*)\\)\\s*==\\s*(.+)$`)
+  const lines = code.replace(/\r\n?/g, '\n').split('\n')
   const rows = []
   let i = 0
   while (i < lines.length) {
-    const m = /^\s*def\s+test_\w+\s*\(\s*\)\s*:/.exec(lines[i])
-    if (m) {
-      // 收集函数块内行
-      const block = []
-      let k = i + 1
-      while (k < lines.length && /^\s+/.test(lines[k])) { block.push(lines[k].trim()); k++ }
-      // 块内每个 `assert fn(args) == expected` 行都可解析为一个用例
-      const assertRe = new RegExp(`^assert\\s+${name}\\s*\\((.*)\\)\\s*==\\s*(.+)$`)
-      for (const line of block) {
-        const am = assertRe.exec(line)
-        if (!am) continue
-        const argsStr = am[1].trim()
-        const expStr = am[2].trim()
-        // 简单参数才解析（含嵌套结构则跳过该行，保留给 pytest 模式）
-        if (!argsStr || /[[{"']/.test(argsStr)) continue
-        const args = argsStr.split(',').map((x) => x.trim()).map(parseCellValue)
-        rows.push({ args, expected: parseCellValue(expStr), desc: '', _key: nextKey() })
+    const rawLine = lines[i]
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith('#')) {
+      i++
+      continue
+    }
+    const m = /^def\s+test_\w+\s*\(\s*\)\s*:\s*(?:#.*)?$/.exec(rawLine)
+    if (!m) {
+      return { parsed: false, rows: [] }
+    }
+    // 收集函数块内行（允许块内空行与注释行）
+    const block = []
+    let k = i + 1
+    while (k < lines.length) {
+      const line = lines[k]
+      if (!line.trim()) {
+        k++
+        continue
       }
-      i = k
-    } else i++
+      if (/^\s+/.test(line)) {
+        block.push(line.trim())
+        k++
+        continue
+      }
+      break
+    }
+    let blockAsserts = 0
+    for (const line of block) {
+      if (!line || line.startsWith('#')) continue
+      const am = assertRe.exec(line)
+      if (!am) return { parsed: false, rows: [] }
+      const argsStr = am[1].trim()
+      const expStr = am[2].trim()
+      // 仅无损支持非空简单标量参数；含容器/字符串/括号/关键字参数等统一保留在 pytest 模式
+      if (!argsStr || /[[{"'()=]/.test(argsStr)) return { parsed: false, rows: [] }
+      const rawArgs = argsStr.split(',').map((x) => x.trim())
+      const args = []
+      for (const rawArg of rawArgs) {
+        const parsedArg = parsePytestScalar(rawArg)
+        if (!parsedArg.ok) return { parsed: false, rows: [] }
+        args.push(parsedArg.value)
+      }
+      const parsedExp = parsePytestExpected(expStr)
+      if (!parsedExp.ok) return { parsed: false, rows: [] }
+      rows.push({ args, expected: parsedExp.value, desc: '', _key: nextKey() })
+      blockAsserts += 1
+    }
+    if (blockAsserts === 0) return { parsed: false, rows: [] }
+    i = k
   }
+  if (!rows.length) return { parsed: false, rows: [] }
   return { parsed: true, rows }
 }
 
@@ -148,6 +209,7 @@ function emitPublic() {
 }
 
 function startAdd() {
+  if (props.readonly) return
   const row = { _key: nextKey(), args: [], expected: null, desc: '' }
   rows.value.push(row)
   editingKey.value = row._key
@@ -157,6 +219,7 @@ function startAdd() {
 }
 
 function startEdit(row) {
+  if (props.readonly) return
   editingKey.value = row._key
   editingBuf.value = {
     args: (row.args || []).map(formatValue),
@@ -199,6 +262,7 @@ function saveEdit() {
 }
 
 function askDelete(key) {
+  if (props.readonly) return
   if (confirmDeleteKey.value === key) {
     rows.value = rows.value.filter((r) => r._key !== key)
     confirmDeleteKey.value = null
@@ -211,6 +275,7 @@ function askDelete(key) {
 }
 
 function doImport() {
+  if (props.readonly) return
   let arr
   try { arr = JSON.parse(importText.value) } catch { importError.value = 'JSON 解析失败，请检查格式'; return }
   if (!Array.isArray(arr)) { importError.value = '必须是 JSON 数组，如 [{"args": [1, 2], "expected": 3}]'; return }
@@ -254,7 +319,7 @@ function emitHidden(text) {
 // 挂载时：尝试把已有 pytest 解析为可视化行，失败则进入 pytest 模式保留原文
 {
   const parsed = parsePytest(props.hiddenTests, props.functionName)
-  if (parsed.rows.length) {
+  if (parsed.parsed && parsed.rows.length) {
     privateRows.value = parsed.rows
     privateTab.value = 'visual'
   } else if (props.hiddenTests.trim()) {
@@ -263,6 +328,7 @@ function emitHidden(text) {
 }
 
 function privateStartEdit(row) {
+  if (props.readonly) return
   privateEditingKey.value = row._key
   privateEditingBuf.value = {
     args: (row.args || []).map(formatValue),
@@ -302,6 +368,7 @@ function privateSaveEdit() {
 }
 
 function privateAskDelete(key) {
+  if (props.readonly) return
   if (privateConfirmKey.value === key) {
     privateRows.value = privateRows.value.filter((r) => r._key !== key)
     privateConfirmKey.value = null
@@ -315,6 +382,7 @@ function privateAskDelete(key) {
 }
 
 function privateAddRow() {
+  if (props.readonly) return
   const row = { _key: nextKey(), args: [], expected: null, desc: '' }
   privateRows.value.push(row)
   privateEditingKey.value = row._key
@@ -323,6 +391,7 @@ function privateAddRow() {
 }
 
 function privateDoImport() {
+  if (props.readonly) return
   let arr
   try { arr = JSON.parse(privateImportText.value) } catch { privateImportError.value = 'JSON 解析失败，请检查格式'; return }
   if (!Array.isArray(arr)) { privateImportError.value = '必须是 JSON 数组，如 [{"args": [1, 2], "expected": 3}]'; return }
@@ -348,19 +417,19 @@ function emitPrivate() {
   emit('update:hiddenTests', generatePytest(privateRows.value, props.functionName))
 }
 
-// 模式切换：visual → pytest 时用当前表格生成代码；pytest → visual 时尽力解析
-function switchPrivateTab(tab) {
-  if (tab === privateTab.value) return
-  if (tab === 'pytest') {
+// 模式切换：visual → pytest 时用当前表格生成代码；pytest → visual 时严格无损解析
+function switchPrivateTab(targetTab) {
+  if (targetTab === privateTab.value) return
+  if (targetTab === 'pytest') {
     privatePytestText.value = generatePytest(privateRows.value, props.functionName)
-    privateTab.value = tab
-    emitHidden(privatePytestText.value)
+    privateTab.value = targetTab
+    if (!props.readonly) emitHidden(privatePytestText.value)
   } else {
     const parsed = parsePytest(privatePytestText.value, props.functionName)
-    if (parsed.rows.length || !privatePytestText.value.trim()) {
+    if (parsed.parsed && (parsed.rows.length || !privatePytestText.value.trim())) {
       privateRows.value = parsed.rows
-      privateTab.value = tab
-      emitHidden(generatePytest(parsed.rows, props.functionName))
+      privateTab.value = targetTab
+      if (!props.readonly) emitHidden(generatePytest(parsed.rows, props.functionName))
     } else {
       // 无法解析：保留 pytest 模式，数据不动
       emit('parse-failed')
@@ -370,7 +439,7 @@ function switchPrivateTab(tab) {
 
 // pytest 模式内容变化 → 同步父组件
 watch(privatePytestText, (v) => {
-  if (privateTab.value === 'pytest') emitHidden(v)
+  if (!props.readonly && privateTab.value === 'pytest') emitHidden(v)
 })
 
 // ── 运行测试结果文案（兼容全部 AssignmentSampleRunResponse 状态） ────
@@ -464,8 +533,8 @@ const privateImportError = ref('')
     <div v-if="tab === 'public'" class="qe-cases__body">
       <div class="qe-cases__toolbar">
         <div class="qe-cases__tools">
-          <button type="button" class="btn btn-sm btn-outline" @click="startAdd">+ 添加样例</button>
-          <button type="button" class="btn btn-sm btn-outline" @click="importOpen = !importOpen">
+          <button type="button" class="btn btn-sm btn-outline" :disabled="readonly" @click="startAdd">+ 添加样例</button>
+          <button type="button" class="btn btn-sm btn-outline" :disabled="readonly" @click="importOpen = !importOpen">
             {{ importOpen ? '收起导入' : '批量导入' }}
           </button>
           <button
@@ -562,8 +631,8 @@ const privateImportError = ref('')
                 <td class="qe-cases__cell qe-cases__cell--mono qe-cases__cell--exp">{{ formatValue(row.expected) }}</td>
                 <td class="qe-cases__cell qe-cases__cell--desc">{{ row.desc || '—' }}</td>
                 <td class="qe-cases__ops">
-                  <button type="button" class="qe-cases__op" @click="startEdit(row)">编辑</button>
-                  <button type="button" class="qe-cases__op qe-cases__op--del" @click="askDelete(row._key)">
+                  <button type="button" class="qe-cases__op" :disabled="readonly" @click="startEdit(row)">编辑</button>
+                  <button type="button" class="qe-cases__op qe-cases__op--del" :disabled="readonly" @click="askDelete(row._key)">
                     {{ confirmDeleteKey === row._key ? '确认删除？' : '删除' }}
                   </button>
                 </td>
@@ -614,8 +683,8 @@ const privateImportError = ref('')
       <template v-if="privateTab === 'visual'">
         <div class="qe-cases__toolbar">
           <div class="qe-cases__tools">
-            <button type="button" class="btn btn-sm btn-outline" @click="privateAddRow">+ 添加用例</button>
-            <button type="button" class="btn btn-sm btn-outline" @click="privateImportOpen = !privateImportOpen">
+            <button type="button" class="btn btn-sm btn-outline" :disabled="readonly" @click="privateAddRow">+ 添加用例</button>
+            <button type="button" class="btn btn-sm btn-outline" :disabled="readonly" @click="privateImportOpen = !privateImportOpen">
               {{ privateImportOpen ? '收起导入' : '批量导入' }}
             </button>
           </div>
@@ -684,8 +753,8 @@ const privateImportError = ref('')
                   <td class="qe-cases__cell qe-cases__cell--mono qe-cases__cell--exp">{{ formatValue(row.expected) }}</td>
                   <td class="qe-cases__cell qe-cases__cell--desc">{{ row.desc || '—' }}</td>
                   <td class="qe-cases__ops">
-                    <button type="button" class="qe-cases__op" @click="privateStartEdit(row)">编辑</button>
-                    <button type="button" class="qe-cases__op qe-cases__op--del" @click="privateAskDelete(row._key)">
+                    <button type="button" class="qe-cases__op" :disabled="readonly" @click="privateStartEdit(row)">编辑</button>
+                    <button type="button" class="qe-cases__op qe-cases__op--del" :disabled="readonly" @click="privateAskDelete(row._key)">
                       {{ privateConfirmKey === row._key ? '确认删除？' : '删除' }}
                     </button>
                   </td>
@@ -711,7 +780,7 @@ const privateImportError = ref('')
 
       <!-- pytest 高级模式：深色代码编辑器，固定高度 + 内部滚动 -->
       <template v-else>
-        <QeCodeEditor v-model="privatePytestText" :height="320" placeholder="# 私有测试（pytest）&#10;def test_add():&#10;    assert add(1, 2) == 3" />
+        <QeCodeEditor v-model="privatePytestText" :height="320" :readonly="readonly" placeholder="# 私有测试（pytest）&#10;def test_add():&#10;    assert add(1, 2) == 3" />
         <p class="qe-cases__code-hint">保存时按 pytest 代码原样提交；切换回可视化模式会自动转换（复杂断言可能无法解析）</p>
       </template>
     </div>
@@ -892,7 +961,7 @@ const privateImportError = ref('')
 
 .qe-cases__table td {
   padding: 6px 10px;
-  border-bottom: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--border);
   vertical-align: middle;
 }
 

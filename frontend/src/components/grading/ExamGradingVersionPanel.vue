@@ -80,6 +80,21 @@ function isReady(data) {
 const preflightBlocking = computed(() => blockersOf(preflight.value))
 const preflightWarnings = computed(() => warningsOf(preflight.value))
 const preflightReady = computed(() => isReady(preflight.value))
+const rawBlockers = computed(() => {
+  const raw = preflight.value?.blocking_items ?? preflight.value?.blockers ?? preflight.value?.blocking ?? preflight.value?.issues ?? []
+  return Array.isArray(raw) ? raw : (raw ? [raw] : [])
+})
+function isActivationExpectedBlocker(item) {
+  if (typeof item === 'string') return /在途|排队或判题中/.test(item)
+  return item?.code === 'IN_FLIGHT_GRADING' || item?.code === 'GRADING_VERSION_NOT_ACTIVE'
+    || item?.reason === 'in_flight_grading' || item?.reason === 'status_confirmed_not_active'
+    || /在途|排队或判题中/.test(String(item?.message || ''))
+}
+function isInFlightBlocker(item) {
+  if (typeof item === 'string') return /在途|排队或判题中/.test(item)
+  return item?.code === 'IN_FLIGHT_GRADING' || item?.reason === 'in_flight_grading'
+    || /在途|排队或判题中/.test(String(item?.message || ''))
+}
 const impact = computed(() => {
   const p = preflight.value || {}
   return {
@@ -370,20 +385,34 @@ function confirm(version) {
 }
 
 async function activate(version) {
+  error.value = ''
   await loadPreflight()
   emitState()
   const blocked = Boolean(preflight.value) && !preflightReady.value
-  const reasons = blocked ? preflightBlocking.value.join('；') : ''
+  const raw = rawBlockers.value
+  const onlyExpected = !blocked || (raw.length
+    ? raw.every(isActivationExpectedBlocker)
+    : impact.value.inFlight > 0)
+  if (blocked && !onlyExpected) {
+    const hardReasons = raw
+      .filter((item) => !isActivationExpectedBlocker(item))
+      .map((item) => (typeof item === 'string' ? item : item?.message || item?.detail || item?.reason || item?.label || item?.code || ''))
+      .filter(Boolean)
+    error.value = `暂不能启用${versionLabel(version)}：${(hardReasons.length ? hardReasons : preflightBlocking.value).join('；') || '仍有阻塞项未处理'}`
+    return
+  }
+  const needsAck = blocked && (impact.value.inFlight > 0 || raw.some(isInFlightBlocker))
+  const reasons = needsAck ? preflightBlocking.value.join('；') : ''
   pendingAction.value = {
     title: `启用${versionLabel(version)}？`,
-    message: blocked
+    message: needsAck
       ? `影响面核查未通过：${reasons || '存在在途任务'}。确认继续将显式确认忽略在途任务的影响。`
       : '启用后新提交绑定该版本；同题旧的启用版本将自动退役（历史绑定与已开始考试不受影响）。',
-    confirmText: blocked ? '仍然启用' : '启用',
-    danger: blocked,
+    confirmText: needsAck ? '仍然启用' : '启用',
+    danger: needsAck,
     fingerprint: version.spec_digest,
     impact: { ...impact.value },
-    run: () => gradingVersionsAPI.activate(version.id, { acknowledgeInFlight: blocked, kind: props.kind }),
+    run: () => gradingVersionsAPI.activate(version.id, { acknowledgeInFlight: needsAck, kind: props.kind }),
     success: `${versionLabel(version)}已启用`,
   }
 }

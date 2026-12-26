@@ -128,8 +128,8 @@ function formSnapshot() {
   return JSON.stringify({ form: form.value, aiDraft: activeId.value === 'new' ? aiDraft.value : null })
 }
 function markFormClean() { cleanSnapshot.value = formSnapshot() }
-const questionDirty = computed(() => Boolean(pendingConfigId.value)
-  || (activeId.value !== null && formSnapshot() !== cleanSnapshot.value))
+const questionDirty = computed(() => assignmentDraft.value && (Boolean(pendingConfigId.value)
+  || (activeId.value !== null && formSnapshot() !== cleanSnapshot.value)))
 
 // ── 编辑器内导航 ─────────────────────────────────────────────────────────
 const mainPanel = ref('question')
@@ -1096,7 +1096,7 @@ async function fetch({ resyncActive = false } = {}) {
     app.showToast('加载失败', 'error')
   } finally {
     loading.value = false
-    if (!loadError.value && activeId.value === null && questions.value.length === 0) {
+    if (!loadError.value && activeId.value === null && questions.value.length === 0 && assignmentDraft.value) {
       resetToNextQuestion()
       nextTick(() => document.getElementById('qe-title-input')?.focus?.())
     }
@@ -1169,7 +1169,7 @@ function focusEditorField(key) {
 async function requestQuestionSwitch(action, { label = '切换题目' } = {}) {
   void label
   if (questionBusy.value || questionSwitchBusy.value) return false
-  if (!assignmentDraft.value) return false
+  if (!assignmentDraft.value) return action()
   if (pendingConfigId.value) {
     const ok = await askConfirm({
       key: 'pending-config', title: 'AI 配置尚未保存',
@@ -1212,6 +1212,7 @@ function userOpenEdit(q, { panel = 'question', scrollAi = false } = {}) {
   })
 }
 function startNew() {
+  if (!assignmentDraft.value) return Promise.resolve(false)
   return requestQuestionSwitch(() => {
     resetToNextQuestion()
     mainPanel.value = 'question'
@@ -1963,7 +1964,7 @@ defineExpose({
                 title="编辑当前题目"
                 @click="enterQuestionEditor"
               >编辑</button>
-              <button type="button" class="ta-btn ta-btn-primary" data-testid="save-all" :disabled="!assignmentDraft || questionBusy || !isDirty" @click="onManualSave">
+              <button type="button" class="ta-btn ta-btn-primary" data-testid="save-all" :disabled="(!assignmentDraft && !dueDirty) || questionBusy || !isDirty" @click="onManualSave">
                 {{ saving || audienceSaving || envSaving || scheduleSaving ? '保存中…' : '保存修改' }}
               </button>
             </div>
@@ -1986,7 +1987,7 @@ defineExpose({
                 <h2 class="qe-question-title">第 {{ currentQuestionNumber }} 题 · {{ form.title || '未命名题目' }}</h2>
                 <div class="qe-question-head-tools">
                   <button v-if="editingId" type="button" class="ta-link qe-jump-ai" data-testid="jump-ai-config" @click="scrollToAiConfig">AI 配置</button>
-                  <span class="qe-question-state">{{ questionDirty ? '有未保存的修改' : (editingId ? '已保存' : '新题目') }}</span>
+                  <span class="qe-question-state">{{ !assignmentDraft ? '已发布（只读）' : questionDirty ? '有未保存的修改' : (editingId ? '已保存' : '新题目') }}</span>
                 </div>
               </div>
 
@@ -2006,7 +2007,7 @@ defineExpose({
                 <div class="qe-grid-2">
                   <div class="ta-field">
                     <label for="qe-title-input">题目标题 <span class="qe-req">*</span></label>
-                    <input id="qe-title-input" v-model="form.title" class="ta-input" placeholder="如: 两数之和" :aria-invalid="Boolean(fieldErrors.title) || undefined" @input="clearError('title')" />
+                    <input id="qe-title-input" v-model="form.title" class="ta-input" :disabled="!assignmentDraft" placeholder="如: 两数之和" :aria-invalid="Boolean(fieldErrors.title) || undefined" @input="clearError('title')" />
                     <p v-if="fieldErrors.title" class="ta-error" role="alert">{{ fieldErrors.title }}</p>
                   </div>
                   <div class="ta-field">
@@ -2014,13 +2015,23 @@ defineExpose({
                       函数签名
                       <span class="qe-fn-state" :class="{ 'qe-fn-state--err': fnParseState.includes('未识别') }">{{ fnParseState }}</span>
                     </label>
-                    <input id="qe-signature-input" v-model="form.signature" class="ta-input" placeholder="def add(a: int, b: int) -> int（自动识别函数名）" :aria-invalid="Boolean(fieldErrors.function_name) || undefined" @input="clearError('function_name')" />
+                    <input id="qe-signature-input" v-model="form.signature" class="ta-input" :disabled="!assignmentDraft" placeholder="def add(a: int, b: int) -> int（自动识别函数名）" :aria-invalid="Boolean(fieldErrors.function_name) || undefined" @input="clearError('function_name')" />
                     <p v-if="fieldErrors.function_name" class="ta-error" role="alert">{{ fieldErrors.function_name }}</p>
                   </div>
                 </div>
                 <div class="ta-field qe-md-group">
                   <label>题目内容（Markdown）</label>
-                  <QeMarkdownEditor v-model="form.description" :height="200" />
+                  <QeMarkdownEditor v-if="assignmentDraft" v-model="form.description" :height="200" />
+                  <textarea
+                    v-else
+                    id="qe-description-readonly"
+                    class="ta-textarea"
+                    :value="form.description"
+                    rows="8"
+                    readonly
+                    disabled
+                    aria-label="题目内容（只读）"
+                  ></textarea>
                 </div>
               </section>
 
@@ -2035,7 +2046,14 @@ defineExpose({
                     </button>
                   </div>
                 </div>
-                <QeCodeEditor v-model="form.starter_code" :fullscreen="fullscreenCode" :height="380" placeholder="def add(a, b):&#10;    # TODO&#10;    pass" />
+                <QeCodeEditor
+                  :model-value="form.starter_code"
+                  :fullscreen="fullscreenCode"
+                  :height="380"
+                  :readonly="!assignmentDraft"
+                  placeholder="def add(a, b):&#10;    # TODO&#10;    pass"
+                  @update:model-value="(val) => { if (assignmentDraft) form.starter_code = val }"
+                />
                 <p class="ta-help"><AppIcon name="drag" :size="14" /> 拖动右下角手柄调整编辑器高度；编辑器内部滚动，长代码不撑高页面。</p>
               </section>
 
@@ -2058,8 +2076,9 @@ defineExpose({
                   :question-id="editingId ? Number(editingId) : null"
                   :question-dirty="questionDirty"
                   :run-result="runResult"
-                  @update:public-cases="publicCasesArr = $event"
-                  @update:hidden-tests="form.hidden_tests = $event"
+                  :readonly="!assignmentDraft"
+                  @update:public-cases="(val) => { if (assignmentDraft) publicCasesArr = val }"
+                  @update:hidden-tests="(val) => { if (assignmentDraft) form.hidden_tests = val }"
                   @run-sample="runSample"
                   @parse-failed="app.showToast('当前 pytest 代码无法解析为可视化用例，请使用 pytest 模式', 'error')"
                 />
@@ -2075,17 +2094,17 @@ defineExpose({
                 <div class="qe-run-grid">
                   <div class="ta-field">
                     <label>超时 (ms)</label>
-                    <input v-model.number="form.time_limit_ms" class="ta-input" type="number" min="100" />
+                    <input v-model.number="form.time_limit_ms" class="ta-input" type="number" min="100" :disabled="!assignmentDraft" />
                   </div>
                   <div class="ta-field">
                     <label>内存限制 (MB)</label>
-                    <input v-model.number="form.memory_limit_mb" class="ta-input" type="number" min="64" />
+                    <input v-model.number="form.memory_limit_mb" class="ta-input" type="number" min="64" :disabled="!assignmentDraft" />
                   </div>
                 </div>
                 <div v-if="memoryWarning" class="ta-alert is-warning qe-memory-warn" role="alert">
                   <p><AppIcon name="warning" :size="14" /> {{ memoryWarning }}</p>
                   <p class="ta-help">当前内存低于环境最低要求，建议自动调整。</p>
-                  <button type="button" class="ta-btn ta-btn-sm" @click="applyRecommendedMemory">使用推荐值</button>
+                  <button type="button" class="ta-btn ta-btn-sm" :disabled="!assignmentDraft" @click="applyRecommendedMemory">使用推荐值</button>
                 </div>
                 <p v-if="effectiveEnv" class="qe-info">
                   本题有效环境：{{ effectiveEnv.display_name }} v{{ effectiveEnv.version_number }} 最低内存 {{ effectiveEnv.minimum_memory_mb }} MB；导入规则：{{ assignmentPolicyLabel }}
