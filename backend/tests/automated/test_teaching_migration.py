@@ -340,7 +340,19 @@ def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch
             _assert_old_facts(connection)
         # Real MySQL ALTERs keep FK checks enabled, unlike SQLite batch rebuilds.
         migrate_url(configured, 'upgrade', '20261003_0001')
-        # 收敛到当前 head：新增迁移（认领代次/结果修订号）自动纳入覆盖。
+        # A real InnoDB FK may have no other supporting index after this revision.
+        # Round-trip exactly this migration before checking the evolving head.
+        migrate_url(configured, 'upgrade', '20261221_0001')
+        migrate_url(configured, 'downgrade', '20261217_0001')
+        with engine.connect() as connection:
+            inspector = sa.inspect(connection)
+            run_indexes = {i['name']: i['column_names'] for i in inspector.get_indexes('lab_runs')}
+            fks = {tuple(fk['constrained_columns']) for fk in inspector.get_foreign_keys('lab_runs')}
+            for column in ('record_id', 'submission_id'):
+                assert f'ix_lab_runs_{column}' not in run_indexes
+                assert any(cols[:1] == [column] for cols in run_indexes.values())
+                assert (column,) in fks
+            _assert_old_facts(connection)
         migrate_url(configured, 'upgrade', 'head')
         with engine.connect() as connection:
             _assert_old_facts(connection)

@@ -78,6 +78,26 @@ const appealKindLabels = {
   practice_submission: '练习提交',
 }
 
+const appealTarget = computed(() => {
+  const { target_kind: kind, target_id: id } = route.query
+  if (typeof kind !== 'string' || !Object.hasOwn(appealKindLabels, kind) ||
+      typeof id !== 'string' || !/^[1-9]\d*$/.test(id)) return null
+  return { kind, id }
+})
+
+const visibleAppeals = computed(() => {
+  const target = appealTarget.value
+  if (!target) return appeals.value
+  return appeals.value.filter(row => row.target_kind === target.kind && String(row.target_id) === target.id)
+})
+
+function showAllAppeals() {
+  const query = { ...route.query }
+  delete query.target_kind
+  delete query.target_id
+  return router.replace({ path: route.path, query })
+}
+
 const typeLabels = {
   grading: '评分',
   appeal: '成绩异议',
@@ -97,16 +117,6 @@ const visibleItems = computed(() => {
 })
 
 const applyReasonLength = computed(() => applyForm.reason.trim().length)
-
-const filteredCandidates = computed(() => {
-  const kw = candidateSearch.value.trim().toLowerCase()
-  const list = appealCandidates.value
-  if (!kw) return list
-  return list.filter((item) => {
-    const hay = `${item.title || ''} ${item.subtitle || ''} ${item.course_title || ''} #${item.target_id} ${item.target_id}`.toLowerCase()
-    return hay.includes(kw)
-  })
-})
 
 const selectedCandidate = computed(() => {
   const tid = parsePositiveIntId(applyForm.target_id)
@@ -185,31 +195,37 @@ function applyRoutePrefill(query, { openIfRequested = false } = {}) {
   }
 }
 
-async function loadCandidates() {
-  if (typeof appealsAPI.candidates !== 'function') {
-    appealCandidates.value = []
-    candidatesError.value = ''
-    candidatesLoading.value = false
-    return
-  }
-  const req = ++candidatesSeq
-  candidatesLoading.value = true
-  candidatesError.value = ''
+async function loadCandidates(kind, q, req) {
   try {
-    const res = await appealsAPI.candidates({ kind: applyForm.target_kind })
+    const res = await appealsAPI.candidates(q ? { kind, q } : { kind })
     if (req !== candidatesSeq) return
     appealCandidates.value = Array.isArray(res?.data?.items)
-      ? res.data.items.filter(item => item.target_kind === applyForm.target_kind)
+      ? res.data.items.filter(item => item.target_kind === kind)
       : []
   } catch {
-    if (req === candidatesSeq) {
-      appealCandidates.value = []
-      candidatesError.value = '暂无法加载可申诉记录，你仍可手动输入成绩记录 ID。'
-    }
+    if (req === candidatesSeq) candidatesError.value = '暂无法加载可申诉记录，你仍可手动输入成绩记录 ID。'
   } finally {
     if (req === candidatesSeq) candidatesLoading.value = false
   }
 }
+
+// Query the same source that enforces eligibility and ordering. The initial
+// result is a capped shortlist, not the student's entire searchable history.
+watch([applyDrawerOpen, () => applyForm.target_kind, () => candidateSearch.value.trim()], (
+  [open, kind, q], [wasOpen, oldKind], onCleanup,
+) => {
+  const req = ++candidatesSeq
+  appealCandidates.value = []
+  candidatesError.value = ''
+  candidatesLoading.value = open && typeof appealsAPI.candidates === 'function'
+  if (!candidatesLoading.value) return
+  if (!q || !wasOpen || kind !== oldKind) {
+    loadCandidates(kind, q, req)
+    return
+  }
+  const timer = setTimeout(() => loadCandidates(kind, q, req), 250)
+  onCleanup(() => clearTimeout(timer))
+})
 
 function selectCandidate(item) {
   if (!item || item.eligible === false) return
@@ -394,7 +410,6 @@ function openApplyDrawer() {
   candidateSearch.value = ''
   if (!applyForm.target_id) applyRoutePrefill(route.query)
   applyDrawerOpen.value = true
-  loadCandidates()
 }
 
 function closeApplyDrawer() {
@@ -478,7 +493,6 @@ watch(() => [loading.value, unreadCount.value], ([isLoading, count]) => {
 watch(() => applyForm.target_kind, () => {
   applyFieldErrors.target_kind = ''
   applySubmitError.value = ''
-  if (applyDrawerOpen.value) loadCandidates()
 })
 
 watch(() => applyForm.target_id, () => {
@@ -679,17 +693,21 @@ onBeforeUnmount(() => {
 
       <template v-else>
         <section aria-label="我的成绩异议" class="appeals-section">
+          <p v-if="appealTarget" class="ws-page-sub">
+            当前查看：{{ appealKindLabel(appealTarget.kind) }} #{{ appealTarget.id }}。
+            <button type="button" class="ws-link" @click="showAllAppeals">查看全部异议</button>
+          </p>
           <DashboardAsyncState
             :loading="appealsLoading"
             :error="appealsFailed"
-            :empty="appeals.length === 0"
-            empty-title="还没有提交过成绩异议"
-            empty-body="点击右上角「申请成绩异议」或在可申诉的提交详情页发起复核。"
+            :empty="visibleAppeals.length === 0"
+            :empty-title="appealTarget ? '最近的记录中未找到本次提交的异议' : '还没有提交过成绩异议'"
+            :empty-body="appealTarget ? '' : '点击右上角「申请成绩异议」或在可申诉的提交详情页发起复核。'"
             @retry="loadAppeals"
           >
             <div class="appeal-list">
               <article
-                v-for="appeal in appeals"
+                v-for="appeal in visibleAppeals"
                 :key="appeal.id"
                 class="appeal-card"
                 :data-status="appeal.status"
@@ -870,16 +888,17 @@ onBeforeUnmount(() => {
               v-model="candidateSearch"
               type="search"
               class="ws-input candidate-search-input"
-              :disabled="applying || candidatesLoading"
+              :disabled="applying"
+              maxlength="120"
               placeholder="按题目、课程或记录 ID 搜索可申诉记录…"
               aria-label="搜索可申诉的成绩记录"
             />
           </div>
           <p v-if="candidatesLoading" class="ws-help" role="status">正在加载可申诉的成绩记录…</p>
           <p v-else-if="candidatesError" class="ws-help">{{ candidatesError }}</p>
-          <div v-else-if="filteredCandidates.length" class="candidate-list" role="listbox" aria-label="可申诉成绩记录列表">
+          <div v-else-if="appealCandidates.length" class="candidate-list" role="listbox" aria-label="可申诉成绩记录列表">
             <button
-              v-for="item in filteredCandidates"
+              v-for="item in appealCandidates"
               :key="`${item.target_kind}-${item.target_id}`"
               type="button"
               class="candidate-option"

@@ -65,6 +65,7 @@ function mountView() {
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
+  accountMock.history.mockReset()
   routerState.query = {}
   if (routerState.route) routerState.route.query = routerState.query
   routerState.replace.mockResolvedValue(undefined)
@@ -181,6 +182,68 @@ describe('提交与反馈 FeedbackListView（参考图 01）', () => {
     await links[1].trigger('click')
     expect(routerState.push).toHaveBeenNthCalledWith(1, '/student/history/experiment/21')
     expect(routerState.push).toHaveBeenNthCalledWith(2, '/student/history/experiment/22')
+  })
+
+  it('首次加载往期记录时切换类型，迟到的全部记录不能显示在仅实验下', async ({ onTestFinished }) => {
+    dashboardMock.student.mockResolvedValue(feedbackData())
+    let finishOld
+    const row = (kind, title) => ({ kind, submission_id: 1, entry_title: title })
+    accountMock.history
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockResolvedValueOnce({ data: { total: 1, items: [row('experiment', '实验快照')] } })
+    const wrapper = mountView()
+    onTestFinished(() => wrapper.unmount())
+    await flushPromises()
+    await wrapper.get('.history-head button').trigger('click')
+    await wrapper.get('.filter-type').setValue('experiment')
+    await flushPromises()
+    expect(accountMock.history).toHaveBeenLastCalledWith({ page: 1, page_size: 10, kind: 'experiment' })
+    finishOld({ data: { total: 1, items: [row('assignment', '旧作业快照')] } })
+    await flushPromises()
+    const history = wrapper.get('.history-section')
+    expect(history.text()).toContain('实验快照')
+    expect(history.text()).not.toContain('旧作业快照')
+  })
+
+  it('切换类型后不留旧的可点击记录；失败可以直接重试当前筛选', async ({ onTestFinished }) => {
+    dashboardMock.student.mockResolvedValue(feedbackData())
+    let rejectLoad
+    accountMock.history
+      .mockResolvedValueOnce({ data: { total: 1, items: [{ kind: 'assignment', submission_id: 4, entry_title: '旧作业' }] } })
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectLoad = reject }))
+      .mockResolvedValueOnce({ data: { total: 1, items: [{ kind: 'exam', submission_id: 7, entry_title: '新考试' }] } })
+    const wrapper = mountView()
+    onTestFinished(() => wrapper.unmount())
+    await flushPromises()
+    await wrapper.get('.history-head button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.history-row-btn').text()).toContain('旧作业')
+    await wrapper.get('.filter-type').setValue('exam')
+    expect(wrapper.find('.history-row-btn').exists()).toBe(false)
+    rejectLoad(new Error('offline'))
+    await flushPromises()
+    const history = wrapper.get('.history-section')
+    expect(history.get('[role="alert"]').text()).toContain('加载失败')
+    await history.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(accountMock.history).toHaveBeenLastCalledWith({ page: 1, page_size: 10, kind: 'exam' })
+    expect(history.get('.history-row-btn').text()).toContain('新考试')
+  })
+
+  it('收起正在读取的往期记录后，晚到的响应不能把记录重新展开', async ({ onTestFinished }) => {
+    dashboardMock.student.mockResolvedValue(feedbackData())
+    let finish
+    accountMock.history.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountView()
+    onTestFinished(() => wrapper.unmount())
+    await flushPromises()
+    const toggle = wrapper.get('.history-head button')
+    await toggle.trigger('click')
+    await toggle.trigger('click')
+    finish({ data: { total: 1, items: [{ kind: 'exam', submission_id: 9, entry_title: '旧记录' }] } })
+    await flushPromises()
+    expect(wrapper.find('.history-row-btn').exists()).toBe(false)
+    expect(toggle.text()).toBe('查看往期提交与反馈')
   })
 
   it('同一分钟的同名实验历史可分辨，入口与所标提交一致', async () => {

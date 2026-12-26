@@ -9,6 +9,7 @@ import TeacherAccountPage from '../components/account/TeacherAccountPage.vue'
 import { accountAPI, errorMessage } from '../api/accountManagement.js'
 import { useAuthStore } from '../stores/auth.js'
 import { registerDraftSource, requestNavigation } from '../composables/useLeaveGuard.js'
+import { useProfileSave } from '../composables/useProfileSave.js'
 import { createLatestRequestGuard } from '../utils/latestRequest.js'
 
 const auth = useAuthStore()
@@ -39,7 +40,6 @@ const loading = ref(false)
 const loadFailed = ref(false)
 const error = ref('')
 const message = ref('')
-const busy = ref(false)
 const requestGuard = createLatestRequestGuard()
 
 const dirty = computed(() => !isTeacher.value && Boolean(profile.value) && nickname.value !== originalNickname.value)
@@ -88,9 +88,7 @@ async function loadProfile() {
   }
 }
 
-async function save() {
-  if (busy.value) return false
-  busy.value = true
+const { saving: busy, save } = useProfileSave(async () => {
   error.value = ''
   message.value = ''
   try {
@@ -100,14 +98,11 @@ async function save() {
     originalNickname.value = nickname.value
     auth.setUser(data)
     message.value = '昵称已保存'
-    return true
   } catch (e) {
     error.value = errorMessage(e)
     throw e
-  } finally {
-    busy.value = false
   }
-}
+})
 
 async function handleSaveSubmit() {
   try {

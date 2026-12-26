@@ -294,12 +294,14 @@ def _commit_completion(db, run, status, result=None, **kwargs):
 def _validate_upload(session_factory, run, settings, guard):
     with session_factory() as db:
         assert_run_owned(db, run.id, run.lease_token)
+        # This fresh session has only read the lease; validators may end its
+        # snapshot before expensive storage I/O, never a caller's write transaction.
         if run.kind == "dataset_validate":
-            obj = validate_dataset(db, run.dataset_id, settings)
+            obj = validate_dataset(db, run.dataset_id, settings, release_read_transaction=True)
             result = {"dataset_id": obj.id}
         else:
             obj = validate_artifact(db, run.artifact_id, settings,
-                require_predict=run.snapshot.get("require_predict", True))
+                require_predict=run.snapshot.get("require_predict", True), release_read_transaction=True)
             result = {"artifact_id": obj.id}
         _commit_completion(db, run, "succeeded" if obj.status == "ready" else "failed", result,
             error_code=None if obj.status == "ready" else "INVALID_UPLOAD",
