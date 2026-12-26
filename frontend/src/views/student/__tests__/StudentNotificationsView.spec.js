@@ -248,6 +248,32 @@ describe('StudentNotificationsView', () => {
     wrapper.unmount()
   })
 
+  it('从作业提交查看进度仅显示该类型和编号的异议，并可返回全部', async () => {
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockResolvedValue({ data: { items: [
+      { id: 91, target_kind: 'practice_submission', target_id: 10, title: '同编号的练习', status: 'pending' },
+      { id: 92, target_kind: 'submission', target_id: 11, title: '另一份作业', status: 'pending' },
+      { id: 93, target_kind: 'submission', target_id: 10, title: '所选作业', status: 'adjusted' },
+    ] } })
+    const wrapper = await mountView('/student/notifications?tab=appeals&target_kind=submission&target_id=10')
+    try {
+      await flushPromises()
+      const titles = () => wrapper.findAll('.appeal-title').map(node => node.text())
+      expect(titles()).toEqual(['所选作业'])
+      await router.push('/student/notifications?tab=appeals&target_kind=submission&target_id=20')
+      await flushPromises()
+      expect(titles()).toEqual([])
+      expect(wrapper.text()).toContain('最近的记录中未找到本次提交的异议')
+      const all = wrapper.findAll('button').find(node => node.text() === '查看全部异议')
+      await all.trigger('click')
+      await flushPromises()
+      expect(router.currentRoute.value.query).toEqual({ tab: 'appeals' })
+      expect(titles()).toEqual(['同编号的练习', '另一份作业', '所选作业'])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('支持 ?tab=appeals、按后端能力隐藏操作，并校验 19/20/2001 字且不含课程总评', async () => {
     api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
     appeals.mine.mockResolvedValue({
