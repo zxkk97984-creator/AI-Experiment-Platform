@@ -67,6 +67,8 @@ const statusLabel = { unclassified: '暂无法判定', pending: '等待评分', 
 const statusTone = { unclassified: 'neutral', pending: 'warning', needs_revision: 'danger', passed: 'primary' }
 const kindLabel = { assignment: '作业', exam: '考试', experiment: '实验' }
 
+const historyOpen = ref(false)
+const historyPage = ref(1)
 const history = ref(null)
 const loadingHistory = ref(false)
 const historyError = ref(false)
@@ -116,6 +118,9 @@ function buildHistoryParams(number) {
 
 async function loadHistory(number) {
   const req = ++historySeq
+  historyOpen.value = true
+  historyPage.value = number
+  history.value = null
   loadingHistory.value = true
   historyError.value = false
   try {
@@ -277,13 +282,11 @@ function syncQueryParams() {
 function onTypeChange() {
   page.value = 1
   syncQueryParams()
-  if (history.value) loadHistory(1)
 }
 
 function onCourseChange() {
   page.value = 1
   syncQueryParams()
-  if (history.value) loadHistory(1)
 }
 
 function clearFilters() {
@@ -295,7 +298,6 @@ function clearFilters() {
   searchDraft.value = ''
   page.value = 1
   syncQueryParams()
-  if (history.value) loadHistory(1)
 }
 
 function backToExperiments() {
@@ -350,8 +352,16 @@ function go(target) {
   }
 }
 
+function closeHistory() {
+  ++historySeq
+  historyOpen.value = false
+  history.value = null
+  historyError.value = false
+  loadingHistory.value = false
+}
+
 function openHistoryHeader() {
-  if (!history.value) loadHistory(1)
+  if (!historyOpen.value) loadHistory(1)
   historySection.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
 }
 
@@ -380,13 +390,18 @@ watch(
     }
     if (changed) {
       page.value = 1
-      if (history.value) loadHistory(1)
     }
   },
 )
 
+// The panel can already be open without any successful response. Invalidate its
+// previous query on every scope change, including during the very first load.
+watch([() => filters.type, () => filters.courseId], () => {
+  if (historyOpen.value) loadHistory(1)
+})
+
 watch(isHistoryScope, (active) => {
-  if (active && !history.value && !loadingHistory.value) {
+  if (active && !historyOpen.value) {
     loadHistory(1)
   }
 })
@@ -394,9 +409,8 @@ watch(isHistoryScope, (active) => {
 watch(() => [auth.user?.id ?? null, auth.role], ([nextId, nextRole], [prevId, prevRole]) => {
   if (nextId !== prevId || nextRole !== prevRole) {
     feedbackSeq += 1
-    historySeq += 1
+    closeHistory()
     items.value = []
-    history.value = null
     filters.type = normalizeTypeQuery(route?.query)
     filters.status = 'all'
     filters.courseId = normalizeCourseQuery(route?.query)
@@ -633,15 +647,18 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="ws-btn"
-            :disabled="loadingHistory"
-            @click="history ? (history = null) : loadHistory(1)"
+            :aria-expanded="historyOpen"
+            @click="historyOpen ? closeHistory() : loadHistory(1)"
           >
-            {{ history ? '收起往期提交' : '查看往期提交与反馈' }}
+            {{ historyOpen ? '收起往期提交' : '查看往期提交与反馈' }}
           </button>
         </div>
 
-        <p v-if="historyError" class="ws-alert is-danger" role="alert">历史记录加载失败，请重试。</p>
-        <p v-if="loadingHistory && !history" class="ws-help" role="status">正在加载往期提交…</p>
+        <p v-if="historyError" class="ws-alert is-danger" role="alert">
+          历史记录加载失败。
+          <button type="button" class="ws-link" @click="loadHistory(historyPage)">重试</button>
+        </p>
+        <p v-if="loadingHistory" class="ws-help" role="status">正在加载往期提交…</p>
 
         <template v-if="history">
           <p v-if="!history.total" class="ws-empty">
