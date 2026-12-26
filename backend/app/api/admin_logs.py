@@ -85,7 +85,18 @@ def list_logs(
     level = level.upper() if level else None
     keyword = (q or "").strip().lower()
 
-    path = _resolve_file(settings.log_dir, source, rotated)
+    log_dir = (settings.log_dir or "").strip()
+    if not log_dir:
+        return {
+            "items": [],
+            "total": 0,
+            "source": source,
+            "rotated": rotated,
+            "file": None,
+            "file_size": 0,
+        }
+
+    path = _resolve_file(log_dir, source, rotated)
     # 最多读 8MB 末尾，足够覆盖几千条日志且响应可控
     records = _tail_json_lines(path, max_bytes=8 * 1024 * 1024)
 
@@ -120,7 +131,8 @@ def list_log_files(
 ):
     """列出可用日志文件（当前 + 轮转副本），供前端切换。"""
     files = []
-    base = Path(settings.log_dir).resolve() if settings.log_dir else None
+    log_dir = (settings.log_dir or "").strip()
+    base = Path(log_dir).resolve() if log_dir else None
     if base and base.is_dir():
         for source in _KNOWN_SOURCES:
             for path in sorted(base.glob(f"dai-{source}.log*"), reverse=True):

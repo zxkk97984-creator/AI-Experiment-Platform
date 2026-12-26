@@ -335,7 +335,12 @@ def create_build_job(
     - available 版本不可重建（VERSION_IMMUTABLE）
     - 已有 queued/building 任务时不重复创建（BUILD_ALREADY_ACTIVE）
     """
-    version = db.get(EnvironmentVersion, version_id)
+    version = db.execute(
+        select(EnvironmentVersion)
+        .where(EnvironmentVersion.id == version_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if version is None:
         raise api_error(404, "NOT_FOUND", "环境版本不存在")
     if version.status == "available":
@@ -364,7 +369,11 @@ def create_build_job(
     )
     db.add(job)
     version.status = "queued"
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise api_error(409, "BUILD_ALREADY_ACTIVE", "该环境版本已有进行中的构建任务") from exc
     db.refresh(job)
     return job
 
@@ -627,13 +636,35 @@ def retry_build_job(
     job = db.get(EnvironmentBuildJob, job_id)
     if job is None:
         raise api_error(404, "NOT_FOUND", "构建任务不存在")
-    if job.status not in ("failed", "timed_out"):
-        raise api_error(409, "BUILD_NOT_RETRYABLE", f"构建任务当前状态（{job.status}）不可重试")
-    version = db.get(EnvironmentVersion, job.environment_version_id)
+    version = db.execute(
+        select(EnvironmentVersion)
+        .where(EnvironmentVersion.id == job.environment_version_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if version is None:
         raise api_error(404, "NOT_FOUND", "环境版本不存在")
+    job = db.scalar(
+        select(EnvironmentBuildJob)
+        .where(EnvironmentBuildJob.id == job_id)
+        .execution_options(populate_existing=True)
+    )
+    if job is None:
+        raise api_error(404, "NOT_FOUND", "构建任务不存在")
+    if job.status not in ("failed", "timed_out"):
+        raise api_error(409, "BUILD_NOT_RETRYABLE", f"构建任务当前状态（{job.status}）不可重试")
     if version.status == "available":
         raise api_error(409, "VERSION_IMMUTABLE", "环境版本已可用，不能重新构建")
+    active = db.scalar(
+        select(EnvironmentBuildJob)
+        .where(
+            EnvironmentBuildJob.environment_version_id == version.id,
+            EnvironmentBuildJob.status.in_(["queued", "building"]),
+        )
+        .limit(1)
+    )
+    if active is not None:
+        raise api_error(409, "BUILD_ALREADY_ACTIVE", "该环境版本已有进行中的构建任务")
 
     last_attempt = db.scalar(
         select(func.max(EnvironmentBuildJob.attempt_number)).where(
@@ -649,7 +680,11 @@ def retry_build_job(
     )
     db.add(new_job)
     version.status = "queued"
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise api_error(409, "BUILD_ALREADY_ACTIVE", "该环境版本已有进行中的构建任务") from exc
     db.refresh(new_job)
     try:
         enqueue_build_redis(redis_client, new_job, settings)

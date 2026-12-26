@@ -78,22 +78,30 @@ def create_import_preview(db, actor, kind, scope, inputs, settings, *, offering=
 
 def create_reset_preview(db, actor, payload, settings):
     query = select(User).where(User.role == 'student')
+    scope: dict = {}
     if payload.student_ids:
-        query = query.where(User.id.in_(set(payload.student_ids)))
+        student_ids = sorted(set(payload.student_ids))
+        query = query.where(User.id.in_(student_ids))
+        scope['student_ids'] = student_ids
     elif getattr(payload, 'administrative_class_id', None):
         klass = db.get(AdministrativeClass, payload.administrative_class_id)
         if klass is None:
             raise api_error(422, 'ADMINISTRATIVE_CLASS_NOT_FOUND', '行政班不存在')
         query = query.join(AdministrativeClassMembership, AdministrativeClassMembership.active_student_id == User.id).where(
             AdministrativeClassMembership.administrative_class_id == klass.id)
+        scope['administrative_class_id'] = klass.id
     elif payload.class_id:
         query = query.join(TeachingClassStudent).where(
             TeachingClassStudent.teaching_class_id == payload.class_id, TeachingClassStudent.status == 'active')
+        scope['class_id'] = payload.class_id
     elif payload.all_matching:
+        scope['all_matching'] = True
         if payload.q:
             query = query.where(or_(User.username == payload.q, User.student_no == payload.q, User.real_name == payload.q))
+            scope['q'] = payload.q
         if payload.status_filter:
             query = query.where(User.status == payload.status_filter)
+            scope['status_filter'] = payload.status_filter
     else:
         raise api_error(422, 'EMPTY_SELECTION', '请选择学生或明确选择全部筛选结果')
     users = db.scalars(query.order_by(User.id).limit(5001)).all()
@@ -102,7 +110,7 @@ def create_reset_preview(db, actor, payload, settings):
     if payload.student_ids and len(users) != len(set(payload.student_ids)):
         raise api_error(422, 'INVALID_STUDENT', '所选名单包含不存在或非学生账号')
     _, _, version = accounts.temporary_policy(db, settings)
-    batch = AdminBatch(id=str(uuid4()), actor_id=actor.id, kind='password_reset', scope={},
+    batch = AdminBatch(id=str(uuid4()), actor_id=actor.id, kind='password_reset', scope=scope,
                        summary={}, preview_digest=str(uuid4()), policy_version=version,
                        expires_at=utc_now() + timedelta(hours=24))
     db.add(batch)

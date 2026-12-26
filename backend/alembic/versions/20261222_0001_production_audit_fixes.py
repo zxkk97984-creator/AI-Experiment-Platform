@@ -71,9 +71,9 @@ def downgrade():
     inspector = sa.inspect(bind)
     if bind.dialect.name == "mysql":
         for table, column, nullable in reversed(_WIDE_TEXT_COLUMNS):
-            maximum = bind.scalar(sa.text(f"SELECT COALESCE(MAX(CHAR_LENGTH(`{column}`)), 0) FROM `{table}`"))
+            maximum = bind.scalar(sa.text(f"SELECT COALESCE(MAX(OCTET_LENGTH(`{column}`)), 0) FROM `{table}`"))
             if maximum and int(maximum) > 65535:
-                raise RuntimeError(f"{table}.{column} contains text longer than 65535 characters")
+                raise RuntimeError(f"{table}.{column} contains text longer than 65535 bytes")
             existing = _columns(inspector, table).get(column)
             if existing is not None and "mediumtext" in str(existing["type"]).lower():
                 op.alter_column(

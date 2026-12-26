@@ -36,13 +36,19 @@ def _validate_origin(request: Request, settings: Settings) -> None:
         raise api_error(403, "ORIGIN_NOT_ALLOWED", f"来源 {origin} 不被允许")
 
 
-def _set_refresh_cookie(response: Response, refresh_token: str, settings: Settings, max_age_days: int = 7):
+def _set_refresh_cookie(
+    response: Response,
+    refresh_token: str,
+    settings: Settings,
+    max_age_days: int | None = None,
+):
     """设置 HttpOnly refresh token Cookie"""
     secure = settings.environment == "production"
+    days = settings.refresh_token_expire_days if max_age_days is None else max_age_days
     response.set_cookie(
         key=REFRESH_COOKIE_KEY,
         value=refresh_token,
-        max_age=max_age_days * 86400,
+        max_age=days * 86400,
         path=REFRESH_COOKIE_PATH,
         httponly=True,
         secure=secure,
@@ -145,7 +151,12 @@ def login(
     reset_login_failures(redis_client, rate_username)
     tokens = issue_token_pair(user, redis_client, settings)
     # Refresh token 仅存入 HttpOnly Cookie，不在 JSON body 返回
-    _set_refresh_cookie(response, tokens.refresh_token, settings)
+    _set_refresh_cookie(
+        response,
+        tokens.refresh_token,
+        settings,
+        max_age_days=settings.refresh_token_expire_days,
+    )
     return {
         "access_token": tokens.access_token,
         "token_type": "bearer",
@@ -173,7 +184,12 @@ def refresh(
         raise api_error(401, "NO_REFRESH_TOKEN", "缺少刷新令牌")
 
     tokens = refresh_token_pair(db, refresh_token_value, redis_client, settings)
-    _set_refresh_cookie(response, tokens.refresh_token, settings)
+    _set_refresh_cookie(
+        response,
+        tokens.refresh_token,
+        settings,
+        max_age_days=settings.refresh_token_expire_days,
+    )
     return {
         "access_token": tokens.access_token,
         "token_type": "bearer",

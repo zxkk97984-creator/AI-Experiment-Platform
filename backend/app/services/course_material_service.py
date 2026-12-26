@@ -317,6 +317,17 @@ def verify_access(material, user, offering_id, expires, disposition, sig, settin
     now = int(datetime.now(timezone.utc).timestamp())
     if expires <= now or expires > now + settings.material_url_ttl_seconds + 60:
         raise api_error(401, "MATERIAL_URL_EXPIRED", "资料访问地址已过期，请重新打开")
+    if (
+        material is None
+        or user is None
+        or material.source != "file"
+        or material.storage_object_id is None
+    ):
+        hmac.compare_digest(
+            hmac.new(settings.secret_key.encode(), b"invalid", hashlib.sha256).hexdigest(),
+            sig,
+        )
+        raise api_error(401, "MATERIAL_SIGNATURE_INVALID", "资料访问地址无效，请重新打开")
     if not hmac.compare_digest(signature(material, user, offering_id, expires, disposition, settings), sig):
         raise api_error(401, "MATERIAL_SIGNATURE_INVALID", "资料访问地址无效，请重新打开")
 
