@@ -18,7 +18,7 @@ from sqlalchemy import event, inspect, select, text
 from sqlalchemy.engine import make_url
 
 from app.api.academics import close_term
-from app.api.exams import put_answers_batch
+from app.api.exams import _exam_device_cookie_name, put_answers_batch
 from app.database import Base, create_engine_from_url, sessionmaker_for_engine
 from app.models import AcademicTerm, Exam, ExamAnswer, ExamGrade, ExamQuestion, ExamSubmission, User
 from app.schemas import ExamAnswerBatchRequest
@@ -262,21 +262,18 @@ def test_mysql_save_and_auto_submit_preserve_answer_and_grade(mysql_readonly_fac
 
 
 @pytest.mark.parametrize("close_after_submit", [False, True])
-def test_mysql_batch_commits_once_and_rejects_late_writes(mysql_readonly_factory, close_after_submit):
-    from app.api.exams import _exam_device_cookie_name
-
+def test_mysql_batch_commit_is_visible_to_grader_and_late_writes_are_rejected(mysql_readonly_factory, close_after_submit):
     factory = mysql_readonly_factory
     case = _make_exam_case(factory, started=True)
-    committed, intervened = Event(), Event()
-    connections = []
-    commits = []
+    committed, finalized = Event(), Event()
+    connections, commits = [], []
 
-    def send_batch(db, option, version):
+    def put_batch(db, selection, expected_version):
         actor = db.get(User, case.student)
         install_request_scope(db, actor)
         db.info["teaching_request_method"] = "PUT"
         payload = ExamAnswerBatchRequest(expected_write_generation=1, answers=[
-            {"question_id": ident, "selected_options": [option], "expected_version": version}
+            {"question_id": ident, "selected_options": [selection], "expected_version": expected_version}
             for ident in case.questions])
         request = Request({"type": "http", "headers": [
             (b"cookie", f"{_exam_device_cookie_name(case.exam)}=readonly-device".encode())],
@@ -286,55 +283,57 @@ def test_mysql_batch_commits_once_and_rejects_late_writes(mysql_readonly_factory
     def saver():
         with factory() as db:
             connections.append(_connection_id(db))
-            # Trigger expiry at the first real commit, before the API replies.
-            # A regression to per-answer commits would grade a partial batch.
+
+            # Stop at the first durable boundary. If this ever goes back to
+            # per-item commits, the other connection will observe a mixed batch.
             def after_commit(_session):
                 commits.append(True)
                 committed.set()
-                _wait(intervened, "automatic submission did not finish after the batch commit")
+                _wait(finalized, "automatic submission did not finish after the batch commit")
+
             event.listen(db, "after_commit", after_commit)
             try:
-                return send_batch(db, "A", 1)
+                return put_batch(db, "A", 1)
             finally:
                 event.remove(db, "after_commit", after_commit)
 
     def submitter():
         _wait(committed, "batch did not commit")
-        with factory() as db:
-            connections.append(_connection_id(db))
-            _auto_submit(db.get(ExamSubmission, case.submission), db, case.expired_now)
-            if close_after_submit:
-                close_term(case.term, db, db.get(User, case.admin))
-        intervened.set()
+        try:
+            with factory() as db:
+                connections.append(_connection_id(db))
+                visible = [db.get(ExamAnswer, ident) for ident in case.answers]
+                assert [(a.selected_options, a.version) for a in visible] == [(["A"], 2)] * 2
+                _auto_submit(db.get(ExamSubmission, case.submission), db, case.expired_now)
+                if close_after_submit:
+                    close_term(case.term, db, db.get(User, case.admin))
+        finally:
+            finalized.set()
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         saving, submitting = pool.submit(saver), pool.submit(submitter)
         submitting.result(timeout=20)
         result = saving.result(timeout=20)
-    assert len(set(connections)) == 2
     assert len(commits) == 1
-    assert [(row["question_id"], row["ok"], row["version"]) for row in result["results"]] == [
-        (qid, True, 2) for qid in case.questions
-    ]
-    # Use the current answer versions to ensure a stale-version check cannot
-    # mask an unauthorized write after submission or term closure.
+    assert len(set(connections)) == 2
+    assert [(r["question_id"], r["ok"], r["version"]) for r in result["results"]] == [
+        (qid, True, 2) for qid in case.questions]
+
+    # A *new* request is where the closed submission/term must now be rejected.
     with factory() as db:
         if close_after_submit:
             with pytest.raises(HTTPException) as denied:
-                send_batch(db, "B", 2)
+                put_batch(db, "B", 2)
             assert (denied.value.status_code, denied.value.detail["code"]) == (409, "OFFERING_READ_ONLY")
         else:
-            late = send_batch(db, "B", 2)
-            assert [(row["question_id"], row["ok"], row["code"]) for row in late["results"]] == [
-                (qid, False, "EXAM_NOT_STARTED") for qid in case.questions
-            ]
+            rejected = put_batch(db, "B", 2)
+            assert [(r["question_id"], r["ok"], r["code"]) for r in rejected["results"]] == [
+                (qid, False, "EXAM_NOT_STARTED") for qid in case.questions]
     with factory() as db:
-        first_answer, second_answer = [db.get(ExamAnswer, ident) for ident in case.answers]
-        assert first_answer.selected_options == ["A"] and first_answer.version == 2
-        assert second_answer.selected_options == ["A"] and second_answer.version == 2
-        assert first_answer.score == second_answer.score == 10
+        answers = [db.get(ExamAnswer, ident) for ident in case.answers]
+        assert [(a.selected_options, a.version, a.score) for a in answers] == [(["A"], 2, 10)] * 2
         submission = db.get(ExamSubmission, case.submission)
-        assert submission.status == "graded" and submission.score == 20
+        assert (submission.status, submission.score) == ("graded", 20)
         grades = list(db.scalars(select(ExamGrade).where(ExamGrade.exam_id == case.exam)))
         assert len(grades) == 1 and grades[0].score == 20
         assert db.get(AcademicTerm, case.term).status == ("closed" if close_after_submit else "active")
