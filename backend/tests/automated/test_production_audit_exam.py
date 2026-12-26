@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import timedelta
 
-from sqlalchemy import event
+from sqlalchemy import event, select
 
-from app.models import Exam, ExamSubmission
+from app.models import Exam, ExamAnswer, ExamSubmission
 from test_exam_integrity import _CHOICE, _generation, _publish, _save_batch, _seed, _start, _submit
 
 
@@ -43,6 +44,56 @@ def test_exam_batch_save_uses_one_transaction_and_bounded_queries(client, db_ses
     assert len(body["results"]) == 20 and all(item["ok"] for item in body["results"])
     assert counts["commit"] <= 3
     assert counts["select"] < 60, counts
+
+
+def test_batch_uses_deadline_after_submission_lock(client, db_session_factory, monkeypatch):
+    """Grade the previous answer if the deadline arrives while the writer waits."""
+    from app.services import time_utils
+
+    ctx = _seed(client, db_session_factory, questions=_CHOICE)
+    _publish(client, ctx)
+    started = _start(client, ctx, ctx["student"])
+    generation = _generation(started)
+    qid = ctx["question_ids"][0]
+    original = _save_batch(client, ctx, ctx["student"], generation, answers=[
+        {"question_id": qid, "selected_options": ["B"], "expected_version": 0},
+    ])
+    assert original.status_code == 200 and original.json()["results"][0]["ok"]
+    version = original.json()["results"][0]["version"]
+    with db_session_factory() as db:
+        submission = db.scalars(select(ExamSubmission).where(ExamSubmission.exam_id == ctx["exam_id"])).one()
+        deadline = time_utils.as_utc(submission.expires_at)
+        submission_id = submission.id
+        engine = db.get_bind()
+
+    # Model the passage of time, not a real SQLite row lock. The companion
+    # InnoDB suite exercises serialization on two actual database connections.
+    locked = False
+
+    def after_cursor_execute(conn, cursor, sql, params, context, many):
+        nonlocal locked
+        stmt = getattr(getattr(context, "compiled", None), "statement", None)
+        if getattr(stmt, "_for_update_arg", None) is not None and any(
+            desc.get("entity") is ExamSubmission for desc in getattr(stmt, "column_descriptions", ())
+        ):
+            locked = True
+
+    monkeypatch.setattr(time_utils, "utc_now", lambda: deadline if locked else deadline - timedelta(seconds=1))
+    event.listen(engine, "after_cursor_execute", after_cursor_execute)
+    try:
+        late = _save_batch(client, ctx, ctx["student"], generation, answers=[
+            {"question_id": qid, "selected_options": ["A"], "expected_version": version},
+        ])
+    finally:
+        event.remove(engine, "after_cursor_execute", after_cursor_execute)
+    assert locked and late.status_code == 200, late.text
+    result = late.json()["results"][0]
+    assert not result["ok"] and result["code"] == "EXAM_EXPIRED", result
+    with db_session_factory() as db:
+        answer = db.scalars(select(ExamAnswer).where(ExamAnswer.submission_id == submission_id)).one()
+        submission = db.get(ExamSubmission, submission_id)
+        assert (answer.selected_options, answer.version, answer.score) == (["B"], version, 0)
+        assert (submission.status, submission.score) == ("graded", 0)
 
 
 def test_my_grade_query_count_is_independent_of_question_count(client, db_session_factory):
