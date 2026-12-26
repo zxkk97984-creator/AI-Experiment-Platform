@@ -2,6 +2,7 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 @pytest.mark.parametrize('body,valid', [
@@ -29,3 +30,13 @@ def test_service_queue_factory_uses_same_isolated_redis(redis_client, monkeypatc
     assert judge_queue._get_redis() is redis_client
     judge_queue._get_redis().rpush('judge:queue', 'synthetic')
     assert redis_client.lpop('judge:queue') == 'synthetic'
+
+
+def test_image_publication_waits_for_all_required_verification_jobs():
+    workflow = Path(__file__).resolve().parents[3] / ".github/workflows/ci.yml"
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    required = {
+        "backend-test-sqlite", "backend-test-mysql", "backend-test-native-http", "backend-lint",
+        "frontend-test", "e2e-test", "docker-smoke", "lab-runtime",
+    }
+    assert required <= set(jobs["publish-images"]["needs"])
