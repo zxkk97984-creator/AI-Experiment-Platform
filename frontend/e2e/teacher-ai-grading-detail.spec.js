@@ -71,7 +71,16 @@ test.describe('教师 AI 评分列表与详情', () => {
 
     await page.goto('/teacher/ai-grading')
     await expect(page.getByRole('heading', { name: 'AI 评分复核' })).toBeVisible()
-    await expect(page.locator('.grade-table').or(page.getByText('暂无 AI 评分记录')).first()).toBeVisible()
+    const rows = page.locator('.grade-table tbody tr')
+    const empty = page.getByRole('heading', { name: '暂无 AI 评分记录', exact: true })
+    const processed = page.getByRole('heading', { name: '当前没有需复核的记录', exact: true })
+    await expect(rows.first().or(empty).or(processed)).toBeVisible()
+    if (await processed.isVisible()) {
+      // 复核队列已清空时仍应能打开真实的历史评分列表。
+      await page.getByRole('button', { name: '查看全部记录', exact: true }).click()
+      await expect(rows.first()).toBeVisible()
+    }
+    await expect(rows.first().or(empty)).toBeVisible()
     expect(errors).toEqual([])
   })
 
