@@ -328,7 +328,18 @@ jobs:
           docker compose $COMPOSE_FILES up -d --wait
           docker compose $COMPOSE_FILES exec -T -e DAI_MIGRATION_MODE=disposable api python - < scripts/seed_e2e.py
       - name: 运行 E2E 测试
+        id: playwright
         run: npm run e2e
+      # Only failed browser cases against this job's disposable seed; no service logs or environment dumps.
+      - name: 保留失败用例的 Playwright trace 和截图
+        if: failure() && steps.playwright.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-failure-evidence
+          path: |
+            frontend/test-results/**/trace.zip
+            frontend/test-results/**/*.png
+          retention-days: 3
       - name: 停止服务
         if: always()
         run: |
