@@ -15,8 +15,8 @@ jobs:
   backend-test-sqlite:
     name: 后端 pytest (SQLite)
     runs-on: ubuntu-latest
-    # 实际 CI 全量回归 30 分钟仅完成 73%，为慢用例保留余量。
-    timeout-minutes: 60
+    # 全量 SQLite 回归曾在 60 分钟时仅完成 89%，与 MySQL 任务预留相同的执行时间。
+    timeout-minutes: 90
     defaults:
       run:
         working-directory: backend
