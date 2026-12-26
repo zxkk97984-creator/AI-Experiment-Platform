@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import math
+from bisect import insort_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -853,9 +854,13 @@ def list_student_appeal_candidates(
     - 绝不包含课程总评，绝不泄露未向学生公开的考试成绩；
     - 标明是否在异议窗口内、是否已提交过同版本异议。
     """
+    from sqlalchemy.orm import defer
+
     if target_kind is not None and target_kind not in APPEAL_TARGET_KINDS:
         raise api_error(400, "INVALID_TARGET_KIND", "不支持的成绩异议目标类型")
 
+    if limit <= 0:
+        return []
     now = datetime.now(timezone.utc)
     keyword = (query or "").strip().lower()
     kinds = [target_kind] if target_kind else list(APPEAL_TARGET_KINDS)
@@ -871,6 +876,20 @@ def list_student_appeal_candidates(
 
     candidates: list[tuple[bool, float, int, dict]] = []
 
+    # Stream only this student's qualifying grades. The fetch batch is not a
+    # history cutoff: an eligible / searched result may lie beyond an entire
+    # batch of manual or already appealed grades.
+    source_exhausted = False
+
+    def _source_rows(statement):
+        nonlocal source_exhausted
+        source_exhausted = False
+        with db.execute(statement.execution_options(yield_per=80)) as result:
+            for row in result:
+                yield row
+                if source_exhausted:
+                    break
+
     def _add_candidate(
         *,
         kind: str,
@@ -884,11 +903,21 @@ def list_student_appeal_candidates(
         result_revision: int,
         route: str | None,
     ) -> None:
+        nonlocal source_exhausted
         vis = _as_utc(visible_at) or now
         expires_at = vis + timedelta(days=window_days)
         dedupe = appeal_dedupe_key(kind, target_id, result_revision)
         already_appealed = dedupe in existing_keys
         within_window = now <= expires_at
+        order = (-vis.timestamp(), -target_id)
+        if len(candidates) == limit:
+            tail = candidates[-1]
+            # No later row in a visible-time ordered source can beat the
+            # retained tail once it too is eligible, or this source has expired.
+            # Exam publication time is derived separately (SQL orders by ID).
+            if (not tail[0] or not within_window) and tail[1:3] <= order:
+                source_exhausted = kind != "exam_answer"
+                return
         eligible = within_window and not already_appealed
         ineligible_reason = None
         if already_appealed:
@@ -917,11 +946,14 @@ def list_student_appeal_candidates(
             "ineligible_reason": ineligible_reason,
             "route": route,
         }
-        candidates.append((not eligible, -vis.timestamp(), -target_id, item))
+        insort_right(candidates, (not eligible, *order, item), key=lambda entry: entry[:3])
+        if len(candidates) > limit:
+            candidates.pop()
 
     if "submission" in kinds:
-        rows = db.execute(
+        rows = _source_rows(
             select(Submission, CodeGrade, JudgeQuestion, Assignment, Course)
+            .options(defer(Submission.code, raiseload=True))
             .join(CodeGrade, CodeGrade.submission_id == Submission.id)
             .outerjoin(JudgeQuestion, JudgeQuestion.id == Submission.question_id)
             .outerjoin(Assignment, Assignment.id == JudgeQuestion.assignment_id)
@@ -936,8 +968,7 @@ def list_student_appeal_candidates(
                 func.coalesce(CodeGrade.finished_at, Submission.finished_at, Submission.created_at).desc(),
                 Submission.id.desc(),
             )
-            .limit(80)
-        ).all()
+        )
         for submission, grade, question, assignment, course in rows:
             if has_manual_final(submission):
                 continue
@@ -963,8 +994,9 @@ def list_student_appeal_candidates(
         from app.services.exam_service import exam_score_visible_at, is_exam_score_visible
         from app.services.grading_version_service import frozen_points_for_question
 
-        rows = db.execute(
+        rows = _source_rows(
             select(ExamAnswer, ExamSubmission, CodeGrade, ExamQuestion, Exam, Course)
+            .options(defer(ExamAnswer.code_answer, raiseload=True))
             .join(ExamSubmission, ExamSubmission.id == ExamAnswer.submission_id)
             .join(CodeGrade, CodeGrade.exam_answer_id == ExamAnswer.id)
             .outerjoin(ExamQuestion, ExamQuestion.id == ExamAnswer.question_id)
@@ -977,9 +1009,8 @@ def list_student_appeal_candidates(
                 CodeGrade.needs_teacher_review.is_(False),
             )
             .order_by(ExamAnswer.id.desc())
-            .limit(80)
             .execution_options(teaching_history=True)
-        ).all()
+        )
         for answer, parent, grade, question, exam, course in rows:
             if exam is None or not is_exam_score_visible(exam, parent):
                 continue
@@ -1009,8 +1040,12 @@ def list_student_appeal_candidates(
             )
 
     if "lab_submission" in kinds:
-        rows = db.execute(
+        rows = _source_rows(
             select(LabSubmission, ExperimentSubmission, ExperimentRecord, LabGradeRevision, Lesson, ExperimentModule, CourseOffering, Course)
+            .options(
+                defer(ExperimentSubmission.cells_snapshot, raiseload=True),
+                defer(ExperimentSubmission.outputs_snapshot, raiseload=True),
+            )
             .join(ExperimentSubmission, ExperimentSubmission.id == LabSubmission.submission_id)
             .join(ExperimentRecord, ExperimentRecord.id == ExperimentSubmission.record_id)
             .join(LabGradeRevision, LabGradeRevision.id == LabSubmission.published_grade_id)
@@ -1023,12 +1058,11 @@ def list_student_appeal_candidates(
                 LabSubmission.published_grade_id.is_not(None),
             )
             .order_by(
-                func.coalesce(LabGradeRevision.published_at, ExperimentSubmission.submitted_at).desc(),
+                func.coalesce(LabGradeRevision.published_at, ExperimentSubmission.submitted_at, ExperimentSubmission.created_at).desc(),
                 ExperimentSubmission.id.desc(),
             )
-            .limit(80)
             .execution_options(teaching_history=True)
-        ).all()
+        )
         for state, exp_sub, _record, grade, lesson, module, _offering, course in rows:
             visible_at = grade.published_at or exp_sub.submitted_at or exp_sub.created_at
             title = (lesson.title if lesson else None) or (module.name if module else None) or f"实验提交 #{state.submission_id}"
@@ -1048,8 +1082,9 @@ def list_student_appeal_candidates(
     if "practice_submission" in kinds:
         from app.models.practice import PracticeProblem, PracticeSubmission
 
-        rows = db.execute(
+        rows = _source_rows(
             select(PracticeSubmission, CodeGrade, PracticeProblem)
+            .options(defer(PracticeSubmission.code, raiseload=True))
             .join(CodeGrade, CodeGrade.practice_submission_id == PracticeSubmission.id)
             .outerjoin(PracticeProblem, PracticeProblem.id == PracticeSubmission.problem_id)
             .where(
@@ -1063,8 +1098,7 @@ def list_student_appeal_candidates(
                 func.coalesce(CodeGrade.finished_at, PracticeSubmission.finished_at, PracticeSubmission.created_at).desc(),
                 PracticeSubmission.id.desc(),
             )
-            .limit(80)
-        ).all()
+        )
         for sub, grade, problem in rows:
             visible_at = grade.finished_at or sub.finished_at or sub.created_at
             title = problem.title if problem is not None else f"练习提交 #{sub.id}"
@@ -1081,5 +1115,4 @@ def list_student_appeal_candidates(
                 route=f"/student/practice/submissions/{sub.id}",
             )
 
-    candidates.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
-    return [entry[3] for entry in candidates[:limit]]
+    return [entry[3] for entry in candidates]
