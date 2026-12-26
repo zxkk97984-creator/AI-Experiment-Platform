@@ -179,10 +179,10 @@ def test_dropped_enrollment_blocks_record_access(client, db_session_factory):
                              headers=auth_header(admin_token), json={'reason': '退课权限回归'})
     assert removed.status_code == 200, removed.text
 
-    # 已有记录先检查本班资格；与首次打开未授权课时的 LESSON_NOT_AVAILABLE 不同。
+    # 读取记录先验证课时可见性，写入则先锁定并核对教学班资格。
     r = client.get(detail_url, headers=student_headers)
     assert r.status_code == 403, f"退课后应 403 实际 {r.status_code}"
-    assert r.json()["detail"]["code"] == "FORBIDDEN"
+    assert r.json()["detail"]["code"] == "LESSON_NOT_AVAILABLE"
 
     # PUT cells 应拒绝
     r = client.put(f"{detail_url}/cells", headers=student_headers, json={

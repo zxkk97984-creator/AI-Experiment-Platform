@@ -314,7 +314,7 @@ def test_parallel_class_transfer_makeup_and_term_close_keep_history(client, scho
         assert blocked.status_code == 409, blocked.text
         error = blocked.json()["detail"]
         assert error["code"] == "UNPUBLISHED_GRADEBOOKS"
-        assert {item["offering_id"] for item in error["fields"]["items"]} == set(identifiers)
+        assert sorted(item["offering_id"] for item in error["fields"]["items"]) == sorted(identifiers)
 
     # Cover both an unbound source exam and a published snapshot before transfer.
     if publish_source:
