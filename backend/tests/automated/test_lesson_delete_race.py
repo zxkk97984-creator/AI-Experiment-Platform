@@ -9,6 +9,7 @@ from app.models import Chapter, Course, LabAssessment, Lesson
 from app.models.lab import LabWizardDraft
 from conftest import SynchronousASGIClient
 from lab_test_support import headers, make_case
+from race_test_support import is_first_write_boundary
 
 
 @pytest.mark.parametrize("target", ["wizard", "assessment"])
@@ -37,13 +38,8 @@ def test_lesson_deletion_rechecks_completed_save(
     def pause_before_lock(conn, cursor, statement, params, context, many):
         if get_ident() == caller or entered.is_set():
             return
-        # SQLite only acquires a write lock on DML. InnoDB locks the
-        # lesson earlier, during the first locking read after login.
-        if engine.dialect.name == "sqlite":
-            lock_point = statement.startswith("DELETE FROM lab_wizard_drafts")
-        else:
-            lock_point = "FROM lessons" in statement and "FOR UPDATE" in statement
-        if lock_point:
+        # InnoDB also locks the actor and course before it locks the lesson.
+        if is_first_write_boundary(engine, statement, sqlite_dml=("DELETE FROM lab_wizard_drafts",)):
             entered.set()
             assert resume.wait(15)
 
