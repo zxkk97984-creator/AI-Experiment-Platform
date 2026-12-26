@@ -244,6 +244,77 @@ def test_duplicate_then_withdraw_allows_reapply(client, db_session_factory, stud
         assert db.scalar(select(func.count()).select_from(GradeAppeal)) == 2
 
 
+def test_simultaneous_duplicate_is_one_appeal_and_one_daily_use(
+    app, client, db_session_factory, redis_client, student_headers,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from sqlalchemy import event
+
+    from app.models import Notification
+    from tests.automated.conftest import SynchronousASGIClient
+
+    _, submission_id = _simple_grade(db_session_factory)
+    payload = {"target_kind": "submission", "target_id": submission_id, "reason": REASON}
+    engine = db_session_factory.kw["bind"]
+    barrier = Barrier(2, timeout=15)
+
+    def pause_insert(conn, cursor, statement, params, ctx, many):
+        # Both real requests passed the existence lookup before either inserts.
+        if statement.startswith("INSERT INTO grade_appeals"):
+            barrier.wait()
+
+    def post(_):
+        with SynchronousASGIClient(app, raise_server_exceptions=False) as window:
+            return window.post(API, headers=student_headers, json=payload)
+
+    event.listen(engine, "before_cursor_execute", pause_insert)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = sorted(pool.map(post, range(2)), key=lambda r: r.status_code)
+    finally:
+        event.remove(engine, "before_cursor_execute", pause_insert)
+
+    assert [r.status_code for r in responses] == [201, 409]
+    appeal_id = responses[0].json()["id"]
+    detail = responses[1].json()["detail"]
+    assert detail["code"] == "APPEAL_DUPLICATE"
+    assert detail["fields"]["existing_appeal_id"] == appeal_id
+    with db_session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(GradeAppeal)) == 1
+        assert db.scalar(select(func.count()).select_from(AuditEvent).where(
+            AuditEvent.action == "appeal.created")) == 1
+        assert db.scalar(select(func.count()).select_from(Notification).where(
+            Notification.dedupe_key == f"appeal:{appeal_id}:received")) == 1
+    assert [redis_client.get(k) for k in redis_client.scan_iter(match="appeal:daily:*")] == ["1"]
+
+
+def test_appeal_limit_outage_does_not_consume_the_result_revision(
+    client, db_session_factory, redis_client, student_headers, monkeypatch,
+):
+    from app.models import Notification
+
+    _, submission_id = _simple_grade(db_session_factory)
+    payload = {"target_kind": "submission", "target_id": submission_id, "reason": REASON}
+
+    def unavailable(_key):
+        raise ConnectionError("test: limit unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(redis_client, "incr", unavailable)
+        response = client.post(API, headers=student_headers, json=payload)
+    assert response.status_code == 503, response.text
+    assert response.json()["detail"]["code"] == "APPEAL_RATE_LIMIT_UNAVAILABLE"
+    with db_session_factory() as db:
+        assert db.query(GradeAppeal).count() == 0
+        assert db.query(AuditEvent).filter_by(action="appeal.created").count() == 0
+        assert db.query(Notification).filter_by(entity_kind="grade_appeal").count() == 0
+
+    retried = client.post(API, headers=student_headers, json=payload)
+    assert retried.status_code == 201, retried.text
+
+
 @pytest.mark.parametrize("operation", ["reply", "withdraw"])
 def test_student_action_uses_current_appeal_after_teacher_resolution(
     client, db_session_factory, student_headers, operation,
