@@ -6,10 +6,27 @@
 """
 from __future__ import annotations
 
+import tempfile
+
 import pytest
 from sqlalchemy import select, text
 
+from app.database import create_engine_from_url, sessionmaker_for_engine
 from app.models import Announcement, Major, User
+
+
+@pytest.fixture
+def db_session_factory(sqlite_db_path, tmp_path, monkeypatch):
+    """仿真数据生成和重置只允许使用本测试的临时库，不能继承 CI 的共享 MySQL 连接。"""
+    # 文件目录也要独立，避免并行测试按相同种子生成相同的批次目录。
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    engine = create_engine_from_url(f"sqlite:///{sqlite_db_path.as_posix()}")
+    try:
+        assert engine.dialect.name == "sqlite"
+        assert sqlite_db_path.samefile(engine.url.database)
+        yield sessionmaker_for_engine(engine)
+    finally:
+        engine.dispose()
 
 
 def _run(db_session_factory, **kwargs):
@@ -24,12 +41,13 @@ def _count(db_session_factory, model):
         return int(db.scalar(select(func.count()).select_from(model)) or 0)
 
 
-def test_realistic_dry_run_writes_nothing(db_session_factory):
+def test_realistic_dry_run_writes_nothing(db_session_factory, sqlite_db_path):
     preview = _run(
         db_session_factory, scale="small", seed=20261223,
         reference_date="2026-12-23", dry_run=True,
     )
     assert preview["dry_run"] is True
+    assert preview["safety"]["database"] == sqlite_db_path.name
     assert preview["plan"]["planned"]["students"] == 100
     assert preview["plan"]["planned"]["offerings"] >= 10
     with db_session_factory() as db:
@@ -40,7 +58,7 @@ def test_realistic_dry_run_writes_nothing(db_session_factory):
         assert "realistic_seed_batches" not in tables
 
 
-def test_realistic_small_generate_verify_idempotent_and_reset(db_session_factory):
+def test_realistic_small_generate_verify_idempotent_and_reset(db_session_factory, tmp_path):
     from app.seed_realistic import RealisticSeedError, reset_realistic_data, verify_existing
     from app.seed_realistic.registry import MARKS_TABLE
 
@@ -69,6 +87,7 @@ def test_realistic_small_generate_verify_idempotent_and_reset(db_session_factory
     assert first["stats"]["materials"]["files"] == 24
     from pathlib import Path
     material_root = Path(first["material_root"])
+    assert material_root.is_relative_to(tmp_path)
     assert material_root.is_dir()
     material_files = [p for p in material_root.rglob("*") if p.is_file()]
     assert len(material_files) == 24

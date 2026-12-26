@@ -262,39 +262,44 @@ def test_mysql_save_and_auto_submit_preserve_answer_and_grade(mysql_readonly_fac
 
 
 @pytest.mark.parametrize("close_after_submit", [False, True])
-def test_mysql_batch_relocks_after_each_answer_commit(mysql_readonly_factory, close_after_submit):
+def test_mysql_batch_commits_once_and_rejects_late_writes(mysql_readonly_factory, close_after_submit):
+    from app.api.exams import _exam_device_cookie_name
+
     factory = mysql_readonly_factory
     case = _make_exam_case(factory, started=True)
-    first_saved, intervened = Event(), Event()
+    committed, intervened = Event(), Event()
     connections = []
+    commits = []
+
+    def send_batch(db, option, version):
+        actor = db.get(User, case.student)
+        install_request_scope(db, actor)
+        db.info["teaching_request_method"] = "PUT"
+        payload = ExamAnswerBatchRequest(expected_write_generation=1, answers=[
+            {"question_id": ident, "selected_options": [option], "expected_version": version}
+            for ident in case.questions])
+        request = Request({"type": "http", "headers": [
+            (b"cookie", f"{_exam_device_cookie_name(case.exam)}=readonly-device".encode())],
+            "client": ("127.0.0.1", 1234)})
+        return put_answers_batch(case.exam, payload, request, db, Settings(_env_file=None), actor)
 
     def saver():
         with factory() as db:
             connections.append(_connection_id(db))
-            actor = db.get(User, case.student)
-            install_request_scope(db, actor)
-            db.info["teaching_request_method"] = "PUT"
-            # The session event runs after MySQL has released the first answer's
-            # locks but before the batch is allowed to attempt its second item.
+            # Trigger expiry at the first real commit, before the API replies.
+            # A regression to per-answer commits would grade a partial batch.
             def after_commit(_session):
-                if not first_saved.is_set():
-                    first_saved.set()
-                    _wait(intervened, "automatic submission did not finish between batch items")
+                commits.append(True)
+                committed.set()
+                _wait(intervened, "automatic submission did not finish after the batch commit")
             event.listen(db, "after_commit", after_commit)
             try:
-                payload = ExamAnswerBatchRequest(expected_write_generation=1, answers=[
-                    {"question_id": ident, "selected_options": ["A"], "expected_version": 1}
-                    for ident in case.questions])
-                from app.api.exams import _exam_device_cookie_name
-                request = Request({"type": "http", "headers": [
-                    (b"cookie", f"{_exam_device_cookie_name(case.exam)}=readonly-device".encode())],
-                    "client": ("127.0.0.1", 1234)})
-                return put_answers_batch(case.exam, payload, request, db, Settings(_env_file=None), actor)
+                return send_batch(db, "A", 1)
             finally:
                 event.remove(db, "after_commit", after_commit)
 
     def submitter():
-        _wait(first_saved, "batch did not commit its first answer")
+        _wait(committed, "batch did not commit")
         with factory() as db:
             connections.append(_connection_id(db))
             _auto_submit(db.get(ExamSubmission, case.submission), db, case.expired_now)
@@ -307,13 +312,29 @@ def test_mysql_batch_relocks_after_each_answer_commit(mysql_readonly_factory, cl
         submitting.result(timeout=20)
         result = saving.result(timeout=20)
     assert len(set(connections)) == 2
-    assert result["results"][0]["ok"] is True
-    assert result["results"][1]["ok"] is False
-    assert result["results"][1]["code"] == ("OFFERING_READ_ONLY" if close_after_submit else "EXAM_NOT_STARTED")
+    assert len(commits) == 1
+    assert [(row["question_id"], row["ok"], row["version"]) for row in result["results"]] == [
+        (qid, True, 2) for qid in case.questions
+    ]
+    # Use the current answer versions to ensure a stale-version check cannot
+    # mask an unauthorized write after submission or term closure.
+    with factory() as db:
+        if close_after_submit:
+            with pytest.raises(HTTPException) as denied:
+                send_batch(db, "B", 2)
+            assert (denied.value.status_code, denied.value.detail["code"]) == (409, "OFFERING_READ_ONLY")
+        else:
+            late = send_batch(db, "B", 2)
+            assert [(row["question_id"], row["ok"], row["code"]) for row in late["results"]] == [
+                (qid, False, "EXAM_NOT_STARTED") for qid in case.questions
+            ]
     with factory() as db:
         first_answer, second_answer = [db.get(ExamAnswer, ident) for ident in case.answers]
         assert first_answer.selected_options == ["A"] and first_answer.version == 2
-        assert second_answer.selected_options == ["B"] and second_answer.version == 1
+        assert second_answer.selected_options == ["A"] and second_answer.version == 2
+        assert first_answer.score == second_answer.score == 10
         submission = db.get(ExamSubmission, case.submission)
-        assert submission.status == "graded" and submission.score == 10
+        assert submission.status == "graded" and submission.score == 20
+        grades = list(db.scalars(select(ExamGrade).where(ExamGrade.exam_id == case.exam)))
+        assert len(grades) == 1 and grades[0].score == 20
         assert db.get(AcademicTerm, case.term).status == ("closed" if close_after_submit else "active")
