@@ -783,7 +783,7 @@ onBeforeUnmount(() => {
       <StudentCourseGrades
         :key="courseId"
         :course-id="courseId"
-        :offering-id="route.query?.offering_id || ''"
+        :offering-id="offeringId || route.query?.offering_id || ''"
         @course-title="gradeCourseTitle = $event"
       />
     </section>

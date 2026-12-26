@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from '../../ui/AppIcon.vue'
 import WsDrawer from '../../workspace/WsDrawer.vue'
 import ExamPromptContent from './ExamPromptContent.vue'
@@ -31,6 +31,7 @@ const activeQuestionId = ref(props.questions[0]?.id ?? null)
 const tocOpen = ref(false)
 const copiedQuestionId = ref(null)
 let copyTimer = null
+let jumpCancel = null
 
 const serverNow = computed(() => props.exam?.server_now || null)
 
@@ -156,10 +157,54 @@ function pendingScoreLabel(saved) {
   return '待评分'
 }
 
+function clearPendingJump() {
+  if (jumpCancel) {
+    jumpCancel()
+    jumpCancel = null
+  }
+}
+
+function scrollToReviewQuestion(questionId) {
+  document.getElementById(`review-question-${questionId}`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
+}
+
 function jumpTo(questionId, closeDrawer = false) {
   activeQuestionId.value = questionId
-  if (closeDrawer) tocOpen.value = false
-  document.getElementById(`review-question-${questionId}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  clearPendingJump()
+  if (!closeDrawer) {
+    scrollToReviewQuestion(questionId)
+    return
+  }
+  tocOpen.value = false
+  let cancelled = false
+  let raf1 = null
+  let raf2 = null
+  let timer = null
+  jumpCancel = () => {
+    cancelled = true
+    if (raf1 != null) window.cancelAnimationFrame?.(raf1)
+    if (raf2 != null) window.cancelAnimationFrame?.(raf2)
+    if (timer != null) window.clearTimeout(timer)
+  }
+  nextTick(() => {
+    if (cancelled) return
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      raf1 = window.requestAnimationFrame(() => {
+        if (cancelled) return
+        raf2 = window.requestAnimationFrame(() => {
+          if (cancelled) return
+          jumpCancel = null
+          scrollToReviewQuestion(questionId)
+        })
+      })
+    } else {
+      timer = setTimeout(() => {
+        if (cancelled) return
+        jumpCancel = null
+        scrollToReviewQuestion(questionId)
+      }, 0)
+    }
+  })
 }
 
 async function copyReference(question) {
@@ -184,6 +229,7 @@ async function copyReference(question) {
 
 onBeforeUnmount(() => {
   window.clearTimeout(copyTimer)
+  clearPendingJump()
 })
 
 watch(() => props.questions, (list) => {

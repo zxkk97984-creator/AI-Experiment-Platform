@@ -531,7 +531,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function executeCell(cellId, checkFeedback = true, options = {}) {
-    if (recordReadOnly.value) return null
+    if (recordReadOnly.value || !recordId.value) return null
     const cell = cells.value.find(c => c.id === cellId)
     if (!cell || cell.type !== 'code') return
     if (executingCellId.value) return
@@ -619,9 +619,13 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function checkCell(cellId, allCells = false) {
+    if (recordReadOnly.value || !recordId.value) return
     const checkedRecord = recordId.value
-    if (!(await flushSave()) || dirty.value || conflict.value) {
-      cellCheckResults.value[cellId] = { state: 'unavailable', message: '保存后才能检查，请解决保存冲突' }
+    const gen = recordGeneration
+    if (!(await flushSave()) || gen !== recordGeneration || recordId.value !== checkedRecord || dirty.value || conflict.value) {
+      if (gen === recordGeneration && recordId.value === checkedRecord) {
+        cellCheckResults.value[cellId] = { state: 'unavailable', message: '保存后才能检查，请解决保存冲突' }
+      }
       return
     }
     const revision = recordRevision.value
@@ -655,10 +659,40 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function executeAllCells() {
-    for (const cell of cells.value.filter(c => c.type === 'code')) {
-      await executeCell(cell.id, false)
+    if (recordReadOnly.value || !recordId.value) return
+    const recGen = recordGeneration
+    const execGen = executionGeneration
+    const targetRecordId = recordId.value
+    const codeCells = cells.value.filter(c => c.type === 'code')
+    for (const cell of codeCells) {
+      if (
+        recordReadOnly.value
+        || recordGeneration !== recGen
+        || executionGeneration !== execGen
+        || recordId.value !== targetRecordId
+      ) {
+        return
+      }
+      const res = await executeCell(cell.id, false)
+      if (
+        recordReadOnly.value
+        || recordGeneration !== recGen
+        || executionGeneration !== execGen
+        || recordId.value !== targetRecordId
+      ) {
+        return
+      }
+      if (!res || res.status !== 'succeeded') return
     }
-    if (cellCheckTargets.value.length) await checkCell(cellCheckTargets.value.at(-1), true)
+    if (
+      !recordReadOnly.value
+      && recordGeneration === recGen
+      && executionGeneration === execGen
+      && recordId.value === targetRecordId
+      && cellCheckTargets.value.length
+    ) {
+      await checkCell(cellCheckTargets.value.at(-1), true)
+    }
   }
 
   async function interruptKernel() {
@@ -682,6 +716,7 @@ export const useExperimentStore = defineStore('experiment', () => {
   }
 
   async function restartKernel() {
+    if (recordReadOnly.value || !recordId.value) return
     try {
       _clearExecutionState()
       await experimentsAPI.restart(recordId.value)
@@ -803,6 +838,7 @@ export const useExperimentStore = defineStore('experiment', () => {
     _clearExecutionState()
     executionNotices.value = {}
     kernelStateLost.value = false
+    recordId.value = null
   }
 
   return {

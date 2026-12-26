@@ -266,7 +266,8 @@ export const useStudioStore = defineStore('studio', () => {
     if (targetIndex < 0 || targetIndex > sorted.length) return
     const arr = [...sorted]
     const [cell] = arr.splice(idx, 1)
-    arr.splice(targetIndex, 0, cell)
+    const insertAt = idx < targetIndex ? targetIndex - 1 : targetIndex
+    arr.splice(insertAt, 0, cell)
     cells.value = rebaseOrders(arr)
     dirty.value = true
     saved.value = false

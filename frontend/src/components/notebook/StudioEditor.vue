@@ -131,7 +131,7 @@ async function onWizardFinished() {
   }
 }
 
-const hasUnsavedChanges = computed(() => store.dirty || labDirty.value)
+const hasUnsavedChanges = computed(() => store.dirty || labDirty.value || dataDirty.value)
 const templateSignature = computed(() => JSON.stringify({
   cells: store.sortedCells.map(({ id, type, source, order, student_editable, source_hidden }) => ({ id, type, source, order, student_editable, source_hidden })),
   environment: store.environmentVersionId, policy: store.importPolicyMode, imports: store.allowedImports,

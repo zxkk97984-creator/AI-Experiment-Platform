@@ -11,9 +11,7 @@ import client from './client.js'
  * 路径契约见 docs/notebook-staged-learning-spec.md §6.3。错误包络沿用
  * `{ detail: { code, message } }`（§6.4）。
  */
-const entry = (kind, id, offeringId) => offeringId
-  ? `/offerings/${offeringId}/experiments/${kind}/${id}/assessment`
-  : `/labs/entries/${kind}/${id}/assessment`
+const entry = (kind, id) => `/labs/entries/${kind}/${id}/assessment`
 // Axios supplies the multipart boundary; never serialize an uploaded File as JSON.
 const multipart = { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 600000 }
 const recordPath = (recordId) => `/labs/records/${recordId}`
@@ -25,14 +23,14 @@ export const labProgressionAPI = {
   },
   // ── 教师备课 ────────────────────────────────────────────────
   /** 导入整份参考 Notebook，返回按关卡的配对候选（§4.2）。 */
-  importReferenceNotebook(kind, id, file, offeringId) {
+  importReferenceNotebook(kind, id, file) {
     const form = new FormData()
     form.append('file', file)
-    return client.post(`${entry(kind, id, offeringId)}/reference-notebook`, form, multipart)
+    return client.post(`${entry(kind, id)}/reference-notebook`, form, multipart)
   },
   /** 根据当前关卡与 Notebook 生成待教师确认的检查规则草稿。 */
-  generateStageChecks(kind, id, payload = {}, offeringId) {
-    return client.post(`${entry(kind, id, offeringId)}/generate-stage-checks`, payload, { timeout: 200000 })
+  generateStageChecks(kind, id, payload = {}) {
+    return client.post(`${entry(kind, id)}/generate-stage-checks`, payload, { timeout: 200000 })
   },
 
   // ── 学生进度 ────────────────────────────────────────────────

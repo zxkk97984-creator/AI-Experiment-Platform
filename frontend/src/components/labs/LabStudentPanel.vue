@@ -96,7 +96,7 @@ function canSelectArtifact(artifact) {
 }
 
 const canSubmit = computed(() => (
-  isCurrentRecord() && overview.value?.enabled === true && !overviewError.value
+  isCurrentRecord() && !store.recordReadOnly && overview.value?.enabled === true && !overviewError.value
   && !activeEvaluation.value && !busy.value && !store.submitting
   && overview.value.attempts_used < overview.value.max_submissions
   && (config.value.task_type === 'notebook'
@@ -176,6 +176,7 @@ function requestFor(key) {
 }
 
 async function train() {
+  if (store.recordReadOnly) return
   await action(async () => {
     await saveNotebook()
     if (!isCurrentRecord()) return
@@ -194,6 +195,10 @@ async function train() {
 async function upload(event) {
   const file = event.target.files?.[0]
   if (!file) return
+  if (store.recordReadOnly) {
+    event.target.value = ''
+    return
+  }
   await action(async () => {
     await saveNotebook()
     if (!isCurrentRecord()) return
@@ -207,6 +212,7 @@ async function upload(event) {
 }
 
 async function validate() {
+  if (store.recordReadOnly) return
   await action(async () => {
     await labsAPI.validate(recordId, {
       artifact_id: selectedArtifact.value,
@@ -259,11 +265,12 @@ function openComparison() {
 }
 
 async function cancel(id) {
+  if (store.recordReadOnly) return
   await action(async () => { await labsAPI.cancelRun(id); await load() })
 }
 
 async function deleteArtifact() {
-  if (!deleteTarget.value) return
+  if (store.recordReadOnly || !deleteTarget.value) return
   await action(async () => {
     await labsAPI.deleteArtifact(deleteTarget.value.id)
     deleteTarget.value = null
@@ -373,7 +380,7 @@ defineExpose({ submit, canSubmit, load })
                         type="radio"
                         :name="`lab-artifact-${recordId}`"
                         :value="artifact.id"
-                        :disabled="busy || !canSelectArtifact(artifact)"
+                        :disabled="busy || store.recordReadOnly || !canSelectArtifact(artifact)"
                         :aria-label="`选择成果 #${artifact.id}`"
                       />
                     </td>
@@ -401,8 +408,8 @@ defineExpose({ submit, canSubmit, load })
                       <button
                         type="button"
                         class="ws-link is-danger-link"
-                        :disabled="busy || isActive(artifact.status) || isArtifactInUse(artifact)"
-                        :title="isArtifactInUse(artifact) ? '已被正式提交或运行任务引用，无法删除' : '删除成果'"
+                        :disabled="busy || store.recordReadOnly || isActive(artifact.status) || isArtifactInUse(artifact)"
+                        :title="store.recordReadOnly ? '当前记录为只读状态，无法删除成果' : isArtifactInUse(artifact) ? '已被正式提交或运行任务引用，无法删除' : '删除成果'"
                         @click="deleteTarget = artifact"
                       >
                         删除成果
@@ -441,7 +448,7 @@ defineExpose({ submit, canSubmit, load })
             <div class="train-actions">
               <label v-if="config.gpu_environment_version_id" class="device-field">
                 <span>训练设备</span>
-                <select v-model="device" class="ws-input device-select" :disabled="busy">
+                <select v-model="device" class="ws-input device-select" :disabled="busy || store.recordReadOnly">
                   <option value="cpu">CPU</option>
                   <option value="gpu">GPU</option>
                 </select>
@@ -449,7 +456,7 @@ defineExpose({ submit, canSubmit, load })
               <button
                 type="button"
                 class="ws-btn"
-                :disabled="busy || activeTraining || store.conflict"
+                :disabled="busy || store.recordReadOnly || activeTraining || store.conflict"
                 @click="train"
               >
                 {{ activeTraining ? '已有训练任务进行中' : '保存并开始训练' }}
@@ -471,7 +478,7 @@ defineExpose({ submit, canSubmit, load })
               </p>
               <label class="ws-field upload-field">
                 <span>成果 ZIP</span>
-                <input type="file" accept=".zip" class="ws-input" :disabled="busy" @change="upload" />
+                <input type="file" accept=".zip" class="ws-input" :disabled="busy || store.recordReadOnly" @change="upload" />
               </label>
             </details>
           </div>
@@ -484,7 +491,7 @@ defineExpose({ submit, canSubmit, load })
               <button
                 type="button"
                 class="ws-btn validate-btn"
-                :disabled="busy || activeValidation || !selectedArtifactObj || !canSelectArtifact(selectedArtifactObj)"
+                :disabled="busy || store.recordReadOnly || activeValidation || !selectedArtifactObj || !canSelectArtifact(selectedArtifactObj)"
                 @click="validate"
               >
                 {{ activeValidation ? '公开验证进行中…' : '公开验证（不占提交次数）' }}
@@ -605,6 +612,7 @@ defineExpose({ submit, canSubmit, load })
           ref="feedbackPanel"
           :key="detailId"
           :submission-id="detailId"
+          :read-only="store.recordReadOnly"
           :selected-score="overview.score"
           :artifact-label="activeSubmissionArtifactLabel"
           :remaining-attempts="remainingAttempts"
@@ -624,7 +632,7 @@ defineExpose({ submit, canSubmit, load })
           <summary>训练与评测记录（{{ runs.length }}）</summary>
           <p class="ws-help">可比较各次任务的结果、损失曲线与日志。修改代码后请重新训练并选择对应成果。</p>
           <div class="runs-list">
-            <LabRunCard v-for="run in runs" :key="run.id" :run="run" cancellable @cancel="cancel" />
+            <LabRunCard v-for="run in runs" :key="run.id" :run="run" :cancellable="!store.recordReadOnly" @cancel="cancel" />
           </div>
         </details>
       </div>
@@ -698,7 +706,7 @@ defineExpose({ submit, canSubmit, load })
         <button type="button" class="ws-btn ws-btn-ghost" data-cancel :disabled="busy" @click="deleteTarget = null">
           取消
         </button>
-        <button type="button" class="ws-btn ws-btn-danger" :disabled="busy" @click="deleteArtifact">
+        <button type="button" class="ws-btn ws-btn-danger" :disabled="busy || store.recordReadOnly" @click="deleteArtifact">
           {{ busy ? '删除中…' : '删除成果' }}
         </button>
       </template>

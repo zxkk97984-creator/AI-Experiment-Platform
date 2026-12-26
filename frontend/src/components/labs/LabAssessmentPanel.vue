@@ -468,13 +468,13 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
           <p class="lab-muted">提供完整参考实现，在 CPU 上检查数据读取、模型预测与评分。发布后冻结本版教学内容与标准。</p>
           <div class="lab-actions"><button class="btn btn-secondary btn-sm" type="button" @click="config.reference_cells = clone(cells)">以当前 Notebook 作为参考实现</button><span v-if="config.reference_cells.length">已设置 {{ config.reference_cells.length }} 个参考内容块</span></div>
           <label v-if="!offeringId && config.task_type !== 'notebook'" class="lab-field">上传参考成果 ZIP<input type="file" accept=".zip" @change="uploadReference" /></label>
-          <div v-if="config.reference_artifact_id"><p class="lab-muted">参考成果 #{{ config.reference_artifact_id }}</p><LabRunCard v-if="referenceRun" :run="referenceRun" /><div class="lab-actions"><button v-if="referenceRun" class="btn btn-ghost btn-sm" type="button" @click="referencePolls = 0; pollReference()">刷新成果校验</button><button v-if="!offeringId" class="btn btn-ghost btn-sm" type="button" @click="config.reference_artifact_id = null; referenceRun = null">取消使用上传成果</button></div></div>
+          <div v-if="config.reference_artifact_id"><p class="lab-muted">参考成果 #{{ config.reference_artifact_id }}</p><LabRunCard v-if="referenceRun" :key="referenceRun.id" :run="referenceRun" /><div class="lab-actions"><button v-if="referenceRun" class="btn btn-ghost btn-sm" type="button" @click="referencePolls = 0; pollReference()">刷新成果校验</button><button v-if="!offeringId" class="btn btn-ghost btn-sm" type="button" @click="config.reference_artifact_id = null; referenceRun = null">取消使用上传成果</button></div></div>
           <details><summary>高级：自定义检查脚本</summary><p class="lab-muted">脚本接收 --evidence-dir 和 --output-dir；从证据目录的 evidence.json 读取 cells 与 metrics。在输出目录生成 checks.json，内容为每个检查项编号对应 {"passed": true/false, "message": "检查说明"}，所有检查项必须有结果。</p><label class="lab-field">Python 检查脚本<textarea v-model="config.check_script" rows="8" maxlength="20000" placeholder="仅用于配置检查脚本评分项的教师" /></label></details>
           <div class="lab-actions"><button class="btn btn-secondary" type="button" :disabled="errors.length > 0 || progressionIssues.length > 0 || !config.confirmed || isActive(baseline?.status) || (config.reference_artifact_id && referenceRun && referenceRun.status !== 'succeeded')" @click="runBaseline">保存并参考试跑</button><button class="btn btn-primary" type="button" :disabled="!canPublish" @click="publish">发布实验评测</button></div>
           <p v-if="progressionIssues.length" class="lab-error">分关配置有 {{ progressionIssues.length }} 项需要修复的问题，修复前不能参考试跑或发布；草稿仍可保存。</p>
           <p v-if="!validated && assessment?.validated && (assessment.status === 'draft' || dirty)" class="lab-muted">配置有修改，保存后需要重新试跑。</p>
           <p v-if="validated" class="lab-notice">参考试跑通过，可发布本版标准。</p>
-          <LabRunCard v-if="baseline" :run="baseline" />
+          <LabRunCard v-if="baseline" :key="baseline.id" :run="baseline" />
           <button v-if="baseline" class="btn btn-ghost btn-sm" type="button" @click="pollBaseline">刷新试跑结果</button>
         </details>
         <details ref="progressionSection" :open="wizard" v-show="visible(3) && auto" class="lab-progression-section">

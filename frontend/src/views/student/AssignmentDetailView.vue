@@ -1162,7 +1162,7 @@ function openSubmissionDetail(submissionId) {
             >
               {{ refreshingDeadline ? '正在刷新…' : '刷新截止时间' }}
             </button>
-            <div v-if="questions.length > 0 && !deadlineClosed" class="question-switcher">
+            <div v-if="questions.length > 0" class="question-switcher">
               <WsSelect
                 :model-value="activeQ"
                 :options="questionSelectOptions"
@@ -1698,12 +1698,12 @@ function openSubmissionDetail(submissionId) {
               @click="selectQuestion(activeQ - 1)"
             >上一题</button>
             <button
-              v-else-if="questions.length > 1"
+              v-if="activeQ < questions.length - 1"
               type="button"
               class="ws-link"
               @click="selectQuestion(activeQ + 1)"
             >下一题</button>
-            <span v-else class="ws-help">共 1 题</span>
+            <span v-if="questions.length <= 1" class="ws-help">共 1 题</span>
           </div>
           <div class="mobile-bar-actions">
             <span v-if="currentSubmitBlocked" class="completed-badge">{{ currentCompleted ? '✓ 已完成' : '提交次数已用完' }}</span>
@@ -2751,6 +2751,11 @@ function openSubmissionDetail(submissionId) {
     padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px));
     border-top: 1px solid var(--ws-border);
     background: var(--ws-canvas);
+  }
+  .mobile-nav-step {
+    display: flex;
+    align-items: center;
+    gap: 12px;
   }
   .mobile-bar-actions {
     display: flex;

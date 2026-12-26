@@ -194,10 +194,14 @@ export function useStudentContext() {
   const visibleCourses = computed(() => buildEntries(courses.value, currentTerm.value))
   const currentEntry = computed(() => {
     if (state.courseId == null) return null
-    return offerings.value.find(item => (
-      item.courseId === state.courseId
-      && (state.offeringId == null ? item.offeringId == null : item.offeringId === state.offeringId)
-    )) || null
+    if (state.offeringId != null) {
+      return offerings.value.find(item => (
+        item.courseId === state.courseId && item.offeringId === state.offeringId
+      )) || null
+    }
+    return visibleCourses.value.find(item => item.courseId === state.courseId)
+      || offerings.value.find(item => item.courseId === state.courseId)
+      || null
   })
   const currentCourse = computed(() => (
     state.courseId != null ? (courses.value.find(c => c.id === state.courseId) || null) : null
@@ -425,13 +429,21 @@ export function useStudentContext() {
 
   function selectCourse(courseId, offeringId = null, { fetchScope = true } = {}) {
     const cid = normalizeId(courseId)
-    const oid = normalizeId(offeringId)
+    let oid = normalizeId(offeringId)
     if (state.ready) {
       const term = state.terms.find(t => t.id === state.termId) || null
-      const matched = buildEntries(courses.value, term).some(item => (
+      const termEntries = buildEntries(courses.value, term)
+      const matchedEntry = (
+        oid == null && state.courseId === cid && state.offeringId != null
+          ? termEntries.find(item => item.courseId === cid && item.offeringId === state.offeringId)
+          : null
+      ) || termEntries.find(item => (
         item.courseId === cid && (oid == null || item.offeringId === oid)
       ))
-      if (!matched) return Promise.resolve(null)
+      if (!matchedEntry) return Promise.resolve(null)
+      if (oid == null) {
+        oid = matchedEntry.offeringId ?? null
+      }
     }
     const changed = state.courseId !== cid || state.offeringId !== oid
     state.courseId = cid
