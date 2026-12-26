@@ -96,12 +96,26 @@ test.describe('教师调整作业截止时间完整流程', () => {
       await expect(page).toHaveURL(new RegExp(`${target}$`))
     }
 
-    const teacherContext = await browser.newContext({ viewport: { width: 1600, height: 900 } })
-    const studentContext = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const teacherContext = await browser.newContext({ viewport: { width: 1600, height: 900 }, timezoneId: 'Asia/Shanghai' })
+    const studentContext = await browser.newContext({ viewport: { width: 1280, height: 800 }, timezoneId: 'Asia/Shanghai' })
     const teacherPage = await teacherContext.newPage()
     const studentPage = await studentContext.newPage()
     await installApiMocks(teacherPage)
     await installApiMocks(studentPage)
+
+    async function saveDeadline(action, expectedDate) {
+      // 两次更新会显示相同提示。等待本次写入完成后再让学生窗口重新聚焦。
+      const saved = teacherPage.waitForResponse(response =>
+        new URL(response.url()).pathname === '/api/v1/assignments/1' && response.request().method() === 'PATCH')
+      await teacherPage.getByRole('button', { name: action, exact: true }).click()
+      const response = await saved
+      expect(response.ok()).toBe(true)
+      const data = await response.json()
+      expect(data.due_at).toBe(response.request().postDataJSON().due_at)
+      expect(Date.parse(data.due_at)).toBe(Date.parse(expectedDate))
+      await expect(teacherPage.getByTestId('schedule-dialog')).toHaveCount(0)
+      await expect(teacherPage.getByText('截止时间已更新', { exact: true })).toBeVisible()
+    }
 
     await login(studentPage, 'qa_student', '/student')
     await studentPage.goto('/student/assignments/1')
@@ -118,8 +132,7 @@ test.describe('教师调整作业截止时间完整流程', () => {
     await expect(teacherPage.getByText('首次发布时间', { exact: true })).toBeVisible()
     await teacherPage.locator('#schedule-due-at').fill('2099-12-31 23:59')
     await teacherPage.locator('#schedule-due-at').blur()
-    await teacherPage.getByRole('button', { name: '保存时间设置' }).click()
-    await expect(teacherPage.getByText('截止时间已更新', { exact: true })).toBeVisible()
+    await saveDeadline('保存时间设置', '2099-12-31T23:59:00+08:00')
 
     await studentPage.bringToFront()
     await studentPage.evaluate(() => window.dispatchEvent(new Event('focus')))
@@ -134,8 +147,7 @@ test.describe('教师调整作业截止时间完整流程', () => {
     await teacherPage.locator('#schedule-due-at').blur()
     await teacherPage.getByRole('button', { name: '保存时间设置' }).click()
     await expect(teacherPage.getByText('学生将立即无法运行或提交')).toBeVisible()
-    await teacherPage.getByRole('button', { name: '确认保存' }).click()
-    await expect(teacherPage.getByText('截止时间已更新', { exact: true })).toBeVisible()
+    await saveDeadline('确认保存', '2020-01-01T00:00:00+08:00')
 
     await studentPage.bringToFront()
     await studentPage.evaluate(() => window.dispatchEvent(new Event('focus')))

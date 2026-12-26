@@ -169,7 +169,7 @@ def test_p2_33_notifications_filter_by_type_server_side_across_pages(
 
 def test_p2_24_assignment_review_contexts_batched_two_queries(db_session_factory):
     from conftest import make_student, make_teacher
-    make_teacher(db_session_factory)
+    reviewer = make_teacher(db_session_factory)
     make_student(db_session_factory, "s5-n1-student")
     sub_ids: list[int] = []
     for _ in range(6):
@@ -197,7 +197,7 @@ def test_p2_24_assignment_review_contexts_batched_two_queries(db_session_factory
             db.flush()
             db.add(GradeOverride(
                 code_grade_id=cg.id,
-                reviewer_id=1,
+                reviewer_id=reviewer.id,
                 original_snapshot={"final_score_100": 70.0, "result_revision": 0},
                 replacement_snapshot={"final_score_100": 80.0, "result_revision": 1},
                 reason="adjust",

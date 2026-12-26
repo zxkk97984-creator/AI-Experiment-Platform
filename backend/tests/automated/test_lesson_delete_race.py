@@ -37,12 +37,12 @@ def test_lesson_deletion_rechecks_completed_save(
     def pause_before_lock(conn, cursor, statement, params, context, many):
         if get_ident() == caller or entered.is_set():
             return
-        # SQLite only acquires a write lock on DML. InnoDB locks the
-        # lesson earlier, during the first locking read after login.
+        # SQLite locks on DML. The first InnoDB lock may be on the
+        # actor or course, both of which the concurrent save also needs.
         if engine.dialect.name == "sqlite":
             lock_point = statement.startswith("DELETE FROM lab_wizard_drafts")
         else:
-            lock_point = "FROM lessons" in statement and "FOR UPDATE" in statement
+            lock_point = "FOR UPDATE" in statement or "LOCK IN SHARE MODE" in statement
         if lock_point:
             entered.set()
             assert resume.wait(15)

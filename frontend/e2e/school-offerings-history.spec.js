@@ -98,11 +98,13 @@ for (const role of ['admin', 'teacher']) {
         await page.getByRole('button', { name: '下一页', exact: true }).click()
         await expect(page.getByText('第 2 页')).toBeVisible()
         await page.getByRole('button', { name: '明确转入历史实验成绩', exact: true }).click()
-        await expect(page.getByRole('status')).toContainText('原提交和评分版本保留')
+        // 历史核对的常驻说明也提到保留版本，必须等写入成功后的回执。
+        await expect(page.getByRole('status').filter({ hasText: '历史归属已确认' })).toContainText('原提交和评分版本保留')
         expect(state.writes[0]).toEqual({ path: '/offerings/10/records/21/transfer',
           body: { reason: '核对原始名册和评分版本', source_offering_id: 30 } })
         await page.getByRole('button', { name: '上一页', exact: true }).click()
         await page.getByRole('button', { name: '确认整项任务归属', exact: true }).click()
+        await expect(page.getByRole('status').filter({ hasText: '历史归属已确认' })).toBeVisible()
         await expect(page.getByText('历史整班作业')).toHaveCount(0)
         expect(state.writes).toHaveLength(2)
         expect(state.writes[1]).toEqual({ path: '/offerings/10/legacy-tasks/assignment/5/assign',

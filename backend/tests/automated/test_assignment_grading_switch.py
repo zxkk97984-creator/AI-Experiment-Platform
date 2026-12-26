@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event, select
 
 from app.models import JudgeGradingVersion, JudgeQuestion, Submission
-from app.services import grading_version_service as versions
+from app.api import judge
 from conftest import SynchronousASGIClient, auth_header, login
 from test_grading_version_service import _confirm_version, _draft, _grant_student_access
 
@@ -26,9 +26,9 @@ def _post_while_paused(app, factory, headers, path, other_action, *, payload=Non
             return
         write = statement.startswith(("UPDATE judge_questions", "UPDATE exam_questions",
                                       "UPDATE judge_grading_versions"))
-        lock = "FOR UPDATE" in statement and (
-            "FROM judge_questions" in statement or "FROM exam_questions" in statement
-        )
+        # InnoDB locks the actor and offering before it locks the question.
+        # Pausing with those locks held would block the other tab's request.
+        lock = "FOR UPDATE" in statement or "LOCK IN SHARE MODE" in statement
         if write or lock:
             entered.set()
             assert resume.wait(15)
@@ -132,14 +132,16 @@ def test_bind_after_early_auth_snapshot(app, client, db_session_factory, monkeyp
     # Pause after authentication has established an InnoDB snapshot but
     # before the request has selected a grading version for this submission.
     entered, resume = Event(), Event()
-    bind = versions.bind_submission_version
+    # The initial question read establishes the transaction snapshot. Wait
+    # before taking any shared task lock needed by the teacher's switch.
+    require_write = judge.require_student_task_write
 
-    def pause(db, submission):
+    def pause(*args, **kwargs):
         entered.set()
         assert resume.wait(20)
-        return bind(db, submission)
+        return require_write(*args, **kwargs)
 
-    monkeypatch.setattr(versions, "bind_submission_version", pause)
+    monkeypatch.setattr(judge, "require_student_task_write", pause)
 
     def delayed_student():
         with SynchronousASGIClient(app) as window:

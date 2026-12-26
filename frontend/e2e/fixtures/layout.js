@@ -39,7 +39,10 @@ export async function layoutFixture(page, role, options = {}) {
       return reply({ items: options.empty ? [] : [course], total: options.empty ? 0 : 1, summary: { total: 1, published: 1, draft: 0, archived: 0 } })
     }
     if (path.endsWith('/chapters')) return reply([{ id: 2, title: 'Python 基础与函数', lessons: [{ ...lesson, content_type: options.lessonType || 'markdown' }] }])
-    if (path === '/courses/1') return reply(course)
+    if (path === '/courses/1') {
+      const canManage = role === 'admin' || (role === 'teacher' && !options.guestTeacher)
+      return reply({ ...course, can_manage: canManage, can_write: canManage, read_only: false })
+    }
     if (path === '/lessons/3/start') return reply({ lesson_id: 3, status: 'in_progress' })
     if (path === '/exams/1') return reply({ id: 1, course_id: 1, title: longTitle, status: 'draft', duration_minutes: 60 })
     if (path === '/exams/1/questions') return reply([])

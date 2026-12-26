@@ -108,6 +108,16 @@ for (const role of ['student', 'teacher']) {
   })
 }
 
+test('仅授课教师直达视频编辑地址时无法修改共享课时', async ({ page }) => {
+  await layoutFixture(page, 'teacher', { lessonType: 'video', guestTeacher: true })
+  await page.goto('/teacher/courses/1/lessons/3/edit')
+  await expect(page.getByRole('heading', { name: '当前课时为只读' })).toBeVisible()
+  await expect(page.getByRole('tablist', { name: '视频来源' })).toHaveCount(0)
+  await page.getByRole('button', { name: '返回课程目录' }).click()
+  await expect(page).toHaveURL(/\/teacher\/courses\/1\/manage$/)
+  await expect(page.getByTestId('course-readonly-banner')).toBeVisible()
+})
+
 test('课程 Notebook 使用隔离记录显示内容', async ({ page }, testInfo) => {
   await layoutFixture(page, 'student')
   await page.goto('/student/courses/1/notebook/3')
