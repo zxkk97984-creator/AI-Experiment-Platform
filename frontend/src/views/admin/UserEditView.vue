@@ -22,6 +22,7 @@ const app = useAppStore()
 const isNew = ref(route.params.id === 'new')
 const user = ref(null)
 const loading = ref(!isNew.value)
+const loadFailed = ref(false)
 const form = ref({
   username: '',
   student_no: '',
@@ -156,8 +157,26 @@ onBeforeRouteLeave((to) => {
   return false
 })
 
+// Compare future edits with exactly what the server persisted (including
+// normalized fields and concurrent changes), not the submitted form.
+function applyUserSnapshot(record) {
+  user.value = record
+  isNew.value = false
+  form.value = {
+    username: record.username,
+    student_no: record.student_no || '',
+    real_name: record.real_name || '',
+    role: record.role,
+    department: record.department || '',
+    administrative_class_id: '',
+    reason: '',
+    password: '',
+  }
+}
+
 async function loadUser(paramId) {
   const seq = ++loadSeq
+  loadFailed.value = false
   isNew.value = paramId === 'new'
   user.value = null
   formError.value = ''
@@ -187,21 +206,16 @@ async function loadUser(paramId) {
   try {
     const res = await usersAPI.get(paramId)
     if (disposed || seq !== loadSeq) return
-    user.value = res.data
-    form.value = {
-      username: res.data.username,
-      student_no: res.data.student_no || '',
-      real_name: res.data.real_name || '',
-      role: res.data.role,
-      department: res.data.department || '',
-      administrative_class_id: '',
-      reason: '',
-      password: '',
-    }
-  } catch {
+    applyUserSnapshot(res.data)
+  } catch (err) {
     if (disposed || seq !== loadSeq) return
-    app.showToast('用户不存在', 'error')
-    router.push('/admin/users')
+    const status = err?.response?.status
+    if (status === 403 || status === 404) {
+      app.showToast(status === 403 ? '无权查看该用户资料' : '用户不存在', 'error')
+      router.push('/admin/users')
+    } else {
+      loadFailed.value = true
+    }
   } finally {
     hydrating = false
     if (!disposed && seq === loadSeq) loading.value = false
@@ -289,15 +303,9 @@ async function submitCreate() {
     }
     const result = await usersAPI.create(payload)
     if (disposed) return
-    form.value.password = ''
+    applyUserSnapshot(result.data)
     app.showToast('用户已创建', 'success')
     if (result.data.role === 'student') {
-      hydrating = true
-      user.value = result.data
-      isNew.value = false
-      form.value.username = result.data.username
-      form.value.reason = ''
-      hydrating = false
       await router.replace?.(`/admin/users/${result.data.id}/edit`)
       return
     }
@@ -320,10 +328,9 @@ async function submitUpdate(patch) {
     // Never include password in profile update payload.
     const { data } = await usersAPI.update(user.value.id, { ...patch, reason: form.value.reason.trim() || null })
     if (disposed) return
-    if (data) user.value = data
+    applyUserSnapshot(data)
     roleConfirmOpen.value = false
     pendingPatch.value = null
-    form.value.reason = ''
     app.showToast('用户已更新', 'success')
     goBackToList()
   } catch (e) {
@@ -439,7 +446,12 @@ onBeforeUnmount(() => {
 
       <p v-if="loading" class="ws-muted" role="status">正在加载用户信息…</p>
 
-      <div v-else class="ue-grid">
+      <div v-else-if="loadFailed" class="ws-alert is-danger" role="alert">
+        <p>用户资料加载失败，请重试。</p>
+        <button type="button" class="ws-btn" @click="loadUser(route.params.id)">重新加载</button>
+      </div>
+
+      <div v-else-if="isNew || user" class="ue-grid">
         <div class="ue-main">
           <section aria-labelledby="ue-form-heading">
             <h2 id="ue-form-heading" class="ws-section-title ue-section-title">{{ roleHeading }}</h2>
