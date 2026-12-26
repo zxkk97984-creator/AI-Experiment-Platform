@@ -333,6 +333,7 @@ def test_p2_13_validate_dataset_and_artifact_do_io_outside_for_update_lock(
         orig_put = lab_data_service._put_storage_file
 
         def spy_put(*args, **kwargs):
+            assert not db.in_transaction(), "worker must release its read transaction before storage writes"
             events_log.append("STORAGE_PUT")
             return orig_put(*args, **kwargs)
 
@@ -341,7 +342,7 @@ def test_p2_13_validate_dataset_and_artifact_do_io_outside_for_update_lock(
         try:
             # Verify dataset validation uploads files BEFORE any FOR UPDATE lock
             events_log.clear()
-            validate_dataset(db, dataset.id, test_settings)
+            validate_dataset(db, dataset.id, test_settings, release_read_transaction=True)
             db.commit()
             assert dataset.status == "ready", dataset.error
             assert "STORAGE_PUT" in events_log
@@ -352,7 +353,7 @@ def test_p2_13_validate_dataset_and_artifact_do_io_outside_for_update_lock(
 
             # Verify artifact validation uploads files BEFORE any FOR UPDATE lock
             events_log.clear()
-            validate_artifact(db, artifact.id, test_settings)
+            validate_artifact(db, artifact.id, test_settings, release_read_transaction=True)
             db.commit()
             assert artifact.status == "ready", artifact.error
             assert "STORAGE_PUT" in events_log

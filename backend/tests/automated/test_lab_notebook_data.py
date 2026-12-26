@@ -311,12 +311,18 @@ def test_upload_api_creates_validation_run_and_serves_manifest(client, db_sessio
     assert created["task_type"] == "notebook" and created["status"] == "queued"
     assert created["validation_run_id"]
     dataset_id = created["id"]
+    from app.models import LabRun
+    from app.services.lab_processing import process_run
+    from app.services.lab_queue import claim_run
+
     with db_session_factory() as db:
-        from app.models import LabRun
         run = db.get(LabRun, created["validation_run_id"])
         assert run.kind == "dataset_validate" and run.dataset_id == dataset_id
-        validate_dataset(db, dataset_id, test_settings)
-        db.commit()
+        claimed = claim_run(db, test_settings)
+        assert claimed is not None and claimed[0] == run.id
+    process_run(db_session_factory, *claimed, test_settings)
+    with db_session_factory() as db:
+        assert db.get(LabRun, created["validation_run_id"]).status == "succeeded"
 
     detail = client.get(f"/api/v1/labs/notebook-datasets/{dataset_id}",
                         headers=headers(teacher, test_settings))

@@ -78,6 +78,76 @@ def _dataset(db, owner, settings, *, data=None, config=None, filename="data.csv"
     return row
 
 
+@pytest.mark.parametrize("kind", ["dataset", "artifact"])
+def test_validate_preserves_flushed_caller_transaction(kind, db_session_factory, owner, test_settings):
+    # A flushed update is no longer listed in Session.dirty, but it is still uncommitted.
+    from app.models import User
+
+    with db_session_factory() as db:
+        teacher = db.get(User, owner.id)
+        previous = teacher.real_name
+        teacher.real_name = "pending caller change"
+        db.flush()
+        if kind == "dataset":
+            row = register_dataset_upload(db, owner.id, "CSV", "tabular_classification", {},
+                                         "data.csv", BytesIO(_csv()), test_settings)
+            validator, model = validate_dataset, LabDatasetVersion
+        else:
+            row = register_artifact_upload(db, owner.id, "model.zip",
+                                           _zip({"predict.py": "pass", "train.py": "pass"}), {}, test_settings)
+            validator, model = validate_artifact, LabArtifact
+        upload_id = row.id
+        assert not db.new and not db.dirty
+        assert validator(db, upload_id, test_settings).status == "ready"
+        db.expire(teacher)
+        assert teacher.real_name == "pending caller change"
+        db.rollback()
+
+    with db_session_factory() as check:
+        assert check.get(model, upload_id) is None
+        assert check.get(User, owner.id).real_name == previous
+
+
+def test_duplicate_validation_during_worker_io_keeps_first_published_files(
+        db_session_factory, owner, test_settings, monkeypatch):
+    from app.services import lab_data_service as service
+
+    with db_session_factory() as db:
+        row = register_dataset_upload(db, owner.id, "CSV", "tabular_classification", {},
+                                      "data.csv", BytesIO(_csv()), test_settings)
+        dataset_id = row.id
+        db.commit()
+
+    copy_raw = service._copy_raw_snapshot
+    put_file = service._put_storage_file
+    staged = []
+
+    def finish_other_worker(*args):
+        # Interleave two independent sessions at exactly the first worker's I/O boundary.
+        monkeypatch.setattr(service, "_copy_raw_snapshot", copy_raw)
+        with db_session_factory() as other:
+            assert validate_dataset(other, dataset_id, test_settings, release_read_transaction=True).status == "ready"
+            other.commit()
+        monkeypatch.setattr(service, "_put_storage_file", track_late_file)
+        return copy_raw(*args)
+
+    def track_late_file(*args):
+        file = put_file(*args)
+        staged.append(file.object_key)
+        return file
+
+    monkeypatch.setattr(service, "_copy_raw_snapshot", finish_other_worker)
+    with db_session_factory() as db:
+        assert validate_dataset(db, dataset_id, test_settings, release_read_transaction=True).status == "ready"
+        db.commit()
+        keys = set(db.scalars(select(StorageObject.object_key).join(LabFile, LabFile.object_id == StorageObject.id)
+                              .where(LabFile.dataset_version_id == dataset_id)))
+    storage = StorageService.from_settings(test_settings)
+    assert keys and len(keys) == len(staged) and keys.isdisjoint(staged)
+    assert all(storage.exists(StorageArea.DATASETS, key) for key in keys)
+    assert not any(storage.exists(StorageArea.DATASETS, key) for key in staged)
+
+
 def test_dataset_roundtrip_both_backends_and_test_label_isolation(db_session_factory, owner, lab_storage, tmp_path):
     with db_session_factory() as db:
         dataset = _dataset(db, owner, lab_storage)
