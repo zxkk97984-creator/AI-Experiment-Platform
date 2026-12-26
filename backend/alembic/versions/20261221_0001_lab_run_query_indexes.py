@@ -25,19 +25,50 @@ _INDEXES = (
 )
 
 
-def _has_index(bind, table: str, name: str) -> bool:
-    return any(index["name"] == name for index in sa.inspect(bind).get_indexes(table))
+def _legacy_names(table: str, column: str) -> tuple[str, str]:
+    # Before this revision InnoDB named these unnamed FK indexes after the column.
+    return column, f"ix_{table}_{column}_fk"
+
+
+def _rename(bind, table: str, old: str, new: str) -> None:
+    quote = bind.dialect.identifier_preparer.quote
+    # RENAME INDEX changes metadata only and keeps the FK indexed at every instant.
+    op.execute(f"ALTER TABLE {quote(table)} RENAME INDEX {quote(old)} TO {quote(new)}")
 
 
 def upgrade() -> None:
     bind = op.get_bind()
     for table, name, columns in _INDEXES:
-        if not _has_index(bind, table, name):
+        indexes = {i["name"]: i for i in sa.inspect(bind).get_indexes(table)}
+        if name in indexes:
+            continue
+        if bind.dialect.name == "mysql" and table == "lab_runs":
+            for old in _legacy_names(table, columns[0]):
+                index = indexes.get(old)
+                if index and index["column_names"] == columns and not index["unique"]:
+                    _rename(bind, table, old, name)
+                    break
+            else:
+                op.create_index(name, table, columns)
+        else:
             op.create_index(name, table, columns)
 
 
 def downgrade() -> None:
     bind = op.get_bind()
-    for table, name, _columns in reversed(_INDEXES):
-        if _has_index(bind, table, name):
-            op.drop_index(name, table_name=table)
+    for table, name, columns in reversed(_INDEXES):
+        indexes = {i["name"]: i for i in sa.inspect(bind).get_indexes(table)}
+        if name not in indexes:
+            continue
+        if bind.dialect.name == "mysql" and table == "lab_runs":
+            # Creating the new index may have removed the old implicit InnoDB index
+            # on databases already upgraded by the original revision (MySQL 1553).
+            if not any(i["column_names"][:1] == columns for n, i in indexes.items() if n != name):
+                for old in _legacy_names(table, columns[0]):
+                    if old not in indexes:
+                        _rename(bind, table, name, old)
+                        break
+                else:
+                    raise RuntimeError(f"No free legacy FK index name for {table}.{columns[0]}")
+                continue
+        op.drop_index(name, table_name=table)

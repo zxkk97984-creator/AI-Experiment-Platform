@@ -12,6 +12,7 @@ from migration_stage_support import (
     assert_historical_integer_types,
     historical_schema,
     load_revision,
+    migrate_file,
     upgrade_to_current_head,
 )
 
@@ -95,3 +96,37 @@ def test_lab_migration_is_additive_and_matches_metadata(tmp_path, monkeypatch):
         assert not (HISTORICAL_LAB_TABLES & set(inspect(conn).get_table_names()))
         assert conn.execute(text('SELECT username FROM users WHERE id=999')).scalar() == 'migration-user'
     engine.dispose()
+
+
+def test_lab_run_query_indexes_roundtrip(tmp_path):
+    """Exercise real Alembic DDL, not just ORM-created SQLite tables."""
+    path = tmp_path / "lab_run_indexes.db"
+    previous, target = "20261217_0001", "20261221_0001"
+    historical_schema(path, previous)
+    engine = create_engine(f"sqlite:///{path}")
+
+    def indexes():
+        with engine.connect() as conn:
+            inspector = inspect(conn)
+            return {
+                (table, idx["name"], tuple(idx["column_names"]), bool(idx["unique"]))
+                for table in ("lab_runs", "lab_submissions")
+                for idx in inspector.get_indexes(table)
+            }
+
+    added = {
+        ("lab_runs", "ix_lab_runs_record_id", ("record_id",), False),
+        ("lab_runs", "ix_lab_runs_submission_id", ("submission_id",), False),
+        ("lab_submissions", "ix_lab_submissions_current_run_id", ("current_run_id",), False),
+    }
+    try:
+        before = indexes()
+        assert not before & added
+        migrate_file(path, "upgrade", target)
+        assert indexes() == before | added
+        migrate_file(path, "downgrade", previous)
+        assert indexes() == before
+        migrate_file(path, "upgrade", target)
+        assert indexes() == before | added
+    finally:
+        engine.dispose()
