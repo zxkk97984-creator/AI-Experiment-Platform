@@ -980,17 +980,29 @@ def test_db08_kernel_worker_finalize_locks_record_and_detects_concurrent_revisio
 # ─────────────────────────────────────────────────────────────
 
 def test_biz06_teacher_cannot_get_other_teachers_module(client, db_session_factory):
-    from conftest import auth_header, create_user, login
+    from conftest import auth_header, create_user, grant_teaching_fixture, login, make_course
 
     t1 = create_user(db_session_factory, "biz06-t1", "teacher")
     create_user(db_session_factory, "biz06-t2", "teacher")
     create_user(db_session_factory, "biz06-admin", "admin")
+    c1_id = make_course(db_session_factory, teacher_username="biz06-t1")
+    c2_id = make_course(db_session_factory, teacher_username="biz06-t2")
     with db_session_factory() as db:
-        mod_draft = ExperimentModule(name="Private Draft", owner_id=t1.id, status="draft")
-        mod_pub = ExperimentModule(name="Published Mod", owner_id=t1.id, status="published")
+        tpl = NotebookTemplate(name="biz06-tpl", owner_id=t1.id)
+        db.add(tpl)
+        db.flush()
+        ver = NotebookTemplateVersion(
+            template_id=tpl.id, version_number=1, sha256="b" * 64,
+            published_by_id=t1.id, cells=[],
+        )
+        db.add(ver)
+        db.flush()
+        tpl.current_version_id = ver.id
+        mod_draft = ExperimentModule(name="Private Draft", owner_id=t1.id, status="draft", template_id=tpl.id)
+        mod_pub = ExperimentModule(name="Published Mod", owner_id=t1.id, status="published", template_id=tpl.id)
         db.add_all([mod_draft, mod_pub])
         db.commit()
-        draft_id, pub_id = mod_draft.id, mod_pub.id
+        draft_id, pub_id, ver_id = mod_draft.id, mod_pub.id, ver.id
 
     h_t1 = auth_header(login(client, "biz06-t1")[0])
     h_t2 = auth_header(login(client, "biz06-t2")[0])
@@ -1002,6 +1014,35 @@ def test_biz06_teacher_cannot_get_other_teachers_module(client, db_session_facto
     assert r_draft.status_code == 403 and r_draft.json()["detail"]["code"] == "FORBIDDEN"
     r_pub = client.get(f"/api/v1/experiments/modules/{pub_id}", headers=h_t2)
     assert r_pub.status_code == 403 and r_pub.json()["detail"]["code"] == "FORBIDDEN"
+
+    # Non-owner teacher who schedules the published module in their own offering gets 200
+    # with only their own offering; scheduling a draft module still stays 403.
+    with db_session_factory() as db:
+        off1 = grant_teaching_fixture(db, db.get(Course, c1_id), [])
+        off2 = grant_teaching_fixture(db, db.get(Course, c2_id), [])
+        db.add_all([
+            OfferingExperiment(
+                offering_id=off1.id, entry_kind="module", entry_id=pub_id,
+                status="published", template_version_id=ver_id,
+            ),
+            OfferingExperiment(
+                offering_id=off2.id, entry_kind="module", entry_id=pub_id,
+                status="published", template_version_id=ver_id,
+            ),
+            OfferingExperiment(
+                offering_id=off2.id, entry_kind="module", entry_id=draft_id,
+                status="draft", template_version_id=ver_id,
+            ),
+        ])
+        db.commit()
+        off2_id = off2.id
+
+    r_pub_scheduled = client.get(f"/api/v1/experiments/modules/{pub_id}", headers=h_t2)
+    assert r_pub_scheduled.status_code == 200, r_pub_scheduled.text
+    assert [o["offering_id"] for o in r_pub_scheduled.json()["offerings"]] == [off2_id]
+
+    r_draft_scheduled = client.get(f"/api/v1/experiments/modules/{draft_id}", headers=h_t2)
+    assert r_draft_scheduled.status_code == 403 and r_draft_scheduled.json()["detail"]["code"] == "FORBIDDEN"
 
 
 def test_db14_ensure_record_handles_integrity_error_race(client, db_session_factory, monkeypatch):

@@ -710,7 +710,26 @@ def get_module(
         if module.status != "published" or not delivery:
             raise api_error(403, "FORBIDDEN", "无权查看未分配本班的实验模块")
     elif current_user.role == "teacher" and module.owner_id != current_user.id:
-        raise api_error(403, "FORBIDDEN", "无权查看其他教师创建的实验模块")
+        teacher_offerings = (
+            offering_scope.teacher_offering_ids(db, current_user.id)
+            if module.status == "published"
+            else []
+        )
+        scheduled = (
+            bool(teacher_offerings)
+            and db.scalar(
+                select(OfferingExperiment.id)
+                .where(
+                    OfferingExperiment.entry_kind == "module",
+                    OfferingExperiment.entry_id == module.id,
+                    OfferingExperiment.offering_id.in_(teacher_offerings),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        if not scheduled:
+            raise api_error(403, "FORBIDDEN", "无权查看其他教师创建的实验模块")
     item = _module_reads(db, [module])[module.id]
     return ExperimentModuleDetailRead(
         **item.model_dump(),
