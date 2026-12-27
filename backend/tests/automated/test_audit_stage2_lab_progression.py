@@ -21,7 +21,6 @@ from app.services import lab_stage_check_service as stage_checks
 from app.services.lab_processing import _run_python_stage_rule
 from app.services.lab_queue import LeaseLost
 from kernel_test_support import kernel_runtime
-from test_lab_stage_progression import staged_case  # noqa: F401
 from test_lab_stage_api import (
     FakeKernelManager,
     error_code,
@@ -31,7 +30,10 @@ from test_lab_stage_api import (
     post_execute,
     record,
     record_revision,
+    staged_case,
 )
+
+__all__ = ["staged_case"]
 
 
 def test_p1_02_locked_stage_cannot_bypass_via_historical_execution(
