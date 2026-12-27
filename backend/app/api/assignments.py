@@ -2,7 +2,7 @@ from contextlib import closing
 from typing import Literal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import and_, case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, false as sa_false, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.courses import can_access_course_content, require_course
@@ -710,6 +710,67 @@ def publish_assignment(
     return AssignmentPublishRead.model_validate(data)
 
 
+def _cleanup_judge_questions_for_delete(db: Session, question_ids: list[int]) -> None:
+    if not question_ids:
+        return
+    from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
+    from app.models.practice import PracticeProblem
+
+    active_setup = db.scalar(
+        select(AiGradingSetupJob.id).where(
+            AiGradingSetupJob.question_kind == "assignment",
+            AiGradingSetupJob.question_id.in_(question_ids),
+            AiGradingSetupJob.stage.in_(("queued", "generating_rubric", "generating_test_groups")),
+        ).limit(1)
+    )
+    if active_setup is not None:
+        raise api_error(409, "AI_SETUP_IN_PROGRESS", "存在正在进行的 AI 配置任务，请等待完成后再删除")
+    active_trial = db.scalar(
+        select(RubricTrialRun.id).where(
+            RubricTrialRun.question_kind == "assignment",
+            RubricTrialRun.question_id.in_(question_ids),
+            RubricTrialRun.status.in_(("queued", "running")),
+        ).limit(1)
+    )
+    if active_trial is not None:
+        raise api_error(409, "AI_TRIAL_IN_PROGRESS", "存在正在进行的试判任务，请等待完成后再删除")
+
+    rubric_ids = db.scalars(
+        select(QuestionRubric.id).where(QuestionRubric.judge_question_id.in_(question_ids))
+    ).all()
+    job_ids = db.scalars(
+        select(AiGradingSetupJob.id).where(
+            or_(
+                and_(
+                    AiGradingSetupJob.question_kind == "assignment",
+                    AiGradingSetupJob.question_id.in_(question_ids),
+                ),
+                AiGradingSetupJob.draft_rubric_id.in_(rubric_ids) if rubric_ids else sa_false(),
+            )
+        )
+    ).all()
+    trial_conds = [
+        and_(
+            RubricTrialRun.question_kind == "assignment",
+            RubricTrialRun.question_id.in_(question_ids),
+        )
+    ]
+    if job_ids:
+        trial_conds.append(RubricTrialRun.job_id.in_(job_ids))
+    if rubric_ids:
+        trial_conds.append(RubricTrialRun.draft_rubric_id.in_(rubric_ids))
+    db.execute(delete(RubricTrialRun).where(or_(*trial_conds)))
+    if job_ids:
+        db.execute(delete(AiGradingSetupJob).where(AiGradingSetupJob.id.in_(job_ids)))
+    db.execute(
+        update(PracticeProblem)
+        .where(PracticeProblem.source_judge_question_id.in_(question_ids))
+        .values(source_judge_question_id=None)
+    )
+    db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.judge_question_id.in_(question_ids)))
+    db.execute(delete(QuestionRubric).where(QuestionRubric.judge_question_id.in_(question_ids)))
+
+
 @router.delete("/{assignment_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_assignment(
     assignment_id: int,
@@ -734,8 +795,7 @@ def delete_assignment(
         select(JudgeQuestion.id).where(JudgeQuestion.assignment_id == assignment_id).with_for_update()
     ).all()
     if question_ids:
-        db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.judge_question_id.in_(question_ids)))
-        db.execute(delete(QuestionRubric).where(QuestionRubric.judge_question_id.in_(question_ids)))
+        _cleanup_judge_questions_for_delete(db, list(question_ids))
         db.execute(delete(JudgeQuestion).where(JudgeQuestion.id.in_(question_ids)))
     db.delete(assignment)
     db.commit()
@@ -865,10 +925,7 @@ def delete_question(
     question = db.get(JudgeQuestion, question_id)
     if not question or question.assignment_id != assignment_id:
         raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在或不属于该作业")
-    db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.judge_question_id == question_id))
-    db.execute(
-        delete(QuestionRubric).where(QuestionRubric.judge_question_id == question_id)
-    )
+    _cleanup_judge_questions_for_delete(db, [question_id])
     db.delete(question)
     db.commit()
     return None

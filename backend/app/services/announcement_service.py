@@ -45,7 +45,10 @@ def visible_conditions(user: User, *, course_id: int | None = None, offering_id:
         content = select(Course.id).where(or_(Course.teacher_id == user.id, Course.id.in_(select(CourseOffering.course_id).where(CourseOffering.id.in_(instances)))))
         scoped_instances = instances
     elif user.role == 'student':
-        instances = select(CourseOffering.id).join(OfferingEnrollment).where(
+        instances = select(CourseOffering.id).join(OfferingEnrollment).join(
+            Course, Course.id == CourseOffering.course_id
+        ).where(
+            Course.status == 'published',
             OfferingEnrollment.student_id == user.id,
             OfferingEnrollment.status == 'active',
             CourseOffering.status == 'active',

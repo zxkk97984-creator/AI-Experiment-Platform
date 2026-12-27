@@ -11,7 +11,7 @@ import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, delete, false as sa_false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 from app.config import get_settings
@@ -415,7 +415,7 @@ def require_exam_device_write(db, submission, *, expected_write_generation: int,
         reject_superseded_write(db, submission, source=source)
 
 
-def start_exam(exam, student, db, *, settings=None):
+def start_exam(exam, student, db, *, settings=None, return_device_token: bool = False):
     from app.services.time_utils import as_utc, utc_now
     exam = require_student_task_write(db, exam, student)
     now = utc_now()
@@ -427,7 +427,7 @@ def start_exam(exam, student, db, *, settings=None):
             if existing.expires_at and as_utc(existing.expires_at) <= now:
                 _auto_submit(existing, db, now)
                 db.refresh(existing)
-            return existing
+            return (existing, None) if return_device_token else existing
         raise api_error(403, "EXAM_ALREADY_SUBMITTED", "考试已提交")
     if exam.start_at is not None and as_utc(exam.start_at) > now:
         raise api_error(403, 'EXAM_NOT_STARTED', '考试尚未开始')
@@ -436,20 +436,42 @@ def start_exam(exam, student, db, *, settings=None):
     if exam.review_released_at:
         raise api_error(409, 'REVIEW_RELEASED', '已发布讲评，不能开考')
     expires_at = _submission_expiry(exam, now)
-    sub = ExamSubmission(exam_id=exam.id, student_id=student.id, status="started",
-                         started_at=now, expires_at=expires_at, write_generation=1)
+    issued_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
+    sub = ExamSubmission(
+        exam_id=exam.id,
+        student_id=student.id,
+        status="started",
+        started_at=now,
+        expires_at=expires_at,
+        write_generation=1,
+        active_device_token_hash=token_hash,
+    )
     db.add(sub)
-    db.flush()
-    # 批次三 3B：开始考试即冻结逐代码题的评分版本；
-    # 之后创建/补建答案只从该映射复制，考试中途改题目配置不影响本场考试。
-    from app.services.grading_version_service import freeze_exam_versions
+    try:
+        db.flush()
+        # 批次三 3B：开始考试即冻结逐代码题的评分版本；
+        # 之后创建/补建答案只从该映射复制，考试中途改题目配置不影响本场考试。
+        from app.services.grading_version_service import freeze_exam_versions
 
-    freeze_exam_versions(db, sub)
-    # 乱序快照与评分版本/分值在同一事务写入并冻结：刷新与换机都不改变顺序。
-    freeze_exam_shuffle(exam, sub, db, settings=settings)
-    db.commit()
+        freeze_exam_versions(db, sub)
+        # 乱序快照与评分版本/分值在同一事务写入并冻结：刷新与换机都不改变顺序。
+        freeze_exam_shuffle(exam, sub, db, settings=settings)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(ExamSubmission).where(
+            ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id))
+        if existing is None:
+            raise
+        if existing.status == "started":
+            if existing.expires_at and as_utc(existing.expires_at) <= now:
+                _auto_submit(existing, db, now)
+                db.refresh(existing)
+            return (existing, None) if return_device_token else existing
+        raise api_error(403, "EXAM_ALREADY_SUBMITTED", "考试已提交")
     db.refresh(sub)
-    return sub
+    return (sub, issued_token) if return_device_token else sub
 
 
 def save_answer(db, exam_id, question_id, student, payload, *, expected_write_generation,
@@ -1256,14 +1278,26 @@ def extend_exam_submission(submission: ExamSubmission, minutes: int, actor: User
     settings = settings or get_settings()
     cap = int(getattr(settings, "exam_extension_max_minutes", 60))
     now = utc_now()
+    locked = db.scalar(
+        select(ExamSubmission)
+        .where(ExamSubmission.id == submission.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked is None:
+        raise api_error(404, "SUBMISSION_NOT_FOUND", "考试提交不存在")
+    submission = locked
     if submission.status != "started":
         raise api_error(409, "SUBMISSION_NOT_ACTIVE", "仅进行中的考试可以延长时间")
     if not submission.expires_at or as_utc(submission.expires_at) <= now:
         _auto_submit(submission, db, now)
         raise api_error(409, "EXAM_EXPIRED", "考试已经到期，无法延长")
-    # 累计值以事件表为准（可审计、可回溯），反复调用同一入口无法绕过上限。
-    prior = db.scalars(select(ExamEvent).where(
-        ExamEvent.submission_id == submission.id, ExamEvent.kind == "warning")).all()
+    # 累计值以事件表为准（可审计、可回溯），在答卷行锁内做当前读避免并发突破上限。
+    prior = db.scalars(
+        select(ExamEvent)
+        .where(ExamEvent.submission_id == submission.id, ExamEvent.kind == "warning")
+        .with_for_update(read=True)
+    ).all()
     used = sum(
         int((event.payload or {}).get("minutes") or 0) for event in prior
         if (event.payload or {}).get("action") == "extend"
@@ -1731,9 +1765,51 @@ def update_question(db, exam_id, question_id, payload, user):
     return q
 
 def delete_question(db, exam_id, question_id, user):
+    from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
+
     exam = db.get(Exam, exam_id)
     require_exam_editable(exam, user, db=db)
     q = get_question(db, exam_id, question_id)
+
+    active_setup = db.scalar(
+        select(AiGradingSetupJob.id).where(
+            AiGradingSetupJob.question_kind == "exam",
+            AiGradingSetupJob.question_id == question_id,
+            AiGradingSetupJob.stage.in_(("queued", "generating_rubric", "generating_test_groups")),
+        ).limit(1)
+    )
+    if active_setup is not None:
+        raise api_error(409, "AI_SETUP_IN_PROGRESS", "该题目存在正在进行的 AI 配置任务，请等待完成后再删除")
+    active_trial = db.scalar(
+        select(RubricTrialRun.id).where(
+            RubricTrialRun.question_kind == "exam",
+            RubricTrialRun.question_id == question_id,
+            RubricTrialRun.status.in_(("queued", "running")),
+        ).limit(1)
+    )
+    if active_trial is not None:
+        raise api_error(409, "AI_TRIAL_IN_PROGRESS", "该题目存在正在进行的试判任务，请等待完成后再删除")
+
+    rubric_ids = db.scalars(
+        select(QuestionRubric.id).where(QuestionRubric.exam_question_id == question_id)
+    ).all()
+    job_ids = db.scalars(
+        select(AiGradingSetupJob.id).where(
+            or_(
+                and_(AiGradingSetupJob.question_kind == "exam", AiGradingSetupJob.question_id == question_id),
+                AiGradingSetupJob.draft_rubric_id.in_(rubric_ids) if rubric_ids else sa_false(),
+            )
+        )
+    ).all()
+    trial_conds = [and_(RubricTrialRun.question_kind == "exam", RubricTrialRun.question_id == question_id)]
+    if job_ids:
+        trial_conds.append(RubricTrialRun.job_id.in_(job_ids))
+    if rubric_ids:
+        trial_conds.append(RubricTrialRun.draft_rubric_id.in_(rubric_ids))
+    db.execute(delete(RubricTrialRun).where(or_(*trial_conds)))
+    if job_ids:
+        db.execute(delete(AiGradingSetupJob).where(AiGradingSetupJob.id.in_(job_ids)))
+
     db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.exam_question_id == question_id))
     db.execute(delete(QuestionRubric).where(QuestionRubric.exam_question_id == question_id))
     db.delete(q)

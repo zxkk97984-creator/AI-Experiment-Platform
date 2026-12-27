@@ -35,7 +35,10 @@ from app.services.rubric_service import (
     get_latest_locked_rubric, lock_rubric, update_draft_rubric,
 )
 from app.services.test_group_generator import (
-    PreflightUnavailableError, TestGroupValidationError, generate_test_groups,
+    PreflightUnavailableError,
+    TestGroupValidationError,
+    generate_test_groups,
+    judge_preflight_workdir,
 )
 
 logger = logging.getLogger("dai.ai_grading")
@@ -172,6 +175,16 @@ def ai_service_status(
     return AIServiceStatus(enabled=settings.ai_enabled, ready=settings.ai_ready)
 
 
+_RATE_LIMIT_LUA = """
+local count = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if count == 1 or ttl < 0 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"""
+
+
 def _check_generation_rate_limit(redis_client, user_id: int, scope: str) -> None:
     """AI 高成本生成的用户级限流：同一 scope 每 60 秒最多 5 次。
 
@@ -180,9 +193,25 @@ def _check_generation_rate_limit(redis_client, user_id: int, scope: str) -> None
     """
     limit_key = f"ai:gen:{scope}:{user_id}"
     try:
-        count = redis_client.incr(limit_key)
-        if count == 1:
-            redis_client.expire(limit_key, 60)
+        eval_fn = getattr(redis_client, "eval", None)
+        used_eval = False
+        if callable(eval_fn):
+            try:
+                count = int(eval_fn(_RATE_LIMIT_LUA, 1, limit_key, 60))
+                used_eval = True
+            except Exception as eval_exc:
+                err_text = str(eval_exc).lower()
+                if isinstance(eval_exc, (NotImplementedError, AttributeError, ImportError)) or any(
+                    token in err_text for token in ("unknown command", "lupa", "lua", "not implemented")
+                ):
+                    used_eval = False
+                else:
+                    raise
+        if not used_eval:
+            count = int(redis_client.incr(limit_key))
+            ttl_fn = getattr(redis_client, "ttl", None)
+            if count == 1 or (callable(ttl_fn) and int(ttl_fn(limit_key)) < 0):
+                redis_client.expire(limit_key, 60)
     except Exception as exc:
         logger.error(
             "ai_rate_limit_unavailable",
@@ -213,23 +242,77 @@ def _ensure_assignment_scoring_editable(db: Session, kind: str, question_id: int
     ensure_scoring_editable(db, assignment)
 
 
-def _ensure_course_teacher(db: Session, course_id: int, user: User):
-    """验证用户是该课程的教师或 admin"""
-    if user.role == "admin":
-        return
+def _ensure_course_teacher(db: Session, course_id: int, user: User, *, write: bool = False):
+    """验证用户是该课程的教师或 admin；绑定教学班的任务写操作对教师和管理员均校验只读态。"""
     if course_id == 0:
-        # course_id==0 是平台级目标（自主练习题库）的哨兵值：只有管理员可写
-        raise api_error(403, "FORBIDDEN", "自主练习题库仅管理员可维护")
-    course = db.get(Course, course_id)
-    if not course:
-        raise api_error(404, "NOT_FOUND", "课程不存在")
+        if user.role != "admin":
+            # course_id==0 是平台级目标（自主练习题库）的哨兵值：只有管理员可写
+            raise api_error(403, "FORBIDDEN", "自主练习题库仅管理员可维护")
+        return
     task = db.info.get("teaching_question_task")
     if task is not None and task.course_id == course_id and task.offering_id:
         from app.services.offering_service import task_content_manager
-        task_content_manager(db, task, user)
+
+        task_content_manager(db, task, user, write=write)
         return
+    if user.role == "admin":
+        return
+    course = db.get(Course, course_id)
+    if not course:
+        raise api_error(404, "NOT_FOUND", "课程不存在")
     if course.teacher_id != user.id:
         raise api_error(403, "FORBIDDEN", "仅课程负责人可修改共享评分配置")
+
+
+def _get_question(db: Session, kind: str, question_id: int):
+    if kind == "assignment":
+        return db.get(JudgeQuestion, question_id)
+    if kind == "exam":
+        return db.get(ExamQuestion, question_id)
+    if kind == "practice_problem":
+        from app.models.practice import PracticeProblem
+
+        return db.get(PracticeProblem, question_id)
+    raise api_error(400, "INVALID_KIND", "kind 必须为 assignment、exam 或 practice_problem")
+
+
+def _rubric_question_column(kind: str):
+    if kind == "assignment":
+        return QuestionRubric.judge_question_id
+    if kind == "exam":
+        return QuestionRubric.exam_question_id
+    if kind == "practice_problem":
+        return QuestionRubric.practice_problem_id
+    raise api_error(400, "INVALID_KIND", "kind 必须为 assignment、exam 或 practice_problem")
+
+
+def _rubric_target(rubric: QuestionRubric) -> tuple[str, int]:
+    if rubric.judge_question_id is not None:
+        return "assignment", rubric.judge_question_id
+    if rubric.exam_question_id is not None:
+        return "exam", rubric.exam_question_id
+    if rubric.practice_problem_id is not None:
+        return "practice_problem", rubric.practice_problem_id
+    raise api_error(404, "NOT_FOUND", "Rubric 未关联题目")
+
+
+def _task_read_only(db: Session, task) -> bool:
+    offering_id = getattr(task, "offering_id", None)
+    if not offering_id:
+        return False
+    from app.models import AcademicTerm, TeachingClass
+    from app.models.teaching import CourseOffering
+    from app.services.offering_service import offering_read_only
+
+    row = db.execute(
+        select(CourseOffering, AcademicTerm, TeachingClass)
+        .outerjoin(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .where(CourseOffering.id == offering_id)
+    ).first()
+    if row is None:
+        return True
+    return bool(offering_read_only(*row))
 
 
 def _get_course_id_for_question(db: Session, kind: str, question_id: int) -> int:
@@ -255,6 +338,7 @@ def _get_course_id_for_question(db: Session, kind: str, question_id: int) -> int
         # 平台级公共题库：没有课程归属，返回哨兵 0（写权限由 _ensure_course_teacher 收口）
         from app.models.practice import PracticeProblem
 
+        db.info.pop("teaching_question_task", None)
         if db.get(PracticeProblem, question_id) is None:
             raise api_error(404, "NOT_FOUND", "练习题不存在")
         return 0
@@ -320,10 +404,7 @@ def get_question_ai_config(
     course_id = _get_course_id_for_question(db, kind, question_id)
     _ensure_course_teacher(db, course_id, current_user)
 
-    if kind == "assignment":
-        q = db.get(JudgeQuestion, question_id)
-    else:
-        q = db.get(ExamQuestion, question_id)
+    q = _get_question(db, kind, question_id)
     if q is None:
         raise api_error(404, "NOT_FOUND", "题目不存在")
 
@@ -346,20 +427,19 @@ def update_question_ai_config(
 ):
     _teacher_or_admin(current_user)
     course_id = _get_course_id_for_question(db, kind, question_id)
-    _ensure_course_teacher(db, course_id, current_user)
+    _ensure_course_teacher(db, course_id, current_user, write=True)
     _ensure_assignment_scoring_editable(db, kind, question_id)
 
-    if kind == "assignment":
-        q = db.get(JudgeQuestion, question_id)
-    else:
-        q = db.get(ExamQuestion, question_id)
-        if q and q.question_type != "code" and data.grading_mode != "legacy":
-            raise api_error(400, "CHOICE_LEGACY_ONLY", "选择题只支持 legacy 模式")
-
+    q = _get_question(db, kind, question_id)
     if q is None:
         raise api_error(404, "NOT_FOUND", "题目不存在")
+    if kind == "exam" and q.question_type != "code" and data.grading_mode != "legacy":
+        raise api_error(400, "CHOICE_LEGACY_ONLY", "选择题只支持 legacy 模式")
 
-    q.grading_mode = data.grading_mode
+    if kind == "practice_problem":
+        q.grading_mode = "ai" if data.grading_mode in ("active", "shadow") else "deterministic"
+    else:
+        q.grading_mode = data.grading_mode
     q.teacher_constraints = data.teacher_constraints
     q.reference_solution = data.reference_solution
     q.test_groups = [g.model_dump() for g in data.test_groups]
@@ -380,7 +460,7 @@ def list_rubrics(
     course_id = _get_course_id_for_question(db, kind, question_id)
     _ensure_course_teacher(db, course_id, current_user)
 
-    col = QuestionRubric.judge_question_id if kind == "assignment" else QuestionRubric.exam_question_id
+    col = _rubric_question_column(kind)
     rubrics = db.scalars(
         select(QuestionRubric).where(col == question_id).order_by(QuestionRubric.version.desc())
     ).all()
@@ -402,7 +482,7 @@ def generate_rubric_endpoint(
 ):
     _teacher_or_admin(current_user)
     course_id = _get_course_id_for_question(db, kind, question_id)
-    _ensure_course_teacher(db, course_id, current_user)
+    _ensure_course_teacher(db, course_id, current_user, write=True)
     _ensure_assignment_scoring_editable(db, kind, question_id)
 
     if not settings.ai_ready:
@@ -411,10 +491,7 @@ def generate_rubric_endpoint(
     # TASK-028：Rubric 生成同样纳入限流（每用户每题目 60 秒 5 次，Redis 故障 503）
     _check_generation_rate_limit(redis_client, current_user.id, f"rubric:{kind}:{question_id}")
 
-    if kind == "assignment":
-        q = db.get(JudgeQuestion, question_id)
-    else:
-        q = db.get(ExamQuestion, question_id)
+    q = _get_question(db, kind, question_id)
     if q is None:
         raise api_error(404, "NOT_FOUND", "题目不存在")
 
@@ -477,10 +554,7 @@ def generate_test_groups_endpoint(
     # 503（高成本生成不得在限流失效时放行）
     _check_generation_rate_limit(redis_client, current_user.id, f"testgroups:{kind}:{question_id}")
 
-    if kind == "assignment":
-        q = db.get(JudgeQuestion, question_id)
-    else:
-        q = db.get(ExamQuestion, question_id)
+    q = _get_question(db, kind, question_id)
     if q is None:
         raise api_error(404, "NOT_FOUND", "题目不存在")
 
@@ -512,12 +586,12 @@ def generate_test_groups_endpoint(
     try:
         with (
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
-            tempfile.TemporaryDirectory(prefix="dai-testgen-") as tmp,
+            judge_preflight_workdir(settings, prefix="dai-testgen-") as (workdir, host_workdir),
         ):
             result = generate_test_groups(
                 client, snapshot, settings,
-                workdir=tmp,
-                host_workdir=settings.judge_host_work_dir or None,
+                workdir=workdir,
+                host_workdir=host_workdir,
             )
     except TestGroupValidationError as exc:
         # 生成的 issues 只描述生成结果的缺陷，不含 hidden_tests 原文
@@ -562,10 +636,9 @@ def patch_rubric(
     if rubric is None:
         raise api_error(404, "NOT_FOUND", "Rubric 不存在")
 
-    qid = rubric.judge_question_id or rubric.exam_question_id
-    k = "assignment" if rubric.judge_question_id else "exam"
+    k, qid = _rubric_target(rubric)
     course_id = _get_course_id_for_question(db, k, qid)
-    _ensure_course_teacher(db, course_id, current_user)
+    _ensure_course_teacher(db, course_id, current_user, write=True)
     _ensure_assignment_scoring_editable(db, k, qid)
 
     try:
@@ -586,10 +659,9 @@ def lock_rubric_endpoint(
     if rubric is None:
         raise api_error(404, "NOT_FOUND", "Rubric 不存在")
 
-    qid = rubric.judge_question_id or rubric.exam_question_id
-    k = "assignment" if rubric.judge_question_id else "exam"
+    k, qid = _rubric_target(rubric)
     course_id = _get_course_id_for_question(db, k, qid)
-    _ensure_course_teacher(db, course_id, current_user)
+    _ensure_course_teacher(db, course_id, current_user, write=True)
     _ensure_assignment_scoring_editable(db, k, qid)
 
     try:
@@ -699,20 +771,20 @@ def _build_grade_base_query(db: Session, user: User, kind: str | None,
                 Submission.student_id == student_id,
                 _ES2.student_id == student_id))
 
-    # student_name 筛选：通过学生真实姓名（兼容用户名）模糊匹配，分别覆盖作业和考试路径。
+    # student_name 筛选：通过学生真实姓名、学号或用户名模糊匹配，分别覆盖作业和考试路径。
     if student_name and student_name.strip():
         like = f"%{student_name.strip()}%"
         assignment_student_match = select(1).select_from(Submission).join(
             User, Submission.student_id == User.id
         ).where(
             Submission.id == CodeGrade.submission_id,
-            or_(User.real_name.ilike(like), User.username.ilike(like)),
+            or_(User.real_name.ilike(like), User.username.ilike(like), User.student_no.ilike(like)),
         ).exists()
         exam_student_match = select(1).select_from(ExamAnswer).join(
             ExamSubmission, ExamAnswer.submission_id == ExamSubmission.id
         ).join(User, ExamSubmission.student_id == User.id).where(
             ExamAnswer.id == CodeGrade.exam_answer_id,
-            or_(User.real_name.ilike(like), User.username.ilike(like)),
+            or_(User.real_name.ilike(like), User.username.ilike(like), User.student_no.ilike(like)),
         ).exists()
         name_filter = exam_student_match if kind == "exam" else (
             assignment_student_match if kind == "assignment" else or_(
@@ -1088,6 +1160,7 @@ def get_grade_detail(
     evidence_source = None
     evidence_target = None
     assignment_manual_score = None
+    read_only = False
     if cg.submission_id:
         sub = db.get(Submission, cg.submission_id)
         if sub:
@@ -1112,6 +1185,7 @@ def get_grade_detail(
                 a = db.get(Assignment, q.assignment_id)
                 if a:
                     task_id, task_title = a.id, a.title
+                    read_only = _task_read_only(db, a)
                     c = db.get(Course, a.course_id)
                     course_id = c.id if c else a.course_id
                     course_title = c.title if c else None
@@ -1136,6 +1210,7 @@ def get_grade_detail(
                 ex = db.get(Exam, eq.exam_id)
                 if ex:
                     task_id, task_title = ex.id, ex.title
+                    read_only = _task_read_only(db, ex)
                     c = db.get(Course, ex.course_id)
                     course_id = c.id if c else ex.course_id
                     course_title = c.title if c else None
@@ -1178,6 +1253,7 @@ def get_grade_detail(
         "id": cg.id, "submission_id": cg.submission_id, "exam_answer_id": cg.exam_answer_id,
         "rubric_id": cg.rubric_id, "mode": cg.mode, "status": cg.status,
         "kind": grade_kind, "result_revision": int(cg.result_revision or 0),
+        "read_only": read_only,
         "course_id": course_id, "course_title": course_title,
         "question_id": question_id, "question_title": question_title,
         "task_id": task_id, "task_title": task_title, "entry_title": task_title,
@@ -1351,6 +1427,11 @@ def _finalize_active_review(db: Session, cg: CodeGrade, target) -> None:
         target.finished_at = datetime.now(timezone.utc)
         target.last_error = None
     target.result_revision = (target.result_revision or 0) + 1
+    if cg.practice_submission_id:
+        db.flush()
+        from app.services import practice_badge_service
+
+        practice_badge_service.settle_after_terminal_write(db, target.id)
 
 
 def _scores_changed(original: dict, replacement: dict) -> bool:
@@ -1460,6 +1541,10 @@ def _apply_grade_override(
         replacement_snapshot=replacement, reason=data.reason, reviewer_id=current_user.id,
     )
     db.add(override_record)
+    db.flush()
+    from app.services.appeal_service import resolve_regrading_appeals
+
+    resolve_regrading_appeals(db, grade_id)
     changed = _scores_changed(original, replacement)
     return {
         "ok": True, "grade_id": grade_id, "original": original, "replacement": replacement,
@@ -1510,6 +1595,9 @@ def _confirm_grade_review(
     )
     db.add(event)
     db.flush()
+    from app.services.appeal_service import resolve_regrading_appeals
+
+    resolve_regrading_appeals(db, grade_id)
     confirmation = _confirmation_read(event)
     return {
         "ok": True, "grade_id": grade_id, "action": "confirmed_no_change",
@@ -1559,36 +1647,55 @@ def regrade_question(
 ):
     _teacher_or_admin(current_user)
     course_id = _get_course_id_for_question(db, kind, question_id)
-    _ensure_course_teacher(db, course_id, current_user)
-    question = db.get(JudgeQuestion if kind == "assignment" else ExamQuestion, question_id)
+    _ensure_course_teacher(db, course_id, current_user, write=True)
+    question = _get_question(db, kind, question_id)
     if question is None:
         raise api_error(404, "NOT_FOUND", "题目不存在")
 
-    from app.services.offering_service import require_task_manager
-    task = db.get(Assignment if kind == "assignment" else Exam,
-                  question.assignment_id if kind == "assignment" else question.exam_id)
-    require_task_manager(db, task, current_user, write=True)
+    if kind in ("assignment", "exam"):
+        from app.services.offering_service import require_task_manager
+        task = db.get(Assignment if kind == "assignment" else Exam,
+                      question.assignment_id if kind == "assignment" else question.exam_id)
+        require_task_manager(db, task, current_user, write=True)
 
     from app.services.grading_version_service import (
         rubric_binding_ok,
         version_id_from_map_entry,
     )
 
-    target_model = Submission if kind == "assignment" else ExamAnswer
-    target_fk = "submission_id" if kind == "assignment" else "exam_answer_id"
+    if kind == "assignment":
+        target_model = Submission
+        target_fk = "submission_id"
+        target_lock_kind = "submission"
+        target_question_col = Submission.question_id
+    elif kind == "exam":
+        target_model = ExamAnswer
+        target_fk = "exam_answer_id"
+        target_lock_kind = "exam_answer"
+        target_question_col = ExamAnswer.question_id
+    else:
+        from app.models.practice import PracticeSubmission
+
+        target_model = PracticeSubmission
+        target_fk = "practice_submission_id"
+        target_lock_kind = "practice_submission"
+        target_question_col = PracticeSubmission.problem_id
+
     target_ids = db.scalars(
-        select(target_model.id).where(target_model.question_id == question_id)
+        select(target_model.id).where(target_question_col == question_id)
         .order_by(target_model.id)
     ).all()
     count = queued = skipped_manual = skipped_unbound = 0
     for target_id in target_ids:
-        lock_result_for_write(db, current_user, "submission" if kind == "assignment" else "exam_answer", target_id)
+        lock_result_for_write(db, current_user, target_lock_kind, target_id)
         # Keep the target -> CodeGrade lock order used by manual scoring and AI writes.
         target = db.scalar(
             select(target_model).where(target_model.id == target_id).with_for_update()
             .execution_options(populate_existing=True)
         )
         if target is None:
+            continue
+        if kind == "practice_problem" and target.grading_status in ("queued", "running"):
             continue
         details = target.result_details or {}
         manual = details.get("manual_review") if kind == "assignment" else None
@@ -1615,7 +1722,8 @@ def regrade_question(
                 or details.get("grading_version_id") != version.id):
             skipped_unbound += 1
             continue
-        f_score, r_score = details.get("f_score"), details.get("r_score")
+        f_score = details.get("f_score") if details.get("f_score") is not None else getattr(target, "functional_score", None)
+        r_score = details.get("r_score") if details.get("r_score") is not None else getattr(target, "robustness_score", None)
         groups = details.get("groups")
         if (not isinstance(f_score, (int, float)) or isinstance(f_score, bool)
                 or not isinstance(r_score, (int, float)) or isinstance(r_score, bool)
@@ -1642,6 +1750,7 @@ def regrade_question(
             existing = CodeGrade(
                 submission_id=target.id if kind == "assignment" else None,
                 exam_answer_id=target.id if kind == "exam" else None,
+                practice_submission_id=target.id if kind == "practice_problem" else None,
                 rubric_id=version.rubric_id, mode=version.grading_mode_snapshot,
                 status="pending", functional_score=float(f_score),
                 robustness_score=float(r_score), deterministic_details=deterministic,
@@ -1663,24 +1772,14 @@ def regrade_question(
     db.commit()
 
     # 仅入队目标题目的 pendings
-    if kind == "assignment":
-        pends = db.scalars(
-            select(CodeGrade).where(
-                CodeGrade.submission_id.in_(
-                    select(Submission.id).where(Submission.question_id == question_id)
-                ),
-                CodeGrade.status == "pending"
-            )
-        ).all()
-    else:
-        pends = db.scalars(
-            select(CodeGrade).where(
-                CodeGrade.exam_answer_id.in_(
-                    select(ExamAnswer.id).where(ExamAnswer.question_id == question_id)
-                ),
-                CodeGrade.status == "pending"
-            )
-        ).all()
+    pends = db.scalars(
+        select(CodeGrade).where(
+            getattr(CodeGrade, target_fk).in_(
+                select(target_model.id).where(target_question_col == question_id)
+            ),
+            CodeGrade.status == "pending",
+        )
+    ).all()
 
     for cg in pends:
         if enqueue_ai_grade(db, redis_client, cg.id):
@@ -1692,14 +1791,14 @@ def regrade_question(
 
 # ── 一键 AI 配置与草稿试判（批次 2） ──────────────────────────────
 
-def _setup_job_or_404(db: Session, job_id: int, user: User):
+def _setup_job_or_404(db: Session, job_id: int, user: User, *, write: bool = False):
     from app.models import AiGradingSetupJob
 
     job = db.get(AiGradingSetupJob, job_id)
     if job is None:
         raise api_error(404, "NOT_FOUND", "配置任务不存在")
     course_id = _get_course_id_for_question(db, job.question_kind, job.question_id)
-    _ensure_course_teacher(db, course_id, user)
+    _ensure_course_teacher(db, course_id, user, write=write)
     return job
 
 
@@ -1773,7 +1872,7 @@ def create_setup_job(
 
     _teacher_or_admin(current_user)
     course_id = _get_course_id_for_question(db, data.question_kind, data.question_id)
-    _ensure_course_teacher(db, course_id, current_user)
+    _ensure_course_teacher(db, course_id, current_user, write=True)
     _ensure_assignment_scoring_editable(db, data.question_kind, data.question_id)
     if not settings.ai_ready:
         raise api_error(503, "AI_NOT_READY", "AI 服务未配置 API Key")
@@ -1804,7 +1903,7 @@ def save_setup_job_draft(
     from app.services import ai_grading_setup_service as setup
 
     _teacher_or_admin(current_user)
-    job = _setup_job_or_404(db, job_id, current_user)
+    job = _setup_job_or_404(db, job_id, current_user, write=True)
     try:
         job = setup.save_setup_draft(
             db, job_id=job_id, expected_revision=data.expected_revision,
@@ -1847,7 +1946,7 @@ def retry_setup_job(
     from app.services import ai_grading_setup_service as setup
 
     _teacher_or_admin(current_user)
-    job = _setup_job_or_404(db, job_id, current_user)
+    job = _setup_job_or_404(db, job_id, current_user, write=True)
     try:
         job = setup.retry_setup_job(db, redis_client, job)
     except setup.SetupJobError as exc:
@@ -1868,7 +1967,7 @@ def create_trial_run(
     from app.services import ai_grading_setup_service as setup
 
     _teacher_or_admin(current_user)
-    job = _setup_job_or_404(db, job_id, current_user)
+    job = _setup_job_or_404(db, job_id, current_user, write=True)
     if not settings.ai_ready:
         raise api_error(503, "AI_NOT_READY", "AI 服务未配置 API Key")
     _check_generation_rate_limit(redis_client, current_user.id, f"trial:{job.id}")
@@ -1921,7 +2020,7 @@ def enable_setup_job(
     from app.services.grading_version_service import GradingVersionError
 
     _teacher_or_admin(current_user)
-    job = _setup_job_or_404(db, job_id, current_user)
+    job = _setup_job_or_404(db, job_id, current_user, write=True)
     _ensure_assignment_scoring_editable(db, job.question_kind, job.question_id)
     changed_fields = any(value is not None for value in (
         data.rubric, data.test_groups, data.teacher_constraints,

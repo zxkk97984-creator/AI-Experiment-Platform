@@ -238,8 +238,11 @@ def refresh_exam_totals(submission_id: int, db: Session) -> bool:
         manual = answer.manual_score_at is not None or answer.manual_score_reason is not None
         if grade.status in NON_FINAL_STATUSES or (not manual and (grade.status != "completed" or grade.needs_teacher_review)):
             return False
-    total = float(Decimal(str(sum(answer.score for answer in answers))).quantize(
-        Decimal("0.1"), rounding=ROUND_HALF_UP))
+    total = float(
+        sum((Decimal(str(answer.score)) for answer in answers), Decimal(0)).quantize(
+            Decimal("0.1"), rounding=ROUND_HALF_UP
+        )
+    )
     sub.score, sub.status = total, "graded"
     sub.review_reason, sub.review_required_at = None, None
     sub.graded_at = datetime.now(timezone.utc)

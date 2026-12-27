@@ -9,6 +9,8 @@ hidden_tests 仅在 prompt 构造时使用，绝不写入响应或错误日志�
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
+import os
 import re
 import shutil
 import tempfile
@@ -58,6 +60,41 @@ class TestGroupValidationError(RuntimeError):
 
 class PreflightUnavailableError(RuntimeError):
     """Docker 判题基础设施不可用，无法完成预检（不是生成结果不合规）"""
+
+
+def _settings_path_or_none(value: Any) -> Path | None:
+    if not isinstance(value, (str, Path)):
+        return None
+    text = os.fspath(value)
+    return Path(text) if text else None
+
+
+@contextmanager
+def judge_preflight_workdir(settings: Settings, prefix: str = "dai-testgen-"):
+    """Create a container-writable workdir and its mapped Docker host path."""
+    work_root = _settings_path_or_none(getattr(settings, "judge_work_dir", None))
+    host_root = _settings_path_or_none(getattr(settings, "judge_host_work_dir", None))
+    if work_root is not None:
+        try:
+            work_root.mkdir(parents=True, exist_ok=True)
+            workdir = Path(tempfile.mkdtemp(prefix=prefix, dir=work_root))
+        except OSError as exc:
+            raise PreflightUnavailableError(
+                f"判题工作目录不可写，无法完成测试组预检: {exc}"
+            ) from exc
+        host_workdir = (
+            host_root / workdir.relative_to(work_root)
+            if host_root is not None
+            else workdir
+        )
+        try:
+            yield workdir, host_workdir
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+    else:
+        with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+            workdir = Path(tmp)
+            yield workdir, workdir
 
 
 def generate_test_groups(
@@ -224,18 +261,33 @@ def preflight_groups(
     """
     from app.worker.judge_worker import _run_docker_pytest, run_test_groups
 
-    workdir = Path(workdir).resolve()
-    host = Path(host_workdir).resolve() if host_workdir else workdir
+    workdir_resolved = Path(workdir).resolve()
+    work_root = _settings_path_or_none(getattr(settings, "judge_work_dir", None))
+    host_root = _settings_path_or_none(getattr(settings, "judge_host_work_dir", None))
     issues: list[str] = []
 
-    # Docker 挂载的是 host_workdir。若 host_workdir 与写入目录不同（生产 DoD 配置），
-    # 必须把预检文件写到 host_workdir 下，否则容器内会看不到 test_group.py。
+    # 生产 DoD 环境中容器写 settings.judge_work_dir，宿主机 Docker 挂载映射后的
+    # settings.judge_host_work_dir 相对子路径；绝不能在容器内尝试 mkdir/写入宿主机路径。
+    created_temp = False
     try:
-        host.mkdir(parents=True, exist_ok=True)
-        run_dir = (
-            Path(tempfile.mkdtemp(prefix="dai-testgen-preflight-", dir=host))
-            if host != workdir else workdir
-        )
+        if work_root is not None:
+            work_root_resolved = work_root.resolve()
+            if workdir_resolved.is_relative_to(work_root_resolved):
+                run_dir = workdir_resolved
+                run_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                work_root_resolved.mkdir(parents=True, exist_ok=True)
+                run_dir = Path(tempfile.mkdtemp(prefix="dai-testgen-preflight-", dir=work_root_resolved))
+                created_temp = True
+            run_host_dir = (
+                host_root / run_dir.relative_to(work_root_resolved)
+                if host_root is not None
+                else run_dir
+            )
+        else:
+            run_dir = workdir_resolved
+            run_dir.mkdir(parents=True, exist_ok=True)
+            run_host_dir = Path(host_workdir) if host_workdir else run_dir
     except OSError as exc:
         raise PreflightUnavailableError(
             f"判题工作目录不可写，无法完成测试组预检: {exc}"
@@ -244,7 +296,7 @@ def preflight_groups(
     try:
         if reference_solution and reference_solution.strip():
             result = run_test_groups(
-                run_dir, run_dir, reference_solution,
+                run_dir, run_host_dir, reference_solution,
                 [g.model_dump() for g in groups],
                 settings, timeout_seconds, memory_limit_mb,
             )
@@ -275,7 +327,7 @@ def preflight_groups(
             try:
                 stdout, stderr, returncode, _ = _run_docker_pytest(
                     run_dir, settings, timeout_seconds, memory_limit_mb,
-                    test_filename="test_group.py", host_workdir=run_dir,
+                    test_filename="test_group.py", host_workdir=run_host_dir,
                     extra_args=["--collect-only"],
                 )
             except FileNotFoundError:
@@ -288,7 +340,7 @@ def preflight_groups(
 
         return issues
     finally:
-        if run_dir != workdir:
+        if created_temp:
             shutil.rmtree(run_dir, ignore_errors=True)
 
 

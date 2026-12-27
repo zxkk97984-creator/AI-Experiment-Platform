@@ -406,6 +406,11 @@ def _offering_options(db: Session, user: User) -> list[UnifiedSubmissionOffering
     )
     if course_ids is not None:
         stmt = stmt.where(CourseOffering.course_id.in_(course_ids))
+    if user.role == "teacher":
+        stmt = stmt.where(
+            CourseOffering.teacher_id == user.id,
+            CourseOffering.status.in_(("active", "archived")),
+        )
     options: list[UnifiedSubmissionOfferingOption] = []
     for offering, course, term, klass in db.execute(stmt).all():
         read_only = (

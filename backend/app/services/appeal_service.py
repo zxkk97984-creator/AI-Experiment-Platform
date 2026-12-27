@@ -23,6 +23,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from redis import Redis
 from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.errors import api_error
@@ -269,8 +270,6 @@ def create_appeal(
         raise api_error(409, "APPEAL_DUPLICATE", "该次结果已提交过异议，请等待处理",
                         fields={"existing_appeal_id": existing.id})
 
-    check_daily_appeal_limit(redis_client, student.id)
-
     appeal = GradeAppeal(
         target_kind=target_kind, target_id=target_id, student_id=student.id,
         code_grade_id=target.code_grade.id if target.code_grade is not None else None,
@@ -284,7 +283,22 @@ def create_appeal(
         dedupe_key=dedupe_key,
     )
     db.add(appeal)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        existing = db.scalar(select(GradeAppeal).where(GradeAppeal.dedupe_key == dedupe_key))
+        if existing is not None:
+            raise api_error(409, "APPEAL_DUPLICATE", "该次结果已提交过异议，请等待处理",
+                            fields={"existing_appeal_id": existing.id}) from exc
+        raise
+
+    try:
+        check_daily_appeal_limit(redis_client, student.id)
+    except Exception:
+        db.rollback()
+        raise
+
     db.add(AuditEvent(
         actor_id=student.id, action="appeal.created",
         target_type="grade_appeal", target_id=str(appeal.id),
@@ -424,10 +438,16 @@ def handle_appeal(
     require_appeal_permission(db, appeal, actor)
     target = lock_result_for_write(db, actor, appeal.target_kind, appeal.target_id)
     grade = None
+    lab_state = None
     if appeal.code_grade_id is not None:
         grade = db.scalar(
             select(CodeGrade).where(CodeGrade.id == appeal.code_grade_id).with_for_update()
             .execution_options(populate_existing=True)
+        )
+    elif appeal.target_kind == "lab_submission":
+        lab_state = db.scalar(
+            select(LabSubmission).where(LabSubmission.submission_id == appeal.target_id)
+            .with_for_update().execution_options(populate_existing=True)
         )
     appeal = db.scalar(select(GradeAppeal).where(GradeAppeal.id == appeal.id).with_for_update()
                        .execution_options(populate_existing=True))
@@ -446,17 +466,27 @@ def handle_appeal(
 
     # 待处理异议绑定申请时的评分版本。正在重评的异议会主动推进版本，仍走原收尾流程。
     pending_grade = appeal.status == "pending" and grade is not None
+    pending_lab = appeal.status == "pending" and appeal.target_kind == "lab_submission"
     if (pending_grade and action in ("adjust", "regrade")
             and (grade.result_revision or 0) != appeal.result_revision_snapshot):
         raise api_error(409, "APPEAL_RESULT_CHANGED",
                         "申请后成绩已有更新，不能按旧异议改分或重评。请核对最新成绩，确认后可选择维持。")
+    if pending_lab and action in ("adjust", "regrade"):
+        current_lab_rev = (lab_state.published_grade_id or 0) if lab_state is not None else 0
+        if current_lab_rev != appeal.result_revision_snapshot:
+            raise api_error(409, "APPEAL_RESULT_CHANGED",
+                            "申请后成绩已有更新，不能按旧异议改分或重评。请核对最新成绩，确认后可选择维持。")
 
     if action in ("uphold", "reject"):
         if not comment:
             raise api_error(422, "APPEAL_COMMENT_REQUIRED", "维持或拒绝必须填写处理说明")
         appeal.status = "upheld" if action == "uphold" else "rejected"
         # 人工定分不改写旧 AI 记录；考试题也要读取折算并舍入后的实际得分。
-        appeal.score_after = target.score if pending_grade and target.score is not None else appeal.score_before
+        appeal.score_after = (
+            target.score
+            if (pending_grade or pending_lab) and target.score is not None
+            else appeal.score_before
+        )
         appeal.handler_comment = comment
         appeal.resolved_by_id = actor.id
         appeal.resolved_at = datetime.now(timezone.utc)
@@ -575,6 +605,23 @@ def _adjust_appeal(
         record = db.get(ExperimentRecord, submission.record_id) if submission is not None else None
         if submission is None or record is None or record.student_id != appeal.student_id:
             raise api_error(404, "APPEAL_TARGET_NOT_FOUND", "实验提交不存在")
+        lab_state = db.scalar(
+            select(LabSubmission).where(LabSubmission.submission_id == appeal.target_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+        current_lab_rev = (lab_state.published_grade_id or 0) if lab_state is not None else 0
+        if expected_result_revision is None:
+            raise api_error(422, "APPEAL_EXPECTED_REVISION_REQUIRED",
+                            "改分必须携带 expected_result_revision，请刷新当前结果后再提交")
+        if int(expected_result_revision) != current_lab_rev:
+            raise api_error(
+                409, "RESULT_REVISION_CONFLICT",
+                "评分结果已被其他操作更新，请刷新后核对当前分数再重试",
+                fields={
+                    "expected_result_revision": [str(expected_result_revision)],
+                    "current_result_revision": [str(current_lab_rev)],
+                },
+            )
         if score is None or final_score_100 is not None:
             raise api_error(422, "APPEAL_SCORE_REQUIRED", "实验改分必须给出 0-100 的总分")
         try:
@@ -668,7 +715,10 @@ def resolve_regrading_appeals(db: Session, code_grade_id: int) -> list[int]:
     在 ``ai_grading_queue.finish_ai_grade`` 的成功分支调用。重评仍失败（review_required /
     无新分数）时保持 ``regrading``，绝不提前关闭处理流程。
     """
-    grade = db.get(CodeGrade, code_grade_id)
+    grade = db.scalar(
+        select(CodeGrade).where(CodeGrade.id == code_grade_id)
+        .execution_options(populate_existing=True)
+    )
     if grade is None or grade.status != "completed":
         return []
     if grade.submission_id:
@@ -689,7 +739,7 @@ def resolve_regrading_appeals(db: Session, code_grade_id: int) -> list[int]:
             GradeAppeal.target_kind == target_kind,
             GradeAppeal.target_id == target_id,
             GradeAppeal.status == "regrading",
-        )
+        ).with_for_update().execution_options(populate_existing=True)
     ).all()
     resolved: list[int] = []
     now = datetime.now(timezone.utc)
@@ -713,6 +763,54 @@ def resolve_regrading_appeals(db: Session, code_grade_id: int) -> list[int]:
     if resolved:
         logger.info("appeal_regrade_resolved", extra={"appeals": resolved, "grade": code_grade_id})
     return resolved
+
+
+def fail_regrading_appeals(db: Session, code_grade_id: int, reason: str) -> list[int]:
+    """AI 重评失败或进入 review_required 时把关联 regrading 异议退回 pending，避免永久锁死。"""
+    grade = db.scalar(
+        select(CodeGrade).where(CodeGrade.id == code_grade_id)
+        .execution_options(populate_existing=True)
+    )
+    if grade is None:
+        return []
+    if grade.submission_id:
+        target_kind, target_id = "submission", grade.submission_id
+    elif grade.exam_answer_id:
+        target_kind, target_id = "exam_answer", grade.exam_answer_id
+    elif grade.practice_submission_id:
+        target_kind, target_id = "practice_submission", grade.practice_submission_id
+    else:
+        return []
+
+    rows = db.scalars(
+        select(GradeAppeal).where(
+            GradeAppeal.target_kind == target_kind,
+            GradeAppeal.target_id == target_id,
+            GradeAppeal.status == "regrading",
+        ).with_for_update().execution_options(populate_existing=True)
+    ).all()
+    affected: list[int] = []
+    current_revision = int(grade.result_revision or 0)
+    for appeal in rows:
+        appeal.status = "pending"
+        appeal.score_after = None
+        appeal.resolved_at = None
+        appeal.result_revision_snapshot = current_revision
+        prior = (appeal.handler_comment or "").strip()
+        appeal.handler_comment = (
+            f"{prior}\n重评未能完成：{reason}" if prior else f"重评未能完成：{reason}"
+        )[:2000]
+        db.add(AuditEvent(
+            actor_id=None, action="appeal.regrade_failed", target_type="grade_appeal",
+            target_id=str(appeal.id), reason=reason[:500],
+            changes={"code_grade_id": code_grade_id, "status": "pending",
+                     "result_revision": current_revision},
+        ))
+        sync_appeal_notification(db, appeal.student_id)
+        affected.append(appeal.id)
+    if affected:
+        logger.info("appeal_regrade_failed", extra={"appeals": affected, "grade": code_grade_id})
+    return affected
 
 
 def resolve_lab_regrade_appeals(db: Session, run_id: int, score: float) -> list[int]:

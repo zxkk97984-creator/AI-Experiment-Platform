@@ -7,7 +7,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models import ExamQuestion, JudgeQuestion, QuestionRubric
@@ -76,19 +76,12 @@ def generate_rubric(
     col = _target_column(kind)
     col_name = _kind_to_column(kind)
 
-    max_ver = db.scalar(
-        select(QuestionRubric.version)
-        .where(col == question_id)
-        .order_by(QuestionRubric.version.desc())
-        .limit(1)
-    )
-    next_version = (max_ver or 0) + 1
-
     hash_snapshot = {k: v for k, v in snapshot.items() if k != "reference_solution"}
     source_hash = _sha256(_canonical_json(hash_snapshot))
 
     messages = build_rubric_messages(snapshot)
     # TASK-028：rubric_generation 预算 2000 completion tokens
+    # 先完成耗时的外部 AI 调用，再对父题目行加锁分配版本号，避免长锁与并发版本号碰撞。
     raw_response = client.chat_json(messages, operation="rubric_generation")
     raw_json_str = json.dumps(raw_response, ensure_ascii=False)
 
@@ -104,6 +97,16 @@ def generate_rubric(
         raise RubricGenerationError(
             f"AI 生成的 Rubric 不符合格式规范：{'；'.join(errors[:5])}"
         ) from exc
+
+    _lock_parent_question(db, kind, question_id)
+    max_ver = db.scalar(
+        select(QuestionRubric.version)
+        .where(col == question_id)
+        .order_by(QuestionRubric.version.desc())
+        .limit(1)
+        .with_for_update()
+    )
+    next_version = (max_ver or 0) + 1
 
     rubric = QuestionRubric(
         **{col_name: question_id},
@@ -147,17 +150,31 @@ def lock_rubric(db: Session, rubric_id: int, *, commit: bool = True) -> Question
     rubric = db.get(QuestionRubric, rubric_id)
     if rubric is None:
         raise ValueError(f"Rubric {rubric_id} 不存在")
-    if rubric.status == "locked":
-        raise ValueError("Rubric 已锁定")
 
     target_kind = _detect_kind(rubric)
     col = _target_column(target_kind)
     target_id = getattr(rubric, _kind_to_column(target_kind))
 
+    # 先锁父题目行串行化同题锁定，再以当前读复核状态并退役旧锁定版本。
+    _lock_parent_question(db, target_kind, target_id)
+    rubric = db.scalar(
+        select(QuestionRubric)
+        .where(QuestionRubric.id == rubric_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if rubric is None:
+        raise ValueError(f"Rubric {rubric_id} 不存在")
+    if rubric.status == "locked":
+        raise ValueError("Rubric 已锁定")
+
     old_locked = db.scalars(
-        select(QuestionRubric).where(
+        select(QuestionRubric)
+        .where(
             col == target_id, QuestionRubric.status == "locked", QuestionRubric.id != rubric_id
         )
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).all()
     for old in old_locked:
         old.status = "superseded"
@@ -234,6 +251,30 @@ def ensure_locked_rubrics_for_publish(
 
 
 # ── 内部辅助 ──
+
+def _lock_parent_question(db: Session, kind: str, question_id: int) -> None:
+    if kind == "assignment":
+        model = JudgeQuestion
+    elif kind == "exam":
+        model = ExamQuestion
+    elif kind == "practice_problem":
+        from app.models.practice import PracticeProblem
+
+        model = PracticeProblem
+    else:
+        raise ValueError(f"未知 kind: {kind}")
+
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        db.execute(
+            update(model)
+            .where(model.id == question_id)
+            .values(updated_at=model.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        db.scalar(select(model.id).where(model.id == question_id).with_for_update())
+
 
 def _target_column(kind: str):
     if kind == "assignment":

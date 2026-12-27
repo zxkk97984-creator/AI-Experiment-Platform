@@ -199,6 +199,20 @@ def validate_payload(payload: dict) -> dict:
     }
 
 
+def _lock_parent_question_row(db: Session, *, model, question_id: int) -> None:
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        # SQLite 忽略 FOR UPDATE。先取得写锁，不改变题目内容或更新时间。
+        db.execute(
+            update(model)
+            .where(model.id == question_id)
+            .values(updated_at=model.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        db.scalar(select(model.id).where(model.id == question_id).with_for_update())
+
+
 def _next_version(db: Session, *, judge_question_id: int | None,
                   exam_question_id: int | None,
                   practice_problem_id: int | None = None) -> int:
@@ -209,7 +223,9 @@ def _next_version(db: Session, *, judge_question_id: int | None,
         query = query.where(JudgeGradingVersion.judge_question_id == judge_question_id)
     else:
         query = query.where(JudgeGradingVersion.exam_question_id == exam_question_id)
-    latest = db.scalars(query.order_by(JudgeGradingVersion.version.desc()).limit(1)).first()
+    latest = db.scalars(
+        query.order_by(JudgeGradingVersion.version.desc()).limit(1).with_for_update()
+    ).first()
     return (latest.version + 1) if latest else 1
 
 
@@ -372,6 +388,11 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
     if len(_canonical(frozen_spec).encode("utf-8")) > MAX_VERSION_JSON_BYTES:
         raise GradingVersionError(f"完整评分规范超过 {MAX_VERSION_JSON_BYTES} 字节")
 
+    # 按父题目行串行分配版本号，防止并发 create_draft 撞上 uq_grading_version_*_ver。
+    _lock_parent_question_row(
+        db, model=question_model_for(question_kind), question_id=question_id,
+    )
+
     version = JudgeGradingVersion(
         judge_question_id=question_id if question_kind == "assignment" else None,
         exam_question_id=question_id if question_kind == "exam" else None,
@@ -457,15 +478,14 @@ def _lock_task_version(db: Session, version: JudgeGradingVersion) -> None:
     elif version.exam_question_id is not None:
         model, target = ExamQuestion, JudgeGradingVersion.exam_question_id
         question_id = version.exam_question_id
+    elif version.practice_problem_id is not None:
+        from app.models.practice import PracticeProblem
+
+        model, target = PracticeProblem, JudgeGradingVersion.practice_problem_id
+        question_id = version.practice_problem_id
     else:
-        return  # 练习按不同评分口径独立管理，不共享作业/考试的单活动版本规则。
-    if db.get_bind().dialect.name == "sqlite":
-        # SQLite 忽略 FOR UPDATE。先取得写锁，不改变题目内容或更新时间。
-        db.execute(update(model).where(model.id == question_id)
-                   .values(updated_at=model.updated_at)
-                   .execution_options(synchronize_session=False))
-    else:
-        db.scalar(select(model.id).where(model.id == question_id).with_for_update())
+        return
+    _lock_parent_question_row(db, model=model, question_id=question_id)
     status = db.scalar(select(JudgeGradingVersion.status).where(
         JudgeGradingVersion.id == version.id,
         target == question_id,
@@ -571,13 +591,12 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
             JudgeGradingVersion.practice_problem_id == version.practice_problem_id,
             JudgeGradingVersion.grading_mode_snapshot == version.grading_mode_snapshot,
         )
+    elif version.judge_question_id is not None:
+        query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
     else:
-        # InnoDB 的普通读可能仍在使用鉴权时的旧快照；锁后要重新读当前 active。
-        if version.judge_question_id is not None:
-            query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
-        else:
-            query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
-        query = query.with_for_update().execution_options(populate_existing=True)
+        query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
+    # InnoDB 的普通读可能仍在使用鉴权时的旧快照；锁后必须以当前读退役全部旧 active（含练习题）。
+    query = query.with_for_update().execution_options(populate_existing=True)
     for previous in db.scalars(query).all():
         if previous.id != version.id:
             previous.status = "retired"

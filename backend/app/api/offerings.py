@@ -374,6 +374,9 @@ def update_offering(offering_id: int, payload: OfferingUpdate, db=Depends(get_db
         # term or archived class makes the delivery read-only.
         scope.require_offering(db, offering_id, user, write=True)
         scope.require_no_started_exams(db, offering_id=offering_id)
+        from app.services.gradebook_service import require_no_unpublished_gradebooks
+
+        require_no_unpublished_gradebooks(db, offering_id=offering_id)
     if payload.teacher_id:
         _teacher(db, payload.teacher_id)
         row.teacher_id = payload.teacher_id
