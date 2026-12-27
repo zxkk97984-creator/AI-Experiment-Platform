@@ -6,9 +6,10 @@ from threading import Event, get_ident
 import pytest
 from sqlalchemy import event, select
 
-from app.models import JudgeGradingVersion, JudgeQuestion, Submission
 from app.api import judge
+from app.models import JudgeGradingVersion, JudgeQuestion, Submission
 from conftest import SynchronousASGIClient, auth_header, login
+from race_test_support import is_first_write_boundary
 from test_grading_version_service import _confirm_version, _draft, _grant_student_access
 
 API = "/api/v1/judge"
@@ -24,12 +25,9 @@ def _post_while_paused(app, factory, headers, path, other_action, *, payload=Non
     def pause(conn, cursor, statement, params, context, many):
         if get_ident() == caller or entered.is_set():
             return
-        write = statement.startswith(("UPDATE judge_questions", "UPDATE exam_questions",
-                                      "UPDATE judge_grading_versions"))
-        # InnoDB locks the actor and offering before it locks the question.
-        # Pausing with those locks held would block the other tab's request.
-        lock = "FOR UPDATE" in statement or "LOCK IN SHARE MODE" in statement
-        if write or lock:
+        if is_first_write_boundary(engine, statement, sqlite_dml=(
+            "UPDATE judge_questions", "UPDATE exam_questions", "UPDATE judge_grading_versions",
+        )):
             entered.set()
             assert resume.wait(15)
 
@@ -132,15 +130,15 @@ def test_bind_after_early_auth_snapshot(app, client, db_session_factory, monkeyp
     # Pause after authentication has established an InnoDB snapshot but
     # before the request has selected a grading version for this submission.
     entered, resume = Event(), Event()
-    # The initial question read establishes the transaction snapshot. Wait
-    # before taking any shared task lock needed by the teacher's switch.
-    require_write = judge.require_student_task_write
+    require_task_write = judge.require_student_task_write
 
     def pause(*args, **kwargs):
         entered.set()
         assert resume.wait(20)
-        return require_write(*args, **kwargs)
+        return require_task_write(*args, **kwargs)
 
+    # Once the student locks the offering/task, the teacher cannot switch
+    # versions until this submission commits. Pause before that real guard.
     monkeypatch.setattr(judge, "require_student_task_write", pause)
 
     def delayed_student():

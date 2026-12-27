@@ -57,6 +57,29 @@ for (const [width, height] of [[1024, 576], [390, 844]]) {
   })
 }
 
+test('可双向搜索默认候选列表外的本人记录，清空后恢复默认候选', async ({ page }) => {
+  await appealsFixture(page, { role: 'student' })
+  const recent = { target_kind: 'submission', target_id: 321, title: '最近作业', eligible: true }
+  const older = { ...recent, target_id: 81, title: '较早的回归项目' }
+  await page.route('**/appeals/candidates*', route => {
+    const { searchParams } = new URL(route.request().url())
+    expect(searchParams.get('kind')).toBe('submission')
+    const q = searchParams.get('q')
+    return route.fulfill({ json: { items: !q ? [recent] : older.title.includes(q) ? [older] : [] } })
+  })
+  await page.goto('/student/notifications?tab=appeals')
+  await page.getByRole('button', { name: '申请成绩异议' }).click()
+  const options = page.locator('.candidate-option')
+  await expect(options).toHaveText(/最近作业/)
+  const input = page.getByRole('searchbox', { name: '搜索可申诉的成绩记录' })
+  await input.fill('回归项目')
+  await expect(options).toHaveText(/较早的回归项目/)
+  await options.click()
+  await expect(page.locator('#manual-appeal-id')).toHaveValue('81')
+  await input.fill('')
+  await expect(options).toHaveText(/最近作业/)
+})
+
 test('仅未读筛选可切换到空态', async ({ page }) => {
   await appealsFixture(page, {
     role: 'student',

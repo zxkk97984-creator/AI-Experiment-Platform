@@ -524,10 +524,12 @@ def save_answers_batch(db, exam, student, items, *, expected_write_generation,
 
     raw_items = [item.model_dump(exclude_none=True) if hasattr(item, 'model_dump') else dict(item)
                  for item in (items or [])]
-    now = utc_now()
     sub = db.scalar(select(ExamSubmission).where(
         ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id,
     ).with_for_update().execution_options(populate_existing=True))
+    # The lock may have been held until the deadline. Use decision time,
+    # not the stale timestamp from before the locking read.
+    now = utc_now()
     events_recorded = 0
     if sub is None or sub.status != "started":
         results = [{'question_id': int(item['question_id']), 'ok': False,

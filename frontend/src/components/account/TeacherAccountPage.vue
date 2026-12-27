@@ -4,6 +4,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { isNavigationApproved, registerDraftSource, requestTeacherNavigation } from '../../composables/useTeacherLeaveGuard.js'
+import { useProfileSave } from '../../composables/useProfileSave.js'
 import PasswordForm from './PasswordForm.vue'
 
 const route = useRoute()
@@ -13,7 +14,6 @@ const profile = ref(null)
 const nickname = ref('')
 const loading = ref(true)
 const failed = ref(false)
-const saving = ref(false)
 const error = ref('')
 const saved = ref(false)
 const activeTab = computed(() => route.query.tab === 'security' ? 'security' : 'profile')
@@ -37,21 +37,26 @@ async function load() {
     loading.value = false
   }
 }
-async function saveProfile() {
-  if (saving.value) return
+const { saving, save: saveProfile } = useProfileSave(async () => {
   error.value = ''
   saved.value = false
-  saving.value = true
   try {
     const { data } = await accountAPI.updateProfile({ nickname: nickname.value })
     profile.value = data
     auth.setUser(data)
-    originalNickname.value = data.nickname || ''
+    nickname.value = data.nickname || ''
+    originalNickname.value = nickname.value
     saved.value = true
   } catch (e) {
     error.value = errorMessage(e)
-  } finally {
-    saving.value = false
+    throw e
+  }
+})
+async function handleSaveSubmit() {
+  try {
+    await saveProfile()
+  } catch {
+    // The form displays the inline error; the leave guard observes the rejection separately.
   }
 }
 function goSecurity() {
@@ -98,7 +103,7 @@ onBeforeUnmount(unregister)
             <div><dt>登录名</dt><dd>{{ profile?.username || '—' }}</dd></div>
             <div><dt>所属院系</dt><dd>{{ profile?.department || '—' }}</dd></div>
           </dl>
-          <form class="teacher-profile-form" @submit.prevent="saveProfile">
+          <form class="teacher-profile-form" @submit.prevent="handleSaveSubmit">
             <label class="ta-field">
               <span>界面昵称</span>
               <input id="teacher-nickname" v-model="nickname" class="ta-input" type="text" maxlength="80" autocomplete="nickname" :readonly="saving" aria-describedby="nickname-help" />

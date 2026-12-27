@@ -235,6 +235,25 @@ def test_realistic_safety_guard_rejects_production_and_unscoped_db(monkeypatch):
     assert allowed["database"] == "dai_platform"
 
 
+@pytest.mark.parametrize("entrypoint", ["direct", "reset_only", "reset_preview"])
+def test_reset_checks_target_before_database_access(monkeypatch, entrypoint):
+    from types import SimpleNamespace
+    from sqlalchemy.engine import make_url
+    from app.seed_realistic import reset_realistic_data, run_realistic_seed
+    from app.seed_realistic.config import SafetyError
+
+    # No engine or network connection: only the environment and bound URL may be read.
+    monkeypatch.setenv("DAI_ENVIRONMENT", "production")
+    monkeypatch.setattr("app.seed_realistic.get_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr("app.seed_realistic.list_batches", lambda _: pytest.fail("read batches before checking target"))
+    db = SimpleNamespace(get_bind=lambda: SimpleNamespace(url=make_url("sqlite:///:memory:")))
+    with pytest.raises(SafetyError, match="production"):
+        if entrypoint == "direct":
+            reset_realistic_data(db)
+        else:
+            run_realistic_seed(db, reset_only=True, dry_run=entrypoint == "reset_preview")
+
+
 def test_realistic_profile_and_catalog_ranges():
     from app.seed_realistic.config import SCALE_PROFILES
     from app.seed_realistic.tasks import TASKS

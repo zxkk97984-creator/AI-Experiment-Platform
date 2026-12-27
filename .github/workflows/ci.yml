@@ -40,7 +40,14 @@ jobs:
           pip install pip-audit
           python ../scripts/check_sca.py
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -q --durations=20
+        # 预留收尾时间；中断时也能按日志中的 node ID 找到已执行/卡住的用例。
+        timeout-minutes: 80
+        run: python -m pytest -v --tb=short --durations=20 --junitxml=sqlite-suite-junit.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: sqlite-suite-results
+          path: backend/sqlite-suite-junit.xml
 
   backend-test-mysql:
     name: 后端 pytest (MySQL)
@@ -328,7 +335,18 @@ jobs:
           docker compose $COMPOSE_FILES up -d --wait
           docker compose $COMPOSE_FILES exec -T -e DAI_MIGRATION_MODE=disposable api python - < scripts/seed_e2e.py
       - name: 运行 E2E 测试
+        id: playwright
         run: npm run e2e
+      # Only failed browser cases against this job's disposable seed; no service logs or environment dumps.
+      - name: 保留失败用例的 Playwright trace 和截图
+        if: failure() && steps.playwright.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: e2e-failure-evidence
+          path: |
+            frontend/test-results/**/trace.zip
+            frontend/test-results/**/*.png
+          retention-days: 3
       - name: 停止服务
         if: always()
         run: |
@@ -484,7 +502,17 @@ jobs:
     name: 发布镜像到 GHCR（master / v* tag / 手动）
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    needs: [backend-test-sqlite, backend-test-mysql, backend-lint, frontend-test]
+    # Publish only after the source commit also passes real HTTP, Compose,
+    # browser and CPU sandbox verification; a skipped or failed gate blocks GHCR.
+    needs:
+      - backend-test-sqlite
+      - backend-test-mysql
+      - backend-test-native-http
+      - backend-lint
+      - frontend-test
+      - e2e-test
+      - docker-smoke
+      - lab-runtime
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')))

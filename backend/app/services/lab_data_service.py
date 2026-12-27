@@ -246,12 +246,6 @@ def _register_staged_files(
     return manifest
 
 
-def _release_clean_read_tx(db: Session) -> None:
-    """Release an open read-only transaction before entering heavy off-DB file I/O."""
-    if not db.new and not db.dirty and not db.deleted:
-        db.rollback()
-
-
 def register_dataset_upload(db: Session, owner_id: int, name: str, task_type: str,
                             config: dict, filename: str, stream: BinaryIO, settings) -> LabDatasetVersion:
     if task_type not in TASK_TYPES:
@@ -947,8 +941,8 @@ def _prepare_notebook_dataset_staged(
     return staged_files, summary
 
 
-def validate_dataset(db: Session, dataset_id: int, settings) -> LabDatasetVersion:
-    # Phase 1: non-locking metadata snapshot; release clean read transaction before heavy I/O.
+def validate_dataset(db: Session, dataset_id: int, settings, *, release_read_transaction=False) -> LabDatasetVersion:
+    # Phase 1: non-locking metadata snapshot; the worker releases its read transaction before heavy I/O.
     initial = db.get(LabDatasetVersion, dataset_id)
     if initial is None:
         raise LabDataError("数据集不存在")
@@ -965,9 +959,12 @@ def validate_dataset(db: Session, dataset_id: int, settings) -> LabDatasetVersio
         raw_snapshot = _snapshot_raw_object(db, raw_object_id, settings, StorageArea.DATASETS)
     except LabDataError as exc:
         phase2_error = exc
-    _release_clean_read_tx(db)
+    # Only the worker owns a known read-only transaction. Flushed caller writes
+    # are still uncommitted even when db.new, db.dirty and db.deleted are empty.
+    if release_read_transaction:
+        db.rollback()
 
-    # Phase 2: heavy file I/O (download, extract, index, zip, storage.put) completely outside DB locks.
+    # Phase 2: heavy file I/O (download, extract, index, zip, storage.put) outside the metadata lock.
     staged_keys: list[str] = []
     staged_files: list[_StagedStorageFile] = []
     summary: dict | None = None
@@ -1579,8 +1576,9 @@ def _archive_directory(db, artifact, directory, settings, require_predict):
     db.flush()
 
 
-def validate_artifact(db: Session, artifact_id: int, settings, *, require_predict=True) -> LabArtifact:
-    # Phase 1: non-locking metadata snapshot; release clean read transaction before heavy I/O.
+def validate_artifact(db: Session, artifact_id: int, settings, *, require_predict=True,
+                      release_read_transaction=False) -> LabArtifact:
+    # Phase 1: non-locking metadata snapshot; the worker releases its read transaction before heavy I/O.
     initial = db.get(LabArtifact, artifact_id)
     if initial is None:
         raise LabDataError("成果不存在")
@@ -1597,9 +1595,12 @@ def validate_artifact(db: Session, artifact_id: int, settings, *, require_predic
         raw_snapshot = _snapshot_raw_object(db, raw_object_id, settings, StorageArea.ARTIFACTS)
     except LabDataError as exc:
         phase2_error = exc
-    _release_clean_read_tx(db)
+    # Only the worker owns a known read-only transaction. Flushed caller writes
+    # are still uncommitted even when db.new, db.dirty and db.deleted are empty.
+    if release_read_transaction:
+        db.rollback()
 
-    # Phase 2: download, extract, validate source files & upload to storage completely outside DB locks.
+    # Phase 2: download, extract, validate source files & upload to storage outside the metadata lock.
     staged_keys: list[str] = []
     staged_files: list[_StagedStorageFile] = []
     total_expanded_bytes = 0

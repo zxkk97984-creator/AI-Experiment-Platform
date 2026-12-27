@@ -98,7 +98,7 @@ def _plan_preview(cfg: RealisticConfig) -> dict:
     }
 
 
-def _preflight(db: Session, cfg: RealisticConfig, *, reset: bool, dry_run: bool) -> dict:
+def _check_target(db: Session) -> dict:
     settings = get_settings()
     # 以当前 Session 实际绑定的数据库 URL 做安全校验（兼容测试注入/隔离库切换）
     actual_url = str(db.get_bind().url.render_as_string(hide_password=False))
@@ -106,7 +106,11 @@ def _preflight(db: Session, cfg: RealisticConfig, *, reset: bool, dry_run: bool)
         "environment": os.environ.get("DAI_ENVIRONMENT", getattr(settings, "environment", "development")),
         "database_url": actual_url,
     })()
-    safety = assert_safe_target(safety_target)
+    return assert_safe_target(safety_target)
+
+
+def _preflight(db: Session, cfg: RealisticConfig, *, reset: bool, dry_run: bool) -> dict:
+    safety = _check_target(db)
     batches = list_batches(db)
     existing = get_batch(db, cfg.batch_id)
     occupancy = business_row_counts(db)
@@ -141,6 +145,7 @@ def _preflight(db: Session, cfg: RealisticConfig, *, reset: bool, dry_run: bool)
 def reset_realistic_data(db: Session, *, dry_run: bool = False, batch_id: str | None = None) -> dict:
     """安全清理 realistic 批次（默认全部批次，或指定 batch_id）；返回清理摘要。"""
     from sqlalchemy import text as sa_text
+    _check_target(db)
     batches = list_batches(db)
     if not batches:
         return {"deleted": 0, "batches": [], "message": "没有 realistic 批次"}
@@ -262,6 +267,7 @@ def run_realistic_seed(
         return report
     if reset_only:
         if dry_run:
+            _check_target(db)
             pre = _plan_preview(cfg)
             batches = list_batches(db)
             if batch_id:
