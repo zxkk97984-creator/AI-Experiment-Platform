@@ -18,6 +18,9 @@ from datetime import date as date_cls
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.practice import (
@@ -186,6 +189,75 @@ def _snapshot(rows: list[dict], today: date_cls | None) -> dict:
     return snapshot
 
 
+def _upsert_student_stat(db: Session, *, student_id: int, scope_kind: str, scope_id: int,
+                         board: str, metrics: dict, activity: dict,
+                         existing_stat: PracticeStudentStat | None) -> None:
+    now = utcnow()
+    update_fields = {
+        "solved_count": metrics["solved_count"],
+        "total_score": metrics["total_score"],
+        "avg_score": metrics["avg_score"],
+        "accuracy": metrics["accuracy"],
+        "achieved_at": metrics["achieved_at"],
+        "streak_days": activity["streak_days"],
+        "last_active_date": activity["last_active_date"],
+        "updated_at": now,
+    }
+    insert_fields = {
+        "student_id": student_id,
+        "scope_kind": scope_kind,
+        "scope_id": scope_id,
+        "board_kind": board,
+        **update_fields,
+    }
+    dialect = db.get_bind().dialect.name if db.get_bind() is not None else ""
+    if dialect == "sqlite":
+        db.execute(
+            sqlite_insert(PracticeStudentStat)
+            .values(**insert_fields)
+            .on_conflict_do_update(
+                index_elements=["student_id", "scope_kind", "scope_id", "board_kind"],
+                set_=update_fields,
+            )
+        )
+    elif dialect == "mysql":
+        db.execute(
+            mysql_insert(PracticeStudentStat)
+            .values(**insert_fields)
+            .on_duplicate_key_update(**update_fields)
+        )
+    else:
+        stat = existing_stat
+        if stat is None:
+            try:
+                with db.begin_nested():
+                    stat = PracticeStudentStat(
+                        student_id=student_id, scope_kind=scope_kind,
+                        scope_id=scope_id, board_kind=board, **update_fields,
+                    )
+                    db.add(stat)
+                    db.flush()
+                    return
+            except IntegrityError:
+                stat = db.scalar(
+                    select(PracticeStudentStat)
+                    .where(
+                        PracticeStudentStat.student_id == student_id,
+                        PracticeStudentStat.scope_kind == scope_kind,
+                        PracticeStudentStat.scope_id == scope_id,
+                        PracticeStudentStat.board_kind == board,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+        if stat is not None:
+            for key, value in update_fields.items():
+                setattr(stat, key, value)
+        return
+    if existing_stat is not None:
+        db.expire(existing_stat)
+
+
 def _write_scope_rows(db: Session, *, student_id: int, scope_kind: str, scope_id: int,
                       snapshot: dict, existing: dict) -> int:
     activity = snapshot["activity"]
@@ -193,17 +265,16 @@ def _write_scope_rows(db: Session, *, student_id: int, scope_kind: str, scope_id
     for board in BOARD_KINDS:
         metrics = snapshot[board]
         stat = existing.get((student_id, scope_kind, scope_id, board))
-        if stat is None:
-            stat = PracticeStudentStat(student_id=student_id, scope_kind=scope_kind,
-                                       scope_id=scope_id, board_kind=board)
-            db.add(stat)
-        stat.solved_count = metrics["solved_count"]
-        stat.total_score = metrics["total_score"]
-        stat.avg_score = metrics["avg_score"]
-        stat.accuracy = metrics["accuracy"]
-        stat.achieved_at = metrics["achieved_at"]
-        stat.streak_days = activity["streak_days"]
-        stat.last_active_date = activity["last_active_date"]
+        _upsert_student_stat(
+            db,
+            student_id=student_id,
+            scope_kind=scope_kind,
+            scope_id=scope_id,
+            board=board,
+            metrics=metrics,
+            activity=activity,
+            existing_stat=stat,
+        )
         written += 1
     return written
 
@@ -388,15 +459,49 @@ def opt_in_state(db: Session, student_id: int) -> dict:
 
 
 def set_opt_in(db: Session, *, student_id: int, opt_in: bool) -> dict:
-    row = db.scalar(
-        select(PracticeBoardPreference).where(
-            PracticeBoardPreference.student_id == student_id)
-    )
-    if row is None:
-        row = PracticeBoardPreference(student_id=student_id)
-        db.add(row)
-    row.platform_opt_in = bool(opt_in)
-    row.decided_at = utcnow()
+    now = utcnow()
+    value = bool(opt_in)
+    dialect = db.get_bind().dialect.name if db.get_bind() is not None else ""
+    if dialect == "sqlite":
+        db.execute(
+            sqlite_insert(PracticeBoardPreference)
+            .values(student_id=student_id, platform_opt_in=value, decided_at=now, updated_at=now)
+            .on_conflict_do_update(
+                index_elements=["student_id"],
+                set_={"platform_opt_in": value, "decided_at": now, "updated_at": now},
+            )
+        )
+    elif dialect == "mysql":
+        db.execute(
+            mysql_insert(PracticeBoardPreference)
+            .values(student_id=student_id, platform_opt_in=value, decided_at=now, updated_at=now)
+            .on_duplicate_key_update(platform_opt_in=value, decided_at=now, updated_at=now)
+        )
+    else:
+        row = db.scalar(
+            select(PracticeBoardPreference)
+            .where(PracticeBoardPreference.student_id == student_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if row is None:
+            try:
+                with db.begin_nested():
+                    row = PracticeBoardPreference(
+                        student_id=student_id, platform_opt_in=value, decided_at=now
+                    )
+                    db.add(row)
+                    db.flush()
+            except IntegrityError:
+                row = db.scalar(
+                    select(PracticeBoardPreference)
+                    .where(PracticeBoardPreference.student_id == student_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+        if row is not None:
+            row.platform_opt_in = value
+            row.decided_at = now
     db.commit()
-    db.refresh(row)
+    db.expire_all()
     return opt_in_state(db, student_id)

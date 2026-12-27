@@ -9,14 +9,15 @@ from __future__ import annotations
 from datetime import date as date_cls
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
 from app.dependencies import PaginationParams, get_db, get_redis_client, pagination, require_roles
 from app.errors import api_error
 from app.models import (Assignment, AuditEvent, GradeAppeal, JudgeGradingVersion,
-                        JudgeQuestion, User)
+                        JudgeQuestion, QuestionRubric, User)
+from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
 from app.models.practice import PracticeProblem, PracticeSubmission
 from app.schemas.practice import (
     CopyFromAssignmentRequest, PracticeAppealHandle, PracticeCaseInput,
@@ -257,6 +258,60 @@ def delete_problem(
     if submissions or problem.status != "draft":
         raise api_error(409, "PRACTICE_PROBLEM_IN_USE",
                         "只有草稿且没有提交记录的题目可以删除，其它情况请归档")
+    active_setup = db.scalar(
+        select(AiGradingSetupJob.id).where(
+            AiGradingSetupJob.question_kind == "practice_problem",
+            AiGradingSetupJob.question_id == problem.id,
+            AiGradingSetupJob.stage.in_(("queued", "generating_rubric", "generating_test_groups")),
+        ).limit(1)
+    )
+    if active_setup is not None:
+        raise api_error(409, "AI_SETUP_JOB_ACTIVE",
+                        "该题目存在进行中的 AI 评分配置任务，请等待完成后再删除")
+    active_trial = db.scalar(
+        select(RubricTrialRun.id).where(
+            RubricTrialRun.question_kind == "practice_problem",
+            RubricTrialRun.question_id == problem.id,
+            RubricTrialRun.status.in_(("queued", "running")),
+        ).limit(1)
+    )
+    if active_trial is not None:
+        raise api_error(409, "AI_TRIAL_RUN_ACTIVE",
+                        "该题目存在进行中的试判任务，请等待完成后再删除")
+
+    rubric_ids = list(db.scalars(
+        select(QuestionRubric.id).where(QuestionRubric.practice_problem_id == problem.id)
+    ).all())
+    job_filters = [
+        and_(
+            AiGradingSetupJob.question_kind == "practice_problem",
+            AiGradingSetupJob.question_id == problem.id,
+        )
+    ]
+    if rubric_ids:
+        job_filters.append(AiGradingSetupJob.draft_rubric_id.in_(rubric_ids))
+    job_ids = list(db.scalars(select(AiGradingSetupJob.id).where(or_(*job_filters))).all())
+
+    trial_filters = [
+        and_(
+            RubricTrialRun.question_kind == "practice_problem",
+            RubricTrialRun.question_id == problem.id,
+        )
+    ]
+    if job_ids:
+        trial_filters.append(RubricTrialRun.job_id.in_(job_ids))
+    if rubric_ids:
+        trial_filters.append(RubricTrialRun.draft_rubric_id.in_(rubric_ids))
+    db.execute(delete(RubricTrialRun).where(or_(*trial_filters)))
+    if job_ids:
+        db.execute(delete(AiGradingSetupJob).where(AiGradingSetupJob.id.in_(job_ids)))
+    problem.current_grading_version_id = None
+    db.execute(delete(JudgeGradingVersion).where(
+        JudgeGradingVersion.practice_problem_id == problem.id
+    ))
+    if rubric_ids:
+        db.execute(delete(QuestionRubric).where(QuestionRubric.id.in_(rubric_ids)))
+    db.flush()
     db.add(AuditEvent(
         actor_id=current_user.id, action="practice.problem_deleted",
         target_type="practice_problem", target_id=str(problem.id),

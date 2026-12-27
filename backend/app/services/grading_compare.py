@@ -85,6 +85,9 @@ def compare_case(actual: Any, expected: Any, rule: dict) -> dict:
         # 用例输入/配置不合法：平台侧问题，绝不计 0 分
         return {"outcome": PLATFORM_ERROR,
                 "reason": f"用例请求不合法: {actual.get('reason') or '未说明'}"}
+    if actual.get("t") == "student_error":
+        return {"outcome": FAILED,
+                "reason": f"学生代码运行失败: {actual.get('reason') or '未说明'}"}
     if actual.get("t") == "exception":
         return {"outcome": FAILED, "reason": f"未预期异常: {actual.get('type')}"}
 
@@ -106,8 +109,10 @@ def compare_case(actual: Any, expected: Any, rule: dict) -> dict:
             abs_tol, rel_tol = _tolerances(rule)
         except ComparisonConfigError as exc:
             return {"outcome": PLATFORM_ERROR, "reason": str(exc)}
-        if not _numeric(actual_value) or not _numeric(expected_value):
-            return {"outcome": PLATFORM_ERROR, "reason": "float 规则要求两侧都是数值"}
+        if not _numeric(expected_value):
+            return {"outcome": PLATFORM_ERROR, "reason": "float 规则要求期望值是数值"}
+        if not _numeric(actual_value):
+            return {"outcome": FAILED, "reason": "返回值不是数值"}
         ok = close(float(actual_value), float(expected_value), abs_tol=abs_tol, rel_tol=rel_tol)
         return {"outcome": PASSED if ok else FAILED,
                 "reason": None if ok else "浮点超出容差"}
@@ -123,24 +128,25 @@ def _compare_exception(actual: Any, rule: dict) -> dict:
     unknown = [item for item in allowed if item not in ALLOWED_EXCEPTION_TYPES]
     if unknown:
         return {"outcome": PLATFORM_ERROR, "reason": f"不支持的异常类型: {unknown}"}
-    if not isinstance(actual, dict):
+    if not isinstance(actual, dict) or actual.get("t") is None:
         return {"outcome": PLATFORM_ERROR, "reason": "实际值不是协议对象"}
+    if actual.get("t") == "invalid_request":
+        return {"outcome": PLATFORM_ERROR,
+                "reason": f"用例请求不合法: {actual.get('reason') or '未说明'}"}
+    if actual.get("t") == "student_error":
+        return {"outcome": FAILED,
+                "reason": f"学生代码运行失败: {actual.get('reason') or '未说明'}"}
     if actual.get("t") != "exception":
         return {"outcome": FAILED, "reason": "期望抛出异常但实际返回了值"}
     actual_type = actual.get("type")
-    if actual_type not in ALLOWED_EXCEPTION_TYPES:
-        # 自定义异常/未列入名单：不按通过处理，也不计 0 分
-        return {"outcome": PLATFORM_ERROR, "reason": f"未列入名单的异常类型: {actual_type!r}"}
+    if not isinstance(actual_type, str) or not actual_type:
+        return {"outcome": PLATFORM_ERROR, "reason": "异常类型缺失"}
     if actual_type in allowed:
         return {"outcome": PASSED, "reason": None}
     return {"outcome": FAILED, "reason": f"异常类型不符: {actual_type} 不在 {allowed}"}
 
 
 def _compare_array(actual: Any, expected: Any, rule: dict) -> dict:
-    actual = _coerce_array(actual)
-    expected = _coerce_array(expected)
-    if actual is None or expected is None:
-        return {"outcome": PLATFORM_ERROR, "reason": "array 规则要求两侧都是数组"}
     shape_rule = rule.get("shape", "exact")
     if shape_rule not in ("exact", "scalar_broadcast"):
         return {"outcome": PLATFORM_ERROR, "reason": f"不支持的形状规则: {shape_rule!r}"}
@@ -149,23 +155,40 @@ def _compare_array(actual: Any, expected: Any, rule: dict) -> dict:
     except ComparisonConfigError as exc:
         return {"outcome": PLATFORM_ERROR, "reason": str(exc)}
 
+    expected = _coerce_array(expected)
+    if expected is None:
+        return {"outcome": PLATFORM_ERROR, "reason": "array 规则要求期望值是数组"}
+    expected_kind = dtype_kind(expected["dtype"])
+    if expected_kind not in ("bool", "int", "uint", "float"):
+        return {"outcome": PLATFORM_ERROR, "reason": f"期望数组 dtype 不受支持: {expected['dtype']!r}"}
+    e_data = list(expected["data"])
+    if expected_kind != "bool":
+        for index, right in enumerate(e_data):
+            if not _numeric(right):
+                return {"outcome": PLATFORM_ERROR, "reason": f"期望数组元素 {index} 不是数值"}
+
+    actual = _coerce_array(actual)
+    if actual is None:
+        return {"outcome": FAILED, "reason": "返回值不是有效数组"}
+
     if shape_rule == "exact" and list(actual["shape"]) != list(expected["shape"]):
         return {"outcome": FAILED, "reason": f"形状不符: {actual['shape']} != {expected['shape']}"}
     actual_kind = dtype_kind(actual["dtype"])
-    expected_kind = dtype_kind(expected["dtype"])
+    if actual_kind not in ("bool", "int", "uint", "float"):
+        return {"outcome": FAILED, "reason": f"返回数组 dtype 不受支持: {actual['dtype']!r}"}
     if actual_kind == "bool" or expected_kind == "bool":
         if actual_kind != expected_kind:
-            return {"outcome": PLATFORM_ERROR, "reason": "布尔数组与数值数组不可比"}
-        same = list(actual["data"]) == list(expected["data"])
+            return {"outcome": FAILED, "reason": "数组类型不符: 布尔数组与数值数组不可比"}
+        same = list(actual["data"]) == e_data
         return {"outcome": PASSED if same else FAILED,
                 "reason": None if same else "布尔数组元素不一致"}
 
-    a_data, e_data = list(actual["data"]), list(expected["data"])
+    a_data = list(actual["data"])
     if len(a_data) != len(e_data):
         return {"outcome": FAILED, "reason": "元素个数不符"}
     for index, (left, right) in enumerate(zip(a_data, e_data)):
-        if not _numeric(left) or not _numeric(right):
-            return {"outcome": PLATFORM_ERROR, "reason": f"数组元素 {index} 不是数值"}
+        if not _numeric(left):
+            return {"outcome": FAILED, "reason": f"数组元素 {index} 不是数值"}
         if actual_kind == "float" or expected_kind == "float":
             if not close(float(left), float(right), abs_tol=abs_tol, rel_tol=rel_tol):
                 return {"outcome": FAILED, "reason": f"元素 {index} 超出容差"}

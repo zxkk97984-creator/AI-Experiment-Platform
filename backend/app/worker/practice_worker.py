@@ -143,17 +143,19 @@ def _grade_claimed(db, submission: PracticeSubmission, settings: Settings,
                 db, redis_client, submission.id, f"Docker 判题失败: {exc}", retryable=True)
             return
 
-    # 结果帧走 stderr（签名协议通道）；stdout 只作学生输出留档
-    from app.services.data_grading import grade_output
-
-    graded = grade_output(stderr, expectations, entry_function=version.entry_function,
-                          diagnostic_text=stdout)
     if returncode != 0:
-        # 超时/容器异常：可重试；达上限后转 review_required（不写 0 分）
+        # Docker/容器基础设施异常（或失去认领）：可重试；达上限后转 review_required（不写 0 分）
         practice_queue.fail_submission(
             db, redis_client, submission.id,
             f"runner 退出码 {returncode}: {stderr[-500:]}", retryable=True)
         return
+
+    # 结果帧走 stderr（签名协议通道）；stdout 只作学生输出留档；
+    # 学生代码超时/输出超限/OOM/异常退出/缺入口函数由 runner 转为 student_error 帧并按 FAILED 计分。
+    from app.services.data_grading import grade_output
+
+    graded = grade_output(stderr, expectations, entry_function=version.entry_function,
+                          diagnostic_text=stdout)
 
     base_values = {
         "functional_score": graded.get("f_score"),
@@ -308,7 +310,8 @@ def _get_redis():
 # AI 评分（独立队列，正式 judge:ai:queue 不受影响）
 # ─────────────────────────────────────────────────────────────
 
-def process_ai_grade_message(session_factory, settings: Settings, code_grade_id: int) -> None:
+def process_ai_grade_message(session_factory, settings: Settings, code_grade_id: int,
+                             *, redis_client=None) -> None:
     from app.worker.judge_worker import process_ai_grade
 
     from app.services.practice_service import ai_token_sink
@@ -321,8 +324,11 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
         cg = db.get(CodeGrade, code_grade_id)
         if cg is not None:
             submission_id = cg.practice_submission_id
-        with closing(_get_redis()) as client:
-            process_ai_grade(db, client, settings, code_grade_id, metrics_sink=sink)
+        if redis_client is not None:
+            process_ai_grade(db, redis_client, settings, code_grade_id, metrics_sink=sink)
+        else:
+            with closing(_get_redis()) as client:
+                process_ai_grade(db, client, settings, code_grade_id, metrics_sink=sink)
         if submission_id is not None:
             cg_after = db.scalar(select(CodeGrade).where(
                 CodeGrade.id == code_grade_id).execution_options(populate_existing=True))
@@ -346,6 +352,219 @@ def process_ai_grade_message(session_factory, settings: Settings, code_grade_id:
             reconcile_after_ai(db, submission_id)
 
 
+def _run_trial_deterministic_message(session_factory, redis_client, settings: Settings,
+                                     trial_id: int) -> None:
+    from app.services.ai_grading_setup_service import run_trial_deterministic
+
+    with session_factory() as db:
+        run_trial_deterministic(db, redis_client, settings, trial_id)
+
+
+def recover_stale_practice_ai_grades(db, redis_client, settings: Settings) -> dict[str, int]:
+    """恢复僵死的练习 CodeGrade（仅处理 practice_submission_id 非空的行，隔离正式队列）。"""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import update
+    from app.models import CodeGrade
+    from app.services.ai_grading_queue import STALE_RUNNING_SECONDS
+
+    recovered = {"running": 0, "queued": 0, "pending": 0}
+    now = datetime.now(timezone.utc)
+    queue_name = settings.practice_ai_queue_name
+
+    running_threshold = now - timedelta(seconds=STALE_RUNNING_SECONDS)
+    stale_running = db.scalars(
+        select(CodeGrade)
+        .execution_options(populate_existing=True)
+        .where(
+            CodeGrade.practice_submission_id.is_not(None),
+            CodeGrade.status == "running",
+            CodeGrade.started_at < running_threshold,
+        )
+        .limit(100)
+    ).all()
+    for grade in stale_running:
+        result = db.execute(
+            update(CodeGrade)
+            .execution_options(synchronize_session=False)
+            .where(
+                CodeGrade.id == grade.id,
+                CodeGrade.status == "running",
+                CodeGrade.claim_token.is_not_distinct_from(grade.claim_token),
+                CodeGrade.started_at < running_threshold,
+            )
+            .values(status="queued", last_error="Worker 超时未响应", queued_at=now, claim_token=None)
+        )
+        if result.rowcount == 0:
+            db.rollback()
+            continue
+        db.commit()
+        if redis_client is not None:
+            try:
+                msg = json.dumps({"type": "ai_grade", "id": grade.id, "attempt": grade.attempt_count})
+                redis_client.rpush(queue_name, msg)
+            except Exception:
+                logger.warning("练习 AI 队列补推失败（running→queued）: grade=%s", grade.id)
+        recovered["running"] += 1
+
+    queued_threshold = now - timedelta(seconds=300)
+    stale_queued = db.scalars(
+        select(CodeGrade)
+        .execution_options(populate_existing=True)
+        .where(
+            CodeGrade.practice_submission_id.is_not(None),
+            CodeGrade.status == "queued",
+            CodeGrade.queued_at < queued_threshold,
+        )
+        .limit(100)
+    ).all()
+    for grade in stale_queued:
+        result = db.execute(
+            update(CodeGrade)
+            .execution_options(synchronize_session=False)
+            .where(
+                CodeGrade.id == grade.id,
+                CodeGrade.status == "queued",
+                CodeGrade.queued_at == grade.queued_at,
+                CodeGrade.queued_at < queued_threshold,
+            )
+            .values(queued_at=now)
+        )
+        if result.rowcount == 0:
+            db.rollback()
+            continue
+        db.commit()
+        if redis_client is not None:
+            try:
+                msg = json.dumps({"type": "ai_grade", "id": grade.id, "attempt": grade.attempt_count})
+                redis_client.rpush(queue_name, msg)
+            except Exception:
+                logger.warning("练习 AI 队列补推失败（queued）: grade=%s", grade.id)
+        recovered["queued"] += 1
+
+    pending_threshold = now - timedelta(seconds=120)
+    stale_pending = db.scalars(
+        select(CodeGrade)
+        .execution_options(populate_existing=True)
+        .where(
+            CodeGrade.practice_submission_id.is_not(None),
+            CodeGrade.status == "pending",
+            CodeGrade.created_at < pending_threshold,
+        )
+        .limit(100)
+    ).all()
+    for grade in stale_pending:
+        result = db.execute(
+            update(CodeGrade)
+            .execution_options(synchronize_session=False)
+            .where(
+                CodeGrade.id == grade.id,
+                CodeGrade.status == "pending",
+                CodeGrade.created_at < pending_threshold,
+            )
+            .values(status="queued", queued_at=now)
+        )
+        if result.rowcount == 0:
+            db.rollback()
+            continue
+        db.commit()
+        if redis_client is not None:
+            try:
+                msg = json.dumps({"type": "ai_grade", "id": grade.id, "attempt": grade.attempt_count})
+                redis_client.rpush(queue_name, msg)
+            except Exception:
+                logger.warning("练习 AI 队列补推失败（pending→queued）: grade=%s", grade.id)
+        recovered["pending"] += 1
+
+    if any(recovered.values()):
+        logger.info("practice_ai_recovery", extra=recovered)
+    return recovered
+
+
+def settle_disabled_practice_ai_grades(session_factory, redis_client,
+                                       settings: Settings) -> dict[str, int]:
+    """AI 未启用/未配置时，零外呼将练习 CodeGrade 收口为 review_required 并退还预扣额度。"""
+    if settings.ai_ready:
+        return {"settled": 0}
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import and_, or_, update
+    from app.models import CodeGrade
+    from app.services.ai_grading_queue import STALE_RUNNING_SECONDS
+
+    now = datetime.now(timezone.utc)
+    stale_running_cutoff = now - timedelta(seconds=STALE_RUNNING_SECONDS)
+    to_settle: list[int] = []
+    with session_factory() as db:
+        candidates = db.scalars(
+            select(CodeGrade)
+            .execution_options(populate_existing=True)
+            .where(
+                CodeGrade.practice_submission_id.is_not(None),
+                or_(
+                    CodeGrade.status.in_(("pending", "queued")),
+                    and_(CodeGrade.status == "running", CodeGrade.started_at < stale_running_cutoff),
+                ),
+            )
+            .order_by(CodeGrade.id)
+            .limit(100)
+        ).all()
+        for grade in candidates:
+            if grade.status == "pending":
+                res = db.execute(
+                    update(CodeGrade)
+                    .execution_options(synchronize_session=False)
+                    .where(CodeGrade.id == grade.id, CodeGrade.status == "pending")
+                    .values(status="queued", queued_at=now)
+                )
+                if res.rowcount == 0:
+                    db.rollback()
+                    continue
+                db.commit()
+            elif grade.status == "running":
+                res = db.execute(
+                    update(CodeGrade)
+                    .execution_options(synchronize_session=False)
+                    .where(
+                        CodeGrade.id == grade.id,
+                        CodeGrade.status == "running",
+                        CodeGrade.claim_token.is_not_distinct_from(grade.claim_token),
+                        CodeGrade.started_at < stale_running_cutoff,
+                    )
+                    .values(status="queued", claim_token=None, queued_at=now)
+                )
+                if res.rowcount == 0:
+                    db.rollback()
+                    continue
+                db.commit()
+            to_settle.append(grade.id)
+
+    settled = 0
+    for grade_id in to_settle:
+        process_ai_grade_message(session_factory, settings, grade_id, redis_client=redis_client)
+        settled += 1
+    if redis_client is not None:
+        for _ in range(100):
+            try:
+                raw = redis_client.lpop(settings.practice_ai_queue_name)
+            except Exception:
+                break
+            if not raw:
+                break
+            try:
+                msg = json.loads(raw)
+                gid = msg.get("id") if isinstance(msg, dict) else None
+                if isinstance(gid, int) and gid > 0:
+                    with session_factory() as db:
+                        row = db.get(CodeGrade, gid)
+                        eligible = (row is not None and row.practice_submission_id is not None
+                                    and row.status in ("pending", "queued"))
+                    if eligible:
+                        process_ai_grade_message(session_factory, settings, gid, redis_client=redis_client)
+                        settled += 1
+            except Exception:
+                continue
+    return {"settled": settled}
+
+
 # ─────────────────────────────────────────────────────────────
 # 主循环
 # ─────────────────────────────────────────────────────────────
@@ -354,9 +573,13 @@ def _make_worker_id() -> str:
     return f"practice:{socket.gethostname()}:{os.getpid()}:{secrets.token_hex(4)}"
 
 
-def _prune_futures(in_flight_submissions: dict[Future, int], ai_futures: dict[Future, int]) -> None:
+def _prune_futures(in_flight_submissions: dict[Future, int], ai_futures: dict[Future, int],
+                   trial_futures: dict[Future, int] | None = None) -> None:
     # 线程池不会主动报告认领失败或写回异常；保留定位信息，避免记录原始异常中的凭据。
-    for kind, tasks in (("submission", in_flight_submissions), ("ai_grade", ai_futures)):
+    groups = [("submission", in_flight_submissions), ("ai_grade", ai_futures)]
+    if trial_futures is not None:
+        groups.append(("trial_deterministic", trial_futures))
+    for kind, tasks in groups:
         for future in list(tasks):
             if not future.done():
                 continue
@@ -411,14 +634,15 @@ def main(force: bool = False) -> None:
     pool = ThreadPoolExecutor(max_workers=MAX_PRACTICE_WORKERS, thread_name_prefix="practice-job")
     in_flight_submissions: dict[Future, int] = {}
     ai_futures: dict[Future, int] = {}
+    trial_futures: dict[Future, int] = {}
     next_recovery = time.monotonic()
     next_heartbeat = 0.0
     last_limit = 1
     logger.info("practice worker 启动（worker=%s，队列隔离：%s）", worker_id, queues)
     try:
         while True:
-            _prune_futures(in_flight_submissions, ai_futures)
-            active_total = len(in_flight_submissions) + len(ai_futures)
+            _prune_futures(in_flight_submissions, ai_futures, trial_futures)
+            active_total = len(in_flight_submissions) + len(ai_futures) + len(trial_futures)
             try:
                 with SessionLocal() as db:
                     limit = _concurrency(db)
@@ -436,21 +660,25 @@ def main(force: bool = False) -> None:
                 if now_mono >= next_recovery:
                     with SessionLocal() as db:
                         practice_queue.recover_stale_submissions(db, client)
+                        if settings.ai_ready:
+                            recover_stale_practice_ai_grades(db, client, settings)
                         from app.services.ai_grading_setup_service import recover_durable_setup_work
 
                         recover_durable_setup_work(
                             db, client, deterministic_kinds={"practice_problem"}, include_ai=False)
+                    if not settings.ai_ready:
+                        settle_disabled_practice_ai_grades(SessionLocal, client, settings)
                     next_recovery = now_mono + 60
                 dispatched = _dispatch_queued_submissions(
                     SessionLocal,
                     pool,
                     in_flight_submissions,
                     limit=limit,
-                    active_other=len(ai_futures),
+                    active_other=len(ai_futures) + len(trial_futures),
                     settings=settings,
                     redis_client=client,
                 )
-                active_total = len(in_flight_submissions) + len(ai_futures)
+                active_total = len(in_flight_submissions) + len(ai_futures) + len(trial_futures)
                 if dispatched > 0:
                     practice_queue.publish_worker_heartbeat(
                         client,
@@ -482,10 +710,11 @@ def main(force: bool = False) -> None:
                         client.rpush(queue_name, raw)
                         time.sleep(0.2)
                         continue
-                    from app.services.ai_grading_setup_service import run_trial_deterministic
-
-                    with SessionLocal() as db:
-                        run_trial_deterministic(db, client, settings, payload["id"])
+                    trial_id = int(payload["id"])
+                    future = pool.submit(
+                        _run_trial_deterministic_message, SessionLocal, client, settings, trial_id
+                    )
+                    trial_futures[future] = trial_id
                 elif payload.get("type") == "ai_grade":
                     if active_total >= limit:
                         client.rpush(queue_name, raw)
@@ -510,7 +739,7 @@ def main(force: bool = False) -> None:
                 client, worker_id=worker_id, max_concurrent=last_limit, queues=queues
             )
             pool.shutdown(wait=True)
-            _prune_futures(in_flight_submissions, ai_futures)
+            _prune_futures(in_flight_submissions, ai_futures, trial_futures)
         finally:
             client.close()
 

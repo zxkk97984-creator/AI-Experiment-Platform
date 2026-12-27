@@ -150,7 +150,8 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
 
     from app.services.data_grading import RUNNER_FILENAME
     from app.services.grading_runner import (
-        CASE_FRAME_MAX_BYTES, MAX_CASES, MAX_STDOUT_BYTES,
+        CASE_FRAME_MAX_BYTES, MAX_CASES, MAX_STDOUT_BYTES, RESULT_PREFIX,
+        format_student_error_frame,
     )
 
     host_path = host_workdir if host_workdir is not None else workdir
@@ -169,13 +170,16 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
 
     started = time.perf_counter()
     per_case_seconds = max(int(timeout_seconds), 1) + 2
-    question_deadline = started + per_case_seconds * len(case_list)
+    question_deadline = started + (per_case_seconds + 5) * len(case_list)
     all_stdout: list[bytes] = []
     all_stderr: list[bytes] = []
-    total_stdout = total_stderr = 0
+    total_stdout = 0
+    non_protocol_stderr = 0
+    max_non_protocol_stderr = MAX_STDOUT_BYTES // 2
     result_code = 0
 
     for case in case_list:
+        case_id = str(case.get("id", ""))
         encoded = _json.dumps(case, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         if len(encoded) > CASE_FRAME_MAX_BYTES:
             return b"".join(all_stdout).decode("utf-8", "replace"), \
@@ -183,8 +187,15 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                 int((time.perf_counter() - started) * 1000)
         remaining = question_deadline - time.perf_counter()
         if remaining <= 0:
-            result_code = 124
-            break
+            all_stderr.append(
+                (format_student_error_frame(case_id, "execution timed out (exit 124)") + "\n")
+                .encode("utf-8")
+            )
+            if heartbeat_callback is not None and not heartbeat_callback():
+                result_code = 125
+                all_stderr.append(b"\njob claim lost between isolated cases\n")
+                break
+            continue
 
         relative = f"case-{secrets.token_hex(8)}"
         case_workdir = workdir / relative
@@ -218,7 +229,7 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
             capped = {"stdout": False, "stderr": False}
             lock = threading.Lock()
 
-            def pump(stream, name, already_total):
+            def pump(stream, name):
                 local_total = 0
                 read = getattr(stream, "read1", None) or stream.read
                 while True:
@@ -226,7 +237,7 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                     if not block:
                         break
                     local_total += len(block)
-                    if already_total + local_total > MAX_STDOUT_BYTES:
+                    if local_total > MAX_STDOUT_BYTES:
                         with lock:
                             capped[name] = True
                         try:
@@ -247,9 +258,9 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                     pass
 
             threads = [
-                threading.Thread(target=pump, args=(process.stdout, "stdout", total_stdout),
+                threading.Thread(target=pump, args=(process.stdout, "stdout"),
                                  daemon=True),
-                threading.Thread(target=pump, args=(process.stderr, "stderr", total_stderr),
+                threading.Thread(target=pump, args=(process.stderr, "stderr"),
                                  daemon=True),
             ]
             for thread in threads:
@@ -261,7 +272,6 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                 process.wait(timeout=max(case_deadline - time.perf_counter(), 0.05))
             except subprocess.TimeoutExpired:
                 timed_out = True
-                result_code = 124
                 try:
                     subprocess.run(["docker", "rm", "-f", container_name],
                                    capture_output=True, timeout=10)
@@ -277,19 +287,63 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                     thread.join(timeout=5)
             out = b"".join(chunks["stdout"])
             err = b"".join(chunks["stderr"])
-            total_stdout += len(out)
-            total_stderr += len(err)
-            all_stdout.append(out)
-            all_stderr.append(err)
+            if out and total_stdout < MAX_STDOUT_BYTES:
+                keep = out[:MAX_STDOUT_BYTES - total_stdout]
+                all_stdout.append(keep)
+                total_stdout += len(keep)
+
             if timed_out:
-                break
-            if capped["stdout"] or capped["stderr"] \
-                    or total_stdout > MAX_STDOUT_BYTES or total_stderr > MAX_STDOUT_BYTES:
-                result_code = 125
-                break
-            if process.returncode != 0:
-                result_code = process.returncode or 125
-                break
+                all_stderr.append(
+                    (format_student_error_frame(case_id, "execution timed out (exit 124)") + "\n")
+                    .encode("utf-8")
+                )
+            elif capped["stdout"] or capped["stderr"]:
+                all_stderr.append(
+                    (format_student_error_frame(case_id, "output limit exceeded (exit 125)") + "\n")
+                    .encode("utf-8")
+                )
+            else:
+                rc = process.returncode
+                if rc is None or rc in (125, 126, 127):
+                    # Docker daemon / container-start / entrypoint invocation failure:
+                    # retryable infrastructure error, never score student 0.
+                    result_code = rc if rc is not None else 125
+                    if err:
+                        all_stderr.append(err[:65536])
+                    break
+                if rc == 137:
+                    all_stderr.append(
+                        (format_student_error_frame(case_id, "memory limit exceeded or killed (exit 137)") + "\n")
+                        .encode("utf-8")
+                    )
+                elif rc != 0:
+                    all_stderr.append(
+                        (format_student_error_frame(case_id, f"process exited abnormally (exit {rc})") + "\n")
+                        .encode("utf-8")
+                    )
+                else:
+                    err_text = err.decode("utf-8", errors="replace")
+                    frame_lines: list[str] = []
+                    other_lines: list[str] = []
+                    for raw_line in err_text.splitlines():
+                        if raw_line.strip().startswith(RESULT_PREFIX):
+                            frame_lines.append(raw_line)
+                        else:
+                            other_lines.append(raw_line)
+                    if not frame_lines:
+                        all_stderr.append(
+                            (format_student_error_frame(
+                                case_id, "process exited without producing a result") + "\n")
+                            .encode("utf-8")
+                        )
+                    else:
+                        if other_lines and non_protocol_stderr < max_non_protocol_stderr:
+                            other_bytes = ("\n".join(other_lines) + "\n").encode("utf-8")
+                            keep_err = other_bytes[:max_non_protocol_stderr - non_protocol_stderr]
+                            all_stderr.append(keep_err)
+                            non_protocol_stderr += len(keep_err)
+                        all_stderr.append(("\n".join(frame_lines) + "\n").encode("utf-8"))
+
             if heartbeat_callback is not None and not heartbeat_callback():
                 result_code = 125
                 all_stderr.append(b"\njob claim lost between isolated cases\n")
@@ -1343,7 +1397,9 @@ def _data_v1_judge_exam_answer(db, redis_client, settings, answer, question,
         return answer
 
     _enqueue_ai_after_commit(db, redis_client, code_grade)
-    # active 模式：等 AI 完成后由 AI 收尾路径汇总本场考试
+    # shadow 立即汇总；active 等 AI 完成后由 AI 收尾路径汇总本场考试
+    if mode == "shadow":
+        _maybe_finalize_exam(answer.submission_id, db)
     return answer
 
 
