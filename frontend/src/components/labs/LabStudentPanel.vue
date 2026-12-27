@@ -25,6 +25,7 @@ const overviewError = ref('')
 const overviewGuard = createLatestRequestGuard()
 const busy = ref(false)
 const selectedArtifact = ref(null)
+const previewArtifactId = ref(null)
 const device = ref('cpu')
 const detailId = ref(null)
 const feedbackPanel = ref(null)
@@ -38,6 +39,9 @@ const selectedGrade = (data) => data?.submissions?.find((item) => item.id === de
 const config = computed(() => overview.value?.assessment?.config || {})
 const artifacts = computed(() => overview.value?.artifacts || [])
 const selectedArtifactObj = computed(() => artifacts.value.find((a) => a.id === selectedArtifact.value) || null)
+const previewArtifact = computed(() => previewArtifactId.value == null
+  ? selectedArtifactObj.value
+  : artifacts.value.find(a => a.id === previewArtifactId.value))
 const runs = computed(() => overview.value?.runs || [])
 const submissions = computed(() => overview.value?.submissions || [])
 
@@ -128,6 +132,7 @@ async function load({ silent = false } = {}) {
     lastLoadedAt = Date.now()
     const gradeChanged = selectedGrade(overview.value) !== selectedGrade(data)
     overview.value = data
+    if (!data.artifacts?.some(a => a.id === previewArtifactId.value)) previewArtifactId.value = null
     // 原地刷新已打开的反馈面板，保留学生尚未提交的复核原因输入。
     if (data.enabled && (!silent || gradeChanged)) feedbackPanel.value?.reload()
     store.cellCheckTargets = [...new Set((data.assessment?.config?.cell_checks || []).map((c) => c.cell_id))]
@@ -199,6 +204,7 @@ async function upload(event) {
     if (!isCurrentRecord()) return
     const { data } = await labsAPI.uploadArtifact(recordId, file, store.recordRevision)
     selectedArtifact.value = data.id
+    previewArtifactId.value = null
     polls = 0
     await load()
     if (isCurrentRecord()) app.showToast('成果已上传，正在校验', 'success')
@@ -370,6 +376,7 @@ defineExpose({ submit, canSubmit, load })
                     <td data-label="选择">
                       <input
                         v-model="selectedArtifact"
+                        @change="previewArtifactId = null"
                         type="radio"
                         :name="`lab-artifact-${recordId}`"
                         :value="artifact.id"
@@ -394,7 +401,7 @@ defineExpose({ submit, canSubmit, load })
                         v-if="artifact.files?.length"
                         type="button"
                         class="ws-link"
-                        @click="selectedArtifact = canSelectArtifact(artifact) ? artifact.id : selectedArtifact; showArtifactFiles = true"
+                        @click="previewArtifactId = artifact.id; showArtifactFiles = true"
                       >
                         查看文件
                       </button>
@@ -414,27 +421,28 @@ defineExpose({ submit, canSubmit, load })
             </div>
             <p v-else class="ws-help empty-artifact">尚未生成可用训练成果。请先点击“保存并开始训练”。</p>
 
-            <!-- 选中成果的文件明细与懒加载 -->
-            <div v-if="selectedArtifactObj && showArtifactFiles && (selectedArtifactObj.files?.length || selectedArtifactObj.error || selectedArtifactObj.source === 'external')" class="selected-files">
-              <p v-if="selectedArtifactObj.error" class="ws-alert is-danger">{{ selectedArtifactObj.error }}</p>
-              <p v-if="selectedArtifactObj.source === 'external'" class="ws-help">
+            <div v-if="previewArtifact && showArtifactFiles && (previewArtifact.files?.length || previewArtifact.error || previewArtifact.source === 'external')" class="selected-files">
+              <strong>成果 #{{ previewArtifact.id }} 的文件</strong>
+              <span v-if="previewArtifact.id !== selectedArtifact" class="ws-help">（仅预览）</span>
+              <p v-if="previewArtifact.error" class="ws-alert is-danger">{{ previewArtifact.error }}</p>
+              <p v-if="previewArtifact.source === 'external'" class="ws-help">
                 外部训练日志为学生提供；成绩以平台独立评测为准。
               </p>
-              <ul v-if="selectedArtifactObj.files?.length" class="lab-files">
-                <li v-for="file in selectedArtifactObj.files" :key="file.id">
+              <ul v-if="previewArtifact.files?.length" class="lab-files">
+                <li v-for="file in previewArtifact.files" :key="file.id">
                   <button type="button" class="ws-btn ws-btn-sm ws-btn-ghost" :disabled="busy" @click="download(file)">
                     {{ file.path }}
                   </button>
                 </li>
               </ul>
               <button
-                v-if="selectedArtifactObj.files_truncated"
+                v-if="previewArtifact.files_truncated"
                 type="button"
                 class="ws-btn ws-btn-sm ws-btn-text"
                 :disabled="busy"
-                @click="moreFiles(selectedArtifactObj)"
+                @click="moreFiles(previewArtifact)"
               >
-                加载更多文件（{{ selectedArtifactObj.files.length }}/{{ selectedArtifactObj.file_count }}）
+                加载更多文件（{{ previewArtifact.files.length }}/{{ previewArtifact.file_count }}）
               </button>
             </div>
 
