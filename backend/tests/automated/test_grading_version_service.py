@@ -130,12 +130,12 @@ def test_exam_question_versions_are_separate_namespace(db_session_factory):
     ({"groups": [{"id": "F1", "dimension": "F", "max_score": 10,
                   "cases": [{"id": "F1-1", "input": encode_value(1)}]}]}, "expected"),
     ({"groups": [{"id": "F1", "dimension": "F", "max_score": 61, "cases": [
-        {"id": "F1-1", "input": encode_value(1), "expected": encode_value(1)}]}]}, "60"),
+        {"id": "F1-1", "input": encode_value((1,)), "expected": encode_value(1)}]}]}, "60"),
     ({"groups": [
         {"id": "F1", "dimension": "F", "max_score": 10,
-         "cases": [{"id": "X", "input": encode_value(1), "expected": encode_value(1)}]},
+         "cases": [{"id": "X", "input": encode_value((1,)), "expected": encode_value(1)}]},
         {"id": "R1", "dimension": "R", "max_score": 11,
-         "cases": [{"id": "Y", "input": encode_value(1), "expected": encode_value(1)}]},
+         "cases": [{"id": "Y", "input": encode_value((1,)), "expected": encode_value(1)}]},
     ]}, "10"),
 ])
 def test_payload_validation_rejects_bad_shapes(db_session_factory, payload, reason):

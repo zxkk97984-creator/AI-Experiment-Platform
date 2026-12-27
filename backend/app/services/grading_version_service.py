@@ -111,9 +111,11 @@ def validate_payload(payload: dict) -> dict:
             if len(_canonical(value).encode("utf-8")) > 64 * 1024:
                 raise GradingVersionError(f"case {case_id} 的 {label} 超过 64 KiB")
             try:
-                decode_value(value)
+                decoded = decode_value(value)
             except (ValueEncodingError, TypeError, ValueError) as exc:
                 raise GradingVersionError(f"case {case_id} 的 {label} 协议非法: {exc}") from exc
+            if label == "input" and not isinstance(decoded, tuple):
+                raise GradingVersionError(f"case {case_id} 的输入必须是位置参数元组，单个列表参数请写成 ([2],)")
 
     for group in groups:
         if not isinstance(group, dict):
@@ -426,6 +428,7 @@ def confirm_version(db: Session, version: JudgeGradingVersion, *, actor_id: int 
             or (version.payload or {}).get("schema_version") != 2:
         raise GradingVersionError("旧执行规范不能重新解释，请预检并创建新的逐例隔离版本")
     # 迟到的确认不能把另一窗口已经启用的版本重新写回 confirmed。
+    validate_payload(version.payload)
     _lock_task_version(db, version)
     context = dict(version.context_snapshot or {})
     if not context.get("isolated_case_v2_confirmed"):
@@ -562,6 +565,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
                         "version_id": version.id, "version_number": version.version,
                         "spec_digest": version.spec_digest},
             )
+    validate_payload(version.payload)
     _validate_activation_strategy(db, version)
     query = select(JudgeGradingVersion).where(JudgeGradingVersion.status == "active")
     if version.practice_problem_id is not None:
