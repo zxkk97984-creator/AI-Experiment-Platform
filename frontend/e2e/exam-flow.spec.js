@@ -1,4 +1,30 @@
 import { test, expect } from '@playwright/test'
+import { layoutFixture } from './fixtures/layout.js'
+
+test('教学班响应晚于其余首屏请求时，成绩菜单只在班级范围确定后出现', async ({ page }) => {
+  await layoutFixture(page, 'teacher')
+  const scopes = []
+  let resolveOfferings
+  const gate = new Promise(resolve => { resolveOfferings = resolve })
+  await page.route(/\/api\/v1\/offerings(?:\?|$)/, async route => {
+    await gate
+    await route.fallback()
+  })
+  await page.route(/\/api\/v1\/exams(?:\?|$)/, async route => {
+    scopes.push(new URL(route.request().url()).searchParams.get('offering_id'))
+    await route.fulfill({ json: { items: [{ id: 1, title: '期中考试', status: 'published', offering_id: 1 }], total: 1 } })
+  })
+  const contextRequest = page.waitForRequest(/\/api\/v1\/offerings\?/)
+  const options = page.waitForResponse(/\/api\/v1\/offerings\/options/)
+  await page.goto('/teacher/exams')
+  await Promise.all([contextRequest, options])
+  await expect(page.getByRole('heading', { name: '考试管理' })).toBeVisible()
+  resolveOfferings()
+  await page.getByRole('button', { name: '期中考试 更多操作' }).click()
+  await page.getByRole('menuitem', { name: '查看成绩' }).click()
+  await expect(page).toHaveURL(/\/teacher\/exams\/1\/grades\?offering_id=1$/)
+  expect(scopes).toEqual(['1'])
+})
 
 test.describe('考试开始答题交卷流程', () => {
   test('开始考试 → 自动保存 → 交卷 → 等待评分', async ({ page }) => {

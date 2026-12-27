@@ -208,8 +208,11 @@ function fetchParams() {
   return params
 }
 
+// 侧栏在子组件挂载时开始加载教学班。在首次范围确定前，不渲染会被
+// 下一次请求卸载的全校列表，筛选和页码则保留到首次查询。
+let waitingForInitialScope = false
 async function fetchExams() {
-  if (disposed) return
+  if (disposed || waitingForInitialScope) return
   const token = examRequests.begin()
   loadError.value = false
   loading.value = true
@@ -380,11 +383,16 @@ watch(scopeOfferingId, (value, previous) => {
   fetchExams()
 })
 
-onMounted(() => {
+onMounted(async () => {
   if (initialQuery.create === '1' || initialQuery.create === 1 || initialQuery.create === true) createOpen.value = true
-  fetchExams()
   fetchCourses()
   fetchOfferings()
+  if (!isAdmin.value && !scopeAll.value && teacherContext.state?.loading) {
+    waitingForInitialScope = true
+    await teacherContext.load()
+    waitingForInitialScope = false
+  }
+  await fetchExams()
 })
 onBeforeUnmount(() => {
   disposed = true
