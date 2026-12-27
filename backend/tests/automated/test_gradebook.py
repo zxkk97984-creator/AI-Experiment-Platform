@@ -308,6 +308,30 @@ def test_exam_percentage_publication_and_source_changes_leave_published_grade_fi
         assert db.get(GradebookSnapshot, data['id']).payload['rows'][0]['cells']['main']['source']['max_score'] == '200.0'
 
 
+def test_historical_exam_overflow_blocks_only_affected_cell(client, db_session_factory, case):
+    exam_id, sub_id = exam_source(db_session_factory, case)
+    save(client, case, single_config([column(source_kind='exam', source_id=exam_id)]))
+    with db_session_factory() as db:
+        first = db.get(ExamSubmission, sub_id)
+        first.grading_version_map = {'1': {'points': 1.25}}
+        first.score = 1.3
+        db.add(ExamSubmission(exam_id=exam_id, student_id=case.second.id, status='graded',
+                              grading_version_map={'1': {'points': 1.25}}, score=1))
+        db.commit()
+    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                         params={'include_draft': True})
+    assert current.status_code == 200
+    draft = current.json()['draft']
+    cells = {row['student_id']: row['cells']['main'] for row in draft['rows']}
+    assert cells[case.student.id]['score'] is None
+    assert cells[case.student.id]['blocker_code'] == 'SOURCE_NOT_READY'
+    assert '满分' in cells[case.student.id]['message']
+    assert cells[case.second.id]['score'] == '80.00'
+    assert publish(client, case, 1).status_code == 409
+    with db_session_factory() as db:
+        assert db.get(ExamSubmission, sub_id).score == pytest.approx(1.3)
+
+
 def test_unreleased_exam_and_wrong_offering_sources_do_not_publish(client, db_session_factory, case):
     private_id, _ = exam_source(db_session_factory, case, public=False)
     saved = save(client, case, single_config([column(source_kind='exam', source_id=private_id)]))

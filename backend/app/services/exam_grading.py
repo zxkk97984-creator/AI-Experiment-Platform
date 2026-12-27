@@ -8,7 +8,7 @@
 不创建 ExamGrade；父级转入 review_required 等待人工处理。
 """
 import logging
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -43,6 +43,22 @@ class FinalizeResult:
     outcome: FinalizeOutcome
     submission_id: int
     reason: str | None = None
+
+
+def _round_total(submission: ExamSubmission, total) -> float:
+    """旧卷的两道 1.25 分题只答对一道时，总分也必须能表示 1.25。"""
+    exponent = -1
+    mapping = submission.grading_version_map
+    for entry in mapping.values() if isinstance(mapping, dict) else ():
+        if not isinstance(entry, dict) or entry.get("points") is None:
+            continue
+        try:
+            points = Decimal(str(entry["points"]))
+        except InvalidOperation:
+            continue  # 旧卷缺失或无效的快照由逐题评分流程转人工。
+        if points.is_finite():
+            exponent = min(exponent, points.normalize().as_tuple().exponent)
+    return float(Decimal(str(total or 0)).quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP))
 
 
 def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
@@ -179,8 +195,7 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
             ExamAnswer.submission_id == submission_id,
         )
     )
-    total = float(total) if total is not None else 0.0
-    total = float(Decimal(str(total)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    total = _round_total(submission, total)
 
     now = datetime.now(timezone.utc)
     result = db.execute(
@@ -238,8 +253,7 @@ def refresh_exam_totals(submission_id: int, db: Session) -> bool:
         manual = answer.manual_score_at is not None or answer.manual_score_reason is not None
         if grade.status in NON_FINAL_STATUSES or (not manual and (grade.status != "completed" or grade.needs_teacher_review)):
             return False
-    total = float(Decimal(str(sum(answer.score for answer in answers))).quantize(
-        Decimal("0.1"), rounding=ROUND_HALF_UP))
+    total = _round_total(sub, sum(Decimal(str(answer.score)) for answer in answers))
     sub.score, sub.status = total, "graded"
     sub.review_reason, sub.review_required_at = None, None
     sub.graded_at = datetime.now(timezone.utc)
@@ -304,8 +318,7 @@ def promote_review_required_if_complete(submission_id: int, db: Session) -> bool
     total = db.scalar(
         select(func.sum(ExamAnswer.score)).where(ExamAnswer.submission_id == submission_id)
     )
-    total = float(total) if total is not None else 0.0
-    total = float(Decimal(str(total)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    total = _round_total(sub, total)
 
     result = db.execute(
         update(ExamSubmission).execution_options(synchronize_session=False)

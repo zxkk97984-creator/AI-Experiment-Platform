@@ -1339,8 +1339,11 @@ def _finalize_active_review(db: Session, cg: CodeGrade, target) -> None:
     elif cg.exam_answer_id and cg.scaled_score is not None:
         from app.services.exam_service import round_score
         from app.services.exam_grading import refresh_exam_totals
+        from app.services.grading_version_service import frozen_points_for_question
 
-        target.score = round_score(cg.scaled_score)
+        parent = db.get(ExamSubmission, target.submission_id)
+        points = frozen_points_for_question(parent, target.question_id) if parent else None
+        target.score = round_score(cg.scaled_score, points=points)
         target.grading_status = "completed"
         db.flush()
         refresh_exam_totals(target.submission_id, db)

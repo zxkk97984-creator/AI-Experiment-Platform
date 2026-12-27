@@ -330,7 +330,7 @@ def grade_code_submission(
         elif grade.exam_answer_id and isinstance(question, ExamQuestion):
             from app.services.exam_service import round_score
             related.append((ExamAnswer, grade.exam_answer_id,
-                            {"score": round_score(merged.scaled_score),
+                            {"score": round_score(merged.scaled_score, points=exam_points),
                              "result_revision": ExamAnswer.result_revision + 1}))
         elif grade.practice_submission_id:
             # 练习：与 CodeGrade 同一事务写入正式分；确定性分保持已落库的值不变
