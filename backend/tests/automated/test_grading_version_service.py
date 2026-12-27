@@ -103,6 +103,28 @@ def test_create_draft_validates_and_normalizes(db_session_factory):
         assert version.spec_digest != version.source_digest
 
 
+@pytest.mark.parametrize("kind,model", [("assignment", JudgeQuestion), ("exam", ExamQuestion)])
+def test_manual_draft_freezes_question_caps_unless_explicitly_cleared(db_session_factory, kind, model):
+    _, question_id = _draft(db_session_factory, question_kind=kind)
+    rule = {"id": "cap-original", "condition_code": "off_topic", "description": "偏离题意", "cap": 10}
+    with db_session_factory() as db:
+        db.get(model, question_id).score_cap_rules = [rule]
+        db.commit()
+    args = dict(question_kind=kind, question_id=question_id, grading_mode_snapshot="active")
+    frozen_id, _ = _draft(db_session_factory, **args)
+    cleared_id, _ = _draft(db_session_factory, score_cap_rules=[], **args)
+    with db_session_factory() as db:
+        db.get(model, question_id).score_cap_rules = []
+        db.commit()
+        frozen = db.get(JudgeGradingVersion, frozen_id)
+        cleared = db.get(JudgeGradingVersion, cleared_id)
+        assert frozen.score_cap_rules == [rule]
+        assert cleared.score_cap_rules == []
+        assert frozen.spec_digest != cleared.spec_digest
+    with pytest.raises(versions.GradingVersionError, match="封顶规则"):
+        _draft(db_session_factory, score_cap_rules=[rule, rule], **args)
+
+
 def test_versions_increment_per_question(db_session_factory):
     version_id, question_id = _draft(db_session_factory)
     second_id, _ = _draft(db_session_factory, question_id=question_id)

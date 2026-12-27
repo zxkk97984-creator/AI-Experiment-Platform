@@ -1,7 +1,10 @@
 """AI 输出业务校验——版本、criterion、行号、分数上界、防重复扣分"""
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
+
+from app.schemas.ai_grading import AIGradeResponse
 
 from app.services.score_merger import ALGORITHM_DIMENSION_MAX, QUALITY_DIMENSION_MAX
 
@@ -88,6 +91,20 @@ def _validate_dimension_bounds(
             errors.append(f"{label}评分项 {cid} 得分 {score} 超过满分 {ceiling}")
 
 
+def _check_coverage(label, criteria, items, errors):
+    expected = [c["id"] for c in criteria]
+    ids = set(expected)
+    if not ids or len(ids) != len(expected):
+        errors.append(f"{label}评分项配置为空或编号重复")
+    counts = Counter(item.get("criterion_id") for item in items)
+    for cid in sorted(ids):
+        if not counts[cid]:
+            errors.append(f"{label}评分项 {cid} 缺失")
+        elif counts[cid] > 1:
+            errors.append(f"{label}评分项 {cid} 重复")
+    return ids
+
+
 def validate_ai_output(
     rubric: dict[str, Any],
     ai_result: dict[str, Any],
@@ -102,15 +119,10 @@ def validate_ai_output(
     if rubric_ver is not None and ai_ver is not None and rubric_ver != ai_ver:
         errors.append(f"Rubric 版本不匹配：期望 {rubric_ver}，实际 {ai_ver}")
 
-    # 提取 criterion 集合
-    rubric_a_ids = {c["id"] for c in rubric.get("algorithm_criteria", [])}
-    rubric_q_ids = {"Q1", "Q2", "Q3", "Q4"}
-
-    max_code_line = max(code_lines) if code_lines else 0
-
     # 1. 校验 A 维度
     algorithm = ai_result.get("algorithm", {})
     a_items = algorithm.get("items", [])
+    rubric_a_ids = _check_coverage("算法", rubric.get("algorithm_criteria", []), a_items, errors)
 
     for item in a_items:
         cid = item.get("criterion_id")
@@ -131,11 +143,12 @@ def validate_ai_output(
     # 2. 校验 Q 维度
     code_quality = ai_result.get("code_quality", {})
     q_items = code_quality.get("items", [])
+    rubric_q_ids = _check_coverage("代码质量", rubric.get("quality_criteria", []), q_items, errors)
 
     for item in q_items:
         cid = item.get("criterion_id")
         if cid not in rubric_q_ids:
-            errors.append(f"未知的代码质量 criterion_id: {cid}（只能是 Q1-Q4）")
+            errors.append(f"未知的代码质量 criterion_id: {cid}")
 
         for line in item.get("code_lines", []):
             if line not in code_lines:
@@ -167,6 +180,24 @@ def validate_ai_output(
     )
 
     return errors
+
+
+def assess_ai_grade(rubric: dict, result: AIGradeResponse, code: str, rules: list[dict]):
+    """正式评分与试判共用同一套证据检查，只从教师快照读取封顶分。"""
+    errors = validate_ai_output(rubric, result.model_dump(), list(range(1, len(code.splitlines()) + 1)))
+    configured = {rule["id"]: rule for rule in rules}
+    checks = {check.id: check for check in result.cap_rule_checks}
+    triggered = set(result.triggered_cap_rule_ids)
+    if (len(configured) != len(rules) or len(checks) != len(result.cap_rule_checks)
+            or checks.keys() != configured.keys() or any(not check.evidence.strip() for check in checks.values())):
+        errors.append("封顶规则的逐项判断缺失、重复或与冻结配置不一致")
+    if (len(triggered) != len(result.triggered_cap_rule_ids) or not triggered <= configured.keys()
+            or triggered != {key for key, check in checks.items() if check.triggered}):
+        errors.append("触发的封顶规则编号与逐项判断不一致")
+    if result.needs_teacher_review:
+        errors.append(result.review_reason or "AI 无法可靠判断，需要教师复核")
+    cap = min((float(rule["cap"]) for key, rule in configured.items() if key in triggered), default=None)
+    return errors, cap
 
 
 def detect_cross_dimension_duplicates(

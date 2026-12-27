@@ -13,7 +13,7 @@ from app.models.practice import PracticeSubmission
 from app.schemas.ai_grading import AIGradeResponse
 from app.services.ai_client import DeepSeekClient
 from app.services.ai_prompts import build_grading_messages
-from app.services.ai_score_validation import detect_cross_dimension_duplicates, validate_ai_output
+from app.services.ai_score_validation import assess_ai_grade
 from app.services.grading_errors import LostClaimError
 from app.services.score_merger import merge_scores
 from app.services.static_analysis import analyze_python
@@ -209,6 +209,8 @@ def grade_code_submission(
     # 冻结版本存在时以快照为准，否则读实时 rubric；两处消费共用同一份文档。
     rubric_document = (frozen.get("rubric") if frozen and frozen.get("rubric") is not None
                        else rubric.rubric_json)
+    rubric_version = (frozen.get("rubric_version") if frozen else None) or rubric.version
+    cap_rules = frozen["cap_rules"] if frozen else (getattr(question, "score_cap_rules", None) or [])
     messages = build_grading_messages(
         rubric=rubric_document,
         question={
@@ -222,7 +224,8 @@ def grade_code_submission(
         code=code,
         deterministic=deterministic,
         static_analysis=static,
-        rubric_version=rubric.version,
+        rubric_version=rubric_version,
+        score_cap_rules=cap_rules,
     )
 
     # 调用 AI（TASK-028：ai_grading 预算 1500 completion tokens）
@@ -233,41 +236,9 @@ def grade_code_submission(
     # Pydantic 校验
     ai_result = AIGradeResponse.model_validate(raw_response)
 
-    # 业务校验
-    code_lines = list(range(1, len(code.splitlines()) + 1))
-    validation_errors = validate_ai_output(
-        rubric={
-            "rubric_version": (frozen.get("rubric_version") if frozen else None) or rubric.version,
-            "algorithm_criteria": rubric_document.get("algorithm_criteria", []),
-            "quality_criteria": rubric_document.get("quality_criteria", []),
-        },
-        ai_result=ai_result.model_dump(),
-        code_lines=code_lines,
+    validation_errors, cap = assess_ai_grade(
+        {**rubric_document, "rubric_version": rubric_version}, ai_result, code, cap_rules,
     )
-
-    # 防重复扣分
-    a_items = [item.model_dump() for item in ai_result.algorithm.items]
-    q_items = [item.model_dump() for item in ai_result.code_quality.items]
-    duplicates = detect_cross_dimension_duplicates(a_items, q_items)
-    if duplicates:
-        for d in duplicates:
-            validation_errors.append(
-                f"跨维度重复扣分: A.{d['a_criterion']} 与 Q.{d['q_criterion']} reason={d['reason_code']}"
-            )
-
-    # 应用题目上限规则
-    cap = None
-    if grade.submission_id:
-        q = submission.question if submission else None
-    else:
-        q = question
-    caps_from_teacher = (frozen.get("cap_rules") if frozen and frozen.get("cap_rules") is not None
-                         else (getattr(q, "score_cap_rules", []) if q else []))
-    ai_cap_ids = set(ai_result.triggered_cap_rule_ids)
-    for rule in caps_from_teacher:
-        if rule.get("id") in ai_cap_ids:
-            rule_cap = float(rule.get("cap", 100))
-            cap = min(cap, rule_cap) if cap is not None else rule_cap
 
     # 后端合分
     exam_points = None
@@ -308,13 +279,10 @@ def grade_code_submission(
         "ai_token_usage": usage_tokens,
         "raw_response": raw_json_str,
         "static_analysis": static,
-        "needs_teacher_review": ai_result.needs_teacher_review or len(validation_errors) > 0,
+        "needs_teacher_review": bool(validation_errors),
     }
     needs_review = values["needs_teacher_review"]
-    values["review_reason"] = (
-        ("; ".join(validation_errors) if validation_errors else ai_result.review_reason)
-        if needs_review else None
-    )
+    values["review_reason"] = "; ".join(validation_errors) if needs_review else None
     # 终态与评分字段一次写入：合法结果 = completed，需人工复核 = review_required。
     # Worker 不再有第二次 complete_ai_grade —— 那次调用发生在 finish_ai_grade 已经
     # 释放认领之后，必然被栅栏拒绝，使 CodeGrade 永久停在 running（考试随之无法汇总）。

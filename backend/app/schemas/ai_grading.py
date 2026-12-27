@@ -217,6 +217,15 @@ class StudentFeedback(BaseModel):
     code_suggestions: list[CodeSuggestion] = Field(default_factory=list)
 
 
+class CapRuleCheck(BaseModel):
+    """每条冻结封顶规则都必须有明确结论和依据。"""
+
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1, max_length=40)
+    triggered: bool = Field(strict=True)
+    evidence: str = Field(min_length=1, max_length=1000)
+
+
 class AIGradeResponse(BaseModel):
     """AI 评分完整返回——后端校验前"""
 
@@ -226,6 +235,7 @@ class AIGradeResponse(BaseModel):
     algorithm: GradeDimension
     code_quality: GradeDimension
     triggered_cap_rule_ids: list[str] = Field(default_factory=list)
+    cap_rule_checks: list[CapRuleCheck] = Field(default_factory=list)
     uncertainties: list[str] = Field(default_factory=list)
     needs_teacher_review: bool = False
     review_reason: str | None = None
