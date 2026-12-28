@@ -780,10 +780,11 @@ onBeforeUnmount(() => {
 
       <StudentCourseTabs :active="tab" :grade-only="!enrolled" @change="changeTab" />
 
+      <!-- 往期成绩可独立授权，显式指定的班级由成绩簿校验，仅缺省时使用课程当前班级。 -->
       <StudentCourseGrades
         :key="courseId"
         :course-id="courseId"
-        :offering-id="offeringId || route.query?.offering_id || ''"
+        :offering-id="route.query?.offering_id || offeringId || ''"
         @course-title="gradeCourseTitle = $event"
       />
     </section>

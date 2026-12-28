@@ -592,10 +592,14 @@ describe('DashboardView module experiment deadlines & entry-window gates (UI-14)
 })
 
 describe('CourseDetailView grades offeringId forwarding (UI-40)', () => {
-  it('UI-40: passes resolved offeringId to StudentCourseGrades when route.query.offering_id is absent', async () => {
+  it.each([
+    ['未指定班级时使用课程默认班级', {}, '42'],
+    ['指定往期成绩班级时不被当前授课班级替换', { offering_id: '31' }, '31'],
+    ['无权查看指定班级时不回退到其他班级', { offering_id: '99' }, null],
+  ])('UI-40: %s', async (_label, query, expected) => {
     routerState.route.path = '/student/courses/7'
     routerState.route.params = { id: '7' }
-    routerState.route.query = reactive({ tab: 'grades' })
+    routerState.route.query = reactive({ tab: 'grades', ...query })
     useAuthStore().setUser({ id: 1, username: 'stu', real_name: '测试生', role: 'student' })
 
     coursesMock.get.mockResolvedValue({
@@ -618,6 +622,7 @@ describe('CourseDetailView grades offeringId forwarding (UI-40)', () => {
         items: [
           { id: 42, course_id: 7, course_title: '机器学习导论', class_name: '1班' },
           { id: 43, course_id: 7, course_title: '机器学习导论', class_name: '2班' },
+          { id: 31, course_id: 7, course_title: '机器学习导论', class_name: '往期班', read_only: true },
         ],
       },
     })
@@ -629,7 +634,15 @@ describe('CourseDetailView grades offeringId forwarding (UI-40)', () => {
     }))
     await flushPromises()
 
-    expect(gradebookMock.read).toHaveBeenCalledWith('42')
+    if (expected === null) {
+      expect(wrapper.text()).toContain('指定班级不属于当前课程或无权查看')
+      expect(gradebookMock.read).not.toHaveBeenCalled()
+      expect(gradebookMock.snapshots).not.toHaveBeenCalled()
+      return
+    }
+    expect(gradebookMock.read).toHaveBeenCalledWith(expected)
+    expect(gradebookMock.snapshots).toHaveBeenCalledWith(expected)
+    expect(gradebookMock.read.mock.calls.every(([id]) => id === expected)).toBe(true)
     expect(wrapper.text()).not.toContain('请选择本课程的班级与学期')
   })
 })
