@@ -60,6 +60,77 @@ def test_exam_patch_preserves_absolute_times(client, db_session_factory):
     assert extended.status_code == 200, extended.text
 
 
+def test_question_precision_at_create_update_and_publish(client, db_session_factory):
+    from app.models import Exam, ExamQuestion
+
+    create_user(db_session_factory, "precision_teacher", "teacher")
+    create_user(db_session_factory, "precision_student", "student")
+    headers = auth_header(login(client, "precision_teacher")[0])
+    course = create_course_db(db_session_factory, teacher_username="precision_teacher", status="published")
+    offering = _enroll_student_for_publish(db_session_factory, course, "precision_student")
+    now = datetime.now(timezone.utc)
+    exam = client.post("/api/v1/exams", headers=headers, json={
+        "course_id": course, "offering_id": offering, "title": "精度",
+        "start_at": (now - timedelta(minutes=5)).isoformat(),
+        "end_at": (now + timedelta(hours=1)).isoformat(),
+    })
+    assert exam.status_code == 201
+    url = f"/api/v1/exams/{exam.json()['id']}"
+    payload = {"question_type": "true_false", "prompt": "1+1=2", "correct_answer": {"correct": ["T"]}}
+    for points in (1.25, 0.04):
+        bad = client.post(f"{url}/questions", headers=headers, json={**payload, "points": points})
+        assert bad.status_code == 422
+        assert "一位小数" in bad.json()["detail"]["message"]
+    q = client.post(f"{url}/questions", headers=headers, json={**payload, "points": 1.2})
+    assert q.status_code == 201
+    ident = q.json()["id"]
+    assert client.patch(f"{url}/questions/{ident}", headers=headers, json={"points": 1.25}).status_code == 422
+    with db_session_factory() as db:
+        question = db.get(ExamQuestion, ident)
+        assert question.points == pytest.approx(1.2)
+        question.points = 1.25  # 已有草稿也必须经过发布校验。
+        db.commit()
+    published = client.patch(url, headers=headers, json={"status": "published"})
+    assert published.status_code == 422
+    assert "一位小数" in published.json()["detail"]["message"]
+    # 模拟旧版本已发布的题目，教师仍须能调整公开策略，已有满分保持不变。
+    with db_session_factory() as db:
+        db.get(Exam, exam.json()["id"]).status = "published"
+        db.commit()
+    visible = client.patch(url, headers=headers, json={"show_score_after_grading": True})
+    assert visible.status_code == 200, visible.text
+    with db_session_factory() as db:
+        assert db.get(ExamQuestion, ident).points == pytest.approx(1.25)
+
+
+@pytest.mark.parametrize("accepted", [0, 0.0, "0"])
+def test_fill_blank_zero_is_not_an_empty_value(accepted):
+    from app.models import ExamQuestion
+    from app.services.exam_service import score_fill_blank_answer
+
+    q = ExamQuestion(question_type="fill_blank", prompt="1-1=[[blank:b]]", points=10,
+                     correct_answer={"blanks": [{"id": "b", "accepted_answers": [accepted]}]})
+    assert validate_question(q, publish=True) == []
+    assert score_fill_blank_answer(q, {"b": "0"}) == 10
+    assert score_fill_blank_answer(q, {"b": 0}) == 10
+    assert score_fill_blank_answer(q, {}) == 0
+
+
+@pytest.mark.parametrize("points", [0.04, 1.25])
+def test_existing_fractional_question_uses_frozen_precision_even_on_regrade(points):
+    from app.models import ExamQuestion, ExamSubmission
+    from app.services.exam_grading import _round_total
+    from app.services.exam_service import round_score, score_true_false_answer
+
+    sub = ExamSubmission(grading_version_map={"1": {"points": points}, "2": {"points": points}})
+    q = ExamQuestion(question_type="true_false", correct_answer={"correct": ["T"]}, points=10)
+    assert score_true_false_answer(q, ["T"], points=points) == points
+    assert round_score(points, points=points) == points
+    assert _round_total(sub, points) == points
+    assert _round_total(sub, 2 * points) == 2 * points
+    assert _round_total(ExamSubmission(grading_version_map={"1": {"points": 10}}), 1.25) == 1.3
+
+
 def test_exam_appeal_window_starts_when_the_whole_exam_is_graded():
     from app.models import CodeGrade, Exam, ExamAnswer, ExamSubmission
 

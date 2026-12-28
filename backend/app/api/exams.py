@@ -706,7 +706,8 @@ def update_exam(
         if exam.makeup_for_id:
             from app.services import gradebook_service as grades
             grades.validate_makeup(db, exam, exam.makeup_for_id)
-        validate_publish(exam, db)
+        # 已发布题目不可修改。旧卷调整公开策略或延时不能被新建试题的精度限制拦截。
+        validate_publish(exam, db, allow_legacy_points=previous_status == "published")
         require_effective_audience(db, task_type="exam", task_id=exam.id, course=exam.course)
         if previous_status != "published":
             from app.services.grading_version_service import require_task_grading_versions_for_publish

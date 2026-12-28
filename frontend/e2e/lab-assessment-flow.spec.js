@@ -14,7 +14,8 @@ const config = {
 const assessment = { id: 6, version: 1, config, status: 'draft', validated: false }
 const run = { id: 8, kind: 'train', device: 'cpu', status: 'succeeded', created_at: '2026-09-26T08:00:00Z', result: { curves: [{ epoch: 1, train_loss: 0.9, val_loss: 1.1 }, { epoch: 2, train_loss: 0.4, val_loss: 0.6 }], metrics: { macro_f1: 0.87, accuracy: 0.9 } }, logs: 'Epoch 1 loss=0.9\nEpoch 2 loss=0.4' }
 const grade = { id: 2, total: 87, source: 'auto', published_at: '2026-09-26T09:00:00Z', feedback: '实现完整，请继续分析误分类样本。', metrics: run.result.metrics, items: [{ criterion_id: 'implementation', name: '实现与训练方法', score: 40, max_score: 40, reason: '训练与验证分离，算法符合要求。', evidence: [{ cell_id: 'code', line_start: 1, line_end: 2, quote: 'model.fit(train_x, train_y)' }] }] }
-async function fixture(page, role, progress = { revision: 0, state: {}, current: null }) {
+async function fixture(page, role, progress = { revision: 0, state: {}, current: null },
+  artifacts = [{ id: 5, status: 'ready', source: 'platform', files: [] }]) {
   await layoutFixture(page, role)
   const writes = []
   const current = structuredClone(assessment)
@@ -64,7 +65,7 @@ async function fixture(page, role, progress = { revision: 0, state: {}, current:
     if (path === '/experiments/records/99') return reply({ ...notebook, lab_enabled: true, cells: [...notebook.cells, { id: 'report', type: 'markdown', source: '## 结果分析', order: 2, student_editable: true }] })
     if (path === '/experiments/records/99/cells') return reply({ record_revision: 2 })
     if (path === '/experiments/records/99/submit') { attempts++; return reply({ id: 21, attempt_number: attempts, submitted_at: '2026-09-26T09:00:00Z' }) }
-    if (path === '/labs/records/99/overview') return reply({ enabled: true, assessment: current, attempts_used: attempts, max_submissions: 5, score: attempts ? 87 : null, runs: training ? [{ ...run, id: 9, status: 'queued' }, run] : [run], artifacts: [{ id: 5, status: 'ready', source: 'platform', files: [] }], submissions: attempts ? [{ id: 21, attempt_number: attempts, score: 87 }] : [] })
+    if (path === '/labs/records/99/overview') return reply({ enabled: true, assessment: current, attempts_used: attempts, max_submissions: 5, score: attempts ? 87 : null, runs: training ? [{ ...run, id: 9, status: 'queued' }, run] : [run], artifacts, submissions: attempts ? [{ id: 21, attempt_number: attempts, score: 87 }] : [] })
     if (path === '/labs/records/99/train') { training = true; return reply({ ...run, id: 9, status: 'queued' }) }
     if (path === '/labs/records/99/validate') return reply({ ...run, kind: 'public_validate' })
     if (path === '/experiments/submissions/21') return reply({ id: 21, lab_enabled: true, attempt_number: 1, student_name: '张同学', student_username: '20260001', entry_name: '分类实验', score: reviewed ? 92 : 87, cells_snapshot: { code: 'model.fit(train_x, train_y)' }, cell_metadata: { code: { type: 'code' } } })
@@ -82,6 +83,34 @@ async function checkPage(page) {
   const sizes = await page.evaluate(() => ({ width: document.documentElement.clientWidth, scroll: document.documentElement.scrollWidth }))
   expect(sizes.scroll).toBeLessThanOrEqual(sizes.width + 1)
 }
+for (const width of [390, 1440]) {
+  test(`查看其他成果文件后仍提交明确选中的模型 ${width}`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 920 })
+    const artifacts = [5, 4, 3].map(id => ({
+      id, status: 'ready', source: 'platform', compatible: id !== 3,
+      files: [{ id, path: `model-${id}.pkl` }],
+    }))
+    const writes = await fixture(page, 'student', undefined, artifacts)
+    await page.goto('/student/experiments/3')
+    if (width < 768) await page.getByRole('tab', { name: '运行记录' }).click()
+    for (const id of [3, 4]) {
+      const row = page.locator('.artifact-table-wrap tr').filter({ hasText: `成果 #${id}` })
+      await row.getByRole('button', { name: '查看文件' }).click()
+      await expect(page.locator('.selected-files')).toContainText(`成果 #${id} 的文件`)
+      await expect(page.locator('.selected-files .lab-files')).toHaveText(`model-${id}.pkl`)
+      await expect(page.getByRole('radio', { name: '选择成果 #5' })).toBeChecked()
+    }
+    await page.locator('.selected-files').scrollIntoViewIfNeeded()
+    await page.screenshot({ path: testInfo.outputPath('preview.png') })
+    await page.getByRole('button', { name: '保存并正式提交', exact: true }).click()
+    await expect(page.getByRole('dialog')).toContainText('成果 #5')
+    await page.getByTestId('confirm-lab-submit-btn').click()
+    await expect(page.getByText('当前成绩 87 分')).toBeVisible()
+    expect(writes.filter(w => w.path.endsWith('/submit')).map(w => w.body.artifact_id)).toEqual([5])
+    await checkPage(page)
+  })
+}
+
 for (const width of [320, 768, 1024, 1440]) {
   test(`学生训练、报告与正式提交 ${width}`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 1000 })

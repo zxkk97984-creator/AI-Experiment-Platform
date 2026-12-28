@@ -22,6 +22,7 @@ import json
 from copy import deepcopy
 from datetime import datetime, timezone
 
+from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -34,6 +35,7 @@ from app.models import (
     QuestionRubric,
     Submission,
 )
+from app.schemas.ai_grading import ScoreCapRule
 from app.services.grading_compare import DEFAULT_ABS_TOL, DEFAULT_REL_TOL
 
 EXECUTION_MODES = ("data_v1", "manual_review")
@@ -62,6 +64,17 @@ class GradingVersionError(ValueError):
         super().__init__(message)
         self.code = code
         self.fields = dict(fields or {})
+
+
+def normalize_score_cap_rules(rules: list) -> list[dict]:
+    """题目配置和评分版本只保存通过校验且可以写入 JSON 的规则。"""
+    try:
+        normalized = [ScoreCapRule.model_validate(item).model_dump(mode="json") for item in rules]
+    except ValidationError as exc:
+        raise GradingVersionError("封顶规则配置无效，请检查规则编号、触发条件、说明及分数上限") from exc
+    if len({item["id"] for item in normalized}) != len(normalized):
+        raise GradingVersionError("封顶规则标识不能重复")
+    return normalized
 
 
 def _canonical(value) -> str:
@@ -111,9 +124,11 @@ def validate_payload(payload: dict) -> dict:
             if len(_canonical(value).encode("utf-8")) > 64 * 1024:
                 raise GradingVersionError(f"case {case_id} 的 {label} 超过 64 KiB")
             try:
-                decode_value(value)
+                decoded = decode_value(value)
             except (ValueEncodingError, TypeError, ValueError) as exc:
                 raise GradingVersionError(f"case {case_id} 的 {label} 协议非法: {exc}") from exc
+            if label == "input" and not isinstance(decoded, tuple):
+                raise GradingVersionError(f"case {case_id} 的输入必须是位置参数元组，单个列表参数请写成 ([2],)")
 
     for group in groups:
         if not isinstance(group, dict):
@@ -363,7 +378,9 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
     if rubric is not None:
         context.setdefault("rubric_snapshot", dict(rubric.rubric_json or {}))
         context.setdefault("rubric_version", rubric.version)
-    cap_rules = list(score_cap_rules or [])
+    # 手动编辑器省略该字段时沿用题目配置，显式空数组才清空本版本的封顶规则。
+    cap_rules = normalize_score_cap_rules(
+        score_cap_rules if score_cap_rules is not None else getattr(question, "score_cap_rules", None) or [])
     frozen_spec = {
         "payload": normalized, "entry_function": entry_function,
         "compare_rules": rules, "context_snapshot": context,
@@ -426,6 +443,7 @@ def confirm_version(db: Session, version: JudgeGradingVersion, *, actor_id: int 
             or (version.payload or {}).get("schema_version") != 2:
         raise GradingVersionError("旧执行规范不能重新解释，请预检并创建新的逐例隔离版本")
     # 迟到的确认不能把另一窗口已经启用的版本重新写回 confirmed。
+    validate_payload(version.payload)
     _lock_task_version(db, version)
     context = dict(version.context_snapshot or {})
     if not context.get("isolated_case_v2_confirmed"):
@@ -562,6 +580,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
                         "version_id": version.id, "version_number": version.version,
                         "spec_digest": version.spec_digest},
             )
+    validate_payload(version.payload)
     _validate_activation_strategy(db, version)
     query = select(JudgeGradingVersion).where(JudgeGradingVersion.status == "active")
     if version.practice_problem_id is not None:

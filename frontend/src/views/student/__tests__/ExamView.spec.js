@@ -19,7 +19,8 @@ vi.mock('../../../api/exams.js', () => ({
   },
 }))
 
-vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast: vi.fn() }) }))
+const showToast = vi.hoisted(() => vi.fn())
+vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast }) }))
 
 import { examsAPI } from '../../../api/exams.js'
 import ExamView from '../ExamView.vue'
@@ -1147,6 +1148,19 @@ describe('ExamView Wave 2 契约回归（S26–S35 / S53 / S55 / S58 / S61）', 
     expect(html).not.toContain('HIDDEN_COMMENTARY_TEXT')
     expect(html).not.toContain('HIDDEN_RUBRIC_ITEM')
     expect(html).not.toContain('HIDDEN_MANUAL_REASON')
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['manual', '交卷成功'],
+    ['time_expired', '考试时间已到，系统已自动交卷'],
+    ['teacher_forced', '教师已收卷'],
+  ])('交卷提示以服务器回执 %s 为准', async (reason, message) => {
+    const wrapper = await mountExam('started')
+    examsAPI.submit.mockResolvedValueOnce({ data: sessionFor('graded', { submission: { submission_reason: reason } }) })
+    await wrapper.vm.submitExam({ confirmed: true })
+    await flushPromises()
+    expect(showToast).toHaveBeenLastCalledWith(message, 'success')
     wrapper.unmount()
   })
 

@@ -76,9 +76,6 @@ def compare_case(actual: Any, expected: Any, rule: dict) -> dict:
     except ValueEncodingError as exc:
         return {"outcome": PLATFORM_ERROR, "reason": f"期望值不符合值协议: {exc}"}
 
-    if kind == "exception":
-        return _compare_exception(actual, rule)
-
     if not isinstance(actual, dict) or actual.get("t") is None:
         return {"outcome": PLATFORM_ERROR, "reason": "实际值不是协议对象"}
     if actual.get("t") == "invalid_request":
@@ -86,6 +83,8 @@ def compare_case(actual: Any, expected: Any, rule: dict) -> dict:
         return {"outcome": PLATFORM_ERROR,
                 "reason": f"用例请求不合法: {actual.get('reason') or '未说明'}"}
     if actual.get("t") == "exception":
+        if kind == "exception":
+            return _compare_exception(actual, rule)
         return {"outcome": FAILED, "reason": f"未预期异常: {actual.get('type')}"}
 
     try:
@@ -93,6 +92,9 @@ def compare_case(actual: Any, expected: Any, rule: dict) -> dict:
     except ValueEncodingError as exc:
         return {"outcome": PLATFORM_ERROR, "reason": f"实际值不符合值协议: {exc}"}
 
+    if kind == "exception":
+        # 只有正常解码的返回值才能判定为“没有抛出预期异常”。
+        return _compare_exception(actual, rule)
     if kind == "literal":
         return {"outcome": PASSED if actual_value == expected_value else FAILED,
                 "reason": None if actual_value == expected_value else "字面量不相等"}

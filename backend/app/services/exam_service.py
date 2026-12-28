@@ -58,10 +58,11 @@ def _decimal_points(question, points: float | None = None) -> Decimal:
     return Decimal(str(raw or 0))
 
 
-def round_score(value: float | Decimal) -> float:
-    """正式考试题目得分统一按十进制四舍五入保留一位。"""
+def round_score(value: float | Decimal, *, points: float | Decimal | None = None) -> float:
+    """新题保留一位，旧试卷保留开考时满分所需的精度。"""
     dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    return float(dec.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    exponent = min(-1, Decimal(str(points)).normalize().as_tuple().exponent) if points is not None else -1
+    return float(dec.quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP))
 
 
 def score_choice_answer(question, selected_options, *, points: float | None = None) -> float:
@@ -74,8 +75,8 @@ def score_choice_answer(question, selected_options, *, points: float | None = No
             and answer_config.get("scoring_mode", "all_or_nothing") == "partial_no_wrong":
         if selected - correct or not correct:
             return 0.0
-        return round_score(base * Decimal(len(selected & correct)) / Decimal(len(correct)))
-    return round_score(base) if correct == selected else 0.0
+        return round_score(base * Decimal(len(selected & correct)) / Decimal(len(correct)), points=base)
+    return float(base) if correct == selected else 0.0
 
 
 def score_true_false_answer(question, selected_options, *, points: float | None = None) -> float:
@@ -86,7 +87,7 @@ def score_true_false_answer(question, selected_options, *, points: float | None 
     """
     correct = set((question.correct_answer or {}).get("correct", []))
     selected = set(selected_options or [])
-    return round_score(_decimal_points(question, points)) if correct == selected else 0.0
+    return float(_decimal_points(question, points)) if correct == selected else 0.0
 
 
 def score_non_code_answer(question, answer, *, points: float | None = None) -> float:
@@ -99,7 +100,10 @@ def score_non_code_answer(question, answer, *, points: float | None = None) -> f
 
 
 def _normalized_fill_value(value, *, case_sensitive: bool) -> str:
-    normalized = str(value or "").strip()
+    # 旧题可能保存 JSON 数值 0 或 0.0，只有 null 表示未提供答案。
+    if value is None:
+        return ""
+    normalized = "0" if type(value) in (int, float) and value == 0 else str(value).strip()
     return normalized if case_sensitive else normalized.casefold()
 
 def score_fill_blank_answer(question, text_answers, *, points: float | None = None) -> float:
@@ -121,10 +125,11 @@ def score_fill_blank_answer(question, text_answers, *, points: float | None = No
         }
         if actual and actual in accepted:
             earned += per_blank
-    return round_score(earned)
+    return round_score(earned, points=total)
 
 
-def validate_question(question, *, publish: bool = False, number: int | None = None) -> list[str]:
+def validate_question(question, *, publish: bool = False, number: int | None = None,
+                      allow_legacy_points: bool = False) -> list[str]:
     """逐题校验，返回错误列表（空=通过）
 
     number：展示给教师的题号（1 起始，与题目列表序号一致）。
@@ -136,6 +141,8 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
     # 所有题型通用校验
     if not question.points or not math.isfinite(question.points) or question.points <= 0:
         errors.append(f"题目 {label}: 分值必须大于 0，当前为 {question.points}")
+    elif not allow_legacy_points and Decimal(str(question.points)).normalize().as_tuple().exponent < -1:
+        errors.append(f"题目 {label}: 分值最多保留一位小数，最小为 0.1 分")
 
     if question.question_type in ("single_choice", "multi_choice"):
         options = question.options or {}
@@ -208,7 +215,7 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
     return errors
 
 
-def validate_publish(exam, db):
+def validate_publish(exam, db, *, allow_legacy_points: bool = False):
     from app.services.time_utils import as_utc
 
     start_at, end_at = as_utc(exam.start_at), as_utc(exam.end_at)
@@ -232,7 +239,8 @@ def validate_publish(exam, db):
     # 逐题校验（题号按排序后的展示位置 1 起始，与题目列表一致）
     all_errors = []
     for position, q in enumerate(questions, start=1):
-        all_errors.extend(validate_question(q, publish=True, number=position))
+        all_errors.extend(validate_question(q, publish=True, number=position,
+                                            allow_legacy_points=allow_legacy_points))
     if all_errors:
         raise api_error(422, "QUESTION_INVALID", "题目校验失败：" + "; ".join(all_errors))
 def _submission_expiry(exam, now):

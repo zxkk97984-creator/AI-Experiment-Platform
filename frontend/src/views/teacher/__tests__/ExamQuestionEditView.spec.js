@@ -87,6 +87,23 @@ describe('ExamQuestionEditView（E03/E04）', () => {
     if (typeof window !== 'undefined') window.__daiTeacherDirty = false
   })
 
+  it('分值精度和正式计分一致，非法分值在发送前拦截', async () => {
+    const wrapper = mountEditor()
+    await flushPromises()
+    await openNewTrueFalse(wrapper)
+    for (const value of ['1.25', '0.04']) {
+      await wrapper.get('#exam-question-points').setValue(value)
+      await wrapper.get('.modal-actions-save').trigger('click')
+      await flushPromises()
+      expect(examsAPI.createQuestion).not.toHaveBeenCalled()
+      expect(wrapper.get('[data-testid="question-points-error"]').text()).toContain('一位小数')
+    }
+    await wrapper.get('#exam-question-points').setValue('1.2')
+    await wrapper.get('.modal-actions-save').trigger('click')
+    await flushPromises()
+    expect(examsAPI.createQuestion).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ points: 1.2 }))
+  })
+
   describe('CSV 名单导入（既有行为保留）', () => {
     async function openEditor() {
       examsAPI.get.mockResolvedValue({ data: draftExam() })

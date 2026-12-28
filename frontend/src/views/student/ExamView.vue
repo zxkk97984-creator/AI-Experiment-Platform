@@ -1059,7 +1059,10 @@ async function submitExam({ forced = false, confirmed = false, retry = false } =
     resetForcedRetry()
     expiredOffline.value = false
     receiptUncertain.value = false
-    app.showToast(secondsLeft.value === 0 ? '考试时间已到，系统已自动交卷' : '交卷成功', 'success')
+    const reason = response.data.submission?.submission_reason
+    const message = reason === 'time_expired' ? '考试时间已到，系统已自动交卷'
+      : reason === 'teacher_forced' ? '教师已收卷' : '交卷成功'
+    app.showToast(message, 'success')
   } catch (error) {
     if (isDeviceSuperseded(error)) {
       markDeviceSuperseded()

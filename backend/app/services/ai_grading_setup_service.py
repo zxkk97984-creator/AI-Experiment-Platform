@@ -42,7 +42,7 @@ from app.models import (
     QuestionRubric,
 )
 from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
-from app.schemas.ai_grading import AIGradeResponse, RubricDocument, ScoreCapRule, TestGroup
+from app.schemas.ai_grading import AIGradeResponse, RubricDocument, TestGroup
 from app.services import grading_version_service as versions
 from app.services import rubric_service
 from app.services.ai_client import AIServiceError, DeepSeekClient
@@ -50,7 +50,7 @@ from app.services.ai_prompts import (
     build_grading_messages,
     build_test_group_snapshot,
 )
-from app.services.ai_score_validation import validate_ai_output
+from app.services.ai_score_validation import assess_ai_grade
 from app.services.grading_version_service import (
     MAX_AI_ALGORITHM_SCORE,
     MAX_AI_QUALITY_SCORE,
@@ -609,9 +609,10 @@ def save_setup_draft(
         if name not in ("default", "float") or not isinstance(rule, dict) \
                 or rule.get("kind") not in ("literal", "identity", "float", "array", "exception"):
             raise SetupJobError("比较规则不符合现有评分版本格式")
-    normalized_caps = [ScoreCapRule.model_validate(item).model_dump() for item in score_cap_rules]
-    if len({item["id"] for item in normalized_caps}) != len(normalized_caps):
-        raise SetupJobError("封顶规则标识不能重复")
+    try:
+        normalized_caps = versions.normalize_score_cap_rules(score_cap_rules)
+    except GradingVersionError as exc:
+        raise SetupJobError(str(exc)) from exc
     try:
         serialized = json.dumps({
             "rubric": document.model_dump(), "test_groups": groups,
@@ -1030,6 +1031,8 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
     candidate = dict(run.candidate_snapshot)
     rubric = dict(candidate.get("rubric") or {})
     try:
+        rubric["rubric_version"] = int(candidate.get("rubric_version") or 1)
+        cap_rules = candidate.get("score_cap_rules") or []
         static = analyze_python(run.code)
         deterministic = {
             "groups": list((run.deterministic_details or {}).get("groups") or []),
@@ -1038,7 +1041,7 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
         }
         messages = build_grading_messages(
             rubric, dict(candidate.get("context") or {}), run.code,
-            deterministic, static, rubric_version=int(candidate.get("rubric_version") or 1),
+            deterministic, static, rubric_version=rubric["rubric_version"], score_cap_rules=cap_rules,
         )
         with (
             _trial_lease_heartbeat(db, run_id, token),
@@ -1046,26 +1049,13 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
         ):
             raw = client.chat_json(messages, operation="ai_grading")
         parsed = AIGradeResponse.model_validate(raw)
-        errors = validate_ai_output(
-            rubric, parsed.model_dump(), list(range(1, len(run.code.splitlines()) + 1)))
-        from app.services.ai_grading_service import detect_cross_dimension_duplicates
-
-        duplicates = detect_cross_dimension_duplicates(
-            [item.model_dump() for item in parsed.algorithm.items],
-            [item.model_dump() for item in parsed.code_quality.items])
-        if duplicates:
-            errors.extend(f"跨维度重复扣分: {item['a_criterion']} / {item['q_criterion']}"
-                          for item in duplicates)
+        errors, cap = assess_ai_grade(rubric, parsed, run.code, cap_rules)
         if errors:
-            _fail_trial_run(db, run_id, token, "AI_TRIAL_INVALID", "；".join(errors[:5]),
-                            expected_stage="ai_running")
+            _fail_trial_run(db, run_id, token,
+                            "AI_TRIAL_REVIEW_REQUIRED" if parsed.needs_teacher_review else "AI_TRIAL_INVALID",
+                            "；".join(errors[:5]), expected_stage="ai_running",
+                            values={"ai_result": parsed.model_dump(), "preview_score_100": None})
             return
-        cap = None
-        cap_ids = set(parsed.triggered_cap_rule_ids or [])
-        for rule in candidate.get("score_cap_rules") or []:
-            if rule.get("id") in cap_ids:
-                value = float(rule.get("cap", 100))
-                cap = min(cap, value) if cap is not None else value
         merged = merge_scores(
             f=float(run.functional_score or 0),
             a=float(parsed.algorithm.dimension_score),
@@ -1131,8 +1121,8 @@ def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
         ):
             raw = client.chat_json(messages, operation="ai_grading")
         parsed = AIGradeResponse.model_validate(raw)
-        errors = validate_ai_output(dict(rubric.rubric_json or {}), parsed.model_dump(),
-                                    list(range(1, len(run.code.splitlines()) + 1)))
+        errors, _ = assess_ai_grade({**(rubric.rubric_json or {}), "rubric_version": rubric.version},
+                                    parsed, run.code, [])
         if errors:
             _fail_trial_run(db, run_id, token, "AI_TRIAL_INVALID", "；".join(errors[:5]),
                             expected_stage="ai_running")
@@ -1303,10 +1293,12 @@ def enable_setup_job(
         job.requested_teacher_constraints or getattr(question, "teacher_constraints", {}) or {})
     effective_compare_rules = dict(
         compare_rules if compare_rules is not None else job.draft_compare_rules or {})
-    effective_score_cap_rules = list(
-        score_cap_rules if score_cap_rules is not None else
-        job.draft_score_cap_rules if job.draft_score_cap_rules is not None else
-        getattr(question, "score_cap_rules", []) or [])
+    if score_cap_rules is None:
+        score_cap_rules = job.draft_score_cap_rules
+    if score_cap_rules is None:
+        # 旧草稿未保存此字段时，沿用教师预览和试判所读取的默认规则。
+        score_cap_rules = _draft_default_values(db, job)["draft_score_cap_rules"]
+    effective_score_cap_rules = versions.normalize_score_cap_rules(score_cap_rules)
 
     # 分值与在途门禁：先配置错误（422），再状态冲突（409）。
     # 分值上限必须用原始测试组直接判，转换器对 F/R 不等 60/10 的报错是 409 语义，

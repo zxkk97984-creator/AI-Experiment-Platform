@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import zipfile
 
 import pytest
-from sqlalchemy import event, func, select
+from sqlalchemy import event, select
 
 from app.models import Chapter, Course, ExperimentModule, ExperimentRecord, Lesson, NotebookTemplateVersion
 from app.models.lab import LabResourceLease

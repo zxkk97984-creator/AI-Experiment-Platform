@@ -1244,7 +1244,11 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
                            select(ExamQuestion).where(ExamQuestion.exam_id == exam.id))), Decimal(0))
             if not full or full <= 0:
                 return pending('考试满分必须大于0')
-            return source_result(decimal(submission.score) / decimal(full) * HUNDRED, {
+            earned, maximum = decimal(submission.score), decimal(full)
+            if not 0 <= earned <= maximum:
+                # 保留原始成绩供教师复核，沿用来源未就绪的发布门禁。
+                return pending(f'考试得分 {earned} 不在 0 至满分 {maximum} 范围内，请复核原答卷')
+            return source_result(earned / maximum * HUNDRED, {
                 'kind': 'exam', 'id': exam.id, 'submission_id': submission.id,
                 'score': str(submission.score), 'max_score': str(full),
                 'updated_at': str(submission.updated_at), 'graded_at': str(submission.graded_at)})

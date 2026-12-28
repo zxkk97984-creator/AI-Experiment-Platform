@@ -1066,7 +1066,7 @@ def test_version_functions_keep_existing_commit_behaviour(db_session_factory):
     with db_session_factory() as db:
         version = versions.create_draft(
             db, question_kind="assignment", question_id=question_id,
-            payload={"binary_cases": [{"id": "c1", "input": {"t": "int", "v": 1},
+            payload={"binary_cases": [{"id": "c1", "input": {"t": "tuple", "v": [{"t": "int", "v": 1}]},
                                        "expected": {"t": "int", "v": 1}}]},
             entry_function="solve", rubric_id=rubric_id, grading_mode_snapshot="legacy",
         )

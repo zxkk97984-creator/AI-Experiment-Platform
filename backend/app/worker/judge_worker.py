@@ -1308,7 +1308,7 @@ def _data_v1_judge_exam_answer(db, redis_client, settings, answer, question,
                                                 "message": "缺少可信分值基线，请教师人工处理"}}})
             _maybe_finalize_exam(answer.submission_id, db)
             return answer
-        official_score = round_score(float(points) * float(graded["binary_score"]) / 100.0)
+        official_score = round_score(float(points) * float(graded["binary_score"]) / 100.0, points=points)
         if mode == "legacy":
             from app.services.judge_queue import complete_job
 
