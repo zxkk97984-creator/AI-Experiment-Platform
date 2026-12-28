@@ -383,7 +383,6 @@ onBeforeUnmount(() => { ++generation; ++versionGeneration })
               </p>
               <button type="button" class="ws-link" @click="router.push('/student/feedback')">
                 学习反馈
-                <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
               </button>
             </section>
 

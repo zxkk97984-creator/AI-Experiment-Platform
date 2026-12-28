@@ -773,7 +773,6 @@ onBeforeUnmount(() => {
             @click="router.push({ path: '/student/feedback', query: { scope: 'history' } })"
           >
             往期提交记录
-            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </button>
         </div>
 

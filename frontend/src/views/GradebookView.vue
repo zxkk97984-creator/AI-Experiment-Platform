@@ -1499,7 +1499,7 @@ async function locateBlocker(item) {
               <span>涉及 {{ blockerSummary.studentCount }} 人</span>
             </div>
             <p class="gb-hint">待处理项按发布阻塞原因统计，互斥状态不重复相加。确认缺交会将未提交部分记 0 分；免修、未安排与已记缺交不计入发布阻塞。</p>
-            <button type="button" class="ta-btn ta-btn-primary ta-btn-sm gb-workqueue-go" @click="startWork"><span>开始处理</span><AppIcon name="arrow-right" :size="15" /></button>
+            <button type="button" class="ta-btn ta-btn-primary ta-btn-sm gb-workqueue-go" @click="startWork"><span>开始处理</span></button>
           </template>
           <template v-else>
             <div class="gb-workqueue-title"><AppIcon name="check" :size="16" /><strong>0</strong> <span>项待处理</span></div>

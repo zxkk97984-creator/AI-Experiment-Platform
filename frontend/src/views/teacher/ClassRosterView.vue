@@ -549,9 +549,11 @@ onBeforeUnmount(() => rosterRequest.invalidate())
                   <td><span class="roster-name"><span class="roster-avatar" aria-hidden="true">{{ (student.real_name || '?').slice(0, 1) }}</span><strong>{{ student.real_name }}</strong></span></td>
                   <td class="ta-mono">{{ student.student_no || '—' }}</td>
                   <td><span class="ta-badge" :class="student.status === 'active' ? 'is-green' : ''">{{ studentStatusLabel(student.status) }}</span></td>
-                  <td class="is-actions roster-actions">
-                    <button type="button" class="ta-link" :disabled="!writable || student.status !== 'active'" @click="openReset(student)">重置密码</button>
-                    <button type="button" class="ta-link" @click="openCredentials(student)">下载凭据</button>
+                  <td class="is-actions">
+                    <div class="roster-actions">
+                      <button type="button" class="ta-link" :disabled="!writable || student.status !== 'active'" @click="openReset(student)">重置密码</button>
+                      <button type="button" class="ta-link" @click="openCredentials(student)">下载凭据</button>
+                    </div>
                   </td>
                 </tr>
               </tbody>

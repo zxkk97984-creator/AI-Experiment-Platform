@@ -869,7 +869,6 @@ async function previewReset() {
             <div class="ao-form-actions">
               <button type="submit" class="ws-btn ws-btn-primary operation-submit" :disabled="busy || adminImportBlocked">
                 {{ busy ? '正在预检…' : '上传并预检' }}
-                <AppIcon v-if="!busy" name="arrow-right" :size="15" aria-hidden="true" />
               </button>
             </div>
           </form>
@@ -986,7 +985,6 @@ async function previewReset() {
               </button>
               <RouterLink class="ws-link ao-inline-link" to="/admin/users">
                 按已选学生重置请前往用户目录
-                <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
               </RouterLink>
             </div>
           </form>
@@ -1090,7 +1088,6 @@ async function previewReset() {
               <span>{{ studentNotice }}</span>
               <RouterLink v-if="lastCreatedStudentId" class="ws-link" :to="`/admin/users/${lastCreatedStudentId}/edit`">
                 前往下载临时凭据
-                <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
               </RouterLink>
             </div>
           </form>
@@ -1211,7 +1208,7 @@ async function previewReset() {
             <h2 id="ao-audit-title" class="ws-section-title">账号操作记录</h2>
             <div class="ao-audit-tools">
               <button type="button" class="ws-btn ws-btn-sm" @click="loadAudit">刷新</button>
-              <RouterLink class="ws-link" to="/admin/account-security">完整审计记录 →</RouterLink>
+              <RouterLink class="ws-link" to="/admin/account-security">完整审计记录</RouterLink>
             </div>
           </div>
           <p v-if="!auditEvents.length" class="ws-help">暂无账号操作记录。</p>

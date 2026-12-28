@@ -791,7 +791,7 @@ onBeforeUnmount(() => {
           <div><dt>成绩</dt><dd>{{ reviewPolicy.score }}</dd></div>
           <div><dt>题目与答案</dt><dd>{{ reviewPolicy.review }}</dd></div>
         </dl>
-        <button type="button" class="ta-link policy-edit-link" @click="goEdit">前往试卷设置调整策略 →</button>
+        <button type="button" class="ta-link policy-edit-link" @click="goEdit">前往试卷设置调整策略</button>
         <p class="ta-help policy-help">调整公开策略与发布讲评分开：修改策略请到试卷设置保存；只有在这里点击「发布讲评」后，学生才会按当前策略看到内容。发布动作本身不会自动开放隐藏内容。</p>
         <hr class="ta-divider" />
         <section class="policy-preview" aria-label="学生当前看到的结果">

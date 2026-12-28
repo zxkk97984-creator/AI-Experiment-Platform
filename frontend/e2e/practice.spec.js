@@ -397,7 +397,7 @@ test.describe('首页快捷入口（热文件注册面）', () => {
 
     await practiceFixture(page, 'teacher')
     await page.goto('/teacher')
-    await page.getByRole('button', { name: '练习排行榜 →' }).click()
+    await page.getByRole('button', { name: '练习排行榜' }).click()
     await expect(page).toHaveURL(/\/teacher\/practice\/leaderboard$/)
 
     await practiceFixture(page, 'admin')

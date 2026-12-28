@@ -725,7 +725,6 @@ onBeforeUnmount(() => { disposed = true; generation += 1 })
               <h2 id="adm-audit-title" class="ws-section-title">最近变更</h2>
               <RouterLink class="ws-link adm-head-link" to="/admin/account-security">
                 全部记录
-                <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
               </RouterLink>
             </header>
 
@@ -767,7 +766,7 @@ onBeforeUnmount(() => { disposed = true; generation += 1 })
 
             <p
               class="ws-alert adm-mobile-health-banner"
-              :class="{ 'is-danger': failedFields.ready || coreOnline < 3 }"
+              :class="{ 'is-danger': !block.health.loading && (failedFields.ready || coreOnline < 3) }"
               role="status"
             >
               {{ mobileHealthSummary }}

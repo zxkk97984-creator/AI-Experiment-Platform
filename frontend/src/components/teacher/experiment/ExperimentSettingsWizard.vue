@@ -1122,7 +1122,7 @@ defineExpose({ close, flushWizard, load })
                 </div>
                 <div class="wizard-side-summary" style="padding:16px 2px;border-width:1px 0 0;background:transparent">
                   <p class="wizard-help" style="margin-bottom:10px">从稳定的单元格编号选择检查位置。</p>
-                  <LabCellCheckEditor v-model="config" :cells="cells" :kind="kind" :entry-id="entryId" />
+                  <LabCellCheckEditor class="wizard-embedded-editor" v-model="config" :cells="cells" :kind="kind" :entry-id="entryId" />
                 </div>
                 <div v-if="config.criteria.some(c => c.source === 'efficiency')" class="wizard-side-summary">
                   <strong>程序运行效率</strong>
@@ -1466,7 +1466,7 @@ defineExpose({ close, flushWizard, load })
           </span>
           <div class="wizard-footer-actions">
             <button type="button" class="wizard-btn" :disabled="busy || step === 0" @click="step = Math.max(0, step - 1)">上一步</button>
-            <button v-if="step < steps.length - 1" type="button" class="wizard-btn wizard-btn-primary" :disabled="busy" @click="step = Math.min(steps.length - 1, step + 1)">下一步 →</button>
+            <button v-if="step < steps.length - 1" type="button" class="wizard-btn wizard-btn-primary" :disabled="busy" @click="step = Math.min(steps.length - 1, step + 1)">下一步</button>
             <template v-else-if="!auto">
               <button type="button" class="wizard-btn wizard-btn-primary" :disabled="busy" @click="manual">核对运行参数并发布模板</button>
             </template>

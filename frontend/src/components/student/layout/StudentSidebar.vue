@@ -446,7 +446,6 @@ onBeforeUnmount(() => {
         @click="emit('dismiss')"
       >
         全部课程
-        <AppIcon v-if="isHome" name="arrow-right" :size="15" aria-hidden="true" />
       </RouterLink>
 
       <RouterLink
@@ -495,7 +494,7 @@ onBeforeUnmount(() => {
         </div>
         <RouterLink :to="continueLearning.route" class="ws-side-notice" @click="emit('dismiss')">
           <span class="ws-link" style="font-size:13px">
-            {{ continueLearning.title }} <AppIcon name="arrow-right" :size="13" aria-hidden="true" />
+            {{ continueLearning.title }}
           </span>
           <span v-if="continueLearning.subtitle" class="ws-side-notice-meta">{{ continueLearning.subtitle }}</span>
         </RouterLink>

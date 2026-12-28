@@ -57,102 +57,6 @@ import PracticeScopeBoard from '../../components/practice/PracticeScopeBoard.vue
   background: var(--ws-info-bg);
 }
 
-.practice-board :deep(.leaderboard-toolbar) {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 14px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-.practice-board :deep(.scope-switch) {
-  display: flex;
-  gap: 24px;
-  padding: 0;
-  border-radius: 0;
-  border-bottom: 1px solid var(--ws-border);
-  background: transparent;
-}
-
-.practice-board :deep(.scope-switch button) {
-  position: relative;
-  min-height: 42px;
-  padding: 0 2px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--ws-muted);
-  font-size: 14px;
-  font-weight: 500;
-  box-shadow: none;
-}
-
-.practice-board :deep(.scope-switch button:hover) {
-  color: var(--ws-primary);
-}
-
-.practice-board :deep(.scope-switch button.active) {
-  color: var(--ws-primary);
-  background: transparent;
-  box-shadow: none;
-  font-weight: 600;
-}
-
-.practice-board :deep(.scope-switch button.active::after) {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 3px;
-  background: var(--ws-primary);
-}
-
-.practice-board :deep(.toolbar-context) {
-  justify-content: flex-start;
-  gap: 10px;
-}
-
-.practice-board :deep(.board-switch) {
-  padding: 2px;
-  border: 1px solid var(--ws-border-strong);
-  border-radius: var(--ws-radius);
-  background: var(--ws-surface-subtle);
-}
-
-.practice-board :deep(.board-switch button) {
-  min-height: 32px;
-  padding: 4px 12px;
-  border-radius: 2px;
-  color: var(--ws-muted);
-  font-size: 13px;
-}
-
-.practice-board :deep(.board-switch button.active) {
-  background: var(--ws-canvas);
-  color: var(--ws-primary);
-  box-shadow: none;
-  font-weight: 600;
-}
-
-.practice-board :deep(.refresh) {
-  margin-left: auto;
-  min-height: 37px;
-  padding: 0 14px;
-  border: 1px solid var(--ws-border-strong);
-  border-radius: var(--ws-radius);
-  background: var(--ws-canvas);
-  color: var(--ws-ink);
-  font-size: 13px;
-}
-
-.practice-board :deep(.refresh:hover:not(:disabled)) {
-  border-color: #8f9e96;
-  background: #f8f9f6;
-}
-
 .practice-board :deep(.podium article) {
   border: 1px solid var(--ws-border);
   border-radius: var(--ws-radius);
@@ -241,11 +145,5 @@ import PracticeScopeBoard from '../../components/practice/PracticeScopeBoard.vue
 
 .practice-board :deep(.score) {
   color: var(--ws-ink);
-}
-
-@media (max-width: 720px) {
-  .practice-board :deep(.refresh) {
-    margin-left: 0;
-  }
 }
 </style>

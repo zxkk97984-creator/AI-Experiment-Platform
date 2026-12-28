@@ -976,7 +976,6 @@ onBeforeUnmount(() => {
                 <h3 class="block-title">章节路径</h3>
                 <button type="button" class="ws-link block-more" @click="changeTab('chapters')">
                   全部章节
-                  <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
                 </button>
               </div>
 
@@ -1302,7 +1301,6 @@ onBeforeUnmount(() => {
             @click="router.push({ path: '/student/assignments', query: { course_id: String(courseId) } })"
           >
             查看全部作业
-            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </button>
         </div>
       </section>
@@ -1371,7 +1369,6 @@ onBeforeUnmount(() => {
         <div class="tab-panel-foot">
           <button type="button" class="ws-link" @click="router.push('/student/experiments')">
             查看全部实验
-            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </button>
         </div>
       </section>
@@ -1433,7 +1430,6 @@ onBeforeUnmount(() => {
         <div class="tab-panel-foot">
           <button type="button" class="ws-link" @click="router.push('/student/exams')">
             查看全部考试
-            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </button>
         </div>
       </section>

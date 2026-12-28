@@ -612,10 +612,12 @@ onBeforeUnmount(() => {
                   <template v-if="row.student_count != null">{{ row.student_count }} 人</template>
                   <template v-else>—</template>
                 </td>
-                <td class="is-actions teacher-row-actions">
-                  <button type="button" class="ta-link" :disabled="busy" @click="openOffering(row)">管理</button>
-                  <button type="button" class="ta-link" :disabled="busy" @click="openGrades(row)">成绩</button>
-                  <TeacherActionMenu :items="rowActions()" label="更多教学班操作" @select="onRowAction($event, row)" />
+                <td class="is-actions">
+                  <div class="teacher-row-actions">
+                    <button type="button" class="ta-link" :disabled="busy" @click="openOffering(row)">管理</button>
+                    <button type="button" class="ta-link" :disabled="busy" @click="openGrades(row)">成绩</button>
+                    <TeacherActionMenu :items="rowActions()" label="更多教学班操作" @select="onRowAction($event, row)" />
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -1127,6 +1129,7 @@ onBeforeUnmount(() => {
 .offering-table--admin .class-card--admin:hover strong { color: var(--ws-primary, #136548); }
 .admin-course-cell, .admin-term-cell { display: grid; gap: 2px; }
 .admin-readonly-note { display: inline-flex; align-items: center; gap: 3px; color: var(--ws-warning, #9a5a16); font-size: 12px; }
+.offering-table--admin .is-numeric, .admin-status-text { white-space: nowrap; }
 .admin-status-text.is-active { color: var(--ws-primary, #136548); font-weight: 500; }
 .admin-status-text.is-warn { color: var(--ws-warning, #9a5a16); font-weight: 500; }
 .admin-status-text.is-muted { color: var(--ws-muted, #596862); }
@@ -1174,6 +1177,7 @@ onBeforeUnmount(() => {
 .teacher-directory .ta-table td { height: 68px; padding: 8px 12px; border-bottom: 1px solid #e1e4df; }
 .teacher-directory .ta-table td:first-child { padding-left: 20px; }
 .offering-table--teacher { min-width: 760px; }
+.offering-table--teacher .is-numeric { white-space: nowrap; }
 .offering-table--teacher .class-card--teacher { gap: 3px; }
 .offering-table--teacher .class-card--teacher strong { color: #222a29; font-size: 16px; font-weight: 600; }
 .offering-table--teacher .class-card--teacher small { color: #5c6864; font-family: "JetBrains Mono", Consolas, monospace; font-size: 12.5px; }

@@ -631,35 +631,37 @@ defineExpose({ load, preview, apply, toggleCases, addCaseRow, saveForm, aiGenera
             <td>{{ sourceLabel(version.source_kind) }}</td>
             <td>{{ version.case_count }}</td>
             <td class="gv-digest" :title="`完整内容指纹：${version.spec_digest || '—'}`">{{ shortDigest(version.spec_digest) || '—' }}</td>
-            <td class="gv-row-actions">
-              <button
-                class="ta-btn ta-btn-sm gv-btn"
-                :disabled="busy"
-                :data-testid="`gv-cases-${version.id}`"
-                @click="toggleCases(version)"
-              >{{ expandedId === version.id ? '收起用例' : '查看用例' }}</button>
-              <button
-                v-if="version.status === 'draft'"
-                class="ta-btn ta-btn-sm ta-btn-primary gv-btn"
-                :disabled="busy"
-                :data-testid="`gv-confirm-${version.id}`"
-                @click="confirm(version)"
-              >确认并冻结</button>
-              <button
-                v-if="version.status === 'confirmed'"
-                class="ta-btn ta-btn-sm ta-btn-primary gv-btn"
-                :disabled="busy"
-                :data-testid="`gv-activate-${version.id}`"
-                @click="activate(version)"
-              >启用</button>
-              <button
-                v-if="version.status === 'active'"
-                class="ta-btn ta-btn-sm gv-btn"
-                :disabled="busy"
-                :data-testid="`gv-retire-${version.id}`"
-                @click="retire(version)"
-              >退役</button>
-              <span v-if="version.status === 'retired'" class="gv-muted">历史版本可读</span>
+            <td>
+              <div class="gv-row-actions">
+                <button
+                  class="ta-btn ta-btn-sm gv-btn"
+                  :disabled="busy"
+                  :data-testid="`gv-cases-${version.id}`"
+                  @click="toggleCases(version)"
+                >{{ expandedId === version.id ? '收起用例' : '查看用例' }}</button>
+                <button
+                  v-if="version.status === 'draft'"
+                  class="ta-btn ta-btn-sm ta-btn-primary gv-btn"
+                  :disabled="busy"
+                  :data-testid="`gv-confirm-${version.id}`"
+                  @click="confirm(version)"
+                >确认并冻结</button>
+                <button
+                  v-if="version.status === 'confirmed'"
+                  class="ta-btn ta-btn-sm ta-btn-primary gv-btn"
+                  :disabled="busy"
+                  :data-testid="`gv-activate-${version.id}`"
+                  @click="activate(version)"
+                >启用</button>
+                <button
+                  v-if="version.status === 'active'"
+                  class="ta-btn ta-btn-sm gv-btn"
+                  :disabled="busy"
+                  :data-testid="`gv-retire-${version.id}`"
+                  @click="retire(version)"
+                >退役</button>
+                <span v-if="version.status === 'retired'" class="gv-muted">历史版本可读</span>
+              </div>
             </td>
           </tr>
         </tbody>

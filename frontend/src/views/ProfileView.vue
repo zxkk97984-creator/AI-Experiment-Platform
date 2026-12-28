@@ -271,8 +271,8 @@ onBeforeUnmount(() => {
                 <p>个人身份与全局密码策略相互独立，不会影响其他账号设置。</p>
               </template>
               <div class="profile-aside-links">
-                <button type="button" class="ws-link" @click="selectTab('security')">前往账号安全 →</button>
-                <RouterLink v-if="canManageGlobalSecurity" to="/admin/account-security" class="ws-link">全局密码策略与审计 →</RouterLink>
+                <button type="button" class="ws-link" @click="selectTab('security')">前往账号安全</button>
+                <RouterLink v-if="canManageGlobalSecurity" to="/admin/account-security" class="ws-link">全局密码策略与审计</RouterLink>
               </div>
             </aside>
           </div>
@@ -301,9 +301,9 @@ onBeforeUnmount(() => {
               <h3>管理范围区分</h3>
               <p>修改个人密码与管理全局安全策略、重置他人密码使用不同入口与接口请求。</p>
               <div class="profile-aside-links">
-                <RouterLink to="/admin/account-security" class="ws-link">密码策略与审计 →</RouterLink>
-                <RouterLink to="/admin/users" class="ws-link">前往用户管理重置他人密码 →</RouterLink>
-                <RouterLink :to="{ path: '/admin/accounts', query: { tab: 'reset' } }" class="ws-link">批量重置账号 →</RouterLink>
+                <RouterLink to="/admin/account-security" class="ws-link">密码策略与审计</RouterLink>
+                <RouterLink to="/admin/users" class="ws-link">前往用户管理重置他人密码</RouterLink>
+                <RouterLink :to="{ path: '/admin/accounts', query: { tab: 'reset' } }" class="ws-link">批量重置账号</RouterLink>
               </div>
             </template>
           </aside>

@@ -403,24 +403,26 @@ defineExpose({ submit, canSubmit, load })
                       </span>
                       <span v-if="isArtifactInUse(artifact)" class="ws-badge in-use-tag">已引用</span>
                     </td>
-                    <td data-label="操作" class="is-actions artifact-actions">
-                      <button
-                        v-if="artifact.files?.length"
-                        type="button"
-                        class="ws-link"
-                        @click="previewArtifactId = artifact.id; showArtifactFiles = true"
-                      >
-                        查看文件
-                      </button>
-                      <button
-                        type="button"
-                        class="ws-link is-danger-link"
-                        :disabled="busy || store.recordReadOnly || isActive(artifact.status) || isArtifactInUse(artifact)"
-                        :title="store.recordReadOnly ? '当前记录为只读状态，无法删除成果' : isArtifactInUse(artifact) ? '已被正式提交或运行任务引用，无法删除' : '删除成果'"
-                        @click="deleteTarget = artifact"
-                      >
-                        删除成果
-                      </button>
+                    <td data-label="操作" class="is-actions">
+                      <div class="artifact-actions">
+                        <button
+                          v-if="artifact.files?.length"
+                          type="button"
+                          class="ws-link"
+                          @click="previewArtifactId = artifact.id; showArtifactFiles = true"
+                        >
+                          查看文件
+                        </button>
+                        <button
+                          type="button"
+                          class="ws-link is-danger-link"
+                          :disabled="busy || store.recordReadOnly || isActive(artifact.status) || isArtifactInUse(artifact)"
+                          :title="store.recordReadOnly ? '当前记录为只读状态，无法删除成果' : isArtifactInUse(artifact) ? '已被正式提交或运行任务引用，无法删除' : '删除成果'"
+                          @click="deleteTarget = artifact"
+                        >
+                          删除成果
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 </tbody>

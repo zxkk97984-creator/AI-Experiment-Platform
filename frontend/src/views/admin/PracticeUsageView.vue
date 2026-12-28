@@ -414,7 +414,7 @@ onMounted(load)
                 </div>
               </dl>
               <RouterLink to="/admin/practice/settings" class="ws-link rail-link">
-                调整练习设置 <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
+                调整练习设置
               </RouterLink>
             </section>
           </aside>

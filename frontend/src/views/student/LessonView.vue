@@ -598,7 +598,6 @@ watch([lessonId, courseId, offeringId], ([id, cid]) => fetchData(id, cid), { imm
               @click="goNext"
             >
               下一课
-              <AppIcon name="arrow-right" :size="15" aria-hidden="true" />
             </button>
           </div>
         </header>
@@ -726,7 +725,6 @@ watch([lessonId, courseId, offeringId], ([id, cid]) => fetchData(id, cid), { imm
               @click="goNext"
             >
               下一课：{{ nextLesson.lesson.title }}
-              <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
             </button>
             <span v-else class="ws-muted pager-placeholder">已是最后一课</span>
           </div>

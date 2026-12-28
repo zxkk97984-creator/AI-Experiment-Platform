@@ -68,6 +68,12 @@ let deepLinkRequest = null
 let listTicket = 0
 let searchTimer = null
 let lastBuiltQuery = ''
+let disposed = false
+
+// 路由切换时，旧页的查询监听可能先于卸载触发。只同步本页的筛选参数。
+function isAssignmentPage() {
+  return !disposed && route.path === '/teacher/assignments'
+}
 
 // ── URL 状态 ────────────────────────────────────────────────────────────
 function firstQueryValue(value) {
@@ -130,6 +136,7 @@ function stableQuery(query = {}) {
     .sort(([a], [b]) => a.localeCompare(b)))
 }
 function syncUrl() {
+  if (!isAssignmentPage()) return
   const next = buildUrlQuery()
   lastBuiltQuery = stableQuery(next)
   try {
@@ -152,6 +159,7 @@ function applyStateFromQuery(q) {
 }
 
 function onRouteQueryChange() {
+  if (!isAssignmentPage()) return
   const rawQuery = route.query || {}
   const current = stableQuery(rawQuery)
   if (current === lastBuiltQuery) return
@@ -545,7 +553,7 @@ function onRosterModel(value) {
   if (!value) closeRoster()
 }
 async function maybeOpenDeepLinkRoster(state) {
-  if (deepLinkHandled) return
+  if (deepLinkHandled || !isAssignmentPage()) return
   const request = deepLinkRequest || state
   const taskId = request?.task || firstQueryValue(route.query?.task) || firstQueryValue(route.query?.assignment_id)
   if (!taskId) return
@@ -557,7 +565,7 @@ async function maybeOpenDeepLinkRoster(state) {
       target = res?.data
     } catch { target = null }
   }
-  if (!target) return
+  if (!target || !isAssignmentPage()) return
   rosterOpen.value = false
   const group = request?.group || firstQueryValue(route.query?.roster_group) || 'all'
   openRoster(target, group)
@@ -685,6 +693,7 @@ onMounted(async () => {
   syncUrl()
   if (wantsCreate) openCreateModal()
   await Promise.all([fetchCourses(), fetchOfferings()])
+  if (!isAssignmentPage()) return
   // 课程列表到达后，若筛选无效则恢复为全部
   if (courseFilter.value !== 'all' && courses.value.length && !courses.value.some((c) => String(c.id) === String(courseFilter.value))) {
     courseFilter.value = 'all'
@@ -692,10 +701,12 @@ onMounted(async () => {
   }
   await fetchAssignments()
   if (deepLinkRequest) await maybeOpenDeepLinkRoster(initial)
+  if (!isAssignmentPage()) return
   stopQueryWatch = watch(() => JSON.stringify(route.query || {}), onRouteQueryChange)
 })
 
 onBeforeUnmount(() => {
+  disposed = true
   listTicket += 1
   if (searchTimer) clearTimeout(searchTimer)
   stopQueryWatch?.()

@@ -760,4 +760,19 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     expect(wrapper.get('tr[data-assignment-id="662"] .assignment-subline').text()).toContain('AI101-2026-2027-1-04')
     expect(wrapper.get('tr[data-assignment-id="662"] .assignment-subline').text()).toContain('36 人')
   })
+
+  it('路由离开作业管理页且携带新查询参数时，不把地址写回作业管理页', async () => {
+    const { reactive } = await import('vue')
+    routerState.route = reactive({ path: '/teacher/assignments', query: {} })
+    const wrapper = await mountPage()
+    await flushPromises()
+    routerState.replace.mockClear()
+
+    routerState.route.path = '/teacher'
+    routerState.route.query = { offering_id: '2' }
+    await flushPromises()
+
+    expect(routerState.replace).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
 })

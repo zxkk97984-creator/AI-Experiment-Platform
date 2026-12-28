@@ -151,7 +151,6 @@ function onOfferingChange(value) {
             @click="$emit('continue')"
           >
             继续学习
-            <AppIcon name="arrow-right" :size="15" aria-hidden="true" />
           </button>
         </template>
         <button

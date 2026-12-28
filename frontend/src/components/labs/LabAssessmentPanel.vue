@@ -506,7 +506,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer); clearTimeout(refer
       <button class="btn" :disabled="busy" @click="flush()">保存草稿</button>
       <span>第 {{ step+1 }} 步，共 {{ steps.length }} 步</span>
       <button class="btn btn-secondary" :disabled="busy || !step" @click="step--">上一步</button>
-      <button v-if="step<steps.length-1" class="btn btn-primary" :disabled="busy" @click="step++">下一步 →</button>
+      <button v-if="step<steps.length-1" class="btn btn-primary" :disabled="busy" @click="step++">下一步</button>
       <button v-else class="btn btn-secondary" @click="emit('close')">返回正文</button>
     </footer>
     <LabRegradeBatch

@@ -49,9 +49,16 @@ function offeringState(offering) {
   return offering.term_name === currentTermLabel.value ? '' : offering.term_name || ''
 }
 function chooseOffering(offering) {
-  context.setOffering(offering.id)
-  emit('dismiss')
-  if (route.path === '/teacher') router.replace({ path: '/teacher', query: { ...route.query, offering_id: offering.id } })
+  requestTeacherNavigation(async () => {
+    const query = { offering_id: offering.id }
+    // Only dashboard query parameters belong to the newly selected class.
+    if (route.path === '/teacher') {
+      await router.replace({ path: '/teacher', query: { ...route.query, ...query } })
+    } else {
+      await router.push({ path: '/teacher', query })
+    }
+    emit('dismiss')
+  }, { actionLabel: '切换教学班' })
 }
 function navigateTo(href) {
   requestTeacherNavigation(() => router.push(href), { actionLabel: '切换页面' })

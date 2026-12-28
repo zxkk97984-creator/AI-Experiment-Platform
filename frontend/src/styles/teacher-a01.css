@@ -184,7 +184,7 @@
   position: sticky; top: var(--ta-header-h); z-index: 20; height: calc(100vh - var(--ta-header-h));
   overflow: auto; padding: 25px 18px 28px 24px; border-right: 1px solid var(--ta-line); background: var(--ta-side);
 }
-.ta-side-term { display: flex; align-items: center; justify-content: space-between; width: calc(100% + 6px); min-height: 38px; padding: 0 12px 0 10px; border: 0; border-radius: 4px; background: transparent; font-size: 16px; font-weight: 600; text-align: left; }
+.ta-side-term { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 38px; padding: 0 12px 0 10px; border: 0; border-radius: 4px; background: transparent; font-size: 16px; font-weight: 600; text-align: left; }
 .ta-side-term:hover { background: #eef0ea; }
 .ta-side-select { width: 100%; margin-top: 3px; }
 .ta-side-heading { margin: 18px 15px 10px; color: var(--ta-ink); font-size: 13px; font-weight: 500; }

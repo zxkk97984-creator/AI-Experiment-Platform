@@ -15,7 +15,7 @@ test('profile: failed teacher save keeps nickname and retries before leaving', a
 
   await page.goto('/account/profile')
   await page.getByLabel('界面昵称').fill('新昵称')
-  await page.getByRole('button', { name: '账号安全 →' }).click()
+  await page.getByRole('button', { name: '账号安全', exact: true }).click()
   const dialog = page.getByRole('dialog')
   await dialog.getByRole('button', { name: '保存后离开' }).click()
   await expect(dialog.getByRole('alert')).toHaveText('服务暂时不可用')

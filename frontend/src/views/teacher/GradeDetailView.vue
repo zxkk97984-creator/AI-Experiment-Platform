@@ -325,7 +325,7 @@ onMounted(load)
             <section class="basis-card policy-card">
               <h2>公开策略</h2>
               <p class="basis-copy">本页包含标准答案与评分依据，仅供有权限的教师查看。学生端只会看到公开策略允许且讲评发布后的内容。</p>
-              <button type="button" class="ta-link" @click="goPolicySettings">查看讲评设置 →</button>
+              <button type="button" class="ta-link" @click="goPolicySettings">查看讲评设置</button>
             </section>
           </aside>
         </div>

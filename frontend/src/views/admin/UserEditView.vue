@@ -609,7 +609,6 @@ onBeforeUnmount(() => {
               <p class="ue-rail-text">请先核对登录名与真实姓名。创建教师账号后，可在授课安排中指定教学班。</p>
               <RouterLink class="ws-link ue-rail-link" to="/admin/offerings">
                 查看授课安排
-                <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
               </RouterLink>
             </template>
             <template v-else-if="form.role === 'student'">
@@ -617,7 +616,6 @@ onBeforeUnmount(() => {
               <p class="ue-rail-text">行政班可暂留空（管理员例外），不自动关联教学班。</p>
               <RouterLink class="ws-link ue-rail-link" to="/admin/academics">
                 查看行政班
-                <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
               </RouterLink>
             </template>
             <template v-else>

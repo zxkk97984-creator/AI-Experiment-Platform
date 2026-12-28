@@ -130,7 +130,7 @@ onBeforeUnmount(unregister)
         <template v-if="activeTab === 'profile'">
           <h2>身份信息维护</h2>
           <p>如果正式资料有误，请联系管理员核对。昵称只改变界面称呼，不改变教务身份。</p>
-          <button type="button" class="ta-link" @click="goSecurity">账号安全 →</button>
+          <button type="button" class="ta-link" @click="goSecurity">账号安全</button>
         </template>
         <template v-else>
           <h2>密码要求</h2>

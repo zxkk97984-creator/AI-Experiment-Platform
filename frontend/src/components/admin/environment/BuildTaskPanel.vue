@@ -288,7 +288,7 @@ onBeforeUnmount(() => {
           class="ws-link back-env-link"
           @click="closeLog(); emit('open-profiles')"
         >
-          回到依赖设置 <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
+          回到依赖设置
         </button>
       </div>
 

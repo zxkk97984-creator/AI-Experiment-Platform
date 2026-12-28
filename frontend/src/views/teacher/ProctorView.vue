@@ -606,7 +606,7 @@ onBeforeUnmount(() => {
               <h2>只读观察</h2>
               <p class="side-copy">事件记录仅供教师了解考试过程，<strong>不自动判定违规或扣分</strong>，也不会触发交卷或修改成绩。</p>
               <p class="side-copy">延时与强制交卷保留在成绩页的授权控制入口，需单独确认对象与后果。</p>
-              <button type="button" class="ta-link" @click="goGrades">前往成绩页控制入口 →</button>
+              <button type="button" class="ta-link" @click="goGrades">前往成绩页控制入口</button>
             </section>
           </aside>
         </div>

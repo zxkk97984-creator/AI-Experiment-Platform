@@ -1720,7 +1720,6 @@ onBeforeUnmount(() => {
               @click="dialog = { kind: 'start' }"
             >
               <span>确认并开始考试</span>
-              <AppIcon name="arrow-right" :size="15" aria-hidden="true" />
             </button>
           </footer>
         </section>

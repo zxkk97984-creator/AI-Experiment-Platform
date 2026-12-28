@@ -341,7 +341,7 @@ defineExpose({ adoptCurrent, markPublished, getDraft, clearDraft, submit })
         class="ta-btn ta-btn-primary sm-publish-main save-button"
         :disabled="!canPublish"
         @click="submit('next')"
-      >{{ saving ? '发布中…' : '发布并评下一份' }}<span aria-hidden="true">→</span></button>
+      >{{ saving ? '发布中…' : '发布并评下一份' }}</button>
       <div class="sm-publish-row">
         <button type="button" class="ta-btn ta-btn-ghost" :disabled="saving || Boolean(disabledReason)" @click="saveDraft">保存草稿</button>
         <button type="button" class="ta-btn ta-btn-text" :disabled="!canPublish" @click="submit('stay')">仅发布本份</button>

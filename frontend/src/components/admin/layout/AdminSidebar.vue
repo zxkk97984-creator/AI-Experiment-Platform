@@ -208,7 +208,7 @@ onBeforeUnmount(() => {
           <p class="ws-side-heading is-strong">自主练习</p>
         </div>
         <RouterLink to="/admin/practice/appeals" class="ws-side-action is-primary" @click="emit('dismiss')">
-          前往练习复核 <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
+          前往练习复核
         </RouterLink>
       </template>
 

@@ -760,17 +760,17 @@ onBeforeUnmount(() => {
 
             <div v-if="dashboard?.work_items_truncated" class="truncation-note" role="status">
               <span>后端仅返回优先展示的近期事项预览；上方待批改、待复核份数来自当前教学班的完整范围。更多事项请前往统一提交与评分中心。</span>
-              <button type="button" class="ta-link truncation-link" @click="go(scopedUnifiedAllLink)">查看完整待办列表 →</button>
+              <button type="button" class="ta-link truncation-link" @click="go(scopedUnifiedAllLink)">查看完整待办列表</button>
             </div>
 
             <div v-if="currentOffering && !dashboardLoading && !dashboardError && !isReadonly && (aiReviewCount > 0 || manualReviewCount > 0)" class="review-queue-entry">
               <button v-if="manualReviewCount > 0" type="button" class="ta-link" data-testid="offering-manual-review-queue"
                 @click="go(scopedManualReviewLink)">
-                查看本班待人工评定（{{ manualReviewCount }} 份） →
+                查看本班待人工评定（{{ manualReviewCount }} 份）
               </button>
               <button type="button" class="ta-link" data-testid="offering-review-queue"
                 v-if="aiReviewCount > 0" @click="go(scopedAiReviewLink)">
-                查看本班全部 AI 待复核（{{ aiReviewCount }} 份） →
+                查看本班全部 AI 待复核（{{ aiReviewCount }} 份）
               </button>
             </div>
             <div id="task-panel" role="tabpanel" :aria-labelledby="`task-tab-${activeTab}`">
@@ -834,7 +834,7 @@ onBeforeUnmount(() => {
                     {{ activeTab === 'all' ? '近期事项预览' : '当前筛选' }} {{ visibleRows.length }} 项
                     <template v-if="activeTab === 'all' && dashboard?.work_items_total != null">· 范围内共 {{ dashboard.work_items_total }} 项</template>
                   </span>
-                  <button type="button" class="ta-link task-foot-link" @click="go(scopedUnifiedAllLink)">完整任务列表 →</button>
+                  <button type="button" class="ta-link task-foot-link" @click="go(scopedUnifiedAllLink)">完整任务列表</button>
                 </div>
               </DashboardAsyncState>
             </div>
@@ -845,8 +845,8 @@ onBeforeUnmount(() => {
             <div class="section-head">
               <h2 id="recent-heading" class="section-title">最近提交</h2>
               <div class="section-links">
-                <button type="button" class="ta-link section-link" @click="go('/teacher/practice/leaderboard')">练习排行榜 →</button>
-                <button type="button" class="ta-link section-link" @click="go('/teacher/submissions/unified')">查看全部 →</button>
+                <button type="button" class="ta-link section-link" @click="go('/teacher/practice/leaderboard')">练习排行榜</button>
+                <button type="button" class="ta-link section-link" @click="go('/teacher/submissions/unified')">查看全部</button>
               </div>
             </div>
             <DashboardAsyncState
@@ -896,7 +896,7 @@ onBeforeUnmount(() => {
             <div class="section-head">
               <h2 id="announcement-heading" class="section-title">公告</h2>
               <div class="section-links">
-                <button type="button" class="ta-link section-link" @click="go('/teacher/notifications')">通知中心 →</button>
+                <button type="button" class="ta-link section-link" @click="go('/teacher/notifications')">通知中心</button>
                 <button
                   v-if="targetsFailed && !isReadonly"
                   type="button"
@@ -1037,8 +1037,8 @@ onBeforeUnmount(() => {
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 14px; margin-bottom: 10px; }
 .section-title { margin: 0; font: 600 21px/1.35 var(--ta-title-font, Georgia, "Noto Serif SC", SimSun, serif); color: #202827; }
 .section-links { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 14px; }
-.section-link { min-height: 32px; padding: 0; font-size: 13px; white-space: nowrap; }
-.section-link:disabled { color: var(--ta-faint, #8a938f); cursor: not-allowed; text-decoration: none; }
+.section-links .section-link { min-height: 32px; padding: 0; color: var(--ta-green); font-size: 14px; font-weight: 500; white-space: nowrap; }
+.section-links .section-link:disabled { color: var(--ta-faint, #8a938f); cursor: not-allowed; text-decoration: none; }
 .readonly-note { color: var(--ta-warn, #9a5a16); font-size: 12px; white-space: nowrap; }
 .recent-table { width: 100%; min-width: 560px; border-collapse: collapse; }
 .recent-table th { height: 38px; padding: 0 10px; border-bottom: 1px solid var(--ta-line-strong, #cfd5cf); background: transparent; color: var(--ta-muted, #66706c); font-size: 12px; font-weight: 500; text-align: left; white-space: nowrap; }
@@ -1073,7 +1073,7 @@ onBeforeUnmount(() => {
   .task-btn { width: 100%; min-height: 44px; }
   .section-head { flex-wrap: wrap; align-items: flex-start; gap: 4px 14px; }
   .section-links { justify-content: flex-start; }
-  .section-link { min-height: 44px; }
+  .section-links .section-link { min-height: 44px; }
   .dash-meta > * + *::before { display: none; }
   .dash-meta { gap: 2px 12px; font-size: 13px; }
   .meta-links { margin-left: 0; gap: 2px 16px; flex-basis: 100%; }

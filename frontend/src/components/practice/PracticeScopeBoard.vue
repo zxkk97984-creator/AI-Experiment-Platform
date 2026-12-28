@@ -198,20 +198,20 @@ onBeforeUnmount(() => { disposed = true; stopWatch?.(); invalidate() })
 
     <div v-if="!forbidden" class="leaderboard-toolbar">
       <div class="scope-switch" role="group" aria-label="榜单范围">
+        <span class="filter-label" aria-hidden="true">范围</span>
         <button type="button" :class="{ active: scope === 'platform' }" :aria-pressed="scope === 'platform'" @click="changeScope('platform')">全平台</button>
         <button type="button" :class="{ active: classScope }" :aria-pressed="classScope" @click="changeScope('administrative_class')">{{ studentView ? '我的班级' : '行政班' }}</button>
       </div>
-      <div class="toolbar-context">
-        <DsSelect v-if="classScope && multipleClasses" :model-value="scopeId" aria-label="选择行政班" @update:model-value="changeClass">
-          <option value="">选择行政班</option>
-          <option v-for="item in scopes" :key="item.id" :value="item.id">{{ classLabel(item) }}</option>
-        </DsSelect>
-        <span v-else-if="classScope && selectedClass" class="class-name">{{ classLabel(selectedClass) }}</span>
-        <div class="board-switch" role="group" aria-label="评分类型">
-          <button v-for="option in BOARD_OPTIONS" :key="option.value" type="button" :class="{ active: board === option.value }" :aria-pressed="board === option.value" @click="changeBoard(option.value)">{{ option.label }}</button>
-        </div>
-        <button type="button" class="refresh" :disabled="awaitingScope || scopesLoading" @click="load"><AppIcon name="refresh" :size="14" />刷新</button>
+      <div class="board-switch" role="group" aria-label="评分类型">
+        <span class="filter-label" aria-hidden="true">评分</span>
+        <button v-for="option in BOARD_OPTIONS" :key="option.value" type="button" :class="{ active: board === option.value }" :aria-pressed="board === option.value" @click="changeBoard(option.value)">{{ option.label }}</button>
       </div>
+      <DsSelect v-if="classScope && multipleClasses" :model-value="scopeId" aria-label="选择行政班" @update:model-value="changeClass">
+        <option value="">选择行政班</option>
+        <option v-for="item in scopes" :key="item.id" :value="item.id">{{ classLabel(item) }}</option>
+      </DsSelect>
+      <span v-else-if="classScope && selectedClass" class="class-name">{{ classLabel(selectedClass) }}</span>
+      <button type="button" class="refresh" :disabled="awaitingScope || scopesLoading" @click="load"><AppIcon name="refresh" :size="14" />刷新</button>
     </div>
 
     <PracticeNotice v-if="noClass && !forbidden" tone="info" title="尚未分配行政班">
@@ -272,13 +272,37 @@ onBeforeUnmount(() => { disposed = true; stopWatch?.(); invalidate() })
 <style scoped>
 .practice-board-workspace { display: flex; flex-direction: column; gap: 18px; }
 .scope-error { display: flex; gap: 12px; align-items: center; margin: 0; color: var(--danger); }
-.leaderboard-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); }
-.scope-switch, .board-switch { display: inline-flex; padding: 3px; border-radius: 9px; background: var(--surface-sunken); }
-.scope-switch button, .board-switch button { border: 0; border-radius: 7px; padding: 7px 13px; background: transparent; color: var(--muted); }
-.scope-switch button.active, .board-switch button.active { color: var(--accent); background: var(--surface); box-shadow: 0 1px 3px #00000014; font-weight: 600; }
-.toolbar-context { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.class-name { max-width: 310px; color: var(--fg); font-size: var(--text-sm); }
-.refresh { display: inline-flex; align-items: center; gap: 5px; }
+.leaderboard-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+.scope-switch, .board-switch { display: flex; align-items: center; gap: 6px; }
+.filter-label { margin-right: 4px; color: #596862; font-size: 14px; }
+.leaderboard-toolbar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 38px;
+  padding: 0 14px;
+  border: 1px solid #cbd4cf;
+  border-radius: 5px;
+  color: #33423e;
+  background: #fff;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.leaderboard-toolbar button:hover:not(:disabled, .active) { border-color: #438269; color: #10563e; background: #f3f8f5; }
+.leaderboard-toolbar button.active { border-color: #136548; background: #e5f2eb; color: #0f593e; font-weight: 600; }
+.leaderboard-toolbar button:focus-visible { outline: 2px solid #136548; outline-offset: 2px; }
+.leaderboard-toolbar :deep(select), .class-name { min-width: 0; max-width: min(100%, 310px); font-size: 14px; }
+.class-name { overflow-wrap: anywhere; }
+.refresh { margin-left: auto; }
+.refresh:disabled { opacity: .55; }
 .podium { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .podium article { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
 .podium article.place-1 { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); background: linear-gradient(135deg, var(--accent-soft), var(--surface)); }
@@ -302,10 +326,11 @@ onBeforeUnmount(() => { disposed = true; stopWatch?.(); invalidate() })
 .opt-in-row p, .board-caption, .generated-at { margin: 0; color: var(--muted); font-size: var(--text-sm); }
 .board-caption span { margin-left: 6px; }
 @media (max-width: 640px) {
-  .leaderboard-toolbar, .toolbar-context { align-items: stretch; }
-  .leaderboard-toolbar { padding: 12px; }
-  .toolbar-context { display: grid; grid-template-columns: 1fr auto; width: 100%; }
-  .toolbar-context :deep(select) { grid-column: 1 / -1; }
+  .leaderboard-toolbar { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .scope-switch, .board-switch { display: grid; grid-template-columns: auto 1fr 1fr; }
+  .leaderboard-toolbar button { min-height: 44px; padding: 0 8px; }
+  .leaderboard-toolbar :deep(select) { width: 100%; max-width: none; }
+  .refresh { margin-left: 0; }
   .podium { grid-template-columns: 1fr; }
   .podium article { padding: 11px 13px; }
   .me-summary { align-items: flex-start; flex-direction: column; }

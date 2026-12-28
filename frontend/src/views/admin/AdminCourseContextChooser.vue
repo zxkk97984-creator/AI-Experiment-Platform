@@ -152,7 +152,6 @@ watch(() => [route.path, route.query?.course_id, route.query?.offering_id], () =
                   </span>
                   <span class="choice-action">
                     {{ isGrades ? '进入成绩管理' : '进入课程资料' }}
-                    <AppIcon name="arrow-right" :size="15" />
                   </span>
                 </span>
               </button>

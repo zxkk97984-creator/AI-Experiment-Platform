@@ -392,7 +392,7 @@ function commitScore(row, event) {
               type="button"
               class="ai-review-link"
               @click="goAiReview(aiState(row).gradeId)"
-            >前往 AI 评分复核处理 →</button>
+            >前往 AI 评分复核处理</button>
           </div>
         </template>
 

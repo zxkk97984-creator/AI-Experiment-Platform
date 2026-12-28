@@ -305,7 +305,7 @@ onBeforeUnmount(() => {
 
         <div v-if="quotaExhausted || activeRows.length" class="history-section-head">
           <h2 class="ws-section-title">历史记录</h2>
-          <RouterLink to="/student/practice" class="ws-link">练习题库 →</RouterLink>
+          <RouterLink to="/student/practice" class="ws-link">练习题库</RouterLink>
         </div>
 
         <DashboardAsyncState

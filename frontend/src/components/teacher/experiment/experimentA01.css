@@ -163,6 +163,7 @@
 .exp-studio .reference-block { margin: 0 0 14px; border: 1px solid var(--ta-line); background: #fbfbf8; }
 .exp-studio .reference-block-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--ta-line); font-size: 13px; }
 .exp-studio .reference-block pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: 13px/1.65 var(--ta-mono); white-space: pre; color: var(--ta-ink); }
+.exp-studio .studio-inline-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 16px; }
 .exp-studio .data-panel-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--ta-line); }
 .exp-studio .data-panel-actions .ta-help { flex: 1 1 220px; }
 .exp-studio .data-panel-actions select { min-height: 36px; padding: 6px 30px 6px 10px; border: 1px solid var(--ta-line-strong); border-radius: 4px; background: #fff; }
@@ -333,11 +334,14 @@
 .exp-wizard .wizard-embedded-editor { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--ta-line); min-width: 0; }
 .exp-wizard .wizard-embedded-editor .lab-field { display: grid; gap: 5px; min-width: 0; font-size: 13px; }
 .exp-wizard .wizard-embedded-editor .lab-field input:not([type="checkbox"]):not([type="radio"]), .exp-wizard .wizard-embedded-editor .lab-field select, .exp-wizard .wizard-embedded-editor .lab-field textarea { width: 100%; min-height: 36px; padding: 6px 9px; border: 1px solid var(--ta-line-strong); border-radius: 4px; background: #fff; min-width: 0; }
+.exp-wizard .wizard-side-summary .wizard-embedded-editor { margin-top: 0; padding-top: 0; border: 0; }
+.exp-wizard .wizard-embedded-editor .lab-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-block: 12px; }
 .exp-wizard .wizard-embedded-editor .lab-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
 .exp-wizard .wizard-embedded-editor .btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; padding: 0 11px; border: 1px solid var(--ta-line-strong); border-radius: 4px; background: #fff; font-size: 13px; }
 .exp-wizard .wizard-embedded-editor .btn-primary { border-color: var(--ta-green); background: var(--ta-green); color: #fff; }
 .exp-wizard .wizard-embedded-editor .btn-secondary { border-color: var(--ta-line-strong); background: #fff; }
 .exp-wizard .wizard-embedded-editor .btn-ghost { border-color: transparent; background: transparent; color: var(--ta-green); }
+.exp-wizard .wizard-embedded-editor .lab-actions .btn:hover:not(:disabled) { border-color: var(--ta-green); color: var(--ta-green); background: var(--ta-selected); }
 .exp-wizard .wizard-embedded-editor .btn:disabled { opacity: .45; }
 .exp-wizard .wizard-embedded-editor .lab-error { margin: 0; color: var(--ta-danger); font-size: 12px; }
 .exp-wizard .wizard-embedded-editor .lab-muted { color: var(--ta-muted); font-size: 12px; }

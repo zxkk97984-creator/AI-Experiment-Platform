@@ -1295,7 +1295,6 @@ onBeforeUnmount(() => {
                 @click="continueTarget ? go(continueTarget.route) : router.push(scopedChaptersTo)"
               >
                 {{ continueTarget ? continueTarget.buttonLabel : (isScoped ? '进入课程' : '选择课程') }}
-                <AppIcon name="arrow-right" :size="15" aria-hidden="true" />
               </button>
             </div>
           </div>
@@ -1493,7 +1492,6 @@ onBeforeUnmount(() => {
             <h2 class="ws-section-title">最近反馈</h2>
             <RouterLink to="/student/feedback" class="ws-link section-more">
               全部反馈
-              <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
             </RouterLink>
           </div>
 
@@ -1543,7 +1541,6 @@ onBeforeUnmount(() => {
             <h2 class="ws-section-title">全部课程 · 本学期</h2>
             <RouterLink to="/student/courses" class="ws-link section-more">
               查看全部课程
-              <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
             </RouterLink>
           </div>
 
@@ -1731,7 +1728,6 @@ onBeforeUnmount(() => {
           <div class="ws-side-rule"></div>
           <RouterLink to="/student/courses" class="ws-link" @click="courseDrawerOpen = false">
             查看全部课程
-            <AppIcon name="arrow-right" :size="14" aria-hidden="true" />
           </RouterLink>
         </div>
       </WsDrawer>

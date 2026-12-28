@@ -594,7 +594,7 @@ onBeforeUnmount(() => {
 
         <div v-if="canResetAllMatching" class="ul-mobile-full-match">
           <button type="button" class="ws-link" :disabled="batchBusy" @click="resetSelected(true)">
-            预览全部匹配学生（不限于当前页） →
+            预览全部匹配学生（不限于当前页）
           </button>
         </div>
 

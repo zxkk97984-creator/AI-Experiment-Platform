@@ -2,7 +2,6 @@
 // A01 current-exam strip: real exam snapshot, read-only status blocks and the
 // proctor entry. Missing counters are shown as “—”, never fabricated as zero.
 import { computed } from 'vue'
-import AppIcon from '../ui/AppIcon.vue'
 import DashboardAsyncState from './DashboardAsyncState.vue'
 import {
   buildProgressCells,
@@ -55,7 +54,7 @@ const errorText = computed(() => (props.error ? '考试信息加载失败' : fal
           <span class="exam-schedule">{{ scheduleText }}</span>
         </div>
         <button type="button" class="exam-link" @click="emit('proctor')">
-          进入监考 <AppIcon name="arrow-right" :size="17" />
+          进入监考
         </button>
       </div>
 
