@@ -290,12 +290,21 @@ def initialize_hidden_cells(manager, record, version, db, *, image_ref=None,
 
     for cell in hidden_cells:
         try:
-            execute_kernel_code(manager, record.id, cell["source"], timeout_seconds=timeout_seconds)
+            res = execute_kernel_code(manager, record.id, cell["source"], timeout_seconds=timeout_seconds)
         except Exception as e:
             manager.destroy(record.id)
             raise RuntimeError(
                 f"隐藏初始化 cell {cell['id']} 执行失败，Kernel 已销毁"
             ) from e
+        if isinstance(res, dict) and (
+            res.get("state_lost")
+            or ("outcome" in res and res.get("outcome") != "succeeded")
+        ):
+            manager.destroy(record.id)
+            detail = res.get("error_message") or res.get("message") or res.get("outcome") or "state_lost"
+            raise RuntimeError(
+                f"隐藏初始化 cell {cell['id']} 执行失败（{detail}），Kernel 已销毁"
+            )
 
     try:
         manager.mark_template_initialized(record.id, version_id)

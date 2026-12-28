@@ -79,15 +79,22 @@ test.describe('学生参考 UI 冒烟（非破坏）', () => {
     await page.getByRole('button', { name: '重置筛选', exact: true }).click()
 
     // ── 反馈页 ────────────────────────────────────────────────
+    const feedback = page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1/dashboard/student')
     await page.getByRole('link', { name: '学习反馈', exact: true }).click()
     await expect(page).toHaveURL(/\/student\/feedback/)
     await expect(page.getByRole('heading', { name: '提交与反馈' })).toBeVisible()
     await expect(page.getByRole('tablist', { name: '反馈状态' })).toBeVisible()
-    await expect(page.locator('.result-count')).toHaveText(/共 \d+ 条反馈/, { timeout: 15000 })
-    if (await page.locator('.feedback-row').count()) {
+    const response = await feedback
+    expect(response.status()).toBe(200)
+    const { recent_feedback: items } = await response.json()
+    expect(Array.isArray(items)).toBe(true)
+    await expect(page.locator('.feedback-row')).toHaveCount(items.length)
+    if (items.length) {
+      await expect(page.locator('.result-count')).toHaveText(`共 ${items.length} 条反馈`)
       await expect(page.locator('.page-footer')).toBeVisible()
     } else {
       await expect(page.getByText('暂无反馈', { exact: true })).toBeVisible()
+      await expect(page.locator('.page-footer')).toHaveCount(0)
     }
     await expect(page.getByRole('link', { name: '学习反馈', exact: true })).toHaveAttribute('aria-current', 'page')
 

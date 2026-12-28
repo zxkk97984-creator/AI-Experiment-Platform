@@ -143,6 +143,27 @@ describe('考试管理页 ExamManageView（E01）', () => {
     wrapper.unmount()
   })
 
+  it('侧栏正在加载首个教学班时，不显示随后会被卸载的临时考试菜单', async () => {
+    let release
+    offeringsAPI.list.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+    const loading = useTeacherContext().load()
+    examsAPI.list.mockResolvedValue({ data: { items: [{ id: 1, title: '期中', status: 'published' }], total: 1 } })
+    const wrapper = await mountPage()
+    expect(examsAPI.list).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-exam-id]').exists()).toBe(false)
+    release({ data: { items: offerings, total: offerings.length } })
+    await loading
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenCalledTimes(1)
+    expect(examsAPI.list).toHaveBeenCalledWith(expect.objectContaining({ offering_id: 501 }))
+    await wrapper.get('[aria-label="期中 更多操作"]').trigger('click')
+    const grades = wrapper.findAll('[role="menuitem"]').find(item => item.text() === '查看成绩')
+    expect(grades).toBeDefined()
+    await grades.trigger('click')
+    expect(pushMock.mock.calls.at(-1)[0].path).toBe('/teacher/exams/1/grades')
+    wrapper.unmount()
+  })
+
   it('新会话深链 page=2 无 offering_id：教学班上下文自动补全时保留原 page/filter 并写入 URL', async () => {
     navigation.route = {
       path: '/teacher/exams', params: {},

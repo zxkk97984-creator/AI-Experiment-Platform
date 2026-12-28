@@ -335,7 +335,9 @@ function blankFormOrExisting(q) {
       options: Object.entries(q.options || {}).map(([key, text]) => ({ key, text, correct: correct.has(key) })),
       scoring_mode: q.correct_answer?.scoring_mode || 'all_or_nothing',
     },
-    fill_blanks: (q.correct_answer?.blanks || []).map(blank => ({ ...blank, accepted_answers: [...(blank.accepted_answers || [])] })),
+    fill_blanks: (q.correct_answer?.blanks || []).map(blank => ({
+      ...blank, accepted_answers: (blank.accepted_answers || []).map(value => String(value ?? '')),
+    })),
     true_false_answer: q.question_type === 'true_false' ? String(q.correct_answer?.correct?.[0] || 'T') : 'T',
     starter_code: q.starter_code || '', public_cases: q.public_cases || [], hidden_tests: q.hidden_tests || '',
     time_limit_ms: q.time_limit_ms || 10000, memory_limit_mb: q.memory_limit_mb || 256,
@@ -361,10 +363,18 @@ function validateChoiceOptions(choice, questionType) {
   return ''
 }
 
+function pointsError(value) {
+  const points = Number(value)
+  if (!Number.isFinite(points) || points <= 0) return '分值必须大于 0'
+  if (!Number.isInteger(points * 10)) return '分值最多保留一位小数，最小为 0.1 分'
+  return ''
+}
+
 function validateQuestionFields(current = form.value) {
   const errors = {}
   if (!String(current.prompt || '').trim()) errors.prompt = '请输入题目内容'
-  if (!(Number(current.points) > 0)) errors.points = '分值必须大于 0'
+  const invalidPoints = pointsError(current.points)
+  if (invalidPoints) errors.points = invalidPoints
   if (['single_choice', 'multi_choice'].includes(current.question_type)) {
     const choiceErr = validateChoiceOptions(current.choice, current.question_type)
     if (choiceErr) errors.choice = choiceErr
@@ -641,7 +651,7 @@ function onQuestionMenu(item, q) {
 }
 
 function questionPublishOk(q) {
-  if (!q || !q.prompt?.trim() || !(Number(q.points) > 0)) return false
+  if (!q || !q.prompt?.trim() || pointsError(q.points)) return false
   if (q.question_type === 'code') return Boolean(configStatus(q).ok)
   if (q.question_type === 'single_choice') {
     return Object.keys(q.options || {}).length >= 2 && (q.correct_answer?.correct || []).length === 1
@@ -657,7 +667,7 @@ const totalPoints = computed(() => questions.value.reduce((sum, item) => sum + N
 const questionChecks = computed(() => questions.value.map((q, index) => ({
   label: `第 ${String(index + 1).padStart(2, '0')} 题 · ${QUESTION_TYPE_LABELS[q.question_type] || q.question_type}`,
   ok: questionPublishOk(q),
-  hint: q.question_type === 'code' && !questionPublishOk(q) ? 'AI 配置未完成' : '',
+  hint: pointsError(q.points) || (q.question_type === 'code' && !questionPublishOk(q) ? 'AI 配置未完成' : ''),
   questionId: q.id,
 })))
 const timesValid = computed(() => {

@@ -105,12 +105,24 @@ def _finalize(db, execution_id, token, result, status, error_code):
     execution = db.get(KernelExecution, execution_id, populate_existing=True)
     if execution is None or execution.status != "running" or execution.lease_token != token:
         return False
-    record = db.get(ExperimentRecord, execution.record_id)
+    # 与 claim_execution / recover_executions 保持同一加锁顺序（先父记录后执行行），
+    # 防止并发 restart_kernel / save_cells 在 RR 快照下被旧结果覆盖或绕过修订号校验。
+    record = db.scalar(
+        select(ExperimentRecord)
+        .where(ExperimentRecord.id == execution.record_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if record is None:
         return False
     if _admission_context_changed(record, execution.context):
-        finish_execution(db, execution_id, token, "failed", error_code="REVISION_CONFLICT",
-                         error_message="作答或授课归属在运行期间发生变化，请刷新后重新运行")
+        changed = finish_execution(
+            db, execution_id, token, "failed", error_code="REVISION_CONFLICT",
+            error_message="作答或授课归属在运行期间发生变化，请刷新后重新运行",
+        )
+        if not changed:
+            db.rollback()
+            return False
         db.commit()
         return True
 

@@ -816,7 +816,7 @@ def _process_stage_feedback(session_factory, run, settings, guard):
     from app.models import ExperimentRecord
     from app.models.lab import LabStageAttempt
     from app.services.ai_client import DeepSeekClient
-    from app.services.lab_queue import finish_run
+    from app.services.lab_queue import LeaseLost, finish_run
 
     snapshot = run.snapshot or {}
     feedback_id = int(snapshot.get("feedback_id") or 0)
@@ -824,13 +824,16 @@ def _process_stage_feedback(session_factory, run, settings, guard):
 
     def _fail(code: str, msg: str) -> None:
         with session_factory() as db:
-            fb = db.get(LabStageFeedback, feedback_id)
-            if fb is not None:
+            fb = db.get(LabStageFeedback, feedback_id, populate_existing=True)
+            if fb is not None and fb.status != "stale" and fb.is_current:
                 fb.status = "failed"
                 fb.error_code = code
                 fb.result = {"error_message": msg[:500]}
                 fb.finished_at = datetime.now(timezone.utc)
-            finish_run(db, run.id, run.lease_token, "failed", error_code=code, error_message=msg[:500])
+            if not finish_run(db, run.id, run.lease_token, "failed",
+                              error_code=code, error_message=msg[:500]):
+                db.rollback()
+                raise LeaseLost("The stage feedback run lease was lost")
             db.commit()
 
     if not getattr(settings, "ai_ready", False):
@@ -838,12 +841,22 @@ def _process_stage_feedback(session_factory, run, settings, guard):
         return
 
     with session_factory() as db:
-        fb = db.get(LabStageFeedback, feedback_id)
+        fb = db.get(LabStageFeedback, feedback_id, populate_existing=True)
         if fb is None:
-            finish_run(db, run.id, run.lease_token, "failed", error_code="FEEDBACK_NOT_FOUND",
-                       error_message="学习反馈记录不存在")
+            if not finish_run(db, run.id, run.lease_token, "failed", error_code="FEEDBACK_NOT_FOUND",
+                              error_message="学习反馈记录不存在"):
+                db.rollback()
+                raise LeaseLost("The stage feedback run lease was lost")
             db.commit()
             return
+        if fb.status == "stale" or not fb.is_current:
+            if not finish_run(db, run.id, run.lease_token, "succeeded",
+                              result={"feedback_id": feedback_id, "status": "stale"}):
+                db.rollback()
+                raise LeaseLost("The stage feedback run lease was lost")
+            db.commit()
+            return
+        guard.assert_owned()
         fb.status = "running"
         db.commit()
 
@@ -923,17 +936,21 @@ def _process_stage_feedback(session_factory, run, settings, guard):
     rendered_text = "\n".join(lines)
 
     with session_factory() as db:
-        fb = db.get(LabStageFeedback, feedback_id)
-        if fb is not None:
+        fb = db.get(LabStageFeedback, feedback_id, populate_existing=True)
+        invalidated = fb is None or fb.status == "stale" or not fb.is_current
+        if not invalidated:
             fb.status = "ready"
             fb.content = rendered_text
             fb.result = content
             fb.error_code = None
             fb.finished_at = datetime.now(timezone.utc)
-        finish_run(
+        if not finish_run(
             db, run.id, run.lease_token, "succeeded",
-            result={"feedback_id": feedback_id, "status": "ready"},
-        )
+            result={"feedback_id": feedback_id,
+                    "status": "stale" if invalidated else "ready"},
+        ):
+            db.rollback()
+            raise LeaseLost("The stage feedback run lease was lost")
         db.commit()
 
 

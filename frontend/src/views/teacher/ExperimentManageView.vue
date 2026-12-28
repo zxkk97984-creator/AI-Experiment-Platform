@@ -89,10 +89,15 @@ const search = useExamSearch({
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const hasFilter = computed(() => Boolean(q.value.trim()) || status.value !== 'all')
 
+function firstQueryValue(value) {
+  if (Array.isArray(value)) return value[0] == null ? '' : String(value[0]).trim()
+  return value == null ? '' : String(value).trim()
+}
+
 function buildQuery() {
   const base = {}
   for (const [key, value] of Object.entries(route.query || {})) {
-    if (!['q', 'status', 'sort', 'page', 'page_size'].includes(key)) base[key] = value
+    if (!['q', 'status', 'sort', 'page', 'page_size', 'create', 'arrange'].includes(key)) base[key] = value
   }
   if (q.value.trim()) base.q = q.value.trim()
   if (status.value !== 'all') base.status = status.value
@@ -476,16 +481,35 @@ function goToSubmissions(module) {
   const path = `${prefix.value}/submissions`
   router.push(module ? { path, query: { entry_id: String(module.id), entry_type: 'module' } } : path)
 }
-function goToOfferings() {
-  router.push(`${prefix.value}/offerings`)
+function goToOfferings(offeringId = '') {
+  const cleanId = /^\d+$/.test(String(offeringId || '').trim()) ? String(offeringId).trim() : ''
+  router.push(cleanId ? `${prefix.value}/offerings/${cleanId}` : `${prefix.value}/offerings`)
+}
+function handleIntentQuery(query = {}) {
+  if (['1', 'true'].includes(firstQueryValue(query.create))) {
+    openCreateModal()
+    commitQuery()
+    return 'create'
+  }
+  if (['1', 'true'].includes(firstQueryValue(query.arrange))) {
+    const offeringId = firstQueryValue(query.offering_id)
+    const target = /^\d+$/.test(offeringId) ? `${prefix.value}/offerings/${offeringId}` : `${prefix.value}/offerings`
+    if (typeof router.replace === 'function') router.replace(target)
+    else router.push(target)
+    return 'arrange'
+  }
+  return ''
 }
 
 watch(() => route.query, (query) => {
   const changed = applyRouteQuery(query)
-  if (changed) void fetchList()
+  const intent = handleIntentQuery(query || {})
+  if (changed && intent !== 'arrange') void fetchList()
 }, { deep: true })
 onMounted(() => {
   nowTimer = setInterval(() => { now.value = new Date() }, 60000)
+  const intent = handleIntentQuery(route.query || {})
+  if (intent === 'arrange') return
   void fetchList()
 })
 onBeforeUnmount(() => {

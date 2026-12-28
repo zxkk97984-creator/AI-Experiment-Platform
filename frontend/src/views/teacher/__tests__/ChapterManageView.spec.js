@@ -874,7 +874,9 @@ describe('添加课时两步弹窗', () => {
     expect(push).toHaveBeenCalledWith('/teacher/courses/1/lessons/558/edit?template=666')
   })
 
-  it('Notebook：无可用环境时提示联系管理员，创建仍以 null 环境提交', async () => {
+  it('Notebook：无可用环境时提示联系管理员，禁用提交且不创建孤儿课时', async () => {
+    coursesAPI.createLesson.mockClear()
+    studioAPI.createTemplate.mockClear()
     coursesAPI.createLesson.mockResolvedValue({ data: { id: 559 } })
     studioAPI.createTemplate.mockResolvedValue({ data: { id: 667 } })
     environmentsAPI.listAvailable.mockResolvedValue({ data: [] })
@@ -883,12 +885,12 @@ describe('添加课时两步弹窗', () => {
     await pickType(wrapper, 'Notebook')
     expect(wrapper.text()).toContain('暂无可用环境，请联系管理员')
     await wrapper.find('.create-form input').setValue('无环境簿')
+    expect(wrapper.find('.create-form button[type="submit"]').attributes('disabled')).toBeDefined()
     await wrapper.find('.create-form').trigger('submit')
     await flushPromises()
 
-    expect(studioAPI.createTemplate).toHaveBeenCalledWith(
-      expect.objectContaining({ environment_version_id: null, import_policy_mode: 'unrestricted' }),
-    )
+    expect(coursesAPI.createLesson).not.toHaveBeenCalled()
+    expect(studioAPI.createTemplate).not.toHaveBeenCalled()
   })
 
   it('标题为空时提交禁用；上一步可返回类型选择', async () => {

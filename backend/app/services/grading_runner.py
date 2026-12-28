@@ -18,8 +18,8 @@ MAX_CASES = 256
 MAX_FRAMES = MAX_CASES
 MAX_STDOUT_BYTES = 1024 * 1024
 
-# ok / exception 来自学生代码；invalid_request 表示用例配置或输入协议有问题（平台侧）
-ALLOWED_FRAME_STATUSES = ("ok", "exception", "invalid_request")
+# ok / exception / student_error 来自学生代码；invalid_request 表示用例配置或输入协议有问题（平台侧）
+ALLOWED_FRAME_STATUSES = ("ok", "exception", "student_error", "invalid_request")
 
 _RUNNER_SOURCE = '''"""(自动生成) 数据型判题 runner：只接收输入，只回传实际值或异常类型。"""
 import importlib.util
@@ -40,6 +40,10 @@ MAX_CASES = 256
 
 class _RequestError(Exception):
     """用例请求本身不合法（平台侧配置问题，不是学生错误）。"""
+
+
+class _StudentError(Exception):
+    """学生代码运行前或退出阶段的确定性错误（缺少入口函数、sys.exit 等）。"""
 
 
 def _fail(message):
@@ -160,7 +164,7 @@ def _load_student_function(path, entry, index):
     spec.loader.exec_module(module)
     function = getattr(module, entry, None)
     if not callable(function):
-        raise SystemExit("entry function missing")
+        raise _StudentError("entry function missing")
     return function
 
 
@@ -191,8 +195,14 @@ def main():
         value = function(*args)
         frame["status"] = "ok"
         frame["value"] = encode_value(value)
-    except SystemExit:
-        raise
+    except _StudentError as exc:
+        frame["status"] = "student_error"
+        frame["reason"] = str(exc)[:400]
+    except SystemExit as exc:
+        frame["status"] = "student_error"
+        code = exc.code
+        detail = f"student code called sys.exit({code!r})" if code is not None else "student code called sys.exit()"
+        frame["reason"] = detail[:400]
     except BaseException as exc:  # 异常也要成为有界结果，而不是崩溃
         frame["status"] = "exception"
         frame["exception"] = {"type": type(exc).__name__, "message": str(exc)[:400]}
@@ -227,6 +237,12 @@ def build_case_stream(container_payload: dict) -> list[dict]:
             for case in container_payload.get("cases", [])]
 
 
+def format_student_error_frame(case_id: str, reason: str) -> str:
+    """构造宿主侧合成的学生运行失败帧（超时、输出超限、OOM、异常退出或无结果帧）。"""
+    frame = {"id": str(case_id), "status": "student_error", "reason": str(reason or "student execution failed")[:400]}
+    return RESULT_PREFIX + json.dumps(frame, ensure_ascii=False, sort_keys=True)
+
+
 def to_actual_value(frame: dict) -> dict:
     """runner 帧 → 平台比较器使用的协议对象。"""
     if not isinstance(frame, dict):
@@ -238,6 +254,8 @@ def to_actual_value(frame: dict) -> dict:
     if status == "exception":
         info = frame.get("exception") or {}
         return {"t": "exception", "type": info.get("type"), "message": info.get("message")}
+    if status == "student_error":
+        return {"t": "student_error", "reason": frame.get("reason")}
     return {"t": "invalid_request", "reason": frame.get("reason")}
 
 
@@ -290,6 +308,7 @@ def parse_case_frames(protocol_text: str,
         allowed_fields = {
             "ok": {"id", "status", "value"},
             "exception": {"id", "status", "exception"},
+            "student_error": {"id", "status", "reason"},
             "invalid_request": {"id", "status", "reason"},
         }[status]
         if set(frame) - allowed_fields:

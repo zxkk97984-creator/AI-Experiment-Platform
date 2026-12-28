@@ -146,6 +146,33 @@ def test_grade_output_expected_exception_passes():
     assert graded["r_score"] == 10.0 and graded["needs_review"] is False
 
 
+@pytest.mark.parametrize("binary", [True, False])
+def test_exception_case_rejects_invalid_input_at_authoring_and_runtime(binary):
+    from app.services.grading_version_service import GradingVersionError, validate_payload
+
+    case = {"id": "bad-args", "input": encode_value([2]), "expected": encode_value(None),
+            "compare": {"kind": "exception", "types": ["ValueError"]}}
+    payload = ({"binary_cases": [case]} if binary else {"groups": [
+        {"id": "R", "dimension": "R", "max_score": 10, "cases": [case]}]})
+    with pytest.raises(GradingVersionError, match="位置参数"):
+        validate_payload(payload)
+    version = _FakeVersion(payload)
+    version.grading_mode_snapshot = "legacy" if binary else "active"
+    with pytest.raises(DataGradingConfigError, match="位置参数"):
+        data_grading.plan_cases(version)
+    case["input"] = encode_value(([2],))  # 列表参数可以作为元组中的单个实参。
+    validate_payload(payload)
+    _, expected = data_grading.plan_cases(version)
+    frame = _sign({"id": case["id"], "status": "invalid_request", "reason": "配置错误"})
+    result = data_grading.grade_output(frame, expected)
+    assert result["needs_review"] and result["platform_errors"]
+    assert result["binary_score"] is result["r_score"] is None
+    assert result["groups"][0]["failed"] == 0
+    assert result["case_details"][0]["outcome"] == "platform_error"
+    wrong = data_grading.grade_output(_frame(case["id"], 42), expected)
+    assert not wrong["needs_review"] and wrong["groups"][0]["failed"] == 1
+
+
 def test_grade_output_platform_errors_block_scoring():
     _, expectations = data_grading.plan_cases(_FakeVersion(_version_payload()))
 
@@ -895,7 +922,7 @@ def test_a12_real_container_result_prefix_cannot_feed_later_case(tmp_path):
 @pytest.mark.skipif(__import__("os").environ.get("DAI_RUN_DOCKER_SMOKE") != "1",
                     reason="需要真实 Docker；设置 DAI_RUN_DOCKER_SMOKE=1 启用")
 def test_a12_real_container_output_flood_is_bounded(tmp_path):
-    """持续输出洪泛：主机在字节上限处终止容器，按平台错误处理，绝不计 0 分。"""
+    """持续输出洪泛：主机在字节上限处终止容器并转为该用例 FAILED，不触发 system_error。"""
     import os
 
     image = os.environ.get("DAI_JUDGE_IMAGE", "dai-judge-python:latest")
@@ -910,6 +937,6 @@ def test_a12_real_container_output_flood_is_bounded(tmp_path):
         "    return 1\n"
     )
     _, _, returncode, graded = _run_real(tmp_path, payload, student, image)
-    assert returncode == 125, f"输出超限必须终止容器，实际 rc={returncode}"
-    assert graded["needs_review"] is True
-    assert graded["f_score"] is None
+    assert returncode == 0, f"学生输出超限应转为单用例 FAILED，实际 rc={returncode}"
+    assert graded["needs_review"] is False
+    assert graded["f_score"] == 0.0

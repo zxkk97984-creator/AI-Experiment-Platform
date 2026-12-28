@@ -499,7 +499,7 @@ function commitScore(row, event) {
   border-radius: 3px;
   background: var(--accent-soft);
   color: var(--fg);
-  font: 600 13px/1.6 var(--font-sans);
+  font: 600 13px/1.6 var(--font-body);
 }
 .fill-prompt .blank-value.empty { color: var(--muted); }
 

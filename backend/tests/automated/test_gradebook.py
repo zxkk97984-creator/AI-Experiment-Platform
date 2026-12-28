@@ -308,6 +308,30 @@ def test_exam_percentage_publication_and_source_changes_leave_published_grade_fi
         assert db.get(GradebookSnapshot, data['id']).payload['rows'][0]['cells']['main']['source']['max_score'] == '200.0'
 
 
+def test_historical_exam_overflow_blocks_only_affected_cell(client, db_session_factory, case):
+    exam_id, sub_id = exam_source(db_session_factory, case)
+    save(client, case, single_config([column(source_kind='exam', source_id=exam_id)]))
+    with db_session_factory() as db:
+        first = db.get(ExamSubmission, sub_id)
+        first.grading_version_map = {'1': {'points': 1.25}}
+        first.score = 1.3
+        db.add(ExamSubmission(exam_id=exam_id, student_id=case.second.id, status='graded',
+                              grading_version_map={'1': {'points': 1.25}}, score=1))
+        db.commit()
+    current = client.get(f'{API}/offerings/{case.offering}', headers=case.headers,
+                         params={'include_draft': True})
+    assert current.status_code == 200
+    draft = current.json()['draft']
+    cells = {row['student_id']: row['cells']['main'] for row in draft['rows']}
+    assert cells[case.student.id]['score'] is None
+    assert cells[case.student.id]['blocker_code'] == 'SOURCE_NOT_READY'
+    assert '满分' in cells[case.student.id]['message']
+    assert cells[case.second.id]['score'] == '80.00'
+    assert publish(client, case, 1).status_code == 409
+    with db_session_factory() as db:
+        assert db.get(ExamSubmission, sub_id).score == pytest.approx(1.3)
+
+
 def test_unreleased_exam_and_wrong_offering_sources_do_not_publish(client, db_session_factory, case):
     private_id, _ = exam_source(db_session_factory, case, public=False)
     saved = save(client, case, single_config([column(source_kind='exam', source_id=private_id)]))
@@ -515,15 +539,35 @@ def test_archived_offering_refresh_never_reweights_exam_as_unassigned(
 
     admin = create_user(db_session_factory, 'grade-archive-admin', 'admin')
     headers = auth_header(login(client, admin.username)[0])
+    if not published:
+        # BIZ-09: archiving an offering with unpublished gradebook drafts is rejected via API.
+        blocked = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
+                               json={'status': 'archived', 'reason': '未发布尝试归档'})
+        assert blocked.status_code == 409, blocked.text
+        assert blocked.json()['detail']['code'] == 'UNPUBLISHED_GRADEBOOKS'
+        # Still verify legacy/archived unpublished read-only & reactivation calculation invariance.
+        with db_session_factory() as db:
+            db.get(CourseOffering, case.offering).status = 'archived'
+            db.commit()
+        archived_view = refresh()
+        assert archived_view['snapshot'] is None
+        assert archived_view['read_only'] is True
+        assert archived_view['draft'] is None
+        reactivated = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
+                                   json={'status': 'active', 'reason': '重新激活核对成绩'})
+        assert reactivated.status_code == 200, reactivated.text
+        restored = refresh()
+        assert restored['snapshot'] is None
+        assert restored['read_only'] is False
+        assert restored['draft']['rows'][0]['final_score'] == '45.00'
+        return
+
     for status in ('archived', 'active'):
         changed = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
                                json={'status': status, 'reason': '核对归档前后成绩'})
         assert changed.status_code == 200, changed.text
         current = refresh()
-        if published:
-            assert current['snapshot'] == official
-        else:
-            assert current['snapshot'] is None
+        assert current['snapshot'] == official
         if status == 'archived':
             assert current['read_only'] is True
             assert current['draft'] is None

@@ -50,13 +50,13 @@ const academicLinks = [
   { to: '/teacher/practice/leaderboard', label: '练习排行榜' },
   { to: '/teacher/environments', label: '运行环境' },
 ]
-const taskLinks = [
-  { to: { path: '/teacher/assignments', query: { create: '1' } }, label: '布置作业', hint: '为当前教学班布置作业' },
+const taskLinks = computed(() => [
+  { to: { path: '/teacher/assignments', query: { create: '1', offering_id: context.state.offeringId || undefined } }, label: '布置作业', hint: '为当前教学班布置作业' },
   { to: { path: '/teacher/experiments', query: { create: '1' } }, label: '新建实验模板', hint: '新建 Notebook 实验模板' },
   { to: { path: '/teacher/experiments', query: { arrange: '1', offering_id: context.state.offeringId || undefined } }, label: '安排实验', hint: '将已有版本安排到教学班' },
   { to: { path: '/teacher/exams', query: { create: '1' } }, label: '创建考试', hint: '创建新的考试' },
   { to: { path: '/teacher/offerings', query: { from: 'shared' } }, label: '从共享任务复制', hint: '复用已有任务内容' },
-]
+])
 const academicMenuRef = ref(null)
 const taskMenuRef = ref(null)
 const userMenuRef = ref(null)

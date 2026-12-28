@@ -93,10 +93,11 @@ const { saving: busy, save } = useProfileSave(async () => {
   message.value = ''
   try {
     const { data } = await accountAPI.updateProfile({ nickname: nickname.value })
-    profile.value = data
-    nickname.value = data.nickname || ''
+    const merged = { ...(profile.value || {}), ...(data || {}) }
+    profile.value = merged
+    nickname.value = merged.nickname || ''
     originalNickname.value = nickname.value
-    auth.setUser(data)
+    auth.setUser(merged)
     message.value = '昵称已保存'
   } catch (e) {
     error.value = errorMessage(e)

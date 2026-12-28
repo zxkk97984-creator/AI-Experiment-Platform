@@ -317,17 +317,20 @@ class StorageReconcileService:
                     | set(_legacy_labels(legacy, area, obj.object_key))
                 )
             )
-            self._append_stale_state_findings(
-                findings,
-                obj,
-                area,
-                references,
-                current_time,
-            )
-
             try:
                 physical = self.storage.head(area, obj.object_key)
             except StorageNotFound:
+                if obj.status == "deleted":
+                    continue
+                if obj.status == "failed" and not references:
+                    continue
+                self._append_stale_state_findings(
+                    findings,
+                    obj,
+                    area,
+                    references,
+                    current_time,
+                )
                 findings.append(
                     StorageFinding(
                         kind=StorageFindingKind.MISSING_PHYSICAL.value,
@@ -341,6 +344,13 @@ class StorageReconcileService:
                 )
                 continue
             except StorageError as exc:
+                self._append_stale_state_findings(
+                    findings,
+                    obj,
+                    area,
+                    references,
+                    current_time,
+                )
                 findings.append(
                     StorageFinding(
                         kind=StorageFindingKind.STORAGE_ERROR.value,
@@ -353,6 +363,14 @@ class StorageReconcileService:
                     )
                 )
                 continue
+
+            self._append_stale_state_findings(
+                findings,
+                obj,
+                area,
+                references,
+                current_time,
+            )
 
             if obj.status == "deleted":
                 findings.append(

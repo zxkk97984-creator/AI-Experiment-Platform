@@ -562,7 +562,21 @@ EXPERIMENT_REVIEW = "experiment_review"
 ASSIGNMENT_PENDING = "assignment_pending"
 ASSIGNMENT_MANUAL_REVIEW = "assignment_manual_review"
 ASSIGNMENT_AI_REVIEW = "assignment_ai_review"
+EXAM_MANUAL_REVIEW = "exam_manual_review"
 EXAM_AI_REVIEW = "exam_ai_review"
+
+
+def _exam_has_active_ai_review_exists():
+    return exists(
+        select(1)
+        .select_from(CodeGrade)
+        .join(ExamAnswer, ExamAnswer.id == CodeGrade.exam_answer_id)
+        .where(
+            ExamAnswer.submission_id == ExamSubmission.id,
+            *_official_ai_review_condition(),
+            ExamAnswer.manual_score_at.is_(None),
+        )
+    )
 
 
 def _resolved_experiment_course_id():
@@ -769,12 +783,25 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int], offering_ids: lis
             manual_review_pending_condition(),
         )
     ) or 0
+    exam_manual_review = db.scalar(
+        select(func.count(func.distinct(ExamSubmission.id)))
+        .select_from(ExamSubmission)
+        .join(Exam, Exam.id == ExamSubmission.exam_id)
+        .join(Course, Course.id == Exam.course_id)
+        .where(
+            ExamSubmission.status == "review_required",
+            ~_exam_has_active_ai_review_exists(),
+            Course.id.in_(owned_ids),
+            Exam.offering_id.in_(offering_ids) if offering_ids else False,
+        )
+    ) or 0
     return {
         EXPERIMENT_PENDING: int(exp_pending_count or 0),
         EXPERIMENT_REVIEW: int(exp_review_count or 0),
         ASSIGNMENT_PENDING: int(assignment_pending),
         ASSIGNMENT_MANUAL_REVIEW: int(assignment_manual_review),
         ASSIGNMENT_AI_REVIEW: int(ai_count),
+        EXAM_MANUAL_REVIEW: int(exam_manual_review),
         EXAM_AI_REVIEW: int(exam_ai_count),
         "overlap": int(overlap),
     }
@@ -785,6 +812,7 @@ def _pending_totals(counts: dict[str, int]) -> tuple[int, int, int, int]:
     review = (
         counts.get(EXPERIMENT_REVIEW, 0)
         + counts.get(ASSIGNMENT_AI_REVIEW, 0)
+        + counts.get(EXAM_MANUAL_REVIEW, 0)
         + counts.get(EXAM_AI_REVIEW, 0)
         + counts.get(ASSIGNMENT_MANUAL_REVIEW, 0)
     )
@@ -809,6 +837,7 @@ def _pending_breakdown(
             unified("assignment", "review_required") + "&review_kind=manual",
         ),
         (ASSIGNMENT_AI_REVIEW, "作业 AI 待复核", "assignment", "review_required", unified("assignment", "review_required")),
+        (EXAM_MANUAL_REVIEW, "考试待人工复核", "exam", "review_required", unified("exam", "review_required")),
         (EXAM_AI_REVIEW, "考试 AI 待复核", "exam", "review_required", unified("exam", "review_required")),
     ]
     return [
@@ -950,6 +979,29 @@ def _teacher_manual_review_rows(db: Session, owned_ids: list[int], offering_ids:
             manual_review_pending_condition(),
         )
         .order_by(Submission.created_at, Submission.id)
+    ).all()
+
+
+def _teacher_exam_manual_review_rows(db: Session, owned_ids: list[int], offering_ids: list[int]):
+    """非 AI 路径进入 review_required 的考试提交（无待复核的 active CodeGrade）。"""
+    return db.execute(
+        select(ExamSubmission, Exam, Course.id, Course.title, Exam.offering_id)
+        .options(
+            load_only(
+                ExamSubmission.id, ExamSubmission.exam_id,
+                ExamSubmission.submitted_at, ExamSubmission.review_required_at,
+            ),
+            load_only(Exam.id, Exam.title, Exam.course_id, Exam.offering_id, Exam.end_at),
+        )
+        .join(Exam, Exam.id == ExamSubmission.exam_id)
+        .join(Course, Course.id == Exam.course_id)
+        .where(
+            ExamSubmission.status == "review_required",
+            ~_exam_has_active_ai_review_exists(),
+            Course.id.in_(owned_ids),
+            Exam.offering_id.in_(offering_ids) if offering_ids else False,
+        )
+        .order_by(ExamSubmission.review_required_at, ExamSubmission.submitted_at, ExamSubmission.id)
     ).all()
 
 
@@ -1222,6 +1274,7 @@ def _assemble_teacher_work_items(
     assignment_manual_rows,
     ai_rows,
     exam_ai_rows,
+    exam_manual_rows=(),
     exam_release_rows,
     deadline_rows,
 ) -> tuple[list[WorkItem], int, dict]:
@@ -1243,6 +1296,9 @@ def _assemble_teacher_work_items(
     for row in exam_ai_rows:
         if row[6] is not None:
             context_offering_ids.add(row[6])
+    for row in exam_manual_rows:
+        if row[4] is not None:
+            context_offering_ids.add(row[4])
     for row in exam_release_rows:
         if row[3] is not None:
             context_offering_ids.add(row[3])
@@ -1457,6 +1513,51 @@ def _assemble_teacher_work_items(
             )
         )
 
+    exam_manual_groups: dict[tuple[int, int | None], dict] = {}
+    for sub, exam, course_id, course_title, row_offering_id in exam_manual_rows:
+        key = (exam.id, row_offering_id)
+        event_time = sub.review_required_at or sub.submitted_at
+        bucket = exam_manual_groups.setdefault(key, {
+            "count": 0, "oldest": event_time, "title": exam.title,
+            "course_id": course_id, "course_title": course_title,
+        })
+        bucket["count"] += 1
+        if event_time is not None and (
+            bucket["oldest"] is None or event_time < bucket["oldest"]
+        ):
+            bucket["oldest"] = event_time
+    for (exam_id, group_offering), bucket in exam_manual_groups.items():
+        route = (
+            "/teacher/submissions/unified?"
+            f"kind=exam&status=review_required&entry_id={exam_id}&course_id={bucket['course_id']}"
+        )
+        if group_offering is not None:
+            route += f"&offering_id={group_offering}"
+        work_items.append(
+            WorkItem(
+                kind="exam_manual_review",
+                id=exam_id,
+                title=f"{bucket['title']} · {bucket['count']} 份待人工复核",
+                course_id=bucket["course_id"],
+                course_title=bucket["course_title"],
+                detail=f"{bucket['count']} 份考试答卷需教师人工复核",
+                count=bucket["count"], status="review_required",
+                pending_text=f"{bucket['count']} 份待人工复核",
+                due_at=None,
+                time_at=bucket["oldest"],
+                urgency=_task_urgency(now, None, bucket["oldest"]),
+                route=route,
+                task_type="exam", status_group="review_required", total=bucket["count"],
+                filter={
+                    "target": "unified", "kind": "exam", "status": "review_required",
+                    "course_id": bucket["course_id"], "entry_id": exam_id,
+                    "entry_type": None, "offering_id": group_offering,
+                },
+                offering_id=group_offering,
+                offering_title=offering_title(group_offering),
+            )
+        )
+
     for exam, course_id, course_title, row_offering_id in exam_release_rows:
         work_items.append(
             WorkItem(
@@ -1527,6 +1628,7 @@ def build_teacher_notification_sources(
     if owned_ids:
         exp_all_rows = _teacher_pending_experiment_rows(db, owned_ids, scoped_offering_ids)
         ai_rows, exam_ai_rows = _teacher_pending_ai_rows(db, owned_ids, scoped_offering_ids)
+        exam_manual_rows = _teacher_exam_manual_review_rows(db, owned_ids, scoped_offering_ids)
         assignment_pending_rows = _teacher_pending_assignment_rows(db, owned_ids, scoped_offering_ids)
         assignment_manual_rows = _teacher_manual_review_rows(db, owned_ids, scoped_offering_ids)
         exam_release_rows = _teacher_pending_exam_release_rows(db, owned_ids, now, scoped_offering_ids)
@@ -1551,6 +1653,7 @@ def build_teacher_notification_sources(
             assignment_manual_rows=assignment_manual_rows,
             ai_rows=ai_rows,
             exam_ai_rows=exam_ai_rows,
+            exam_manual_rows=exam_manual_rows,
             exam_release_rows=exam_release_rows,
             deadline_rows=deadline_rows,
         )
@@ -1573,7 +1676,8 @@ def build_teacher_dashboard(
     managed: list[ManagedCourse] = []
     bucket_counts: dict[str, int] = {
         EXPERIMENT_PENDING: 0, EXPERIMENT_REVIEW: 0, ASSIGNMENT_PENDING: 0,
-        ASSIGNMENT_MANUAL_REVIEW: 0, ASSIGNMENT_AI_REVIEW: 0, EXAM_AI_REVIEW: 0, "overlap": 0,
+        ASSIGNMENT_MANUAL_REVIEW: 0, ASSIGNMENT_AI_REVIEW: 0,
+        EXAM_MANUAL_REVIEW: 0, EXAM_AI_REVIEW: 0, "overlap": 0,
     }
     work_items_total = 0
     scoped_offering_ids = _resolve_teacher_scope(
@@ -1622,6 +1726,7 @@ def build_teacher_dashboard(
             elif status == "pending_grading":
                 pending_exp_rows.append(row)
         ai_rows, exam_ai_rows = _teacher_pending_ai_rows(db, owned_ids, scoped_offering_ids)
+        exam_manual_rows = _teacher_exam_manual_review_rows(db, owned_ids, scoped_offering_ids)
         assignment_pending_rows = _teacher_pending_assignment_rows(db, owned_ids, scoped_offering_ids)
         assignment_manual_rows = _teacher_manual_review_rows(db, owned_ids, scoped_offering_ids)
         exam_release_rows = _teacher_pending_exam_release_rows(
@@ -1637,6 +1742,7 @@ def build_teacher_dashboard(
         review_keys.update(("submission", sub.id) for sub, *_ in assignment_manual_rows)
         exam_review_submissions = {row[7] for row in exam_ai_rows if row[7] is not None}
         review_keys.update(("exam_submission", ident) for ident in exam_review_submissions)
+        review_keys.update(("exam_submission", sub.id) for sub, *_ in exam_manual_rows)
         overlap_keys = pending_keys & review_keys
 
         bucket_counts = {
@@ -1645,6 +1751,7 @@ def build_teacher_dashboard(
             ASSIGNMENT_PENDING: len(assignment_pending_rows),
             ASSIGNMENT_MANUAL_REVIEW: len(assignment_manual_rows),
             ASSIGNMENT_AI_REVIEW: len(ai_rows),
+            EXAM_MANUAL_REVIEW: len(exam_manual_rows),
             EXAM_AI_REVIEW: len(exam_review_submissions),
             "overlap": len(overlap_keys),
         }
@@ -1679,6 +1786,7 @@ def build_teacher_dashboard(
             assignment_manual_rows=assignment_manual_rows,
             ai_rows=ai_rows,
             exam_ai_rows=exam_ai_rows,
+            exam_manual_rows=exam_manual_rows,
             exam_release_rows=exam_release_rows,
             deadline_rows=deadline_rows,
         )
@@ -1694,6 +1802,8 @@ def build_teacher_dashboard(
         for _cg, _s, _a, course_id, _ct, _n, _oid in ai_rows:
             ai_by_course[course_id] = ai_by_course.get(course_id, 0) + 1
         for _sub, _assignment, course_id, _ct, _oid in assignment_manual_rows:
+            manual_by_course[course_id] = manual_by_course.get(course_id, 0) + 1
+        for _sub, _exam, course_id, _ct, _oid in exam_manual_rows:
             manual_by_course[course_id] = manual_by_course.get(course_id, 0) + 1
         for _cg, _ans, _e, course_id, _ct, _uname, _oid, exam_submission_id in exam_ai_rows:
             exam_submissions_by_course.setdefault(course_id, set()).add(exam_submission_id)

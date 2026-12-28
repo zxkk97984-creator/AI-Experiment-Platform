@@ -626,11 +626,7 @@ def _active_task_projection(db: Session, record: ExperimentRecord,
             "cell_id": execution.cell_id,
             "progress": {"index": index, "total": max(queued, 1)},
         }
-    check = db.scalar(select(LabRun).where(
-        LabRun.record_id == record.id,
-        LabRun.kind == LAB_RUN_STAGE_CHECK,
-        LabRun.status.in_(ACTIVE_LAB_RUN_STATUSES),
-    ).order_by(LabRun.id.desc()))
+    check = active_stage_check(db, record.id)
     if check is not None:
         snapshot = check.snapshot or {}
         return {
@@ -685,6 +681,36 @@ def _public_datasets(db: Session, ctx: ProgressionContext) -> list[dict]:
     }]
 
 
+def _record_is_read_only(db: Session, record: ExperimentRecord) -> bool:
+    """判断记录当前是否受只读教学班/关闭学期、未开放/已截止窗口或截止时间限制。"""
+    from app.models import AcademicTerm, CourseOffering, OfferingExperiment, TeachingClass
+    from app.services import offering_service as offering_scope
+
+    delivery = None
+    if record.offering_id and (record.lesson_id or record.module_id):
+        delivery = db.scalar(select(OfferingExperiment).where(
+            OfferingExperiment.offering_id == record.offering_id,
+            OfferingExperiment.entry_kind == ("lesson" if record.lesson_id else "module"),
+            OfferingExperiment.entry_id == (record.lesson_id or record.module_id),
+        ))
+    offering_obj = db.get(CourseOffering, record.offering_id) if record.offering_id else None
+    term_obj = (db.get(AcademicTerm, offering_obj.academic_term_id)
+                if offering_obj and offering_obj.academic_term_id else None)
+    klass_obj = (db.get(TeachingClass, offering_obj.teaching_class_id)
+                 if offering_obj and offering_obj.teaching_class_id else None)
+    if offering_obj is not None and offering_scope.offering_read_only(offering_obj, term_obj, klass_obj):
+        return True
+    if delivery is not None and delivery.status != "published":
+        return True
+    window = offering_scope.experiment_window_info(delivery)
+    if not window["is_open"]:
+        return True
+    deadline, _ = offering_scope.submission_deadline(db, record, delivery)
+    if deadline and offering_scope.utc_now() >= deadline:
+        return True
+    return False
+
+
 def progression_read(db: Session, record: ExperimentRecord) -> dict:
     """学生公开进度响应（前端契约；不含任何私有判据）。"""
     ctx = load_context(db, record)
@@ -720,9 +746,10 @@ def progression_read(db: Session, record: ExperimentRecord) -> dict:
             "checks": stage_state.checks,
         })
     kernel = kernel_state(ctx)
-    can_edit = operation is None
-    can_execute = operation is None and kernel not in ("needs_recovery", "unavailable")
-    can_submit = operation is None and all_required_passed and kernel != "unavailable"
+    read_only = _record_is_read_only(db, record)
+    can_edit = (not read_only) and operation is None
+    can_execute = (not read_only) and operation is None and kernel not in ("needs_recovery", "unavailable")
+    can_submit = (not read_only) and operation is None and all_required_passed and kernel != "unavailable"
     return {
         "enabled": True,
         "mode": ctx.progression.mode,

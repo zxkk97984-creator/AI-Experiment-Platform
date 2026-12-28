@@ -21,11 +21,19 @@ def history_owner(client, db_session_factory):
     return owner, auth_header(login(client, owner.username)[0]), auth_header(login(client, stranger.username)[0])
 
 
-def seed_exam(factory, owner, *, visible=False, status='graded'):
+def seed_exam(factory, owner, *, visible=False, status='graded', review_released=False):
     course_id = make_course(factory)
     with factory() as db:
-        exam = Exam(course_id=course_id, title='Historical exam', status='published',
-                    duration_minutes=60, show_score_after_grading=visible)
+        exam = Exam(
+            course_id=course_id,
+            title='Historical exam',
+            status='published',
+            duration_minutes=60,
+            show_score_after_grading=visible,
+            show_questions_after_review=review_released,
+            show_answers_after_review=review_released,
+            review_released_at=utc_now() if review_released else None,
+        )
         db.add(exam)
         db.flush()
         question = ExamQuestion(exam_id=exam.id, question_type='code', prompt='PRIVATE PROMPT',
@@ -49,10 +57,24 @@ def seed_exam(factory, owner, *, visible=False, status='graded'):
 ])
 def test_exam_total_and_answer_scores_share_visibility_gate(client, db_session_factory, history_owner, visible, status, score):
     owner, headers, stranger = history_owner
-    submission_id, _ = seed_exam(db_session_factory, owner, visible=visible, status=status)
+    submission_id, _ = seed_exam(db_session_factory, owner, visible=visible, status=status, review_released=False)
     listing = client.get(API, headers=headers, params={'kind': 'exam'})
     assert listing.status_code == 200, listing.text
     assert listing.json()['items'][0]['score'] == score
+    # Before review release, per-question answers and scores stay hidden (BIZ-01).
+    before_release = client.get(f'{API}/exam/{submission_id}', headers=headers)
+    assert before_release.status_code == 200, before_release.text
+    assert before_release.json()['score'] == score
+    assert before_release.json()['answers'] == []
+
+    # Once review is released with questions/answers enabled, per-question scores share the total score visibility gate.
+    with db_session_factory() as db:
+        sub = db.get(ExamSubmission, submission_id)
+        exam = db.get(Exam, sub.exam_id)
+        exam.review_released_at = utc_now()
+        exam.show_questions_after_review = True
+        exam.show_answers_after_review = True
+        db.commit()
     detail = client.get(f'{API}/exam/{submission_id}', headers=headers)
     assert detail.status_code == 200, detail.text
     body = detail.json()

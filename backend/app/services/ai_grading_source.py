@@ -49,7 +49,7 @@ def accept_legacy_publication(db, grade, target, version, target_kind):
                 or not math.isfinite(grade.scaled_score)
                 or not math.isclose(grade.scaled_score, grade.final_score_100 / 100 * points, abs_tol=1e-8)):
             return False
-        expected = round_score(grade.scaled_score)
+        expected = round_score(grade.scaled_score, points=points)
     else:
         manual = (target.result_details or {}).get("manual_review")
         if isinstance(manual, dict) and manual.get("score") is not None:

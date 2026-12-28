@@ -239,7 +239,7 @@ function openSourceExperiment() {
   if (!sourceExperimentLink.value) return
   router.push(sourceExperimentLink.value.to)
 }
-const isReadonly = computed(() => (!isAdmin.value && Boolean(context.isReadonly.value)) || payloadReadonly.value)
+const isReadonly = computed(() => payloadReadonly.value)
 const blockedReason = computed(() => {
   if (accessLost.value) return '你已无权查看或修改这份提交的最新评分；本页草稿仅保留在本机，不会自动上传。'
   if (isReadonly.value) return '当前学期已关闭或教学班只读，不能修改评分。'
@@ -364,7 +364,8 @@ async function loadQueue() {
       }
       for (const key of ['course_id', 'entry_id']) if (params[key]) params[key] = Number(params[key])
       if (!params.sort) params.sort = 'submitted_desc'
-      if (!params.review_status) params.review_status = 'pending'
+      if (params.review_status === 'all') delete params.review_status
+      else if (!params.review_status) params.review_status = 'pending'
       const res = await experimentsAPI.listSubmissions(params)
       const rows = Array.isArray(res.data?.items) ? res.data.items : []
       queueItems.value = rows.map((row) => ({
@@ -519,16 +520,26 @@ function adoptConflictCurrent() {
   showToast('已采用当前生效版本，可在此基础修改', 'info')
 }
 
-async function reconfirmConflict() {
+async function reconfirmConflict(options = {}) {
   if (!pendingPublish || conflict.submitting || saving.value) return
   const revision = Number.isInteger(conflict.currentRevision) ? conflict.currentRevision : conflict.current?.review_revision
   if (!Number.isInteger(revision)) {
     conflict.submitError = '当前版本缺少修订号，请刷新详情后再试；本页草稿已保留。'
     return
   }
+  const extraReason = typeof options?.reason === 'string' ? options.reason.trim() : ''
+  const currentScore = conflict.current?.score
+  const nextScore = 'score' in pendingPublish.payload ? pendingPublish.payload.score : null
+  const reasonNeeded = currentScore != null && nextScore != null && Number(nextScore) !== Number(currentScore)
+  const mergedReason = extraReason || String(pendingPublish.payload.reason || '').trim()
+  if (reasonNeeded && !mergedReason) {
+    conflict.submitError = '已有分数再次改分时必须填写改分原因。'
+    return
+  }
   conflict.submitting = true
   conflict.submitError = ''
   const basePayload = { ...pendingPublish.payload, expected_revision: revision }
+  if (mergedReason) basePayload.reason = mergedReason
   delete basePayload.operation_id
   const signature = JSON.stringify(basePayload)
   if (!reconfirmOperation || reconfirmOperation.signature !== signature) {

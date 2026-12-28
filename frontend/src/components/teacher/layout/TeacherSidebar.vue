@@ -19,8 +19,18 @@ const termOpen = ref(false)
 const termMenu = ref(null)
 const termButton = ref(null)
 
+function termStatusHint(term) {
+  const status = String(term?.status || '').toLowerCase()
+  if (['closed', 'archived', 'ended'].includes(status)) return '已关闭 · 只读'
+  if (status === 'planned') return '计划中'
+  return ''
+}
+function isOfferingReadonly(offering) {
+  return Boolean(offering?.read_only || offering?.readonly || offering?.is_readonly || offering?.can_write === false)
+}
+
 const currentTermLabel = computed(() => context.currentTerm.value?.name || (context.state.loading ? '正在加载学期…' : '选择学期'))
-const currentTermReadonly = computed(() => context.isReadonly.value)
+const currentTermHint = computed(() => termStatusHint(context.currentTerm.value))
 const offerings = computed(() => context.visibleOfferings.value)
 const accountMode = computed(() => ['TeacherNotifications', 'TeacherSettings', 'Profile', 'ChangePassword'].includes(route.name))
 const academicMode = computed(() => (
@@ -131,12 +141,12 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOutside))
     </template>
     <template v-else>
     <button ref="termButton" type="button" class="ta-side-term" aria-haspopup="listbox" :aria-expanded="termOpen" @click="toggleTerms">
-      <span>{{ currentTermLabel }}<small v-if="currentTermReadonly" style="display:block;color:#9a5a16;font-size:12px;font-weight:400">已关闭 · 只读</small></span>
+      <span>{{ currentTermLabel }}<small v-if="currentTermHint" style="display:block;color:#9a5a16;font-size:12px;font-weight:400">{{ currentTermHint }}</small></span>
       <AppIcon name="chevron-down" :size="18" />
     </button>
     <div v-if="termOpen" ref="termMenu" class="ta-menu" role="listbox" tabindex="-1" aria-label="选择学期" style="left:0;right:auto;width:230px" @keydown="onTermKey">
       <button v-for="term in context.state.terms" :key="term.id" type="button" role="option" class="ta-menu-item" :class="{ 'is-selected': term.id === context.state.termId }" :aria-selected="term.id === context.state.termId" @click="chooseTerm(term)">
-        <span>{{ term.name }}<small v-if="term.status !== 'active'">已关闭 · 只读</small></span>
+        <span>{{ term.name }}<small v-if="termStatusHint(term)">{{ termStatusHint(term) }}</small></span>
         <AppIcon v-if="term.id === context.state.termId" name="check" :size="16" />
       </button>
       <p v-if="!context.state.loading && !context.state.terms.length" class="ta-help" style="padding:10px 16px">暂无可选学期</p>
@@ -149,7 +159,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', closeOutside))
     </div>
     <ul v-else-if="offerings.length" class="ta-side-list">
       <li v-for="offering in offerings" :key="offering.id">
-        <button type="button" class="ta-side-item" :class="{ 'is-active': offering.id === context.state.offeringId, 'is-readonly': offering.readonly || offering.is_readonly }" :aria-pressed="offering.id === context.state.offeringId" @click="chooseOffering(offering)">
+        <button type="button" class="ta-side-item" :class="{ 'is-active': offering.id === context.state.offeringId, 'is-readonly': isOfferingReadonly(offering) }" :aria-pressed="offering.id === context.state.offeringId" @click="chooseOffering(offering)">
           <strong>{{ offering.title || offering.course_title || '未命名教学班' }}</strong>
           <small>{{ offeringLabel(offering) }}</small>
           <small v-if="offeringState(offering)">{{ offeringState(offering) }}</small>

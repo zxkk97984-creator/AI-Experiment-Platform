@@ -31,6 +31,7 @@ const VALID_SORTS = ['submitted_desc', 'submitted_asc']
 
 function parseReviewStatus(raw) {
   const direct = readString(raw.review_status, '')
+  if (direct === 'all') return ''
   if (['pending', 'graded', ''].includes(direct) && raw.review_status != null) return direct
   const unified = readString(raw.status, '')
   if (unified === 'graded') return 'graded'
@@ -84,8 +85,7 @@ const backTo = computed(() => {
     ? candidate
     : defaultUnified.value
 })
-const contextReadonly = computed(() => !isAdmin.value && Boolean(context.isReadonly.value))
-const isReadonly = computed(() => contextReadonly.value || payloadReadonly.value ||
+const isReadonly = computed(() => payloadReadonly.value ||
   ['1', 'true'].includes(readString(route.query?.readonly, '')))
 
 const entryOptions = computed(() => {
@@ -155,7 +155,7 @@ function currentQueryObject() {
     course_id: filters.courseId,
     entry_id: filters.entry ? filters.entry.id : '',
     entry_type: filters.entry?.entryType || '',
-    review_status: filters.reviewStatus !== 'pending' ? filters.reviewStatus : '',
+    review_status: filters.reviewStatus === '' ? 'all' : (filters.reviewStatus !== 'pending' ? filters.reviewStatus : ''),
     sort: filters.sort !== 'submitted_desc' ? filters.sort : '',
     page: page.value > 1 ? page.value : '',
     return_to: returnTo.value,
@@ -270,7 +270,7 @@ function clearFilters() {
   }
   filters.courseId = ''
   filters.entry = null
-  filters.reviewStatus = ''
+  filters.reviewStatus = 'pending'
   filters.sort = 'submitted_desc'
   reloadFromFirstPage()
 }

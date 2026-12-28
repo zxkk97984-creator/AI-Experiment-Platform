@@ -483,13 +483,17 @@ def enroll_course(
         raise api_error(400, "COURSE_NOT_PUBLISHED", "课程尚未发布")
     from app.services.offering_service import student_offering_ids
     from app.services.roster_service import sync_course_enrollment_projection
-    if not student_offering_ids(db, current_user.id, course_id):
+    if not student_offering_ids(db, current_user.id, course_id, current_only=True):
+        if student_offering_ids(db, current_user.id, course_id, current_only=False):
+            raise api_error(409, "OFFERING_READ_ONLY", "所属学期已关闭，当前教学班只读")
         raise api_error(403, "OFFERING_REQUIRED", "课程名单由管理员授课安排授权，请联系管理员")
     # Compatibility projection only. OfferingEnrollment remains the sole authority.
     sync_course_enrollment_projection(db, course_id, only_student_id=current_user.id)
     db.commit()
     enrollment = db.scalar(select(CourseEnrollment).where(
         CourseEnrollment.course_id == course_id, CourseEnrollment.student_id == current_user.id))
+    if enrollment is None:
+        raise api_error(409, "OFFERING_READ_ONLY", "当前没有可写入的在读教学班选课记录")
     db.refresh(enrollment)
     return enrollment
 

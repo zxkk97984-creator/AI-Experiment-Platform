@@ -85,6 +85,19 @@ def test_grading_messages_do_not_leak_rubric_raw_response():
     assert "raw_response" not in user_msg.lower()
 
 
+def test_grade_example_is_valid_json_with_scores_matching_all_items():
+    import json
+
+    from app.schemas.ai_grading import AIGradeResponse
+
+    system = build_grading_messages(rubric={}, question={}, code="", deterministic={},
+                                    static_analysis={})[0]["content"]
+    example = AIGradeResponse.model_validate(json.loads(system.split("## 输出格式", 1)[1].split("\n", 2)[2]))
+    for dimension in (example.algorithm, example.code_quality):
+        assert sum(i.max_score for i in dimension.items) == dimension.dimension_max
+        assert sum(i.score for i in dimension.items) == dimension.dimension_score
+
+
 def test_grading_messages_pin_database_locked_rubric_version():
     """评分请求必须使用数据库锁定版本，而不是 rubric_json 中陈旧的版本 1。"""
     messages = build_grading_messages(

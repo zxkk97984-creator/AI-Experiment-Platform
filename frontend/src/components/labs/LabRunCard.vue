@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { labsAPI } from '../../api/labs.js'
 import { formatDateTime } from '../../utils/format.js'
 import { errorMessage, formatMetric, isActive, metricLabels, statusLabel } from './labHelpers.js'
@@ -21,25 +21,44 @@ let logTimer
 let disposed = false
 let expanded = false
 let logPolls = 0
+let runGeneration = 0
 async function loadLogs() {
   if (disposed || logLoading.value) return
+  const currentRunId = props.run.id
+  const gen = runGeneration
   clearTimeout(logTimer)
   logLoading.value = true
   try {
-    const { data } = await labsAPI.getRun(props.run.id)
-    if (disposed) return
+    const { data } = await labsAPI.getRun(currentRunId)
+    if (disposed || gen !== runGeneration || props.run.id !== currentRunId) return
     fetchedLogs.value = data.logs || ''
     detailResult.value = data.result || {}
     logError.value = ''
     if (expanded && isActive(data.status) && logPolls++ < 360) logTimer = setTimeout(loadLogs, 5000)
-  } catch (e) { logError.value = errorMessage(e, '日志加载失败') }
-  finally { logLoading.value = false }
+  } catch (e) {
+    if (disposed || gen !== runGeneration || props.run.id !== currentRunId) return
+    logError.value = errorMessage(e, '日志加载失败')
+  } finally {
+    if (gen === runGeneration) logLoading.value = false
+  }
 }
 function toggleLogs(event) {
   expanded = event.target.open
   clearTimeout(logTimer)
   if (expanded) { logPolls = 0; loadLogs() }
 }
+watch(() => props.run?.id, (nextId, prevId) => {
+  if (nextId === prevId) return
+  runGeneration += 1
+  clearTimeout(logTimer)
+  logTimer = null
+  logPolls = 0
+  logLoading.value = false
+  fetchedLogs.value = null
+  detailResult.value = null
+  logError.value = ''
+  if (expanded && nextId != null) loadLogs()
+})
 onBeforeUnmount(() => { disposed = true; clearTimeout(logTimer) })
 </script>
 <template>

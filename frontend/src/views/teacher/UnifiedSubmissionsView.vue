@@ -79,8 +79,7 @@ const filterOptions = reactive({ courses: [], entries: [], offerings: [] })
 const area = computed(() => (String(route.path || '').startsWith('/admin') ? 'admin' : 'teacher'))
 const isAdmin = computed(() => area.value === 'admin')
 const listPath = computed(() => `${rolePrefix(area.value)}/submissions/unified`)
-const contextReadonly = computed(() => !isAdmin.value && Boolean(context.isReadonly.value))
-const isReadonly = computed(() => contextReadonly.value || payloadReadonly.value ||
+const isReadonly = computed(() => payloadReadonly.value ||
   ['1', 'true'].includes(readString(route.query?.readonly, '')))
 
 const statusMap = {

@@ -110,10 +110,32 @@ def history_detail(kind: Literal['assignment', 'exam', 'experiment'], submission
         # Do not expose raw judge stdout, stderr or hidden-test details.
     elif kind == 'exam':
         exam_submission = db.get(ExamSubmission, submission_id)
+        exam = db.scalar(
+            select(Exam).where(Exam.id == exam_submission.exam_id)
+            .execution_options(teaching_history=True)
+        )
         result['task_route'] = f'/student/exams/{exam_submission.exam_id}'
-        answers = db.scalars(select(ExamAnswer).where(ExamAnswer.submission_id == submission_id).order_by(ExamAnswer.id)).all()
-        result['answers'] = [{'question_id': a.question_id, 'code': a.code_answer, 'selected_options': a.selected_options,
-                              'text_answers': a.text_answers, 'score': a.score if row['score'] is not None else None} for a in answers]
+        score_visible = row['score'] is not None
+        review_released = bool(exam and exam.review_released_at)
+        questions_visible = bool(review_released and exam.show_questions_after_review)
+        answer_scores_visible = bool(score_visible and review_released and exam.show_answers_after_review)
+        result['review_released'] = review_released
+        if questions_visible:
+            answers = db.scalars(
+                select(ExamAnswer).where(ExamAnswer.submission_id == submission_id).order_by(ExamAnswer.id)
+            ).all()
+            result['answers'] = [
+                {
+                    'question_id': a.question_id,
+                    'code': a.code_answer,
+                    'selected_options': a.selected_options,
+                    'text_answers': a.text_answers,
+                    'score': a.score if answer_scores_visible else None,
+                }
+                for a in answers
+            ]
+        else:
+            result['answers'] = []
     else:
         submission = db.get(ExperimentSubmission, submission_id)
         record = submission.record

@@ -276,14 +276,17 @@ function stageBadgeForCell(cell) {
 }
 
 function runAllCells() {
+  if (store.recordReadOnly) return
   if (staged.value) progression.runAll()
   else store.executeAllCells()
 }
 function cancelRun() {
+  if (store.recordReadOnly) return
   if (staged.value) progression.cancelActive()
   else store.cancelExecution()
 }
 async function submit() {
+  if (store.recordReadOnly) return
   if (staged.value) await stagePanel.value?.submitStages()
   else if (labEnabled.value || store.labEnabled) await labPanel.value?.submit()
   else await store.submitExperiment()
@@ -636,7 +639,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
           v-if="staged"
           type="button"
           class="ws-btn desktop-only-btn"
-          :disabled="!store.dirty || store.saving || store.conflict"
+          :disabled="store.recordReadOnly || !store.dirty || store.saving || store.conflict"
           @click="store.flushSave()"
         >
           保存草稿
@@ -645,7 +648,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
           v-else-if="mode === 'lesson'"
           type="button"
           class="ws-btn desktop-only-btn"
-          :disabled="store.executingCellId !== null"
+          :disabled="store.recordReadOnly || store.executingCellId !== null"
           @click="runAllCells"
         >
           运行全部
@@ -654,7 +657,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
           v-else
           type="button"
           class="ws-btn desktop-only-btn"
-          :disabled="!store.dirty || store.saving || store.conflict"
+          :disabled="store.recordReadOnly || !store.dirty || store.saving || store.conflict"
           @click="store.flushSave()"
         >
           保存草稿
@@ -664,7 +667,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
           v-if="staged"
           type="button"
           class="ws-btn ws-btn-primary desktop-only-btn"
-          :disabled="!progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || executionPaused"
+          :disabled="store.recordReadOnly || !progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || executionPaused"
           @click="progression.currentStage && progression.runStage(progression.currentStage.id)"
         >
           检查本关
@@ -698,7 +701,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
               type="button"
               class="ws-menu-item menu-item"
               role="menuitem"
-              :disabled="staged ? progression.busy : store.executingCellId !== null"
+              :disabled="store.recordReadOnly || (staged ? (progression.busy || !progression.canExecute) : store.executingCellId !== null)"
               @click="runAllCells(); showMenu = false"
             >
               全部运行
@@ -707,7 +710,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
               type="button"
               class="ws-menu-item menu-item"
               role="menuitem"
-              :disabled="staged ? !progression.canCancelActive() : !store.executingCellId"
+              :disabled="store.recordReadOnly || (staged ? !progression.canCancelActive() : !store.executingCellId)"
               @click="cancelRun(); showMenu = false"
             >
               中断运行
@@ -716,6 +719,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
               type="button"
               class="ws-menu-item menu-item"
               role="menuitem"
+              :disabled="store.recordReadOnly"
               @click="store.restartKernel(); showMenu = false"
             >
               重启 Kernel
@@ -724,7 +728,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
               type="button"
               class="ws-menu-item menu-item"
               role="menuitem"
-              :disabled="!store.dirty"
+              :disabled="store.recordReadOnly || !store.dirty"
               @click="store.flushSave(); showMenu = false"
             >
               强制保存
@@ -763,13 +767,13 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
         v-if="!staged && mode === 'module'"
         type="button"
         class="strip-action"
-        :disabled="store.executingCellId !== null"
+        :disabled="store.recordReadOnly || store.executingCellId !== null"
         @click="runAllCells"
       >
         运行全部
       </button>
       <button
-        v-if="staged ? progression.canCancelActive() : Boolean(store.executingCellId)"
+        v-if="!store.recordReadOnly && (staged ? progression.canCancelActive() : Boolean(store.executingCellId))"
         type="button"
         class="strip-action is-warning"
         @click="cancelRun"
@@ -985,7 +989,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
           v-else
           type="button"
           class="ws-btn ws-btn-primary"
-          :disabled="!progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || executionPaused"
+          :disabled="store.recordReadOnly || !progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || executionPaused"
           @click="progression.currentStage && progression.runStage(progression.currentStage.id)"
         >检查本关</button>
       </template>
@@ -993,7 +997,7 @@ defineExpose({ scrollToCell, focusStage, scrollToSection, selectedStageId })
         <button
           type="button"
           class="ws-link"
-          :disabled="!store.dirty || store.saving || store.conflict"
+          :disabled="store.recordReadOnly || !store.dirty || store.saving || store.conflict"
           @click="store.flushSave()"
         >{{ store.saving ? '保存中…' : store.dirty ? '保存草稿' : '已保存' }}</button>
         <button

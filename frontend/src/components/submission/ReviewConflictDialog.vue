@@ -23,6 +23,7 @@ const props = defineProps({
 const emit = defineEmits(['update:modelValue', 'adopt-current', 'reconfirm', 'close'])
 
 const reconfirming = ref(false)
+const reconfirmReason = ref('')
 const copied = ref(false)
 const copyFailed = ref(false)
 let copyTimer = null
@@ -58,6 +59,20 @@ const currentFeedbackText = computed(() => {
 const draftScoreText = computed(() => draft.value.scoreText || '未填写')
 const draftFeedbackText = computed(() => draft.value.feedback || '—')
 const draftFeedbackCopyable = computed(() => Boolean(String(draft.value.feedback || '').trim()))
+const draftHasReason = computed(() => Boolean(String(draft.value.reason || '').trim()))
+const draftNumericScore = computed(() => {
+  if (draft.value.score != null && Number.isFinite(Number(draft.value.score))) return Number(draft.value.score)
+  return null
+})
+const scoreChangesCurrent = computed(() => {
+  if (current.value?.score == null) return false
+  if (draft.value.scoreChanged === false) return false
+  if (draftNumericScore.value == null) return false
+  return draftNumericScore.value !== Number(current.value.score)
+})
+const needsReason = computed(() => scoreChangesCurrent.value && !draftHasReason.value)
+const reasonMissing = computed(() => needsReason.value && !reconfirmReason.value.trim())
+const effectiveReason = computed(() => (needsReason.value ? reconfirmReason.value.trim() : String(draft.value.reason || '').trim()))
 const reconfirmDisabledReason = computed(() => {
   if (props.loadingCurrent) return '正在读取当前生效版本，请稍候。'
   if (props.permissionLost) return '你已无权查看这份提交的最新评分，不能重新提交。'
@@ -70,6 +85,7 @@ const reconfirmDisabledReason = computed(() => {
 watch(() => props.modelValue, (open) => {
   if (open) {
     reconfirming.value = false
+    reconfirmReason.value = ''
     copied.value = false
     copyFailed.value = false
   }
@@ -83,6 +99,7 @@ watch(() => [props.currentRevision, props.current, props.permissionLost, props.l
 function close() {
   if (props.submitting) return
   reconfirming.value = false
+  reconfirmReason.value = ''
   emit('update:modelValue', false)
   emit('close', 'cancel')
 }
@@ -95,8 +112,8 @@ function startReconfirm() {
   reconfirming.value = true
 }
 function confirmReconfirm() {
-  if (!canReconfirm.value || !reconfirming.value) return
-  emit('reconfirm')
+  if (!canReconfirm.value || !reconfirming.value || reasonMissing.value) return
+  emit('reconfirm', effectiveReason.value ? { reason: effectiveReason.value } : {})
 }
 
 async function copyDraftFeedback() {
@@ -209,10 +226,22 @@ function fallbackCopy(text) {
           （评分人：{{ currentName }}，时间：{{ currentTime }}）为最新版本，重新提交本页草稿：
           <strong>{{ draftScoreText }}</strong> 分{{ draftFeedbackText !== '—' ? '，并更新教师反馈' : '' }}。
         </p>
+        <div v-if="needsReason" class="sm-reconfirm-reason">
+          <label for="conflict-reconfirm-reason">改分原因（必填）</label>
+          <textarea
+            id="conflict-reconfirm-reason"
+            v-model="reconfirmReason"
+            class="ta-textarea"
+            rows="2"
+            :disabled="props.submitting"
+            placeholder="当前已存在生效分数，覆盖为新分数时必须填写改分原因"
+          ></textarea>
+          <p v-if="reasonMissing" class="ta-help sm-reconfirm-reason-hint">请填写改分原因后再确认重新提交。</p>
+        </div>
         <p class="ta-help">这是一次新的重审提交，不会自动通过；若期间再次被更新，仍需重新核对。</p>
         <div class="sm-reconfirm-actions">
           <button type="button" class="ta-btn ta-btn-ghost" :disabled="props.submitting" @click="reconfirming = false">返回核对</button>
-          <button type="button" class="ta-btn ta-btn-primary sm-reconfirm-submit" :disabled="props.submitting" @click="confirmReconfirm">
+          <button type="button" class="ta-btn ta-btn-primary sm-reconfirm-submit" :disabled="props.submitting || reasonMissing" @click="confirmReconfirm">
             {{ props.submitting ? '正在重新提交…' : '确认重新提交' }}
           </button>
         </div>
@@ -266,6 +295,9 @@ function fallbackCopy(text) {
 .sm-reconfirm { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid #b9cdbf; border-radius: 5px; background: #f3f8f4; }
 .sm-reconfirm h3 { margin: 0; font-size: 15px; color: #1c4534; }
 .sm-reconfirm p { margin: 0; color: #2e443a; font-size: 13px; line-height: 1.7; }
+.sm-reconfirm-reason { display: flex; flex-direction: column; gap: 6px; margin-top: 2px; }
+.sm-reconfirm-reason label { color: #1c4534; font-size: 13px; font-weight: 500; }
+.sm-reconfirm-reason-hint { margin: 0; color: #8a5417; font-size: 12px; }
 .sm-reconfirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
 .sm-copy-status { margin: 0; color: #2f6a52; font-size: 12px; }
 .sm-foot-spacer { flex: 1; }

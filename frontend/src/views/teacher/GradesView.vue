@@ -50,6 +50,7 @@ const initialPageSize = Number.parseInt(initialQuery.size ?? initialQuery.page_s
 
 const grades = ref([])
 const exam = ref({})
+const payloadReadonly = ref(false)
 const summary = ref({ ...DEFAULT_SUMMARY })
 const distribution = ref([])
 const loading = ref(true)
@@ -89,7 +90,7 @@ const pagedGrades = computed(() => grades.value)
 const normalizedSummary = computed(() => normalizeGradeSummary(summary.value, exam.value))
 const counts = computed(() => normalizedSummary.value.counts)
 const hasFilter = computed(() => statusFilter.value !== 'all' || scoreFilter.value !== 'all' || Boolean(search.applied.value))
-const canControl = computed(() => !exam.value?.readonly && !exam.value?.is_readonly)
+const canControl = computed(() => !payloadReadonly.value && !exam.value?.read_only && !exam.value?.readonly && !exam.value?.is_readonly)
 const validSamples = computed(() => normalizedSummary.value.calculable)
 const distributionRows = computed(() => (distribution.value || []).filter(item => !String(item?.label || '').includes('满分未知') && !String(item?.label || '').includes('缺满分')))
 const hasScoreDistribution = computed(() => distributionHasSamples(distributionRows.value))
@@ -154,7 +155,7 @@ const reviewBlock = computed(() => reviewBlockedReason({
   counts: { inProgress: counts.value.inProgress },
   now: currentServerMs.value,
 }))
-const canReleaseReview = computed(() => Boolean(!loading.value && !loadError.value && !reviewReleased.value && !reviewBlock.value))
+const canReleaseReview = computed(() => Boolean(canControl.value && !loading.value && !loadError.value && !reviewReleased.value && !reviewBlock.value))
 const policyPreview = computed(() => {
   const lines = []
   if (exam.value?.show_score_after_grading) {
@@ -230,6 +231,10 @@ function applyGradeData(data) {
   grades.value = data.items || []
   total.value = Number(data.total ?? grades.value.length)
   exam.value = data.exam || {}
+  payloadReadonly.value = Boolean(
+    data.read_only ?? data.readonly ?? data.is_readonly
+    ?? data.exam?.read_only ?? data.exam?.readonly ?? data.exam?.is_readonly ?? false,
+  )
   summary.value = { ...DEFAULT_SUMMARY, ...(data.summary || {}) }
   distribution.value = data.distribution || []
 }
@@ -294,8 +299,9 @@ function clearFilters() {
   load()
 }
 function clearSearch() {
+  const hadApplied = Boolean(search.applied.value)
   search.clear()
-  if (!search.applied.value) applyFilters()
+  if (!hadApplied) applyFilters()
 }
 function changePage(nextPage) {
   if (nextPage < 1 || nextPage > pageCount.value || nextPage === page.value) return
@@ -360,9 +366,25 @@ function errorMessage(error, fallback) {
   return error?.response?.data?.detail?.message || error?.message || fallback
 }
 async function freshForceTarget(item) {
-  const res = await examsAPI.getGrades(examId, { page: 1, page_size: 10, ...(item.student_number ? { q: item.student_number } : {}) })
-  const rows = res?.data?.items || []
-  const fresh = rows.find(row => row.student_id === item.student_id || (item.submission_id != null && row.submission_id === item.submission_id))
+  const queryText = String(item.student_number || item.student_name || '').trim()
+  const matchRow = (rows) => (rows || []).find(
+    row => row.student_id === item.student_id || (item.submission_id != null && row.submission_id === item.submission_id),
+  )
+  const res = await examsAPI.getGrades(examId, {
+    page: 1,
+    page_size: 100,
+    status: 'in_progress',
+    ...(queryText ? { q: queryText } : {}),
+  })
+  let fresh = matchRow(res?.data?.items)
+  if (!fresh) {
+    const fallbackRes = await examsAPI.getGrades(examId, {
+      page: 1,
+      page_size: 100,
+      ...(queryText ? { q: queryText } : {}),
+    })
+    fresh = matchRow(fallbackRes?.data?.items)
+  }
   if (!fresh) throw new Error('未找到该考生的最新状态，可能名单已变化。未执行强制交卷，请刷新列表后重试。')
   if (!['in_progress', 'started'].includes(fresh.status) || fresh.submission_id !== item.submission_id) {
     throw new Error(`该考生当前状态为「${gradeStatusLabel(fresh.status)}」，已不在作答中。未执行强制交卷。`)
@@ -761,7 +783,8 @@ onBeforeUnmount(() => {
     >
       <template #meta><p class="ta-drawer-meta">{{ exam.title || '本场考试' }}</p></template>
       <div class="exam-a01 policy-body">
-        <div v-if="reviewBlock" class="ta-alert is-warning policy-block" role="status" data-testid="review-block-reason">{{ reviewBlock }}</div>
+        <div v-if="!canControl && !reviewReleased" class="ta-alert is-warning policy-block" role="status" data-testid="review-readonly-reason">当前学期已关闭或教学班为只读，暂不能发布讲评。</div>
+        <div v-else-if="reviewBlock" class="ta-alert is-warning policy-block" role="status" data-testid="review-block-reason">{{ reviewBlock }}</div>
         <div v-else-if="reviewReleased" class="ta-alert policy-released" role="status">讲评已发布：{{ formatExamFull(exam.review_released_at) }}。学生现在按下方公开策略查看内容。</div>
         <div v-if="policyError" class="ta-alert is-danger policy-error" role="alert">{{ policyError }}</div>
         <dl class="policy-list">

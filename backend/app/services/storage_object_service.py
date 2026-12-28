@@ -83,7 +83,7 @@ _ALLOWED_TRANSITIONS = {
         StorageObjectStatus.DELETED.value,
         StorageObjectStatus.FAILED.value,
     },
-    StorageObjectStatus.FAILED.value: set(),
+    StorageObjectStatus.FAILED.value: {StorageObjectStatus.DELETING.value},
     StorageObjectStatus.DELETED.value: set(),
 }
 
@@ -275,6 +275,20 @@ class StorageObjectService:
         try:
             physical = self.storage.head(area, obj.object_key)
         except StorageNotFound:
+            if obj.status in {
+                StorageObjectStatus.DELETED.value,
+                StorageObjectStatus.FAILED.value,
+            }:
+                return StorageIntegrityReport(
+                    object_id=obj.id,
+                    status=StorageIntegrityStatus.OK.value,
+                    is_consistent=True,
+                    physical_exists=False,
+                    expected_size=obj.size_bytes,
+                    actual_size=None,
+                    expected_sha256=obj.sha256,
+                    actual_sha256=None,
+                )
             return StorageIntegrityReport(
                 object_id=obj.id,
                 status=StorageIntegrityStatus.MISSING.value,

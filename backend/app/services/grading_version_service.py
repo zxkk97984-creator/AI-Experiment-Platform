@@ -22,6 +22,7 @@ import json
 from copy import deepcopy
 from datetime import datetime, timezone
 
+from pydantic import ValidationError
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -34,6 +35,7 @@ from app.models import (
     QuestionRubric,
     Submission,
 )
+from app.schemas.ai_grading import ScoreCapRule
 from app.services.grading_compare import DEFAULT_ABS_TOL, DEFAULT_REL_TOL
 
 EXECUTION_MODES = ("data_v1", "manual_review")
@@ -62,6 +64,17 @@ class GradingVersionError(ValueError):
         super().__init__(message)
         self.code = code
         self.fields = dict(fields or {})
+
+
+def normalize_score_cap_rules(rules: list) -> list[dict]:
+    """题目配置和评分版本只保存通过校验且可以写入 JSON 的规则。"""
+    try:
+        normalized = [ScoreCapRule.model_validate(item).model_dump(mode="json") for item in rules]
+    except ValidationError as exc:
+        raise GradingVersionError("封顶规则配置无效，请检查规则编号、触发条件、说明及分数上限") from exc
+    if len({item["id"] for item in normalized}) != len(normalized):
+        raise GradingVersionError("封顶规则标识不能重复")
+    return normalized
 
 
 def _canonical(value) -> str:
@@ -111,9 +124,11 @@ def validate_payload(payload: dict) -> dict:
             if len(_canonical(value).encode("utf-8")) > 64 * 1024:
                 raise GradingVersionError(f"case {case_id} 的 {label} 超过 64 KiB")
             try:
-                decode_value(value)
+                decoded = decode_value(value)
             except (ValueEncodingError, TypeError, ValueError) as exc:
                 raise GradingVersionError(f"case {case_id} 的 {label} 协议非法: {exc}") from exc
+            if label == "input" and not isinstance(decoded, tuple):
+                raise GradingVersionError(f"case {case_id} 的输入必须是位置参数元组，单个列表参数请写成 ([2],)")
 
     for group in groups:
         if not isinstance(group, dict):
@@ -199,6 +214,20 @@ def validate_payload(payload: dict) -> dict:
     }
 
 
+def _lock_parent_question_row(db: Session, *, model, question_id: int) -> None:
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "sqlite":
+        # SQLite 忽略 FOR UPDATE。先取得写锁，不改变题目内容或更新时间。
+        db.execute(
+            update(model)
+            .where(model.id == question_id)
+            .values(updated_at=model.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    else:
+        db.scalar(select(model.id).where(model.id == question_id).with_for_update())
+
+
 def _next_version(db: Session, *, judge_question_id: int | None,
                   exam_question_id: int | None,
                   practice_problem_id: int | None = None) -> int:
@@ -209,7 +238,9 @@ def _next_version(db: Session, *, judge_question_id: int | None,
         query = query.where(JudgeGradingVersion.judge_question_id == judge_question_id)
     else:
         query = query.where(JudgeGradingVersion.exam_question_id == exam_question_id)
-    latest = db.scalars(query.order_by(JudgeGradingVersion.version.desc()).limit(1)).first()
+    latest = db.scalars(
+        query.order_by(JudgeGradingVersion.version.desc()).limit(1).with_for_update()
+    ).first()
     return (latest.version + 1) if latest else 1
 
 
@@ -363,7 +394,9 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
     if rubric is not None:
         context.setdefault("rubric_snapshot", dict(rubric.rubric_json or {}))
         context.setdefault("rubric_version", rubric.version)
-    cap_rules = list(score_cap_rules or [])
+    # 手动编辑器省略该字段时沿用题目配置，显式空数组才清空本版本的封顶规则。
+    cap_rules = normalize_score_cap_rules(
+        score_cap_rules if score_cap_rules is not None else getattr(question, "score_cap_rules", None) or [])
     frozen_spec = {
         "payload": normalized, "entry_function": entry_function,
         "compare_rules": rules, "context_snapshot": context,
@@ -371,6 +404,11 @@ def create_draft(db: Session, *, question_kind: str, question_id: int, payload: 
     }
     if len(_canonical(frozen_spec).encode("utf-8")) > MAX_VERSION_JSON_BYTES:
         raise GradingVersionError(f"完整评分规范超过 {MAX_VERSION_JSON_BYTES} 字节")
+
+    # 按父题目行串行分配版本号，防止并发 create_draft 撞上 uq_grading_version_*_ver。
+    _lock_parent_question_row(
+        db, model=question_model_for(question_kind), question_id=question_id,
+    )
 
     version = JudgeGradingVersion(
         judge_question_id=question_id if question_kind == "assignment" else None,
@@ -426,6 +464,7 @@ def confirm_version(db: Session, version: JudgeGradingVersion, *, actor_id: int 
             or (version.payload or {}).get("schema_version") != 2:
         raise GradingVersionError("旧执行规范不能重新解释，请预检并创建新的逐例隔离版本")
     # 迟到的确认不能把另一窗口已经启用的版本重新写回 confirmed。
+    validate_payload(version.payload)
     _lock_task_version(db, version)
     context = dict(version.context_snapshot or {})
     if not context.get("isolated_case_v2_confirmed"):
@@ -457,15 +496,14 @@ def _lock_task_version(db: Session, version: JudgeGradingVersion) -> None:
     elif version.exam_question_id is not None:
         model, target = ExamQuestion, JudgeGradingVersion.exam_question_id
         question_id = version.exam_question_id
+    elif version.practice_problem_id is not None:
+        from app.models.practice import PracticeProblem
+
+        model, target = PracticeProblem, JudgeGradingVersion.practice_problem_id
+        question_id = version.practice_problem_id
     else:
-        return  # 练习按不同评分口径独立管理，不共享作业/考试的单活动版本规则。
-    if db.get_bind().dialect.name == "sqlite":
-        # SQLite 忽略 FOR UPDATE。先取得写锁，不改变题目内容或更新时间。
-        db.execute(update(model).where(model.id == question_id)
-                   .values(updated_at=model.updated_at)
-                   .execution_options(synchronize_session=False))
-    else:
-        db.scalar(select(model.id).where(model.id == question_id).with_for_update())
+        return
+    _lock_parent_question_row(db, model=model, question_id=question_id)
     status = db.scalar(select(JudgeGradingVersion.status).where(
         JudgeGradingVersion.id == version.id,
         target == question_id,
@@ -562,6 +600,7 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
                         "version_id": version.id, "version_number": version.version,
                         "spec_digest": version.spec_digest},
             )
+    validate_payload(version.payload)
     _validate_activation_strategy(db, version)
     query = select(JudgeGradingVersion).where(JudgeGradingVersion.status == "active")
     if version.practice_problem_id is not None:
@@ -571,13 +610,12 @@ def activate_version(db: Session, version: JudgeGradingVersion, *,
             JudgeGradingVersion.practice_problem_id == version.practice_problem_id,
             JudgeGradingVersion.grading_mode_snapshot == version.grading_mode_snapshot,
         )
+    elif version.judge_question_id is not None:
+        query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
     else:
-        # InnoDB 的普通读可能仍在使用鉴权时的旧快照；锁后要重新读当前 active。
-        if version.judge_question_id is not None:
-            query = query.where(JudgeGradingVersion.judge_question_id == version.judge_question_id)
-        else:
-            query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
-        query = query.with_for_update().execution_options(populate_existing=True)
+        query = query.where(JudgeGradingVersion.exam_question_id == version.exam_question_id)
+    # InnoDB 的普通读可能仍在使用鉴权时的旧快照；锁后必须以当前读退役全部旧 active（含练习题）。
+    query = query.with_for_update().execution_options(populate_existing=True)
     for previous in db.scalars(query).all():
         if previous.id != version.id:
             previous.status = "retired"

@@ -160,7 +160,7 @@ onMounted(load)
 </script>
 
 <template>
-  <AppLayout content-mode="detail" mobile-title="练习用量">
+  <AppLayout content-mode="list" mobile-title="练习用量">
     <section class="ws-page practice-usage">
       <header class="ws-page-head">
         <div>

@@ -205,7 +205,7 @@ describe('F02 实验提交队列', () => {
     expect(routerPush).toHaveBeenLastCalledWith('/teacher/submissions/unified?status=graded&page=2')
   })
 
-  it('从实验管理深链进入时保留来源；清除筛选恢复全部（review_status 为空）', async () => {
+  it('从实验管理深链进入时保留来源；清除筛选恢复默认待评分且清除按钮消失；切换全部写入 review_status=all', async () => {
     route.query = { entry_id: '8', entry_type: 'module' }
     experimentsAPI.listSubmissions.mockResolvedValue({ data: {
       ...LIST_RESPONSE,
@@ -220,8 +220,14 @@ describe('F02 实验提交队列', () => {
     const latest = experimentsAPI.listSubmissions.mock.lastCall[0]
     expect(latest).not.toHaveProperty('entry_id')
     expect(latest).not.toHaveProperty('entry_type')
-    expect(latest).not.toHaveProperty('review_status')
+    expect(latest.review_status).toBe('pending')
     expect(replaceMock.mock.lastCall[0].query).not.toHaveProperty('review_status')
+    expect(wrapper.findAll('button').some((button) => button.text() === '清除筛选')).toBe(false)
+
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text().includes('全部')).trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.listSubmissions.mock.lastCall[0]).not.toHaveProperty('review_status')
+    expect(replaceMock.mock.lastCall[0].query.review_status).toBe('all')
     wrapper.unmount()
   })
 

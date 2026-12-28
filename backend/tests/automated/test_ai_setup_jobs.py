@@ -219,6 +219,21 @@ def test_draft_ready_job_keeps_rubric_draft_and_gate_closed(
             db, kind="assignment", question_id=world.question_id) is not None
 
 
+def test_enable_with_inline_caps_persists_the_same_rules_for_question_and_version(
+        client, db_session_factory, test_settings, redis_client, world, monkeypatch):
+    _patch_ai(monkeypatch)
+    headers = _headers(client)
+    job_id = _create_job(client, headers, world)["id"]
+    _run_job(db_session_factory, test_settings, redis_client, job_id)
+    rule = {"id": "cap", "condition_code": "off_topic", "description": "偏离题意", "cap": 0}
+    response = client.post(f"{API}/setup-jobs/{job_id}/enable", headers=headers, json={
+        "expected_revision": _job(db_session_factory, job_id).draft_revision, "score_cap_rules": [rule]})
+    assert response.status_code == 200, response.text
+    with db_session_factory() as db:
+        version = versions.active_version_for(db, question_kind="assignment", question_id=world.question_id)
+        assert version.score_cap_rules == db.get(JudgeQuestion, world.question_id).score_cap_rules == [rule]
+
+
 def test_enable_locks_rubric_and_opens_gate(
     client, db_session_factory, test_settings, redis_client, world, monkeypatch
 ):
@@ -483,6 +498,57 @@ def test_trial_run_creates_no_submission_and_consumes_no_attempts(
         assert detail.json()["complete"] is True
         assert detail.json()["stale_draft"] is True
         assert detail.json()["current_draft_revision"] == 2
+
+
+@pytest.mark.parametrize("case", ["review", "capped", "uncapped", "contradiction", "missing"])
+def test_trial_requires_reliable_review_and_frozen_cap_decisions(
+        client, db_session_factory, test_settings, redis_client, world, monkeypatch, case):
+    from app.worker import judge_worker
+
+    _patch_ai(monkeypatch)
+    headers = _headers(client)
+    job_id = _create_job(client, headers, world)["id"]
+    _run_job(db_session_factory, test_settings, redis_client, job_id)
+    rule = {"id": "rule-42", "condition_code": "off_topic", "description": "偏离本题任务", "cap": 40}
+    with db_session_factory() as db:
+        db.get(AiGradingSetupJob, job_id).draft_score_cap_rules = [rule]
+        db.commit()
+    created = client.post(f"{API}/setup-jobs/{job_id}/trial-runs", headers=headers, json={
+        "expected_revision": _job(db_session_factory, job_id).draft_revision,
+        "code": "def solve(n):\n    return n", "client_request_id": "trial-caps"})
+    assert created.status_code == 202
+    ident = created.json()["id"]
+    monkeypatch.setattr(judge_worker, "run_test_groups", lambda *a, **kw: {
+        "results": {k: dict(passed=1, failed=0, errors=0, skipped=0) for k in ("F1", "R1")},
+        "system_errors": []})
+    with db_session_factory() as db:
+        setup.run_trial_deterministic(db, redis_client, test_settings, ident)
+    sent = []
+
+    def respond(self, messages, **kwargs):
+        sent.extend(messages)
+        result = copy.deepcopy(AI_GRADE_JSON)
+        result["triggered_cap_rule_ids"] = ["rule-42"] if case == "capped" else []
+        if case != "missing":
+            result["cap_rule_checks"] = [{"id": "rule-42", "triggered": case in ("capped", "contradiction"),
+                                          "evidence": "根据题意和第 2 行返回值判断"}]
+        if case == "review":
+            result.update(needs_teacher_review=True, review_reason="证据不足")
+        return result
+
+    monkeypatch.setattr(_FakeAIClient, "chat_json", respond)
+    with db_session_factory() as db:
+        setup.run_trial_run(db, redis_client, test_settings, ident)
+    result = client.get(f"{API}/trial-runs/{ident}", headers=headers).json()
+    assert "rule-42" in str(sent) and "偏离本题任务" in str(sent)
+    assert (result["functional_score"], result["robustness_score"]) == (60, 10)
+    if case in ("capped", "uncapped"):
+        assert result["complete"] and result["status"] == "completed"
+        assert result["total_score"] == (40 if case == "capped" else 100)
+    else:
+        assert not result["complete"] and result["total_score"] is None
+        assert result["status"] == "failed"
+        assert ("证据不足" if case == "review" else "封顶") in result["error_message"]
 
 
 def test_trial_run_client_request_id_is_idempotent(

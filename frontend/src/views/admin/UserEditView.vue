@@ -227,7 +227,7 @@ function buildUpdatePatch() {
   // while this form was open for a name/department correction.
   const patch = {}
   for (const key of ['role', 'real_name', 'department']) {
-    if (form.value[key] !== (user.value[key] ?? '')) patch[key] = form.value[key] || null
+    if (form.value[key] !== (user.value[key] ?? '')) patch[key] = form.value[key].trim() || null
   }
   if (form.value.role === 'student' && (patch.role || form.value.student_no !== (user.value.student_no ?? ''))) {
     patch.student_no = form.value.student_no.trim()

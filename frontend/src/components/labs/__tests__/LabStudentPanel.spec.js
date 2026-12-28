@@ -74,6 +74,31 @@ describe('学生实验训练与提交', () => {
     expect(wrapper.text()).toContain('model-final.pt')
     expect(button(wrapper, '加载更多文件')).toBeUndefined()
   })
+  it('查看旧版或其他成果的文件不改变公开验证和正式提交选择', async () => {
+    const artifacts = [8, 7, 6].map(id => ({
+      id, status: 'ready', source: 'platform', compatible: id !== 6,
+      files: [{ id, path: `model-${id}.pkl` }],
+    }))
+    const { wrapper, store } = await setup(overview({ artifacts }))
+    const preview = async id => {
+      const row = wrapper.findAll('tbody tr').find(tr => tr.text().includes(`成果 #${id}`))
+      await button(row, '查看文件').trigger('click')
+      expect(wrapper.get('.selected-files').text()).toContain(`model-${id}.pkl`)
+      expect(wrapper.get('input[type="radio"]:checked').element.value).toBe('8')
+    }
+    await preview(6)
+    await preview(7)
+    labsAPI.validate.mockResolvedValue({ data: {} })
+    await button(wrapper, '公开验证（不占提交次数）').trigger('click')
+    await flushPromises()
+    expect(labsAPI.validate).toHaveBeenCalledWith(5, expect.objectContaining({ artifact_id: 8 }))
+    const submit = vi.spyOn(store, 'submitExperiment').mockResolvedValue(true)
+    await wrapper.vm.submit()
+    expect(submit).toHaveBeenCalledWith({ artifact_id: 8 })
+    await wrapper.get('[aria-label="选择成果 #7"]').setValue()
+    await wrapper.vm.submit()
+    expect(submit).toHaveBeenLastCalledWith({ artifact_id: 7 })
+  })
   it('does not select an artifact from an incompatible assessment version', async () => {
     const { wrapper, store } = await setup(overview({ artifacts: [{ id: 8, status: 'ready', compatible: false, files: [] }] }))
     expect(button(wrapper, '保存并正式提交').element.disabled).toBe(true)

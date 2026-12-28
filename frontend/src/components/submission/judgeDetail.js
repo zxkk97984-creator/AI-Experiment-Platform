@@ -204,22 +204,32 @@ export function protocolLog(detail) {
 
 export function manualHistory(detail) {
   const d = detail || {}
-  const list = d.manual_history || d.grade_history || d.result_history || d.result_details?.manual_history || []
-  if (Array.isArray(list) && list.length) {
+  const candidates = [
+    d.review_history,
+    d.result_details?.manual_review_history,
+    d.manual_history,
+    d.grade_history,
+    d.result_history,
+    d.result_details?.manual_history,
+  ]
+  const list = candidates.find((arr) => Array.isArray(arr) && arr.length > 0) || []
+  if (list.length) {
     return list.map((item, index) => ({
       key: item.id ?? item.revision ?? index,
-      score: item.score ?? item.new_score ?? null,
+      score: item.score_after ?? item.score ?? item.new_score ?? null,
       reason: item.reason || item.comment || '',
       reviewer: item.reviewer_name || item.actor_name || item.reviewed_by_name || '教师',
-      createdAt: item.created_at || item.reviewed_at || '',
+      createdAt: item.at || item.created_at || item.reviewed_at || '',
     }))
   }
   const manual = manualRecord(d)
-  if (manual && typeof manual === 'object' && (manual.score != null || manual.reason)) {
+  if (manual && typeof manual === 'object' && (manual.score_after != null || manual.score != null || manual.reason)) {
     return [{
-      key: 'current-manual', score: manual.score ?? d.score ?? null, reason: manual.reason || '',
+      key: 'current-manual',
+      score: manual.score_after ?? manual.score ?? d.score ?? null,
+      reason: manual.reason || '',
       reviewer: manual.reviewer_name || manual.actor_name || manual.reviewed_by_name || '教师',
-      createdAt: manual.created_at || manual.reviewed_at || d.finished_at || d.manual_reviewed_at || '',
+      createdAt: manual.at || manual.created_at || manual.reviewed_at || d.manual_reviewed_at || d.finished_at || '',
     }]
   }
   return []

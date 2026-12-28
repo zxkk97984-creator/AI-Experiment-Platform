@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -725,7 +726,7 @@ def _resolve_in_base_image(
     for item in manifest["requested_spec"]["system_packages"]:
         apt_args.append(shlex.quote(item["name"] if item["version"] is None else f"{item['name']}={item['version']}"))
     apt_script = ""
-    container_name = f"dai-v2-resolve-{manifest['manifest_sha256'][:20]}"
+    container_name = f"dai-v2-resolve-{manifest['manifest_sha256'][:20]}-{secrets.token_hex(6)}"
     if apt_args:
         sources = _safe_apt_sources(settings.env_apt_snapshot_sources.get(manifest["python_version"]))
         source_script = (
@@ -975,10 +976,11 @@ payload = {{
 }}
 print("DAI_VALIDATION_BASE64=" + base64.b64encode(json.dumps(payload).encode()).decode())
 """
+    validate_container_name = f"dai-v2-validate-{manifest['manifest_sha256'][:20]}-{secrets.token_hex(6)}"
     try:
         result = _run_capture(
             [
-                "docker", "run", "--rm", "--name", f"dai-v2-validate-{manifest['manifest_sha256'][:20]}",
+                "docker", "run", "--rm", "--name", validate_container_name,
                 "--network", "none", "--user", "1000:1000",
                 "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=256m",
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges",

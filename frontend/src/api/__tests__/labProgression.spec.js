@@ -40,19 +40,19 @@ describe('分关学习 API 契约', () => {
     expect(client.post).toHaveBeenNthCalledWith(2, '/labs/records/12/recoveries/91/cancel')
   })
 
-  it('imports a reference notebook as multipart and scopes it to an offering when supplied', () => {
+  it('imports a reference notebook as multipart using the shared entry route even when offeringId is supplied', () => {
     const file = new File(['{}'], 'reference.ipynb', { type: 'application/json' })
     labProgressionAPI.importReferenceNotebook('lesson', 3, file, 11)
     const [url, form, options] = client.post.mock.calls[0]
-    expect(url).toBe('/offerings/11/experiments/lesson/3/assessment/reference-notebook')
+    expect(url).toBe('/labs/entries/lesson/3/assessment/reference-notebook')
     expect(form.get('file')).toBe(file)
     expect(options.headers['Content-Type']).toBe('multipart/form-data')
   })
 
-  it('falls back to the shared entry route for reference import and stage check generation', () => {
+  it('uses the shared entry route for reference import and stage check generation', () => {
     const file = new File(['{}'], 'reference.ipynb')
     labProgressionAPI.importReferenceNotebook('module', 4, file)
-    labProgressionAPI.generateStageChecks('module', 4, { stages: [] })
+    labProgressionAPI.generateStageChecks('module', 4, { stages: [] }, 11)
     expect(client.post.mock.calls[0][0]).toBe('/labs/entries/module/4/assessment/reference-notebook')
     expect(client.post.mock.calls[1][0]).toBe('/labs/entries/module/4/assessment/generate-stage-checks')
     expect(client.post.mock.calls[1][1]).toEqual({ stages: [] })

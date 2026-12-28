@@ -344,8 +344,8 @@ def _review_content(override, exam, exam_sub, question_id) -> str:
             points = frozen_points_for_question(exam_sub, question_id)
             if not points or points <= 0 or before is None or after is None:
                 return summary
-            before = round_score(round(float(before) / 100 * points, 4))
-            after = round_score(round(float(after) / 100 * points, 4))
+            before = round_score(round(float(before) / 100 * points, 4), points=points)
+            after = round_score(round(float(after) / 100 * points, 4), points=points)
         except (TypeError, ValueError, ArithmeticError):
             # 旧快照无法可靠折算时只给状态，不回退到题库或百分制。
             return summary

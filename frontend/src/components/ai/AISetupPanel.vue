@@ -37,6 +37,9 @@ const compareRulesJson = ref('{}')
 const scoreCapRulesJson = ref('[]')
 const savedDraftJson = ref('')
 let pollTimer = null
+let trialTimer = null
+let trialSleepResolve = null
+let disposed = false
 
 const STAGES = [
   { key: 'generating_rubric', label: '生成评分标准' },
@@ -84,6 +87,24 @@ const hasUnsavedDraft = computed(() => Boolean(rubricDraft.value)
     score_cap_rules_json: scoreCapRulesJson.value }) !== savedDraftJson.value)
 function stopPolling() {
   if (pollTimer) { window.clearTimeout(pollTimer); pollTimer = null }
+  if (trialTimer) { window.clearTimeout(trialTimer); trialTimer = null }
+  if (trialSleepResolve) {
+    const resolve = trialSleepResolve
+    trialSleepResolve = null
+    resolve()
+  }
+}
+
+function sleepTrial(ms) {
+  return new Promise((resolve) => {
+    if (disposed) { resolve(); return }
+    trialSleepResolve = resolve
+    trialTimer = window.setTimeout(() => {
+      trialTimer = null
+      trialSleepResolve = null
+      resolve()
+    }, ms)
+  })
 }
 
 function copyJson(value) {
@@ -135,9 +156,13 @@ function removeTestGroup(index) {
 
 function pollJob(tries = 0) {
   stopPolling()
+  if (disposed || !job.value) return
   pollTimer = window.setTimeout(async () => {
+    pollTimer = null
+    if (disposed || !job.value) return
     try {
       const res = await aiGradingAPI.getSetupJob(job.value.id)
+      if (disposed) return
       job.value = res.data
       if (res.data.stage === 'draft_ready' && !rubricDraft.value) syncDraftFromJob(res.data)
       if (res.data.stage === 'enabled') { stopPolling(); return }
@@ -149,6 +174,7 @@ function pollJob(tries = 0) {
       }
       pollJob(tries + 1)
     } catch (e) {
+      if (disposed) return
       stageError.value = e.response?.data?.detail?.message || '任务状态查询失败'
       stopPolling()
     }
@@ -156,7 +182,7 @@ function pollJob(tries = 0) {
 }
 
 async function start() {
-  if (busy.value) return
+  if (busy.value || disposed) return
   busy.value = true
   stageError.value = ''
   enableResult.value = null
@@ -170,33 +196,37 @@ async function start() {
       grading_mode: setupGradingMode.value,
       generate_test_groups: props.generateTestGroups,
     })
+    if (disposed) return
     job.value = res.data
     if (res.data.stage === 'draft_ready') syncDraftFromJob(res.data)
     if (res.data.stage !== 'draft_ready' && res.data.stage !== 'enabled') pollJob()
   } catch (e) {
+    if (disposed) return
     stageError.value = e.response?.data?.detail?.message || e.message || '任务创建失败'
   } finally {
-    busy.value = false
+    if (!disposed) busy.value = false
   }
 }
 
 async function retry() {
-  if (!job.value || busy.value) return
+  if (!job.value || busy.value || disposed) return
   busy.value = true
   stageError.value = ''
   try {
     const res = await aiGradingAPI.retrySetupJob(job.value.id)
+    if (disposed) return
     job.value = res.data
     pollJob()
   } catch (e) {
+    if (disposed) return
     stageError.value = e.response?.data?.detail?.message || '重试失败'
   } finally {
-    busy.value = false
+    if (!disposed) busy.value = false
   }
 }
 
 async function saveDraft() {
-  if (!job.value || !rubricDraft.value || busy.value) return false
+  if (!job.value || !rubricDraft.value || busy.value || disposed) return false
   busy.value = true
   stageError.value = ''
   try {
@@ -214,22 +244,25 @@ async function saveDraft() {
       compare_rules: compareRules,
       score_cap_rules: scoreCapRules,
     })
+    if (disposed) return false
     job.value = res.data
     syncDraftFromJob(res.data)
     app.showToast(`草稿已保存（修订 ${res.data.draft_revision}）`, 'success')
     return true
   } catch (e) {
+    if (disposed) return false
     const detail = e.response?.data?.detail
     stageError.value = detail?.message || e.message || '草稿保存失败'
     return false
   } finally {
-    busy.value = false
+    if (!disposed) busy.value = false
   }
 }
 
 async function runTrial() {
-  if (!job.value || !trialCode.value.trim() || busy.value) return
+  if (!job.value || !trialCode.value.trim() || busy.value || disposed) return
   if (hasUnsavedDraft.value && !(await saveDraft())) return
+  if (disposed) return
   busy.value = true
   stageError.value = ''
   try {
@@ -238,32 +271,40 @@ async function runTrial() {
       code: trialCode.value,
       client_request_id: `trial-${job.value.id}-${Date.now()}`,
     })
+    if (disposed) return
     let run = created.data
     for (let i = 0; i < MAX_POLLS && ['queued', 'running'].includes(run.status); i += 1) {
-      await new Promise((resolve) => window.setTimeout(resolve, POLL_MS))
+      await sleepTrial(POLL_MS)
+      if (disposed) return
       run = (await aiGradingAPI.getTrialRun(run.id)).data
+      if (disposed) return
     }
+    if (disposed) return
     trial.value = run
     if (run.status === 'failed') app.showToast(run.error_message || '试判失败', 'error')
   } catch (e) {
+    if (disposed) return
     stageError.value = e.response?.data?.detail?.message || '试判失败'
   } finally {
-    busy.value = false
+    if (!disposed) busy.value = false
   }
 }
 
 async function enable() {
-  if (!job.value || busy.value) return
+  if (!job.value || busy.value || disposed) return
   if (hasUnsavedDraft.value && !(await saveDraft())) return
+  if (disposed) return
   busy.value = true
   stageError.value = ''
   try {
     const res = await aiGradingAPI.enableSetupJob(job.value.id, {})
+    if (disposed) return
     job.value = { ...job.value, stage: 'enabled', progress: 100 }
     enableResult.value = res.data
     app.showToast(`评分标准已锁定并启用（版本 v${res.data.version}）`, 'success')
     emit('enabled', res.data)
   } catch (e) {
+    if (disposed) return
     const detail = e.response?.data?.detail
     if (e.response?.status === 422 && detail?.fields?.violations) {
       stageError.value = detail.fields.violations.map((v) => v.message).join('；')
@@ -271,12 +312,15 @@ async function enable() {
       stageError.value = detail?.message || '启用失败，请稍后重试'
     }
   } finally {
-    busy.value = false
+    if (!disposed) busy.value = false
   }
 }
 
 onMounted(() => { if (props.autoStart) start() })
-onBeforeUnmount(stopPolling)
+onBeforeUnmount(() => {
+  disposed = true
+  stopPolling()
+})
 </script>
 
 <template>
@@ -331,10 +375,10 @@ onBeforeUnmount(stopPolling)
 
         <div class="criterion-section">
           <div class="draft-heading">
-            <h4 class="preview-title">A · 算法评分项（{{ rubricDraft.algorithm_criteria.reduce((n, item) => n + Number(item.points || 0), 0) }} / 20）</h4>
+            <h4 class="preview-title">A · 算法评分项（{{ (rubricDraft.algorithm_criteria || []).reduce((n, item) => n + Number(item.points || 0), 0) }} / 20）</h4>
             <button type="button" class="btn btn-secondary btn-sm" @click="addCriterion('A')">添加 A 项</button>
           </div>
-          <div v-for="(item, index) in rubricDraft.algorithm_criteria" :key="`a-${index}`" class="draft-row">
+          <div v-for="(item, index) in (rubricDraft.algorithm_criteria || [])" :key="`a-${index}`" class="draft-row">
             <label class="field"><span>标识</span><input v-model="item.id" class="input" maxlength="20" /></label>
             <label class="field"><span>名称</span><input v-model="item.name" class="input" maxlength="200" /></label>
             <label class="field points-field"><span>分值</span><input v-model.number="item.points" class="input" type="number" min="0.01" max="20" step="0.1" /></label>
@@ -345,10 +389,10 @@ onBeforeUnmount(stopPolling)
 
         <div class="criterion-section">
           <div class="draft-heading">
-            <h4 class="preview-title">Q · 代码质量评分项（{{ rubricDraft.quality_criteria.reduce((n, item) => n + Number(item.points || 0), 0) }} / 10）</h4>
+            <h4 class="preview-title">Q · 代码质量评分项（{{ (rubricDraft.quality_criteria || []).reduce((n, item) => n + Number(item.points || 0), 0) }} / 10）</h4>
             <button type="button" class="btn btn-secondary btn-sm" @click="addCriterion('Q')">添加 Q 项</button>
           </div>
-          <div v-for="(item, index) in rubricDraft.quality_criteria" :key="`q-${index}`" class="draft-row">
+          <div v-for="(item, index) in (rubricDraft.quality_criteria || [])" :key="`q-${index}`" class="draft-row">
             <label class="field"><span>标识</span><input v-model="item.id" class="input" maxlength="20" /></label>
             <label class="field"><span>名称</span><input v-model="item.name" class="input" maxlength="200" /></label>
             <label class="field points-field"><span>分值</span><input v-model.number="item.points" class="input" type="number" min="0.01" max="20" step="0.1" /></label>

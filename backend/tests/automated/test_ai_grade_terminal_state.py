@@ -54,13 +54,14 @@ class _FakeAIClient:
 
 
 def _ai_payload(*, needs_review: bool = False) -> dict:
-    return {
-        "rubric_version": 1,
-        "algorithm": {"dimension_score": 0, "dimension_max": 20, "items": []},
-        "code_quality": {"dimension_score": 0, "dimension_max": 10, "items": []},
-        "student_feedback": {"strengths": [], "issues": [], "suggestions": []},
-        "needs_teacher_review": needs_review,
-    }
+    # 总分 70 的合法对照必须逐项明确给出 0 分，不能用缺失评分项代替。
+    result = _full_grade_payload()
+    for dim in ("algorithm", "code_quality"):
+        result[dim]["dimension_score"] = 0
+        for item in result[dim]["items"]:
+            item.update(score=0, level="missing")
+    result["needs_teacher_review"] = needs_review
+    return result
 
 
 @pytest.fixture()
@@ -112,7 +113,7 @@ def _seed_ai_grade(db_session_factory, world, *, code="def solve(x): return 0",
         rubric = QuestionRubric(judge_question_id=question.id, status="locked", version=1,
                                 source_hash="a" * 64, source_snapshot={},
                                 rubric_json=(rubric_json if rubric_json is not None
-                                             else {"algorithm_criteria": []}),
+                                             else _REAL_RUBRIC),
                                 model_name="fake")
         db.add(rubric)
         db.flush()
@@ -170,7 +171,7 @@ def _seed_exam_ai_grade(db_session_factory, world, *, points=10) -> tuple[int, i
             "version_id": None, "points": float(points)}}
         rubric = QuestionRubric(exam_question_id=question.id, status="locked", version=1,
                                 source_hash="b" * 64, source_snapshot={},
-                                rubric_json={"algorithm_criteria": []}, model_name="fake")
+                                rubric_json=_REAL_RUBRIC, model_name="fake")
         db.add(rubric)
         db.flush()
         version = JudgeGradingVersion(
@@ -316,10 +317,8 @@ def test_inflated_ai_scores_go_to_review_not_full_mark(
         assert "超过满分" in (grade.review_reason or ""), grade.review_reason
 
 
-def test_legitimate_full_score_with_real_rubric_still_completes(
-        db_session_factory, test_settings, redis_client, grading_world):
-    """防误报：同一 rubric 下的合法满分必须正常收口为 100。"""
-    payload = {
+def _full_grade_payload():
+    return {
         "rubric_version": 1,
         "algorithm": {
             "dimension_score": 20, "dimension_max": 20,
@@ -333,6 +332,38 @@ def test_legitimate_full_score_with_real_rubric_still_completes(
         "student_feedback": {"strengths": [], "issues": [], "suggestions": []},
         "needs_teacher_review": False,
     }
+
+
+@pytest.mark.parametrize("problem", ["repeat_a", "missing_a", "repeat_q", "missing_q", "unknown_cap", "unchecked_cap"])
+def test_incomplete_grading_evidence_never_writes_official_score(
+        db_session_factory, test_settings, redis_client, grading_world, problem):
+    payload = _full_grade_payload()
+    dimension = payload["algorithm" if problem.endswith("_a") else "code_quality"]
+    if problem.startswith("repeat"):
+        dimension["items"][1] = dimension["items"][0].copy()
+    elif problem.startswith("missing"):
+        dimension.update(items=[], dimension_score=0)
+    else:
+        payload["triggered_cap_rule_ids"] = ["cap-live"] if problem == "unknown_cap" else []
+    grade_id = _seed_ai_grade(db_session_factory, grading_world, rubric_json=_REAL_RUBRIC)
+    if problem.endswith("_cap"):
+        _bind_version(db_session_factory, grade_id, prompt="冻结题面", cap_rules=[{
+            "id": "cap-frozen", "condition_code": "off_topic", "description": "偏题", "cap": 40}])
+    with db_session_factory() as db, patch("app.services.ai_client.DeepSeekClient",
+                                          return_value=_FakeAIClient(payload)):
+        worker.process_ai_grade(db, redis_client, test_settings, grade_id)
+    with db_session_factory() as db:
+        grade = db.get(CodeGrade, grade_id)
+        assert grade.status == "review_required" and grade.needs_teacher_review
+        assert ("封顶" if problem.endswith("_cap") else "评分项") in grade.review_reason
+        submission = db.get(Submission, grade.submission_id)
+        assert submission.score is None and submission.status != "graded"
+
+
+def test_legitimate_full_score_with_real_rubric_still_completes(
+        db_session_factory, test_settings, redis_client, grading_world):
+    """防误报：同一 rubric 下的合法满分必须正常收口为 100。"""
+    payload = _full_grade_payload()
     grade_id = _seed_ai_grade(db_session_factory, grading_world, rubric_json=_REAL_RUBRIC)
     with db_session_factory() as db, \
             patch("app.services.ai_client.DeepSeekClient",
@@ -856,7 +887,8 @@ def test_a09_ai_uses_frozen_prompt_and_cap_rules(
     grade_id = _seed_ai_grade(db_session_factory, grading_world)
     version_id = _bind_version(
         db_session_factory, grade_id,
-        prompt="冻结题面：实现 solve", cap_rules=[{"id": "cap-frozen", "cap": 40}])
+        prompt="冻结题面：实现 solve", cap_rules=[{"id": "cap-frozen", "cap": 40,
+            "condition_code": "required_algorithm_missing", "description": "未使用必需的递归算法"}])
 
     # 之后教师修改题目题面与上限规则（不得影响已绑定提交）
     with db_session_factory() as db:
@@ -867,8 +899,9 @@ def test_a09_ai_uses_frozen_prompt_and_cap_rules(
         db.commit()
 
     payload = _ai_payload()
-    # A/Q 保持 0 分（分项为空），合分基线 = F60 + R10 = 70 → 冻结上限 40 生效
-    payload["triggered_cap_rule_ids"] = ["cap-frozen", "cap-live"]
+    # A/Q 各分项明确为 0，合分基线为 70，冻结上限 40 生效。
+    payload["triggered_cap_rule_ids"] = ["cap-frozen"]
+    payload["cap_rule_checks"] = [{"id": "cap-frozen", "triggered": True, "evidence": "未调用自身"}]
 
     recorded = {}
 
@@ -888,6 +921,8 @@ def test_a09_ai_uses_frozen_prompt_and_cap_rules(
 
     text = str(recorded["messages"])
     assert "冻结题面" in text, "AI 必须看到冻结题面"
+    assert "cap-frozen" in text and "required_algorithm_missing" in text and "未使用必需的递归算法" in text
+    assert "cap-live" not in text
     assert "实时题面" not in text, "题目改写不得进入已绑定提交的评分"
     with db_session_factory() as db:
         grade = db.get(CodeGrade, grade_id)
@@ -917,7 +952,7 @@ def test_a09_exam_points_frozen_at_start(
         db.flush()
         rubric = QuestionRubric(judge_question_id=None, exam_question_id=exam_question.id,
                                 version=1, status="locked", source_hash="a" * 64,
-                                source_snapshot="{}", rubric_json={"algorithm_criteria": []},
+                                source_snapshot="{}", rubric_json=_REAL_RUBRIC,
                                 model_name="test-model")
         db.add(rubric)
         db.flush()

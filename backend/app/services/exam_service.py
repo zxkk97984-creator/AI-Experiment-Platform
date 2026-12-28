@@ -11,7 +11,7 @@ import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import HTTPException
-from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy import and_, delete, false as sa_false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session
 from app.config import get_settings
@@ -58,10 +58,11 @@ def _decimal_points(question, points: float | None = None) -> Decimal:
     return Decimal(str(raw or 0))
 
 
-def round_score(value: float | Decimal) -> float:
-    """正式考试题目得分统一按十进制四舍五入保留一位。"""
+def round_score(value: float | Decimal, *, points: float | Decimal | None = None) -> float:
+    """新题保留一位，旧试卷保留开考时满分所需的精度。"""
     dec = value if isinstance(value, Decimal) else Decimal(str(value))
-    return float(dec.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+    exponent = min(-1, Decimal(str(points)).normalize().as_tuple().exponent) if points is not None else -1
+    return float(dec.quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP))
 
 
 def score_choice_answer(question, selected_options, *, points: float | None = None) -> float:
@@ -74,8 +75,8 @@ def score_choice_answer(question, selected_options, *, points: float | None = No
             and answer_config.get("scoring_mode", "all_or_nothing") == "partial_no_wrong":
         if selected - correct or not correct:
             return 0.0
-        return round_score(base * Decimal(len(selected & correct)) / Decimal(len(correct)))
-    return round_score(base) if correct == selected else 0.0
+        return round_score(base * Decimal(len(selected & correct)) / Decimal(len(correct)), points=base)
+    return float(base) if correct == selected else 0.0
 
 
 def score_true_false_answer(question, selected_options, *, points: float | None = None) -> float:
@@ -86,7 +87,7 @@ def score_true_false_answer(question, selected_options, *, points: float | None 
     """
     correct = set((question.correct_answer or {}).get("correct", []))
     selected = set(selected_options or [])
-    return round_score(_decimal_points(question, points)) if correct == selected else 0.0
+    return float(_decimal_points(question, points)) if correct == selected else 0.0
 
 
 def score_non_code_answer(question, answer, *, points: float | None = None) -> float:
@@ -99,7 +100,10 @@ def score_non_code_answer(question, answer, *, points: float | None = None) -> f
 
 
 def _normalized_fill_value(value, *, case_sensitive: bool) -> str:
-    normalized = str(value or "").strip()
+    # 旧题可能保存 JSON 数值 0 或 0.0，只有 null 表示未提供答案。
+    if value is None:
+        return ""
+    normalized = "0" if type(value) in (int, float) and value == 0 else str(value).strip()
     return normalized if case_sensitive else normalized.casefold()
 
 def score_fill_blank_answer(question, text_answers, *, points: float | None = None) -> float:
@@ -121,10 +125,11 @@ def score_fill_blank_answer(question, text_answers, *, points: float | None = No
         }
         if actual and actual in accepted:
             earned += per_blank
-    return round_score(earned)
+    return round_score(earned, points=total)
 
 
-def validate_question(question, *, publish: bool = False, number: int | None = None) -> list[str]:
+def validate_question(question, *, publish: bool = False, number: int | None = None,
+                      allow_legacy_points: bool = False) -> list[str]:
     """逐题校验，返回错误列表（空=通过）
 
     number：展示给教师的题号（1 起始，与题目列表序号一致）。
@@ -136,6 +141,8 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
     # 所有题型通用校验
     if not question.points or not math.isfinite(question.points) or question.points <= 0:
         errors.append(f"题目 {label}: 分值必须大于 0，当前为 {question.points}")
+    elif not allow_legacy_points and Decimal(str(question.points)).normalize().as_tuple().exponent < -1:
+        errors.append(f"题目 {label}: 分值最多保留一位小数，最小为 0.1 分")
 
     if question.question_type in ("single_choice", "multi_choice"):
         options = question.options or {}
@@ -208,7 +215,7 @@ def validate_question(question, *, publish: bool = False, number: int | None = N
     return errors
 
 
-def validate_publish(exam, db):
+def validate_publish(exam, db, *, allow_legacy_points: bool = False):
     from app.services.time_utils import as_utc
 
     start_at, end_at = as_utc(exam.start_at), as_utc(exam.end_at)
@@ -232,7 +239,8 @@ def validate_publish(exam, db):
     # 逐题校验（题号按排序后的展示位置 1 起始，与题目列表一致）
     all_errors = []
     for position, q in enumerate(questions, start=1):
-        all_errors.extend(validate_question(q, publish=True, number=position))
+        all_errors.extend(validate_question(q, publish=True, number=position,
+                                            allow_legacy_points=allow_legacy_points))
     if all_errors:
         raise api_error(422, "QUESTION_INVALID", "题目校验失败：" + "; ".join(all_errors))
 def _submission_expiry(exam, now):
@@ -415,7 +423,7 @@ def require_exam_device_write(db, submission, *, expected_write_generation: int,
         reject_superseded_write(db, submission, source=source)
 
 
-def start_exam(exam, student, db, *, settings=None):
+def start_exam(exam, student, db, *, settings=None, return_device_token: bool = False):
     from app.services.time_utils import as_utc, utc_now
     exam = require_student_task_write(db, exam, student)
     now = utc_now()
@@ -427,7 +435,7 @@ def start_exam(exam, student, db, *, settings=None):
             if existing.expires_at and as_utc(existing.expires_at) <= now:
                 _auto_submit(existing, db, now)
                 db.refresh(existing)
-            return existing
+            return (existing, None) if return_device_token else existing
         raise api_error(403, "EXAM_ALREADY_SUBMITTED", "考试已提交")
     if exam.start_at is not None and as_utc(exam.start_at) > now:
         raise api_error(403, 'EXAM_NOT_STARTED', '考试尚未开始')
@@ -436,20 +444,42 @@ def start_exam(exam, student, db, *, settings=None):
     if exam.review_released_at:
         raise api_error(409, 'REVIEW_RELEASED', '已发布讲评，不能开考')
     expires_at = _submission_expiry(exam, now)
-    sub = ExamSubmission(exam_id=exam.id, student_id=student.id, status="started",
-                         started_at=now, expires_at=expires_at, write_generation=1)
+    issued_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(issued_token.encode("utf-8")).hexdigest()
+    sub = ExamSubmission(
+        exam_id=exam.id,
+        student_id=student.id,
+        status="started",
+        started_at=now,
+        expires_at=expires_at,
+        write_generation=1,
+        active_device_token_hash=token_hash,
+    )
     db.add(sub)
-    db.flush()
-    # 批次三 3B：开始考试即冻结逐代码题的评分版本；
-    # 之后创建/补建答案只从该映射复制，考试中途改题目配置不影响本场考试。
-    from app.services.grading_version_service import freeze_exam_versions
+    try:
+        db.flush()
+        # 批次三 3B：开始考试即冻结逐代码题的评分版本；
+        # 之后创建/补建答案只从该映射复制，考试中途改题目配置不影响本场考试。
+        from app.services.grading_version_service import freeze_exam_versions
 
-    freeze_exam_versions(db, sub)
-    # 乱序快照与评分版本/分值在同一事务写入并冻结：刷新与换机都不改变顺序。
-    freeze_exam_shuffle(exam, sub, db, settings=settings)
-    db.commit()
+        freeze_exam_versions(db, sub)
+        # 乱序快照与评分版本/分值在同一事务写入并冻结：刷新与换机都不改变顺序。
+        freeze_exam_shuffle(exam, sub, db, settings=settings)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(select(ExamSubmission).where(
+            ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id))
+        if existing is None:
+            raise
+        if existing.status == "started":
+            if existing.expires_at and as_utc(existing.expires_at) <= now:
+                _auto_submit(existing, db, now)
+                db.refresh(existing)
+            return (existing, None) if return_device_token else existing
+        raise api_error(403, "EXAM_ALREADY_SUBMITTED", "考试已提交")
     db.refresh(sub)
-    return sub
+    return (sub, issued_token) if return_device_token else sub
 
 
 def save_answer(db, exam_id, question_id, student, payload, *, expected_write_generation,
@@ -1258,14 +1288,26 @@ def extend_exam_submission(submission: ExamSubmission, minutes: int, actor: User
     settings = settings or get_settings()
     cap = int(getattr(settings, "exam_extension_max_minutes", 60))
     now = utc_now()
+    locked = db.scalar(
+        select(ExamSubmission)
+        .where(ExamSubmission.id == submission.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked is None:
+        raise api_error(404, "SUBMISSION_NOT_FOUND", "考试提交不存在")
+    submission = locked
     if submission.status != "started":
         raise api_error(409, "SUBMISSION_NOT_ACTIVE", "仅进行中的考试可以延长时间")
     if not submission.expires_at or as_utc(submission.expires_at) <= now:
         _auto_submit(submission, db, now)
         raise api_error(409, "EXAM_EXPIRED", "考试已经到期，无法延长")
-    # 累计值以事件表为准（可审计、可回溯），反复调用同一入口无法绕过上限。
-    prior = db.scalars(select(ExamEvent).where(
-        ExamEvent.submission_id == submission.id, ExamEvent.kind == "warning")).all()
+    # 累计值以事件表为准（可审计、可回溯），在答卷行锁内做当前读避免并发突破上限。
+    prior = db.scalars(
+        select(ExamEvent)
+        .where(ExamEvent.submission_id == submission.id, ExamEvent.kind == "warning")
+        .with_for_update(read=True)
+    ).all()
     used = sum(
         int((event.payload or {}).get("minutes") or 0) for event in prior
         if (event.payload or {}).get("action") == "extend"
@@ -1733,9 +1775,51 @@ def update_question(db, exam_id, question_id, payload, user):
     return q
 
 def delete_question(db, exam_id, question_id, user):
+    from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
+
     exam = db.get(Exam, exam_id)
     require_exam_editable(exam, user, db=db)
     q = get_question(db, exam_id, question_id)
+
+    active_setup = db.scalar(
+        select(AiGradingSetupJob.id).where(
+            AiGradingSetupJob.question_kind == "exam",
+            AiGradingSetupJob.question_id == question_id,
+            AiGradingSetupJob.stage.in_(("queued", "generating_rubric", "generating_test_groups")),
+        ).limit(1)
+    )
+    if active_setup is not None:
+        raise api_error(409, "AI_SETUP_IN_PROGRESS", "该题目存在正在进行的 AI 配置任务，请等待完成后再删除")
+    active_trial = db.scalar(
+        select(RubricTrialRun.id).where(
+            RubricTrialRun.question_kind == "exam",
+            RubricTrialRun.question_id == question_id,
+            RubricTrialRun.status.in_(("queued", "running")),
+        ).limit(1)
+    )
+    if active_trial is not None:
+        raise api_error(409, "AI_TRIAL_IN_PROGRESS", "该题目存在正在进行的试判任务，请等待完成后再删除")
+
+    rubric_ids = db.scalars(
+        select(QuestionRubric.id).where(QuestionRubric.exam_question_id == question_id)
+    ).all()
+    job_ids = db.scalars(
+        select(AiGradingSetupJob.id).where(
+            or_(
+                and_(AiGradingSetupJob.question_kind == "exam", AiGradingSetupJob.question_id == question_id),
+                AiGradingSetupJob.draft_rubric_id.in_(rubric_ids) if rubric_ids else sa_false(),
+            )
+        )
+    ).all()
+    trial_conds = [and_(RubricTrialRun.question_kind == "exam", RubricTrialRun.question_id == question_id)]
+    if job_ids:
+        trial_conds.append(RubricTrialRun.job_id.in_(job_ids))
+    if rubric_ids:
+        trial_conds.append(RubricTrialRun.draft_rubric_id.in_(rubric_ids))
+    db.execute(delete(RubricTrialRun).where(or_(*trial_conds)))
+    if job_ids:
+        db.execute(delete(AiGradingSetupJob).where(AiGradingSetupJob.id.in_(job_ids)))
+
     db.execute(delete(JudgeGradingVersion).where(JudgeGradingVersion.exam_question_id == question_id))
     db.execute(delete(QuestionRubric).where(QuestionRubric.exam_question_id == question_id))
     db.delete(q)

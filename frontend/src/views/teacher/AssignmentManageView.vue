@@ -123,8 +123,10 @@ function buildUrlQuery() {
 }
 
 function stableQuery(query = {}) {
-  return JSON.stringify(Object.entries(query)
-    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+  return JSON.stringify(Object.entries(query || {})
+    .map(([key, value]) => [key, Array.isArray(value) ? value[0] : value])
+    .filter(([, value]) => value !== undefined && value !== null && String(value) !== '')
+    .map(([key, value]) => [key, String(value)])
     .sort(([a], [b]) => a.localeCompare(b)))
 }
 function syncUrl() {
@@ -150,20 +152,25 @@ function applyStateFromQuery(q) {
 }
 
 function onRouteQueryChange() {
-  const current = stableQuery(buildUrlQuery())
+  const rawQuery = route.query || {}
+  const current = stableQuery(rawQuery)
   if (current === lastBuiltQuery) return
-  applyStateFromQuery(route.query || {})
-  if (firstQueryValue(route.query?.view) === 'roster') {
+  const wantsCreate = ['1', 'true'].includes(firstQueryValue(rawQuery.create))
+  applyStateFromQuery(rawQuery)
+  if (firstQueryValue(rawQuery.view) === 'roster') {
     deepLinkRequest = {
-      task: firstQueryValue(route.query?.task) || firstQueryValue(route.query?.assignment_id),
-      group: firstQueryValue(route.query?.roster_group) || 'all',
+      task: firstQueryValue(rawQuery.task) || firstQueryValue(rawQuery.assignment_id),
+      group: firstQueryValue(rawQuery.roster_group) || 'all',
     }
     deepLinkHandled = false
   } else if (rosterOpen.value) {
     rosterOpen.value = false
   }
   syncUrl()
-  fetchAssignments()
+  if (wantsCreate) openCreateModal()
+  void fetchAssignments().then(() => {
+    if (deepLinkRequest && !deepLinkHandled) return maybeOpenDeepLinkRoster()
+  })
 }
 
 // ── 基础数据 ────────────────────────────────────────────────────────────
@@ -446,6 +453,7 @@ function clearFilters() {
   queryInput.value = ''
   activeTab.value = 'all'
   courseFilter.value = 'all'
+  offeringFilter.value = ''
   sortOrder.value = 'updated'
   page.value = 1
   syncUrl()
@@ -665,14 +673,17 @@ async function confirmUnpublish() {
 
 let stopQueryWatch = null
 onMounted(async () => {
-  const initial = applyStateFromQuery(route.query || {})
-  if (firstQueryValue(route.query?.view) === 'roster') {
+  const rawQuery = route.query || {}
+  const wantsCreate = ['1', 'true'].includes(firstQueryValue(rawQuery.create))
+  const initial = applyStateFromQuery(rawQuery)
+  if (firstQueryValue(rawQuery.view) === 'roster') {
     deepLinkRequest = {
-      task: firstQueryValue(route.query?.task) || firstQueryValue(route.query?.assignment_id),
-      group: firstQueryValue(route.query?.roster_group) || 'all',
+      task: firstQueryValue(rawQuery.task) || firstQueryValue(rawQuery.assignment_id),
+      group: firstQueryValue(rawQuery.roster_group) || 'all',
     }
   }
   syncUrl()
+  if (wantsCreate) openCreateModal()
   await Promise.all([fetchCourses(), fetchOfferings()])
   // 课程列表到达后，若筛选无效则恢复为全部
   if (courseFilter.value !== 'all' && courses.value.length && !courses.value.some((c) => String(c.id) === String(courseFilter.value))) {

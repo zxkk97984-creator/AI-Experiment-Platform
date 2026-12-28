@@ -45,6 +45,21 @@ SUPPORTED_DEVICES = frozenset({"cpu", "gpu"})
 RUNNER_PATH = "/opt/dai/kernel_runner.py"
 LEGACY_RUNNER_PATH = "/.dai/kernel_runner.py"
 PROCESS_TEXT_KWARGS = {"text": True, "encoding": "utf-8", "errors": "replace"}
+KERNEL_REDIS_CONNECT_TIMEOUT = 2.0
+KERNEL_REDIS_SOCKET_TIMEOUT = 3.0
+KERNEL_REDIS_MAX_CONNECTIONS = 32
+
+
+def build_redis_client(settings: Settings):
+    """创建带连接/读取超时和连接池上限的 Kernel Redis 客户端。"""
+    import redis
+
+    return redis.from_url(
+        settings.redis_url,
+        socket_connect_timeout=KERNEL_REDIS_CONNECT_TIMEOUT,
+        socket_timeout=KERNEL_REDIS_SOCKET_TIMEOUT,
+        max_connections=KERNEL_REDIS_MAX_CONNECTIONS,
+    )
 
 # 超时只中断当前执行（保留变量）时的用户可见文案
 TIMEOUT_PRESERVED_MESSAGE = (
@@ -184,6 +199,50 @@ class KernelManager:
         self._resource_tokens = {}
         self._lease_keeper_stops: dict[int, threading.Event] = {}
         self._lease_keeper_threads: dict[int, threading.Thread] = {}
+        self._redis_lock = threading.Lock()
+        self._redis_client = None
+        self._redis_factory = None
+        self._redis_url: str | None = None
+
+    def _get_redis(self):
+        """复用带超时的共享 Redis 客户端（避免热点路径每调用新建未关闭连接池）。"""
+        import redis
+
+        factory = redis.from_url
+        url = self.settings.redis_url
+        if (self._redis_client is None
+                or self._redis_factory is not factory
+                or self._redis_url != url):
+            with self._redis_lock:
+                if (self._redis_client is None
+                        or self._redis_factory is not factory
+                        or self._redis_url != url):
+                    old_client = self._redis_client
+                    self._redis_client = None
+                    self._redis_factory = None
+                    self._redis_url = None
+                    if old_client is not None:
+                        try:
+                            old_client.close()
+                        except Exception:
+                            pass
+                    client = build_redis_client(self.settings)
+                    self._redis_client = client
+                    self._redis_factory = factory
+                    self._redis_url = url
+        return self._redis_client
+
+    def close(self) -> None:
+        with self._redis_lock:
+            client = self._redis_client
+            self._redis_client = None
+            self._redis_factory = None
+            self._redis_url = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     def _reserve(self, record_id, token, memory_mb, cpus, factory, device="cpu"):
         from app.services.lab_resources import reserve_resources, touch_resources
@@ -229,7 +288,7 @@ class KernelManager:
         """Keep activity time monotonic across API and kernel worker processes."""
         try:
             import redis
-            client = redis_client or redis.from_url(self.settings.redis_url)
+            client = redis_client or self._get_redis()
             key = self._activity_key(session.record_id)
             incoming = float(session.last_active_at)
             with client.pipeline() as pipe:
@@ -252,8 +311,7 @@ class KernelManager:
     def _touch_session_activity(self, session, *, strict: bool = True) -> None:
         session.last_active_at = time.time()
         try:
-            import redis
-            client = redis.from_url(self.settings.redis_url)
+            client = self._get_redis()
             self._merge_shared_activity(session, client)
             client.setex(
                 f"kernel:session:{session.record_id}", KERNEL_SESSION_TTL_SECONDS,
@@ -266,9 +324,7 @@ class KernelManager:
 
     def _shared_activity_at(self, record_id: int) -> float | None:
         """Read cross-process activity, upgrading session metadata from older builds."""
-        import redis
-
-        client = redis.from_url(self.settings.redis_url)
+        client = self._get_redis()
         activity_key = self._activity_key(record_id)
         raw = client.get(activity_key)
         if raw is not None:
@@ -346,8 +402,7 @@ class KernelManager:
         if session is not None:
             previous = max(previous, int(session.kernel_generation or 0))
         try:
-            import redis
-            client = redis.from_url(self.settings.redis_url)
+            client = self._get_redis()
             raw = client.get(KERNEL_GENERATION_KEY.format(record_id=record_id))
             if raw is not None and str(raw).strip().isdigit():
                 previous = max(previous, int(raw))
@@ -460,8 +515,7 @@ class KernelManager:
     def _write_session_redis(self, record_id: int, session: KernelSession):
         """写 Redis session 元数据"""
         try:
-            import redis
-            r = redis.from_url(self.settings.redis_url)
+            r = self._get_redis()
             self._merge_shared_activity(session, r)
             r.setex(f"kernel:session:{record_id}", KERNEL_SESSION_TTL_SECONDS,
                     json.dumps(session.to_redis_dict()))
@@ -470,8 +524,7 @@ class KernelManager:
 
     def _read_session_redis(self, record_id: int) -> KernelSession | None:
         try:
-            import redis
-            r = redis.from_url(self.settings.redis_url)
+            r = self._get_redis()
             data_str = r.get(f"kernel:session:{record_id}")
             if data_str:
                 session = KernelSession.from_redis_dict(record_id, json.loads(data_str))
@@ -486,8 +539,7 @@ class KernelManager:
     def is_template_initialized(self, record_id: int, version_id: int) -> bool:
         """检查 template version 是否已初始化"""
         try:
-            import redis
-            r = redis.from_url(self.settings.redis_url)
+            r = self._get_redis()
             marker = r.get(f"kernel:init:{record_id}")
             if marker:
                 return int(marker) == version_id
@@ -504,18 +556,19 @@ class KernelManager:
             raise RuntimeError(f"Kernel session {record_id} 不可用")
 
         previous_version_id = session.initialized_template_version_id
+        r = None
         try:
-            import redis
-            r = redis.from_url(self.settings.redis_url)
+            r = self._get_redis()
             r.setex(f"kernel:init:{record_id}", KERNEL_SESSION_TTL_SECONDS, str(version_id))
             session.initialized_template_version_id = version_id
             self._write_session_redis(record_id, session)
         except Exception as exc:
             session.initialized_template_version_id = previous_version_id
-            try:
-                r.delete(f"kernel:init:{record_id}")
-            except Exception:
-                logger.warning("Redis 删除 kernel init 标记 %d 失败", record_id, exc_info=True)
+            if r is not None:
+                try:
+                    r.delete(f"kernel:init:{record_id}")
+                except Exception:
+                    logger.warning("Redis 删除 kernel init 标记 %d 失败", record_id, exc_info=True)
             raise RuntimeError(f"Kernel 初始化标记持久化失败: {exc}") from exc
 
     def create_session(self, record_id: int, lesson_storage_dir: str = "", *,
@@ -594,6 +647,22 @@ class KernelManager:
 
         work_dir = self._kernel_path("workspaces", f"student_{record_id}")
         os.makedirs(work_dir, exist_ok=True)
+        # 所有 Kernel 镜像均以 USER student (UID 1000) + --read-only 运行；
+        # 若宿主机/后端容器以 root 运行，bind-mount 目录默认为 root:root 0755，
+        # 必须 chown 1000:1000，否则学生在 /work 写文件会触发 PermissionError。
+        if os.name == "posix" and hasattr(os, "geteuid") and os.geteuid() == 0:
+            try:
+                os.chown(work_dir, 1000, 1000)
+                os.chmod(work_dir, 0o755)
+            except OSError:
+                logger.warning(
+                    "无法调整 Kernel work_dir 属主为 1000:1000，回退为宽松权限: %s",
+                    work_dir, exc_info=True,
+                )
+                try:
+                    os.chmod(work_dir, 0o777)
+                except OSError:
+                    pass
         host_conn_path = self._docker_host_path(conn_path)
         host_work_dir = self._docker_host_path(work_dir)
 
@@ -635,6 +704,8 @@ class KernelManager:
             cmd.extend(["-l", f"dai.course_dir={lesson_storage_dir}"])
         if dataset_dir:
             cmd.extend(["-l", f"dai.dataset_dir={dataset_dir}"])
+        if dataset_digest:
+            cmd.extend(["-l", f"dai.dataset_digest={dataset_digest}"])
         course_source = dataset_dir or lesson_storage_dir
         if course_source:
             cmd.extend(["-l", f"dai.course_mount={course_source}"])
@@ -820,11 +891,10 @@ class KernelManager:
         observations = self._normalize_observations(observations)
 
         # Redis 互斥锁（fail closed）：nx + TTL 租约，运行期间由心跳线程续期
-        import redis
         lock_key = f"kernel:lock:{record_id}"
         lock_token = self._make_lock_token()
         try:
-            r = redis.from_url(self.settings.redis_url)
+            r = self._get_redis()
             acquired = r.set(lock_key, lock_token, nx=True, ex=EXEC_LOCK_TTL)
             if not acquired:
                 raise RuntimeError("Kernel 正忙，请等待当前代码执行完成")
@@ -1281,7 +1351,7 @@ class KernelManager:
                     return None
                 owner = eff_factory()
                 close_owner = True
-            from app.models.kernel_execution import KernelExecution
+            from app.models.kernel_exec import KernelExecution
             latest = owner.scalar(
                 select(
                     func.max(
@@ -1506,19 +1576,11 @@ class KernelManager:
                 db.commit()
         self._sessions.pop(record_id, None)
         self._resource_tokens.pop(record_id, None)
-        try:
-            import redis
-            r = redis.from_url(self.settings.redis_url)
-            r.delete(f"kernel:session:{record_id}")
-            r.delete(f"kernel:init:{record_id}")
-            r.delete(self._activity_key(record_id))
-        except Exception:
-            logger.warning("Redis 删除 kernel 记录 %d 失败", record_id, exc_info=True)
+        self._clear_redis_keys(record_id)
 
     def _clear_redis_keys(self, record_id: int) -> None:
         try:
-            import redis
-            r = redis.from_url(self.settings.redis_url)
+            r = self._get_redis()
             r.delete(f"kernel:session:{record_id}")
             r.delete(f"kernel:init:{record_id}")
             r.delete(self._activity_key(record_id))
@@ -1781,7 +1843,7 @@ class KernelManager:
                     extra_labels = {}
                     for label in ("lab_resource_token", "memory_mb", "cpus", "course_dir",
                                   "device", "gpu_device", "kernel_generation", "node_id",
-                                  "dataset_dir"):
+                                  "dataset_dir", "dataset_digest"):
                         extra = subprocess.run(["docker", "inspect", "-f",
                             '{{index .Config.Labels "dai.' + label + '"}}', cid],
                             capture_output=True, **PROCESS_TEXT_KWARGS)
@@ -1823,6 +1885,7 @@ class KernelManager:
                         device=device, gpu=gpu,
                         kernel_generation=generation,
                         dataset_dir=extra_labels["dataset_dir"],
+                        dataset_digest=extra_labels["dataset_digest"],
                     )
                     if token:
                         self._resource_tokens[record_id] = token

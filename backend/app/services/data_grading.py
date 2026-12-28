@@ -90,6 +90,10 @@ def plan_cases(version) -> tuple[dict, list[dict]]:
             })
     if not container_cases:
         raise DataGradingConfigError("评分版本没有任何用例")
+    # 历史冻结版本可能早于位置参数校验。拒绝调度，避免把配置错误归给学生。
+    for case in container_cases:
+        if not isinstance(case["input"], dict) or case["input"].get("t") != "tuple":
+            raise DataGradingConfigError(f"用例 {case['id']} 的输入必须是位置参数元组")
     container_payload = build_cases_payload(version.entry_function, container_cases)
     return container_payload, expectations
 

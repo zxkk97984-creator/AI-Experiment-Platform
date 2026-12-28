@@ -12,6 +12,8 @@ const props = defineProps({
   height: { type: Number, default: 360 },
   /** 全屏态（由父组件标题栏按钮控制） */
   fullscreen: { type: Boolean, default: false },
+  /** 只读态（已发布作业查看题目时禁止编辑） */
+  readonly: { type: Boolean, default: false },
 })
 
 const emit = defineEmits(['update:modelValue', 'update:fullscreen'])
@@ -24,10 +26,14 @@ const code = ref(props.modelValue || '')
 const editHeight = ref(props.height)
 const dragging = ref(false)
 let syncingFromParent = false
+let readonlyCompartment = null
+let editableCompartment = null
+let cmEditorState = null
+let cmEditorView = null
 
 // 同步代码回父组件（拖动高度时也同步，防止父组件快照回写）
 watch(code, (val) => {
-  if (!syncingFromParent) emit('update:modelValue', val)
+  if (!syncingFromParent && !props.readonly) emit('update:modelValue', val)
 }, { flush: 'sync' })
 
 // 外部 modelValue 变化 → 同步到本地与 CodeMirror（不回发事件）
@@ -56,7 +62,7 @@ async function initCodeMirror() {
   try {
     const [
       { EditorView, drawSelection, keymap, lineNumbers, highlightActiveLine, placeholder: cmPlaceholder },
-      { EditorState },
+      { Compartment, EditorState },
       { python },
       { defaultKeymap, indentWithTab },
       { oneDark },
@@ -70,6 +76,11 @@ async function initCodeMirror() {
 
     await nextTick()
     if (!editorEl.value) return
+
+    cmEditorState = EditorState
+    cmEditorView = EditorView
+    readonlyCompartment = new Compartment()
+    editableCompartment = new Compartment()
 
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged) code.value = update.state.doc.toString()
@@ -85,6 +96,8 @@ async function initCodeMirror() {
         oneDark,
         cmPlaceholder(props.placeholder || ''),
         keymap.of([...defaultKeymap, indentWithTab]),
+        readonlyCompartment.of(EditorState.readOnly.of(props.readonly)),
+        editableCompartment.of(EditorView.editable.of(!props.readonly)),
         updateListener,
       ],
     })
@@ -126,6 +139,17 @@ function startDrag(e) {
   document.addEventListener('mouseup', onUp)
 }
 
+watch(() => props.readonly, (ro) => {
+  const view = cmView.value
+  if (!view || !readonlyCompartment || !editableCompartment || !cmEditorState || !cmEditorView) return
+  view.dispatch({
+    effects: [
+      readonlyCompartment.reconfigure(cmEditorState.readOnly.of(ro)),
+      editableCompartment.reconfigure(cmEditorView.editable.of(!ro)),
+    ],
+  })
+})
+
 // ── 全屏切换后让 CodeMirror 重新测量 ───────────────────────────────
 watch(() => props.fullscreen, () => {
   nextTick().then(() => {
@@ -147,6 +171,8 @@ watch(() => props.fullscreen, () => {
         v-model="code"
         class="qe-code__fallback"
         :placeholder="placeholder"
+        :readonly="readonly"
+        :disabled="readonly"
         spellcheck="false"
       ></textarea>
     </div>
@@ -214,7 +240,7 @@ watch(() => props.fullscreen, () => {
 /* 侧栏折叠（≤1199px）时全屏态跟随收缩 */
 @media (max-width: 1199px) {
   .qe-code--fullscreen {
-    left: var(--sidebar-collapsed-width);
+    left: var(--sidebar-collapsed);
   }
 }
 

@@ -556,10 +556,10 @@ def test_media_stream_rejects_tampered_signature(client, db_session_factory):
     d = _uploaded_setup(client, db_session_factory)
     base, query = d["playback_url"].split("?", 1)
     params = dict(p.split("=", 1) for p in query.split("&"))
-    # 篡改 lesson id（URL 路径）
+    # 篡改 lesson id（URL 路径）：签名校验优先，不泄露课时是否存在
     tampered_path = base.replace(f"/{d['lid']}", "/99999")
     r = client.get(f"{tampered_path}?{query}")
-    assert r.status_code == 404  # 课时不存在
+    assert r.status_code == 401
     # 篡改 uid
     r = client.get(f"{base}?uid={int(params['uid']) + 1}&expires={params['expires']}&sig={params['sig']}")
     assert r.status_code == 401

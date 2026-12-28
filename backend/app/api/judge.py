@@ -39,9 +39,30 @@ from app.services.grading_source_service import (
     assignment_review_context, resolve_assignment_grading_source,
 )
 from app.services.audience_service import require_student_assignment_access
-from app.services.offering_service import require_student_task_write, task_content_manager
+from app.services.offering_service import offering_read_only, require_student_task_write, task_content_manager
 
 router = APIRouter(prefix="/judge", tags=["judge"])
+
+
+class TeacherJudgeSubmissionDetailRead(TeacherJudgeSubmissionRead):
+    read_only: bool = False
+
+
+def _assignment_read_only(db: Session, assignment: Assignment | None) -> bool:
+    if assignment is None or not assignment.offering_id:
+        return False
+    from app.models import AcademicTerm, TeachingClass
+    from app.models.teaching import CourseOffering
+
+    row = db.execute(
+        select(CourseOffering, AcademicTerm, TeachingClass)
+        .outerjoin(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .where(CourseOffering.id == assignment.offering_id)
+    ).first()
+    if row is None:
+        return True
+    return bool(offering_read_only(*row))
 
 # 幂等正文摘要有固定版本：只包含不可变的请求内容（题目 + 原样代码），
 # 不含环境/截止/次数等可变配置——否则同一请求会算出不同摘要。
@@ -270,7 +291,7 @@ def get_submission(
     return _with_diagnostic(submission)
 
 
-@router.get("/submissions/{submission_id}/teacher", response_model=TeacherJudgeSubmissionRead)
+@router.get("/submissions/{submission_id}/teacher", response_model=TeacherJudgeSubmissionDetailRead)
 def get_teacher_submission_detail(
     submission_id: int,
     db: Session = Depends(get_db),
@@ -297,7 +318,8 @@ def get_teacher_submission_detail(
     grading_source = review_context["grading_source"]
     env = environment_binding(db, submission.environment_version_id)
     rule = grading_rule_info(db, submission.grading_version_id)
-    return TeacherJudgeSubmissionRead(
+    return TeacherJudgeSubmissionDetailRead(
+        read_only=_assignment_read_only(db, assignment),
         id=submission.id,
         question_id=submission.question_id,
         student_id=submission.student_id,
@@ -691,17 +713,37 @@ def sample_run(
     timeout_seconds = _get_timeout(question, settings)
     memory_mb = question.memory_limit_mb or settings.judge_memory_limit_mb
     db.commit()
-    with tempfile.TemporaryDirectory(prefix="dai-sample-") as temp_dir:
-        workdir = Path(temp_dir)
+    from app.worker.judge_worker import _make_work_dir, _settings_path_or_none
+
+    work_root = _settings_path_or_none(settings.judge_work_dir)
+    host_root = _settings_path_or_none(settings.judge_host_work_dir)
+    cleanup = None
+    try:
+        if work_root is not None:
+            workdir, cleanup = _make_work_dir(work_root, "dai-sample-")
+            host_workdir = (
+                host_root / workdir.relative_to(work_root)
+                if host_root is not None
+                else workdir
+            )
+        else:
+            temp_dir = tempfile.TemporaryDirectory(prefix="dai-sample-")
+            workdir = Path(temp_dir.name)
+            host_workdir = workdir
+            cleanup = temp_dir.cleanup
         (workdir / "test_sample.py").write_text(test_code, encoding="utf-8")
 
         try:
             stdout, stderr, returncode, elapsed_ms = _run_docker_pytest(
-                workdir, settings, timeout_seconds, memory_mb, test_filename="test_sample.py",
+                workdir, settings, timeout_seconds, memory_mb,
+                test_filename="test_sample.py", host_workdir=host_workdir,
                 image_ref=image_ref, extra_args=["-s", "--tb=short"],
             )
         except FileNotFoundError:
             raise api_error(503, "JUDGE_UNAVAILABLE", "判题服务不可用（Docker 未就绪）")
+    finally:
+        if cleanup:
+            cleanup()
 
     fallback_status, _score = _status_from_pytest(returncode, stdout, stderr)
     parsed = parse_sample_run_result(

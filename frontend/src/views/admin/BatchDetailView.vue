@@ -152,12 +152,13 @@ const repreviewTo = computed(() => {
       query.scope = 'filter'
       query.mode = 'file'
     } else {
-      return '/admin/users'
+      return isTeacher.value ? { path: area('/accounts'), query } : '/admin/users'
     }
     return { path: area('/accounts'), query }
   }
   const query = { tab: 'import', kind: b.kind }
   if (scope.administrative_class_id) query.administrative_class_id = String(scope.administrative_class_id)
+  if (scope.offering_id) query.offering_id = String(scope.offering_id)
   return { path: area('/accounts'), query }
 })
 const adminStep = computed(() => {
@@ -226,7 +227,7 @@ function scrollToRows() {
   document.getElementById('adm-batch-rows')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
 }
 const isPreviewOwner = computed(() => Boolean(batch.value && batch.value.actor_id === auth.user?.id))
-const showTeacherResetDialog = computed(() => isTeacher.value && batch.value?.kind === 'password_reset' && isPreview.value && isPreviewOwner.value && !hasErrors.value)
+const showTeacherResetDialog = computed(() => isTeacher.value && batch.value?.kind === 'password_reset' && isPreview.value && isPreviewOwner.value && !hasErrors.value && !isStale.value)
 const eligibleCount = computed(() => { const s = batch.value?.summary || {}; return s.eligible ?? s.selected ?? batch.value?.total ?? 0 })
 const skippedCount = computed(() => Number(batch.value?.summary?.skipped || 0))
 const scopeSummary = computed(() => {
@@ -314,7 +315,7 @@ async function submitConfirm() {
     await load()
   } catch (e) {
     const code = e?.response?.data?.detail?.code
-    if (!isTeacher.value && ['PREVIEW_CHANGED', 'PREVIEW_EXPIRED', 'POLICY_CHANGED'].includes(code)) {
+    if (['PREVIEW_CHANGED', 'PREVIEW_EXPIRED', 'POLICY_CHANGED'].includes(code)) {
       staleReason.value = e?.response?.data?.detail?.message || batchErrors[code]
     }
     error.value = errorMessage(e)
@@ -366,11 +367,13 @@ async function reupload(event) {
       if (batch.value.scope?.offering_id) form.append('offering_id', String(batch.value.scope.offering_id))
       result = await accountAPI.preview(form)
     }
-    if (event.target) event.target.value = ''
     await router.push(area(`/batches/${result.data.id}`))
   } catch (e) {
     error.value = e.response?.status === 413 ? '名单文件最大 5 MiB，请检查文件大小或代理限制' : errorMessage(e)
-  } finally { busy.value = false }
+  } finally {
+    if (event?.target) event.target.value = ''
+    busy.value = false
+  }
 }
 function explanation(row) {
   if (!isTeacher.value && row.result?.errors?.length) return row.result.errors.join('；')
@@ -408,7 +411,14 @@ function explanation(row) {
 
         <p v-if="error" role="alert" class="ta-alert is-danger">{{ error }}</p>
         <template v-if="batch">
-          <section v-if="hasErrors" class="ta-alert is-danger batch-error-banner" role="alert">
+          <section v-if="isStale" class="ta-alert is-danger batch-stale-banner" role="alert">
+            <strong>{{ batch.kind === 'password_reset' ? '重置预检已失效' : '名单预检已失效' }}</strong>
+            <p>{{ staleBannerText }}</p>
+            <div class="batch-stale-actions">
+              <RouterLink class="ta-btn ta-btn-primary ta-btn-sm" :to="repreviewTo">重新预检</RouterLink>
+            </div>
+          </section>
+          <section v-else-if="hasErrors" class="ta-alert is-danger batch-error-banner" role="alert">
             <strong>预检发现 {{ errorCount }} 行错误</strong>
             <ul v-if="topErrors.length">
               <li v-for="(text, index) in topErrors" :key="`${index}-${text}`">{{ text }}</li>
@@ -444,8 +454,8 @@ function explanation(row) {
             <button type="button" class="ta-btn ta-btn-primary" :disabled="busy" @click="openResetDialog">打开确认窗口</button>
           </section>
 
-          <!-- H08：零错才允许确认；有错误时确认区折叠且不渲染密码输入 -->
-          <section v-if="isPreview && isPreviewOwner && batch.kind !== 'password_reset'" class="ta-panel batch-confirm-panel">
+          <!-- H08：零错且未失效才允许确认；有错误时确认区折叠且不渲染密码输入 -->
+          <section v-if="isPreview && isPreviewOwner && !isStale && batch.kind !== 'password_reset'" class="ta-panel batch-confirm-panel">
             <template v-if="!hasErrors">
               <h2>确认执行本批次</h2>
               <p class="ta-help">零错误预检通过。执行后按预检结果写入账号、行政归属与名单；已有账号的密码不会被覆盖。</p>
@@ -456,7 +466,7 @@ function explanation(row) {
                 </template>
                 <label class="teacher-ack"><input v-model="acknowledged" type="checkbox" required :disabled="busy" /> 我已核对本批次 {{ batch.total }} 行及上述影响</label>
                 <p v-if="error" role="alert" class="ta-error">{{ error }}</p>
-                <button type="submit" class="ta-btn ta-btn-primary" :disabled="busy || !acknowledged || hasErrors || !reviewReady">{{ busy ? '正在确认…' : '确认并后台执行' }}</button>
+                <button type="submit" class="ta-btn ta-btn-primary" :disabled="busy || !acknowledged || hasErrors || isStale || !reviewReady">{{ busy ? '正在确认…' : '确认并后台执行' }}</button>
               </form>
             </template>
             <details v-else class="batch-confirm-collapsed">
@@ -464,7 +474,7 @@ function explanation(row) {
               <p class="ta-help">请先按上方错误修正并重新上传预检；确认区已折叠，不提供密码输入与执行按钮。</p>
             </details>
           </section>
-          <section v-else-if="isPreview && isPreviewOwner && batch.kind === 'password_reset' && hasErrors" class="ta-panel batch-confirm-panel">
+          <section v-else-if="isPreview && isPreviewOwner && !isStale && batch.kind === 'password_reset' && hasErrors" class="ta-panel batch-confirm-panel">
             <details class="batch-confirm-collapsed">
               <summary>确认重置学生密码（存在错误行，暂不可执行）</summary>
               <p class="ta-help">请先修正错误并重新上传预检；确认区已折叠，不提供密码输入与执行按钮。</p>
@@ -535,7 +545,7 @@ function explanation(row) {
           </div>
           <template #footer>
             <button type="button" class="ta-btn ta-btn-ghost" data-cancel :disabled="busy" @click="cancelResetDialog">取消</button>
-            <button type="submit" form="teacher-reset-confirm-form" class="ta-btn ta-btn-primary" :disabled="busy || !acknowledged || !reviewReady">{{ busy ? '正在确认…' : '确认执行' }}</button>
+            <button type="submit" form="teacher-reset-confirm-form" class="ta-btn ta-btn-primary" :disabled="busy || !acknowledged || isStale || !reviewReady">{{ busy ? '正在确认…' : '确认执行' }}</button>
           </template>
         </TeacherDialog>
 
@@ -1080,6 +1090,9 @@ function explanation(row) {
 .batch-page--teacher .batch-head { margin-bottom: 0; }
 .batch-back { width: fit-content; margin-bottom: 6px; padding: 0; border: 0; background: transparent; font-size: 13px; }
 .batch-page--teacher .ta-alert { margin: 0; }
+.batch-stale-banner strong { display: block; margin-bottom: 6px; font-size: 14px; }
+.batch-stale-banner p { margin: 0 0 10px; font-size: 13px; line-height: 1.7; }
+.batch-stale-actions { display: flex; align-items: center; gap: 10px; }
 .batch-error-banner strong { display: block; margin-bottom: 6px; font-size: 14px; }
 .batch-error-banner ul { margin: 0 0 8px; padding-left: 20px; line-height: 1.85; }
 .batch-error-banner li { font-weight: 500; }

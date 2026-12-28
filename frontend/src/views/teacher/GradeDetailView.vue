@@ -62,11 +62,20 @@ const scorePercent = computed(() => scoreRate.value == null ? null : Number(scor
 const accuracy = computed(() => payload.value.analysis.question_count
   ? Math.round(payload.value.analysis.correct_count * 100 / payload.value.analysis.question_count)
   : null)
-const canEditScores = computed(() => !pointsSnapshotMissing.value
+const isReadonly = computed(() => Boolean(
+  payload.value?.read_only ?? payload.value?.readonly ?? payload.value?.is_readonly
+  ?? payload.value?.exam?.read_only ?? payload.value?.exam?.readonly ?? payload.value?.exam?.is_readonly
+  ?? payload.value?.submission?.read_only ?? payload.value?.submission?.readonly ?? false,
+))
+const canEditScores = computed(() => !isReadonly.value && !pointsSnapshotMissing.value
   && ['graded', 'review_required'].includes(payload.value.submission.status))
-const editModeLabel = computed(() => pointsSnapshotMissing.value
-  ? '缺少可信分值基线' : payload.value.submission.status === 'review_required'
-    ? '待复核 · 可逐题改分' : '已完成 · 可逐题改分')
+const editModeLabel = computed(() => isReadonly.value
+  ? '教学班只读 · 不可改分'
+  : pointsSnapshotMissing.value
+    ? '缺少可信分值基线'
+    : payload.value.submission.status === 'review_required'
+      ? '待复核 · 可逐题改分'
+      : '已完成 · 可逐题改分')
 const scoreSaving = computed(() => savingKey.value != null)
 const gradingMethod = computed(() => {
   const answers = payload.value.answers || []
@@ -258,6 +267,9 @@ onMounted(load)
           <span class="ta-badge complete-pill" :class="statusTone">{{ statusLabel }}</span>
         </div>
         <p v-if="scoreNotice" class="ta-alert is-warning score-notice" role="alert">{{ scoreNotice }}</p>
+        <p v-if="isReadonly" class="ta-alert is-warning readonly-warning" role="status">
+          当前学期已关闭或教学班为只读，仅可查看答卷与评分依据，不能修改分数。
+        </p>
         <p v-if="pointsSnapshotMissing" class="ta-alert is-warning snapshot-warning" role="alert">
           该提交缺少考试开始时的分值快照，系统不会使用当前题目分值代替；请先修复历史基线后再修改正式成绩。
         </p>

@@ -96,6 +96,74 @@ def _docker_daemon_ready(settings: Settings) -> tuple[bool, str]:
     return True, "Docker daemon 可用"
 
 
+def build_redis_client(settings: Settings):
+    """Build a bounded-timeout Redis client for the environment builder worker."""
+    import redis as _redis
+
+    return _redis.Redis.from_url(
+        settings.redis_url,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+
+
+class WorkerHeartbeatGuard:
+    """Refresh worker readiness heartbeat in a background thread during long work.
+
+    Docker builds and apt cache refreshes routinely run longer than the 30s
+    readiness heartbeat TTL.  Renew only while the Docker daemon remains ready
+    so a broken daemon still allows readiness to expire.
+    """
+
+    def __init__(
+        self,
+        redis_client,
+        settings: Settings,
+        *,
+        owner_id: str,
+        check_docker: bool = True,
+    ):
+        self._redis_client = redis_client
+        self._settings = settings
+        self._owner_id = owner_id
+        self._check_docker = check_docker
+        self._stop = threading.Event()
+        self.failed = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="env-builder-heartbeat",
+            daemon=True,
+        )
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+    def _run(self) -> None:
+        interval = heartbeat_interval_seconds(self._settings)
+        while not self._stop.wait(interval):
+            try:
+                if self._check_docker:
+                    docker_ok, _message = _docker_daemon_ready(self._settings)
+                    if not docker_ok:
+                        self.failed.set()
+                        return
+                publish_heartbeat(
+                    self._redis_client,
+                    self._settings,
+                    owner_id=self._owner_id,
+                )
+            except Exception:  # noqa: BLE001 - let readiness expire on broken Redis/Docker
+                logger.warning("构建 Worker 后台心跳刷新失败", exc_info=True)
+                self.failed.set()
+                return
+
+
 class LeaseLost(RuntimeError):
     """Raised when a Worker no longer owns the DB lease for a build job."""
 
@@ -350,19 +418,23 @@ def process_build(
     now=None,
 ) -> str:
     """执行一个已 claim 的构建任务，返回终态（succeeded / failed / timed_out）。"""
-    now = now or utc_now()
+    injected_now = now
+
+    def finish_time():
+        return injected_now if injected_now is not None else utc_now()
+
     job = db.get(EnvironmentBuildJob, job_id)
     if job is None or job.status != "building":
         return job.status if job else "missing"
     if job.build_mode == "v2":
-        return process_v2_build(db, settings, owner_id, job_id, now=now)
+        return process_v2_build(db, settings, owner_id, job_id, now=injected_now)
     if job.build_mode != "legacy":
         return _fail(
             db,
             job,
             "failed",
             BuildFailure("未知构建模式", code="BUILD_MODE_INVALID"),
-            now,
+            finish_time(),
             owner_id=owner_id,
             lease_token=job.lease_token or "",
         )
@@ -377,7 +449,7 @@ def process_build(
             job,
             "failed",
             BuildFailure("环境版本不存在", code="VERSION_MISSING"),
-            now,
+            finish_time(),
             owner_id=owner_id,
             lease_token=lease_token,
         )
@@ -425,12 +497,12 @@ def process_build(
         return "lease_lost"
     except BuildTimeout as exc:
         return _fail(
-            db, job, "timed_out", exc, now,
+            db, job, "timed_out", exc, finish_time(),
             owner_id=owner_id, lease_token=lease_token, temp_tag=temp_tag,
         )
     except BuildFailure as exc:
         return _fail(
-            db, job, "failed", exc, now,
+            db, job, "failed", exc, finish_time(),
             owner_id=owner_id, lease_token=lease_token, temp_tag=temp_tag,
         )
     except Exception as exc:  # noqa: BLE001 —— Worker 未知异常也落 failed，避免任务丢失
@@ -440,13 +512,14 @@ def process_build(
             job,
             "failed",
             BuildFailure(f"Worker 未知异常: {exc}", code="WORKER_ERROR"),
-            now,
+            finish_time(),
             owner_id=owner_id,
             lease_token=lease_token,
             temp_tag=temp_tag,
         )
 
     # 成功：先以 lease CAS 锁定终态，再写入版本，防止旧 Worker 覆盖新尝试。
+    completed_at = finish_time()
     result_update = db.execute(
         update(EnvironmentBuildJob)
         .where(
@@ -461,7 +534,7 @@ def process_build(
             error_message=None,
             phase="done",
             lease_until=None,
-            finished_at=now,
+            finished_at=completed_at,
         )
     )
     if result_update.rowcount != 1:
@@ -474,7 +547,7 @@ def process_build(
     version.python_version = spec.python_version
     version.dockerfile_sha256 = spec_dockerfile_sha256(dockerfile)
     version.resolved_packages = result.resolved_packages
-    version.available_at = now
+    version.available_at = completed_at
     db.commit()
     logger.info("环境 %s v%s 构建成功: %s", spec.profile_slug, version.version_number, result.image_digest)
 
@@ -495,24 +568,28 @@ def process_v2_build(
 ) -> str:
     """Run the V2 phased resolver/build flow and update the Draft state."""
 
-    now = now or utc_now()
+    injected_now = now
+
+    def finish_time():
+        return injected_now if injected_now is not None else utc_now()
+
     job = db.get(EnvironmentBuildJob, job_id)
     if job is None or job.status != "building":
         return job.status if job else "missing"
     if job.build_mode != "v2":
-        return process_build(db, settings, owner_id, job_id, now=now)
+        return process_build(db, settings, owner_id, job_id, now=injected_now)
     lease_token = job.lease_token
     if not lease_token:
         return "lease_lost"
     version = db.get(EnvironmentVersion, job.environment_version_id)
     profile = db.get(EnvironmentProfile, version.profile_id) if version else None
     if version is None or profile is None:
-        return _fail(
+        return _fail_v2(
             db,
             job,
             "failed",
-            BuildFailure("环境版本或档位不存在", code="VERSION_MISSING"),
-            now,
+            V2BuildFailure("环境版本或档位不存在", code="VERSION_MISSING"),
+            finish_time(),
             owner_id=owner_id,
             lease_token=lease_token,
         )
@@ -641,12 +718,12 @@ def process_v2_build(
         return "lease_lost"
     except V2BuildTimeout as exc:
         return _fail_v2(
-            db, job, "timed_out", exc, now,
+            db, job, "timed_out", exc, finish_time(),
             owner_id=owner_id, lease_token=lease_token, temp_tag=temp_tag,
         )
     except V2BuildFailure as exc:
         return _fail_v2(
-            db, job, "failed", exc, now,
+            db, job, "failed", exc, finish_time(),
             owner_id=owner_id, lease_token=lease_token, temp_tag=temp_tag,
         )
     except Exception as exc:  # noqa: BLE001
@@ -656,13 +733,14 @@ def process_v2_build(
             job,
             "failed",
             V2BuildFailure(f"Worker 未知异常: {exc}", code="WORKER_ERROR"),
-            now,
+            finish_time(),
             owner_id=owner_id,
             lease_token=lease_token,
             temp_tag=temp_tag,
         )
 
     # finalizing 也必须先通过同一 lease CAS；旧 Worker 不得更新版本或草稿。
+    completed_at = finish_time()
     result_update = db.execute(
         update(EnvironmentBuildJob)
         .where(
@@ -679,7 +757,7 @@ def process_v2_build(
             error_detail=None,
             result_summary=result.result_summary,
             lease_until=None,
-            finished_at=now,
+            finished_at=completed_at,
         )
     )
     if result_update.rowcount != 1:
@@ -694,7 +772,7 @@ def process_v2_build(
     version.resolved_packages = {
         item["name"]: item["version"] for item in result.resolved_spec.get("python_lock", [])
     }
-    version.available_at = now
+    version.available_at = completed_at
     draft = db.get(EnvironmentDraft, profile.id)
     if draft is not None and draft.candidate_version_id == version.id and draft.active_build_job_id == job.id:
         draft.active_build_job_id = None
@@ -712,7 +790,7 @@ def process_v2_build(
                 code="BUILD_FINALIZATION_FAILED",
                 detail={"phase": "finalizing", "error": str(exc)[:300]},
             ),
-            now,
+            finish_time(),
             owner_id=owner_id,
             lease_token=lease_token,
             temp_tag=temp_tag,
@@ -757,11 +835,14 @@ def _fail_v2(
         return "lease_lost"
     _mark_version_failed(db, job.environment_version_id)
     version = db.get(EnvironmentVersion, job.environment_version_id)
-    if version is not None:
-        draft = db.get(EnvironmentDraft, version.profile_id)
-        if draft is not None and draft.active_build_job_id == job.id:
-            draft.active_build_job_id = None
-            draft.state = "failed"
+    draft = db.get(EnvironmentDraft, version.profile_id) if version is not None else None
+    if draft is None:
+        draft = db.scalar(
+            select(EnvironmentDraft).where(EnvironmentDraft.active_build_job_id == job.id)
+        )
+    if draft is not None and draft.active_build_job_id == job.id:
+        draft.active_build_job_id = None
+        draft.state = "failed"
     db.commit()
     _cleanup_temp_image(temp_tag)
     return status
@@ -780,6 +861,7 @@ def recover_stale_builds(db, settings: Settings, now, redis_client=None) -> dict
       Redis list 只负责唤醒，原消息可能已被崩溃 Worker 消费，必须补一条否则任务永久卡住
     """
     stats = {"requeued": 0, "timed_out": 0}
+    requeued_version_ids: list[int] = []
     stale = db.scalars(
         select(EnvironmentBuildJob).where(
             EnvironmentBuildJob.status == "building",
@@ -836,9 +918,11 @@ def recover_stale_builds(db, settings: Settings, now, redis_client=None) -> dict
             if version is not None and version.status not in ("available", "inactive"):
                 version.status = "queued"
             stats["requeued"] += 1
-            if redis_client is not None:
-                _enqueue_build_wakeup(redis_client, settings, job.environment_version_id)
+            requeued_version_ids.append(job.environment_version_id)
     db.commit()
+    if redis_client is not None:
+        for version_id in requeued_version_ids:
+            _enqueue_build_wakeup(redis_client, settings, version_id)
     return stats
 
 
@@ -871,7 +955,7 @@ def reconcile_build_state(db, settings: Settings, redis_client=None) -> dict:
     Worker 在失败时只更新 job，导致 version 永久停在 queued。本函数只把已有
     任务重新唤醒，或把已有失败终态同步到 version，不伪造 succeeded/available。
     """
-    stats = {"requeued": 0, "versions_failed": 0, "errors_cleared": 0}
+    stats = {"requeued": 0, "versions_failed": 0, "errors_cleared": 0, "drafts_healed": 0}
 
     succeeded_jobs = db.scalars(
         select(EnvironmentBuildJob).where(
@@ -918,6 +1002,47 @@ def reconcile_build_state(db, settings: Settings, redis_client=None) -> dict:
             if latest_job.build_mode == "v2":
                 _mark_v2_draft_failed(db, version.id, latest_job.id)
             stats["versions_failed"] += 1
+
+    building_drafts = db.scalars(
+        select(EnvironmentDraft).where(EnvironmentDraft.state == "building")
+    ).all()
+    for draft in building_drafts:
+        active_job = (
+            db.get(EnvironmentBuildJob, draft.active_build_job_id)
+            if draft.active_build_job_id is not None
+            else None
+        )
+        if active_job is not None and active_job.status in ("queued", "building"):
+            continue
+        candidate = (
+            db.get(EnvironmentVersion, draft.candidate_version_id)
+            if draft.candidate_version_id is not None
+            else None
+        )
+        if active_job is not None:
+            if (
+                active_job.status == "succeeded"
+                and candidate is not None
+                and candidate.status == "available"
+                and candidate.image_digest
+            ):
+                draft.state = "ready"
+            else:
+                if candidate is not None and candidate.status not in ("available", "inactive"):
+                    candidate.status = "failed"
+                draft.state = "failed"
+            draft.active_build_job_id = None
+            stats["drafts_healed"] += 1
+        else:
+            if candidate is not None and candidate.status == "available" and candidate.image_digest:
+                draft.state = "ready"
+            elif candidate is not None and candidate.status == "failed":
+                draft.state = "failed"
+            else:
+                draft.state = "editing"
+            draft.active_build_job_id = None
+            stats["drafts_healed"] += 1
+
     db.commit()
     return stats
 
@@ -955,20 +1080,36 @@ def run_once(db, redis_client, settings: Settings, owner_id: str) -> bool:
     if not claim_build_job(db, job.id, owner_id, utc_now()):
         return True
     try:
-        process_build(db, settings, owner_id, job.id)
+        if redis_client is not None:
+            with WorkerHeartbeatGuard(redis_client, settings, owner_id=owner_id):
+                process_build(db, settings, owner_id, job.id)
+        else:
+            process_build(db, settings, owner_id, job.id)
     except Exception:  # noqa: BLE001
         logger.exception("构建任务 %s 主流程异常", job.id)
+        db.rollback()
         fresh = db.get(EnvironmentBuildJob, job.id)
         if fresh is not None and fresh.status == "building" and fresh.lease_token:
-            _fail(
-                db,
-                fresh,
-                "failed",
-                BuildFailure("Worker 主流程异常", code="WORKER_ERROR"),
-                utc_now(),
-                owner_id=owner_id,
-                lease_token=fresh.lease_token,
-            )
+            if fresh.build_mode == "v2":
+                _fail_v2(
+                    db,
+                    fresh,
+                    "failed",
+                    V2BuildFailure("Worker 主流程异常", code="WORKER_ERROR"),
+                    utc_now(),
+                    owner_id=owner_id,
+                    lease_token=fresh.lease_token,
+                )
+            else:
+                _fail(
+                    db,
+                    fresh,
+                    "failed",
+                    BuildFailure("Worker 主流程异常", code="WORKER_ERROR"),
+                    utc_now(),
+                    owner_id=owner_id,
+                    lease_token=fresh.lease_token,
+                )
     return True
 
 
@@ -980,10 +1121,8 @@ def run_worker_loop() -> None:
     cannot leave a stale "healthy" signal behind, and the API will keep the
     build gate closed until the worker recovers.
     """
-    import redis as _redis
-
     settings = get_settings()
-    redis_client = _redis.Redis.from_url(settings.redis_url, decode_responses=True)
+    redis_client = build_redis_client(settings)
     owner_id = f"env-builder:{socket.gethostname()}:{os.getpid()}"
     logger.info("环境构建 Worker 启动，队列: %s，owner=%s", settings.env_build_queue_name, owner_id)
 
@@ -1026,7 +1165,10 @@ def run_worker_loop() -> None:
                     settings.environment_editor_v2_enabled
                     and now - last_apt_refresh > APT_CACHE_REFRESH_SECONDS
                 ):
-                    _refresh_apt_caches(settings, redis_client)
+                    with WorkerHeartbeatGuard(redis_client, settings, owner_id=owner_id) as hb_guard:
+                        _refresh_apt_caches(settings, redis_client)
+                    if hb_guard.failed.is_set():
+                        raise RuntimeError("Worker 后台心跳刷新失败")
                     last_apt_refresh = time.monotonic()
                 run_once(db, redis_client, settings, owner_id)
 

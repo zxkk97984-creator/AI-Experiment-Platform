@@ -25,6 +25,7 @@ const overviewError = ref('')
 const overviewGuard = createLatestRequestGuard()
 const busy = ref(false)
 const selectedArtifact = ref(null)
+const previewArtifactId = ref(null)
 const device = ref('cpu')
 const detailId = ref(null)
 const feedbackPanel = ref(null)
@@ -38,6 +39,9 @@ const selectedGrade = (data) => data?.submissions?.find((item) => item.id === de
 const config = computed(() => overview.value?.assessment?.config || {})
 const artifacts = computed(() => overview.value?.artifacts || [])
 const selectedArtifactObj = computed(() => artifacts.value.find((a) => a.id === selectedArtifact.value) || null)
+const previewArtifact = computed(() => previewArtifactId.value == null
+  ? selectedArtifactObj.value
+  : artifacts.value.find(a => a.id === previewArtifactId.value))
 const runs = computed(() => overview.value?.runs || [])
 const submissions = computed(() => overview.value?.submissions || [])
 
@@ -96,7 +100,7 @@ function canSelectArtifact(artifact) {
 }
 
 const canSubmit = computed(() => (
-  isCurrentRecord() && overview.value?.enabled === true && !overviewError.value
+  isCurrentRecord() && !store.recordReadOnly && overview.value?.enabled === true && !overviewError.value
   && !activeEvaluation.value && !busy.value && !store.submitting
   && overview.value.attempts_used < overview.value.max_submissions
   && (config.value.task_type === 'notebook'
@@ -128,6 +132,7 @@ async function load({ silent = false } = {}) {
     lastLoadedAt = Date.now()
     const gradeChanged = selectedGrade(overview.value) !== selectedGrade(data)
     overview.value = data
+    if (!data.artifacts?.some(a => a.id === previewArtifactId.value)) previewArtifactId.value = null
     // 原地刷新已打开的反馈面板，保留学生尚未提交的复核原因输入。
     if (data.enabled && (!silent || gradeChanged)) feedbackPanel.value?.reload()
     store.cellCheckTargets = [...new Set((data.assessment?.config?.cell_checks || []).map((c) => c.cell_id))]
@@ -176,6 +181,7 @@ function requestFor(key) {
 }
 
 async function train() {
+  if (store.recordReadOnly) return
   await action(async () => {
     await saveNotebook()
     if (!isCurrentRecord()) return
@@ -194,11 +200,16 @@ async function train() {
 async function upload(event) {
   const file = event.target.files?.[0]
   if (!file) return
+  if (store.recordReadOnly) {
+    event.target.value = ''
+    return
+  }
   await action(async () => {
     await saveNotebook()
     if (!isCurrentRecord()) return
     const { data } = await labsAPI.uploadArtifact(recordId, file, store.recordRevision)
     selectedArtifact.value = data.id
+    previewArtifactId.value = null
     polls = 0
     await load()
     if (isCurrentRecord()) app.showToast('成果已上传，正在校验', 'success')
@@ -207,6 +218,7 @@ async function upload(event) {
 }
 
 async function validate() {
+  if (store.recordReadOnly) return
   await action(async () => {
     await labsAPI.validate(recordId, {
       artifact_id: selectedArtifact.value,
@@ -259,11 +271,12 @@ function openComparison() {
 }
 
 async function cancel(id) {
+  if (store.recordReadOnly) return
   await action(async () => { await labsAPI.cancelRun(id); await load() })
 }
 
 async function deleteArtifact() {
-  if (!deleteTarget.value) return
+  if (store.recordReadOnly || !deleteTarget.value) return
   await action(async () => {
     await labsAPI.deleteArtifact(deleteTarget.value.id)
     deleteTarget.value = null
@@ -370,10 +383,11 @@ defineExpose({ submit, canSubmit, load })
                     <td data-label="选择">
                       <input
                         v-model="selectedArtifact"
+                        @change="previewArtifactId = null"
                         type="radio"
                         :name="`lab-artifact-${recordId}`"
                         :value="artifact.id"
-                        :disabled="busy || !canSelectArtifact(artifact)"
+                        :disabled="busy || store.recordReadOnly || !canSelectArtifact(artifact)"
                         :aria-label="`选择成果 #${artifact.id}`"
                       />
                     </td>
@@ -394,15 +408,15 @@ defineExpose({ submit, canSubmit, load })
                         v-if="artifact.files?.length"
                         type="button"
                         class="ws-link"
-                        @click="selectedArtifact = canSelectArtifact(artifact) ? artifact.id : selectedArtifact; showArtifactFiles = true"
+                        @click="previewArtifactId = artifact.id; showArtifactFiles = true"
                       >
                         查看文件
                       </button>
                       <button
                         type="button"
                         class="ws-link is-danger-link"
-                        :disabled="busy || isActive(artifact.status) || isArtifactInUse(artifact)"
-                        :title="isArtifactInUse(artifact) ? '已被正式提交或运行任务引用，无法删除' : '删除成果'"
+                        :disabled="busy || store.recordReadOnly || isActive(artifact.status) || isArtifactInUse(artifact)"
+                        :title="store.recordReadOnly ? '当前记录为只读状态，无法删除成果' : isArtifactInUse(artifact) ? '已被正式提交或运行任务引用，无法删除' : '删除成果'"
                         @click="deleteTarget = artifact"
                       >
                         删除成果
@@ -414,34 +428,35 @@ defineExpose({ submit, canSubmit, load })
             </div>
             <p v-else class="ws-help empty-artifact">尚未生成可用训练成果。请先点击“保存并开始训练”。</p>
 
-            <!-- 选中成果的文件明细与懒加载 -->
-            <div v-if="selectedArtifactObj && showArtifactFiles && (selectedArtifactObj.files?.length || selectedArtifactObj.error || selectedArtifactObj.source === 'external')" class="selected-files">
-              <p v-if="selectedArtifactObj.error" class="ws-alert is-danger">{{ selectedArtifactObj.error }}</p>
-              <p v-if="selectedArtifactObj.source === 'external'" class="ws-help">
+            <div v-if="previewArtifact && showArtifactFiles && (previewArtifact.files?.length || previewArtifact.error || previewArtifact.source === 'external')" class="selected-files">
+              <strong>成果 #{{ previewArtifact.id }} 的文件</strong>
+              <span v-if="previewArtifact.id !== selectedArtifact" class="ws-help">（仅预览）</span>
+              <p v-if="previewArtifact.error" class="ws-alert is-danger">{{ previewArtifact.error }}</p>
+              <p v-if="previewArtifact.source === 'external'" class="ws-help">
                 外部训练日志为学生提供；成绩以平台独立评测为准。
               </p>
-              <ul v-if="selectedArtifactObj.files?.length" class="lab-files">
-                <li v-for="file in selectedArtifactObj.files" :key="file.id">
+              <ul v-if="previewArtifact.files?.length" class="lab-files">
+                <li v-for="file in previewArtifact.files" :key="file.id">
                   <button type="button" class="ws-btn ws-btn-sm ws-btn-ghost" :disabled="busy" @click="download(file)">
                     {{ file.path }}
                   </button>
                 </li>
               </ul>
               <button
-                v-if="selectedArtifactObj.files_truncated"
+                v-if="previewArtifact.files_truncated"
                 type="button"
                 class="ws-btn ws-btn-sm ws-btn-text"
                 :disabled="busy"
-                @click="moreFiles(selectedArtifactObj)"
+                @click="moreFiles(previewArtifact)"
               >
-                加载更多文件（{{ selectedArtifactObj.files.length }}/{{ selectedArtifactObj.file_count }}）
+                加载更多文件（{{ previewArtifact.files.length }}/{{ previewArtifact.file_count }}）
               </button>
             </div>
 
             <div class="train-actions">
               <label v-if="config.gpu_environment_version_id" class="device-field">
                 <span>训练设备</span>
-                <select v-model="device" class="ws-input device-select" :disabled="busy">
+                <select v-model="device" class="ws-input device-select" :disabled="busy || store.recordReadOnly">
                   <option value="cpu">CPU</option>
                   <option value="gpu">GPU</option>
                 </select>
@@ -449,7 +464,7 @@ defineExpose({ submit, canSubmit, load })
               <button
                 type="button"
                 class="ws-btn"
-                :disabled="busy || activeTraining || store.conflict"
+                :disabled="busy || store.recordReadOnly || activeTraining || store.conflict"
                 @click="train"
               >
                 {{ activeTraining ? '已有训练任务进行中' : '保存并开始训练' }}
@@ -471,7 +486,7 @@ defineExpose({ submit, canSubmit, load })
               </p>
               <label class="ws-field upload-field">
                 <span>成果 ZIP</span>
-                <input type="file" accept=".zip" class="ws-input" :disabled="busy" @change="upload" />
+                <input type="file" accept=".zip" class="ws-input" :disabled="busy || store.recordReadOnly" @change="upload" />
               </label>
             </details>
           </div>
@@ -484,7 +499,7 @@ defineExpose({ submit, canSubmit, load })
               <button
                 type="button"
                 class="ws-btn validate-btn"
-                :disabled="busy || activeValidation || !selectedArtifactObj || !canSelectArtifact(selectedArtifactObj)"
+                :disabled="busy || store.recordReadOnly || activeValidation || !selectedArtifactObj || !canSelectArtifact(selectedArtifactObj)"
                 @click="validate"
               >
                 {{ activeValidation ? '公开验证进行中…' : '公开验证（不占提交次数）' }}
@@ -605,6 +620,7 @@ defineExpose({ submit, canSubmit, load })
           ref="feedbackPanel"
           :key="detailId"
           :submission-id="detailId"
+          :read-only="store.recordReadOnly"
           :selected-score="overview.score"
           :artifact-label="activeSubmissionArtifactLabel"
           :remaining-attempts="remainingAttempts"
@@ -624,7 +640,7 @@ defineExpose({ submit, canSubmit, load })
           <summary>训练与评测记录（{{ runs.length }}）</summary>
           <p class="ws-help">可比较各次任务的结果、损失曲线与日志。修改代码后请重新训练并选择对应成果。</p>
           <div class="runs-list">
-            <LabRunCard v-for="run in runs" :key="run.id" :run="run" cancellable @cancel="cancel" />
+            <LabRunCard v-for="run in runs" :key="run.id" :run="run" :cancellable="!store.recordReadOnly" @cancel="cancel" />
           </div>
         </details>
       </div>
@@ -698,7 +714,7 @@ defineExpose({ submit, canSubmit, load })
         <button type="button" class="ws-btn ws-btn-ghost" data-cancel :disabled="busy" @click="deleteTarget = null">
           取消
         </button>
-        <button type="button" class="ws-btn ws-btn-danger" :disabled="busy" @click="deleteArtifact">
+        <button type="button" class="ws-btn ws-btn-danger" :disabled="busy || store.recordReadOnly" @click="deleteArtifact">
           {{ busy ? '删除中…' : '删除成果' }}
         </button>
       </template>

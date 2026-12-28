@@ -300,6 +300,14 @@ def _v2_build_read(
 ) -> EnvironmentBuildEditorRead:
     version = db.get(EnvironmentVersion, job.environment_version_id)
     profile = db.get(EnvironmentProfile, version.profile_id) if version else None
+    capabilities = (
+        _v2_capabilities(db, profile, db.get(EnvironmentDraft, profile.id))
+        if profile
+        else EnvironmentCapabilities()
+    )
+    capabilities = capabilities.model_copy(
+        update={"can_retry": can_retry_build(db, job.id)}
+    )
     return EnvironmentBuildEditorRead(
         id=job.id,
         environment_version_id=job.environment_version_id,
@@ -322,9 +330,7 @@ def _v2_build_read(
         started_at=job.started_at,
         finished_at=job.finished_at,
         created_at=job.created_at,
-        capabilities=_v2_capabilities(db, profile, db.get(EnvironmentDraft, profile.id))
-        if profile
-        else EnvironmentCapabilities(),
+        capabilities=capabilities,
         queue_wakeup_pending=queue_wakeup_pending,
     )
 

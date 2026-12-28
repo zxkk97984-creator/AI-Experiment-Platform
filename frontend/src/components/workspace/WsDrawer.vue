@@ -80,7 +80,7 @@ function deactivate({ restore = true } = {}) {
   const target = previousFocus
   previousFocus = null
   if (restore && target?.isConnected) {
-    nextTick(() => target.focus?.())
+    nextTick(() => target.focus?.({ preventScroll: true }))
   }
 }
 
@@ -95,7 +95,7 @@ function onBackdrop() {
 }
 
 function isInsideNestedPopover(target) {
-  return Boolean(target?.closest?.('.ws-select-menu, .ta-select-menu, .ta-date-popover, .ws-menu[role="menu"]'))
+  return Boolean(target?.closest?.('.ds-select-menu, .ws-select-menu, .ta-select-menu, .ta-date-popover, .ws-menu[role="menu"]'))
 }
 
 function onWindowKeydown(event) {

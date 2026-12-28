@@ -507,29 +507,46 @@ const allTasks = computed(() => {
     catalogByKey.set(`${mod.offering_id ?? ''}:${mod.id}`, mod)
   }
 
-  const pushExperiment = ({ key, id, title, courseTitle, deadline, status, route }) => {
+  const pushExperiment = ({
+    key,
+    id,
+    title,
+    courseTitle,
+    deadline,
+    status,
+    route,
+    canEnter = true,
+    windowStatus = null,
+    accessStatus = null,
+    unavailableReason = '',
+  }) => {
     if (seenKeys.has(key) || !title) return
     seenKeys.add(key)
     const dueTs = validDate(deadline) ? parseApiDateTime(deadline).getTime() : null
     const isSubmitted = status === 'submitted' || status === 'graded' || status === 'completed'
-    const isOverdue = !isSubmitted && dueTs != null && dueTs <= now
-    const bucket = isSubmitted ? 'submitted' : (isOverdue ? 'overdue' : 'pending')
+    const isOverdue = !isSubmitted && ((dueTs != null && dueTs <= now) || windowStatus === 'ended' || accessStatus === 'ended')
+    const blocked = canEnter === false
+    const bucket = isSubmitted ? 'submitted' : ((isOverdue || blocked) ? 'overdue' : 'pending')
     const statusText = status === 'graded' || status === 'completed'
       ? '已评分'
       : status === 'submitted'
         ? '已提交'
         : isOverdue
           ? '已截止'
-          : status === 'started'
-            ? '草稿已保存'
-            : '未开始'
+          : blocked
+            ? '暂不可进入'
+            : status === 'started'
+              ? '草稿已保存'
+              : '未开始'
     const actionLabel = status === 'graded' || status === 'completed'
       ? '查看反馈'
       : status === 'submitted'
-        ? '查看结果'
-        : status === 'started'
-          ? '继续实验'
-          : '开始实验'
+        ? (blocked ? '暂不可进入' : '查看结果')
+        : blocked
+          ? (isOverdue ? '已截止' : '暂不可进入')
+          : status === 'started'
+            ? '继续实验'
+            : '开始实验'
     items.push({
       key,
       id,
@@ -544,11 +561,11 @@ const allTasks = computed(() => {
       readyExam: false,
       bucket,
       statusText,
-      statusHint: '',
-      statusTone: isSubmitted ? 'muted' : isOverdue ? 'danger' : 'muted',
+      statusHint: blocked ? (unavailableReason || '') : '',
+      statusTone: isSubmitted ? 'muted' : (isOverdue || blocked) ? 'danger' : 'muted',
       showDot: false,
       actionLabel,
-      route,
+      route: blocked ? '' : route,
     })
   }
 
@@ -571,28 +588,41 @@ const allTasks = computed(() => {
       } else if (rel.entry_kind === 'module') {
         const mod = catalogByKey.get(`${oid}:${rel.entry_id}`)
         const rec = recordByModule.get(`${oid}:${rel.entry_id}`)
+        if (mod?.window_status === 'not_open') continue
+        if (mod?.can_enter === false && mod?.access_status === 'read_only') continue
         pushExperiment({
           key: `exp-module:${oid}:${rel.entry_id}`,
           id: rel.entry_id,
           title: mod?.name || `实验模块 #${rel.entry_id}`,
           courseTitle: mod?.course_title || scopedHeading.value,
-          deadline: rel.deadline || null,
+          deadline: rel.deadline || mod?.deadline || mod?.close_at || null,
           status: mod?.learning_status || rec?.status || 'not_started',
           route: `/student/experiments/${rel.entry_id}?offering_id=${oid}`,
+          canEnter: mod?.can_enter !== false,
+          windowStatus: mod?.window_status || null,
+          accessStatus: mod?.access_status || null,
+          unavailableReason: mod?.unavailable_reason || '',
         })
       }
     }
   } else {
     for (const mod of rawExpCatalog.value) {
       if (oid != null && mod.offering_id != null && Number(mod.offering_id) !== Number(oid)) continue
+      if (mod.window_status === 'not_open') continue
+      if (validDate(mod.opens_at) && parseApiDateTime(mod.opens_at).getTime() > now) continue
+      if (mod.can_enter === false && mod.access_status === 'read_only') continue
       pushExperiment({
         key: `exp-module:${mod.offering_id ?? ''}:${mod.id}`,
         id: mod.id,
         title: mod.name,
         courseTitle: mod.course_title || '',
-        deadline: null,
+        deadline: mod.deadline || mod.close_at || null,
         status: mod.learning_status || 'not_started',
         route: `/student/experiments/${mod.id}${mod.offering_id ? `?offering_id=${mod.offering_id}` : ''}`,
+        canEnter: mod.can_enter !== false,
+        windowStatus: mod.window_status || null,
+        accessStatus: mod.access_status || null,
+        unavailableReason: mod.unavailable_reason || '',
       })
     }
   }

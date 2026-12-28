@@ -628,11 +628,11 @@ describe('useStudioStore 排序操作（moveCell / moveCellTo）', () => {
     expect(store.sortedCells.map(c => c.id)).toEqual(['B', 'C', 'A'])
   })
 
-  it('moveCellTo：A 拖到第 3 位', () => {
+  it('moveCellTo：A 拖到第 2 位（B 与 C 之间）', () => {
     const store = useStudioStore()
     store.cells = ordered()
     store.moveCellTo('A', 2)
-    expect(store.sortedCells.map(c => c.id)).toEqual(['B', 'C', 'A'])
+    expect(store.sortedCells.map(c => c.id)).toEqual(['B', 'A', 'C'])
     expect(store.dirty).toBe(true)
   })
 
