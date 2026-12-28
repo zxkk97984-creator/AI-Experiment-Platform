@@ -41,7 +41,23 @@ from app.services.audience_service import (
 )
 from app.worker.judge_worker import _run_docker_pytest, _status_from_pytest
 
-from app.services.offering_service import require_student_task_write, task_content_manager, teacher_task_condition
+from app.services.offering_service import (
+    offering_read_only, require_student_task_write, task_content_manager, teacher_task_condition,
+)
+
+
+def _exam_read_only(db: Session, exam: Exam) -> bool:
+    if not exam.offering_id:
+        return False
+    row = db.execute(
+        select(CourseOffering, AcademicTerm, TeachingClass)
+        .outerjoin(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+        .outerjoin(TeachingClass, TeachingClass.id == CourseOffering.teaching_class_id)
+        .where(CourseOffering.id == exam.offering_id)
+    ).first()
+    if row is None:
+        return True
+    return bool(offering_read_only(*row))
 
 def ensure_exam_manager(exam, user, db=None):
     from sqlalchemy.orm import object_session
@@ -860,8 +876,24 @@ def run_exam_public_cases(
     # Sample execution has no database completion write. Release teaching locks
     # before the potentially slow Docker call using these frozen scalar inputs.
     db.commit()
-    with tempfile.TemporaryDirectory(prefix="dai-exam-sample-") as temp_dir:
-        workdir = Path(temp_dir)
+    from app.worker.judge_worker import _make_work_dir, _settings_path_or_none
+
+    work_root = _settings_path_or_none(settings.judge_work_dir)
+    host_root = _settings_path_or_none(settings.judge_host_work_dir)
+    cleanup = None
+    try:
+        if work_root is not None:
+            workdir, cleanup = _make_work_dir(work_root, "dai-exam-sample-")
+            host_workdir = (
+                host_root / workdir.relative_to(work_root)
+                if host_root is not None
+                else workdir
+            )
+        else:
+            temp_dir = tempfile.TemporaryDirectory(prefix="dai-exam-sample-")
+            workdir = Path(temp_dir.name)
+            host_workdir = workdir
+            cleanup = temp_dir.cleanup
         (workdir / "user_code.py").write_text(payload.code, encoding="utf-8")
         (workdir / "test_public_cases.py").write_text("\n".join(test_lines) + "\n", encoding="utf-8")
         try:
@@ -871,9 +903,13 @@ def run_exam_public_cases(
                 timeout_seconds,
                 memory_mb,
                 test_filename="test_public_cases.py",
+                host_workdir=host_workdir,
             )
         except FileNotFoundError:
             raise api_error(503, "JUDGE_UNAVAILABLE", "判题服务不可用（Docker 未就绪）")
+    finally:
+        if cleanup:
+            cleanup()
 
     run_status, _score = _status_from_pytest(returncode, stdout, stderr)
     output = f"{stdout}\n{stderr}"[:20_000]
@@ -912,22 +948,11 @@ def start_exam(
         if exam.end_at is not None and as_utc(exam.end_at) <= now:
             raise api_error(403, "EXAM_EXPIRED", "考试已结束")
 
-    started = svc_start_exam(exam, current_user, db, settings=settings)
-    issued_token = None
-    if existing is None:
-        # Only the request that wins first-attempt creation may bind a credential.
-        # A retry after a lost response cannot silently bind another device.
-        submission = db.scalar(select(ExamSubmission).where(
-            ExamSubmission.id == started.id).with_for_update()
-            .execution_options(populate_existing=True))
-        if submission is not None and not submission.active_device_token_hash:
-            import hashlib
-            import secrets
-            issued_token = secrets.token_urlsafe(32)
-            submission.active_device_token_hash = hashlib.sha256(
-                issued_token.encode("utf-8")).hexdigest()
-            db.commit()
-            _set_exam_device_cookie(response, exam_id, issued_token, settings)
+    started, issued_token = svc_start_exam(
+        exam, current_user, db, settings=settings, return_device_token=True,
+    )
+    if issued_token:
+        _set_exam_device_cookie(response, exam_id, issued_token, settings)
     result = _with_submission_aliases(build_student_exam_session(exam, current_user, db))
     return _with_exam_device_access(result, exam_id=exam_id, request=request, db=db,
                                     token_override=issued_token)
@@ -953,6 +978,7 @@ def takeover_exam(
     if not student_in_exam_audience(db, exam, current_user.id):
         raise api_error(403, "NOT_IN_EXAM_AUDIENCE", "你不在本次考试范围内")
     verify_student_reauth(request, current_user, payload.current_password, redis, settings, db)
+    exam = require_student_task_write(db, exam, current_user)
     ip_hash, ua_hash = _client_fingerprint(request, settings)
     result = takeover_exam_session(
         db, exam, current_user,
@@ -1143,6 +1169,7 @@ def makeup_candidates(exam_id: int, db: Session = Depends(get_db),
 def exam_grades(
     exam_id: int,
     q: str | None = None,
+    student_id: int | None = Query(default=None, gt=0),
     status_filter: str | None = Query(default=None, alias="status"),
     score_filter: str = Query(default="all", alias="score"),
     sort: str = "score_desc",
@@ -1154,6 +1181,7 @@ def exam_grades(
     exam = require_exam(exam_id, db)
     if current_user.role == "teacher":
         ensure_exam_manager(exam, current_user)
+    read_only = _exam_read_only(db, exam)
     normalized_status = normalize_status_filter(status_filter, error_code="INVALID_GRADE_STATUS_FILTER")
     submission_join = and_(
         ExamSubmission.exam_id == exam_id,
@@ -1169,6 +1197,8 @@ def exam_grades(
     frozen_totals = frozen_exam_totals(db, exam_ids=[exam_id])
     percentage = exam_score_percentage(frozen_totals)
     filters = []
+    if student_id is not None:
+        filters.append(User.id == student_id)
     if q and q.strip():
         like = f"%{q.strip()}%"
         filters.append(or_(
@@ -1312,6 +1342,7 @@ def exam_grades(
         "page": page,
         "page_size": page_size,
         "total": total,
+        "read_only": read_only,
         "exam": {
             "id": exam.id,
             "title": exam.title,
@@ -1327,6 +1358,7 @@ def exam_grades(
             "show_questions_after_review": exam.show_questions_after_review,
             "show_answers_after_review": exam.show_answers_after_review,
             "review_released_at": exam.review_released_at,
+            "read_only": read_only,
             "server_now": server_now,
         },
         "summary": summary,
@@ -1434,12 +1466,15 @@ def _exam_grade_detail_payload(exam: Exam, submission: ExamSubmission, db: Sessi
         except TypeError:
             elapsed_minutes = None
 
+    read_only = _exam_read_only(db, exam)
     return {
+        "read_only": read_only,
         "exam": {
             "id": exam.id,
             "title": exam.title,
             "course_title": exam.course.title if exam.course else "",
             "duration_minutes": exam.duration_minutes,
+            "read_only": read_only,
         },
         "student": {
             "id": submission.student.id,

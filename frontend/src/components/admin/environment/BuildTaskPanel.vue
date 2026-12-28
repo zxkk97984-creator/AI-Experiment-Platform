@@ -6,6 +6,7 @@ import WsDrawer from '../../workspace/WsDrawer.vue'
 import WsSelect from '../../workspace/WsSelect.vue'
 import { environmentsAPI } from '../../../api/environments.js'
 import { useAppStore } from '../../../stores/app.js'
+import { formatDateTime } from '../../../utils/format.js'
 import { statusBadge } from '../../../utils/status.js'
 import { createLatestRequestGuard } from '../../../utils/latestRequest.js'
 
@@ -61,7 +62,7 @@ const filteredBuilds = computed(() => (
 
 function fmtTime(value) {
   if (!value) return '—'
-  return String(value).replace('T', ' ').slice(0, 19)
+  return formatDateTime(value, { seconds: true })
 }
 
 function phaseLabel(phase) {
@@ -115,9 +116,8 @@ function closeLog() {
 }
 
 function canRetry(job) {
-  return job?.capabilities
-    ? job.capabilities.can_retry === true
-    : job?.status === 'failed' || job?.status === 'timed_out'
+  if (!['failed', 'timed_out'].includes(job?.status)) return false
+  return job?.capabilities ? job.capabilities.can_retry === true : true
 }
 
 async function handleRetry(job) {

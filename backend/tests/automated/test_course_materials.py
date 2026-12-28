@@ -246,7 +246,7 @@ def test_unpublish_archive_and_session_rotation_revoke_media(client, context, db
     url = request(client, context, "get", f"/materials/{row['id']}/access-url", who="material-student").json()["url"]
     result = request(client, context, "patch", f"/materials/{row['id']}", json={"version": row["version"], "status": "draft"})
     assert result.status_code == 200
-    assert client.get(url).status_code == 404
+    assert client.get(url).status_code == 401
     row = publish(client, context, result.json())
     url = request(client, context, "get", f"/materials/{row['id']}/access-url", who="material-student").json()["url"]
     with db_session_factory() as db:
@@ -289,7 +289,7 @@ def test_material_objects_work_with_s3_private_backend(client, context, db_sessi
         url = request(client, context, "get", f"/materials/{row['id']}/access-url", who="material-student").json()["url"]
         assert client.get(url).content == PDF
         assert request(client, context, "delete", f"/materials/{row['id']}", params={"version": row["version"]}).status_code == 204
-        assert client.get(url).status_code == 404
+        assert client.get(url).status_code == 401
 
 
 def test_gc_rechecks_a_material_binding_created_after_scan(client, context, db_session_factory, test_settings):

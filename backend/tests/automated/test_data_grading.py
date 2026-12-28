@@ -922,7 +922,7 @@ def test_a12_real_container_result_prefix_cannot_feed_later_case(tmp_path):
 @pytest.mark.skipif(__import__("os").environ.get("DAI_RUN_DOCKER_SMOKE") != "1",
                     reason="需要真实 Docker；设置 DAI_RUN_DOCKER_SMOKE=1 启用")
 def test_a12_real_container_output_flood_is_bounded(tmp_path):
-    """持续输出洪泛：主机在字节上限处终止容器，按平台错误处理，绝不计 0 分。"""
+    """持续输出洪泛：主机在字节上限处终止容器并转为该用例 FAILED，不触发 system_error。"""
     import os
 
     image = os.environ.get("DAI_JUDGE_IMAGE", "dai-judge-python:latest")
@@ -937,6 +937,6 @@ def test_a12_real_container_output_flood_is_bounded(tmp_path):
         "    return 1\n"
     )
     _, _, returncode, graded = _run_real(tmp_path, payload, student, image)
-    assert returncode == 125, f"输出超限必须终止容器，实际 rc={returncode}"
-    assert graded["needs_review"] is True
-    assert graded["f_score"] is None
+    assert returncode == 0, f"学生输出超限应转为单用例 FAILED，实际 rc={returncode}"
+    assert graded["needs_review"] is False
+    assert graded["f_score"] == 0.0

@@ -178,20 +178,26 @@ export function resultRevision(detail) {
   return Number.isInteger(value) && value >= 0 ? value : null
 }
 
-/** Preview total from changed A/Q or direct final score; never used as authority. */
-export function previewAdjustedTotal(detail, { a, q, useFinal = false, final = null } = {}) {
+/** Preview total from changed F/R/A/Q or direct final score; never used as authority. */
+export function previewAdjustedTotal(detail, { f, r, a, q, useFinal = false, final = null } = {}) {
   const d = detail || {}
   if (useFinal) {
     const value = toFiniteScore(final)
     return value == null ? null : Math.round(value * 1e6) / 1e6
   }
+  const originalF = toFiniteScore(d.functional_score)
+  const originalR = toFiniteScore(d.robustness_score)
   const originalA = toFiniteScore(d.algorithm_score)
   const originalQ = toFiniteScore(d.quality_score)
+  const inputF = toFiniteScore(f)
+  const inputR = toFiniteScore(r)
   const inputA = toFiniteScore(a)
   const inputQ = toFiniteScore(q)
+  const effectiveF = inputF == null ? (originalF ?? 0) : inputF
+  const effectiveR = inputR == null ? (originalR ?? 0) : inputR
   const effectiveA = inputA == null ? (originalA ?? 0) : inputA
   const effectiveQ = inputQ == null ? (originalQ ?? 0) : inputQ
-  let total = decimalSum(d.functional_score, d.robustness_score, effectiveA, effectiveQ)
+  let total = decimalSum(effectiveF, effectiveR, effectiveA, effectiveQ)
   const cap = toFiniteScore(d.score_cap)
   if (cap != null) total = Math.min(total, cap)
   return total

@@ -28,42 +28,82 @@ def _redis_call(redis_client, method: str, *args):
         raise api_error(503, "SERVICE_UNAVAILABLE", "认证服务暂不可用，请稍后重试")
 
 
+_INCR_WITH_EXPIRE_LUA = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 or redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+end
+return count
+"""
+
+
+def _incr_with_window(redis_client, key: str, window_seconds: int) -> int:
+    """原子地递增限流计数并确保窗口 TTL 存在；不支持 Lua 的测试桩回退到 TTL 修复路径。"""
+    if hasattr(redis_client, "eval"):
+        try:
+            return int(redis_client.eval(_INCR_WITH_EXPIRE_LUA, 1, key, window_seconds))
+        except redis_lib.exceptions.ResponseError as exc:
+            if "unknown command" not in str(exc).lower():
+                raise api_error(503, "SERVICE_UNAVAILABLE", "认证服务暂不可用，请稍后重试")
+        except NotImplementedError:
+            pass
+        except redis_lib.exceptions.RedisError:
+            raise api_error(503, "SERVICE_UNAVAILABLE", "认证服务暂不可用，请稍后重试")
+
+    count = int(_redis_call(redis_client, "incr", key))
+    if count == 1:
+        _redis_call(redis_client, "expire", key, window_seconds)
+    else:
+        ttl = _redis_call(redis_client, "ttl", key)
+        try:
+            ttl_int = int(ttl)
+        except (TypeError, ValueError):
+            ttl_int = -1
+        if ttl_int < 0:
+            _redis_call(redis_client, "expire", key, window_seconds)
+    return count
+
+
 def check_login_rate_limits(redis_client, settings: Settings, username: str, ip: str) -> None:
     """登录前检查账户与 IP 双维限流；超限抛 429 并带 Retry-After。"""
     user_key = _user_rate_key(username)
     ip_key = _ip_rate_key(ip)
     user_failures = int(_redis_call(redis_client, "get", user_key) or 0)
     ip_attempts = int(_redis_call(redis_client, "get", ip_key) or 0)
+    window = settings.login_rate_limit_window_seconds
     if user_failures >= settings.login_rate_limit_user_max_failures:
         raise api_error(
             429,
             "RATE_LIMITED",
             "失败次数过多，请稍后再试",
-            headers={"Retry-After": str(_rate_retry_after(redis_client, user_key))},
+            headers={"Retry-After": str(_rate_retry_after(redis_client, user_key, window))},
         )
     if ip_attempts >= settings.login_rate_limit_ip_max_attempts:
         raise api_error(
             429,
             "RATE_LIMITED",
             "尝试次数过多，请稍后再试",
-            headers={"Retry-After": str(_rate_retry_after(redis_client, ip_key))},
+            headers={"Retry-After": str(_rate_retry_after(redis_client, ip_key, window))},
         )
 
 
-def _rate_retry_after(redis_client, key: str) -> int:
+def _rate_retry_after(redis_client, key: str, window_seconds: int | None = None) -> int:
     ttl = _redis_call(redis_client, "ttl", key)
     try:
-        return int(ttl) if ttl and int(ttl) > 0 else 0
+        ttl_int = int(ttl)
     except (TypeError, ValueError):
         return 0
+    if ttl_int == -1 and window_seconds:
+        _redis_call(redis_client, "expire", key, window_seconds)
+        return int(window_seconds)
+    return ttl_int if ttl_int > 0 else 0
 
 
 def record_login_failure(redis_client, settings: Settings, username: str, ip: str) -> None:
-    """记录一次失败：账户与 IP 计数器各 +1，首个计数开启窗口。"""
+    """记录一次失败：账户与 IP 计数器各 +1，并原子保证窗口 TTL 存在。"""
+    window = settings.login_rate_limit_window_seconds
     for key in (_user_rate_key(username), _ip_rate_key(ip)):
-        count = _redis_call(redis_client, "incr", key)
-        if count == 1:
-            _redis_call(redis_client, "expire", key, settings.login_rate_limit_window_seconds)
+        _incr_with_window(redis_client, key, window)
 
 
 def reset_login_failures(redis_client, username: str) -> None:

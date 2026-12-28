@@ -351,8 +351,9 @@ function applyStatus(key) {
   load({ silent: Boolean(data.value) })
 }
 function clearSearch() {
+  const hadApplied = Boolean(search.applied.value)
   search.clear()
-  if (!search.applied.value) {
+  if (!hadApplied) {
     selectedStudentId.value = null
     page.value = 1
     syncUrl()

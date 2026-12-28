@@ -15,21 +15,24 @@ const app = useAppStore()
 const categories = ref([])
 const loading = ref(true)
 const saving = ref(false)
-const error = ref('')
+const loadError = ref('')
+const saveError = ref('')
 const weightTotal = computed(() => categories.value.reduce((sum, item) => sum + Number(item.weight || 0), 0))
-const canSave = computed(() => !loading.value && !saving.value && categories.value.length > 0
-  && weightTotal.value === 100 && categories.value.every(item => item.title.trim() && item.key.trim()))
+const displayWeightTotal = computed(() => Math.round(weightTotal.value * 1e6) / 1e6)
+const canSave = computed(() => !loading.value && !loadError.value && !saving.value && categories.value.length > 0
+  && Math.abs(weightTotal.value - 100) < 1e-6 && categories.value.every(item => item.title.trim() && item.key.trim()))
 
 async function load() {
   loading.value = true
-  error.value = ''
+  loadError.value = ''
+  saveError.value = ''
   try {
     const result = await gradebookAPI.courseTemplate(props.course.id)
     categories.value = (result.data?.categories || []).map(item => ({
       key: item.key, title: item.title, weight: String(item.weight), weight_mode: item.weight_mode || 'equal',
     }))
   } catch (e) {
-    error.value = e.response?.data?.detail?.message || '成绩模板加载失败，请稍后重试'
+    loadError.value = e.response?.data?.detail?.message || '成绩模板加载失败，请稍后重试'
   } finally { loading.value = false }
 }
 function addCategory() {
@@ -42,13 +45,13 @@ function removeCategory(index) {
 async function save() {
   if (!canSave.value) return
   saving.value = true
-  error.value = ''
+  saveError.value = ''
   try {
     await gradebookAPI.saveCourseTemplate(props.course.id, { categories: categories.value })
     app.showToast('课程成绩模板已保存，仅对之后新开的班生效', 'success')
     emit('saved')
   } catch (e) {
-    error.value = e.response?.data?.detail?.message || '保存失败，请检查分类比例是否合计 100%'
+    saveError.value = e.response?.data?.detail?.message || '保存失败，请检查分类比例是否合计 100%'
   } finally { saving.value = false }
 }
 onMounted(load)
@@ -59,7 +62,7 @@ onMounted(load)
                    description="设置平时 / 实验 / 期中 / 期末四类初始占比与计分方式。模板只复制到之后新开的班，不回溯已开班。"
                    @close="emit('close')" @submit="save">
     <p v-if="loading" role="status">正在加载成绩模板…</p>
-    <p v-else-if="error" class="account-error" role="alert">{{ error }}</p>
+    <p v-else-if="loadError" class="account-error" role="alert">{{ loadError }}</p>
     <template v-else>
       <div v-for="(category, index) in categories" :key="index" class="template-row">
         <label>分类标识<input v-model="category.key" required maxlength="64" pattern="[A-Za-z0-9_\-]{1,64}" /></label>
@@ -68,7 +71,8 @@ onMounted(load)
         <label>同类任务计分<DsSelect v-model="category.weight_mode" aria-label="同类任务计分方式"><option value="equal">默认等权（按分项数均分）</option><option value="custom">自定义比例</option></DsSelect></label>
         <button type="button" class="btn btn-ghost btn-sm" :disabled="categories.length === 1" @click="removeCategory(index)">删除分类</button>
       </div>
-      <div class="template-actions"><span>分类占比合计 {{ weightTotal }}%（须等于 100%）</span><button type="button" class="btn btn-ghost btn-sm" @click="addCategory">添加分类</button></div>
+      <div class="template-actions"><span>分类占比合计 {{ displayWeightTotal }}%（须等于 100%）</span><button type="button" class="btn btn-ghost btn-sm" @click="addCategory">添加分类</button></div>
+      <p v-if="saveError" class="account-error" role="alert">{{ saveError }}</p>
     </template>
     <template #actions>
       <button type="button" class="btn btn-ghost" :disabled="saving" @click="emit('close')">取消</button>

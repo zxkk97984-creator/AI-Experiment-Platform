@@ -81,6 +81,8 @@ const keyNotReady = computed(() => !isTeacher.value && policy.value?.encryption_
 const lastCreatedStudentId = ref(null)
 const adminImportInput = ref(null)
 const adminResetInput = ref(null)
+const teacherImportInput = ref(null)
+const teacherResetInput = ref(null)
 const batchesRefreshing = ref(false)
 const batchKindFilter = ref('')
 const batchStatusFilter = ref('')
@@ -462,12 +464,14 @@ watch(kind, (next, prev) => {
   if (next === prev) return
   file.value = null
   if (adminImportInput.value) adminImportInput.value.value = ''
+  if (teacherImportInput.value) teacherImportInput.value.value = ''
   if (next !== 'administrative_class_students') classId.value = ''
   error.value = ''
 })
 watch([resetScope, resetMode], () => {
   resetFile.value = null
   if (adminResetInput.value) adminResetInput.value.value = ''
+  if (teacherResetInput.value) teacherResetInput.value.value = ''
   error.value = ''
 })
 watch(() => route?.query?.tab, nextTab => {
@@ -681,7 +685,7 @@ async function previewReset() {
               <label>目标教学班（可选）<DsSelect v-model="offeringId" :disabled="busy"><option value="">暂不绑定教学班</option><option v-for="o in offeringChoices" :key="o.id" :value="o.id">{{ offeringLabel(o) }}</option></DsSelect></label>
               <p class="account-muted">模板共 7 列：学号、姓名、院系、行政班编码、行政班名称、专业编码、入学年份。教师导入时行政班编码每行必填；编码不存在但专业编码、入学年份和行政班名称齐全时，预览会提示将自动建班，请在确认页核对。</p>
               <button type="button" class="ta-btn ta-btn-ghost" @click="template">下载 Excel 模板</button>
-              <label>名单文件<input type="file" accept=".xlsx" required @change="file = $event.target.files[0]" /></label>
+              <label>名单文件<input ref="teacherImportInput" type="file" accept=".xlsx" required @change="file = $event.target.files[0] || null" /></label>
               <small class="account-muted">单表，最多 5000 行 / 5 MiB。学号、专业编码和行政班编码请使用文本格式。</small>
               <button type="submit" class="ta-btn ta-btn-primary operation-submit" :disabled="busy">{{ busy ? '正在预检…' : '上传并预检' }}</button>
             </form>
@@ -702,7 +706,7 @@ async function previewReset() {
                 </div></fieldset>
                 <template v-if="resetMode === 'file'">
                   <button type="button" class="ta-btn ta-btn-ghost reset-template" :disabled="busy" @click="resetTemplate">下载重置名单模板</button>
-                  <label>重置名单文件<input type="file" accept=".xlsx" required :disabled="busy" @change="resetFile = $event.target.files[0] || null" /></label>
+                  <label>重置名单文件<input ref="teacherResetInput" type="file" accept=".xlsx" required :disabled="busy" @change="resetFile = $event.target.files[0] || null" /></label>
                   <small class="account-muted">按学号匹配现有学生；姓名可选，填写后会核对。单表，最多 5000 行 / 5 MiB，学号须为文本格式。</small>
                 </template>
                 <template v-else>
@@ -718,7 +722,7 @@ async function previewReset() {
             <div class="account-actions"><h2>操作批次</h2><button type="button" class="ta-btn ta-btn-ghost ta-btn-sm" @click="loadBatches">刷新</button></div>
             <p v-if="!batches.length" class="account-muted">还没有批次。上传文件预检后，会在这里留下记录。</p>
             <div v-else class="ta-table-wrap">
-              <table class="ta-table account-data"><thead><tr><th>操作</th><th>状态</th><th>创建时间</th><th>详情</th></tr></thead><tbody><tr v-for="b in batches" :key="b.id"><td>{{ batchKinds[b.kind] }}</td><td><span class="ta-badge" :class="b.status === 'succeeded' ? 'is-green' : b.status === 'failed' || b.status === 'conflict' ? 'is-danger' : ''">{{ batchStatuses[b.status] }}</span></td><td>{{ new Date(b.created_at).toLocaleString() }}</td><td><RouterLink class="ta-link" :to="batchPath(b.id)">查看批次</RouterLink></td></tr></tbody></table>
+              <table class="ta-table account-data"><thead><tr><th>操作</th><th>状态</th><th>创建时间</th><th>详情</th></tr></thead><tbody><tr v-for="b in batches" :key="b.id"><td>{{ batchKinds[b.kind] }}</td><td><span class="ta-badge" :class="b.status === 'succeeded' ? 'is-green' : b.status === 'failed' || b.status === 'conflict' ? 'is-danger' : ''">{{ batchStatuses[b.status] }}</span></td><td>{{ formatDateTime(b.created_at) }}</td><td><RouterLink class="ta-link" :to="batchPath(b.id)">查看批次</RouterLink></td></tr></tbody></table>
             </div>
             <TeacherPagination :current-page="page" :page-count="Math.max(1, Math.ceil(total / 20))" :total="total" :page-size="20" @change="page = $event; loadBatches()" />
           </section>
@@ -728,7 +732,7 @@ async function previewReset() {
             <p class="account-muted">仅显示本人的账号操作，用于核对班级建号、重置与凭据签发。</p>
             <p v-if="!auditEvents.length" class="account-muted">暂无账号操作记录。</p>
             <div v-else class="ta-table-wrap">
-              <table class="ta-table account-data"><thead><tr><th>时间</th><th>动作</th><th>目标</th><th>原因</th></tr></thead><tbody><tr v-for="event in auditEvents" :key="event.id"><td>{{ new Date(event.created_at).toLocaleString() }}</td><td><span :title="event.action">{{ actionLabel(event.action) }}</span><p v-if="event.changes?.actor_role">{{ actorRoles[event.changes.actor_role] || event.changes.actor_role }}</p></td><td>{{ event.target_label || `${event.target_type} #${event.target_id}` }}</td><td>{{ event.reason || '—' }} <RouterLink v-if="event.batch_id" class="ta-link" :to="batchPath(event.batch_id)">查看批次</RouterLink></td></tr></tbody></table>
+              <table class="ta-table account-data"><thead><tr><th>时间</th><th>动作</th><th>目标</th><th>原因</th></tr></thead><tbody><tr v-for="event in auditEvents" :key="event.id"><td>{{ formatDateTime(event.created_at) }}</td><td><span :title="event.action">{{ actionLabel(event.action) }}</span><p v-if="event.changes?.actor_role">{{ actorRoles[event.changes.actor_role] || event.changes.actor_role }}</p></td><td>{{ event.target_label || `${event.target_type} #${event.target_id}` }}</td><td>{{ event.reason || '—' }} <RouterLink v-if="event.batch_id" class="ta-link" :to="batchPath(event.batch_id)">查看批次</RouterLink></td></tr></tbody></table>
             </div>
             <TeacherPagination :current-page="auditPage" :page-count="Math.max(1, Math.ceil(auditTotal / 20))" :total="auditTotal" :page-size="20" @change="auditPage = $event; loadAudit()" />
           </section>

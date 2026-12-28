@@ -266,20 +266,20 @@ def test_student_only_sees_published_and_teacher_lists_own_modules(client, db_se
         == 200
     )
 
-    # teacher_b 列表只见自己的（空），但可读 A 的模块元数据
+    # teacher_b 列表只见自己的（空），且无权读取未排入自己班级的 A 的模块详情（BIZ-06）
     teacher_b_list = client.get(f"{API}/experiments/modules", headers=auth_header(teacher_b_tok)).json()
     assert all(item["id"] not in (draft["id"], published["id"]) for item in teacher_b_list["items"])
     assert (
         client.get(
             f"{API}/experiments/modules/{published['id']}", headers=auth_header(teacher_b_tok)
         ).status_code
-        == 200
+        == 403
     )
     assert (
         client.get(
             f"{API}/experiments/modules/{draft['id']}", headers=auth_header(teacher_b_tok)
         ).status_code
-        == 200
+        == 403
     )
 
     grant_experiment(db_session_factory, "module", published["id"], ["stu"])

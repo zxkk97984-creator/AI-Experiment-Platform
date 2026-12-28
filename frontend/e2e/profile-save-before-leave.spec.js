@@ -24,5 +24,10 @@ test('profile: failed teacher save keeps nickname and retries before leaving', a
   await dialog.getByRole('button', { name: '保存后离开' }).click()
   await expect(page).toHaveURL(/tab=security/)
   await expect(dialog).toHaveCount(0)
+  const heading = page.getByRole('heading', { name: '账号安全', exact: true })
+  await expect(heading).toBeVisible()
+  await expect.poll(() => heading.evaluate(node =>
+    node.getBoundingClientRect().top - document.querySelector('.ta-topbar').getBoundingClientRect().bottom,
+  )).toBeGreaterThanOrEqual(0)
   expect(writes).toEqual([{ nickname: '新昵称' }, { nickname: '新昵称' }])
 })

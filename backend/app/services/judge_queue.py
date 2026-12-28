@@ -417,7 +417,9 @@ def requeue_stale_jobs(db: Session, *, job_type: str | None = None,
 
         # 超过最大重试 → system_error（不扣分：基础设施问题不应让学生承担）
         over_max = db.scalars(
-            _recovery_query().where(
+            _recovery_query()
+            .execution_options(populate_existing=True)
+            .where(
                 model.grading_status == "pending",
                 model.attempt_count >= MAX_ATTEMPTS,
             )
@@ -428,6 +430,7 @@ def requeue_stale_jobs(db: Session, *, job_type: str | None = None,
                 "last_error": f"超过最大重试次数（{MAX_ATTEMPTS}）",
                 "finished_at": now,
                 "score": None,
+                "result_revision": model.result_revision + 1,
             }
             # 普通作业：同步更新 status（前端轮询字段）
             if jt == "assignment":
@@ -437,6 +440,7 @@ def requeue_stale_jobs(db: Session, *, job_type: str | None = None,
                 .where(
                     model.id == job.id,
                     model.grading_status == "pending",
+                    model.attempt_count >= MAX_ATTEMPTS,
                 )
                 .values(**values)
             )

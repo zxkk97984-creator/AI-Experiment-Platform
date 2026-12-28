@@ -47,26 +47,30 @@ const dialogState = computed(() => bindingDialog.value ? {
   confirmText: '确认变更',
   warningText: '确认后成绩册草稿会按新的计分归属重算；受影响的人工录入将不再计入当前草稿。原始成绩、官方版本与历史归档不受影响。',
   ...bindingDialog.value,
+  busy: saving.value,
 } : {})
 const bindingPayload = () => ({ enabled: enabled.value, category_key: enabled.value ? (selected.value || null) : null })
 
 async function submitBinding(payload, confirmation = '') {
   if (saving.value || props.disabled) return
+  const current = ticket
   saving.value = true
   emit('saving', true)
   try {
     const body = { ...payload, ...(confirmation ? { confirmation } : {}) }
     await gradebookAPI.changeBinding(props.offeringId, props.kind, bindingId.value, body)
+    if (current !== ticket) return
     notice.value = '已更新成绩簿草稿，请核对栏目比例'
     originalBinding = { ...payload }
     bindingDialog.value = null
   } catch (e) {
+    if (current !== ticket) return
     const server = preflightFromError(e)
     if (server && server.confirmation) {
       const wasServer = bindingDialog.value?.stage === 'server'
       bindingDialog.value = {
         payload, stage: 'server', confirmation: server.confirmation, expiresAt: server.expiresAt || '',
-        impact: server, busy: false,
+        impact: server,
         error: wasServer ? '预检令牌可能已过期或计分归属已变化，服务端尚未保存。已更新预检结果，请重新核对后确认。' : '',
       }
       return
@@ -74,7 +78,12 @@ async function submitBinding(payload, confirmation = '') {
     notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试'
     bindingDialog.value = null
   }
-  finally { saving.value = false; emit('saving', false) }
+  finally {
+    if (current === ticket) {
+      saving.value = false
+      emit('saving', false)
+    }
+  }
 }
 // 已发布或存在人工录入的绑定变更需要服务端预检令牌；预检不可用时直接提交，再由 409 令牌兜底确认。
 async function requestBindingSave() {
@@ -86,23 +95,26 @@ async function requestBindingSave() {
     notice.value = '计分归属没有变化'
     return
   }
+  const current = ticket
   saving.value = true
   emit('saving', true)
   let preflight
   try {
     preflight = await requestGradebookPreflight('binding', props.offeringId, payload, { bindingKind: props.kind, sourceId: bindingId.value })
   } catch (e) {
+    if (current !== ticket) return
     notice.value = e.response?.data?.detail?.message || '保存失败，请刷新重试'
     saving.value = false
     emit('saving', false)
     return
   }
+  if (current !== ticket) return
   saving.value = false
   emit('saving', false)
   if (preflight && preflight.requiresConfirmation && preflight.confirmation) {
     bindingDialog.value = {
       payload, stage: 'server', confirmation: preflight.confirmation, expiresAt: preflight.expiresAt || '',
-      impact: preflight, busy: false, error: '',
+      impact: preflight, error: '',
     }
     return
   }
@@ -119,6 +131,10 @@ function cancelBindingDialog() {
 }
 async function load() {
   const current = ++ticket
+  if (saving.value) {
+    saving.value = false
+    emit('saving', false)
+  }
   bindingId.value = null
   originalBinding = null
   bindingDialog.value = null

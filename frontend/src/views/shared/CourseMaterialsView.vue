@@ -38,7 +38,23 @@ const isStudent = computed(() => !a01.value && !isAdmin.value)
 const showOfferingSelect = computed(() => !props.embedded || !isStudent.value || offerings.value.length > 1)
 
 const selectedOffering = computed(() => offerings.value.find(row => String(row.id) === String(selectedOfferingId.value)))
-const canLink = computed(() => auth.role !== 'student' && selectedOffering.value?.status === 'active')
+const offeringReadOnly = computed(() => {
+  const o = selectedOffering.value
+  if (!o) return false
+  if (o.read_only || o.readonly || o.is_readonly || o.can_write === false) return true
+  if (o.status && o.status !== 'active') return true
+  return ['closed', 'archived', 'ended'].includes(String(o.term_status || '').toLowerCase())
+})
+const offeringStatusText = computed(() => {
+  const o = selectedOffering.value
+  if (!o) return ''
+  if (['closed', 'archived', 'ended'].includes(String(o.term_status || '').toLowerCase())) return '学期已关闭 · 只读'
+  if (o.status === 'archived') return '已归档 · 只读'
+  if (o.status && o.status !== 'active') return '待确认 · 只读'
+  if (o.read_only || o.readonly || o.is_readonly || o.can_write === false) return '只读'
+  return '教学中'
+})
+const canLink = computed(() => auth.role !== 'student' && Boolean(selectedOffering.value) && !offeringReadOnly.value)
 const filteredOptions = computed(() => activityOptions.value.filter(row => row.target_type === linkForm.value.target_type))
 const groups = computed(() => {
   const entries = [{ id: null, title: '课程公共资料' }, ...chapters.value]
@@ -256,6 +272,7 @@ async function archive() {
   finally { busy.value = false }
 }
 async function addLink() {
+  if (!canLink.value || busy.value) return
   busy.value = true; actionError.value = ''
   try { await api.link(selectedOfferingId.value, { ...linkForm.value, chapter_id: Number(linkForm.value.chapter_id), target_id: Number(linkForm.value.target_id) }); linkPanelOpen.value = false; await load() }
   catch (err) { actionError.value = message(err) }
@@ -263,13 +280,14 @@ async function addLink() {
 }
 // 移除关联只解除本班展示，不删除源任务：先确认再调用 unlink。
 async function unlink(row) {
+  if (!canLink.value || busy.value) return
   actionError.value = ''
   busy.value = true
   try { await api.unlink(row.id); await load() } catch (err) { actionError.value = message(err) }
   finally { busy.value = false }
 }
 function askUnlink(row) {
-  if (busy.value) return
+  if (!canLink.value || busy.value) return
   unlinkTarget.value = row
 }
 async function confirmUnlink() {
@@ -320,7 +338,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
           <template v-if="selectedOffering.code"><span class="meta-dot" aria-hidden="true">·</span><span>{{ selectedOffering.code }}</span></template>
           <template v-if="selectedOffering.term_name"><span class="meta-dot" aria-hidden="true">·</span><span>{{ selectedOffering.term_name }}</span></template>
           <span class="meta-dot" aria-hidden="true">·</span>
-          <span>{{ selectedOffering.term_status === 'closed' ? '学期已关闭 · 只读' : '教学中' }}</span>
+          <span>{{ offeringStatusText }}</span>
         </p>
 
         <div class="filters materials-filters">
@@ -486,7 +504,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
             <span class="meta-class-name">{{ offeringScopeFullLabel }}</span>
             <template v-if="selectedOffering.term_name"><span aria-hidden="true">/</span><span>{{ selectedOffering.term_name }}</span></template>
             <span aria-hidden="true">/</span>
-            <span>{{ selectedOffering.term_status === 'closed' ? '学期已关闭 · 只读' : '教学中' }}</span>
+            <span>{{ offeringStatusText }}</span>
           </p>
           <div class="ws-page-actions">
             <button v-if="canLink" type="button" class="ws-btn link-panel-toggle" :aria-expanded="linkPanelOpen" @click="linkPanelOpen = !linkPanelOpen">关联本班活动</button>
@@ -502,7 +520,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
           <span aria-hidden="true">·</span>
           <span>管理员视图</span>
           <span aria-hidden="true">·</span>
-          <span>{{ selectedOffering.term_status === 'closed' ? '学期已关闭 · 只读' : '教学中' }}</span>
+          <span>{{ offeringStatusText }}</span>
         </p>
 
         <div class="filters materials-ws-filters" aria-label="资料筛选">
@@ -682,9 +700,9 @@ h1 { margin: 0; font-size: var(--text-xl); } h2 { margin: 0 0 var(--space-3); fo
 .filters, .link-form { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: end; }
 label { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; flex: 1 1 160px; font-size: var(--text-sm); }
 input, select { min-width: 0; width: 100%; } .search { display: flex; flex: 1 1 220px; gap: var(--space-2); align-items: end; }
-.chapter-section { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-lg); padding: var(--space-4); }
+.chapter-section { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-4); }
 .material-list, .activities { list-style: none; margin: 0; padding: 0; }
-.material-row { display: flex; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) 0; border-bottom: 1px solid var(--line); }
+.material-row { display: flex; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) 0; border-bottom: 1px solid var(--border); }
 .material-row:last-child { border-bottom: 0; } .material-copy { min-width: 0; flex: 1; } .material-copy p { margin: var(--space-1) 0; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); } .badge { margin-left: var(--space-2); font-size: var(--text-sm); color: var(--muted); }
 .activities { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); } .activities li { display: flex; flex-wrap: wrap; gap: var(--space-1); }

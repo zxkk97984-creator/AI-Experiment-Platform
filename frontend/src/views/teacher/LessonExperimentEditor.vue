@@ -198,7 +198,7 @@ const isPublished = computed(() =>
           ></textarea>
           <p class="char-count">{{ totalChars }} 字</p>
         </section>
-        <section class="preview-pane pane-preview" aria-label="实时预览">
+        <section class="preview-pane pane-preview" :class="{ 'is-mobile-hidden': mode === 'edit' }" aria-label="实时预览">
           <div class="pane-head">
             <h2 class="pane-title">实时预览</h2>
             <span class="pane-hint">随编辑同步更新</span>

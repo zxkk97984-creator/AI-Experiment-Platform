@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import nbformat
+from fastapi import HTTPException
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -830,8 +831,7 @@ def parse_import(filename: str, data: bytes) -> ImportedNotebook:
                 raise api_error(400, "ZIP_ENCRYPTED", "ZIP 不允许加密条目")
             if info.file_size > MAX_ZIP_ENTRY_BYTES:
                 raise api_error(400, "ZIP_ENTRY_TOO_LARGE", "ZIP 单个条目过大")
-            total_size += info.file_size
-            if total_size > MAX_IMPORT_BYTES:
+            if total_size + info.file_size > MAX_IMPORT_BYTES:
                 raise api_error(400, "ZIP_TOO_LARGE", "ZIP 解压总大小过大")
             suffix = path.suffix.lower()
             try:
@@ -842,12 +842,29 @@ def parse_import(filename: str, data: bytes) -> ImportedNotebook:
                 raise api_error(
                     400, "ZIP_UNSUPPORTED_FILE", f"ZIP 不支持文件类型：{suffix}"
                 )
+            chunks: list[bytes] = []
+            entry_size = 0
             try:
-                content = archive.read(info)
+                with archive.open(info) as stream:
+                    while True:
+                        remaining_entry = MAX_ZIP_ENTRY_BYTES - entry_size
+                        remaining_total = MAX_IMPORT_BYTES - total_size
+                        read_limit = min(65536, min(remaining_entry, remaining_total) + 1)
+                        chunk = stream.read(read_limit)
+                        if not chunk:
+                            break
+                        entry_size += len(chunk)
+                        if entry_size > MAX_ZIP_ENTRY_BYTES:
+                            raise api_error(400, "ZIP_ENTRY_TOO_LARGE", "ZIP 单个条目过大")
+                        total_size += len(chunk)
+                        if total_size > MAX_IMPORT_BYTES:
+                            raise api_error(400, "ZIP_TOO_LARGE", "ZIP 解压总大小过大")
+                        chunks.append(chunk)
+            except HTTPException:
+                raise
             except (OSError, RuntimeError, zipfile.BadZipFile) as exc:
                 raise api_error(400, "IMPORT_INVALID_ZIP", str(exc))
-            if len(content) > MAX_ZIP_ENTRY_BYTES:
-                raise api_error(400, "ZIP_ENTRY_TOO_LARGE", "ZIP 单个条目过大")
+            content = b"".join(chunks)
             if suffix == ".ipynb":
                 notebooks.append((relative_path, content))
             else:
@@ -1270,14 +1287,25 @@ def preview_run(template: NotebookTemplate, user: User, cell_id: str, manager,
         )
         for cell in hidden:
             try:
-                execute_kernel_code(manager, session_id, cell["source"],
-                                    timeout_seconds=template.draft_cell_timeout_seconds)
+                res = execute_kernel_code(manager, session_id, cell["source"],
+                                          timeout_seconds=template.draft_cell_timeout_seconds)
             except Exception:
                 manager.destroy(session_id)
                 raise api_error(
                     500,
                     "KERNEL_INIT_FAILED",
                     f"隐藏初始化 Cell {cell['id']} 执行失败，Kernel 已销毁",
+                )
+            if isinstance(res, dict) and (
+                res.get("state_lost")
+                or ("outcome" in res and res.get("outcome") != "succeeded")
+            ):
+                manager.destroy(session_id)
+                detail = res.get("error_message") or res.get("message") or res.get("outcome") or "state_lost"
+                raise api_error(
+                    500,
+                    "KERNEL_INIT_FAILED",
+                    f"隐藏初始化 Cell {cell['id']} 执行失败（{detail}），Kernel 已销毁",
                 )
         try:
             manager.mark_template_initialized(

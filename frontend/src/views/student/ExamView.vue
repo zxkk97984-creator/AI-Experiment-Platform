@@ -111,7 +111,9 @@ let conflictOverlayToken = null
 let conflictPrevFocus = null
 const compactMedia = typeof window !== 'undefined' ? window.matchMedia?.('(max-width: 860px)') : null
 const isCompactViewport = ref(Boolean(compactMedia?.matches))
-const joinedAt = performance.now()
+const joinedAt = typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)
+  ? performance.timeOrigin + performance.now()
+  : Date.now()
 const tabId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`
 const TERMINAL_STATUSES = ['submitted', 'grading', 'graded', 'review_required']
 
@@ -625,7 +627,10 @@ function flushPending() {
 async function drainPending() {
   const entryIds = Object.keys(pending.value).filter(id => !conflicted.value.has(Number(id)))
   const queuedEvents = [...monitorEvents.value]
-  if ((!Object.keys(pending.value).length && !queuedEvents.length) || !active.value || secondaryTab.value) {
+  if (!active.value || secondaryTab.value) {
+    return { ok: false, skipped: true }
+  }
+  if (!Object.keys(pending.value).length && !queuedEvents.length) {
     return { ok: true }
   }
   if (!canWrite.value) return { ok: false, takeoverRequired: true }
@@ -709,11 +714,6 @@ async function drainPending() {
     }
     saveState.value = Object.keys(nextPending).length ? (allOk ? 'pending' : 'error') : 'saved'
     persistLocalQueue()
-    if (allOk && (Object.keys(nextPending).length || monitorEvents.value.length)) {
-      // 保存期间产生了新编辑或还有后续分块：排入下一批，立即续跑。
-      // 失败（!allOk）时不自动重试，避免对持续失败的服务器空转。
-      window.setTimeout(flushPending, 0)
-    }
     const more = allOk && (Object.keys(nextPending).length > 0 || monitorEvents.value.length > 0)
     // One drain sends one bounded batch; flushPending loops while more is true.
     return { ok: allOk, more, stopped: !allOk, snapshot }
@@ -900,6 +900,7 @@ function restoreLocalQueue() {
 function clearLocalQueue() {
   writeLocalBackup(queueKey.value)
   pending.value = {}
+  monitorEvents.value = []
   saveState.value = 'saved'
 }
 
@@ -929,30 +930,44 @@ async function saveCodeQuestion(question) {
 
 async function runCode(question) {
   if (!canEdit.value || codeRuns.value[question.id]?.running) return
+  const gen = sessionGeneration
   const code = String(answers.value[question.id] || '')
   codeRuns.value = { ...codeRuns.value, [question.id]: { running: true, result: null } }
   stageAnswer(question.id, code)
+  const runSeq = editSeq.value[question.id] || 0
   window.clearTimeout(debounceTimer)
   const saved = await flushPending()
+  if (gen !== sessionGeneration) return
   if (!saved.ok) {
     codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: { status: 'error', output: '答案保存失败，请检查网络后重试。' } } }
     return
   }
+  const runVersion = versions.value[question.id] || 0
   try {
     const response = await examsAPI.sampleRun(examId, question.id, {
       code, expected_write_generation: writeGeneration.value,
     })
-    codeRunVersions.value = { ...codeRunVersions.value, [question.id]: versions.value[question.id] || 0 }
-    persistCodeRuns()
-    codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: response.data } }
+    if (gen !== sessionGeneration) return
+    if ((editSeq.value[question.id] || 0) === runSeq) {
+      codeRunVersions.value = { ...codeRunVersions.value, [question.id]: runVersion }
+      persistCodeRuns()
+      codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: response.data } }
+    } else {
+      codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: null } }
+    }
   } catch (error) {
+    if (gen !== sessionGeneration) return
     if (isDeviceSuperseded(error)) {
       codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: null } }
       markDeviceSuperseded()
       return
     }
     const message = error.response?.data?.detail?.message || '自测请求失败'
-    codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: { status: 'error', output: message } } }
+    if ((editSeq.value[question.id] || 0) === runSeq) {
+      codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: { status: 'error', output: message } } }
+    } else {
+      codeRuns.value = { ...codeRuns.value, [question.id]: { running: false, result: null } }
+    }
     app.showToast(message, 'error')
   }
 }
@@ -969,7 +984,8 @@ function activateTabCoordination() {
   channel = new BroadcastChannel(`exam-attempt:${examId}:${submission.value?.id}`)
   channel.onmessage = ({ data }) => {
     if (!data || data.sender === tabId) return
-    if (data.type === 'hello' && joinedAt <= data.joinedAt) {
+    const isOlderTab = joinedAt < data.joinedAt || (joinedAt === data.joinedAt && String(tabId) < String(data.sender))
+    if (data.type === 'hello' && isOlderTab) {
       channel.postMessage({ type: 'active', target: data.sender, sender: tabId })
     }
     if (data.type === 'active' && data.target === tabId) {
@@ -1241,16 +1257,27 @@ async function confirmTakeover() {
   }
   takeoverError.value = ''
   takeoverBusy.value = true
+  const gen = sessionGeneration
   const password = String(takeoverPassword.value)
   try {
+    let expectedGeneration = writeGeneration.value
+    if (deviceSuperseded.value) {
+      const latest = await examsAPI.getSession(examId)
+      if (gen !== sessionGeneration) return
+      const latestGen = Number(latest?.data?.submission?.write_generation)
+      if (Number.isInteger(latestGen) && latestGen > 0) {
+        expectedGeneration = latestGen
+      }
+    }
     const response = await examsAPI.takeover(examId, {
       current_password: password,
-      expected_write_generation: writeGeneration.value,
+      expected_write_generation: expectedGeneration,
       device_id: tabId,
     })
+    if (gen !== sessionGeneration) return
     const payload = response.data
     takeoverPassword.value = ''
-    writeGeneration.value = Number(payload.submission?.write_generation || writeGeneration.value)
+    writeGeneration.value = Number(payload.submission?.write_generation || expectedGeneration)
     deviceSuperseded.value = false
     secondaryTab.value = false
     expiredOffline.value = false
@@ -1261,6 +1288,7 @@ async function confirmTakeover() {
     await load()
     app.showToast('已在本设备接管本场考试，剩余作答时间不变', 'success')
   } catch (error) {
+    if (gen !== sessionGeneration) return
     const detail = error.response?.data?.detail
     takeoverError.value = detail?.code === 'DEVICE_SUPERSEDED'
       ? '写入代次已变化（可能已在另一台设备接管），请刷新页面后重试'

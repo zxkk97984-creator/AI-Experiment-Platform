@@ -1291,9 +1291,12 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
         if original['score'] is None:
             return original
         first, second = decimal(original['score']), decimal(retake['score'])
-        score = second if makeup.makeup_rule == 'replace' else max(first, second)
-        if makeup.makeup_rule == 'capped' and second >= 60:
-            score = Decimal(60)
+        if makeup.makeup_rule == 'replace':
+            score = second
+        elif makeup.makeup_rule == 'capped':
+            score = max(first, min(second, Decimal(60)))
+        else:
+            score = max(first, second)
         evidence = original['source']
         evidence.update(makeup=retake['source'], rule=makeup.makeup_rule,
                         original_percent=original['score'], makeup_percent=retake['score'])
@@ -1718,7 +1721,22 @@ def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_i
     for book, offering in db.execute(query).all():
         snapshot = db.get(GradebookSnapshot, book.published_snapshot_id) if book.published_snapshot_id else None
         published_revision = (snapshot.payload or {}).get('book_revision') if snapshot else None
-        if snapshot is None or published_revision != book.revision:
+        is_published_current = snapshot is not None and published_revision == book.revision
+        if not is_published_current and snapshot is not None:
+            latest_snapshot = db.scalar(
+                select(GradebookSnapshot)
+                .where(GradebookSnapshot.gradebook_id == book.id)
+                .order_by(GradebookSnapshot.revision.desc())
+                .limit(1)
+            )
+            if (
+                latest_snapshot is not None
+                and latest_snapshot.kind == 'archive'
+                and latest_snapshot.source_snapshot_id == snapshot.id
+                and latest_snapshot.revision == book.revision
+            ):
+                is_published_current = True
+        if not is_published_current:
             items.append({
                 'gradebook_id': book.id,
                 'offering_id': offering.id,

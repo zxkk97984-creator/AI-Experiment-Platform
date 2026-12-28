@@ -115,12 +115,12 @@ function attemptChecks(attempt) {
 }
 
 async function saveDraft() {
-  if (experiment.saving || experiment.conflict) return
+  if (experiment.recordReadOnly || experiment.saving || experiment.conflict) return
   await experiment.flushSave()
 }
 
 async function submitStages() {
-  if (!progression.canSubmit || progression.busy || experiment.submitting) return
+  if (experiment.recordReadOnly || !progression.canSubmit || progression.busy || experiment.submitting) return
   const optionalStageIds = eligibleOptionalStageIds.value.filter((id) => selectedOptionalStageIds.value.includes(id))
   const ok = await experiment.submitExperiment({ optional_stage_ids: optionalStageIds })
   if (!ok) return
@@ -166,7 +166,7 @@ defineExpose({ submitStages, selectedOptionalStageIds })
       <p>内核状态已丢失。代码、输出和过关历史均已保留，可一键在新内核中按顺序重跑前置代码，失败时会停在具体单元格。</p>
       <p v-if="recoveryRange.length" class="stage-recovery-range">待重跑：{{ recoveryRange.map(cellLabel).join(' → ') }}</p>
       <p v-else-if="progression.recoveryTotalCells" class="stage-recovery-range">将按顺序重跑 {{ progression.recoveryTotalCells }} 个前置代码格，失败时停在具体单元格。</p>
-      <button class="ws-btn ws-btn-sm ws-btn-primary" type="button" :disabled="!progression.canRecover()" @click="progression.recover()">
+      <button class="ws-btn ws-btn-sm ws-btn-primary" type="button" :disabled="experiment.recordReadOnly || !progression.canRecover()" @click="progression.recover()">
         一键恢复前置状态
       </button>
     </div>
@@ -197,7 +197,7 @@ defineExpose({ submitStages, selectedOptionalStageIds })
       <button
         class="ws-btn ws-btn-sm ws-btn-primary"
         type="button"
-        :disabled="!progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || experiment.executionPollingPaused"
+        :disabled="experiment.recordReadOnly || !progression.currentStage || !progression.canRunStage(progression.currentStage) || progression.busy || experiment.executionPollingPaused"
         @click="progression.currentStage && progression.runStage(progression.currentStage.id)"
       >
         运行当前关
@@ -205,7 +205,7 @@ defineExpose({ submitStages, selectedOptionalStageIds })
       <button
         class="ws-btn ws-btn-sm"
         type="button"
-        :disabled="progression.busy || experiment.executionPollingPaused || !progression.runnableStages.length"
+        :disabled="experiment.recordReadOnly || progression.busy || experiment.executionPollingPaused || !progression.runnableStages.length"
         @click="progression.runAll()"
       >
         运行全部
@@ -214,14 +214,14 @@ defineExpose({ submitStages, selectedOptionalStageIds })
         v-if="experiment.dirty"
         class="ws-btn ws-btn-sm ws-btn-ghost"
         type="button"
-        :disabled="experiment.saving || experiment.conflict"
+        :disabled="experiment.recordReadOnly || experiment.saving || experiment.conflict"
         @click="saveDraft"
       >
         {{ experiment.saving ? '保存中…' : '保存草稿' }}
       </button>
     </div>
 
-    <p v-if="!progression.canExecute" class="stage-status" role="status">当前关卡权限不允许执行，请先完成前面的必做关。</p>
+    <p v-if="!progression.canExecute && !experiment.recordReadOnly" class="stage-status" role="status">当前关卡权限不允许执行，请先完成前面的必做关。</p>
     <p v-if="progression.runningAll" class="stage-status" role="status">正在按关卡顺序运行，每个关卡边界等待程序检查…</p>
     <p v-else-if="progression.checkingStageId" class="stage-status" role="status">正在等待程序检查结果…</p>
 
@@ -249,7 +249,7 @@ defineExpose({ submitStages, selectedOptionalStageIds })
           </div>
 
           <label v-if="eligibleOptionalStageIds.includes(stage.id)" class="optional-check">
-            <input v-model="selectedOptionalStageIds" type="checkbox" :value="stage.id" :disabled="experiment.submitting" />
+            <input v-model="selectedOptionalStageIds" type="checkbox" :value="stage.id" :disabled="experiment.submitting || experiment.recordReadOnly" />
             <span>提交时计入选做加分</span>
           </label>
 
@@ -285,14 +285,14 @@ defineExpose({ submitStages, selectedOptionalStageIds })
             <button
               class="ws-btn ws-btn-sm"
               type="button"
-              :disabled="!progression.canRunStage(stage) || experiment.executionPollingPaused"
+              :disabled="experiment.recordReadOnly || !progression.canRunStage(stage) || experiment.executionPollingPaused"
               @click="progression.runStage(stage.id)"
             >运行本关</button>
             <button
-              v-if="progression.canRetryCheck(stage)"
+              v-if="!experiment.recordReadOnly && progression.canRetryCheck(stage)"
               class="ws-btn ws-btn-sm ws-btn-ghost"
               type="button"
-              :disabled="progression.busy"
+              :disabled="experiment.recordReadOnly || progression.busy"
               @click="progression.retryCheck(stage.id)"
             >重试检查</button>
             <button class="ws-btn ws-btn-sm ws-btn-text" type="button" @click="toggleAttempts(stage.id)">
@@ -353,8 +353,8 @@ defineExpose({ submitStages, selectedOptionalStageIds })
         class="ws-btn stage-submit-btn"
         :class="{ 'ws-btn-primary': progression.canSubmit }"
         type="button"
-        :disabled="!progression.canSubmit || progression.busy || experiment.submitting"
-        :title="progression.allRequiredPassed ? '正式提交当前作答快照' : '全部必做关通过后才能提交'"
+        :disabled="experiment.recordReadOnly || !progression.canSubmit || progression.busy || experiment.submitting"
+        :title="experiment.recordReadOnly ? '当前实验为只读查看模式，无法提交' : progression.allRequiredPassed ? '正式提交当前作答快照' : '全部必做关通过后才能提交'"
         @click="submitStages"
       >
         {{ experiment.submitting ? '提交中…' : '提交实验' }}

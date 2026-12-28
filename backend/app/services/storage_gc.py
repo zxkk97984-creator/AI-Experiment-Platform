@@ -266,6 +266,11 @@ class StorageGarbageCollector:
             StorageFindingKind.SHA256_MISMATCH.value,
         }:
             service.mark_deleting(obj.id)
+        elif obj.status == StorageObjectStatus.FAILED.value and kind in {
+            StorageFindingKind.STALE_FAILED.value,
+            StorageFindingKind.UNTRACKED_PHYSICAL.value,
+        }:
+            service.mark_deleting(obj.id)
         elif obj.status == StorageObjectStatus.STAGING.value:
             service.mark_failed(obj.id)
 

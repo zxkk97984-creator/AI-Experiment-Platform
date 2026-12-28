@@ -250,6 +250,35 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
         .limit(200)
     ).all()
     for row in stale_queued:
+        if row.attempt_count >= MAX_ATTEMPTS:
+            result = db.execute(
+                update(PracticeSubmission)
+                .execution_options(synchronize_session=False)
+                .where(
+                    PracticeSubmission.id == row.id,
+                    PracticeSubmission.grading_status == "queued",
+                    PracticeSubmission.queued_at == row.queued_at,
+                    PracticeSubmission.queued_at < queued_deadline,
+                    PracticeSubmission.attempt_count >= MAX_ATTEMPTS,
+                )
+                .values(
+                    grading_status="review_required",
+                    score=PracticeSubmission.deterministic_score,
+                    last_error=f"超过最大重试次数（{MAX_ATTEMPTS}）：Worker 超时未响应",
+                    claim_token=None,
+                    finished_at=now,
+                    result_revision=PracticeSubmission.result_revision + 1,
+                )
+            )
+            if result.rowcount == 0:
+                db.rollback()
+                continue
+            from app.services import practice_badge_service
+
+            practice_badge_service.settle_after_terminal_write(db, row.id)
+            db.commit()
+            stats["max_retries_reached"] = stats.get("max_retries_reached", 0) + 1
+            continue
         result = db.execute(
             update(PracticeSubmission)
             .execution_options(synchronize_session=False)
@@ -259,6 +288,7 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
                 PracticeSubmission.queued_at == row.queued_at,
                 # A previous row can expire this object; recheck the cutoff on the current row.
                 PracticeSubmission.queued_at < queued_deadline,
+                PracticeSubmission.attempt_count < MAX_ATTEMPTS,
             )
             .values(queued_at=now)
         )
@@ -288,6 +318,36 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
         .limit(200)
     ).all()
     for row in stale_running:
+        if row.attempt_count >= MAX_ATTEMPTS:
+            result = db.execute(
+                update(PracticeSubmission)
+                .execution_options(synchronize_session=False)
+                .where(
+                    PracticeSubmission.id == row.id,
+                    PracticeSubmission.grading_status == "running",
+                    PracticeSubmission.claim_token.is_not_distinct_from(row.claim_token),
+                    PracticeSubmission.started_at < running_deadline,
+                    no_live_lease,
+                    PracticeSubmission.attempt_count >= MAX_ATTEMPTS,
+                )
+                .values(
+                    grading_status="review_required",
+                    score=PracticeSubmission.deterministic_score,
+                    last_error=f"超过最大重试次数（{MAX_ATTEMPTS}）：Worker 超时未响应",
+                    claim_token=None,
+                    finished_at=now,
+                    result_revision=PracticeSubmission.result_revision + 1,
+                )
+            )
+            if result.rowcount == 0:
+                db.rollback()
+                continue
+            from app.services import practice_badge_service
+
+            practice_badge_service.settle_after_terminal_write(db, row.id)
+            db.commit()
+            stats["max_retries_reached"] = stats.get("max_retries_reached", 0) + 1
+            continue
         result = db.execute(
             update(PracticeSubmission)
             .execution_options(synchronize_session=False)
@@ -298,6 +358,7 @@ def recover_stale_submissions(db: Session, redis_client: Redis | None) -> dict[s
                 PracticeSubmission.claim_token.is_not_distinct_from(row.claim_token),
                 PracticeSubmission.started_at < running_deadline,
                 no_live_lease,
+                PracticeSubmission.attempt_count < MAX_ATTEMPTS,
             )
             .values(grading_status="queued", queued_at=now, claim_token=None,
                     last_error="Worker 超时未响应")

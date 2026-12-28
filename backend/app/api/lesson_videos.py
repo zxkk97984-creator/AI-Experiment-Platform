@@ -7,7 +7,7 @@
   重新执行课程访问权限检查，并确认课时仍指向签名对应的当前文件。
 """
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
@@ -227,16 +227,29 @@ def stream_lesson_video(
 ):
     """媒体端点：支持 HTTP Range。不依赖 Authorization Header，但执行完整鉴权链。"""
     lesson = db.get(Lesson, lesson_id)
-    if not lesson or lesson.video_source != "upload" or not lesson.video_storage_key:
-        raise api_error(404, "VIDEO_NOT_FOUND", "视频文件不存在")
-
     user = db.get(User, uid)
-    if not user or user.status != "active":
+
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    if expires <= now_ts:
+        raise api_error(401, "VIDEO_SIGNATURE_EXPIRED", "播放链接已过期")
+    if (
+        not lesson
+        or lesson.video_source != "upload"
+        or not lesson.video_storage_key
+        or not user
+    ):
+        verify_playback_signature(
+            lesson_id, uid, expires, "__invalid__", "", settings, session_version=-1
+        )
+    verify_playback_signature(
+        lesson.id, uid, expires, lesson.video_storage_key, sig, settings,
+        session_version=user.session_version,
+    )
+
+    if user.status != "active":
         raise api_error(401, "UNAUTHORIZED", "账号已失效，无法播放视频")
     from app.services.account_service import ensure_full_account
     ensure_full_account(user)
-    verify_playback_signature(lesson.id, uid, expires, lesson.video_storage_key, sig, settings,
-                              session_version=user.session_version)
 
     # 重新执行课程访问权限检查（退课/移出白名单/课程不可见后立即失效）
     if user.role == "student" and lesson.status != "published":

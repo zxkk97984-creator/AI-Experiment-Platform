@@ -480,15 +480,17 @@ def test_preflight_collection_writes_user_code_placeholder(tmp_path, monkeypatch
 
 
 def test_preflight_collection_writes_to_docker_host_workdir(tmp_path, monkeypatch):
-    """host_workdir 与写入目录不同（生产 DoD）时，预检文件必须写到 Docker 可见目录。"""
+    """生产 DoD 配置下，容器写 judge_work_dir，并把映射后的 judge_host_work_dir 传给 Docker。"""
     from pathlib import Path as P
 
     from app.services.test_group_generator import preflight_groups
 
-    workdir = tmp_path / "private-workdir"
-    host = tmp_path / "docker-visible"
-    workdir.mkdir()
-    host.mkdir()
+    private_dir = tmp_path / "private-workdir"
+    work_root = tmp_path / "container-judge-work"
+    # 宿主机路径在容器内不存在，绝不能在容器侧 mkdir/写入
+    host_root = tmp_path / "nonexistent-host-judge-work"
+    private_dir.mkdir()
+    work_root.mkdir()
     seen = {}
 
     def fake_docker(workdir_arg, settings, timeout_seconds, memory_limit_mb,
@@ -496,21 +498,26 @@ def test_preflight_collection_writes_to_docker_host_workdir(tmp_path, monkeypatc
                     extra_args=None, image_ref=None):
         seen["workdir"] = workdir_arg
         seen["host_workdir"] = host_workdir
-        assert (P(host_workdir) / "test_group.py").exists()
-        assert (P(host_workdir) / "user_code.py").exists()
+        assert (P(workdir_arg) / "test_group.py").exists()
+        assert (P(workdir_arg) / "user_code.py").exists()
         return "collected 2 items", "", 0, 100
 
     monkeypatch.setattr("app.worker.judge_worker._run_docker_pytest", fake_docker)
+    settings = make_settings(
+        judge_work_dir=str(work_root),
+        judge_host_work_dir=str(host_root),
+    )
     issues = preflight_groups(
-        _groups_for_preflight(), None, workdir, host,
-        make_settings(), 5, 256,
+        _groups_for_preflight(), None, private_dir, host_root,
+        settings, 5, 256,
     )
     assert issues == []
-    # 预检目录建在 Docker 可见目录下，而不是私有 workdir
-    assert P(seen["host_workdir"]).is_relative_to(host)
-    assert P(seen["host_workdir"]).is_relative_to(workdir) is False
+    # 容器写入在 work_root 下，host_workdir 为对应 host_root 相对路径，且不在容器创建 host_root
+    rel = P(seen["workdir"]).relative_to(work_root.resolve())
+    assert P(seen["host_workdir"]) == host_root / rel
+    assert not host_root.exists()
     # 临时预检目录已清理
-    assert list(host.iterdir()) == []
+    assert list(work_root.iterdir()) == []
 
 
 def test_preflight_collection_failed(tmp_path, monkeypatch):

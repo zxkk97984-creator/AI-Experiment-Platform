@@ -188,6 +188,11 @@ def finish_ai_grade(db: Session, code_grade_id: int, values: dict,
         from app.services.appeal_service import resolve_regrading_appeals
 
         resolve_regrading_appeals(db, code_grade_id)
+    elif payload.get("status") == "review_required":
+        from app.services.appeal_service import fail_regrading_appeals
+
+        fail_reason = str(payload.get("review_reason") or payload.get("last_error") or "AI 评分需人工复核")
+        fail_regrading_appeals(db, code_grade_id, fail_reason)
     db.commit()
     db.expire_all()
     _forget_ai_claim(db, code_grade_id)
@@ -257,6 +262,9 @@ def fail_ai_grade(
         if result.rowcount == 0:
             db.rollback()
             return  # 已被并发 Worker 处理或已失去认领，不覆盖
+        from app.services.appeal_service import fail_regrading_appeals
+
+        fail_regrading_appeals(db, code_grade_id, f"AI 评分失败（尝试 {current} 次）: {safe}")
         db.commit()
         db.expire_all()
         _forget_ai_claim(db, code_grade_id)

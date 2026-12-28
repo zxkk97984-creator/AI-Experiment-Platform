@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -708,6 +709,27 @@ def get_module(
         delivery = db.scalar(select(OfferingExperiment.id).where(OfferingExperiment.entry_kind == "module", OfferingExperiment.entry_id == module.id, OfferingExperiment.status == "published", OfferingExperiment.offering_id.in_(offering_scope.student_offering_ids(db, current_user.id))))
         if module.status != "published" or not delivery:
             raise api_error(403, "FORBIDDEN", "无权查看未分配本班的实验模块")
+    elif current_user.role == "teacher" and module.owner_id != current_user.id:
+        teacher_offerings = (
+            offering_scope.teacher_offering_ids(db, current_user.id)
+            if module.status == "published"
+            else []
+        )
+        scheduled = (
+            bool(teacher_offerings)
+            and db.scalar(
+                select(OfferingExperiment.id)
+                .where(
+                    OfferingExperiment.entry_kind == "module",
+                    OfferingExperiment.entry_id == module.id,
+                    OfferingExperiment.offering_id.in_(teacher_offerings),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        if not scheduled:
+            raise api_error(403, "FORBIDDEN", "无权查看其他教师创建的实验模块")
     item = _module_reads(db, [module])[module.id]
     return ExperimentModuleDetailRead(
         **item.model_dump(),
@@ -810,6 +832,17 @@ def ensure_record_for_lesson(
     if existing:
         return _record_read(existing)
     _, delivery = offering_scope.require_delivery(db, offering.id, "lesson", lesson_id, current_user, lock=True)
+    existing = db.scalar(
+        select(ExperimentRecord)
+        .execution_options(populate_existing=True)
+        .where(
+            ExperimentRecord.lesson_id == lesson_id,
+            ExperimentRecord.student_id == current_user.id,
+            ExperimentRecord.offering_id == offering.id,
+        )
+    )
+    if existing:
+        return _record_read(existing)
     if delivery.pending_assessment_id:
         raise api_error(409, "ASSESSMENT_REGRADING_PENDING", "本班评分标准正在更新，请等待教师完成重评")
 
@@ -829,11 +862,26 @@ def ensure_record_for_lesson(
             if (cell.get("type") == "code" or cell.get("student_editable", False)) and not cell.get("source_hidden")
         },
     )
-    db.add(record)
-    db.flush()
-    from app.services.lab_assessment_service import bind_new_record
-    bind_new_record(db, record)
-    db.commit()
+    try:
+        db.add(record)
+        db.flush()
+        from app.services.lab_assessment_service import bind_new_record
+        bind_new_record(db, record)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(ExperimentRecord)
+            .execution_options(populate_existing=True)
+            .where(
+                ExperimentRecord.lesson_id == lesson_id,
+                ExperimentRecord.student_id == current_user.id,
+                ExperimentRecord.offering_id == offering.id,
+            )
+        )
+        if existing is not None:
+            return _record_read(existing)
+        raise
     db.refresh(record)
     return _record_read(record)
 
@@ -871,6 +919,17 @@ def ensure_record_for_module(
     if existing:
         return _record_read(existing)
     _, delivery = offering_scope.require_delivery(db, offering.id, "module", module_id, current_user, lock=True)
+    existing = db.scalar(
+        select(ExperimentRecord)
+        .execution_options(populate_existing=True)
+        .where(
+            ExperimentRecord.module_id == module_id,
+            ExperimentRecord.student_id == current_user.id,
+            ExperimentRecord.offering_id == offering.id,
+        )
+    )
+    if existing:
+        return _record_read(existing)
     if delivery.pending_assessment_id:
         raise api_error(409, "ASSESSMENT_REGRADING_PENDING", "本班评分标准正在更新，请等待教师完成重评")
 
@@ -890,11 +949,26 @@ def ensure_record_for_module(
             if (cell.get("type") == "code" or cell.get("student_editable", False)) and not cell.get("source_hidden")
         },
     )
-    db.add(record)
-    db.flush()
-    from app.services.lab_assessment_service import bind_new_record
-    bind_new_record(db, record)
-    db.commit()
+    try:
+        db.add(record)
+        db.flush()
+        from app.services.lab_assessment_service import bind_new_record
+        bind_new_record(db, record)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(ExperimentRecord)
+            .execution_options(populate_existing=True)
+            .where(
+                ExperimentRecord.module_id == module_id,
+                ExperimentRecord.student_id == current_user.id,
+                ExperimentRecord.offering_id == offering.id,
+            )
+        )
+        if existing is not None:
+            return _record_read(existing)
+        raise
     db.refresh(record)
     return _record_read(record)
 

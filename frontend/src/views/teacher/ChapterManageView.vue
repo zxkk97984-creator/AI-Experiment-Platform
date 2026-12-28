@@ -337,12 +337,14 @@ function renderMarkdown(src) {
 
 // ── 章节 ──────────────────────────────────────────────────────────────
 const chapterTitleInput = ref(null)
+const creatingChapter = ref(false)
 watch(chapterDialog, (open) => {
   if (open) nextTick(() => chapterTitleInput.value?.focus())
 })
 
 async function createChapter() {
-  if (!chapterTitle.value.trim()) return
+  if (!chapterTitle.value.trim() || creatingChapter.value) return
+  creatingChapter.value = true
   try {
     await coursesAPI.createChapter(courseId.value, { title: chapterTitle.value.trim(), order_index: chapters.value.length })
     chapterTitle.value = ''
@@ -351,6 +353,8 @@ async function createChapter() {
     app.showToast('章节已创建', 'success')
   } catch {
     app.showToast('创建章节失败', 'error')
+  } finally {
+    creatingChapter.value = false
   }
 }
 
@@ -453,6 +457,10 @@ watch(
 async function createLesson() {
   const wizard = createWizard.value
   if (!wizard?.title.trim() || creatingLesson.value) return
+  if (wizard.type === 'notebook' && !notebookEnvId.value) {
+    app.showToast('请先选择运行环境再创建 Notebook 课时', 'error')
+    return
+  }
   creatingLesson.value = true
   try {
     let payload
@@ -1456,7 +1464,11 @@ onBeforeUnmount(() => {
           </template>
           <div class="create-actions">
             <button class="ta-btn ta-btn-ghost button-secondary" type="button" @click="backToTypePicker">上一步</button>
-            <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="!createWizard.title.trim() || creatingLesson">
+            <button
+              class="ta-btn ta-btn-primary button-primary"
+              type="submit"
+              :disabled="!createWizard.title.trim() || creatingLesson || (createWizard.type === 'notebook' && !notebookEnvId)"
+            >
               {{ creatingLesson ? '创建中…' : '创建并编辑' }}
             </button>
           </div>
@@ -1465,25 +1477,25 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- 添加章节弹窗 -->
-    <div v-if="chapterDialog" class="modal-backdrop create-backdrop" @click.self="chapterDialog = false">
+    <div v-if="chapterDialog" class="modal-backdrop create-backdrop" @click.self="!creatingChapter && (chapterDialog = false)">
       <form class="create-panel" v-dialog-focus role="dialog" aria-modal="true" aria-label="添加章节" @submit.prevent="createChapter">
         <header class="create-heading">
           <div>
             <strong>添加章节</strong>
             <p class="create-subtitle">章节用于组织讲义、视频与实验课时。</p>
           </div>
-          <button class="icon-button create-close" type="button" aria-label="关闭" @click="chapterDialog = false">
+          <button class="icon-button create-close" type="button" aria-label="关闭" :disabled="creatingChapter" @click="chapterDialog = false">
             <AppIcon name="close" :size="16" />
           </button>
         </header>
         <div class="create-form">
           <label class="create-field">
             <span class="settings-label">章节名称</span>
-            <input ref="chapterTitleInput" v-model="chapterTitle" class="ta-input" type="text" placeholder="例如：Python 基础" />
+            <input ref="chapterTitleInput" v-model="chapterTitle" class="ta-input" type="text" placeholder="例如：Python 基础" :disabled="creatingChapter" />
           </label>
           <div class="create-actions">
-            <button class="ta-btn ta-btn-ghost button-secondary" type="button" @click="chapterDialog = false">取消</button>
-            <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="!chapterTitle.trim()">创建章节</button>
+            <button class="ta-btn ta-btn-ghost button-secondary" type="button" :disabled="creatingChapter" @click="chapterDialog = false">取消</button>
+            <button class="ta-btn ta-btn-primary button-primary" type="submit" :disabled="!chapterTitle.trim() || creatingChapter">{{ creatingChapter ? '创建中…' : '创建章节' }}</button>
           </div>
         </div>
       </form>

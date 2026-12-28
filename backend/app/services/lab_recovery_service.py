@@ -136,14 +136,23 @@ def _enqueue_step(db: Session, record: ExperimentRecord, ctx: ProgressionContext
     return execution
 
 
+def _set_lab_record_recovery(db: Session, record_id: int, recovery_id: int | None,
+                             runtime_state: str | None = None) -> None:
+    """将当前恢复批次与运行状态持久化到 LabRecord（active_recovery_id 定义在 LabRecord 上）。"""
+    binding = db.get(LabRecord, record_id)
+    if binding is not None:
+        binding.active_recovery_id = recovery_id
+    if runtime_state is not None:
+        progression.set_runtime_state(binding, runtime_state)
+
+
 def _finish_succeeded(db: Session, record: ExperimentRecord,
                       recovery: LabRecovery) -> None:
     recovery.status = "succeeded"
     recovery.finished_at = _utcnow()
     recovery.active_record_id = None
     recovery.current_execution_id = None
-    record.active_recovery_id = None
-    progression.set_runtime_state(db.get(LabRecord, record.id), "ready")
+    _set_lab_record_recovery(db, record.id, None, "ready")
 
 
 def _finish_failed(db: Session, record: ExperimentRecord, recovery: LabRecovery,
@@ -158,8 +167,7 @@ def _finish_failed(db: Session, record: ExperimentRecord, recovery: LabRecovery,
         recovery.cursor = {**(recovery.cursor or {}),
                            "cell_id": execution.cell_id,
                            "step_index": int((recovery.cursor or {}).get("step_index") or 0)}
-    record.active_recovery_id = None
-    progression.set_runtime_state(db.get(LabRecord, record.id), "restore_required")
+    _set_lab_record_recovery(db, record.id, None, "restore_required")
 
 
 def create_recovery(db: Session, record: ExperimentRecord, user,
@@ -209,8 +217,7 @@ def create_recovery(db: Session, record: ExperimentRecord, user,
         if existing is not None:
             return recovery_read(existing)
         raise
-    record.active_recovery_id = recovery.id
-    progression.set_runtime_state(db.get(LabRecord, record.id), "restore_required")
+    _set_lab_record_recovery(db, record.id, recovery.id, "restore_required")
     _enqueue_step(db, record, ctx, recovery, 0, settings)
     db.commit()
     if settings is not None:
@@ -237,21 +244,17 @@ def cancel_recovery(db: Session, record: ExperimentRecord, user,
         recovery.status = "cancelled"
         recovery.finished_at = _utcnow()
         recovery.active_record_id = None
-        record.active_recovery_id = None
-        progression.set_runtime_state(db.get(LabRecord, record.id), "restore_required")
+        _set_lab_record_recovery(db, record.id, None, "restore_required")
         db.commit()
         return recovery_read(recovery)
-    if execution.status == "queued":
-        kernel_queue.request_cancel(db, execution.id)
+    # 无论当前观察到 queued 还是 running，都通过 request_cancel 原子尝试取消并检查最新终态；
+    # 若 queued 在并发窗口已被 worker 认领转为 running，不得提前清空 active_record_id/active_recovery_id。
+    updated_execution = kernel_queue.request_cancel(db, execution.id)
+    if updated_execution is None or updated_execution.status in kernel_queue.TERMINAL_STATUSES:
         recovery.status = "cancelled"
         recovery.finished_at = _utcnow()
         recovery.active_record_id = None
-        record.active_recovery_id = None
-        progression.set_runtime_state(db.get(LabRecord, record.id), "restore_required")
-        db.commit()
-        return recovery_read(recovery)
-    # 运行中：请求中断，由恢复推进器在确认终态后落 cancelled。
-    kernel_queue.request_cancel(db, execution.id)
+        _set_lab_record_recovery(db, record.id, None, "restore_required")
     db.commit()
     return recovery_read(recovery)
 
@@ -291,8 +294,7 @@ def advance_recovery(db: Session, recovery: LabRecovery,
             recovery.status = "cancelled"
             recovery.finished_at = _utcnow()
             recovery.active_record_id = None
-            record.active_recovery_id = None
-            progression.set_runtime_state(db.get(LabRecord, record.id), "restore_required")
+            _set_lab_record_recovery(db, record.id, None, "restore_required")
             kernel_queue.cancel_record_executions(db, record.id)
         else:
             _finish_failed(db, record, recovery,
@@ -321,7 +323,7 @@ def scan_recoveries(db: Session, settings=None) -> int:
 
     # 先过滤仍在执行且无需干预的步骤，再限制单轮工作量。否则前 20 名
     # 学生都在等待内核时，后续已完成的恢复也无法更新状态。
-    rows = list(db.scalars(select(LabRecovery).outerjoin(
+    candidate_ids = list(db.scalars(select(LabRecovery.id).outerjoin(
         KernelExecution, KernelExecution.id == LabRecovery.current_execution_id,
     ).where(
         LabRecovery.status.in_(RECOVERY_ACTIVE_STATUSES),
@@ -332,8 +334,20 @@ def scan_recoveries(db: Session, settings=None) -> int:
            & KernelExecution.status.in_(("queued", "running"))),
     ).order_by(LabRecovery.id).limit(20)))
     advanced = 0
-    for recovery in rows:
+    for recovery_id in candidate_ids:
         try:
+            recovery = db.scalar(
+                select(LabRecovery)
+                .where(
+                    LabRecovery.id == recovery_id,
+                    LabRecovery.status.in_(RECOVERY_ACTIVE_STATUSES),
+                )
+                .with_for_update(skip_locked=True)
+                .execution_options(populate_existing=True)
+            )
+            if recovery is None:
+                db.rollback()
+                continue
             progressed = advance_recovery(db, recovery, settings)
             wakeup = recovery.current_execution_id if progressed and recovery.status == "running" else None
             db.commit()

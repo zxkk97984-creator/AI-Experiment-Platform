@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from pydantic import BaseModel, ConfigDict, Field
@@ -200,31 +200,82 @@ class ResetRequest(BaseModel):
     password: str | None = None  # Only used for non-student targets.
 
 
-@router.get('/me/profile')
-def my_profile(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+def _serialize_profile(db: Session, user: User) -> dict:
     from app.models import TeachingClass, TeachingClassStudent
+    from app.services.administrative_service import class_read, current_class
+
     result = UserRead.model_validate(user).model_dump()
-    from app.services.administrative_service import current_class, class_read
     administrative_class = current_class(db, user.id) if user.role == 'student' else None
     result['administrative_class'] = class_read(db, administrative_class) if administrative_class else None
-    result['classes'] = [{'id': c.id, 'name': c.name, 'code': c.code} for c in db.scalars(
-        select(TeachingClass).join(TeachingClassStudent).where(
-            TeachingClassStudent.student_id == user.id, TeachingClassStudent.status == 'active')).all()]
+    result['classes'] = [
+        {'id': c.id, 'name': c.name, 'code': c.code}
+        for c in db.scalars(
+            select(TeachingClass)
+            .join(TeachingClassStudent)
+            .where(
+                TeachingClassStudent.student_id == user.id,
+                TeachingClassStudent.status == 'active',
+            )
+        ).all()
+    ]
     return result
 
 
-@router.patch('/me/profile', response_model=UserRead)
+def _change_own_password_rate_limited(
+    request: Request,
+    db: Session,
+    user: User,
+    payload: PasswordUpdate,
+    settings: Settings,
+    redis_client,
+) -> User:
+    from app.api.auth import _client_ip
+    from app.services.auth_service import (
+        check_login_rate_limits,
+        record_login_failure,
+        reset_login_failures,
+    )
+
+    rate_key = f"reauth:{user.username.strip().lower()}"
+    client_ip = _client_ip(request, settings)
+    check_login_rate_limits(redis_client, settings, rate_key, client_ip)
+    try:
+        updated = accounts.change_own_password(
+            db, user, payload.password, payload.current_password, settings
+        )
+    except HTTPException as exc:
+        if isinstance(exc.detail, dict) and exc.detail.get("code") == "CURRENT_PASSWORD_INVALID":
+            record_login_failure(redis_client, settings, rate_key, client_ip)
+        raise
+    reset_login_failures(redis_client, rate_key)
+    return updated
+
+
+@router.get('/me/profile')
+def my_profile(db: Session = Depends(get_db), user: User = Depends(get_current_user)):
+    return _serialize_profile(db, user)
+
+
+@router.patch('/me/profile')
 def patch_profile(payload: ProfileUpdate, db: Session = Depends(get_db),
                   user: User = Depends(get_current_user)):
     user.nickname = payload.nickname.strip() or None if payload.nickname else None
     db.commit()
-    return user
+    db.refresh(user)
+    return _serialize_profile(db, user)
 
 
 @router.patch('/me/password', status_code=204)
-def my_password(payload: PasswordUpdate, response: Response, db: Session = Depends(get_db),
-                user: User = Depends(get_authenticated_user), settings: Settings = Depends(get_settings)):
-    accounts.change_own_password(db, user, payload.password, payload.current_password, settings)
+def my_password(
+    payload: PasswordUpdate,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_authenticated_user),
+    settings: Settings = Depends(get_settings),
+    redis_client=Depends(get_redis_client),
+):
+    _change_own_password_rate_limited(request, db, user, payload, settings, redis_client)
     db.commit()
     from app.api.auth import _delete_refresh_cookie
     _delete_refresh_cookie(response)
@@ -298,14 +349,21 @@ def update_user(
 def update_password(
     user_id: int,
     payload: PasswordUpdate,
+    request: Request,
+    response: Response,
     settings: Settings = Depends(get_settings),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_authenticated_user),
+    redis_client=Depends(get_redis_client),
 ):
     if current_user.id != user_id:
         raise api_error(403, 'USE_PASSWORD_RESET', '请使用独立的管理员重置接口')
-    user = accounts.change_own_password(db, current_user, payload.password, payload.current_password, settings)
+    user = _change_own_password_rate_limited(
+        request, db, current_user, payload, settings, redis_client
+    )
     db.commit()
+    from app.api.auth import _delete_refresh_cookie
+    _delete_refresh_cookie(response)
     return user
 
 

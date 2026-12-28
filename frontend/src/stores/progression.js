@@ -61,9 +61,9 @@ export const useProgressionStore = defineStore('progression', () => {
   const recoveryTask = computed(() => (activeTask.value?.kind === 'recovery' ? activeTask.value : null))
   const kernelState = computed(() => data.value?.kernel_state || 'not_created')
   const recoveryRequired = computed(() => kernelState.value === 'needs_recovery')
-  const canEdit = computed(() => (data.value?.can_edit == null ? true : Boolean(data.value.can_edit)))
-  const canExecute = computed(() => (data.value?.can_execute == null ? true : Boolean(data.value.can_execute)))
-  const canSubmit = computed(() => Boolean(data.value?.can_submit))
+  const canEdit = computed(() => !experiment.recordReadOnly && (data.value?.can_edit == null ? true : Boolean(data.value.can_edit)))
+  const canExecute = computed(() => !experiment.recordReadOnly && (data.value?.can_execute == null ? true : Boolean(data.value.can_execute)))
+  const canSubmit = computed(() => !experiment.recordReadOnly && Boolean(data.value?.can_submit))
   // D15/§5.6：执行、排队、恢复、检查期间整份作答只读；AI 反馈生成中允许编辑。
   const notebookReadonly = computed(() => Boolean(enabled.value && (!canEdit.value || hasActiveTask.value)))
   const busy = computed(() => Boolean(runningStageId.value || runningAll.value || checkingStageId.value || recovering.value || hasActiveTask.value))
@@ -146,6 +146,7 @@ export const useProgressionStore = defineStore('progression', () => {
   }
   function readOnlyReason() {
     if (!enabled.value) return ''
+    if (experiment.recordReadOnly) return '当前实验已过开放时间或所属教学班已归档，现处于只读查看模式。'
     if (!canEdit.value) return '当前作答为只读：教师或提交状态限制编辑。'
     if (hasActiveTask.value) {
       const label = { execution: '代码执行', stage_check: '程序检查', recovery: '前置状态恢复' }[activeTask.value.kind] || '操作'
@@ -544,7 +545,7 @@ export const useProgressionStore = defineStore('progression', () => {
     return false
   }
   async function recover() {
-    if (!enabled.value || !recordId.value) return false
+    if (!enabled.value || !recordId.value || experiment.recordReadOnly) return false
     if (busy.value) { app.showToast('有任务正在进行，请稍候', 'warning'); return false }
     const owner = session
     cancelRequested.value = false
@@ -572,7 +573,7 @@ export const useProgressionStore = defineStore('progression', () => {
       const result = await waitForRecovery(token)
       if (isCancelRequested(token)) return false
       if (!result) {
-        error.value = '恢复未完成或运行环境不可用，请查看状态后重试'
+        error.value = error.value || '恢复未完成或运行环境不可用，请查看状态后重试'
         app.showToast(error.value, 'error')
         return false
       }

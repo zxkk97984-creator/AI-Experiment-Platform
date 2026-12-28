@@ -124,11 +124,12 @@ def material_media(material_id: int, request: Request, uid: int, offering_id: in
                    disposition: Literal["attachment", "inline"], sig: str = Query(..., max_length=128),
                    db=Depends(get_db), settings=Depends(get_settings)):
     user = db.get(User, uid)
-    if not user or user.status != "active":
+    raw_row = db.get(CourseMaterial, material_id)
+    service.verify_access(raw_row, user, offering_id, expires, disposition, sig, settings)
+    if user.status != "active":
         raise api_error(401, "UNAUTHORIZED", "账号不可用")
     ensure_full_account(user)
     row = service.require_material(db, material_id, user, offering_id=offering_id or None)
-    service.verify_access(row, user, offering_id, expires, disposition, sig, settings)
     scope = service.access_scope(db, row, user, offering_id or None)
     if scope != offering_id:
         raise api_error(403, "FORBIDDEN", "授课范围已失效")

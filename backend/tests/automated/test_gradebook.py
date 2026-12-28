@@ -539,15 +539,35 @@ def test_archived_offering_refresh_never_reweights_exam_as_unassigned(
 
     admin = create_user(db_session_factory, 'grade-archive-admin', 'admin')
     headers = auth_header(login(client, admin.username)[0])
+    if not published:
+        # BIZ-09: archiving an offering with unpublished gradebook drafts is rejected via API.
+        blocked = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
+                               json={'status': 'archived', 'reason': '未发布尝试归档'})
+        assert blocked.status_code == 409, blocked.text
+        assert blocked.json()['detail']['code'] == 'UNPUBLISHED_GRADEBOOKS'
+        # Still verify legacy/archived unpublished read-only & reactivation calculation invariance.
+        with db_session_factory() as db:
+            db.get(CourseOffering, case.offering).status = 'archived'
+            db.commit()
+        archived_view = refresh()
+        assert archived_view['snapshot'] is None
+        assert archived_view['read_only'] is True
+        assert archived_view['draft'] is None
+        reactivated = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
+                                   json={'status': 'active', 'reason': '重新激活核对成绩'})
+        assert reactivated.status_code == 200, reactivated.text
+        restored = refresh()
+        assert restored['snapshot'] is None
+        assert restored['read_only'] is False
+        assert restored['draft']['rows'][0]['final_score'] == '45.00'
+        return
+
     for status in ('archived', 'active'):
         changed = client.patch(f'/api/v1/offerings/{case.offering}', headers=headers,
                                json={'status': status, 'reason': '核对归档前后成绩'})
         assert changed.status_code == 200, changed.text
         current = refresh()
-        if published:
-            assert current['snapshot'] == official
-        else:
-            assert current['snapshot'] is None
+        assert current['snapshot'] == official
         if status == 'archived':
             assert current['read_only'] is True
             assert current['draft'] is None

@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { accountAPI, errorMessage } from '../../api/accountManagement.js'
 import { useAuthStore } from '../../stores/auth.js'
@@ -17,6 +17,11 @@ const failed = ref(false)
 const error = ref('')
 const saved = ref(false)
 const activeTab = computed(() => route.query.tab === 'security' ? 'security' : 'profile')
+// On narrow screens the security link sits below the fold. Only reset the
+// scroll position after navigation succeeds, so a failed save keeps its context.
+watch(activeTab, () => {
+  if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: 'instant' })
+}, { flush: 'post' })
 const originalNickname = ref('')
 const dirty = computed(() => Boolean(profile.value) && nickname.value !== originalNickname.value)
 const displayRole = computed(() => auth.role === 'teacher' ? '教师' : auth.role === 'admin' ? '管理员' : '学生')
@@ -42,11 +47,13 @@ const { saving, save: saveProfile } = useProfileSave(async () => {
   saved.value = false
   try {
     const { data } = await accountAPI.updateProfile({ nickname: nickname.value })
-    profile.value = data
-    auth.setUser(data)
-    nickname.value = data.nickname || ''
+    const merged = { ...profile.value, ...data }
+    profile.value = merged
+    auth.setUser(merged)
+    nickname.value = merged.nickname || ''
     originalNickname.value = nickname.value
     saved.value = true
+    return true
   } catch (e) {
     error.value = errorMessage(e)
     throw e

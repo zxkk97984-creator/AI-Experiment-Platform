@@ -62,7 +62,12 @@ from app.services.op_metrics import ai_metrics_sink
 from app.services.rubric_service import RubricGenerationError
 from app.services.score_merger import merge_scores
 from app.services.static_analysis import analyze_python
-from app.services.test_group_generator import PreflightUnavailableError, TestGroupValidationError, generate_test_groups
+from app.services.test_group_generator import (
+    PreflightUnavailableError,
+    TestGroupValidationError,
+    generate_test_groups,
+    judge_preflight_workdir,
+)
 
 logger = logging.getLogger("dai.ai_setup")
 
@@ -655,11 +660,11 @@ def _generate_test_groups(db: Session, job: AiGradingSetupJob, settings: Setting
     )
     with (
         closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
-        tempfile.TemporaryDirectory(prefix="dai-setup-gen-") as tmp,
+        judge_preflight_workdir(settings, prefix="dai-setup-gen-") as (workdir, host_workdir),
     ):
         result = generate_test_groups(
-            client, snapshot, settings, workdir=tmp,
-            host_workdir=settings.judge_host_work_dir or None,
+            client, snapshot, settings, workdir=workdir,
+            host_workdir=host_workdir,
         )
     return [group.model_dump() if hasattr(group, "model_dump") else dict(group)
             for group in result.test_groups]

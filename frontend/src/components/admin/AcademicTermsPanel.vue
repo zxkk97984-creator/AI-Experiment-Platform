@@ -4,6 +4,7 @@ import { academicsAPI } from '../../api/academics.js'
 import { examsAPI } from '../../api/exams.js'
 import { offeringsAPI } from '../../api/offerings.js'
 import { errorMessage } from '../../api/accountManagement.js'
+import { useAdminContext } from '../../stores/adminContext.js'
 import { formatDateTime } from '../../utils/format.js'
 import AppIcon from '../ui/AppIcon.vue'
 import WsDialog from '../workspace/WsDialog.vue'
@@ -14,6 +15,7 @@ defineProps({
 })
 
 const dialogId = useId()
+const adminContext = useAdminContext()
 const rows = ref([])
 const total = ref(0)
 const page = ref(1)
@@ -181,7 +183,7 @@ async function apply() {
     }
     resetBlockedState()
     action.value = null
-    await load()
+    await Promise.all([load(), adminContext.load({ force: true })])
   } catch (e) {
     const detail = e.response?.data?.detail
     const code = typeof detail === 'object' ? detail?.code : ''

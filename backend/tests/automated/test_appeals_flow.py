@@ -682,7 +682,7 @@ def test_regrade_unchanged_score_resolves_as_upheld(
 def test_regrade_does_not_close_when_ai_write_is_review_required(
     client, db_session_factory, student_headers
 ):
-    """重评失败（review_required）时保持 regrading，绝不提前关闭处理流程。"""
+    """重评失败（review_required）时不提前结案，而是退回 pending 避免永久卡死在 regrading。"""
     grade_id, submission_id = _versioned_grade(db_session_factory)
     created = client.post(API, headers=student_headers,
                           json={"target_kind": "submission", "target_id": submission_id,
@@ -706,7 +706,10 @@ def test_regrade_does_not_close_when_ai_write_is_review_required(
         }) is True
 
     with db_session_factory() as db:
-        assert db.get(GradeAppeal, appeal_id).status == "regrading"
+        appeal = db.get(GradeAppeal, appeal_id)
+        assert appeal.status == "pending"
+        assert appeal.resolved_at is None
+        assert "AI 输出不可用" in (appeal.handler_comment or "")
 
 
 # ── 考试编程题与实验目标 ────────────────────────────────────────
@@ -947,7 +950,12 @@ def test_lab_appeal_request_and_ordinary_score_adjustment_close_the_entry_500(
     assert created.json()["score_max"] == 100.0
     handled = client.post(f"{API}/{created.json()['id']}/handle",
                           headers=target["teacher_headers"],
-                          json={"action": "adjust", "comment": "核对实验报告后改分", "score": 80})
+                          json={
+                              "action": "adjust",
+                              "comment": "核对实验报告后改分",
+                              "score": 80,
+                              "expected_result_revision": created.json()["result_revision"],
+                          })
     assert handled.status_code == 200, handled.text
     assert handled.json()["score_after"] == 80.0
     with db_session_factory() as db:

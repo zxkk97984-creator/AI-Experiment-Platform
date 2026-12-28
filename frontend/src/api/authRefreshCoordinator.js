@@ -85,7 +85,7 @@ function sessionChangedError() {
  * 跨标签页单飞刷新：优先用 Web Locks 串行化，拿锁后发现对端已经刷新过
  * 就直接复用广播里的 token；没有 Web Locks 时退化为单标签内的并发去重。
  */
-export function coordinatedRefresh({ refresh, apply, isCurrent }) {
+export function coordinatedRefresh({ refresh, apply, isCurrent, isPeerCurrent }) {
   ensureChannel()
   const startVersion = broadcastVersion
   if (localRefresh) return localRefresh
@@ -95,8 +95,9 @@ export function coordinatedRefresh({ refresh, apply, isCurrent }) {
     // Only an established session can accept subsequent unsolicited refreshes.
     // Never resurrect a logged-out tab or switch accounts via a broadcast.
     const { id, role } = data.user || {}
+    const checkPeerCurrent = typeof isPeerCurrent === 'function' ? isPeerCurrent : isCurrent
     peerApply = (peer) => {
-      if (id != null && peer.user?.id === id && peer.user.role === role && isCurrent()) {
+      if (id != null && peer.user?.id === id && peer.user.role === role && checkPeerCurrent()) {
         apply(peer)
       }
     }

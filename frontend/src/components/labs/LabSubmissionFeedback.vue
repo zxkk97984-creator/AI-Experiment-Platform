@@ -31,9 +31,11 @@ const hasSummary = computed(() => (
   props.selectedScore != null || Boolean(props.artifactLabel) || props.remainingAttempts != null || props.canCompare
 ))
 
+const isReadOnly = computed(() => Boolean(props.readOnly || detail.value?.read_only === true))
+
 const appealAllowed = computed(() => {
   if (!detail.value?.enabled || !detail.value?.grade) return false
-  if (props.readOnly || detail.value.review_requested) return false
+  if (isReadOnly.value || detail.value.review_requested) return false
   if (detail.value.can_appeal === false || detail.value.appeal_allowed === false) return false
   return true
 })
@@ -104,7 +106,7 @@ onBeforeUnmount(() => { disposed = true; clearTimeout(timer) })
           <p v-if="detail.review_requested" class="ws-alert is-info review-note" role="status">
             已申请教师复核：{{ detail.review_reason }}
           </p>
-          <p v-else-if="readOnly && detail.grade" class="ws-help review-readonly">
+          <p v-else-if="isReadOnly && detail.grade" class="ws-help review-readonly">
             当前教学班只读，可查看已发布的成绩和反馈。
           </p>
           <form v-else-if="appealAllowed" class="appeal-form" @submit.prevent="appeal">

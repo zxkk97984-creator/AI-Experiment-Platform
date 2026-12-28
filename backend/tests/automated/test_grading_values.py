@@ -200,7 +200,8 @@ def test_float_tolerance_rule():
     assert compare_case(_actual(1.01), encode_value(1.0), rule)["outcome"] == FAILED
     rel = {"kind": "float", "abs_tol": 0.0, "rel_tol": 1e-3}
     assert compare_case(_actual(1000.5), encode_value(1000.0), rel)["outcome"] == PASSED
-    assert compare_case(_actual("x"), encode_value(1.0), rule)["outcome"] == PLATFORM_ERROR
+    assert compare_case(_actual("x"), encode_value(1.0), rule)["outcome"] == FAILED
+    assert compare_case(_actual(1.0), encode_value("x"), rule)["outcome"] == PLATFORM_ERROR
 
 
 def test_array_rule_shape_tolerance_and_dtype():
@@ -214,7 +215,7 @@ def test_array_rule_shape_tolerance_and_dtype():
     shape = compare_case(_actual_payload("float64", [1, 2], [1.0, 2.0]), expected, rule)
     assert shape["outcome"] == FAILED and "形状" in shape["reason"]
     kind = compare_case(_actual_payload("bool", [2], [True, False]), expected, rule)
-    assert kind["outcome"] == PLATFORM_ERROR, "布尔数组与数值数组不可比"
+    assert kind["outcome"] == FAILED, "学生返回布尔数组但期望数值数组应判失败"
 
 
 def test_exception_rule():
@@ -225,7 +226,7 @@ def test_exception_rule():
     assert compare_case(other, encode_value(None), rule)["outcome"] == FAILED
     assert compare_case(_actual(1), encode_value(None), rule)["outcome"] == FAILED
     custom = {"t": "exception", "type": "MyCustomError", "message": "x"}
-    assert compare_case(custom, encode_value(None), rule)["outcome"] == PLATFORM_ERROR
+    assert compare_case(custom, encode_value(None), rule)["outcome"] == FAILED
     assert compare_case(raised, encode_value(None),
                         {"kind": "exception", "types": ["NoSuchError"]})["outcome"] == PLATFORM_ERROR
 
