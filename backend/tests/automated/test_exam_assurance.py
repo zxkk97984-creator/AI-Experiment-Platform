@@ -50,7 +50,7 @@ def test_extend_and_takeover_use_time_after_lock_crossing_deadline(
     sub_id = started["submission"]["id"]
     with db_session_factory() as db:
         sub = db.get(ExamSubmission, sub_id)
-        deadline = (utc_now() - timedelta(seconds=5)).replace(tzinfo=None)
+        deadline = (utc_now() - timedelta(seconds=5)).replace(tzinfo=None, microsecond=0)
         sub.expires_at = deadline
         db.commit()
         teacher = db.query(User).filter_by(username="integrity_teacher_dl_ext").one()
@@ -82,7 +82,7 @@ def test_extend_and_takeover_use_time_after_lock_crossing_deadline(
         sub = db.get(ExamSubmission, sub2_id)
         exam = db.get(Exam, ctx2["exam_id"])
         student = db.query(User).filter_by(username="integrity_student_dl_take").one()
-        deadline = (utc_now() - timedelta(seconds=5)).replace(tzinfo=None)
+        deadline = (utc_now() - timedelta(seconds=5)).replace(tzinfo=None, microsecond=0)
         sub.expires_at = deadline
         db.commit()
         state, listener = _lock_probe(db.get_bind())
