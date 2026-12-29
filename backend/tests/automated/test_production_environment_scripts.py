@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = ROOT / "scripts"
@@ -95,6 +96,28 @@ def test_manifest_rejects_placeholders_wrong_arch_budget_conflicts(tmp_path):
     bad = tmp_path / "staging.yml"
     bad.write_text("name: dai-platform\nservices: {}\n", encoding="utf-8")
     assert manifest_tool.verify_compose_staging(bad, base_project="dai-platform")
+
+
+def test_staging_compose_isolates_object_prefix_and_logs():
+    """staging 覆盖所有会写对象的 Worker 前缀，并使用独立日志卷。"""
+    compose = yaml.safe_load(
+        (ROOT / "docker-compose.staging.yml").read_text(encoding="utf-8")
+    )
+    services = compose["services"]
+    for name in ("api", "worker", "kernel-worker", "lab-worker",
+                 "practice-worker", "account-worker"):
+        environment = services[name].get("environment") or {}
+        assert environment.get("DAI_STORAGE_S3_KEY_PREFIX") == (
+            "${DAI_STORAGE_S3_KEY_PREFIX:-staging/}"
+        ), name
+    for name in ("api", "worker", "ai-worker", "kernel-worker", "lab-worker",
+                 "practice-worker", "account-worker", "environment-builder"):
+        volumes = services[name].get("volumes") or []
+        log_volumes = [v for v in volumes if str(v).endswith(":/app/logs")]
+        assert log_volumes == ["staging_app_logs:/app/logs"], name
+    assert manifest_tool.verify_compose_staging(
+        ROOT / "docker-compose.staging.yml", base_project="dai-platform"
+    ) == []
 
 
 def test_gateway_boundary_static_checks():

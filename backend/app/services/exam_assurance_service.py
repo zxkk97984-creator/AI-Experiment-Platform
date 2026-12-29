@@ -388,7 +388,9 @@ def _assurance_item(db: Session, exam: Exam, *, now: datetime, roster: dict | No
             "started": started,
             "in_progress": int((roster or {}).get("status_counts", {}).get("in_progress", 0)),
             "submitted": int((roster or {}).get("status_counts", {}).get("submitted", 0)),
-            "grading": int((roster or {}).get("status_counts", {}).get("grading", 0)) + pending_grading,
+            # grading 是名单状态分布（每人恰好属于一个状态）；pending_grading
+            # 是仍在判题/AI 在途的答卷数，两者独立统计，不能相加。
+            "grading": int((roster or {}).get("status_counts", {}).get("grading", 0)),
             "graded": int((roster or {}).get("status_counts", {}).get("graded", 0)),
             "review_required": int((roster or {}).get("status_counts", {}).get("review_required", 0)),
             "save_abnormal": abnormal_subs,

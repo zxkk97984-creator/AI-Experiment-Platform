@@ -7,8 +7,42 @@
 import re
 from pathlib import Path
 
+import yaml
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COMPOSE = REPO_ROOT / "docker-compose.prod.yml"
+
+BACKEND_SERVICES = (
+    "migrate", "api", "worker", "ai-worker", "environment-builder",
+    "kernel-worker", "lab-worker", "practice-worker", "account-worker",
+)
+IDENTITY_ENV = {
+    "DAI_INSTANCE_ID": "${DAI_INSTANCE_ID:-dai-platform}",
+    "DAI_APP_VERSION": "${DAI_APP_VERSION:-1.0.0}",
+    "DAI_GIT_SHA": "${DAI_GIT_SHA:-unknown}",
+    "DAI_BUILD_TIME": "${DAI_BUILD_TIME:-}",
+}
+AI_ALLOWED_ENV = "${DAI_AI_ALLOWED_MODULES:-assignment,exam,lab,practice}"
+STORAGE_ENV_KEYS = (
+    "DAI_STORAGE_BACKEND",
+    "DAI_STORAGE_S3_ENDPOINT_URL",
+    "DAI_STORAGE_S3_BUCKET",
+    "DAI_STORAGE_S3_REGION",
+    "DAI_STORAGE_S3_ACCESS_KEY_ID",
+    "DAI_STORAGE_S3_SECRET_ACCESS_KEY",
+    "DAI_STORAGE_S3_SESSION_TOKEN",
+    "DAI_STORAGE_S3_ADDRESSING_STYLE",
+    "DAI_STORAGE_S3_KEY_PREFIX",
+)
+LOG_WRITER_SERVICES = (
+    "api", "worker", "ai-worker", "kernel-worker", "lab-worker",
+    "practice-worker", "account-worker", "environment-builder",
+)
+
+
+def _prod_services() -> dict[str, dict]:
+    data = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    return data["services"]
 
 SOCKET_HOLDERS = {
     "api", "worker", "environment-builder", "lab-worker", "kernel-worker", "practice-worker",
@@ -67,6 +101,58 @@ def test_ai_worker_has_no_judge_runtime_resources():
         "config.json",
     ):
         assert forbidden not in ai_worker, f"ai-worker 不应包含 {forbidden}"
+
+
+def test_backend_services_forward_deployment_identity():
+    """所有后端服务（含 migrate 与独立 Worker）必须继承实例身份与版本标识。"""
+    services = _prod_services()
+    for name in BACKEND_SERVICES:
+        environment = services[name].get("environment") or {}
+        assert {key: environment.get(key) for key in IDENTITY_ENV} == IDENTITY_ENV, name
+
+
+def test_worker_ai_scope_and_object_storage_inheritance():
+    """judge/ai worker 透传 AI 允许模块；judge worker 与 API 使用同一套对象存储配置。"""
+    services = _prod_services()
+    for name in ("worker", "ai-worker", "api", "kernel-worker", "lab-worker",
+                 "practice-worker", "account-worker"):
+        environment = services[name].get("environment") or {}
+        assert environment.get("DAI_AI_ALLOWED_MODULES") == AI_ALLOWED_ENV, name
+
+    api_env = services["api"].get("environment") or {}
+    worker_env = services["worker"].get("environment") or {}
+    for key in STORAGE_ENV_KEYS:
+        assert key in api_env, f"api 缺少对象存储配置 {key}"
+        assert worker_env.get(key) == api_env[key], f"worker 未继承对象存储配置 {key}"
+
+    ai = services["ai-worker"]
+    assert "secrets" not in ai
+    assert ai.get("volumes") == ["app_logs:/app/logs"]
+    ai_text = str(ai)
+    for forbidden in (
+        "/var/run/docker.sock",
+        "/judge-work",
+        "DAI_JUDGE_HOST_WORK_DIR",
+        "DAI_JUDGE_WORK_DIR",
+        "DOCKER_CONFIG",
+        "config.json",
+    ):
+        assert forbidden not in ai_text, f"ai-worker 不应包含 {forbidden}"
+
+
+def test_log_writers_have_log_dir_and_shared_log_volume():
+    """所有写文件日志的进程都要有 DAI_LOG_DIR=/app/logs 和 app_logs 卷挂载。"""
+    services = _prod_services()
+    for name in LOG_WRITER_SERVICES:
+        environment = services[name].get("environment") or {}
+        assert environment.get("DAI_LOG_DIR") == "/app/logs", name
+        assert "app_logs:/app/logs" in (services[name].get("volumes") or []), name
+    account_worker = services["account-worker"]
+    assert account_worker.get("read_only") is True
+    assert "/var/run/docker.sock" not in str(account_worker)
+    builder = services["environment-builder"]
+    assert "app_logs:/app/logs" in (builder.get("volumes") or [])
+    assert "/var/run/docker.sock:/var/run/docker.sock" in (builder.get("volumes") or [])
 
 
 def _read_app_files() -> list[str]:

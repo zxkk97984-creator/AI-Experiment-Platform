@@ -6,15 +6,17 @@ at send time; channel configuration never stores plaintext credentials.
 """
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import logging
 import os
 import smtplib
+import time
 from datetime import datetime, timedelta
 from email.message import EmailMessage
-from urllib.parse import urlsplit
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
 from sqlalchemy import select
@@ -23,6 +25,7 @@ from sqlalchemy.orm import Session
 from app.errors import api_error
 from app.models import OpsAlertEvent, OpsNotificationChannel, OpsNotificationDelivery
 from app.logging_config import sanitize_log_text as sanitize_text
+from app.services import alert_engine
 from app.services.time_utils import as_utc, utc_now
 
 logger = logging.getLogger("dai.alert_notifier")
@@ -108,6 +111,13 @@ def sign_body(secret: str, body: bytes) -> str:
     return "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
 
+def _feishu_signature(secret: str, timestamp: str) -> str:
+    """Feishu custom-bot signature: HMAC-SHA256 over empty message keyed by ``timestamp\\nsecret``."""
+    string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+    digest = hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
+
 def build_payload(event: OpsAlertEvent, phase: str) -> dict:
     """Summary-only notification payload: impact, counts, time, controlled link."""
     return {
@@ -141,10 +151,12 @@ def _format_text(payload: dict) -> str:
 
 
 def _post(url: str, body: dict | str, headers: dict | None, timeout: float) -> int:
-    if isinstance(body, str):
-        response = httpx.post(url, content=body.encode("utf-8"), headers=headers or {}, timeout=timeout)
-    else:
-        response = httpx.post(url, json=body, headers=headers or {}, timeout=timeout)
+    # Host proxy environment variables must not hijack internal/test alert delivery.
+    with httpx.Client(trust_env=False, timeout=timeout) as client:
+        if isinstance(body, str):
+            response = client.post(url, content=body.encode("utf-8"), headers=headers or {})
+        else:
+            response = client.post(url, json=body, headers=headers or {})
     if response.status_code >= 300:
         raise RuntimeError(f"HTTP {response.status_code}")
     return response.status_code
@@ -181,15 +193,19 @@ def send_channel_notification(channel: OpsNotificationChannel, payload: dict, se
             body = {"msgtype": "text", "text": {"content": text}}
             secret = str(config.get("secret") or "")
             if secret:
-                import base64, time, urllib.parse
                 timestamp = str(round(time.time() * 1000))
-                sign = urllib.parse.quote_plus(base64.b64encode(hmac.new(
+                sign = quote_plus(base64.b64encode(hmac.new(
                     secret.encode("utf-8"), f"{timestamp}\n{secret}".encode("utf-8"), hashlib.sha256
                 ).digest()))
                 sep = "&" if "?" in url else "?"
                 url = f"{url}{sep}timestamp={timestamp}&sign={sign}"
         else:
             body = {"msg_type": "text", "content": {"text": text}}
+            secret = str(config.get("secret") or "")
+            if secret:
+                timestamp = str(int(time.time()))
+                body["timestamp"] = timestamp
+                body["sign"] = _feishu_signature(secret, timestamp)
         status = post(url, body, {"Content-Type": "application/json"}, timeout)
         return {"status_code": status}
     if channel.kind == "smtp":
@@ -271,7 +287,17 @@ def deliver_pending_notifications(
             stats["skipped"] += 1
             db.commit()
             continue
+        silence = alert_engine.active_silence(
+            db, rule_name=event.rule_name, scope_type=event.scope_type,
+            scope_id=event.scope_id, now=current,
+        )
         silent_until = as_utc(event.silent_until)
+        if silence is not None:
+            silence_ends = as_utc(silence.ends_at)
+            if silent_until is None or silence_ends > silent_until:
+                silent_until = silence_ends
+            event.silent_until = silent_until
+            event.suppression_note = f"维护静默：{silence.reason or '无原因'}"
         if silent_until is not None and silent_until > current:
             delivery.next_attempt_at = silent_until
             stats["skipped"] += 1

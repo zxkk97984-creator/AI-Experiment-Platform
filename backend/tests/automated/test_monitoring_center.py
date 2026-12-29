@@ -459,3 +459,39 @@ def test_log_sanitization_and_filters(client, app, db_session_factory, tmp_path)
     assert "abc.def" not in rendered["message"]
     assert "api_key" not in rendered and "code_answer" not in rendered
     assert rendered["task_id"] == "assignment:1"
+
+
+def test_admin_logs_requires_monitoring_view_permission(client, app, db_session_factory, tmp_path):
+    from app.config import get_settings as gs
+    from app.services.ops_permissions import set_user_grants
+
+    full_admin = create_user(db_session_factory, "logs_full_admin", "admin")
+    limited = create_user(db_session_factory, "logs_limited_admin", "admin")
+    create_user(db_session_factory, "logs_teacher", "teacher")
+    with db_session_factory() as db:
+        set_user_grants(db, user_id=limited.id,
+                        permissions=["alerts:ack"], actor=full_admin)
+    full_token, _ = login(client, "logs_full_admin")
+    limited_token, _ = login(client, "logs_limited_admin")
+    teacher_token, _ = login(client, "logs_teacher")
+    base = app.dependency_overrides[gs]()
+    merged = Settings(**{**base.model_dump(), "log_dir": str(tmp_path / "logs")})
+    app.dependency_overrides[gs] = lambda: merged
+
+    # 无显式授权记录的管理员保持默认全部运维权限
+    assert client.get(f"{API}/admin/logs", headers=auth_header(full_token)).status_code == 200
+    assert client.get(f"{API}/admin/logs/files", headers=auth_header(full_token)).status_code == 200
+    # 仅持 alerts:ack 的受限管理员不得读取日志
+    denied = client.get(f"{API}/admin/logs", headers=auth_header(limited_token))
+    assert denied.status_code == 403
+    assert denied.json()["detail"]["code"] == "OPS_PERMISSION_DENIED"
+    denied_files = client.get(f"{API}/admin/logs/files", headers=auth_header(limited_token))
+    assert denied_files.status_code == 403
+    assert denied_files.json()["detail"]["code"] == "OPS_PERMISSION_DENIED"
+    assert client.get(f"{API}/admin/logs", headers=auth_header(teacher_token)).status_code == 403
+    # 授予 monitoring:view 后恢复访问
+    with db_session_factory() as db:
+        set_user_grants(db, user_id=limited.id,
+                        permissions=["monitoring:view"], actor=full_admin)
+    assert client.get(f"{API}/admin/logs", headers=auth_header(limited_token)).status_code == 200
+    assert client.get(f"{API}/admin/logs/files", headers=auth_header(limited_token)).status_code == 200

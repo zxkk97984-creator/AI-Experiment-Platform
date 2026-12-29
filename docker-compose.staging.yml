@@ -67,6 +67,7 @@ services:
       DAI_DATABASE_URL: *staging-db-url
       DAI_REDIS_URL: *staging-redis-url
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-staging/}
     volumes:
       - staging_studio_data:/app/storage/studio
       - staging_lab_data:/app/storage/lab
@@ -77,6 +78,7 @@ services:
       DAI_DATABASE_URL: *staging-db-url
       DAI_REDIS_URL: *staging-redis-url
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-staging/}
     volumes:
       - staging_studio_data:/app/storage/studio
       - staging_lab_data:/app/storage/lab
@@ -87,6 +89,7 @@ services:
       DAI_DATABASE_URL: *staging-db-url
       DAI_REDIS_URL: *staging-redis-url
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-staging/}
     volumes:
       - staging_app_logs:/app/logs
 
@@ -95,6 +98,9 @@ services:
       DAI_DATABASE_URL: *staging-db-url
       DAI_REDIS_URL: *staging-redis-url
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-staging/}
+    volumes:
+      - staging_app_logs:/app/logs
 
   environment-builder:
     environment:
@@ -102,6 +108,8 @@ services:
       DAI_REDIS_URL: *staging-redis-url
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
       DAI_ENV_IMAGE_REPOSITORY: dai-env-staging
+    volumes:
+      - staging_app_logs:/app/logs
 
   frontend:
     ports:

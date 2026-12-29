@@ -1,6 +1,7 @@
 """管理员运维日志——直读本进程组的轮转日志文件（JSON 行）。
 
-仅 admin 角色可访问。读取范围严格限定在配置的 log_dir 内，杜绝路径穿越；
+仅具备 monitoring:view 运维权限的管理员可访问（无显式授权记录的管理员
+保持默认全部权限）。读取范围严格限定在配置的 log_dir 内，杜绝路径穿越；
 内容由 JsonFormatter 脱敏（凭据、源码与答案不入日志）。支持按角色来源、
 时间段、级别、请求编号与任务编号筛选。
 """
@@ -15,9 +16,10 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.dependencies import get_db, require_roles
+from app.dependencies import get_db
 from app.errors import api_error
 from app.models import User
+from app.services.ops_permissions import require_ops_permission
 
 logger = logging.getLogger("dai.admin_logs")
 
@@ -193,7 +195,7 @@ def list_logs(
     task_id: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=200, ge=1, le=1000),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("admin")),
+    current_user: User = Depends(require_ops_permission("monitoring:view")),
     settings: Settings = Depends(get_settings),
 ):
     """按来源/级别/时间/请求或任务编号查询日志，时间倒序返回。"""
@@ -234,7 +236,7 @@ def list_logs(
 @router.get("/files")
 def list_log_files(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("admin")),
+    current_user: User = Depends(require_ops_permission("monitoring:view")),
     settings: Settings = Depends(get_settings),
 ):
     """列出可用日志文件（当前 + 轮转副本），供前端切换。"""

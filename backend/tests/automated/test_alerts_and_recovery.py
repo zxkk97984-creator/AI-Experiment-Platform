@@ -1,6 +1,7 @@
 """告警与任务恢复（专项 02）自动化回归。"""
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -16,7 +17,7 @@ from app.models import (
     OpsNotificationDelivery, OpsTaskExecution, OpsTaskRecoveryAudit, Submission, User,
 )
 from app.services import alert_engine, alert_notifier, maintenance_service, task_recovery_service
-from app.services.time_utils import utc_now
+from app.services.time_utils import as_utc, utc_now
 
 API = "/api/v1"
 
@@ -346,6 +347,137 @@ def test_channel_validation_adapters_and_delivery_retries(client, db_session_fac
         for p in sent_payloads:
             rendered = json.dumps(p, ensure_ascii=False)
             assert "code_answer" not in rendered and "password" not in rendered
+
+
+def _sample_payload():
+    return {
+        "event_id": 1, "phase": "trigger", "rule_name": "x", "title": "t",
+        "severity": "P1", "status": "firing", "scope_type": "global",
+        "scope_id": "", "summary": "s", "occurrence_count": 1,
+        "first_seen_at": None, "last_seen_at": None, "resolved_at": None,
+        "link": "/admin/alerts?event=1", "generated_at": None,
+    }
+
+
+def test_feishu_channel_signs_body_with_secret_env(monkeypatch, test_settings):
+    monkeypatch.setenv("DAI_TEST_FEISHU_URL", "https://open.feishu.cn/open-apis/bot/v2/hook/test")
+    monkeypatch.setenv("DAI_TEST_FEISHU_SECRET", "feishu-test-secret")
+    channel = OpsNotificationChannel(
+        id=1, name="feishu", kind="feishu", enabled=True, min_severity="P2",
+        config={"url_env": "DAI_TEST_FEISHU_URL", "secret_env": "DAI_TEST_FEISHU_SECRET"},
+        version=1,
+    )
+    captured = {}
+
+    def fake_post(url, body, headers, timeout):
+        captured.update({"url": url, "body": body, "headers": headers})
+        return 200
+
+    alert_notifier.send_channel_notification(
+        channel, _sample_payload(), test_settings, http_post=fake_post)
+    assert captured["url"] == "https://open.feishu.cn/open-apis/bot/v2/hook/test"
+    body = captured["body"]
+    assert body["msg_type"] == "text" and body["content"]["text"]
+    timestamp = str(body["timestamp"])
+    assert timestamp.isdigit()
+    string_to_sign = f"{timestamp}\nfeishu-test-secret".encode("utf-8")
+    expected = base64.b64encode(
+        hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()
+    ).decode("ascii")
+    assert body["sign"] == expected
+    assert "feishu-test-secret" not in json.dumps(body, ensure_ascii=False)
+
+    # 未配置 secret 时不附加 sign / timestamp
+    channel.config = {"url": "https://example.invalid/hook"}
+    captured.clear()
+    alert_notifier.send_channel_notification(
+        channel, _sample_payload(), test_settings, http_post=fake_post)
+    assert "timestamp" not in captured["body"] and "sign" not in captured["body"]
+
+
+def test_alert_http_post_disables_environment_proxy(monkeypatch):
+    captured = {}
+
+    class FakeResponse:
+        status_code = 204
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client_kwargs"] = kwargs
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def post(self, url, **kwargs):
+            captured.update({"url": url, **kwargs})
+            return FakeResponse()
+
+    monkeypatch.setattr(alert_notifier.httpx, "Client", FakeClient)
+    status = alert_notifier._post(
+        "http://127.0.0.1:9/hook", {"msg": "告警"}, {"Content-Type": "application/json"}, 2.5)
+    assert status == 204
+    assert captured["client_kwargs"]["trust_env"] is False
+    assert captured["client_kwargs"]["timeout"] == 2.5
+    assert captured["url"] == "http://127.0.0.1:9/hook"
+    assert captured["json"] == {"msg": "告警"}
+
+
+def test_delivery_rechecks_live_silence_before_sending(
+    client, db_session_factory, test_settings
+):
+    admin_token, _ = _setup(client, db_session_factory, "live")
+    now = utc_now().replace(microsecond=0)
+    with db_session_factory() as db:
+        channel = OpsNotificationChannel(
+            name="live-silence-hook", kind="webhook", enabled=True, min_severity="P2",
+            config={"url": "http://127.0.0.1:9/x"}, version=1,
+        )
+        event = OpsAlertEvent(
+            fingerprint="fp-live-silence", rule_name="login_outage", instance_id="inst",
+            scope_type="global", scope_id="login", severity="P1", status="resolved",
+            title="恢复通知", summary="摘要", details={}, impact={}, occurrence_count=1,
+            first_seen_at=now, last_seen_at=now, resolved_at=now,
+        )
+        db.add_all([channel, event])
+        db.flush()
+        delivery = OpsNotificationDelivery(
+            event_id=event.id, phase="recovery", channel_id=channel.id,
+            status="pending", attempts=0, next_attempt_at=now, payload_summary={},
+        )
+        db.add(delivery)
+        db.commit()
+        event_id, delivery_id = event.id, delivery.id
+
+    silence = client.post(
+        f"{API}/admin/alerts/silences",
+        json={"rule_name": "login_outage", "scope_type": "global",
+              "scope_id": "login", "duration_minutes": 10, "reason": "临时维护窗口"},
+        headers=auth_header(admin_token),
+    )
+    assert silence.status_code == 201, silence.text
+
+    with db_session_factory() as db:
+        sent = []
+        stats = alert_notifier.deliver_pending_notifications(
+            db, test_settings, now=now + timedelta(seconds=5),
+            transport=lambda ch, payload: sent.append(payload),
+        )
+        assert stats["sent"] == 0 and stats["skipped"] == 1
+        assert sent == []
+        delivery = db.get(OpsNotificationDelivery, delivery_id)
+        assert delivery.status == "pending" and delivery.attempts == 0
+        assert as_utc(delivery.next_attempt_at) > now + timedelta(seconds=5)
+        event = db.get(OpsAlertEvent, event_id)
+        assert event.silent_until is not None
+        deliver_at = as_utc(delivery.next_attempt_at) + timedelta(seconds=1)
+        stats_after = alert_notifier.deliver_pending_notifications(
+            db, test_settings, now=deliver_at,
+            transport=lambda ch, payload: sent.append(payload),
+        )
+        assert stats_after["sent"] == 1 and len(sent) == 1
 
 
 def test_judge_stall_rule_detects_missing_worker(db_session_factory, test_settings):

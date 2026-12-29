@@ -71,6 +71,10 @@ services:
     command: ["python", "/scripts/bootstrap_database.py"]
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform}
+      DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
+      DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
+      DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
       DAI_MIGRATION_MODE: ${DAI_MIGRATION_MODE:-production}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
@@ -381,6 +385,8 @@ services:
       - no-new-privileges:true
     cpus: 2
     mem_limit: 512m
+    volumes:
+      - app_logs:/app/logs
 
   worker:
     image: *backend-image
@@ -389,11 +395,25 @@ services:
     logging: *default-logging
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform}
+      DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
+      DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
+      DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
+      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-assignment,exam,lab,practice}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_LOG_DIR: /app/logs
       DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
       DAI_CORS_ORIGINS: ${DAI_CORS_ORIGINS:?DAI_CORS_ORIGINS 未设置，生产环境必须指定前端域名}
+      DAI_STORAGE_BACKEND: ${DAI_STORAGE_BACKEND:-local}
+      DAI_STORAGE_S3_ENDPOINT_URL: ${DAI_STORAGE_S3_ENDPOINT_URL:-}
+      DAI_STORAGE_S3_BUCKET: ${DAI_STORAGE_S3_BUCKET:-dai-platform}
+      DAI_STORAGE_S3_REGION: ${DAI_STORAGE_S3_REGION:-us-east-1}
+      DAI_STORAGE_S3_ACCESS_KEY_ID: ${DAI_STORAGE_S3_ACCESS_KEY_ID:-}
+      DAI_STORAGE_S3_SECRET_ACCESS_KEY: ${DAI_STORAGE_S3_SECRET_ACCESS_KEY:-}
+      DAI_STORAGE_S3_SESSION_TOKEN: ${DAI_STORAGE_S3_SESSION_TOKEN:-}
+      DAI_STORAGE_S3_ADDRESSING_STYLE: ${DAI_STORAGE_S3_ADDRESSING_STYLE:-auto}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-}
       DAI_JUDGE_IMAGE: ${DAI_JUDGE_IMAGE:?DAI_JUDGE_IMAGE 必须是已 smoke 的 digest 镜像引用}
       DAI_KERNEL_IMAGE: ${DAI_KERNEL_IMAGE:?DAI_KERNEL_IMAGE 必须是已 smoke 的 digest 镜像引用}
       DAI_ENV_BASE_IMAGE: "${DAI_ENV_BASE_IMAGE:?DAI_ENV_BASE_IMAGE 必须是带 @sha256: digest 的 python:3.12-slim 引用}"
@@ -465,6 +485,11 @@ services:
     logging: *default-logging
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform}
+      DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
+      DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
+      DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
+      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-assignment,exam,lab,practice}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_LOG_DIR: /app/logs
       DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
@@ -521,6 +546,11 @@ services:
       - /tmp:rw,nosuid,nodev,size=512m
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform}
+      DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
+      DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
+      DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
+      DAI_LOG_DIR: /app/logs
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
       DAI_SECRET_KEY: ${DAI_SECRET_KEY:?DAI_SECRET_KEY 未设置，生产环境必须提供}
@@ -566,6 +596,7 @@ services:
     volumes:
       # 只挂载 Docker socket——构建镜像由宿主机 daemon 执行；不挂载学生工作目录
       - /var/run/docker.sock:/var/run/docker.sock
+      - app_logs:/app/logs
 
   frontend:
     image: *frontend-image

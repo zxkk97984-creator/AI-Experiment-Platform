@@ -297,3 +297,48 @@ def test_batch_save_before_start_returns_rule_error_without_crashing(
     body = resp.json()
     assert body["results"] and body["results"][0]["ok"] is False
     assert body["results"][0]["code"] == "EXAM_NOT_STARTED"
+
+
+def test_assurance_grading_counts_do_not_double_count_pending_submissions(
+    client, db_session_factory, redis_client,
+):
+    ctx = _seed(client, db_session_factory, tag="grading_counts", questions=_CHOICE)
+    _publish(client, ctx)
+    started1 = _start(client, ctx, ctx["student"])
+    started2 = _start(client, ctx, ctx["student2"])
+    qid = ctx["question_ids"][0]
+    with db_session_factory() as db:
+        sub1 = db.get(ExamSubmission, started1["submission"]["id"])
+        sub2 = db.get(ExamSubmission, started2["submission"]["id"])
+        sub1.status = "grading"
+        sub1.submitted_at = utc_now().replace(tzinfo=None)
+        sub2.status = "submitted"
+        sub2.submitted_at = utc_now().replace(tzinfo=None)
+        db.add(ExamAnswer(
+            submission_id=sub1.id, question_id=qid,
+            selected_options=["A"], grading_status="running", version=1,
+        ))
+        db.add(ExamAnswer(
+            submission_id=sub2.id, question_id=qid,
+            selected_options=["B"], grading_status="pending", version=1,
+        ))
+        db.commit()
+
+    create_user(db_session_factory, "assurance_counts_admin", "admin")
+    admin_token, _ = login(client, "assurance_counts_admin")
+    detail = client.get(f"{API}/admin/monitoring/exams/{ctx['exam_id']}",
+                        headers=auth_header(admin_token))
+    assert detail.status_code == 200, detail.text
+    body = detail.json()
+    assert body["roster_summary"]["status_counts"]["grading"] == 1
+    assert body["roster_summary"]["status_counts"]["submitted"] == 1
+    # counts.grading 只反映名单状态分布；待评分任务单列在 pending_grading
+    assert body["counts"]["grading"] == 1
+    assert body["counts"]["pending_grading"] == 2
+    assert body["counts"]["grading"] + body["counts"]["submitted"] == 2
+
+    listed = client.get(f"{API}/admin/monitoring/exams", headers=auth_header(admin_token))
+    assert listed.status_code == 200, listed.text
+    item = next(i for i in listed.json()["items"] if i["exam_id"] == ctx["exam_id"])
+    assert item["counts"]["grading"] == 1
+    assert item["counts"]["pending_grading"] == 2
