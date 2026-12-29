@@ -104,3 +104,6 @@ backend/logs/
 /logs/
 /.runtime/
 /.claude/settings.local.json
+
+# 本地服务器部署机密文档（含服务器 IP、账号密码，禁止入库/上传）
+/docs/服务器部署注意事项-本地机密.md
