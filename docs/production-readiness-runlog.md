@@ -1,4 +1,4 @@
-<!-- 版本: 1.0.0; 提交: 4fbbe97,883c8c9,a56d25f,44344d9,8f3cc9e,04da6b7,95d4592; 分支: feat/production-readiness; 环境: 本地开发环境（Windows, Python 3.12, SQLite, 独立 MySQL 8.0.45, fakeredis；Docker daemon 不可用）; 生成时间: 2026-12-29 -->
+<!-- 版本: 1.0.0; 提交: 4fbbe97,883c8c9,a56d25f,44344d9,8f3cc9e,04da6b7,95d4592,649d283,2a0c14e; 分支: feat/production-readiness; 环境: 本地开发环境（Windows, Python 3.12, SQLite, 独立 MySQL 8.0.45, fakeredis；Docker daemon 不可用）; 生成时间: 2026-12-29 -->
 
 # 生产化优化实施记录（48 项）
 
@@ -56,7 +56,7 @@
 | 08.3 | 验证三端业务 | 已完成 | 通过（test_release_maintenance_and_manifest：三端验收脚本框架/跨班边界/历史样本模拟；Playwright three-roles-acceptance 3 项通过；全量前端 Vitest 2584 项通过） | 部分通过（浏览器模拟数据；真实 API+转班/重修样本+真实手机待现场） | 待现场 | a56d25f,8f3cc9e | 需在目标环境运行 `verify_three_roles_acceptance.py --with-browser` |
 | 08.4 | 完成试点班验收 | 已完成 | 不适用（真实课堂试点依赖现场执行；已交付 `docs/pilot-acceptance-log.template.md`） | 待现场 | 待现场 | 8f3cc9e | 需真实课程试点并填写验收记录 |
 | 08.5 | 确定开放范围 | 已完成 | 通过（test_release_maintenance_and_manifest：48 项追溯规则、缺失/额外/未完成/缺提交识别；test_production_environment_scripts：清单/镜像/网关校验） | 待现场（需结合现场容量、恢复与试点结果填写证据清单） | 待现场 | 8f3cc9e | 现场更新 `production-evidence-checklist.md` 签字门禁 |
-| 08.6 | 完成生产化总体验收 | 已完成 | 通过（本地：48 项实施记录追溯、核心回归与全量前端测试、隔离脚本离线验证） | 待现场（需同一发布版本从独立环境重建到真实试点） | 待现场 | 8f3cc9e | 需学校目标环境完成最终现场总体验收 |
+| 08.6 | 完成生产化总体验收 | 已完成 | 通过（本地：48 项实施记录追溯、全量后端 3685 passed/135 skipped/0 failed、全量前端 2584 passed、构建/浏览器回归与隔离脚本验证；独立 MySQL 并发与功能回归通过） | 待现场（需同一发布版本从独立环境重建到真实试点） | 待现场 | 8f3cc9e,2a0c14e | 需学校目标环境完成最终现场总体验收 |
 
 ## 本地验证记录（2026-12-29）
 
@@ -76,6 +76,8 @@
 | MySQL 运维/AI 功能回归 | monitoring_center + alerts_and_recovery + ai_cost_and_degradation（独立 MySQL） | 33 passed |
 | MySQL 初始化/漂移 | verify_db_init_and_upgrade 空库 + `alembic check`（独立 MySQL） | 通过（head 20261229_0003，单头，零漂移，basic 可用） |
 | 独立审查修复回归 | 新增权限/心跳/缓冲补录/400 降级/备份安全/追溯/批次无提交等用例 | 通过（见 test_ai_cost_and_degradation、test_alerts_and_recovery、test_backup_and_restore_tools、test_release_maintenance_and_manifest、test_scenario_scripts、test_exam_assurance） |
+| 考试/审计/AI 回归 | `pytest tests/automated/test_exam_assurance.py test_production_audit_exam.py test_ai_cost_and_degradation.py test_exam_deadline_mysql_concurrency.py`（SQLite 环境） | 17 passed, 4 skipped（MySQL 用例已由独立 MySQL 运行 4 passed） |
+| 全量后端 SQLite 套件 | 20 组并行、各自 `--basetemp` / 独立日志，覆盖 `tests/automated` 全部 359 个测试文件 | 3685 passed, 135 skipped, 0 failed（含 DB/容器环境门控跳过；6 项首次失败均为测试替身签名/Windows 编码/旧请求编号/辅助会话计数兼容问题，修复后逐项复跑及未完成 4 组复跑全部通过；维护/发布 18 项复跑通过） |
 | Docker/Compose 演练 | `docker info` | Docker daemon 不可用；容器、镜像、容量与异机演练待现场 |
 | Playwright 既有回归 | `layout-regression.spec.js`、`dashboard-overflow.spec.js` | 36 passed / 5 failed（均为学生端既有页面，与本次改动文件无关；需现场/后续排查，记录为已知风险） |
 
