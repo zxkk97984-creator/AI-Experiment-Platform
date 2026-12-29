@@ -26,9 +26,10 @@ echo "== 主机隔离验证（TASK-031）=="
 # 1) Socket 持有者清单（compose 静态）
 echo -n "1. Socket 持有者清单: "
 holders=$(awk '
+  { sub(/\r$/, "") }
   /^  [a-z][a-z0-9-]*:$/ { svc=$1 }
   /\/var\/run\/docker\.sock/ { gsub(":", "", svc); print svc }
-' docker-compose.prod.yml | sort -u | tr '\n' ' ' | sed 's/ *$//')
+' "$COMPOSE_FILE" | sort -u | tr '\n' ' ' | sed 's/ *$//')
 expected="api environment-builder kernel-worker lab-worker practice-worker worker"
 if [ "$holders" = "$expected" ]; then
   echo "OK ($holders)"
@@ -111,17 +112,19 @@ else
     [ -z "$kind" ] && continue
     inspect=$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.CapDrop}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.PidsLimit}}|{{.HostConfig.Privileged}}' "$name" 2>/dev/null)
     ok=1
-    case "$inspect" in
-      none*ALL*true*|*false) ;;
+    IFS='|' read -r net cap ro pids priv <<EOF
+$inspect
+EOF
+    [ "$net" = "none" ] || ok=0
+    case "$cap" in
+      *ALL*) ;;
       *) ok=0 ;;
     esac
-    case "$inspect" in
-      *"|true"|*"|true|"*) ok=0 ;;
-    esac
-    # read-only rootfs 必须为 true；privileged 必须 false
-    ro=$(printf '%s' "$inspect" | cut -d'|' -f3)
-    priv=$(printf '%s' "$inspect" | cut -d'|' -f5)
     [ "$ro" = "true" ] || ok=0
+    case "$pids" in
+      ''|*[!0-9]*) ok=0 ;;
+      *) [ "$pids" -gt 0 ] || ok=0 ;;
+    esac
     [ "$priv" = "false" ] || ok=0
     # 归属标签：实例、任务类型、执行标识
     case "$labels" in
@@ -174,8 +177,9 @@ fi
 # 7) 服务挂载边界：只有明确的执行服务持有 docker.sock；前端/数据库/缓存不得持有
 echo -n "7. 非执行服务无 docker.sock: "
 bad_mount=$(awk '
+  { sub(/\r$/, "") }
   /^  [a-z][a-z0-9-]*:$/ { svc=$1; gsub(":", "", svc) }
-  /\/var\/run\/docker\.sock/ { if (svc=="frontend" || svc=="mysql" || svc=="redis" || svc=="migrate") print svc }
+  /\/var\/run\/docker\.sock/ { if (svc=="frontend" || svc=="mysql" || svc=="redis" || svc=="migrate" || svc=="ai-worker" || svc=="account-worker") print svc }
 ' "$COMPOSE_FILE" | tr '\n' ' ')
 if [ -z "$bad_mount" ]; then
   echo "OK"

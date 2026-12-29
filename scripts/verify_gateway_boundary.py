@@ -226,7 +226,7 @@ def build_report(args) -> dict:
             checks.append({"name": "public_entry_https", "ok": False,
                            "detail": "公网入口必须为 HTTPS；本地内层演练请显式传入 --allow-http-internal"})
         timeout = httpx.Timeout(10.0)
-        with httpx.Client(timeout=timeout, follow_redirects=False, verify=True) as client:
+        with httpx.Client(timeout=timeout, follow_redirects=False, verify=True, trust_env=False) as client:
             checks.extend(probe_boundary(
                 client, base_url=base_url, expected_version=args.expected_version,
                 expected_instance=args.expected_instance, https=https,

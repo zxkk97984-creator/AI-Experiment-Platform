@@ -55,7 +55,7 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
         if not ok:
             report["errors"].append(f"{name}: {detail}")
 
-    with httpx.Client(base_url=base_url, timeout=timeout, transport=transport) as client:
+    with httpx.Client(base_url=base_url, timeout=timeout, transport=transport, trust_env=False) as client:
         live = client.get("/api/v1/health/live")
         headers = live.headers
         check("health_live", live.status_code == 200, f"HTTP {live.status_code}")
@@ -169,7 +169,7 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
     other_url = config.get("other_instance_url")
     if other_url:
         try:
-            with httpx.Client(timeout=timeout, transport=transport) as other:
+            with httpx.Client(timeout=timeout, transport=transport, trust_env=False) as other:
                 other_resp = other.get(other_url.rstrip("/") + "/api/v1/health/live")
             check("other_instance_unaffected", other_resp.status_code == 200,
                   f"HTTP {other_resp.status_code}")
