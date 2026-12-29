@@ -510,9 +510,13 @@ def generate_rubric_endpoint(
         is_exam=(kind == "exam"),
     )
 
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
+    ledger_ids: list[int] = []
     try:
         with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
             rubric = generate_rubric(db, client, kind=kind, question_id=question_id, snapshot=snapshot)
+            ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
     except RubricGenerationError as exc:
         # AI 输出结构不合规：可读错误 + 可重试，而非 500
         raise api_error(502, "AI_GENERATION_INVALID", str(exc), fields={"retryable": True})
@@ -524,7 +528,16 @@ def generate_rubric_endpoint(
         if exc.retryable:
             raise api_error(502, "AI_GENERATION_INVALID", f"AI 服务暂时不可用: {exc}", fields={"retryable": True})
         raise api_error(502, "AI_GENERATION_INVALID", f"AI 生成失败: {exc}", fields={"retryable": False})
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        if ledger_ids:
+            from app.services.ai_accounting_service import mark_ledger_outcomes
+            try:
+                mark_ledger_outcomes(ledger_ids, "not_adopted")
+            except Exception:
+                pass
+        raise
     return {"id": rubric.id, "version": rubric.version, "status": rubric.status, "rubric_json": rubric.rubric_json}
 
 
@@ -586,6 +599,8 @@ def generate_test_groups_endpoint(
         teacher_constraints=teacher_constraints,
     )
 
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     try:
         with (
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,

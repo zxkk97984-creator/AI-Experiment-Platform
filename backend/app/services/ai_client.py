@@ -149,36 +149,37 @@ class DeepSeekClient:
         if max_tokens is None:
             raise ValueError(f"AI 操作 {operation!r} 未登记 completion 预算（OPERATION_MAX_TOKENS）")
 
-        from app.services import ai_accounting_service as accounting
-
-        if module is not None:
-            allowed, gate_reason = accounting.module_gate(self._settings, module)
-            if not allowed:
-                accounting.record_policy_blocked(
-                    self._settings, module=module, operation=operation, reason=gate_reason,
-                )
-                raise AIServiceError(
-                    "module_disabled", f"AI 模块未启用：{gate_reason}", retryable=False,
-                )
-
         logical_call_id = logical_call_id or uuid.uuid4().hex[:32]
-        should_record = module is not None or purpose is not None
+        module = str(module).strip().lower() if module is not None else ""
         self.last_logical_call_id = logical_call_id
         self.last_ledger_ids: list[int] = []
         self.last_call_meta = {
             "logical_call_id": logical_call_id, "operation": operation,
-            "module": module or "", "purpose": purpose or operation,
+            "module": module, "purpose": purpose or operation,
         }
 
+        from app.services import ai_accounting_service as accounting
+
+        # fail-closed：总开关关闭、缺凭据、未传/未登记模块均不得外发（07.1）。
+        # 每次拦截都写策略审计事件，实际调用数保持为零。
+        allowed, gate_reason = accounting.module_gate(self._settings, module or None)
+        if not allowed:
+            accounting.record_policy_blocked(
+                self._settings, module=module or "unknown",
+                operation=operation, reason=gate_reason,
+            )
+            raise AIServiceError(
+                "module_disabled", f"AI 模块未启用：{gate_reason}", retryable=False,
+            )
+
+        # 通过门禁后的每次实际网络尝试都必须写入用量台账（07.2）。
         def _record(outcome, *, attempt_no, provider_request_id=None, prompt_tokens=0,
                     completion_tokens=0, latency_ms=None, failure_class=None,
                     billed_unknown=False, usage_missing=False):
-            if not should_record:
-                return None
             row_id = accounting.record_ai_attempt(
                 settings=self._settings, logical_call_id=logical_call_id,
                 attempt_no=attempt_no, operation=operation, outcome=outcome,
-                module=module or "", purpose=purpose or operation,
+                module=module, purpose=purpose or operation,
                 provider_request_id=provider_request_id,
                 prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
                 latency_ms=latency_ms, failure_class=failure_class,

@@ -130,6 +130,15 @@ def generate_test_groups(
     timeout = timeout_seconds or max(5, int(settings.judge_timeout_seconds))
     memory = memory_limit_mb or settings.judge_memory_limit_mb
 
+    def _mark(ledger_ids: list[int], outcome: str) -> None:
+        if not ledger_ids:
+            return
+        try:
+            from app.services import ai_accounting_service
+            ai_accounting_service.mark_ledger_outcomes(ledger_ids, outcome)
+        except Exception:  # noqa: BLE001 - 台账回写失败不阻断生成校验
+            pass
+
     issues: list[str] = []
     for attempt in range(2):
         messages = build_test_group_messages(snapshot, fix_issues=(issues or None))
@@ -147,16 +156,25 @@ def generate_test_groups(
                 continue
             raise
 
-        groups, attempt_issues = validate_generated_payload(payload)
-        if not attempt_issues:
-            preflight_issues = preflight_groups(
-                groups,
-                snapshot.get("reference_solution"),
-                workdir, host, settings, timeout, memory,
-            )
-            if not preflight_issues:
-                return _build_response(groups, warnings)
-            attempt_issues = preflight_issues
+        ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
+        try:
+            groups, attempt_issues = validate_generated_payload(payload)
+            if not attempt_issues:
+                preflight_issues = preflight_groups(
+                    groups,
+                    snapshot.get("reference_solution"),
+                    workdir, host, settings, timeout, memory,
+                )
+                if not preflight_issues:
+                    return _build_response(groups, warnings)
+                attempt_issues = preflight_issues
+        except PreflightUnavailableError:
+            _mark(ledger_ids, "not_adopted")
+            raise
+        except Exception:
+            _mark(ledger_ids, "not_adopted")
+            raise
+        _mark(ledger_ids, "evidence_failed")
         issues = attempt_issues
 
     raise TestGroupValidationError(issues)

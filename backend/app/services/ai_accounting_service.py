@@ -151,11 +151,16 @@ def _write_payload(payload: dict, session_factory=None) -> tuple[bool, int | Non
             )
             prompt_tokens = int(payload.get("prompt_tokens") or 0)
             completion_tokens = int(payload.get("completion_tokens") or 0)
-            cost = estimate_cost(pricing, prompt_tokens, completion_tokens) if not payload.get("billed_unknown") else None
+            billed_unknown = bool(payload.get("billed_unknown"))
+            usage_missing = bool(payload.get("usage_missing"))
+            # 未返回 usage 时不能把 0 token 当成真实 0 元费用：保持未知并进入待核对。
+            cost_unknown = billed_unknown or usage_missing
+            cost = (estimate_cost(pricing, prompt_tokens, completion_tokens)
+                    if pricing is not None and not cost_unknown else None)
             if pricing is not None:
                 payload["pricing_version_id"] = pricing.id
-                if not payload.get("billed_unknown") and payload.get("outcome") not in ("timeout", "rate_limited", "error", "auth_error"):
-                    payload["estimated_cost"] = cost
+            if not cost_unknown and payload.get("outcome") not in ("timeout", "rate_limited", "error", "auth_error"):
+                payload["estimated_cost"] = cost
             payload.setdefault("estimated_cost", None)
             payload["created_at"] = _naive(at)
             row = AiUsageLedger(**payload)
@@ -240,12 +245,13 @@ def record_ai_attempt(
         "_settings": settings,
     }
     flush_pending_ledger(session_factory)
-    ok, row_id, _dup = _write_payload(dict(payload), session_factory)
+    ok, row_id, duplicate = _write_payload(dict(payload), session_factory)
     if not ok:
         with _PENDING_LOCK:
             _PENDING.append({**payload, "_settings": None})
         return None
-    _WRITE_STATS["written"] += 1
+    if not duplicate:
+        _WRITE_STATS["written"] += 1
     return row_id
 
 
@@ -290,11 +296,21 @@ def record_policy_blocked(settings, *, module: str, operation: str, reason: str,
 def module_gate(settings, module: str | None) -> tuple[bool, str]:
     if not getattr(settings, "ai_enabled", False):
         return False, "外部 AI 总开关关闭（DAI_AI_ENABLED=false）"
-    if not str(getattr(settings, "ai_api_key", None).get_secret_value() if hasattr(getattr(settings, "ai_api_key", None), "get_secret_value") else "").strip():
+    key = getattr(settings, "ai_api_key", None)
+    secret = key.get_secret_value() if hasattr(key, "get_secret_value") else key
+    if not str(secret or "").strip():
         return False, "未配置 AI API Key"
-    if module is None:
-        return True, ""
-    if module not in getattr(settings, "ai_allowed_module_set", set()):
+    normalized = str(module).strip().lower() if module is not None else ""
+    if not normalized:
+        return False, "未指定 AI 模块（缺少模块归属，禁止外发）"
+    if normalized not in AI_MODULES:
+        return False, f"AI 模块 {module} 未登记"
+    allowed = {
+        str(item).strip().lower()
+        for item in (getattr(settings, "ai_allowed_module_set", set()) or set())
+        if str(item).strip()
+    }
+    if normalized not in allowed:
         return False, f"模块 {module} 不在允许清单中"
     return True, ""
 
@@ -302,10 +318,9 @@ def module_gate(settings, module: str | None) -> tuple[bool, str]:
 def ai_status_for_settings(db: Session | None, settings, *, now: datetime | None = None) -> dict:
     current = as_utc(now) or utc_now()
     enabled = bool(getattr(settings, "ai_enabled", False))
-    key_configured = bool(
-        getattr(settings, "ai_api_key", None)
-        and settings.ai_api_key.get_secret_value().strip()
-    )
+    raw_key = getattr(settings, "ai_api_key", None)
+    secret_key = raw_key.get_secret_value() if hasattr(raw_key, "get_secret_value") else raw_key
+    key_configured = bool(secret_key and str(secret_key).strip())
     ready = bool(getattr(settings, "ai_ready", False))
     allowed = sorted(getattr(settings, "ai_allowed_module_set", set()) & set(AI_MODULES))
     disabled = [m for m in AI_MODULES if m not in allowed]
@@ -350,27 +365,78 @@ def ai_status_for_settings(db: Session | None, settings, *, now: datetime | None
         "disabled_modules": disabled,
         "role": getattr(settings, "worker_role", "api") if not hasattr(settings, "worker_role") else settings.worker_role,
     }
-    # 运行角色检查：正式 AI 消费者与练习 AI 队列分别核查
-    queue_checks = {
-        "formal_ai_queue": {
-            "queue": settings.ai_queue_name,
-            "worker_role": "ai",
-            "consumer_configured": True,
-            "enabled": enabled,
-        },
-        "practice_ai_queue": {
-            "queue": settings.practice_ai_queue_name,
-            "worker_role": "practice",
-            "consumer_configured": True,
-            "enabled": enabled,
-        },
-        "setup_queue": {
-            "queue": settings.ai_setup_queue_name,
-            "worker_role": "ai",
-            "consumer_configured": True,
-            "enabled": enabled,
-        },
-    }
+    # 运行角色检查：正式 AI 消费者与练习 AI 队列分别核查。
+    # 队列是否启用须同时满足总开关、凭据与相关模块允许清单；有数据库会话时
+    # 以真实 Worker 心跳的在线副本及其消费队列为准，不再硬编码 consumer_configured=True。
+    workers = None
+    heartbeat_error = False
+    if db is not None:
+        try:
+            from app.services.worker_heartbeat import latest_worker_heartbeats
+
+            workers = latest_worker_heartbeats(db, settings)
+        except Exception:
+            workers = None
+            heartbeat_error = True
+    queue_specs = (
+        ("formal_ai_queue", settings.ai_queue_name, "ai", ("assignment", "exam")),
+        ("practice_ai_queue", settings.practice_ai_queue_name, "practice", ("practice",)),
+        ("setup_queue", settings.ai_setup_queue_name, "ai",
+         ("assignment", "exam", "practice")),
+    )
+    queue_checks = {}
+    for key, queue_name, worker_role, queue_modules in queue_specs:
+        module_list = list(queue_modules)
+        enabled_modules = [m for m in module_list if m in allowed]
+        module_enabled = bool(enabled_modules)
+        queue_enabled = bool(enabled and key_configured and module_enabled)
+        online_replicas = 0
+        heartbeat_at = None
+        reason = None
+        if not enabled:
+            reason = "DAI_AI_ENABLED=false"
+        elif not key_configured:
+            reason = "缺少服务凭据"
+        elif not module_enabled:
+            missing = [m for m in module_list if m not in allowed]
+            reason = f"相关模块未启用: {', '.join(missing)}"
+        if not queue_enabled:
+            consumer_configured = False
+        elif workers is None:
+            consumer_configured = False
+            reason = ("读取 Worker 心跳失败" if heartbeat_error
+                      else "无法核验 Worker 心跳（未提供数据库会话）")
+        else:
+            role_info = workers.get(worker_role) or {}
+            matching = [
+                replica for replica in (role_info.get("replicas") or [])
+                if replica.get("alive")
+                and queue_name in (replica.get("queues") or [])
+            ]
+            online_replicas = len(matching)
+            heartbeat_at = max(
+                (str(replica.get("heartbeat_at") or "") for replica in matching),
+                default="",
+            ) or None
+            consumer_configured = online_replicas > 0
+            if not consumer_configured:
+                reason = f"没有在线 {worker_role} Worker 消费队列 {queue_name}"
+        queue_checks[key] = {
+            "queue": queue_name,
+            "worker_role": worker_role,
+            "modules": module_list,
+            "allowed_modules": enabled_modules,
+            "module_enabled": module_enabled,
+            "ai_enabled": enabled,
+            "api_key_configured": key_configured,
+            "enabled": queue_enabled,
+            "ready": bool(ready and module_enabled),
+            "consumer_configured": consumer_configured,
+            "online_replicas": online_replicas,
+            "heartbeat_at": heartbeat_at,
+            "heartbeat_verified": bool(db is not None and workers is not None),
+            "reason": reason,
+        }
     return {
         "enabled": enabled,
         "ready": ready,
@@ -393,6 +459,22 @@ def ai_status_for_settings(db: Session | None, settings, *, now: datetime | None
     }
 
 
+_FIXED_OFFSET_ZONES = {
+    "asia/shanghai": timedelta(hours=8),
+    "asia/chongqing": timedelta(hours=8),
+    "asia/harbin": timedelta(hours=8),
+    "asia/hong_kong": timedelta(hours=8),
+    "asia/macau": timedelta(hours=8),
+    "asia/taipei": timedelta(hours=8),
+    "asia/singapore": timedelta(hours=8),
+    "asia/tokyo": timedelta(hours=9),
+    "asia/seoul": timedelta(hours=9),
+    "asia/kolkata": timedelta(hours=5, minutes=30),
+    "asia/dubai": timedelta(hours=4),
+    "europe/moscow": timedelta(hours=3),
+}
+
+
 def _resolve_timezone(name: str | None):
     text = (name or "UTC").strip() or "UTC"
     if text.upper() in ("UTC", "ETC/UTC", "GMT", "Z"):
@@ -400,7 +482,23 @@ def _resolve_timezone(name: str | None):
     try:
         return ZoneInfo(text)
     except Exception:
-        return None
+        pass
+    # 部分 Windows/精简镜像缺少 IANA tzdata：固定偏移时区仍应可用（不含夏令时规则）。
+    fixed = _FIXED_OFFSET_ZONES.get(text.lower())
+    if fixed is not None:
+        return timezone(fixed, name=text)
+    import re
+
+    match = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", text, re.IGNORECASE)
+    if match:
+        hours = int(match.group(2))
+        minutes = int(match.group(3) or 0)
+        if hours <= 14 and minutes < 60:
+            offset = timedelta(hours=hours, minutes=minutes)
+            if match.group(1) == "-":
+                offset = -offset
+            return timezone(offset, name=text)
+    return None
 
 
 def budget_window(period: str, tz_name: str, now: datetime) -> tuple[datetime, datetime]:
@@ -458,7 +556,9 @@ def budget_status(db: Session, settings, *, now: datetime | None = None) -> list
             select(
                 func.coalesce(func.sum(AiUsageLedger.estimated_cost), 0),
                 func.count(AiUsageLedger.id),
-                func.coalesce(func.sum(case((AiUsageLedger.estimated_cost.is_(None), 1), else_=0)), 0),
+                func.coalesce(func.sum(case((
+                    (AiUsageLedger.estimated_cost.is_(None))
+                    | (AiUsageLedger.usage_missing.is_(True)), 1), else_=0)), 0),
             ).where(*conditions)
         ).one()
         used = float(row[0] or 0)
@@ -732,6 +832,8 @@ def create_pricing_version(db: Session, *, actor: User | None, payload: dict) ->
     try:
         prompt_price = Decimal(str(payload.get("prompt_price", 0)))
         completion_price = Decimal(str(payload.get("completion_price", 0)))
+        if not prompt_price.is_finite() or not completion_price.is_finite():
+            raise ValueError("non-finite")
     except Exception:
         raise api_error(422, "PRICING_VALUE_INVALID", "单价必须是数字")
     if prompt_price < 0 or completion_price < 0:
@@ -808,6 +910,8 @@ def upsert_budget_config(db: Session, *, actor: User | None, payload: dict) -> d
         raise api_error(422, "BUDGET_PERIOD_INVALID", "预算周期必须是 daily 或 monthly")
     try:
         amount = Decimal(str(payload.get("amount")))
+        if not amount.is_finite():
+            raise ValueError("non-finite")
     except Exception:
         raise api_error(422, "BUDGET_AMOUNT_INVALID", "预算金额必须是数字")
     if amount < 0:
@@ -896,10 +1000,16 @@ def reconcile_bill(db: Session, *, actor: User | None, payload: dict) -> dict:
     estimated = float(db.scalar(
         select(func.coalesce(func.sum(AiUsageLedger.estimated_cost), 0)).where(*conditions)
     ) or 0)
+    missing_condition = (
+        (AiUsageLedger.usage_missing.is_(True)) | (AiUsageLedger.estimated_cost.is_(None))
+    )
+    missing_usage_count = int(db.scalar(
+        select(func.count(AiUsageLedger.id)).where(*conditions, missing_condition)
+    ) or 0)
     missing_rows = db.scalars(
         select(AiUsageLedger).where(
             *conditions,
-            (AiUsageLedger.usage_missing.is_(True)) | (AiUsageLedger.estimated_cost.is_(None)),
+            missing_condition,
         ).order_by(AiUsageLedger.id.desc()).limit(200)
     ).all()
     pending_items = [{
@@ -920,7 +1030,7 @@ def reconcile_bill(db: Session, *, actor: User | None, payload: dict) -> dict:
     row = AiBillReconciliation(
         period_start=_naive(start), period_end=_naive(end), provider=provider, model=model,
         provider_usage=provider_usage, platform_estimated=estimated,
-        missing_usage_count=len(missing_rows), pending_items=pending_items,
+        missing_usage_count=missing_usage_count, pending_items=pending_items,
         adjustment=adjustment, adjustment_reason=str(payload.get("adjustment_reason") or "")[:500],
         status=status, reconciled_by_id=actor.id if actor else None,
     )
@@ -932,7 +1042,7 @@ def reconcile_bill(db: Session, *, actor: User | None, payload: dict) -> dict:
         reason=str(payload.get("adjustment_reason") or "账单核对")[:500],
         changes={"status": status, "platform_estimated": estimated,
                  "adjustment": str(adjustment), "difference": difference,
-                 "missing_usage_count": len(missing_rows)},
+                 "missing_usage_count": missing_usage_count},
     ))
     db.commit()
     db.refresh(row)

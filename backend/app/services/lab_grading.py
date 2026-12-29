@@ -21,6 +21,18 @@ class LabGradingNeedsReview(RuntimeError):
     pass
 
 
+def _mark_ai_outcome(ledger_ids: list[int], outcome: str) -> None:
+    """回写 AI 调用业务结果（evidence_failed / not_adopted），不改 token 计量。"""
+    if not ledger_ids:
+        return
+    try:
+        from app.services import ai_accounting_service
+
+        ai_accounting_service.mark_ledger_outcomes(list(ledger_ids), outcome)
+    except Exception:  # noqa: BLE001 - 台账回写失败不阻断业务判定
+        pass
+
+
 def _read_values(path, column):
     values = {}
     with Path(path).open(encoding='utf-8-sig', newline='') as stream:
@@ -336,11 +348,13 @@ def validate_marks(raw, criteria, cells):
 
 
 def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_checks=None,
-                   program_seconds=None, bonus_results=None, optional_stage_ids=None):
+                   program_seconds=None, bonus_results=None, optional_stage_ids=None,
+                   ai_ledger_out: list[int] | None = None):
     config = assessment.config
     if snapshot.get('evidence_too_large'):
         raise LabGradingNeedsReview('训练代码过大，需要教师完整复核')
     items, feedback = [], ''
+    ai_ledger_ids: list[int] = []
     ai_criteria = [c for c in config['criteria'] if c['source'] == 'ai']
     for criterion in config['criteria']:
         if criterion['source'] == 'metric':
@@ -388,8 +402,11 @@ def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_
             '{cell_id,line_start,line_end,quote}]}],feedback。每项一次，quote必须是对应行的原文子串。'
         )
         from app.services.ai_accounting_service import bind_accounting_engine
-        bind_accounting_engine(db.get_bind())
-        client = DeepSeekClient(settings)
+        from app.services.op_metrics import ai_metrics_sink
+        if db is not None:
+            bind_accounting_engine(db.get_bind())
+        client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
+        chat_ok = False
         try:
             raw = client.chat_json(
                 [{'role':'system','content':instructions},
@@ -397,31 +414,45 @@ def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_
                 module='lab', purpose='grading', task_type='lab_assessment',
                 task_id=str(getattr(assessment, 'id', '') or ''),
             )
+            chat_ok = True
+            ai_ledger_ids = list(getattr(client, 'last_ledger_ids', []) or [])
             ai_items, feedback = validate_marks(raw, ai_criteria, cells)
         except LabGradingNeedsReview:
+            if chat_ok:
+                _mark_ai_outcome(ai_ledger_ids, 'evidence_failed')
             raise
         except Exception as exc:
+            if chat_ok:
+                _mark_ai_outcome(ai_ledger_ids, 'evidence_failed')
             raise LabGradingNeedsReview('AI 评分暂不可用或响应无效，请教师复核') from exc
         finally:
             client.close()
+        if ai_ledger_out is not None:
+            ai_ledger_out.extend(ai_ledger_ids)
         items.extend(ai_items)
     if len(items) != len(config['criteria']):
+        _mark_ai_outcome(ai_ledger_ids, 'evidence_failed')
         raise LabGradingNeedsReview('评分项目未完成')
     total = round(math.fsum(i['score'] for i in items), 2)
     if not 0 <= total <= 100:
+        _mark_ai_outcome(ai_ledger_ids, 'evidence_failed')
         raise LabGradingNeedsReview('评分总分超出范围')
     progression = progression_config(config)
     if progression is None:
         # Legacy assessments publish exactly the previous result shape.
         return {'total': total, 'items': items, 'feedback': feedback, 'metrics': metrics}
-    criteria = _bonus_criteria_config(assessment)
-    if optional_stage_ids is None:
-        optional_stage_ids = snapshot.get('optional_stage_ids')
-    if bonus_results is None:
-        bonus_results = snapshot.get('bonus_results')
-    bonus = evaluate_bonus_criteria(criteria, bonus_results,
-                                    optional_stage_ids=optional_stage_ids)
-    totals = compose_grade_totals(total, bonus)
+    try:
+        criteria = _bonus_criteria_config(assessment)
+        if optional_stage_ids is None:
+            optional_stage_ids = snapshot.get('optional_stage_ids')
+        if bonus_results is None:
+            bonus_results = snapshot.get('bonus_results')
+        bonus = evaluate_bonus_criteria(criteria, bonus_results,
+                                        optional_stage_ids=optional_stage_ids)
+        totals = compose_grade_totals(total, bonus)
+    except Exception:
+        _mark_ai_outcome(ai_ledger_ids, 'not_adopted')
+        raise
     # Published grade total is the capped final score; the breakdown keeps the
     # required score, each optional item, the pre-cap total and the cap flag.
     return {'total': totals['final'], 'items': items, 'feedback': feedback,

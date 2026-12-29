@@ -89,13 +89,24 @@ def generate_rubric(
         messages, operation="rubric_generation", module=module,
         purpose="rubric_generation", task_type=str(kind), task_id=str(question_id),
     )
+    ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
     raw_json_str = json.dumps(raw_response, ensure_ascii=False)
+
+    def _mark(outcome: str) -> None:
+        if not ledger_ids:
+            return
+        try:
+            from app.services import ai_accounting_service
+            ai_accounting_service.mark_ledger_outcomes(ledger_ids, outcome)
+        except Exception:  # noqa: BLE001 - 台账回写失败不阻断业务错误返回
+            pass
 
     try:
         rubric_doc = RubricDocument.model_validate(raw_response)
     except ValidationError as exc:
         # 2026-08-09：AI 输出结构漂移（如 criteria 多带字段/缺字段、分值合计不符）
         # 必须转为可读错误而非 500——生成端点据此返回 502 并附具体字段问题。
+        _mark("evidence_failed")
         errors = [
             f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}"
             for e in exc.errors()
@@ -104,29 +115,33 @@ def generate_rubric(
             f"AI 生成的 Rubric 不符合格式规范：{'；'.join(errors[:5])}"
         ) from exc
 
-    _lock_parent_question(db, kind, question_id)
-    max_ver = db.scalar(
-        select(QuestionRubric.version)
-        .where(col == question_id)
-        .order_by(QuestionRubric.version.desc())
-        .limit(1)
-        .with_for_update()
-    )
-    next_version = (max_ver or 0) + 1
+    try:
+        _lock_parent_question(db, kind, question_id)
+        max_ver = db.scalar(
+            select(QuestionRubric.version)
+            .where(col == question_id)
+            .order_by(QuestionRubric.version.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        next_version = (max_ver or 0) + 1
 
-    rubric = QuestionRubric(
-        **{col_name: question_id},
-        version=next_version,
-        status="draft",
-        source_hash=source_hash,
-        source_snapshot=snapshot,
-        rubric_json=rubric_doc.model_dump(),
-        model_name=client._settings.ai_model,
-        raw_response=raw_json_str,
-        locked_at=None,
-    )
-    db.add(rubric)
-    db.flush()
+        rubric = QuestionRubric(
+            **{col_name: question_id},
+            version=next_version,
+            status="draft",
+            source_hash=source_hash,
+            source_snapshot=snapshot,
+            rubric_json=rubric_doc.model_dump(),
+            model_name=client._settings.ai_model,
+            raw_response=raw_json_str,
+            locked_at=None,
+        )
+        db.add(rubric)
+        db.flush()
+    except Exception:
+        _mark("not_adopted")
+        raise
 
     logger.info(
         "rubric_generated",
@@ -253,6 +268,12 @@ def ensure_locked_rubrics_for_publish(
         except AIServiceError:
             raise
         except Exception:
+            try:
+                from app.services import ai_accounting_service
+                ai_accounting_service.mark_ledger_outcomes(
+                    list(getattr(client, "last_ledger_ids", []) or []), "not_adopted")
+            except Exception:
+                pass
             raise AIServiceError("rubric_generation_failed", f"题目 {question_id} Rubric 生成失败", retryable=True)
 
 

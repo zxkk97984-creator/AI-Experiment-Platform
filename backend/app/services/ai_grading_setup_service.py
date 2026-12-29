@@ -71,6 +71,17 @@ from app.services.test_group_generator import (
 
 logger = logging.getLogger("dai.ai_setup")
 
+
+def _mark_ai_outcome(ledger_ids: list[int], outcome: str) -> None:
+    if not ledger_ids:
+        return
+    try:
+        from app.services import ai_accounting_service
+
+        ai_accounting_service.mark_ledger_outcomes(list(ledger_ids), outcome)
+    except Exception:  # noqa: BLE001 - 台账回写失败不阻断配置任务
+        pass
+
 SETUP_LEASE_SECONDS = 900
 JOB_STAGE_PROGRESS = {
     "queued": 5,
@@ -444,6 +455,8 @@ def run_setup_job(db: Session, redis_client: Redis, settings: Settings, job_id: 
     token = claim_setup_job(db, job_id)
     if token is None:
         return
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     job = _fresh_job(db, job_id)
     if job is None:
         return
@@ -459,6 +472,7 @@ def run_setup_job(db: Session, redis_client: Redis, settings: Settings, job_id: 
         job = _fresh_job(db, job_id)
 
     if job.stage == "generating_rubric" and job.draft_rubric_id is None:
+        rubric_ledger_ids: list[int] = []
         try:
             with (
                 _setup_lease_heartbeat(db, job_id, token),
@@ -468,18 +482,22 @@ def run_setup_job(db: Session, redis_client: Redis, settings: Settings, job_id: 
                     db, client, kind=job.question_kind, question_id=job.question_id,
                     snapshot=_snapshot_for(db, job),
                 )
+                rubric_ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
         except RubricGenerationError as exc:
             db.rollback()
+            _mark_ai_outcome(rubric_ledger_ids, "not_adopted")
             _fail_job(db, job_id, token, stage="generating_rubric",
                       code="AI_GENERATION_INVALID", message=str(exc))
             return
         except AIServiceError as exc:
             db.rollback()
+            _mark_ai_outcome(rubric_ledger_ids, "not_adopted")
             _fail_job(db, job_id, token, stage="generating_rubric",
                       code=_ai_error_code(exc), message=str(exc))
             return
         except Exception as exc:  # noqa: BLE001 - 任务失败必须落库并保留可重试状态
             db.rollback()
+            _mark_ai_outcome(rubric_ledger_ids, "not_adopted")
             logger.exception("一键配置 Rubric 生成失败: job=%s", job_id)
             _fail_job(db, job_id, token, stage="generating_rubric",
                       code="SETUP_JOB_FAILED", message=str(exc))
@@ -488,6 +506,7 @@ def run_setup_job(db: Session, redis_client: Redis, settings: Settings, job_id: 
                            draft_rubric_id=rubric.id,
                            stage="generating_test_groups",
                            progress=JOB_STAGE_PROGRESS["generating_test_groups"]):
+            _mark_ai_outcome(rubric_ledger_ids, "not_adopted")
             return
         job = _fresh_job(db, job_id)
 
@@ -501,31 +520,38 @@ def run_setup_job(db: Session, redis_client: Redis, settings: Settings, job_id: 
         return
 
     if job.stage == "generating_test_groups" and not (job.draft_test_groups or []):
+        groups_ledger_ids: list[int] = []
         try:
             with _setup_lease_heartbeat(db, job_id, token):
-                groups = _generate_test_groups(db, job, settings)
+                groups = _generate_test_groups(
+                    db, job, settings, ledger_ids=groups_ledger_ids)
         except (TestGroupValidationError, PreflightUnavailableError) as exc:
             db.rollback()
+            _mark_ai_outcome(groups_ledger_ids, "not_adopted")
             _fail_job(db, job_id, token, stage="generating_test_groups",
                       code="AI_TEST_GROUPS_INVALID", message=str(exc))
             return
         except AIServiceError as exc:
             db.rollback()
+            _mark_ai_outcome(groups_ledger_ids, "not_adopted")
             _fail_job(db, job_id, token, stage="generating_test_groups",
                       code=_ai_error_code(exc), message=str(exc))
             return
         except Exception as exc:  # noqa: BLE001
             db.rollback()
+            _mark_ai_outcome(groups_ledger_ids, "not_adopted")
             logger.exception("一键配置测试组生成失败: job=%s", job_id)
             _fail_job(db, job_id, token, stage="generating_test_groups",
                       code="SETUP_JOB_FAILED", message=str(exc))
             return
         defaults = _draft_default_values(db, job)
-        _update_job(db, job_id, token, _expected_stage="generating_test_groups",
-                    draft_test_groups=groups, **defaults,
-                    draft_revision=job.draft_revision or 1,
-                    stage="draft_ready", progress=JOB_STAGE_PROGRESS["draft_ready"],
-                    lease_token=None, lease_until=None)
+        if not _update_job(db, job_id, token, _expected_stage="generating_test_groups",
+                           draft_test_groups=groups, **defaults,
+                           draft_revision=job.draft_revision or 1,
+                           stage="draft_ready", progress=JOB_STAGE_PROGRESS["draft_ready"],
+                           lease_token=None, lease_until=None):
+            _mark_ai_outcome(groups_ledger_ids, "not_adopted")
+            return
         return
 
     if job.stage in GENERATING_STAGES and (job.draft_test_groups or job.draft_rubric_id):
@@ -642,7 +668,12 @@ def save_setup_draft(
     return job
 
 
-def _generate_test_groups(db: Session, job: AiGradingSetupJob, settings: Settings) -> list[dict]:
+def _generate_test_groups(
+    db: Session, job: AiGradingSetupJob, settings: Settings, *,
+    ledger_ids: list[int] | None = None,
+) -> list[dict]:
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     question = _question(db, job.question_kind, job.question_id)
     if question is None:
         raise SetupJobError("题目不存在")
@@ -670,6 +701,8 @@ def _generate_test_groups(db: Session, job: AiGradingSetupJob, settings: Setting
             task_id=str(job.question_id),
             host_workdir=host_workdir,
         )
+        if ledger_ids is not None:
+            ledger_ids.extend(getattr(client, "last_ledger_ids", []) or [])
     return [group.model_dump() if hasattr(group, "model_dump") else dict(group)
             for group in result.test_groups]
 
@@ -1041,6 +1074,8 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
         return
     candidate = dict(run.candidate_snapshot)
     rubric = dict(candidate.get("rubric") or {})
+    trial_ledger_ids: list[int] = []
+    chat_returned = False
     try:
         rubric["rubric_version"] = int(candidate.get("rubric_version") or 1)
         cap_rules = candidate.get("score_cap_rules") or []
@@ -1065,9 +1100,16 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
                 task_type="rubric_trial", task_id=str(run_id),
                 revision=int(run.result_revision) if getattr(run, "result_revision", None) is not None else None,
             )
-        parsed = AIGradeResponse.model_validate(raw)
+            trial_ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
+            chat_returned = True
+        try:
+            parsed = AIGradeResponse.model_validate(raw)
+        except Exception:
+            _mark_ai_outcome(trial_ledger_ids, "evidence_failed")
+            raise
         errors, cap = assess_ai_grade(rubric, parsed, run.code, cap_rules)
         if errors:
+            _mark_ai_outcome(trial_ledger_ids, "evidence_failed")
             _fail_trial_run(db, run_id, token,
                             "AI_TRIAL_REVIEW_REQUIRED" if parsed.needs_teacher_review else "AI_TRIAL_INVALID",
                             "；".join(errors[:5]), expected_stage="ai_running",
@@ -1097,13 +1139,18 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
         ))
         db.commit()
         if changed.rowcount != 1:
+            _mark_ai_outcome(trial_ledger_ids, "not_adopted")
             logger.warning("试判 AI 结果被租约栅栏拒绝: trial_run=%s", run_id)
     except AIServiceError as exc:
         db.rollback()
+        if chat_returned:
+            _mark_ai_outcome(trial_ledger_ids, "not_adopted")
         _fail_trial_run(db, run_id, token, _ai_error_code(exc), str(exc),
                         expected_stage="ai_running")
     except Exception as exc:  # noqa: BLE001 - a failed stage never creates a total score
         db.rollback()
+        if chat_returned:
+            _mark_ai_outcome(trial_ledger_ids, "not_adopted")
         logger.exception("完整草稿试判 AI 阶段失败: trial_run=%s", run_id)
         _fail_trial_run(db, run_id, token, "TRIAL_RUN_FAILED", str(exc),
                         expected_stage="ai_running")
@@ -1112,6 +1159,8 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
 def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
                               settings: Settings, run_id: int) -> None:
     """Process pre-migration A/Q-only previews without presenting them as full trials."""
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     token = claim_trial_run(db, run_id, expected_stage="ai_queued", running_stage="ai_running")
     if token is None:
         return
@@ -1122,6 +1171,8 @@ def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
         _fail_trial_run(db, run_id, token, "TRIAL_TARGET_MISSING", "草稿评分标准或题目不存在",
                         expected_stage="ai_running")
         return
+    legacy_ledger_ids: list[int] = []
+    chat_returned = False
     try:
         static = analyze_python(run.code)
         question_snapshot = {
@@ -1142,10 +1193,17 @@ def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
                 messages, operation="ai_grading", module=legacy_module, purpose="trial",
                 task_type="rubric_trial", task_id=str(run_id),
             )
-        parsed = AIGradeResponse.model_validate(raw)
+            legacy_ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
+            chat_returned = True
+        try:
+            parsed = AIGradeResponse.model_validate(raw)
+        except Exception:
+            _mark_ai_outcome(legacy_ledger_ids, "evidence_failed")
+            raise
         errors, _ = assess_ai_grade({**(rubric.rubric_json or {}), "rubric_version": rubric.version},
                                     parsed, run.code, [])
         if errors:
+            _mark_ai_outcome(legacy_ledger_ids, "evidence_failed")
             _fail_trial_run(db, run_id, token, "AI_TRIAL_INVALID", "；".join(errors[:5]),
                             expected_stage="ai_running")
             return
@@ -1162,9 +1220,12 @@ def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
                  finished_at=datetime.now(timezone.utc)))
         db.commit()
         if changed.rowcount != 1:
+            _mark_ai_outcome(legacy_ledger_ids, "not_adopted")
             logger.warning("旧版 A/Q 试判结果被租约栅栏拒绝: trial_run=%s", run_id)
     except Exception as exc:  # noqa: BLE001
         db.rollback()
+        if chat_returned:
+            _mark_ai_outcome(legacy_ledger_ids, "not_adopted")
         _fail_trial_run(db, run_id, token,
                         _ai_error_code(exc) if isinstance(exc, AIServiceError) else "TRIAL_RUN_FAILED",
                         str(exc), expected_stage="ai_running")

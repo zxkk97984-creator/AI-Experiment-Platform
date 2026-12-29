@@ -910,6 +910,8 @@ def confirm_publish(db: Session, assignment: Assignment, *, actor, expected_revi
         # Release all assignment/offering row locks before calling external AI.
         assignment_id = assignment.id
         db.rollback()
+        from app.services.ai_accounting_service import bind_accounting_engine
+        bind_accounting_engine(db.get_bind())
         try:
             with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
                 ensure_locked_rubrics_for_publish(db, client, missing_rubric_snapshots)

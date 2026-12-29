@@ -608,6 +608,9 @@ def ai_generate_data_draft(
     question_title = question.title
     # Release DB row locks before contacting external AI / running preflight Docker.
     db.rollback()
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
+    ledger_ids: list[int] = []
     try:
         with (
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
@@ -619,6 +622,7 @@ def ai_generate_data_draft(
                                           module=gv_module, task_type="assignment",
                                           task_id=str(question_id),
                                           host_workdir=settings.judge_host_work_dir or None)
+            ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
     except TestGroupValidationError as exc:
         raise api_error(502, "AI_GENERATION_INVALID", "AI 生成测试组不合规，请重新生成或手工编写",
                         fields={"issues": exc.issues, "retryable": True}) from exc
@@ -632,8 +636,21 @@ def ai_generate_data_draft(
         raise api_error(502, "AI_GENERATION_INVALID", f"AI 生成失败: {exc}",
                         fields={"retryable": bool(exc.retryable)}) from exc
 
-    question = _require_question(db, question_id)
-    _require_editor(db, current_user, question, write=True)
+    def _mark_not_adopted() -> None:
+        if not ledger_ids:
+            return
+        try:
+            from app.services.ai_accounting_service import mark_ledger_outcomes
+            mark_ledger_outcomes(ledger_ids, "not_adopted")
+        except Exception:
+            pass
+
+    try:
+        question = _require_question(db, question_id)
+        _require_editor(db, current_user, question, write=True)
+    except Exception:
+        _mark_not_adopted()
+        raise
     try:
         # 真实响应字段是 test_groups（TestGroupsGenerateResponse）；读 result.groups 会 500
         version_payload, report = versions.build_data_payload_from_generated_groups(
@@ -647,8 +664,16 @@ def ai_generate_data_draft(
             rubric_id=rubric_id, grading_mode_snapshot="active",
             source_kind="ai_draft", actor_id=current_user.id)
     except (ValueError, versions.GradingVersionError) as exc:
+        _mark_not_adopted()
         raise api_error(422, "AI_GENERATION_NOT_CONVERTIBLE", str(exc)) from exc
-    db.commit()
+    except Exception:
+        _mark_not_adopted()
+        raise
+    try:
+        db.commit()
+    except Exception:
+        _mark_not_adopted()
+        raise
     db.refresh(version)
     return {"version": version_view(db, version, detail=True),
             "summary": grading_conversion.conversion_summary(report),

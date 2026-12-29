@@ -43,6 +43,17 @@ from app.services.lab_cell_checks import (
 )
 
 
+def _mark_ai_outcomes(ledger_ids: list[int], outcome: str) -> None:
+    if not ledger_ids:
+        return
+    try:
+        from app.services.ai_accounting_service import mark_ledger_outcomes
+
+        mark_ledger_outcomes(list(ledger_ids), outcome)
+    except Exception:  # noqa: BLE001 - 台账回写失败不阻断实验流程
+        pass
+
+
 def normalise_cells(cells):
     """Persisted Notebook cells use type; ipynb/Jupyter uses cell_type."""
     result = []
@@ -668,39 +679,51 @@ def _process_owned(session_factory, run_id, token, settings, guard):
                     "elapsed_seconds": execution.elapsed_seconds})
                 db.commit()
             return
-        with session_factory() as db:
-            # AI sees only code/report, trusted aggregate metrics and sandboxed
-            # checks. A successful process exit by itself never earns a grade.
-            grade = grade_evidence(db, assessment, grade_snapshot, metrics, checks, settings,
-                cell_checks=cell_marks, program_seconds=program_seconds,
-                bonus_results=bonus_results if progression is not None else grade_snapshot.get("bonus_results"),
-                optional_stage_ids=selected_optional_ids)
-        guard.assert_owned()
-        with session_factory() as db:
-            result = {**grade, "score": grade["total"], "checks": checks,
-                "cell_checks": cell_marks, 'program_elapsed_seconds': program_seconds,
-                'efficiency_samples_seconds': samples, "elapsed_seconds": execution.elapsed_seconds}
-            if stage_results:
-                result["stages"] = stage_results
-            if reference_output is not None:
-                artifact = _archive_training(db, run, cells, reference_output, settings, reference=True)
-                result["artifact_id"] = artifact.id
-            _commit_completion(db, run, "succeeded", result)
-            if is_baseline:
-                changed = db.execute(update(LabAssessment).where(
-                    LabAssessment.id == run.assessment_id,
-                    LabAssessment.config_hash == run.snapshot.get("assessment_hash"),
-                    LabAssessment.status == "draft",
-                ).values(validated_hash=run.snapshot.get("assessment_hash"), validation_run_id=run.id)).rowcount
-                if not changed:
-                    db.rollback()
-                    raise LabDataError("实验配置已变更，请按当前版本重新试跑")
-            else:
-                live_run = db.get(LabRun, run.id, populate_existing=True)
-                publish_evaluation(db, live_run, grade)
-                if run.snapshot.get("batch_id"):
-                    refresh_regrade_batch(db, run.snapshot["batch_id"])
-            db.commit()
+        ai_ledger_ids: list[int] = []
+        not_adopted = False
+        try:
+            with session_factory() as db:
+                # AI sees only code/report, trusted aggregate metrics and sandboxed
+                # checks. A successful process exit by itself never earns a grade.
+                grade = grade_evidence(db, assessment, grade_snapshot, metrics, checks, settings,
+                    cell_checks=cell_marks, program_seconds=program_seconds,
+                    bonus_results=bonus_results if progression is not None else grade_snapshot.get("bonus_results"),
+                    optional_stage_ids=selected_optional_ids,
+                    ai_ledger_out=ai_ledger_ids)
+            guard.assert_owned()
+            with session_factory() as db:
+                result = {**grade, "score": grade["total"], "checks": checks,
+                    "cell_checks": cell_marks, 'program_elapsed_seconds': program_seconds,
+                    'efficiency_samples_seconds': samples, "elapsed_seconds": execution.elapsed_seconds}
+                if stage_results:
+                    result["stages"] = stage_results
+                if reference_output is not None:
+                    artifact = _archive_training(db, run, cells, reference_output, settings, reference=True)
+                    result["artifact_id"] = artifact.id
+                _commit_completion(db, run, "succeeded", result)
+                if is_baseline:
+                    changed = db.execute(update(LabAssessment).where(
+                        LabAssessment.id == run.assessment_id,
+                        LabAssessment.config_hash == run.snapshot.get("assessment_hash"),
+                        LabAssessment.status == "draft",
+                    ).values(validated_hash=run.snapshot.get("assessment_hash"), validation_run_id=run.id)).rowcount
+                    if not changed:
+                        db.rollback()
+                        raise LabDataError("实验配置已变更，请按当前版本重新试跑")
+                else:
+                    live_run = db.get(LabRun, run.id, populate_existing=True)
+                    published = publish_evaluation(db, live_run, grade)
+                    if run.snapshot.get("batch_id"):
+                        refresh_regrade_batch(db, run.snapshot["batch_id"])
+                    elif (published is None or live_run.status == "needs_review"
+                          or getattr(published, "published_at", None) is None):
+                        not_adopted = True
+                db.commit()
+        except Exception:
+            _mark_ai_outcomes(ai_ledger_ids, "not_adopted")
+            raise
+        if not_adopted:
+            _mark_ai_outcomes(ai_ledger_ids, "not_adopted")
 
 
 # ── 分关过程检查 / 学习反馈（规格 §4.3 / §4.4 / §5.1） ─────────────────────
@@ -917,7 +940,10 @@ def _process_stage_feedback(session_factory, run, settings, guard):
             bind_accounting_engine(_bind_db.get_bind())
     except Exception:
         pass
-    client = DeepSeekClient(settings)
+    from app.services.op_metrics import ai_metrics_sink
+    client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
+    chat_ok = False
+    ledger_ids: list[int] = []
     try:
         raw = client.chat_json(
             [
@@ -928,14 +954,22 @@ def _process_stage_feedback(session_factory, run, settings, guard):
             purpose="lab_stage_feedback", task_type="lab_stage_feedback",
             task_id=str(feedback_id),
         )
+        chat_ok = True
+        ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
         content = _sanitize_feedback_payload(raw)
     except Exception:  # noqa: BLE001
+        if chat_ok:
+            _mark_ai_outcomes(ledger_ids, "evidence_failed")
         _fail("AI_FEEDBACK_FAILED", "AI 学习反馈生成失败，程序通过的关卡不受影响")
         return
     finally:
         client.close()
 
-    guard.assert_owned()
+    try:
+        guard.assert_owned()
+    except Exception:
+        _mark_ai_outcomes(ledger_ids, "not_adopted")
+        raise
     lines = [content["summary"]]
     if content["strengths"]:
         lines.append("亮点：" + "；".join(content["strengths"]))
@@ -943,23 +977,29 @@ def _process_stage_feedback(session_factory, run, settings, guard):
         lines.append("建议：" + "；".join(content["suggestions"]))
     rendered_text = "\n".join(lines)
 
-    with session_factory() as db:
-        fb = db.get(LabStageFeedback, feedback_id, populate_existing=True)
-        invalidated = fb is None or fb.status == "stale" or not fb.is_current
-        if not invalidated:
-            fb.status = "ready"
-            fb.content = rendered_text
-            fb.result = content
-            fb.error_code = None
-            fb.finished_at = datetime.now(timezone.utc)
-        if not finish_run(
-            db, run.id, run.lease_token, "succeeded",
-            result={"feedback_id": feedback_id,
-                    "status": "stale" if invalidated else "ready"},
-        ):
-            db.rollback()
-            raise LeaseLost("The stage feedback run lease was lost")
-        db.commit()
+    try:
+        with session_factory() as db:
+            fb = db.get(LabStageFeedback, feedback_id, populate_existing=True)
+            invalidated = fb is None or fb.status == "stale" or not fb.is_current
+            if not invalidated:
+                fb.status = "ready"
+                fb.content = rendered_text
+                fb.result = content
+                fb.error_code = None
+                fb.finished_at = datetime.now(timezone.utc)
+            if not finish_run(
+                db, run.id, run.lease_token, "succeeded",
+                result={"feedback_id": feedback_id,
+                        "status": "stale" if invalidated else "ready"},
+            ):
+                db.rollback()
+                raise LeaseLost("The stage feedback run lease was lost")
+            db.commit()
+    except Exception:
+        _mark_ai_outcomes(ledger_ids, "not_adopted")
+        raise
+    if invalidated:
+        _mark_ai_outcomes(ledger_ids, "not_adopted")
 
 
 def _failure(session_factory, run_id, token, settings, exc):

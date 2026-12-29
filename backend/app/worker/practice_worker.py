@@ -71,6 +71,62 @@ def _memory_limit_mb(problem: PracticeProblem) -> int:
     return max(64, int((problem.memory_limit_kb or 262144) // 1024))
 
 
+def practice_ai_gate(settings: Settings) -> tuple[bool, str]:
+    """练习 AI 模块门禁：总开关、凭据与模块允许清单同时满足才允许外部调用。"""
+    from app.services.ai_accounting_service import module_gate
+
+    return module_gate(settings, "practice")
+
+
+def _settle_blocked_practice_ai(session_factory, settings: Settings, code_grade_id: int,
+                                reason: str, *, redis_client=None) -> None:
+    """练习 AI 被门禁拦截：不构造客户端、零外呼，显式拒绝并结算预扣额度。"""
+    from app.models import CodeGrade
+    from app.services import ai_accounting_service
+    from app.services.ai_grading_queue import claim_ai_grade, fail_ai_grade
+
+    claimed = False
+    submission_id = None
+    with session_factory() as db:
+        cg = db.get(CodeGrade, code_grade_id)
+        if cg is not None:
+            submission_id = cg.practice_submission_id
+        if submission_id is not None and claim_ai_grade(db, code_grade_id):
+            claimed = True
+            message = f"练习 AI 模块未启用：{reason}"
+            if redis_client is not None:
+                fail_ai_grade(db, redis_client, code_grade_id, message, retryable=False)
+            else:
+                with closing(_get_redis()) as client:
+                    fail_ai_grade(db, client, code_grade_id, message, retryable=False)
+    if claimed:
+        ai_accounting_service.record_policy_blocked(
+            settings, module="practice", operation="ai_grading", reason=reason,
+            session_factory=session_factory,
+        )
+    if submission_id is None:
+        return
+    with session_factory() as db:
+        cg_after = db.scalar(
+            select(CodeGrade).where(CodeGrade.id == code_grade_id)
+            .execution_options(populate_existing=True)
+        )
+        terminal = cg_after is not None and cg_after.status in ("completed", "review_required")
+        stored_usage = cg_after.ai_token_usage if cg_after is not None else None
+        actual = max(int(stored_usage or 0), 0)
+        if terminal and not (cg_after.status == "completed" and stored_usage is None):
+            from app.services.practice_service import settle_practice_ai_usage
+
+            settle_practice_ai_usage(
+                db, submission_id, actual_tokens=actual,
+                fallback_reserved_tokens=settings.practice_ai_token_estimate,
+                allow_zero=(cg_after.status == "review_required"),
+            )
+        from app.services.practice_service import reconcile_after_ai
+
+        reconcile_after_ai(db, submission_id)
+
+
 # ─────────────────────────────────────────────────────────────
 # 确定性判题
 # ─────────────────────────────────────────────────────────────
@@ -312,12 +368,24 @@ def _get_redis():
 
 def process_ai_grade_message(session_factory, settings: Settings, code_grade_id: int,
                              *, redis_client=None) -> None:
+    allowed, gate_reason = practice_ai_gate(settings)
+    if not allowed:
+        # 总开关关闭、缺凭据或练习模块不在允许清单：不构造 AI 客户端、零外呼。
+        _settle_blocked_practice_ai(
+            session_factory, settings, code_grade_id, gate_reason,
+            redis_client=redis_client,
+        )
+        return
+
     from app.worker.judge_worker import process_ai_grade
 
     from app.services.practice_service import ai_token_sink
 
     totals, sink = ai_token_sink()
     with session_factory() as db:
+        from app.services.ai_accounting_service import bind_accounting_engine
+
+        bind_accounting_engine(db.get_bind())
         submission_id = None
         from app.models import CodeGrade
 
@@ -482,8 +550,9 @@ def recover_stale_practice_ai_grades(db, redis_client, settings: Settings) -> di
 
 def settle_disabled_practice_ai_grades(session_factory, redis_client,
                                        settings: Settings) -> dict[str, int]:
-    """AI 未启用/未配置时，零外呼将练习 CodeGrade 收口为 review_required 并退还预扣额度。"""
-    if settings.ai_ready:
+    """AI 未启用/未配置/练习模块未允许时，零外呼将练习 CodeGrade 收口为 review_required 并退还预扣额度。"""
+    allowed, _ = practice_ai_gate(settings)
+    if allowed:
         return {"settled": 0}
     from datetime import datetime, timedelta, timezone
     from sqlalchemy import and_, or_, update
@@ -628,6 +697,9 @@ def main(force: bool = False) -> None:
                      "（请设置 DAI_WORKER_ROLE=practice）", settings.worker_role)
         return
     logging.basicConfig(level=logging.INFO)
+    practice_ai_ok, practice_ai_reason = practice_ai_gate(settings)
+    if not practice_ai_ok:
+        logger.info("练习 AI 未启用或模块未允许，零外呼收口: %s", practice_ai_reason)
     client = _get_redis()
     queues = list(worker_queue_names(settings))
     worker_id = _make_worker_id()
@@ -673,13 +745,13 @@ def main(force: bool = False) -> None:
                 if now_mono >= next_recovery:
                     with SessionLocal() as db:
                         practice_queue.recover_stale_submissions(db, client)
-                        if settings.ai_ready:
+                        if practice_ai_ok:
                             recover_stale_practice_ai_grades(db, client, settings)
                         from app.services.ai_grading_setup_service import recover_durable_setup_work
 
                         recover_durable_setup_work(
                             db, client, deterministic_kinds={"practice_problem"}, include_ai=False)
-                    if not settings.ai_ready:
+                    if not practice_ai_ok:
                         settle_disabled_practice_ai_grades(SessionLocal, client, settings)
                     next_recovery = now_mono + 60
                 dispatched = _dispatch_queued_submissions(

@@ -22,6 +22,18 @@ from app.services.ai_grading_source import source_revision
 logger = logging.getLogger("dai.ai_grader")
 
 
+def _mark_ai_outcome(client, outcome: str) -> None:
+    """模型返回 200 但业务校验失败/未采用时回写台账结果，不改 token 计量。"""
+    try:
+        from app.services import ai_accounting_service
+
+        ids = list(getattr(client, "last_ledger_ids", []) or [])
+        if ids:
+            ai_accounting_service.mark_ledger_outcomes(ids, outcome)
+    except Exception:  # noqa: BLE001 - 台账回写失败不阻断评分主流程
+        pass
+
+
 def frozen_grading_facts(db: Session, *, submission=None, answer=None) -> dict | None:
     """从**绑定的评分版本**读取评分事实（A09）。
 
@@ -243,16 +255,16 @@ def grade_code_submission(
     raw_json_str = json.dumps(raw_response, ensure_ascii=False)
 
     # Pydantic 校验
-    ai_result = AIGradeResponse.model_validate(raw_response)
-
-    validation_errors, cap = assess_ai_grade(
-        {**rubric_document, "rubric_version": rubric_version}, ai_result, code, cap_rules,
-    )
-    if validation_errors:
-        from app.services import ai_accounting_service
-        ai_accounting_service.mark_ledger_outcomes(
-            list(getattr(client, "last_ledger_ids", []) or []), "evidence_failed",
+    try:
+        ai_result = AIGradeResponse.model_validate(raw_response)
+        validation_errors, cap = assess_ai_grade(
+            {**rubric_document, "rubric_version": rubric_version}, ai_result, code, cap_rules,
         )
+    except Exception:
+        _mark_ai_outcome(client, "evidence_failed")
+        raise
+    if validation_errors:
+        _mark_ai_outcome(client, "evidence_failed")
 
     # 后端合分
     exam_points = None
@@ -328,18 +340,17 @@ def grade_code_submission(
             **source, "accepted_result_revision": accepted_revision + 1,
         }
 
-    if not finish_ai_grade(
-        db, code_grade_id, values, related_updates=related,
-        target_revision_guard=revision_guard if grade.mode == "active" else None,
-    ):
+    try:
+        finished = finish_ai_grade(
+            db, code_grade_id, values, related_updates=related,
+            target_revision_guard=revision_guard if grade.mode == "active" else None,
+        )
+    except Exception:
+        _mark_ai_outcome(client, "not_adopted")
+        raise
+    if not finished:
         # 已失去认领：不得继续推进（正式分与新结果都不得落库）
-        try:
-            from app.services import ai_accounting_service
-            ai_accounting_service.mark_ledger_outcomes(
-                list(getattr(client, "last_ledger_ids", []) or []), "not_adopted",
-            )
-        except Exception:
-            pass
+        _mark_ai_outcome(client, "not_adopted")
         raise LostClaimError(
             f"AI 评分结果被认领栅栏拒绝，已丢弃: grade={code_grade_id}"
         )

@@ -1515,7 +1515,7 @@ def test_db17_stage_feedback_respects_finish_run_lease_fence_and_stale_invalidat
     enabled = test_settings.model_copy(update={"ai_enabled": True, "deepseek_api_key": "sk-test"})
 
     class FakeAI:
-        def __init__(self, settings):
+        def __init__(self, settings, **kwargs):
             pass
 
         def chat_json(self, messages, operation=None, **kwargs):

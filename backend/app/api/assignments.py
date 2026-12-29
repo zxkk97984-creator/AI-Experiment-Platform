@@ -675,9 +675,11 @@ def publish_assignment(
     if questions:
         if not settings.ai_ready:
             raise api_error(503, "AI_NOT_READY", "发布含 AI 评分的题目需要配置 DAI_AI_API_KEY")
+        from app.services.ai_accounting_service import bind_accounting_engine
         from app.services.ai_client import DeepSeekClient, AIServiceError
         from app.services.op_metrics import ai_metrics_sink
         from app.services.rubric_service import ensure_locked_rubrics_for_publish
+        bind_accounting_engine(db.get_bind())
         try:
             with closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client:
                 ensure_locked_rubrics_for_publish(db, client, questions)

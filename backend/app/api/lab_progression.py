@@ -285,9 +285,15 @@ def _ai_generate_stage_checks(
     student_cells: list[dict],
     data_summary: dict | None,
     static_draft: dict,
+    db: Session | None = None,
 ) -> tuple[list[dict], list[dict], bool]:
     """调用 DeepSeek 生成声明式检查草稿；严格校验每条规则，失败时静默降级为静态草稿。"""
+    from app.services.ai_accounting_service import bind_accounting_engine, mark_ledger_outcomes
     from app.services.ai_client import DeepSeekClient
+    from app.services.op_metrics import ai_metrics_sink
+
+    if db is not None:
+        bind_accounting_engine(db.get_bind())
 
     stage_by_id = {stage.id: stage for stage in progression_config.stages}
     student_code_ids = [
@@ -335,7 +341,8 @@ def _ai_generate_stage_checks(
         "kind、required(bool)、message_pass、message_fail 以及该 kind 所需字段（如 variable / minimum+maximum / expected_value+tolerance / shape / expected_output / table_columns / array_kind+expected_length+expected_unique / plot_kind）。"
         "输出严格 JSON：{\"checks\": [...], \"warnings\": [{\"code\": \"...\", \"stage_id\": null, \"cell_id\": null, \"message\": \"...\"}]}。"
     )
-    client = DeepSeekClient(settings)
+    client = DeepSeekClient(settings, metrics_sink=ai_metrics_sink())
+    ledger_ids: list[int] = []
     try:
         raw = client.chat_json(
             [
@@ -345,12 +352,22 @@ def _ai_generate_stage_checks(
             operation="lab_stage_checks", module="lab", purpose="lab_stage_checks",
             task_type="lab_stage_check", task_id=str(progression_config.stages[0].id if progression_config.stages else ""),
         )
+        ledger_ids = list(getattr(client, "last_ledger_ids", []) or [])
     except Exception:  # noqa: BLE001
         return [], [], False
     finally:
         client.close()
 
+    def _not_adopted(outcome: str) -> None:
+        if not ledger_ids:
+            return
+        try:
+            mark_ledger_outcomes(ledger_ids, outcome)
+        except Exception:  # noqa: BLE001
+            pass
+
     if not isinstance(raw, dict) or not isinstance(raw.get("checks"), list):
+        _not_adopted("evidence_failed")
         return [], [], False
 
     validated: list[dict] = []
@@ -385,6 +402,7 @@ def _ai_generate_stage_checks(
         validated.append(rule.model_dump(mode="json"))
 
     if not validated:
+        _not_adopted("evidence_failed")
         return [], [], False
 
     warnings: list[dict] = []
@@ -446,6 +464,7 @@ def generate_stage_checks(
             student_cells=student_cells,
             data_summary=data_summary,
             static_draft=static_draft,
+            db=db,
         )
         if ai_ok:
             return {

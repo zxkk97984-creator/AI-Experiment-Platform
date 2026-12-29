@@ -25,11 +25,36 @@ def _make_settings(**overrides):
         "ai_base_url": "https://aihub.codingpython.cn",
         "ai_model": "deepseek-v4-flash",
         "ai_api_key": "test-only-key-not-real",
+        "ai_enabled": True,
         "ai_timeout_seconds": 10,
         "ai_max_retries": 2,
     }
     kwargs.update(overrides)
     return Settings(_env_file=None, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def _ai_ledger_engine():
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _bind_ai_ledger(_isolated_op_metrics_aggregator, _ai_ledger_engine):
+    from app.services import ai_accounting_service
+
+    ai_accounting_service.bind_accounting_engine(_ai_ledger_engine)
 
 
 def _ok_response(**usage):
@@ -58,7 +83,7 @@ def test_operation_budget_sent_as_max_tokens(operation, expected):
         return _ok_response()
 
     client = DeepSeekClient(_make_settings(), transport=httpx.MockTransport(handler))
-    client.chat_json([{"role": "user", "content": "x"}], operation=operation)
+    client.chat_json([{"role": "user", "content": "x"}], operation=operation, module="assignment")
     assert seen["body"]["max_tokens"] == expected
 
 
@@ -82,7 +107,10 @@ def test_group_generation_uses_extended_timeout_without_model_retries():
         transport=httpx.MockTransport(handler),
     )
     with pytest.raises(AIServiceError) as exc_info:
-        client.chat_json([{"role": "user", "content": "x"}], operation="test_group_generation")
+        client.chat_json(
+            [{"role": "user", "content": "x"}],
+            operation="test_group_generation", module="assignment",
+        )
 
     assert exc_info.value.code == "timeout"
     assert seen["calls"] == 1
@@ -98,7 +126,8 @@ def test_unknown_operation_fails_closed():
 
     client = DeepSeekClient(_make_settings(), transport=httpx.MockTransport(handler))
     with pytest.raises(ValueError, match="未登记"):
-        client.chat_json([{"role": "user", "content": "x"}], operation="unregistered")
+        client.chat_json(
+            [{"role": "user", "content": "x"}], operation="unregistered", module="assignment")
 
 
 def test_usage_metrics_logged(caplog):
@@ -114,7 +143,7 @@ def test_usage_metrics_logged(caplog):
 
     client = DeepSeekClient(_make_settings(), transport=httpx.MockTransport(handler))
     with caplog.at_level(logging.INFO, logger="dai.ai_client"):
-        client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading")
+        client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading", module="assignment")
 
     completed = [r for r in caplog.records if r.getMessage() == "ai_chat_completed"]
     assert len(completed) == 1
@@ -138,7 +167,7 @@ def test_usage_missing_tolerated(caplog):
         transport=httpx.MockTransport(lambda request: _ok_response()),
     )
     with caplog.at_level(logging.INFO, logger="dai.ai_client"):
-        result = client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading")
+        result = client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading", module="assignment")
     assert result == {"ok": True}
     rec = next(r for r in caplog.records if r.getMessage() == "ai_chat_completed")
     assert rec.prompt_tokens is None
@@ -163,7 +192,7 @@ def test_truncated_json_retries_then_succeeds(caplog):
 
     client = DeepSeekClient(_make_settings(), transport=httpx.MockTransport(handler))
     with caplog.at_level(logging.INFO, logger="dai.ai_client"):
-        result = client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading")
+        result = client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading", module="assignment")
 
     assert result == {"ok": True}
     assert calls["n"] == 2
@@ -183,7 +212,10 @@ def test_exhausted_retries_log_has_operation(caplog):
     )
     with caplog.at_level(logging.ERROR, logger="dai.ai_client"):
         with pytest.raises(AIServiceError):
-            client.chat_json([{"role": "user", "content": "x"}], operation="rubric_generation")
+            client.chat_json(
+                [{"role": "user", "content": "x"}],
+                operation="rubric_generation", module="assignment",
+            )
 
     exhausted = [r for r in caplog.records if r.getMessage() == "ai_retries_exhausted"]
     assert len(exhausted) == 1
@@ -203,7 +235,7 @@ def test_logs_never_contain_student_source(caplog):
     with caplog.at_level(logging.DEBUG, logger="dai.ai_client"):
         client.chat_json(
             [{"role": "user", "content": f"学生的代码: {secret}"}],
-            operation="ai_grading",
+            operation="ai_grading", module="assignment",
         )
     for record in caplog.records:
         assert secret not in record.getMessage()
@@ -222,7 +254,7 @@ def test_proxy_env_ignored(monkeypatch):
         _make_settings(),
         transport=httpx.MockTransport(lambda request: _ok_response()),
     )
-    assert client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading") == {"ok": True}
+    assert client.chat_json([{"role": "user", "content": "x"}], operation="ai_grading", module="assignment") == {"ok": True}
 
 
 # ── 端点：限流失效 fail-closed（F-23） ──────────────────────────

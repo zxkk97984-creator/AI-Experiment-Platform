@@ -20,6 +20,30 @@ from app.config import Settings
 from app.services.ai_client import AIServiceError, DeepSeekClient
 
 
+@pytest.fixture(scope="module")
+def _ai_ledger_engine():
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import StaticPool
+
+    from app.database import Base
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _bind_ai_ledger(_isolated_op_metrics_aggregator, _ai_ledger_engine):
+    from app.services import ai_accounting_service
+
+    ai_accounting_service.bind_accounting_engine(_ai_ledger_engine)
+
+
 def make_settings(**overrides):
     """构建测试 Settings（ai_ready=True）"""
     base = dict(
