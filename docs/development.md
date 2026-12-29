@@ -206,7 +206,7 @@ npm run build
 npm run check
 ```
 
-本机默认并行运行 169 个测试文件时，部分 CodeMirror/页面用例会超过 5 秒默认超时；`--maxWorkers=2 --testTimeout=15000` 是本次实际通过的参数，不是降低断言标准。
+CodeMirror 和页面测试在高并发下容易超时。遇到此类问题时可用上面的并发与超时参数复测，并核对具体失败用例。
 
 Playwright 配置不会自动启动服务，默认 `baseURL` 为 `http://localhost:8080`。首次运行需安装浏览器：
 
@@ -263,6 +263,41 @@ DAI_ENV_FILE= DAI_ENVIRONMENT=development DAI_MIGRATION_MODE=disposable DAI_DATA
 backend/.venv/bin/python scripts/check_secrets.py
 backend/.venv/bin/python scripts/check_sca.py
 ```
+
+## 三端界面规范
+
+先按路由和当前身份定位组件。以下路径相对于 `frontend/src/`。
+
+| 范围 | 入口 | 核对重点 |
+| --- | --- | --- |
+| 布局与图标 | `components/layout/AppLayout.vue`、`components/ui/AppIcon.vue`、`components/ui/icon-map.js` | 内容宽度、侧栏、移动端标题和语义图标 |
+| 学生 | `components/student/layout/`、`stores/studentContext.js` | 学期、课程、教学班、最近学习和公告 |
+| 教师 | `components/teacher/layout/`、`stores/teacherContext.js`、`styles/teacher-a01.css` | 选班、待办、批改、成绩簿和未保存变更 |
+| 管理员 | `components/admin/layout/`、`stores/adminContext.js` | 教务、课程、评分、题库和系统管理 |
+| 学生与管理员共享 | `components/workspace/`、`styles/workspace-shell.css` | 菜单、选择框、弹窗、抽屉、分页和焦点恢复 |
+| 全局与兼容样式 | `style.css`、`styles/dai-ds-v2.css`、`styles/teacher-management.css`、`styles/account-management.css` | 登录页、欢迎页、通用控件和图标留白 |
+
+教师页用 `--ta-*`，学生和管理员用 `--ws-*`。主色 `#136548`，正文 `#222a29`，侧栏 `#f7f7f3`。标题用衬线字体，表单和表格用无衬线字体，代码与对齐的数值用等宽字体。
+
+| 区域 | 桌面基准 | 窄屏行为 |
+| --- | --- | --- |
+| 导航 | 顶栏 70 px、侧栏 275 px | ≤ 1120 px 时侧栏转为抽屉并阻止背景交互。教师最大 300 px，学生和管理员最大 304 px，均不超过视口宽度的 86% |
+| 内容 | 常规最大宽度 1680 px，宽屏横向内边距 52 px，编辑、实验及评阅可全宽 | 宽表在自身容器内横向滚动或转为带列名的堆叠行。操作按钮在单元格内另设布局容器 |
+| 控件 | 正文 14 px，输入框最小高度 40 px，按钮基准 37 px | ≤ 720 px 时主要触控区优先使用 44 px，核对安全区和软键盘遮挡 |
+| 学生与管理员弹窗 | 确认、表单、宽版分别以 520、620、820 px 为基准 | ≤ 720 px 时共享弹窗全屏，标题与操作区保留，正文独立滚动 |
+
+### 交互与浏览器回归
+
+在[前端测试环境](#前端)按下表选择 `frontend/e2e/` 中的用例。桌面与窄屏均检查空状态、失败重试和异步响应顺序。
+
+| 场景 | 用例 | 核对结果 |
+| --- | --- | --- |
+| 切学期、选课、切班 | `student-task-scope.spec.js`、`teacher-navigation.spec.js` | 同名课程按教学班编号区分。地址、侧栏与工作台同步，切班前的慢请求不会写回旧状态 |
+| 搜索与选择 | `management-searchbox.spec.js`、`layout-regression.spec.js` | 图标与正文不重叠，组词期间不发半句查询。只保留一个清空入口，清空后刷新结果和页码。选择框具备名称，支持方向键、Home、End、Enter 和 Escape |
+| 弹窗、抽屉、保存 | `academic-dialog-ui.spec.js`、`profile-save-before-leave.spec.js` | 320–1440 px 下操作区可达。打开后移入焦点，关闭后焦点归还。保存中防重复，失败时保留输入，动画遵循减少动态效果设置 |
+| 成绩、复核、导出 | `gradebook-response-isolation.spec.js`、`teacher-zip-regressions.spec.js` | 人工评定和 AI 复核入口分开，返回保留页码和焦点。切班后丢弃旧表格与导出响应，未公开、待评分、系统异常和零分各有文字标识 |
+
+实验与作业编辑页切换视图时保留输入，离开前处理未保存内容。手机端分别核对「实验内容」和「运行记录」。自主练习榜与课程总评分开，历史 AI 建议不能覆盖教师最终分。
 
 ## 常见问题
 

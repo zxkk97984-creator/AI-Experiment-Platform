@@ -251,7 +251,7 @@ start.bat      Windows 入口薄包装（转发到 start.ps1）
 
 - [完整文档导航](docs/README.md)
 - [本地开发与测试](docs/development.md) · [生产部署](docs/deployment.md) · [日志与排障](docs/deployment.md#日志与排障)
-- [架构](docs/架构设计总览.md) · [设计系统](docs/dai-design-system-v2.md) · [生产证据](docs/production-evidence-checklist.md)
+- [架构](docs/架构设计总览.md) · [三端界面规范](docs/development.md#三端界面规范) · [生产证据](docs/production-evidence-checklist.md)
 
 修改时保持当前角色权限和数据归属边界，先运行受影响的检查，再按需要运行完整门禁。新增或修改配置、Worker、迁移及界面约定时，同步专题文档；不要用历史测试数量或本地 Fixture 结果代替本次验证。
 

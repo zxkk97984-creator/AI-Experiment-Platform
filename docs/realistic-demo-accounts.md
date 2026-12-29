@@ -1,14 +1,12 @@
 # 仿真数据重点演示账号索引
 
-> 所有账号、姓名、邮箱/用户名、成绩与操作记录均为**虚构合成数据**，仅用于隔离本地演示库 `dai_realistic_demo`。请勿在公网环境复用这些账号或密码。真实浏览器访问前请确认前端代理指向本次隔离 API（见文末“启动与访问”）。
+下表为 `seed-realistic` 标准规模的合成账号，用于独立演示库。建库、生成、校验和清理见[仿真测试数据](demo-data.md#仿真测试数据)，端口与代理设置见[前端测试说明](development.md#前端)。
 
 ## 登录方式
 
-- 系统统一登录入口：`/login`（前端地址见文末）。支持用户名 + 密码登录。
-- 本生成器账号密码由 `DAI_REALISTIC_PASSWORD` 统一提供；未设置时使用本地隔离演示默认值 `Realistic2026!`（仅限本机隔离库；可在启动 API/生成数据前设置环境变量覆盖，页面与接口均不会返回明文密码）。
-- 管理端账号角色均为 `admin`；教师为 `teacher`；学生为 `student`。不存在虚构权限角色。
-- 使用普通学生用户名（学号）也可登录：普通学生用户名为 10 位学号（`年份(4)+专业(2)+班级(2)+序号(2)`），首次改密要求/临时凭据过期账号按真实状态流转。
-- 重点教师/学生使用稳定可识别用户名（见下表），不覆盖原有 `seed-demo` 账号（`demo_admin`、`teacher_zhang`、`demo_student_elite` 等仍属旧演示库，本库不使用同名账号）。
+- 从 `/login` 登录，使用表中的用户名和生成批次时的演示密码。密码由 `DAI_REALISTIC_PASSWORD` 指定，未设置时采用[生成器](../backend/app/seed_realistic/__init__.py)的本地默认值。
+- 普通学生的用户名是 10 位学号，依次由年份、专业、班级和序号组成。首次改密、临时凭据过期和停用状态按账号实际配置处理。
+- 轻量 `seed-demo` 使用[另一套演示账号](demo-data.md#2-演示账号)。
 
 ## 重点教师账号（共 20 名教师，其中 4 名重点）
 
@@ -78,27 +76,3 @@
 6. **Notebook 分关学习与实验提交**：登录 `prof_sun` → 实验模板/模块（含分关实验 6 关 + 选做挑战）→ 发布到旗舰班；登录 `demo_lab_partial_han` → 实验列表 → 分关实验进度（已通过/失败重试/锁定/评语未给分）→ Notebook 记录与提交；登录 `demo_elite_star` 查看全部通过 + 教师确认。展示：Notebook 模板版本、实验记录/提交/复核、分关解锁与失效状态（stale）。
 7. **成绩异议、人工调整和成绩重新发布**：登录 `demo_appeal_fang` → 成绩异议列表（已调整/待处理）与 AI 评分详情 → 登录 `prof_zhou` 或 `admin_ops` → 成绩异议处理页（覆盖 submission/exam_answer/practice_submission/lab_submission；通过/调分/驳回/撤回/重评）→ 成绩簿历史版本与 GradeOverride/ManualScoreAudit。展示：异议处理状态机、原始/调整记录、通知一致性。
 8. **管理员跨专业、跨学期、多教学班管理**：登录 `admin_academic` → 专业（6 个）、行政班（21 个，含平行班/归档/转班历史）、学期（closed/active/planned）、授课安排（52 个教学班，含同课不同教师、限选、未来计划）；登录 `admin_ops` → 账号批次（成功/预览重复/失败无效/过期/状态变更）与公告；登录 `admin_lab` → 练习题库/用量、环境档位、课程资料、评分复核。展示：管理端全模块数据、权限与范围隔离。
-
-## 启动与访问（本地隔离环境）
-
-标准演示库：`dai_realistic_demo`（独立于日常 `dai_platform`）。为避免影响已有 8000/5173 服务，建议另起隔离端口：
-
-```powershell
-# 1) 在 backend 目录启动隔离 API（示例端口 8010，Redis 使用独立 DB index 5）
-$env:DAI_DATABASE_URL = "mysql+pymysql://dai:<本地密码>@localhost:3306/dai_realistic_demo"
-$env:DAI_REDIS_URL = "redis://localhost:6380/5"
-$env:DAI_ENVIRONMENT = "development"
-$env:DAI_AI_ENABLED = "false"
-$env:DAI_CORS_ORIGINS = "http://127.0.0.1:5174,http://localhost:5174,http://localhost:5173,http://127.0.0.1:5173"
-.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8010
-```
-
-```powershell
-# 2) 在 frontend 目录启动代理到 8010 的 Vite（端口 5174）
-$env:VITE_API_PROXY_TARGET = "http://127.0.0.1:8010"
-npm.cmd run dev -- --host 127.0.0.1 --port 5174 --strictPort
-```
-
-打开 `http://127.0.0.1:5174/login`，使用上述账号和本地密码登录。
-
-> 说明：若使用自定义前端端口，请将对应地址加入 `DAI_CORS_ORIGINS`（登录刷新 Cookie 的 Origin 校验依赖该配置）；本次实际启动的隔离服务地址、进程与日志记录见最终交付说明。如服务已停止，可按上述命令重新启动。数据库一致性校验请使用 `python -m app.cli seed-realistic --verify-only`（需设置同一 `DAI_DATABASE_URL`）。

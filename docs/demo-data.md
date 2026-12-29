@@ -1,6 +1,11 @@
-# Demo 演示数据
+# 演示与仿真数据
 
-Demo 用于隔离开发、跨机器演示和页面联调。真实模型关系会落库，但 Fixture 分数不是实际学生、真实 AI 或 Docker 评测证据。事实源为 `backend/app/seed_demo/` 与 `app.cli`；不再固化旧版本表数量、测试通过数或修复流水账。
+两套数据分别使用独立的开发库和存储目录。生成前核对数据库、运行模式与存储位置。
+
+| 需要的场景 | 生成器 | 使用说明 |
+| --- | --- | --- |
+| 快速联调、演示课程和刷新随堂测验 | [seed-demo](../backend/app/seed_demo/__init__.py) | [启动与生成](#1-前置条件与执行) · [演示账号](#2-演示账号) · [刷新活动](#refresh) |
+| 多学期、多班级、历史成绩与大规模练习记录 | [seed-realistic](../backend/app/seed_realistic/__init__.py) | [仿真测试数据](#仿真测试数据) · [重点账号与演示路线](realistic-demo-accounts.md) |
 
 ## 1. 前置条件与执行
 
@@ -77,13 +82,46 @@ Demo 用于隔离开发、跨机器演示和页面联调。真实模型关系会
 
 `demo_seed_marks` 只登记 Demo 自建行。重置按外键依赖处理，未登记业务行不删除，外键阻断时回滚；未知登记表名导致失败，不静默跳过。它不 DROP DATABASE、不重置环境控制面，也不清理 E2E 数据；成绩册 UUID 快照按已登记 gradebook 清理，补考自引用会先解除再删除考试。
 
-引用 Demo 用户 / 成绩的通知、已读、改分与汇总等派生记录可能随重置清理；具体以 reset 实现和审计为准。当前工作树已移除服务端展示偏好，不能继续把旧偏好表当 seed / reset 依赖。真实学生给 Demo 任务新增的提交可能阻止重置，不能为了成功而手工删除。
+通知、已读状态、调分和汇总等派生记录可能随 Demo 批次清理。若真实学生向 Demo 任务提交了作业，保留提交并另建隔离环境。
 
 当前 seed 主要写数据库与明确的 data URI，不负责复制另一台机器的上传文件、镜像、Registry Secret 或真实数据库。手工上传的封面、视频、Studio 资源不因账号像 Demo 就自动成为可清理对象。行政班的既有其他归属也不会在重复 seed 时被静默覆盖。
 
-## 4.1 仿真测试数据（seed-realistic）
+## 仿真测试数据
 
-除轻量 Demo 外，仓库提供独立的多学期大规模仿真数据生成器 `python -m app.cli seed-realistic`，只写隔离测试库，支持 small/standard/large、固定种子与参考日期、dry-run、只读校验和按所有权 marks 安全清理；详见[仿真测试数据](realistic-demo-data.md)与[重点演示账号索引](realistic-demo-accounts.md)。该生成器的历史判题/AI 成绩同样为显式 `seed_fixture` 合成数据，不替代真实执行证据。
+仿真数据覆盖跨学期重修、转班、补考、分关实验、练习榜、徽章、成绩异议、人工调分与正式快照。历史判题和 AI 评分带有 `seed_fixture` 标记，生成时不调用外部 AI、Docker 或判题队列。实际分布以生成摘要和校验结果为准。
+
+### 准备与生成
+
+选用独立测试库，例如 `dai_realistic_demo`。按[开发指南](development.md#初始化数据库与管理员)完成迁移与 basic 环境准备，仿真库的账号由生成器统一创建。生成器校验实际会话绑定的数据库，拒绝生产环境和已含业务数据但无仿真批次的库。[目标校验与规模配置](../backend/app/seed_realistic/config.py)列出了主机、库名及各档位的限制。
+
+在 `backend/` 激活虚拟环境后，选择一个规模。小规模回归用 `small`，多班演示用 `standard`，大规模数据验证用 `large`。下面以标准规模为例。
+
+```sh
+python -m app.cli seed-realistic --scale standard --dry-run
+python -m app.cli seed-realistic --scale standard --seed 20261223 --reference-date now --force-fixture --verify
+```
+
+- `--dry-run` 只预览目标、批次与预计写入范围。`--force-fixture` 记录合成评分模式。
+- `--reference-date now` 使用当前时间。固定复现时改用 `YYYY-MM-DD`，并保留相同种子、规模和生成器版本。学期外的模拟教学周见摘要中的 `simulated_term`。
+- `realistic_seed_batches` 记录批次与摘要。已完成且配置一致的批次可重复运行，切换规模或日期时另用空库，或按下节处理旧批次。
+- 课程资料由生成器写入本地存储。API 与生成器使用同一 `DAI_MATERIAL_STORAGE_PATH`。资料下载异常时核对对象绑定、文件大小与 SHA-256。另开前端端口时按[前端测试说明](development.md#前端)配置代理与允许来源。
+
+### 校验与清理
+
+已有批次可单独核对组织、名单、成绩、练习统计、资料文件与批次归属。以下命令只校验或预览。
+
+```sh
+python -m app.cli seed-realistic --verify-only
+python -m app.cli seed-realistic --reset-only --dry-run
+```
+
+`--verify-only` 和 `--reset-only` 可配合 `--batch-id` 指定批次。`realistic_seed_marks` 登记行的归属。清理仅涉及登记的数据和对应资料文件，存在外部引用时会列出阻塞项。
+
+| 操作 | 选项与影响 |
+| --- | --- |
+| 只清理 | `--reset-only` 去掉 `--dry-run` 后执行实际清理 |
+| 清理并重建 | 生成命令加 `--reset-realistic`，先提交清理再生成。生成失败时已清理的旧批次不会恢复 |
+| 核对生成结果 | 生成提交前执行一致性检查，`--verify` 另输出校验结果。详见[校验器](../backend/app/seed_realistic/verify.py)和[隔离回归](../backend/tests/automated/test_seed_realistic.py) |
 
 ## 5. 验证边界
 
