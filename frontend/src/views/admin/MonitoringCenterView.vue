@@ -261,34 +261,44 @@ const versionOptions = computed(() => {
   return [{ value: '', label: '全部版本' }, ...[...versions].sort().map(v => ({ value: v, label: v }))]
 })
 
-function buildTrendSeries(metricKeys) {
-  const rows = trendData.value?.series || []
-  const categories = []
-  const index = new Map()
-  for (const row of rows) {
+const trendPoints = computed(() => {
+  const data = trendData.value
+  // The server merges histograms across groups and releases before computing quantiles.
+  const grouped = new Map()
+  for (const row of data?.windows ?? data?.series ?? []) {
     const stamp = row.window_start
-    if (!index.has(stamp)) {
-      index.set(stamp, categories.length)
-      categories.push(stamp)
+    const previous = grouped.get(stamp)
+    if (!previous) {
+      grouped.set(stamp, { ...row })
+      continue
+    }
+    // Older servers return grouped rows only. Counts are additive, percentiles are not.
+    previous.latency_ms = null
+    for (const key of ['requests', 'client_errors', 'server_errors', 'business_failed_requests', 'item_count', 'failed_item_count']) {
+      previous[key] = Number(previous[key] ?? 0) + Number(row[key] ?? 0)
     }
   }
-  const series = metricKeys.map(({ label, pick }) => ({
-    name: label,
-    data: categories.map((stamp) => {
-      let total = 0
-      let found = false
-      for (const row of rows) {
-        if (row.window_start !== stamp) continue
-        const value = pick(row)
-        if (value != null) {
-          total += Number(value)
-          found = true
-        }
-      }
-      return found ? total : null
-    }),
-  }))
-  return { categories: categories.map(s => formatClock(s)), series }
+  const step = data?.granularity === 'hour' ? 3_600_000 : 60_000
+  const points = []
+  for (const [stamp, row] of grouped) {
+    const last = points.at(-1)
+    if (last && Date.parse(stamp) - Date.parse(last.window_start) > step) {
+      points.push({ window_start: new Date(Date.parse(last.window_start) + step).toISOString(), gap: true })
+    }
+    points.push(row)
+  }
+  return points
+})
+
+function buildTrendSeries(metricKeys) {
+  const points = trendPoints.value
+  return {
+    categories: points.map(row => formatClock(row.window_start)),
+    series: metricKeys.map(({ label, pick }) => ({
+      name: label,
+      data: points.map(row => row.gap ? null : (pick(row) ?? null)),
+    })),
+  }
 }
 
 const trafficChart = computed(() => buildTrendSeries([
@@ -335,7 +345,8 @@ function formatClock(value) {
   if (!value) return '—'
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return String(value)
-  return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+  const day = rangeHours() >= 24 ? { month: '2-digit', day: '2-digit' } : {}
+  return date.toLocaleString('zh-CN', { ...day, hour: '2-digit', minute: '2-digit', hour12: false })
 }
 
 function formatStamp(value) {

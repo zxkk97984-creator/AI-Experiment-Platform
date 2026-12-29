@@ -29,6 +29,35 @@ def _admin_token(client, factory):
     return token, teacher_token
 
 
+def test_trend_combines_histograms_per_window_and_counts_all_gaps(db_session_factory):
+    base = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
+    with db_session_factory() as db:
+        for group, version, histogram in (
+            ("login", "v1", [99, 0]), ("exam_save_batch", "v2", [0, 1]),
+        ):
+            db.add(OpsMetricBucket(
+                instance_id="test", window_start=base.replace(tzinfo=None),
+                granularity="minute", endpoint_group=group, version=version,
+                requests=sum(histogram), histogram=histogram,
+            ))
+        db.commit()
+        end = base + timedelta(hours=6)
+        result = monitoring_service.query_api_trends(
+            db, window_from=base + timedelta(seconds=13), window_to=end, now=end,
+        )
+        assert len(result["series"]) == 2
+        assert len(result["windows"]) == 1
+        point = result["windows"][0]
+        assert point["requests"] == 100
+        assert point["latency_ms"]["p95"] == op_metrics.histogram_quantile([99, 1], 0.95)
+        assert result["missing_intervals"]["count"] == 360
+        assert len(result["missing_intervals"]["items"]) == 200
+        filtered = monitoring_service.query_api_trends(
+            db, window_from=base, window_to=end, now=end, version="v2",
+        )
+        assert filtered["windows"][0]["latency_ms"]["p95"] == 100
+
+
 def test_metric_history_quantiles_and_cross_hour(client, app, db_session_factory, test_settings):
     base = datetime(2026, 12, 1, 10, 59, 30, tzinfo=timezone.utc)
     # 跨整点样本与不同版本

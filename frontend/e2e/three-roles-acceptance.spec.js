@@ -74,6 +74,45 @@ async function mockMonitoring(page) {
 }
 
 for (const viewport of [{ name: '桌面', width: 1440, height: 900 }, { name: '移动', width: 390, height: 844 }]) {
+  test(`接口趋势按时间窗展示合并分位并能展开数据表（${viewport.name}）`, async ({ page }) => {
+    const failures = []
+    page.on('pageerror', error => failures.push(error.message))
+    page.on('console', event => {
+      if (['warning', 'error'].includes(event.type()) && /ECharts|Vue warn/.test(event.text())) {
+        failures.push(event.text())
+      }
+    })
+    await page.setViewportSize({ width: viewport.width, height: viewport.height })
+    await layoutFixture(page, 'admin')
+    await mockMonitoring(page)
+    const first = {
+      window_start: '2026-12-29T09:58:00Z', requests: 100, business_failed_requests: 0,
+      latency_ms: { p50: 25.3, p95: 48, p99: 50 },
+    }
+    await page.route('**/api/v1/admin/monitoring/api-trends**', route => route.fulfill({ json: {
+      window_from: first.window_start, window_to: overview.generated_at,
+      sample_count: 200, granularity: 'minute', summary: [],
+      windows: [first, { ...first, window_start: overview.generated_at }],
+      series: [
+        { ...first, requests: 99, endpoint_group: 'login', latency_ms: { p95: 47.5 } },
+        { ...first, requests: 1, endpoint_group: 'exam_save_batch', latency_ms: { p95: 100 } },
+      ],
+    } }))
+    await page.goto('/admin/monitoring?tab=trends')
+    const panel = page.getByRole('tabpanel', { name: '接口趋势' })
+    const latency = panel.locator('.ws-chart').filter({ hasText: '耗时分位' })
+    await expect(latency.locator('canvas').first()).toBeVisible()
+    await latency.getByRole('button', { name: '数据表' }).click()
+    const rows = latency.locator('tbody tr')
+    await expect(rows).toHaveCount(3)
+    await expect(rows.nth(0).locator('td').first()).toHaveText(/^48\s*ms$/)
+    await expect(rows.nth(1).locator('td').first()).toHaveText('—')
+    await latency.getByRole('button', { name: '收起数据表' }).click()
+    await expect(latency.locator('table')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(2)
+    expect(failures).toEqual([])
+  })
+
   test(`管理员监控中心与告警/任务恢复页面可用且无横向溢出（${viewport.name}）`, async ({ page }) => {
     await page.setViewportSize({ width: viewport.width, height: viewport.height })
     await layoutFixture(page, 'admin')

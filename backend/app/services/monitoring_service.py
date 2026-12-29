@@ -380,9 +380,13 @@ def query_api_trends(
     group = endpoint_group or None
     if group and group not in op_metrics.ENDPOINT_GROUPS:
         group = "other"
+    # The selected range includes the first partial minute/hour as well as the last.
+    first = _naive_utc(from_dt).replace(second=0, microsecond=0)
+    if chosen == "hour":
+        first = first.replace(minute=0)
     conditions = [
         OpsMetricBucket.granularity == chosen,
-        OpsMetricBucket.window_start >= _naive_utc(from_dt),
+        OpsMetricBucket.window_start >= first,
         OpsMetricBucket.window_start <= _naive_utc(to_dt),
     ]
     if version:
@@ -397,19 +401,27 @@ def query_api_trends(
 
     aggregates: dict[tuple[str, str], dict] = {}
     series: list[dict] = []
-    seen_windows: set[datetime] = set()
+    windows: dict[datetime, dict] = {}
     for row in rows:
         key = (row.version, row.endpoint_group)
         agg = aggregates.setdefault(key, _empty_bucket_values())
-        _accumulate_values(agg, {
-            "requests": row.requests, "client_errors": row.client_errors,
-            "server_errors": row.server_errors,
-            "business_failed_requests": row.business_failed_requests,
-            "item_count": row.item_count, "failed_item_count": row.failed_item_count,
-            "latency_ms_sum": row.latency_ms_sum,
-        }, row.histogram)
-        seen_windows.add(as_utc(row.window_start).replace(tzinfo=None))
-        series.append(_bucket_row_summary(row))
+        point = _bucket_row_summary(row)
+        _accumulate_values(agg, point)
+        window = windows.setdefault(_naive_utc(row.window_start), _empty_bucket_values())
+        _accumulate_values(window, point)
+        series.append(point)
+
+    # Percentiles are not additive across endpoints, instances or releases.
+    timeline = []
+    for stamp, values in windows.items():
+        hist = values.pop("histogram")
+        timeline.append({
+            "window_start": _iso(stamp), **values,
+            "latency_ms": {
+                f"p{p}": op_metrics.histogram_quantile(hist, p / 100)
+                for p in (50, 95, 99)
+            },
+        })
 
     summary = []
     for (ver, grp), agg in sorted(aggregates.items()):
@@ -440,16 +452,15 @@ def query_api_trends(
 
     # Missing windows: compute visible gaps instead of assuming zero traffic.
     step = timedelta(minutes=1) if chosen == "minute" else timedelta(hours=1)
-    cursor = _naive_utc(from_dt).replace(second=0, microsecond=0)
-    if chosen == "hour":
-        cursor = cursor.replace(minute=0)
+    cursor = first
     end = _naive_utc(to_dt)
     missing: list[str] = []
-    total_windows = 0
-    while cursor <= end and total_windows < 10000:
-        total_windows += 1
-        if cursor not in seen_windows and len(missing) < 200:
+    total_windows = (end - first) // step + 1
+    while cursor <= end and len(missing) < 200:
+        if cursor not in windows:
             missing.append(cursor.replace(tzinfo=timezone.utc).isoformat())
+        if end - cursor < step:
+            break
         cursor += step
     return {
         "granularity": chosen,
@@ -462,8 +473,9 @@ def query_api_trends(
         "sample_count": sum(s["sample_count"] for s in summary),
         "summary": summary,
         "series": series,
+        "windows": timeline,
         "missing_intervals": {
-            "count": len(missing),
+            "count": total_windows - len(windows),
             "expected_windows": total_windows,
             "items": missing,
         },

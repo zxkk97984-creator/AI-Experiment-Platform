@@ -129,7 +129,8 @@ function buildOptions() {
       valueFormatter: value => formatValue(value),
     },
     legend: { show: series.length > 1, top: 0, textStyle: { fontSize: 12 } },
-    grid: { left: 12, right: 16, top: series.length > 1 ? 34 : 16, bottom: useZoom ? 46 : 12, containLabel: true },
+    grid: { left: 12, right: 16, top: series.length > 1 ? 34 : 16, bottom: useZoom ? 46 : 12,
+      outerBoundsMode: 'same', outerBoundsContain: 'axisLabel' },
     xAxis: {
       type: 'category',
       data: props.categories,
@@ -287,7 +288,7 @@ defineExpose({ renderChart, chartEl })
             </tr>
           </thead>
           <tbody>
-            <tr v-for="row in tableRows()" :key="row.label">
+            <tr v-for="(row, i) in tableRows()" :key="i">
               <th scope="row">{{ row.label }}</th>
               <td v-for="(value, index) in row.values" :key="index" class="is-numeric">{{ formatValue(value) }}</td>
             </tr>
