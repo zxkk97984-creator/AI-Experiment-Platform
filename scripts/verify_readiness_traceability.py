@@ -67,6 +67,7 @@ def parse_runlog(runlog_path: Path) -> tuple[dict[str, dict], dict]:
 def evaluate_traceability(plan_tasks: dict[str, str], runlog_rows: dict[str, dict], *,
                           release_manifest: dict | None = None,
                           runlog_meta: dict | None = None,
+                          head_sha: str | None = None,
                           require_complete: bool = True) -> dict:
     missing = sorted(set(plan_tasks) - set(runlog_rows), key=lambda x: [int(p) for p in x.split(".")])
     extra = sorted(set(runlog_rows) - set(plan_tasks))
@@ -109,7 +110,11 @@ def evaluate_traceability(plan_tasks: dict[str, str], runlog_rows: dict[str, dic
         header_text = " ".join(f"{k}={v}" for k, v in header.items())
         commits_text = header_text + " " + " ".join(str(r.get("commits", "")) for r in runlog_rows.values())
         short_sha = manifest_sha[:7] if manifest_sha else ""
-        commit_match = bool(short_sha and short_sha not in ("unknown", "") and short_sha in commits_text)
+        head_short = (head_sha or "")[:7]
+        commit_match = bool(
+            short_sha and short_sha not in ("unknown", "")
+            and (short_sha in commits_text or (head_short and short_sha == head_short))
+        )
         version_match = bool(target_version and target_version in header_text)
         version_check = {
             "checked": True, "manifest_sha": manifest_sha,
@@ -153,8 +158,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         rows, meta = parse_runlog(args.runlog)
         manifest = json.loads(args.release_manifest.read_text(encoding="utf-8")) if args.release_manifest else None
+        head_sha = None
+        try:
+            import subprocess
+
+            head_sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"], capture_output=True, text=True, timeout=10,
+                cwd=ROOT,
+            ).stdout.strip() or None
+        except Exception:
+            head_sha = None
         report = evaluate_traceability(plan_tasks, rows, release_manifest=manifest,
-                                       runlog_meta=meta,
+                                       runlog_meta=meta, head_sha=head_sha,
                                        require_complete=not args.allow_incomplete)
         report["runlog_meta"] = meta
     if args.json_out:

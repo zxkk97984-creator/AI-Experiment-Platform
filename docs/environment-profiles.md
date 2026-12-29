@@ -135,3 +135,9 @@ Legacy image ID 的对应产物需有可恢复镜像归档；V2 保存 Registry 
 恢复 Legacy 比较本机 `.Id`，恢复 V2 比较 Registry 引用 / RepoDigests；不要拿两种 digest 直接比较。`docker save` / `load` 后仍需验证实际解析方式，不能假定本地 tag 会重建 Registry 身份。
 
 禁止全局 `docker image prune -a` / `docker system prune -a`。清理前查环境版本、任务和提交的全部引用，只有确认未引用的具体产物才可按生命周期删除；构建缓存清理也需受控，不能清理业务卷或正式模型。完整数据与密钥要求见[备份恢复](backup-restore.md)。
+
+## 镜像供应与环境版本核对（03.4）
+
+- 环境版本记录的基础镜像摘要、构建版本与运行时镜像必须与部署清单及镜像仓库一致；`scripts/verify_image_supply.py` 可离线检查固定摘要、平台架构与回退版本，也可在线执行拉取与最小运行 smoke。
+- Legacy 环境本机镜像以 `docker image inspect` 的本地镜像 ID 核对；V2 环境以 Registry 仓库摘要（`Repository@sha256:...`）核对，二者不混用。构建任务在 V2 启用时必须推送并回拉验证 Registry digest，未通过不得标记环境构建成功。
+- 详见 [部署清单与发布验收](deployment.md#生产化部署清单与发布验收03--08)。

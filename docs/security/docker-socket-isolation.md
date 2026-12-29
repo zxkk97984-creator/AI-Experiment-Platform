@@ -106,3 +106,8 @@ Docker 的正确 socket 路径解决；不要将 `/var/run/docker.sock` 改为 `
 推送并按 digest 回拉 Registry 镜像，才算环境 V2 的部署验收通过。
 
 现场报告需包含真实 Socket 持有者、daemon TCP 监听、容器网络 / 用户 / capabilities / PID / CPU / 内存及挂载。只读根目录不等于所有可写挂载有磁盘配额；交互工作区、训练输出、磁盘阈值与告警必须分别确认。验证容器确实停止、临时卷清理后才释放预算，不能把过期租约视为清理成功。
+
+## 生产化隔离验证与归属标签（01.5 / 03.3）
+
+- 判题、交互内核（Kernel）、实验运行（Lab）创建容器与临时卷时写入 `dai.instance_id`、`dai.task_type`、`dai.execution_id`（及实验场景节点标签），运行监控中心按标签归属实例与租约，避免跨实例误判或清理。
+- `scripts/verify_host_isolation.sh --require-live-containers` 检查 Docker Socket 持有者、2375/2376 暴露、三类沙箱隔离参数、卷/挂载边界、非执行服务不挂载 `docker.sock`、GPU 设备配置与容器归属标签；支持 `--json-out` 归档。静态模式可在无 daemon 的开发环境先行检查，但上线前必须在目标 Docker 主机执行实时检查并逐卡验证 GPU。

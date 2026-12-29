@@ -76,3 +76,8 @@ API 文档默认关闭；开放 `/docs` / `/openapi.json` 时应单独评审 `DA
 现场分别记录内层 HTTP 与外层 HTTPS 的响应头，验证有效证书、续期与到期告警。使用两个真实客户端及伪造 XFF 请求检查 IP 恢复和限流桶，不通过放宽可信 CIDR 让测试“成功”。
 
 浏览器验证登录、Notebook、媒体、外部字体、blob 和门户嵌入要求，保存 CSP 违规与控制台结果。Report-Only 不阻断页面，不等于没有违规或已经具备强制 CSP。旧隔离容器数量、旧截图和本机 HTTP 成功均不能证明真实 TLS 边界通过。
+
+## 生产化网关渲染与边界验证（03.2）
+
+- 前端镜像入口脚本 `frontend/docker-entrypoint.d/30-dai-gateway.sh` 读取 `DAI_TRUSTED_GATEWAY_CIDRS`，仅在显式登记可信网关网段时渲染 `real_ip_header X-Forwarded-For` / `set_real_ip_from`；未登记时保持 Nginx 默认直连来源记录，避免任意客户端伪造真实 IP。模板见 `frontend/nginx.conf.template`。
+- 应用同时校验 `DAI_TRUSTED_PROXY_CIDRS` 与导出响应头 `X-API-Version`、`X-Instance-Id`；`scripts/verify_gateway_boundary.py --base-url https://...` 校验证书、外部终止层 HSTS、内层安全头、匿名内部端点边界、伪造 `X-Forwarded-For` 与内部端口暴露。SSE/WebSocket 在网关代理下需保持 `proxy_http_version 1.1` 与 `Upgrade` 头（见前端模板）。

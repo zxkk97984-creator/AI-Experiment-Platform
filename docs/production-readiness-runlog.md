@@ -1,4 +1,4 @@
-<!-- 版本: 1.0.0; 提交: 4fbbe97,883c8c9,a56d25f,44344d9,8f3cc9e,04da6b7; 分支: feat/production-readiness; 环境: 本地开发环境（Windows, Python 3.12, SQLite, 独立 MySQL 8.0.45, fakeredis；Docker daemon 不可用）; 生成时间: 2026-12-29 -->
+<!-- 版本: 1.0.0; 提交: 4fbbe97,883c8c9,a56d25f,44344d9,8f3cc9e,04da6b7,95d4592; 分支: feat/production-readiness; 环境: 本地开发环境（Windows, Python 3.12, SQLite, 独立 MySQL 8.0.45, fakeredis；Docker daemon 不可用）; 生成时间: 2026-12-29 -->
 
 # 生产化优化实施记录（48 项）
 

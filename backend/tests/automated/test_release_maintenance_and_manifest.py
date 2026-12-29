@@ -260,6 +260,12 @@ def test_traceability_rejects_release_manifest_version_mismatch(tmp_path):
                     "code": {"git_sha": "abc1234567890"}}
     assert traceability.evaluate_traceability(
         tasks, rows, release_manifest=manifest_bad, runlog_meta=meta)["ok"] is False
+    # 发布清单在 runlog 提交之后于 HEAD 生成时，允许清单提交等于当前 HEAD
+    head_manifest = {"ok": True, "target_version": "1.0.0",
+                     "code": {"git_sha": "feedface12345678"}}
+    assert traceability.evaluate_traceability(
+        tasks, rows, release_manifest=head_manifest, runlog_meta=meta,
+        head_sha="feedface12345678")["ok"] is True
 
 
 def test_ai_grading_degradation_script_evaluates_and_flags_missing_evidence(tmp_path):
