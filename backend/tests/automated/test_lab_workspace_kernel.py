@@ -1,6 +1,7 @@
 """Kernel admission and public teaching materials, with real DB/storage."""
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -32,7 +33,7 @@ def kernel_settings(test_settings, tmp_path):
 
 @pytest.fixture
 def docker(monkeypatch):
-    state = SimpleNamespace(containers={}, calls=[], fail_remove=False, fail_run=False)
+    state = SimpleNamespace(containers={}, labels={}, calls=[], fail_remove=False, fail_run=False)
     def run(cmd, **kwargs):
         state.calls.append(cmd)
         stdout, stderr, code = "", "", 0
@@ -40,18 +41,45 @@ def docker(monkeypatch):
             if state.fail_remove:
                 return subprocess.CompletedProcess(cmd, 1, "", "daemon unavailable")
             state.containers.pop(cmd[-1], None)
+            state.labels.pop(cmd[-1], None)
         elif cmd[1] == "run":
             if state.fail_run:
                 return subprocess.CompletedProcess(cmd, 1, "", "image unavailable")
             name = cmd[cmd.index("--name") + 1]
+            labels = {}
+            for index, token in enumerate(cmd):
+                if token in {"--label", "-l"} and index + 1 < len(cmd):
+                    key, value = cmd[index + 1].split("=", 1)
+                    labels[key] = value
             state.containers[name] = cmd
+            state.labels[name] = labels
             stdout = name
         elif cmd[1] == "ps":
             filters = [p for p in cmd if p.startswith("name=")]
+            label_filter = any(p == "label=dai.record_id" for p in cmd)
             if filters:
                 # Docker matches a name pattern against the slash-prefixed container name.
                 pattern = filters[0].removeprefix("name=")
                 stdout = "\n".join(name for name in state.containers if re.search(pattern, "/" + name))
+            elif label_filter:
+                stdout = "\n".join(
+                    name for name, labels in state.labels.items()
+                    if "dai.record_id" in labels
+                )
+            else:
+                stdout = "\n".join(state.containers)
+        elif cmd[1] == "inspect":
+            ref = cmd[-1]
+            if ref in state.labels:
+                payload = {
+                    "Id": "cid-" + ref,
+                    "Name": "/" + ref,
+                    "Config": {"Labels": state.labels[ref]},
+                    "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+                }
+                stdout = json.dumps(payload)
+            else:
+                code, stderr = 1, f"No such container: {ref}"
         elif cmd[1] == "exec":
             stdout = '{"outputs": []}'
         return subprocess.CompletedProcess(cmd, code, stdout, stderr)

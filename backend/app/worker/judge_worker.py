@@ -26,6 +26,7 @@ from app.services.environment_service import (
     installed_imports_for_version,
     resolve_run_image_ref,
 )
+from app.services import sandbox_ownership as sandbox
 from app.services.import_policy import ImportPolicy, classify_imports
 
 logger = logging.getLogger("dai.worker")
@@ -107,16 +108,31 @@ def enqueue_exam_answer(submission_id: int, answer_id: int, question: ExamQuesti
 # ═══════════════════════════════════════════════════════════════
 
 def _sandbox_labels(settings: Settings, container_name: str, task_type: str = "judge") -> list[str]:
-    """03.3 执行归属标签：实例、任务类型与执行标识（非授权令牌，不用于认证）。"""
-    from app.services.instance_identity import get_instance_identity
+    """03.3 执行归属标签：实例、节点、任务类型与执行标识（非授权令牌）。"""
+    labels = sandbox.sandbox_labels(
+        settings,
+        task_type=task_type,
+        execution_id=container_name,
+        extra={sandbox.LABEL_MANAGED_BY: "dai-worker"},
+    )
+    return sandbox.docker_label_args(labels)
 
-    identity = get_instance_identity(settings)
-    return [
-        "--label", f"dai.instance_id={identity.instance_id}",
-        "--label", f"dai.task_type={task_type}",
-        "--label", f"dai.execution_id={container_name}",
-        "--label", "dai.managed_by=dai-worker",
-    ]
+
+def _cleanup_judge_container(settings: Settings, container_name: str, *,
+                             task_type: str = "judge", timeout: float = 10) -> bool:
+    """Remove only the exact judge container if it proves current-instance ownership."""
+    try:
+        return sandbox.remove_owned_container(
+            container_name,
+            expected_instance_id=sandbox.instance_id(settings),
+            task_type=task_type,
+            expected_execution_id=container_name,
+            timeout=timeout,
+        )
+    except sandbox.SandboxDockerError:
+        logger.warning("无法确认判题容器 %s 归属或停止状态，拒绝删除", container_name,
+                       exc_info=True)
+        return False
 
 
 def _run_docker_argv(workdir: Path, settings: Settings, timeout_seconds: int,
@@ -125,7 +141,7 @@ def _run_docker_argv(workdir: Path, settings: Settings, timeout_seconds: int,
                      image_ref: str | None = None) -> tuple[str, str, int, int]:
     """在隔离沙箱中执行任意容器命令（安全参数与 pytest 路径完全一致）。"""
     host_path = host_workdir if host_workdir is not None else workdir
-    container_name = f"dai-judge-{secrets.token_hex(8)}"
+    container_name = sandbox.judge_container_name(settings, "dai-judge", secrets.token_hex(8))
     cmd = [
         "docker", "run", "--rm", "--name", container_name,
         "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
@@ -145,7 +161,7 @@ def _run_docker_argv(workdir: Path, settings: Settings, timeout_seconds: int,
         return result.stdout, result.stderr, result.returncode, elapsed_ms
     except subprocess.TimeoutExpired:
         elapsed_ms = int((time.perf_counter() - started) * 1000)
-        subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+        _cleanup_judge_container(settings, container_name, timeout=10)
         return "", "Execution timed out", 124, elapsed_ms
 
 
@@ -215,7 +231,7 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
         case_workdir = workdir / relative
         case_hostdir = host_path / relative
         case_workdir.mkdir(mode=0o700)
-        container_name = f"dai-case-{secrets.token_hex(8)}"
+        container_name = sandbox.judge_container_name(settings, "dai-case", secrets.token_hex(8))
         try:
             shutil.copyfile(runner_source, case_workdir / RUNNER_FILENAME)
             shutil.copyfile(student_source, case_workdir / "user_code.py")
@@ -256,8 +272,7 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                         with lock:
                             capped[name] = True
                         try:
-                            subprocess.run(["docker", "rm", "-f", container_name],
-                                           capture_output=True, timeout=10)
+                            _cleanup_judge_container(settings, container_name, timeout=10)
                         except Exception:
                             pass
                         try:
@@ -288,8 +303,7 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
             except subprocess.TimeoutExpired:
                 timed_out = True
                 try:
-                    subprocess.run(["docker", "rm", "-f", container_name],
-                                   capture_output=True, timeout=10)
+                    _cleanup_judge_container(settings, container_name, timeout=10)
                 except Exception:
                     pass
                 try:

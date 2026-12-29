@@ -82,6 +82,7 @@ from app.services import (
     lab_recovery_service,
     practice_queue,
     practice_stats_service,
+    sandbox_ownership as sandbox,
     studio_service,
 )
 from app.services.grading_compare import FAILED, PASSED, PLATFORM_ERROR, compare_case
@@ -844,35 +845,36 @@ def test_rt05_latest_db_activity_import_and_dataset_digest_recovery(
     # Now recover in a fresh KernelManager with empty Redis
     km2 = KernelManager(settings)
     labels = {
-        "dai.record_id": str(rec_id),
-        "dai.environment_version_id": "7",
-        "dai.image_digest": "sha256:" + "a" * 64,
-        "dai.lab_resource_token": "",
+        sandbox.LABEL_RECORD_ID: str(rec_id),
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_EXECUTION_ID: f"kernel-{rec_id}-1",
+        sandbox.LABEL_GENERATION: "1",
+        sandbox.LABEL_NODE_ID: km2._node_identity(),
+        sandbox.LABEL_ENVIRONMENT_VERSION: "7",
+        sandbox.LABEL_IMAGE_DIGEST: "sha256:" + "a" * 64,
+        sandbox.LABEL_RESOURCE_TOKEN: "",
         "dai.memory_mb": "256",
         "dai.cpus": "1",
         "dai.course_dir": "",
         "dai.device": "cpu",
         "dai.gpu_device": "",
-        "dai.kernel_generation": "1",
-        "dai.node_id": "",
         "dai.dataset_dir": str(tmp_path),
         "dai.dataset_digest": digest,
     }
+    inspect_payload = json.dumps({
+        "Id": "cid1",
+        "Name": f"/dai-kernel-rec-{rec_id}",
+        "Config": {"Labels": labels},
+        "State": {"Running": True, "StartedAt": "2026-12-26T10:00:00Z"},
+    })
 
     def fake_recover_run(cmd, **kwargs):
         argv = list(cmd)
         if argv[:2] == ["docker", "ps"]:
             return SimpleNamespace(returncode=0, stdout="cid1\n", stderr="")
         if argv[:2] == ["docker", "inspect"]:
-            fmt = argv[3]
-            if fmt == "{{.Name}}":
-                return SimpleNamespace(returncode=0, stdout=f"/dai-kernel-rec-{rec_id}\n", stderr="")
-            if fmt == "{{.State.StartedAt}}":
-                return SimpleNamespace(returncode=0, stdout="2026-12-26T10:00:00Z\n", stderr="")
-            for k, v in labels.items():
-                if f'"{k}"' in fmt:
-                    return SimpleNamespace(returncode=0, stdout=f"{v}\n", stderr="")
-            return SimpleNamespace(returncode=0, stdout="\n", stderr="")
+            return SimpleNamespace(returncode=0, stdout=inspect_payload, stderr="")
         if argv[:2] == ["docker", "exec"]:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"ip": "0.0.0.0"}), stderr="")
         return SimpleNamespace(returncode=0, stdout="", stderr="")

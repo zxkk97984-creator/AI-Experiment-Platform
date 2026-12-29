@@ -44,8 +44,10 @@ def test_real_judge_container_runs_hidden_test():
 
 
 def test_real_judge_timeout_leaves_no_container():
+    from app.services import sandbox_ownership as sandbox
+
     settings = Settings()
-    container_name = "dai-judge-smoke-timeout"
+    container_name = sandbox.judge_container_name(settings, "dai-judge", "smoke-timeout")
 
     with tempfile.TemporaryDirectory(prefix="dai-judge-timeout-") as temp_dir:
         workdir = Path(temp_dir)

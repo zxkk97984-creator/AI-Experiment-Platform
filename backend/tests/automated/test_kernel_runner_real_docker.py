@@ -116,12 +116,14 @@ def kernel(tmp_path):
     record_id = 970_000_000 + secrets.randbelow(19_000_000)
     # The fixed image runs as student (UID 1000); hosted runners use a different UID.
     # Grant that UID access only to this disposable student /work bind mount.
+    from app.services import sandbox_ownership as sandbox
     if os.name == "posix" and os.getuid() != 1000:
-        workdir = Path(settings.judge_work_dir) / "workspaces" / f"student_{record_id}"
+        workdir = (Path(settings.judge_work_dir) / "workspaces"
+                   / sandbox.instance_scope(settings) / f"student_{record_id}")
         workdir.mkdir(parents=True, mode=0o700)
         subprocess.run(["setfacl", "-m", "u:1000:rwx", str(workdir)], check=True, timeout=10)
     state = SimpleNamespace(manager=manager, record_id=record_id, settings=settings,
-                            container_name=f"dai-kernel-rec-{record_id}",
+                            container_name=sandbox.kernel_container_name(settings, record_id),
                             session=None, started=False)
     try:
         yield state

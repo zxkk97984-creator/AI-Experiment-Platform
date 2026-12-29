@@ -10,6 +10,7 @@ import io
 import codecs
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -24,6 +25,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from queue import Empty, Full, Queue
 from threading import Event, Thread
+
+from app.services import sandbox_ownership as sandbox
+
+logger = logging.getLogger("lab_runtime")
 
 
 class RuntimeFailure(RuntimeError):
@@ -136,31 +141,95 @@ sys.exit(1 if failed else 0)
 '''
 
 
-def container_name(run_id, token, phase):
+def _validate_identity(run_id, token, phase):
     if not isinstance(run_id, int) or run_id < 1 or not _TOKEN.fullmatch(token or "") or phase not in _PHASES:
         raise ValueError("Invalid internal sandbox identity")
-    return f"dai-lab-{run_id}-{token}-{phase}"
 
 
-def stop_run_containers(run_id, lease_token):
-    """Confirm removal of exactly this lease's containers, or fail closed."""
+def container_name(run_id, token, phase, settings=None):
+    _validate_identity(run_id, token, phase)
+    if settings is None:
+        from app.config import get_settings
+        settings = get_settings()
+    return sandbox.lab_container_name(settings, run_id, token, phase)
+
+
+def _candidate_container_names(run_id, lease_token, phase, settings):
+    """Current instance-scoped name plus the same-instance legacy unscoped name."""
+    return (
+        sandbox.lab_container_name(settings, run_id, lease_token, phase),
+        sandbox.legacy_lab_container_name(run_id, lease_token, phase),
+    )
+
+
+def stop_run_containers(run_id, lease_token, settings=None):
+    """Confirm removal of exactly this lease's owned containers and volumes.
+
+    Every object is re-inspected as a real container/volume of the current
+    deployment instance and task before deletion.  Foreign or unowned objects
+    are left untouched and make cleanup fail closed (False) so the caller keeps
+    the resource lease.
+    """
     for phase in _PHASES:
-        name = container_name(run_id, lease_token, phase)
-        try:
-            result = subprocess.run(["docker", "rm", "-f", name], capture_output=True,
-                text=True, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        if result.returncode and "No such container" not in result.stderr:
-            return False
-        try:
-            volume = subprocess.run(["docker", "volume", "rm", f"{name}-output"],
-                capture_output=True, text=True, timeout=20)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        if volume.returncode and "no such volume" not in volume.stderr.lower():
-            return False
-    return True
+        _validate_identity(run_id, lease_token, phase)
+    if settings is None:
+        from app.config import get_settings
+        settings = get_settings()
+    current_instance = sandbox.instance_id(settings)
+    ok = True
+    for phase in _PHASES:
+        for name in _candidate_container_names(run_id, lease_token, phase, settings):
+            volume_name = f"{name}-output"
+            try:
+                container = sandbox.inspect_container(name, timeout=10)
+            except sandbox.SandboxDockerError:
+                logger.warning("无法核实实验容器状态 %s，保留资源租约", name, exc_info=True)
+                ok = False
+                container = None
+            if container is not None:
+                try:
+                    sandbox.require_container_owner(
+                        container,
+                        expected_instance_id=current_instance,
+                        task_type="lab",
+                        expected_name=name,
+                        expected_execution_id=name,
+                    )
+                except sandbox.SandboxOwnershipError:
+                    logger.warning("实验容器 %s 归属校验失败，拒绝删除", name, exc_info=True)
+                    ok = False
+                else:
+                    try:
+                        sandbox.remove_container_record(container, timeout=20)
+                    except sandbox.SandboxDockerError:
+                        logger.warning("无法停止实验容器 %s", name, exc_info=True)
+                        ok = False
+            try:
+                volume = sandbox.inspect_volume(volume_name, timeout=10)
+            except sandbox.SandboxDockerError:
+                logger.warning("无法核实实验卷状态 %s，保留资源租约", volume_name, exc_info=True)
+                ok = False
+                volume = None
+            if volume is not None:
+                try:
+                    sandbox.require_volume_owner(
+                        volume,
+                        expected_instance_id=current_instance,
+                        expected_name=volume_name,
+                        expected_execution_id=name,
+                        task_type="lab",
+                        allow_missing_task_type_with_label=sandbox.LABEL_LAB,
+                    )
+                except sandbox.SandboxOwnershipError:
+                    logger.warning("实验卷 %s 归属校验失败，拒绝删除", volume_name, exc_info=True)
+                    ok = False
+                else:
+                    try:
+                        sandbox.remove_volume_record(volume, timeout=20)
+                    except sandbox.SandboxDockerError:
+                        logger.warning("无法删除实验卷 %s", volume_name, exc_info=True)
+                        ok = False
+    return ok
 
 
 def _host_path(path, settings):
@@ -371,12 +440,12 @@ def docker_create_command(*, name, image_ref, mounts, output_mount, resources, s
     if not _IMAGE.fullmatch(image_ref or ""):
         raise RuntimeFailure("运行环境必须绑定经过验证的不可变镜像。", "INVALID_IMAGE", infrastructure=True)
     cpu, memory, _, disk = _normalise_limits(resources)
-    from app.services.instance_identity import get_instance_identity
-    _identity = get_instance_identity(settings)
+    labels = sandbox.sandbox_labels(
+        settings, task_type="lab", execution_id=name,
+        extra={sandbox.LABEL_LAB: "true"},
+    )
     argv = ["docker", "run", "--detach", "--pull", "never", "--name", name,
-        "--label", "dai.lab=true", "--label", f"dai.instance_id={_identity.instance_id}",
-        "--label", "dai.task_type=lab", "--label", f"dai.execution_id={name}",
-        "--label", "dai.node_id=" + (settings.lab_worker_node_id or _identity.hostname),
+        *sandbox.docker_label_args(labels),
         "--network", "none", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--read-only", "--user", "1000:1000",
         "--cpus", str(cpu), "--memory", f"{memory}m", "--memory-swap", f"{memory}m",
@@ -480,7 +549,9 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
         raise RuntimeFailure("每次运行必须使用新的空产物目录。", "OUTPUT_NOT_EMPTY", infrastructure=True)
     if shutil.disk_usage(output_dir).free < (settings.lab_min_free_disk_mb + disk) * 1048576:
         raise RuntimeFailure("运行节点可用磁盘不足，请稍后重试。", "DISK_UNAVAILABLE", infrastructure=True)
-    name = container_name(run_id, lease_token, phase)
+    name = container_name(run_id, lease_token, phase, settings)
+    volume_name = f"{name}-output"
+    current_instance = sandbox.instance_id(settings)
     argv = docker_create_command(name=name, image_ref=image_ref, mounts=mounts,
         output_mount=output_mount, resources=resources, settings=settings, gpu=gpu)
     started = time.monotonic()
@@ -491,20 +562,53 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
     reader_stopped = Event()
     reader = None
     decoder = codecs.getincrementaldecoder('utf-8')('replace')
+
+    def verify_volume(volume_record):
+        sandbox.require_volume_owner(
+            volume_record,
+            expected_instance_id=current_instance,
+            expected_name=volume_name,
+            expected_execution_id=name,
+            task_type="lab",
+            allow_missing_task_type_with_label=sandbox.LABEL_LAB,
+        )
+
     try:
         if should_continue:
             should_continue()
+        try:
+            existing_volume = sandbox.inspect_volume(volume_name, timeout=10)
+        except sandbox.SandboxDockerError as exc:
+            raise RuntimeFailure("无法核实运行目录归属。", "SANDBOX_UNAVAILABLE", infrastructure=True) from exc
+        if existing_volume is not None:
+            try:
+                verify_volume(existing_volume)
+            except sandbox.SandboxOwnershipError as exc:
+                raise RuntimeFailure("运行目录归属冲突，拒绝使用。", "SANDBOX_UNAVAILABLE", infrastructure=True) from exc
+            try:
+                sandbox.remove_volume_record(existing_volume, timeout=20)
+            except sandbox.SandboxDockerError as exc:
+                raise RuntimeFailure("无法清理旧的运行目录。", "SANDBOX_UNAVAILABLE", infrastructure=True) from exc
         # Mark before invoking Docker: a CLI timeout does not prove create failed.
         created = True
-        from app.services.instance_identity import get_instance_identity
-        _instance_id = get_instance_identity(settings).instance_id
+        volume_labels = sandbox.sandbox_labels(
+            settings, task_type="lab", execution_id=name,
+            extra={sandbox.LABEL_LAB: "true"},
+        )
         volume = subprocess.run(["docker", "volume", "create", "--driver", "local",
-            "--label", "dai.lab=true", "--label", f"dai.instance_id={_instance_id}",
-            "--label", f"dai.execution_id={name}", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+            *sandbox.docker_label_args(volume_labels),
+            "--opt", "type=tmpfs", "--opt", "device=tmpfs",
             "--opt", f"o=nosuid,nodev,size={disk}m,uid=1000,gid=1000,mode=0700",
-            f"{name}-output"], capture_output=True, text=True, timeout=30)
+            volume_name], capture_output=True, text=True, timeout=30)
         if volume.returncode:
             raise RuntimeFailure("无法创建有容量上限的运行目录。", "SANDBOX_UNAVAILABLE", infrastructure=True)
+        try:
+            created_volume = sandbox.inspect_volume(volume_name, timeout=10)
+            if created_volume is None:
+                raise sandbox.SandboxDockerError("运行卷创建后不存在")
+            verify_volume(created_volume)
+        except sandbox.SandboxDockerError as exc:
+            raise RuntimeFailure("无法确认运行目录已归属本实例。", "SANDBOX_UNAVAILABLE", infrastructure=True) from exc
         creation = subprocess.run(argv, capture_output=True, text=True, timeout=30)
         if creation.returncode:
             raise RuntimeFailure("无法启动隔离运行环境。", "SANDBOX_UNAVAILABLE", infrastructure=True)
@@ -581,7 +685,7 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
                         reader.join(timeout=1)
                     proc.stdout.close()
         finally:
-            if created and not stop_run_containers(run_id, lease_token):
+            if created and not stop_run_containers(run_id, lease_token, settings):
                 # Do NOT release capacity on this error; durable recovery must first
                 # establish that the isolated process no longer exists.
                 raise RuntimeFailure("运行环境清理待恢复，请勿释放资源租约。", "SANDBOX_CLEANUP_FAILED", infrastructure=True)

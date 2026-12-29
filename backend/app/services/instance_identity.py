@@ -100,10 +100,12 @@ class InstanceIdentity:
 
 
 def _stable_instance_id(settings) -> str:
-    configured = (getattr(settings, "instance_id", "") or "").strip()
+    configured = getattr(settings, "instance_id", "")
+    configured = configured.strip() if isinstance(configured, str) else ""
     if configured:
         return configured[:120]
-    env = (getattr(settings, "environment", "") or "development").strip() or "development"
+    environment = getattr(settings, "environment", "")
+    env = (environment.strip() if isinstance(environment, str) else "") or "development"
     host = socket.gethostname() or "unknown-host"
     return f"{host}-{env}"[:120]
 
@@ -140,6 +142,19 @@ def get_instance_identity(settings=None) -> InstanceIdentity:
 
 def current_boot_id() -> str:
     return _BOOT_ID
+
+
+def instance_scope(settings=None) -> str:
+    """Stable short resource-name scope for this deployment instance.
+
+    Dynamic sandbox names/volumes include this scope so two isolated
+    deployments sharing a Docker daemon or work directory with the same
+    database record ID never address each other's resources.  The full
+    instance ID remains on every resource as a verification label.
+    """
+    identity = get_instance_identity(settings)
+    material = identity.instance_id if isinstance(identity.instance_id, str) else str(identity.instance_id)
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:12]
 
 
 def public_config(settings) -> dict[str, Any]:

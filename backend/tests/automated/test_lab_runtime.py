@@ -1,11 +1,13 @@
 """Sandbox boundaries plus opt-in real Docker training/inference smoke tests."""
 import io
+import json
 import os
 import subprocess
 import sys
 import tarfile
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,16 +19,70 @@ from lab_test_support import create_test_symlink
 IMAGE = "sha256:" + "a" * 64
 
 
+def _lab_docker_run_stub(state):
+    """Stateful fake Docker CLI for lab sandbox lifecycle tests."""
+    def fake_run(args, **kwargs):
+        argv = list(args)
+        if argv[1:3] == ["volume", "inspect"]:
+            name = argv[-1]
+            if name in state["volumes"]:
+                payload = {"Name": name, "Driver": "local", "Labels": state["volumes"][name]}
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="no such volume")
+        if argv[1:3] == ["volume", "create"]:
+            labels = {}
+            for index, token in enumerate(argv):
+                if token == "--label" and index + 1 < len(argv):
+                    key, value = argv[index + 1].split("=", 1)
+                    labels[key] = value
+            name = argv[-1]
+            state["volumes"][name] = labels
+            return SimpleNamespace(returncode=0, stdout=name + "\n", stderr="")
+        if argv[1:3] == ["volume", "rm"]:
+            name = argv[-1]
+            if name in state["volumes"]:
+                del state["volumes"][name]
+                return SimpleNamespace(returncode=0, stdout=name + "\n", stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="no such volume")
+        if argv[1] == "inspect":
+            name = argv[-1]
+            if name in state["containers"]:
+                payload = {
+                    "Id": "cid-" + name,
+                    "Name": "/" + name,
+                    "Config": {"Labels": state["containers"][name]},
+                    "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+                }
+                return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="No such container: " + name)
+        if argv[1] == "run":
+            name = argv[argv.index("--name") + 1]
+            labels = {}
+            for index, token in enumerate(argv):
+                if token in {"--label", "-l"} and index + 1 < len(argv):
+                    key, value = argv[index + 1].split("=", 1)
+                    labels[key] = value
+            state["containers"][name] = labels
+            return SimpleNamespace(returncode=0, stdout="cid-" + name + "\n", stderr="")
+        if argv[1] == "rm":
+            name = argv[-1]
+            state["containers"].pop(name, None)
+            return SimpleNamespace(returncode=0, stdout=name + "\n", stderr="")
+        if argv[1] == "pause":
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    return fake_run
+
+
 def test_runtime_reads_controller_output_from_subprocess_pipe(test_settings, tmp_path, monkeypatch):
     popen = subprocess.Popen
 
     def local_controller(_args, **kwargs):
         return popen([sys.executable, "-c", "print('controller output')"], **kwargs)
 
+    state = {"containers": {}, "volumes": {}}
     monkeypatch.setattr(subprocess, "Popen", local_controller)
-    monkeypatch.setattr(subprocess, "run", lambda args, **_: subprocess.CompletedProcess(
-        args, 0, stdout="", stderr="",
-    ))
+    monkeypatch.setattr(subprocess, "run", _lab_docker_run_stub(state))
     monkeypatch.setattr(lab_runtime, "_copy_outputs", lambda *_: None)
     chunks = []
 
@@ -242,7 +298,8 @@ def test_real_cancellation_removes_container(docker_lab, tmp_path):
             cells=[{"source": "import time; time.sleep(60)"}], course_dir=course,
             work_dir=tmp_path / "cancel-output", resources={"disk_mb": 16, "timeout_seconds": 60},
             settings=settings, should_continue=cancelled)
-    names = subprocess.run(["docker", "ps", "-a", "--filter", f"name=dai-lab-991003-{token}",
+    expected = container_name(991003, token, "train", settings)
+    names = subprocess.run(["docker", "ps", "-a", "--filter", f"name={expected}",
         "--format", "{{.Names}}"], capture_output=True, text=True, check=True).stdout.strip()
     assert names == ""
 

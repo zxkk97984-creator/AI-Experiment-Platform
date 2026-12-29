@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import time
 from datetime import timedelta
 from types import SimpleNamespace
@@ -105,17 +106,53 @@ class FakePipeline:
 
 
 def _docker_run_stub(*, on_argv=None):
-    """docker CLI 替身：容器创建/探测成功，rm 成功。"""
+    """docker CLI 替身：容器创建/探测/检查/删除成功并保留标签。"""
+    state = {"containers": {}, "order": []}
+
     def run(args, **kwargs):
         argv = list(args)
         if on_argv is not None:
             on_argv(argv)
         if len(argv) > 1 and argv[1] == "ps":
-            return MagicMock(returncode=0, stdout="container-id\n", stderr="")
-        if len(argv) > 1 and argv[1] == "rm":
-            return MagicMock(returncode=0, stdout="", stderr="")
+            label_filter = any(str(item) == "label=dai.record_id" for item in argv)
+            if label_filter:
+                stdout = "\n".join(name for name in state["order"] if name in state["containers"])
+                stdout = stdout + ("\n" if stdout else "")
+            else:
+                stdout = "container-id\n"
+            return MagicMock(returncode=0, stdout=stdout, stderr="")
         if len(argv) > 1 and argv[1] == "run":
+            name = argv[argv.index("--name") + 1]
+            labels = {}
+            for index, token in enumerate(argv):
+                if token in {"-l", "--label"} and index + 1 < len(argv):
+                    key, value = argv[index + 1].split("=", 1)
+                    labels[key] = value
+            state["containers"][name] = labels
+            if name not in state["order"]:
+                state["order"].append(name)
             return MagicMock(returncode=0, stdout="container-id\n", stderr="")
+        if len(argv) > 1 and argv[1] == "inspect":
+            ref = argv[-1]
+            names = [ref] if ref in state["containers"] else [
+                name for name in state["order"] if name.startswith(ref)
+            ]
+            if names:
+                name = names[0]
+                payload = {
+                    "Id": "container-id",
+                    "Name": "/" + name,
+                    "Config": {"Labels": state["containers"][name]},
+                    "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+                }
+                return MagicMock(returncode=0, stdout=json.dumps(payload), stderr="")
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        if len(argv) > 1 and argv[1] == "rm":
+            target = argv[-1]
+            state["containers"].pop(target, None)
+            if target in state["order"]:
+                state["order"].remove(target)
+            return MagicMock(returncode=0, stdout="", stderr="")
         if len(argv) > 1 and argv[1] == "exec":
             return MagicMock(returncode=0, stdout="", stderr="")
         return MagicMock(returncode=0, stdout="", stderr="")

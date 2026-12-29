@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app import models
 from app.database import Base
+from app.services import sandbox_ownership as sandbox
 from app.services.kernel_manager import KernelManager, KernelSession, get_kernel_manager
 from conftest import auth_header, create_assignment_db, create_course_db, create_user, login, seed_basic_environment
 from teaching_test_support import grant_course_students, grant_experiment
@@ -81,20 +82,20 @@ def test_kernel_dod_mounts_use_docker_host_paths():
         judge_host_work_dir="/host/dai/judge-work",
     )
     km = KernelManager(settings)
+    scope = km._instance_scope()
     with patch.object(km, "_generate_conn_file") as mock_gen, \
          patch("redis.from_url", return_value=FakeStrictRedis()), \
          patch("subprocess.run") as mock_run, \
          patch("os.makedirs"), \
          patch("time.sleep"):
         mock_gen.return_value = (
-            "/judge-work/kernels/kernel-rec-7.json",
+            f"/judge-work/kernels/{scope}/kernel-rec-7.json",
             {
                 "shell_port": 1, "iopub_port": 2, "stdin_port": 3,
                 "control_port": 4, "hb_port": 5, "ip": "0.0.0.0",
             },
         )
         mock_run.side_effect = [
-            MagicMock(returncode=0),                    # docker rm cleanup
             MagicMock(returncode=0, stdout="abc\n"),    # docker run
             MagicMock(returncode=0, stdout="abc\n"),    # docker ps alive
             MagicMock(returncode=0),                    # docker exec 就绪探测
@@ -107,8 +108,8 @@ def test_kernel_dod_mounts_use_docker_host_paths():
         if len(call_item[0][0]) > 2 and call_item[0][0][1] == "run"
     )
     argv = run_call[0][0]
-    assert "/host/dai/judge-work/kernels/kernel-rec-7.json:/tmp/conn.json:ro" in argv
-    assert "/host/dai/judge-work/workspaces/student_7:/work:rw" in argv
+    assert f"/host/dai/judge-work/kernels/{scope}/kernel-rec-7.json:/tmp/conn.json:ro" in argv
+    assert f"/host/dai/judge-work/workspaces/{scope}/student_7:/work:rw" in argv
 
 
 def test_kernel_connection_file_is_readable_by_sandbox_user(tmp_path):
@@ -256,8 +257,44 @@ def test_runner_process_decodes_utf8_on_windows():
 def test_create_session_redis_write_failure_rolls_back():
     """Redis setex 失败必须 rm 容器并报错"""
     km = KernelManager()
+    containers = {}
+    rm_calls = []
+
+    def fake_run(args, **kwargs):
+        argv = list(args)
+        if argv[1] == "run":
+            name = argv[argv.index("--name") + 1]
+            labels = {}
+            for index, token in enumerate(argv):
+                if token in {"--label", "-l"} and index + 1 < len(argv):
+                    key, value = argv[index + 1].split("=", 1)
+                    labels[key] = value
+            containers[name] = labels
+            return MagicMock(returncode=0, stdout="abc\n", stderr="")
+        if argv[1] == "ps":
+            label_filter = any(p == "label=dai.record_id" for p in argv)
+            names = [name for name, labels in containers.items()
+                     if not label_filter or "dai.record_id" in labels]
+            return MagicMock(returncode=0, stdout="\n".join(names) + ("\n" if names else ""), stderr="")
+        if argv[1] == "inspect":
+            ref = argv[-1]
+            if ref in containers:
+                payload = {
+                    "Id": "cid-" + ref,
+                    "Name": "/" + ref,
+                    "Config": {"Labels": containers[ref]},
+                    "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+                }
+                return MagicMock(returncode=0, stdout=json.dumps(payload), stderr="")
+            return MagicMock(returncode=1, stdout="", stderr="No such container: " + ref)
+        if argv[1] == "rm":
+            rm_calls.append(argv)
+            containers.pop(argv[-1], None)
+            return MagicMock(returncode=0, stdout="", stderr="")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
     with patch.object(km, '_generate_conn_file') as mock_gen, \
-         patch('subprocess.run') as mock_run, \
+         patch('subprocess.run', side_effect=fake_run), \
          patch('os.makedirs'), \
          patch('time.sleep'), \
          patch('redis.from_url', side_effect=ConnectionError('no redis')):
@@ -265,20 +302,13 @@ def test_create_session_redis_write_failure_rolls_back():
             'shell_port': 1, 'iopub_port': 2, 'stdin_port': 3,
             'control_port': 4, 'hb_port': 5, 'ip': '0.0.0.0',
         })
-        mock_run.side_effect = [
-            MagicMock(returncode=0),      # 0: docker rm cleanup
-            MagicMock(returncode=0, stdout='abc\n'),  # 1: docker run
-            MagicMock(returncode=0, stdout='abc\n'),  # 2: docker ps alive
-            MagicMock(returncode=0),      # 3: docker exec 就绪探测
-            MagicMock(returncode=0),      # 4: docker rm rollback
-        ]
         with pytest.raises(RuntimeError, match='Redis'):
             km.create_session(1, '')
 
-    # 断言 docker rm -f 被调用来回收容器
-    rm_calls = [c for c in mock_run.call_args_list
-                if c[0][0][0] == 'docker' and c[0][0][1] == 'rm']
-    assert len(rm_calls) >= 2, "Redis 写入失败后必须 rm 容器"
+    # 断言 docker rm -f 被调用来回收容器，且容器不残留
+    assert len(rm_calls) >= 1, "Redis 写入失败后必须 rm 容器"
+    assert containers == {}
+    assert rm_calls[0][-1] == km._make_container_name(1)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -288,21 +318,32 @@ def test_create_session_redis_write_failure_rolls_back():
 def test_recover_from_docker_uses_label_and_recovers_without_redis():
     """从 dai.record_id label 恢复，即使 Redis 无数据也成功（从容器内 conn file）"""
     km = KernelManager()
+    labels = {
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(km.settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_EXECUTION_ID: "kernel-42-1",
+        sandbox.LABEL_RECORD_ID: "42",
+        sandbox.LABEL_GENERATION: "1",
+        sandbox.LABEL_NODE_ID: km._node_identity(),
+        "dai.environment_version_id": "7",
+        "dai.image_digest": "sha256:" + "a" * 64,
+        "dai.device": "cpu",
+        "dai.memory_mb": "256",
+        "dai.cpus": "1",
+    }
+    inspect_payload = json.dumps({
+        "Id": "cid-abc123",
+        "Name": "/dai-kernel-rec-42",
+        "Config": {"Labels": labels},
+        "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+    })
 
     def mock_run(args, **kwargs):
         cmd_str = ' '.join(str(a) for a in args)
         if 'docker ps' in cmd_str:
             return MagicMock(returncode=0, stdout='abc123\n')
         if 'docker inspect' in cmd_str:
-            if '{{.Name}}' in cmd_str:
-                return MagicMock(returncode=0, stdout='/dai-kernel-rec-42')
-            if 'dai.record_id' in cmd_str:
-                return MagicMock(returncode=0, stdout='42')
-            # Phase 5：恢复必须校验环境 label（缺失环境身份的旧容器不复用）
-            if 'dai.environment_version_id' in cmd_str:
-                return MagicMock(returncode=0, stdout='7')
-            if 'dai.image_digest' in cmd_str:
-                return MagicMock(returncode=0, stdout='sha256:' + 'a' * 64)
+            return MagicMock(returncode=0, stdout=inspect_payload)
         if 'docker exec' in cmd_str and 'cat' in cmd_str:
             return MagicMock(returncode=0, stdout='{"shell_port":1,"ip":"127.0.0.1"}')
         return MagicMock(returncode=0, stdout='')

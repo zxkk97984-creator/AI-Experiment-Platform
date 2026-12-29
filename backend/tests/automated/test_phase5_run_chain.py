@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 from sqlalchemy import func, select
 
+from app.services import sandbox_ownership as sandbox
 from app.models import (
     Assignment,
     Course,
@@ -782,11 +783,31 @@ def test_kernel_rebuilds_when_environment_mismatch():
         image_ref=old_digest, environment_version_id=1,
     )
 
+    old_labels = {
+        sandbox.LABEL_RECORD_ID: "1",
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(km.settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_EXECUTION_ID: "kernel-1-1",
+        sandbox.LABEL_GENERATION: "1",
+        sandbox.LABEL_NODE_ID: km._node_identity(),
+        "dai.environment_version_id": "1",
+        "dai.image_digest": old_digest,
+        "dai.device": "cpu",
+        "dai.memory_mb": "256",
+        "dai.cpus": "1",
+    }
+    old_payload = json.dumps({
+        "Id": "cid-old", "Name": "/dai-kernel-rec-1",
+        "Config": {"Labels": old_labels},
+        "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+    })
     calls = []
     def fake_run(args, **kwargs):
         calls.append(args)
         if args[0] == "docker" and args[1] == "ps":
             return MagicMock(returncode=0, stdout="abc\n")  # 旧容器存活
+        if args[0] == "docker" and args[1] == "inspect":
+            return MagicMock(returncode=0, stdout=old_payload, stderr="")
         if args[0] == "docker" and args[1] == "rm":
             return MagicMock(returncode=0)
         if args[0] == "docker" and args[1] == "run":
@@ -827,11 +848,29 @@ def test_kernel_redis_session_without_env_fields_is_rebuilt():
     new_digest = "sha256:" + "8" * 64
     km = KernelManager()
 
+    old_labels = {
+        sandbox.LABEL_RECORD_ID: "1",
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(km.settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_EXECUTION_ID: "kernel-1-1",
+        sandbox.LABEL_GENERATION: "1",
+        sandbox.LABEL_NODE_ID: km._node_identity(),
+        "dai.device": "cpu",
+        "dai.memory_mb": "256",
+        "dai.cpus": "1",
+    }
+    old_payload = json.dumps({
+        "Id": "cid-old", "Name": "/dai-kernel-rec-1",
+        "Config": {"Labels": old_labels},
+        "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+    })
     calls = []
     def fake_run(args, **kwargs):
         calls.append(args)
         if args[0] == "docker" and args[1] == "ps":
             return MagicMock(returncode=0, stdout="abc\n")  # Redis 记录的容器存活
+        if args[0] == "docker" and args[1] == "inspect":
+            return MagicMock(returncode=0, stdout=old_payload, stderr="")
         if args[0] == "docker" and args[1] in ("rm", "run", "exec"):
             return MagicMock(returncode=0, stdout="abc\n")
         return MagicMock(returncode=0)
@@ -863,26 +902,54 @@ def test_recover_from_docker_skips_containers_without_env_labels():
 
     digest = "sha256:" + "7" * 64
     conn_json = json.dumps({"shell_port": 1, "iopub_port": 2, "ip": "0.0.0.0"})
+    km = KernelManager()
+    base_labels = {
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(km.settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_NODE_ID: km._node_identity(),
+        "dai.environment_version_id": "5",
+        "dai.image_digest": digest,
+        "dai.device": "cpu",
+        "dai.memory_mb": "256",
+        "dai.cpus": "1",
+    }
+    payloads = {
+        "cid1": json.dumps({
+            "Id": "cid1", "Name": "/dai-kernel-rec-1",
+            "Config": {"Labels": {
+                **base_labels,
+                sandbox.LABEL_RECORD_ID: "1",
+                sandbox.LABEL_GENERATION: "1",
+                sandbox.LABEL_EXECUTION_ID: "kernel-1-1",
+            }},
+            "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+        }),
+        "cid2": json.dumps({
+            "Id": "cid2", "Name": "/dai-kernel-rec-2",
+            "Config": {"Labels": {
+                sandbox.LABEL_INSTANCE: sandbox.instance_id(km.settings),
+                sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+                sandbox.LABEL_NODE_ID: km._node_identity(),
+                sandbox.LABEL_RECORD_ID: "2",
+                sandbox.LABEL_GENERATION: "1",
+                sandbox.LABEL_EXECUTION_ID: "kernel-2-1",
+            }},
+            "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+        }),
+    }
 
     def fake_run(args, **kwargs):
         cmd_str = " ".join(str(a) for a in args)
         if "docker ps" in cmd_str and "--filter" in cmd_str:
             return MagicMock(returncode=0, stdout="cid1\ncid2\n")
         if "docker inspect" in cmd_str:
-            if "{{.Name}}" in cmd_str:
-                name = "/dai-kernel-rec-1" if args[-1] == "cid1" else "/dai-kernel-rec-2"
-                return MagicMock(returncode=0, stdout=name + "\n")
-            if "dai.record_id" in cmd_str:
-                return MagicMock(returncode=0, stdout="1\n" if args[-1] == "cid1" else "2\n")
-            if "environment_version_id" in cmd_str:
-                return MagicMock(returncode=0, stdout="5\n" if args[-1] == "cid1" else "\n")
-            if "image_digest" in cmd_str:
-                return MagicMock(returncode=0, stdout=(digest + "\n") if args[-1] == "cid1" else "\n")
+            target = args[-1]
+            if target in payloads:
+                return MagicMock(returncode=0, stdout=payloads[target])
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
         if "docker exec" in cmd_str and "cat" in cmd_str:
             return MagicMock(returncode=0, stdout=conn_json + "\n")
         return _subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-
-    km = KernelManager()
     with patch("subprocess.run", side_effect=fake_run), \
          patch("redis.from_url", return_value=FakeStrictRedis()):
         km.recover_from_docker()

@@ -16,6 +16,7 @@ from app.models import Chapter, Course, ExperimentModule, ExperimentRecord, Less
 from app.models.lab import LabResourceLease
 from app.models.lab_data import LabArtifact, LabDatasetVersion, LabFile
 from app.services import course_cover_service, lab_data_service, lesson_video_service
+from app.services import sandbox_ownership as sandbox
 from app.services.kernel_manager import KernelManager, KernelSession, _container_is_running
 from app.services.lab_data_service import (
     register_artifact_upload,
@@ -200,41 +201,43 @@ def test_p1_10_cleanup_idle_reaps_orphan_db_lease_and_recovered_idle_container(
 
     old_started = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
     removed_containers: list[str] = []
+    km = KernelManager(test_settings)
+    live_name = km._make_container_name(live_rid)
+    dead_name = km._make_container_name(dead_rid)
+    live_labels = {
+        sandbox.LABEL_RECORD_ID: str(live_rid),
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(test_settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_EXECUTION_ID: f"kernel-{live_rid}-1",
+        sandbox.LABEL_GENERATION: "1",
+        sandbox.LABEL_NODE_ID: km._node_identity(),
+        "dai.environment_version_id": "1",
+        "dai.image_digest": "sha256:" + "a" * 64,
+        "dai.lab_resource_token": "live-tok",
+        "dai.memory_mb": "256",
+        "dai.cpus": "1",
+        "dai.course_dir": "",
+        "dai.device": "cpu",
+        "dai.gpu_device": "",
+        "dai.dataset_dir": "",
+        "dai.dataset_digest": "",
+    }
+    live_payload = json.dumps({
+        "Id": "cid-live",
+        "Name": "/" + live_name,
+        "Config": {"Labels": live_labels},
+        "State": {"Running": True, "StartedAt": old_started},
+    })
 
     def fake_docker(args, **kwargs):
         argv = list(args)
         if argv[1] == "ps" and "label=dai.record_id" in argv:
             return SimpleNamespace(returncode=0, stdout="cid-live\n", stderr="")
         if argv[1] == "inspect":
-            fmt = argv[argv.index("-f") + 1]
             target = argv[-1]
-            if target == f"dai-kernel-rec-{dead_rid}":
-                return SimpleNamespace(returncode=1, stdout="", stderr="Error: No such object")
-            if target in {f"dai-kernel-rec-{live_rid}", "cid-live"}:
-                if fmt == "{{.State.Running}}":
-                    return SimpleNamespace(returncode=0, stdout="true\n", stderr="")
-                if fmt == "{{.State.StartedAt}}":
-                    return SimpleNamespace(returncode=0, stdout=f"{old_started}\n", stderr="")
-                if fmt == "{{.Name}}":
-                    return SimpleNamespace(returncode=0, stdout=f"/dai-kernel-rec-{live_rid}\n", stderr="")
-                labels = {
-                    "dai.record_id": str(live_rid),
-                    "dai.environment_version_id": "1",
-                    "dai.image_digest": "sha256:" + "a" * 64,
-                    "dai.lab_resource_token": "live-tok",
-                    "dai.memory_mb": "256",
-                    "dai.cpus": "1",
-                    "dai.course_dir": "",
-                    "dai.device": "cpu",
-                    "dai.gpu_device": "",
-                    "dai.kernel_generation": "1",
-                    "dai.node_id": "",
-                    "dai.dataset_dir": "",
-                }
-                for key, val in labels.items():
-                    if f'"{key}"' in fmt:
-                        return SimpleNamespace(returncode=0, stdout=f"{val}\n", stderr="")
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            if target in {live_name, "cid-live"}:
+                return SimpleNamespace(returncode=0, stdout=live_payload, stderr="")
+            return SimpleNamespace(returncode=1, stdout="", stderr="Error: No such object")
         if argv[1] == "exec" and "cat" in argv:
             return SimpleNamespace(returncode=0, stdout=json.dumps({"ip": "127.0.0.1"}), stderr="")
         if argv[1] == "rm":
@@ -245,7 +248,6 @@ def test_p1_10_cleanup_idle_reaps_orphan_db_lease_and_recovered_idle_container(
     monkeypatch.setattr("app.services.kernel_manager.subprocess.run", fake_docker)
 
     # Fresh KernelManager after API restart (_sessions is empty!)
-    km = KernelManager(test_settings)
     assert km._sessions == {}
 
     km.cleanup_idle(
@@ -254,7 +256,8 @@ def test_p1_10_cleanup_idle_reaps_orphan_db_lease_and_recovered_idle_container(
         scan_orphans=True,
     )
 
-    assert f"dai-kernel-rec-{live_rid}" in removed_containers
+    assert live_name in removed_containers
+    assert dead_name not in removed_containers
     with db_session_factory() as db:
         assert db.get(LabResourceLease, resource_key(f"kernel:{dead_rid}", test_settings)) is None
         assert db.get(LabResourceLease, resource_key(f"kernel:{live_rid}", test_settings)) is None

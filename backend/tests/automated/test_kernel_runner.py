@@ -10,11 +10,34 @@ from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 
+from app.services import sandbox_ownership as sandbox
 from app.services.kernel_manager import (
     KernelManager,
     KernelSession,
     get_kernel_manager,
 )
+
+
+def _kernel_inspect_payload(km, name, record_id, *, generation=1, extra_labels=None,
+                            running=True):
+    labels = {
+        sandbox.LABEL_RECORD_ID: str(record_id),
+        sandbox.LABEL_INSTANCE: sandbox.instance_id(km.settings),
+        sandbox.LABEL_TASK_TYPE: sandbox.TASK_KERNEL,
+        sandbox.LABEL_EXECUTION_ID: f"kernel-{record_id}-{generation}",
+        sandbox.LABEL_GENERATION: str(generation),
+        sandbox.LABEL_NODE_ID: km._node_identity(),
+        "dai.device": "cpu",
+        "dai.memory_mb": "256",
+        "dai.cpus": "1",
+    }
+    labels.update(extra_labels or {})
+    return json.dumps({
+        "Id": "cid-" + name,
+        "Name": "/" + name,
+        "Config": {"Labels": labels},
+        "State": {"Running": running, "StartedAt": "2026-01-01T00:00:00Z"},
+    })
 
 
 class RecordingStdin(io.StringIO):
@@ -213,6 +236,12 @@ def test_timeout_with_unresponsive_kernel_rebuilds_and_reports_state_lost():
             proc.interrupted = True
         if isinstance(args, (list, tuple)) and args[1] == "exec":
             return MagicMock(returncode=1, stdout="", stderr="no reply")  # 探测无响应
+        if isinstance(args, (list, tuple)) and args[1] == "inspect":
+            return MagicMock(
+                returncode=0,
+                stdout=_kernel_inspect_payload(km, "dai-kernel-rec-1", 1),
+                stderr="",
+            )
         return MagicMock(returncode=0, stdout="container-id\n")
 
     with patch('redis.from_url', return_value=fake_redis), \
@@ -458,8 +487,15 @@ def test_destroy_clears_all_session_and_initialization_metadata():
     )
     fake_redis = MagicMock()
 
+    def fake_run(args, **kwargs):
+        if isinstance(args, (list, tuple)) and args[1] == "ps":
+            return MagicMock(returncode=0, stdout="", stderr="")
+        if isinstance(args, (list, tuple)) and args[1] == "inspect":
+            return MagicMock(returncode=1, stdout="", stderr="No such container")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
     with patch("redis.from_url", return_value=fake_redis), \
-         patch("subprocess.run", return_value=MagicMock(returncode=0, stderr="")):
+         patch("subprocess.run", side_effect=fake_run):
         km.destroy(1)
 
     fake_redis.delete.assert_any_call("kernel:session:1")
@@ -502,15 +538,17 @@ def test_recover_empty_redis_via_label_and_conn_file():
         if 'docker ps' in cmd_str:
             return MagicMock(returncode=0, stdout='abc123\n')
         if 'docker inspect' in cmd_str:
-            if '{{.Name}}' in cmd_str:
-                return MagicMock(returncode=0, stdout='/dai-kernel-rec-42')
-            if 'dai.record_id' in cmd_str:
-                return MagicMock(returncode=0, stdout='42')
-            # Phase 5：恢复必须校验环境 label
-            if 'dai.environment_version_id' in cmd_str:
-                return MagicMock(returncode=0, stdout='7')
-            if 'dai.image_digest' in cmd_str:
-                return MagicMock(returncode=0, stdout='sha256:' + 'b' * 64)
+            return MagicMock(
+                returncode=0,
+                stdout=_kernel_inspect_payload(
+                    km, "dai-kernel-rec-42", 42,
+                    extra_labels={
+                        "dai.environment_version_id": "7",
+                        "dai.image_digest": "sha256:" + "b" * 64,
+                    },
+                ),
+                stderr="",
+            )
         if 'docker exec' in cmd_str and 'cat' in cmd_str:
             return MagicMock(returncode=0, stdout='{"shell_port":1,"ip":"127.0.0.1"}')
         return MagicMock(returncode=0, stdout='')
@@ -954,6 +992,12 @@ def test_execute_rebuilds_after_runner_timeout_when_kernel_unresponsive():
             removed.append(args)
         if isinstance(args, (list, tuple)) and args[1] == "ps":
             return MagicMock(returncode=0, stdout="container-id\n")
+        if isinstance(args, (list, tuple)) and args[1] == "inspect":
+            return MagicMock(
+                returncode=0,
+                stdout=_kernel_inspect_payload(km, "dai-kernel-rec-1", 1),
+                stderr="",
+            )
         return MagicMock(returncode=0, stdout="")
 
     with patch('redis.from_url'), \
@@ -986,6 +1030,12 @@ def test_execute_rebuilds_kernel_and_reports_state_lost_on_kernel_lost():
             removed.append(args)
         if isinstance(args, (list, tuple)) and args[1] == "ps":
             return MagicMock(returncode=0, stdout="container-id\n")
+        if isinstance(args, (list, tuple)) and args[1] == "inspect":
+            return MagicMock(
+                returncode=0,
+                stdout=_kernel_inspect_payload(km, "dai-kernel-rec-1", 1),
+                stderr="",
+            )
         return MagicMock(returncode=0, stdout="")
 
     with patch('redis.from_url'), \

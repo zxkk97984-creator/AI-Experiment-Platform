@@ -10,6 +10,7 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 
 from app import models
+from app.services import sandbox_ownership as sandbox
 from app.worker.judge_worker import (
     _get_timeout,
     _run_docker_pytest,
@@ -241,6 +242,22 @@ def test_docker_timeout_cleans_up(tmp_path):
     rm_calls = []
 
     def fake_run(args, **kwargs):
+        if args[0] == 'docker' and args[1] == 'inspect':
+            name = args[-1]
+            labels = sandbox.sandbox_labels(
+                settings, task_type=sandbox.TASK_JUDGE, execution_id=name,
+                extra={sandbox.LABEL_MANAGED_BY: "dai-worker"},
+            )
+            return MagicMock(
+                returncode=0,
+                stdout=json.dumps({
+                    "Id": "cid-" + name,
+                    "Name": "/" + name,
+                    "Config": {"Labels": labels},
+                    "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
+                }),
+                stderr="",
+            )
         if args[0] == 'docker' and args[1] == 'rm':
             rm_calls.append(args)
             return MagicMock(returncode=0)
@@ -249,7 +266,7 @@ def test_docker_timeout_cleans_up(tmp_path):
     with patch('subprocess.run', side_effect=fake_run):
         _, _, rc, _ = _run_docker_pytest(tmp_path, settings, timeout_seconds=3, memory_limit_mb=128)
     assert rc == 124
-    assert len(rm_calls) >= 1
+    assert len(rm_calls) == 1
 
 
 def test_sample_run_does_not_leak_hidden_sentinel(client, db_session_factory):

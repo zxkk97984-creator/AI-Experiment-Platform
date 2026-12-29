@@ -23,6 +23,7 @@ import time
 from typing import Optional
 
 from app.config import Settings, get_settings
+from app.services import sandbox_ownership as sandbox
 
 logger = logging.getLogger("kernel_manager")
 
@@ -106,7 +107,8 @@ class KernelSession:
                  gpu: str | None = None,
                  kernel_generation: int = 0,
                  dataset_dir: str = "",
-                 dataset_digest: str = ""):
+                 dataset_digest: str = "",
+                 instance_id: str | None = None):
         self.record_id = record_id
         self.container_name = container_name
         self.conn_info = conn_info
@@ -124,6 +126,7 @@ class KernelSession:
         self.kernel_generation = int(kernel_generation or 0)
         self.dataset_dir = dataset_dir
         self.dataset_digest = dataset_digest
+        self.instance_id = instance_id
 
     @property
     def is_alive(self) -> bool:
@@ -162,6 +165,7 @@ class KernelSession:
             "kernel_generation": self.kernel_generation,
             "dataset_dir": self.dataset_dir,
             "dataset_digest": self.dataset_digest,
+            "instance_id": self.instance_id,
         }
 
     @classmethod
@@ -184,6 +188,7 @@ class KernelSession:
             kernel_generation=data.get("kernel_generation", 0),
             dataset_dir=data.get("dataset_dir", ""),
             dataset_digest=data.get("dataset_digest", ""),
+            instance_id=data.get("instance_id"),
         )
 
 
@@ -339,25 +344,134 @@ class KernelManager:
             return timestamp
         return None
 
-    @staticmethod
-    def _remove_container(container_name):
-        try:
-            result = subprocess.run(["docker", "rm", "-f", container_name],
-                capture_output=True, **PROCESS_TEXT_KWARGS, timeout=20)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise RuntimeError("无法确认实验容器已停止，计算资源暂不释放") from exc
-        if result.returncode and "No such container" not in (result.stderr or ""):
-            raise RuntimeError("无法确认实验容器已停止，计算资源暂不释放")
+    def _instance_id(self) -> str:
+        return sandbox.instance_id(self.settings)
+
+    def _instance_scope(self) -> str:
+        from app.services.instance_identity import instance_scope
+        return instance_scope(self.settings)
 
     def _make_container_name(self, record_id: int) -> str:
-        return f"dai-kernel-rec-{record_id}"
+        return sandbox.kernel_container_name(self.settings, record_id)
+
+    @staticmethod
+    def _legacy_container_name(record_id: int) -> str:
+        return sandbox.legacy_kernel_container_name(record_id)
+
+    def _is_expected_container_name(self, record_id: int, container_name: str | None) -> bool:
+        if not container_name:
+            return False
+        return container_name in {
+            self._make_container_name(record_id),
+            self._legacy_container_name(record_id),
+        }
+
+    def _kernel_ownership_problem(self, meta: sandbox.ContainerRecord, record_id: int, *,
+                                  expected_generation: int | None = None) -> str | None:
+        """Return a reason when ``meta`` is not this instance's kernel for ``record_id``."""
+        try:
+            expected_record = int(record_id)
+        except (TypeError, ValueError):
+            return "记录标识非法"
+        if meta.name not in {
+            self._make_container_name(expected_record),
+            self._legacy_container_name(expected_record),
+        }:
+            return f"容器名 {meta.name} 与记录不匹配"
+        labels = meta.labels
+        current_instance = self._instance_id()
+        if not current_instance or labels.get(sandbox.LABEL_INSTANCE) != current_instance:
+            return "实例归属不匹配"
+        if labels.get(sandbox.LABEL_TASK_TYPE) != sandbox.TASK_KERNEL:
+            return "任务类型不匹配"
+        raw_record = labels.get(sandbox.LABEL_RECORD_ID)
+        try:
+            label_record = int(str(raw_record).strip())
+        except (TypeError, ValueError):
+            return "缺少记录归属标签"
+        if label_record != expected_record:
+            return "记录归属标签不匹配"
+        raw_generation = labels.get(sandbox.LABEL_GENERATION)
+        try:
+            generation = int(str(raw_generation).strip())
+        except (TypeError, ValueError):
+            return "缺少代次标签"
+        if generation < 0:
+            return "代次标签非法"
+        if expected_generation is not None and generation != int(expected_generation):
+            return "代次不匹配"
+        expected_execution = f"kernel-{expected_record}-{generation}"
+        if labels.get(sandbox.LABEL_EXECUTION_ID) != expected_execution:
+            return "执行标识不匹配"
+        node_label = labels.get(sandbox.LABEL_NODE_ID, "") or ""
+        current_node = self._node_identity()
+        if node_label and current_node and node_label != current_node:
+            return "节点身份不匹配"
+        return None
+
+    def _record_kernel_containers(self, record_id: int, *, all_states: bool = True):
+        return sandbox.list_record_containers(record_id, all_states=all_states)
+
+    @staticmethod
+    def _remove_verified_container(meta: sandbox.ContainerRecord) -> None:
+        try:
+            sandbox.remove_container_record(meta)
+        except sandbox.SandboxDockerError as exc:
+            raise RuntimeError("无法确认实验容器已停止，计算资源暂不释放") from exc
 
     def _node_identity(self) -> str:
-        from app.services.kernel_queue import execution_node_id
         try:
-            return execution_node_id(self.settings)
+            return sandbox.node_id(self.settings)
         except Exception:  # noqa: BLE001 - label is best effort
             return ""
+
+    def _session_instance_matches(self, session: KernelSession) -> bool:
+        return session.instance_id in (None, "", self._instance_id())
+
+    def _verify_session_container(self, session: KernelSession,
+                                  meta: sandbox.ContainerRecord) -> str | None:
+        """Re-verify ownership, generation, environment and lease labels for adoption."""
+        generation = session.kernel_generation if session.kernel_generation > 0 else None
+        problem = self._kernel_ownership_problem(meta, session.record_id,
+                                                 expected_generation=generation)
+        if problem:
+            return problem
+        labels = meta.labels
+        if session.environment_version_id is not None:
+            raw_env = labels.get(sandbox.LABEL_ENVIRONMENT_VERSION, "").strip()
+            try:
+                label_env = int(raw_env)
+            except ValueError:
+                return "容器缺少合法环境版本标签"
+            if label_env != session.environment_version_id:
+                return "环境版本不匹配"
+            if labels.get(sandbox.LABEL_IMAGE_DIGEST) != (session.image_ref or ""):
+                return "镜像摘要不匹配"
+        label_token = labels.get(sandbox.LABEL_RESOURCE_TOKEN) or None
+        if session.resource_token or label_token:
+            if label_token != session.resource_token:
+                return "资源租约令牌不匹配"
+        for label, attr, cast in (
+            ("dai.memory_mb", "memory_mb", int),
+            ("dai.cpus", "cpus", float),
+        ):
+            raw = labels.get(label, "").strip()
+            if not raw:
+                continue
+            try:
+                value = cast(raw)
+            except ValueError:
+                return f"标签 {label} 非法"
+            if value != getattr(session, attr):
+                return f"标签 {label} 与 session 不一致"
+        label_device = labels.get("dai.device")
+        if label_device and label_device.strip().lower() != session.device:
+            return "设备标签与 session 不一致"
+        label_gpu = (labels.get("dai.gpu_device") or "").strip() or None
+        if label_gpu != session.gpu:
+            if label_gpu or session.gpu:
+                return "GPU 设备标签与 session 不一致"
+        return None
 
     @staticmethod
     def _normalise_dataset_files(dataset_files) -> list[list[str]]:
@@ -484,7 +598,7 @@ class KernelManager:
     def _generate_conn_file(self, record_id: int) -> tuple[str, dict]:
         from jupyter_client import write_connection_file
 
-        tmp_dir = self._kernel_path("kernels")
+        tmp_dir = self._kernel_path("kernels", self._instance_scope())
         os.makedirs(tmp_dir, exist_ok=True)
         conn_path = os.path.join(tmp_dir, f"kernel-rec-{record_id}.json")
         key = secrets.token_hex(24).encode("ascii")
@@ -641,11 +755,10 @@ class KernelManager:
         from app.services.lab_node import require_interactive_node
         require_interactive_node(self.settings)
         container_name = self._make_container_name(record_id)
-        self._remove_container(container_name)
 
         conn_path, conn_info = self._generate_conn_file(record_id)
 
-        work_dir = self._kernel_path("workspaces", f"student_{record_id}")
+        work_dir = self._kernel_path("workspaces", self._instance_scope(), f"student_{record_id}")
         os.makedirs(work_dir, exist_ok=True)
         # 所有 Kernel 镜像均以 USER student (UID 1000) + --read-only 运行；
         # 若宿主机/后端容器以 root 运行，bind-mount 目录默认为 root:root 0755，
@@ -693,10 +806,8 @@ class KernelManager:
         cmd.extend(["-l", f"dai.device={device}"])
         cmd.extend(["-l", f"dai.kernel_generation={int(kernel_generation or 0)}"])
         cmd.extend(["-l", f"dai.node_id={self._node_identity()}"])
-        from app.services.instance_identity import get_instance_identity
-        _identity = get_instance_identity(self.settings)
         cmd.extend([
-            "-l", f"dai.instance_id={_identity.instance_id}",
+            "-l", f"dai.instance_id={sandbox.instance_id(self.settings)}",
             "-l", "dai.task_type=kernel",
             "-l", f"dai.execution_id=kernel-{record_id}-{int(kernel_generation or 0)}",
         ])
@@ -727,7 +838,27 @@ class KernelManager:
 
         result = subprocess.run(cmd, capture_output=True, **PROCESS_TEXT_KWARGS)
         if result.returncode != 0:
-            raise RuntimeError(f"Docker 启动失败: {result.stderr}")
+            # A same-name container can only be a stale container of this
+            # instance (scoped name).  Verify ownership before replacing it;
+            # never delete another instance's or an unowned object.
+            existing = None
+            try:
+                existing = sandbox.inspect_container(container_name, timeout=10)
+            except sandbox.SandboxDockerError:
+                logger.warning("Kernel 容器启动失败后无法核实同名容器归属: %s", container_name,
+                               exc_info=True)
+            if existing is not None:
+                problem = self._kernel_ownership_problem(existing, record_id)
+                if problem is None and existing.name == container_name:
+                    self._remove_verified_container(existing)
+                    result = subprocess.run(cmd, capture_output=True, **PROCESS_TEXT_KWARGS)
+                else:
+                    raise RuntimeError(
+                        f"Docker 启动失败（同名容器归属不明: {problem or existing.name}）: "
+                        f"{result.stderr}"
+                    )
+            if result.returncode != 0:
+                raise RuntimeError(f"Docker 启动失败: {result.stderr}")
 
         time.sleep(4)
         for _ in range(10):
@@ -784,7 +915,8 @@ class KernelManager:
                                 device=device, gpu=gpu,
                                 kernel_generation=kernel_generation,
                                 dataset_dir=dataset_dir,
-                                dataset_digest=dataset_digest)
+                                dataset_digest=dataset_digest,
+                                instance_id=self._instance_id())
         self._write_session_redis(record_id, session)
         self._sessions[record_id] = session
         return session
@@ -818,6 +950,10 @@ class KernelManager:
                 and (not dataset_digest or session.dataset_digest == dataset_digest))
 
         session = self._sessions.get(record_id)
+        if session is not None and not self._session_instance_matches(session):
+            logger.warning("Kernel session %d 属于其他部署实例，忽略本地记录", record_id)
+            self._sessions.pop(record_id, None)
+            session = None
         if session:
             if session.is_alive and matches(session):
                 self._adopt_resources(session, resource_factory)
@@ -825,33 +961,77 @@ class KernelManager:
             logger.info("Kernel session %d 已停止或配置不匹配，销毁重建（期望 env=%s）",
                         record_id, environment_version_id)
             self.destroy(record_id)
+            self._sessions.pop(record_id, None)
 
-        session = self._read_session_redis(record_id)
-        if session:
-            if _container_is_running(session.container_name):
-                if matches(session):
-                    self._adopt_resources(session, resource_factory)
-                    self._sessions[record_id] = session
-                    return session
-                # Redis 记录的环境与期望不一致（含旧格式无环境字段）：销毁重建
-                logger.info("Kernel session %d Redis 记录环境不匹配，销毁重建", record_id)
-                self._sessions[record_id] = session
-                self.destroy(record_id)
-            else:
-                self._sessions[record_id] = session
-                self.destroy(record_id)
-
-        # Redis 过期/API 重启后若同名容器仍存活，先尝试从 Docker label 恢复再决定复用或重建
         effective_factory = resource_factory or self._resource_factories.get(record_id)
-        if self._inspect_container_running(self._make_container_name(record_id)) is True:
-            self.recover_from_docker(record_id=record_id, resource_factory=effective_factory)
-            recovered = self._sessions.get(record_id)
-            if recovered:
-                if recovered.is_alive and matches(recovered):
-                    self._adopt_resources(recovered, effective_factory)
-                    return recovered
-                logger.info("Kernel session %d Docker 恢复后配置不匹配，销毁重建", record_id)
+        session = self._read_session_redis(record_id)
+        if session and not self._session_instance_matches(session):
+            logger.warning("Kernel session %d Redis 记录属于其他部署实例，不接管", record_id)
+            session = None
+        if session:
+            meta = None
+            inspect_failed = False
+            try:
+                meta = sandbox.inspect_container(session.container_name, timeout=10)
+            except sandbox.SandboxDockerError:
+                inspect_failed = True
+                logger.warning("Kernel %s 无法核实 Redis 会话容器状态", record_id,
+                               exc_info=True)
+            if inspect_failed:
+                # Cannot prove ownership/state: never adopt or delete blindly.
+                session = None
+            elif meta is not None:
+                problem = self._verify_session_container(session, meta)
+                if problem is None:
+                    if not meta.running:
+                        logger.info("Kernel session %d 容器已停止，销毁重建", record_id)
+                        self._sessions[record_id] = session
+                        self.destroy(record_id)
+                        self._sessions.pop(record_id, None)
+                    elif not matches(session):
+                        # Redis 记录的环境与期望不一致（含旧格式无环境字段）：销毁重建
+                        logger.info("Kernel session %d Redis 记录环境不匹配，销毁重建", record_id)
+                        self._sessions[record_id] = session
+                        self.destroy(record_id)
+                        self._sessions.pop(record_id, None)
+                    elif not self._verify_recovered_lease(
+                        record_id, session.resource_token, effective_factory
+                    ):
+                        logger.warning("Kernel session %d 资源租约无法核对，拒绝接管", record_id)
+                        raise RuntimeError("Kernel 资源租约无法核对，拒绝接管")
+                    else:
+                        if session.instance_id != self._instance_id():
+                            session.instance_id = self._instance_id()
+                        self._sessions[record_id] = session
+                        self._adopt_resources(session, resource_factory)
+                        return session
+                else:
+                    # A foreign/unowned container occupies the recorded name:
+                    # never adopt, stop or release its resources.
+                    logger.warning(
+                        "Kernel session %d Redis 记录容器归属校验失败（%s），不接管",
+                        record_id, problem,
+                    )
+            else:
+                logger.info("Kernel session %d 容器已不存在，清理过期会话", record_id)
+                self._sessions[record_id] = session
                 self.destroy(record_id)
+                self._sessions.pop(record_id, None)
+
+        # Redis 过期/API 重启后若已归属本实例的内核容器仍存活，先从 Docker 恢复
+        try:
+            self.recover_from_docker(record_id=record_id, resource_factory=effective_factory)
+        except Exception:
+            logger.warning("Kernel session %d Docker 恢复失败，继续创建", record_id,
+                           exc_info=True)
+        recovered = self._sessions.get(record_id)
+        if recovered:
+            if recovered.is_alive and matches(recovered):
+                self._adopt_resources(recovered, effective_factory)
+                return recovered
+            logger.info("Kernel session %d Docker 恢复后配置不匹配，销毁重建", record_id)
+            self.destroy(record_id)
+            self._sessions.pop(record_id, None)
 
         return self.create_session(record_id, image_ref=image_ref,
                                    environment_version_id=environment_version_id,
@@ -1305,7 +1485,36 @@ class KernelManager:
                                      error_code="CELL_TIMEOUT", error_message=message)
 
     def interrupt(self, record_id: int, *, resource_factory=None):
-        session = self._sessions.get(record_id) or self._read_session_redis(record_id)
+        session = self._sessions.get(record_id)
+        if session is not None and not self._session_instance_matches(session):
+            logger.warning("Kernel %s 本地会话属于其他部署实例，忽略中断请求", record_id)
+            session = None
+        if session is None:
+            session = self._read_session_redis(record_id)
+            if session is not None and not self._session_instance_matches(session):
+                logger.warning("Kernel %s Redis 会话属于其他部署实例，拒绝中断", record_id)
+                return
+            if session is not None:
+                try:
+                    meta = sandbox.inspect_container(session.container_name, timeout=10)
+                except sandbox.SandboxDockerError:
+                    logger.warning("Kernel %s 无法核实会话容器归属，拒绝中断", record_id,
+                                   exc_info=True)
+                    return
+                if meta is None or not meta.running:
+                    return
+                problem = self._verify_session_container(session, meta)
+                if problem is not None:
+                    logger.warning("Kernel %s 会话容器归属校验失败（%s），拒绝中断",
+                                   record_id, problem)
+                    return
+                if not self._verify_recovered_lease(
+                    record_id, session.resource_token, resource_factory
+                ):
+                    logger.warning("Kernel %s 资源租约无法核对，拒绝中断", record_id)
+                    return
+                if session.instance_id != self._instance_id():
+                    session.instance_id = self._instance_id()
         if session and session.is_alive:
             self._adopt_resources(session, resource_factory)
             self._sessions[record_id] = session
@@ -1383,7 +1592,7 @@ class KernelManager:
                 owner.close()
 
     def _reclaim_dead_kernel_lease(self, record_id: int, factory) -> None:
-        """Reclaim an orphaned DB lease for this record only after Docker confirms no running container."""
+        """Reclaim an orphaned DB lease for this record only after Docker confirms no owned/running container."""
         from app.models.lab import LabResourceLease
         from app.services.lab_resources import reclaim_stale_lease, resource_key
         key = resource_key(f"kernel:{record_id}", self.settings)
@@ -1393,11 +1602,42 @@ class KernelManager:
                 if existing is None or existing.kind != "kernel":
                     return
                 expected_token = existing.token
-            running = self._inspect_container_running(self._make_container_name(record_id))
-            if running is not False:
+            try:
+                containers = self._record_kernel_containers(record_id, all_states=True)
+            except sandbox.SandboxDockerError:
+                logger.warning("无法核实 kernel %s 容器状态，保留租约", record_id, exc_info=True)
+                return
+            owned: list[sandbox.ContainerRecord] = []
+            expected_names = {
+                self._make_container_name(record_id),
+                self._legacy_container_name(record_id),
+            }
+            for meta in containers:
+                problem = self._kernel_ownership_problem(meta, record_id)
+                if problem is None:
+                    owned.append(meta)
+                    continue
+                label_token = meta.labels.get(sandbox.LABEL_RESOURCE_TOKEN) or None
+                if (meta.name in expected_names or label_token == expected_token
+                        or meta.instance_id == self._instance_id()):
+                    logger.warning(
+                        "Kernel %s 存在其他实例或归属不明的关联容器 %s，不回收租约: %s",
+                        record_id, meta.name, problem,
+                    )
+                    return
+                # Scoped containers belonging to another deployment instance
+                # are outside this instance's namespace and must not block it.
+            if any(meta.running for meta in owned):
                 return
             if self._has_in_flight_execution(record_id):
                 return
+            for meta in owned:
+                try:
+                    self._remove_verified_container(meta)
+                except RuntimeError:
+                    logger.warning("无法清理已停止的旧 kernel 容器 record=%s", record_id,
+                                   exc_info=True)
+                    return
             with factory() as db:
                 if reclaim_stale_lease(db, key=f"kernel:{record_id}", expected_token=expected_token,
                                        settings=self.settings):
@@ -1410,19 +1650,12 @@ class KernelManager:
     def _inspect_container_running(container_name: str) -> bool | None:
         """Return running state; None means Docker could not establish the state."""
         try:
-            result = subprocess.run(
-                ["docker", "inspect", "-f", "{{.State.Running}}", container_name],
-                capture_output=True, **PROCESS_TEXT_KWARGS, timeout=10,
-            )
-        except (OSError, subprocess.TimeoutExpired):
+            meta = sandbox.inspect_container(container_name, timeout=10)
+        except sandbox.SandboxDockerError:
             return None
-        if result.returncode == 0:
-            value = result.stdout.strip().lower()
-            return value == "true" if value in {"true", "false"} else None
-        if "no such object" in (result.stderr or "").lower() or \
-                "no such container" in (result.stderr or "").lower():
+        if meta is None:
             return False
-        return None
+        return bool(meta.running)
 
     def _recoverable_device(self, record_id: int, device: str, gpu: str | None) -> bool:
         """A container may only be adopted when its device claim is still provable."""
@@ -1488,32 +1721,121 @@ class KernelManager:
             self._resource_factories[record_id] = resource_factory
         self._restore_resource_token(record_id, resource_factory)
 
-        session = self._sessions.get(record_id) or self._read_session_redis(record_id)
-        container_name = session.container_name if session else self._make_container_name(record_id)
-        running = self._inspect_container_running(container_name)
-        if running is None:
+        session = self._sessions.get(record_id)
+        if session is not None and not self._session_instance_matches(session):
+            logger.warning("Kernel %s 本地会话属于其他部署实例，忽略", record_id)
+            session = None
+        if session is not None:
+            # A session owned by this process was created/adopted after strict
+            # ownership checks; keep its liveness probe lightweight.
+            running = self._inspect_container_running(session.container_name)
+            if running is None:
+                return False, False
+            if running:
+                if resource_factory is not None and not self._verify_recovered_lease(
+                    record_id, session.resource_token, resource_factory
+                ):
+                    logger.warning("Kernel %s 资源租约无法核对，拒绝停止", record_id)
+                    return False, False
+                self._send_interrupt(session)
+                if self._probe_kernel(session):
+                    session.last_active_at = time.time()
+                    self._touch_session_activity(session, strict=False)
+                    return True, False
+                try:
+                    self.destroy(record_id)
+                    return True, True
+                except RuntimeError:
+                    logger.warning("无响应 kernel record=%s 未能确认销毁", record_id,
+                                   exc_info=True)
+                    return False, False
+        candidate_session = session
+        if candidate_session is None:
+            stored = self._read_session_redis(record_id)
+            if stored is not None and not self._session_instance_matches(stored):
+                logger.warning("Kernel %s Redis 会话属于其他部署实例，忽略", record_id)
+                stored = None
+            candidate_session = stored
+        try:
+            containers = self._record_kernel_containers(record_id, all_states=True)
+        except sandbox.SandboxDockerError:
+            logger.warning("无法核实 kernel %s 容器状态", record_id, exc_info=True)
             return False, False
-        if not running:
+        if (candidate_session is not None and candidate_session.container_name
+                and candidate_session.container_name not in {m.name for m in containers}):
+            try:
+                extra = sandbox.inspect_container(candidate_session.container_name, timeout=10)
+            except sandbox.SandboxDockerError:
+                logger.warning("无法核实 kernel %s 会话容器状态", record_id, exc_info=True)
+                return False, False
+            if extra is not None:
+                containers.append(extra)
+        expected_names = {
+            self._make_container_name(record_id),
+            self._legacy_container_name(record_id),
+        }
+        owned: list[sandbox.ContainerRecord] = []
+        conflicts: list[tuple[sandbox.ContainerRecord, str]] = []
+        for meta in containers:
+            problem = self._kernel_ownership_problem(meta, record_id)
+            if problem is None:
+                owned.append(meta)
+                continue
+            if (meta.name in expected_names
+                    or (candidate_session is not None
+                        and meta.name == candidate_session.container_name)
+                    or meta.instance_id == self._instance_id()):
+                conflicts.append((meta, problem))
+        if conflicts:
+            for meta, problem in conflicts:
+                logger.warning(
+                    "Kernel %s 存在其他实例或归属不明的关联容器 %s，拒绝停止: %s",
+                    record_id, meta.name, problem,
+                )
+            return False, False
+        if not owned:
             try:
                 self.destroy(record_id)
                 return True, True
             except RuntimeError:
                 logger.warning("确认停止 kernel record=%s 失败", record_id, exc_info=True)
                 return False, False
-
-        if session is None:
-            self.recover_from_docker(record_id=record_id, resource_factory=resource_factory)
-            session = self._sessions.get(record_id) or self._read_session_redis(record_id)
-            if session is None:
+        running_owned = [meta for meta in owned if meta.running]
+        if not running_owned:
+            try:
+                self.destroy(record_id)
+                return True, True
+            except RuntimeError:
+                logger.warning("确认停止 kernel record=%s 失败", record_id, exc_info=True)
                 return False, False
-
-        self._send_interrupt(session)
-        if self._probe_kernel(session):
-            session.last_active_at = time.time()
-            self._sessions[record_id] = session
-            self._touch_session_activity(session, strict=False)
+        running_names = {meta.name for meta in running_owned}
+        if candidate_session is None or candidate_session.container_name not in running_names:
+            try:
+                self.recover_from_docker(record_id=record_id, resource_factory=resource_factory)
+            except Exception:
+                logger.warning("Docker 恢复 kernel record=%s 失败", record_id, exc_info=True)
+            candidate_session = self._sessions.get(record_id)
+            if candidate_session is None or candidate_session.container_name not in running_names:
+                return False, False
+        meta = next(item for item in running_owned
+                    if item.name == candidate_session.container_name)
+        problem = self._verify_session_container(candidate_session, meta)
+        if problem is not None:
+            logger.warning("Kernel %s 会话容器校验失败（%s），拒绝停止", record_id, problem)
+            return False, False
+        if not self._verify_recovered_lease(
+            record_id, candidate_session.resource_token, resource_factory
+        ):
+            logger.warning("Kernel %s 资源租约无法核对，拒绝停止", record_id)
+            return False, False
+        if candidate_session.instance_id != self._instance_id():
+            candidate_session.instance_id = self._instance_id()
+        self._sessions[record_id] = candidate_session
+        self._send_interrupt(candidate_session)
+        if self._probe_kernel(candidate_session):
+            candidate_session.last_active_at = time.time()
+            self._touch_session_activity(candidate_session, strict=False)
             return True, False
-
         try:
             self.destroy(record_id)
             return True, True
@@ -1569,18 +1891,93 @@ class KernelManager:
         if resource_factory is not None:
             # After an API restart, Studio can invalidate a preview before
             # this process has adopted its session or lease.
+            self._resource_factories[record_id] = resource_factory
             self._restore_resource_token(record_id, resource_factory)
+        factory = resource_factory or self._resource_factories.get(record_id)
         self._stop_lease_keeper(record_id)
         session = self._sessions.get(record_id) or self._read_session_redis(record_id)
-        container_name = session.container_name if session else self._make_container_name(record_id)
-        self._remove_container(container_name)
-        factory = resource_factory or self._resource_factories.get(record_id)
-        token = (session.resource_token if session else None) or self._resource_tokens.get(record_id)
-        if factory is not None and token:
+        session_foreign = False
+        if session is not None and not self._session_instance_matches(session):
+            logger.warning("Kernel %s 会话属于其他部署实例，忽略其容器与租约", record_id)
+            session = None
+            session_foreign = True
+        session_token = session.resource_token if session is not None else None
+        candidate_token = session_token or self._resource_tokens.get(record_id)
+        try:
+            containers = self._record_kernel_containers(record_id, all_states=True)
+        except sandbox.SandboxDockerError as exc:
+            raise RuntimeError("无法确认实验容器状态，计算资源暂不释放") from exc
+        if session is not None and session.container_name:
+            listed_names = {meta.name for meta in containers}
+            if session.container_name not in listed_names:
+                try:
+                    extra = sandbox.inspect_container(session.container_name, timeout=10)
+                except sandbox.SandboxDockerError as exc:
+                    raise RuntimeError("无法确认实验容器已停止，计算资源暂不释放") from exc
+                if extra is not None:
+                    containers.append(extra)
+        owned: list[sandbox.ContainerRecord] = []
+        conflicts: list[tuple[sandbox.ContainerRecord, str]] = []
+        session_conflict = False
+        expected_names = {
+            self._make_container_name(record_id),
+            self._legacy_container_name(record_id),
+        }
+        for meta in containers:
+            expected_generation = (
+                session.kernel_generation
+                if session is not None and meta.name == session.container_name
+                and session.kernel_generation > 0 else None
+            )
+            problem = self._kernel_ownership_problem(
+                meta, record_id, expected_generation=expected_generation
+            )
+            if problem is None:
+                owned.append(meta)
+                continue
+            is_session_container = (
+                session is not None and meta.name == session.container_name
+            )
+            if is_session_container:
+                session_conflict = True
+            label_token = meta.labels.get(sandbox.LABEL_RESOURCE_TOKEN) or None
+            # Containers in another instance's scoped namespace are unrelated;
+            # only shared legacy names, the recorded session name, or a
+            # container claiming the lease token we would release conflict with
+            # this instance's ownership domain.
+            if (is_session_container or meta.name in expected_names
+                    or meta.instance_id == self._instance_id()
+                    or (candidate_token is not None and label_token == candidate_token)):
+                conflicts.append((meta, problem))
+        if session_conflict:
+            for meta, problem in conflicts:
+                if session is not None and meta.name == session.container_name:
+                    logger.warning(
+                        "Kernel %s 会话容器 %s 归属/代次校验失败（%s），拒绝删除或释放租约",
+                        record_id, meta.name, problem,
+                    )
+            return
+        for meta in owned:
+            self._remove_verified_container(meta)
+        for meta, problem in conflicts:
+            logger.warning(
+                "Kernel %s 发现其他实例或归属不明的同名容器 %s，保留不动: %s",
+                record_id, meta.name, problem,
+            )
+        token = candidate_token
+        release_allowed = not session_foreign
+        if conflicts and session_token is None:
+            # A restored lease token cannot be attributed to this instance
+            # while a conflicting resource exists for the same record.
+            release_allowed = False
+            logger.warning("Kernel %s 存在归属冲突，保留数据库资源租约", record_id)
+        if factory is not None and token and release_allowed:
             from app.services.lab_resources import release_resources
             with factory() as db:
                 release_resources(db, f"kernel:{record_id}", token)
                 db.commit()
+        if session_foreign:
+            return
         self._sessions.pop(record_id, None)
         self._resource_tokens.pop(record_id, None)
         self._clear_redis_keys(record_id)
@@ -1597,11 +1994,10 @@ class KernelManager:
     def _reap_orphan_db_leases(self, db, *, resource_factory=None) -> list[int]:
         """Reconcile DB kernel leases not tracked in self._sessions.
 
-        - If Docker confirms the container is stopped/missing and no execution is in flight,
-          reclaim the orphaned DB lease and clean up stale Redis keys.
-        - If Docker confirms the container is running, try to adopt it via recover_from_docker
-          so the normal idle reaper evaluates it; if it cannot be adopted and its DB lease is
-          already expired with no in-flight execution, stop it and reclaim the lease.
+        Docker is inspected first; only containers proven to belong to this
+        instance/record are adopted, stopped or used to justify reclaiming a
+        lease.  Foreign or unowned resources for the same record are left
+        untouched.
         """
         from sqlalchemy import func, select
         from app.services.lab_resources import (
@@ -1622,39 +2018,66 @@ class KernelManager:
             rid = parse_kernel_lease_record_id(lease.key)
             if rid is None or rid in self._sessions:
                 continue
-            container_name = self._make_container_name(rid)
-            running = self._inspect_container_running(container_name)
-            if running is None:
+            try:
+                containers = self._record_kernel_containers(rid, all_states=True)
+            except sandbox.SandboxDockerError:
+                logger.warning("无法核实 kernel %s 容器状态，保留租约", rid, exc_info=True)
                 continue
-            if running is False:
+            expected_names = {
+                self._make_container_name(rid),
+                self._legacy_container_name(rid),
+            }
+            owned: list[sandbox.ContainerRecord] = []
+            conflicts: list[tuple[sandbox.ContainerRecord, str]] = []
+            for meta in containers:
+                problem = self._kernel_ownership_problem(meta, rid)
+                if problem is None:
+                    owned.append(meta)
+                    continue
+                label_token = meta.labels.get(sandbox.LABEL_RESOURCE_TOKEN) or None
+                if (meta.name in expected_names or label_token == lease.token
+                        or meta.instance_id == self._instance_id()):
+                    conflicts.append((meta, problem))
+            if conflicts:
+                for meta, problem in conflicts:
+                    logger.warning(
+                        "Kernel %s 存在其他实例或归属不明的关联容器 %s，保留租约: %s",
+                        rid, meta.name, problem,
+                    )
+                continue
+            running_owned = [meta for meta in owned if meta.running]
+            if running_owned:
+                self.recover_from_docker(record_id=rid, resource_factory=resource_factory)
+                if rid in self._sessions:
+                    recovered_rids.append(rid)
+                    continue
+                if not (lease.expires_at is not None and db_now is not None
+                        and lease.expires_at < db_now):
+                    continue
                 if self._has_in_flight_execution(rid, db):
                     continue
-                if reclaim_stale_lease(db, key=f"kernel:{rid}", expected_token=lease.token,
-                                       settings=self.settings):
-                    db.commit()
-                    self._clear_redis_keys(rid)
-                    logger.info("已清理容器已停止的孤儿 kernel 租约 record=%s", rid)
-                continue
-            # Container is still running in Docker.
-            self.recover_from_docker(record_id=rid, resource_factory=resource_factory)
-            if rid in self._sessions:
-                recovered_rids.append(rid)
-                continue
-            # Container could not be adopted (e.g. missing/mismatched labels); only remove
-            # once the lease has expired and there is no in-flight execution.
-            if lease.expires_at is not None and db_now is not None and lease.expires_at < db_now:
+            else:
                 if self._has_in_flight_execution(rid, db):
                     continue
+            removed_ok = True
+            for meta in owned:
                 try:
-                    self._remove_container(container_name)
+                    self._remove_verified_container(meta)
                 except RuntimeError:
-                    logger.warning("无法停止不可恢复的过期 kernel 容器 record=%s", rid, exc_info=True)
-                    continue
-                if reclaim_stale_lease(db, key=f"kernel:{rid}", expected_token=lease.token,
-                                       settings=self.settings):
-                    db.commit()
-                    self._clear_redis_keys(rid)
+                    removed_ok = False
+                    logger.warning("无法停止孤立 kernel 容器 %s record=%s", meta.name, rid,
+                                   exc_info=True)
+                    break
+            if not removed_ok:
+                continue
+            if reclaim_stale_lease(db, key=f"kernel:{rid}", expected_token=lease.token,
+                                   settings=self.settings):
+                db.commit()
+                self._clear_redis_keys(rid)
+                if running_owned:
                     logger.info("已清理不可恢复的过期 kernel 容器及租约 record=%s", rid)
+                else:
+                    logger.info("已清理容器已停止的孤儿 kernel 租约 record=%s", rid)
         return recovered_rids
 
     def cleanup_idle(self, max_idle_seconds: int = 900, *, db=None,
@@ -1768,147 +2191,140 @@ class KernelManager:
             return True
 
     def recover_from_docker(self, *, record_id: int | None = None, resource_factory=None):
-        """从 Docker label dai.record_id 恢复所有未记录的 session，重建 Redis 元数据"""
+        """从 Docker label 恢复本部署实例的内核容器，重建 Redis 元数据。
+
+        每次接管都重新核实：容器真实存在且运行、名称属于本实例作用域
+        （兼容同实例旧版未加前缀名称）、实例/任务/记录/代次/执行标识标签、
+        环境版本与镜像摘要、设备与当前资源租约全部一致。其他实例或归属不明
+        的容器只记录跳过，不接管也不删除。
+        """
         target_record_id = record_id
         if target_record_id is not None and resource_factory is not None:
             self._resource_factories[target_record_id] = resource_factory
-        result = subprocess.run(
-            ["docker", "ps", "-q", "--filter", "label=dai.record_id"],
-            capture_output=True, **PROCESS_TEXT_KWARGS,
-        )
-        container_ids = result.stdout.strip().split()
-        for cid in container_ids:
-            if not cid:
-                continue
+        try:
+            containers = sandbox.list_record_containers(
+                target_record_id, all_states=False
+            )
+        except sandbox.SandboxDockerError:
+            logger.warning("列出 Docker kernel 容器失败，跳过恢复", exc_info=True)
+            return
+        for meta in containers:
+            cid = meta.container_id or meta.name
             try:
-                name_result = subprocess.run(
-                    ["docker", "inspect", "-f", "{{.Name}}", cid],
-                    capture_output=True, **PROCESS_TEXT_KWARGS,
-                )
-                container_name = name_result.stdout.strip().lstrip("/")
-                if not container_name or not container_name.startswith("dai-kernel-rec-"):
-                    continue
-
-                label_result = subprocess.run(
-                    ["docker", "inspect", "-f", '{{index .Config.Labels "dai.record_id"}}', cid],
-                    capture_output=True, **PROCESS_TEXT_KWARGS,
-                )
+                raw_record = meta.labels.get(sandbox.LABEL_RECORD_ID)
                 try:
-                    record_id = int(label_result.stdout.strip())
-                except ValueError:
+                    rid = int(str(raw_record).strip())
+                except (TypeError, ValueError):
+                    logger.warning("Kernel 容器 %s 缺少合法记录标签，跳过恢复", cid)
                     continue
-                if target_record_id is not None and record_id != target_record_id:
+                if target_record_id is not None and rid != target_record_id:
+                    continue
+                if rid in self._sessions:
+                    continue
+                problem = self._kernel_ownership_problem(meta, rid)
+                if problem is not None:
+                    logger.warning(
+                        "Kernel 容器 %s 归属校验失败（%s），不接管", cid, problem
+                    )
+                    continue
+                if not meta.running:
+                    logger.info("Kernel 容器 %s 未运行，跳过恢复", cid)
                     continue
 
-                # Phase 5（计划 9.3）：校验环境 label——缺失环境身份的旧容器不复用
-                env_label_result = subprocess.run(
-                    ["docker", "inspect", "-f", '{{index .Config.Labels "dai.environment_version_id"}}', cid],
-                    capture_output=True, **PROCESS_TEXT_KWARGS,
-                )
-                digest_label_result = subprocess.run(
-                    ["docker", "inspect", "-f", '{{index .Config.Labels "dai.image_digest"}}', cid],
-                    capture_output=True, **PROCESS_TEXT_KWARGS,
-                )
-                env_label = env_label_result.stdout.strip()
-                digest_label = digest_label_result.stdout.strip()
+                labels = meta.labels
+                env_label = (labels.get(sandbox.LABEL_ENVIRONMENT_VERSION) or "").strip()
+                digest_label = (labels.get(sandbox.LABEL_IMAGE_DIGEST) or "").strip()
                 try:
                     env_version_id = int(env_label) if env_label else None
                 except ValueError:
                     env_version_id = None
                 image_ref = digest_label or None
                 if env_label and env_version_id is None:
-                    # 环境 label 存在但非法：视为无环境身份，不复用
-                    logger.warning("Kernel 容器 %s 环境 label 非法，不复用", cid)
+                    logger.warning("Kernel 容器 %s 环境 label 非法，不接管", cid)
                     continue
                 if not env_label or not digest_label:
-                    # 旧版本部署的容器（无环境 label）：不复用（get_or_create 会重建）
-                    logger.info("Kernel 容器 %s 缺少环境 label，跳过恢复", cid)
-                    continue
-
-                if record_id in self._sessions:
+                    # 旧版本部署的容器（无环境 label）：不接管（get_or_create 会重建）
+                    logger.info("Kernel 容器 %s 缺少环境 label，跳过接管", cid)
                     continue
 
                 # 从容器内读 conn file
                 conn_info = None
-                cp_result = subprocess.run(
-                    ["docker", "exec", cid, "cat", "/tmp/conn.json"],
-                    capture_output=True, **PROCESS_TEXT_KWARGS, timeout=5,
-                )
-                if cp_result.returncode == 0:
-                    try:
-                        conn_info = json.loads(cp_result.stdout)
-                    except json.JSONDecodeError:
-                        pass
-
-                if not conn_info:
-                    # fallback: try Redis
-                    session = self._read_session_redis(record_id)
-                    if session:
-                        conn_info = session.conn_info
-
-                if conn_info:
-                    extra_labels = {}
-                    for label in ("lab_resource_token", "memory_mb", "cpus", "course_dir",
-                                  "device", "gpu_device", "kernel_generation", "node_id",
-                                  "dataset_dir", "dataset_digest"):
-                        extra = subprocess.run(["docker", "inspect", "-f",
-                            '{{index .Config.Labels "dai.' + label + '"}}', cid],
-                            capture_output=True, **PROCESS_TEXT_KWARGS)
-                        extra_labels[label] = extra.stdout.strip()
-                    stored = self._read_session_redis(record_id)
-                    if stored:
-                        last_active_at = stored.last_active_at
-                    else:
-                        started_at = self._inspect_container_started_at(container_name)
-                        db_activity = self._latest_db_activity_at(record_id, factory=resource_factory)
-                        candidates = [t for t in (started_at, db_activity) if t is not None and t > 0]
-                        last_active_at = max(candidates) if candidates else time.time()
-                    token = extra_labels["lab_resource_token"] or None
-                    device = (extra_labels["device"] or "cpu").strip().lower()
-                    gpu = extra_labels["gpu_device"] or None
-                    if not self._recoverable_device(record_id, device, gpu):
-                        continue
-                    node_label = extra_labels["node_id"]
-                    current_node = self._node_identity()
-                    if node_label and current_node and node_label != current_node:
-                        logger.warning("Kernel 容器 %s 节点身份不匹配，不接管", cid)
-                        continue
-                    if not self._verify_recovered_lease(record_id, token, resource_factory):
-                        logger.warning("Kernel 容器 %s 资源租约无法核对，不接管", cid)
-                        continue
-                    try:
-                        generation = int(extra_labels["kernel_generation"] or 0)
-                    except ValueError:
-                        generation = 0
-                    session = KernelSession(
-                        record_id, container_name, conn_info,
-                        environment_version_id=env_version_id,
-                        image_ref=image_ref,
-                        resource_token=token,
-                        memory_mb=int(extra_labels["memory_mb"] or self.settings.judge_memory_limit_mb),
-                        cpus=float(extra_labels["cpus"] or self.settings.judge_cpu_limit),
-                        lesson_storage_dir=extra_labels["course_dir"],
-                        last_active_at=last_active_at,
-                        device=device, gpu=gpu,
-                        kernel_generation=generation,
-                        dataset_dir=extra_labels["dataset_dir"],
-                        dataset_digest=extra_labels["dataset_digest"],
+                try:
+                    cp_result = subprocess.run(
+                        ["docker", "exec", cid, "cat", "/tmp/conn.json"],
+                        capture_output=True, **PROCESS_TEXT_KWARGS, timeout=5,
                     )
-                    if token:
-                        self._resource_tokens[record_id] = token
-                    if resource_factory is not None:
-                        self._resource_factories[record_id] = resource_factory
-                    if device == "gpu" and token:
-                        # The lease was verified above; keep GPU occupancy across
-                        # API process restarts too.
-                        self._start_lease_keeper(record_id, session)
-                    self._sessions[record_id] = session
-                    # 重建 Redis 元数据
-                    try:
-                        self._write_session_redis(record_id, session)
-                    except Exception:
-                        logger.warning("恢复 kernel session %d Redis 写入失败", record_id, exc_info=True)
-                    logger.info("Recovered kernel session %d from Docker label", record_id)
+                    if cp_result.returncode == 0:
+                        try:
+                            conn_info = json.loads(cp_result.stdout)
+                        except json.JSONDecodeError:
+                            conn_info = None
+                except (OSError, subprocess.TimeoutExpired):
+                    logger.warning("Kernel 容器 %s 读取连接文件失败", cid, exc_info=True)
+                stored = self._read_session_redis(rid)
+                if stored is not None and not self._session_instance_matches(stored):
+                    logger.warning("Kernel %s Redis 记录属于其他实例，忽略", rid)
+                    stored = None
+                if not conn_info and stored:
+                    conn_info = stored.conn_info
+                if not conn_info:
+                    logger.warning("Kernel 容器 %s 缺少连接信息，不接管", cid)
+                    continue
+
+                token = (labels.get(sandbox.LABEL_RESOURCE_TOKEN) or "").strip() or None
+                device = (labels.get("dai.device") or "cpu").strip().lower()
+                gpu = (labels.get("dai.gpu_device") or "").strip() or None
+                if not self._recoverable_device(rid, device, gpu):
+                    continue
+                if not self._verify_recovered_lease(rid, token, resource_factory):
+                    logger.warning("Kernel 容器 %s 资源租约无法核对，不接管", cid)
+                    continue
+                try:
+                    generation = int(str(labels.get(sandbox.LABEL_GENERATION, "")).strip())
+                    memory_mb = int(
+                        labels.get("dai.memory_mb") or self.settings.judge_memory_limit_mb
+                    )
+                    cpus = float(labels.get("dai.cpus") or self.settings.judge_cpu_limit)
+                except ValueError:
+                    logger.warning("Kernel 容器 %s 资源/代次标签非法，不接管", cid)
+                    continue
+                if stored:
+                    last_active_at = stored.last_active_at
+                else:
+                    started_at = sandbox.parse_started_at(meta.started_at)
+                    db_activity = self._latest_db_activity_at(rid, factory=resource_factory)
+                    candidates = [t for t in (started_at, db_activity) if t is not None and t > 0]
+                    last_active_at = max(candidates) if candidates else time.time()
+                session = KernelSession(
+                    rid, meta.name, conn_info,
+                    environment_version_id=env_version_id,
+                    image_ref=image_ref,
+                    resource_token=token,
+                    memory_mb=memory_mb,
+                    cpus=cpus,
+                    lesson_storage_dir=labels.get("dai.course_dir", ""),
+                    last_active_at=last_active_at,
+                    device=device, gpu=gpu,
+                    kernel_generation=generation,
+                    dataset_dir=labels.get("dai.dataset_dir", ""),
+                    dataset_digest=labels.get("dai.dataset_digest", ""),
+                    instance_id=self._instance_id(),
+                )
+                if token:
+                    self._resource_tokens[rid] = token
+                if resource_factory is not None:
+                    self._resource_factories[rid] = resource_factory
+                if device == "gpu" and token:
+                    # The lease was verified above; keep GPU occupancy across
+                    # API process restarts too.
+                    self._start_lease_keeper(rid, session)
+                self._sessions[rid] = session
+                # 重建 Redis 元数据
+                try:
+                    self._write_session_redis(rid, session)
+                except Exception:
+                    logger.warning("恢复 kernel session %d Redis 写入失败", rid, exc_info=True)
+                logger.info("Recovered kernel session %d from Docker label", rid)
             except Exception as e:
                 logger.warning("Failed to recover container %s: %s", cid, e)
 
