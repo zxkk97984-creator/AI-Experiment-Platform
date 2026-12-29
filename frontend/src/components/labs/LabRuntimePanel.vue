@@ -31,9 +31,10 @@ function fmtNum(value) {
 }
 
 function leaseKindLabel(kind) {
-  if (kind === 'interactive') return '交互内核'
-  if (kind === 'evaluation' || kind === 'eval') return '正式评测'
-  return '后台训练'
+  if (kind === 'kernel' || kind === 'interactive') return '交互内核'
+  if (kind === 'evaluation' || kind === 'eval' || kind === 'validation' || kind === 'check') return '正式评测'
+  if (kind === 'training' || kind === 'lab' || kind === 'training_run') return '后台训练'
+  return kind ? `后台训练（${kind}）` : '后台训练'
 }
 
 function formatClock(date) {

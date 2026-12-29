@@ -63,6 +63,30 @@ export const ADMIN_SYSTEM_DROPDOWN = [
     match: r => r.path.startsWith('/admin/logs'),
   },
   {
+    key: 'monitoring',
+    to: '/admin/monitoring',
+    label: '运行监控',
+    match: r => r.path.startsWith('/admin/monitoring'),
+  },
+  {
+    key: 'alerts',
+    to: '/admin/alerts',
+    label: '告警中心',
+    match: r => r.path.startsWith('/admin/alerts'),
+  },
+  {
+    key: 'task-recovery',
+    to: '/admin/task-recovery',
+    label: '任务恢复',
+    match: r => r.path.startsWith('/admin/task-recovery'),
+  },
+  {
+    key: 'ai-governance',
+    to: '/admin/ai-governance',
+    label: 'AI 治理与成本',
+    match: r => r.path.startsWith('/admin/ai-governance'),
+  },
+  {
     key: 'security',
     to: '/admin/account-security',
     label: '账号安全与审计',
@@ -108,7 +132,15 @@ export function resolveAdminModule(route, explicitMode = '') {
     || path.startsWith('/admin/ai-grading')
   ) return 'submissions'
   if (path.startsWith('/admin/practice')) return 'practice'
-  if (path.startsWith('/admin/environments') || path.startsWith('/admin/logs')) return 'system'
+  if (
+    path.startsWith('/admin/environments')
+    || path.startsWith('/admin/logs')
+    || path.startsWith('/admin/monitoring')
+    || path.startsWith('/admin/alerts')
+    || path.startsWith('/admin/task-recovery')
+    || path.startsWith('/admin/ai-governance')
+    || path.startsWith('/admin/exams/')
+  ) return 'system'
   return 'overview'
 }
 
@@ -393,6 +425,30 @@ export const ADMIN_SIDEBAR_GROUPS = {
     {
       label: '运行监控',
       items: [
+        {
+          key: 'monitoring',
+          label: '运行监控',
+          to: '/admin/monitoring',
+          match: r => r.path.startsWith('/admin/monitoring'),
+        },
+        {
+          key: 'alerts',
+          label: '告警中心',
+          to: '/admin/alerts',
+          match: r => r.path.startsWith('/admin/alerts'),
+        },
+        {
+          key: 'task-recovery',
+          label: '任务恢复',
+          to: '/admin/task-recovery',
+          match: r => r.path.startsWith('/admin/task-recovery'),
+        },
+        {
+          key: 'ai-governance',
+          label: 'AI 治理与成本',
+          to: '/admin/ai-governance',
+          match: r => r.path.startsWith('/admin/ai-governance'),
+        },
         {
           key: 'logs',
           label: '系统日志',

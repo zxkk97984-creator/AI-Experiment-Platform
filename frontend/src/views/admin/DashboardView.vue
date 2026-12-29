@@ -786,6 +786,10 @@ onBeforeUnmount(() => { disposed = true; generation += 1 })
                 <dd class="adm-state-text" :class="`is-${row.tone}`">{{ row.text }}</dd>
               </div>
             </dl>
+            <div class="adm-usage-links">
+              <RouterLink class="ws-link" to="/admin/monitoring">进入运行监控中心</RouterLink>
+              <RouterLink class="ws-link" to="/admin/alerts">告警中心</RouterLink>
+            </div>
           </section>
 
           <section class="adm-section adm-section-usage" aria-labelledby="adm-usage-title">

@@ -21,6 +21,7 @@ export const examsAPI = {
   getGrades(id, params) { return client.get(`/exams/${id}/grades`, { params }) },
   getGradeDetail(examId, submissionId) { return client.get(`/exams/${examId}/grades/${submissionId}`) },
   getProctor(id, params) { return client.get(`/exams/${id}/proctor`, { params }) },
+  assurance(id, params) { return client.get(`/exams/${id}/assurance`, { params }) },
   updateGradeAnswerScore(examId, submissionId, answerId, score, reason, expectedResultRevision) {
     return client.patch(`/exams/${examId}/grades/${submissionId}/answers/${answerId}/score`, {
       score, reason, expected_result_revision: expectedResultRevision,
