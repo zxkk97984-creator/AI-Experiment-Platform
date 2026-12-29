@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_sqlite_ci_preserves_failed_test_and_report(tmp_path):
-    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["backend-test-sqlite"]
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))["jobs"]["backend-test-sqlite"]
     step = next(s for s in job["steps"] if "python -m pytest" in s.get("run", ""))
     # Exercise the actual pytest options without executing workflow shell fragments.
     command = shlex.split(step["run"])

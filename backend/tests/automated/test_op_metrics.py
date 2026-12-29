@@ -220,7 +220,10 @@ def test_middleware_path_template_is_low_cardinality(
                           headers={**auth_header(token), "X-Request-ID": "course-request"})
     assert resp.status_code == 404
     rec = next(r for r in caplog.records if r.getMessage() == "http_request")
-    assert rec.request_id == resp.headers["X-Request-ID"] == "course-request"
+    # 服务端生成受控追踪编号；客户端传入值单独保留，不能冒充服务端身份。
+    assert rec.request_id == resp.headers["X-Request-ID"]
+    assert rec.request_id.startswith("req_")
+    assert rec.client_request_id == resp.headers["X-Client-Request-ID"] == "course-request"
     assert rec.path == f"{API}/courses/{{course_id}}"
     assert "987654" not in rec.path
 

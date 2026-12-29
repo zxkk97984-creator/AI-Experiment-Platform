@@ -132,6 +132,36 @@ class Loop:
         monkeypatch.setattr(worker, "process_ai_grade", process)
         monkeypatch.setattr(redis.Redis, "from_url", from_url)
 
+        # Observability side effects (heartbeat DB writes / task-trace sessions)
+        # are covered by their own tests; isolate this loop-semantics test.
+        from app.services import task_trace, worker_heartbeat
+
+        class NoopHeartbeat:
+            def __init__(self, *args, **kwargs):
+                self.identity = SimpleNamespace(execution_instance="test-instance")
+
+            def start(self):
+                return self
+
+            def stop(self):
+                return None
+
+            def sync_active(self, _count):
+                return None
+
+            def mark_claim(self, _detail=None):
+                return None
+
+            def mark_progress(self, _detail=None):
+                return None
+
+            def mark_complete(self):
+                return None
+
+        monkeypatch.setattr(worker_heartbeat, "WorkerHeartbeat", NoopHeartbeat)
+        monkeypatch.setattr(task_trace, "record_execution_attempt", lambda *a, **k: None)
+        monkeypatch.setattr(task_trace, "record_execution_result", lambda *a, **k: None)
+
     def run(self):
         with pytest.raises(StopLoop):
             worker.run_worker_loop()

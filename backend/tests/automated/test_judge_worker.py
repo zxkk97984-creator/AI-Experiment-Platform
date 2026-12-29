@@ -261,7 +261,7 @@ def test_sample_run_does_not_leak_hidden_sentinel(client, db_session_factory):
     def mock_sandbox(workdir, *args, **kwargs):
         test_file = workdir / "test_sample.py"
         if test_file.exists():
-            captured_test_content.append(test_file.read_text())
+            captured_test_content.append(test_file.read_text(encoding="utf-8"))
         return ('1 passed', '', 0, 50)
 
     with patch('app.api.judge._run_docker_pytest', side_effect=mock_sandbox):

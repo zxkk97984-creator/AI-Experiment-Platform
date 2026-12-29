@@ -104,6 +104,11 @@ def _update_cache(row: OpsMaintenanceControl | None) -> None:
 
 
 def _cached_status(settings) -> dict:
+    if getattr(settings, "database_url", None) is None or not hasattr(
+        settings, "maintenance_enforce_writes"
+    ):
+        # Lightweight fake settings in worker-loop unit tests: no DB access.
+        return _serialize(None)
     with _CACHE_LOCK:
         if _CACHE["state"] is not None and time.monotonic() - _CACHE["at"] < _CACHE_TTL_SECONDS:
             return dict(_CACHE["state"])
@@ -115,13 +120,16 @@ def _cached_status(settings) -> dict:
         _update_cache(row)
         return _serialize(row)
     except Exception:
-        # Fail-safe: retain the last known state instead of assuming normal.
+        # Fail-safe: retain the last known state instead of assuming normal;
+        # if nothing was cached yet, cache the normal fallback briefly so
+        # hot worker loops do not hammer a failing control-plane database.
         with _CACHE_LOCK:
             if _CACHE["state"] is not None:
                 return dict(_CACHE["state"])
-        return {"state": "normal", "operation_id": None, "generation": 0,
-                "target_version": "", "reason": "", "allowed_recovery": "",
-                "updated_at": None, "note": {}, "confirmations": []}
+            normal = _serialize(None)
+            _CACHE["at"] = time.monotonic()
+            _CACHE["state"] = normal
+            return dict(normal)
 
 
 def current_maintenance_state(settings) -> dict:

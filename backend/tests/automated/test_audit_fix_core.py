@@ -400,7 +400,7 @@ def test_biz03_db02_practice_problem_does_not_corrupt_exam_question(
         def __init__(self, settings, metrics_sink=None):
             self._settings = settings
 
-        def chat_json(self, messages, *, operation=None):
+        def chat_json(self, messages, *, operation=None, **kwargs):
             seen_snapshots.append(messages)
             return _valid_rubric_doc()
 
@@ -431,7 +431,7 @@ def test_biz03_db02_practice_problem_does_not_corrupt_exam_question(
     # 6. POST test-groups/generate uses PracticeProblem
     captured_tg_snapshots = []
 
-    def fake_gen_tg(client_obj, snapshot, settings_obj, *, workdir, host_workdir=None):
+    def fake_gen_tg(client_obj, snapshot, settings_obj, *, workdir, host_workdir=None, **kwargs):
         captured_tg_snapshots.append(snapshot)
         from app.schemas.ai_grading import TestGroup, TestGroupsGenerateResponse, TestGroupsValidationSummary
 
@@ -1747,7 +1747,7 @@ def test_db14_rubric_version_allocated_after_chat_json_and_lock_supersedes(db_se
     class InterleavingClient:
         _settings = SimpleNamespace(ai_model="deepseek-chat")
 
-        def chat_json(self, messages, *, operation=None):
+        def chat_json(self, messages, *, operation=None, **kwargs):
             # Insert version 1 in a separate session DURING chat_json;
             # generate_rubric must allocate version 2 AFTER chat_json returns!
             with db_session_factory() as db2:

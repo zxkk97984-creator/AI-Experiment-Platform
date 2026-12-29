@@ -1516,7 +1516,7 @@ def test_db17_stage_feedback_respects_finish_run_lease_fence_and_stale_invalidat
         def __init__(self, settings):
             pass
 
-        def chat_json(self, messages, operation=None):
+        def chat_json(self, messages, operation=None, **kwargs):
             # Simulate concurrent student edit invalidating the feedback while AI runs
             with db_session_factory() as other:
                 f = other.get(LabStageFeedback, fb_stale_id)
