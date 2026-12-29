@@ -20,8 +20,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,7 +32,7 @@ from backup_consistent import (  # noqa: E402
 )
 from backup_integrity import (  # noqa: E402
     canonical_manifest_digest, load_manifest_file, resolved_under,
-    safe_area, safe_relative_path, validate_manifest,
+    safe_relative_path, validate_manifest,
 )
 
 

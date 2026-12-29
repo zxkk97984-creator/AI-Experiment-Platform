@@ -13,7 +13,6 @@ import datetime as dt
 import json
 import socket
 import ssl
-import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 

@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -31,7 +30,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from backup_consistent import decrypt_file, load_encryption_key, sha256_file  # noqa: E402
 from backup_integrity import (  # noqa: E402
-    load_manifest_file, resolved_under, safe_area, safe_relative_path, validate_manifest,
+    load_manifest_file, resolved_under, safe_area, safe_relative_path,
 )
 from backup_sync_and_verify import verify_files  # noqa: E402
 
