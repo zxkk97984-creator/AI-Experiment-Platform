@@ -1977,3 +1977,13 @@ from .practice import (PracticeProblem, PracticeSettings, PracticeStudentStat,  
 
 from .administrative import (Major, AdministrativeClass, AdministrativeClassMembership,  # noqa: E402,F401
                              LegacyAdministrativeClassMapping, AdministrativeMigrationPreview)
+
+from .ops import (  # noqa: E402,F401
+    OpsWorkerHeartbeat, OpsMetricBucket, OpsMetricBatch, OpsInfraSample,
+    OpsExamSaveCounter, OpsExamSaveEvent, OpsAlertRule, OpsAlertEvent, OpsAlertSilence,
+    OpsNotificationChannel, OpsNotificationDelivery, OpsTaskExecution,
+    OpsTaskRecoveryAudit, OpsBackupHeartbeat, OpsMaintenanceControl, OpsOperatorGrant,
+)
+from .ai_usage import (  # noqa: E402,F401
+    AiPricingVersion, AiUsageLedger, AiBudgetConfig, AiBillReconciliation,
+)

@@ -2,6 +2,11 @@ from fastapi import APIRouter
 
 from .account_management import router as account_management_router
 from .admin_logs import router as admin_logs_router
+from .admin_monitoring import router as admin_monitoring_router
+from .admin_monitoring import metrics_extra_router
+from .admin_alerts import router as admin_alerts_router
+from .admin_task_recovery import router as admin_task_recovery_router
+from .admin_maintenance import router as admin_maintenance_router
 from .ai_grading import router as ai_grading_router
 from .academics import router as academics_router
 from .announcements import router as announcements_router
@@ -59,6 +64,11 @@ api_router.include_router(submissions_router)
 api_router.include_router(notifications_router)
 api_router.include_router(appeals_router)
 api_router.include_router(admin_logs_router)
+api_router.include_router(admin_monitoring_router)
+api_router.include_router(metrics_extra_router)
+api_router.include_router(admin_alerts_router)
+api_router.include_router(admin_task_recovery_router)
+api_router.include_router(admin_maintenance_router)
 
 api_router.include_router(account_management_router)
 

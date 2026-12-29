@@ -32,26 +32,45 @@ def main():
     settings = get_settings()
     logging.basicConfig(level=logging.INFO)
     client = redis.Redis.from_url(settings.redis_url, decode_responses=True, socket_connect_timeout=2, socket_timeout=6)
+    from app.services.worker_heartbeat import WorkerHeartbeat
+
+    heartbeat = WorkerHeartbeat(
+        "account", ["account-batches"], settings=settings,
+        session_factory=SessionLocal, redis_client=client,
+    )
+    heartbeat.start()
     subscription = None
     last_cleanup = 0.0
-    while True:
-        try:
-            with SessionLocal() as db:
-                claim = claim_batch(db)
-            if claim:
-                process_batch(SessionLocal, *claim, settings)
-            else:
-                subscription = wait_for_wakeup(client, subscription)
-            if time.monotonic() - last_cleanup > 3600:
+    try:
+        while True:
+            try:
+                heartbeat.sync_active(0)
                 with SessionLocal() as db:
-                    cleanup_batches(db, settings)
-                last_cleanup = time.monotonic()
-        except KeyboardInterrupt:
-            break
-        except Exception as exc:
-            logger.error('Account worker iteration failed (%s); durable lease will recover', type(exc).__name__)
-            time.sleep(5)
+                    claim = claim_batch(db)
+                if claim:
+                    heartbeat.mark_claim({"claim": list(claim)})
+                    try:
+                        process_batch(SessionLocal, *claim, settings)
+                    finally:
+                        heartbeat.mark_complete()
+                else:
+                    subscription = wait_for_wakeup(client, subscription)
+                if time.monotonic() - last_cleanup > 3600:
+                    with SessionLocal() as db:
+                        cleanup_batches(db, settings)
+                    last_cleanup = time.monotonic()
+            except KeyboardInterrupt:
+                break
+            except Exception as exc:
+                logger.error('Account worker iteration failed (%s); durable lease will recover', type(exc).__name__)
+                time.sleep(5)
+    finally:
+        heartbeat.stop()
 
 
 if __name__ == '__main__':
+    from app.logging_config import setup_logging
+
+    _settings = get_settings()
+    setup_logging(_settings.environment, process_name="account-worker", settings=_settings)
     main()

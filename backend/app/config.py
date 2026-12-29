@@ -458,6 +458,53 @@ class Settings(BaseSettings):
     )
     env_build_max_image_bytes: int = Field(default=20 * 1024 * 1024 * 1024, ge=1)
 
+    # ── 生产化运行标识与配置摘要（01.1 / 08.1） ─────────────────────────
+    # 实例标识跨重启稳定；空值时使用主机名 + 环境确定性地派生。
+    instance_id: str = Field(default="", max_length=120)
+    app_version: str = Field(default="1.0.0", max_length=64)
+    git_sha: str = Field(default="unknown", max_length=64)
+    build_time: str = Field(default="", max_length=64)
+    log_process_name: str = Field(default="", max_length=64)
+
+    # ── 运行监控中心（01）──────────────────────────────────────────────
+    monitoring_enabled: bool = True
+    monitoring_flush_interval_seconds: float = Field(default=5.0, ge=1, le=120)
+    monitoring_metric_retention_hours: int = Field(default=72, ge=1, le=720)
+    monitoring_metric_rollup_days: int = Field(default=90, ge=1, le=730)
+    monitoring_infra_interval_seconds: int = Field(default=60, ge=5, le=3600)
+    monitoring_stale_seconds: int = Field(default=180, ge=30, le=7200)
+    monitoring_worker_ttl_seconds: int = Field(default=30, ge=5, le=600)
+    monitoring_worker_stall_seconds: int = Field(default=45, ge=10, le=900)
+    monitoring_slow_query_ms: int = Field(default=1000, ge=50, le=60000)
+    monitoring_prometheus_enabled: bool = False
+    monitoring_prometheus_token: SecretStr = SecretStr("")
+
+    # ── 告警与通知（02）────────────────────────────────────────────────
+    alert_evaluator_enabled: bool = True
+    alert_evaluation_interval_seconds: int = Field(default=30, ge=5, le=600)
+    alert_escalation_minutes: int = Field(default=15, ge=1, le=240)
+    alert_notify_max_attempts: int = Field(default=5, ge=1, le=20)
+    alert_http_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
+    alert_offsite_stale_seconds: int = Field(default=900, ge=60, le=86400)
+    # 限定范围的备份心跳上报身份。为空时仅管理员可调用上报接口。
+    ops_report_token: SecretStr = SecretStr("")
+
+    # ── 维护控制（08.2）────────────────────────────────────────────────
+    maintenance_enforce_writes: bool = True
+
+    # ── AI 服务治理（07）───────────────────────────────────────────────
+    # 显式模块允许清单：assignment, exam, lab, practice。缺少配置的模块保持关闭。
+    ai_allowed_modules: str = "assignment,exam,lab,practice"
+    ai_budget_enabled: bool = True
+
+    @property
+    def ai_allowed_module_set(self) -> frozenset[str]:
+        return frozenset(
+            item.strip().lower()
+            for item in (self.ai_allowed_modules or "").split(",")
+            if item.strip()
+        )
+
 
 @lru_cache
 def get_settings() -> Settings:

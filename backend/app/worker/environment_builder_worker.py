@@ -1060,7 +1060,7 @@ def _find_pending_job(db, version_id: int) -> EnvironmentBuildJob | None:
     )
 
 
-def run_once(db, redis_client, settings: Settings, owner_id: str) -> bool:
+def run_once(db, redis_client, settings: Settings, owner_id: str, heartbeat=None) -> bool:
     """处理一条队列消息，返回是否消费了消息。Redis 只负责唤醒。"""
     result = redis_client.blpop(settings.env_build_queue_name, timeout=1)
     if result is None:
@@ -1079,6 +1079,8 @@ def run_once(db, redis_client, settings: Settings, owner_id: str) -> bool:
         return True
     if not claim_build_job(db, job.id, owner_id, utc_now()):
         return True
+    if heartbeat is not None:
+        heartbeat.mark_claim({"build_job_id": int(job.id), "version_id": int(version_id)})
     try:
         if redis_client is not None:
             with WorkerHeartbeatGuard(redis_client, settings, owner_id=owner_id):
@@ -1110,6 +1112,9 @@ def run_once(db, redis_client, settings: Settings, owner_id: str) -> bool:
                     owner_id=owner_id,
                     lease_token=fresh.lease_token,
                 )
+    finally:
+        if heartbeat is not None:
+            heartbeat.mark_complete()
     return True
 
 
@@ -1124,6 +1129,13 @@ def run_worker_loop() -> None:
     settings = get_settings()
     redis_client = build_redis_client(settings)
     owner_id = f"env-builder:{socket.gethostname()}:{os.getpid()}"
+    from app.services.worker_heartbeat import WorkerHeartbeat
+
+    heartbeat = WorkerHeartbeat(
+        "environment_builder", [settings.env_build_queue_name], settings=settings,
+        session_factory=SessionLocal, redis_client=redis_client,
+    )
+    heartbeat.start()
     logger.info("环境构建 Worker 启动，队列: %s，owner=%s", settings.env_build_queue_name, owner_id)
 
     ready = False
@@ -1170,7 +1182,7 @@ def run_worker_loop() -> None:
                     if hb_guard.failed.is_set():
                         raise RuntimeError("Worker 后台心跳刷新失败")
                     last_apt_refresh = time.monotonic()
-                run_once(db, redis_client, settings, owner_id)
+                run_once(db, redis_client, settings, owner_id, heartbeat=heartbeat)
 
             # Renew only after the whole loop iteration succeeded.  This
             # prevents a broken DB/Redis/Docker path from extending readiness.
@@ -1203,4 +1215,8 @@ def _refresh_apt_caches(settings: Settings, redis_client) -> None:
 
 
 if __name__ == "__main__":
+    from app.logging_config import setup_logging
+
+    _settings = get_settings()
+    setup_logging(_settings.environment, process_name="environment-builder", settings=_settings)
     run_worker_loop()

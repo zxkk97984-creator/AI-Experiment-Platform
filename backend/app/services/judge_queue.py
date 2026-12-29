@@ -104,9 +104,33 @@ def enqueue_job(db: Session, *, job_type: str, object_id: int) -> bool:
 
     db.expire_all()  # core UPDATE 不同步会话，刷新对象
 
-    # 2. DB 状态已持久化，推送 Redis 消息
+    # 2. DB 状态已持久化，推送 Redis 消息（附带可选追踪字段，兼容既有消费者）
     attempt = _get_current_attempt(db, job_type, object_id)
-    message = _json.dumps({"type": job_type, "id": object_id, "attempt": attempt})
+    trace_request_id = None
+    trace_client_id = None
+    try:
+        from app.services.task_trace import (
+            current_client_request_id, current_request_id, record_task_link,
+        )
+        trace_request_id = current_request_id()
+        trace_client_id = current_client_request_id()
+        record_task_link(
+            db, task_type=f"judge_{job_type}", task_id=object_id,
+            idempotency_key=trace_client_id, request_id=trace_request_id,
+            detail={"attempt": attempt},
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    message_payload = {"type": job_type, "id": object_id, "attempt": attempt}
+    if trace_request_id:
+        message_payload["request_id"] = trace_request_id
+    if trace_client_id:
+        message_payload["client_request_id"] = trace_client_id
+    message = _json.dumps(message_payload)
 
     try:
         r = _get_redis()

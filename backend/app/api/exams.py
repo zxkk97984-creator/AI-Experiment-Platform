@@ -5,6 +5,7 @@ import keyword
 import math
 from pathlib import Path
 import tempfile
+import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from sqlalchemy import and_, case, func, or_, select
@@ -1119,6 +1120,21 @@ def exam_proctor(
     )
 
 
+@router.get("/{exam_id}/assurance")
+def exam_assurance(
+    exam_id: int,
+    event_limit: int = Query(default=200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles("teacher", "admin")),
+):
+    """考试保障视图（06.2）：人数状态、保存异常/恢复明细与受控回执。"""
+    from app.services.exam_assurance_service import exam_assurance_detail
+
+    return exam_assurance_detail(
+        db, actor=current_user, exam_id=exam_id, event_limit=event_limit,
+    )
+
+
 @router.post("/{exam_id}/submissions/{submission_id}/force-submit", response_model=ExamSubmissionRead)
 def force_submit_submission(
     exam_id: int,
@@ -1853,19 +1869,137 @@ def del_question(exam_id: int, question_id: int, db: Session = Depends(get_db), 
 
 # ── 学生答题 ──
 
+def _save_request_id(request: Request) -> str:
+    rid = getattr(request.state, "request_id", None)
+    if rid:
+        return str(rid)[:80]
+    header = (request.headers.get("X-Client-Request-ID") or request.headers.get("X-Request-ID") or "").strip()
+    return (header or f"local_{uuid.uuid4().hex[:16]}")[:80]
+
+
+def _save_submission_identity(db: Session, exam_id: int, student_id: int):
+    row = db.execute(
+        select(ExamSubmission.id, ExamSubmission.write_generation).where(
+            ExamSubmission.exam_id == exam_id, ExamSubmission.student_id == student_id,
+        )
+    ).first()
+    if row is None:
+        return None, None
+    return int(row[0]), int(row[1] or 1)
+
+
+_EXPECTED_SAVE_REJECTION_CODES = {
+    "EXAM_EXPIRED", "EXAM_NOT_STARTED", "DEVICE_TAKEOVER_REQUIRED",
+    "DEVICE_SUPERSEDED", "ANSWER_VERSION_CONFLICT", "SUBMISSION_NOT_ACTIVE",
+}
+# 按规则拒绝（开考规则/到期）的事件直接标记为 rejected_by_rule；版本冲突与
+# 设备被替代保持 pending，直到后续成功保存或接管真正恢复。
+_RULE_REJECTED_EVENT_CODES = {"EXAM_EXPIRED", "EXAM_NOT_STARTED", "SUBMISSION_NOT_ACTIVE"}
+
+
+def _record_save_failure(db, *, exam_id, student_id, question_id, entry, request_id,
+                         error_code, expected_write_generation=None, detail=None,
+                         item_seq=0, items_total=1):
+    from app.services import op_metrics
+    from app.services.exam_assurance_service import record_save_events
+
+    # End any failed/read-only business transaction first so both the lookup
+    # and the isolated monitoring write see a clean state (SQLite writer lock).
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    submission_id, generation = _save_submission_identity(db, exam_id, student_id)
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    expected = error_code in _EXPECTED_SAVE_REJECTION_CODES
+    outcome = "rejected_by_rule" if error_code in _RULE_REJECTED_EVENT_CODES else "pending"
+    events = []
+    if submission_id is not None:
+        events.append({
+            "exam_id": exam_id, "submission_id": submission_id,
+            "question_id": question_id, "entry": entry, "request_id": request_id,
+            "item_seq": item_seq,
+            "write_generation": (expected_write_generation if expected_write_generation is not None else generation),
+            "error_code": error_code, "detail": detail or {}, "outcome": outcome,
+        })
+    failed_items = 1 if question_id is not None else max(0, int(items_total or 0))
+    record_save_events(
+        db, events,
+        attempt={
+            "exam_id": exam_id, "requests": 1,
+            "failed_requests": 0 if expected else 1,
+            "expected_rejections": 1 if expected else 0,
+            "items": max(0, int(items_total or 0)), "failed_items": failed_items,
+        },
+    )
+    group = "exam_save_batch" if entry.endswith("batch") else "exam_save_answer"
+    op_metrics.record_business_result(
+        group, items=max(0, int(items_total or 0)),
+        failed_items=failed_items, request_failed=not expected,
+    )
+    return submission_id
+
+
 @router.put("/{exam_id}/answers/{question_id}", status_code=status.HTTP_201_CREATED)
 def put_answer(exam_id: int, question_id: int, payload: dict, request: Request,
                db: Session = Depends(get_db),
                settings: Settings = Depends(get_settings),
                current_user: User = Depends(require_roles("student"))):
+    from app.services import op_metrics
+    from app.services.exam_assurance_service import mark_save_recovered, record_save_events
+
     exam = require_exam(exam_id, db)
     if exam.status != "published" or not can_access_course_content(exam.course, current_user, db):
         raise api_error(403, "EXAM_NOT_AVAILABLE", "考试未发布或无权参加")
     ip_hash, ua_hash = _client_fingerprint(request, settings)
-    return save_answer(db, exam_id, question_id, current_user, payload,
-                       expected_write_generation=_require_write_generation(payload),
-                       device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
-                       ip_hash=ip_hash, ua_hash=ua_hash)
+    request_id = _save_request_id(request)
+    expected_generation = _require_write_generation(payload)
+    try:
+        ans = save_answer(db, exam_id, question_id, current_user, payload,
+                          expected_write_generation=expected_generation,
+                          device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
+                          ip_hash=ip_hash, ua_hash=ua_hash)
+    except HTTPException as exc:
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else "HTTP_ERROR"
+        code = str(code or "HTTP_ERROR")
+        try:
+            _record_save_failure(
+                db, exam_id=exam_id, student_id=current_user.id, question_id=question_id,
+                entry="save_answer", request_id=request_id, error_code=code,
+                expected_write_generation=expected_generation, detail={"http_status": exc.status_code},
+            )
+        except Exception:
+            db.rollback()
+        raise
+    except Exception:
+        try:
+            _record_save_failure(
+                db, exam_id=exam_id, student_id=current_user.id, question_id=question_id,
+                entry="save_answer", request_id=request_id, error_code="INTERNAL_ERROR",
+                expected_write_generation=expected_generation,
+            )
+        except Exception:
+            db.rollback()
+        raise
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    submission_id = int(ans.submission_id)
+    mark_save_recovered(
+        db, exam_id=exam_id, submission_id=submission_id, question_id=question_id,
+        server_version=int(ans.version), basis=f"single_save_v{int(ans.version)}",
+    )
+    record_save_events(
+        db, [],
+        attempt={"exam_id": exam_id, "requests": 1, "failed_requests": 0,
+                 "expected_rejections": 0, "items": 1, "failed_items": 0},
+    )
+    op_metrics.record_business_result("exam_save_answer", items=1, failed_items=0)
+    return ans
 
 
 @router.put("/{exam_id}/answers", status_code=status.HTTP_200_OK)
@@ -1877,7 +2011,10 @@ def put_answers_batch(
     settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("student")),
 ):
+    from app.services import op_metrics
+    from app.services.exam_assurance_service import mark_save_recovered, record_save_events
     from app.services.exam_service import save_answers_batch
+
     exam = require_exam(exam_id, db)
     # Reject closed or unauthorized teaching scopes before revealing device
     # credential state. Device/generation and every answer are validated in one
@@ -1886,13 +2023,91 @@ def put_answers_batch(
     if exam.status != "published" or not can_access_course_content(exam.course, current_user, db):
         raise api_error(403, "EXAM_NOT_AVAILABLE", "考试未发布或无权参加")
     ip_hash, ua_hash = _client_fingerprint(request, settings)
-    return save_answers_batch(
-        db, exam, current_user, payload.answers,
-        expected_write_generation=payload.expected_write_generation,
-        device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
-        ip_hash=ip_hash, ua_hash=ua_hash,
-        events=[item.model_dump() for item in payload.events],
+    request_id = _save_request_id(request)
+    answers_in = list(payload.answers or [])
+    submission_id, _generation_before = _save_submission_identity(db, exam_id, current_user.id)
+    try:
+        result = save_answers_batch(
+            db, exam, current_user, answers_in,
+            expected_write_generation=payload.expected_write_generation,
+            device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
+            ip_hash=ip_hash, ua_hash=ua_hash,
+            events=[item.model_dump() for item in payload.events],
+        )
+    except HTTPException as exc:
+        code = exc.detail.get("code") if isinstance(exc.detail, dict) else "HTTP_ERROR"
+        code = str(code or "HTTP_ERROR")
+        try:
+            _record_save_failure(
+                db, exam_id=exam_id, student_id=current_user.id, question_id=None,
+                entry="save_answer_batch", request_id=request_id, error_code=code,
+                expected_write_generation=payload.expected_write_generation,
+                detail={"http_status": exc.status_code}, item_seq=0,
+                items_total=len(answers_in),
+            )
+        except Exception:
+            db.rollback()
+        raise
+    except Exception:
+        try:
+            _record_save_failure(
+                db, exam_id=exam_id, student_id=current_user.id, question_id=None,
+                entry="save_answer_batch", request_id=request_id, error_code="INTERNAL_ERROR",
+                expected_write_generation=payload.expected_write_generation,
+                item_seq=0, items_total=len(answers_in),
+            )
+        except Exception:
+            db.rollback()
+        raise
+
+    results = result.get("results") or []
+    failed = [r for r in results if not r.get("ok")]
+    ok_items = [r for r in results if r.get("ok")]
+    try:
+        db.rollback()
+    except Exception:
+        pass
+    if submission_id is not None:
+        events = []
+        for index, item in enumerate(failed):
+            code = str(item.get("code") or "ITEM_FAILED")
+            expected = code in ("EXAM_EXPIRED", "EXAM_NOT_STARTED")
+            events.append({
+                "exam_id": exam_id, "submission_id": submission_id,
+                "question_id": item.get("question_id"), "entry": "save_answer_batch",
+                "request_id": request_id, "item_seq": index,
+                "write_generation": result.get("write_generation"),
+                "expected_version": None, "server_version": None,
+                "error_code": code, "detail": {"message": str(item.get("message") or "")[:120]},
+                "outcome": "rejected_by_rule" if expected else "pending",
+            })
+        expected_count = sum(1 for e in events if e["error_code"] in _EXPECTED_SAVE_REJECTION_CODES)
+        unexpected_failures = sum(1 for e in events if e["error_code"] not in _EXPECTED_SAVE_REJECTION_CODES)
+        record_save_events(
+            db, events,
+            attempt={
+                "exam_id": exam_id, "requests": 1,
+                "failed_requests": 1 if unexpected_failures else 0,
+                "expected_rejections": expected_count,
+                "items": len(results), "failed_items": len(failed),
+            },
+        )
+        for item in ok_items:
+            mark_save_recovered(
+                db, exam_id=exam_id, submission_id=submission_id,
+                question_id=item.get("question_id"), server_version=item.get("version"),
+                basis=f"batch_save_v{item.get('version')}",
+            )
+        if ok_items:
+            mark_save_recovered(
+                db, exam_id=exam_id, submission_id=submission_id, question_id=None,
+                basis="subsequent_batch_save_success",
+            )
+    op_metrics.record_business_result(
+        "exam_save_batch", items=len(results), failed_items=len(failed),
+        request_failed=any(e["error_code"] not in _EXPECTED_SAVE_REJECTION_CODES for e in events),
     )
+    return result
 
 
 @router.get("/{exam_id}/my-grade")

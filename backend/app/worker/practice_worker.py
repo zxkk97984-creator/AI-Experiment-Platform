@@ -631,6 +631,13 @@ def main(force: bool = False) -> None:
     client = _get_redis()
     queues = list(worker_queue_names(settings))
     worker_id = _make_worker_id()
+    from app.services.worker_heartbeat import WorkerHeartbeat
+
+    heartbeat = WorkerHeartbeat(
+        "practice", queues, settings=settings, session_factory=SessionLocal,
+        redis_client=client,
+    )
+    heartbeat.start()
     pool = ThreadPoolExecutor(max_workers=MAX_PRACTICE_WORKERS, thread_name_prefix="practice-job")
     in_flight_submissions: dict[Future, int] = {}
     ai_futures: dict[Future, int] = {}
@@ -643,6 +650,7 @@ def main(force: bool = False) -> None:
         while True:
             _prune_futures(in_flight_submissions, ai_futures, trial_futures)
             active_total = len(in_flight_submissions) + len(ai_futures) + len(trial_futures)
+            heartbeat.sync_active(active_total)
             try:
                 with SessionLocal() as db:
                     limit = _concurrency(db)
@@ -735,6 +743,7 @@ def main(force: bool = False) -> None:
         logger.info("practice worker 正在退出（等待当前任务结束）")
     finally:
         try:
+            heartbeat.stop()
             practice_queue.mark_worker_stopped(
                 client, worker_id=worker_id, max_concurrent=last_limit, queues=queues
             )

@@ -658,6 +658,8 @@ def _make_heartbeat(db, job_type: str, object_id: int):
     def _beat():
         from app.services.judge_queue import heartbeat_job
         heartbeat_job(db, job_type=job_type, object_id=object_id)
+        if _ACTIVE_HEARTBEAT is not None:
+            _ACTIVE_HEARTBEAT.mark_progress()
     return _beat
 
 
@@ -1860,6 +1862,59 @@ def _worker_queue_names(settings: Settings) -> tuple[str, ...]:
     raise ValueError(f"unsupported worker role: {settings.worker_role}")
 
 
+_ACTIVE_HEARTBEAT = None
+
+
+def _dispatch_worker_message(queue_name, msg_type, job_id, worker_role, settings, redis_client):
+    """Execute one consumed message; returns (outcome, error_class) for tracing."""
+    if queue_name == settings.ai_setup_queue_name:
+        from app.services import ai_grading_setup_service as setup_service
+
+        try:
+            with SessionLocal() as db:
+                if msg_type == "ai_setup":
+                    setup_service.run_setup_job(db, redis_client, settings, job_id)
+                else:
+                    setup_service.run_trial_run(db, redis_client, settings, job_id)
+            return "completed", None
+        except Exception as exc:
+            logger.exception("AI 配置任务异常: id=%s", job_id)
+            return "failed", type(exc).__name__
+    if worker_role == "ai" or queue_name == settings.ai_queue_name:
+        try:
+            with SessionLocal() as db:
+                process_ai_grade(db, redis_client, settings, job_id)
+            return "completed", None
+        except Exception as exc:
+            logger.exception("AI 评分异常: id=%s", job_id)
+            return "failed", type(exc).__name__
+    if msg_type == "trial_deterministic":
+        from app.services import ai_grading_setup_service as setup_service
+
+        try:
+            with SessionLocal() as db:
+                setup_service.run_trial_deterministic(db, redis_client, settings, job_id)
+            return "completed", None
+        except Exception as exc:
+            logger.exception("完整试判确定性阶段异常: id=%s", job_id)
+            return "failed", type(exc).__name__
+    if msg_type == "exam":
+        try:
+            with SessionLocal() as db:
+                process_exam_answer(db, redis_client, settings, job_id)
+            return "completed", None
+        except Exception as exc:
+            logger.exception("考试判题异常: id=%s", job_id)
+            return "failed", type(exc).__name__
+    try:
+        with SessionLocal() as db:
+            process_submission(db, redis_client, settings, job_id)
+        return "completed", None
+    except Exception as exc:
+        logger.exception("判题异常: id=%s", job_id)
+        return "failed", type(exc).__name__
+
+
 def run_worker_loop():
     import redis as _redis
 
@@ -1877,6 +1932,15 @@ def run_worker_loop():
     import socket
     owner_id = f"worker:{socket.gethostname()}:{os.getpid()}"
 
+    from app.services.worker_heartbeat import WorkerHeartbeat
+    hb_role = "ai" if worker_role == "ai" else ("practice" if worker_role == "practice" else "judge")
+    heartbeat = WorkerHeartbeat(
+        hb_role, queues, settings=settings, session_factory=SessionLocal,
+        redis_client=redis_client,
+    )
+    heartbeat.start()
+    global _ACTIVE_HEARTBEAT
+    _ACTIVE_HEARTBEAT = heartbeat
     logger.info("%s worker 启动，监听队列: %s", worker_role, queues)
 
     next_recovery = time.monotonic()
@@ -1949,46 +2013,44 @@ def run_worker_loop():
             logger.warning("无效判题消息，已忽略: queue=%s", queue_name)
             continue
 
-        if queue_name == settings.ai_setup_queue_name:
-            from app.services import ai_grading_setup_service as setup_service
+        from app.logging_config import reset_task_context, set_task_context
+        from app.services.task_trace import record_execution_attempt, record_execution_result
 
-            try:
-                with SessionLocal() as db:
-                    if msg_type == "ai_setup":
-                        setup_service.run_setup_job(db, redis_client, settings, job_id)
-                    else:
-                        setup_service.run_trial_run(db, redis_client, settings, job_id)
-            except Exception:
-                logger.exception("AI 配置任务异常: id=%s", job_id)
-        elif worker_role == "ai" or queue_name == settings.ai_queue_name:
-            try:
-                with SessionLocal() as db:
-                    process_ai_grade(db, redis_client, settings, job_id)
-            except Exception:
-                logger.exception("AI 评分异常: id=%s", job_id)
-        elif msg_type == "trial_deterministic":
-            from app.services import ai_grading_setup_service as setup_service
+        task_type_map = {
+            "ai_setup": "ai_setup", "ai_trial": "ai_trial",
+            "ai_grade": "ai_grade_practice" if _is_practice_grade_message(payload) else "ai_grade_formal",
+            "exam": "judge_exam", "assignment": "judge_assignment",
+            "trial_deterministic": "trial_deterministic",
+        }
+        task_type = task_type_map.get(str(msg_type), str(msg_type))
+        record_execution_attempt(
+            SessionLocal, task_type=task_type, task_id=str(job_id),
+            worker_role=hb_role, execution_instance=heartbeat.identity.execution_instance,
+            payload={**payload, "queue": queue_name},
+        )
+        heartbeat.mark_claim({"queue": queue_name, "task_id": job_id, "task_type": msg_type})
+        token = set_task_context(f"{msg_type}:{job_id}", hb_role)
+        outcome, error_class = "completed", None
+        try:
+            outcome, error_class = _dispatch_worker_message(
+                queue_name, msg_type, job_id, worker_role, settings, redis_client)
+        finally:
+            record_execution_result(
+                SessionLocal, task_type=task_type, task_id=str(job_id),
+                execution_instance=heartbeat.identity.execution_instance,
+                outcome=outcome, error_class=error_class,
+            )
+            reset_task_context(token)
+            heartbeat.mark_complete()
 
-            try:
-                with SessionLocal() as db:
-                    setup_service.run_trial_deterministic(db, redis_client, settings, job_id)
-            except Exception:
-                logger.exception("完整试判确定性阶段异常: id=%s", job_id)
-        elif msg_type == "exam":
-            try:
-                with SessionLocal() as db:
-                    process_exam_answer(db, redis_client, settings, job_id)
-            except Exception:
-                logger.exception("考试判题异常: id=%s", job_id)
-        else:
-            try:
-                with SessionLocal() as db:
-                    process_submission(db, redis_client, settings, job_id)
-            except Exception:
-                logger.exception("判题异常: id=%s", job_id)
+
+def _is_practice_grade_message(payload: dict) -> bool:
+    return bool(payload.get("practice") or str(payload.get("scope") or "") == "practice")
 
 
 if __name__ == "__main__":
     from app.logging_config import setup_logging
-    setup_logging(get_settings().environment, process_name="worker", settings=get_settings())
+    settings = get_settings()
+    process_name = {"ai": "ai-worker", "practice": "practice-worker"}.get(settings.worker_role, "worker")
+    setup_logging(settings.environment, process_name=process_name, settings=settings)
     run_worker_loop()

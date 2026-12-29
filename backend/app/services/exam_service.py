@@ -497,9 +497,11 @@ def save_answer(db, exam_id, question_id, student, payload, *, expected_write_ge
     require_exam_device_write(db, sub, expected_write_generation=expected_write_generation,
                               device_token=device_token, source="save_answer")
     now = utc_now()
-    if sub.expires_at and as_utc(sub.expires_at) <= now:
-        _auto_submit(sub, db, now)
-        raise api_error(403, "EXAM_EXPIRED", "考试已过期")
+    if sub.expires_at and as_utc(sub.expires_at) <= as_utc(now):
+        decision_now = utc_now()
+        if sub.expires_at and as_utc(sub.expires_at) <= decision_now:
+            _auto_submit(sub, db, decision_now)
+            raise api_error(403, "EXAM_EXPIRED", "考试已过期")
     q = db.get(ExamQuestion, question_id)
     if not q or q.exam_id != exam_id:
         raise api_error(404, "QUESTION_NOT_FOUND", "题目不存在")
@@ -1153,9 +1155,10 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
         else:
             submission = db.scalar(select(ExamSubmission).where(ExamSubmission.id == submission.id)
                                    .with_for_update().execution_options(populate_existing=True))
+            decision_now = utc_now()
             if (submission.status == 'started' and submission.expires_at
-                    and as_utc(submission.expires_at) <= utc_now()):
-                _auto_submit(submission, db, utc_now())
+                    and as_utc(submission.expires_at) <= decision_now):
+                _auto_submit(submission, db, decision_now)
                 db.refresh(submission)
 
     summary = build_student_exam_summary(exam, submission, db, now)
@@ -1287,7 +1290,6 @@ def extend_exam_submission(submission: ExamSubmission, minutes: int, actor: User
     from app.services.time_utils import as_utc, utc_now
     settings = settings or get_settings()
     cap = int(getattr(settings, "exam_extension_max_minutes", 60))
-    now = utc_now()
     locked = db.scalar(
         select(ExamSubmission)
         .where(ExamSubmission.id == submission.id)
@@ -1297,6 +1299,9 @@ def extend_exam_submission(submission: ExamSubmission, minutes: int, actor: User
     if locked is None:
         raise api_error(404, "SUBMISSION_NOT_FOUND", "考试提交不存在")
     submission = locked
+    # 06.1: decide expiry with the time observed AFTER acquiring the answer
+    # sheet lock. Waiting on the lock may have crossed the deadline.
+    now = utc_now()
     if submission.status != "started":
         raise api_error(409, "SUBMISSION_NOT_ACTIVE", "仅进行中的考试可以延长时间")
     if not submission.expires_at or as_utc(submission.expires_at) <= now:
@@ -1342,12 +1347,14 @@ def takeover_exam_session(db, exam: Exam, student: User, *, expected_write_gener
     expected_write_generation 已过期，直接 409 DEVICE_SUPERSEDED。
     """
     from app.services.time_utils import as_utc, utc_now
-    now = utc_now()
     sub = db.scalar(select(ExamSubmission).where(
         ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id)
         .with_for_update().execution_options(populate_existing=True))
     if not sub:
         raise api_error(403, "EXAM_NOT_STARTED", "请先开始考试")
+    # 06.1: the lock may have been waited past the deadline; judge with the
+    # fresh timestamp after locking so takeover never extends an expired sheet.
+    now = utc_now()
     if sub.status != "started":
         raise api_error(409, "SUBMISSION_NOT_ACTIVE", "考试已交卷，不能换机接管")
     if sub.expires_at and as_utc(sub.expires_at) <= now:

@@ -62,6 +62,13 @@ def main():
         return
     client = redis.Redis.from_url(settings.redis_url, decode_responses=True,
         socket_connect_timeout=2, socket_timeout=3)
+    from app.services.worker_heartbeat import WorkerHeartbeat
+
+    heartbeat = WorkerHeartbeat(
+        "lab", ["lab-runs"], settings=settings,
+        session_factory=SessionLocal, redis_client=client,
+    )
+    heartbeat.start()
     subscription = None
     futures = set()
     scan = ClaimScanState()
@@ -76,6 +83,7 @@ def main():
     try:
         while True:
             futures = {future for future in futures if not future.done()}
+            heartbeat.sync_active(len(futures))
             try:
                 with SessionLocal() as db:
                     recover_runs(db, settings, recovery_scan)
@@ -103,6 +111,7 @@ def main():
                         claimed = claim_run(db, settings, scan)
                 if claimed:
                     futures.add(pool.submit(_process, SessionLocal, *claimed, settings))
+                    heartbeat.sync_active(len(futures))
                     continue
                 if subscription is None:
                     subscription = client.pubsub(ignore_subscribe_messages=True)
@@ -122,6 +131,7 @@ def main():
     except KeyboardInterrupt:
         logger.info("Lab worker is shutting down after current jobs")
     finally:
+        heartbeat.stop()
         if subscription is not None:
             subscription.close()
         client.close()
@@ -129,4 +139,8 @@ def main():
 
 
 if __name__ == "__main__":
+    from app.logging_config import setup_logging
+
+    _settings = get_settings()
+    setup_logging(_settings.environment, process_name="lab-worker", settings=_settings)
     main()

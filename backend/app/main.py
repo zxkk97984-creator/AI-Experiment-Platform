@@ -168,6 +168,7 @@ async def _practice_stats_recalc():
 async def lifespan(app):
     from app.redis_client import build_api_redis
     from app.services import op_metrics
+    from app.services.ops_runtime import start_ops_runtime
 
     settings = app.state.settings
     # 有界客户端：0.5s 连接/读取、0 重试、连接池 32（见 app/redis_client.py）
@@ -180,17 +181,24 @@ async def lifespan(app):
     expiry_task = asyncio.create_task(_expiry_scanner())
     cleanup_task = asyncio.create_task(_kernel_cleanup())
     practice_recalc_task = asyncio.create_task(_practice_stats_recalc())
+    ops_tasks = start_ops_runtime(settings, app.state.redis_client)
     # 指标聚合器：每进程唯一 flush 任务，每秒一次；关闭时限内 best-effort
     op_metrics.start_flush_task()
     try:
         yield
     finally:
-        tasks = [expiry_task, cleanup_task, practice_recalc_task]
+        tasks = [expiry_task, cleanup_task, practice_recalc_task, *ops_tasks]
         if startup_recover_task is not None:
             tasks.append(startup_recover_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            from app.services.monitoring_service import flush_metrics_to_db
+
+            await asyncio.to_thread(flush_metrics_to_db, None, settings)
+        except Exception:
+            pass
         await op_metrics.stop_flush_task()
         close = getattr(app.state.redis_client, "close", None)
         if close is not None:
@@ -212,27 +220,87 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.redis_client = None
 
     # Request ID 中间件 + 访问指标（TASK-029：状态类别/延迟，低基数路径模板）
-    from app.logging_config import set_request_id, setup_logging
+    from app.logging_config import (
+        get_client_request_id, sanitize_log_text, set_client_request_id,
+        set_request_id, set_task_context, setup_logging,
+    )
     setup_logging(settings.environment, process_name="api", settings=settings)
+    from app.services.instance_identity import get_instance_identity
+
+    identity = get_instance_identity(settings)
 
     @app.middleware("http")
     async def request_id_middleware(request: Request, call_next):
         from app.logging_config import _request_id_var
-        rid = request.headers.get("X-Request-ID", "") or str(uuid.uuid4())[:8]
+        # 服务端生成受控追踪编号；客户端传入值单独保存，不能冒充服务端身份。
+        rid = f"req_{uuid.uuid4().hex[:16]}"
+        incoming = (request.headers.get("X-Client-Request-ID")
+                    or request.headers.get("X-Request-ID") or "").strip()[:80]
+        client_rid = incoming if incoming and all(
+            ch.isalnum() or ch in "-_.:" for ch in incoming
+        ) else "-"
         request.state.request_id = rid
+        request.state.client_request_id = client_rid
         token = set_request_id(rid)
+        client_token = set_client_request_id(client_rid)
+        task_token = set_task_context(f"http:{rid}", "api")
         start = time.perf_counter()
         status_code = 500
         try:
+            # 维护停写：业务写请求受持久化维护状态约束（健康检查/运维控制接口除外）。
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                blocked = _maintenance_write_block(settings, request.url.path)
+                if blocked is not None:
+                    from fastapi.responses import JSONResponse as _JR
+                    status_code = 503
+                    response = _JR(
+                        status_code=503,
+                        content={"detail": {
+                            "code": "MAINTENANCE_IN_PROGRESS",
+                            "message": blocked.get("message") or "系统维护中，暂不受理新的写入",
+                            "fields": {"maintenance": blocked},
+                            "retryable": True,
+                        }},
+                        headers={"Retry-After": "30", "X-Request-ID": rid,
+                                 "X-Client-Request-ID": client_rid},
+                    )
+                    return response
             response = await call_next(request)
             status_code = response.status_code
             response.headers["X-Request-ID"] = rid
+            response.headers["X-Client-Request-ID"] = client_rid
+            response.headers["X-API-Version"] = identity.app_version
+            response.headers["X-Instance-Id"] = identity.instance_id
             return response
         finally:
             try:
                 record_request(request, status_code, start)
             finally:
                 _request_id_var.reset(token)
+                from app.logging_config import (
+                    reset_task_context, _client_request_id_var,
+                )
+                reset_task_context(task_token)
+                _client_request_id_var.reset(client_token)
+
+    def _maintenance_write_block(settings_obj, path: str):
+        if not getattr(settings_obj, "maintenance_enforce_writes", True):
+            return None
+        if (path.startswith("/api/v1/admin/maintenance")
+                or path.startswith("/api/v1/admin/monitoring")
+                or path.startswith("/api/v1/admin/alerts")
+                or path.startswith("/api/v1/admin/task-recovery")
+                or path in ("/api/v1/health/live", "/api/v1/health/ready")
+                or path == "/api/v1/auth/login"):
+            return None
+        try:
+            from app.services.maintenance_service import write_block_for_request
+            return write_block_for_request(settings_obj, path)
+        except ImportError:
+            return None
+        except Exception:
+            logger.warning("维护状态读取失败，按正常状态放行", exc_info=True)
+            return None
 
     def record_request(request: Request, status_code: int, start: float):
         latency_ms = (time.perf_counter() - start) * 1000
@@ -260,6 +328,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
         _http_metrics(status_class, latency_ms)
+        try:
+            from app.services import op_metrics as _ops_metrics
+            group = _ops_metrics.classify_endpoint(request.method, path_template or "")
+            _ops_metrics.record_request_metric(
+                group, status_code, latency_ms, version=identity.version_label,
+            )
+        except Exception:
+            logger.debug("明细指标记录失败", exc_info=True)
 
     app.add_middleware(
         CORSMiddleware,

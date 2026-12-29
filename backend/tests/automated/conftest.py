@@ -118,9 +118,21 @@ def _isolated_op_metrics_aggregator():
     """指标聚合器是进程级内存状态：每个用例前清空，避免跨用例累加。"""
     from app.services import op_metrics
 
+    try:
+        from app.services import maintenance_service, monitoring_service
+        monitoring_service.reset_monitoring_runtime()
+        maintenance_service.reset_cache()
+    except Exception:
+        pass
     op_metrics.reset_pending()
     yield
     op_metrics.reset_pending()
+    try:
+        from app.services import maintenance_service, monitoring_service
+        monitoring_service.reset_monitoring_runtime()
+        maintenance_service.reset_cache()
+    except Exception:
+        pass
 
 
 @pytest.fixture(scope="session")

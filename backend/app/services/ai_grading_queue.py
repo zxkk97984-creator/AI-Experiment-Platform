@@ -56,8 +56,28 @@ def enqueue_ai_grade(db: Session, redis_client: Redis, code_grade_id: int, *, co
 
 def wake_ai_grade(db: Session, redis_client: Redis, code_grade_id: int) -> None:
     """Best-effort wake-up after the durable business transaction commits."""
-    queue_name = queue_name_for_code_grade(db.get(CodeGrade, code_grade_id))
-    msg = json.dumps({"type": "ai_grade", "id": code_grade_id, "attempt": 0})
+    grade = db.get(CodeGrade, code_grade_id)
+    queue_name = queue_name_for_code_grade(grade)
+    trace_request_id = None
+    try:
+        from app.services.task_trace import current_client_request_id, current_request_id, record_task_link
+
+        trace_request_id = current_request_id()
+        task_type = "ai_grade_practice" if (grade is not None and grade.practice_submission_id) else "ai_grade_formal"
+        record_task_link(
+            db, task_type=task_type, task_id=code_grade_id,
+            idempotency_key=current_client_request_id(), request_id=trace_request_id,
+        )
+        db.commit()
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+    payload = {"type": "ai_grade", "id": code_grade_id, "attempt": 0}
+    if trace_request_id:
+        payload["request_id"] = trace_request_id
+    msg = json.dumps(payload)
     try:
         redis_client.rpush(queue_name, msg)
     except Exception:
