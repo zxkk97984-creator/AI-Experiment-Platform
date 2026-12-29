@@ -52,6 +52,8 @@ class ConfirmIn(BaseModel):
     role: str = Field(min_length=1, max_length=40)
     boot_id: str | None = Field(default=None, max_length=64)
     version: str | None = Field(default=None, max_length=64)
+    generation: int | None = Field(default=None, ge=1)
+    expected_generation: int | None = Field(default=None, ge=1)
 
 
 @router.post("/confirm")
@@ -61,7 +63,10 @@ def confirm(
     settings: Settings = Depends(get_settings),
     _: User = Depends(require_ops_permission("maintenance:switch")),
 ):
+    expected_generation = (
+        payload.generation if payload.generation is not None else payload.expected_generation
+    )
     return maintenance_service.confirm_generation(
         db, settings=settings, role=payload.role, boot_id=payload.boot_id,
-        version=payload.version,
+        version=payload.version, expected_generation=expected_generation,
     )

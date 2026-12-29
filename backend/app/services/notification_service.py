@@ -564,11 +564,20 @@ def _work_contexts(db: Session, rows) -> dict[int, dict]:
 def list_notifications(
     db: Session, user: User, unread_only: bool = False,
     page: int = 1, page_size: int = 20,
-    notification_type: str | None = None,
+    notification_type: str | None = None, *, settings=None,
 ) -> NotificationListRead:
-    sync_user_notifications(db, user)
-    # 列表复核：即便物化/同步过程未覆盖，也按原公告的生效窗口与受众再过滤一次。
-    revalidate_persisted_announcement_notifications(db, user)
+    from app.services.maintenance_service import maintenance_active
+
+    if settings is None:
+        from app.config import get_settings
+
+        settings = get_settings()
+    # GET-triggered notification materialization is a write side effect; while
+    # maintenance is active the list stays readable but performs no writes.
+    if not maintenance_active(settings, db=db):
+        sync_user_notifications(db, user)
+        # 列表复核：即便物化/同步过程未覆盖，也按原公告的生效窗口与受众再过滤一次。
+        revalidate_persisted_announcement_notifications(db, user)
 
     page = max(int(page or 1), 1)
     page_size = min(max(int(page_size or 20), 1), NOTIFICATION_PAGE_SIZE_MAX)

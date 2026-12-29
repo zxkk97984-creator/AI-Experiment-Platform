@@ -5,6 +5,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy.orm import Session
 
+from app.config import Settings, get_settings
 from app.dependencies import get_db, require_roles
 from app.errors import api_error
 from app.models import User
@@ -25,6 +26,7 @@ def get_notifications(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("teacher", "student")),
 ):
     return list_notifications(
@@ -34,6 +36,7 @@ def get_notifications(
         page=page,
         page_size=page_size,
         notification_type=None if type in (None, "all") else type,
+        settings=settings,
     )
 
 

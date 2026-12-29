@@ -447,6 +447,15 @@ def execute_recovery(
         from app.config import get_settings
 
         settings = get_settings()
+    from app.services.maintenance_service import maintenance_active, current_maintenance_state
+
+    if maintenance_active(settings, db=db):
+        raise api_error(
+            503, "MAINTENANCE_IN_PROGRESS",
+            "系统维护中：暂停任务恢复与重试，等待维护完成",
+            fields={"maintenance": current_maintenance_state(settings, db=db)},
+            retryable=True,
+        )
     reason = (reason or "").strip()
     if len(reason) < 2:
         raise api_error(422, "REASON_REQUIRED", "恢复操作必须填写原因")

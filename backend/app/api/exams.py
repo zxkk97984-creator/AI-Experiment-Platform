@@ -795,6 +795,7 @@ def get_exam_session(
     exam_id: int,
     request: Request,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("student")),
 ):
     exam = require_exam(exam_id, db)
@@ -802,7 +803,9 @@ def get_exam_session(
         raise api_error(403, "EXAM_NOT_AVAILABLE", "考试未发布或无权参加")
     if not student_in_exam_audience(db, exam, current_user.id):
         raise api_error(403, "NOT_IN_EXAM_AUDIENCE", "你不在本次考试范围内")
-    payload = _with_submission_aliases(build_student_exam_session(exam, current_user, db))
+    payload = _with_submission_aliases(
+        build_student_exam_session(exam, current_user, db, settings=settings)
+    )
     return _with_exam_device_access(payload, exam_id=exam_id, request=request, db=db)
 
 
@@ -954,7 +957,9 @@ def start_exam(
     )
     if issued_token:
         _set_exam_device_cookie(response, exam_id, issued_token, settings)
-    result = _with_submission_aliases(build_student_exam_session(exam, current_user, db))
+    result = _with_submission_aliases(
+        build_student_exam_session(exam, current_user, db, settings=settings)
+    )
     return _with_exam_device_access(result, exam_id=exam_id, request=request, db=db,
                                     token_override=issued_token)
 
@@ -985,6 +990,7 @@ def takeover_exam(
         db, exam, current_user,
         expected_write_generation=payload.expected_write_generation,
         device_id=payload.device_id, ip_hash=ip_hash, ua_hash=ua_hash,
+        settings=settings,
     )
     token = result.get("submission", {}).pop("device_token", None)
     if not token:
@@ -1019,7 +1025,7 @@ def submit_exam(
         if historical_exam is not None:
             _delete_exam_device_cookie(response, exam_id, settings)
             result = _with_submission_aliases(
-                build_student_exam_session(historical_exam, current_user, db))
+                build_student_exam_session(historical_exam, current_user, db, settings=settings))
             return _with_exam_device_access(result, exam_id=exam_id, request=request, db=db)
     exam = require_exam(exam_id, db)
     course = db.get(Course, exam.course_id)
@@ -1041,15 +1047,19 @@ def submit_exam(
     # 幂等：重复提交返回当前状态，不报错（review_required 不自动重试）
     if sub.status in ("submitted", "grading", "graded", "review_required"):
         _delete_exam_device_cookie(response, exam_id, settings)
-        result = _with_submission_aliases(build_student_exam_session(exam, current_user, db))
+        result = _with_submission_aliases(
+            build_student_exam_session(exam, current_user, db, settings=settings)
+        )
         return _with_exam_device_access(result, exam_id=exam_id, request=request, db=db)
     ip_hash, ua_hash = _client_fingerprint(request, settings)
     svc_submit_exam(exam, current_user, db,
                     expected_write_generation=payload.expected_write_generation,
                     device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
-                    ip_hash=ip_hash, ua_hash=ua_hash)
+                    ip_hash=ip_hash, ua_hash=ua_hash, settings=settings)
     _delete_exam_device_cookie(response, exam_id, settings)
-    result = _with_submission_aliases(build_student_exam_session(exam, current_user, db))
+    result = _with_submission_aliases(
+        build_student_exam_session(exam, current_user, db, settings=settings)
+    )
     return _with_exam_device_access(result, exam_id=exam_id, request=request, db=db)
 
 
@@ -1059,6 +1069,7 @@ def retry_exam_submission(
     submission_id: int,
     payload: ExamRetryRequest,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
     """显式重试 review_required 的考试提交（教师/管理员受控入口）"""
@@ -1067,18 +1078,21 @@ def retry_exam_submission(
     sub = db.get(ExamSubmission, submission_id)
     if not sub or sub.exam_id != exam_id:
         raise api_error(404, "SUBMISSION_NOT_FOUND", "考试提交不存在")
-    return retry_exam_submission_service(submission_id, payload.answer_ids, current_user, db)
+    return retry_exam_submission_service(
+        submission_id, payload.answer_ids, current_user, db, settings=settings,
+    )
 
 
 @router.post("/{exam_id}/review-release", response_model=ExamRead)
 def publish_exam_review(
     exam_id: int,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
     exam = require_exam(exam_id, db)
     ensure_exam_manager(exam, current_user)
-    return release_exam_review(exam, current_user, db)
+    return release_exam_review(exam, current_user, db, settings=settings)
 
 
 @router.patch("/{exam_id}/submissions/{submission_id}/extend", response_model=ExamSubmissionRead)
@@ -1140,6 +1154,7 @@ def force_submit_submission(
     exam_id: int,
     submission_id: int,
     db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
     current_user: User = Depends(require_roles("teacher", "admin")),
 ):
     exam = require_exam(exam_id, db)
@@ -1147,7 +1162,7 @@ def force_submit_submission(
     submission = db.get(ExamSubmission, submission_id)
     if not submission or submission.exam_id != exam_id:
         raise api_error(404, "SUBMISSION_NOT_FOUND", "考试提交不存在")
-    return force_submit_exam_submission(submission, current_user, db)
+    return force_submit_exam_submission(submission, current_user, db, settings=settings)
 
 
 @router.get("/{exam_id}/makeup-candidates")
@@ -1813,7 +1828,12 @@ def update_exam_question_score(
 # ── 考试题目管理 ──
 
 @router.get("/{exam_id}/questions", response_model=PaginatedResponse)
-def get_questions(exam_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def get_questions(
+    exam_id: int,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    current_user: User = Depends(get_current_user),
+):
     exam = require_exam(exam_id, db)
     if current_user.role == "student":
         # 学生必须已选课且考试已发布
@@ -1825,7 +1845,7 @@ def get_questions(exam_id: int, db: Session = Depends(get_db), current_user: Use
             raise api_error(403, "FORBIDDEN", "没有权限查看该考试")
         if not student_in_exam_audience(db, exam, current_user.id):
             raise api_error(403, "NOT_IN_EXAM_AUDIENCE", "你不在本次考试范围内")
-        session = build_student_exam_session(exam, current_user, db)
+        session = build_student_exam_session(exam, current_user, db, settings=settings)
         if not session["questions"]:
             raise api_error(403, "EXAM_NOT_STARTED", "请先开始考试或等待教师发布讲评")
         return PaginatedResponse(
@@ -1961,7 +1981,7 @@ def put_answer(exam_id: int, question_id: int, payload: dict, request: Request,
         ans = save_answer(db, exam_id, question_id, current_user, payload,
                           expected_write_generation=expected_generation,
                           device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
-                          ip_hash=ip_hash, ua_hash=ua_hash)
+                          ip_hash=ip_hash, ua_hash=ua_hash, settings=settings)
     except HTTPException as exc:
         code = exc.detail.get("code") if isinstance(exc.detail, dict) else "HTTP_ERROR"
         code = str(code or "HTTP_ERROR")
@@ -2033,6 +2053,7 @@ def put_answers_batch(
             device_token=request.cookies.get(_exam_device_cookie_name(exam_id)),
             ip_hash=ip_hash, ua_hash=ua_hash,
             events=[item.model_dump() for item in payload.events],
+            settings=settings,
         )
     except HTTPException as exc:
         code = exc.detail.get("code") if isinstance(exc.detail, dict) else "HTTP_ERROR"

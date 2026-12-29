@@ -41,44 +41,53 @@ async def _run_sync_in_thread(func, *args, **kwargs):
     return await asyncio.to_thread(func, *args, **kwargs)
 
 
-def _scan_expired_exams_once(owner_id: str):
+def _scan_expired_exams_once(owner_id: str, settings=None):
     from app.config import get_settings
     from app.services.maintenance_service import consumption_paused
     from app.services.scheduler_lease import try_acquire_lease
     from app.services.time_utils import utc_now
 
-    if consumption_paused(get_settings()):
-        return None
+    settings = settings or get_settings()
     with SessionLocal() as db:
+        if consumption_paused(settings, db=db):
+            return None
+        db.rollback()
         if not try_acquire_lease(db, "exam-expiry", owner_id, ttl_seconds=20):
             return None
-        return scan_expired_exams(db, utc_now())
+        return scan_expired_exams(db, utc_now(), settings=settings)
 
 
-def _recover_kernels_once():
+def _recover_kernels_once(settings=None):
+    from app.config import get_settings
     from app.services.kernel_manager import get_kernel_manager
+    from app.services.maintenance_service import consumption_paused
 
+    settings = settings or get_settings()
+    if consumption_paused(settings):
+        return None
     try:
         get_kernel_manager().recover_from_docker(resource_factory=SessionLocal)
     except Exception:
         logger.warning("启动恢复 Docker 内核会话失败（将由定期清理兜底）", exc_info=True)
 
 
-def _cleanup_kernel_once(owner_id: str):
+def _cleanup_kernel_once(owner_id: str, settings=None):
     from app.config import get_settings
     from app.services.kernel_manager import get_kernel_manager
     from app.services.maintenance_service import consumption_paused
     from app.services.scheduler_lease import try_acquire_lease
 
-    if consumption_paused(get_settings()):
-        return None
+    settings = settings or get_settings()
     with SessionLocal() as db:
+        if consumption_paused(settings, db=db):
+            return None
+        db.rollback()
         # 多 API 实例下同一时刻只有一个实例执行内核清理（本协程此前是唯一无租约的后台任务）
         if not try_acquire_lease(db, "kernel-cleanup", owner_id, ttl_seconds=240):
             return None
         # 有在途执行的内核不会被回收（cleanup_idle 内部查 kernel_executions）
         get_kernel_manager().cleanup_idle(
-            max_idle_seconds=get_settings().kernel_idle_seconds,
+            max_idle_seconds=settings.kernel_idle_seconds,
             db=db,
             resource_factory=SessionLocal,
             scan_orphans=True,
@@ -104,7 +113,7 @@ def _normalize_detail(detail):
     return {"code": "ERROR", "message": str(detail), "fields": {}}
 
 
-async def _expiry_scanner():
+async def _expiry_scanner(settings=None):
     """定期扫描：过期考试自动交卷 + grading finalize（约 5 秒一轮）。
 
     多 API 实例下通过 exam-expiry DB 租约保证同一时刻只有一个实例执行；
@@ -114,6 +123,7 @@ async def _expiry_scanner():
     import os
     import socket
     import uuid
+    settings = settings or get_settings()
     # owner 每进程唯一：hostname + pid + 随机实例 ID
     # （同机多 API 进程若只含 hostname 会共享 owner，导致同时续租同时扫描）
     _instance_id = uuid.uuid4().hex[:8]
@@ -121,39 +131,43 @@ async def _expiry_scanner():
     while True:
         try:
             await asyncio.sleep(5)
-            metrics = await _run_sync_in_thread(_scan_expired_exams_once, owner_id)
+            metrics = await _run_sync_in_thread(_scan_expired_exams_once, owner_id, settings)
             if metrics and any(v > 0 for v in metrics.values()):
                 logger.info("考试扫描: %s", metrics)
         except Exception:
             logger.exception("过期考试扫描异常")
 
 
-async def _kernel_cleanup():
+async def _kernel_cleanup(settings=None):
     """定期清理空闲 Kernel session（多副本 DB 租约互斥）"""
     import os
     import socket
     import uuid
+    settings = settings or get_settings()
 
     owner_id = f"api:{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
     while True:
         try:
             await asyncio.sleep(300)  # 每 5 分钟扫描一次；空闲阈值由 kernel_idle_seconds 决定
-            await _run_sync_in_thread(_cleanup_kernel_once, owner_id)
+            await _run_sync_in_thread(_cleanup_kernel_once, owner_id, settings)
         except Exception:
             logger.exception("Kernel 清理异常")
 
 
-def _recalc_practice_stats_once(owner_id: str):
+def _recalc_practice_stats_once(owner_id: str, settings=None):
+    from app.config import get_settings
     from app.services.maintenance_service import consumption_paused
     from app.services.practice_recalc_job import run_recalc
 
-    if consumption_paused(get_settings()):
-        return None
+    settings = settings or get_settings()
     with SessionLocal() as db:
+        if consumption_paused(settings, db=db):
+            return None
+        db.rollback()
         return run_recalc(db, owner_id=owner_id)
 
 
-async def _practice_stats_recalc():
+async def _practice_stats_recalc(settings=None):
     """定期重算练习统计/榜单快照（多副本 DB 租约互斥，重算幂等可重入）
 
     请求路径只读 practice_student_stats 快照，不在请求里聚合全表；间隔见
@@ -162,14 +176,15 @@ async def _practice_stats_recalc():
     import os
     import socket
     import uuid
+    settings = settings or get_settings()
 
     owner_id = f"api:{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
     while True:
         try:
-            interval = max(30.0, float(get_settings().practice_stats_recalc_seconds))
+            interval = max(30.0, float(settings.practice_stats_recalc_seconds))
             await asyncio.sleep(interval)
-            if get_settings().practice_stats_recalc_enabled:
-                await _run_sync_in_thread(_recalc_practice_stats_once, owner_id)
+            if settings.practice_stats_recalc_enabled:
+                await _run_sync_in_thread(_recalc_practice_stats_once, owner_id, settings)
         except Exception:
             logger.exception("练习统计重算异常")
 
@@ -184,13 +199,13 @@ async def lifespan(app):
     # 有界客户端：0.5s 连接/读取、0 重试、连接池 32（见 app/redis_client.py）
     app.state.redis_client = build_api_redis(settings)
     startup_recover_task = (
-        asyncio.create_task(_run_sync_in_thread(_recover_kernels_once))
+        asyncio.create_task(_run_sync_in_thread(_recover_kernels_once, settings))
         if getattr(settings, "judge_use_docker", False)
         else None
     )
-    expiry_task = asyncio.create_task(_expiry_scanner())
-    cleanup_task = asyncio.create_task(_kernel_cleanup())
-    practice_recalc_task = asyncio.create_task(_practice_stats_recalc())
+    expiry_task = asyncio.create_task(_expiry_scanner(settings))
+    cleanup_task = asyncio.create_task(_kernel_cleanup(settings))
+    practice_recalc_task = asyncio.create_task(_practice_stats_recalc(settings))
     ops_tasks = start_ops_runtime(settings, app.state.redis_client)
     # 指标聚合器：每进程唯一 flush 任务，每秒一次；关闭时限内 best-effort
     op_metrics.start_flush_task()
@@ -204,9 +219,11 @@ async def lifespan(app):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
+            from app.services.maintenance_service import consumption_paused
             from app.services.monitoring_service import flush_metrics_to_db
 
-            await asyncio.to_thread(flush_metrics_to_db, None, settings)
+            if not consumption_paused(settings, db=None):
+                await asyncio.to_thread(flush_metrics_to_db, None, settings)
         except Exception:
             pass
         await op_metrics.stop_flush_task()
@@ -296,21 +313,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def _maintenance_write_block(settings_obj, path: str):
         if not getattr(settings_obj, "maintenance_enforce_writes", True):
             return None
-        if (path.startswith("/api/v1/admin/maintenance")
-                or path.startswith("/api/v1/admin/monitoring")
-                or path.startswith("/api/v1/admin/alerts")
-                or path.startswith("/api/v1/admin/task-recovery")
-                or path in ("/api/v1/health/live", "/api/v1/health/ready")
-                or path == "/api/v1/auth/login"):
-            return None
         try:
             from app.services.maintenance_service import write_block_for_request
             return write_block_for_request(settings_obj, path)
-        except ImportError:
-            return None
         except Exception:
-            logger.warning("维护状态读取失败，按正常状态放行", exc_info=True)
-            return None
+            logger.warning("维护状态读取失败，按停写保护处理", exc_info=True)
+            return {
+                "state": "unknown",
+                "label": "控制面不可用",
+                "operation_id": None,
+                "generation": None,
+                "message": "系统维护中：维护控制面暂不可用，暂停业务写入，请稍后重试",
+                "retry_after_seconds": 30,
+            }
 
     def record_request(request: Request, status_code: int, start: float):
         latency_ms = (time.perf_counter() - start) * 1000

@@ -404,6 +404,29 @@ def reject_superseded_write(db, submission, *, source: str) -> None:
     raise api_error(409, "DEVICE_SUPERSEDED", "本设备已失去答题写入权限，请在新设备继续作答")
 
 
+def _guard_exam_maintenance(db, settings=None, *, paused_only: bool, message: str) -> None:
+    """Enforce the persistent maintenance policy inside exam service entry points.
+
+    HTTP middleware already rejects frozen business writes; direct service
+    callers (background paths, scripts, tests) must observe the same boundary.
+    """
+    from app.services.maintenance_service import (
+        consumption_paused, current_maintenance_state, maintenance_active,
+    )
+
+    settings = settings or get_settings()
+    blocked = (
+        consumption_paused(settings, db=db) if paused_only
+        else maintenance_active(settings, db=db)
+    )
+    if blocked:
+        raise api_error(
+            503, "MAINTENANCE_IN_PROGRESS", message,
+            fields={"maintenance": current_maintenance_state(settings, db=db)},
+            retryable=True,
+        )
+
+
 def require_exam_device_write(db, submission, *, expected_write_generation: int,
                               device_token: str | None, source: str) -> None:
     """Require both the current write generation and its HttpOnly device credential."""
@@ -425,6 +448,10 @@ def require_exam_device_write(db, submission, *, expected_write_generation: int,
 
 def start_exam(exam, student, db, *, settings=None, return_device_token: bool = False):
     from app.services.time_utils import as_utc, utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=False,
+        message="系统维护中：暂停新增任务与写入，在考答卷保存与交卷不受影响",
+    )
     exam = require_student_task_write(db, exam, student)
     now = utc_now()
     existing = db.scalar(select(ExamSubmission).where(
@@ -483,8 +510,12 @@ def start_exam(exam, student, db, *, settings=None, return_device_token: bool = 
 
 
 def save_answer(db, exam_id, question_id, student, payload, *, expected_write_generation,
-                device_token=None, ip_hash=None, ua_hash=None):
+                device_token=None, ip_hash=None, ua_hash=None, settings=None):
     from app.services.time_utils import as_utc, utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
     exam = db.get(Exam, exam_id)
     if not exam:
         raise api_error(404, 'EXAM_NOT_FOUND', '考试不存在')
@@ -550,9 +581,14 @@ def save_answer(db, exam_id, question_id, student, payload, *, expected_write_ge
 
 
 def save_answers_batch(db, exam, student, items, *, expected_write_generation,
-                        device_token=None, ip_hash=None, ua_hash=None, events=None):
+                        device_token=None, ip_hash=None, ua_hash=None, events=None,
+                        settings=None):
     """一次锁定事务内保存整批答案，不再逐题提交。"""
     from app.services.time_utils import as_utc, utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
 
     raw_items = [item.model_dump(exclude_none=True) if hasattr(item, 'model_dump') else dict(item)
                  for item in (items or [])]
@@ -660,7 +696,7 @@ def save_answers_batch(db, exam, student, items, *, expected_write_generation,
 
 
 def submit_exam(exam, student, db, *, expected_write_generation, device_token=None,
-                ip_hash=None, ua_hash=None):
+                ip_hash=None, ua_hash=None, settings=None):
     """交卷：CAS 认领 → 评分准备 → 入队 Redis → 汇总成绩。
 
     幂等：已 submitted/grading/graded/review_required 的提交直接返回
@@ -668,6 +704,10 @@ def submit_exam(exam, student, db, *, expected_write_generation, device_token=No
     写入代次不匹配（换机后的旧设备）→ 409 DEVICE_SUPERSEDED，不改任何状态。
     """
     from app.services.time_utils import as_utc, utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
     now = utc_now()
     sub = db.scalar(select(ExamSubmission).where(
         ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id))
@@ -813,7 +853,8 @@ def _finalize_grade(sub, score, db):
         db.add(ExamGrade(exam_id=sub.exam_id, student_id=sub.student_id, score=float(score)))
 
 
-def retry_exam_submission(submission_id: int, answer_ids: list[int], actor, db):
+def retry_exam_submission(submission_id: int, answer_ids: list[int], actor, db, *,
+                          settings=None):
     """显式重试 review_required 的考试提交（管理员/教师受控入口）。
 
     前置条件（全部满足才重置；配置缺失直接拒绝，避免第二轮无限失败）：
@@ -825,6 +866,10 @@ def retry_exam_submission(submission_id: int, answer_ids: list[int], actor, db):
     score 保持 NULL。清空父 review 字段并转 grading；事务提交后再统一入队。
     """
     from app.services.time_utils import utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=False,
+        message="系统维护中：暂停新增任务与写入，在考答卷保存与交卷不受影响",
+    )
 
     sub = db.scalar(
         select(ExamSubmission).where(ExamSubmission.id == submission_id).with_for_update()
@@ -1135,7 +1180,9 @@ def exam_score_visible_at(
     return max((value for value in (published_at, graded_at) if value is not None), default=None)
 
 
-def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
+def build_student_exam_session(
+    exam: Exam, student: User, db: Session, *, settings=None
+) -> dict:
     """统一构建候考、作答恢复与结果页会话；任何正确答案公开都在此处集中控制。"""
     from app.services.time_utils import as_utc, utc_now
     now = utc_now()
@@ -1146,8 +1193,11 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
     from app.config import get_settings
     from app.services.maintenance_service import consumption_paused
 
+    if settings is None:
+        settings = get_settings()
     if (submission is not None and submission.status == "started" and submission.expires_at
-            and as_utc(submission.expires_at) <= now and not consumption_paused(get_settings())):
+            and as_utc(submission.expires_at) <= now
+            and not consumption_paused(settings, db=db)):
         try:
             require_student_task_write(db, exam, student)
         except HTTPException as exc:
@@ -1255,8 +1305,12 @@ def _apply_frozen_shuffle(submission: ExamSubmission | None, payloads: list[dict
     return ordered
 
 
-def release_exam_review(exam: Exam, actor: User, db: Session) -> Exam:
+def release_exam_review(exam: Exam, actor: User, db: Session, *, settings=None) -> Exam:
     from app.services.time_utils import as_utc, utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
     now = utc_now()
     db.refresh(exam, with_for_update=True)
     if exam.status != 'published':
@@ -1293,6 +1347,10 @@ def extend_exam_submission(submission: ExamSubmission, minutes: int, actor: User
     """教师延时——明确、留痕的例外：写 AuditEvent + exam_events，且累计不得超过配置上限。"""
     from app.services.time_utils import as_utc, utc_now
     settings = settings or get_settings()
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
     cap = int(getattr(settings, "exam_extension_max_minutes", 60))
     locked = db.scalar(
         select(ExamSubmission)
@@ -1344,13 +1402,18 @@ def extend_exam_submission(submission: ExamSubmission, minutes: int, actor: User
 
 
 def takeover_exam_session(db, exam: Exam, student: User, *, expected_write_generation: int,
-                          device_id: str | None = None, ip_hash=None, ua_hash=None) -> dict:
+                          device_id: str | None = None, ip_hash=None, ua_hash=None,
+                          settings=None) -> dict:
     """换机接管：二次验密后提升写入代次，旧设备立即失去写入权限，剩余时间不重置。
 
     代次 CAS 保证两设备并发接管只有一个成功：行锁串行化后，第二个请求的
     expected_write_generation 已过期，直接 409 DEVICE_SUPERSEDED。
     """
     from app.services.time_utils import as_utc, utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
     sub = db.scalar(select(ExamSubmission).where(
         ExamSubmission.exam_id == exam.id, ExamSubmission.student_id == student.id)
         .with_for_update().execution_options(populate_existing=True))
@@ -1412,8 +1475,13 @@ def takeover_exam_session(db, exam: Exam, student: User, *, expected_write_gener
     }
 
 
-def force_submit_exam_submission(submission: ExamSubmission, actor: User, db: Session) -> ExamSubmission:
+def force_submit_exam_submission(submission: ExamSubmission, actor: User, db: Session,
+                                 *, settings=None) -> ExamSubmission:
     from app.services.time_utils import utc_now
+    _guard_exam_maintenance(
+        db, settings, paused_only=True,
+        message="系统维护中：业务写入已暂停，等待维护完成",
+    )
     if submission.status != "started":
         return submission
     _auto_submit(submission, db, utc_now(), reason="teacher_forced")
@@ -1573,7 +1641,7 @@ def _save_scan_cursor(db, name: str, last_id: int, previous: int) -> None:
     db.commit()
 
 
-def scan_expired_exams(db, now) -> dict:
+def scan_expired_exams(db, now, *, settings=None) -> dict:
     """扫描：过期自动交卷 + submitted 崩溃恢复 + grading finalize（多实例 CAS 安全）。
 
     职责边界：只做 exam expiry/finalization 扫描，不做 judge recovery
@@ -1592,10 +1660,13 @@ def scan_expired_exams(db, now) -> dict:
     from datetime import timedelta as _td
     from app.services.time_utils import as_utc
     from app.services.exam_grading import finalize_if_ready
+    from app.services.maintenance_service import consumption_paused
 
     metrics = {"expired_claimed": 0, "auto_submitted": 0, "submitted_resumed": 0,
                "graded": 0, "review_required": 0, "waiting": 0, "noop": 0,
                "truncated": False}
+    if consumption_paused(settings, db=db):
+        return metrics
 
     def _finish_read_txn():
         if db.in_transaction():

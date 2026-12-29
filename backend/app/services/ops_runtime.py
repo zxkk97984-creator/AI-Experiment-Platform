@@ -24,7 +24,8 @@ def _paused(settings) -> bool:
     try:
         return consumption_paused(settings)
     except Exception:
-        return False
+        # A broken control plane must not let background writes through.
+        return True
 
 
 async def _flush_loop(settings) -> None:
@@ -68,6 +69,8 @@ def _evaluate_alerts_once(settings, owner_id: str) -> dict:
     from app.services.alert_engine import evaluate_alerts
     from app.services.scheduler_lease import try_acquire_lease
 
+    if _paused(settings):
+        return {"skipped": True, "reason": "maintenance"}
     with SessionLocal() as db:
         if not try_acquire_lease(db, "alert-evaluation", owner_id, ttl_seconds=60):
             return {"skipped": True}
@@ -79,6 +82,8 @@ def _deliver_notifications_once(settings, owner_id: str) -> dict:
     from app.services.alert_notifier import deliver_pending_notifications
     from app.services.scheduler_lease import try_acquire_lease
 
+    if _paused(settings):
+        return {"skipped": True, "reason": "maintenance"}
     with SessionLocal() as db:
         if not try_acquire_lease(db, "alert-delivery", owner_id, ttl_seconds=60):
             return {"skipped": True}
