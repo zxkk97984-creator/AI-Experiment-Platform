@@ -21,7 +21,7 @@ from app.services.exam_service import (
 from app.services.time_utils import as_utc, utc_now
 from conftest import auth_header, login
 from test_exam_integrity import (
-    _CHOICE, _generation, _publish, _save_batch, _seed, _start,
+    _CHOICE, _generation, _publish, _save_batch, _seed, _start, _submit,
 )
 
 pytestmark = pytest.mark.mysql_concurrency
@@ -82,6 +82,31 @@ def _wait_blocked(thread, timeout=10.0):
     deadline = time.monotonic() + timeout
     while thread.is_alive() and time.monotonic() < deadline:
         time.sleep(0.05)
+
+
+def test_duplicate_receipt_releases_exam_lock_before_response(client, db_session_factory, mysql_env):
+    """A duplicated submission must not hold up the rest of the class."""
+    ctx = _seed(client, db_session_factory, tag="my_dupe", questions=_CHOICE)
+    _publish(client, ctx)
+    started = _start(client, ctx, ctx["student"])
+    sub_id = started["submission"]["id"]
+    generation = _generation(started)
+    with db_session_factory() as duplicate:
+        # Take the repeatable-read snapshot before the other request wins.
+        stale = duplicate.get(ExamSubmission, sub_id)
+        exam = duplicate.get(Exam, ctx["exam_id"])
+        student = duplicate.get(User, stale.student_id)
+        assert stale.status == "started"
+        first = _submit(client, ctx, ctx["student"], generation)
+        assert first.status_code == 201
+        receipt = submit_exam(exam, student, duplicate, expected_write_generation=generation)
+        assert receipt.id == first.json()["submission"]["id"] == sub_id
+        assert receipt.submission_reason == "manual"
+        # Keep the duplicate session open while another connection takes both locks.
+        with db_session_factory() as other:
+            for model, ident in ((Exam, ctx["exam_id"]), (ExamSubmission, sub_id)):
+                assert other.scalar(select(model.id).where(model.id == ident)
+                                    .with_for_update(nowait=True)) == ident
 
 
 def test_extend_waits_for_lock_then_sees_deadline(client, db_session_factory, mysql_env):
