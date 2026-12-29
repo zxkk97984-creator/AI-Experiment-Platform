@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import sys
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,10 +20,41 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import backup_consistent  # noqa: E402
+import backup_integrity  # noqa: E402
 import backup_sync_and_verify  # noqa: E402
+import reconcile_storage  # noqa: E402
 import reconcile_teaching_data  # noqa: E402
 import restore_isolated  # noqa: E402
 import verify_offsite_restore  # noqa: E402
+
+
+def _write_prunable_point(target: Path, name: str, *, instance_id: str, created_at: str) -> Path:
+    point = target / name
+    payload = b"select 1;\n"
+    (point / "database").mkdir(parents=True)
+    (point / "database" / "mysql.sql").write_bytes(payload)
+    manifest = {
+        "apiVersion": "dai.recovery-point/v1",
+        "recovery_point_id": name,
+        "created_at": created_at,
+        "instance_id": instance_id,
+        "database": {"engine": "sqlite"},
+        "redis": {"strategy": "not_captured"},
+        "encryption": {"required": False, "algorithm": "none", "key_ref": None},
+        "files": [{
+            "area": "database",
+            "relative_path": "database/mysql.sql",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+            "size": len(payload),
+            "encrypted": False,
+        }],
+        "total_plaintext_bytes": len(payload),
+    }
+    manifest["manifest_self_sha256"] = backup_integrity.canonical_manifest_digest(manifest)
+    (point / "recovery-point-manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    return point
 
 
 def _make_sqlite(path: Path) -> None:
@@ -127,13 +161,27 @@ def test_chain_continuity_and_previous_version_retention(tmp_path, key_file):
 
     # 本地异机目标：同步并保留当前与上一恢复点，仅删除更早的已验证点
     target_dir = tmp_path / "offsite"
-    for name in ("rp-0", "rp-old", "rp-test-1"):
-        d = target_dir / name
-        d.mkdir(parents=True)
-        (d / "recovery-point-manifest.json").write_text("{}", encoding="utf-8")
+    for index, name in enumerate(("rp-0", "rp-old", "rp-test-1")):
+        _write_prunable_point(
+            target_dir, name, instance_id="default",
+            created_at=f"2026-12-2{index}T00:00:00+00:00",
+        )
     result = backup_sync_and_verify.prune_local(target_dir, keep_point_ids={"rp-test-1", "rp-0"})
     assert result["removed"] == ["rp-old"]
     assert (target_dir / "rp-0").exists() and (target_dir / "rp-test-1").exists()
+    # 损坏/未验证的恢复点不会被自动清理
+    tampered = _write_prunable_point(
+        tmp_path / "offsite2", "rp-tampered", instance_id="default",
+        created_at="2026-12-19T00:00:00+00:00",
+    )
+    (tampered / "database" / "mysql.sql").write_bytes(b"tampered-content")
+    result = backup_sync_and_verify.prune_local(
+        tmp_path / "offsite2", keep_point_ids={"rp-current"},
+        instance_id="default", retain=0,
+    )
+    assert result["removed"] == []
+    assert any(item.startswith("rp-tampered:") for item in result["kept_unverified"])
+    assert tampered.exists()
 
 
 def test_restore_rejects_unsafe_target_and_restores_isolated(tmp_path, key_file):
@@ -291,16 +339,465 @@ def test_prune_respects_instance_and_retained_points(tmp_path):
         ("rp-c", "inst-1", "2026-12-22T00:00:00+00:00"),
         ("rp-foreign", "inst-2", "2026-12-19T00:00:00+00:00"),
         ("rp-broken", "inst-1", "2026-12-18T00:00:00+00:00"),
+        ("rp-tampered", "inst-1", "2026-12-17T00:00:00+00:00"),
     ]:
-        d = target / name
-        d.mkdir(parents=True)
-        (d / "recovery-point-manifest.json").write_text(json.dumps({
-            "recovery_point_id": name, "instance_id": inst, "created_at": created,
-        }), encoding="utf-8")
+        _write_prunable_point(target, name, instance_id=inst, created_at=created)
     (target / "rp-broken" / "recovery-point-manifest.json").write_text("not-json", encoding="utf-8")
+    (target / "rp-tampered" / "database" / "mysql.sql").write_bytes(b"broken-bytes")
     result = backup_sync_and_verify.prune_local(
         target, keep_point_ids={"rp-c", "rp-b"}, prefix=None, instance_id="inst-1", retain=2,
     )
     assert sorted(result["removed"]) == ["rp-a"]
     assert (target / "rp-b").exists() and (target / "rp-c").exists()
     assert (target / "rp-foreign").exists() and (target / "rp-broken").exists()
+    assert (target / "rp-tampered").exists()
+
+
+def test_encrypted_archive_integrity_and_fail_closed_backup(tmp_path, key_file):
+    out_dir, manifest, _, _ = _create_point(tmp_path, key_file)
+    key = key_file[1]
+    encrypted_files = sorted(out_dir.rglob("*.enc"))
+    assert encrypted_files
+    target = encrypted_files[0]
+    original = target.read_bytes()
+    # 末尾追加垃圾数据必须被发现
+    target.write_bytes(original + b"garbage")
+    report = backup_sync_and_verify.verify_files(manifest, out_dir, key, sample_restore=False)
+    assert report["ok"] is False
+    with pytest.raises(ValueError):
+        backup_consistent.decrypt_file(target, tmp_path / "trailing.bin", key)
+    # 截断密文也必须被发现
+    target.write_bytes(original[:-1])
+    report = backup_sync_and_verify.verify_files(manifest, out_dir, key, sample_restore=False)
+    assert report["ok"] is False
+    target.write_bytes(original)
+
+    # 清单被篡改（未同步更新自校验摘要）必须被拒绝
+    tampered = json.loads(json.dumps(manifest))
+    tampered["files"][0]["sha256"] = "0" * 64
+    tampered_path = tmp_path / "tampered-manifest.json"
+    tampered_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError):
+        backup_sync_and_verify.load_manifest(tampered_path)
+    verify = backup_sync_and_verify.verify_files(tampered, out_dir, key)
+    assert verify["ok"] is False
+    assert any("自校验" in error for error in verify["errors"])
+
+    # 空清单/无数据库条目不得通过
+    empty_manifest = {"recovery_point_id": "empty", "files": []}
+    assert backup_sync_and_verify.verify_files(empty_manifest, out_dir, key)["ok"] is False
+    empty_path = tmp_path / "empty-manifest.json"
+    empty_path.write_text(json.dumps(empty_manifest), encoding="utf-8")
+    with pytest.raises(ValueError):
+        backup_sync_and_verify.load_manifest(empty_path)
+
+    # 请求归档的目录缺失时必须失败，且不残留明文数据库转储或清单
+    missing_out = tmp_path / "missing-backup"
+    with pytest.raises(FileNotFoundError):
+        backup_consistent.create_recovery_point(SimpleNamespace(
+            output_dir=str(missing_out), manifest_out=None, database_url=f"sqlite:///{tmp_path / 'source.db'}",
+            redis_url=None, skip_redis=True, files=[f"studio={tmp_path / 'does-not-exist'}"],
+            encrypt_key_file=str(key_file[0]), encrypt_key_env=None, key_version="k1",
+            require_encryption=True, instance_id="inst-test", recovery_point_id="rp-missing",
+            baseline=None, rpo_minutes=15,
+        ))
+    assert not (missing_out / "recovery-point-manifest.json").exists()
+    assert not any((missing_out / "database").glob("*")) if (missing_out / "database").exists() else True
+
+
+def test_verify_rejects_plaintext_entries_when_encryption_required(tmp_path):
+    db_path = tmp_path / "source.db"
+    _make_sqlite(db_path)
+    out_dir = tmp_path / "plain-backup"
+    backup_consistent.create_recovery_point(SimpleNamespace(
+        output_dir=str(out_dir), manifest_out=None, database_url=f"sqlite:///{db_path}",
+        redis_url=None, skip_redis=True, files=[], encrypt_key_file=None, encrypt_key_env=None,
+        key_version="v1", require_encryption=False, instance_id="inst-test",
+        recovery_point_id="rp-plain", baseline=None, rpo_minutes=15,
+    ))
+    manifest_path = out_dir / "recovery-point-manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["encryption"] = {"required": True, "algorithm": "AES-256-GCM", "key_ref": "k1"}
+    manifest["manifest_self_sha256"] = backup_integrity.canonical_manifest_digest(manifest)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    report = backup_sync_and_verify.run_verify(SimpleNamespace(
+        manifest=str(manifest_path), base_dir=str(out_dir), key_file=None, key_env=None,
+        previous_manifest=None, no_sample_restore=False,
+    ))
+    assert report["ok"] is False
+    assert any("要求加密" in error or "未加密" in error for error in report["errors"])
+
+
+def test_chain_and_sftp_validation_edges():
+    base_prev = {
+        "recovery_point_id": "rp-0",
+        "database": {"engine": "mysql", "binlog_end": {"file": "binlog.000002", "pos": 900}},
+    }
+    mismatched = {"recovery_point_id": "rp-1", "database": {"engine": "sqlite"}}
+    wrong_prefix = {
+        "recovery_point_id": "rp-2",
+        "database": {"engine": "mysql", "binlog_start": {"file": "mysql-bin.000003", "pos": 4}},
+    }
+    invalid_pos = {
+        "recovery_point_id": "rp-3",
+        "database": {"engine": "mysql", "binlog_start": {"file": "binlog.000003", "pos": 0}},
+    }
+    backwards_time = {
+        "recovery_point_id": "rp-4",
+        "created_at": "2026-12-01T00:00:00+00:00",
+        "database": {"engine": "mysql", "binlog_start": {"file": "binlog.000003", "pos": 4}},
+    }
+    prev_with_time = dict(base_prev, created_at="2026-12-02T00:00:00+00:00")
+    assert backup_sync_and_verify.verify_chain(mismatched, base_prev)["ok"] is False
+    assert backup_sync_and_verify.verify_chain(wrong_prefix, base_prev)["ok"] is False
+    assert backup_sync_and_verify.verify_chain(invalid_pos, base_prev)["ok"] is False
+    assert backup_sync_and_verify.verify_chain(backwards_time, prev_with_time)["ok"] is False
+    mysql_no_coord = {"recovery_point_id": "rp-5", "database": {"engine": "mysql"}}
+    assert backup_sync_and_verify.verify_chain(mysql_no_coord, None)["ok"] is False
+    assert backup_sync_and_verify.verify_chain(
+        {"recovery_point_id": "rp-6", "database": {"engine": "sqlite"}}, None
+    )["ok"] is True
+    assert backup_sync_and_verify._parse_sftp_target("user@host:/srv/backups") == ("user@host", "/srv/backups")
+    assert backup_sync_and_verify._parse_sftp_target("host:relative/path") is None
+    assert backup_sync_and_verify._parse_sftp_target("-oProxy=evil:/srv/backups") is None
+
+
+def test_verify_s3_detects_tampering_and_missing_digest(tmp_path, key_file):
+    boto3 = pytest.importorskip("boto3")
+    from moto import mock_aws
+
+    out_dir, manifest, _, _ = _create_point(tmp_path, key_file)
+    key = key_file[1]
+    args = SimpleNamespace(
+        s3_bucket="backup-bucket", s3_prefix=None, s3_endpoint_url=None, s3_region="us-east-1",
+        s3_access_key_env="DAI_BACKUP_S3_ACCESS_KEY_ID",
+        s3_secret_key_env="DAI_BACKUP_S3_SECRET_ACCESS_KEY",
+    )
+    with mock_aws():
+        client = boto3.client("s3", region_name="us-east-1")
+        client.create_bucket(Bucket="backup-bucket")
+        point_id = manifest["recovery_point_id"]
+        for name in ("recovery-point-manifest.json", *[e["relative_path"] for e in manifest["files"]]):
+            client.upload_file(str(out_dir / name), "backup-bucket", f"{point_id}/{name}")
+        ok = backup_sync_and_verify.verify_s3(manifest, args, key=key)
+        assert ok["ok"] is True, ok["errors"]
+        assert ok["verified_files"] == len(manifest["files"])
+        # 篡改异机对象后校验必须失败
+        first = manifest["files"][0]["relative_path"]
+        payload = (out_dir / first).read_bytes()
+        client.put_object(Bucket="backup-bucket", Key=f"{point_id}/{first}", Body=payload + b"x")
+        broken = backup_sync_and_verify.verify_s3(manifest, args, key=key)
+        assert broken["ok"] is False
+        # 清单缺失摘要字段（即使更新了自校验）也不得假通过
+        stripped = json.loads(json.dumps(manifest))
+        stripped["files"][0].pop("encrypted_sha256", None)
+        stripped["manifest_self_sha256"] = backup_integrity.canonical_manifest_digest(stripped)
+        assert backup_sync_and_verify.verify_s3(stripped, args, key=key)["ok"] is False
+
+
+def test_restore_target_isolation_and_preflight_protects_target(tmp_path, key_file):
+    out_dir, manifest, source_db, _ = _create_point(tmp_path, key_file)
+    manifest_path = out_dir / "recovery-point-manifest.json"
+    target_dir = tmp_path / "restore-isolated-target"
+    target_db = tmp_path / "restore-isolated.db"
+
+    def make_args(**overrides):
+        values = dict(
+            manifest=str(manifest_path), base_dir=str(out_dir), target_dir=str(target_dir),
+            target_database_url=f"sqlite:///{target_db}", key_file=str(key_file[0]), key_env=None,
+            confirm_isolated_target=True, confirm_consumers_paused=True, audit_only=False,
+            invalidate_sessions=False, keep_sessions=False, redis_data_dir=None,
+            api_url=None, report_token_env="X",
+        )
+        values.update(overrides)
+        return SimpleNamespace(**values)
+
+    # 标记只出现在主机/密码中不算目标数据库隔离
+    bad_marker = restore_isolated.validate_target(make_args(
+        target_database_url="mysql+pymysql://prod:test@test-host/prod_platform",
+    ), manifest)
+    assert any("目标数据库名必须包含" in error for error in bad_marker)
+    # sqlite 目标同样需要 isolation marker
+    no_marker_sqlite = restore_isolated.validate_target(make_args(
+        target_database_url=f"sqlite:///{tmp_path / 'prod.db'}",
+    ), manifest)
+    assert any("目标数据库名必须包含" in error for error in no_marker_sqlite)
+    # 目标目录/数据库不得位于恢复点目录内
+    inside = restore_isolated.validate_target(make_args(
+        target_dir=str(out_dir / "nested-restore"), target_db_unused=None,
+    ), manifest)
+    assert any("重叠" in error for error in inside)
+    # 目标数据库不能指向源库
+    manifest_same = json.loads(json.dumps(manifest))
+    manifest_same["database"]["source"] = str(target_db)
+    same_source = restore_isolated.validate_target(make_args(), manifest_same)
+    assert any("源数据库文件" in error for error in same_source)
+    # 可用空间不足
+    original_usage = shutil.disk_usage
+    try:
+        restore_isolated.shutil.disk_usage = lambda _path: SimpleNamespace(total=1, used=1, free=1)
+        low_space = restore_isolated.validate_target(make_args(), manifest)
+        assert any("可用空间不足" in error for error in low_space)
+    finally:
+        restore_isolated.shutil.disk_usage = original_usage
+
+    # 源文件被篡改：预检必须在创建目标目录/数据库前失败
+    tampered_file = out_dir / "files" / "studio" / "demo.txt.enc"
+    original = tampered_file.read_bytes()
+    tampered_file.write_bytes(original[:-1] + bytes([original[-1] ^ 0xFF]))
+    report = restore_isolated.run_restore(make_args())
+    assert report["ok"] is False
+    assert report.get("files", {}).get("restored_count") == 0
+    assert not target_db.exists()
+    assert not target_dir.exists() or not any(target_dir.iterdir())
+    tampered_file.write_bytes(original)
+
+    # 错误密钥同样在触碰目标前失败
+    wrong_key = tmp_path / "wrong.key"
+    wrong_key.write_text(base64.b64encode(bytes(32)).decode("ascii"), encoding="utf-8")
+    wrong = restore_isolated.run_restore(make_args(key_file=str(wrong_key)))
+    assert wrong["ok"] is False and not target_db.exists()
+
+    # 恶意清单路径（穿越恢复目标）必须被拒绝
+    evil_manifest = json.loads(json.dumps(manifest))
+    evil_manifest["files"][1]["area"] = "../evil"
+    evil_manifest["files"][1]["source_name"] = "../evil.txt"
+    evil_manifest["manifest_self_sha256"] = backup_integrity.canonical_manifest_digest(evil_manifest)
+    evil_path = tmp_path / "evil-manifest.json"
+    evil_path.write_text(json.dumps(evil_manifest, ensure_ascii=False), encoding="utf-8")
+    evil = restore_isolated.run_restore(make_args(manifest=str(evil_path)))
+    assert evil["ok"] is False
+    assert not (tmp_path / "evil.txt").exists()
+    assert not target_db.exists()
+
+
+def test_restore_audit_only_is_read_only_and_redis_freshness_forces_revocation(tmp_path, key_file):
+    out_dir, manifest, _, _ = _create_point(tmp_path, key_file)
+    manifest_path = out_dir / "recovery-point-manifest.json"
+    target_dir = tmp_path / "restore-ok"
+    target_db = tmp_path / "restore-drill.db"
+    args = SimpleNamespace(
+        manifest=str(manifest_path), base_dir=str(out_dir), target_dir=str(target_dir),
+        target_database_url=f"sqlite:///{target_db}", key_file=str(key_file[0]), key_env=None,
+        confirm_isolated_target=True, confirm_consumers_paused=True, audit_only=False,
+        invalidate_sessions=False, keep_sessions=False, redis_data_dir=None,
+        api_url=None, report_token_env="X",
+    )
+    restored = restore_isolated.run_restore(args)
+    assert restored["ok"] is True, restored.get("errors")
+    conn = sqlite3.connect(str(target_db))
+    try:
+        assert [row[0] for row in conn.execute("SELECT session_version FROM users")] == [2, 2]
+    finally:
+        conn.close()
+    # audit-only 在已有恢复结果上运行，允许非空目标目录且不重复递增会话版本
+    audit_only_args = SimpleNamespace(**{**vars(args), "audit_only": True,
+                                         "confirm_isolated_target": False,
+                                         "confirm_consumers_paused": False})
+    audit_report = restore_isolated.run_restore(audit_only_args)
+    assert audit_report["ok"] is True, audit_report.get("errors")
+    audit = audit_report["post_restore_audit"]
+    assert audit["sessions"]["old_sessions_revoked"] is False
+    assert "audit-only" in audit["sessions"]["reason"]
+    assert Path(audit_report["audit_file"]).is_file()
+    conn = sqlite3.connect(str(target_db))
+    try:
+        assert [row[0] for row in conn.execute("SELECT session_version FROM users")] == [2, 2]
+    finally:
+        conn.close()
+
+    # Redis 快照存在但本次未实际恢复 RDB：旧会话必须整体失效
+    redis_manifest = json.loads(json.dumps(manifest))
+    redis_manifest["redis"] = {"strategy": "rdb_snapshot"}
+    redis_manifest["manifest_self_sha256"] = backup_integrity.canonical_manifest_digest(redis_manifest)
+    redis_manifest_path = tmp_path / "redis-manifest.json"
+    redis_manifest_path.write_text(json.dumps(redis_manifest, ensure_ascii=False), encoding="utf-8")
+    redis_target_dir = tmp_path / "restore-redis"
+    redis_target_db = tmp_path / "restore-redis.db"
+    redis_report = restore_isolated.run_restore(SimpleNamespace(**{
+        **vars(args), "manifest": str(redis_manifest_path), "target_dir": str(redis_target_dir),
+        "target_database_url": f"sqlite:///{redis_target_db}",
+    }))
+    assert redis_report["ok"] is True, redis_report.get("errors")
+    assert redis_report["post_restore_audit"]["sessions"]["old_sessions_revoked"] is True
+    conn = sqlite3.connect(str(redis_target_db))
+    try:
+        assert [row[0] for row in conn.execute("SELECT session_version FROM users")] == [2, 2]
+    finally:
+        conn.close()
+
+
+def test_restore_rejects_empty_database_snapshot(tmp_path, key_file):
+    empty_db = tmp_path / "empty-source.db"
+    conn = sqlite3.connect(str(empty_db))
+    try:
+        conn.execute("CREATE TABLE placeholder (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    finally:
+        conn.close()
+    out_dir = tmp_path / "empty-backup"
+    backup_consistent.create_recovery_point(SimpleNamespace(
+        output_dir=str(out_dir), manifest_out=None, database_url=f"sqlite:///{empty_db}",
+        redis_url=None, skip_redis=True, files=[], encrypt_key_file=str(key_file[0]),
+        encrypt_key_env=None, key_version="k1", require_encryption=True,
+        instance_id="inst-test", recovery_point_id="rp-empty", baseline=None, rpo_minutes=15,
+    ))
+    target_dir = tmp_path / "restore-empty"
+    target_db = tmp_path / "restore-empty-drill.db"
+    report = restore_isolated.run_restore(SimpleNamespace(
+        manifest=str(out_dir / "recovery-point-manifest.json"), base_dir=str(out_dir),
+        target_dir=str(target_dir), target_database_url=f"sqlite:///{target_db}",
+        key_file=str(key_file[0]), key_env=None,
+        confirm_isolated_target=True, confirm_consumers_paused=True,
+        audit_only=False, invalidate_sessions=False, keep_sessions=False,
+        redis_data_dir=None, api_url=None, report_token_env="X",
+    ))
+    assert report["ok"] is False
+    assert any("users" in error for error in report["database"]["errors"])
+    assert not target_db.exists()
+
+
+def test_reconcile_teaching_data_rejects_empty_and_structural_gaps(tmp_path):
+    empty = reconcile_teaching_data.compare_snapshots({}, {})
+    assert empty["ok"] is False
+    assert any(d["category"] in ("invalid_snapshot", "empty_baseline") for d in empty["blocking_diffs"])
+    baseline = {
+        "tables": {
+            "submissions": {
+                "spec": {"revision": "result_revision"},
+                "records": {"1": {"question_id": 1, "student_id": 1, "result_revision": 1,
+                                  "status": "completed", "finished_at": "2026-12-28T10:00:00+00:00"}},
+                "duplicates": {},
+            }
+        },
+        "files": {},
+    }
+    missing_table = reconcile_teaching_data.compare_snapshots(
+        baseline, {"tables": {}, "files": {}}, allow_loss_since="2026-12-20T00:00:00+00:00",
+    )
+    assert missing_table["ok"] is False
+    assert any(d["category"] == "missing_table" and d["severity"] == "blocking"
+               for d in missing_table["blocking_diffs"])
+    with pytest.raises(FileNotFoundError):
+        reconcile_teaching_data.snapshot_files([("studio", tmp_path / "missing-dir")])
+
+    # 覆盖真实表结构字段（administrative_classes.entry_year / grade_appeals.target_kind）
+    db_path = tmp_path / "teaching.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript("""
+            CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT, role TEXT, status TEXT, session_version INTEGER DEFAULT 1);
+            CREATE TABLE administrative_classes (id INTEGER PRIMARY KEY, major_id INTEGER, code TEXT, name TEXT,
+                entry_year INTEGER, status TEXT, updated_at TEXT);
+            CREATE TABLE grade_appeals (id INTEGER PRIMARY KEY, target_kind TEXT, target_id INTEGER, student_id INTEGER,
+                status TEXT, result_revision_snapshot INTEGER, updated_at TEXT);
+            INSERT INTO users VALUES (1, 's1', 'student', 'active', 1);
+            INSERT INTO administrative_classes VALUES (1, 1, 'AC1', '行政班', 2026, 'active', '2026-12-01T00:00:00+00:00');
+            INSERT INTO grade_appeals VALUES (1, 'exam_answer', 5, 1, 'pending', 2, '2026-12-01T00:00:00+00:00');
+        """)
+        conn.commit()
+    finally:
+        conn.close()
+    snap = reconcile_teaching_data.snapshot_database(f"sqlite:///{db_path}")
+    admin_record = snap["tables"]["administrative_classes"]["records"]["1"]
+    assert admin_record["entry_year"] == 2026
+    appeal_record = snap["tables"]["grade_appeals"]["records"]["1"]
+    assert appeal_record["target_kind"] == "exam_answer"
+
+
+def test_offsite_drill_requires_baseline_and_rpo_ignores_restore_mtime(tmp_path, key_file, monkeypatch):
+    out_dir, manifest, _, _ = _create_point(tmp_path, key_file)
+    target_dir = tmp_path / "drill-no-baseline"
+    target_db = tmp_path / "drill-no-baseline.db"
+    args = SimpleNamespace(
+        manifest=str(out_dir / "recovery-point-manifest.json"), base_dir=str(out_dir),
+        previous_manifest=None, target_dir=str(target_dir), target_database_url=f"sqlite:///{target_db}",
+        key_file=str(key_file[0]), key_env=None,
+        confirm_isolated_target=True, confirm_consumers_paused=True,
+        invalidate_sessions=False, keep_sessions=False, redis_data_dir=None,
+        source_snapshot=None, allow_loss_since=None, restored_snapshot_out=None,
+        rpo_minutes=15.0, rto_minutes=120.0, api_url=None, report_token_env="X",
+    )
+    result = verify_offsite_restore.run_drill(args)
+    assert result["ok"] is False
+    assert any(c["name"] == "source_snapshot_provided" and not c["ok"] for c in result["checks"])
+    assert not target_dir.exists() and not target_db.exists()
+
+    baseline = {"tables": {"t": {"records": {"1": {"updated_at": "2026-12-29T10:00:00+00:00"}}}}, "files": {}}
+    restored = {
+        "tables": {"t": {"records": {"1": {"updated_at": "2026-12-29T09:00:00+00:00"}}}},
+        "files": {"a.txt": {"sha256": "a" * 64, "size": 1, "mtime": "2026-12-30T00:00:00+00:00"}},
+    }
+    rpo = verify_offsite_restore.measure_rpo_seconds(baseline, restored, "2026-12-29T09:55:00+00:00")
+    assert rpo["measured_loss_seconds"] == 300.0
+    no_ts = verify_offsite_restore.measure_rpo_seconds(
+        {"tables": {"t": {"records": {"1": {"status": "completed"}}}}, "files": {}},
+        {"tables": {}, "files": {}},
+    )
+    assert no_ts["measured_loss_seconds"] is None and no_ts["reason"] == "no_source_timestamps"
+    empty = verify_offsite_restore.measure_rpo_seconds({}, {})
+    assert empty["measured_loss_seconds"] is None
+
+    # 空基准教训：即使恢复成功也必须判定对账失败
+    empty_baseline = tmp_path / "empty-baseline.json"
+    empty_baseline.write_text("{}", encoding="utf-8")
+    drill_dir = tmp_path / "drill-empty-baseline"
+    drill_db = tmp_path / "drill-empty-baseline.db"
+    empty_result = verify_offsite_restore.run_drill(SimpleNamespace(**{
+        **vars(args), "target_dir": str(drill_dir), "target_database_url": f"sqlite:///{drill_db}",
+        "source_snapshot": str(empty_baseline),
+    }))
+    assert empty_result["ok"] is False
+    assert any(c["name"] == "teaching_data_reconciled" and not c["ok"] for c in empty_result["checks"])
+    assert any(c["name"] == "rpo_within_target" and not c["ok"] for c in empty_result["checks"])
+
+
+def test_reconcile_storage_cli_reports_findings(tmp_path, db_session_factory, test_settings, monkeypatch):
+    from app.models import Course, StorageObject
+    from app.storage import StorageArea, StorageService
+
+    monkeypatch.setattr("app.config.get_settings", lambda: test_settings)
+    storage = StorageService.from_settings(test_settings)
+    key = "covers/77/active.png"
+    payload = b"cover-bytes"
+    storage.put(StorageArea.COVERS, key, BytesIO(payload))
+    with db_session_factory() as db:
+        obj = StorageObject(
+            namespace="course-covers",
+            object_key=key,
+            backend=storage.backend_name,
+            status="active",
+            size_bytes=len(payload),
+            sha256=hashlib.sha256(payload).hexdigest(),
+            metadata_json={"storage_area": "covers"},
+        )
+        db.add(obj)
+        db.flush()
+        db.add(Course(
+            title="reconcile course", status="draft", visibility="class",
+            default_score=100, cover=key, cover_object_id=obj.id,
+        ))
+        db.commit()
+
+    out = tmp_path / "storage-report.json"
+    rc = reconcile_storage.main([
+        "--database-url", test_settings.database_url, "--json-out", str(out),
+    ])
+    assert rc == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["ok"] is True
+    assert report["verify_sha256"] is True
+    assert report["dry_run"] is True
+    assert report["findings"] == []
+    assert report["scanned_metadata_count"] == 1
+
+    storage.delete(StorageArea.COVERS, key)
+    out2 = tmp_path / "storage-report-missing.json"
+    rc2 = reconcile_storage.main([
+        "--database-url", test_settings.database_url, "--json-out", str(out2),
+    ])
+    assert rc2 == 1
+    missing = json.loads(out2.read_text(encoding="utf-8"))
+    assert missing["ok"] is False
+    assert "missing_physical" in {finding["kind"] for finding in missing["findings"]}
+    assert missing["errors"]
