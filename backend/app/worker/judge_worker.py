@@ -1977,7 +1977,7 @@ def run_worker_loop():
     next_recovery = time.monotonic()
     next_setup_recovery = time.monotonic()
     while True:
-        if consumption_paused(settings):
+        if consumption_paused(settings, session_factory=SessionLocal):
             time.sleep(1)
             continue
         # Redis is only a wake-up transport. Busy or unavailable queues must

@@ -47,7 +47,7 @@ def main():
         while True:
             try:
                 heartbeat.sync_active(0)
-                if consumption_paused(settings):
+                if consumption_paused(settings, session_factory=SessionLocal):
                     time.sleep(1)
                     continue
                 with SessionLocal() as db:

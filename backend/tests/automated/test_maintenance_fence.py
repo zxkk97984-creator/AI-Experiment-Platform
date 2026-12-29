@@ -573,3 +573,35 @@ def test_background_scanner_pauses_while_quiesced(
         )
     assert app_main._scan_expired_exams_once("mf-owner", test_settings) == {}
     assert scanned == [1]
+
+
+def test_consumption_paused_uses_worker_session_factory(db_session_factory):
+    from app.config import Settings
+
+    maintenance_service.reset_cache()
+    unreachable = Settings(
+        _env_file=None,
+        database_url="mysql+pymysql://invalid:invalid@127.0.0.1:1/unreachable",
+    )
+    assert maintenance_service.consumption_paused(
+        unreachable, session_factory=db_session_factory,
+    ) is False
+
+    with db_session_factory() as db:
+        for state in ("freeze_new", "in_flight", "quiesced"):
+            maintenance_service.transition(
+                db, settings=unreachable, actor=None,
+                target_state=state, reason="worker session_factory 检查",
+            )
+    maintenance_service.reset_cache()
+    assert maintenance_service.consumption_paused(
+        unreachable, session_factory=db_session_factory,
+    ) is True
+
+    def broken():
+        raise RuntimeError("worker db down")
+
+    assert maintenance_service.consumption_paused(
+        unreachable, session_factory=broken,
+    ) is True
+

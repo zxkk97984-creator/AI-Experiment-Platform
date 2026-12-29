@@ -1147,7 +1147,7 @@ def run_worker_loop() -> None:
 
     while True:
         try:
-            if consumption_paused(settings):
+            if consumption_paused(settings, session_factory=SessionLocal):
                 time.sleep(1)
                 continue
             now = time.monotonic()

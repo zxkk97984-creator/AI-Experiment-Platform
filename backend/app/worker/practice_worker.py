@@ -725,7 +725,7 @@ def main(force: bool = False) -> None:
             _prune_futures(in_flight_submissions, ai_futures, trial_futures)
             active_total = len(in_flight_submissions) + len(ai_futures) + len(trial_futures)
             heartbeat.sync_active(active_total)
-            if consumption_paused(settings):
+            if consumption_paused(settings, session_factory=SessionLocal):
                 time.sleep(min(1.0, settings.practice_queue_poll_seconds))
                 continue
             try:

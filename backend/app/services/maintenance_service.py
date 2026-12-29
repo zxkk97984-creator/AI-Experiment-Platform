@@ -168,13 +168,37 @@ def _is_lightweight_settings(settings) -> bool:
     )
 
 
-def _cache_key(settings):
-    return (str(getattr(settings, "database_url", "") or ""), _instance_id(settings))
+def _canonical_db_url(raw_url) -> str:
+    text = str(raw_url or "")
+    if not text:
+        return ""
+    try:
+        return str(make_url(text))
+    except Exception:
+        return text
 
 
-def _set_cache(settings, status: dict) -> None:
+def _factory_key(session_factory) -> str | None:
+    if session_factory is None:
+        return None
+    kw = getattr(session_factory, "kw", None)
+    if isinstance(kw, dict):
+        bind = kw.get("bind")
+        if bind is not None and getattr(bind, "url", None) is not None:
+            return str(bind.url)
+    return f"factory:{id(session_factory)}"
+
+
+def _cache_key(settings, session_factory=None):
+    db_key = _factory_key(session_factory) or _canonical_db_url(
+        getattr(settings, "database_url", "")
+    )
+    return (db_key, _instance_id(settings))
+
+
+def _set_cache(settings, status: dict, *, session_factory=None) -> None:
     with _CACHE_LOCK:
-        _CACHE["key"] = _cache_key(settings)
+        _CACHE["key"] = _cache_key(settings, session_factory=session_factory)
         _CACHE["at"] = time.monotonic()
         _CACHE["state"] = status
 
@@ -237,17 +261,17 @@ def _session_factory_for(settings):
         return factory
 
 
-def _cached_status(settings) -> dict:
+def _cached_status(settings, *, session_factory=None) -> dict:
     if _is_lightweight_settings(settings):
         # Lightweight fake settings in worker-loop unit tests: no DB access.
         return _serialize(None)
-    key = _cache_key(settings)
+    key = _cache_key(settings, session_factory=session_factory)
     with _CACHE_LOCK:
         if (_CACHE["key"] == key and _CACHE["state"] is not None
                 and time.monotonic() - _CACHE["at"] < _CACHE_TTL_SECONDS):
             return dict(_CACHE["state"])
     try:
-        factory = _session_factory_for(settings)
+        factory = session_factory if session_factory is not None else _session_factory_for(settings)
         if factory is None:
             return _serialize(None)
         with factory() as db:
@@ -255,7 +279,7 @@ def _cached_status(settings) -> dict:
             status = _serialize(row) if row is not None else _serialize_normal(
                 _latest_row(db, settings)
             )
-        _set_cache(settings, status)
+        _set_cache(settings, status, session_factory=session_factory)
         return dict(status)
     except Exception:
         # Fail-safe: retain the last known state instead of assuming normal;
@@ -273,7 +297,9 @@ def _cached_status(settings) -> dict:
             return dict(unavailable)
 
 
-def current_maintenance_state(settings=None, *, db: Session | None = None) -> dict:
+def current_maintenance_state(
+    settings=None, *, db: Session | None = None, session_factory=None,
+) -> dict:
     if settings is None:
         from app.config import get_settings
 
@@ -285,11 +311,13 @@ def current_maintenance_state(settings=None, *, db: Session | None = None) -> di
                 return _serialize(row)
             return _serialize_normal(_latest_row(db, settings))
         except Exception:
-            return _cached_status(settings)
-    return _cached_status(settings)
+            return _cached_status(settings, session_factory=session_factory)
+    return _cached_status(settings, session_factory=session_factory)
 
 
-def maintenance_active(settings=None, *, db: Session | None = None) -> bool:
+def maintenance_active(
+    settings=None, *, db: Session | None = None, session_factory=None,
+) -> bool:
     """True while any maintenance state (or control-plane failure) is active."""
     if settings is None:
         from app.config import get_settings
@@ -297,11 +325,17 @@ def maintenance_active(settings=None, *, db: Session | None = None) -> bool:
         settings = get_settings()
     if getattr(settings, "maintenance_enforce_writes", True) is False:
         return False
-    state = (current_maintenance_state(settings, db=db).get("state") or "normal")
+    state = (
+        current_maintenance_state(
+            settings, db=db, session_factory=session_factory
+        ).get("state") or "normal"
+    )
     return state != "normal"
 
 
-def consumption_paused(settings=None, *, db: Session | None = None) -> bool:
+def consumption_paused(
+    settings=None, *, db: Session | None = None, session_factory=None,
+) -> bool:
     """True while business state is frozen (quiesced/migrating): workers and
     background schedulers must not claim, scan, retry, GC or auto-submit."""
     if settings is None:
@@ -310,7 +344,11 @@ def consumption_paused(settings=None, *, db: Session | None = None) -> bool:
         settings = get_settings()
     if getattr(settings, "maintenance_enforce_writes", True) is False:
         return False
-    return (current_maintenance_state(settings, db=db).get("state") or "normal") in (
+    return (
+        current_maintenance_state(
+            settings, db=db, session_factory=session_factory
+        ).get("state") or "normal"
+    ) in (
         "quiesced", "migrating", UNKNOWN_STATE,
     )
 

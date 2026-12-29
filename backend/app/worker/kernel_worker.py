@@ -278,7 +278,7 @@ def main():
         while True:
             futures = {future for future in futures if not future.done()}
             heartbeat.sync_active(len(futures))
-            if consumption_paused(settings):
+            if consumption_paused(settings, session_factory=SessionLocal):
                 time.sleep(1)
                 continue
             try:
