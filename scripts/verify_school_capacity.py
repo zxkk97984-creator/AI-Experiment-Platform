@@ -145,7 +145,8 @@ class Latency:
 
     def read(self):
         return {'count': self.count, 'mean_ms': round(self.total_ms / self.count, 2) if self.count else None,
-                'p95_upper_ms': self.percentile(.95), 'max_ms': round(self.max_ms, 2)}
+                'p50_ms': self.percentile(.50), 'p95_upper_ms': self.percentile(.95),
+                'p99_upper_ms': self.percentile(.99), 'max_ms': round(self.max_ms, 2)}
 
 
 @dataclass
@@ -158,6 +159,12 @@ class Measurements:
     authenticated: int = 0
     interrupted_requests: int = 0
     unfinished_jobs: int = 0
+    grading_latency: Latency = field(default_factory=Latency)
+    submissions_total: int = 0
+    submissions_confirmed: int = 0
+    submissions_pending: int = 0
+    submissions_unknown: int = 0
+    expected_rejections: Counter = field(default_factory=Counter)
 
     def record(self, group, seconds, status, error=None):
         self.latencies.setdefault(group, Latency()).add(seconds)
@@ -181,6 +188,23 @@ class Measurements:
             'http_responses': dict(self.responses), 'safe_error_categories': dict(self.errors),
             'runtime': {'state_transitions': dict(self.run_events), 'queue_wait': self.queue_wait.read(),
                         'unfinished_observed_jobs': self.unfinished_jobs},
+            'grading_confirmation': {
+                'submissions_total': self.submissions_total,
+                'submit_confirmed': self.submissions_confirmed,
+                'pending_or_waiting': self.submissions_pending,
+                'result_unknown': self.submissions_unknown,
+                'grading_latency_ms': self.grading_latency.read(),
+            },
+            'formal_submit_task_breakdown': {
+                'notebook_experiments': self.submissions_confirmed,
+                'assignment_programming': self.responses.get('assignment_submit_confirmed', 0),
+            },
+            'expected_rejections': dict(self.expected_rejections),
+            'unknown_result_requests': self.interrupted_requests + self.submissions_unknown,
+            'normal_load_error_categories': {
+                key: value for key, value in self.errors.items()
+                if not key.startswith(('runtime:', 'expected:'))
+            },
             'interrupted_requests_with_unknown_outcome': self.interrupted_requests,
             'targets': {'read_p95_le_1000ms': read_ok, 'submit_confirmation_p95_le_2000ms': submit_ok},
             'evidence_complete': {'200_students_30_minutes': self.authenticated >= 200 and elapsed >= 1800 and not interrupted,
@@ -211,6 +235,7 @@ class StudentSession:
         self.revision = 0
         self.code = ''
         self.jobs = {}  # At most 32 outstanding test-created job IDs per actor.
+        self.submissions = {}
         self.formal_attempts = 0
 
     async def authenticate(self, refresh=False):
@@ -254,6 +279,14 @@ class StudentSession:
                 response = await asyncio.wait_for(self.client.request(method, path,
                     headers={'Authorization': f'Bearer {self.token}'}, **kwargs), timeout=self.client.timeout.read)
             self.measurements.record(group, time.monotonic() - started, response.status_code, safe_error(response))
+            if response.status_code in (409, 429) or response.status_code == 503:
+                code = None
+                try:
+                    data = response.json()
+                    code = (data.get('detail') or {}).get('code') if isinstance(data, dict) else None
+                except (ValueError, AttributeError):
+                    code = None
+                self.measurements.expected_rejections[f'{group}:{code or response.status_code}'] += 1
             if group == 'submit' and response.is_success:
                 self.measurements.latencies.setdefault('submit_confirmed', Latency()).add(time.monotonic() - started)
             return response
@@ -359,12 +392,43 @@ class StudentSession:
                 self.remember_job(response.json())
         elif action == 'formal_submit':
             self.formal_attempts += 1
+            self.measurements.submissions_total += 1
             response = await self.request('submit', 'POST', f'/api/v1/experiments/records/{s.record_id}/submit',
                 json={'client_request_id': str(uuid4()), 'expected_record_revision': self.revision})
             if response and response.is_success:
+                submission_id = response.json().get('id')
+                if isinstance(submission_id, int) and submission_id > 0:
+                    self.measurements.submissions_confirmed += 1
+                    self.submissions[submission_id] = time.monotonic()
                 response = await self.request('submission_poll', 'GET', f'/api/v1/labs/submissions/{response.json()["id"]}')
                 if response and response.is_success:
-                    self.remember_job(response.json().get('run'))
+                    data = response.json()
+                    self.remember_job(data.get('run'))
+                    if data.get('run') and data['run'].get('status') in ('succeeded', 'failed', 'needs_review'):
+                        started = self.submissions.pop(submission_id, None)
+                        if started is not None:
+                            self.measurements.grading_latency.add(time.monotonic() - started)
+            elif response is None:
+                self.measurements.submissions_unknown += 1
+
+    async def poll_submissions(self):
+        if not self.submissions:
+            return
+        submission_id, started = next(iter(self.submissions.items()))
+        response = await self.request('submission_poll', 'GET', f'/api/v1/labs/submissions/{submission_id}')
+        if not response or not response.is_success:
+            return
+        try:
+            data = response.json()
+            run = data.get('run') or {}
+            state = run.get('status') or data.get('status')
+            if state in ('succeeded', 'failed', 'needs_review', 'graded', 'completed'):
+                self.submissions.pop(submission_id, None)
+                self.measurements.grading_latency.add(time.monotonic() - started)
+            else:
+                self.submissions[submission_id] = self.submissions.pop(submission_id)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
 
 
 def choose_action(options, rng, formal_attempts):
@@ -451,6 +515,7 @@ async def run_verification(manifest, options, stop=None, transport=None):
             try:
                 while not stop.is_set() and time.monotonic() < deadline:
                     await session.poll_jobs()
+                    await session.poll_submissions()
                     action = choose_action(options, rng, session.formal_attempts)
                     if action:
                         await session.act(action)
@@ -459,6 +524,7 @@ async def run_verification(manifest, options, stop=None, transport=None):
                 measurements.errors['worker:INVALID_API_RESPONSE'] += 1
             finally:
                 measurements.unfinished_jobs += len(session.jobs)
+                measurements.submissions_pending += len(session.submissions)
 
         tasks = [asyncio.create_task(worker(i, session)) for i, session in enumerate(sessions)]
         all_workers = asyncio.gather(*tasks, return_exceptions=True)

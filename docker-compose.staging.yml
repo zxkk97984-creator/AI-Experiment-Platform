@@ -1,0 +1,130 @@
+# 预发布/隔离验收覆盖文件（03.1）：在 docker-compose.prod.yml 之上加载。
+# 独立项目名、网络、卷、数据库、Redis 逻辑库、对象前缀与判题目录，避免与生产共享状态。
+# 用法：
+#   docker compose --env-file "$STAGING_ENV_FILE" -f docker-compose.prod.yml \
+#     -f docker-compose.staging.yml up -d --wait
+name: dai-platform-staging
+
+x-staging-db-url: &staging-db-url "mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_staging"
+x-staging-redis-url: &staging-redis-url "redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/3"
+
+services:
+  mysql:
+    environment:
+      MYSQL_DATABASE: dai_staging
+    volumes:
+      - staging_mysql_data:/var/lib/mysql
+
+  redis:
+    volumes:
+      - staging_redis_data:/data
+
+  migrate:
+    environment:
+      DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_LOG_DIR: /app/logs
+
+  api:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-staging/}
+      DAI_CORS_ORIGINS: ${DAI_CORS_ORIGINS:?staging CORS 域名未设置}
+    ports:
+      - "${STAGING_API_PORT:-18000}:8000"
+    volumes:
+      - staging_studio_data:/app/storage/studio
+      - staging_lab_data:/app/storage/lab
+      - staging_video_data:/app/storage/videos
+      - staging_cover_data:/app/storage/covers
+      - staging_material_data:/app/storage/materials
+      - staging_app_logs:/app/logs
+
+  worker:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_STORAGE_S3_KEY_PREFIX: ${DAI_STORAGE_S3_KEY_PREFIX:-staging/}
+    volumes:
+      - staging_studio_data:/app/storage/studio
+      - staging_app_logs:/app/logs
+
+  ai-worker:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+    volumes:
+      - staging_app_logs:/app/logs
+
+  kernel-worker:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+    volumes:
+      - staging_studio_data:/app/storage/studio
+      - staging_lab_data:/app/storage/lab
+      - staging_app_logs:/app/logs
+
+  lab-worker:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+    volumes:
+      - staging_studio_data:/app/storage/studio
+      - staging_lab_data:/app/storage/lab
+      - staging_app_logs:/app/logs
+
+  practice-worker:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+    volumes:
+      - staging_app_logs:/app/logs
+
+  account-worker:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+
+  environment-builder:
+    environment:
+      DAI_DATABASE_URL: *staging-db-url
+      DAI_REDIS_URL: *staging-redis-url
+      DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform-staging}
+      DAI_ENV_IMAGE_REPOSITORY: dai-env-staging
+
+  frontend:
+    ports:
+      - "${STAGING_FRONTEND_PORT:-18080}:80"
+
+volumes:
+  staging_mysql_data:
+    name: dai-platform-staging-mysql-data
+  staging_redis_data:
+    name: dai-platform-staging-redis-data
+  staging_studio_data:
+    name: dai-platform-staging-studio
+  staging_lab_data:
+    name: dai-platform-staging-lab
+  staging_video_data:
+    name: dai-platform-staging-video
+  staging_cover_data:
+    name: dai-platform-staging-cover
+  staging_material_data:
+    name: dai-platform-staging-material
+  staging_app_logs:
+    name: dai-platform-staging-logs
+
+networks:
+  internal:
+    name: dai-platform-staging-internal

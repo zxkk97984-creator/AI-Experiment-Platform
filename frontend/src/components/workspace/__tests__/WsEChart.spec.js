@@ -58,6 +58,7 @@ describe('WsEChart', () => {
   it('分类超过 12 个时为折线图启用缩放，柱状图使用 bar 类型', async () => {
     const categories = Array.from({ length: 15 }, (_, i) => `09:${String(i).padStart(2, '0')}`)
     const wrapper = mountChart({ categories, series: [{ name: '请求数', data: categories.map((_, i) => i) }], type: 'bar' })
+    expect(wrapper.exists()).toBe(true)
     await flushPromises()
     const options = chart.setOption.mock.calls[0][0]
     expect(options.series[0].type).toBe('bar')

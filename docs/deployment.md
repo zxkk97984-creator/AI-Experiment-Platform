@@ -274,3 +274,23 @@ npm audit --omit=dev --audit-level=high --registry=https://registry.npmjs.org
 Python 门禁要求审计成功、结果完整，未接受的漏洞阻断。脚本按包名 / 版本匹配 JSON 中的例外，**不自动验证责任人或到期日**。如需新例外，必须先记录漏洞、版本、可达性论证、补救措施、责任人、批准与到期日，再同步机器配置并按期人工复核；当前没有新增批准。
 
 requirements / 锁文件中的版本和单次审计结果不能证明最终镜像安全，发布仍需对实际安装清单重新审计。网络不可用或审计失败时保持未验证，不复用旧“零漏洞”记录。
+
+## 生产化部署清单与发布验收（03 / 08）
+
+以下工具补齐生产发布清单与现场验收流程；脚本不会自动修改线上服务器，`--plan`/离线模式可在开发环境演练。
+
+| 步骤 | 工具 | 验证内容 |
+| --- | --- | --- |
+| 部署清单 | `deploy/deployment-manifest.template.yaml`、`scripts/verify_deployment_manifest.py` | 实例身份、镜像固定摘要、资源与连接预算、卷/工作目录冲突、秘密引用、AI 默认关闭 |
+| 预发布隔离 | `docker-compose.staging.yml` | 独立项目名、网络、卷、`dai_staging` 库、Redis 逻辑库与 `staging/` 对象前缀 |
+| 网关边界 | `frontend/nginx.conf.template` + `frontend/docker-entrypoint.d/30-dai-gateway.sh`、`scripts/verify_gateway_boundary.py` | 仅登记网关 CIDR 渲染 `real_ip`，未登记时保持默认直连；安全头、匿名内部端点边界、版本/实例一致 |
+| 镜像供应 | `.github/workflows/ci.yml`（`publish-images`）、`scripts/verify_image_supply.py` | 构建来源标签、Registry 推送（GHCR 或学校 Registry）、回拉、架构核对与 smoke；Legacy basic 本机 ID 与 V2 仓库摘要分别核对 |
+| 执行隔离 | `scripts/verify_host_isolation.sh --require-live-containers`、容器 `dai.instance_id`/`dai.task_type`/`dai.execution_id` 标签 | Docker Socket 持有者、2375/2376 未监听、判题/内核/实验三类沙箱隔离参数与归属 |
+| 初始化与升级 | `scripts/verify_db_init_and_upgrade.py`、`scripts/bootstrap_database.py` | 空库两阶段 bootstrap、单头、模型零漂移、basic 环境可用、中断重入、历史副本升级前后计数一致 |
+| 全新部署验收 | `scripts/verify_clean_deployment.py` | 新实例管理员/教师/学生真实接口闭环、版本/实例/迁移 head/文件摘要/提交回执、其它实例不受影响 |
+| 维护与回退 | 管理端 `/api/v1/admin/maintenance/*`、`scripts/verify_release_and_rollback.py` | 持久化维护状态机（freeze_new → in_flight → quiesced → migrating → normal），停写回执、在考保存放行、迁移/恢复命令仅在静止窗口执行 |
+| 发布清单 | `scripts/generate_release_manifest.py` | 提交、CI、镜像、迁移 head、配置摘要、服务角色/队列、Worker 心跳副本与版本/队列不一致、最近备份与容量报告 |
+
+- 生产入口必须使用 HTTPS；`scripts/verify_gateway_boundary.py --base-url https://...` 会校验证书、HSTS（外部终止层）、安全头、版本头与内部端点越权。
+- 维护接口需要 `maintenance:switch` 运维权限；数据库为唯一事实源，Redis 仅通知缓存。控制面不可用时保留最后已知停写状态。
+- 发布证据按 `docs/production-evidence-checklist.md` 与 `docs/production-readiness-runlog.md` 归档；仓库内脚本/CI 结果不能替代现场签字。

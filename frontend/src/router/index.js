@@ -118,8 +118,8 @@ const routes = [
   { path: '/admin/alerts', name: 'AdminAlerts', component: () => import('../views/admin/AdminAlertsView.vue'), meta: { role: 'admin' } },
   { path: '/admin/task-recovery', name: 'AdminTaskRecovery', component: () => import('../views/admin/AdminTaskRecoveryView.vue'), meta: { role: 'admin' } },
   { path: '/admin/ai-governance', name: 'AdminAIGovernance', component: () => import('../views/admin/AiGovernanceCostView.vue'), meta: { role: 'admin' } },
-  { path: '/admin/exams/:id/assurance', name: 'AdminExamAssurance', component: () => import('../views/admin/ExamAssuranceView.vue'), props: true, meta: { role: 'admin' } },
-  { path: '/teacher/exams/:id/assurance', name: 'TeacherExamAssurance', component: () => import('../views/admin/ExamAssuranceView.vue'), props: true, meta: { role: 'teacher' } },
+  { path: '/admin/exams/:id/assurance', name: 'AdminExamAssurance', component: () => import('../views/admin/ExamAssuranceView.vue'), props: route => ({ examId: Number(route.params.id) }), meta: { role: 'admin' } },
+  { path: '/teacher/exams/:id/assurance', name: 'TeacherExamAssurance', component: () => import('../views/admin/ExamAssuranceView.vue'), props: route => ({ examId: Number(route.params.id) }), meta: { role: 'teacher' } },
 
   { path: '/', redirect: '/welcome' },
   { path: '/:pathMatch(.*)*', redirect: '/welcome' },

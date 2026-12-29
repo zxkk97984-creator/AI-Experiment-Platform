@@ -32,3 +32,6 @@
 ## 架构决策
 
 [行政班与课程教学班](decisions/0001-administrative-class-course-separation.md) · [教师账号委派](decisions/0002-teacher-account-delegation.md)及[权限修订](decisions/0003-teacher-teaching-admin-delegation.md) · [Notebook 分关学习](decisions/0004-notebook-staged-learning.md)
+
+- [生产化实施记录](production-readiness-runlog.md)：48 项任务的实现、测试与现场验收状态。
+- [试点验收记录模板](pilot-acceptance-log.template.md)：真实课堂试点记录格式（现场保存，脱敏摘要入仓）。

@@ -420,6 +420,132 @@ async def run_load(manifest: dict, ramp_seconds: int, steady_seconds: int,
     return report
 
 
+
+async def run_scenario_phase(manifest: dict, scenario: str, *, timeout: float = 20.0,
+                             transport: httpx.AsyncBaseTransport | None = None) -> dict:
+    """集中开考、断网重连、换机与交卷幂等场景（06.3 / 06.4）。"""
+    base_url = manifest["base_url"].rstrip("/")
+    exam_id = manifest["exam_id"]
+    question_id = manifest["question_ids"][0]
+    rows = manifest["students"]
+    result: dict = {"scenario": scenario, "checks": {}, "expected_rejections": {}, "errors": []}
+    barrier = asyncio.Barrier(len(rows)) if hasattr(asyncio, "Barrier") else None
+    sessions = []
+    async with AsyncExitStack() as stack:
+        clients = []
+        for item in rows:
+            client = await stack.enter_async_context(_client(base_url, timeout, transport=transport))
+            student = Student(item["username"], item["password"])
+            clients.append((student, client))
+            if not await _login(client, student):
+                result["errors"].append(f"login:{item['username']}")
+        active = [(student, client) for student, client in clients if student.token]
+
+        async def concentrated():
+            session = await client.get(f"/api/v1/exams/{exam_id}/session", headers=_auth(student))
+            latency = (time.perf_counter() - started) * 1000
+            if session.status_code != 200:
+                result["errors"].append(f"session:{session.status_code}")
+            payload = session.json() if session.status_code == 200 else {}
+            submission = payload.get("submission") or {}
+            if student.submission_id is None:
+                student.submission_id = submission.get("id")
+            student.write_generation = int(submission.get("write_generation") or student.write_generation or 1)
+            latencies.append(latency)
+
+        latencies: list[float] = []
+        started = time.perf_counter()
+        await asyncio.gather(*(concentrated() for student, client in active))
+        latencies.sort()
+        result["checks"]["concentrated_session"] = {
+            "count": len(latencies),
+            "p95_ms": round(latencies[min(len(latencies) - 1, max(0, math.ceil(len(latencies) * 0.95) - 1))], 1) if latencies else None,
+            "ok": not any(e.startswith("session:") for e in result["errors"]),
+        }
+        # 断网重连：刷新会话令牌
+        reconnect_fail = 0
+        for student, client in active:
+            refresh = await client.post("/api/v1/auth/refresh", json={})
+            if refresh.status_code != 200:
+                reconnect_fail += 1
+            else:
+                student.token = refresh.json()["access_token"]
+        result["checks"]["reconnect_refresh"] = {"failed": reconnect_fail, "ok": reconnect_fail == 0}
+        result["expected_rejections"]["reconnect"] = reconnect_fail
+
+        if scenario in ("takeover", "reconnect-takeover"):
+            subset = active[:min(10, len(active))]
+            takeover_ok = old_rejected = new_saved = 0
+            for student, client in subset:
+                generation = student.write_generation
+                response = await client.post(
+                    f"/api/v1/exams/{exam_id}/takeover",
+                    headers=_auth(student),
+                    json={"current_password": student.password, "expected_write_generation": generation,
+                          "device_id": "scenario-new-device"},
+                )
+                if response.status_code != 200:
+                    result["errors"].append(f"takeover:{response.status_code}")
+                    continue
+                takeover_ok += 1
+                body = response.json()
+                new_generation = int((body.get("submission") or {}).get("write_generation") or generation + 1)
+                current_version = 0
+                for saved in body.get("saved_answers") or []:
+                    if saved.get("question_id") == question_id:
+                        current_version = int(saved.get("version") or 0)
+                old_save = await client.put(
+                    f"/api/v1/exams/{exam_id}/answers", headers=_auth(student),
+                    json={"expected_write_generation": generation,
+                          "answers": [{"question_id": question_id, "expected_version": current_version,
+                                       "selected_options": ["A"]}]},
+                )
+                if old_save.status_code == 409 and (old_save.json().get("detail") or {}).get("code") == "DEVICE_SUPERSEDED":
+                    old_rejected += 1
+                else:
+                    result["errors"].append(f"old-device-not-rejected:{old_save.status_code}")
+                new_save = await client.put(
+                    f"/api/v1/exams/{exam_id}/answers", headers=_auth(student),
+                    json={"expected_write_generation": new_generation,
+                          "answers": [{"question_id": question_id, "expected_version": current_version,
+                                       "selected_options": ["A"]}]},
+                )
+                if new_save.status_code == 200 and (new_save.json().get("results") or [{}])[0].get("ok"):
+                    new_saved += 1
+                    student.write_generation = new_generation
+                else:
+                    result["errors"].append(f"new-device-save:{new_save.status_code}")
+            result["checks"]["takeover"] = {
+                "attempted": len(subset), "takeover_ok": takeover_ok,
+                "old_device_rejected": old_rejected, "new_device_saved": new_saved,
+                "ok": takeover_ok == len(subset) and old_rejected == len(subset) and new_saved == len(subset),
+            }
+            result["expected_rejections"]["DEVICE_SUPERSEDED"] = old_rejected
+
+        if scenario in ("submit", "full-exam"):
+            subset = active[:max(1, len(active) // 2)]
+            duplicate_ok = submitted_ok = 0
+            for student, client in subset:
+                payload = {"expected_write_generation": student.write_generation}
+                first = await client.post(f"/api/v1/exams/{exam_id}/submit", headers=_auth(student), json=payload)
+                second = await client.post(f"/api/v1/exams/{exam_id}/submit", headers=_auth(student), json=payload)
+                if first.status_code == 201 and second.status_code == 201:
+                    id1 = (first.json().get("submission") or {}).get("id") or first.json().get("id")
+                    id2 = (second.json().get("submission") or {}).get("id") or second.json().get("id")
+                    if id1 == id2 and id1 is not None:
+                        duplicate_ok += 1
+                    submitted_ok += 1
+                else:
+                    result["errors"].append(f"submit:{first.status_code}/{second.status_code}")
+            result["checks"]["submit_idempotency"] = {
+                "attempted": len(subset), "submitted": submitted_ok,
+                "duplicate_same_receipt": duplicate_ok, "ok": duplicate_ok == len(subset),
+            }
+    result["ok"] = not result["errors"] and all(
+        c.get("ok") for c in result["checks"].values() if isinstance(c, dict)
+    )
+    return result
+
 def seed_students(students: int, exam_questions: int, output: Path, base_url: str,
                   password: str) -> dict:
     """在给定 DAI_DATABASE_URL（必须可丢弃）里造独立学生与一场考试。"""
@@ -526,6 +652,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--timeout", type=float, default=20.0,
                      help="单请求超时（秒）；超时计入错误，不从分母剔除")
     run.add_argument("--report", type=Path, default=None)
+    run.add_argument("--scenario", choices=["standard", "takeover", "reconnect-takeover", "submit", "full-exam"],
+                     default="standard", help="附加场景：集中读取、换机、交卷幂等或整场模拟")
 
     args = parser.parse_args(argv)
     if args.action == "seed":
@@ -538,6 +666,11 @@ def main(argv: list[str] | None = None) -> int:
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     report = asyncio.run(run_load(manifest, args.ramp_seconds, args.steady_seconds,
                                   args.interval, args.timeout))
+    if args.scenario != "standard":
+        scenario_report = asyncio.run(run_scenario_phase(manifest, args.scenario, timeout=args.timeout))
+        report["scenario"] = scenario_report
+        report["scenario_passed"] = scenario_report["ok"]
+        report["passed"] = bool(report["passed"] and scenario_report["ok"])
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

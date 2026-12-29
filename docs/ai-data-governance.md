@@ -56,3 +56,11 @@
 
 出现以下任一情况须重新走 §3 审批：更换 AI 供应商/模型、数据流新增字段
 （如把身份信息纳入 prompt）、部署环境变化（换数据中心/云）。
+
+## 模块允许清单、用量台账与成本（07）
+
+- 生产默认 `DAI_AI_ENABLED=false`，界面与 `/api/v1/ai-grading/status` 按模块（assignment / exam / lab / practice）显示已启用、配置就绪、近期调用健康、受影响功能与数据类别；实际调用成功与配置就绪分开报告。
+- `DAI_AI_ALLOWED_MODULES` 显式列出允许模块；未登记模块在客户端层 fail-closed 并记录 `ai.policy_blocked` 审计事件，关闭/拦截时实际外呼为零。
+- 调用台账 `ai_usage_ledger` 以（逻辑调用编号, 实际尝试号）唯一记录每次网络尝试、Token、延迟、结果分类（成功/输出无效/证据校验失败/业务未采用/超时/限流/错误）与计价版本；写入失败进入有界可恢复缓冲补录。
+- `ai_pricing_versions` 使用定点金额并保留已使用版本原值，变价新增版本；`ai_budget_configs` 提供周期预算与 80%/100% 提醒（`ai_budget` 告警规则）；`ai_bill_reconciliations` 保存供应方账单、平台估算、缺失用量、调整依据与核对记录。
+- 管理端页面：`/admin/monitoring?tab=ai`（监控中心 AI 页签）与 `/admin/ai-governance`（AI 治理与成本，支持计价/预算/账单核对与积压质量查看）。

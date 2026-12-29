@@ -104,3 +104,7 @@ docker compose --env-file "$PRODUCTION_ENV_FILE" \
 - 当前 Python 风险接受清单为空；不得复用已于 2026-10-08 移除的过期例外。最终镜像和运行依赖仍需本次审计证据。
 - 文档和 UI 检查不改变任何外部门禁勾选，不代替生产镜像、数据恢复、TLS、容量或审批签字。
 - Python 接受配置与审计规则见[依赖安全审计](deployment.md#依赖安全审计)，工具失败保持未验证。不要把旧审计结果、空接受表或单元测试当成最终镜像无漏洞的证明。
+
+## 生产化实施记录
+
+48 项任务的实现状态、自动化/隔离/现场验收列、关联提交与剩余问题见 [`production-readiness-runlog.md`](production-readiness-runlog.md)。发布候选版可用 `scripts/verify_readiness_traceability.py` 核对计划、实施记录与 `release-manifest.json` 的一致性；实施记录中的“待现场”项仍属于上述部署方门禁，不改变 NO-GO 状态。

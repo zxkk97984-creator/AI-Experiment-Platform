@@ -8,6 +8,18 @@ cd "$(dirname "$0")/.."
 
 REPO_ROOT="$(pwd)"
 fail=0
+REQUIRE_LIVE=0
+COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.prod.yml}"
+JSON_OUT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --require-live-containers) REQUIRE_LIVE=1 ;;
+    --compose-file) shift; COMPOSE_FILE="$1" ;;
+    --json-out) shift; JSON_OUT="$1" ;;
+    *) echo "未知参数: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 echo "== 主机隔离验证（TASK-031）=="
 
@@ -73,21 +85,126 @@ else
   fail=1
 fi
 
-# 5) 运行时：存在运行中判题/内核容器时抽查其隔离参数
+# 5) 运行时：抽查判题 / 内核 / 实验三类学生沙箱的隔离参数与归属标签
 echo -n "5. 运行中沙箱容器抽查: "
-running=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^dai-judge-' | head -3)
-checked=0
-for name in $running; do
-  inspect=$(docker inspect --format '{{.HostConfig.NetworkMode}} {{.HostConfig.CapDrop}} {{.HostConfig.ReadonlyRootfs}} {{.HostConfig.PidsLimit}}' "$name" 2>/dev/null)
-  case "$inspect" in
-    "none"*"ALL"*"true"*"50"*) checked=$((checked + 1)) ;;
-    *) echo "FAIL：$name -> $inspect"; fail=1 ;;
-  esac
-done
-if [ -z "$running" ]; then
-  echo "跳过（当前无运行中判题容器）"
-elif [ "$checked" -gt 0 ]; then
-  echo "OK（抽查 $checked 个）"
+if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+  echo "跳过（Docker daemon 不可达）"
+  if [ "$REQUIRE_LIVE" -eq 1 ]; then
+    echo "FAIL：--require-live-containers 要求可达的 Docker daemon 与真实样本"
+    fail=1
+  fi
+else
+  checked_judge=0; checked_kernel=0; checked_lab=0; checked_bad=0
+  names=$(docker ps --format '{{.Names}}' 2>/dev/null | head -50)
+  for name in $names; do
+    labels=$(docker inspect --format '{{range $k,$v := .Config.Labels}}{{$k}}={{$v}};{{end}}' "$name" 2>/dev/null || true)
+    kind=""
+    case "$name" in
+      dai-judge-*) kind="judge" ;;
+      dai-kernel-*|dai-kernel:*) kind="kernel" ;;
+    esac
+    case "$labels" in
+      *dai.task_type=kernel*) kind="kernel" ;;
+      *dai.task_type=lab*) kind="lab" ;;
+      *dai.task_type=judge*) kind="judge" ;;
+    esac
+    [ -z "$kind" ] && continue
+    inspect=$(docker inspect --format '{{.HostConfig.NetworkMode}}|{{.HostConfig.CapDrop}}|{{.HostConfig.ReadonlyRootfs}}|{{.HostConfig.PidsLimit}}|{{.HostConfig.Privileged}}' "$name" 2>/dev/null)
+    ok=1
+    case "$inspect" in
+      none*ALL*true*|*false) ;;
+      *) ok=0 ;;
+    esac
+    case "$inspect" in
+      *"|true"|*"|true|"*) ok=0 ;;
+    esac
+    # read-only rootfs 必须为 true；privileged 必须 false
+    ro=$(printf '%s' "$inspect" | cut -d'|' -f3)
+    priv=$(printf '%s' "$inspect" | cut -d'|' -f5)
+    [ "$ro" = "true" ] || ok=0
+    [ "$priv" = "false" ] || ok=0
+    # 归属标签：实例、任务类型、执行标识
+    case "$labels" in
+      *dai.instance_id=*) ;;
+      *) ok=0 ;;
+    esac
+    case "$labels" in
+      *dai.task_type=*) ;;
+      *) ok=0 ;;
+    esac
+    case "$labels" in
+      *dai.execution_id=*) ;;
+      *) ok=0 ;;
+    esac
+    # 挂载限制：学生沙箱不得挂载 docker.sock
+    if docker inspect --format '{{range .Mounts}}{{.Source}};{{end}}' "$name" 2>/dev/null | grep -q 'docker.sock'; then
+      ok=0
+    fi
+    if [ "$ok" -eq 1 ]; then
+      case "$kind" in
+        judge) checked_judge=$((checked_judge + 1)) ;;
+        kernel) checked_kernel=$((checked_kernel + 1)) ;;
+        lab) checked_lab=$((checked_lab + 1)) ;;
+      esac
+    else
+      checked_bad=$((checked_bad + 1))
+      echo "FAIL：$name($kind) inspect=$inspect labels=$labels"
+      fail=1
+    fi
+  done
+  if [ "$checked_bad" -eq 0 ]; then
+    echo "OK（判题 $checked_judge / 内核 $checked_kernel / 实验 $checked_lab）"
+  fi
+  if [ "$REQUIRE_LIVE" -eq 1 ]; then
+    [ "$checked_judge" -gt 0 ] || { echo "FAIL：--require-live-containers 缺少运行中判题容器样本"; fail=1; }
+    [ "$checked_kernel" -gt 0 ] || { echo "FAIL：--require-live-containers 缺少运行中内核容器样本"; fail=1; }
+    [ "$checked_lab" -gt 0 ] || { echo "FAIL：--require-live-containers 缺少运行中实验容器样本"; fail=1; }
+  fi
+fi
+
+# 6) 编排中不得使用 privileged 或 host 网络
+echo -n "6. 编排无 privileged / host 网络: "
+if grep -nE '^\s*privileged:\s*true|network_mode:\s*host' "$COMPOSE_FILE" >/dev/null 2>&1; then
+  echo "FAIL：$COMPOSE_FILE 含 privileged 或 host network"
+  fail=1
+else
+  echo "OK"
+fi
+
+# 7) 服务挂载边界：只有明确的执行服务持有 docker.sock；前端/数据库/缓存不得持有
+echo -n "7. 非执行服务无 docker.sock: "
+bad_mount=$(awk '
+  /^  [a-z][a-z0-9-]*:$/ { svc=$1; gsub(":", "", svc) }
+  /\/var\/run\/docker\.sock/ { if (svc=="frontend" || svc=="mysql" || svc=="redis" || svc=="migrate") print svc }
+' "$COMPOSE_FILE" | tr '\n' ' ')
+if [ -z "$bad_mount" ]; then
+  echo "OK"
+else
+  echo "FAIL：$bad_mount"
+  fail=1
+fi
+
+# 8) 可选 GPU 设备台账（仅当部署配置了 GPU_DEVICES 时核对 /dev 设备存在）
+if [ -n "${GPU_DEVICES:-}" ]; then
+  echo -n "8. GPU 设备存在性: "
+  gpu_fail=0
+  for dev in $(printf '%s' "$GPU_DEVICES" | tr ',' ' '); do
+    case "$dev" in
+      *[!0-9a-zA-Z_-]*) echo "FAIL：非法 GPU 标识 $dev"; gpu_fail=1; continue ;;
+    esac
+    case "$dev" in
+      [0-9]*) path="/dev/nvidia$dev" ;;
+      *) path="/dev/$dev" ;;
+    esac
+    [ -e "$path" ] || { echo "FAIL：缺少 $path"; gpu_fail=1; }
+  done
+  if [ "$gpu_fail" -eq 0 ]; then echo "OK（$GPU_DEVICES）"; else fail=1; fi
+fi
+
+if [ -n "$JSON_OUT" ]; then
+  mkdir -p "$(dirname "$JSON_OUT")"
+  printf '{"generated_at":"%s","ok":%s,"compose_file":"%s","require_live_containers":%s}\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ "$fail" -eq 0 ] && echo true || echo false)" "$COMPOSE_FILE" "$([ "$REQUIRE_LIVE" -eq 1 ] && echo true || echo false)" > "$JSON_OUT"
 fi
 
 if [ "$fail" -eq 0 ]; then

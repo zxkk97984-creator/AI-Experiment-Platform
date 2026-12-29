@@ -1,0 +1,117 @@
+# DAI 实验平台生产部署清单模板（03.1）
+# 复制到受控位置后填入现场复核值；不要把真实密钥、服务器地址或凭据提交到仓库。
+# 所有 ${VAR} 引用由部署环境注入；secret_refs 只记录保管位置与版本，不记录秘密内容。
+apiVersion: dai.platform/v1
+kind: DeploymentManifest
+
+identity:
+  instance_id: "${DAI_INSTANCE_ID}"
+  purpose: "production"            # production | staging | recovery-drill
+  app_version: "${DAI_APP_VERSION}"
+  git_sha: "${DAI_GIT_SHA}"
+  build_time: "${DAI_BUILD_TIME}"
+  architecture: "linux/amd64"      # 需与本机容器架构一致
+
+network:
+  external_bind: "0.0.0.0"
+  external_http_port: 8080
+  https_termination: "school-gateway"   # school-gateway | container-proxy
+  trusted_proxy_cidrs: "${DAI_TRUSTED_PROXY_CIDRS}"
+  cors_origins: "${DAI_CORS_ORIGINS}"
+  internal_only_services: ["mysql", "redis", "api"]
+  allowed_public_paths: ["/api/v1/health/", "/api/v1/auth/login"]
+
+images:
+  # 生产只允许 repository@sha256:<64 hex>；禁止 latest、占位 digest 与本地构建标签。
+  backend: "${DAI_BACKEND_IMAGE}"
+  frontend: "${DAI_FRONTEND_IMAGE}"
+  judge: "${DAI_JUDGE_IMAGE}"
+  kernel: "${DAI_KERNEL_IMAGE}"
+  mysql: "${DAI_MYSQL_IMAGE}"
+  redis: "${DAI_REDIS_IMAGE}"
+  basic_environment_digest: "${DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST}"
+  # 可选 GPU 档位产物；启用 resources.lab.gpu_enabled 时必须提供固定摘要。
+  gpu_kernel: ""
+
+resources:
+  # 以下为模板示例值，部署前必须按目标主机现场复核值替换。
+  host_cpus: 12
+  host_memory_mb: 24576
+  host_disk_gb: 200
+  service_cpu_limits: {api: 2.0, worker: 1.5, kernel-worker: 0.5, lab-worker: 1.5, practice-worker: 0.5, account-worker: 0.25, environment-builder: 1.25}
+  service_memory_limits_mb: {api: 2048, worker: 1536, kernel-worker: 512, lab-worker: 2048, practice-worker: 768, account-worker: 256, environment-builder: 1536}
+  lab:
+    total_cpus: 4
+    total_memory_mb: 8192
+    interactive_reserved_memory_mb: 2048
+    max_kernels: 20
+    training_concurrency: 1
+    gpu_enabled: false
+    gpu_devices: ""
+    min_free_disk_mb: 2048
+  database:
+    api_pool_size: 20
+    api_max_overflow: 40
+    total_connection_cap: 120   # 所有服务进程连接上限之和，须低于 MySQL max_connections 并留运维余量
+
+storage:
+  backend: "local"                 # local | s3
+  s3_bucket: ""
+  s3_key_prefix: ""
+  compose_project: "${DAI_COMPOSE_PROJECT:-dai-platform}"
+  volumes:
+    mysql_data: "/srv/dai/mysql"
+    redis_data: "/srv/dai/redis"
+    studio: "/srv/dai/studio"
+    videos: "/srv/dai/videos"
+    covers: "/srv/dai/covers"
+    materials: "/srv/dai/materials"
+    lab: "/srv/dai/lab"
+    judge_work: "/srv/dai/judge-work"
+    build_cache: "/srv/dai/build-cache"
+    logs: "/srv/dai/logs"
+    exports: "/srv/dai/exports"
+  work_dirs:
+    api: "/srv/dai/work/api"
+    worker: "/srv/dai/work/worker"
+    kernel: "/srv/dai/work/kernel"
+    lab: "/srv/dai/work/lab"
+  # 任何一项与其它实例共享同一绝对路径时必须显式列出并在评审中确认，否则视为冲突。
+  shared_with_other_instances: []
+
+backup:
+  destination: "${DAI_BACKUP_DESTINATION}"   # 异机 S3 兼容存储或 SFTP 目标（不含凭据）
+  mode: "offsite"                            # offsite | local-drill
+  encryption: "required"
+  key_ref: "${DAI_BACKUP_KEY_REF}"           # 仅记录密钥保管位置与版本
+  rpo_minutes: 15
+  rto_minutes: 120
+  exam_rpo_minutes: 5
+  exam_rto_minutes: 30
+  grade_rpo_minutes: 0
+  grade_rto_minutes: 60
+  schedule: "*/15 * * * *"
+
+services:
+  api: {enabled: true, replicas: 1}
+  worker: {enabled: true, replicas: 1}
+  ai-worker: {enabled: false, replicas: 0}   # 外部 AI 未审批时必须保持关闭
+  kernel-worker: {enabled: true, replicas: 1}
+  lab-worker: {enabled: true, replicas: 1}
+  practice-worker: {enabled: true, replicas: 1}
+  account-worker: {enabled: true, replicas: 1}
+  environment-builder: {enabled: true, replicas: 1}
+  ai_enabled: false
+  ai_allowed_modules: "assignment,exam,lab,practice"
+
+secret_refs:
+  DAI_SECRET_KEY: {manager: "school-vault", path: "dai/prod/jwt", version: "v1"}
+  DAI_ACCOUNT_SECURITY_KEYS: {manager: "school-vault", path: "dai/prod/account-keys", version: "v1"}
+  DAI_DATABASE_URL: {manager: "school-vault", path: "dai/prod/database-url", version: "v1"}
+  DAI_BASIC_ENVIRONMENT_IMAGE_DIGEST: {manager: "school-registry", path: "dai-env/basic", version: "v1"}
+  DAI_ENV_REGISTRY_DOCKER_CONFIG: {manager: "docker-secret", path: "dai-registry-config", version: "v1"}
+
+compatibility:
+  min_database_revision: "20261229_0003"
+  expected_alembic_heads: 1
+  protocol_versions: ["queue-v2"]

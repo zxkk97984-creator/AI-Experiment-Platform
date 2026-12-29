@@ -63,3 +63,20 @@
 6. 用专用账号验证下载、历史成绩、提交与人工最终分保护；记录实际 RPO / RTO、恢复耗时、失败项和责任签字后，才形成可批准的生产恢复方案。
 
 具体备份工具、调度、保留周期、真实路径与恢复命令由部署方据实际基础设施批准后填写。缺少这些信息时不虚构学校主机、证书或“备份已成功”的证据。
+
+## 生产化备份与恢复工具（04）
+
+数据保护目标（设计目标，需现场演练实测）：日常教学 RPO ≤ 15 分钟 / RTO ≤ 2 小时；考试作答整机灾难 RPO ≤ 5 分钟 / RTO ≤ 30 分钟；已发布官方成绩原主机整体失效 RPO = 0 / RTO ≤ 1 小时（需独立故障域发布回执）。
+
+| 工具 | 作用 |
+| --- | --- |
+| `scripts/backup_consistent.py` | 生成 `recovery-point-manifest.json`：MySQL 一致快照与 binlog 坐标（或 disposable SQLite 备份）、课程/实验/视频等文件目录校验和、Redis 快照策略、代码与镜像版本、AES-256-GCM 加密与密钥版本引用（只记引用） |
+| `scripts/backup_sync_and_verify.py` | 同步到本地/S3/SFTP 并校验清单、密文/明文摘要、解密、增量链连续性与上一恢复点保留；向 `POST /api/v1/admin/monitoring/backup-heartbeats` 上报生成/异机/校验/恢复心跳 |
+| `scripts/restore_isolated.py` | 校验可丢弃目标、空目录、空间与消费者暂停确认；恢复数据库与文件；恢复后审计会话、调度租约、实验租约、在途任务与旧容器；Redis 撤销新鲜度不明时递增 `session_version` 使旧会话整体失效 |
+| `scripts/reconcile_teaching_data.py` | 以名单、选课、答卷版本/修订、人工评分、官方快照与文件摘要生成基线并与恢复结果对账，按允许损失窗口区分阻断差异与窗口内缺失 |
+| `scripts/reconcile_storage.py` | 复用 `StorageReconcileService` 的只读扫描并显式开启 `--verify-sha256` 摘要校验 |
+| `scripts/verify_offsite_restore.py` | 从异机恢复点执行整机恢复演练并计算实测 RPO/RTO 与逐项检查 |
+
+- 异机副本应保存完整恢复点清单与基线；密钥独立保管并演练轮换/历史密钥解密。
+- 监控中心「备份心跳」分开展示生成、异机送达、校验通过与实际恢复成功；失败或过期会触发 `backup_gap` 告警规则。
+- 恢复演练期间 API 写入、Worker 消费、调度与通知保持暂停；恢复后按 02.4 任务恢复逐类处理在途任务，再开放新写入。

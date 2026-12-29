@@ -329,6 +329,13 @@ jobs:
         run: |
           cd ..
           bash scripts/build-basic-environment-ci.sh
+          {
+            echo "### 实验环境 basic 镜像（本机产物）"
+            echo "- 本机镜像 ID: \`$(docker inspect --format '{{.Id}}' dai-env-basic:ci)\`"
+            echo "- 构建来源: \`${GITHUB_SHA}\`"
+            echo "- 运行验证: build-basic-environment-ci.sh 已执行 ipykernel/pytest 导入 smoke"
+            echo "- 说明: 本机 ID 仅用于 disposable smoke；生产环境档位必须使用已发布并经 digest 校验的仓库摘要（V2）或目标 daemon 本机 ID 对照记录（Legacy basic）。"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: 启动全栈服务
         run: |
           cd ..
@@ -477,6 +484,19 @@ jobs:
             backend/tests/automated/test_kernel_async_docker_smoke.py \
             --junitxml=kernel-runtime-junit.xml
           python scripts/check_runtime_junit.py kernel-runtime-junit.xml
+      - name: 记录本机镜像 ID 与环境镜像说明
+        if: always()
+        run: |
+          {
+            echo "### CPU 运行镜像本机 ID"
+            echo "| 角色 | 本机镜像 ID |"
+            echo "| --- | --- |"
+            echo "| judge | \`$(docker inspect --format '{{.Id}}' "$DAI_JUDGE_IMAGE" 2>/dev/null || echo unavailable)\` |"
+            echo "| kernel | \`$(docker inspect --format '{{.Id}}' "$DAI_LAB_TEST_IMAGE" 2>/dev/null || echo unavailable)\` |"
+            echo "| backend-worker | \`$(docker inspect --format '{{.Id}}' "$DAI_DOCKER_WORKER_IMAGE" 2>/dev/null || echo unavailable)\` |"
+            echo ""
+            echo "实验环境 basic 镜像在 e2e-test 中按当前提交重建并记录本机 ID；仓库发布摘要以 Registry 产物为准，可选 GPU 档位不在 CPU 门禁内构建。"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -520,6 +540,8 @@ jobs:
       contents: read
       packages: write
     env:
+      # 默认 GHCR；学校 Registry 通过仓库变量 DAI_IMAGE_REGISTRY 与 Secrets 配置。
+      DAI_IMAGE_REGISTRY: ${{ vars.DAI_IMAGE_REGISTRY || 'ghcr.io' }}
       # 与 e2e/docker-smoke 使用同一组基线镜像；发布产物以 job summary 中的真实 digest 为准。
       DAI_BACKEND_BASE_IMAGE: python:3.12-slim@sha256:229a2c5bfa27522db7815ea81f9bed70af17ccb9de9fc7ad142b1877b5830d36
       DAI_FRONTEND_NODE_BASE_IMAGE: node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
@@ -530,16 +552,24 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: 计算 GHCR 镜像前缀（仓库名必须小写）
+      - name: 计算镜像仓库前缀（仓库名必须小写）
         id: repo
-        run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        run: echo "prefix=${DAI_IMAGE_REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: 登录 GHCR
+        if: vars.DAI_IMAGE_REGISTRY == '' || vars.DAI_IMAGE_REGISTRY == 'ghcr.io'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 登录学校 Registry
+        if: vars.DAI_IMAGE_REGISTRY != '' && vars.DAI_IMAGE_REGISTRY != 'ghcr.io'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ vars.DAI_IMAGE_REGISTRY }}
+          username: ${{ secrets.SCHOOL_REGISTRY_USERNAME }}
+          password: ${{ secrets.SCHOOL_REGISTRY_PASSWORD }}
       - name: 生成 backend 标签
         id: meta-backend
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
@@ -589,7 +619,11 @@ jobs:
           build-args: |
             DAI_BACKEND_BASE_IMAGE=${{ env.DAI_BACKEND_BASE_IMAGE }}
           tags: ${{ steps.meta-backend.outputs.tags }}
-          labels: ${{ steps.meta-backend.outputs.labels }}
+          labels: |
+            ${{ steps.meta-backend.outputs.labels }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            dai.platform.role=backend
       - name: 构建并推送 frontend
         id: frontend
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -600,7 +634,11 @@ jobs:
             DAI_FRONTEND_NODE_BASE_IMAGE=${{ env.DAI_FRONTEND_NODE_BASE_IMAGE }}
             DAI_FRONTEND_NGINX_BASE_IMAGE=${{ env.DAI_FRONTEND_NGINX_BASE_IMAGE }}
           tags: ${{ steps.meta-frontend.outputs.tags }}
-          labels: ${{ steps.meta-frontend.outputs.labels }}
+          labels: |
+            ${{ steps.meta-frontend.outputs.labels }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            dai.platform.role=frontend
       - name: 构建并推送 judge
         id: judge
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -610,7 +648,12 @@ jobs:
           build-args: |
             DAI_JUDGE_BASE_IMAGE=${{ env.DAI_JUDGE_BASE_IMAGE }}
           tags: ${{ steps.meta-judge.outputs.tags }}
-          labels: ${{ steps.meta-judge.outputs.labels }}
+          labels: |
+            ${{ steps.meta-judge.outputs.labels }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            dai.platform.role=judge
+            dai.platform.arch=linux/amd64
       - name: 构建并推送 kernel
         id: kernel
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -620,7 +663,39 @@ jobs:
           build-args: |
             DAI_KERNEL_BASE_IMAGE=${{ env.DAI_KERNEL_BASE_IMAGE }}
           tags: ${{ steps.meta-kernel.outputs.tags }}
-          labels: ${{ steps.meta-kernel.outputs.labels }}
+          labels: |
+            ${{ steps.meta-kernel.outputs.labels }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            dai.platform.role=kernel
+            dai.platform.arch=linux/amd64
+            dai.platform.variant=cpu
+      - name: 回拉并核对摘要、平台架构与运行（03.4）
+        if: >-
+          steps.backend.outcome == 'success' && steps.frontend.outcome == 'success'
+          && steps.judge.outcome == 'success' && steps.kernel.outcome == 'success'
+        run: |
+          set -euo pipefail
+          verify() {
+            role="$1"; ref="$2"; mode="$3"
+            docker pull "$ref" >/dev/null
+            arch="$(docker image inspect "$ref" --format '{{.Os}}/{{.Architecture}}')"
+            test "$arch" = "linux/amd64" || { echo "架构不符: $role $arch" >&2; exit 1; }
+            if [ "$mode" = "python" ]; then
+              docker run --rm --network none --entrypoint python "$ref" --version
+            else
+              docker run --rm --network none --entrypoint nginx "$ref" -v
+            fi
+            echo "| $role | $arch | 回拉运行通过 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "### 镜像回拉验证" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 角色 | 平台 | 结果 |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          verify backend "${{ steps.repo.outputs.prefix }}/dai-backend@${{ steps.backend.outputs.digest }}" python
+          verify frontend "${{ steps.repo.outputs.prefix }}/dai-frontend@${{ steps.frontend.outputs.digest }}" nginx
+          verify judge "${{ steps.repo.outputs.prefix }}/dai-judge@${{ steps.judge.outputs.digest }}" python
+          verify kernel "${{ steps.repo.outputs.prefix }}/dai-kernel@${{ steps.kernel.outputs.digest }}" python
+
       - name: 写入真实 digest 汇总
         if: >-
           always() && steps.backend.outcome == 'success'
@@ -628,6 +703,10 @@ jobs:
         run: |
           {
             echo "## GHCR 镜像 digest"
+            echo ""
+            echo "- 源提交: \`${{ github.sha }}\`"
+            echo "- Registry: \`${{ vars.DAI_IMAGE_REGISTRY || 'ghcr.io' }}\`"
+            echo "- 依赖审计: 前置 backend-test-sqlite 已执行 check_secrets / check_sca"
             echo ""
             echo "| 镜像 | digest |"
             echo "| --- | --- |"
