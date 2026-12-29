@@ -128,8 +128,8 @@ function buildOptions() {
       confine: true,
       valueFormatter: value => formatValue(value),
     },
-    legend: { show: series.length > 1, top: 0, textStyle: { fontSize: 12 } },
-    grid: { left: 12, right: 16, top: series.length > 1 ? 34 : 16, bottom: useZoom ? 46 : 12,
+    legend: { show: series.length > 1, type: 'scroll', top: 0, textStyle: { fontSize: 12 } },
+    grid: { left: 12, right: 16, top: series.length > 1 ? 38 : 16, bottom: useZoom ? 46 : 12,
       outerBoundsMode: 'same', outerBoundsContain: 'axisLabel' },
     xAxis: {
       type: 'category',
@@ -311,7 +311,11 @@ defineExpose({ renderChart, chartEl })
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+}
+.ws-chart-titles {
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .ws-chart-title {
   margin: 0;
@@ -329,6 +333,7 @@ defineExpose({ renderChart, chartEl })
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 .ws-chart-stale {
   color: var(--ws-warning, #9a5a16);

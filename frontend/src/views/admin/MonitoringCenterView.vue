@@ -1384,8 +1384,14 @@ onBeforeUnmount(() => {
   gap: 6px;
   font-size: 13px;
   color: var(--ws-muted);
+  white-space: nowrap;
+}
+.mon-inline-field > span {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .mon-select {
+  width: auto;
   min-height: var(--ws-input-h, 40px);
   min-width: 130px;
 }

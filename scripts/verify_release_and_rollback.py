@@ -30,7 +30,7 @@ def _transition(client: httpx.Client, headers: dict, state: str, reason: str, **
                        json={"target_state": state, "reason": reason, **extra})
 
 
-def run_drill(args) -> dict:
+def run_drill(args, *, transport: httpx.BaseTransport | None = None) -> dict:
     base_url = args.base_url.rstrip("/")
     report: dict = {"ok": False, "checks": [], "errors": [], "steps": []}
 
@@ -39,7 +39,7 @@ def run_drill(args) -> dict:
         if not ok:
             report["errors"].append(f"{name}: {detail}")
 
-    with httpx.Client(base_url=base_url, timeout=args.timeout) as client:
+    with httpx.Client(base_url=base_url, timeout=args.timeout, trust_env=False, transport=transport) as client:
         token = _login(client, args.admin_username, args.admin_password)
         if not token:
             check("admin_login", False, "管理员登录失败")
@@ -63,7 +63,6 @@ def run_drill(args) -> dict:
         check("exam_continuation_not_blocked_by_maintenance", exam_probe.status_code != 503,
               f"HTTP {exam_probe.status_code}")
         # confirm current generation from API role plus all expected roles reported in status
-        status = client.get("/api/v1/admin/maintenance/status", headers=headers).json()
         confirm = client.post("/api/v1/admin/maintenance/confirm", headers=headers, json={"role": "api"})
         check("confirm_generation", confirm.status_code == 200 and confirm.json().get("recorded") is True,
               confirm.text[:200])
@@ -72,6 +71,13 @@ def run_drill(args) -> dict:
             check(f"transition_{state}", resp.status_code == 200 and resp.json().get("state") == state,
                   resp.text[:200])
             report["steps"].append(state)
+        quiesced_block = client.put("/api/v1/exams/1/answers", json={}, headers=headers)
+        check("quiesced_blocks_exam_continuation", quiesced_block.status_code == 503,
+              f"HTTP {quiesced_block.status_code}")
+        migrating = _transition(client, headers, "migrating", "进入受控迁移阶段")
+        check("migrating", migrating.status_code == 200 and migrating.json().get("state") == "migrating",
+              migrating.text[:200])
+        report["steps"].append("migrating")
         if not report["errors"] and args.migration_command:
             started = time.monotonic()
             proc = subprocess.run(args.migration_command, shell=True, capture_output=True, text=True,
@@ -90,12 +96,9 @@ def run_drill(args) -> dict:
                                   "stderr_tail": (proc.stderr or "")[-2000:],
                                   "elapsed_seconds": round(time.monotonic() - started, 2)}
             check("rollback_command", proc.returncode == 0, f"exit {proc.returncode}")
-        quiesced_block = client.put("/api/v1/exams/1/answers", json={}, headers=headers)
-        check("quiesced_blocks_exam_continuation", quiesced_block.status_code == 503,
-              f"HTTP {quiesced_block.status_code}")
-        migrating = _transition(client, headers, "migrating", "迁移完成准备恢复")
-        check("migrating", migrating.status_code == 200 and migrating.json().get("state") == "migrating",
-              migrating.text[:200])
+        if report["errors"]:
+            # Fail-closed: do not reopen writes when migration or rollback failed.
+            return report
         resumed = _transition(client, headers, "normal", "恢复业务写入", expected_generation=None)
         check("resume_normal", resumed.status_code == 200 and resumed.json().get("state") == "normal",
               resumed.text[:200])

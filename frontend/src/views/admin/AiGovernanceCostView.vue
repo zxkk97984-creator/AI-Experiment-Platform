@@ -166,7 +166,13 @@ onMounted(load)
           </label>
           <label class="aig-field">
             <span>模块</span>
-            <input v-model="moduleFilter" class="ws-input" placeholder="assignment / exam / lab / practice" @change="reloadOverview">
+            <select v-model="moduleFilter" class="ws-input" aria-label="AI 模块筛选" @change="reloadOverview">
+              <option value="">全部模块</option>
+              <option value="assignment">作业（assignment）</option>
+              <option value="exam">考试（exam）</option>
+              <option value="lab">实验（lab）</option>
+              <option value="practice">自主练习（practice）</option>
+            </select>
           </label>
           <button type="button" class="ws-btn ws-btn-sm ws-btn-primary" :disabled="loading" @click="load">刷新</button>
         </div>

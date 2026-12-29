@@ -299,3 +299,74 @@ def test_ai_grading_degradation_script_evaluates_and_flags_missing_evidence(tmp_
     assert {"disabled_zero_outbound", "manual_final_score_preserved"} <= names
     # CLI --plan 可直接输出验收步骤
     assert degradation.main(["--plan"]) == 0
+
+
+def test_release_and_rollback_drill_enters_migrating_before_commands_and_fails_closed():
+    import types
+    import verify_release_and_rollback as drill
+
+    transitions: list[str] = []
+    state = {"current": "normal", "generation": 1}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/api/v1/auth/login":
+            return httpx.Response(200, json={"access_token": "tok"})
+        if path == "/api/v1/admin/maintenance/status":
+            return httpx.Response(200, json={"state": state["current"], "generation": state["generation"]})
+        if path == "/api/v1/admin/maintenance/confirm":
+            return httpx.Response(200, json={"recorded": True, "generation": state["generation"]})
+        if path == "/api/v1/admin/maintenance/transition":
+            target = json.loads(request.content)["target_state"]
+            transitions.append(target)
+            state["current"] = target
+            state["generation"] += 1
+            return httpx.Response(200, json={"state": target, "generation": state["generation"]})
+        if path == "/api/v1/judge/submissions":
+            if state["current"] != "normal":
+                return httpx.Response(503, json={"detail": {"code": "MAINTENANCE_IN_PROGRESS"}})
+            return httpx.Response(422, json={"detail": "validation"})
+        if path == "/api/v1/exams/1/answers":
+            if state["current"] in ("quiesced", "migrating"):
+                return httpx.Response(503, json={"detail": {"code": "MAINTENANCE_IN_PROGRESS"}})
+            return httpx.Response(404, json={"detail": "not found"})
+        if path == "/api/v1/health/ready":
+            return httpx.Response(200, json={"status": "ready"})
+        return httpx.Response(404)
+
+    # 1. 成功路径：先进入 migrating，再执行迁移命令，最后恢复 normal
+    observed_state_during_migration = []
+    orig_run = drill.subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        observed_state_during_migration.append(state["current"])
+        rc = 0 if "ok" in str(cmd) else 1
+        return types.SimpleNamespace(returncode=rc, stdout="", stderr="")
+
+    drill.subprocess.run = fake_run
+    try:
+        args_ok = types.SimpleNamespace(
+            base_url="http://test", admin_username="a", admin_password="p",
+            target_version="v2", reason="test", migration_command="echo ok",
+            rollback_command=None, command_timeout=10, timeout=5.0,
+        )
+        res_ok = drill.run_drill(args_ok, transport=httpx.MockTransport(handler))
+        assert res_ok["ok"] is True, res_ok["errors"]
+        assert observed_state_during_migration == ["migrating"]
+        assert transitions == ["freeze_new", "in_flight", "quiesced", "migrating", "normal"]
+
+        # 2. 迁移命令失败时 fail-closed，不得恢复 normal
+        transitions.clear()
+        observed_state_during_migration.clear()
+        state["current"] = "normal"
+        args_fail = types.SimpleNamespace(
+            base_url="http://test", admin_username="a", admin_password="p",
+            target_version="v2", reason="test", migration_command="echo fail",
+            rollback_command=None, command_timeout=10, timeout=5.0,
+        )
+        res_fail = drill.run_drill(args_fail, transport=httpx.MockTransport(handler))
+        assert res_fail["ok"] is False
+        assert "normal" not in transitions
+        assert state["current"] == "migrating"
+    finally:
+        drill.subprocess.run = orig_run
