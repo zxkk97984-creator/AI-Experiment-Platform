@@ -108,7 +108,12 @@ def audit_replicas(db, settings, *, expected_version: str) -> dict:
     from app.services.worker_heartbeat import WORKER_ROLES, classify_worker_health, role_enabled
 
     queues = expected_queues(settings)
-    expected_by_role = {"judge": {queues["judge_queue_name"], queues["exam_queue"]},
+    judge_queues = {queues["judge_queue_name"], queues["exam_queue"]}
+    if not getattr(settings, "ai_ready", False):
+        # judge worker intentionally drains formal AI grades to manual review
+        # (zero outbound) when AI is not configured, as documented in judge_worker.
+        judge_queues.add(queues["ai_queue_name"])
+    expected_by_role = {"judge": judge_queues,
                         "ai": {queues["ai_queue_name"], queues["ai_setup_queue_name"]},
                         "kernel": {"kernel-executions"}, "lab": {"lab-runs"},
                         "practice": {queues["practice_judge_queue_name"], queues["practice_ai_queue_name"]},

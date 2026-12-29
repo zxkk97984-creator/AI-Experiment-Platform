@@ -66,6 +66,7 @@ def parse_runlog(runlog_path: Path) -> tuple[dict[str, dict], dict]:
 
 def evaluate_traceability(plan_tasks: dict[str, str], runlog_rows: dict[str, dict], *,
                           release_manifest: dict | None = None,
+                          runlog_meta: dict | None = None,
                           require_complete: bool = True) -> dict:
     missing = sorted(set(plan_tasks) - set(runlog_rows), key=lambda x: [int(p) for p in x.split(".")])
     extra = sorted(set(runlog_rows) - set(plan_tasks))
@@ -73,6 +74,12 @@ def evaluate_traceability(plan_tasks: dict[str, str], runlog_rows: dict[str, dic
     pending_onsite = []
     automation_failures = []
     missing_commits = []
+
+    def _failed_status(text: str) -> bool:
+        # Only treat status tokens as failures; parenthesized evidence notes may
+        # legitimately contain words like "落库失败计数".
+        stripped = re.sub(r"（[^）]*）", "", text or "")
+        return "失败" in stripped
     for task_id in sorted(plan_tasks, key=lambda x: [int(p) for p in x.split(".")]):
         row = runlog_rows.get(task_id)
         if row is None:
@@ -86,7 +93,7 @@ def evaluate_traceability(plan_tasks: dict[str, str], runlog_rows: dict[str, dic
             incomplete.append({"id": task_id, "implementation": implementation})
         if "通过" not in automated and "不适用" not in automated:
             automation_failures.append({"id": task_id, "automated": automated})
-        if "失败" in automated or "失败" in isolated or "失败" in onsite:
+        if _failed_status(automated) or _failed_status(isolated) or _failed_status(onsite):
             automation_failures.append({"id": task_id, "detail": f"{automated} / {isolated} / {onsite}"})
         if "现场" not in onsite and "通过" not in onsite and "不适用" not in onsite:
             pending_onsite.append({"id": task_id, "onsite": onsite or "未记录"})
@@ -96,12 +103,27 @@ def evaluate_traceability(plan_tasks: dict[str, str], runlog_rows: dict[str, dic
             missing_commits.append(task_id)
     version_check = {"checked": False}
     if release_manifest is not None:
-        version_check = {"checked": True, "manifest_sha": (release_manifest.get("code") or {}).get("git_sha"),
-                         "manifest_ok": bool(release_manifest.get("ok"))}
+        manifest_sha = str((release_manifest.get("code") or {}).get("git_sha") or "")
+        target_version = str(release_manifest.get("target_version") or "")
+        header = (runlog_meta or {}).get("header") or {}
+        header_text = " ".join(f"{k}={v}" for k, v in header.items())
+        commits_text = header_text + " " + " ".join(str(r.get("commits", "")) for r in runlog_rows.values())
+        short_sha = manifest_sha[:7] if manifest_sha else ""
+        commit_match = bool(short_sha and short_sha not in ("unknown", "") and short_sha in commits_text)
+        version_match = bool(target_version and target_version in header_text)
+        version_check = {
+            "checked": True, "manifest_sha": manifest_sha,
+            "target_version": target_version, "commit_match": commit_match,
+            "version_match": version_match, "manifest_ok": bool(release_manifest.get("ok")),
+        }
         if not release_manifest.get("ok"):
             version_check["note"] = "发布清单自身检查未全部通过"
     ok = (not missing and not incomplete and not automation_failures and not missing_commits
           and not extra and len(plan_tasks) == 48) if require_complete else not missing
+    if version_check.get("checked") and not (version_check.get("commit_match")
+                                             and version_check.get("version_match")
+                                             and version_check.get("manifest_ok")):
+        ok = False
     return {
         "ok": ok,
         "plan_task_count": len(plan_tasks),
@@ -132,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         rows, meta = parse_runlog(args.runlog)
         manifest = json.loads(args.release_manifest.read_text(encoding="utf-8")) if args.release_manifest else None
         report = evaluate_traceability(plan_tasks, rows, release_manifest=manifest,
+                                       runlog_meta=meta,
                                        require_complete=not args.allow_incomplete)
         report["runlog_meta"] = meta
     if args.json_out:

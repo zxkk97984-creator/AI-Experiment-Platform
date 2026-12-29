@@ -100,17 +100,22 @@ def _naive(value: datetime | None = None) -> datetime:
     return as_utc(value or utc_now()).replace(tzinfo=None)
 
 
-def _resolve_pricing(db: Session, settings, at: datetime) -> AiPricingVersion | None:
-    provider = provider_for(settings)
+def _resolve_pricing_values(db: Session, provider: str, model: str, at: datetime) -> AiPricingVersion | None:
+    if not provider or not model:
+        return None
     naive_at = _naive(at)
     return db.scalar(
         select(AiPricingVersion).where(
             AiPricingVersion.provider == provider,
-            AiPricingVersion.model == settings.ai_model,
+            AiPricingVersion.model == model,
             AiPricingVersion.effective_from <= naive_at,
             (AiPricingVersion.effective_to.is_(None)) | (AiPricingVersion.effective_to > naive_at),
         ).order_by(AiPricingVersion.effective_from.desc(), AiPricingVersion.id.desc()).limit(1)
     )
+
+
+def _resolve_pricing(db: Session, settings, at: datetime) -> AiPricingVersion | None:
+    return _resolve_pricing_values(db, provider_for(settings), settings.ai_model, at)
 
 
 def estimate_cost(pricing: AiPricingVersion | None, prompt_tokens: int, completion_tokens: int) -> Decimal | None:
@@ -138,11 +143,12 @@ def _write_payload(payload: dict, session_factory=None) -> tuple[bool, int | Non
                 return True, int(existing), True
             settings = payload.pop("_settings", None)
             at = as_utc(payload.get("created_at")) or utc_now()
-            pricing = None
             if settings is not None:
-                pricing = _resolve_pricing(db, settings, at)
                 payload["provider"] = payload.get("provider") or provider_for(settings)
                 payload["model"] = payload.get("model") or settings.ai_model
+            pricing = _resolve_pricing_values(
+                db, str(payload.get("provider") or ""), str(payload.get("model") or ""), at,
+            )
             prompt_tokens = int(payload.get("prompt_tokens") or 0)
             completion_tokens = int(payload.get("completion_tokens") or 0)
             cost = estimate_cost(pricing, prompt_tokens, completion_tokens) if not payload.get("billed_unknown") else None
@@ -743,6 +749,9 @@ def create_pricing_version(db: Session, *, actor: User | None, payload: dict) ->
             raise api_error(422, "PRICING_TIME_INVALID", "生效时间格式无效")
     else:
         effective_from_dt = _naive(utc_now())
+    # MySQL DATETIME rounds fractional seconds; truncate so a version created
+    # now is immediately effective for attempts in the same second.
+    effective_from_dt = effective_from_dt.replace(microsecond=0)
     # Close previous open-ended version for the same provider+model without changing its prices.
     previous = db.scalar(
         select(AiPricingVersion).where(
@@ -750,7 +759,9 @@ def create_pricing_version(db: Session, *, actor: User | None, payload: dict) ->
             AiPricingVersion.effective_to.is_(None),
         ).order_by(AiPricingVersion.effective_from.desc())
     )
-    if previous is not None and previous.effective_from and effective_from_dt > previous.effective_from:
+    if previous is not None and previous.effective_from and effective_from_dt >= previous.effective_from:
+        # Equal timestamps (same second after MySQL-safe truncation) still supersede
+        # the previous version immediately; resolution orders by id desc.
         previous.effective_to = effective_from_dt
     row = AiPricingVersion(
         provider=provider, model=model, currency=currency, unit=unit,

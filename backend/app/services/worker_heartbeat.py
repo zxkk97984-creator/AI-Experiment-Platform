@@ -62,7 +62,10 @@ def heartbeat_interval_seconds(settings) -> int:
 
 
 def heartbeat_ttl_seconds(settings) -> int:
-    return max(5, int(getattr(settings, "worker_heartbeat_ttl_seconds", 30) or 30))
+    ttl = getattr(settings, "monitoring_worker_ttl_seconds", None)
+    if ttl is None:
+        ttl = getattr(settings, "worker_heartbeat_ttl_seconds", 30)
+    return max(5, int(ttl or 30))
 
 
 def stale_after_seconds(settings) -> int:
@@ -365,8 +368,11 @@ def classify_worker_health(
 
 def latest_worker_heartbeats(db: Session, settings) -> dict[str, dict]:
     """Latest heartbeat per role across all replicas, plus replica lists."""
+    identity = get_instance_identity(settings)
     rows = db.scalars(
-        select(OpsWorkerHeartbeat).order_by(OpsWorkerHeartbeat.heartbeat_at.desc())
+        select(OpsWorkerHeartbeat)
+        .where(OpsWorkerHeartbeat.instance_id == identity.instance_id)
+        .order_by(OpsWorkerHeartbeat.heartbeat_at.desc())
     ).all()
     now = utc_now()
     by_role: dict[str, list[dict]] = {}

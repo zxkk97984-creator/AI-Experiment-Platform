@@ -184,7 +184,10 @@ def test_service_status_distinguishes_states(db_session_factory, test_settings):
         by_key = {s["key"]: s for s in status["services"]}
         assert by_key["api"]["state"] == "unavailable"  # redis_client=None -> readiness unavailable
         assert by_key["mysql"]["liveness"]["state"] == "alive"
-        assert by_key["mysql"]["data_status"] == "unknown"  # SQLite 无利用率数值
+        if test_settings.database_url.startswith("mysql"):
+            assert by_key["mysql"]["data_status"] == "value"  # MySQL 有连接池利用率
+        else:
+            assert by_key["mysql"]["data_status"] == "unknown"  # SQLite 无利用率数值
         assert by_key["docker"]["state"] == "disabled"
         assert by_key["docker"]["sample_state"] == "disabled"
         assert by_key["ai"]["state"] == "disabled"

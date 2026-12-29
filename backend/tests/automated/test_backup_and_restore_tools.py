@@ -67,6 +67,9 @@ def _create_point(tmp_path, key_file, *, extra_files=2, rp_id="rp-test-1"):
     assert result["ok"] is True
     assert result["encrypted"] is True
     manifest = json.loads((out_dir / "recovery-point-manifest.json").read_text(encoding="utf-8"))
+    # 开启加密后说明目录内不得残留明文数据库转储
+    assert not any((out_dir / "database").glob("*.sql"))
+    assert not any((out_dir / "database").glob("*.sqlite"))
     return out_dir, manifest, db_path, files_dir
 
 
@@ -278,3 +281,26 @@ def test_offsite_restore_drill_measures_rpo_rto(tmp_path, key_file):
     assert result["reconciliation"]["ok"] is True
     assert result["reconciliation"]["counts"]["blocking"] == 0
     assert any(c["name"] == "old_sessions_revoked" and c["ok"] for c in result["checks"])
+
+
+def test_prune_respects_instance_and_retained_points(tmp_path):
+    target = tmp_path / "offsite"
+    for name, inst, created in [
+        ("rp-a", "inst-1", "2026-12-20T00:00:00+00:00"),
+        ("rp-b", "inst-1", "2026-12-21T00:00:00+00:00"),
+        ("rp-c", "inst-1", "2026-12-22T00:00:00+00:00"),
+        ("rp-foreign", "inst-2", "2026-12-19T00:00:00+00:00"),
+        ("rp-broken", "inst-1", "2026-12-18T00:00:00+00:00"),
+    ]:
+        d = target / name
+        d.mkdir(parents=True)
+        (d / "recovery-point-manifest.json").write_text(json.dumps({
+            "recovery_point_id": name, "instance_id": inst, "created_at": created,
+        }), encoding="utf-8")
+    (target / "rp-broken" / "recovery-point-manifest.json").write_text("not-json", encoding="utf-8")
+    result = backup_sync_and_verify.prune_local(
+        target, keep_point_ids={"rp-c", "rp-b"}, prefix=None, instance_id="inst-1", retain=2,
+    )
+    assert sorted(result["removed"]) == ["rp-a"]
+    assert (target / "rp-b").exists() and (target / "rp-c").exists()
+    assert (target / "rp-foreign").exists() and (target / "rp-broken").exists()

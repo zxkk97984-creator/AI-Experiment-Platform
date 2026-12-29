@@ -136,6 +136,7 @@ class DeepSeekClient:
         task_type: str = "",
         task_id: str = "",
         revision: int | None = None,
+        logical_call_id: str | None = None,
     ) -> dict:
         """发送聊天请求并返回解析后的 JSON 对象。
 
@@ -160,7 +161,7 @@ class DeepSeekClient:
                     "module_disabled", f"AI 模块未启用：{gate_reason}", retryable=False,
                 )
 
-        logical_call_id = uuid.uuid4().hex[:32]
+        logical_call_id = logical_call_id or uuid.uuid4().hex[:32]
         should_record = module is not None or purpose is not None
         self.last_logical_call_id = logical_call_id
         self.last_ledger_ids: list[int] = []

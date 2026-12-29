@@ -18,6 +18,15 @@ def _owner(prefix: str = "ops") -> str:
     return f"{prefix}:{socket.gethostname()}:{uuid.uuid4().hex[:8]}"
 
 
+def _paused(settings) -> bool:
+    from app.services.maintenance_service import consumption_paused
+
+    try:
+        return consumption_paused(settings)
+    except Exception:
+        return False
+
+
 async def _flush_loop(settings) -> None:
     from app.services import monitoring_service
 
@@ -25,6 +34,8 @@ async def _flush_loop(settings) -> None:
         interval = max(1.0, float(getattr(settings, "monitoring_flush_interval_seconds", 5) or 5))
         try:
             await asyncio.sleep(interval)
+            if _paused(settings):
+                continue
             await asyncio.to_thread(monitoring_service.flush_metrics_to_db, None, settings)
         except asyncio.CancelledError:
             raise
@@ -39,6 +50,8 @@ async def _infra_loop(settings, redis_client) -> None:
         interval = max(5, int(getattr(settings, "monitoring_infra_interval_seconds", 60) or 60))
         try:
             await asyncio.sleep(interval)
+            if _paused(settings):
+                continue
             await asyncio.to_thread(
                 monitoring_service.collect_and_store_infra, None, settings,
                 redis_client=redis_client,
@@ -78,6 +91,8 @@ async def _alert_loop(settings) -> None:
         interval = max(5, int(getattr(settings, "alert_evaluation_interval_seconds", 30) or 30))
         try:
             await asyncio.sleep(interval)
+            if _paused(settings):
+                continue
             if getattr(settings, "alert_evaluator_enabled", True):
                 await asyncio.to_thread(_evaluate_alerts_once, settings, owner)
                 await asyncio.to_thread(_deliver_notifications_once, settings, owner)
@@ -93,6 +108,8 @@ async def _cleanup_loop(settings) -> None:
     while True:
         try:
             await asyncio.sleep(3600)
+            if _paused(settings):
+                continue
             await asyncio.to_thread(prune_monitoring_history, None, settings)
         except asyncio.CancelledError:
             raise

@@ -979,6 +979,10 @@ def create_silence(db: Session, *, actor: User, rule_name: str | None, scope_typ
                    reason: str) -> OpsAlertSilence:
     if not (reason or "").strip():
         raise api_error(422, "REASON_REQUIRED", "维护静默必须填写原因")
+    # MySQL DATETIME rounds fractional seconds; truncate so an immediate
+    # "active" check cannot land just before the stored start timestamp.
+    starts_at = as_utc(starts_at).replace(microsecond=0)
+    ends_at = as_utc(ends_at).replace(microsecond=0)
     if ends_at <= starts_at:
         raise api_error(422, "INVALID_SILENCE_WINDOW", "静默结束时间必须晚于开始时间")
     silence = OpsAlertSilence(

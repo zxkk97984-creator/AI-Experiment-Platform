@@ -183,3 +183,10 @@ def test_clean_deployment_runner_detects_drift():
     assert bad["ok"] is False
     failed = {c["name"] for c in bad["checks"] if not c["ok"]}
     assert {"observed_version_matches", "observed_instance_matches", "monitoring_identity_version"} <= failed
+    # 数据集摘要必须与期望值一致
+    wrong_digest = json.loads(json.dumps(config))
+    wrong_digest["expected"]["dataset_digest"] = "0" * 64
+    digest_bad = clean_deploy.run_clean_deployment(wrong_digest, transport=httpx.MockTransport(handler))
+    assert digest_bad["ok"] is False
+    assert any(c["name"] == "dataset_digest_matches_expected" and not c["ok"]
+               for c in digest_bad["checks"])

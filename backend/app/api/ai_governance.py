@@ -4,9 +4,10 @@ from __future__ import annotations
 from fastapi import APIRouter, Body, Depends
 from sqlalchemy.orm import Session
 
-from app.dependencies import get_db, require_roles
+from app.dependencies import get_db
 from app.models import User
 from app.services import ai_accounting_service as accounting
+from app.services.ops_permissions import require_ops_permission
 
 router = APIRouter(prefix="/ai-grading/governance", tags=["AI 治理与成本"])
 
@@ -14,7 +15,7 @@ router = APIRouter(prefix="/ai-grading/governance", tags=["AI 治理与成本"])
 @router.get("/pricing")
 def list_pricing(
     db: Session = Depends(get_db),
-    _: User = Depends(require_roles("admin")),
+    _: User = Depends(require_ops_permission("monitoring:view")),
 ):
     return {"items": accounting.list_pricing(db)}
 
@@ -23,7 +24,7 @@ def list_pricing(
 def create_pricing(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("admin")),
+    current_user: User = Depends(require_ops_permission("governance:configure")),
 ):
     return accounting.create_pricing_version(db, actor=current_user, payload=payload)
 
@@ -31,7 +32,7 @@ def create_pricing(
 @router.get("/budgets")
 def list_budgets(
     db: Session = Depends(get_db),
-    _: User = Depends(require_roles("admin")),
+    _: User = Depends(require_ops_permission("monitoring:view")),
 ):
     return {"items": accounting.list_budgets(db)}
 
@@ -40,7 +41,7 @@ def list_budgets(
 def upsert_budget(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("admin")),
+    current_user: User = Depends(require_ops_permission("governance:configure")),
 ):
     return accounting.upsert_budget_config(db, actor=current_user, payload=payload)
 
@@ -48,7 +49,7 @@ def upsert_budget(
 @router.get("/reconciliations")
 def list_reconciliations(
     db: Session = Depends(get_db),
-    _: User = Depends(require_roles("admin")),
+    _: User = Depends(require_ops_permission("monitoring:view")),
 ):
     return {"items": accounting.list_reconciliations(db)}
 
@@ -57,6 +58,6 @@ def list_reconciliations(
 def create_reconciliation(
     payload: dict = Body(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_roles("admin")),
+    current_user: User = Depends(require_ops_permission("governance:configure")),
 ):
     return accounting.reconcile_bill(db, actor=current_user, payload=payload)

@@ -178,13 +178,16 @@ def dump_database(database_url: str, output_dir: Path) -> tuple[dict, list[dict]
             dst.close()
             src.close()
         revision = None
+        conn = None
         try:
             conn = sqlite3.connect(str(dest))
             row = conn.execute("SELECT version_num FROM alembic_version LIMIT 1").fetchone()
             revision = row[0] if row else None
-            conn.close()
         except sqlite3.Error:
             pass
+        finally:
+            if conn is not None:
+                conn.close()  # release Windows file handle before encryption/unlink
         return (
             {"engine": "sqlite", "source": str(sqlite_path), "alembic_revision": revision,
              "binlog_start": None, "binlog_end": None,
@@ -342,6 +345,9 @@ def create_recovery_point(args) -> dict:
             info = encrypt_file(source, output_dir / (rel + ".enc"), key)
             info["encrypted"] = True
             entry = {"area": "database", "relative_path": rel + ".enc", **info}
+            plain_path = output_dir / rel
+            if plain_path.exists() and plain_path != output_dir / (rel + ".enc"):
+                plain_path.unlink()  # never leave plaintext DB dump beside ciphertext
         else:
             info = {"sha256": sha256_file(source), "size": source.stat().st_size, "encrypted": False}
             entry = {"area": "database", "relative_path": rel, **info}
@@ -398,10 +404,40 @@ def create_recovery_point(args) -> dict:
         json.dumps(manifest, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
     ).hexdigest()
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    heartbeat = _report_generate_heartbeat(args, manifest)
     return {"ok": True, "recovery_point_id": point_id, "manifest": str(manifest_path),
             "files": len(entries), "encrypted": key is not None,
-            "database": db_meta, "redis": redis_info,
+            "database": db_meta, "redis": redis_info, "heartbeat": heartbeat,
             "elapsed_seconds": round((finished - started).total_seconds(), 2)}
+
+
+def _report_generate_heartbeat(args, manifest: dict) -> dict:
+    api_url = getattr(args, "api_url", None)
+    if not api_url:
+        return {"reported": False, "reason": "未配置 --api-url"}
+    token = os.environ.get(getattr(args, "report_token_env", "") or "DAI_OPS_REPORT_TOKEN", "")
+    if not token:
+        return {"reported": False, "reason": "上报令牌环境变量未设置"}
+    import urllib.request
+
+    payload = {
+        "batch_id": f"{manifest['recovery_point_id']}-generate",
+        "kind": "generate", "recovery_point_id": manifest["recovery_point_id"],
+        "status": "ok", "manifest_digest": manifest.get("manifest_self_sha256"),
+        "summary": {"files": len(manifest.get("files") or []),
+                    "encrypted": (manifest.get("encryption") or {}).get("algorithm") != "none"},
+    }
+    request = urllib.request.Request(
+        f"{api_url.rstrip('/')}/api/v1/admin/monitoring/backup-heartbeats",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json", "X-Ops-Report-Token": token},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return {"reported": 200 <= response.status < 300, "status": response.status}
+    except Exception as exc:  # noqa: BLE001
+        return {"reported": False, "reason": type(exc).__name__}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -421,6 +457,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--recovery-point-id", default=None)
     parser.add_argument("--baseline", default=None, help="对账基准文件路径（随恢复点保存的引用）")
     parser.add_argument("--rpo-minutes", type=float, default=15)
+    parser.add_argument("--api-url", default=None, help="上报生成心跳的 API 地址（可选）")
+    parser.add_argument("--report-token-env", default="DAI_OPS_REPORT_TOKEN")
     args = parser.parse_args(argv)
     try:
         result = create_recovery_point(args)

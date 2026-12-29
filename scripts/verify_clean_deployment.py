@@ -149,7 +149,11 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
                 import hashlib
 
                 digest = hashlib.sha256(json.dumps(cells, sort_keys=True).encode()).hexdigest()
-                check("dataset_digest_recorded", bool(digest), digest)
+                if expected_digest:
+                    check("dataset_digest_matches_expected", digest == expected_digest,
+                          f"observed={digest[:16]} expected={str(expected_digest)[:16]}")
+                else:
+                    check("dataset_digest_recorded", bool(digest), digest)
                 report["evidence"]["dataset_digest_observed"] = digest
 
     # Migration head

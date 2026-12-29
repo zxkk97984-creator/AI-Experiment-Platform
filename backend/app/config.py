@@ -475,6 +475,7 @@ class Settings(BaseSettings):
     monitoring_stale_seconds: int = Field(default=180, ge=30, le=7200)
     monitoring_worker_ttl_seconds: int = Field(default=30, ge=5, le=600)
     monitoring_worker_stall_seconds: int = Field(default=45, ge=10, le=900)
+    worker_heartbeat_interval_seconds: int = Field(default=10, ge=1, le=120)
     monitoring_slow_query_ms: int = Field(default=1000, ge=50, le=60000)
     monitoring_prometheus_enabled: bool = False
     monitoring_prometheus_token: SecretStr = SecretStr("")

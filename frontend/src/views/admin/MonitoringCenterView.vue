@@ -581,7 +581,7 @@ onBeforeUnmount(() => {
               <button type="button" class="ws-link" @click="setTab('queues')">查看全部队列与 Worker</button>
               <button type="button" class="ws-link" @click="go('/admin/alerts')">告警中心</button>
               <button type="button" class="ws-link" @click="go('/admin/task-recovery')">任务恢复</button>
-              <button type="button" class="ws-link" @click="go('/admin/monitoring/ai')">AI 成本</button>
+              <button type="button" class="ws-link" @click="setTab('ai')">AI 成本</button>
               <button type="button" class="ws-link" @click="go('/admin/logs')">系统日志</button>
             </div>
           </section>
@@ -1081,6 +1081,7 @@ onBeforeUnmount(() => {
                 · 按规则拒绝 {{ examDetail.save_stats?.expected_rejections ?? 0 }}
               </p>
               <div class="mon-links">
+                <button type="button" class="ws-link" @click="go('/admin/exams/' + selectedExamId + '/assurance')">独立保障页</button>
                 <button type="button" class="ws-link" @click="go('/admin/alerts', { rule_name: 'exam_save_failures' })">查看考试保存告警</button>
                 <button type="button" class="ws-link" @click="go('/admin/task-recovery', { task_type: 'judge_exam' })">考试判题任务恢复</button>
               </div>

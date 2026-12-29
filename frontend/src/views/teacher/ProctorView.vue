@@ -423,6 +423,7 @@ onBeforeUnmount(() => {
         <div class="proctor-title">
           <div class="proctor-links">
             <button type="button" class="exam-back" @click="goExams"><AppIcon name="back" :size="16" />考试管理</button>
+            <button type="button" class="ta-link" @click="router.push('/teacher/exams/' + examId + '/assurance')">考试保障</button>
             <button v-if="route.query?.from === 'dashboard'" type="button" class="ta-link" @click="goDashboard">返回工作台</button>
           </div>
           <h1>{{ exam.title || '监考' }}</h1>

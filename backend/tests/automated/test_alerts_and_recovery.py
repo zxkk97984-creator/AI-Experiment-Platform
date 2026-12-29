@@ -135,7 +135,7 @@ def test_silence_suppresses_then_notifies_and_escalation(client, db_session_fact
         "rule_name": "login_outage", "duration_minutes": 10, "reason": "计划维护窗口",
     }, headers=auth_header(admin_token))
     assert silence.status_code == 201, silence.text
-    assert silence.json()["active"] is True
+    assert silence.json()["active"] is True, silence.json()
     now = utc_now()
 
     with db_session_factory() as db:
@@ -622,7 +622,8 @@ def test_maintenance_control_state_machine_and_write_freeze(client, app, db_sess
     assert inflight.status_code == 200 and inflight.json()["generation"] == 2
     quiesced = transition("quiesced")
     assert quiesced.status_code == 200 and quiesced.json()["state"] == "quiesced"
-    # 静止状态：在考答卷写入也停止
+    # 静止状态：在考答卷写入也停止，Worker 与后台调度暂停消费
+    assert maintenance_service.consumption_paused(test_settings) is True
     frozen_exam = client.put(f"{API}/exams/1/answers", json={}, headers=auth_header(admin_token))
     assert frozen_exam.status_code == 503
     assert transition("quiesced").status_code == 409  # 不能原地重复
@@ -633,6 +634,7 @@ def test_maintenance_control_state_machine_and_write_freeze(client, app, db_sess
     assert stale.status_code == 409
     resume = transition("normal", expected_generation=migrating.json()["generation"])
     assert resume.status_code == 200 and resume.json()["state"] == "normal"
+    assert maintenance_service.consumption_paused(test_settings) is False
     # 恢复后写路径不再被维护拦截
     after = client.post(f"{API}/judge/submissions", json={}, headers=auth_header(admin_token))
     assert after.status_code != 503
@@ -702,3 +704,57 @@ def test_request_trace_links_request_task_and_attempt(client, db_session_factory
     assert raw is not None
     payload = json.loads(raw)
     assert payload["id"] == sub_id and payload.get("request_id") == "req_enqueue_001"
+
+
+def test_backup_heartbeats_persist_instance_identity_and_satisfy_rule(
+    client, db_session_factory, test_settings,
+):
+    from app.models import OpsBackupHeartbeat
+    from app.services.instance_identity import get_instance_identity
+
+    admin = create_user(db_session_factory, "hb_admin", "admin")
+    token, _ = login(client, "hb_admin")
+    instance_id = get_instance_identity(test_settings).instance_id
+    now = utc_now()
+    for kind in ("generate", "offsite", "verify"):
+        resp = client.post(f"{API}/admin/monitoring/backup-heartbeats", headers=auth_header(token), json={
+            "batch_id": f"rp-hb-{kind}", "kind": kind, "recovery_point_id": "rp-hb",
+            "status": "ok", "reported_at": now.isoformat(),
+            "summary": {"kind": kind},
+        })
+        assert resp.status_code in (200, 201), resp.text
+        assert resp.json()["instance_id"] == instance_id
+    with db_session_factory() as db:
+        rows = db.query(OpsBackupHeartbeat).all()
+        assert {r.kind for r in rows} == {"generate", "offsite", "verify"}
+        assert {r.instance_id for r in rows} == {instance_id}
+        stats = alert_engine.evaluate_alerts(
+            db, test_settings, now=now, rule_names=["backup_gap"])
+        assert stats["event_created"] == 0
+        refreshed = stats.get("recovered", 0)
+        assert refreshed == 0 or isinstance(refreshed, int)
+
+
+def test_worker_heartbeat_config_keys_and_instance_filter(db_session_factory, test_settings):
+    from app.models import OpsWorkerHeartbeat
+    from app.services import worker_heartbeat
+    from app.services.instance_identity import get_instance_identity
+
+    assert worker_heartbeat.heartbeat_interval_seconds(test_settings) == 10
+    assert worker_heartbeat.heartbeat_ttl_seconds(test_settings) == test_settings.monitoring_worker_ttl_seconds
+    inst = get_instance_identity(test_settings).instance_id
+    now = utc_now().replace(tzinfo=None)
+    with db_session_factory() as db:
+        db.add(OpsWorkerHeartbeat(
+            instance_id=inst, role="judge", boot_id="this-1",
+            state="idle", heartbeat_at=now,
+            app_version="1.0.0", queues=["judge"],
+        ))
+        db.add(OpsWorkerHeartbeat(
+            instance_id="other-instance", role="judge", boot_id="other-1",
+            state="idle", heartbeat_at=now,
+            app_version="1.0.0", queues=["judge"],
+        ))
+        db.commit()
+        latest = worker_heartbeat.latest_worker_heartbeats(db, test_settings)
+        assert {r["boot_id"] for r in latest["judge"]["replicas"]} == {"this-1"}

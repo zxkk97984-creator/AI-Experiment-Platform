@@ -42,9 +42,13 @@ async def _run_sync_in_thread(func, *args, **kwargs):
 
 
 def _scan_expired_exams_once(owner_id: str):
+    from app.config import get_settings
+    from app.services.maintenance_service import consumption_paused
     from app.services.scheduler_lease import try_acquire_lease
     from app.services.time_utils import utc_now
 
+    if consumption_paused(get_settings()):
+        return None
     with SessionLocal() as db:
         if not try_acquire_lease(db, "exam-expiry", owner_id, ttl_seconds=20):
             return None
@@ -63,8 +67,11 @@ def _recover_kernels_once():
 def _cleanup_kernel_once(owner_id: str):
     from app.config import get_settings
     from app.services.kernel_manager import get_kernel_manager
+    from app.services.maintenance_service import consumption_paused
     from app.services.scheduler_lease import try_acquire_lease
 
+    if consumption_paused(get_settings()):
+        return None
     with SessionLocal() as db:
         # 多 API 实例下同一时刻只有一个实例执行内核清理（本协程此前是唯一无租约的后台任务）
         if not try_acquire_lease(db, "kernel-cleanup", owner_id, ttl_seconds=240):
@@ -137,8 +144,11 @@ async def _kernel_cleanup():
 
 
 def _recalc_practice_stats_once(owner_id: str):
+    from app.services.maintenance_service import consumption_paused
     from app.services.practice_recalc_job import run_recalc
 
+    if consumption_paused(get_settings()):
+        return None
     with SessionLocal() as db:
         return run_recalc(db, owner_id=owner_id)
 

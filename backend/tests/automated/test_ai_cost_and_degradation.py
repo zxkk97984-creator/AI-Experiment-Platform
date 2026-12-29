@@ -153,7 +153,7 @@ def test_module_allowlist_and_success_ledger_pricing_and_retry_idempotency(
             assert db.query(AiUsageLedger).count() == 1
             # 证据校验失败与业务未采用分别统计，但已返回用量仍计入成本
             assert accounting.mark_ledger_outcomes([first_id], "evidence_failed") == 1
-            db.expire_all()
+            db.rollback()  # 结束当前事务快照，读取外部隔离写入的终态
             row = db.get(AiUsageLedger, first_id)
             assert row.outcome == "evidence_failed" and row.estimated_cost == Decimal("0.000500")
 
@@ -373,3 +373,101 @@ def test_ai_status_and_monitoring_overview_api(client, db_session_factory, test_
         assert pressed.status_code == 200
     finally:
         engine.dispose()
+
+
+def test_pending_ledger_replay_keeps_pricing_and_400_fallback_counts_success_attempt(
+    db_session_factory, test_settings,
+):
+    engine = _engine_for(test_settings)
+    try:
+        settings = _settings(test_settings, ai_enabled=True, ai_api_key="test-key",
+                             ai_allowed_modules="assignment")
+        admin = create_user(db_session_factory, "replay_admin", "admin")
+        with db_session_factory() as db:
+            pricing = accounting.create_pricing_version(db, actor=admin, payload={
+                "provider": "aihub.codingpython.cn", "model": settings.ai_model,
+                "currency": "CNY", "unit": "per_1k_tokens",
+                "prompt_price": "0.002", "completion_price": "0.006", "version": "replay-v1",
+            })
+
+        # 写库失败缓冲补录时仍按供应方/模型匹配计价版本并写入费用
+        def broken_factory():
+            raise RuntimeError("db down")
+
+        accounting.record_ai_attempt(
+            settings=settings, logical_call_id="logical-replay-pricing", attempt_no=1,
+            operation="ai_grading", outcome="success", module="assignment", purpose="grading",
+            prompt_tokens=100, completion_tokens=50, session_factory=broken_factory,
+        )
+        assert accounting.flush_pending_ledger() >= 1
+        with db_session_factory() as db:
+            replayed = db.query(AiUsageLedger).filter_by(
+                logical_call_id="logical-replay-pricing").one()
+            assert replayed.pricing_version_id == pricing["id"]
+            assert replayed.estimated_cost == Decimal("0.000500")
+
+        # 400 response_format 降级：第一次失败与第二次成功均按实际尝试入账
+        transport = _mock_transport(
+            (400, {"error": {"message": "response_format unsupported"}, "id": "prov-400"}),
+            _ok_response(tokens=(10, 5), request_id="prov-fallback-ok"),
+        )
+        client = DeepSeekClient(settings, transport=transport)
+        result = client.chat_json(
+            [{"role": "user", "content": "x"}], operation="ai_grading",
+            module="assignment", purpose="grading", logical_call_id="logical-format-fallback",
+        )
+        assert result == {"ok": True}
+        client.close()
+        with db_session_factory() as db:
+            rows = db.query(AiUsageLedger).filter_by(
+                logical_call_id="logical-format-fallback").order_by(AiUsageLedger.attempt_no).all()
+            assert [r.attempt_no for r in rows] == [1, 2]
+            assert [r.outcome for r in rows] == ["error", "success"]
+            assert rows[1].provider_request_id == "prov-fallback-ok"
+            assert rows[1].prompt_tokens == 10 and rows[1].completion_tokens == 5
+            assert rows[1].pricing_version_id == pricing["id"]
+            assert rows[1].estimated_cost == Decimal("0.000050")
+    finally:
+        engine.dispose()
+
+
+def test_restricted_admin_cannot_configure_ai_governance_or_escalate(
+    client, db_session_factory, test_settings,
+):
+    from app.models import User
+    from app.services.ops_permissions import permissions_for, set_user_grants
+
+    root = create_user(db_session_factory, "ops_root", "admin")
+    create_user(db_session_factory, "ops_limited", "admin")
+    create_user(db_session_factory, "ops_empty", "admin")
+    with db_session_factory() as db:
+        limited = db.query(User).filter_by(username="ops_limited").one()
+        empty = db.query(User).filter_by(username="ops_empty").one()
+        set_user_grants(db, user_id=limited.id, permissions=["monitoring:view"], actor=root)
+        # 显式空授权不等于“未限制”，不能再回退为全部权限
+        assert set_user_grants(db, user_id=empty.id, permissions=[], actor=root) == []
+        assert permissions_for(empty, db) == set()
+        # 只能授予自身具备的权限
+        with pytest.raises(Exception) as exc:
+            set_user_grants(db, user_id=limited.id,
+                            permissions=["governance:configure", "recovery:execute"], actor=limited)
+        assert getattr(exc.value, "status_code", None) == 403
+        db.rollback()
+
+    limited_token, _ = login(client, "ops_limited")
+    empty_token, _ = login(client, "ops_empty")
+    # 只有 monitoring:view 的运维管理员可读不可配置 AI 计价/预算/账单
+    assert client.get(f"{API}/ai-grading/governance/pricing",
+                      headers=auth_header(limited_token)).status_code == 200
+    assert client.post(f"{API}/ai-grading/governance/pricing", headers=auth_header(limited_token), json={
+        "provider": "p", "model": "m", "currency": "CNY", "unit": "per_1k_tokens",
+        "prompt_price": "1", "completion_price": "1", "version": "nope",
+    }).status_code == 403
+    assert client.put(f"{API}/ai-grading/governance/budgets", headers=auth_header(limited_token), json={
+        "scope": "global", "currency": "CNY", "period": "daily", "amount": 1.0,
+    }).status_code == 403
+    # 显式空授权的管理员没有运维读取权限
+    assert client.get(f"{API}/ai-grading/governance/pricing",
+                      headers=auth_header(empty_token)).status_code == 403
+    assert client.get(f"{API}/admin/monitoring/overview",
+                      headers=auth_header(empty_token)).status_code == 403

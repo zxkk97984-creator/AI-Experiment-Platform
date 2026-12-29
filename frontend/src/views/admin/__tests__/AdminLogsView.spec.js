@@ -5,6 +5,7 @@ const listLogsMock = vi.hoisted(() => vi.fn())
 const routeLeaveGuards = vi.hoisted(() => [])
 
 vi.mock('vue-router', () => ({
+  useRoute: () => ({ query: {}, params: {}, path: '/admin/logs' }),
   useRouter: () => ({ push: vi.fn() }),
   onBeforeRouteLeave: (fn) => { routeLeaveGuards.push(fn) },
 }))

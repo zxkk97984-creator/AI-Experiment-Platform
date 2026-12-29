@@ -81,9 +81,14 @@ def main():
     pool = ThreadPoolExecutor(max_workers=settings.lab_training_concurrency + 1,
         thread_name_prefix="lab-job")
     try:
+        from app.services.maintenance_service import consumption_paused
+
         while True:
             futures = {future for future in futures if not future.done()}
             heartbeat.sync_active(len(futures))
+            if consumption_paused(settings):
+                time.sleep(1)
+                continue
             try:
                 with SessionLocal() as db:
                     recover_runs(db, settings, recovery_scan)

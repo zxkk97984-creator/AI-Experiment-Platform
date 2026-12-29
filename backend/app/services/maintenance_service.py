@@ -128,6 +128,14 @@ def current_maintenance_state(settings) -> dict:
     return _cached_status(settings)
 
 
+def consumption_paused(settings) -> bool:
+    """True while business state is frozen (quiesced/migrating): workers and
+    background schedulers must not claim, scan, retry, GC or auto-submit."""
+    return (current_maintenance_state(settings).get("state") or "normal") in (
+        "quiesced", "migrating",
+    )
+
+
 def _is_exempt_path(path: str) -> bool:
     if path in ("/api/v1/health/live", "/api/v1/health/ready", "/health"):
         return True

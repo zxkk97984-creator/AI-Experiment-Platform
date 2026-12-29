@@ -229,3 +229,67 @@ def test_three_roles_acceptance_runner_and_boundary_failures():
     leaked = three_roles.run_api_acceptance(manifest, transport=httpx.MockTransport(leaky))
     assert leaked["ok"] is False
     assert any("teacher_cross_class_denied" in e for e in leaked["errors"])
+
+
+def test_traceability_rejects_release_manifest_version_mismatch(tmp_path):
+    import verify_readiness_traceability as traceability
+
+    tasks = {f"{i:02d}.{j}": f"任务 {i}-{j}" for i in range(1, 9) for j in range(1, 7)}
+    rows = {
+        tid: {"id": tid, "task": "任务", "implementation": "已完成",
+              "automated_tests": "通过（pytest）", "isolated_integration": "部分通过",
+              "onsite": "待现场", "commits": "abc1234", "remaining": "现场待验证"}
+        for tid in tasks
+    }
+    meta = {"header": {"version": "1.0.0 @ abc1234", "commits": "abc1234"}}
+    manifest_ok = {"ok": True, "target_version": "1.0.0",
+                   "code": {"git_sha": "abc1234567890"}}
+    good = traceability.evaluate_traceability(
+        tasks, rows, release_manifest=manifest_ok, runlog_meta=meta)
+    assert good["ok"] is True
+    assert good["version_check"]["commit_match"] is True
+    assert good["version_check"]["version_match"] is True
+    mismatched = {"ok": True, "target_version": "2.0.0",
+                  "code": {"git_sha": "def5678901234"}}
+    bad = traceability.evaluate_traceability(
+        tasks, rows, release_manifest=mismatched, runlog_meta=meta)
+    assert bad["ok"] is False
+    assert bad["version_check"]["commit_match"] is False
+    assert bad["version_check"]["version_match"] is False
+    manifest_bad = {"ok": False, "target_version": "1.0.0",
+                    "code": {"git_sha": "abc1234567890"}}
+    assert traceability.evaluate_traceability(
+        tasks, rows, release_manifest=manifest_bad, runlog_meta=meta)["ok"] is False
+
+
+def test_ai_grading_degradation_script_evaluates_and_flags_missing_evidence(tmp_path):
+    import verify_ai_grading_degradation as degradation
+
+    observation = {
+        "samples": [{"sample_id": "s1"}, {"sample_id": "s2"}],
+        "disabled": {"outbound_attempts": 0, "affected_modules": ["assignment", "exam"]},
+        "partial": {"enabled_module_attempts": 2, "blocked_module_attempts": 0, "policy_events": 1},
+        "normal": {"actual_attempts": 2, "ledger_rows": 2, "provider_receipts": 2,
+                   "final_scores": {"s1": 80, "s2": 90}},
+        "unknown_cost": {"billed_unknown_rows": 1, "pending_review_items": 1},
+        "retry": {"attempts": [1, 2], "ledger_attempt_count": 2, "single_final_effect": True},
+        "manual_override": {"score_before": 88, "score_after": 88, "ai_late_result_rejected": True},
+        "pricing_change": {"version_before": "v1", "version_after": "v2",
+                           "old_version_preserved": True, "new_version_used": True},
+        "recovery": {"service_restored": True, "pending_resolved_or_review": True, "duplicate_charges": 0},
+        "bills": {"simulated_matched": True},
+        "final": {"student_score": 88, "teacher_score": 88,
+                  "platform_failure_not_counted_as_wrong": True,
+                  "adopted_results_match_ledger": True},
+    }
+    good = degradation.evaluate_observation(observation)
+    assert good["ok"] is True, good["errors"]
+    broken = json.loads(json.dumps(observation))
+    broken["disabled"]["outbound_attempts"] = 1
+    broken["manual_override"]["score_after"] = 92
+    bad = degradation.evaluate_observation(broken)
+    assert bad["ok"] is False
+    names = {c["name"] for c in bad["checks"] if not c["ok"]}
+    assert {"disabled_zero_outbound", "manual_final_score_preserved"} <= names
+    # CLI --plan 可直接输出验收步骤
+    assert degradation.main(["--plan"]) == 0

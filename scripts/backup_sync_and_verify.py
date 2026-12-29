@@ -146,8 +146,14 @@ def sync_local(source_dir: Path, manifest: dict, target_dir: Path) -> dict:
     return {"target": str(dest), "errors": errors, "ok": not errors}
 
 
-def prune_local(target_dir: Path, *, keep_point_ids: set[str], prefix: str | None = None) -> dict:
-    removed = []
+def prune_local(target_dir: Path, *, keep_point_ids: set[str], prefix: str | None = None,
+                instance_id: str | None = None, retain: int = 2) -> dict:
+    """Only delete verified recovery points for the same instance/prefix.
+
+    Always keeps current/previous ids and the newest `retain` points; anything
+    unverified or belonging to another instance is left untouched.
+    """
+    candidates = []
     for child in sorted(target_dir.iterdir()) if target_dir.exists() else []:
         if not child.is_dir() or child.name in keep_point_ids:
             continue
@@ -155,9 +161,22 @@ def prune_local(target_dir: Path, *, keep_point_ids: set[str], prefix: str | Non
             continue
         manifest_path = child / "recovery-point-manifest.json"
         if not manifest_path.exists():
-            continue  # 非本工具创建的目录不处理
+            continue
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            continue  # unreadable manifest is never deleted automatically
+        if instance_id and data.get("instance_id") != instance_id:
+            continue
+        candidates.append((child, data))
+    candidates.sort(key=lambda item: str(item[1].get("created_at") or ""), reverse=True)
+    keep_newest = {child.name for child, _data in candidates[:max(0, int(retain) - len(keep_point_ids))]}
+    removed = []
+    for child, data in candidates:
+        if child.name in keep_newest:
+            continue
         shutil.rmtree(child)
-        removed.append(child.name)
+        removed.append(data.get("recovery_point_id") or child.name)
     return {"removed": removed}
 
 
@@ -206,7 +225,7 @@ def sync_s3(source_dir: Path, manifest: dict, args) -> dict:
     return {"ok": not errors, "errors": errors, "uploaded": uploaded, "bucket": bucket, "base_key": base_key}
 
 
-def verify_s3(manifest: dict, args) -> dict:
+def verify_s3(manifest: dict, args, *, key: bytes | None = None) -> dict:
     client = _s3_client(args)
     bucket = args.s3_bucket
     prefix = (args.s3_prefix or "").strip("/")
@@ -215,28 +234,63 @@ def verify_s3(manifest: dict, args) -> dict:
     errors = []
     verified = 0
 
-    def fetch(key: str) -> tuple[bytes, dict]:
+    def stream_hash(key: str) -> tuple[str, int]:
         resp = client.get_object(Bucket=bucket, Key=key)
-        body = resp["Body"].read()
-        return body, resp.get("Metadata", {})
+        body = resp["Body"]
+        digest = hashlib.sha256()
+        size = 0
+        for chunk in body.iter_chunks(chunk_size=1024 * 1024):
+            digest.update(chunk)
+            size += len(chunk)
+        return digest.hexdigest(), size
 
     try:
-        raw, _meta = fetch(f"{base_key}/recovery-point-manifest.json")
+        raw = client.get_object(Bucket=bucket, Key=f"{base_key}/recovery-point-manifest.json")["Body"].read()
         remote_manifest = json.loads(raw.decode("utf-8"))
         if remote_manifest.get("recovery_point_id") != point_id:
             errors.append("异机清单恢复点编号不一致")
+        recorded = remote_manifest.get("manifest_self_sha256")
+        if recorded:
+            check_manifest = dict(remote_manifest)
+            check_manifest.pop("manifest_self_sha256", None)
+            recomputed = hashlib.sha256(
+                json.dumps(check_manifest, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+            ).hexdigest()
+            if recorded != recomputed:
+                errors.append("异机清单自校验摘要不匹配")
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "errors": [f"异机清单不可读: {type(exc).__name__}"], "verified_files": 0}
     for entry in manifest_files(manifest):
         rel = entry["relative_path"]
         try:
-            body, meta = fetch(f"{base_key}/{rel}")
+            digest, size = stream_hash(f"{base_key}/{rel}")
         except Exception as exc:  # noqa: BLE001
             errors.append(f"异机缺少文件 {rel}: {type(exc).__name__}")
             continue
-        if meta.get("sha256") and meta["sha256"] != sha256_file_bytes(body):
+        expected_cipher = entry.get("encrypted_sha256") if entry.get("encrypted") else entry.get("sha256")
+        if size != int(entry.get("encrypted_size") if entry.get("encrypted") else entry.get("size") or size):
+            errors.append(f"异机文件大小不匹配: {rel}")
+            continue
+        if expected_cipher and digest != expected_cipher:
             errors.append(f"异机文件摘要不匹配: {rel}")
             continue
+        if entry.get("encrypted"):
+            if key is None:
+                errors.append(f"缺少解密密钥，无法验证异机密文内容: {rel}")
+                continue
+            with tempfile.TemporaryDirectory(prefix="dai-s3-verify-") as tmp:
+                encrypted = Path(tmp) / "object.enc"
+                plain = Path(tmp) / "object.bin"
+                raw = client.get_object(Bucket=bucket, Key=f"{base_key}/{rel}")["Body"].read()
+                encrypted.write_bytes(raw)
+                try:
+                    info = decrypt_file(encrypted, plain, key)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"异机解密失败 {rel}: {type(exc).__name__}")
+                    continue
+                if info["sha256"] != entry.get("sha256"):
+                    errors.append(f"异机解密内容摘要不匹配: {rel}")
+                    continue
         verified += 1
     return {"ok": not errors, "errors": errors, "verified_files": verified, "base_key": base_key}
 
@@ -356,14 +410,17 @@ def main(argv: list[str] | None = None) -> int:
                         keep = {manifest["recovery_point_id"]}
                         if args.previous_manifest:
                             keep.add(load_manifest(Path(args.previous_manifest))["recovery_point_id"])
-                        result["prune"] = prune_local(Path(args.target_dir), keep_point_ids=keep)
+                        result["prune"] = prune_local(
+                            Path(args.target_dir), keep_point_ids=keep,
+                            instance_id=manifest.get("instance_id"), retain=args.retain,
+                        )
             elif args.target == "s3":
                 if not args.s3_bucket:
                     raise ValueError("S3 目标需要 --s3-bucket")
                 sync = sync_s3(base_dir, manifest, args)
                 result.update(sync)
                 if sync["ok"]:
-                    verify = verify_s3(manifest, args)
+                    verify = verify_s3(manifest, args, key=_key_from_args(args))
                     result["verify"] = verify
                     result["ok"] = verify["ok"]
             else:

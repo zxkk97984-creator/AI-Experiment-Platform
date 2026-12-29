@@ -249,7 +249,7 @@ def post_backup_heartbeat(
     settings: Settings = Depends(get_settings),
 ):
     reported = as_utc(payload.reported_at) or utc_now()
-    instance_id = getattr(settings, "instance_id", "").strip() or "default"
+    instance_id = get_instance_identity(settings).instance_id
     row = db.scalar(select(OpsBackupHeartbeat).where(
         OpsBackupHeartbeat.instance_id == instance_id,
         OpsBackupHeartbeat.batch_id == payload.batch_id,

@@ -282,3 +282,18 @@ def test_sqlite_scan_submit_idempotency_and_force_submit(
         assert sub.status != "started"
         assert sub.submission_reason == "teacher_forced"
         assert int(sub.write_generation) == _generation(started2)
+
+
+def test_batch_save_before_start_returns_rule_error_without_crashing(
+    client, db_session_factory, redis_client,
+):
+    ctx = _seed(client, db_session_factory, tag="batch_nosub", questions=[_CHOICE])
+    _publish(client, ctx)
+    qid = ctx["question_ids"][0]
+    resp = _save_batch(client, ctx, ctx["student"], 1, answers=[
+        {"question_id": qid, "selected_options": ["A"], "expected_version": 0},
+    ])
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["results"] and body["results"][0]["ok"] is False
+    assert body["results"][0]["code"] == "EXAM_NOT_STARTED"

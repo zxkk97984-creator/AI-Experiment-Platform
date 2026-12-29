@@ -63,6 +63,8 @@ def permissions_for(user: User, db: Session | None = None) -> set[str]:
     ).all())
     if not grants:
         return set(ALL_OPS_PERMISSIONS)
+    # An explicit empty grant is stored as a sentinel row so it is distinct
+    # from "never restricted" (empty table = default full admin permissions).
     return {p for p in grants if p in ALL_OPS_PERMISSIONS}
 
 
@@ -101,9 +103,14 @@ def set_user_grants(db: Session, *, user_id: int, permissions: list[str], actor:
             raise api_error(422, "OPS_PERMISSION_INVALID", f"不支持的运维权限: {item}")
         if perm not in normalized:
             normalized.append(perm)
+    actor_permissions = permissions_for(actor, db)
+    if any(perm not in actor_permissions for perm in normalized):
+        raise api_error(403, "OPS_PERMISSION_ESCALATION", "不能授予操作者自身不具备的运维权限")
     for row in db.scalars(select(OpsOperatorGrant).where(OpsOperatorGrant.user_id == user_id)).all():
         db.delete(row)
     db.flush()
+    if not normalized:
+        db.add(OpsOperatorGrant(user_id=user_id, permission="__none__", granted_by_id=actor.id))
     for perm in normalized:
         db.add(OpsOperatorGrant(user_id=user_id, permission=perm, granted_by_id=actor.id))
     db.commit()

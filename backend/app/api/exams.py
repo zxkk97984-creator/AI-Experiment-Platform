@@ -2067,8 +2067,8 @@ def put_answers_batch(
         db.rollback()
     except Exception:
         pass
+    events: list[dict] = []
     if submission_id is not None:
-        events = []
         for index, item in enumerate(failed):
             code = str(item.get("code") or "ITEM_FAILED")
             expected = code in ("EXAM_EXPIRED", "EXAM_NOT_STARTED")

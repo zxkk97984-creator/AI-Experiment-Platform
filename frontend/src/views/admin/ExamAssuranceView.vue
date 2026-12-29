@@ -2,7 +2,7 @@
 // 考试保障视图（06.2）：场次人数与状态、保存异常/恢复、逐人核对与脱敏回执。
 // 管理员 / 任课教师共用受控场次查询服务；无权限或跨班由服务端拒绝并如实提示。
 import { computed, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import { examsAPI } from '../../api/exams.js'
 import { opsErrorMessage, requestIdOf } from '../../api/adminMonitoring.js'
@@ -13,6 +13,8 @@ const props = defineProps({
   examId: { type: [Number, String], required: true },
 })
 const router = useRouter()
+const route = useRoute()
+const isAdminView = computed(() => String(route?.path || '').startsWith('/admin'))
 const guard = createLatestRequestGuard()
 const loading = ref(false)
 const error = ref('')
@@ -65,6 +67,14 @@ async function load() {
 
 function go(path, query) { router.push({ path, query }) }
 
+function goPrimaryView() {
+  if (isAdminView.value) {
+    go('/admin/monitoring', { tab: 'exams', exam: String(props.examId) })
+  } else {
+    go('/teacher/exams/' + props.examId + '/proctor')
+  }
+}
+
 watch(() => props.examId, () => { load() })
 onMounted(load)
 
@@ -80,7 +90,7 @@ defineExpose({ load, detail, error, loading, forbidden })
           <h1 class="ws-page-title">{{ detail?.title ? `${detail.title} · 考试保障` : '考试保障' }}</h1>
         </div>
         <div class="ws-page-actions ea-actions">
-          <button type="button" class="ws-btn ws-btn-sm" @click="go('/teacher/exams/' + props.examId + '/proctor')">监考视图</button>
+          <button type="button" class="ws-btn ws-btn-sm" @click="goPrimaryView">{{ isAdminView ? '返回运行监控' : '监考视图' }}</button>
           <button type="button" class="ws-btn ws-btn-sm" :disabled="loading" @click="load">刷新</button>
         </div>
       </header>

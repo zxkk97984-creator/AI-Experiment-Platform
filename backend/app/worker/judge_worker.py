@@ -1958,9 +1958,14 @@ def run_worker_loop():
     _ACTIVE_HEARTBEAT = heartbeat
     logger.info("%s worker 启动，监听队列: %s", worker_role, queues)
 
+    from app.services.maintenance_service import consumption_paused
+
     next_recovery = time.monotonic()
     next_setup_recovery = time.monotonic()
     while True:
+        if consumption_paused(settings):
+            time.sleep(1)
+            continue
         # Redis is only a wake-up transport. Busy or unavailable queues must
         # not prevent repairing durable jobs, including on worker startup.
         if worker_role == "judge" and time.monotonic() >= next_recovery:

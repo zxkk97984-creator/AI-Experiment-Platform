@@ -1143,8 +1143,13 @@ def run_worker_loop() -> None:
     last_recovery = 0.0
     last_apt_refresh = 0.0
     heartbeat_interval = heartbeat_interval_seconds(settings)
+    from app.services.maintenance_service import consumption_paused
+
     while True:
         try:
+            if consumption_paused(settings):
+                time.sleep(1)
+                continue
             now = time.monotonic()
             if not ready:
                 # Reconciliation is safe to repeat: the DB remains the source

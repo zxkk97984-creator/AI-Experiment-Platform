@@ -41,10 +41,15 @@ def main():
     heartbeat.start()
     subscription = None
     last_cleanup = 0.0
+    from app.services.maintenance_service import consumption_paused
+
     try:
         while True:
             try:
                 heartbeat.sync_active(0)
+                if consumption_paused(settings):
+                    time.sleep(1)
+                    continue
                 with SessionLocal() as db:
                     claim = claim_batch(db)
                 if claim:

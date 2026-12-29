@@ -453,30 +453,31 @@ def _exam_submission_metrics(db: Session, exam_ids: list[int], now: datetime) ->
             "no_change": int(no_change or 0),
             "timeout_pending": int(timeout_pending or 0),
         })
-    # pending grading: submissions in submitted/grading with unfinished answers or AI grades
-
+    # pending grading: distinct submissions in submitted/grading that have at
+    # least one unfinished answer OR an active AI grade in progress (union, not sum).
+    pending_sets: dict[int, set[int]] = {eid: set() for eid in exam_ids}
     unfinished_answers = db.execute(
-        select(ExamSubmission.exam_id, func.count(func.distinct(ExamSubmission.id)))
+        select(ExamSubmission.exam_id, ExamSubmission.id)
         .join(ExamAnswer, ExamAnswer.submission_id == ExamSubmission.id)
         .where(ExamSubmission.exam_id.in_(exam_ids),
                ExamSubmission.status.in_(("submitted", "grading")),
                ExamAnswer.grading_status.in_(("pending", "queued", "running")))
-        .group_by(ExamSubmission.exam_id)
     ).all()
-    for exam_id, count in unfinished_answers:
-        result[int(exam_id)]["pending_grading"] += int(count or 0)
+    for exam_id, submission_id in unfinished_answers:
+        pending_sets[int(exam_id)].add(int(submission_id))
     ai_waiting = db.execute(
-        select(ExamSubmission.exam_id, func.count(func.distinct(ExamSubmission.id)))
+        select(ExamSubmission.exam_id, ExamSubmission.id)
         .join(ExamAnswer, ExamAnswer.submission_id == ExamSubmission.id)
         .join(CodeGrade, CodeGrade.exam_answer_id == ExamAnswer.id)
         .where(ExamSubmission.exam_id.in_(exam_ids),
                ExamSubmission.status.in_(("submitted", "grading")),
                CodeGrade.mode == "active",
                CodeGrade.status.in_(("pending", "queued", "running")))
-        .group_by(ExamSubmission.exam_id)
     ).all()
-    for exam_id, count in ai_waiting:
-        result[int(exam_id)]["pending_grading"] += int(count or 0)
+    for exam_id, submission_id in ai_waiting:
+        pending_sets[int(exam_id)].add(int(submission_id))
+    for exam_id, submission_ids in pending_sets.items():
+        result[exam_id]["pending_grading"] = len(submission_ids)
     return result
 
 

@@ -42,6 +42,16 @@ def mysql_env():
     _require_mysql()
 
 
+def _device_token(client, exam_id: int) -> str | None:
+    try:
+        for cookie in client.cookies.jar:
+            if cookie.name == f"dai_exam_device_{exam_id}":
+                return cookie.value
+    except Exception:
+        pass
+    return None
+
+
 def _hold_row_lock(engine, table, row_id, *, expires_at=None):
     """Open a transaction holding SELECT ... FOR UPDATE on a row."""
     conn = engine.connect()
@@ -121,6 +131,8 @@ def test_save_answer_waits_for_lock_then_expires_without_overwriting(client, db_
     sub_id = started["submission"]["id"]
     generation = _generation(started)
     qid = ctx["question_ids"][0]
+    device_token = _device_token(client, ctx["exam_id"])
+    assert device_token
     first = _save_batch(client, ctx, ctx["student"], generation, answers=[
         {"question_id": qid, "selected_options": ["B"], "expected_version": 0},
     ])
@@ -139,7 +151,7 @@ def test_save_answer_waits_for_lock_then_expires_without_overwriting(client, db_
                 return save_answer(
                     db, ctx["exam_id"], qid, student_row,
                     {"selected_options": ["A"], "expected_version": version},
-                    expected_write_generation=generation,
+                    expected_write_generation=generation, device_token=device_token,
                 )
 
         thread, result = _run_in_thread(action)
@@ -209,6 +221,8 @@ def test_takeover_and_batch_wait_for_lock_then_reject_expired(client, db_session
     started2 = _start(client, ctx2, ctx2["student"])
     sub2_id = started2["submission"]["id"]
     generation2 = _generation(started2)
+    device_token2 = _device_token(client, ctx2["exam_id"])
+    assert device_token2
     with db_session_factory() as db:
         engine = db.get_bind()
         student2 = db.query(User).filter_by(username="integrity_student_my_batch").one()
@@ -225,7 +239,7 @@ def test_takeover_and_batch_wait_for_lock_then_reject_expired(client, db_session
                 return save_answers_batch(
                     db, exam, row,
                     [{"question_id": qid2, "selected_options": ["A"], "expected_version": 0}],
-                    expected_write_generation=generation2,
+                    expected_write_generation=generation2, device_token=device_token2,
                 )
 
         thread, result = _run_in_thread(batch)

@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave } from 'vue-router'
+import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import AppIcon from '../../components/ui/AppIcon.vue'
 import WsDrawer from '../../components/workspace/WsDrawer.vue'
@@ -11,7 +11,22 @@ import { useAppStore } from '../../stores/app.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 
 const app = useAppStore()
+const route = useRoute()
 const guard = createLatestRequestGuard()
+
+const LOG_SOURCES = [
+  { value: 'api', label: 'API 服务' },
+  { value: 'worker', label: '判题 Worker' },
+  { value: 'ai-worker', label: 'AI 评分 Worker' },
+  { value: 'kernel-worker', label: '内核 Worker' },
+  { value: 'lab-worker', label: '实验 Worker' },
+  { value: 'practice-worker', label: '练习 Worker' },
+  { value: 'account-worker', label: '账号 Worker' },
+  { value: 'environment-builder', label: '环境构建 Worker' },
+]
+const validSource = (value) => LOG_SOURCES.some((s) => s.value === value)
+const queryString = (value) => (typeof value === 'string' ? value : '')
+const initialSource = validSource(route?.query?.source) ? route.query.source : 'api'
 
 const loading = ref(true)
 const refreshing = ref(false)
@@ -19,9 +34,13 @@ const loadError = ref('')
 const items = ref([])
 const total = ref(0)
 const fileMeta = ref(null)
-const source = ref('api')
+const source = ref(initialSource)
 const level = ref('')
-const query = ref('')
+const query = ref(queryString(route?.query?.q))
+const requestId = ref(queryString(route?.query?.request_id))
+const taskId = ref(queryString(route?.query?.task_id))
+const fromTs = ref(queryString(route?.query?.from))
+const toTs = ref(queryString(route?.query?.to))
 const autoRefresh = ref(false)
 const page = ref(1)
 const pageSize = ref(10)
@@ -64,10 +83,12 @@ const pagedItems = computed(() => {
   const start = (page.value - 1) * pageSize.value
   return items.value.slice(start, start + pageSize.value)
 })
-const hasFilters = computed(() => Boolean(level.value || query.value.trim()))
+const hasFilters = computed(() => Boolean(
+  level.value || query.value.trim() || requestId.value.trim() || taskId.value.trim() || fromTs.value || toTs.value,
+))
 
 function sourceLabel(src) {
-  return src === 'worker' ? '判题 Worker' : 'API 服务'
+  return LOG_SOURCES.find((item) => item.value === src)?.label || src
 }
 
 function requestParams() {
@@ -75,6 +96,10 @@ function requestParams() {
     source: source.value,
     level: level.value || undefined,
     q: query.value.trim() || undefined,
+    request_id: requestId.value.trim() || undefined,
+    task_id: taskId.value.trim() || undefined,
+    from: fromTs.value || undefined,
+    to: toTs.value || undefined,
     limit: 300,
   }
 }
@@ -168,6 +193,10 @@ function clearSearch() {
 function clearFilters() {
   level.value = ''
   query.value = ''
+  requestId.value = ''
+  taskId.value = ''
+  fromTs.value = ''
+  toTs.value = ''
   clearTimeout(searchTimer)
   resetAndFetch()
 }
@@ -327,20 +356,38 @@ onMounted(() => fetchLogs())
 
       <nav class="ws-tabs" role="tablist" aria-label="日志来源">
         <button
-          v-for="s in ['api', 'worker']"
-          :key="s"
+          v-for="item in LOG_SOURCES"
+          :key="item.value"
           type="button"
           role="tab"
           class="ws-tab"
-          :class="{ 'is-active': source === s }"
-          :aria-selected="source === s ? 'true' : 'false'"
-          @click="selectSource(s)"
+          :class="{ 'is-active': source === item.value }"
+          :aria-selected="source === item.value ? 'true' : 'false'"
+          @click="selectSource(item.value)"
         >
-          {{ sourceLabel(s) }}
+          {{ item.label }}
         </button>
       </nav>
 
       <div class="ws-toolbar log-toolbar">
+        <input
+          v-model="requestId"
+          type="search"
+          class="ws-input log-filter-input"
+          placeholder="请求编号"
+          aria-label="按请求编号筛选"
+          maxlength="80"
+          @input="onSearchInput"
+        />
+        <input
+          v-model="taskId"
+          type="search"
+          class="ws-input log-filter-input"
+          placeholder="任务编号"
+          aria-label="按任务编号筛选"
+          maxlength="120"
+          @input="onSearchInput"
+        />
         <div class="log-level">
           <WsSelect
             :model-value="level"
@@ -395,7 +442,7 @@ onMounted(() => fetchLogs())
 
       <div v-else-if="!items.length" class="ws-empty">
         <strong>暂无匹配日志</strong>
-        <p>{{ source === 'worker' ? 'Worker 未启动或尚未产生符合条件的日志。' : '当前筛选条件下没有记录。' }}</p>
+        <p>{{ source === 'api' ? '当前筛选条件下没有记录。' : '该角色 Worker 未启动或尚未产生符合条件的日志。' }}</p>
         <button v-if="hasFilters" type="button" class="ws-btn ws-btn-sm" @click="clearFilters">清空筛选</button>
       </div>
 
@@ -724,5 +771,9 @@ onMounted(() => fetchLogs())
     font-size: var(--ws-secondary-size);
   }
   .log-mobile-pager-btns { display: inline-flex; align-items: center; gap: 16px; }
+}
+.log-filter-input { width: 150px; max-width: 100%; }
+@media (max-width: 720px) {
+  .log-filter-input { width: 100%; }
 }
 </style>

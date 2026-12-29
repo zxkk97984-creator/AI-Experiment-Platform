@@ -1143,7 +1143,11 @@ def build_student_exam_session(exam: Exam, student: User, db: Session) -> dict:
         ExamSubmission.exam_id == exam.id,
         ExamSubmission.student_id == student.id,
     ))
-    if submission is not None and submission.status == "started" and submission.expires_at and as_utc(submission.expires_at) <= now:
+    from app.config import get_settings
+    from app.services.maintenance_service import consumption_paused
+
+    if (submission is not None and submission.status == "started" and submission.expires_at
+            and as_utc(submission.expires_at) <= now and not consumption_paused(get_settings())):
         try:
             require_student_task_write(db, exam, student)
         except HTTPException as exc:

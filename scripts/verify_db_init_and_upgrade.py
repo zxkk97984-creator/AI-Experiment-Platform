@@ -101,12 +101,16 @@ def schema_report(db_url: str) -> dict:
             orm_cols = {c.name for c in Base.metadata.tables[table].columns}
             if db_cols != orm_cols:
                 column_diffs[table] = {"missing_in_db": sorted(orm_cols - db_cols), "extra_in_db": sorted(db_cols - orm_cols)}
+        current = []
+        basic = []
         with engine.connect() as conn:
-            current = conn.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
-            basic = conn.execute(text(
-                "SELECT ep.slug, ev.status, ev.image_digest FROM environment_versions ev "
-                "JOIN environment_profiles ep ON ep.id = ev.profile_id WHERE ep.slug='basic'"
-            )).all()
+            if "alembic_version" in db_tables:
+                current = conn.execute(text("SELECT version_num FROM alembic_version")).scalars().all()
+            if {"environment_versions", "environment_profiles"} <= db_tables:
+                basic = conn.execute(text(
+                    "SELECT ep.slug, ev.status, ev.image_digest FROM environment_versions ev "
+                    "JOIN environment_profiles ep ON ep.id = ev.profile_id WHERE ep.slug='basic'"
+                )).all()
         heads = []
         try:
             from alembic.config import Config

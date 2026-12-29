@@ -273,9 +273,14 @@ def main():
     concurrency = max(1, settings.lab_max_kernels)
     pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="kernel-exec")
     try:
+        from app.services.maintenance_service import consumption_paused
+
         while True:
             futures = {future for future in futures if not future.done()}
             heartbeat.sync_active(len(futures))
+            if consumption_paused(settings):
+                time.sleep(1)
+                continue
             try:
                 with SessionLocal() as db:
                     recover_executions(db, settings)
