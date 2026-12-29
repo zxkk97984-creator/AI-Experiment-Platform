@@ -64,6 +64,7 @@ def make_fake_client(response_data: dict | None = None):
         ai_base_url="https://aihub.codingpython.cn",
         ai_model="deepseek-v4-flash",
         ai_api_key="test-only-key",
+        ai_enabled=True,
         ai_max_retries=0,
     )
     return DeepSeekClient(settings, transport=httpx.MockTransport(handler))
@@ -79,6 +80,7 @@ def make_error_client():
         ai_base_url="https://aihub.codingpython.cn",
         ai_model="deepseek-v4-flash",
         ai_api_key="test-only-key",
+        ai_enabled=True,
         ai_max_retries=0,
     )
     return DeepSeekClient(settings, transport=httpx.MockTransport(handler))

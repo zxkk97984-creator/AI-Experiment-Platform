@@ -79,10 +79,16 @@ def generate_rubric(
     hash_snapshot = {k: v for k, v in snapshot.items() if k != "reference_solution"}
     source_hash = _sha256(_canonical_json(hash_snapshot))
 
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     messages = build_rubric_messages(snapshot)
     # TASK-028：rubric_generation 预算 2000 completion tokens
     # 先完成耗时的外部 AI 调用，再对父题目行加锁分配版本号，避免长锁与并发版本号碰撞。
-    raw_response = client.chat_json(messages, operation="rubric_generation")
+    module = {"assignment": "assignment", "exam": "exam", "practice_problem": "practice"}.get(kind, "assignment")
+    raw_response = client.chat_json(
+        messages, operation="rubric_generation", module=module,
+        purpose="rubric_generation", task_type=str(kind), task_id=str(question_id),
+    )
     raw_json_str = json.dumps(raw_response, ensure_ascii=False)
 
     try:

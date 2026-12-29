@@ -171,7 +171,9 @@ def generate_rubric(kind: EntryType, ident: int, payload: LabAssessmentConfig, d
             '只依据教师明确要求，不假定所有模型必须某一算法，不用含糊正确/合理描述替代判据。'
             '未提供check_script不要生成check项。'},
             {'role':'user','content':json.dumps({'task_type':payload.task_type,'requirements':payload.requirements,
-             'metric':payload.metric,'has_check_script':bool(payload.check_script)},ensure_ascii=False)}],operation='lab_rubric')
+             'metric':payload.metric,'has_check_script':bool(payload.check_script)},ensure_ascii=False)}],
+            operation='lab_rubric', module='lab', purpose='lab_rubric',
+            task_type='lab_assessment', task_id=str(ident))
         criteria = [LabCriterion.model_validate(c) for c in raw['criteria']]
         checked = LabAssessmentConfig.model_validate({**payload.model_dump(),'criteria':[c.model_dump() for c in criteria]})
         return {'criteria':[c.model_dump() for c in checked.criteria]}

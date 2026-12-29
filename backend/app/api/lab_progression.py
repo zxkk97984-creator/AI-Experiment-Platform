@@ -342,7 +342,8 @@ def _ai_generate_stage_checks(
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
-            operation="lab_stage_checks",
+            operation="lab_stage_checks", module="lab", purpose="lab_stage_checks",
+            task_type="lab_stage_check", task_id=str(progression_config.stages[0].id if progression_config.stages else ""),
         )
     except Exception:  # noqa: BLE001
         return [], [], False

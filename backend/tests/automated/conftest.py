@@ -124,6 +124,11 @@ def _isolated_op_metrics_aggregator():
         maintenance_service.reset_cache()
     except Exception:
         pass
+    try:
+        from app.services import ai_accounting_service
+        ai_accounting_service.reset_accounting_state()
+    except Exception:
+        pass
     op_metrics.reset_pending()
     yield
     op_metrics.reset_pending()

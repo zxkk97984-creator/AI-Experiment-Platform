@@ -169,10 +169,13 @@ def _lock_override_target(db: Session, cg: CodeGrade):
 @router.get("/status", response_model=AIServiceStatus)
 def ai_service_status(
     settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin", "teacher")),
 ):
-    """TASK-020：AI 服务状态——前端据此显示禁用提示（enabled=开关，ready=开关+Key 齐备）。"""
-    return AIServiceStatus(enabled=settings.ai_enabled, ready=settings.ai_ready)
+    """TASK-020 / 07.1：AI 服务状态——区分开关、配置就绪、模块允许清单与近期调用健康。"""
+    from app.services.ai_accounting_service import ai_status_for_settings
+
+    return AIServiceStatus(**ai_status_for_settings(db, settings))
 
 
 _RATE_LIMIT_LUA = """
@@ -588,8 +591,10 @@ def generate_test_groups_endpoint(
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
             judge_preflight_workdir(settings, prefix="dai-testgen-") as (workdir, host_workdir),
         ):
+            tg_module = {"assignment": "assignment", "exam": "exam", "practice_problem": "practice"}.get(kind, "assignment")
             result = generate_test_groups(
                 client, snapshot, settings,
+                module=tg_module, task_type=str(kind), task_id=str(question_id),
                 workdir=workdir,
                 host_workdir=host_workdir,
             )

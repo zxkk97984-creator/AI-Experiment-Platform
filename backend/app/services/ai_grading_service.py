@@ -228,8 +228,17 @@ def grade_code_submission(
         score_cap_rules=cap_rules,
     )
 
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     # 调用 AI（TASK-028：ai_grading 预算 1500 completion tokens）
-    raw_response = client.chat_json(messages, operation="ai_grading")
+    ai_module = "practice" if target_type == "practice_submission" else (
+        "exam" if target_type == "exam_answer" else "assignment"
+    )
+    raw_response = client.chat_json(
+        messages, operation="ai_grading", module=ai_module, purpose="grading",
+        task_type=target_type, task_id=str(target_id),
+        revision=accepted_revision if isinstance(accepted_revision, int) else None,
+    )
     usage_tokens = int(getattr(client, "usage_tokens", 0) or 0)
     raw_json_str = json.dumps(raw_response, ensure_ascii=False)
 
@@ -239,6 +248,11 @@ def grade_code_submission(
     validation_errors, cap = assess_ai_grade(
         {**rubric_document, "rubric_version": rubric_version}, ai_result, code, cap_rules,
     )
+    if validation_errors:
+        from app.services import ai_accounting_service
+        ai_accounting_service.mark_ledger_outcomes(
+            list(getattr(client, "last_ledger_ids", []) or []), "evidence_failed",
+        )
 
     # 后端合分
     exam_points = None
@@ -319,6 +333,13 @@ def grade_code_submission(
         target_revision_guard=revision_guard if grade.mode == "active" else None,
     ):
         # 已失去认领：不得继续推进（正式分与新结果都不得落库）
+        try:
+            from app.services import ai_accounting_service
+            ai_accounting_service.mark_ledger_outcomes(
+                list(getattr(client, "last_ledger_ids", []) or []), "not_adopted",
+            )
+        except Exception:
+            pass
         raise LostClaimError(
             f"AI 评分结果被认领栅栏拒绝，已丢弃: grade={code_grade_id}"
         )

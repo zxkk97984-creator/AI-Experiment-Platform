@@ -387,10 +387,16 @@ def grade_evidence(db, assessment, snapshot, metrics, checks, settings, *, cell_
             'JSON仅含needs_review(bool),items[{criterion_id,level_id,reason,evidence['
             '{cell_id,line_start,line_end,quote}]}],feedback。每项一次，quote必须是对应行的原文子串。'
         )
+        from app.services.ai_accounting_service import bind_accounting_engine
+        bind_accounting_engine(db.get_bind())
         client = DeepSeekClient(settings)
         try:
-            raw = client.chat_json([{'role':'system','content':instructions},
-                                    {'role':'user','content':serialized}], operation='lab_grading')
+            raw = client.chat_json(
+                [{'role':'system','content':instructions},
+                 {'role':'user','content':serialized}], operation='lab_grading',
+                module='lab', purpose='grading', task_type='lab_assessment',
+                task_id=str(getattr(assessment, 'id', '') or ''),
+            )
             ai_items, feedback = validate_marks(raw, ai_criteria, cells)
         except LabGradingNeedsReview:
             raise

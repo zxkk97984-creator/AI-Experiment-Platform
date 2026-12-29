@@ -371,8 +371,13 @@ def docker_create_command(*, name, image_ref, mounts, output_mount, resources, s
     if not _IMAGE.fullmatch(image_ref or ""):
         raise RuntimeFailure("运行环境必须绑定经过验证的不可变镜像。", "INVALID_IMAGE", infrastructure=True)
     cpu, memory, _, disk = _normalise_limits(resources)
+    from app.services.instance_identity import get_instance_identity
+    _identity = get_instance_identity(settings)
     argv = ["docker", "run", "--detach", "--pull", "never", "--name", name,
-        "--label", "dai.lab=true", "--network", "none", "--cap-drop", "ALL",
+        "--label", "dai.lab=true", "--label", f"dai.instance_id={_identity.instance_id}",
+        "--label", "dai.task_type=lab", "--label", f"dai.execution_id={name}",
+        "--label", "dai.node_id=" + (settings.lab_worker_node_id or _identity.hostname),
+        "--network", "none", "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges", "--read-only", "--user", "1000:1000",
         "--cpus", str(cpu), "--memory", f"{memory}m", "--memory-swap", f"{memory}m",
         "--pids-limit", "128", "--ulimit", "nofile=1024:1024",
@@ -491,8 +496,11 @@ def _execute(*, run_id, lease_token, phase, image_ref, mounts, command, output_m
             should_continue()
         # Mark before invoking Docker: a CLI timeout does not prove create failed.
         created = True
+        from app.services.instance_identity import get_instance_identity
+        _instance_id = get_instance_identity(settings).instance_id
         volume = subprocess.run(["docker", "volume", "create", "--driver", "local",
-            "--label", "dai.lab=true", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
+            "--label", "dai.lab=true", "--label", f"dai.instance_id={_instance_id}",
+            "--label", f"dai.execution_id={name}", "--opt", "type=tmpfs", "--opt", "device=tmpfs",
             "--opt", f"o=nosuid,nodev,size={disk}m,uid=1000,gid=1000,mode=0700",
             f"{name}-output"], capture_output=True, text=True, timeout=30)
         if volume.returncode:

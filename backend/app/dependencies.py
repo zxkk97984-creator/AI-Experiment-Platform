@@ -37,6 +37,15 @@ def get_db():
     yield from get_db_session()
 
 
+def _bind_ai_accounting(db: Session) -> None:
+    try:
+        from app.services.ai_accounting_service import bind_accounting_engine
+
+        bind_accounting_engine(db.get_bind())
+    except Exception:
+        pass
+
+
 def get_redis_client(
     request: Request,
     settings: Settings = Depends(get_settings),
@@ -101,6 +110,7 @@ def get_authenticated_user(
 
 
 def get_current_user(user: User = Depends(get_authenticated_user), db: Session = Depends(get_db), request: Request = None) -> User:
+    _bind_ai_accounting(db)
     from app.services.account_service import ensure_full_account
     ensure_full_account(user)
     from app.services.teaching_query_policy import install_request_scope

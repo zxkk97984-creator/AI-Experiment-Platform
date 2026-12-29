@@ -2092,16 +2092,14 @@ def put_answers_batch(
                 "items": len(results), "failed_items": len(failed),
             },
         )
-        for item in ok_items:
-            mark_save_recovered(
-                db, exam_id=exam_id, submission_id=submission_id,
-                question_id=item.get("question_id"), server_version=item.get("version"),
-                basis=f"batch_save_v{item.get('version')}",
-            )
         if ok_items:
-            mark_save_recovered(
-                db, exam_id=exam_id, submission_id=submission_id, question_id=None,
-                basis="subsequent_batch_save_success",
+            from app.services.exam_assurance_service import mark_save_recovered_batch
+
+            mark_save_recovered_batch(
+                db, exam_id=exam_id, submission_id=submission_id,
+                items=[{"question_id": item.get("question_id"), "version": item.get("version")}
+                       for item in ok_items],
+                basis="subsequent_batch_save_success", mark_submission_level=True,
             )
     op_metrics.record_business_result(
         "exam_save_batch", items=len(results), failed_items=len(failed),

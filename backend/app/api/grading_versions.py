@@ -613,7 +613,11 @@ def ai_generate_data_draft(
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
             tempfile.TemporaryDirectory(prefix="dai-datagen-") as tmp,
         ):
+            gv_module = {"assignment": "assignment", "exam": "exam", "practice_problem": "practice"}.get(
+                getattr(question, "question_kind", "") or "assignment", "assignment")
             result = generate_test_groups(client, snapshot, settings, workdir=tmp,
+                                          module=gv_module, task_type="assignment",
+                                          task_id=str(question_id),
                                           host_workdir=settings.judge_host_work_dir or None)
     except TestGroupValidationError as exc:
         raise api_error(502, "AI_GENERATION_INVALID", "AI 生成测试组不合规，请重新生成或手工编写",

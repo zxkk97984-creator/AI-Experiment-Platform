@@ -64,6 +64,19 @@ class PaginatedResponse(BaseModel):
 class AIServiceStatus(BaseModel):
     enabled: bool
     ready: bool
+    configuration_ready: bool = False
+    verified_recent_success: bool = False
+    allowed_modules: list[str] = Field(default_factory=list)
+    disabled_modules: list[str] = Field(default_factory=list)
+    model: str = ""
+    provider: str = ""
+    modules: dict = Field(default_factory=dict)
+    checks: dict = Field(default_factory=dict)
+    queue_checks: dict = Field(default_factory=dict)
+    recent: dict = Field(default_factory=dict)
+    affected_features: list[str] = Field(default_factory=list)
+    data_categories: list[str] = Field(default_factory=list)
+    retention: str = ""
 
 
 # ── 学习进度（TASK-018 / F-06） ────────────────────────────────

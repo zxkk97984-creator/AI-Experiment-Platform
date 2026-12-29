@@ -233,6 +233,66 @@ def mark_save_recovered(
         return 0
 
 
+def mark_save_recovered_batch(
+    db: Session,
+    *,
+    exam_id: int,
+    submission_id: int,
+    items: list[dict],
+    basis: str,
+    mark_submission_level: bool = True,
+    settings=None,
+    now: datetime | None = None,
+) -> int:
+    """Batch version of mark_save_recovered: one isolated transaction for all items."""
+    if settings is None:
+        from app.config import get_settings
+
+        settings = get_settings()
+    identity = get_instance_identity(settings)
+    ts = _naive(as_utc(now) or utc_now())
+    try:
+        session = _write_session(db)
+        if session is None:
+            return 0
+        with session:
+            rows = session.scalars(
+                select(OpsExamSaveEvent).where(
+                    OpsExamSaveEvent.instance_id == identity.instance_id,
+                    OpsExamSaveEvent.exam_id == exam_id,
+                    OpsExamSaveEvent.submission_id == submission_id,
+                    OpsExamSaveEvent.outcome == "pending",
+                )
+            ).all()
+            if not rows:
+                return 0
+            by_question = {int(item["question_id"]): item.get("version") for item in items
+                           if item.get("question_id") is not None}
+            updated = 0
+            for row in rows:
+                if row.question_id is None:
+                    if not mark_submission_level:
+                        continue
+                    new_basis = basis
+                else:
+                    if row.question_id not in by_question:
+                        continue
+                    version = by_question[row.question_id]
+                    if (version is not None and row.server_version is not None
+                            and int(version) <= int(row.server_version)):
+                        continue
+                    new_basis = f"batch_save_v{version}"
+                row.outcome = "recovered"
+                row.recovered_at = ts
+                row.recovery_basis = new_basis[:80]
+                updated += 1
+            session.commit()
+            return updated
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("考试保存异常批量恢复标记失败: %s", type(exc).__name__)
+        return 0
+
+
 def _teacher_exam_ids(db: Session, actor: User) -> set[int] | None:
     if actor is None or actor.role == "admin":
         return None

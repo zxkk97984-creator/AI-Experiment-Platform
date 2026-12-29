@@ -126,15 +126,67 @@ class DeepSeekClient:
             f"model={self._settings.ai_model!r})"
         )
 
-    def chat_json(self, messages: list[dict[str, str]], *, operation: str) -> dict:
+    def chat_json(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        operation: str,
+        module: str | None = None,
+        purpose: str | None = None,
+        task_type: str = "",
+        task_id: str = "",
+        revision: int | None = None,
+    ) -> dict:
         """发送聊天请求并返回解析后的 JSON 对象。
 
         operation 必须在 OPERATION_MAX_TOKENS 中登记（TASK-028）：未登记的操作
         fail-closed 拒绝调用，保证每次 AI 调用都有明确的 completion 预算。
+        提供 module（assignment/exam/lab/practice）时执行模块允许清单门禁，
+        并把每次实际网络尝试记入 AI 用量台账（07.1 / 07.2）。
         """
         max_tokens = OPERATION_MAX_TOKENS.get(operation)
         if max_tokens is None:
             raise ValueError(f"AI 操作 {operation!r} 未登记 completion 预算（OPERATION_MAX_TOKENS）")
+
+        from app.services import ai_accounting_service as accounting
+
+        if module is not None:
+            allowed, gate_reason = accounting.module_gate(self._settings, module)
+            if not allowed:
+                accounting.record_policy_blocked(
+                    self._settings, module=module, operation=operation, reason=gate_reason,
+                )
+                raise AIServiceError(
+                    "module_disabled", f"AI 模块未启用：{gate_reason}", retryable=False,
+                )
+
+        logical_call_id = uuid.uuid4().hex[:32]
+        should_record = module is not None or purpose is not None
+        self.last_logical_call_id = logical_call_id
+        self.last_ledger_ids: list[int] = []
+        self.last_call_meta = {
+            "logical_call_id": logical_call_id, "operation": operation,
+            "module": module or "", "purpose": purpose or operation,
+        }
+
+        def _record(outcome, *, attempt_no, provider_request_id=None, prompt_tokens=0,
+                    completion_tokens=0, latency_ms=None, failure_class=None,
+                    billed_unknown=False, usage_missing=False):
+            if not should_record:
+                return None
+            row_id = accounting.record_ai_attempt(
+                settings=self._settings, logical_call_id=logical_call_id,
+                attempt_no=attempt_no, operation=operation, outcome=outcome,
+                module=module or "", purpose=purpose or operation,
+                provider_request_id=provider_request_id,
+                prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                latency_ms=latency_ms, failure_class=failure_class,
+                task_type=task_type, task_id=task_id, revision=revision,
+                billed_unknown=billed_unknown, usage_missing=usage_missing,
+            )
+            if row_id is not None:
+                self.last_ledger_ids.append(row_id)
+            return row_id
 
         # 每操作超时/重试覆盖。测试组生成是同步教师请求：单次放宽到 120s，
         # 模型层不自动重试（业务层还有一次修复生成），避免 60s×4 次重试把
@@ -167,11 +219,33 @@ class DeepSeekClient:
         headers.update(self._provider_headers)
 
         last_error: Exception | None = None
-
         attempt = 0
         while attempt < max_attempts:
             attempt += 1
+            attempt_no = attempt
             start = time.monotonic()
+            attempt_pid: str | None = None
+            attempt_prompt = 0
+            attempt_completion = 0
+            attempt_usage_missing = True
+            recorded = False
+
+            def record_once(outcome, *, req_id=None, billed_unknown=False,
+                            usage_missing=None, failure_class=None):
+                nonlocal recorded
+                if recorded:
+                    return
+                recorded = True
+                _record(
+                    outcome, attempt_no=attempt_no,
+                    provider_request_id=req_id or attempt_pid,
+                    prompt_tokens=attempt_prompt, completion_tokens=attempt_completion,
+                    latency_ms=int((time.monotonic() - start) * 1000),
+                    failure_class=failure_class,
+                    billed_unknown=billed_unknown,
+                    usage_missing=(attempt_usage_missing if usage_missing is None else usage_missing),
+                )
+
             try:
                 response = self._client.post(
                     self._endpoint,
@@ -183,6 +257,8 @@ class DeepSeekClient:
 
                 # 400 且使用了 response_format：降级重试一次（无 response_format）
                 if response.status_code == 400 and payload.get("response_format") is not None:
+                    record_once("error", req_id=response.headers.get("x-request-id"),
+                                usage_missing=True, failure_class="http_400_fallback")
                     logger.warning("AI 不支持 response_format，降级重试")
                     del payload["response_format"]
                     # 兼容性降级不占业务重试预算：允许在 max_retries=0 时再发一次
@@ -191,6 +267,8 @@ class DeepSeekClient:
 
                 if response.status_code in _NON_RETRYABLE_HTTP_STATUS:
                     body = sanitize_ai_error(response.text[:500])
+                    record_once("auth_error", req_id=response.headers.get("x-request-id"),
+                                usage_missing=True, failure_class=f"http_{response.status_code}")
                     raise AIServiceError(
                         f"http_{response.status_code}",
                         f"AI 认证失败: {body}",
@@ -199,9 +277,16 @@ class DeepSeekClient:
 
                 if response.status_code in _RETRYABLE_HTTP_STATUS:
                     body = sanitize_ai_error(response.text[:500])
+                    http_status = response.status_code
+                    record_once(
+                        "rate_limited" if http_status == 429 else "error",
+                        req_id=response.headers.get("x-request-id"),
+                        billed_unknown=(http_status != 429),
+                        usage_missing=True, failure_class=f"http_{http_status}",
+                    )
                     raise AIServiceError(
-                        f"http_{response.status_code}",
-                        f"AI 服务暂时不可用 ({response.status_code}): {body}",
+                        f"http_{http_status}",
+                        f"AI 服务暂时不可用 ({http_status}): {body}",
                         retryable=True,
                     )
 
@@ -210,9 +295,22 @@ class DeepSeekClient:
                 if not isinstance(data, dict):
                     raise ValueError("AI 响应必须是 JSON 对象")
 
+                attempt_pid = (
+                    response.headers.get("x-request-id")
+                    or (str(data.get("id")) if data.get("id") else None)
+                    or (str(data.get("request_id")) if data.get("request_id") else None)
+                )
                 usage = data.get("usage")
                 if not isinstance(usage, dict):
                     usage = {}
+                if usage.get("prompt_tokens") is not None or usage.get("completion_tokens") is not None:
+                    attempt_usage_missing = False
+                    try:
+                        attempt_prompt = int(usage.get("prompt_tokens") or 0)
+                        attempt_completion = int(usage.get("completion_tokens") or 0)
+                    except (TypeError, ValueError):
+                        attempt_prompt = attempt_completion = 0
+                        attempt_usage_missing = True
                 choices = data.get("choices", [])
                 if not isinstance(choices, list) or (choices and not isinstance(choices[0], dict)):
                     raise ValueError("AI 响应的 choices 格式错误")
@@ -251,6 +349,7 @@ class DeepSeekClient:
                         logger.debug("AI 指标回调失败（忽略）", exc_info=True)
 
                 if not choices:
+                    record_once("invalid_output", failure_class="empty_choices")
                     raise AIServiceError(
                         "empty_choices",
                         "AI 返回空的 choices 列表",
@@ -262,15 +361,25 @@ class DeepSeekClient:
                 if not isinstance(content, str) or not content.strip():
                     finish_reason = choices[0].get("finish_reason")
                     hint = "（finish_reason=length，reasoning token 可能耗尽预算）" if finish_reason == "length" else ""
+                    record_once("invalid_output", failure_class="bad_json")
                     raise AIServiceError(
                         "bad_json",
                         f"AI 返回空 content{hint}",
                         retryable=True,
                     )
 
-                return extract_json_object(content)
+                parsed = extract_json_object(content)
+                record_once("success")
+                return parsed
 
             except AIServiceError as exc:
+                if not recorded:
+                    if "429" in (exc.code or ""):
+                        record_once("rate_limited", usage_missing=True, failure_class=exc.code)
+                    elif exc.code in ("empty_choices", "bad_json"):
+                        record_once("invalid_output", failure_class=exc.code)
+                    else:
+                        record_once("error", billed_unknown=True, failure_class=exc.code)
                 if not exc.retryable:
                     raise
                 last_error = exc
@@ -284,6 +393,7 @@ class DeepSeekClient:
                     },
                 )
             except httpx.TimeoutException:
+                record_once("timeout", billed_unknown=True, failure_class="timeout")
                 last_error = AIServiceError(
                     "timeout",
                     f"AI 请求超时 (尝试 {attempt}/{max_attempts})",
@@ -294,6 +404,7 @@ class DeepSeekClient:
                     extra={"request_id": request_id, "operation": operation, "attempt": attempt},
                 )
             except httpx.TransportError as exc:
+                record_once("error", billed_unknown=True, failure_class="network")
                 last_error = AIServiceError(
                     "network_error",
                     f"AI 网络错误: {exc}",
@@ -304,6 +415,7 @@ class DeepSeekClient:
                     extra={"request_id": request_id, "operation": operation, "attempt": attempt},
                 )
             except (json.JSONDecodeError, ValueError) as exc:
+                record_once("invalid_output", failure_class="bad_json")
                 last_error = AIServiceError(
                     "bad_json",
                     f"AI 返回非 JSON 内容: {exc}",
@@ -314,6 +426,7 @@ class DeepSeekClient:
                     extra={"request_id": request_id, "operation": operation, "attempt": attempt},
                 )
             except Exception as exc:
+                record_once("error", billed_unknown=True, failure_class=type(exc).__name__)
                 last_error = AIServiceError(
                     "unknown",
                     f"AI 未知错误: {exc}",

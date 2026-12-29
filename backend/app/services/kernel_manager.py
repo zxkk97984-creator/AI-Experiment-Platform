@@ -693,6 +693,13 @@ class KernelManager:
         cmd.extend(["-l", f"dai.device={device}"])
         cmd.extend(["-l", f"dai.kernel_generation={int(kernel_generation or 0)}"])
         cmd.extend(["-l", f"dai.node_id={self._node_identity()}"])
+        from app.services.instance_identity import get_instance_identity
+        _identity = get_instance_identity(self.settings)
+        cmd.extend([
+            "-l", f"dai.instance_id={_identity.instance_id}",
+            "-l", "dai.task_type=kernel",
+            "-l", f"dai.execution_id=kernel-{record_id}-{int(kernel_generation or 0)}",
+        ])
         # The runner sends SIGINT to the kernel process (PID 1 of this container)
         # when a cell passes its deadline; only enable that inside the sandbox.
         cmd.extend(["-e", "DAI_KERNEL_CONTAINER=1", "-e", f"DAI_LAB_DEVICE={device}"])

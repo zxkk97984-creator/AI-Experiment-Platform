@@ -15,7 +15,8 @@ from app.config import Settings, get_settings
 from app.dependencies import get_db, get_redis_client, require_roles
 from app.errors import api_error
 from app.models import (
-    OpsAlertEvent, OpsBackupHeartbeat, OpsExamSaveEvent, OpsMetricBucket, User,
+    OpsAlertEvent, OpsBackupHeartbeat, OpsExamSaveEvent, OpsInfraSample,
+    OpsMetricBucket, SchedulerLease, User,
 )
 from app.security import decode_token
 from app.services import monitoring_service
@@ -383,3 +384,37 @@ def metrics_prometheus(
         info = workers.get(role, {})
         lines.append(f'dai_worker_online_replicas{{role="{role}"}} {int(info.get("online_replicas") or 0)}')
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
+@metrics_extra_router.get("/health/ops")
+def ops_probe_health(
+    x_ops_report_token: str | None = Header(default=None, alias="X-Ops-Report-Token"),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    """独立站外探测使用的受限健康视图（不暴露版本、队列或诊断详情）。"""
+    configured = settings.ops_report_token.get_secret_value().strip()
+    if not configured:
+        raise api_error(404, "NOT_FOUND", "未配置站外探测读取凭据")
+    if not x_ops_report_token or not secrets.compare_digest(x_ops_report_token, configured):
+        raise api_error(403, "FORBIDDEN", "探测凭据无效")
+    now = utc_now()
+    stale_after = int(getattr(settings, "monitoring_stale_seconds", 180) or 180)
+    collector = db.scalar(
+        select(OpsInfraSample).where(OpsInfraSample.source == "collector")
+        .order_by(OpsInfraSample.sampled_at.desc()).limit(1)
+    )
+    lease = db.scalar(select(SchedulerLease).where(SchedulerLease.task_name == "alert-evaluation"))
+    collector_at = as_utc(collector.sampled_at) if collector else None
+    evaluator_at = as_utc(lease.heartbeat_at) if lease else None
+    collector_age = int((now - collector_at).total_seconds()) if collector_at else None
+    evaluator_age = int((now - evaluator_at).total_seconds()) if evaluator_at else None
+    collector_ok = bool(collector and collector.status == "ok" and collector_age is not None and collector_age <= stale_after)
+    evaluator_ok = bool(evaluator_age is not None and evaluator_age <= max(stale_after, 120))
+    return {
+        "status": "ok" if (collector_ok and evaluator_ok) else "degraded",
+        "checked_at": now.isoformat(),
+        "collector": {"healthy": collector_ok, "last_ok_at": collector_at.isoformat() if collector_at else None,
+                      "age_seconds": collector_age, "stale_after_seconds": stale_after},
+        "evaluator": {"healthy": evaluator_ok, "last_evaluated_at": evaluator_at.isoformat() if evaluator_at else None,
+                      "age_seconds": evaluator_age},
+    }

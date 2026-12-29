@@ -27,6 +27,7 @@ def make_settings(**overrides):
         ai_base_url="https://aihub.codingpython.cn",
         ai_model="deepseek-v4-flash",
         ai_api_key="test-only-key",
+        ai_enabled=True,
         ai_max_retries=0,
         judge_timeout_seconds=5,
         judge_memory_limit_mb=256,
@@ -629,7 +630,7 @@ def test_generate_fix_retry_succeeds(tmp_path, monkeypatch):
             self.responses = list(responses)
             self.calls = []
 
-        def chat_json(self, messages, *, operation=None):
+        def chat_json(self, messages, *, operation=None, **kwargs):
             self.calls.append(messages)
             return self.responses.pop(0)
 
@@ -673,7 +674,7 @@ def test_generate_bad_json_fix_retry(tmp_path, monkeypatch):
         def __init__(self):
             self.calls = 0
 
-        def chat_json(self, messages, *, operation=None):
+        def chat_json(self, messages, *, operation=None, **kwargs):
             self.calls += 1
             if self.calls == 1:
                 raise AIServiceError("bad_json", "AI 返回非 JSON 内容", retryable=True)
@@ -724,7 +725,7 @@ class FakeAIClient:
     def close(self):
         self.closed = True
 
-    def chat_json(self, messages, *, operation=None):
+    def chat_json(self, messages, *, operation=None, **kwargs):
         self.calls.append(messages)
         if not self.responses:
             raise AssertionError("模型调用次数超过预设")

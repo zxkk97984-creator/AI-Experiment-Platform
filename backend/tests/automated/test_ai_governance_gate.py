@@ -40,7 +40,11 @@ def test_status_endpoint_roles(client, db_session_factory, test_settings):
     ttoken, _ = login(client, "gov-teacher")
     resp = client.get(f"{API}/ai-grading/status", headers=auth_header(ttoken))
     assert resp.status_code == 200
-    assert resp.json() == {"enabled": True, "ready": True}  # 测试环境显式启用
+    body = resp.json()
+    assert body["enabled"] is True and body["ready"] is True  # 测试环境显式启用
+    assert set(body["modules"]) == {"assignment", "exam", "lab", "practice"}
+    assert body["allowed_modules"] == ["assignment", "exam", "lab", "practice"]
+    assert body["checks"]["api_key_configured"] is True
 
     stoken, _ = login(client, "gov-student")
     resp = client.get(f"{API}/ai-grading/status", headers=auth_header(stoken))

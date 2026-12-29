@@ -106,6 +106,19 @@ def enqueue_exam_answer(submission_id: int, answer_id: int, question: ExamQuesti
 # Docker 沙箱
 # ═══════════════════════════════════════════════════════════════
 
+def _sandbox_labels(settings: Settings, container_name: str, task_type: str = "judge") -> list[str]:
+    """03.3 执行归属标签：实例、任务类型与执行标识（非授权令牌，不用于认证）。"""
+    from app.services.instance_identity import get_instance_identity
+
+    identity = get_instance_identity(settings)
+    return [
+        "--label", f"dai.instance_id={identity.instance_id}",
+        "--label", f"dai.task_type={task_type}",
+        "--label", f"dai.execution_id={container_name}",
+        "--label", "dai.managed_by=dai-worker",
+    ]
+
+
 def _run_docker_argv(workdir: Path, settings: Settings, timeout_seconds: int,
                      argv: list[str], *, memory_limit_mb: int = 256,
                      host_workdir: Path | None = None,
@@ -120,6 +133,7 @@ def _run_docker_argv(workdir: Path, settings: Settings, timeout_seconds: int,
         "--cpus", str(settings.judge_cpu_limit),
         "--memory", f"{memory_limit_mb}m",
         "--pids-limit", "50", "--user", "1000:1000",
+        *_sandbox_labels(settings, container_name, "judge"),
         "-v", f"{host_path}:/work:ro", "-w", "/work",
         image_ref or settings.judge_image,
         *argv,
@@ -221,6 +235,7 @@ def _run_docker_data_runner(workdir: Path, settings: Settings, timeout_seconds: 
                 "--cpus", str(settings.judge_cpu_limit),
                 "--memory", f"{memory_limit_mb}m",
                 "--pids-limit", "50", "--user", "1000:1000",
+                *_sandbox_labels(settings, container_name, "judge"),
                 "-v", f"{case_hostdir}:/work:ro", "-w", "/work",
                 image_ref or settings.judge_image, "python", RUNNER_FILENAME,
             ]

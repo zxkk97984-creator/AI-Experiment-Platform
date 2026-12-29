@@ -106,6 +106,10 @@ def generate_test_groups(
     host_workdir: Path | str | None = None,
     timeout_seconds: int | None = None,
     memory_limit_mb: int | None = None,
+    module: str = "assignment",
+    task_type: str = "",
+    task_id: str = "",
+    revision: int | None = None,
 ) -> TestGroupsGenerateResponse:
     """生成并校验测试组（最多两次模型调用：首次生成 + 一次修复）。
 
@@ -131,7 +135,11 @@ def generate_test_groups(
         messages = build_test_group_messages(snapshot, fix_issues=(issues or None))
         try:
             # TASK-028：test_group_generation 预算 12000 max_tokens（含 reasoning token）
-            payload = client.chat_json(messages, operation="test_group_generation")
+            payload = client.chat_json(
+                messages, operation="test_group_generation", module=module,
+                purpose="test_group_generation", task_type=task_type,
+                task_id=task_id, revision=revision,
+            )
         except AIServiceError as exc:
             if exc.code == "bad_json":
                 # JSON 提取失败：携带提示进行一次修复生成

@@ -662,8 +662,12 @@ def _generate_test_groups(db: Session, job: AiGradingSetupJob, settings: Setting
         closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
         judge_preflight_workdir(settings, prefix="dai-setup-gen-") as (workdir, host_workdir),
     ):
+        setup_module = {"assignment": "assignment", "exam": "exam", "practice_problem": "practice"}.get(
+            job.question_kind, "assignment")
         result = generate_test_groups(
             client, snapshot, settings, workdir=workdir,
+            module=setup_module, task_type=str(job.question_kind),
+            task_id=str(job.question_id),
             host_workdir=host_workdir,
         )
     return [group.model_dump() if hasattr(group, "model_dump") else dict(group)
@@ -1019,6 +1023,8 @@ def run_trial_deterministic(db: Session, redis_client: Redis, settings: Settings
 
 def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: int) -> None:
     """AI stage for a full trial; retain the historical A/Q-only path for old rows."""
+    from app.services.ai_accounting_service import bind_accounting_engine
+    bind_accounting_engine(db.get_bind())
     run = db.get(RubricTrialRun, run_id)
     if run is None:
         return
@@ -1052,7 +1058,13 @@ def run_trial_run(db: Session, redis_client: Redis, settings: Settings, run_id: 
             _trial_lease_heartbeat(db, run_id, token),
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
         ):
-            raw = client.chat_json(messages, operation="ai_grading")
+            trial_module = {"assignment": "assignment", "exam": "exam", "practice_problem": "practice"}.get(
+                getattr(run, "question_kind", "") or "assignment", "assignment")
+            raw = client.chat_json(
+                messages, operation="ai_grading", module=trial_module, purpose="trial",
+                task_type="rubric_trial", task_id=str(run_id),
+                revision=int(run.result_revision) if getattr(run, "result_revision", None) is not None else None,
+            )
         parsed = AIGradeResponse.model_validate(raw)
         errors, cap = assess_ai_grade(rubric, parsed, run.code, cap_rules)
         if errors:
@@ -1124,7 +1136,12 @@ def _run_legacy_ai_only_trial(db: Session, redis_client: Redis,
             _trial_lease_heartbeat(db, run_id, token),
             closing(DeepSeekClient(settings, metrics_sink=ai_metrics_sink())) as client,
         ):
-            raw = client.chat_json(messages, operation="ai_grading")
+            legacy_module = {"assignment": "assignment", "exam": "exam", "practice_problem": "practice"}.get(
+                getattr(run, "question_kind", "") or "assignment", "assignment")
+            raw = client.chat_json(
+                messages, operation="ai_grading", module=legacy_module, purpose="trial",
+                task_type="rubric_trial", task_id=str(run_id),
+            )
         parsed = AIGradeResponse.model_validate(raw)
         errors, _ = assess_ai_grade({**(rubric.rubric_json or {}), "rubric_version": rubric.version},
                                     parsed, run.code, [])
