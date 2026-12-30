@@ -250,6 +250,7 @@ def test_settings(tmp_path, request):
         # TASK-020：默认关闭后，测试环境显式选择启用（等价生产 DAI_AI_ENABLED=true 的显式审批后配置）；
         # 需要验证禁用语义的测试自行构造 Settings
         ai_enabled=True,
+        ai_allowed_modules="assignment,exam,lab,practice",
         ai_api_key="test-ai-key-not-real",
     )
 

@@ -58,6 +58,32 @@ def _transport(*responses):
     return httpx.MockTransport(handler)
 
 
+@pytest.mark.parametrize("configured", [None, "", "   "])
+def test_credentials_alone_never_authorize_a_module(configured, test_settings, monkeypatch):
+    monkeypatch.delenv("DAI_AI_ALLOWED_MODULES", raising=False)
+    if configured is not None:
+        monkeypatch.setenv("DAI_AI_ALLOWED_MODULES", configured)
+    settings = Settings(_env_file=None, ai_enabled=True, ai_api_key="synthetic-test-only")
+    assert not settings.ai_allowed_module_set
+    status = accounting.ai_status_for_settings(None, settings)
+    assert not status["ready"]
+    assert all(not item["enabled"] for item in status["modules"].values())
+    engine = _bind_engine(test_settings)
+    calls = []
+    transport = httpx.MockTransport(lambda request: calls.append(request) or _ok_response())
+    client = DeepSeekClient(settings, transport=transport)
+    try:
+        for module in ("assignment", "exam", "lab", "practice"):
+            with pytest.raises(AIServiceError) as exc:
+                client.chat_json([{"role": "user", "content": "test"}],
+                                 operation="ai_grading", module=module)
+            assert exc.value.code == "module_disabled"
+        assert not calls
+    finally:
+        client.close()
+        engine.dispose()
+
+
 def test_module_gate_fail_closed_when_disabled_missing_key_or_missing_module(
         db_session_factory, test_settings):
     engine = _bind_engine(test_settings)

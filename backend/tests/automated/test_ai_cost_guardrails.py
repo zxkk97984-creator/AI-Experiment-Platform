@@ -26,6 +26,7 @@ def _make_settings(**overrides):
         "ai_model": "deepseek-v4-flash",
         "ai_api_key": "test-only-key-not-real",
         "ai_enabled": True,
+        "ai_allowed_modules": "assignment,exam,lab,practice",
         "ai_timeout_seconds": 10,
         "ai_max_retries": 2,
     }
