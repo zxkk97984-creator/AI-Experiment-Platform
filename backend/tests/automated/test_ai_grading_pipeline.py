@@ -46,6 +46,7 @@ def _make_fake_client():
     settings = Settings(
         _env_file=None, ai_base_url="https://aihub.codingpython.cn",
         ai_model="deepseek-v4-flash", ai_api_key="test-key", ai_enabled=True,
+        ai_allowed_modules="assignment,exam,practice",
         ai_max_retries=0,
     )
     return DeepSeekClient(settings, transport=httpx.MockTransport(handler))

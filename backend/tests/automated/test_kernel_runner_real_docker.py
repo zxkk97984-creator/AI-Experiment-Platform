@@ -117,12 +117,12 @@ def kernel(tmp_path):
     # The fixed image runs as student (UID 1000); hosted runners use a different UID.
     # Grant that UID access only to this disposable student /work bind mount.
     from app.services import sandbox_ownership as sandbox
+    workdir = (Path(settings.judge_work_dir) / "workspaces"
+               / sandbox.instance_scope(settings) / f"student_{record_id}")
     if os.name == "posix" and os.getuid() != 1000:
-        workdir = (Path(settings.judge_work_dir) / "workspaces"
-                   / sandbox.instance_scope(settings) / f"student_{record_id}")
         workdir.mkdir(parents=True, mode=0o700)
         subprocess.run(["setfacl", "-m", "u:1000:rwx", str(workdir)], check=True, timeout=10)
-    state = SimpleNamespace(manager=manager, record_id=record_id, settings=settings,
+    state = SimpleNamespace(manager=manager, record_id=record_id, settings=settings, workdir=workdir,
                             container_name=sandbox.kernel_container_name(settings, record_id),
                             session=None, started=False)
     try:
@@ -337,9 +337,10 @@ def test_course_is_read_only_and_work_is_writable(kernel, tmp_path):
         timeout_seconds=120)
     assert write_work["outcome"] == "succeeded", write_work.get("error_message")
     assert _stream_text(write_work).strip() == "wrote"
-    host_work = Path(kernel.settings.judge_work_dir) / "workspaces" / \
-        f"student_{kernel.record_id}" / "student-output.txt"
+    host_work = kernel.workdir / "student-output.txt"
     assert host_work.read_text(encoding="utf-8") == "ok"
+    unscoped = Path(kernel.settings.judge_work_dir) / "workspaces" / f"student_{kernel.record_id}"
+    assert not (unscoped / "student-output.txt").exists()
 
     inspect = subprocess.run(["docker", "inspect", kernel.container_name],
                              capture_output=True, text=True, check=True, timeout=15)

@@ -52,6 +52,7 @@ def make_settings(**overrides):
         ai_model="deepseek-v4-flash",
         ai_api_key="test-only-key",
         ai_enabled=True,
+        ai_allowed_modules="assignment,exam,practice",
         ai_max_retries=0,
         judge_timeout_seconds=5,
         judge_memory_limit_mb=256,

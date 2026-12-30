@@ -321,8 +321,9 @@ def ai_status_for_settings(db: Session | None, settings, *, now: datetime | None
     raw_key = getattr(settings, "ai_api_key", None)
     secret_key = raw_key.get_secret_value() if hasattr(raw_key, "get_secret_value") else raw_key
     key_configured = bool(secret_key and str(secret_key).strip())
-    ready = bool(getattr(settings, "ai_ready", False))
     allowed = sorted(getattr(settings, "ai_allowed_module_set", set()) & set(AI_MODULES))
+    # Credentials alone cannot make any feature usable without an approved module.
+    ready = bool(getattr(settings, "ai_ready", False) and allowed)
     disabled = [m for m in AI_MODULES if m not in allowed]
     modules = {}
     for module in AI_MODULES:

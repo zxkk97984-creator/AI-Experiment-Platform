@@ -44,8 +44,12 @@ def _valid_env():
     }
 
 
-def test_manifest_template_and_strict_validation(tmp_path):
+def test_manifest_template_and_strict_validation(tmp_path, monkeypatch):
     template = ROOT / "deploy" / "deployment-manifest.template.yaml"
+    # Test the unexpanded template even when the runner exports local Docker
+    # images, CORS origins or another deployment's environment variables.
+    for match in manifest_tool.ENV_REF_RE.finditer(template.read_text(encoding="utf-8")):
+        monkeypatch.delenv(match.group(1), raising=False)
     data, unresolved = manifest_tool.load_manifest(template, {})
     assert unresolved  # 模板含待填充占位符
     relaxed = manifest_tool.validate_manifest(

@@ -40,10 +40,10 @@
 | 05.4 | 教师与管理端并发 | 已完成 | 通过（test_capacity_scripts：并发教工/MockTransport 分页总数、跨班拒绝、快照可见与学生最终可见） | 待现场（需真实 HTTP/MySQL 与独立会话） | 待现场 | 8f3cc9e | 现场执行 `verify_staff_concurrent_load.py` |
 | 05.5 | 定位瓶颈并复测 | 已完成 | 通过（test_capacity_scripts：报告可比性判断/差异列出、多轮稳定性泄漏与未回收识别） | 待现场（需实测前后报告与 telemetry.json 对比及多轮稳定性运行） | 待现场 | 8f3cc9e | 现场完成优化前后对比并归档 |
 | 05.6 | 多班并行实验课 | 已完成 | 通过（test_capacity_scripts：回执-任务对账覆盖零样本/缺学生/全失败/中断/未知/混合不足） | 待现场（需目标服务器多班并行实验课与全量终态核对） | 待现场 | 8f3cc9e | 现场产出容量报告与可安排班级规模建议 |
-| 06.1 | 统一截止时间与并发裁决 | 已完成 | 通过（test_exam_assurance：锁前/锁后跨截止的延时、换机、保存/批量、扫描竞争；test_exam_deadline_mysql_concurrency：隔离 MySQL 8.4 上 4 项全部通过、零跳过） | 通过（隔离 Docker MySQL 8.4 真实行锁并发与秒级 DATETIME 精度回归验证通过） | 待现场（生产 MySQL 版本/隔离级别与 CI MySQL job 待目标环境确认） | 883c8c9,44344d9,04da6b7,21f2015 | 本地隔离 MySQL 已通过；CI MySQL 套件需流水线复核 |
+| 06.1 | 统一截止时间与并发裁决 | 已完成 | 通过（test_exam_assurance：锁前/锁后跨截止的延时、换机、保存/批量、扫描竞争；test_exam_deadline_mysql_concurrency：隔离 MySQL 8.4 上 5 项全部通过、零跳过） | 通过（隔离 Docker MySQL 8.4 真实行锁并发与秒级 DATETIME 精度回归验证通过） | 待现场（生产 MySQL 版本/隔离级别与 CI MySQL job 待目标环境确认） | 883c8c9,44344d9,04da6b7,21f2015,2a3a8bf | 本地隔离 MySQL 已通过；CI MySQL 套件需流水线复核 |
 | 06.2 | 考试保障视图与保存异常 | 已完成 | 通过（test_exam_assurance：修复 counts.grading 双重计数、异常记录/计数器/恢复/截止拒绝/保障统计与权限；ExamAssuranceView.spec；Playwright 教师保障页通过） | 通过（隔离 MySQL 8.4 + 真实后端回归通过） | 待现场 | 883c8c9,a56d25f,1d20933,21f2015 | 大名单分页与长时间运行明细归档需现场核对 |
 | 06.3 | 集中开考与自动保存 | 已完成 | 通过（test_exam_capacity_scenario + test_capacity_verifier：修复闭包变量捕获、独立账号 Cookie/Token 刷新、换机双拒绝与覆盖门禁） | 待现场（30/100/200 名独立学生真实负载待现场） | 待现场 | 8f3cc9e,1a2e0b3 | 现场按 30/100/200 阶梯采集 P95/P99 与逐人版本 |
-| 06.4 | 交卷高峰 | 已完成 | 通过（test_exam_capacity_scenario：verify_exam_capacity full-exam 交卷幂等/重试回执/换机/脱敏输出与覆盖门禁） | 待现场（需真实评分服务重启与故障注入） | 待现场 | 8f3cc9e,1a2e0b3 | 现场执行全流程并区分预期拒绝与正常错误 |
+| 06.4 | 交卷高峰 | 已完成 | 通过（test_exam_capacity_scenario：verify_exam_capacity full-exam 交卷幂等/重试回执/换机/脱敏输出与覆盖门禁） | 部分通过（隔离 MySQL 8.4 并发重复交卷连续 5 轮通过，真实评分服务重启与故障注入待现场） | 待现场 | 8f3cc9e,1a2e0b3,2a3a8bf | 现场执行全流程并区分预期拒绝与正常错误 |
 | 06.5 | 成绩变更核对 | 已完成 | 通过（test_exam_gradebook_reconciliation + test_capacity_scripts：成绩对账检测答案丢失/版本回退/重复计分/快照篡改/CSV 与 XLSX 导出一致性） | 部分通过（合成记录 + 本地 SQLite 对账；补考/重评/重新发布现场样本待验证） | 待现场 | 8f3cc9e,1a2e0b3 | 现场抽取真实补考/调分/异议发布版本对账 |
 | 06.6 | 整场模拟考试验收 | 已完成 | 通过（test_exam_capacity_scenario + test_exam_gradebook_reconciliation + test_scenario_scripts；test_exam_assurance 保障与 ID 幂等） | 待现场（需目标规模整场模拟考试与逐人官方成绩核对） | 待现场 | 8f3cc9e,1a2e0b3 | 现场运行 `verify_exam_gradebook_reconciliation.py` 并归档 |
 | 07.1 | 核对启用范围 | 已完成 | 通过（test_ai_production_hardening + test_ai_cost_and_degradation + test_ai_governance_gate：关闭/缺凭据/未登记模块一律 fail-closed、practice_worker 零外呼收口、真实 Worker 心跳与允许清单判定） | 部分通过（隔离 MySQL 8.4 + 模拟传输层零外呼；真实服务无请求验证待现场） | 待现场 | 44344d9,96b7824 | 需现场审批与供应方范围确认 |
@@ -53,26 +53,26 @@
 | 07.5 | AI 评分与人工接管验收 | 已完成 | 通过（test_ai_production_hardening 8 项 + test_ai_cost_and_degradation + test_ai_rubrics/test_ai_governance_gate + verify_ai_grading_degradation 回归全部通过） | 待现场（需学校选定 AI 范围与模拟/真实调用验收；观测字段包含实际尝试、台账、回执、复核状态与最终成绩） | 待现场 | 44344d9,04da6b7,96b7824 | 真实外部 AI 调用需审批授权，本环境未进行付费调用 |
 | 08.1 | 固定发布版本与证据 | 已完成 | 通过（test_release_maintenance_and_manifest：发布清单关联提交/CI/迁移/镜像/备份/健康副本与队列/版本差异识别） | 部分通过（本地仓库/测试库；真实 Registry 与生产副本核对待现场） | 待现场 | 8f3cc9e | 需在发布候选版生成 release-manifest 并归档 CI 结果 |
 | 08.2 | 演练停写、升级与回退 | 已完成 | 通过（test_maintenance_fence 10 项 + test_alerts_and_recovery + test_release_maintenance_and_manifest：冷启动 fail-closed、代次并发锁、白名单收口、只读副作用拦截、Worker 统一复用 SessionLocal、迁移/回退前先进入 migrating 且失败保持停写） | 通过（SQLite 与隔离 MySQL 8.4 全项维护停写与演练脚本回归通过；真实服务切换/迁移中断待现场） | 待现场 | 883c8c9,8f3cc9e,ca1b800,b59a41d,856e182 | 现场执行 `verify_release_and_rollback.py` 并核对在途任务 |
-| 08.3 | 验证三端业务 | 已完成 | 通过（test_release_maintenance_and_manifest；Playwright three-roles-acceptance + dashboard-overflow + layout-regression 共 46/46 通过；全量前端 Vitest 2584 项通过） | 通过（真实后端 + 隔离 MySQL 8.4 + Redis 7.4 下桌面与移动端全量浏览器回归 46/46 零失败） | 待现场 | a56d25f,8f3cc9e,5cc5164,ca1b800 | 需在目标环境运行 `verify_three_roles_acceptance.py --with-browser` |
+| 08.3 | 验证三端业务 | 已完成 | 通过（test_release_maintenance_and_manifest；Playwright three-roles-acceptance + dashboard-overflow + layout-regression 共 46/46 通过；全量前端 Vitest 2584 项通过） | 部分通过（223 项含接口替身和真实服务，Notebook 提交评分使用独立 Linux API 与 Kernel Worker） | 待现场 | a56d25f,8f3cc9e,5cc5164,ca1b800,657e9c2 | 需在目标环境运行 `verify_three_roles_acceptance.py --with-browser` |
 | 08.4 | 完成试点班验收 | 已完成 | 不适用（真实课堂试点依赖现场执行；已交付 `docs/pilot-acceptance-log.template.md`） | 待现场 | 待现场 | 8f3cc9e | 需真实课程试点并填写验收记录 |
 | 08.5 | 确定开放范围 | 已完成 | 通过（test_release_maintenance_and_manifest：48 项追溯规则、缺失/额外/未完成/缺提交识别；test_production_environment_scripts：清单/镜像/网关校验） | 待现场（需结合现场容量、恢复与试点结果填写证据清单） | 待现场 | 8f3cc9e | 现场更新 `production-evidence-checklist.md` 签字门禁 |
-| 08.6 | 完成生产化总体验收 | 已完成 | 通过（本地：48 项追溯通过、全量后端 364 个文件 3751 passed/135 skipped/0 failed、全量前端 230 个文件 2584 passed/0 生产依赖漏洞、Playwright 46/46 真实后端通过、隔离 MySQL 8.4 并发/功能/迁移升级全部通过） | 部分通过（本地隔离 MySQL 8.4 + Redis 7.4 + 真实后端浏览器全绿；同一发布版本目标机重建与真实试点待现场） | 待现场 | 8f3cc9e,2a0c14e,856e182 | 需学校目标环境完成最终现场总体验收 |
+| 08.6 | 完成生产化总体验收 | 已完成 | 通过（本地：48 项追溯通过、原基线后端 364 个文件 3751 passed/135 skipped/0 failed、全量前端 230 个文件 2584 passed/0 生产依赖漏洞、Playwright 223 项通过，含模拟与真实接口、隔离 MySQL 8.4 并发/功能/迁移升级全部通过） | 部分通过（本地隔离 MySQL 8.4 + Redis 7.4 + 真实后端浏览器全绿；同一发布版本目标机重建与真实试点待现场） | 待现场 | 8f3cc9e,2a0c14e,856e182 | 需学校目标环境完成最终现场总体验收 |
 
 ## 本地验证记录（2026-12-30）
 
 | 验证项 | 命令/范围 | 结果 |
 | --- | --- | --- |
 | 后端 lint | `.venv/Scripts/python.exe -m ruff check app/ <变更脚本与测试>` | 通过（All checks passed） |
-| 全量后端 SQLite 套件 | 覆盖 `tests/automated` 全部 364 个测试文件（12 组分批独立 `--basetemp` + 专项复跑） | 3751 passed, 135 skipped, 0 failed（含 DB/Docker 环境门控跳过） |
-| MySQL 8.4 并发组 | `tests/automated/test_exam_deadline_mysql_concurrency.py`（隔离 Docker MySQL 8.4） | 4 passed, 0 skipped（真实行锁跨截止/换机/批量/扫描竞争） |
+| 全量后端 SQLite 套件 | `c587b6c` 所记基线覆盖 `tests/automated` 全部 364 个测试文件（12 组分批独立 `--basetemp` + 专项复跑） | 3751 passed, 135 skipped, 0 failed（含 DB/Docker 环境门控跳过） |
+| MySQL 8.4 并发组 | `tests/automated/test_exam_deadline_mysql_concurrency.py`（隔离 Docker MySQL 8.4） | 5 passed, 0 skipped（真实行锁跨截止/换机/批量/扫描竞争/重复交卷释放行锁） |
 | MySQL 8.4 运维/AI/维护/考试/沙箱回归 | `test_monitoring_center`、`test_alerts_and_recovery`、`test_ai_cost_and_degradation`、`test_ai_production_hardening`、`test_maintenance_fence`、`test_exam_assurance`、`test_sandbox_instance_ownership`（隔离 MySQL 8.4） | 68 passed, 0 failed（修复 `test_exam_assurance` DATETIME 微秒与 `maintenance_service` Worker `SessionLocal` 后全绿） |
 | MySQL 8.4 初始化与迁移升级 | `scripts/verify_db_init_and_upgrade.py --confirm-disposable`（隔离 MySQL 8.4 与 SQLite） | 全部通过（空库 bootstrap、单头 `20261229_0003`、零漂移、basic 可用、`b4c5d6e7f890` 中断重入、历史副本 `20261222_0001 -> 20261229_0003` 行计数一致） |
 | 前端 lint | `npx eslint src e2e` | 通过 |
 | 前端全量单测 | `npx vitest run --maxWorkers=2 --testTimeout=15000` | 230 files / 2584 tests passed |
 | 前端构建 | `npm run build` | 通过（ECharts 6.1.0 按需分包） |
 | 前端依赖审计 | `npm audit --omit=dev` | 0 vulnerabilities（已升级 `echarts` 至 `6.1.0`，清零中危通告） |
-| 真实后端 Playwright 浏览器回归 | `three-roles-acceptance.spec.js`、`dashboard-overflow.spec.js`、`layout-regression.spec.js`（真实后端 + 隔离 MySQL 8.4 + Redis 7.4 + Vite） | 46 passed, 0 failed（另实测管理员 10 个路由桌面 1440×900 与移动 390×844 零报错、零溢出、图例/标签排版正常） |
-| Compose 与部署清单校验 | `docker compose -f docker-compose.prod.yml config --quiet`、合并 `docker-compose.staging.yml`、`scripts/verify_deployment_manifest.py --allow-template --staging-compose docker-compose.staging.yml` | 全部通过（ok=true，staging_errors=[]） |
+| Playwright 浏览器回归 | `657e9c2` 的全部 `frontend/e2e` 用例，含模拟接口与隔离 Linux 后端、MySQL 8.4、Redis 7.4 | 223 passed, 0 failed。`experiment-flow.spec.js` 在不同主机名的 API 和 Kernel Worker 容器中完成单元格运行、提交与评分 |
+| Compose 与部署清单校验 | `docker compose -f docker-compose.prod.yml config --quiet`、合并 `docker-compose.staging.yml`、`scripts/verify_deployment_manifest.py --manifest deploy/deployment-manifest.template.yaml --allow-template --staging-compose docker-compose.staging.yml` | 全部通过（ok=true，staging_errors=[]） |
 | 宿主隔离与密钥扫描 | `bash scripts/verify_host_isolation.sh`、`python scripts/check_secrets.py` | 全部通过（静态/代理隔离检查通过，密钥扫描零命中） |
 
 ## 已知风险与待现场事项

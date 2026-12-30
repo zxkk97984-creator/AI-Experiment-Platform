@@ -495,7 +495,7 @@ class Settings(BaseSettings):
 
     # ── AI 服务治理（07）───────────────────────────────────────────────
     # 显式模块允许清单：assignment, exam, lab, practice。缺少配置的模块保持关闭。
-    ai_allowed_modules: str = "assignment,exam,lab,practice"
+    ai_allowed_modules: str = ""
     ai_budget_enabled: bool = True
 
     @property

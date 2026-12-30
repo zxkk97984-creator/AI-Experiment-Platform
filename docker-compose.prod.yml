@@ -131,7 +131,7 @@ services:
       DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
       DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
       DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
-      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-assignment,exam,lab,practice}
+      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_ACCOUNT_SECURITY_KEYS: ${DAI_ACCOUNT_SECURITY_KEYS:-}
       DAI_ACCOUNT_WORKER_HASH_CONCURRENCY: ${DAI_ACCOUNT_WORKER_HASH_CONCURRENCY:-2}
@@ -188,8 +188,11 @@ services:
       DAI_STUDIO_STORAGE_DIR: /app/storage/studio
       DAI_LAB_ENABLED: ${DAI_LAB_ENABLED:-true}
       # General API/worker must know the reserved daemon; efficiency is opt-in.
+      # API 与 kernel-worker 是不同容器（hostname 不同）但共享同一 Docker daemon
+      # 与 /judge-work；节点身份必须用部署级共享值，不能回退到各自容器 hostname，
+      # 否则 kernel-worker 会因 dai.node_id 不匹配拒绝接管 API 创建的内核容器。
       DAI_LAB_WORKER_MODE: ${DAI_LAB_WORKER_MODE:-general}
-      DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-}
+      DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-dai-platform}
       DAI_LAB_BENCHMARK_NODE_ID: ${DAI_LAB_BENCHMARK_NODE_ID:-}
       DAI_LAB_STORAGE_DIR: /app/storage/lab
       DAI_LAB_TRAINING_CONCURRENCY: ${DAI_LAB_TRAINING_CONCURRENCY:-1}
@@ -399,7 +402,7 @@ services:
       DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
       DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
       DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
-      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-assignment,exam,lab,practice}
+      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_LOG_DIR: /app/logs
       DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0
@@ -489,7 +492,7 @@ services:
       DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
       DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
       DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
-      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-assignment,exam,lab,practice}
+      DAI_AI_ALLOWED_MODULES: ${DAI_AI_ALLOWED_MODULES:-}
       DAI_DATABASE_URL: mysql+pymysql://${DAI_DB_USER:?DAI_DB_USER 未设置}:${DAI_DB_PASSWORD:?DAI_DB_PASSWORD 未设置}@mysql:3306/dai_platform
       DAI_LOG_DIR: /app/logs
       DAI_REDIS_URL: redis://:${DAI_REDIS_PASSWORD:?set DAI_REDIS_PASSWORD}@redis:6379/0

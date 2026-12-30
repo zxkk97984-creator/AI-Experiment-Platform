@@ -102,7 +102,7 @@ services:
   account-worker: {enabled: true, replicas: 1}
   environment-builder: {enabled: true, replicas: 1}
   ai_enabled: false
-  ai_allowed_modules: "assignment,exam,lab,practice"
+  ai_allowed_modules: "${DAI_AI_ALLOWED_MODULES:-}"
 
 secret_refs:
   DAI_SECRET_KEY: {manager: "school-vault", path: "dai/prod/jwt", version: "v1"}

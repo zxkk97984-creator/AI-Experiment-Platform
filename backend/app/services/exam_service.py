@@ -720,6 +720,10 @@ def submit_exam(exam, student, db, *, expected_write_generation, device_token=No
     if not sub:
         raise api_error(403, 'EXAM_NOT_STARTED', '请先开始考试')
     if sub.status in _COMPLETED_SUBMISSION_STATUSES:
+        # Another request committed while we waited for the exam/submission
+        # locks. Release them before the API assembles the idempotent receipt.
+        # Its reads must also see the winner's answers, not the old RR snapshot.
+        db.commit()
         return sub
     require_exam_device_write(db, sub, expected_write_generation=expected_write_generation,
                               device_token=device_token, source="submit")
