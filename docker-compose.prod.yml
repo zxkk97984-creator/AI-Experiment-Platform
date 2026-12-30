@@ -188,11 +188,10 @@ services:
       DAI_STUDIO_STORAGE_DIR: /app/storage/studio
       DAI_LAB_ENABLED: ${DAI_LAB_ENABLED:-true}
       # General API/worker must know the reserved daemon; efficiency is opt-in.
-      # API 与 kernel-worker 是不同容器（hostname 不同）但共享同一 Docker daemon
-      # 与 /judge-work；节点身份必须用部署级共享值，不能回退到各自容器 hostname，
-      # 否则 kernel-worker 会因 dai.node_id 不匹配拒绝接管 API 创建的内核容器。
       DAI_LAB_WORKER_MODE: ${DAI_LAB_WORKER_MODE:-general}
-      DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-dai-platform}
+      # API 和 kernel-worker 共享 Docker daemon，容器主机名各不相同。
+      DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-}
+      DAI_SANDBOX_NODE_SOURCE: docker-daemon
       DAI_LAB_BENCHMARK_NODE_ID: ${DAI_LAB_BENCHMARK_NODE_ID:-}
       DAI_LAB_STORAGE_DIR: /app/storage/lab
       DAI_LAB_TRAINING_CONCURRENCY: ${DAI_LAB_TRAINING_CONCURRENCY:-1}
@@ -399,6 +398,8 @@ services:
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform}
+      DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-}
+      DAI_SANDBOX_NODE_SOURCE: docker-daemon
       DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
       DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
       DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}

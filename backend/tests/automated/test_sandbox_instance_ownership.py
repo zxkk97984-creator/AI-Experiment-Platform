@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
 import fakeredis
@@ -288,6 +289,62 @@ def test_kernel_names_paths_labels_are_instance_scoped(test_settings, tmp_path, 
     km_a.destroy(5)
     km_b.destroy(5)
     assert docker.containers == {}
+
+
+def test_compose_worker_adopts_api_kernel_on_the_same_daemon(
+    test_settings, tmp_path, db_session_factory, monkeypatch,
+):
+    """API admission and the worker have different hostnames but share a daemon."""
+    from app.services import lab_node
+
+    settings = _settings(test_settings, tmp_path, "deployment-a").model_copy(
+        update={"sandbox_node_source": "docker-daemon", "lab_worker_node_id": ""}
+    )
+    _install_redis(monkeypatch)
+    docker = FakeDocker()
+    _install_kernel_docker(monkeypatch, docker)
+    monkeypatch.setattr(lab_node, "docker_daemon_id", lambda: "engine-123")
+    monkeypatch.setattr(socket, "gethostname", lambda: "api-container")
+    api = KernelManager(settings)
+    first = api.create_session(7, memory_mb=256, cpus=1.0, resource_factory=db_session_factory)
+    original = docker.by_name[first.container_name]
+
+    monkeypatch.setattr(socket, "gethostname", lambda: "kernel-worker-container")
+    worker = KernelManager(settings)
+    resumed = worker.get_or_create_session(7, memory_mb=256, cpus=1.0,
+                                           resource_factory=db_session_factory)
+    assert docker.by_name[resumed.container_name] == original
+    assert resumed.kernel_generation == first.kernel_generation
+    assert resumed.resource_token == first.resource_token
+    assert [argv[1] for argv in docker.calls].count("run") == 1
+    assert docker.containers[original].labels[sandbox.LABEL_NODE_ID] == "engine-123"
+    metadata = sandbox.inspect_container(first.container_name)
+    missing = dict(metadata.labels)
+    del missing[sandbox.LABEL_NODE_ID]
+    assert worker._kernel_ownership_problem(replace(metadata, labels=missing), 7) == "节点身份不匹配"
+    # Another daemon is not the same node, even with identical instance settings.
+    monkeypatch.setattr(lab_node, "docker_daemon_id", lambda: "engine-456")
+    assert worker._kernel_ownership_problem(metadata, 7) == "节点身份不匹配"
+
+
+def test_compose_node_identity_refuses_unknown_daemon(test_settings, monkeypatch):
+    from app.services import lab_node
+
+    settings = test_settings.model_copy(update={"sandbox_node_source": "docker-daemon",
+                                                "lab_worker_node_id": ""})
+
+    def unavailable():
+        raise RuntimeError("daemon unavailable")
+
+    monkeypatch.setattr(lab_node, "docker_daemon_id", unavailable)
+    with pytest.raises(RuntimeError, match="daemon unavailable"):
+        KernelManager(settings)._node_identity()
+    # An explicitly configured physical node remains authoritative.
+    explicit = KernelManager(settings.model_copy(update={"lab_worker_node_id": "node-A"}))
+    assert explicit._node_identity() == "node-A"
+    for suffix in ("A", "B"):
+        node = "shared-prefix-" + "1" * 80 + suffix
+        assert sandbox.node_id(settings.model_copy(update={"lab_worker_node_id": node})) == node
 
 
 def test_kernel_recovery_destroy_isolation_and_legacy_adoption(

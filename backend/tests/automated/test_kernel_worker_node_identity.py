@@ -18,7 +18,7 @@ import yaml
 
 from app.models import ExperimentRecord, NotebookTemplateVersion
 from app.models.kernel_exec import KernelExecution
-from app.services import sandbox_ownership as sandbox
+from app.services import lab_node, sandbox_ownership as sandbox
 from app.services.kernel_manager import KernelManager
 from test_sandbox_instance_ownership import (
     FakeDocker,
@@ -44,27 +44,28 @@ def _node_id_default(value) -> str:
     return match.group(1).strip()
 
 
-def _compose_node_id_default() -> str:
+def _compose_node_defaults() -> dict:
     services = _compose_services()
-    api_value = services["api"]["environment"].get("DAI_LAB_WORKER_NODE_ID")
-    worker_value = services["kernel-worker"]["environment"].get("DAI_LAB_WORKER_NODE_ID")
-    assert api_value == worker_value, (
-        "API 与 kernel-worker 必须共享同一个节点身份配置："
-        f"api={api_value!r} kernel-worker={worker_value!r}"
-    )
-    return _node_id_default(api_value)
+    api = services["api"]["environment"]
+    worker = services["kernel-worker"]["environment"]
+    for key in ("DAI_LAB_WORKER_NODE_ID", "DAI_SANDBOX_NODE_SOURCE"):
+        assert api[key] == worker[key], f"API 与 kernel-worker 的 {key} 必须一致"
+    return {
+        "lab_worker_node_id": _node_id_default(api["DAI_LAB_WORKER_NODE_ID"]),
+        "sandbox_node_source": api["DAI_SANDBOX_NODE_SOURCE"],
+    }
 
 
-def test_prod_compose_api_and_kernel_worker_share_non_empty_node_identity():
-    default = _compose_node_id_default()
-    assert default, (
-        "生产 Compose 的 DAI_LAB_WORKER_NODE_ID 默认值不能为空：API 与 "
-        "kernel-worker 容器 hostname 不同，回退到 hostname 会让 kernel-worker "
-        "拒绝接管 API 创建的内核容器"
-    )
+def test_prod_compose_api_and_kernel_worker_share_non_empty_node_identity(test_settings, monkeypatch):
+    settings = test_settings.model_copy(update=_compose_node_defaults())
+    monkeypatch.setattr(lab_node, "docker_daemon_id", lambda: "shared-engine")
+    for hostname in ("api-container", "worker-container"):
+        monkeypatch.setattr(socket, "gethostname", lambda name=hostname: name)
+        assert sandbox.node_id(settings) == "shared-engine"
 
 
-def _compose_node_settings(test_settings, tmp_path):
+def _compose_node_settings(test_settings, tmp_path, monkeypatch):
+    monkeypatch.setattr(lab_node, "docker_daemon_id", lambda: "shared-engine")
     return test_settings.model_copy(update={
         "instance_id": "dai-platform",
         "environment": "development",
@@ -72,7 +73,7 @@ def _compose_node_settings(test_settings, tmp_path):
         "judge_host_work_dir": "",
         "redis_url": "redis://kernel-node-identity-test",
         "lab_min_free_disk_mb": 64,
-        "lab_worker_node_id": _compose_node_id_default(),
+        **_compose_node_defaults(),
         "kernel_image": "dai-kernel-python:ci",
     })
 
@@ -85,7 +86,7 @@ def test_kernel_worker_adopts_api_kernel_and_confirms_stop_across_container_host
     _install_redis(monkeypatch)
     docker = FakeDocker()
     _install_kernel_docker(monkeypatch, docker)
-    settings = _compose_node_settings(test_settings, tmp_path)
+    settings = _compose_node_settings(test_settings, tmp_path, monkeypatch)
     record_id = 42
 
     # API 容器在 POST 准入阶段创建内核并登记 Redis 会话。
@@ -140,7 +141,7 @@ def test_kernel_worker_completes_student_cell_with_compose_node_identity(
     _install_redis(monkeypatch)
     docker = FakeDocker()
     _install_kernel_docker(monkeypatch, docker)
-    settings = _compose_node_settings(test_settings, tmp_path)
+    settings = _compose_node_settings(test_settings, tmp_path, monkeypatch)
     case = make_case(db_session_factory, test_settings)
     with db_session_factory() as db:
         record = ExperimentRecord(
