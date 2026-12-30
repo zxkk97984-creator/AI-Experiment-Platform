@@ -1033,16 +1033,28 @@ def test_alembic_20261222_downgrade_checks_octet_length_in_bytes(monkeypatch):
 
     class FakeInspector:
         def get_columns(self, table):
+            accounting_columns = {
+                "practice_submissions": ("ai_reserved_tokens", "ai_price_per_1k", "ai_actual_tokens", "ai_settled_at"),
+                "code_grades": ("ai_token_usage",),
+            }
+            if table in accounting_columns:
+                return [{"name": name} for name in accounting_columns[table]]
             assert table == "lessons"
             return [{"name": name, "type": mod.mysql.MEDIUMTEXT()} for name in ("fits", "oversized")]
 
     monkeypatch.setattr(mod, "_WIDE_TEXT_COLUMNS", (("lessons", "oversized", True), ("lessons", "fits", True)))
     monkeypatch.setattr(mod.op, "get_bind", lambda: FakeBind())
     monkeypatch.setattr(mod.op, "alter_column", lambda *a, **kw: pytest.fail("altered before preflight finished"))
+    monkeypatch.setattr(mod.op, "drop_column", lambda *a, **kw: pytest.fail("dropped before preflight finished"))
     monkeypatch.setattr(mod.sa, "inspect", lambda _bind: FakeInspector())
     with pytest.raises(RuntimeError, match=r"lessons\.oversized.*65535 bytes"):
         mod.downgrade()
-    assert len(executed_sql) == 2
-    assert "`fits`" in executed_sql[0] and "`oversized`" in executed_sql[1]
-    assert all("> 65535" in sql for sql in executed_sql)
-    assert all("OCTET_LENGTH" in sql and "CHAR_LENGTH" not in sql for sql in executed_sql)
+    # Both accounting checks must happen before the unchanged wide-text byte checks.
+    assert len(executed_sql) == 4
+    assert "FROM practice_submissions" in executed_sql[0]
+    assert "FROM code_grades" in executed_sql[1]
+    assert all("IS NOT NULL" in sql for sql in executed_sql[:2])
+    text_checks = executed_sql[2:]
+    assert "`fits`" in text_checks[0] and "`oversized`" in text_checks[1]
+    assert all("> 65535" in sql for sql in text_checks)
+    assert all("OCTET_LENGTH" in sql and "CHAR_LENGTH" not in sql for sql in text_checks)

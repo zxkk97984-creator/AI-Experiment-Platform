@@ -1,11 +1,12 @@
 """The practice history and social calendar must show the same live streak."""
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from sqlalchemy import event
 
 from app.models.practice import PracticeSubmission
 from app.services import practice_stats_service
-from practice_test_support import as_admin, as_student, create_and_publish
+from practice_test_support import as_admin, as_student, create_and_publish, problem_payload
 
 NOW = datetime(2026, 1, 14, 10, tzinfo=timezone.utc)
 
@@ -121,3 +122,47 @@ def test_submission_history_pages_do_not_lookup_each_problem(client, db_session_
         assert all("practice_submissions.code" not in sql for sql in statements)
     finally:
         event.remove(engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize("stored_snapshot", [False, True], ids=["live-overview", "admin-recalculation"])
+def test_unversioned_history_never_enters_current_practice_board(
+    client, db_session_factory, monkeypatch, stored_snapshot,
+):
+    monkeypatch.setattr(practice_stats_service, "utcnow", lambda: NOW)
+    _, admin = as_admin(client, db_session_factory)
+    student, headers = as_student(client, db_session_factory)
+    legacy = client.post("/api/v1/admin/practice/problems", headers=admin,
+                         json=problem_payload(title="旧题"))
+    assert legacy.status_code == 201, legacy.text
+    current, version = create_and_publish(client, admin, title="另一道有评分版本的题")
+
+    # Restored history can contain a score but no reference to a grading version.
+    # A valid result for another problem must not make that history eligible.
+    with db_session_factory.begin() as db:
+        for problem_id, version_id, score in [
+            (legacy.json()["id"], None, 100), (current["id"], version["grading_version_id"], 40),
+        ]:
+            db.add(PracticeSubmission(
+                student_id=student.id, problem_id=problem_id, code="pass",
+                client_request_id=f"history-{problem_id}", request_digest=str(problem_id),
+                grading_status="completed", score=score, counted_for_rank=True,
+                grading_version_id=version_id, created_at=NOW, finished_at=NOW,
+            ))
+
+    if stored_snapshot:
+        assert client.put("/api/v1/practice/social/me/opt-in", headers=headers,
+                          json={"opt_in": True}).status_code == 200
+        recalc = client.post("/api/v1/practice/social/recalculate", headers=admin)
+        assert recalc.status_code == 202 and not recalc.json()["skipped"], recalc.text
+        rank = client.get("/api/v1/practice/social/leaderboard", headers=headers)
+        assert rank.status_code == 200, rank.text
+        assert rank.json()["me"]["total_score"] == 40
+
+    overview = client.get("/api/v1/practice/social/me/overview", headers=headers)
+    assert overview.status_code == 200, overview.text
+    data = overview.json()
+    assert data["summary"]["submission_count"] == 2  # history is not removed
+    assert data["boards"]["deterministic"]["total_score"] == data["summary"]["total_score"] == 40
+    assert data["boards"]["deterministic"]["solved_count"] == data["summary"]["ranked_solved_count"] == 0
+    day = next(point for point in data["growth"] if point["date"] == NOW.date().isoformat())
+    assert (day["submissions"], day["passed_count"], day["avg_score"]) == (1, 0, 40)

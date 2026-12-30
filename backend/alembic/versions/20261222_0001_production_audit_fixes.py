@@ -69,6 +69,25 @@ def upgrade():
 def downgrade():
     bind = op.get_bind()
     inspector = sa.inspect(bind)
+    # The aggregate usage ledger survives this downgrade, but the previous
+    # schema has nowhere to retain a reservation, settlement receipt or meter.
+    # A downgrade/re-upgrade would let a replay settle that submission again.
+    # Check all present columns before the first DDL (MySQL implicitly commits).
+    by_table = {}
+    for table, name, _ in _NEW_COLUMNS:
+        by_table.setdefault(table, []).append(name)
+    for table, names in by_table.items():
+        existing = _columns(inspector, table)
+        columns = [sa.column(name) for name in names if name in existing]
+        if not columns:
+            continue
+        target = sa.table(table, *columns)
+        recorded = sa.or_(*(column.is_not(None) for column in target.c))
+        if bind.scalar(sa.select(1).select_from(target).where(recorded).limit(1)) is not None:
+            raise RuntimeError(
+                f"Cannot downgrade 20261222_0001: {table} contains AI accounting evidence. "
+                "Use a forward migration or restore a verified pre-upgrade backup."
+            )
     if bind.dialect.name == "mysql":
         # TEXT is capped at 65,535 bytes, not characters. MySQL DDL implicitly
         # commits, so verify every candidate before altering the first column.
