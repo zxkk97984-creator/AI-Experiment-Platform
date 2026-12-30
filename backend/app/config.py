@@ -344,6 +344,8 @@ class Settings(BaseSettings):
         return Path(self.material_storage_dir).resolve() if self.material_storage_dir else self.studio_storage_path.parent / "materials"
 
     # Software environments are versioned separately from host resource budgets.
+    # Compose services share a Docker daemon but have unrelated container hostnames.
+    sandbox_node_source: Literal["hostname", "docker-daemon"] = "hostname"
     lab_enabled: bool = True
     lab_worker_mode: Literal['general', 'benchmark'] = 'general'
     lab_worker_node_id: str = Field(default='', pattern=r'^(?:[A-Za-z0-9][A-Za-z0-9_.:-]{0,127})?$')

@@ -4,7 +4,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 
 const routerState = vi.hoisted(() => ({
-  route: { path: '/teacher/assignments', query: {} },
+  route: { name: 'TeacherAssignments', path: '/teacher/assignments', query: {} },
   push: vi.fn(),
   replace: vi.fn(),
 }))
@@ -82,7 +82,7 @@ async function commitDateTime(input, text) {
   await flushPromises()
 }
 function setRouteQuery(query = {}) {
-  routerState.route = { path: '/teacher/assignments', query }
+  routerState.route = { name: 'TeacherAssignments', path: '/teacher/assignments', query }
 }
 
 const rosterSummary = { eligible: 60, completed: 34, partial: 6, not_started: 20, abnormal: 2, as_of: AS_OF, available: true, question_count: 3 }
@@ -114,7 +114,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   if (!window.scrollTo.mockImplementation) vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
   resetRoute()
-  routerState.route = { path: '/teacher/assignments', query: {} }
+  routerState.route = { name: 'TeacherAssignments', path: '/teacher/assignments', query: {} }
   assignmentsAPI.list.mockResolvedValue({ data: { items: [], total: 0, page: 1, page_size: 10 } })
   assignmentsAPI.create.mockResolvedValue({ data: { id: 88 } })
   assignmentsAPI.update.mockResolvedValue({ data: { id: 1 } })
@@ -761,13 +761,25 @@ describe('C02 布置作业弹窗（创建字段保留、教学班与共享模板
     expect(wrapper.get('tr[data-assignment-id="662"] .assignment-subline').text()).toContain('36 人')
   })
 
+  it.each(['/teacher/assignments/', '/Teacher/Assignments/'])('匹配到作业管理路由 %s 时正常加载筛选后的作业', async (path) => {
+    routerState.route = { name: 'TeacherAssignments', path, query: { q: '向量' } }
+    assignmentsAPI.list.mockResolvedValue({ data: { items: [listRow()], total: 1 } })
+    const wrapper = await mountPage()
+    await flushPromises()
+
+    expect(assignmentsAPI.list).toHaveBeenCalledWith(expect.objectContaining({ q: '向量' }))
+    expect(wrapper.get('tr[data-assignment-id="1"]').text()).toContain('向量标准化')
+    expect(routerState.replace).toHaveBeenCalledWith({ path, query: { q: '向量' } })
+  })
+
   it('路由离开作业管理页且携带新查询参数时，不把地址写回作业管理页', async () => {
     const { reactive } = await import('vue')
-    routerState.route = reactive({ path: '/teacher/assignments', query: {} })
+    routerState.route = reactive({ name: 'TeacherAssignments', path: '/teacher/assignments', query: {} })
     const wrapper = await mountPage()
     await flushPromises()
     routerState.replace.mockClear()
 
+    routerState.route.name = 'TeacherHome'
     routerState.route.path = '/teacher'
     routerState.route.query = { offering_id: '2' }
     await flushPromises()

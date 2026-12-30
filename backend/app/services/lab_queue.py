@@ -330,7 +330,7 @@ def recover_runs(db, settings, scan: RecoveryScanState | None = None):
         if not fenced:
             continue
         try:
-            if kind not in VALIDATION_KINDS and not stop_run_containers(run_id, token):
+            if kind not in VALIDATION_KINDS and not stop_run_containers(run_id, token, settings):
                 continue
         except OSError:
             continue
@@ -411,7 +411,7 @@ class LeaseGuard:
             # Fence fail-closed even when the processor isn't currently polling.
             try:
                 from app.services.lab_runtime import stop_run_containers
-                stop_run_containers(self.run_id, self.token)
+                stop_run_containers(self.run_id, self.token, self.settings)
             except Exception:
                 logger.warning("Unable to stop lease-lost lab run %s", self.run_id)
             return

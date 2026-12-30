@@ -20,7 +20,7 @@ from collections import defaultdict
 from datetime import date as date_cls
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, load_only
 
@@ -446,7 +446,8 @@ def settle_practice_ai_usage(db: Session, submission_id: int, *, actual_tokens: 
 
     Stored reservation/price make replay safe and keep the amount calculation
     independent from later administrator price changes. Ledger and marker commit
-    in one transaction; a retry after a crash sees ai_settled_at and becomes a no-op.
+    in one transaction; a duplicate delivery cannot change either, even when it
+    read the open receipt before the winning worker committed.
     """
     submission = db.scalar(select(PracticeSubmission).where(
         PracticeSubmission.id == submission_id).with_for_update().execution_options(
@@ -463,14 +464,25 @@ def settle_practice_ai_usage(db: Session, submission_id: int, *, actual_tokens: 
     if actual == 0 and not allow_zero and reserved > 0:
         db.rollback()
         return False
+    # SQLite ignores SELECT ... FOR UPDATE. Claim the still-open settlement
+    # with a conditional write *before* changing quota; two deliveries can
+    # both have read the original row, but only one may apply its delta.
+    claimed = db.execute(
+        update(PracticeSubmission)
+        .where(PracticeSubmission.id == submission_id, PracticeSubmission.ai_settled_at.is_(None))
+        .values(ai_actual_tokens=actual, ai_settled_at=utcnow())
+        .execution_options(synchronize_session=False)
+    )
+    if claimed.rowcount != 1:
+        db.rollback()
+        return False
     if actual != reserved:
         _apply_ai_usage_settlement(
             db, reserved_tokens=reserved, actual_tokens=actual,
             on_date=submission.created_at.date(),
             price_per_1k=submission.ai_price_per_1k,
         )
-    submission.ai_actual_tokens = actual
-    submission.ai_settled_at = utcnow()
+    db.expire(submission, ["ai_actual_tokens", "ai_settled_at", "updated_at"])
     db.commit()
     return True
 

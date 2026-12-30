@@ -13,9 +13,12 @@ permissions:
 
 jobs:
   backend-test-sqlite:
-    name: 后端 pytest (SQLite)
+    name: 后端 pytest (SQLite ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # 全量 SQLite 回归曾在 60 分钟时仅完成 89%，与 MySQL 任务预留相同的执行时间。
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     timeout-minutes: 90
     defaults:
       run:
@@ -33,26 +36,34 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
       - name: Secret 扫描（高信号模式：密钥/私钥形态，误报需显式说明）
+        if: matrix.shard == 1
         working-directory: .
         run: python scripts/check_secrets.py
       - name: Python SCA（接受记录门禁，见 docs/deployment.md）
+        if: matrix.shard == 1
         run: |
           pip install pip-audit
           python ../scripts/check_sca.py
       - name: 运行测试（跳过 kernel + docker）
         # 预留收尾时间；中断时也能按日志中的 node ID 找到已执行/卡住的用例。
         timeout-minutes: 80
+        env:
+          DAI_PYTEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
         run: python -m pytest -v --tb=short --durations=20 --junitxml=sqlite-suite-junit.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: sqlite-suite-results
+          name: sqlite-suite-results-${{ matrix.shard }}
           path: backend/sqlite-suite-junit.xml
 
   backend-test-mysql:
-    name: 后端 pytest (MySQL)
+    name: 后端 pytest (MySQL ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # Hosted CI reached 96% at the 60-minute job cap after MySQL setup and concurrency checks.
+    # Each runner owns a separate MySQL and Redis service. Never share resettable schemas.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     timeout-minutes: 90
     services:
       mysql:
@@ -146,8 +157,11 @@ jobs:
       - name: 统一数据库 bootstrap（disposable）
         run: python ../scripts/bootstrap_database.py
       - name: 关键 MySQL 并发组（零跳过）
+        if: matrix.shard == 1
+        env:
+          DAI_CAPACITY_REDIS_URL: redis://127.0.0.1:6379/14
         run: |
-          python -m pytest -q --junitxml=mysql-concurrency-junit.xml \
+          python -m pytest -v --tb=short --durations=10 --junitxml=mysql-concurrency-junit.xml \
             tests/automated/test_account_mysql_concurrency.py \
             tests/automated/test_administrative_mysql_concurrency.py \
             tests/automated/test_judge_claim_mysql.py \
@@ -157,27 +171,46 @@ jobs:
             tests/automated/test_teaching_readonly_mysql.py \
             tests/automated/test_exam_finalize_mysql.py \
             tests/automated/test_lab_mysql_concurrency.py \
-            tests/automated/test_notebook_staged_mysql.py
+            tests/automated/test_notebook_staged_mysql.py \
+            tests/automated/test_exam_deadline_mysql_concurrency.py \
+            tests/automated/test_practice_social_capacity_mysql.py
           python ../scripts/check_runtime_junit.py mysql-concurrency-junit.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
+        if: always() && matrix.shard == 1
         with:
           name: mysql-concurrency-results
           path: backend/mysql-concurrency-junit.xml
       # The pytest session creates and drops ORM tables in dai_platform.
       # Verify the migration-built schema in a separate database never used by fixtures.
       - name: 模型/迁移收敛检查（TASK-010：ORM 与实库零漂移）
+        if: matrix.shard == 1
         env:
           DAI_DATABASE_URL: mysql+pymysql://dai:dai_test@127.0.0.1:3306/dai_schema_verify
         run: |
           python ../scripts/bootstrap_database.py
           alembic check
       - name: 运行测试（跳过 kernel + docker）
-        run: python -m pytest -v --tb=short --durations=30 --junitxml=mysql-suite-junit.xml --ignore=tests/automated/test_account_mysql_concurrency.py --ignore=tests/automated/test_administrative_mysql_concurrency.py --ignore=tests/automated/test_judge_claim_mysql.py --ignore=tests/automated/test_gradebook_mysql_concurrency.py --ignore=tests/automated/test_assignment_student_access_mysql.py --ignore=tests/automated/test_school_write_scope_mysql.py --ignore=tests/automated/test_teaching_readonly_mysql.py --ignore=tests/automated/test_exam_finalize_mysql.py --ignore=tests/automated/test_lab_mysql_concurrency.py --ignore=tests/automated/test_notebook_staged_mysql.py
+        timeout-minutes: 80
+        env:
+          DAI_PYTEST_SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
+        run: >-
+          python -m pytest -v --tb=short --durations=30 --junitxml=mysql-suite-junit.xml
+          --ignore=tests/automated/test_account_mysql_concurrency.py
+          --ignore=tests/automated/test_administrative_mysql_concurrency.py
+          --ignore=tests/automated/test_judge_claim_mysql.py
+          --ignore=tests/automated/test_gradebook_mysql_concurrency.py
+          --ignore=tests/automated/test_assignment_student_access_mysql.py
+          --ignore=tests/automated/test_school_write_scope_mysql.py
+          --ignore=tests/automated/test_teaching_readonly_mysql.py
+          --ignore=tests/automated/test_exam_finalize_mysql.py
+          --ignore=tests/automated/test_lab_mysql_concurrency.py
+          --ignore=tests/automated/test_notebook_staged_mysql.py
+          --ignore=tests/automated/test_exam_deadline_mysql_concurrency.py
+          --ignore=tests/automated/test_practice_social_capacity_mysql.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: mysql-suite-results
+          name: mysql-suite-results-${{ matrix.shard }}
           path: backend/mysql-suite-junit.xml
 
   backend-test-native-http:
@@ -671,9 +704,8 @@ jobs:
             dai.platform.arch=linux/amd64
             dai.platform.variant=cpu
       - name: 回拉并核对摘要、平台架构与运行（03.4）
-        if: >-
-          steps.backend.outcome == 'success' && steps.frontend.outcome == 'success'
-          && steps.judge.outcome == 'success' && steps.kernel.outcome == 'success'
+        id: verify-images
+        if: success()
         run: |
           set -euo pipefail
           verify() {
@@ -697,28 +729,34 @@ jobs:
           verify kernel "${{ steps.repo.outputs.prefix }}/dai-kernel@${{ steps.kernel.outputs.digest }}" python
 
       - name: 写入真实 digest 汇总
-        if: >-
-          always() && steps.backend.outcome == 'success'
-          && steps.frontend.outcome == 'success'
+        id: release-summary
+        # Only a complete four-image release yields copyable environment settings.
+        if: success() && steps.verify-images.outcome == 'success'
+        shell: python
+        env:
+          IMAGE_PREFIX: ${{ steps.repo.outputs.prefix }}
+          BACKEND_DIGEST: ${{ steps.backend.outputs.digest }}
+          FRONTEND_DIGEST: ${{ steps.frontend.outputs.digest }}
+          JUDGE_DIGEST: ${{ steps.judge.outputs.digest }}
+          KERNEL_DIGEST: ${{ steps.kernel.outputs.digest }}
         run: |
-          {
-            echo "## GHCR 镜像 digest"
-            echo ""
-            echo "- 源提交: \`${{ github.sha }}\`"
-            echo "- Registry: \`${{ vars.DAI_IMAGE_REGISTRY || 'ghcr.io' }}\`"
-            echo "- 依赖审计: 前置 backend-test-sqlite 已执行 check_secrets / check_sca"
-            echo ""
-            echo "| 镜像 | digest |"
-            echo "| --- | --- |"
-            echo "| backend | \`${{ steps.backend.outputs.digest }}\` |"
-            echo "| frontend | \`${{ steps.frontend.outputs.digest }}\` |"
-            echo "| judge | \`${{ steps.judge.outputs.digest }}\` |"
-            echo "| kernel | \`${{ steps.kernel.outputs.digest }}\` |"
-            echo ""
-            echo "生产 .env 直接使用以下固定引用（不要再用 tag）："
-            echo ""
-            echo '```'
-            echo "DAI_BACKEND_IMAGE=${{ steps.repo.outputs.prefix }}/dai-backend@${{ steps.backend.outputs.digest }}"
-            echo "DAI_FRONTEND_IMAGE=${{ steps.repo.outputs.prefix }}/dai-frontend@${{ steps.frontend.outputs.digest }}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          import os
+          import re
+          from pathlib import Path
+
+          prefix = os.environ["IMAGE_PREFIX"]
+          digests = {role: os.environ[f"{role.upper()}_DIGEST"] for role in ("backend", "frontend", "judge", "kernel")}
+          for role, digest in digests.items():
+              if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                  raise SystemExit(f"Missing or invalid published digest for {role}")
+
+          rows = [f"| {role} | `{digest}` |" for role, digest in digests.items()]
+          refs = [f"DAI_{role.upper()}_IMAGE={prefix}/dai-{role}@{digest}" for role, digest in digests.items()]
+          lines = ["", "## 镜像发布摘要", "",
+                   f"- 源提交 `{os.environ['GITHUB_SHA']}`",
+                   f"- 镜像仓库 `{os.environ['DAI_IMAGE_REGISTRY']}`",
+                   "- 依赖审计与敏感信息检查已通过 check_sca 和 check_secrets", "",
+                   "| 镜像 | digest |", "| --- | --- |", *rows, "",
+                   "本次发布的四个固定镜像引用", "", "```dotenv", *refs, "```", ""]
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write("\n".join(lines))

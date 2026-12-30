@@ -97,7 +97,15 @@ def node_id(settings) -> str:
     """Deployment node identity shared by Kernel, Lab and Judge sandboxes."""
     configured = getattr(settings, "lab_worker_node_id", "")
     if isinstance(configured, str) and configured.strip():
-        return configured.strip()[:80]
+        # Settings accepts 128 characters. Truncation can merge distinct node IDs.
+        return configured.strip()
+    if getattr(settings, "sandbox_node_source", "hostname") == "docker-daemon":
+        # A compose API and its worker see the same engine through the socket.
+        # Recheck it rather than caching a possibly replaced daemon or silently
+        # trusting a process hostname when the engine cannot be identified.
+        from app.services.lab_node import docker_daemon_id
+
+        return docker_daemon_id()
     identity = get_instance_identity(settings)
     hostname = identity.hostname if isinstance(identity.hostname, str) else str(identity.hostname)
     return hostname.strip()[:80]

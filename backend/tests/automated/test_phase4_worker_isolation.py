@@ -101,6 +101,15 @@ def test_production_compose_declares_optional_ai_worker():
     assert "DAI_JUDGE_HOST_WORK_DIR" not in ai_text
 
 
+def test_compose_sandbox_clients_use_shared_daemon_node_identity():
+    compose = yaml.safe_load((REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8"))
+    for name in ("api", "kernel-worker", "lab-worker", "practice-worker", "worker"):
+        service = compose["services"][name]
+        assert "/var/run/docker.sock:/var/run/docker.sock" in service["volumes"]
+        assert service["environment"]["DAI_SANDBOX_NODE_SOURCE"] == "docker-daemon"
+        assert service["environment"]["DAI_LAB_WORKER_NODE_ID"] == "${DAI_LAB_WORKER_NODE_ID:-}"
+
+
 def test_production_compose_passes_judge_resource_settings():
     compose = yaml.safe_load((REPO_ROOT / "docker-compose.prod.yml").read_text(encoding="utf-8"))
     services = compose["services"]

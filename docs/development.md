@@ -254,6 +254,10 @@ DAI_ENV_FILE= DAI_ENVIRONMENT=development DAI_MIGRATION_MODE=disposable DAI_DATA
 
 自动化组的共享夹具会清表并在退出时删除测试表。仅对可丢弃的外部测试库同时设置 `DAI_ENVIRONMENT=development`、`DAI_MIGRATION_MODE=disposable`、`DAI_ALLOW_TEST_DB_RESET=1` 和 `DAI_DATABASE_URL`。不要在通用终端配置或开发 .env 中长期启用重置授权。
 
+混合判题容量测试 `test_practice_social_capacity_mysql.py` 还需要独立的真实 Redis。将 `DAI_CAPACITY_REDIS_URL` 指向本机一次性实例中的非零空库，例如 `redis://127.0.0.1:6379/14`。测试写入正式与练习队列，结束后随测试容器回收数据。重复运行时使用新的空库。
+
+CI 按测试文件并行运行 SQLite 和 MySQL，各组使用独立的运行器和结果文件。MySQL 关键并发用例单独执行一次并检查零跳过。排查单个分组时，可按对应 CI 步骤设置 `DAI_PYTEST_SHARD=1/4` 并沿用该步骤的 pytest 参数。本地全量测试保持该变量未设置。
+
 独立的 MySQL 并发测试使用各自的 `DAI_TEST_*MYSQL_URL`，不受共享夹具的重置开关保护。每项需独立空库，变量、授权和零跳过检查以 CI 为准。SQLite / fakeredis 的结果不能替代 MySQL 锁、真实 Redis 或 Docker 执行证据。`alembic check` 需要已迁移的专用数据库，不要拿业务库做自动化测试。
 
 安全工具另外执行：

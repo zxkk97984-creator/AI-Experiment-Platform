@@ -405,7 +405,7 @@ class KernelManager:
             return "执行标识不匹配"
         node_label = labels.get(sandbox.LABEL_NODE_ID, "") or ""
         current_node = self._node_identity()
-        if node_label and current_node and node_label != current_node:
+        if not node_label or not current_node or node_label != current_node:
             return "节点身份不匹配"
         return None
 
@@ -420,10 +420,9 @@ class KernelManager:
             raise RuntimeError("无法确认实验容器已停止，计算资源暂不释放") from exc
 
     def _node_identity(self) -> str:
-        try:
-            return sandbox.node_id(self.settings)
-        except Exception:  # noqa: BLE001 - label is best effort
-            return ""
+        # Node ownership is part of adoption: an unavailable daemon identity
+        # must not turn into an empty label or skip the ownership comparison.
+        return sandbox.node_id(self.settings)
 
     def _session_instance_matches(self, session: KernelSession) -> bool:
         return session.instance_id in (None, "", self._instance_id())

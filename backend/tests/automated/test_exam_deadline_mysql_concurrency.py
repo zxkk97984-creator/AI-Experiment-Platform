@@ -84,13 +84,19 @@ def _wait_blocked(thread, timeout=10.0):
         time.sleep(0.05)
 
 
-def test_duplicate_receipt_releases_exam_lock_before_response(client, db_session_factory, mysql_env):
+@pytest.mark.parametrize("with_device_token", [False, True])
+def test_duplicate_receipt_releases_exam_lock_before_response(
+        client, db_session_factory, test_settings, mysql_env, with_device_token):
     """A duplicated submission must not hold up the rest of the class."""
     ctx = _seed(client, db_session_factory, tag="my_dupe", questions=_CHOICE)
     _publish(client, ctx)
     started = _start(client, ctx, ctx["student"])
     sub_id = started["submission"]["id"]
     generation = _generation(started)
+    token = _device_token(client, ctx["exam_id"]) if with_device_token else None
+    if with_device_token:
+        assert token
+    status = select(ExamSubmission.status).where(ExamSubmission.id == sub_id)
     with db_session_factory() as duplicate:
         # Take the repeatable-read snapshot before the other request wins.
         stale = duplicate.get(ExamSubmission, sub_id)
@@ -99,14 +105,20 @@ def test_duplicate_receipt_releases_exam_lock_before_response(client, db_session
         assert stale.status == "started"
         first = _submit(client, ctx, ctx["student"], generation)
         assert first.status_code == 201
-        receipt = submit_exam(exam, student, duplicate, expected_write_generation=generation)
+        assert first.json()["submission"]["status"] == "graded"
+        assert duplicate.scalar(status) == "started"  # Earlier InnoDB REPEATABLE READ snapshot.
+        receipt = submit_exam(exam, student, duplicate, expected_write_generation=generation,
+                              device_token=token, settings=test_settings)
         assert receipt.id == first.json()["submission"]["id"] == sub_id
+        assert receipt.status == "graded"
         assert receipt.submission_reason == "manual"
         # Keep the duplicate session open while another connection takes both locks.
         with db_session_factory() as other:
             for model, ident in ((Exam, ctx["exam_id"]), (ExamSubmission, sub_id)):
                 assert other.scalar(select(model.id).where(model.id == ident)
                                     .with_for_update(nowait=True)) == ident
+        # Receipt queries must also see the winner, beyond the refreshed ORM object.
+        assert duplicate.scalar(status) == "graded"
 
 
 def test_extend_waits_for_lock_then_sees_deadline(client, db_session_factory, mysql_env):

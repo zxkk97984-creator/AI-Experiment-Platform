@@ -1013,7 +1013,7 @@ def _failure(session_factory, run_id, token, settings, exc):
         if not run or run.lease_token != token or run.status != "running":
             return
         if isinstance(exc, RunCancelled) or run.cancel_requested:
-            if not stop_run_containers(run_id, token):
+            if not stop_run_containers(run_id, token, settings):
                 raise RuntimeFailure("取消清理待恢复", "SANDBOX_CLEANUP_FAILED", infrastructure=True)
             _commit_completion(db, run, "cancelled")
         elif infrastructure and run.attempts < settings.lab_max_attempts:

@@ -1,6 +1,7 @@
 // F05：教师作业提交详情的人工评分（分数 + 理由 + 乐观并发修订号）与可信来源/环境展示。
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { formatDateTime } from '../../../utils/format.js'
 
 const routerPush = vi.fn()
 const routerBack = vi.fn()
@@ -59,6 +60,64 @@ beforeEach(() => {
 })
 
 describe('JudgeSubmissionDetailView 人工评分', () => {
+  it('GET 与 PATCH 展示接口投影的每次复核，不把投影与旧快照重复拼接', async () => {
+    const first = { action: 'adjusted', label: '教师调整', score_before: 80, score_after: 70, changed: true, at: '2026-08-13T04:00:00Z', result_revision: 3 }
+    const second = { action: 'manual', label: '教师人工评分', score_before: null, score_after: 0, reason: '按规则复核', at: '2026-08-14T04:00:00Z', result_revision: null }
+    const base = { ...DETAIL, score: 70, review_history: [first], finished_at: '2026-08-12T05:00:00Z' }
+    const wrapper = await mountDetail(base)
+    const history = () => wrapper.findAll('.judge-history-item').map(n => n.text())
+    expect(history()).toHaveLength(1)
+    expect(history()[0]).toContain('教师调整')
+    expect(history()[0]).toContain('70.0')
+    expect(history()[0]).toContain(formatDateTime(first.at))
+    judgeAPI.manualScore.mockResolvedValue({ data: { ...base, score: 0, result_revision: 4, review_history: [first, second],
+      result_details: { manual_review: { score: 0, reason: second.reason, at: second.at } } } })
+    await wrapper.get('[data-testid="manual-score-open"]').trigger('click')
+    await wrapper.get('[data-testid="manual-score-input"]').setValue(0)
+    await wrapper.get('[data-testid="manual-score-reason"]').setValue(second.reason)
+    await wrapper.get('[data-testid="manual-score-submit"]').trigger('click')
+    await flushPromises()
+    expect(history()).toHaveLength(2)
+    expect(history()[1]).toContain('0.0')
+    expect(history()[1]).toContain(second.reason)
+    expect(history()[1]).toContain(formatDateTime(second.at))
+    wrapper.unmount()
+  })
+
+  it('确认 AI 分数不变也是复核记录，不冒充一次改分', async () => {
+    const wrapper = await mountDetail({ ...DETAIL, review_history: [
+      { action: 'confirmed', label: '教师核对无误', score_before: 60, score_after: 60, changed: false, at: null },
+    ] })
+    expect(wrapper.get('.judge-history-item').text()).toContain('教师核对无误')
+    expect(wrapper.get('.judge-history-item').text()).not.toContain('教师调整')
+    wrapper.unmount()
+  })
+
+  it.each([DETAIL.created_at, null])('提交时间取创建时间（%s），不拿判题完成时间代替', async createdAt => {
+    const wrapper = await mountDetail({ ...DETAIL, created_at: createdAt, finished_at: '2026-08-13T05:00:00Z' })
+    expect(wrapper.get('.judge-student-strip').text()).toContain('提交时间 ' + formatDateTime(createdAt))
+    wrapper.unmount()
+  })
+
+  it('当前投影明确为空时不把旧快照拼回当前记录', async () => {
+    const wrapper = await mountDetail({ ...DETAIL, review_history: [],
+      result_details: { manual_review: { score: 11, reason: '旧版记录' } } })
+    expect(wrapper.find('.judge-history-item').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('旧版详情可显示多次人工评分，未知复核时间不会用判题时间填充', async () => {
+    const at = '2026-08-14T02:57:00Z'
+    const finished = '2026-08-13T05:00:00Z'
+    const wrapper = await mountDetail({ ...DETAIL, finished_at: finished,
+      result_details: { manual_review_history: [{ score: 65, reason: '首次' }, { score: 0, at, reason: '复评' }] } })
+    const rows = wrapper.findAll('.judge-history-item')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).not.toContain(formatDateTime(finished))
+    expect(rows[1].text()).toContain(formatDateTime(at))
+    wrapper.unmount()
+  })
+
   it('打开表单并校验必填项（理由缺失不发请求）', async () => {
     const wrapper = await mountDetail()
     await wrapper.get('[data-testid="manual-score-open"]').trigger('click')
