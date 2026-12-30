@@ -630,6 +630,7 @@ describe('Audit Fix Teacher Regression Suite', () => {
     expCreate.unmount()
 
     // AssignmentManageView ?create=1 opens create dialog & clearFilters resets offeringFilter & external query syncs
+    mocks.route.name = 'TeacherAssignments'
     mocks.route.path = '/teacher/assignments'
     mocks.route.query = { create: '1', offering_id: '42' }
     mocks.assignmentsAPI.list.mockResolvedValue({ data: { items: [], total: 0 } })

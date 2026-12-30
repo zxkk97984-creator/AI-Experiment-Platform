@@ -26,7 +26,6 @@ const activityOptions = ref([])
 const linkForm = ref({ chapter_id: '', target_type: 'assignment', target_id: '' })
 let controller = null, requestSerial = 0
 const categories = { lecture: '课件与讲义', notebook: 'Notebook', tool: '软件与工具', video: '视频' }
-// ── A01（仅教师路由）：类型筛选、折叠与确认状态 ──────────────────────
 const typeFilter = ref('all')
 const collapsedGroups = ref({})
 const linkPanelOpen = ref(false)
@@ -61,12 +60,6 @@ const groups = computed(() => {
   return entries.filter(ch => !chapterFilter.value || String(ch.id) === chapterFilter.value).map(ch => ({ ...ch,
     materials: materials.value.filter(row => row.chapter_id === ch.id), activities: activities.value.filter(row => row.chapter_id === ch.id) }))
 })
-// A01 视图：类型筛选（纯展示过滤，不改服务端列表 API）
-const visibleGroups = computed(() => groups.value.map(group => {
-  const allMaterials = group.materials
-  const materialsFiltered = typeFilter.value === 'all' ? allMaterials : allMaterials.filter(row => row.category === typeFilter.value)
-  return { ...group, totalMaterials: allMaterials.length, materials: materialsFiltered }
-}))
 const offeringScopeLabel = computed(() => selectedOffering.value?.class_name || selectedOffering.value?.name || '本班')
 const offeringScopeFullLabel = computed(() => {
   const o = selectedOffering.value
@@ -91,7 +84,7 @@ function groupCountLabel(group) {
   const a = group.activities.length
   if (m && a) return `${m} 份资料 · ${a} 项活动`
   if (a) return `${a} 项活动`
-  return `${m} 份`
+  return `${m} 份资料`
 }
 const newMaterialSeed = computed(() => (!editorMaterial.value && newMaterialChapter.value != null) ? { chapter_id: newMaterialChapter.value } : null)
 
@@ -132,6 +125,7 @@ async function load() {
     }
     if (!selectedOfferingId.value) selectedOfferingId.value = String(offerings.value[0]?.id || '')
     const params = { page: page.value, page_size: pageSize, q: search.value || undefined,
+      category: typeFilter.value === 'all' ? undefined : typeFilter.value,
       chapter_id: chapterFilter.value || undefined, offering_id: selectedOfferingId.value || undefined }
     const [listing, sections] = await Promise.all([api.list(id, params), allChapters(id)])
     if (serial !== requestSerial) return
@@ -360,7 +354,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
             </select>
           </label>
           <label>类型
-            <select v-model="typeFilter" aria-label="资料类型">
+            <select v-model="typeFilter" aria-label="资料类型" @change="filterChanged">
               <option value="all">所有类型</option>
               <option v-for="(label, key) in categories" :key="key" :value="key">{{ materialTypeLabel(key) }}</option>
             </select>
@@ -382,7 +376,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
         <div v-else-if="!courses.length" class="state materials-state">暂无可访问的课程，请联系授课教师。</div>
         <template v-else>
           <section
-            v-for="group in visibleGroups"
+            v-for="group in groups"
             :key="group.id ?? 'common'"
             class="chapter-section materials-group"
             :class="{ 'is-empty': !groupHasContent(group), 'is-collapsed': isGroupCollapsed(group) }"
@@ -400,7 +394,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
                   <span class="group-title">{{ group.title }}</span>
                   <span class="group-scope">{{ group.id == null ? '整门课程' : '章节资料' }}</span>
                 </button>
-                <span class="group-count">{{ group.materials.length + group.activities.length }} 份资料</span>
+                <span class="group-count">{{ groupCountLabel(group) }}</span>
                 <button v-if="canEdit" type="button" class="ta-link group-add" @click="edit(null, group.id == null ? null : Number(group.id))">添加到本章</button>
               </header>
               <div v-show="!isGroupCollapsed(group)" :id="`materials-group-${group.id ?? 'common'}`" class="materials-group-body">
@@ -451,7 +445,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
                 <span class="empty-copy">{{ emptyGroupText(group) }}</span>
               </div>
               <div class="materials-empty-actions">
-                <span class="group-count">{{ group.totalMaterials ? `共 ${group.totalMaterials} 份资料` : '0 份资料' }}</span>
+                <span class="group-count">0 份资料</span>
                 <button v-if="canEdit" type="button" class="ta-link group-add" @click="edit(null, group.id == null ? null : Number(group.id))">添加资料</button>
               </div>
             </div>
@@ -546,7 +540,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
           </label>
           <label class="ws-filter-field">
             <span class="ws-sr-only">类型</span>
-            <select v-model="typeFilter" class="ws-input ws-filter-select" aria-label="资料类型">
+            <select v-model="typeFilter" class="ws-input ws-filter-select" aria-label="资料类型" @change="filterChanged">
               <option value="all">全部类型</option>
               <option v-for="(label, key) in categories" :key="key" :value="key">{{ materialTypeLabel(key) }}</option>
             </select>
@@ -571,7 +565,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
         <div v-else-if="!courses.length" class="ws-empty state">暂无可访问的课程，请联系授课教师。</div>
         <template v-else>
           <section
-            v-for="group in visibleGroups"
+            v-for="group in groups"
             :key="group.id ?? 'common'"
             class="chapter-section materials-ws-group"
             :class="{ 'is-empty': !groupHasContent(group), 'is-collapsed': isGroupCollapsed(group) }"
@@ -651,7 +645,7 @@ onBeforeUnmount(() => { ++requestSerial; controller?.abort() })
                 <span class="empty-copy empty">{{ emptyGroupText(group) }}</span>
               </div>
               <div class="materials-empty-actions">
-                <span class="group-count">{{ group.totalMaterials ? `共 ${group.totalMaterials} 份` : '0 份' }}</span>
+                <span class="group-count">0 份</span>
                 <button v-if="canEdit" type="button" class="ws-link group-add" @click="edit(null, group.id == null ? null : Number(group.id))">添加资料</button>
               </div>
             </div>

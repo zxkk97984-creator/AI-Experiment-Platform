@@ -72,7 +72,7 @@ let disposed = false
 
 // 路由切换时，旧页的查询监听可能先于卸载触发。只同步本页的筛选参数。
 function isAssignmentPage() {
-  return !disposed && route.path === '/teacher/assignments'
+  return !disposed && route.name === 'TeacherAssignments'
 }
 
 // ── URL 状态 ────────────────────────────────────────────────────────────
@@ -140,7 +140,7 @@ function syncUrl() {
   const next = buildUrlQuery()
   lastBuiltQuery = stableQuery(next)
   try {
-    const result = router.replace?.({ path: '/teacher/assignments', query: next })
+    const result = router.replace?.({ path: route.path, query: next })
     if (result && typeof result.catch === 'function') result.catch(() => {})
   } catch { /* URL 同步失败不影响页面数据 */ }
 }
