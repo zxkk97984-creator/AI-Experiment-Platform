@@ -190,6 +190,8 @@ services:
       # General API/worker must know the reserved daemon; efficiency is opt-in.
       DAI_LAB_WORKER_MODE: ${DAI_LAB_WORKER_MODE:-general}
       DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-}
+      # API creates the kernel; the separate worker adopts it on the same socket.
+      DAI_SANDBOX_NODE_SOURCE: docker-daemon
       DAI_LAB_BENCHMARK_NODE_ID: ${DAI_LAB_BENCHMARK_NODE_ID:-}
       DAI_LAB_STORAGE_DIR: /app/storage/lab
       DAI_LAB_TRAINING_CONCURRENCY: ${DAI_LAB_TRAINING_CONCURRENCY:-1}
@@ -396,6 +398,8 @@ services:
     environment:
       DAI_ENVIRONMENT: ${DAI_ENVIRONMENT:-production}
       DAI_INSTANCE_ID: ${DAI_INSTANCE_ID:-dai-platform}
+      DAI_LAB_WORKER_NODE_ID: ${DAI_LAB_WORKER_NODE_ID:-}
+      DAI_SANDBOX_NODE_SOURCE: docker-daemon
       DAI_APP_VERSION: ${DAI_APP_VERSION:-1.0.0}
       DAI_GIT_SHA: ${DAI_GIT_SHA:-unknown}
       DAI_BUILD_TIME: ${DAI_BUILD_TIME:-}
