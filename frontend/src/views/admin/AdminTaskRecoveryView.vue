@@ -1,6 +1,6 @@
 <script setup>
 // 任务恢复中心（02.4）：按分类查看中断任务、影响预览、带原因与幂等标识执行恢复、审计记录。
-import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import { adminTaskRecoveryAPI, opsErrorMessage, requestIdOf } from '../../api/adminMonitoring.js'
@@ -10,6 +10,7 @@ import { formatDateTime } from '../../utils/format.js'
 const route = useRoute()
 const router = useRouter()
 const guard = createLatestRequestGuard()
+const previewGuard = createLatestRequestGuard()
 
 const TASK_TYPES = [
   { value: '', label: '全部类型' },
@@ -52,6 +53,9 @@ const previewLoading = ref(false)
 const panelRef = ref(null)
 const executeForm = reactive({ action: '', reason: '', idempotencyKey: '' })
 const executing = ref(false)
+const canExecute = computed(() => !executing.value && !previewLoading.value
+  && preview.value?.allowed === true && preview.value.action === executeForm.action
+  && Boolean(selected.value?.state_version) && preview.value.task.state_version === selected.value.state_version)
 
 function stamp(value) { return value ? formatDateTime(value, { seconds: true }) : '—' }
 
@@ -114,11 +118,18 @@ async function loadTasks() {
   }
 }
 
-async function openTask(task) {
-  selected.value = task
+function clearSelection() {
+  previewGuard.invalidate()
+  selected.value = null
   preview.value = null
   previewLoading.value = false
   actionError.value = ''
+}
+
+async function openTask(task) {
+  if (executing.value) return
+  clearSelection()
+  selected.value = task
   actionNotice.value = ''
   executeForm.reason = ''
   executeForm.idempotencyKey = `rec-${task.task_type}-${task.task_id}-${Date.now().toString(36)}`
@@ -130,26 +141,35 @@ async function openTask(task) {
 }
 
 async function loadPreview() {
-  if (!selected.value || !executeForm.action) return
+  if (executing.value || !selected.value || !executeForm.action) return
+  const token = previewGuard.begin()
+  preview.value = null
   previewLoading.value = true
   actionError.value = ''
   try {
     const res = await adminTaskRecoveryAPI.preview({
       task_type: selected.value.task_type, task_id: selected.value.task_id, action: executeForm.action,
     })
+    if (!previewGuard.isLatest(token)) return
+    const { task, action } = res.data
+    if (task?.task_id !== selected.value.task_id || task.task_type !== selected.value.task_type
+        || task.state_version !== selected.value.state_version || action !== executeForm.action) {
+      actionError.value = '任务状态或处理动作已变化，请刷新列表后重新预览。'
+      return
+    }
     preview.value = res.data
   } catch (e) {
+    if (!previewGuard.isLatest(token)) return
     preview.value = null
     const rid = requestIdOf(e)
     actionError.value = rid ? `${opsErrorMessage(e, '预览失败')}（请求编号 ${rid}）` : opsErrorMessage(e, '预览失败')
   } finally {
-    previewLoading.value = false
+    if (previewGuard.isLatest(token)) previewLoading.value = false
   }
 }
 
 async function executeRecovery() {
-  if (!selected.value) return
-  if (!executeForm.action) { actionError.value = '请选择处理动作'; return }
+  if (!canExecute.value) return
   if (executeForm.reason.trim().length < 2) { actionError.value = '必须填写处理原因（至少 2 个字符）'; return }
   if (!executeForm.idempotencyKey.trim()) { actionError.value = '缺少幂等标识，请刷新后重试'; return }
   executing.value = true
@@ -170,8 +190,7 @@ async function executeRecovery() {
     } else {
       actionNotice.value = `已执行「${ACTION_LABELS[data.audit?.action] || data.audit?.action}」，结果：${data.audit?.result}`
     }
-    selected.value = null
-    preview.value = null
+    clearSelection()
     await loadTasks()
   } catch (e) {
     const rid = requestIdOf(e)
@@ -183,9 +202,8 @@ async function executeRecovery() {
 }
 
 async function filterChanged() {
-  selected.value = null
-  preview.value = null
-  actionError.value = ''
+  if (executing.value) return
+  clearSelection()
   actionNotice.value = ''
   syncQuery()
   await loadTasks()
@@ -210,6 +228,10 @@ const visibleActions = computed(() => selected.value?.allowed_actions || [])
 const operationCounts = computed(() => Object.entries(counts.value).filter(([, n]) => n > 0))
 
 onMounted(loadTasks)
+onBeforeUnmount(() => {
+  guard.invalidate()
+  previewGuard.invalidate()
+})
 </script>
 
 <template>
@@ -223,18 +245,18 @@ onMounted(loadTasks)
         <div class="ws-page-actions rec-actions">
           <label class="rec-field">
             <span>任务类型</span>
-            <select v-model="taskType" class="ws-input" aria-label="任务类型" @change="filterChanged">
+            <select :disabled="executing" v-model="taskType" class="ws-input" aria-label="任务类型" @change="filterChanged">
               <option v-for="item in TASK_TYPES" :key="item.value" :value="item.value">{{ item.label }}</option>
             </select>
           </label>
           <label class="rec-field">
             <span>异常分类</span>
-            <select v-model="category" class="ws-input" aria-label="异常分类" @change="filterChanged">
+            <select :disabled="executing" v-model="category" class="ws-input" aria-label="异常分类" @change="filterChanged">
               <option value="">全部分类</option>
               <option v-for="(label, key) in CATEGORY_LABELS" :key="key" :value="key">{{ label }}</option>
             </select>
           </label>
-          <button type="button" class="ws-btn ws-btn-sm ws-btn-primary" :disabled="loading" @click="loadTasks">刷新</button>
+          <button type="button" class="ws-btn ws-btn-sm ws-btn-primary" :disabled="loading || executing" @click="filterChanged">刷新</button>
         </div>
       </header>
 
@@ -287,7 +309,7 @@ onMounted(loadTasks)
                   <span v-for="action in task.allowed_actions" :key="action" class="ws-badge">{{ ACTION_LABELS[action] || action }}</span>
                 </td>
                 <td data-label="操作" class="is-actions">
-                  <button type="button" class="ws-btn ws-btn-sm" @click="openTask(task)">预览与处理</button>
+                  <button type="button" class="ws-btn ws-btn-sm" :disabled="executing" @click="openTask(task)">预览与处理</button>
                 </td>
               </tr>
             </tbody>
@@ -299,7 +321,7 @@ onMounted(loadTasks)
             <h2 class="ws-section-title">
               {{ selected.task_type }}#{{ selected.task_id }} · {{ selected.category_label }}
             </h2>
-            <button type="button" class="ws-btn ws-btn-sm" @click="selected = null; preview = null">取消</button>
+            <button type="button" class="ws-btn ws-btn-sm" :disabled="executing" @click="clearSelection">取消</button>
           </header>
           <p class="ws-muted rec-reason">{{ selected.reason }}</p>
           <p class="ws-muted rec-meta">状态版本：<span class="ws-mono">{{ selected.state_version }}</span></p>
@@ -307,17 +329,17 @@ onMounted(loadTasks)
           <div class="rec-form">
             <label class="rec-field">
               <span>处理动作</span>
-              <select v-model="executeForm.action" class="ws-input" aria-label="处理动作" @change="loadPreview">
+              <select :disabled="executing" v-model="executeForm.action" class="ws-input" aria-label="处理动作" @change="loadPreview">
                 <option v-for="action in visibleActions" :key="action" :value="action">{{ ACTION_LABELS[action] || action }}</option>
               </select>
             </label>
             <label class="rec-field rec-grow">
               <span>处理原因（必填）</span>
-              <input v-model="executeForm.reason" class="ws-input" maxlength="500" placeholder="例如：Worker 崩溃后核对认领已过期">
+              <input :disabled="executing" v-model="executeForm.reason" class="ws-input" maxlength="500" placeholder="例如：Worker 崩溃后核对认领已过期">
             </label>
             <label class="rec-field">
               <span>幂等标识</span>
-              <input v-model="executeForm.idempotencyKey" class="ws-input ws-mono" maxlength="80" aria-label="幂等标识">
+              <input :disabled="executing" v-model="executeForm.idempotencyKey" class="ws-input ws-mono" maxlength="80" aria-label="幂等标识">
             </label>
           </div>
 
@@ -340,7 +362,7 @@ onMounted(loadTasks)
             <button
               type="button"
               class="ws-btn ws-btn-primary"
-              :disabled="executing || previewLoading || !executeForm.action"
+              :disabled="!canExecute"
               @click="executeRecovery"
             >
               {{ executing ? '执行中…' : '执行恢复' }}

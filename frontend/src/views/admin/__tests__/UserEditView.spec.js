@@ -306,6 +306,37 @@ describe('管理员用户创建与编辑（AD03/AD04）', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('保存后离开同样需要确认角色变更，取消后保留草稿且不会触发写入', async () => {
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await pickRole(wrapper, '教师')
+      await wrapper.get('#user-reason').setValue('转任助教教师')
+      const navigate = vi.fn()
+      requestNavigation(navigate)
+      const cancelled = saveDirtyAndLeave()
+      await flushPromises()
+      expect(usersAPI.update).not.toHaveBeenCalled()
+      expect(wrapper.get('[role="dialog"]').text()).toContain('确认调整用户角色')
+      await wrapper.get('[role="dialog"] [data-cancel]').trigger('click')
+      await cancelled
+      expect(navigate).not.toHaveBeenCalled()
+      expect(hasDirtyDrafts()).toBe(true)
+      expect(useLeaveGuard().state.open).toBe(true)
+      expect(useLeaveGuard().state.busy).toBe(false)
+      const saved = saveDirtyAndLeave()
+      await flushPromises()
+      expect(usersAPI.update).not.toHaveBeenCalled()
+      await wrapper.get('[role="dialog"] .ws-btn-danger').trigger('click')
+      await saved
+      await flushPromises()
+      expect(usersAPI.update).toHaveBeenCalledTimes(1)
+      expect(usersAPI.update).toHaveBeenCalledWith(17, { role: 'teacher', student_no: null, reason: '转任助教教师' })
+      expect(navigate).toHaveBeenCalledTimes(1)
+      expect(pushMock).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('离开确认框保存失败或校验不通过时留在原页并展示错误', async () => {
     const wrapper = mountPage()
     try {

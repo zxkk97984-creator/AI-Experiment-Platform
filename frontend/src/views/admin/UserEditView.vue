@@ -46,7 +46,20 @@ const resetConfirmOpen = ref(false)
 
 // Separate confirmation dialog when changing role on an existing user.
 const roleConfirmOpen = ref(false)
-const pendingPatch = ref(null)
+let resolveRoleChange = null
+
+function confirmRoleChange() {
+  if (resolveRoleChange) return Promise.resolve(false)
+  roleConfirmOpen.value = true
+  return new Promise(resolve => { resolveRoleChange = resolve })
+}
+
+function finishRoleChange(approved) {
+  const resolve = resolveRoleChange
+  resolveRoleChange = null
+  roleConfirmOpen.value = false
+  resolve?.(approved)
+}
 
 // Optional active administrative classes for admin student creation.
 const activeClasses = ref([])
@@ -140,11 +153,11 @@ async function ensureClassesLoaded() {
   } catch { /* optional field; do not block creation */ }
 }
 
-async function loadEncryptionPolicy() {
+async function loadEncryptionPolicy(seq) {
   if (typeof accountAPI?.policy !== 'function') return
   try {
     const res = await accountAPI.policy()
-    if (!disposed) encryptionReady.value = res?.data?.encryption_ready ?? null
+    if (!disposed && seq === loadSeq) encryptionReady.value = res?.data?.encryption_ready ?? null
   } catch { /* non-blocking; server still enforces encryption_ready */ }
 }
 
@@ -194,8 +207,7 @@ async function loadUser(paramId) {
   isNew.value = paramId === 'new'
   user.value = null
   formError.value = ''
-  roleConfirmOpen.value = false
-  pendingPatch.value = null
+  finishRoleChange(false)
   hydrating = true
   clearSensitiveInputs()
   encryptionReady.value = null
@@ -214,7 +226,7 @@ async function loadUser(paramId) {
     loading.value = false
     hydrating = false
     ensureClassesLoaded()
-    loadEncryptionPolicy()
+    loadEncryptionPolicy(seq)
     return
   }
 
@@ -341,10 +353,9 @@ async function saveDraft() {
   const patch = buildUpdatePatch()
   if (!Object.keys(patch).length) return null
   if (patch.role && !form.value.reason.trim()) throw new Error('调整用户角色时请填写操作原因')
+  if (patch.role && !(await confirmRoleChange())) throw new Error('已取消角色调整，用户资料未保存。')
   const updated = await persistUpdate(patch)
   if (!updated) throw new Error('保存失败')
-  roleConfirmOpen.value = false
-  pendingPatch.value = null
   app.showToast('用户已更新', 'success')
   return updated
 }
@@ -376,9 +387,7 @@ async function handleSave() {
       app.showToast('请填写操作原因', 'error')
       return
     }
-    pendingPatch.value = patch
-    roleConfirmOpen.value = true
-    return
+    if (!(await confirmRoleChange())) return
   }
   await submitUpdate(patch)
 }
@@ -406,14 +415,11 @@ async function submitUpdate(patch) {
   try {
     const data = await persistUpdate(patch)
     if (!data || disposed) return
-    roleConfirmOpen.value = false
-    pendingPatch.value = null
     app.showToast('用户已更新', 'success')
     goBackToList()
   } catch (e) {
     if (!disposed) {
       formError.value = e?.message || '保存失败'
-      roleConfirmOpen.value = false
       app.showToast(formError.value, 'error')
     }
   }
@@ -489,6 +495,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   disposed = true
+  finishRoleChange(false)
   clearSensitiveInputs()
   unregisterDraft?.()
 })
@@ -797,7 +804,7 @@ onBeforeUnmount(() => {
         danger
         :busy="saving"
         :close-on-backdrop="false"
-        @update:model-value="value => { if (!value && !saving) roleConfirmOpen = false }"
+        @update:model-value="value => { if (!value && !saving) finishRoleChange(false) }"
       >
         <div v-if="user" class="ue-dialog-body">
           <p>
@@ -811,8 +818,8 @@ onBeforeUnmount(() => {
           <p class="ws-help">操作原因：{{ form.reason }}</p>
         </div>
         <template #footer>
-          <button type="button" class="ws-btn" data-cancel :disabled="saving" @click="roleConfirmOpen = false">取消</button>
-          <button type="button" class="ws-btn ws-btn-danger" :disabled="saving" @click="submitUpdate(pendingPatch)">
+          <button type="button" class="ws-btn" data-cancel :disabled="saving" @click="finishRoleChange(false)">取消</button>
+          <button type="button" class="ws-btn ws-btn-danger" :disabled="saving" @click="finishRoleChange(true)">
             {{ saving ? '保存中…' : '确认调整角色' }}
           </button>
         </template>

@@ -98,9 +98,12 @@ describe('AdminTaskRecoveryView', () => {
     routeState.query = {}
     api.tasks.mockResolvedValue({ data: tasksPayload })
     api.audits.mockResolvedValue({ data: auditsPayload })
-    api.preview.mockResolvedValue({
-      data: { allowed: true, note: '将重新入队并唤醒 Worker', planned_changes: { requeued: true } },
-    })
+    api.preview.mockImplementation(async ({ task_type, task_id, action }) => ({
+      data: {
+        task: tasksPayload.items.find(t => t.task_type === task_type && t.task_id === task_id),
+        action, allowed: true, note: '将重新入队并唤醒 Worker', planned_changes: { requeued: true },
+      },
+    }))
     api.execute.mockResolvedValue({
       data: { idempotent_replay: false, audit: { id: 9, action: 'requeue', result: 'succeeded' } },
     })
@@ -147,6 +150,41 @@ describe('AdminTaskRecoveryView', () => {
     expect(panel.text()).toContain('将重新入队并唤醒 Worker')
     expect(scrollIntoViewMock).toHaveBeenCalledWith({ behavior: 'smooth', block: 'nearest' })
     expect(document.activeElement).toBe(panel.element)
+  })
+
+  it('任务切换后忽略迟到的旧预览，处理的任务与展示一致', async () => {
+    let finishOld
+    api.preview.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+    const wrapper = mountView()
+    await flushPromises()
+    await openFirstTask(wrapper)
+    await wrapper.get('[data-task="judge_exam:202"] button').trigger('click')
+    await flushPromises()
+    finishOld({ data: { task: tasksPayload.items[0], action: 'requeue', allowed: true, note: '旧任务的影响' } })
+    await flushPromises()
+    expect(wrapper.get('.rec-preview').text()).toContain('将重新入队并唤醒 Worker')
+    expect(wrapper.text()).not.toContain('旧任务的影响')
+    await wrapper.get('input[placeholder^="例如"]').setValue('已确认任务')
+    await wrapper.get('.rec-card-focus .ws-btn-primary').trigger('click')
+    expect(api.execute).toHaveBeenCalledWith(expect.objectContaining({ task_type: 'judge_exam', task_id: 202 }))
+  })
+
+  it.each([
+    ['拒绝', { task: tasksPayload.items[0], action: 'requeue', allowed: false, blocking_reason: '已恢复' }],
+    ['版本已变', { task: { ...tasksPayload.items[0], state_version: 3 }, action: 'requeue', allowed: true }],
+    ['动作不匹配', { task: tasksPayload.items[0], action: 'freeze', allowed: true }],
+    ['预览失败', null],
+  ])('预览%s时禁止提交处理动作', async (_label, data) => {
+    if (data) api.preview.mockResolvedValueOnce({ data })
+    else api.preview.mockRejectedValueOnce(new Error('预览失败'))
+    const wrapper = mountView()
+    await flushPromises()
+    await openFirstTask(wrapper)
+    await wrapper.get('input[placeholder^="例如"]').setValue('已核对任务')
+    const execute = wrapper.get('.rec-card-focus .ws-btn-primary')
+    expect(execute.element.disabled).toBe(true)
+    await execute.trigger('click')
+    expect(api.execute).not.toHaveBeenCalled()
   })
 
   it('切换筛选自动清空旧选中面板与残留提示', async () => {
