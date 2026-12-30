@@ -163,7 +163,7 @@ function changePage(next) {
 function rowMenuItems(problem) {
   const isBusy = busyId.value === problem.id
   const items = []
-  if (problem.status !== 'published') {
+  if (problem.status === 'draft') {
     items.push({ key: 'publish', label: '发布', disabled: isBusy })
   }
   if (problem.status === 'published') {
@@ -367,8 +367,11 @@ onBeforeUnmount(() => {
           AI 预算或提交额度已用尽，题目仍可编辑与发布，新的 AI 生成任务需要等额度恢复。
         </PracticeNotice>
 
+        <PracticeNotice v-if="queue.available === false" tone="warning" title="练习判题队列状态暂不可用">
+          请稍后刷新查看排队情况。
+        </PracticeNotice>
         <PracticeNotice
-          v-if="Number(queue.queued) > 0"
+          v-else-if="Number(queue.queued) > 0"
           tone="warning"
           :title="`判题队列积压 ${queue.queued} 项`"
         >
@@ -488,7 +491,7 @@ onBeforeUnmount(() => {
                         class="ws-link"
                         @click="router.push(`/admin/practice/problems/${problem.id}/edit`)"
                       >
-                        编辑
+                        {{ problem.status === 'archived' ? '查看' : '编辑' }}
                       </button>
                       <WsActionMenu
                         v-if="rowMenuItems(problem).length"

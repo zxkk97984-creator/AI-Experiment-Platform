@@ -97,6 +97,24 @@ describe('PracticeProblemsView', () => {
     expect(wrapper.text()).toContain('题库还没有题目')
   })
 
+  it('归档题目只能查看，不显示发布菜单', async () => {
+    api.listProblems.mockResolvedValue({ data: { items: [{ ...problemRow, status: 'archived' }], total: 1 } })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.get('tbody').text()).toContain('查看')
+    expect(wrapper.find('tbody [aria-label^="更多操作"]').exists()).toBe(false)
+    expect(wrapper.find('tbody .row-more-btn').exists()).toBe(false)
+  })
+
+  it('队列不可用时不沿用旧预检值', async () => {
+    api.listProblems.mockResolvedValue({ data: { items: [problemRow], total: 1, meta: { queue: { available: false } } } })
+    api.getAiPreflight.mockResolvedValue({ data: { queue: { queued: 8 } } })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('判题队列状态暂不可用')
+    expect(wrapper.text()).not.toContain('积压 8 项')
+  })
+
   it('判题队列积压展示排队提示', async () => {
     api.listProblems.mockResolvedValue({ data: { items: [problemRow], total: 1, summary: {}, meta: { queue: { queued: 5, running: 2 } } } })
     const wrapper = await mountView()

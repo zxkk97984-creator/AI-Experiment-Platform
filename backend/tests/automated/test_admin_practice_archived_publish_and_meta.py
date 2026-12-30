@@ -3,7 +3,7 @@
 * 已归档题目 PATCH 已返回 409 PRACTICE_PROBLEM_ARCHIVED，但 POST /publish
   曾缺失守卫，可直接绕过归档重新上架；现在两条写路径一致拦截。
 * 管理员题库与练习复核列表补齐与 /ai-preflight 同源的 ``meta.queue``，
-  页面「判题队列积压/排队」横幅在真实后端下可达；队列统计异常时降级为 0/0。
+  队列统计失败时仍可读取列表，并明确标注数据不可用。
 """
 from __future__ import annotations
 
@@ -75,9 +75,20 @@ def test_problem_and_appeal_lists_return_queue_meta_from_live_queue(client, db_s
     assert preflight.json()["queue"] == problem_queue
 
 
+def test_queue_overview_does_not_create_settings_on_read(db_session_factory):
+    from app.models.practice import PracticeSettings
+    from app.services.practice_service import queue_overview
+
+    with db_session_factory() as db:
+        assert db.get(PracticeSettings, 1) is None
+        assert queue_overview(db) == {"queued": 0, "running": 0, "max_concurrent": 2}
+        assert db.get(PracticeSettings, 1) is None
+        assert not db.new
+
+
 def test_list_meta_degrades_gracefully_when_queue_stats_fail(
         client, db_session_factory, monkeypatch):
-    """队列统计异常只降级为 0/0/1，题库与复核列表仍返回 200 而不是 500。"""
+    """统计失败不能误报空队列，题库与复核列表仍返回 200。"""
     from app.services import practice_queue
 
     _, admin_header = as_admin(client, db_session_factory)
@@ -91,11 +102,12 @@ def test_list_meta_degrades_gracefully_when_queue_stats_fail(
     problems = client.get("/api/v1/admin/practice/problems", headers=admin_header)
     assert problems.status_code == 200, problems.text
     assert problems.json()["meta"]["queue"] == {
-        "queued": 0, "running": 0, "max_concurrent": 1,
+        "available": False, "queued": None, "running": None, "max_concurrent": None,
     }
 
     appeals = client.get("/api/v1/admin/practice/appeals", headers=admin_header)
     assert appeals.status_code == 200, appeals.text
-    assert appeals.json()["meta"]["queue"] == {
-        "queued": 0, "running": 0, "max_concurrent": 1,
-    }
+    assert appeals.json()["meta"]["queue"] == problems.json()["meta"]["queue"]
+    preflight = client.get("/api/v1/admin/practice/ai-preflight", headers=admin_header)
+    assert preflight.status_code == 200
+    assert preflight.json()["queue"] == problems.json()["meta"]["queue"]

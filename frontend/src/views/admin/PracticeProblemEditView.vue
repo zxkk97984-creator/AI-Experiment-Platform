@@ -356,8 +356,11 @@ onBeforeUnmount(() => {
         <PracticeNotice v-if="quotaExhausted" tone="danger" title="今日额度已用完" assertive>
           AI 生成任务需要等预算恢复后才能提交；题目内容仍可编辑与发布。
         </PracticeNotice>
+        <PracticeNotice v-if="queue.available === false" tone="warning" title="练习判题队列状态暂不可用">
+          请稍后刷新查看排队情况。
+        </PracticeNotice>
         <PracticeNotice
-          v-if="Number(queue.queued) > 0"
+          v-else-if="Number(queue.queued) > 0"
           tone="warning"
           :title="`练习判题队列积压 ${queue.queued} 项`"
         >
