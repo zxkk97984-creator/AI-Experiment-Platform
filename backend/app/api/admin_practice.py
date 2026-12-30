@@ -23,7 +23,7 @@ from app.schemas.practice import (
     CopyFromAssignmentRequest, PracticeAppealHandle, PracticeCaseInput,
     PracticeProblemCreate, PracticeProblemUpdate, PracticeSettingsUpdate,
 )
-from app.services import appeal_service, practice_queue, practice_service
+from app.services import appeal_service, practice_service
 from app.services.grading_values import ValueEncodingError, encode_value
 
 router = APIRouter(prefix="/admin/practice", tags=["自主练习管理"])
@@ -125,10 +125,12 @@ def list_problems(
     ).all():
         summary[state] = int(count)
     solver_counts = practice_service.distinct_solver_counts(db, [row.id for row in rows])
+    items = [_problem_read(db, row, solver_count=solver_counts.get(row.id, 0)) for row in rows]
     return {
-        "items": [_problem_read(db, row, solver_count=solver_counts.get(row.id, 0)) for row in rows],
+        "items": items,
         "total": total, "page": page.page, "page_size": page.page_size,
         "summary": summary,
+        "meta": {"queue": practice_service.queue_overview(db)},
     }
 
 
@@ -450,11 +452,7 @@ def ai_preflight(
     report = practice_service.ai_preflight(db)
     settings_row = practice_service.settings_row(db)
     report["ai_service_ready"] = bool(app_settings.ai_ready)
-    report["queue"] = {
-        "queued": practice_queue.queued_count(db),
-        "running": practice_queue.running_count(db),
-        "max_concurrent": int(settings_row.max_concurrent_practice_jobs or 1),
-    }
+    report["queue"] = practice_service.queue_overview(db)
     tokens_budget = int(settings_row.daily_ai_budget_tokens or 0)
     amount_budget = float(settings_row.daily_ai_budget_amount or 0.0)
     today_usage = practice_service.usage_summary(db, redis_client=redis_client)
@@ -536,9 +534,11 @@ def list_appeals(
         query.order_by(GradeAppeal.created_at.desc(), GradeAppeal.id.desc())
         .offset((page.page - 1) * page.page_size).limit(page.page_size)
     ).all()
+    items = [_appeal_read(db, row) for row in rows]
     return {
-        "items": [_appeal_read(db, row) for row in rows],
+        "items": items,
         "total": total, "page": page.page, "page_size": page.page_size,
+        "meta": {"queue": practice_service.queue_overview(db)},
     }
 
 

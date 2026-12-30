@@ -9,6 +9,10 @@ import { createLatestRequestGuard } from '../../../utils/latestRequest.js'
 import { statusBadge } from '../../../utils/status.js'
 import EnvironmentEditorPanel from './EnvironmentEditorPanel.vue'
 
+const props = defineProps({
+  // 由父视图传入的模块级缓存探测结果，避免每次切换页签重复触发 409。
+  editorV2Promise: { type: Promise, default: null },
+})
 const app = useAppStore()
 const emit = defineEmits(['v2-detected', 'refresh', 'open-builds'])
 const versionsGuard = createLatestRequestGuard()
@@ -18,6 +22,7 @@ const loading = ref(true)
 const isV2 = ref(false)
 const showCreate = ref(false)
 const creating = ref(false)
+const createError = ref('')
 const createForm = ref({ slug: '', display_name: '', description: '' })
 
 const expandedProfile = ref(null)
@@ -63,10 +68,14 @@ async function fetchProfiles() {
   try {
     const res = await environmentsAPI.listProfiles()
     profiles.value = res.data || []
-    const optionsProbe = typeof environmentsAPI.getEditorOptions === 'function'
-      ? await Promise.resolve(environmentsAPI.getEditorOptions()).catch(() => null)
-      : null
-    isV2.value = Boolean(optionsProbe?.data) || profiles.value.some((profile) => Object.prototype.hasOwnProperty.call(profile, 'draft'))
+    let probeDetected = false
+    if (props.editorV2Promise) {
+      probeDetected = Boolean(await props.editorV2Promise)
+    } else if (typeof environmentsAPI.getEditorOptions === 'function') {
+      const optionsProbe = await Promise.resolve(environmentsAPI.getEditorOptions()).catch(() => null)
+      probeDetected = Boolean(optionsProbe?.data)
+    }
+    isV2.value = probeDetected || profiles.value.some((profile) => Object.prototype.hasOwnProperty.call(profile, 'draft'))
     if (isV2.value) emit('v2-detected')
   } catch {
     app.showToast('加载失败', 'error')
@@ -81,12 +90,27 @@ function refreshV2() {
 }
 
 async function handleCreate() {
-  if (creating.value || !createForm.value.slug.trim() || !createForm.value.display_name.trim()) return
+  createError.value = ''
+  if (creating.value) return
+  const slug = createForm.value.slug.trim()
+  const displayName = createForm.value.display_name.trim()
+  if (!slug && !displayName) {
+    createError.value = '请填写 slug 与展示名'
+    return
+  }
+  if (!slug) {
+    createError.value = '请填写 slug'
+    return
+  }
+  if (!displayName) {
+    createError.value = '请填写展示名'
+    return
+  }
   creating.value = true
   try {
     await environmentsAPI.createProfile({
-      slug: createForm.value.slug.trim(),
-      display_name: createForm.value.display_name.trim(),
+      slug,
+      display_name: displayName,
       description: createForm.value.description.trim(),
     })
     app.showToast('档位已创建', 'success')
@@ -214,7 +238,7 @@ onMounted(fetchProfiles)
   <div v-else class="panel">
     <div class="panel-bar">
       <p class="ws-help">勾选受控包组合成不可变版本，版本构建成功后教师可见。</p>
-      <button type="button" class="ws-btn ws-btn-primary" @click="showCreate = !showCreate">
+      <button type="button" class="ws-btn ws-btn-primary" @click="showCreate = !showCreate; createError = ''">
         {{ showCreate ? '取消' : '新建档位' }}
       </button>
     </div>
@@ -234,6 +258,7 @@ onMounted(fetchProfiles)
           <textarea v-model="createForm.description" class="ws-textarea" name="description" rows="2" placeholder="档位用途说明"></textarea>
         </label>
       </div>
+      <p v-if="createError" class="ws-error create-error" role="alert">{{ createError }}</p>
       <div class="form-actions">
         <button type="button" class="ws-btn ws-btn-primary" :disabled="creating" @click="handleCreate">
           {{ creating ? '创建中…' : '确认创建' }}
@@ -397,6 +422,7 @@ onMounted(fetchProfiles)
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .span-2 { grid-column: 1 / -1; }
 .form-actions { display: flex; gap: 10px; margin-top: 14px; }
+.create-error { margin: 10px 0 0; }
 .strong { display: block; font-weight: 600; color: var(--ws-ink); }
 .sub-slug { display: block; font-size: 12px; color: var(--ws-muted); }
 .actions-cell { white-space: nowrap; }

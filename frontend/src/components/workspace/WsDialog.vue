@@ -33,6 +33,8 @@ const emit = defineEmits(['update:modelValue', 'close'])
 const panel = ref(null)
 const closeButton = ref(null)
 const teleportTo = ref('body')
+// 直接以 v-if 控制 Teleport 挂载，不在开关时翻转 :disabled，避免同 tick
+// 将锚点移回可能已卸载的原父 DOM 触发 Vue insertBefore 崩溃。
 const zIndex = ref(1000)
 const activeRole = ref(undefined)
 const titleId = `ws-dialog-title-${Math.random().toString(36).slice(2, 9)}`
@@ -156,9 +158,8 @@ onBeforeUnmount(() => deactivate({ restore: false }))
 </script>
 
 <template>
-  <Teleport :to="teleportTo" :disabled="!modelValue">
+  <Teleport v-if="modelValue" :to="teleportTo">
     <div
-      v-if="modelValue"
       class="ws-overlay-root ws-dialog-backdrop"
       :data-role="activeRole"
       :style="{ zIndex }"

@@ -109,6 +109,12 @@ describe('管理员练习复核', () => {
     expect(wrapper.get('[role="dialog"]').text()).toContain('赵晨曦')
   })
 
+  it('列表返回队列排队时展示练习判题队列提示', async () => {
+    api.listAppeals.mockResolvedValue(page([first], 1, { queue: { queued: 3, running: 1, max_concurrent: 4 } }))
+    const wrapper = await render()
+    expect(wrapper.text()).toContain('练习判题队列排队 3 项')
+  })
+
   it('额度耗尽时不阻止维持或人工改分，并提供课程成绩异议入口', async () => {
     api.listAppeals.mockResolvedValue(page([first], 1, { quota_exhausted: true }))
     const wrapper = await render()

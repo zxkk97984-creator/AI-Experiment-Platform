@@ -104,6 +104,14 @@ describe('PracticeProblemsView', () => {
     expect(wrapper.text()).toContain('判题队列积压 5 项')
   })
 
+  it('列表 meta 缺少队列信息时回退读取 AI 预检队列', async () => {
+    api.listProblems.mockResolvedValue({ data: { items: [problemRow], total: 1, summary: {} } })
+    api.getAiPreflight.mockResolvedValue({ data: { ready: true, problems: [], queue: { queued: 2, running: 0, max_concurrent: 4 } } })
+    const wrapper = await mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('判题队列积压 2 项')
+  })
+
   it('权限不足时隐藏列表操作', async () => {
     api.listProblems.mockRejectedValue({ response: { status: 403, data: {} } })
     const wrapper = await mountView()
@@ -246,5 +254,18 @@ describe('题库分页与从作业复制', () => {
     complete({ data: {} })
     await flushPromises()
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+  })
+
+  it('复制成功后先关闭弹窗，再按新题 ID 跳转到编辑页', async () => {
+    api.copyFromAssignment.mockResolvedValue({ data: { id: 77 } })
+    const wrapper = await openCopy()
+    await pickSelect(wrapper, '选择作业', '作业甲')
+    await pickSelect(wrapper, '选择题目', '甲题')
+    await button(wrapper, '复制为草稿').trigger('click')
+    await flushPromises()
+    expect(api.copyFromAssignment.mock.lastCall[0]).toMatchObject({ assignment_id: 1, question_id: 3 })
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(router.currentRoute.value.path).toBe('/admin/practice/problems/77/edit')
+    wrapper.unmount()
   })
 })

@@ -132,9 +132,55 @@ describe('管理员账号安全与审计（AD13）', () => {
     expect(wrapper.text()).toContain('学生名单导入')
 
     await wrapper.get('button[aria-label="按操作类型筛选"]').trigger('click')
-    await wrapper.findAll('[role="option"]').find(o => o.text().includes('重置学生密码')).trigger('click')
+    await wrapper.findAll('[role="option"]').find(o => o.text().includes('重置账号密码')).trigger('click')
     await flushPromises()
     expect(mocks.audit).toHaveBeenLastCalledWith({ page: 1, action: 'password.reset', target_id: '5', sort: 'time_desc' })
+    wrapper.unmount()
+  })
+
+  it('审计动作展示运维、练习、教务与 AI 治理中文标签，未知动作使用友好兜底', async () => {
+    const actions = [
+      'password.reset',
+      'ops.notification_channel.create',
+      'ops.alert.silence_create',
+      'ops.task_recovery.execute',
+      'practice.problem_published',
+      'gradebook.configure',
+      'term.close',
+      'ai.budget.upsert',
+      'ai.bill.reconcile',
+      'custom.unknown_action',
+    ]
+    mocks.audit.mockResolvedValue({
+      data: {
+        total: actions.length,
+        items: actions.map((action, index) => ({
+          id: index + 1,
+          actor_id: 1,
+          actor_role: 'admin',
+          action,
+          target_type: 'system',
+          target_id: String(index + 1),
+          batch_id: null,
+          reason: null,
+          created_at: '2026-12-17T12:51:00Z',
+        })),
+      },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const text = wrapper.text()
+    expect(text).toContain('重置账号密码')
+    expect(text.indexOf('重置学生密码')).toBe(-1)
+    expect(text).toContain('创建通知渠道')
+    expect(text).toContain('创建告警静默')
+    expect(text).toContain('执行任务恢复')
+    expect(text).toContain('发布练习题')
+    expect(text).toContain('保存计分设置')
+    expect(text).toContain('关闭学期')
+    expect(text).toContain('更新 AI 预算')
+    expect(text).toContain('核销 AI 账单')
+    expect(text).toContain('其他管理操作（custom.unknown_action）')
     wrapper.unmount()
   })
 

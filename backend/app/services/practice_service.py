@@ -213,7 +213,11 @@ def publish_problem(db: Session, *, problem: PracticeProblem, actor: User) -> Ju
 
     改题（用例或入口函数变化）会生成**新版本**：旧提交仍绑定旧版本，
     从当前榜消失但历史可查（``source_digest`` 内容寻址决定是否新建）。
+    已归档题目必须先恢复为草稿，不能通过发布接口绕过归档守卫重新上架。
     """
+    if problem.status == "archived":
+        raise api_error(409, "PRACTICE_PROBLEM_ARCHIVED",
+                        "已归档题目不能修改，请先恢复为草稿")
     if problem.grading_mode == "ai":
         version = latest_version_for_mode(db, problem_id=problem.id, mode="ai")
         if version is None or version.status != "active":
@@ -268,6 +272,26 @@ def archive_problem(db: Session, *, problem: PracticeProblem) -> PracticeProblem
     db.refresh(problem)
     # 归档不改评分版本，历史成绩的榜单口径不变（不做无谓重算）
     return problem
+
+
+def queue_overview(db: Session) -> dict:
+    """练习判题队列概览（与 ``/ai-preflight`` 同源）：只依赖数据库状态。
+
+    管理员题库 / 练习复核列表用它渲染「判题队列积压/排队」提示横幅；
+    队列统计读取异常时降级为空队列，绝不因为提示信息让列表接口 500。
+    """
+    from app.services import practice_queue
+
+    try:
+        settings = settings_row(db)
+        return {
+            "queued": practice_queue.queued_count(db),
+            "running": practice_queue.running_count(db),
+            "max_concurrent": int(settings.max_concurrent_practice_jobs or 1),
+        }
+    except Exception:  # noqa: BLE001 - 队列提示不可观测时降级为 0
+        logger.warning("练习队列概览读取失败，降级返回空队列", exc_info=True)
+        return {"queued": 0, "running": 0, "max_concurrent": 1}
 
 
 # ─────────────────────────────────────────────────────────────

@@ -233,6 +233,13 @@ test.describe('管理员：题库 / 设置 / 用量 / 复核', () => {
     await expect.poll(() => state.copied.length).toBe(1)
     expect(state.copied[0]).toMatchObject({ assignment_id: 2, question_id: 9 })
     await expect(page).toHaveURL(/\/admin\/practice\/problems\/77\/edit$/)
+    // 弹窗先卸载、编辑页核心表单真实挂载，避免只改 URL 未渲染页面的假通过。
+    await expect(page.getByRole('dialog', { name: '从已有作业复制题目' })).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: longTitle })).toBeVisible()
+    await expect(page.getByPlaceholder('例如：统计列表中所有正数的和')).toHaveValue(longTitle)
+    await expect(page.getByPlaceholder('描述输入、输出与边界条件')).toBeVisible()
+    await expect(page.getByRole('button', { name: '难度' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '保存' })).toBeVisible()
   })
 
   test('题库权限不足：403 时只显示提示，不渲染表格', async ({ page }) => {

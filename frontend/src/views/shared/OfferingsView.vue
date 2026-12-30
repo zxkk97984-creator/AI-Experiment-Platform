@@ -146,7 +146,9 @@ function buildListQuery() {
     if (filters.value.status) query.status = filters.value.status
     if (adminFilters.value.term_id) query.term_id = String(adminFilters.value.term_id)
     if (adminFilters.value.teacher_name) query.teacher_name = adminFilters.value.teacher_name
-    if (route?.query?.create === '1') query.create = '1'
+    // 只在新建弹窗仍打开时保留 create=1：关闭或创建成功后的同步会一次性移除该参数，
+    // 避免异步 router.replace 之前按旧 route.query 把它写回地址栏。
+    if (route?.query?.create === '1' && createOpen.value) query.create = '1'
   }
   if (page.value > 1) query.page = String(page.value)
   return query
@@ -429,10 +431,10 @@ async function create() {
       notice.value = '课程教学班已创建，请进入教学班维护学生名单'
       createForm.value = { course_id: '', academic_term_id: '', teacher_id: '', code: '', name: '' }
       choices.value = {}
-      clearCreateQuery()
     }
     createOpen.value = false
     page.value = 1
+    // 创建成功后 createOpen 已为 false，此处一次同步即移除 create 参数，无需额外的 clearCreateQuery。
     syncUrl()
     await load({ keepNotice: true })
   } catch (e) {
@@ -477,7 +479,13 @@ function onRowAction(item, row) {
   else if (item.key === 'materials') openMaterials(row)
 }
 watch(() => route?.query?.create, value => {
-  if (auth.isAdmin && value === '1') openCreateDialog()
+  if (!auth.isAdmin) return
+  if (value === '1') {
+    openCreateDialog()
+  } else if (createOpen.value && !creating.value) {
+    // 浏览器后退等导航移除了 create 参数时同步关闭弹窗并清理错误提示。
+    closeCreateDialog()
+  }
 })
 watch(() => createForm.value.academic_term_id, () => { createErrors.value.term = '' })
 watch(() => createForm.value.code, () => { createErrors.value.code = '' })

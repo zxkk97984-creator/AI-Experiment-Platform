@@ -1,5 +1,6 @@
 <script setup>
 import { randomUuid } from '../utils/randomUuid.js'
+import { pickDefaultOffering } from '../utils/courseOffering.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AppIcon from '../components/ui/AppIcon.vue'
@@ -711,7 +712,8 @@ async function loadOfferings() {
       error.value = '该授课班级不属于当前课程或无权访问，请选择当前课程的班级。'
       return
     }
-    offeringId.value = String(selected?.id || offerings.value[0]?.id || '')
+    const fallback = pickDefaultOffering(offerings.value)
+    offeringId.value = String(selected?.id || fallback?.id || '')
     syncOfferingQuery(offeringId.value)
     await load()
   } catch (e) { if (pageActive) error.value = errorMessage(e) }

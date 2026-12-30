@@ -1,3 +1,21 @@
+<script>
+// 模块级缓存：V2 编辑器能力探测只发起一次，旧模式下避免切换页签反复触发 409 控制台报错。
+let editorV2ProbePromise = null
+let editorV2ProbeFn = null
+function probeEditorV2(api) {
+  const fn = api && typeof api.getEditorOptions === 'function' ? api.getEditorOptions : null
+  if (!fn) return Promise.resolve(false)
+  if (editorV2ProbeFn !== fn) {
+    editorV2ProbeFn = fn
+    editorV2ProbePromise = Promise.resolve()
+      .then(() => fn.call(api))
+      .then((res) => Boolean(res?.data))
+      .catch(() => false)
+  }
+  return editorV2ProbePromise
+}
+</script>
+
 <script setup>
 // 环境档位管理（管理员）——与 AdminSidebar `?tab=` 同步：
 // profiles（环境档位）/ builds（构建任务）/ packages（库清单）/ resources（实验训练资源与队列）
@@ -29,6 +47,34 @@ function resolveTab(raw) {
 const showLegacyTabs = ref(true)
 const activeTab = ref(resolveTab(route?.query?.tab))
 const runtimeRef = ref(null)
+// 仅在环境档位（V2 检测）与库清单（V2 只读审计）需要探测编辑器能力；
+// 构建任务与实验资源不需要 V2 编辑器，初始化时不再盲目请求会返回 409 的 editor-options。
+const editorV2Promise = ref(
+  activeTab.value === 'profiles' || activeTab.value === 'packages'
+    ? probeEditorV2(environmentsAPI)
+    : null,
+)
+
+function ensureEditorV2() {
+  if (!editorV2Promise.value) editorV2Promise.value = probeEditorV2(environmentsAPI)
+  return editorV2Promise.value
+}
+
+async function syncPackageMode(tab = activeTab.value) {
+  if (tab !== 'packages') return
+  const isV2 = await ensureEditorV2()
+  if (isV2) showLegacyTabs.value = false
+}
+
+function normalizeTabQuery() {
+  const query = route?.query || {}
+  if (!Object.prototype.hasOwnProperty.call(query, 'tab')) return
+  const raw = Array.isArray(query.tab) ? query.tab[0] : query.tab
+  if (VALID_TABS.has(raw)) return
+  const nextQuery = { ...query }
+  delete nextQuery.tab
+  if (router?.replace) router.replace({ path: '/admin/environments', query: nextQuery }).catch(() => {})
+}
 
 const tabs = computed(() => baseTabs.map((tab) => (
   tab.key === 'packages' && !showLegacyTabs.value
@@ -61,11 +107,13 @@ const pageSub = computed(() => {
 function selectTab(nextKey) {
   const resolved = resolveTab(nextKey)
   if (activeTab.value === resolved) return
+  if (resolved === 'profiles' || resolved === 'packages') ensureEditorV2()
   activeTab.value = resolved
   if (router?.replace) {
     const query = resolved === 'profiles' ? {} : { tab: resolved }
     router.replace({ path: '/admin/environments', query }).catch(() => {})
   }
+  syncPackageMode(resolved)
 }
 
 function handleV2Detected() {
@@ -77,16 +125,19 @@ function refreshRuntime() {
 }
 
 watch(() => route?.query?.tab, (next) => {
+  normalizeTabQuery()
   const resolved = resolveTab(next)
-  if (resolved !== activeTab.value) activeTab.value = resolved
+  if (resolved !== activeTab.value) {
+    if (resolved === 'profiles' || resolved === 'packages') ensureEditorV2()
+    activeTab.value = resolved
+    syncPackageMode(resolved)
+  }
 })
 
-// 直接深链到 builds/packages/resources 时也探测 V2 能力，确保库清单在 V2 下严格只读。
-onMounted(async () => {
-  if (activeTab.value !== 'profiles' && typeof environmentsAPI.getEditorOptions === 'function') {
-    const probe = await Promise.resolve(environmentsAPI.getEditorOptions()).catch(() => null)
-    if (probe?.data) showLegacyTabs.value = false
-  }
+// 非法 ?tab= 规整回默认环境档位页签；仅库清单深链需要探测 V2 以保持只读审计。
+onMounted(() => {
+  normalizeTabQuery()
+  syncPackageMode(activeTab.value)
 })
 </script>
 
@@ -131,6 +182,7 @@ onMounted(async () => {
       <!-- v-if：切换即卸载，构建轮询随组件销毁立即停止 -->
       <ProfilePanel
         v-if="activeTab === 'profiles'"
+        :editor-v2-promise="editorV2Promise"
         @v2-detected="handleV2Detected"
         @open-builds="selectTab('builds')"
       />

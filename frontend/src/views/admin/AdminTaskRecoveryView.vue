@@ -1,6 +1,6 @@
 <script setup>
 // 任务恢复中心（02.4）：按分类查看中断任务、影响预览、带原因与幂等标识执行恢复、审计记录。
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import { adminTaskRecoveryAPI, opsErrorMessage, requestIdOf } from '../../api/adminMonitoring.js'
@@ -49,10 +49,38 @@ const category = ref('')
 const selected = ref(null)
 const preview = ref(null)
 const previewLoading = ref(false)
+const panelRef = ref(null)
 const executeForm = reactive({ action: '', reason: '', idempotencyKey: '' })
 const executing = ref(false)
 
 function stamp(value) { return value ? formatDateTime(value, { seconds: true }) : '—' }
+
+// 将原始秒数格式化为可读中文时长，避免表格里出现「1433944 秒前」。
+function relativeAge(value) {
+  if (value == null || value === '') return ''
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric)) return ''
+  const sec = Math.max(0, Math.round(numeric))
+  if (sec < 60) return `${sec} 秒前`
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`
+  if (sec < 86400) {
+    const hours = Math.floor(sec / 3600)
+    const minutes = Math.floor((sec % 3600) / 60)
+    return `${hours} 小时 ${minutes} 分钟前`
+  }
+  const days = Math.floor(sec / 86400)
+  const hours = Math.floor((sec % 86400) / 3600)
+  return `${days} 天 ${hours} 小时前`
+}
+
+function revealOperationPanel() {
+  const panel = panelRef.value
+  if (!panel) return
+  if (typeof panel.scrollIntoView === 'function') {
+    panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  }
+  if (typeof panel.focus === 'function') panel.focus({ preventScroll: true })
+}
 
 function syncQuery() {
   const query = { ...route.query }
@@ -95,7 +123,10 @@ async function openTask(task) {
   executeForm.reason = ''
   executeForm.idempotencyKey = `rec-${task.task_type}-${task.task_id}-${Date.now().toString(36)}`
   executeForm.action = task.allowed_actions?.[0] || ''
-  if (executeForm.action) await loadPreview()
+  const previewPromise = executeForm.action ? loadPreview() : Promise.resolve()
+  await nextTick()
+  revealOperationPanel()
+  await previewPromise
 }
 
 async function loadPreview() {
@@ -152,6 +183,10 @@ async function executeRecovery() {
 }
 
 async function filterChanged() {
+  selected.value = null
+  preview.value = null
+  actionError.value = ''
+  actionNotice.value = ''
   syncQuery()
   await loadTasks()
 }
@@ -246,7 +281,7 @@ onMounted(loadTasks)
                 <td data-label="状态摘要">{{ stateSummary(task) }}</td>
                 <td data-label="最后活动">
                   {{ stamp(task.last_activity_at) }}
-                  <small v-if="task.last_activity_age_seconds != null" class="ws-muted">（{{ task.last_activity_age_seconds }} 秒前）</small>
+                  <small v-if="task.last_activity_age_seconds != null" class="ws-muted">（{{ relativeAge(task.last_activity_age_seconds) }}）</small>
                 </td>
                 <td data-label="允许动作">
                   <span v-for="action in task.allowed_actions" :key="action" class="ws-badge">{{ ACTION_LABELS[action] || action }}</span>
@@ -259,7 +294,7 @@ onMounted(loadTasks)
           </table>
         </div>
 
-        <section v-if="selected" class="rec-card" aria-label="任务恢复操作">
+        <section v-if="selected" ref="panelRef" class="rec-card rec-card-focus" tabindex="-1" aria-label="任务恢复操作">
           <header class="rec-detail-head">
             <h2 class="ws-section-title">
               {{ selected.task_type }}#{{ selected.task_id }} · {{ selected.category_label }}
@@ -364,6 +399,7 @@ onMounted(loadTasks)
   gap: 12px;
   min-width: 0;
 }
+.rec-card-focus:focus { outline: 2px solid var(--ws-primary); outline-offset: 2px; }
 .rec-detail-head { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
 .rec-reason { margin: 0; }
 .rec-meta { margin: 0; font-size: 12px; }
@@ -387,6 +423,7 @@ onMounted(loadTasks)
 @media (max-width: 720px) {
   .rec-form { flex-direction: column; align-items: stretch; }
   .rec-field { min-width: 0; }
+  .rec-grow { flex: 0 0 auto; width: 100%; }
   .rec-actions { width: 100%; }
 }
 </style>

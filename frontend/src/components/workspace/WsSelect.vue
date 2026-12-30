@@ -36,6 +36,8 @@ const appliedQuery = ref('')
 const activeIndex = ref(-1)
 const placement = ref({})
 const teleportTo = ref('body')
+// 直接以 v-if 控制 Teleport 挂载，避免菜单开关同 tick 翻转 :disabled 移动锚点
+// 触发 Vue insertBefore 崩溃。
 const uid = Math.random().toString(36).slice(2, 8)
 const triggerId = computed(() => props.id || `ws-select-trigger-${uid}`)
 const listId = `ws-select-list-${uid}`
@@ -291,9 +293,8 @@ onBeforeUnmount(() => {
     >
       <AppIcon name="close" :size="14" aria-hidden="true" />
     </button>
-    <Teleport :to="teleportTo" :disabled="!open">
+    <Teleport v-if="open" :to="teleportTo">
       <div
-        v-if="open"
         :id="listId"
         ref="menu"
         class="ws-overlay-root ws-select-menu"

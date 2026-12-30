@@ -4,7 +4,16 @@ import { reactive } from 'vue'
 import UserEditView from '../UserEditView.vue'
 import { usersAPI } from '../../../api/users.js'
 import { administrativeAPI } from '../../../api/administrative.js'
-import { clearDraftSources, hasDirtyDrafts, registerDraftSource, useLeaveGuard } from '../../../composables/useLeaveGuard.js'
+import { accountAPI } from '../../../api/accountManagement.js'
+import {
+  canSavePending,
+  clearDraftSources,
+  hasDirtyDrafts,
+  registerDraftSource,
+  requestNavigation,
+  saveDirtyAndLeave,
+  useLeaveGuard,
+} from '../../../composables/useLeaveGuard.js'
 
 const pushMock = vi.hoisted(() => vi.fn())
 const replaceMock = vi.hoisted(() => vi.fn(() => Promise.resolve()))
@@ -23,7 +32,10 @@ vi.mock('../../../api/administrative.js', () => ({
   administrativeAPI: { listClasses: vi.fn() },
 }))
 vi.mock('../../../stores/app.js', () => ({ useAppStore: () => ({ showToast: showToastMock }) }))
-vi.mock('../../../api/accountManagement.js', () => ({ accountAPI: { previewReset: vi.fn() }, errorMessage: vi.fn(() => '操作失败') }))
+vi.mock('../../../api/accountManagement.js', () => ({
+  accountAPI: { previewReset: vi.fn(), policy: vi.fn() },
+  errorMessage: vi.fn(() => '操作失败'),
+}))
 
 function mountPage() {
   return mount(UserEditView, {
@@ -52,6 +64,7 @@ describe('管理员用户创建与编辑（AD03/AD04）', () => {
     vi.clearAllMocks()
     sessionStorage.clear()
     routeParams.id = '17'
+    accountAPI.policy.mockResolvedValue({ data: { encryption_ready: true, temporary_days: 7 } })
     administrativeAPI.listClasses.mockResolvedValue({ data: { items: [], total: 0 } })
     usersAPI.get.mockResolvedValue({
       data: { id: 17, username: '007', student_no: '007', role: 'student', real_name: '张同学', status: 'active' },
@@ -232,5 +245,138 @@ describe('管理员用户创建与编辑（AD03/AD04）', () => {
     await flushPromises()
     expect(usersAPI.update).toHaveBeenCalledWith(17, { role: 'teacher', student_no: null, reason: '转任助教教师' })
     wrapper.unmount()
+  })
+
+  it('新建用户时加密密钥未配置会提示并禁用学生提交，教师/管理员创建不受影响', async () => {
+    routeParams.id = 'new'
+    accountAPI.policy.mockResolvedValueOnce({ data: { encryption_ready: false, temporary_days: 7 } })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      expect(accountAPI.policy).toHaveBeenCalledTimes(1)
+      const alert = wrapper.get('.ue-key-alert')
+      expect(alert.text()).toContain('独立加密密钥尚未配置')
+      expect(alert.text()).toContain('教师/管理员创建不受影响')
+      const submit = wrapper.get('.form-card button[type="submit"]')
+      expect(submit.element.disabled).toBe(true)
+
+      await pickRole(wrapper, '教师')
+      expect(wrapper.find('.ue-key-alert').exists()).toBe(false)
+      expect(submit.element.disabled).toBe(false)
+
+      await pickRole(wrapper, '管理员')
+      expect(wrapper.find('.ue-key-alert').exists()).toBe(false)
+      expect(submit.element.disabled).toBe(false)
+
+      await pickRole(wrapper, '学生')
+      expect(wrapper.get('.ue-key-alert').text()).toContain('独立加密密钥尚未配置')
+      expect(submit.element.disabled).toBe(true)
+    } finally { wrapper.unmount() }
+  })
+
+  it('新建用户策略读取失败时静默容错，不阻断表单提交', async () => {
+    routeParams.id = 'new'
+    accountAPI.policy.mockRejectedValueOnce(new Error('policy unavailable'))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      expect(wrapper.find('.ue-key-alert').exists()).toBe(false)
+      expect(wrapper.get('.form-card button[type="submit"]').element.disabled).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('离开确认框支持保存后离开，保存成功更新基线且不重复触发路由跳转', async () => {
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await wrapper.get('#user-department').setValue('工程学院')
+      expect(hasDirtyDrafts()).toBe(true)
+      const navigate = vi.fn()
+      expect(requestNavigation(navigate, { actionLabel: '切换页面' })).toBe(false)
+      expect(useLeaveGuard().state.open).toBe(true)
+      expect(canSavePending()).toBe(true)
+
+      await saveDirtyAndLeave()
+      await flushPromises()
+      expect(usersAPI.update).toHaveBeenCalledWith(17, { department: '工程学院', reason: null })
+      expect(useLeaveGuard().state.open).toBe(false)
+      expect(hasDirtyDrafts()).toBe(false)
+      expect(pushMock).not.toHaveBeenCalled()
+      expect(navigate).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it('离开确认框保存失败或校验不通过时留在原页并展示错误', async () => {
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await wrapper.get('#user-department').setValue('软件学院')
+      usersAPI.update.mockRejectedValueOnce({
+        response: { data: { detail: { message: '院系保存被拒绝' } } },
+      })
+      const navigate = vi.fn()
+      expect(requestNavigation(navigate, { actionLabel: '切换页面' })).toBe(false)
+      await saveDirtyAndLeave()
+      await flushPromises()
+      expect(useLeaveGuard().state.open).toBe(true)
+      expect(useLeaveGuard().state.error).toContain('院系保存被拒绝')
+      expect(hasDirtyDrafts()).toBe(true)
+      expect(navigate).not.toHaveBeenCalled()
+      expect(wrapper.get('#user-department').element.value).toBe('软件学院')
+    } finally { wrapper.unmount() }
+  })
+
+  it('新建用户缺少必填项时保存后离开被校验拦截并保留错误', async () => {
+    routeParams.id = 'new'
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await wrapper.get('#user-real_name').setValue('许同学')
+      const navigate = vi.fn()
+      expect(requestNavigation(navigate, { actionLabel: '切换页面' })).toBe(false)
+      await saveDirtyAndLeave()
+      await flushPromises()
+      expect(useLeaveGuard().state.open).toBe(true)
+      expect(useLeaveGuard().state.error).toContain('学生必须填写学号')
+      expect(usersAPI.create).not.toHaveBeenCalled()
+      expect(navigate).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
+  it('重置非学生账号密码后即时刷新右栏密码状态', async () => {
+    usersAPI.get.mockResolvedValue({
+      data: { id: 17, username: 't_wang', role: 'teacher', real_name: '王老师', status: 'active' },
+    })
+    usersAPI.resetPassword.mockResolvedValue({
+      data: {
+        id: 17,
+        username: 't_wang',
+        role: 'teacher',
+        real_name: '王老师',
+        status: 'active',
+        must_change_password: true,
+        temporary_password_expires_at: '2026-12-31T08:00:00Z',
+      },
+    })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('需首次改密')
+      await wrapper.get('#reset-current-pwd').setValue('admin-current')
+      await wrapper.get('#reset-new-pwd').setValue('TempSecret123!')
+      await wrapper.get('#reset-reason').setValue('忘记密码，核实身份后重置')
+      await wrapper.get('.ue-reset-form').trigger('submit')
+      const dialog = wrapper.get('[role="dialog"]')
+      await dialog.get('.ws-btn-danger').trigger('click')
+      await flushPromises()
+      expect(usersAPI.resetPassword).toHaveBeenCalledWith(17, {
+        current_password: 'admin-current',
+        password: 'TempSecret123!',
+        reason: '忘记密码，核实身份后重置',
+      })
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+      expect(wrapper.text()).toContain('需首次改密')
+      expect(wrapper.text()).toContain('临时密码截止')
+    } finally { wrapper.unmount() }
   })
 })

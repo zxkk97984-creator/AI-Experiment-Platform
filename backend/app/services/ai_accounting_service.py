@@ -16,7 +16,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, false, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -612,6 +612,19 @@ def _module_from_grade(grade: CodeGrade) -> str:
     return "assignment"
 
 
+def _grade_module_condition(module: str | None):
+    """按模块归属过滤 CodeGrade 目标列；lab 等无独立评分目标的模块永不命中。"""
+    if not module:
+        return None
+    if module == "practice":
+        return CodeGrade.practice_submission_id.isnot(None)
+    if module == "exam":
+        return CodeGrade.exam_answer_id.isnot(None)
+    if module == "assignment":
+        return CodeGrade.submission_id.isnot(None)
+    return false()
+
+
 def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = None,
                 now: datetime | None = None) -> dict:
     current = as_utc(now) or utc_now()
@@ -643,11 +656,18 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
     ).all()
 
     # Independent grading results quality per module (review / teacher override).
+    # 模块筛选必须同时作用于质量汇总，不能只过滤 AiUsageLedger 台账。
+    grade_conditions = [CodeGrade.created_at >= _naive(since), CodeGrade.mode == "active"]
+    override_conditions = [GradeOverride.created_at >= _naive(since)]
+    module_grade_condition = _grade_module_condition(module)
+    if module_grade_condition is not None:
+        grade_conditions.append(module_grade_condition)
+        override_conditions.append(module_grade_condition)
     grade_rows = db.execute(
         select(
             CodeGrade.practice_submission_id, CodeGrade.exam_answer_id,
             CodeGrade.status, CodeGrade.needs_teacher_review,
-        ).where(CodeGrade.created_at >= _naive(since), CodeGrade.mode == "active")
+        ).where(*grade_conditions)
     ).all()
     quality: dict[str, dict] = {m: {"eligible_results": 0, "review_required": 0} for m in AI_MODULES}
     for practice_id, exam_answer_id, status, needs_review in grade_rows:
@@ -661,7 +681,7 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
     override_rows = db.execute(
         select(CodeGrade.practice_submission_id, CodeGrade.exam_answer_id, func.count(GradeOverride.id))
         .join(GradeOverride, GradeOverride.code_grade_id == CodeGrade.id)
-        .where(GradeOverride.created_at >= _naive(since))
+        .where(*override_conditions)
         .group_by(CodeGrade.practice_submission_id, CodeGrade.exam_answer_id)
     ).all()
     for practice_id, exam_answer_id, count in override_rows:

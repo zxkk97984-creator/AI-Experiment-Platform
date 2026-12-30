@@ -232,4 +232,29 @@ describe('管理员管理概览（AD01/AD76）', () => {
     expect(wrapper.text()).toContain('暂无法读取变更记录')
     expect(wrapper.text()).not.toContain('暂无变更记录')
   })
+
+  it('运维、教务与 AI 治理审计动作显示中文标题并链接到对应管理页', async () => {
+    accountAPI.audit.mockResolvedValue({
+      data: {
+        total: 4,
+        items: [
+          { id: 11, actor_id: 907, action: 'ops.alert.acknowledge', target_type: 'alert', target_id: '3', reason: null, created_at: '2026-10-26T08:00:00Z' },
+          { id: 12, actor_id: 907, action: 'term.reopen', target_type: 'term', target_id: '1', reason: null, created_at: '2026-10-26T07:00:00Z' },
+          { id: 13, actor_id: 907, action: 'ai.bill.reconcile', target_type: 'ai_bill', target_id: '1', reason: null, created_at: '2026-10-26T06:00:00Z' },
+          { id: 14, actor_id: 907, action: 'custom.unknown', target_type: 'x', target_id: '1', reason: null, created_at: '2026-10-26T05:00:00Z' },
+        ],
+      },
+    })
+    const wrapper = await mountPage()
+    const audit = wrapper.get('.adm-section-audit')
+    expect(audit.text()).toContain('确认告警')
+    expect(audit.text()).toContain('重新开放学期')
+    expect(audit.text()).toContain('核销 AI 账单')
+    expect(audit.text()).toContain('其他管理操作（custom.unknown）')
+    const hrefs = audit.findAll('a').map(a => a.attributes('href'))
+    expect(hrefs).toContain('/admin/alerts')
+    expect(hrefs).toContain('/admin/academics')
+    expect(hrefs).toContain('/admin/ai-governance')
+    wrapper.unmount()
+  })
 })

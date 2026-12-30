@@ -292,7 +292,7 @@ function requestDelete(course) {
     title: '删除课程',
     confirmText: '确认删除',
     danger: true,
-    message: `删除“${course.title}”（${courseCode(course)}）后将无法恢复，相关章节、课时与资料关联会一并移除。如已有学生学习记录，请改用归档或先核对影响范围。`,
+    message: `“删除”会将“${course.title}”（${courseCode(course)}）归档为已归档状态：归档后学生不可见，已有成绩快照与历史保留；可在课程管理的「已归档」列表中查看，并随时恢复为草稿。`,
   }
 }
 

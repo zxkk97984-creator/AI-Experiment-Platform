@@ -94,6 +94,8 @@ const packageData = [
 ]
 
 function mockAll() {
+  // 每个用例默认回到旧模式（未提供 getEditorOptions），需要验证 V2 探测的用例自行赋值。
+  environmentsAPI.getEditorOptions = undefined
   labsAPI.runtime.mockResolvedValue({
     data: {
       enabled: true, training_concurrency: 2, total_cpus: 8, total_memory_mb: 16384,
@@ -110,7 +112,7 @@ function mockAll() {
   })
 }
 
-async function mountPage(url = '/admin/environments') {
+async function mountPageWithRouter(url = '/admin/environments') {
   const router = createRouter({
     history: createMemoryHistory(),
     routes: [{ path: '/admin/environments', component: EnvironmentManageView }],
@@ -128,7 +130,11 @@ async function mountPage(url = '/admin/environments') {
     },
   })
   await flushPromises()
-  return wrapper
+  return { wrapper, router }
+}
+
+async function mountPage(url = '/admin/environments') {
+  return (await mountPageWithRouter(url)).wrapper
 }
 
 beforeEach(() => {
@@ -326,5 +332,82 @@ describe('EnvironmentManageView 环境档位交互', () => {
     expect(buildBtns.length).toBeGreaterThan(0)
     await buildBtns[0].trigger('click')
     expect(environmentsAPI2.createBuild).toHaveBeenCalled()
+  })
+})
+
+describe('EnvironmentManageView 缺陷回归', () => {
+  it('非法 ?tab=xxx 自动规整回默认环境档位并同步左侧高亮', async () => {
+    const { wrapper, router } = await mountPageWithRouter('/admin/environments?tab=not-a-tab')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/admin/environments')
+    expect(router.currentRoute.value.query.tab).toBeUndefined()
+    const activeTab = wrapper.findAll('.tab-btn').find(t => t.classes().includes('is-active'))
+    expect(activeTab).toBeTruthy()
+    expect(activeTab.text()).toContain('环境档位')
+    expect(wrapper.text()).toContain('Python 基础')
+  })
+
+  it('?tab=resources 与 ?tab=builds 初始化不盲目请求 editor-options', async () => {
+    environmentsAPI.getEditorOptions = vi.fn().mockRejectedValue({ response: { status: 409 } })
+    const resources = await mountPage('/admin/environments?tab=resources')
+    expect(environmentsAPI.getEditorOptions).not.toHaveBeenCalled()
+    expect(resources.text()).toContain('实验训练资源与队列')
+    const builds = await mountPage('/admin/environments?tab=builds')
+    await flushPromises()
+    expect(environmentsAPI.getEditorOptions).not.toHaveBeenCalled()
+    expect(builds.text()).toContain('构建任务')
+  })
+
+  it('?tab=packages 的 editor-options 探测结果模块级缓存一次，旧模式保持可编辑', async () => {
+    environmentsAPI.getEditorOptions = vi.fn().mockRejectedValue({ response: { status: 409 } })
+    const { wrapper } = await mountPageWithRouter('/admin/environments?tab=packages')
+    await flushPromises()
+    expect(environmentsAPI.getEditorOptions).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.create-pkg-btn').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('本页仅用于只读审计')
+    const buildTab = wrapper.findAll('.tab-btn').find(t => t.text().includes('构建任务'))
+    await buildTab.trigger('click')
+    await flushPromises()
+    const pkgTab = wrapper.findAll('.tab-btn').find(t => t.text().includes('库清单'))
+    await pkgTab.trigger('click')
+    await flushPromises()
+    expect(environmentsAPI.getEditorOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('V2 模式下 ?tab=packages 库清单严格只读', async () => {
+    environmentsAPI.getEditorOptions = vi.fn().mockResolvedValue({ data: { python_versions: ['3.12'] } })
+    const { wrapper } = await mountPageWithRouter('/admin/environments?tab=packages')
+    await flushPromises()
+    expect(environmentsAPI.getEditorOptions).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('.create-pkg-btn').exists()).toBe(false)
+    expect(wrapper.text()).toContain('只读')
+    expect(wrapper.text()).toContain('本页仅用于只读审计')
+  })
+
+  it('新建环境档位空提交/缺必填项显示明确中文内联错误', async () => {
+    const wrapper = await mountPage()
+    await wrapper.findAll('button').find(b => b.text() === '新建档位').trigger('click')
+    await wrapper.findAll('button').find(b => b.text() === '确认创建').trigger('click')
+    await flushPromises()
+    expect(environmentsAPI.createProfile).not.toHaveBeenCalled()
+    expect(wrapper.find('.create-error').text()).toContain('请填写')
+    await wrapper.find('input[name="slug"]').setValue('torch-cpu')
+    await wrapper.findAll('button').find(b => b.text() === '确认创建').trigger('click')
+    expect(wrapper.find('.create-error').text()).toContain('展示名')
+    expect(environmentsAPI.createProfile).not.toHaveBeenCalled()
+  })
+
+  it('新建库条目空提交/缺必填项显示明确中文内联错误', async () => {
+    const wrapper = await mountPage()
+    await wrapper.findAll('.tab-btn').find(t => t.text().includes('库清单')).trigger('click')
+    await wrapper.find('.create-pkg-btn').trigger('click')
+    await wrapper.find('.pkg-form .submit-btn').trigger('click')
+    await flushPromises()
+    expect(environmentsAPI.createPackage).not.toHaveBeenCalled()
+    expect(wrapper.find('.form-error').text()).toContain('请填写包名与版本')
+    await wrapper.find('.pkg-form input[name="pip_name"]').setValue('scipy')
+    await wrapper.find('.pkg-form .submit-btn').trigger('click')
+    expect(wrapper.find('.form-error').text()).toContain('版本')
+    expect(environmentsAPI.createPackage).not.toHaveBeenCalled()
   })
 })

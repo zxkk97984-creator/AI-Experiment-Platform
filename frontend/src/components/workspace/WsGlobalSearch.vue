@@ -99,7 +99,7 @@ function resetState({ clearQuery = false } = {}) {
 
 function close() {
   composing = false
-  resetState()
+  resetState({ clearQuery: true })
   emit('update:modelValue', false)
 }
 
@@ -199,7 +199,7 @@ watch(() => props.modelValue, open => {
     nextTick(() => inputRef.value?.focus?.())
   } else {
     composing = false
-    resetState()
+    resetState({ clearQuery: true })
   }
 })
 

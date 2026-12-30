@@ -3,9 +3,14 @@ import { flushPromises, mount } from '@vue/test-utils'
 
 const assuranceMock = vi.hoisted(() => vi.fn())
 const pushMock = vi.hoisted(() => vi.fn())
+const routeState = vi.hoisted(() => ({
+  path: '/teacher/exams/7/assurance',
+  query: {},
+  params: { id: '7' },
+}))
 
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ query: {}, params: { id: '1' } }),
+  useRoute: () => routeState,
   useRouter: () => ({ push: pushMock, replace: vi.fn() }),
 }))
 vi.mock('../../../api/exams.js', () => ({
@@ -62,6 +67,8 @@ function mountView(examId = 7) {
 describe('ExamAssuranceView', () => {
   beforeEach(() => {
     assuranceMock.mockReset()
+    pushMock.mockReset()
+    routeState.path = '/teacher/exams/7/assurance'
     assuranceMock.mockResolvedValue({ data: payload })
   })
 
@@ -135,5 +142,20 @@ describe('ExamAssuranceView', () => {
     resolveSlow({ data: { ...payload, title: '过期场次' } })
     await flushPromises()
     expect(wrapper.text()).not.toContain('过期场次')
+  })
+
+  it('管理员路由下点击「返回运行监控」跳转到运行监控考试保障深链', async () => {
+    routeState.path = '/admin/exams/33/assurance'
+    assuranceMock.mockResolvedValue({ data: { ...payload, exam_id: 33, title: '期末统考' } })
+    const wrapper = mountView(33)
+    await flushPromises()
+    expect(assuranceMock).toHaveBeenCalledWith(33)
+    const back = wrapper.findAll('button').find(b => b.text() === '返回运行监控')
+    expect(back).toBeTruthy()
+    await back.trigger('click')
+    expect(pushMock).toHaveBeenCalledWith({
+      path: '/admin/monitoring',
+      query: { tab: 'exams', exam: '33' },
+    })
   })
 })

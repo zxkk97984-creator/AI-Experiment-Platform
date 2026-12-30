@@ -241,6 +241,7 @@ async function save({ throwOnError = false } = {}) {
 }
 
 function publish() {
+  if (isArchived.value) return
   if (!busy.value && buildPayload()) pendingAction.value = 'publish'
 }
 
@@ -256,6 +257,7 @@ function archive() {
 async function confirmAction() {
   const action = pendingAction.value
   if (!action || busy.value) return
+  if (action === 'publish' && isArchived.value) return
   actionBusy.value = true
   let createdId
   try {
@@ -404,7 +406,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="ws-btn ws-btn-primary"
-                :disabled="busy"
+                :disabled="busy || isArchived"
                 @click="publish"
               >
                 {{ problem?.status === 'published' ? '重新发布' : '发布' }}
@@ -446,7 +448,7 @@ onBeforeUnmount(() => {
             title="AI 评分标准未就绪"
             assertive
           >
-            缺少：{{ missingRequirementsText(aiMissing) || '评分标准或评分版本' }}。切换到 AI 综合判题前必须补齐，否则全局切换会被拒绝。
+            {{ missingRequirementsText(aiMissing) || '缺少评分标准或评分版本' }}。切换到 AI 综合判题前必须补齐，否则全局切换会被拒绝。
           </PracticeNotice>
 
           <div class="edit-split">

@@ -176,8 +176,18 @@ const loaders = {
 }
 
 function loadTab(tab = activeTab.value) {
-  if (tab === 'exams' && selectedExamId.value) loaders.examDetail()
-  else if (tab === 'trace') {
+  if (tab === 'exams') {
+    // 深链/返回进入场次详情时，列表与详情可能都尚未加载；两者都要请求，
+    // 否则列表为空导致模板只渲染详情时缺少必要的加载与错误兜底。
+    if (selectedExamId.value) {
+      if (!blocks.exams.data && !blocks.exams.loading) loaders.exams()
+      loaders.examDetail()
+    } else {
+      loaders.exams()
+    }
+    return
+  }
+  if (tab === 'trace') {
     if (traceInput.value.trim()) loaders.trace()
   } else if (tab === 'overview' || loaders[tab]) loaders[tab]()
 }
@@ -221,6 +231,7 @@ function backToExamList() {
   selectedExamId.value = null
   blocks.examDetail.data = null
   syncQuery()
+  if (!blocks.exams.data && !blocks.exams.loading) loaders.exams()
 }
 
 function submitTrace() {
@@ -425,7 +436,14 @@ watch(() => route.query, (query) => {
   }
   if (query.exam && Number(query.exam) !== selectedExamId.value) {
     selectedExamId.value = Number(query.exam)
-    if (activeTab.value === 'exams') loaders.examDetail()
+    if (activeTab.value === 'exams') {
+      if (!blocks.exams.data && !blocks.exams.loading) loaders.exams()
+      loaders.examDetail()
+    }
+  } else if (!query.exam && selectedExamId.value) {
+    selectedExamId.value = null
+    blocks.examDetail.data = null
+    if (activeTab.value === 'exams' && !blocks.exams.data && !blocks.exams.loading) loaders.exams()
   }
   if (typeof query.request_id === 'string' && query.request_id !== traceInput.value) {
     traceInput.value = query.request_id
@@ -1059,24 +1077,18 @@ onBeforeUnmount(() => {
 
       <!-- 考试保障 -->
       <section v-if="activeTab === 'exams'" class="mon-panel" role="tabpanel" aria-label="考试保障">
-        <div v-if="blocks.exams.loading && !examsData" class="mon-state" role="status">正在加载考试保障视图…</div>
-        <div v-else-if="blocks.exams.error && !examsData" class="ws-alert is-danger" role="alert">
-          <span>{{ blocks.exams.error }}</span>
-          <button type="button" class="ws-btn ws-btn-sm" @click="loaders.exams">重试</button>
-        </div>
-        <template v-else-if="examsData">
-          <div v-if="selectedExamId" class="mon-card">
-            <div class="mon-detail-head">
-              <button type="button" class="ws-btn ws-btn-sm" @click="backToExamList">返回考试列表</button>
-              <button type="button" class="ws-btn ws-btn-sm" @click="loaders.examDetail">刷新</button>
-            </div>
-            <div v-if="blocks.examDetail.loading && !examDetail" class="mon-state" role="status">正在加载场次详情…</div>
-            <div v-else-if="blocks.examDetail.error && !examDetail" class="ws-alert is-danger" role="alert">
-              <span>{{ blocks.examDetail.error }}</span>
-              <button type="button" class="ws-btn ws-btn-sm" @click="loaders.examDetail">重试</button>
-            </div>
-            <template v-else-if="examDetail">
-              <h2 class="ws-section-title">{{ examDetail.title }} · 场次保障</h2>
+        <div v-if="selectedExamId" class="mon-card">
+          <div class="mon-detail-head">
+            <button type="button" class="ws-btn ws-btn-sm" @click="backToExamList">返回考试列表</button>
+            <button type="button" class="ws-btn ws-btn-sm" @click="loaders.examDetail">刷新</button>
+          </div>
+          <div v-if="blocks.examDetail.loading && !examDetail" class="mon-state" role="status">正在加载场次详情…</div>
+          <div v-else-if="blocks.examDetail.error && !examDetail" class="ws-alert is-danger" role="alert">
+            <span>{{ blocks.examDetail.error }}</span>
+            <button type="button" class="ws-btn ws-btn-sm" @click="loaders.examDetail">重试</button>
+          </div>
+          <template v-else-if="examDetail">
+            <h2 class="ws-section-title">{{ examDetail.title }} · 场次保障</h2>
               <div class="mon-stat-grid">
                 <div class="mon-stat"><span class="ws-muted">应考</span><strong class="ws-mono">{{ examCount(examDetail, 'expected') }}</strong><small>已开考 {{ examCount(examDetail, 'started') }}</small></div>
                 <div class="mon-stat"><span class="ws-muted">作答中</span><strong class="ws-mono">{{ examCount(examDetail, 'in_progress') }}</strong><small>无作答变化 {{ examCount(examDetail, 'no_change') }}</small></div>
@@ -1155,9 +1167,15 @@ onBeforeUnmount(() => {
                 </table>
               </div>
             </template>
+            <div v-else class="mon-state" role="status">正在加载场次详情…</div>
           </div>
-
-          <div v-else class="mon-card">
+        <template v-else>
+          <div v-if="blocks.exams.loading && !examsData" class="mon-state" role="status">正在加载考试保障视图…</div>
+          <div v-else-if="blocks.exams.error && !examsData" class="ws-alert is-danger" role="alert">
+            <span>{{ blocks.exams.error }}</span>
+            <button type="button" class="ws-btn ws-btn-sm" @click="loaders.exams">重试</button>
+          </div>
+          <div v-else-if="examsData" class="mon-card">
             <div class="ws-table-wrap" tabindex="0" role="region" aria-label="考试列表">
               <table class="ws-table is-stackable">
                 <thead>
@@ -1193,6 +1211,7 @@ onBeforeUnmount(() => {
               </table>
             </div>
           </div>
+          <div v-else class="mon-state" role="status">正在加载考试保障视图…</div>
         </template>
       </section>
 
@@ -1617,6 +1636,7 @@ button.mon-stat:hover { border-color: var(--ws-primary); }
   .mon-chart-grid { grid-template-columns: 1fr; }
   .mon-service-states { grid-template-columns: 1fr; }
   .mon-trace-form { flex-direction: column; align-items: stretch; }
+  .mon-trace-field { flex: 0 0 auto; width: 100%; }
   .mon-tab { min-height: var(--ws-touch-h, 44px); }
 }
 </style>

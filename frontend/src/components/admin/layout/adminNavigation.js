@@ -106,40 +106,45 @@ export const ADMIN_MODULE_SWITCHER = [
   { key: 'account', label: '个人中心', to: '/account/profile', dividerBefore: true },
 ]
 
+function matchesAdminPath(path, prefix) {
+  return path === prefix || path.startsWith(`${prefix}/`)
+}
+
 export function resolveAdminModule(route, explicitMode = '') {
   if (explicitMode) return explicitMode
   const path = route?.path || ''
-  if (path.startsWith('/account/')) return 'account'
+  if (matchesAdminPath(path, '/account')) return 'account'
   if (path === '/admin' || path === '/admin/') return 'overview'
   if (
-    path.startsWith('/admin/users')
-    || path.startsWith('/admin/accounts')
-    || path.startsWith('/admin/batches')
-    || path.startsWith('/admin/account-security')
+    matchesAdminPath(path, '/admin/users')
+    || matchesAdminPath(path, '/admin/accounts')
+    || matchesAdminPath(path, '/admin/batches')
   ) return 'users'
-  if (path.startsWith('/admin/academics') || path.startsWith('/admin/offerings')) return 'academics'
+  if (matchesAdminPath(path, '/admin/academics') || matchesAdminPath(path, '/admin/offerings')) return 'academics'
+  // 考试运行保障页从运行监控进入并返回监控，归属系统模块；其余考试页面归属课程与考试。
+  if (/^\/admin\/exams\/[^/]+\/assurance\/?$/.test(path)) return 'system'
   if (
-    path.startsWith('/admin/courses')
-    || path.startsWith('/admin/experiments')
-    || path.startsWith('/admin/exams')
-    || path.startsWith('/admin/assignments')
-    || path.startsWith('/admin/materials')
-    || path.startsWith('/admin/gradebook')
+    matchesAdminPath(path, '/admin/courses')
+    || matchesAdminPath(path, '/admin/experiments')
+    || matchesAdminPath(path, '/admin/exams')
+    || matchesAdminPath(path, '/admin/assignments')
+    || matchesAdminPath(path, '/admin/materials')
+    || matchesAdminPath(path, '/admin/gradebook')
   ) return 'courses'
   if (
-    path.startsWith('/admin/submissions')
-    || path.startsWith('/admin/judge-submissions')
-    || path.startsWith('/admin/ai-grading')
+    matchesAdminPath(path, '/admin/submissions')
+    || matchesAdminPath(path, '/admin/judge-submissions')
+    || matchesAdminPath(path, '/admin/ai-grading')
   ) return 'submissions'
-  if (path.startsWith('/admin/practice')) return 'practice'
+  if (matchesAdminPath(path, '/admin/practice')) return 'practice'
   if (
-    path.startsWith('/admin/environments')
-    || path.startsWith('/admin/logs')
-    || path.startsWith('/admin/monitoring')
-    || path.startsWith('/admin/alerts')
-    || path.startsWith('/admin/task-recovery')
-    || path.startsWith('/admin/ai-governance')
-    || path.startsWith('/admin/exams/')
+    matchesAdminPath(path, '/admin/environments')
+    || matchesAdminPath(path, '/admin/logs')
+    || matchesAdminPath(path, '/admin/monitoring')
+    || matchesAdminPath(path, '/admin/alerts')
+    || matchesAdminPath(path, '/admin/task-recovery')
+    || matchesAdminPath(path, '/admin/ai-governance')
+    || matchesAdminPath(path, '/admin/account-security')
   ) return 'system'
   return 'overview'
 }
@@ -215,17 +220,6 @@ export const ADMIN_SIDEBAR_GROUPS = {
           label: '批次记录',
           to: { path: '/admin/accounts', query: { tab: 'batches' } },
           match: r => (r.path === '/admin/accounts' && r.query?.tab === 'batches') || r.path.startsWith('/admin/batches/'),
-        },
-      ],
-    },
-    {
-      label: '安全管理',
-      items: [
-        {
-          key: 'security',
-          label: '密码策略与审计',
-          to: '/admin/account-security',
-          match: r => r.path.startsWith('/admin/account-security'),
         },
       ],
     },
@@ -454,6 +448,17 @@ export const ADMIN_SIDEBAR_GROUPS = {
           label: '系统日志',
           to: '/admin/logs',
           match: r => r.path.startsWith('/admin/logs'),
+        },
+      ],
+    },
+    {
+      label: '安全与审计',
+      items: [
+        {
+          key: 'security',
+          label: '账号安全与审计',
+          to: '/admin/account-security',
+          match: r => r.path.startsWith('/admin/account-security'),
         },
       ],
     },

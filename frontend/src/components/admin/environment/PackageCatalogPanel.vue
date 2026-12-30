@@ -97,14 +97,22 @@ function canDeactivatePkg(pkg) {
 }
 
 async function handleCreate() {
-  if (props.readOnly || saving.value || !createForm.value.pip_name.trim() || !createForm.value.locked_version.trim()) return
-  saving.value = true
+  if (props.readOnly || saving.value) return
   formError.value = ''
   formFieldErrors.value = []
+  const pipName = createForm.value.pip_name.trim()
+  const lockedVersion = createForm.value.locked_version.trim()
+  if (!pipName || !lockedVersion) {
+    formError.value = '请填写包名与版本'
+    if (!pipName) formFieldErrors.value.push({ path: '包名', code: 'required', message: '必填' })
+    if (!lockedVersion) formFieldErrors.value.push({ path: '版本', code: 'required', message: '必填' })
+    return
+  }
+  saving.value = true
   try {
     await environmentsAPI.createPackage({
-      pip_name: createForm.value.pip_name.trim(),
-      locked_version: createForm.value.locked_version.trim(),
+      pip_name: pipName,
+      locked_version: lockedVersion,
       import_names: parseList(createForm.value.import_names),
       category_tags: parseList(createForm.value.category_tags),
       source_key: createForm.value.source_key,

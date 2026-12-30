@@ -40,6 +40,12 @@ const summary = computed(() => overview.value?.summary || {})
 const modules = computed(() => overview.value?.items || [])
 const budgetsActive = computed(() => budgets.value.filter(b => b.active !== false))
 
+// 后端 ai_accounting_service 目前产出 pending / matched 两种状态。
+const RECONCILIATION_STATUS_LABELS = { pending: '待核对', matched: '已匹配', adjusted: '已调整' }
+function reconciliationStatusLabel(value) {
+  return RECONCILIATION_STATUS_LABELS[value] || value || '—'
+}
+
 function stamp(value) { return value ? formatDateTime(value, { seconds: true }) : '—' }
 function number(value) { return value == null ? '—' : new Intl.NumberFormat('zh-CN').format(Number(value) || 0) }
 function percent(value) { return value == null ? '无样本' : `${(Number(value) * 100).toFixed(1)}%` }
@@ -101,6 +107,8 @@ async function runAction(fn, notice) {
 }
 
 function createPricing() {
+  actionError.value = ''
+  actionNotice.value = ''
   if (!pricingForm.model.trim() || !pricingForm.version.trim()) {
     actionError.value = '模型与计价版本必填'
     return
@@ -114,23 +122,58 @@ function createPricing() {
   }), '已新增计价版本（已使用版本保留原值）')
 }
 
+function parseAlertRatios(raw) {
+  const message = '提醒比例必须为逗号分隔的正数（如 0.8,1.0）'
+  const parts = String(raw ?? '').split(',').map(v => v.trim()).filter(Boolean)
+  if (!parts.length) return { ratios: null, normalized: '', error: message }
+  const ratios = []
+  for (const part of parts) {
+    const value = Number(part)
+    if (!Number.isFinite(value) || value <= 0) return { ratios: null, normalized: '', error: message }
+    if (!ratios.includes(value)) ratios.push(value)
+  }
+  ratios.sort((a, b) => a - b)
+  return { ratios, normalized: ratios.join(','), error: '' }
+}
+
 function saveBudget() {
-  const ratios = String(budgetForm.alert_ratios || '').split(',').map(v => Number(v.trim())).filter(v => Number.isFinite(v) && v > 0)
-  runAction(() => client.put('/ai-grading/governance/budgets', {
-    scope: budgetForm.scope.trim() || 'global', currency: budgetForm.currency,
-    timezone: budgetForm.timezone || 'UTC', period: budgetForm.period,
-    amount: Number(budgetForm.amount), alert_ratios: ratios.length ? ratios : [0.8, 1.0],
-  }), '预算配置已保存')
+  actionError.value = ''
+  actionNotice.value = ''
+  const { ratios, normalized, error: ratiosError } = parseAlertRatios(budgetForm.alert_ratios)
+  if (ratiosError) {
+    actionError.value = ratiosError
+    return
+  }
+  runAction(async () => {
+    await client.put('/ai-grading/governance/budgets', {
+      scope: budgetForm.scope.trim() || 'global', currency: budgetForm.currency,
+      timezone: budgetForm.timezone || 'UTC', period: budgetForm.period,
+      amount: Number(budgetForm.amount), alert_ratios: ratios,
+    })
+    budgetForm.alert_ratios = normalized
+  }, '预算配置已保存')
 }
 
 function createReconciliation() {
+  actionError.value = ''
+  actionNotice.value = ''
   if (!reconcileForm.period_start || !reconcileForm.period_end) {
     actionError.value = '请填写结算区间起止时间'
     return
   }
+  const start = new Date(reconcileForm.period_start)
+  const end = new Date(reconcileForm.period_end)
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+    actionError.value = '结算区间时间格式无效'
+    return
+  }
+  if (end <= start) {
+    actionError.value = '结算结束时间必须晚于开始时间'
+    return
+  }
   runAction(() => client.post('/ai-grading/governance/reconciliations', {
-    period_start: new Date(reconcileForm.period_start).toISOString(),
-    period_end: new Date(reconcileForm.period_end).toISOString(),
+    period_start: start.toISOString(),
+    period_end: end.toISOString(),
     provider: reconcileForm.provider, model: reconcileForm.model,
     provider_usage: {
       amount: Number(reconcileForm.provider_amount) || 0,
@@ -289,7 +332,7 @@ onMounted(load)
 
         <section class="aig-card">
           <h2 class="ws-section-title">预算与提醒</h2>
-          <form class="aig-form" @submit.prevent="saveBudget">
+          <form class="aig-form" novalidate @submit.prevent="saveBudget">
             <label class="aig-field"><span>范围</span><input v-model="budgetForm.scope" class="ws-input" placeholder="global / module:exam"></label>
             <label class="aig-field"><span>周期</span>
               <select v-model="budgetForm.period" class="ws-input"><option value="daily">每日</option><option value="monthly">每月</option></select>
@@ -328,7 +371,7 @@ onMounted(load)
 
         <section class="aig-card">
           <h2 class="ws-section-title">计价版本</h2>
-          <form class="aig-form" @submit.prevent="createPricing">
+          <form class="aig-form" novalidate @submit.prevent="createPricing">
             <label class="aig-field"><span>供应方</span><input v-model="pricingForm.provider" class="ws-input" required></label>
             <label class="aig-field"><span>模型</span><input v-model="pricingForm.model" class="ws-input" required></label>
             <label class="aig-field"><span>币种</span><input v-model="pricingForm.currency" class="ws-input"></label>
@@ -368,7 +411,7 @@ onMounted(load)
 
         <section class="aig-card">
           <h2 class="ws-section-title">供应方账单核对</h2>
-          <form class="aig-form" @submit.prevent="createReconciliation">
+          <form class="aig-form" novalidate @submit.prevent="createReconciliation">
             <label class="aig-field"><span>区间开始</span><input v-model="reconcileForm.period_start" class="ws-input" type="datetime-local" required></label>
             <label class="aig-field"><span>区间结束</span><input v-model="reconcileForm.period_end" class="ws-input" type="datetime-local" required></label>
             <label class="aig-field"><span>供应方</span><input v-model="reconcileForm.provider" class="ws-input"></label>
@@ -382,21 +425,22 @@ onMounted(load)
           <div class="ws-table-wrap" tabindex="0" role="region" aria-label="账单核对记录">
             <table class="ws-table is-stackable">
               <thead>
-                <tr><th scope="col">区间</th><th scope="col">供应方</th><th scope="col">模型</th><th scope="col">账单金额</th><th scope="col">平台估算</th><th scope="col">差异</th><th scope="col">缺失用量</th><th scope="col">状态</th><th scope="col">调整依据</th></tr>
+                <tr><th scope="col">区间</th><th scope="col">供应方</th><th scope="col">模型</th><th scope="col">账单金额</th><th scope="col">平台估算</th><th scope="col">调整金额</th><th scope="col">差异</th><th scope="col">缺失用量</th><th scope="col">状态</th><th scope="col">调整依据</th></tr>
               </thead>
               <tbody>
                 <tr v-for="row in reconciliations" :key="row.id">
                   <td data-label="区间">{{ stamp(row.period_start) }} ~ {{ stamp(row.period_end) }}</td>
                   <td data-label="供应方">{{ row.provider || '—' }}</td>
                   <td data-label="模型" class="ws-mono">{{ row.model || '—' }}</td>
-                  <td data-label="账单金额" class="is-numeric">{{ row.provider_usage?.amount ?? '—' }}</td>
-                  <td data-label="平台估算" class="is-numeric">{{ row.platform_estimated }}</td>
-                  <td data-label="差异" class="is-numeric">{{ row.difference ?? '—' }}</td>
+                  <td data-label="账单金额" class="is-numeric">{{ money(row.provider_usage?.amount, row.currency || 'CNY') }}</td>
+                  <td data-label="平台估算" class="is-numeric">{{ money(row.platform_estimated, row.currency || 'CNY') }}</td>
+                  <td data-label="调整金额" class="is-numeric">{{ money(row.adjustment, row.currency || 'CNY') }}</td>
+                  <td data-label="差异" class="is-numeric">{{ money(row.difference, row.currency || 'CNY') }}</td>
                   <td data-label="缺失用量" class="is-numeric">{{ row.missing_usage_count }}</td>
-                  <td data-label="状态">{{ row.status }}</td>
+                  <td data-label="状态">{{ reconciliationStatusLabel(row.status) }}</td>
                   <td data-label="调整依据">{{ row.adjustment_reason || '—' }}</td>
                 </tr>
-                <tr v-if="!reconciliations.length"><td colspan="9" class="ws-muted aig-empty-cell">暂无账单核对记录。</td></tr>
+                <tr v-if="!reconciliations.length"><td colspan="10" class="ws-muted aig-empty-cell">暂无账单核对记录。</td></tr>
               </tbody>
             </table>
           </div>
@@ -435,6 +479,7 @@ onMounted(load)
 @media (max-width: 720px) {
   .aig-form { flex-direction: column; align-items: stretch; }
   .aig-field { min-width: 0; }
+  .aig-grow { flex: 0 0 auto; width: 100%; }
   .aig-actions { width: 100%; }
 }
 </style>
