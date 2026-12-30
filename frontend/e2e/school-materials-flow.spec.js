@@ -26,8 +26,14 @@ async function scopedFixture(page, role, owner = false) {
     if (path === '/offerings/9/chapter-activity-options') return reply([{target_type:'assignment',target_id:10,title:'本班课后练习',status:'published'}])
     if (path === '/courses/1/materials' && request.method() === 'GET') {
       if (state.unavailable) return route.fulfill({status:503,json:{detail:{message:'资料服务暂时不可用'}}})
-      const rows = state.rows.filter(row => role !== 'student' || row.status === 'published')
-      return reply({items:rows,total:rows.length,page:1,page_size:50,can_edit:owner,ordinary_max_bytes:state.ordinaryLimit,large_max_bytes:state.largeLimit})
+      const query = url.searchParams, category = query.get('category')
+      const pageNo = Number(query.get('page') || 1), size = Number(query.get('page_size') || 50)
+      const rows = state.rows.filter(row => (role !== 'student' || row.status === 'published')
+        && (!category || row.category === category)
+        && (!query.get('chapter_id') || String(row.chapter_id) === query.get('chapter_id'))
+        && (!query.get('q') || row.title.includes(query.get('q'))))
+      return reply({items:rows.slice((pageNo - 1) * size, pageNo * size),total:rows.length,page:pageNo,page_size:size,
+        can_edit:owner,ordinary_max_bytes:state.ordinaryLimit,large_max_bytes:state.largeLimit})
     }
     if (path === '/courses/1/materials' && request.method() === 'POST') {
       const body = request.postDataJSON(); state.writes.push({path,body})
@@ -52,6 +58,38 @@ async function scopedFixture(page, role, owner = false) {
     return route.fallback()
   })
   return state
+}
+
+for (const [role, width] of [['student', 390], ['teacher', 1280]]) {
+  test(`${role} 资料类型筛选可直接找到下一页的视频 ${width}`, async ({page}) => {
+    await page.setViewportSize({width,height:900})
+    const state = await scopedFixture(page, role)
+    const sample = state.rows[0]
+    state.rows = [...Array.from({length:50}, (_, i) => ({...sample, id: i + 100, title: `实验讲义 ${i}`})),
+      {...sample, id:200, title:'实验完整演示', category:'video'}]
+    const listing = (category = null) => page.waitForResponse(response => {
+      const url = new URL(response.url())
+      return url.pathname === '/api/v1/courses/1/materials' && response.status() === 200
+        && url.searchParams.get('category') === category
+    })
+    await Promise.all([listing(), page.goto(role === 'student' ? '/student/courses/1?tab=materials&offering_id=9'
+      : '/teacher/courses/1/manage?tab=materials&offering_id=9')])
+    await expect(page.getByText('实验讲义 0', {exact:true})).toBeVisible()
+    await expect(page.getByText('实验完整演示', {exact:true})).toHaveCount(0)
+    const type = page.getByLabel('资料类型')
+    await Promise.all([listing('video'), type.selectOption('video')])
+    await expect(page.getByText('实验完整演示', {exact:true})).toBeVisible({timeout:5000})
+    await expect(page.locator('.activity-row').getByText('本班课后练习', {exact:true})).toBeVisible()
+    await expect(page.getByText('1 份资料 · 1 项活动', {exact:true})).toBeVisible()
+    await expect(page.getByRole('button', {name:'下一页',exact:true})).toHaveCount(0)
+    await Promise.all([listing(), type.selectOption('all')])
+    await page.getByRole('button', {name:'下一页',exact:true}).click()
+    await expect(page.getByText('第 2 页 · 51 份资料')).toBeVisible()
+    await Promise.all([listing('lecture'), type.selectOption('lecture')])
+    await expect(page.getByText('实验讲义 0', {exact:true})).toBeVisible()
+    await expect(page.getByText('实验完整演示', {exact:true})).toHaveCount(0)
+    await checkLayout(page)
+  })
 }
 
 async function checkLayout(page) {

@@ -47,6 +47,28 @@ from app.models import User
 from app.security import hash_password
 
 
+def pytest_collection_modifyitems(config, items):
+    """CI partitions the same collection by file, keeping fixture groups together."""
+    # Nested pytest subprocesses (e.g. sample submissions) need their own full suite.
+    shard = os.environ.pop("DAI_PYTEST_SHARD", None)
+    if shard is None:
+        return
+    try:
+        index, total = map(int, shard.split("/"))
+        if not 1 <= index <= total:
+            raise ValueError
+    except ValueError as exc:
+        raise pytest.UsageError("DAI_PYTEST_SHARD must be an index/total pair, e.g. 1/4") from exc
+
+    files = sorted({item.path for item in items}, key=lambda path: path.as_posix())
+    selected = set(files[index - 1::total])
+    if not selected:
+        raise pytest.UsageError(f"No test files for shard {shard}")
+    excluded = [item for item in items if item.path not in selected]
+    items[:] = [item for item in items if item.path in selected]
+    config.hook.pytest_deselected(items=excluded)
+
+
 class SynchronousASGIClient:
     """Run ASGI requests without AnyIO's cross-thread blocking portal.
 

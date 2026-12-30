@@ -3,6 +3,7 @@
 必须在 **真实 MySQL + 真实 Redis** 上跑（本文件在 SQLite 下 skip）：练习额度台账、
 队列隔离与"正式判题不劣化"都依赖真实行锁与真实 Redis 队列；SQLite 的
 ``with_for_update`` 是空操作，fakeredis 也证明不了队列隔离。
+DAI_CAPACITY_REDIS_URL 指向本机一次性 Redis 的独立空库，由测试容器负责回收。
 
 证据：
 * 200 个并发请求（160 个练习提交 + 40 个正式作业提交）同批发射；
@@ -18,8 +19,10 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 import pytest
+from redis import Redis
 from sqlalchemy import func, select
 
 from app.models import Assignment, JudgeQuestion, Submission
@@ -39,9 +42,27 @@ OFFICIAL_THREADS = 40
 TOTAL_THREADS = PRACTICE_THREADS + OFFICIAL_THREADS
 PRACTICE_STUDENTS = 20
 PER_STUDENT = PRACTICE_THREADS // PRACTICE_STUDENTS
-BASELINE_OFFICIAL = 40
 CODE = "def f(): return 1"
 RUN = secrets.token_hex(4)
+
+
+@pytest.fixture()
+def redis_client(monkeypatch, external_schema):
+    """Override the shared fakeredis fixture for both real submission paths."""
+    from app.services import judge_queue
+
+    url = os.environ.get("DAI_CAPACITY_REDIS_URL", "")
+    target = urlsplit(url)
+    if (external_schema is None or target.scheme != "redis"
+            or target.hostname not in {"localhost", "127.0.0.1", "::1"}
+            or target.query or target.fragment
+            or not target.path[1:].isdecimal() or int(target.path[1:]) <= 0):
+        pytest.fail("DAI_CAPACITY_REDIS_URL 必须指定本机一次性 Redis 的非零空库")
+    with Redis.from_url(url, decode_responses=True, socket_connect_timeout=2, socket_timeout=3) as client:
+        if client.dbsize():
+            pytest.fail("容量测试拒绝使用非空 Redis 库")
+        monkeypatch.setattr(judge_queue, "_get_redis", lambda: client)
+        yield client
 
 
 def _prepare_practice(client, db_session_factory):
@@ -109,7 +130,7 @@ def _run_burst(app, app_client_cls, *, official_question_id, official_headers,
                 json={"code": "def solution(a, b):\n    return a + b\n",
                       "client_request_id": f"cap-{RUN}-{index}"},
                 headers=header)
-            return ("practice", response.status_code, time.monotonic() - started, response.text)
+            return ("practice", response.status_code, time.monotonic() - started)
         finally:
             own.close()
 
@@ -122,7 +143,7 @@ def _run_burst(app, app_client_cls, *, official_question_id, official_headers,
             response = own.post("/api/v1/judge/submissions",
                                 json={"question_id": official_question_id, "code": CODE},
                                 headers=header)
-            return ("official", response.status_code, time.monotonic() - started, response.text)
+            return ("official", response.status_code, time.monotonic() - started)
         finally:
             own.close()
 
@@ -136,7 +157,6 @@ def _run_burst(app, app_client_cls, *, official_question_id, official_headers,
         return {
             "statuses": sorted({row[1] for row in rows}),
             "latencies": [row[2] for row in rows],
-            "bodies": rows,
         }
 
     return {"practice": _side("practice"), "official": _side("official")}
@@ -154,7 +174,6 @@ def test_two_hundred_concurrent_mixed_requests_keep_official_judging_healthy(
     # 只用作业受众内的学生（学生 b 不在该 offering 受众内，会得到同形 404）
     official_headers = [school["headers"]["a"]]
 
-    # ── 基线：无练习负载时 40 个并发正式提交 ──
     # ── 同并发度基线：200 个并发正式提交（无练习负载），作为「不劣化」的对照 ──
     baseline_barrier = threading.Barrier(TOTAL_THREADS)
 
@@ -166,7 +185,7 @@ def test_two_hundred_concurrent_mixed_requests_keep_official_judging_healthy(
             response = own.post("/api/v1/judge/submissions",
                                 json={"question_id": question_id, "code": CODE},
                                 headers=official_headers[index % len(official_headers)])
-            return response.status_code, time.monotonic() - started, response.text
+            return response.status_code, time.monotonic() - started
         finally:
             own.close()
 
@@ -208,7 +227,7 @@ def test_two_hundred_concurrent_mixed_requests_keep_official_judging_healthy(
     depth = practice_queue.queue_depth(redis_client)
     assert depth == PRACTICE_THREADS, depth
     print(f"[evidence-capacity-queue] practice_queued={queued} practice_queue_depth={depth} "
-          f"max_concurrent={settings.practice_judge_queue_name}")
+          f"queue={settings.practice_judge_queue_name}")
 
     # 队列隔离：正式消息只在 judge:queue，练习消息只在 practice:judge:queue
     official_queue = int(redis_client.llen(settings.judge_queue_name))

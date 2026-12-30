@@ -222,7 +222,7 @@ onMounted(() => {
         <section class="judge-student-strip" aria-label="提交摘要">
           <span>学生 <strong>{{ detail.student_name || '未命名学生' }}</strong></span>
           <span class="judge-mono">{{ detail.student_no || '—' }}</span>
-          <span>提交时间 {{ formatDateTime(detail.finished_at || detail.created_at) }}</span>
+          <span>提交时间 {{ formatDateTime(detail.created_at) }}</span>
           <span>{{ summary.passed ?? '—' }} / {{ summary.total ?? '—' }}</span>
           <span class="ta-badge" :class="sourceInfo.tone">{{ sourceInfo.headerLabel }}</span>
         </section>
@@ -378,10 +378,10 @@ onMounted(() => {
             </section>
 
             <section class="judge-side-card">
-              <h3>人工调整</h3>
-              <p class="ta-help">改分必须填写原因，保留原始结果和全部修订记录。</p>
+              <h3>教师复核</h3>
+              <p class="ta-help">正式改分需填写理由。以下为该提交返回的复核与改分记录。</p>
               <div v-if="historyRows.length" class="judge-history">
-                <h4>改分历史</h4>
+                <h4>复核与改分历史</h4>
                 <ol class="judge-history-list">
                   <li v-for="item in historyRows" :key="item.key" class="judge-history-item">
                     <div class="judge-history-line">
@@ -392,7 +392,7 @@ onMounted(() => {
                   </li>
                 </ol>
               </div>
-              <p v-else class="judge-muted">暂无人工改分历史。</p>
+              <p v-else class="judge-muted">暂无教师复核记录。</p>
             </section>
           </aside>
         </div>

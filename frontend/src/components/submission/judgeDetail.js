@@ -204,8 +204,19 @@ export function protocolLog(detail) {
 
 export function manualHistory(detail) {
   const d = detail || {}
+  // Current responses identify the grading source: an empty projection then
+  // means no effective history. Older unversioned responses may also carry
+  // an empty default array, so keep their legacy snapshot fallback.
+  if (Array.isArray(d.review_history) && (d.review_history.length || d.grading_source != null)) {
+    return d.review_history.map((item, index) => ({
+      key: item.id ?? item.revision ?? index,
+      score: item.score_after ?? null,
+      reason: item.reason || '',
+      reviewer: [item.label || '教师复核', item.reviewer_name || item.actor_name || item.reviewed_by_name].filter(Boolean).join(' · '),
+      createdAt: item.at || '',
+    }))
+  }
   const candidates = [
-    d.review_history,
     d.result_details?.manual_review_history,
     d.manual_history,
     d.grade_history,
@@ -229,7 +240,7 @@ export function manualHistory(detail) {
       score: manual.score_after ?? manual.score ?? d.score ?? null,
       reason: manual.reason || '',
       reviewer: manual.reviewer_name || manual.actor_name || manual.reviewed_by_name || '教师',
-      createdAt: manual.at || manual.created_at || manual.reviewed_at || d.manual_reviewed_at || d.finished_at || '',
+      createdAt: manual.at || manual.created_at || manual.reviewed_at || d.manual_reviewed_at || '',
     }]
   }
   return []

@@ -38,7 +38,7 @@ def _process(session_factory, run_id, token, settings):
     except LeaseLost:
         logger.info("Run %s abandoned after losing its lease", run_id)
     except RunCancelled:
-        if stop_run_containers(run_id, token):
+        if stop_run_containers(run_id, token, settings):
             with session_factory() as db:
                 finish_run(db, run_id, token, "cancelled")
                 db.commit()

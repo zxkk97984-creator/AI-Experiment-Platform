@@ -443,14 +443,37 @@ describe('course material page', () => {
       expect(api.list).toHaveBeenCalledTimes(2)
     })
 
-    it('类型筛选只过滤展示，不改服务端列表参数；无结果显示对应单行', async () => {
-      state.role = 'teacher'
+    it.each(['teacher', 'student', 'admin'])('%s：类型按全部匹配资料查询，切换时回第一页并保留章节与本班活动', async role => {
+      state.role = role
+      const rows = [...Array.from({ length: 50 }, (_, i) => ({ ...pdf, id: i + 100, title: `实验讲义 ${i}` })),
+        { ...pdf, id: 200, title: '实验演示', category: 'video' }]
+      api.list.mockImplementation(async (_, { page, page_size: size, category }) => {
+        const matching = rows.filter(row => !category || row.category === category)
+        return { data: { items: matching.slice((page - 1) * size, page * size), total: matching.length } }
+      })
       const view = await render({ embedded: true, courseId: '1', offeringId: '9' })
-      expect(api.list).toHaveBeenCalledTimes(1)
-      await view.get('select[aria-label="资料类型"]').setValue('notebook')
-      await flushPromises()
-      expect(api.list).toHaveBeenCalledTimes(1)
+      await view.get('select[aria-label="章节筛选"]').setValue('2'); await flushPromises()
+      await view.get('input[type="search"]').setValue('实验')
+      await view.get('form.search').trigger('submit'); await flushPromises()
+      expect(view.text()).not.toContain('实验演示')
+      const type = view.get('select[aria-label="资料类型"]')
+      await type.setValue('video'); await flushPromises()
+      expect(view.text()).toContain('实验演示')
+      expect(view.text()).not.toContain('实验讲义')
+      expect(view.text()).toContain('本班练习')
+      expect(view.get('.group-count').text()).toBe('1 份资料 · 1 项活动')
+      expect(view.find('.pagination').exists()).toBe(false)
+      expect(api.list).toHaveBeenLastCalledWith('1', expect.objectContaining({
+        category: 'video', page: 1, chapter_id: '2', offering_id: '9', q: '实验',
+      }))
+      await type.setValue('all'); await flushPromises()
+      await view.get('.pagination button:last-child').trigger('click'); await flushPromises()
+      expect(view.get('.pagination').text()).toContain('第 2 页')
+      api.activities.mockResolvedValue({ data: [] })
+      await type.setValue('notebook'); await flushPromises()
+      expect(api.list).toHaveBeenLastCalledWith('1', expect.objectContaining({ category: 'notebook', page: 1 }))
       expect(view.text()).toContain('当前类型下暂无资料')
+      expect(view.find('.pagination').exists()).toBe(false)
     })
   })
 

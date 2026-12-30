@@ -10,8 +10,8 @@ from app.errors import api_error
 from app.models import StorageObject, User
 from app.models.course_material import ChapterActivityLink, CourseMaterial
 from app.schemas.course_material import (
-    ChapterActivityCreate, ChapterActivityRead, ChapterActivityTargetRead, MaterialAccessRead, MaterialCreate,
-    MaterialListRead, MaterialRead, MaterialUpdate,
+    Category, ChapterActivityCreate, ChapterActivityRead, ChapterActivityTargetRead,
+    MaterialAccessRead, MaterialCreate, MaterialListRead, MaterialRead, MaterialUpdate,
 )
 from app.services import course_material_service as service, offering_service
 from app.services.account_service import audit, ensure_full_account
@@ -24,7 +24,8 @@ router = APIRouter(tags=["course-materials"])
 @router.get("/courses/{course_id}/materials", response_model=MaterialListRead)
 def list_materials(course_id: int, page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=100),
                    chapter_id: int | None = None, q: str | None = Query(None, max_length=200),
-                   offering_id: int | None = None, db=Depends(get_db), user=Depends(get_current_user), settings=Depends(get_settings)):
+                   offering_id: int | None = None, category: Category | None = None,
+                   db=Depends(get_db), user=Depends(get_current_user), settings=Depends(get_settings)):
     course = service.require_course(db, course_id, user)
     if offering_id is not None:
         offering = offering_service.require_offering(db, offering_id, user)
@@ -36,6 +37,8 @@ def list_materials(course_id: int, page: int = Query(1, ge=1), page_size: int = 
     if chapter_id is not None:
         service.validate_chapter(db, course_id, chapter_id)
         filters.append(CourseMaterial.chapter_id == chapter_id)
+    if category is not None:
+        filters.append(CourseMaterial.category == category)
     if q:
         filters.append(CourseMaterial.title.contains(q.strip(), autoescape=True))
     total = db.scalar(select(func.count()).select_from(CourseMaterial).where(*filters)) or 0

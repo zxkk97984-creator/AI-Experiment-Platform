@@ -91,6 +91,8 @@ def _counted_by_student(db: Session, student_ids: list[int],
         .where(
             PracticeSubmission.student_id.in_(student_ids),
             PracticeSubmission.score.is_not(None),
+            # Missing versions are history only; an absent map entry is not a version match.
+            PracticeSubmission.grading_version_id.is_not(None),
             PracticeSubmission.counted_for_rank.is_(True),
         )
         .order_by(PracticeSubmission.id)

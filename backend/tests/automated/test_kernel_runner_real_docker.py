@@ -347,5 +347,7 @@ def test_course_is_read_only_and_work_is_writable(kernel, tmp_path):
     config = json.loads(inspect.stdout)[0]
     mounts = {mount["Destination"]: mount for mount in config["Mounts"]}
     assert mounts["/course"]["RW"] is False, "/course 必须只读挂载"
+    assert mounts["/work"]["Type"] == "bind"
+    assert Path(mounts["/work"]["Source"]).samefile(kernel.workdir)
     assert mounts["/work"]["RW"] is True, "/work 必须可写"
     assert config["HostConfig"]["ReadonlyRootfs"] is True
