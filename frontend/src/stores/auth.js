@@ -81,7 +81,7 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   /** 页面刷新时通过 cookie 恢复登录 */
-  async function tryRestoreSession() {
+  async function tryRestoreSession({ allowAnonymous = false } = {}) {
     if (accessToken.value) return true  // 已有有效 token
     if (restorePromise) return restorePromise
 
@@ -98,7 +98,7 @@ export const useAuthStore = defineStore('auth', () => {
     pending = (async () => {
       try {
         const data = await coordinatedRefresh({
-          refresh: () => authAPI.refresh().then((res) => res.data),
+          refresh: () => authAPI.refresh({ allowAnonymous }).then(res => res.status === 204 ? null : res.data),
           apply: (payload) => {
             applySession(payload)
             appliedGeneration = sessionGeneration.value
@@ -106,6 +106,10 @@ export const useAuthStore = defineStore('auth', () => {
           isCurrent: () => sessionGeneration.value === restoreGeneration,
           isPeerCurrent: () => sessionGeneration.value === appliedGeneration && isAuthenticated.value,
         })
+        if (data === null) {
+          if (user.value) clearSession()
+          return false
+        }
         if (data.user) setUser(data.user)
         else await fetchMe()
         return !!accessToken.value

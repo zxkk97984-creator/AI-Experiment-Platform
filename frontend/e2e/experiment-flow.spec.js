@@ -34,8 +34,14 @@ test.describe('Notebook 实验提交评分流程', () => {
     await expect(page.locator('.submit-status.submitted')).toBeVisible({ timeout: 10000 })
 
     // 管理员进入提交详情并完成评分，覆盖教师端同一套评阅界面
-    await page.evaluate(() => localStorage.clear())
+    // 硬刷新登录页仍应恢复学生会话。切换管理员前必须完成真正的服务端退出。
     await page.goto('/login')
+    await expect(page).toHaveURL(/\/student$/)
+    await page.locator('.ws-user-btn').click()
+    const logout = page.waitForResponse(res => new URL(res.url()).pathname === '/api/v1/auth/logout')
+    await page.getByRole('menuitem', { name: '退出登录' }).click()
+    expect((await logout).status()).toBe(204)
+    await expect(page).toHaveURL(/\/login$/)
     await page.fill('#login-username', 'admin')
     await page.fill('#login-password', 'Passw0rd!')
     await page.click('button[type="submit"]')

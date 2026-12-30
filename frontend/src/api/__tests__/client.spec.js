@@ -214,6 +214,13 @@ describe('认证 API', () => {
     )
   })
 
+  it('访客恢复明确请求允许匿名结果，且不触发通用刷新重试', async () => {
+    await state.authAPI.refresh({ allowAnonymous: true })
+    expect(state.client.post).toHaveBeenCalledWith('/auth/refresh', {}, {
+      skipAuthRefresh: true, params: { allow_anonymous: true },
+    })
+  })
+
   it('logout 使用调用方快照的 access token 清除服务端会话', () => {
     state.authAPI.logout('access-token')
 

@@ -115,6 +115,8 @@ export function coordinatedRefresh({ refresh, apply, isCurrent, isPeerCurrent })
       error.data = data
       throw error
     }
+    // A guest-page probe without a cookie has no session to apply or broadcast.
+    if (data === null) return null
     accept(data)
     publish({
       type: 'refreshed',

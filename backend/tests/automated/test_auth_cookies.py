@@ -10,6 +10,27 @@ from app.security import create_token
 API = "/api/v1"
 
 
+def test_guest_refresh_distinguishes_missing_and_invalid_credentials(client, db_session_factory):
+    path = f"{API}/auth/refresh"
+    optional = path + "?allow_anonymous=true"
+    assert client.post(path, json={}).status_code == 401
+    guest = client.post(optional, json={})
+    assert guest.status_code == 204 and not guest.content
+    assert guest.headers["cache-control"] == "no-store"
+    assert "set-cookie" not in guest.headers
+    assert client.post(optional, json={"refresh_token": "invalid"}).status_code == 401
+    assert client.post(optional, json={}, headers={"Origin": "https://untrusted.example"}).status_code == 403
+
+    create_user(db_session_factory, "guest_return", "student")
+    login(client, "guest_return")
+    previous = client.cookies.get("dai_refresh_token")
+    restored = client.post(optional, json={})
+    assert restored.status_code == 200
+    assert restored.json()["user"]["role"] == "student"
+    assert previous and client.cookies.get("dai_refresh_token") != previous
+    assert "HttpOnly" in restored.headers["set-cookie"]
+
+
 # ═══════════════════════════════════════════════════════════════
 # Cookie 属性
 # ═══════════════════════════════════════════════════════════════

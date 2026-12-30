@@ -126,6 +126,7 @@ client.interceptors.response.use(
         ),
       })
 
+      if (data === null) return Promise.reject(error)
       const newToken = data.access_token || data.accessToken
       if (auth.sessionGeneration !== refreshGeneration || !auth.isAuthenticated) {
         return Promise.reject(error)

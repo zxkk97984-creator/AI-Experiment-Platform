@@ -145,7 +145,7 @@ router.beforeEach(async (to, from, next) => {
     if (!auth.isAuthenticated) {
       // 刷新后内存 token 尚未恢复：先尝试用 HttpOnly Cookie 恢复会话，
       // 已登录用户访问 /login、/welcome 或未知路径重定向时不再停留在公开页。
-      const restored = await auth.tryRestoreSession()
+      const restored = await auth.tryRestoreSession({ allowAnonymous: true })
       if (!restored) return next()
       if (!auth.user) {
         if (!fetchMePromise) {
