@@ -113,6 +113,61 @@ def test_expired_lease_cannot_heartbeat_or_finish(db_session_factory, test_setti
         assert not finish_run(db, run_id, token, "succeeded")
 
 
+def test_lab_cleanup_rejects_missing_instance():
+    from app.services.lab_runtime import stop_run_containers
+
+    with pytest.raises(ValueError, match="所属实例"):
+        stop_run_containers(1, str(uuid.uuid4()), None)
+
+
+@pytest.mark.parametrize("path", ["recovery", "heartbeat", "worker", "processing"])
+def test_lab_cleanup_uses_claiming_instance(
+        db_session_factory, test_settings, lab_owner, monkeypatch, path):
+    from app.services import lab_processing, lab_queue, lab_runtime, sandbox_ownership
+    from app.worker import lab_worker
+    from test_sandbox_instance_ownership import FakeDocker
+
+    owner = test_settings.model_copy(update={"instance_id": "claiming-instance"})
+    other = test_settings.model_copy(update={"instance_id": "default-instance"})
+    with db_session_factory() as db:
+        run = add_run(db, lab_owner)
+        run_id, token = claim_run(db, owner)
+        if path == "recovery":
+            run.lease_until = db.scalar(select(func.now())) - timedelta(seconds=1)
+        else:
+            run.cancel_requested = True
+        db.commit()
+
+    # Identical IDs and tokens must still select the claiming instance's resources.
+    docker = FakeDocker()
+    monkeypatch.setattr(lab_runtime.subprocess, "run", docker)
+    monkeypatch.setattr("app.config.get_settings", lambda: other)
+    owned, foreign = [
+        lab_runtime.container_name(run_id, token, "train", settings) for settings in (owner, other)
+    ]
+    for name, settings in ((owned, owner), (foreign, other)):
+        labels = sandbox_ownership.sandbox_labels(settings, task_type="lab", execution_id=name)
+        docker.add_container(name, labels)
+        docker.add_volume(name + "-output", labels)
+
+    if path == "recovery":
+        with db_session_factory() as db:
+            assert recover_runs(db, owner) == 1
+    elif path == "heartbeat":
+        guard = lab_queue.LeaseGuard(db_session_factory, run_id, token, owner)
+        monkeypatch.setattr(guard.stop_event, "wait", lambda _: False)
+        monkeypatch.setattr(lab_queue, "heartbeat_run", lambda *_: False)
+        guard._heartbeat()
+        assert guard.lost_event.is_set()
+    elif path == "worker":
+        lab_worker._process(db_session_factory, run_id, token, owner)
+    else:
+        lab_processing._failure(db_session_factory, run_id, token, owner, lab_queue.RunCancelled())
+
+    assert foreign in docker.by_name and foreign + "-output" in docker.volumes
+    assert owned not in docker.by_name and owned + "-output" not in docker.volumes
+
+
 def test_cancelled_job_cannot_publish_success(db_session_factory, test_settings, lab_owner):
     with db_session_factory() as db:
         run = add_run(db, lab_owner, active_student_id=lab_owner)

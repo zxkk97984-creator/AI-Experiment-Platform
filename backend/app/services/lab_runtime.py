@@ -162,7 +162,7 @@ def _candidate_container_names(run_id, lease_token, phase, settings):
     )
 
 
-def stop_run_containers(run_id, lease_token, settings=None):
+def stop_run_containers(run_id, lease_token, settings):
     """Confirm removal of exactly this lease's owned containers and volumes.
 
     Every object is re-inspected as a real container/volume of the current
@@ -173,8 +173,7 @@ def stop_run_containers(run_id, lease_token, settings=None):
     for phase in _PHASES:
         _validate_identity(run_id, lease_token, phase)
     if settings is None:
-        from app.config import get_settings
-        settings = get_settings()
+        raise ValueError("清理实验资源需要任务所属实例的配置")
     current_instance = sandbox.instance_id(settings)
     ok = True
     for phase in _PHASES:
