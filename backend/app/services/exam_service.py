@@ -720,6 +720,11 @@ def submit_exam(exam, student, db, *, expected_write_generation, device_token=No
     if not sub:
         raise api_error(403, 'EXAM_NOT_STARTED', '请先开始考试')
     if sub.status in _COMPLETED_SUBMISSION_STATUSES:
+        # Only a locking current read saw the winner; the earlier RR snapshot
+        # still says "started". End this read-only attempt now, not when HTTP
+        # finishes rendering its receipt: it holds the whole exam's write lock.
+        db.rollback()
+        db.refresh(sub)
         return sub
     require_exam_device_write(db, sub, expected_write_generation=expected_write_generation,
                               device_token=device_token, source="submit")

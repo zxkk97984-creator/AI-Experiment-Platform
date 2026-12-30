@@ -21,7 +21,7 @@ from app.services.exam_service import (
 from app.services.time_utils import as_utc, utc_now
 from conftest import auth_header, login
 from test_exam_integrity import (
-    _CHOICE, _generation, _publish, _save_batch, _seed, _start,
+    _CHOICE, _generation, _publish, _save_batch, _seed, _start, _submit,
 )
 
 pytestmark = pytest.mark.mysql_concurrency
@@ -258,6 +258,40 @@ def test_takeover_and_batch_wait_for_lock_then_reject_expired(client, db_session
         lock_conn.close()
     with db_session_factory() as db:
         assert db.get(ExamSubmission, sub2_id).submission_reason == "time_expired"
+
+
+def test_replayed_submit_releases_exam_lock_before_receipt_rendering(
+        client, db_session_factory, test_settings, mysql_env):
+    """A duplicate with an old RR snapshot may render slowly without blocking the class."""
+    ctx = _seed(client, db_session_factory, tag="my_submit_replay", questions=_CHOICE)
+    _publish(client, ctx)
+    started = _start(client, ctx, ctx["student"])
+    exam_id = ctx["exam_id"]
+    sub_id = started["submission"]["id"]
+    generation = _generation(started)
+    device_token = _device_token(client, exam_id)
+
+    with db_session_factory() as replay:
+        # Authentication and access checks can open this snapshot before the winning POST.
+        sub = replay.get(ExamSubmission, sub_id)
+        exam = replay.get(Exam, exam_id)
+        actor = replay.get(User, sub.student_id)
+        assert sub.status == "started"
+        winner = _submit(client, ctx, ctx["student"], generation)
+        assert winner.status_code == 201, winner.text
+        assert winner.json()["submission"]["status"] == "graded"
+        status = select(ExamSubmission.status).where(ExamSubmission.id == sub_id)
+        assert replay.scalar(status) == "started"  # real InnoDB REPEATABLE READ
+
+        receipt = submit_exam(exam, actor, replay, expected_write_generation=generation,
+                              device_token=device_token, settings=test_settings)
+        assert (receipt.id, receipt.status) == (sub_id, "graded")
+        # Keep the duplicate's Session open as it is during HTTP response construction.
+        # The next writer must be able to take the same exam lock immediately.
+        with db_session_factory() as other:
+            assert other.scalar(select(Exam.id).where(Exam.id == exam_id)
+                                .with_for_update(nowait=True)) == exam_id
+        assert replay.scalar(status) == "graded"  # remaining receipt reads see the winner
 
 
 def test_scan_and_submit_race_single_submission_and_single_grade(client, db_session_factory, mysql_env):
