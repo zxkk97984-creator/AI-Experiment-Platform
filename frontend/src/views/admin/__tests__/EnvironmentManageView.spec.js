@@ -358,7 +358,7 @@ describe('EnvironmentManageView 缺陷回归', () => {
     expect(builds.text()).toContain('构建任务')
   })
 
-  it('?tab=packages 的 editor-options 探测结果模块级缓存一次，旧模式保持可编辑', async () => {
+  it('?tab=packages 在当前页面只探测一次，旧模式保持可编辑', async () => {
     environmentsAPI.getEditorOptions = vi.fn().mockRejectedValue({ response: { status: 409 } })
     const { wrapper } = await mountPageWithRouter('/admin/environments?tab=packages')
     await flushPromises()
@@ -372,6 +372,26 @@ describe('EnvironmentManageView 缺陷回归', () => {
     await pkgTab.trigger('click')
     await flushPromises()
     expect(environmentsAPI.getEditorOptions).toHaveBeenCalledTimes(1)
+  })
+
+  it('探测暂时失败时不开放旧版编辑，支持重试且重新进页复核能力', async () => {
+    environmentsAPI.getEditorOptions = vi.fn()
+      .mockRejectedValueOnce({ response: { status: 503 } })
+      .mockResolvedValueOnce({ data: { python_versions: ['3.12'] } })
+      .mockRejectedValueOnce({ response: { status: 409 } })
+    const { wrapper } = await mountPageWithRouter('/admin/environments?tab=packages')
+    await flushPromises()
+    expect(wrapper.find('.create-pkg-btn').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂时无法确认环境编辑模式')
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('本页仅用于只读审计')
+    expect(wrapper.find('.create-pkg-btn').exists()).toBe(false)
+    wrapper.unmount()
+    const { wrapper: next } = await mountPageWithRouter('/admin/environments?tab=packages')
+    await flushPromises()
+    expect(environmentsAPI.getEditorOptions).toHaveBeenCalledTimes(3)
+    expect(next.find('.create-pkg-btn').exists()).toBe(true)
   })
 
   it('V2 模式下 ?tab=packages 库清单严格只读', async () => {

@@ -71,7 +71,11 @@ const endpointGroup = ref(
 )
 const traceInput = ref(typeof route.query.request_id === 'string' ? route.query.request_id : '')
 const selectedWorkload = ref(typeof route.query.workload === 'string' ? route.query.workload : '')
-const selectedExamId = ref(route.query.exam ? Number(route.query.exam) : null)
+function examIdFromQuery(value) {
+  const id = Number(value)
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+}
+const selectedExamId = ref(examIdFromQuery(route.query.exam))
 const selectedWorkloadDetail = ref(null)
 
 const blocks = reactive({
@@ -221,15 +225,22 @@ function selectWorkload(workload) {
   syncQuery()
 }
 
+function setSelectedExam(id) {
+  if (id === selectedExamId.value) return
+  // 列表和场次详情单独加载。切换场次时，旧响应与旧数据同时失效。
+  guards.examDetail.invalidate()
+  Object.assign(blocks.examDetail, { data: null, error: '', loading: false, updatedAt: null })
+  selectedExamId.value = id
+}
+
 function selectExam(examId) {
-  selectedExamId.value = Number(examId)
+  setSelectedExam(examIdFromQuery(examId))
   syncQuery()
   loaders.examDetail()
 }
 
 function backToExamList() {
-  selectedExamId.value = null
-  blocks.examDetail.data = null
+  setSelectedExam(null)
   syncQuery()
   if (!blocks.exams.data && !blocks.exams.loading) loaders.exams()
 }
@@ -425,7 +436,8 @@ function startRefreshTimer() {
 // 浏览器返回/外部跳转恢复筛选与子页签
 watch(() => route.query, (query) => {
   const nextTab = normalizeTab(query.tab)
-  if (nextTab !== activeTab.value) { activeTab.value = nextTab; loadTab(nextTab) }
+  const tabChanged = nextTab !== activeTab.value
+  activeTab.value = nextTab
   if (typeof query.version === 'string' && query.version !== version.value) version.value = query.version
   if (typeof query.group === 'string' && query.group !== endpointGroup.value) endpointGroup.value = query.group
   if (typeof query.range === 'string' && RANGES.some(r => r.value === query.range) && query.range !== range.value) {
@@ -434,20 +446,13 @@ watch(() => route.query, (query) => {
   if (typeof query.workload === 'string' && query.workload !== selectedWorkload.value) {
     selectedWorkload.value = query.workload
   }
-  if (query.exam && Number(query.exam) !== selectedExamId.value) {
-    selectedExamId.value = Number(query.exam)
-    if (activeTab.value === 'exams') {
-      if (!blocks.exams.data && !blocks.exams.loading) loaders.exams()
-      loaders.examDetail()
-    }
-  } else if (!query.exam && selectedExamId.value) {
-    selectedExamId.value = null
-    blocks.examDetail.data = null
-    if (activeTab.value === 'exams' && !blocks.exams.data && !blocks.exams.loading) loaders.exams()
-  }
+  const examId = examIdFromQuery(query.exam)
+  const examChanged = examId !== selectedExamId.value
+  setSelectedExam(examId)
   if (typeof query.request_id === 'string' && query.request_id !== traceInput.value) {
     traceInput.value = query.request_id
   }
+  if (tabChanged || (nextTab === 'exams' && examChanged)) loadTab(nextTab)
 })
 
 onMounted(() => {

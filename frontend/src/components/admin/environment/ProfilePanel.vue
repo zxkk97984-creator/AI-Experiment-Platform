@@ -10,8 +10,7 @@ import { statusBadge } from '../../../utils/status.js'
 import EnvironmentEditorPanel from './EnvironmentEditorPanel.vue'
 
 const props = defineProps({
-  // 由父视图传入的模块级缓存探测结果，避免每次切换页签重复触发 409。
-  editorV2Promise: { type: Promise, default: null },
+  editorOptions: { type: Object, default: null },
 })
 const app = useAppStore()
 const emit = defineEmits(['v2-detected', 'refresh', 'open-builds'])
@@ -19,7 +18,7 @@ const versionsGuard = createLatestRequestGuard()
 
 const profiles = ref([])
 const loading = ref(true)
-const isV2 = ref(false)
+const isV2 = ref(Boolean(props.editorOptions))
 const showCreate = ref(false)
 const creating = ref(false)
 const createError = ref('')
@@ -68,14 +67,7 @@ async function fetchProfiles() {
   try {
     const res = await environmentsAPI.listProfiles()
     profiles.value = res.data || []
-    let probeDetected = false
-    if (props.editorV2Promise) {
-      probeDetected = Boolean(await props.editorV2Promise)
-    } else if (typeof environmentsAPI.getEditorOptions === 'function') {
-      const optionsProbe = await Promise.resolve(environmentsAPI.getEditorOptions()).catch(() => null)
-      probeDetected = Boolean(optionsProbe?.data)
-    }
-    isV2.value = probeDetected || profiles.value.some((profile) => Object.prototype.hasOwnProperty.call(profile, 'draft'))
+    isV2.value = Boolean(props.editorOptions) || profiles.value.some((profile) => Object.prototype.hasOwnProperty.call(profile, 'draft'))
     if (isV2.value) emit('v2-detected')
   } catch {
     app.showToast('加载失败', 'error')
@@ -232,6 +224,7 @@ onMounted(fetchProfiles)
   <EnvironmentEditorPanel
     v-if="isV2"
     :profiles="profiles"
+    :editor-options="props.editorOptions"
     @refresh="refreshV2"
     @open-builds="emit('open-builds')"
   />

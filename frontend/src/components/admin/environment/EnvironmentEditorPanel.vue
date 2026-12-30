@@ -13,6 +13,7 @@ import { createLatestRequestGuard } from '../../../utils/latestRequest.js'
 
 const props = defineProps({
   profiles: { type: Array, default: () => [] },
+  editorOptions: { type: Object, default: null },
 })
 const emit = defineEmits(['refresh', 'open-builds'])
 
@@ -593,7 +594,7 @@ function stopPolling() {
 async function loadSupportData() {
   try {
     const [optionRes, readinessRes] = await Promise.all([
-      environmentsAPI.getEditorOptions(),
+      props.editorOptions ? { data: props.editorOptions } : environmentsAPI.getEditorOptions(),
       environmentsAPI.getBuildReadiness(),
     ])
     options.value = optionRes.data

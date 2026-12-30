@@ -396,6 +396,23 @@ describe('MonitoringCenterView', () => {
     expect(wrapper.text()).not.toBe('')
   })
 
+  it('返回列表后忽略迟到的详情，切换考试时不显示上一场数据', async () => {
+    api.exams.mockResolvedValue({ data: { items: [{ exam_id: 29, title: '新考试', counts: {} }] } })
+    let finishPrevious
+    api.examDetail.mockImplementationOnce(() => new Promise(resolve => { finishPrevious = resolve }))
+      .mockRejectedValueOnce(new Error('新场次加载失败'))
+    const wrapper = mountView({ tab: 'exams', exam: '28' })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '返回考试列表').trigger('click')
+    finishPrevious({ data: { exam_id: 28, title: '旧场次', counts: {}, students: [], events: [] } })
+    await flushPromises()
+    await wrapper.get('[data-exam="29"] button').trigger('click')
+    await flushPromises()
+    expect(api.examDetail).toHaveBeenLastCalledWith(29)
+    expect(wrapper.text()).not.toContain('旧场次')
+    expect(wrapper.findAll('button').some(b => b.text() === '重试')).toBe(true)
+  })
+
   it('深链详情请求失败时显示错误与重试按钮而非空白', async () => {
     api.exams.mockResolvedValue({
       data: { items: [{ exam_id: 28, title: '数据结构期末', status: 'published', counts: {} }] },
