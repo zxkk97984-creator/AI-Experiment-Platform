@@ -63,6 +63,34 @@ def publish(client, context, row):
     return response.json()
 
 
+def test_category_filter_precedes_pagination_and_preserves_visibility(client, context, db_session_factory):
+    cid, chapter = context["cid"], context["chapter"]
+    def material(title, category, status, order, section=chapter):
+        return CourseMaterial(course_id=cid, chapter_id=section, title=title, category=category, status=status,
+            source="external", external_url="https://example.org/material", order_index=order)
+    with db_session_factory() as db:
+        db.add_all([material(f"实验讲义 {i}", "lecture", "published", i) for i in range(50)])
+        db.add_all([material("实验演示", "video", "published", 60), material("实验草稿", "video", "draft", 61),
+            material("实验已归档", "video", "archived", 62), material("其他视频", "video", "published", 63),
+            material("实验公共视频", "video", "published", 64, None)])
+        db.commit()
+    path = f"/courses/{cid}/materials"
+    common = {"chapter_id": chapter, "offering_id": context["offering"], "q": "实验", "page_size": 50}
+    def listing(who="material-student", **params):
+        result = request(client, context, "get", path, who=who, params={**common, **params})
+        assert result.status_code == 200, result.text
+        return result.json()
+    baseline = listing()
+    assert baseline["total"] == 51 and all(row["category"] == "lecture" for row in baseline["items"])
+    student = listing(category="video")
+    assert student["total"] == 1 and [row["title"] for row in student["items"]] == ["实验演示"]
+    assert listing(category="video", page=2)["items"] == []
+    teacher = listing("material-teacher", category="video")
+    assert teacher["total"] == 2 and [row["title"] for row in teacher["items"]] == ["实验演示", "实验草稿"]
+    assert listing(category="notebook")["total"] == 0
+    assert request(client, context, "get", path, params={"category": "invalid"}).status_code == 422
+
+
 def test_owner_admin_and_assigned_teacher_write_while_others_cannot(client, context):
     row = create_file(client, context)
     for who in ("material-student", "material-other"):
