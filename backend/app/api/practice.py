@@ -17,7 +17,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.dependencies import PaginationParams, get_db, get_redis_client, pagination, require_roles
+from app.dependencies import PaginationParams, get_db, get_redis_client, pagination, require_roles, submission_slot
 from app.errors import api_error
 from app.models import User
 from app.models.practice import PracticeProblem, PracticeSubmission, PracticeUsageLog
@@ -173,7 +173,8 @@ def get_problem(
     return payload
 
 
-@router.post("/problems/{problem_id}/submissions", status_code=202)
+@router.post("/problems/{problem_id}/submissions", status_code=202,
+             dependencies=[Depends(submission_slot("practice"))])
 def submit_solution(
     problem_id: int,
     data: PracticeSubmissionCreate,
