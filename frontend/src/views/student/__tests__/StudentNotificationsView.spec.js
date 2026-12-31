@@ -263,12 +263,60 @@ describe('StudentNotificationsView', () => {
       await router.push('/student/notifications?tab=appeals&target_kind=submission&target_id=20')
       await flushPromises()
       expect(titles()).toEqual([])
-      expect(wrapper.text()).toContain('最近的记录中未找到本次提交的异议')
+      expect(wrapper.text()).toContain('本次提交暂无异议记录')
       const all = wrapper.findAll('button').find(node => node.text() === '查看全部异议')
       await all.trigger('click')
       await flushPromises()
       expect(router.currentRoute.value.query).toEqual({ tab: 'appeals' })
       expect(titles()).toEqual(['同编号的练习', '另一份作业', '所选作业'])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('从旧记录改选另一份提交后，成功页和刷新链接都指向新申请', async () => {
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockImplementation(params => Promise.resolve({ data: { items: [{
+      id: 1, target_kind: 'submission', target_id: Number(params?.target_id),
+      title: `作业 #${params?.target_id}`, status: 'pending',
+    }] } }))
+    appeals.create.mockResolvedValue({ data: { id: 2, target_kind: 'submission', target_id: 88 } })
+    const wrapper = await mountView('/student/notifications?tab=appeals&target_kind=submission&target_id=77&apply=1')
+    try {
+      await flushPromises()
+      await wrapper.get('#manual-appeal-id').setValue('88')
+      await wrapper.get('#manual-appeal-reason').setValue('a'.repeat(20))
+      await wrapper.get('#manual-appeal-form').trigger('submit')
+      await flushPromises()
+      expect(appeals.create).toHaveBeenCalledWith({ target_kind: 'submission', target_id: 88, reason: 'a'.repeat(20) })
+      expect(router.currentRoute.value.query).toEqual({ tab: 'appeals', target_kind: 'submission', target_id: '88' })
+      expect(wrapper.get('.appeal-title').text()).toBe('作业 #88')
+      expect(wrapper.find('#manual-appeal-form').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
+  it('进度链接按目标查历史；快速切换或返回全部不复用上次的结果', async () => {
+    const item = (id, title) => ({ id, target_kind: 'submission', target_id: id, title, status: 'pending' })
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    let release
+    appeals.mine.mockImplementation(params => {
+      if (params?.target_id === '40') return new Promise(resolve => { release = resolve })
+      const row = params?.target_id === '41' ? item(41, '较早的指定记录') : item(77, '近期的一般记录')
+      return Promise.resolve({ data: { items: [row] } })
+    })
+    const wrapper = await mountView('/student/notifications?tab=appeals&target_kind=submission&target_id=40')
+    try {
+      await flushPromises()
+      expect(appeals.mine).toHaveBeenCalledWith({ target_kind: 'submission', target_id: '40' })
+      await router.push('/student/notifications?tab=appeals&target_kind=submission&target_id=41')
+      await flushPromises()
+      expect(wrapper.get('.appeal-title').text()).toBe('较早的指定记录')
+      release({ data: { items: [item(40, '返回较晚的旧请求')] } })
+      await flushPromises()
+      expect(wrapper.get('.appeal-title').text()).toBe('较早的指定记录')
+      await wrapper.findAll('button').find(node => node.text() === '查看全部异议').trigger('click')
+      await flushPromises()
+      expect(wrapper.get('.appeal-title').text()).toBe('近期的一般记录')
     } finally {
       wrapper.unmount()
     }

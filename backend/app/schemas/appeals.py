@@ -8,6 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from app.schemas.ai_grading import GradeOverrideCreate
 
 
+AppealTargetKind = Literal["submission", "exam_answer", "lab_submission", "practice_submission"]
+
+
 class AppealScoreOverride(GradeOverrideCreate):
     """内部改分参数：保留异议处理说明的完整长度，不改变直接改分接口契约。"""
 
@@ -19,7 +22,7 @@ class AppealCreate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    target_kind: Literal["submission", "exam_answer", "lab_submission", "practice_submission"]
+    target_kind: AppealTargetKind
     target_id: int = Field(gt=0)
     reason: str = Field(min_length=20, max_length=2000)
 

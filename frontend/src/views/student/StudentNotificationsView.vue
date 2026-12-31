@@ -95,6 +95,7 @@ function showAllAppeals() {
   const query = { ...route.query }
   delete query.target_kind
   delete query.target_id
+  delete query.apply
   return router.replace({ path: route.path, query })
 }
 
@@ -332,7 +333,8 @@ async function loadAppeals() {
   appealsLoading.value = true
   appealsFailed.value = false
   try {
-    const res = await appealsAPI.mine()
+    const target = appealTarget.value
+    const res = await appealsAPI.mine(target ? { target_kind: target.kind, target_id: target.id } : undefined)
     if (req !== appealsSeq) return
     appeals.value = res.data?.items || []
   } catch {
@@ -447,13 +449,14 @@ async function submitApply(event) {
     focusFirstInvalidField(form)
     return
   }
+  const targetKind = applyForm.target_kind
   const targetId = parsePositiveIntId(applyForm.target_id)
   const reason = applyForm.reason.trim()
   applying.value = true
   applySubmitError.value = ''
   try {
     await appealsAPI.create({
-      target_kind: applyForm.target_kind,
+      target_kind: targetKind,
       target_id: targetId,
       reason,
     })
@@ -462,7 +465,27 @@ async function submitApply(event) {
     applyForm.reason = ''
     clearApplyErrors()
     applyDrawerOpen.value = false
-    await loadAppeals()
+    const prevTarget = appealTarget.value
+    const hasApplyQuery = route.query?.apply !== undefined
+    const targetChanged = Boolean(
+      prevTarget && (prevTarget.kind !== targetKind || prevTarget.id !== String(targetId)),
+    )
+    let reloadedByRoute = false
+    if (targetChanged || hasApplyQuery) {
+      const query = { ...route.query, tab: 'appeals' }
+      delete query.apply
+      if (prevTarget) {
+        query.target_kind = targetKind
+        query.target_id = String(targetId)
+      }
+      if (typeof router.replace === 'function') {
+        await router.replace({ path: route.path, query }).catch(() => {})
+        reloadedByRoute = targetChanged
+      }
+    }
+    if (!reloadedByRoute) {
+      await loadAppeals()
+    }
   } catch (e) {
     const detail = e?.response?.data?.detail
     const message = detail?.message || (typeof detail === 'string' ? detail : '提交失败，请稍后重试')
@@ -512,13 +535,16 @@ watch(() => applyForm.reason, () => {
   }
 })
 
-watch(() => [route.query?.tab, route.query?.target_kind, route.query?.target_id, route.query?.apply], ([tabVal]) => {
+watch(() => [route.query?.tab, route.query?.target_kind, route.query?.target_id, route.query?.apply], ([tabVal, kind, id], [, prevKind, prevId]) => {
   const next = tabVal === 'appeals' ? 'appeals' : 'notifications'
-  if (tab.value !== next) {
-    tab.value = next
-    if (next === 'appeals' && appeals.value.length === 0 && !appealsLoading.value) {
-      loadAppeals()
-    }
+  const changedTab = tab.value !== next
+  tab.value = next
+  if (kind !== prevKind || id !== prevId) {
+    appeals.value = []
+    expandedAppeals.value = {}
+    loadAppeals()
+  } else if (changedTab && next === 'appeals' && appeals.value.length === 0 && !appealsLoading.value) {
+    loadAppeals()
   }
   applyRoutePrefill(route.query, { openIfRequested: true })
 })
@@ -564,6 +590,7 @@ onBeforeUnmount(() => {
           <p v-if="tab === 'notifications'" class="ws-page-sub unread-summary" aria-live="polite">
             <span class="ws-mono">{{ unreadCount }}</span> 条未读通知
           </p>
+          <p v-else-if="!appealTarget && appeals.length === 50" class="ws-page-sub">显示最近 50 条异议；更早的作业异议可从对应提交详情查看。</p>
           <p v-else class="ws-page-sub">查询已提交的异议与处理进度。</p>
         </div>
         <div class="ws-page-actions">
@@ -701,7 +728,7 @@ onBeforeUnmount(() => {
             :loading="appealsLoading"
             :error="appealsFailed"
             :empty="visibleAppeals.length === 0"
-            :empty-title="appealTarget ? '最近的记录中未找到本次提交的异议' : '还没有提交过成绩异议'"
+            :empty-title="appealTarget ? '本次提交暂无异议记录' : '还没有提交过成绩异议'"
             :empty-body="appealTarget ? '' : '点击右上角「申请成绩异议」或在可申诉的提交详情页发起复核。'"
             @retry="loadAppeals"
           >

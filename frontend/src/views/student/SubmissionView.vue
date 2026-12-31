@@ -575,24 +575,22 @@ onUnmounted(() => {
               <p>{{ scoreExplanation }}</p>
             </div>
 
-            <div v-if="canAppeal" class="aside-appeal">
-              <p v-if="appealSubmitted" class="ws-alert is-info">
-                已提交成绩异议。
-                <button
-                  type="button"
-                  class="ws-link"
-                  @click="navigateTo({ path: '/student/notifications', query: { tab: 'appeals', target_kind: 'submission', target_id: String(submission.id) } })"
-                >
-                  查看进度
-                </button>
-              </p>
+            <div v-if="canAppeal || hasHistoricalAIGradingBreakdown(submission)" class="aside-appeal">
+              <p v-if="appealSubmitted" class="ws-alert is-info">已提交成绩异议。</p>
               <button
-                v-else
+                v-else-if="canAppeal"
                 type="button"
                 class="ws-btn appeal-trigger"
                 @click="openAppealDialog"
               >
                 申请成绩异议
+              </button>
+              <button
+                type="button"
+                class="ws-link"
+                @click="navigateTo({ path: '/student/notifications', query: { tab: 'appeals', target_kind: 'submission', target_id: String(submission.id) } })"
+              >
+                {{ appealSubmitted ? '查看进度' : '查看本次异议记录' }}
               </button>
             </div>
           </aside>
@@ -877,6 +875,9 @@ onUnmounted(() => {
 }
 
 .aside-appeal {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
   margin-top: 18px;
 }
 

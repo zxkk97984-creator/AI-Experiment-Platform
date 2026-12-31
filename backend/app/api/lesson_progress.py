@@ -184,7 +184,12 @@ def get_course_progress(
         )
         for lesson in lessons
     ]
+    # An integer presentation must not report "not started" or "finished" for a
+    # partially completed course (e.g. 1/201 and 200/201). Keep normal rounding
+    # for interior values and leave the exact counts as the source of truth.
     percent = round(completed * 100 / total) if total else 0
+    if 0 < completed < total:
+        percent = max(1, min(99, percent))
     return CourseProgressRead(
         course_id=course_id,
         total=total,

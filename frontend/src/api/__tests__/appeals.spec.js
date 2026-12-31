@@ -26,6 +26,12 @@ describe('appealsAPI', () => {
     expect(config.params).toEqual({ status: 'pending', page: 1, page_size: 20 })
   })
 
+  it('mine 将提交详情中指定的目标发送给服务端', () => {
+    const params = { target_kind: 'submission', target_id: '52' }
+    appealsAPI.mine(params)
+    expect(client.get).toHaveBeenCalledWith('/appeals/mine', { params })
+  })
+
   it('withdraw / reply / handle 使用 POST 子路径', () => {
     appealsAPI.withdraw(3)
     appealsAPI.reply(3, '补充说明')
