@@ -22,6 +22,8 @@ def _indexes(connection):
     ("", "(round_id)"),                         # right name, wrong column
     ("UNIQUE", "(current_run_id)"),              # operator-managed constraint
     ("", "(current_run_id) WHERE round_id=7"),   # not a full-column index
+    ("", "(current_run_id DESC)"),               # custom sort order
+    ("", "(abs(current_run_id))"),               # SQLite reflection skips expression indexes
 ])
 def test_refuses_name_collision_before_changing_any_index(direction, kind, definition):
     migration = load_revision(REVISION)
@@ -41,6 +43,18 @@ def test_refuses_name_collision_before_changing_any_index(direction, kind, defin
             with pytest.raises(sa.exc.IntegrityError):
                 conn.exec_driver_sql("INSERT INTO lab_submissions VALUES (4,9)")
         assert conn.exec_driver_sql("SELECT * FROM lab_submissions").all() == [(4, 7)]
+
+
+def test_sqlite_name_in_another_table_is_detected_before_ddl():
+    migration = load_revision(REVISION)
+    with sa.create_engine("sqlite://").begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        conn.exec_driver_sql("CREATE TABLE lab_runs (record_id INTEGER, submission_id INTEGER)")
+        conn.exec_driver_sql("CREATE TABLE lab_submissions (current_run_id INTEGER)")
+        conn.exec_driver_sql(f"CREATE INDEX {CANONICAL} ON lab_runs (record_id)")
+        before = _indexes(conn)
+        with pytest.raises(RuntimeError, match=CANONICAL):
+            migration.upgrade()
+        assert _indexes(conn) == before
 
 
 def test_collision_keeps_historical_alembic_revision_in_both_directions(tmp_path):

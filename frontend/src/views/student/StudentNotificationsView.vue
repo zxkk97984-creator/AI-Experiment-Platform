@@ -95,6 +95,7 @@ function showAllAppeals() {
   const query = { ...route.query }
   delete query.target_kind
   delete query.target_id
+  delete query.apply
   return router.replace({ path: route.path, query })
 }
 
@@ -448,13 +449,14 @@ async function submitApply(event) {
     focusFirstInvalidField(form)
     return
   }
+  const targetKind = applyForm.target_kind
   const targetId = parsePositiveIntId(applyForm.target_id)
   const reason = applyForm.reason.trim()
   applying.value = true
   applySubmitError.value = ''
   try {
     await appealsAPI.create({
-      target_kind: applyForm.target_kind,
+      target_kind: targetKind,
       target_id: targetId,
       reason,
     })
@@ -463,7 +465,27 @@ async function submitApply(event) {
     applyForm.reason = ''
     clearApplyErrors()
     applyDrawerOpen.value = false
-    await loadAppeals()
+    const prevTarget = appealTarget.value
+    const hasApplyQuery = route.query?.apply !== undefined
+    const targetChanged = Boolean(
+      prevTarget && (prevTarget.kind !== targetKind || prevTarget.id !== String(targetId)),
+    )
+    let reloadedByRoute = false
+    if (targetChanged || hasApplyQuery) {
+      const query = { ...route.query, tab: 'appeals' }
+      delete query.apply
+      if (prevTarget) {
+        query.target_kind = targetKind
+        query.target_id = String(targetId)
+      }
+      if (typeof router.replace === 'function') {
+        await router.replace({ path: route.path, query }).catch(() => {})
+        reloadedByRoute = targetChanged
+      }
+    }
+    if (!reloadedByRoute) {
+      await loadAppeals()
+    }
   } catch (e) {
     const detail = e?.response?.data?.detail
     const message = detail?.message || (typeof detail === 'string' ? detail : '提交失败，请稍后重试')

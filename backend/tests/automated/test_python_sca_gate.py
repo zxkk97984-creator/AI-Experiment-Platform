@@ -74,6 +74,31 @@ def test_skipped_dependency_blocks_a_successful_audit_with_actionable_diagnostic
     assert "PRIVATE" not in diagnostic
 
 
+@pytest.mark.parametrize("out,err", [
+    ("", "private index https://PRIVATE/registry"),
+    ("could not resolve https://PRIVATE/registry", ""),
+])
+def test_invalid_audit_output_does_not_echo_registry_details(monkeypatch, capsys, out, err):
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs: CompletedProcess([], 2, out, err))
+    assert gate.main() != 0
+    captured = capsys.readouterr()
+    assert "PRIVATE" not in captured.out + captured.err
+    assert "不能放行" in captured.err
+
+
+@pytest.mark.parametrize("field", ["name", "version", "id"])
+def test_malformed_finding_cannot_print_private_urls(monkeypatch, capsys, field):
+    dep = {"name": "demo", "version": "1.0+cpu", "vulns": [{"id": "test-advisory"}]}
+    target = dep["vulns"][0] if field == "id" else dep
+    target[field] = "https://PRIVATE/registry"
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs:
+                        CompletedProcess([], 1, json.dumps({"dependencies": [dep]}), ""))
+    assert gate.main() == 1
+    captured = capsys.readouterr()
+    assert "PRIVATE" not in captured.out + captured.err
+    assert "不能放行" in captured.err
+
+
 def test_a_complete_accepted_finding_still_passes(monkeypatch):
     report = {"dependencies": [{"name": "safe-exception", "version": "1",
                                 "vulns": [{"id": "test-advisory"}]}]}

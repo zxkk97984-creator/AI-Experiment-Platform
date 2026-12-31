@@ -274,6 +274,27 @@ describe('StudentNotificationsView', () => {
     }
   })
 
+  it('从旧记录改选另一份提交后，成功页和刷新链接都指向新申请', async () => {
+    api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })
+    appeals.mine.mockImplementation(params => Promise.resolve({ data: { items: [{
+      id: 1, target_kind: 'submission', target_id: Number(params?.target_id),
+      title: `作业 #${params?.target_id}`, status: 'pending',
+    }] } }))
+    appeals.create.mockResolvedValue({ data: { id: 2, target_kind: 'submission', target_id: 88 } })
+    const wrapper = await mountView('/student/notifications?tab=appeals&target_kind=submission&target_id=77&apply=1')
+    try {
+      await flushPromises()
+      await wrapper.get('#manual-appeal-id').setValue('88')
+      await wrapper.get('#manual-appeal-reason').setValue('a'.repeat(20))
+      await wrapper.get('#manual-appeal-form').trigger('submit')
+      await flushPromises()
+      expect(appeals.create).toHaveBeenCalledWith({ target_kind: 'submission', target_id: 88, reason: 'a'.repeat(20) })
+      expect(router.currentRoute.value.query).toEqual({ tab: 'appeals', target_kind: 'submission', target_id: '88' })
+      expect(wrapper.get('.appeal-title').text()).toBe('作业 #88')
+      expect(wrapper.find('#manual-appeal-form').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('进度链接按目标查历史；快速切换或返回全部不复用上次的结果', async () => {
     const item = (id, title) => ({ id, target_kind: 'submission', target_id: id, title, status: 'pending' })
     api.list.mockResolvedValue({ data: { items: [], unread_count: 0 } })

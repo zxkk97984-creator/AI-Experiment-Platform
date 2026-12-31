@@ -332,30 +332,54 @@ def _round_trip_lab_query_indexes(engine, url):
     name = 'ix_lab_submissions_current_run_id'
 
     def definitions(conn):
-        inspector = sa.inspect(conn)
-        return {
-            (table, index['name']): (tuple(index['column_names']), bool(index['unique']))
-            for table in ('lab_runs', 'lab_submissions')
-            for index in inspector.get_indexes(table)
-        }
+        result = {}
+        for table in ('lab_runs', 'lab_submissions'):
+            for row in conn.exec_driver_sql(f'SHOW INDEX FROM `{table}`').mappings().all():
+                result[(table, row['Key_name'], row['Seq_in_index'])] = (
+                    row['Column_name'],
+                    row['Non_unique'],
+                    row['Collation'],
+                    row['Sub_part'],
+                    row['Index_type'],
+                    row.get('Visible'),
+                    row.get('Expression'),
+                )
+        return result
 
     previous, revision = '20261217_0001', '20261221_0001'
     for direction, start, target in [('upgrade', previous, revision), ('downgrade', revision, previous)]:
-        with engine.begin() as conn:
-            if direction == 'downgrade':
+        for ddl in (
+            f'CREATE UNIQUE INDEX {name} ON lab_submissions (current_run_id)',
+            f'CREATE INDEX {name} ON lab_submissions (current_run_id DESC)',
+        ):
+            with engine.begin() as conn:
+                if direction == 'downgrade':
+                    conn.exec_driver_sql(f'DROP INDEX {name} ON lab_submissions')
+                conn.exec_driver_sql(ddl)
+                before = definitions(conn)
+            with pytest.raises(AssertionError, match=f'Unexpected definition of lab_submissions.{name}'):
+                migrate_url(url, direction, target)
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == start
+                assert definitions(conn) == before
+                _assert_old_facts(conn)
+                # Simulate explicit operator remediation; only then should a retry run DDL.
                 conn.exec_driver_sql(f'DROP INDEX {name} ON lab_submissions')
-            conn.exec_driver_sql(f'CREATE UNIQUE INDEX {name} ON lab_submissions (current_run_id)')
-            before = definitions(conn)
-        with pytest.raises(AssertionError, match=f'Unexpected definition of lab_submissions.{name}'):
-            migrate_url(url, direction, target)
-        with engine.begin() as conn:
-            assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == start
-            assert definitions(conn) == before
-            _assert_old_facts(conn)
-            # Simulate explicit operator remediation; only then should a retry run DDL.
-            conn.exec_driver_sql(f'DROP INDEX {name} ON lab_submissions')
-            if direction == 'downgrade':
-                conn.exec_driver_sql(f'CREATE INDEX {name} ON lab_submissions (current_run_id)')
+                if direction == 'downgrade':
+                    conn.exec_driver_sql(f'CREATE INDEX {name} ON lab_submissions (current_run_id)')
+        if direction == 'downgrade':
+            with engine.begin() as conn:
+                conn.exec_driver_sql('CREATE INDEX record_id ON lab_runs (status)')
+                conn.exec_driver_sql('CREATE INDEX ix_lab_runs_record_id_fk ON lab_runs (status)')
+                before = definitions(conn)
+            with pytest.raises(AssertionError, match='No free legacy FK index name for lab_runs.record_id'):
+                migrate_url(url, direction, target)
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == start
+                assert definitions(conn) == before
+                _assert_old_facts(conn)
+                conn.exec_driver_sql('DROP INDEX record_id ON lab_runs')
+                conn.exec_driver_sql('DROP INDEX ix_lab_runs_record_id_fk ON lab_runs')
         migrate_url(url, direction, target)
 
 

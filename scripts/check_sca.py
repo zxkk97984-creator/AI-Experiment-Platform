@@ -20,6 +20,10 @@ REQUIREMENTS = REPO_ROOT / "backend" / "requirements.txt"
 ACCEPTED_FILE = REPO_ROOT / "docs" / "security" / "sca-accepted.json"
 DOC = "docs/deployment.md#依赖安全审计"
 
+_SAFE_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+_SAFE_VERSION_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.!_+-]*[A-Za-z0-9])?")
+_SAFE_ADVISORY_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+
 
 def load_accepted() -> dict[str, list[str]]:
     with ACCEPTED_FILE.open(encoding="utf-8") as f:
@@ -35,10 +39,11 @@ def main() -> int:
         capture_output=True, text=True,
     )
     # pip-audit 发现漏洞时返回 1 但 JSON 仍写 stdout；无 JSON 才视为工具故障
+    # 不直接回显原始 stdout/stderr，避免泄漏私有索引地址或凭据
     try:
         report = json.loads(result.stdout)
     except json.JSONDecodeError:
-        print(result.stderr or result.stdout, file=sys.stderr)
+        print(f"SCA 审计未返回有效 JSON（退出码 {result.returncode}），不能放行发布。", file=sys.stderr)
         return result.returncode or 1
 
     deps = report.get("dependencies") if isinstance(report, dict) else None
@@ -54,15 +59,17 @@ def main() -> int:
             return 1
         name, version, vulns = dep.get("name"), dep.get("version"), dep.get("vulns")
         if "skip_reason" in dep:
-            label = f"（{name}）" if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]+", name) else ""
+            label = f"（{name}）" if isinstance(name, str) and _SAFE_NAME_RE.fullmatch(name) else ""
             print(f"SCA 第 {i} 个依赖{label}被跳过，不能放行。", file=sys.stderr)
             return 1
-        if (not isinstance(name, str) or not name.strip()
-                or not isinstance(version, str) or not version.strip()
+        if (not isinstance(name, str) or not _SAFE_NAME_RE.fullmatch(name)
+                or not isinstance(version, str) or not _SAFE_VERSION_RE.fullmatch(version)
                 or not isinstance(vulns, list)
-                or not all(isinstance(v, dict) and isinstance(v.get("id"), str) and v["id"].strip()
+                or not all(isinstance(v, dict)
+                           and isinstance(v.get("id"), str)
+                           and _SAFE_ADVISORY_RE.fullmatch(v["id"])
                            for v in vulns)):
-            print(f"SCA 第 {i} 个依赖的审计结果不完整，不能放行。", file=sys.stderr)
+            print(f"SCA 第 {i} 个依赖的审计结果不完整或格式异常，不能放行。", file=sys.stderr)
             return 1
 
     offenders: list[str] = []
