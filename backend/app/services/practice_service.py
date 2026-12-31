@@ -21,7 +21,7 @@ from datetime import date as date_cls
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import and_, func, or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, load_only
 
 from app.errors import api_error
@@ -213,7 +213,11 @@ def publish_problem(db: Session, *, problem: PracticeProblem, actor: User) -> Ju
 
     改题（用例或入口函数变化）会生成**新版本**：旧提交仍绑定旧版本，
     从当前榜消失但历史可查（``source_digest`` 内容寻址决定是否新建）。
+    已归档题目只保留历史记录。
     """
+    if problem.status == "archived":
+        raise api_error(409, "PRACTICE_PROBLEM_ARCHIVED",
+                        "已归档题目不能再次发布")
     if problem.grading_mode == "ai":
         version = latest_version_for_mode(db, problem_id=problem.id, mode="ai")
         if version is None or version.status != "active":
@@ -268,6 +272,23 @@ def archive_problem(db: Session, *, problem: PracticeProblem) -> PracticeProblem
     db.refresh(problem)
     # 归档不改评分版本，历史成绩的榜单口径不变（不做无谓重算）
     return problem
+
+
+def queue_overview(db: Session) -> dict:
+    """只读队列概览。统计不可用时保留列表，明确区分未知与空队列。"""
+    from app.services import practice_queue
+
+    try:
+        settings = db.get(PracticeSettings, 1)
+        return {
+            "queued": practice_queue.queued_count(db),
+            "running": practice_queue.running_count(db),
+            "max_concurrent": (settings.max_concurrent_practice_jobs if settings
+                               else PracticeSettings.DEFAULT_MAX_CONCURRENT_JOBS),
+        }
+    except (SQLAlchemyError, RuntimeError):
+        logger.warning("练习队列概览读取失败", exc_info=True)
+        return {"available": False, "queued": None, "running": None, "max_concurrent": None}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -463,15 +484,12 @@ def settle_practice_ai_usage(db: Session, submission_id: int, *, actual_tokens: 
     return True
 
 
-def usage_summary(db: Session, *, on_date: date_cls | None = None,
-                  redis_client=None) -> dict:
-    from app.services import practice_queue
-
+def daily_usage(db: Session, *, days: int, on_date: date_cls | None = None) -> list[dict]:
+    """按天汇总用量台账，预算预检不依赖队列诊断或 Worker 心跳。"""
     today = on_date or utcnow().date()
-    if today.toordinal() < 7:
-        raise api_error(422, "PRACTICE_USAGE_DATE_INVALID", "查询日期必须能覆盖连续七天")
-    settings = settings_row(db)
-    first = today - timedelta(days=6)
+    if days < 1 or today.toordinal() < days:
+        raise api_error(422, "PRACTICE_USAGE_DATE_INVALID", "查询日期必须能覆盖指定天数")
+    first = today - timedelta(days=days - 1)
     metrics = ("submissions", "ai_tokens", "ai_amount")
     # 一次读取同一账本快照。选中日的卡片与趋势末项共用同一份聚合结果。
     rows = db.execute(select(
@@ -482,12 +500,22 @@ def usage_summary(db: Session, *, on_date: date_cls | None = None,
     ).group_by(PracticeUsageLog.date, PracticeUsageLog.metric))
     totals = {(day, metric): float(amount or 0.0) for day, metric, amount in rows}
     daily = []
-    for offset in range(7):
+    for offset in range(days):
         day = first + timedelta(days=offset)
         daily.append({
             "date": day.isoformat(),
             **{metric: totals.get((day, metric), 0.0) for metric in metrics},
         })
+    return daily
+
+
+def usage_summary(db: Session, *, on_date: date_cls | None = None,
+                  redis_client=None) -> dict:
+    from app.services import practice_queue
+
+    today = on_date or utcnow().date()
+    daily = daily_usage(db, days=7, on_date=today)
+    settings = settings_row(db)
     max_concurrent = int(settings.max_concurrent_practice_jobs or 1)
     queue_info = practice_queue.queue_diagnostics(
         db, redis_client, max_concurrent=max_concurrent,

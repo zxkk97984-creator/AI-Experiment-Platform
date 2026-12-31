@@ -19,6 +19,7 @@ const role = computed(() => auth.role || auth.user?.role || '')
 const isTeacher = computed(() => role.value === 'teacher')
 const area = (suffix) => areaPathForRole(role.value, suffix)
 const batch = ref(null)
+const isClassArchiveBatch = computed(() => ['administrative_classes', 'administrative_class_import'].includes(batch.value?.kind))
 const page = ref(1)
 const error = ref('')
 const busy = ref(false)
@@ -190,15 +191,18 @@ const summaryDescriptions = {
   eligible: () => '将生成独立随机临时密码',
   skipped: () => '禁用或考试中账号跳过',
   succeeded: () => '已写入结果',
-  create_class: () => '新建教学班',
+  create_class: () => (isClassArchiveBatch.value ? '按预检档案新建行政班' : '新建教学班'),
 }
 function summaryUnit(key) {
-  if (['errors', 'new_classes', 'create_class'].includes(key)) return key === 'errors' ? '行' : '个'
+  if (key === 'errors') return '行'
+  if (isClassArchiveBatch.value) return ['create_class', 'new_classes'].includes(key) ? '个' : '行'
   if (key === 'selected' && batch.value?.scope?.selection === 'excel') return '行'
+  if (['new_classes', 'create_class'].includes(key)) return '个'
   if (key === 'memberships') return '条'
   return '人'
 }
 function summaryLabel(key) {
+  if (key === 'create_class' && isClassArchiveBatch.value) return '新建行政班'
   if (key === 'selected' && batch.value?.scope?.selection === 'excel') return '名单行'
   return names[key] || key
 }
@@ -381,7 +385,7 @@ function explanation(row) {
   if (details.length) return details.join('；')
   if (row.result?.message) return row.result.message
   if (row.result?.duplicate) return '重复行，不重复创建'
-  return ({ create_class: '创建班级', create_user: '创建学生账号', reuse_user: '复用现有账号', unchanged: '无变化' })[row.result?.action] || row.status
+  return ({ create_class: isClassArchiveBatch.value ? '新建行政班' : '创建班级', create_user: '创建学生账号', reuse_user: '复用现有账号', unchanged: '无变化' })[row.result?.action] || row.status
 }
   function rowStatusLabel(row) {
     if (rowErrorDetails(row).length) return '需修正'
@@ -434,7 +438,7 @@ function explanation(row) {
             <span>上传 <strong>{{ batch.total }}</strong> 行</span>
             <span :class="{ 'is-danger': hasErrors }">错误 <strong>{{ errorCount }}</strong> 行</span>
             <template v-for="[key, value] in summary" :key="key">
-              <span v-if="!['errors', 'selected'].includes(key) && !(batch.progress && ['succeeded', 'skipped'].includes(key) && batch.kind === 'password_reset')">{{ names[key] }}：<strong>{{ value }}</strong></span>
+              <span v-if="!['errors', 'selected'].includes(key) && !(batch.progress && ['succeeded', 'skipped'].includes(key) && batch.kind === 'password_reset')">{{ summaryLabel(key) }}：<strong>{{ value }}</strong></span>
             </template>
             <span v-if="batch.status === 'succeeded'">已写入 <strong>{{ batch.total - errorCount }}</strong> 行</span>
             <span v-else-if="!hasErrors && isPreview">已写入 <strong>0</strong> 行</span>
@@ -587,7 +591,7 @@ function explanation(row) {
 
               <div class="bd-summary-strip" role="status">
                 <span>原预览 <strong class="ws-mono">{{ batch.total }}</strong> {{ batch.kind === 'password_reset' ? '人' : '行' }}</span>
-                <span>{{ batch.kind === 'password_reset' ? '实际重置' : '实际写入' }} <strong class="ws-mono">0</strong> 人</span>
+                <span>{{ batch.kind === 'password_reset' ? '实际重置' : '实际写入' }} <strong class="ws-mono">0</strong> {{ isClassArchiveBatch ? '个' : '人' }}</span>
                 <span>凭据 <strong class="ws-mono">0</strong> 份</span>
               </div>
 
@@ -662,7 +666,7 @@ function explanation(row) {
                 <template v-for="[key, value] in summary" :key="key">
                   <span v-if="key !== 'errors' && key !== 'selected'">{{ summaryLabel(key) }}：<strong class="ws-mono">{{ value }}</strong></span>
                 </template>
-                <span>实际写入 <strong class="ws-mono">0</strong> 人</span>
+                <span>实际写入 <strong class="ws-mono">0</strong> {{ isClassArchiveBatch ? '个' : '人' }}</span>
               </div>
 
               <section class="bd-rows-section" aria-label="预检明细">

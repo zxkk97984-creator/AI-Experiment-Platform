@@ -323,4 +323,117 @@ describe('MonitoringCenterView', () => {
     expect(wrapper.text()).toContain('相关日志（1）')
     expect(wrapper.text()).toContain('http_request')
   })
+
+  it('深链 ?tab=exams&exam=28 同时请求考试列表与详情，直接渲染场次保障且可返回列表', async () => {
+    api.exams.mockResolvedValue({
+      data: {
+        items: [{
+          exam_id: 28, title: '数据结构期末', status: 'published',
+          counts: {
+            expected: 40, started: 38, save_abnormal: 1, timeout_pending: 1,
+            pending_grading: 5, pending_review: 2,
+          },
+        }],
+      },
+    })
+    api.examDetail.mockResolvedValue({
+      data: {
+        exam_id: 28, title: '数据结构期末',
+        counts: {
+          expected: 40, started: 38, in_progress: 5, no_change: 2,
+          save_abnormal: 1, save_recovered: 1, timeout_pending: 1,
+          submitted: 10, grading: 12, pending_grading: 5, pending_review: 2,
+        },
+        rates: {
+          save_request_failure_rate: 0.04, item_failure_rate: 0.02, affected_ratio: 0.0526,
+          denominator_status: { save_requests: 'value' },
+        },
+        save_stats: { expected_rejections: 1 },
+        students: [{
+          submission_id: 101, student_no: '20250001', name: '张三', status: 'grading',
+          submission_reason: 'manual', last_saved_at: '2026-12-29T09:40:00+00:00',
+          max_answer_version: 4, save_anomaly_questions: 1, score: null, pending: false,
+        }],
+        events: [{
+          id: 1, occurred_at: '2026-12-29T09:30:00+00:00', request_id: 'req_fail_1',
+          submission_id: 101, question_id: 3, entry: 'save_answer',
+          error_code: 'ANSWER_VERSION_CONFLICT', outcome: 'pending', recovery_basis: null,
+        }],
+      },
+    })
+    const wrapper = mountView({ tab: 'exams', exam: '28' })
+    await flushPromises()
+    expect(api.exams).toHaveBeenCalledTimes(1)
+    expect(api.examDetail).toHaveBeenCalledWith(28)
+    expect(wrapper.text()).toContain('数据结构期末 · 场次保障')
+    expect(wrapper.text()).toContain('逐人核对')
+    expect(wrapper.text()).toContain('张三')
+    expect(wrapper.text()).toContain('ANSWER_VERSION_CONFLICT')
+
+    const back = wrapper.findAll('button').find(b => b.text() === '返回考试列表')
+    expect(back).toBeTruthy()
+    await back.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-exam="28"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('查看保障视图')
+  })
+
+  it('深链场景列表加载失败时仍渲染场次详情与加载/错误兜底，不出现空白面板', async () => {
+    api.exams.mockRejectedValueOnce({
+      response: { status: 500, data: { detail: { message: '列表加载失败' } } },
+    })
+    api.examDetail.mockResolvedValueOnce({
+      data: {
+        exam_id: 28, title: '数据结构期末', counts: { expected: 40 },
+        rates: {}, save_stats: {}, students: [], events: [],
+      },
+    })
+    const wrapper = mountView({ tab: 'exams', exam: '28' })
+    await flushPromises()
+    expect(api.exams).toHaveBeenCalledTimes(1)
+    expect(api.examDetail).toHaveBeenCalledWith(28)
+    expect(wrapper.text()).toContain('数据结构期末 · 场次保障')
+    expect(wrapper.text()).not.toBe('')
+  })
+
+  it('返回列表后忽略迟到的详情，切换考试时不显示上一场数据', async () => {
+    api.exams.mockResolvedValue({ data: { items: [{ exam_id: 29, title: '新考试', counts: {} }] } })
+    let finishPrevious
+    api.examDetail.mockImplementationOnce(() => new Promise(resolve => { finishPrevious = resolve }))
+      .mockRejectedValueOnce(new Error('新场次加载失败'))
+    const wrapper = mountView({ tab: 'exams', exam: '28' })
+    await flushPromises()
+    await wrapper.findAll('button').find(b => b.text() === '返回考试列表').trigger('click')
+    finishPrevious({ data: { exam_id: 28, title: '旧场次', counts: {}, students: [], events: [] } })
+    await flushPromises()
+    await wrapper.get('[data-exam="29"] button').trigger('click')
+    await flushPromises()
+    expect(api.examDetail).toHaveBeenLastCalledWith(29)
+    expect(wrapper.text()).not.toContain('旧场次')
+    expect(wrapper.findAll('button').some(b => b.text() === '重试')).toBe(true)
+  })
+
+  it('深链详情请求失败时显示错误与重试按钮而非空白', async () => {
+    api.exams.mockResolvedValue({
+      data: { items: [{ exam_id: 28, title: '数据结构期末', status: 'published', counts: {} }] },
+    })
+    api.examDetail.mockRejectedValueOnce({
+      response: { status: 500, headers: { 'x-request-id': 'req_exam_1' },
+        data: { detail: { message: '场次详情暂不可用' } } },
+    })
+    const wrapper = mountView({ tab: 'exams', exam: '28' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('场次详情暂不可用')
+    expect(wrapper.text()).toContain('req_exam_1')
+    expect(wrapper.findAll('button').some(b => b.text() === '重试')).toBe(true)
+    api.examDetail.mockResolvedValueOnce({
+      data: {
+        exam_id: 28, title: '数据结构期末', counts: { expected: 40 },
+        rates: {}, save_stats: {}, students: [], events: [],
+      },
+    })
+    await wrapper.findAll('button').find(b => b.text() === '重试').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('数据结构期末 · 场次保障')
+  })
 })

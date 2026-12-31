@@ -213,8 +213,11 @@ onMounted(load)
           AI 预算已用尽，「发起重评」需要等额度恢复后才能执行；维持当前成绩、人工改分与驳回不受影响。
         </PracticeNotice>
 
+        <PracticeNotice v-if="queue.available === false" tone="warning" title="练习判题队列状态暂不可用">
+          请稍后刷新查看排队情况。
+        </PracticeNotice>
         <PracticeNotice
-          v-if="Number(queue.queued) > 0"
+          v-else-if="Number(queue.queued) > 0"
           tone="warning"
           :title="`练习判题队列排队 ${queue.queued} 项`"
         >

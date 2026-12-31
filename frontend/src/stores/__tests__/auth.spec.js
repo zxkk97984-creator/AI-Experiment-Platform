@@ -24,6 +24,18 @@ describe('useAuthStore logout', () => {
     setActivePinia(createPinia())
   })
 
+  it('访客没有刷新凭据时清除失效的账号展示，不查询受保护的资料', async () => {
+    const auth = useAuthStore()
+    auth.setUser({ id: 1, role: 'student' })
+    mocks.refresh.mockResolvedValueOnce({ status: 204, data: '' })
+    await expect(auth.tryRestoreSession({ allowAnonymous: true })).resolves.toBe(false)
+    expect(mocks.refresh).toHaveBeenCalledWith({ allowAnonymous: true })
+    expect(mocks.me).not.toHaveBeenCalled()
+    expect(auth.isAuthenticated).toBe(false)
+    expect(auth.user).toBeNull()
+    expect(localStorage.getItem('user')).toBeNull()
+  })
+
   it('刷新会话用服务端强制改密状态覆盖本地旧资料', async () => {
     const auth = useAuthStore()
     auth.setUser({ id: 1, role: 'student', must_change_password: false })

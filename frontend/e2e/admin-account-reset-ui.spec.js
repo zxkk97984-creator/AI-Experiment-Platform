@@ -2,6 +2,38 @@ import { test, expect } from '@playwright/test'
 import { layoutFixture } from './fixtures/layout.js'
 
 for (const width of [1542, 390]) {
+  test(`保存后离开时单独确认角色变更 ${width}px`, async ({ page }, testInfo) => {
+    const writes = []
+    const errors = []
+    page.on('pageerror', e => errors.push(e.message))
+    await page.setViewportSize({ width, height: 900 })
+    await layoutFixture(page, 'admin')
+    const student = { id: 17, username: 'edit-test', real_name: '测试学生', role: 'student', student_no: '10017', status: 'active' }
+    await page.route('**/api/v1/users/17', async route => {
+      if (route.request().method() === 'PATCH') writes.push(route.request().postDataJSON())
+      await route.fulfill({ json: { ...student, ...writes.at(-1) } })
+    })
+    await page.goto('/admin/users/17/edit')
+    await page.locator('#user-role').click()
+    await page.getByRole('option', { name: '教师', exact: true }).click()
+    await page.locator('#user-reason').fill('教务审批通过')
+    await page.locator('.ue-head').getByRole('button', { name: '用户目录' }).click()
+    const saveOnLeave = page.getByRole('button', { name: '保存后离开' })
+    await saveOnLeave.click()
+    const confirmation = page.getByRole('dialog', { name: '确认调整用户角色？' })
+    await expect(confirmation).toContainText('教务审批通过')
+    await expect(confirmation.getByRole('button', { name: '确认调整角色' })).toBeInViewport()
+    await page.screenshot({ path: testInfo.outputPath('role-confirm.png') })
+    await confirmation.getByRole('button', { name: '取消' }).click()
+    await expect(saveOnLeave).toBeEnabled()
+    expect(writes).toHaveLength(0)
+    await saveOnLeave.click()
+    await confirmation.getByRole('button', { name: '确认调整角色' }).click()
+    await expect(page).toHaveURL(/\/admin\/users$/)
+    expect(writes).toEqual([{ role: 'teacher', student_no: null, reason: '教务审批通过' }])
+    expect(errors).toEqual([])
+  })
+
   test(`Excel 重置预览与两侧面板排版 ${width}px`, async ({ page }, testInfo) => {
     const errors = []
     page.on('pageerror', e => errors.push(e.message))

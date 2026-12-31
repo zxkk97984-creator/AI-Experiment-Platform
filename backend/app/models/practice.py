@@ -235,7 +235,8 @@ class PracticeSettings(TimestampMixin, Base):
     daily_ai_budget_amount: Mapped[float] = mapped_column(Float, default=0.0)
     ai_amount_per_1k_tokens: Mapped[float] = mapped_column(Float, default=0.01)
     # 练习 worker 并发上限：独立队列 + 受限并发，保留正式判题容量
-    max_concurrent_practice_jobs: Mapped[int] = mapped_column(Integer, default=2)
+    DEFAULT_MAX_CONCURRENT_JOBS = 2
+    max_concurrent_practice_jobs: Mapped[int] = mapped_column(Integer, default=DEFAULT_MAX_CONCURRENT_JOBS)
     updated_by_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), nullable=True)
 
 

@@ -215,6 +215,8 @@ const actorRoles = { admin: '管理员', teacher: '教师', student: '学生' }
 // 审计动作用中文展示，原始 action 保留在 title 中便于追溯。
 const actionLabels = {
   'user.create': '创建学生账号',
+  'user.update': '更新用户资料',
+  'user.status_update': '变更账号状态',
   'user.department_fill': '补全院系',
   'offering.create': '创建课程教学班',
   'administrative_class.create': '创建行政班',
@@ -222,20 +224,49 @@ const actionLabels = {
   'offering.students.add': '加入课程名单',
   'offering.student.remove': '移出课程名单',
   'offering.student.transfer': '课程转班',
-  'password.reset': '重置学生密码',
+  'password.reset': '重置账号密码',
+  'password.cli_reset': '重置账号密码',
   'credential.export': '导出临时凭据',
   'batch.confirm': '确认批次',
   'batch.complete': '批次完成',
   'account_policy.update': '更新账号策略',
   'gradebook.bind': '绑定成绩册',
+  'gradebook.configure': '保存计分设置',
+  'gradebook.publish': '发布成绩簿',
+  'gradebook.archive': '归档成绩簿',
   'offering.task.copy': '复制教学任务',
   'offering.experiment.release': '发布本班实验',
   'offering.update': '更新授课安排',
   'class.members_change': '调整班级成员',
-  'password.cli_reset': '重置账号密码',
   'roster_import.confirm': '学生及行政归属导入',
+  'practice.settings_updated': '更新练习设置',
+  'practice.bank_imported': '导入练习题库',
+  'practice.problem_created': '新建练习题',
+  'practice.problem_updated': '更新练习题',
+  'practice.problem_published': '发布练习题',
+  'practice.problem_archived': '归档练习题',
+  'practice.problem_deleted': '删除练习题',
+  'ops.notification_channel.create': '创建通知渠道',
+  'ops.notification_channel.update': '更新通知渠道',
+  'ops.notification_channel.disable': '停用通知渠道',
+  'ops.notification_channel.enable': '启用通知渠道',
+  'ops.alert.acknowledge': '确认告警',
+  'ops.alert.resolve': '解决告警',
+  'ops.alert.silence_create': '创建告警静默',
+  'ops.alert.silence_cancel': '取消告警静默',
+  'ops.alert_rule.update': '更新告警规则',
+  'ops.task_recovery.execute': '执行任务恢复',
+  'term.create': '创建学期',
+  'term.update': '更新学期设置',
+  'term.close': '关闭学期',
+  'term.reopen': '重新开放学期',
+  'ai.pricing.create': '创建 AI 价格配置',
+  'ai.budget.upsert': '更新 AI 预算',
+  'ai.bill.reconcile': '核销 AI 账单',
 }
-function actionLabel(action) { return actionLabels[action] || action }
+function actionLabel(action) {
+  return actionLabels[action] || (action ? `其他管理操作（${action}）` : '管理操作')
+}
 function classLabel(item) {
   if (!item) return ''
   const base = [item.major?.name, item.entry_year ? `${item.entry_year}级` : '', item.name].filter(Boolean).join(' · ')

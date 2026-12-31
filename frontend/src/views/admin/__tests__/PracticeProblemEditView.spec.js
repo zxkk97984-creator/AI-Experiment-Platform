@@ -184,6 +184,27 @@ describe('管理员练习题编辑', () => {
     expect(JSON.parse(cases(wrapper).element.value)[0].expected).toEqual({ result: [false, null, 1.5] })
   })
 
+  it('已归档题目禁用发布按钮并在入口拦截发布，不提交修改', async () => {
+    const wrapper = await render({ ...draft, status: 'archived' })
+    const publishBtn = button(wrapper, '发布')
+    expect(publishBtn.element.disabled).toBe(true)
+    await publishBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(api.publishProblem).not.toHaveBeenCalled()
+    expect(api.updateProblem).not.toHaveBeenCalled()
+  })
+
+  it('AI 评分标准未就绪只展示一次“缺少”前缀，不重复拼接', async () => {
+    api.getAiPreflight.mockResolvedValue({
+      data: { ready: false, problems: [{ id: 12, missing: ['active_version'] }] },
+    })
+    const wrapper = await render({ ...draft, status: 'published' })
+    expect(wrapper.text()).toContain('AI 评分标准未就绪')
+    expect(wrapper.text()).toContain('缺少已启用的评分版本')
+    expect(wrapper.text()).not.toContain('缺少：')
+  })
+
   it('未保存切换页签触发离开保护，并明确隔离公开与隐藏用例标签', async () => {
     const guard = useLeaveGuard()
     const wrapper = await render(null)

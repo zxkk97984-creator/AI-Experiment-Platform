@@ -15,6 +15,23 @@ from .security import decode_token
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
 
 
+def submission_slot(kind: str):
+    """Wait before get_db/get_current_user, then release after the session closes."""
+    async def admit(request: Request, _token: str = Depends(oauth2_scheme)):
+        from app.services.maintenance_service import write_block_for_request
+
+        async with request.app.state.submission_gates[kind].slot() as waited:
+            if waited:
+                # A maintenance transition may have happened during the wait.
+                blocked = write_block_for_request(request.app.state.settings, request.url.path)
+                if blocked:
+                    raise api_error(503, "MAINTENANCE_IN_PROGRESS", blocked["message"],
+                                    {"maintenance": blocked}, headers={"Retry-After": "30"},
+                                    retryable=True)
+            yield
+    return admit
+
+
 class PaginationParams:
     """统一分页契约（TASK-021 / F-24）：page >= 1，1 <= page_size <= 100。
 

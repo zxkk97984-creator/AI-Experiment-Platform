@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
-from app.dependencies import PaginationParams, get_current_user, get_db, get_redis_client, pagination
+from app.dependencies import PaginationParams, get_current_user, get_db, get_redis_client, pagination, submission_slot
 from app.errors import api_error
 from app.models import (
     Assignment, CodeGrade, Course, JudgeQuestion, ManualScoreAudit, Submission, User,
@@ -130,7 +130,8 @@ def can_view_submission(submission: Submission, user: User, db: Session) -> bool
     return submission.student_id == user.id
 
 
-@router.post("/submissions", response_model=None, status_code=status.HTTP_201_CREATED)
+@router.post("/submissions", response_model=None, status_code=status.HTTP_201_CREATED,
+             dependencies=[Depends(submission_slot("assignment"))])
 def create_submission(
     payload: SubmissionCreate,
     db: Session = Depends(get_db),

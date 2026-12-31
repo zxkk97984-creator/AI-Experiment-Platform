@@ -1706,6 +1706,33 @@ def snapshot_read(db, snapshot, actor):
             'reason': snapshot.reason, 'payload_hash': snapshot.payload_hash, 'source_snapshot_id': snapshot.source_snapshot_id, 'payload': payload}
 
 
+def _is_empty_never_published_gradebook_draft(db, book, offering_id) -> bool:
+    """空壳草稿判定：零在籍学生、从未发布且没有任何学生成绩记录。
+
+    发布实验等操作会自动为尚未建册的班级创建草稿成绩簿；若该班没有任何
+    在籍学生（如刚创建的空教学班），这个草稿不承载任何学生成绩，不应阻塞
+    教学班归档/学期关闭。只要存在在籍学生、已发布快照或任何人工分数/调分
+    记录，仍按未发布成绩严格拦截。
+    """
+    if book.published_snapshot_id is not None:
+        return False
+    if db.scalar(select(GradebookSnapshot.id).where(
+            GradebookSnapshot.gradebook_id == book.id).limit(1)) is not None:
+        return False
+    if db.scalar(select(OfferingEnrollment.id).where(
+            OfferingEnrollment.offering_id == offering_id,
+            OfferingEnrollment.status == 'active').limit(1)) is not None:
+        return False
+    if db.scalar(select(GradebookEntry.id)
+                 .join(GradebookColumn, GradebookColumn.id == GradebookEntry.column_id)
+                 .where(GradebookColumn.gradebook_id == book.id).limit(1)) is not None:
+        return False
+    if db.scalar(select(GradebookAdjustment.id).where(
+            GradebookAdjustment.gradebook_id == book.id).limit(1)) is not None:
+        return False
+    return True
+
+
 def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_id=None) -> list[dict]:
     """Gradebooks whose current draft revision has never been published (or has newer edits)."""
     query = (select(Gradebook, CourseOffering)
@@ -1737,6 +1764,8 @@ def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_i
             ):
                 is_published_current = True
         if not is_published_current:
+            if _is_empty_never_published_gradebook_draft(db, book, offering.id):
+                continue
             items.append({
                 'gradebook_id': book.id,
                 'offering_id': offering.id,

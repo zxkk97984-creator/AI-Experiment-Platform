@@ -147,6 +147,9 @@ async function saveRule(rule) {
 }
 
 async function createSilence() {
+  actionError.value = ''
+  actionNotice.value = ''
+  channelProblems.value = ''
   if (!silenceForm.reason.trim()) {
     actionError.value = '维护静默必须填写原因'
     return
@@ -185,6 +188,8 @@ function parseChannelConfig() {
 }
 
 async function createChannel() {
+  actionError.value = ''
+  actionNotice.value = ''
   channelProblems.value = ''
   const { config, error: parseError } = parseChannelConfig()
   if (parseError) { channelProblems.value = parseError; return }
@@ -394,7 +399,7 @@ onMounted(loadAll)
 
       <!-- 维护静默 -->
       <section v-if="activeView === 'silences'" class="al-panel" role="tabpanel" aria-label="维护静默">
-        <form class="al-card al-form" @submit.prevent="createSilence">
+        <form class="al-card al-form" novalidate @submit.prevent="createSilence">
           <h2 class="ws-section-title">新建维护静默</h2>
           <div class="al-form-grid">
             <label class="al-field">
@@ -456,9 +461,9 @@ onMounted(loadAll)
 
       <!-- 通知渠道 -->
       <section v-if="activeView === 'channels'" class="al-panel" role="tabpanel" aria-label="通知渠道">
-        <form class="al-card al-form" @submit.prevent="createChannel">
+        <form class="al-card al-form" novalidate @submit.prevent="createChannel">
           <h2 class="ws-section-title">新增通知渠道</h2>
-          <p class="ws-muted al-note">渠道配置只保存地址与环境变量引用（*_env），明文密钥会被服务端拒绝。</p>
+          <p class="ws-muted al-note">渠道配置可填写直接地址 url，或已在服务端环境变量中配置的 url_env（例如 DAI_ALERT_WEBHOOK_URL）；只保存地址与环境变量引用（*_env），明文密钥会被服务端拒绝。</p>
           <div class="al-form-grid">
             <label class="al-field">
               <span>名称</span>
@@ -590,6 +595,7 @@ onMounted(loadAll)
 @media (max-width: 720px) {
   .al-filters, .al-resolve { flex-direction: column; align-items: stretch; }
   .al-field { min-width: 0; }
+  .al-grow { flex: 0 0 auto; width: 100%; }
   .al-btn, .ws-btn { min-height: var(--ws-touch-h, 44px); }
 }
 </style>

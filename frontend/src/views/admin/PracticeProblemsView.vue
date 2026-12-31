@@ -1,7 +1,7 @@
 <script setup>
 // 管理员练习题库列表：筛选、发布 / 归档 / 删除草稿、从已有作业复制题目。
 // 六态：加载 / 空数据 / 失败 / 排队（判题队列积压）/ 额度耗尽 / 权限不足。
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import AppLayout from '../../components/layout/AppLayout.vue'
 import DashboardAsyncState from '../../components/dashboard/DashboardAsyncState.vue'
@@ -39,6 +39,7 @@ const meta = ref({})
 const busyId = ref(null)
 const pendingAction = ref(null)
 const preflightProblems = ref([])
+const preflightQueue = ref({})
 const preflightReady = ref(false)
 let composing = false
 
@@ -91,8 +92,12 @@ async function loadPreflightSummary() {
     const res = await Promise.resolve(adminPracticeAPI.getAiPreflight())
     if (!preflightGuard.isLatest(request)) return
     preflightProblems.value = Array.isArray(res?.data?.problems) ? res.data.problems : []
+    preflightQueue.value = res?.data?.queue && typeof res.data.queue === 'object' ? res.data.queue : {}
   } catch {
-    if (preflightGuard.isLatest(request)) preflightProblems.value = []
+    if (preflightGuard.isLatest(request)) {
+      preflightProblems.value = []
+      preflightQueue.value = {}
+    }
   } finally {
     if (preflightGuard.isLatest(request)) preflightReady.value = true
   }
@@ -122,7 +127,8 @@ function tabCount(key) {
   return s[key] != null ? Number(s[key]) : null
 }
 
-const queue = computed(() => meta.value.queue || {})
+// 列表接口的 meta.queue 缺失时（旧后端/降级）回退读取同一来源的预检队列。
+const queue = computed(() => meta.value.queue || preflightQueue.value || {})
 const hasFilters = computed(() => Boolean(filters.value.search.trim() || filters.value.status || filters.value.difficulty))
 
 function statusToneClass(status) {
@@ -157,7 +163,7 @@ function changePage(next) {
 function rowMenuItems(problem) {
   const isBusy = busyId.value === problem.id
   const items = []
-  if (problem.status !== 'published') {
+  if (problem.status === 'draft') {
     items.push({ key: 'publish', label: '发布', disabled: isBusy })
   }
   if (problem.status === 'published') {
@@ -303,8 +309,14 @@ async function submitCopy() {
     app.showToast('已复制为草稿题，请确认内容后发布', 'success')
     copyOpen.value = false
     const id = res.data?.id
-    if (id) router.push(`/admin/practice/problems/${id}/edit`)
-    else await load()
+    if (id) {
+      // 先等弹窗卸载完成（释放焦点陷阱与滚动锁），再切换路由，避免同一 tick 竞争。
+      await nextTick()
+      await router.push(`/admin/practice/problems/${id}/edit`)
+    } else {
+      await nextTick()
+      await load()
+    }
   } catch (e) {
     copyError.value = practiceErrorMessage(e, '复制失败，请稍后重试')
   } finally {
@@ -355,8 +367,11 @@ onBeforeUnmount(() => {
           AI 预算或提交额度已用尽，题目仍可编辑与发布，新的 AI 生成任务需要等额度恢复。
         </PracticeNotice>
 
+        <PracticeNotice v-if="queue.available === false" tone="warning" title="练习判题队列状态暂不可用">
+          请稍后刷新查看排队情况。
+        </PracticeNotice>
         <PracticeNotice
-          v-if="Number(queue.queued) > 0"
+          v-else-if="Number(queue.queued) > 0"
           tone="warning"
           :title="`判题队列积压 ${queue.queued} 项`"
         >
@@ -476,7 +491,7 @@ onBeforeUnmount(() => {
                         class="ws-link"
                         @click="router.push(`/admin/practice/problems/${problem.id}/edit`)"
                       >
-                        编辑
+                        {{ problem.status === 'archived' ? '查看' : '编辑' }}
                       </button>
                       <WsActionMenu
                         v-if="rowMenuItems(problem).length"

@@ -434,7 +434,11 @@ describe('课程管理页 CourseManageView', () => {
 
     await wrapper.get('[aria-label="更多操作"]').trigger('click')
     await wrapper.findAll('.ta-menu [role="menuitem"]').find(item => item.text().includes('删除课程')).trigger('click')
-    expect(wrapper.get('.ta-dialog').text()).toContain('无法恢复')
+    const deleteMessage = wrapper.get('.ta-dialog').text()
+    expect(deleteMessage).toContain('归档')
+    expect(deleteMessage).toContain('已归档')
+    expect(deleteMessage).toContain('恢复为草稿')
+    expect(deleteMessage).not.toContain('无法恢复')
     await footerButton(wrapper, '确认删除').trigger('click')
     await flushPromises()
     expect(coursesAPI.delete).toHaveBeenCalledWith(1)

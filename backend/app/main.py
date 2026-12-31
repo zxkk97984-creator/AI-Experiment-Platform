@@ -20,6 +20,7 @@ from app.database import SessionLocal
 from app.dependencies import get_db, get_redis_client, require_roles
 from app.services.exam_service import scan_expired_exams
 from app.services.op_metrics import http_metrics_recorder
+from app.services.submission_admission import submission_gates
 from app.services.time_utils import as_utc
 
 logger = logging.getLogger("dai.main")
@@ -245,6 +246,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
     app.state.redis_client = None
+    app.state.submission_gates = submission_gates(settings.db_pool_size)
 
     # Request ID 中间件 + 访问指标（TASK-029：状态类别/延迟，低基数路径模板）
     from app.logging_config import (

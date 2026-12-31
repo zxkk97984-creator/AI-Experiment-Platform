@@ -18,12 +18,12 @@ from app.errors import api_error
 from app.models import (Assignment, AuditEvent, GradeAppeal, JudgeGradingVersion,
                         JudgeQuestion, QuestionRubric, User)
 from app.models.ai_setup import AiGradingSetupJob, RubricTrialRun
-from app.models.practice import PracticeProblem, PracticeSubmission
+from app.models.practice import PracticeProblem, PracticeSettings, PracticeSubmission
 from app.schemas.practice import (
     CopyFromAssignmentRequest, PracticeAppealHandle, PracticeCaseInput,
     PracticeProblemCreate, PracticeProblemUpdate, PracticeSettingsUpdate,
 )
-from app.services import appeal_service, practice_queue, practice_service
+from app.services import appeal_service, practice_service
 from app.services.grading_values import ValueEncodingError, encode_value
 
 router = APIRouter(prefix="/admin/practice", tags=["自主练习管理"])
@@ -80,8 +80,9 @@ def _problem_read(db: Session, problem: PracticeProblem, *, detail: bool = True,
     return payload
 
 
-def _require_problem(db: Session, problem_id: int) -> PracticeProblem:
-    problem = db.get(PracticeProblem, problem_id)
+def _require_problem(db: Session, problem_id: int, *, for_update: bool = False) -> PracticeProblem:
+    # 等待并发归档完成后，写操作必须重新读取已锁定的题目状态。
+    problem = db.get(PracticeProblem, problem_id, with_for_update=for_update, populate_existing=for_update)
     if problem is None:
         raise api_error(404, "NOT_FOUND", "练习题不存在")
     return problem
@@ -125,10 +126,12 @@ def list_problems(
     ).all():
         summary[state] = int(count)
     solver_counts = practice_service.distinct_solver_counts(db, [row.id for row in rows])
+    items = [_problem_read(db, row, solver_count=solver_counts.get(row.id, 0)) for row in rows]
     return {
-        "items": [_problem_read(db, row, solver_count=solver_counts.get(row.id, 0)) for row in rows],
+        "items": items,
         "total": total, "page": page.page, "page_size": page.page_size,
         "summary": summary,
+        "meta": {"queue": practice_service.queue_overview(db)},
     }
 
 
@@ -184,9 +187,9 @@ def update_problem(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("admin")),
 ):
-    problem = _require_problem(db, problem_id)
+    problem = _require_problem(db, problem_id, for_update=True)
     if problem.status == "archived":
-        raise api_error(409, "PRACTICE_PROBLEM_ARCHIVED", "已归档题目不能修改，请先恢复为草稿")
+        raise api_error(409, "PRACTICE_PROBLEM_ARCHIVED", "已归档题目不能修改")
     payload = data.model_dump(exclude_unset=True)
     for key in ("public_cases", "hidden_tests"):
         if key in payload and payload[key] is not None:
@@ -212,7 +215,7 @@ def publish_problem(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("admin")),
 ):
-    problem = _require_problem(db, problem_id)
+    problem = _require_problem(db, problem_id, for_update=True)
     # 不走「已发布就直接返回」的短路：改题后重新发布必须生成新评分版本；
     # 未改动时由 publish_problem 的内容寻址（source_digest 相同）复用原版本。
     version = practice_service.publish_problem(db, problem=problem, actor=current_user)
@@ -233,7 +236,7 @@ def archive_problem(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("admin")),
 ):
-    problem = _require_problem(db, problem_id)
+    problem = _require_problem(db, problem_id, for_update=True)
     practice_service.archive_problem(db, problem=problem)
     db.add(AuditEvent(
         actor_id=current_user.id, action="practice.problem_archived",
@@ -250,7 +253,7 @@ def delete_problem(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("admin")),
 ):
-    problem = _require_problem(db, problem_id)
+    problem = _require_problem(db, problem_id, for_update=True)
     submissions = db.scalar(
         select(func.count()).select_from(PracticeSubmission)
         .where(PracticeSubmission.problem_id == problem.id)
@@ -445,21 +448,16 @@ def ai_preflight(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
     app_settings: Settings = Depends(get_settings),
-    redis_client=Depends(get_redis_client),
 ):
     report = practice_service.ai_preflight(db)
-    settings_row = practice_service.settings_row(db)
+    settings_row = db.get(PracticeSettings, 1)
     report["ai_service_ready"] = bool(app_settings.ai_ready)
-    report["queue"] = {
-        "queued": practice_queue.queued_count(db),
-        "running": practice_queue.running_count(db),
-        "max_concurrent": int(settings_row.max_concurrent_practice_jobs or 1),
-    }
-    tokens_budget = int(settings_row.daily_ai_budget_tokens or 0)
-    amount_budget = float(settings_row.daily_ai_budget_amount or 0.0)
-    today_usage = practice_service.usage_summary(db, redis_client=redis_client)
-    tokens_used = int(today_usage["ai_tokens_used"] or 0)
-    amount_used = float(today_usage["ai_amount_used"] or 0.0)
+    tokens_budget = int(settings_row.daily_ai_budget_tokens or 0) if settings_row else 0
+    amount_budget = float(settings_row.daily_ai_budget_amount or 0.0) if settings_row else 0.0
+    today_usage = practice_service.daily_usage(db, days=1)[0]
+    tokens_used = int(today_usage["ai_tokens"])
+    amount_used = float(today_usage["ai_amount"])
+    report["queue"] = practice_service.queue_overview(db)
     exhausted = (
         (tokens_budget > 0 and tokens_used >= tokens_budget)
         or (amount_budget > 0 and amount_used >= amount_budget)
@@ -536,9 +534,11 @@ def list_appeals(
         query.order_by(GradeAppeal.created_at.desc(), GradeAppeal.id.desc())
         .offset((page.page - 1) * page.page_size).limit(page.page_size)
     ).all()
+    items = [_appeal_read(db, row) for row in rows]
     return {
-        "items": [_appeal_read(db, row) for row in rows],
+        "items": items,
         "total": total, "page": page.page, "page_size": page.page_size,
+        "meta": {"queue": practice_service.queue_overview(db)},
     }
 
 

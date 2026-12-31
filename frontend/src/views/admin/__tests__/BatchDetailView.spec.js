@@ -116,6 +116,30 @@ describe('管理批次确认', () => {
     expect(reviewDialog().exists()).toBe(false)
     expect(mocks.confirm).toHaveBeenCalledOnce()
   })
+
+  it('行政班档案导入使用行政班文案与行/个计数单位，不显示教学班或人', async () => {
+    await mountBatch({
+      ...importPreview,
+      kind: 'administrative_classes',
+      total: 3,
+      scope: { schema_version: 2 },
+      summary: { selected: 3, create_class: 2, unchanged: 1, errors: 0 },
+      items: [
+        { row_number: 1, data: { class_code: 'CS-01', class_name: '计科1班', entry_year: 2026, major_code: 'CS' }, result: { action: 'create_class', message: '将创建行政班' }, status: 'pending' },
+      ],
+    })
+    const text = wrapper.text()
+    expect(text).toContain('新建行政班：2')
+    expect(text).toContain('新建行政班2 个')
+    expect(text).toContain('已选择3 行')
+    expect(text).toContain('无变化1 行')
+    expect(text).toContain('按预检档案新建行政班')
+    expect(text).not.toContain('新教学班')
+    expect(text).not.toContain('新建教学班')
+    expect(text).not.toContain('2 人')
+    expect(text).not.toContain('3 人')
+    expect(text).not.toContain('1 人')
+  })
 })
 
 describe('批量自动建班二次确认', () => {

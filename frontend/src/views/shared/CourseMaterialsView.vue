@@ -10,6 +10,7 @@ import { coursesAPI } from '../../api/courses.js'
 import { courseMaterialsAPI as api } from '../../api/courseMaterials.js'
 import { useAuthStore } from '../../stores/auth.js'
 import { positiveRouteId } from '../../utils/taskEditorNavigation.js'
+import { pickDefaultOffering } from '../../utils/courseOffering.js'
 
 const props = defineProps({ embedded: Boolean, courseId: { type: [String, Number], default: '' }, offeringId: { type: [String, Number], default: '' } })
 const route = useRoute(), router = useRouter(), auth = useAuthStore()
@@ -123,7 +124,7 @@ async function load() {
     if (selectedOfferingId.value && !offerings.value.some(row => String(row.id) === String(selectedOfferingId.value))) {
       throw { response: { data: { detail: { message: '指定班级不属于当前课程或无权访问。' } } } }
     }
-    if (!selectedOfferingId.value) selectedOfferingId.value = String(offerings.value[0]?.id || '')
+    if (!selectedOfferingId.value) selectedOfferingId.value = String(pickDefaultOffering(offerings.value)?.id || '')
     const params = { page: page.value, page_size: pageSize, q: search.value || undefined,
       category: typeFilter.value === 'all' ? undefined : typeFilter.value,
       chapter_id: chapterFilter.value || undefined, offering_id: selectedOfferingId.value || undefined }

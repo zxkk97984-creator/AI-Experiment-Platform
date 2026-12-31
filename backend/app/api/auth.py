@@ -174,6 +174,7 @@ def refresh(
     db: Session = Depends(get_db),
     redis_client=Depends(get_redis_client),
     settings: Settings = Depends(get_settings),
+    allow_anonymous: bool = False,
 ):
     # Origin 校验：防止跨域 refresh 攻击
     _validate_origin(request, settings)
@@ -181,6 +182,10 @@ def refresh(
     # 优先从 Cookie 读取，兼容 JSON body
     refresh_token_value = dai_refresh_token or (payload.refresh_token if payload else None)
     if not refresh_token_value:
+        # A public landing page can be opened before the first login. Only a
+        # missing credential is anonymous. Supplied tokens still require rotation.
+        if allow_anonymous:
+            return Response(status_code=status.HTTP_204_NO_CONTENT, headers={"Cache-Control": "no-store"})
         raise api_error(401, "NO_REFRESH_TOKEN", "缺少刷新令牌")
 
     tokens = refresh_token_pair(db, refresh_token_value, redis_client, settings)

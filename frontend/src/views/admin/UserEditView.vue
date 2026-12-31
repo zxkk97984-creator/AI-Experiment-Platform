@@ -46,11 +46,30 @@ const resetConfirmOpen = ref(false)
 
 // Separate confirmation dialog when changing role on an existing user.
 const roleConfirmOpen = ref(false)
-const pendingPatch = ref(null)
+let resolveRoleChange = null
+
+function confirmRoleChange() {
+  if (resolveRoleChange) return Promise.resolve(false)
+  roleConfirmOpen.value = true
+  return new Promise(resolve => { resolveRoleChange = resolve })
+}
+
+function finishRoleChange(approved) {
+  const resolve = resolveRoleChange
+  resolveRoleChange = null
+  roleConfirmOpen.value = false
+  resolve?.(approved)
+}
 
 // Optional active administrative classes for admin student creation.
 const activeClasses = ref([])
 const classesLoaded = ref(false)
+// 新建账号时读取账号加密策略；读取失败静默容错，仍由服务端最终校验。
+const encryptionReady = ref(null)
+const studentEncryptionBlocked = computed(() => (
+  isNew.value && form.value.role === 'student' && encryptionReady.value === false
+))
+const ENCRYPTION_BLOCKED_MESSAGE = '独立加密密钥尚未配置，当前无法创建需要临时凭据的学生账号，教师/管理员创建不受影响。'
 
 let disposed = false
 let loadSeq = 0
@@ -134,6 +153,14 @@ async function ensureClassesLoaded() {
   } catch { /* optional field; do not block creation */ }
 }
 
+async function loadEncryptionPolicy(seq) {
+  if (typeof accountAPI?.policy !== 'function') return
+  try {
+    const res = await accountAPI.policy()
+    if (!disposed && seq === loadSeq) encryptionReady.value = res?.data?.encryption_ready ?? null
+  } catch { /* non-blocking; server still enforces encryption_ready */ }
+}
+
 function goBackToList() {
   let savedQuery = null
   try {
@@ -180,10 +207,10 @@ async function loadUser(paramId) {
   isNew.value = paramId === 'new'
   user.value = null
   formError.value = ''
-  roleConfirmOpen.value = false
-  pendingPatch.value = null
+  finishRoleChange(false)
   hydrating = true
   clearSensitiveInputs()
+  encryptionReady.value = null
 
   if (isNew.value) {
     form.value = {
@@ -199,6 +226,7 @@ async function loadUser(paramId) {
     loading.value = false
     hydrating = false
     ensureClassesLoaded()
+    loadEncryptionPolicy(seq)
     return
   }
 
@@ -237,32 +265,113 @@ function buildUpdatePatch() {
   return patch
 }
 
+function validationError() {
+  if (isNew.value && studentEncryptionBlocked.value) {
+    return { form: ENCRYPTION_BLOCKED_MESSAGE, toast: ENCRYPTION_BLOCKED_MESSAGE }
+  }
+  if (form.value.role !== 'student' && !form.value.username.trim()) {
+    return { form: '请输入登录用户名', toast: '请输入用户名' }
+  }
+  if (form.value.role === 'student' && !form.value.student_no.trim()) {
+    return { form: '学生必须填写学号', toast: '学生必须填写学号' }
+  }
+  if (isNew.value && !form.value.real_name.trim()) {
+    return { form: '请输入真实姓名', toast: '请输入真实姓名' }
+  }
+  if (isNew.value && form.value.role !== 'student' && !form.value.password) {
+    return { form: '请输入初始密码', toast: '请输入密码' }
+  }
+  return null
+}
+
+function createPayload() {
+  const student = form.value.role === 'student'
+  const payload = {
+    username: student ? '' : form.value.username.trim(),
+    real_name: form.value.real_name.trim(),
+    role: form.value.role,
+    department: form.value.department.trim() || undefined,
+    student_no: student ? form.value.student_no.trim() : undefined,
+    password: student ? undefined : form.value.password,
+    reason: form.value.reason.trim() || undefined,
+  }
+  if (student && form.value.administrative_class_id) {
+    payload.administrative_class_id = Number(form.value.administrative_class_id)
+  }
+  return payload
+}
+
+function normalizePersistError(e) {
+  return new Error(e?.response?.data?.detail?.message || '保存失败')
+}
+
+async function persistCreate() {
+  if (saving.value || disposed) throw new Error('当前无法保存')
+  saving.value = true
+  formError.value = ''
+  try {
+    const result = await usersAPI.create(createPayload())
+    if (disposed) return null
+    applyUserSnapshot(result.data)
+    return result.data
+  } catch (e) {
+    throw normalizePersistError(e)
+  } finally {
+    if (!disposed) saving.value = false
+  }
+}
+
+async function persistUpdate(patch) {
+  if (saving.value || !user.value || !patch) throw new Error('当前无法保存')
+  saving.value = true
+  formError.value = ''
+  try {
+    // Never include password in profile update payload.
+    const { data } = await usersAPI.update(user.value.id, { ...patch, reason: form.value.reason.trim() || null })
+    if (disposed) return null
+    applyUserSnapshot(data)
+    return data
+  } catch (e) {
+    throw normalizePersistError(e)
+  } finally {
+    if (!disposed) saving.value = false
+  }
+}
+
+// 离开确认框「保存后离开」使用：只持久化并刷新基线，不自行跳转。
+async function saveDraft() {
+  if (saving.value) throw new Error('正在保存，请稍候')
+  if (!isNew.value && !user.value) throw new Error('用户资料尚未加载')
+  const invalid = validationError()
+  if (invalid) throw new Error(invalid.form)
+  if (isNew.value) {
+    const created = await persistCreate()
+    if (!created) throw new Error('保存失败')
+    app.showToast('用户已创建', 'success')
+    return created
+  }
+  const patch = buildUpdatePatch()
+  if (!Object.keys(patch).length) return null
+  if (patch.role && !form.value.reason.trim()) throw new Error('调整用户角色时请填写操作原因')
+  if (patch.role && !(await confirmRoleChange())) throw new Error('已取消角色调整，用户资料未保存。')
+  const updated = await persistUpdate(patch)
+  if (!updated) throw new Error('保存失败')
+  app.showToast('用户已更新', 'success')
+  return updated
+}
+
 async function handleSave() {
   if (saving.value || (!isNew.value && !user.value)) return
   formError.value = ''
 
-  if (form.value.role !== 'student' && !form.value.username.trim()) {
-    formError.value = '请输入登录用户名'
-    app.showToast('请输入用户名', 'error')
-    return
-  }
-  if (form.value.role === 'student' && !form.value.student_no.trim()) {
-    formError.value = '学生必须填写学号'
-    app.showToast('学生必须填写学号', 'error')
-    return
-  }
-  if (isNew.value && !form.value.real_name.trim()) {
-    formError.value = '请输入真实姓名'
-    app.showToast('请输入真实姓名', 'error')
+  const invalid = validationError()
+  if (invalid) {
+    formError.value = invalid.form
+    app.showToast(invalid.toast, 'error')
     return
   }
 
   if (isNew.value) {
-    if (form.value.role !== 'student' && !form.value.password) {
-      formError.value = '请输入初始密码'
-      app.showToast('请输入密码', 'error')
-      return
-    }
     await submitCreate()
     return
   }
@@ -278,70 +387,41 @@ async function handleSave() {
       app.showToast('请填写操作原因', 'error')
       return
     }
-    pendingPatch.value = patch
-    roleConfirmOpen.value = true
-    return
+    if (!(await confirmRoleChange())) return
   }
   await submitUpdate(patch)
 }
 
 async function submitCreate() {
-  saving.value = true
   try {
-    const student = form.value.role === 'student'
-    const payload = {
-      username: student ? '' : form.value.username.trim(),
-      real_name: form.value.real_name.trim(),
-      role: form.value.role,
-      department: form.value.department.trim() || undefined,
-      student_no: student ? form.value.student_no.trim() : undefined,
-      password: student ? undefined : form.value.password,
-      reason: form.value.reason.trim() || undefined,
-    }
-    if (student && form.value.administrative_class_id) {
-      payload.administrative_class_id = Number(form.value.administrative_class_id)
-    }
-    const result = await usersAPI.create(payload)
-    if (disposed) return
-    applyUserSnapshot(result.data)
+    const data = await persistCreate()
+    if (!data || disposed) return
     app.showToast('用户已创建', 'success')
-    if (result.data.role === 'student') {
-      await router.replace?.(`/admin/users/${result.data.id}/edit`)
+    if (data.role === 'student') {
+      await router.replace?.(`/admin/users/${data.id}/edit`)
       return
     }
     goBackToList()
   } catch (e) {
     if (!disposed) {
-      const msg = e?.response?.data?.detail?.message || '保存失败'
-      formError.value = msg
-      app.showToast(msg, 'error')
+      formError.value = e?.message || '保存失败'
+      app.showToast(formError.value, 'error')
     }
-  } finally {
-    if (!disposed) saving.value = false
   }
 }
 
 async function submitUpdate(patch) {
   if (!patch || saving.value || !user.value) return
-  saving.value = true
   try {
-    // Never include password in profile update payload.
-    const { data } = await usersAPI.update(user.value.id, { ...patch, reason: form.value.reason.trim() || null })
-    if (disposed) return
-    applyUserSnapshot(data)
-    roleConfirmOpen.value = false
-    pendingPatch.value = null
+    const data = await persistUpdate(patch)
+    if (!data || disposed) return
     app.showToast('用户已更新', 'success')
     goBackToList()
   } catch (e) {
     if (!disposed) {
-      const msg = e?.response?.data?.detail?.message || '保存失败'
-      formError.value = msg
-      roleConfirmOpen.value = false
-      app.showToast(msg, 'error')
+      formError.value = e?.message || '保存失败'
+      app.showToast(formError.value, 'error')
     }
-  } finally {
-    if (!disposed) saving.value = false
   }
 }
 
@@ -373,12 +453,15 @@ async function confirmResetOther() {
   resetBusy.value = true
   resetError.value = ''
   try {
-    await usersAPI.resetPassword(user.value.id, {
+    const res = await usersAPI.resetPassword(user.value.id, {
       current_password: resetCurrentPassword.value,
       password: resetNewPassword.value,
       reason: resetReason.value.trim(),
     })
     if (disposed) return
+    if (res?.data && typeof res.data === 'object' && user.value) {
+      user.value = { ...user.value, ...res.data }
+    }
     resetConfirmOpen.value = false
     resetCurrentPassword.value = ''
     resetNewPassword.value = ''
@@ -406,11 +489,13 @@ onMounted(() => {
   unregisterDraft = registerDraftSource('admin-user-edit', {
     label: isNew.value ? '新建用户表单' : '编辑用户资料',
     isDirty: () => isDirty.value,
+    save: saveDraft,
   })
 })
 
 onBeforeUnmount(() => {
   disposed = true
+  finishRoleChange(false)
   clearSensitiveInputs()
   unregisterDraft?.()
 })
@@ -457,6 +542,9 @@ onBeforeUnmount(() => {
             <h2 id="ue-form-heading" class="ws-section-title ue-section-title">{{ roleHeading }}</h2>
 
             <form class="form-card ue-form" @submit.prevent="handleSave">
+              <p v-if="studentEncryptionBlocked" role="alert" class="ws-alert is-warning ue-key-alert">
+                {{ ENCRYPTION_BLOCKED_MESSAGE }}
+              </p>
               <div class="ue-form-row">
                 <div v-if="isNew" class="ws-field">
                   <label for="user-role">用户角色</label>
@@ -589,7 +677,7 @@ onBeforeUnmount(() => {
               <p v-if="formError" role="alert" class="ws-alert is-danger">{{ formError }}</p>
 
               <div class="ue-form-actions">
-                <button type="submit" class="ws-btn ws-btn-primary" :disabled="saving || (!isNew && !user)">
+                <button type="submit" class="ws-btn ws-btn-primary" :disabled="saving || (!isNew && !user) || studentEncryptionBlocked">
                   {{ submitLabel }}
                 </button>
                 <button type="button" class="ws-btn" :disabled="saving" @click="goBackToList">取消</button>
@@ -716,7 +804,7 @@ onBeforeUnmount(() => {
         danger
         :busy="saving"
         :close-on-backdrop="false"
-        @update:model-value="value => { if (!value && !saving) roleConfirmOpen = false }"
+        @update:model-value="value => { if (!value && !saving) finishRoleChange(false) }"
       >
         <div v-if="user" class="ue-dialog-body">
           <p>
@@ -730,8 +818,8 @@ onBeforeUnmount(() => {
           <p class="ws-help">操作原因：{{ form.reason }}</p>
         </div>
         <template #footer>
-          <button type="button" class="ws-btn" data-cancel :disabled="saving" @click="roleConfirmOpen = false">取消</button>
-          <button type="button" class="ws-btn ws-btn-danger" :disabled="saving" @click="submitUpdate(pendingPatch)">
+          <button type="button" class="ws-btn" data-cancel :disabled="saving" @click="finishRoleChange(false)">取消</button>
+          <button type="button" class="ws-btn ws-btn-danger" :disabled="saving" @click="finishRoleChange(true)">
             {{ saving ? '保存中…' : '确认调整角色' }}
           </button>
         </template>

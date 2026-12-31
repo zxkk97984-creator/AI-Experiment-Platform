@@ -68,6 +68,17 @@ describe('/student/feedback 路由守卫', () => {
     expect(path).toBe('/login')
   })
 
+  it('访客页从 Cookie 恢复登录，受保护页面仍要求有效身份', async () => {
+    authState.tryRestoreSession.mockImplementationOnce(async () => {
+      authState.isAuthenticated = true
+      authState.role = 'student'
+      authState.user = { id: 12, role: 'student' }
+      return true
+    })
+    expect(await navigate('/welcome')).toBe('/student')
+    expect(authState.tryRestoreSession).toHaveBeenCalledWith({ allowAnonymous: true })
+  })
+
   it('非学生角色被重定向到其角色首页', async () => {
     authState.isAuthenticated = true
     authState.role = 'teacher'

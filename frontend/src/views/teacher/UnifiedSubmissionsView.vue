@@ -153,6 +153,14 @@ const selectedEntry = computed({
   },
 })
 
+function offeringWithinCourse(offeringId, courseId) {
+  if (!offeringId || !courseId) return true
+  const offering = (filterOptions.offerings || []).find((item) => String(item?.id) === String(offeringId))
+  // 未知教学班（历史深链）或未标注课程的项不主动清空，避免丢失已有筛选。
+  if (!offering || offering.course_id == null) return true
+  return String(offering.course_id) === String(courseId)
+}
+
 const offeringOptions = computed(() => {
   const map = new Map()
   const sourceOfferings = isAdmin.value
@@ -160,6 +168,9 @@ const offeringOptions = computed(() => {
     : [...(filterOptions.offerings || []), ...(context.visibleOfferings.value || [])]
   for (const offering of sourceOfferings) {
     if (offering?.id == null) continue
+    // 管理员选定课程后，教学班下拉只保留该课程下的教学班。
+    if (isAdmin.value && filters.courseId && offering.course_id != null
+        && String(offering.course_id) !== String(filters.courseId)) continue
     const display = offeringDisplay(offering)
     map.set(String(offering.id), {
       id: offering.id,
@@ -172,10 +183,16 @@ const offeringOptions = computed(() => {
     })
   }
   if (filters.offeringId && !map.has(String(filters.offeringId))) {
-    map.set(String(filters.offeringId), {
-      id: Number(filters.offeringId), course_id: null, course_title: '', class_name: `教学班 #${filters.offeringId}`,
-      code: '', term_name: '', label: `教学班 #${filters.offeringId}`,
-    })
+    const known = (filterOptions.offerings || []).find((item) => String(item?.id) === String(filters.offeringId))
+    const excludedByCourse = isAdmin.value && Boolean(filters.courseId)
+      && known && known.course_id != null
+      && String(known.course_id) !== String(filters.courseId)
+    if (!excludedByCourse) {
+      map.set(String(filters.offeringId), {
+        id: Number(filters.offeringId), course_id: null, course_title: '', class_name: `教学班 #${filters.offeringId}`,
+        code: '', term_name: '', label: `教学班 #${filters.offeringId}`,
+      })
+    }
   }
   return [...map.values()]
 })
@@ -184,11 +201,15 @@ const offeringSelectOptions = computed(() => [
   ...offeringOptions.value.map((offering) => ({ value: String(offering.id), label: offering.label })),
 ])
 const courseSelectOptions = computed(() => {
+  const sourceOfferings = isAdmin.value
+    ? (filterOptions.offerings || [])
+    : [...(filterOptions.offerings || []), ...(context.visibleOfferings.value || [])]
   const courses = filterOptions.courses.length
     ? filterOptions.courses
-    : [...new Map(offeringOptions.value.filter((o) => o.course_id != null).map((o) => [o.course_id, {
-      id: o.course_id, name: o.course_title, code: o.code,
-    }])).values()]
+    : [...new Map(sourceOfferings.filter((o) => o?.course_id != null).map((o) => {
+      const display = offeringDisplay(o)
+      return [o.course_id, { id: o.course_id, name: display.course, code: display.code }]
+    })).values()]
   return [
     { value: '', label: '全部课程' },
     ...courses.map((course) => ({
@@ -346,6 +367,12 @@ async function loadOptions() {
     filterOptions.courses = Array.isArray(res.data?.courses) ? res.data.courses : []
     filterOptions.entries = Array.isArray(res.data?.entries) ? res.data.entries : []
     filterOptions.offerings = Array.isArray(res.data?.offerings) ? res.data.offerings : []
+    // 深链带入的课程与教学班不属于同一课程时，清掉不匹配的教学班并重新查询。
+    if (mounted && isAdmin.value && filters.offeringId
+        && !offeringWithinCourse(filters.offeringId, filters.courseId)) {
+      filters.offeringId = ''
+      reloadFromFirstPage()
+    }
   } catch {
     app.showToast('加载筛选选项失败', 'error')
   }
@@ -360,6 +387,13 @@ function reloadFromFirstPage() {
 function onFilterChange() {
   window.clearTimeout(searchTimer)
   reloadFromFirstPage()
+}
+
+function onCourseChange() {
+  if (isAdmin.value && !offeringWithinCourse(filters.offeringId, filters.courseId)) {
+    filters.offeringId = ''
+  }
+  onFilterChange()
 }
 
 function scheduleSearch() {
@@ -426,6 +460,9 @@ function applyRouteQuery(query) {
   filters.reviewKind = parsed.reviewKind
   filters.entry = parsed.entry
   filters.sort = parsed.sort
+  if (isAdmin.value && !offeringWithinCourse(filters.offeringId, filters.courseId)) {
+    filters.offeringId = ''
+  }
   page.value = parsed.page
   originFrom.value = parsed.from
 }
@@ -546,7 +583,7 @@ onBeforeUnmount(() => {
           <button v-if="filters.q" type="button" class="sm-search-clear" aria-label="清空搜索" @click="filters.q = ''"><AppIcon name="close" :size="14" /></button>
         </div>
         <SubmissionFilterSelect v-model="filters.offeringId" aria-label="按教学班筛选" :options="offeringSelectOptions" width="190px" @change="onFilterChange" />
-        <SubmissionFilterSelect v-model="filters.courseId" aria-label="按课程筛选" :options="courseSelectOptions" width="170px" @change="onFilterChange" />
+        <SubmissionFilterSelect v-model="filters.courseId" aria-label="按课程筛选" :options="courseSelectOptions" width="170px" @change="onCourseChange" />
         <SubmissionFilterSelect v-model="selectedKind" aria-label="按提交类型筛选" :options="kindSelectOptions" width="138px" @change="onFilterChange" />
         <SubmissionFilterSelect v-model="selectedEntry" aria-label="按任务筛选" :options="entrySelectOptions" width="190px" @change="onFilterChange" />
         <SubmissionFilterSelect v-model="filters.sort" aria-label="排序" :options="sortOptions" width="142px" @change="onFilterChange" />
@@ -597,9 +634,9 @@ onBeforeUnmount(() => {
                     <span class="sm-cell-main">{{ row.student_name || '未命名学生' }}</span>
                     <div class="sm-cell-sub">{{ row.student_no || '—' }}</div>
                   </td>
-                  <td>
+                  <td class="sm-source-cell">
                     <span class="sm-kind">{{ kindMap[row.kind] || row.kind || '—' }}</span>
-                    <div v-if="gradingSourceText(row)" class="sm-cell-sub">{{ gradingSourceText(row) }}</div>
+                    <div v-if="gradingSourceText(row)" class="sm-cell-sub sm-source-sub">{{ gradingSourceText(row) }}</div>
                   </td>
                   <td class="sm-task-cell">
                     <span class="sm-cell-main sm-wrap-text">{{ row.entry_title || '未命名任务' }}</span>
@@ -681,7 +718,8 @@ onBeforeUnmount(() => {
 .sm-cell-main { display: block; color: #222a29; font-weight: 500; }
 .sm-cell-sub { margin-top: 2px; color: var(--ta-muted, #66706c); font-size: 12px; }
 .sm-wrap-text { overflow-wrap: anywhere; }
-.sm-kind { display: inline-flex; align-items: center; min-height: 24px; color: #3f4d48; }
+.sm-kind { display: inline-flex; align-items: center; min-height: 24px; color: #3f4d48; white-space: nowrap; }
+.sm-source-cell, .sm-source-sub { white-space: nowrap; }
 .sm-nowrap { white-space: nowrap; }
 .sm-muted { color: var(--ta-muted, #66706c); font-size: 13px; }
 .sm-task-cell { min-width: 140px; }

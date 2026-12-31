@@ -16,9 +16,11 @@ export const authAPI = {
     )
   },
   /** Refresh via HttpOnly cookie — no token in body needed */
-  refresh() {
+  refresh({ allowAnonymous = false } = {}) {
+    const config = { skipAuthRefresh: true }
+    if (allowAnonymous) config.params = { allow_anonymous: true }
     return trackAuthRefresh(
-      client.post('/auth/refresh', {}, { skipAuthRefresh: true }),
+      client.post('/auth/refresh', {}, config),
     )
   },
   /** Logout — cookie cleared by server */

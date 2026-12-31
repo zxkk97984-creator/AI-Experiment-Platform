@@ -62,6 +62,21 @@ def list_offerings(db=Depends(get_db), user=Depends(get_current_user)):
     terms = {row.id: row for row in db.scalars(select(AcademicTerm).where(AcademicTerm.id.in_(term_ids)))}
     classes = ({row.id: row for row in db.scalars(select(TeachingClass).where(TeachingClass.id.in_(class_ids)))}
                if class_ids else {})
+
+    def offering_priority(row):
+        term = terms.get(row.academic_term_id)
+        klass = classes.get(row.teaching_class_id) if row.teaching_class_id else None
+        read_only = grades.offering_read_only(row, term, klass)
+        if row.status == 'active' and not read_only:
+            return 0
+        if row.status == 'active':
+            return 1
+        if not read_only:
+            return 2
+        return 3
+
+    # 默认首选在授可写教学班，避免高 id 的只读/已归档班排在前面。
+    rows = sorted(rows, key=lambda row: (offering_priority(row), -row.id))
     items = []
     for row in rows:
         course, term = courses.get(row.course_id), terms.get(row.academic_term_id)
