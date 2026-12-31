@@ -334,3 +334,77 @@ def test_closed_term_progress_is_readable_but_writes_remain_read_only(client, db
     saved = client.post(f"{lesson_url}/complete", headers=headers, params={"offering_id": current_id})
     assert saved.status_code == 200, saved.text
     assert {row.offering_id for row in _rows(db_session_factory, lesson_ids[0], student_id)} == {current_id}
+
+
+@pytest.mark.parametrize("catalog", [True, False], ids=["catalog", "detail"])
+def test_student_lesson_count_tracks_only_published_lessons(client, db_session_factory, catalog):
+    course_id, lessons = _setup_course(db_session_factory)
+    _enroll(db_session_factory, course_id, "lp-count")
+    student = auth_header(login(client, "lp-count")[0])
+    teacher = auth_header(login(client, "lp-teacher")[0])
+    with db_session_factory.begin() as db:
+        db.get(Lesson, lessons[1]).status = "draft"
+        db.get(Lesson, lessons[2]).status = "pending"
+
+    def count(headers):
+        path = f"{API}/courses" if catalog else f"{API}/courses/{course_id}"
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if catalog:
+            body = next(row for row in body["items"] if row["id"] == course_id)
+        return body["lesson_count"]
+
+    def published_total():
+        progress = client.get(f"{API}/courses/{course_id}/progress", headers=student)
+        chapters = client.get(f"{API}/courses/{course_id}/chapters", headers=student)
+        assert progress.status_code == 200, progress.text
+        assert chapters.status_code == 200, chapters.text
+        visible = sum(len(chapter["lessons"]) for chapter in chapters.json()["items"])
+        assert visible == progress.json()["total"]
+        return visible
+
+    assert count(teacher) == 3
+    assert count(student) == published_total() == 1
+    unpublished = client.patch(
+        f"{API}/lessons/{lessons[0]}", headers=teacher, json={"status": "draft"}
+    )
+    assert unpublished.status_code == 200, unpublished.text
+    assert count(student) == published_total() == 0
+    assert count(teacher) == 3
+
+
+def test_progress_percentage_reserves_endpoints_for_actual_start_and_completion(client, db_session_factory):
+    course_id, lessons = _setup_course(db_session_factory)
+    student_id = _enroll(db_session_factory, course_id, "lp-long")
+    headers = auth_header(login(client, "lp-long")[0])
+    with db_session_factory.begin() as db:
+        chapter = db.get(Lesson, lessons[-1]).chapter_id
+        db.add_all(Lesson(chapter_id=chapter, title=f"扩展阅读 {i}", status="published",
+                          order_index=i + 1) for i in range(198))
+        db.flush()
+        ids = list(db.scalars(select(Lesson.id).join(Chapter).where(Chapter.course_id == course_id)
+                              .order_by(Chapter.order_index, Chapter.id, Lesson.order_index, Lesson.id)))
+        offering = db.scalar(select(CourseOffering.id).where(CourseOffering.course_id == course_id))
+    assert len(ids) == 201
+
+    def state():
+        response = client.get(f"{API}/courses/{course_id}/progress", headers=headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        return body["completed"], body["percent"], body["next_lesson_id"]
+
+    def complete(lesson_ids):
+        with db_session_factory.begin() as db:
+            db.add_all(LessonProgress(lesson_id=lid, student_id=student_id, offering_id=offering,
+                                      scope_key=f"offering:{offering}", status="completed")
+                       for lid in lesson_ids)
+
+    assert state() == (0, 0, ids[0])
+    complete(ids[:1])
+    first = state()
+    complete(ids[1:-1])
+    almost = state()
+    complete(ids[-1:])
+    assert state() == (201, 100, None)
+    assert (first, almost) == ((1, 1, ids[1]), (200, 99, ids[-1]))
