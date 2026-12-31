@@ -325,6 +325,40 @@ def historical_mysql_url():
         server.dispose()
 
 
+def _round_trip_lab_query_indexes(engine, url):
+    """InnoDB commits each DDL: a late collision must not rename even the first FK index."""
+    from migration_stage_support import migrate_url
+
+    name = 'ix_lab_submissions_current_run_id'
+
+    def definitions(conn):
+        inspector = sa.inspect(conn)
+        return {
+            (table, index['name']): (tuple(index['column_names']), bool(index['unique']))
+            for table in ('lab_runs', 'lab_submissions')
+            for index in inspector.get_indexes(table)
+        }
+
+    previous, revision = '20261217_0001', '20261221_0001'
+    for direction, start, target in [('upgrade', previous, revision), ('downgrade', revision, previous)]:
+        with engine.begin() as conn:
+            if direction == 'downgrade':
+                conn.exec_driver_sql(f'DROP INDEX {name} ON lab_submissions')
+            conn.exec_driver_sql(f'CREATE UNIQUE INDEX {name} ON lab_submissions (current_run_id)')
+            before = definitions(conn)
+        with pytest.raises(AssertionError, match=f'Unexpected definition of lab_submissions.{name}'):
+            migrate_url(url, direction, target)
+        with engine.begin() as conn:
+            assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == start
+            assert definitions(conn) == before
+            _assert_old_facts(conn)
+            # Simulate explicit operator remediation; only then should a retry run DDL.
+            conn.exec_driver_sql(f'DROP INDEX {name} ON lab_submissions')
+            if direction == 'downgrade':
+                conn.exec_driver_sql(f'CREATE INDEX {name} ON lab_submissions (current_run_id)')
+        migrate_url(url, direction, target)
+
+
 def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch, historical_mysql_url):
     from migration_stage_support import migrate_url, seed_environment
 
@@ -342,8 +376,8 @@ def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch
         migrate_url(configured, 'upgrade', '20261003_0001')
         # A real InnoDB FK may have no other supporting index after this revision.
         # Round-trip exactly this migration before checking the evolving head.
-        migrate_url(configured, 'upgrade', '20261221_0001')
-        migrate_url(configured, 'downgrade', '20261217_0001')
+        migrate_url(configured, 'upgrade', '20261217_0001')
+        _round_trip_lab_query_indexes(engine, configured)
         with engine.connect() as connection:
             inspector = sa.inspect(connection)
             run_indexes = {i['name']: i['column_names'] for i in inspector.get_indexes('lab_runs')}
