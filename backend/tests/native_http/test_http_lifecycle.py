@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -208,11 +209,22 @@ def native_server(isolated_env):
         server.stop()
 
 
-def _seed_rows(env: dict, statement: str, params: dict) -> None:
-    engine = sa.create_engine(env["database_url"].replace("sqlite:///", "sqlite:///"))
+def _auth_headers(env: dict, role: str) -> dict[str, str]:
+    """Authenticate a disposable test user through the normal dependencies."""
+    from app.security import create_token
+
+    engine = _connect(env)
     with engine.begin() as conn:
-        conn.execute(sa.text(statement), params)
+        conn.execute(sa.text(
+            "INSERT INTO users (id, username, password_hash, role, real_name, status, "
+            "session_version, credential_version, must_change_password) "
+            "VALUES (9, 'native_auth', 'x', :role, 'NA', 'active', 1, 1, 0)"
+        ), {"role": role})
     engine.dispose()
+    token = create_token(subject=9, role=role, token_type="access",
+                         secret_key=env["env"]["DAI_SECRET_KEY"], algorithm="HS256",
+                         session_version=1, expires_delta=timedelta(minutes=30))
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _connect(env: dict) -> sa.Engine:
@@ -227,10 +239,13 @@ def _connect(env: dict) -> sa.Engine:
 def test_real_uvicorn_lifecycle_and_health(native_server):
     live = _local_get(f"{native_server.base_url}/api/v1/health/live")
     assert live.status_code == 200
+    assert live.json()["status"] == "ok"
     ready = _local_get(f"{native_server.base_url}/api/v1/health/ready", timeout=10)
     assert ready.status_code == 200, ready.text
     payload = ready.json()
-    assert payload.get("status") in ("ok", "ready", "healthy", None) or isinstance(payload, dict)
+    assert payload["status"] == "ready", payload
+    assert payload["checks"]["mysql"] == "ok", payload
+    assert payload["checks"]["redis"] == "ok", payload
 
 
 def test_graceful_shutdown_is_bounded(isolated_env):
@@ -253,8 +268,6 @@ def test_graceful_shutdown_is_bounded(isolated_env):
 def test_expiry_scanner_auto_submits_expired_attempt(isolated_env):
     """真实进程：过期考试由后台扫描自动交卷（而非仅靠请求触发）。"""
     engine = _connect(isolated_env)
-    from datetime import datetime, timedelta, timezone
-
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
         conn.execute(sa.text(
@@ -282,16 +295,18 @@ def test_expiry_scanner_auto_submits_expired_attempt(isolated_env):
             engine = sa.create_engine(isolated_env["database_url"])
             with engine.connect() as conn:
                 status = conn.execute(sa.text(
-                    "SELECT status, submission_reason FROM exam_submissions WHERE id = 1"
+                    "SELECT status, submission_reason, submitted_at FROM exam_submissions WHERE id = 1"
                 )).one()
             engine.dispose()
             if status[0] != "started":
                 break
             time.sleep(1)
-        assert status is not None and status[0] != "started", (
+        assert status is not None and status[0] in {"submitted", "grading", "graded", "review_required"}, (
             f"过期考试未被自动收卷: {status}\n"
             f"{server.log_path.read_text(encoding='utf-8')[-1500:]}"
         )
+        assert status[1] == "time_expired", status
+        assert status[2] is not None, status
     finally:
         server.stop()
 
@@ -302,22 +317,7 @@ def test_expiry_scanner_auto_submits_expired_attempt(isolated_env):
 
 def test_auth_fails_fast_with_unreachable_redis(isolated_env):
     """Redis 不可达：真实令牌的鉴权查询快速 503（0.5s 连接超时 + 0 重试）。"""
-    engine = _connect(isolated_env)
-    with engine.begin() as conn:
-        conn.execute(sa.text(
-            "INSERT INTO users (id, username, password_hash, role, real_name, status, "
-            "session_version, credential_version, must_change_password) "
-            "VALUES (9, 'native_auth', 'x', 'student', 'NA', 'active', 1, 1, 0)"))
-    engine.dispose()
-    sys.path.insert(0, str(BACKEND))
-    from datetime import timedelta
-
-    from app.security import create_token
-
-    token = create_token(subject=9, role="student", token_type="access",
-                         secret_key=isolated_env["env"]["DAI_SECRET_KEY"],
-                         algorithm="HS256", session_version=1,
-                         expires_delta=timedelta(minutes=30))
+    headers = _auth_headers(isolated_env, "student")
 
     env = dict(isolated_env["env"])
     env["DAI_REDIS_URL"] = "redis://127.0.0.1:1/15"      # 必然拒绝连接
@@ -326,7 +326,7 @@ def test_auth_fails_fast_with_unreachable_redis(isolated_env):
     try:
         started = time.monotonic()
         response = _local_get(f"{server.base_url}/api/v1/auth/me",
-                              headers={"Authorization": f"Bearer {token}"}, timeout=10)
+                              headers=headers, timeout=10)
         elapsed = time.monotonic() - started
         assert response.status_code == 503, response.text
         assert response.json()["detail"]["code"] == "SERVICE_UNAVAILABLE"
@@ -335,17 +335,28 @@ def test_auth_fails_fast_with_unreachable_redis(isolated_env):
         server.stop()
 
 
-def test_metrics_endpoint_does_not_block(isolated_env):
-    """指标 Redis 不可用时 /metrics 仍快速返回（不阻断、不长等待）。"""
+def test_admin_metrics_healthy(isolated_env, native_server):
+    response = _local_get(f"{native_server.base_url}/api/v1/metrics",
+                          headers=_auth_headers(isolated_env, "admin"))
+    assert response.status_code == 200, response.text
+    metrics = response.json()["metrics"]
+    assert metrics["db_ok"] is True, metrics
+    assert metrics["redis_ok"] is True, metrics
+
+
+def test_admin_metrics_fails_fast_with_unreachable_redis(isolated_env):
+    """带有效管理员令牌：Redis 不可达时认证应快速返回 503，而非匿名 401。"""
+    headers = _auth_headers(isolated_env, "admin")
     env = dict(isolated_env["env"])
     env["DAI_REDIS_URL"] = "redis://127.0.0.1:1/15"
     port = _free_port()
     server = NativeServer(env, BACKEND, port, isolated_env["tmp_path"] / "metrics.log").start()
     try:
         started = time.monotonic()
-        response = _local_get(f"{server.base_url}/api/v1/metrics", timeout=10)
+        response = _local_get(f"{server.base_url}/api/v1/metrics", headers=headers, timeout=10)
         elapsed = time.monotonic() - started
-        assert response.status_code in (200, 401, 403, 404, 503), response.text
+        assert response.status_code == 503, response.text
+        assert response.json()["detail"]["code"] == "SERVICE_UNAVAILABLE"
         assert elapsed < 5, f"/metrics 耗时过长: {elapsed:.2f}s"
     finally:
         server.stop()

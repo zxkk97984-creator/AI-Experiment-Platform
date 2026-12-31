@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -40,16 +41,35 @@ def main() -> int:
         print(result.stderr or result.stdout, file=sys.stderr)
         return result.returncode or 1
 
-    if result.returncode not in (0, 1) or not isinstance(report, dict) or not report.get("dependencies"):
+    deps = report.get("dependencies") if isinstance(report, dict) else None
+    if result.returncode not in (0, 1) or not isinstance(deps, list) or not deps:
         print("SCA 审计未成功完成，不能放行发布。", file=sys.stderr)
         return 1
 
+    for i, dep in enumerate(deps, start=1):
+        # pip-audit 可退出 0，同时为无法审计的依赖仅写入 name 与 skip_reason。
+        # 不回显原始诊断或 URL，避免暴露私有索引等信息。
+        if not isinstance(dep, dict):
+            print(f"SCA 第 {i} 个依赖的结果格式错误，不能放行。", file=sys.stderr)
+            return 1
+        name, version, vulns = dep.get("name"), dep.get("version"), dep.get("vulns")
+        if "skip_reason" in dep:
+            label = f"（{name}）" if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9._-]+", name) else ""
+            print(f"SCA 第 {i} 个依赖{label}被跳过，不能放行。", file=sys.stderr)
+            return 1
+        if (not isinstance(name, str) or not name.strip()
+                or not isinstance(version, str) or not version.strip()
+                or not isinstance(vulns, list)
+                or not all(isinstance(v, dict) and isinstance(v.get("id"), str) and v["id"].strip()
+                           for v in vulns)):
+            print(f"SCA 第 {i} 个依赖的审计结果不完整，不能放行。", file=sys.stderr)
+            return 1
+
     offenders: list[str] = []
-    for dep in report.get("dependencies", []):
-        vulns = dep.get("vulns") or []
+    for dep in deps:
+        name, version, vulns = dep["name"], dep["version"], dep["vulns"]
         if not vulns:
             continue
-        name, version = dep["name"], dep["version"]
         if name in accepted and version in accepted[name]:
             print(f"[accepted] {name}=={version}（{len(vulns)} 项，见 {DOC}）")
         else:
@@ -66,7 +86,7 @@ def main() -> int:
         for line in offenders:
             print(f"  - {line}", file=sys.stderr)
         return 1
-    if result.returncode == 1 and not any(dep.get("vulns") for dep in report["dependencies"]):
+    if result.returncode == 1 and not any(dep.get("vulns") for dep in deps):
         print("SCA 审计返回失败且没有完整漏洞结果，不能放行发布。", file=sys.stderr)
         return 1
     print(f"SCA 与接受记录一致（接受清单：{len(accepted)} 包）")
