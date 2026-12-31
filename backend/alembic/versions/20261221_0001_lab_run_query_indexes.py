@@ -36,8 +36,30 @@ def _rename(bind, table: str, old: str, new: str) -> None:
     op.execute(f"ALTER TABLE {quote(table)} RENAME INDEX {quote(old)} TO {quote(new)}")
 
 
+def _plain_index(index, columns) -> bool:
+    return (
+        index["column_names"] == columns
+        and not index["unique"]
+        and not index.get("dialect_options")
+    )
+
+
+def _check_named_indexes(bind) -> None:
+    # MySQL commits each DDL individually: a later name conflict must be
+    # found before an earlier CREATE, RENAME or DROP has been executed.
+    inspector = sa.inspect(bind)
+    for table, name, columns in _INDEXES:
+        index = next((i for i in inspector.get_indexes(table) if i["name"] == name), None)
+        if index is not None and not _plain_index(index, columns):
+            raise RuntimeError(
+                f"Unexpected definition of {table}.{name}; expected a non-unique "
+                f"full index on {', '.join(columns)}. Inspect the existing index before retrying."
+            )
+
+
 def upgrade() -> None:
     bind = op.get_bind()
+    _check_named_indexes(bind)
     for table, name, columns in _INDEXES:
         indexes = {i["name"]: i for i in sa.inspect(bind).get_indexes(table)}
         if name in indexes:
@@ -45,7 +67,7 @@ def upgrade() -> None:
         if bind.dialect.name == "mysql" and table == "lab_runs":
             for old in _legacy_names(table, columns[0]):
                 index = indexes.get(old)
-                if index and index["column_names"] == columns and not index["unique"]:
+                if index and _plain_index(index, columns):
                     _rename(bind, table, old, name)
                     break
             else:
@@ -56,6 +78,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
+    _check_named_indexes(bind)
     for table, name, columns in reversed(_INDEXES):
         indexes = {i["name"]: i for i in sa.inspect(bind).get_indexes(table)}
         if name not in indexes:

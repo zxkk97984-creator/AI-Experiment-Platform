@@ -130,6 +130,19 @@ def serialize_course(course: Course, is_enrolled: bool = False, can_enroll: bool
     return CourseRead.model_validate(data)
 
 
+def _course_lesson_counts(db: Session, course_ids: list[int], user: User) -> dict[int, int]:
+    """Match the chapter directory: unpublished lessons count only for staff."""
+    query = (
+        select(Chapter.course_id, func.count(Lesson.id))
+        .join(Lesson, Lesson.chapter_id == Chapter.id)
+        .where(Chapter.course_id.in_(course_ids))
+        .group_by(Chapter.course_id)
+    )
+    if user.role == "student":
+        query = query.where(Lesson.status == "published")
+    return dict(db.execute(query).all())
+
+
 @router.get("/courses", response_model=CourseListContextRead)
 def list_courses(
     pagination: PaginationParams = Depends(pagination),
@@ -175,7 +188,7 @@ def list_courses(
     chapter_counts, lesson_counts, student_counts = {}, {}, {}
     if course_ids:
         chapter_counts = dict(db.execute(select(Chapter.course_id, func.count(Chapter.id)).where(Chapter.course_id.in_(course_ids)).group_by(Chapter.course_id)).all())
-        lesson_counts = dict(db.execute(select(Chapter.course_id, func.count(Lesson.id)).join(Lesson, Lesson.chapter_id == Chapter.id).where(Chapter.course_id.in_(course_ids)).group_by(Chapter.course_id)).all())
+        lesson_counts = _course_lesson_counts(db, course_ids, current_user)
         student_counts = dict(db.execute(
             select(CourseOffering.course_id, func.count(func.distinct(OfferingEnrollment.student_id)))
             .join(OfferingEnrollment, OfferingEnrollment.offering_id == CourseOffering.id)
@@ -344,7 +357,7 @@ def _course_detail(course_id: int, db: Session, current_user: User, settings: Se
     origin = 'offering' if is_enrolled else None
     counts = {
         "chapter_count": db.scalar(select(func.count()).select_from(Chapter).where(Chapter.course_id == course.id)) or 0,
-        "lesson_count": db.scalar(select(func.count()).select_from(Lesson).join(Chapter).where(Chapter.course_id == course.id)) or 0,
+        "lesson_count": _course_lesson_counts(db, [course.id], current_user).get(course.id, 0),
         "student_count": db.scalar(
             select(func.count(func.distinct(OfferingEnrollment.student_id)))
             .join(CourseOffering, CourseOffering.id == OfferingEnrollment.offering_id)

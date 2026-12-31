@@ -37,3 +37,47 @@ def test_gate_policy_reference_points_to_an_existing_document():
     assert policy.is_file()
     if anchor:
         assert f'## {anchor}' in policy.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize("bad_row", [
+    {"name": "local", "skip_reason": "Dependency not found on PyPI"},
+    {"name": "local", "version": "1", "skip_reason": "source unavailable", "vulns": []},
+    {"name": "local", "version": "1"},
+    {"name": "local", "vulns": []},
+    {"name": "local", "version": "1", "vulns": None},
+    {"name": "local", "version": "1", "vulns": {}},
+    {"name": "local", "version": "1", "vulns": [{}]},
+    None,
+])
+def test_partially_audited_dependency_blocks_even_with_an_accepted_finding(monkeypatch, capsys, bad_row):
+    monkeypatch.setattr(gate, "load_accepted", lambda: {"safe-exception": ["1"], "local": ["1"]})
+    audited = {"name": "safe-exception", "version": "1", "vulns": [{"id": "test-advisory"}]}
+    report = {"dependencies": [audited, bad_row]}
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs:
+                        CompletedProcess([], 1, json.dumps(report), ""))
+    assert gate.main() == 1
+    captured = capsys.readouterr()
+    assert "不能放行" in captured.err
+    assert "SCA 与接受记录一致" not in captured.out
+
+
+@pytest.mark.parametrize("name,label", [("local", "local"), ("https://PRIVATE/fixture", "第 2 个依赖")])
+def test_skipped_dependency_blocks_a_successful_audit_with_actionable_diagnostic(monkeypatch, capsys, name, label):
+    report = {"dependencies": [{"name": "safe", "version": "1", "vulns": []},
+                               {"name": name, "skip_reason": "unavailable at https://PRIVATE/registry"}]}
+    monkeypatch.setattr(gate, "load_accepted", lambda: {})
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs:
+                        CompletedProcess([], 0, json.dumps(report), ""))
+    assert gate.main() == 1
+    diagnostic = capsys.readouterr().err
+    assert label in diagnostic
+    assert "PRIVATE" not in diagnostic
+
+
+def test_a_complete_accepted_finding_still_passes(monkeypatch):
+    report = {"dependencies": [{"name": "safe-exception", "version": "1",
+                                "vulns": [{"id": "test-advisory"}]}]}
+    monkeypatch.setattr(gate, "load_accepted", lambda: {"safe-exception": ["1"]})
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs:
+                        CompletedProcess([], 1, json.dumps(report), ""))
+    assert gate.main() == 0
