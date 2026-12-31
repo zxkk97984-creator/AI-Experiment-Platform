@@ -18,7 +18,7 @@ from app.dependencies import PaginationParams, get_db, get_redis_client, paginat
 from app.errors import api_error
 from app.models import GradeAppeal, User
 from app.schemas.appeal_actions import AppealActionRequest
-from app.schemas.appeals import AppealCreate, AppealReply
+from app.schemas.appeals import AppealCreate, AppealReply, AppealTargetKind
 from app.services import appeal_service
 
 router = APIRouter(prefix="/appeals", tags=["成绩异议"])
@@ -96,21 +96,25 @@ def create_appeal(
 
 @router.get("/mine")
 def list_my_appeals(
+    target_kind: AppealTargetKind | None = Query(default=None),
+    target_id: int | None = Query(default=None, gt=0, le=2**63 - 1),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student")),
     settings: Settings = Depends(get_settings),
 ):
-    rows = db.scalars(
-        select(GradeAppeal).where(GradeAppeal.student_id == current_user.id)
-        .order_by(GradeAppeal.created_at.desc(), GradeAppeal.id.desc()).limit(50)
-    ).all()
+    if (target_kind is None) != (target_id is None):
+        raise api_error(422, "APPEAL_TARGET_INCOMPLETE", "请同时指定成绩类型和记录编号")
+    query = select(GradeAppeal).where(GradeAppeal.student_id == current_user.id)
+    if target_kind is not None:
+        query = query.where(GradeAppeal.target_kind == target_kind, GradeAppeal.target_id == target_id)
+    rows = db.scalars(query.order_by(GradeAppeal.created_at.desc(), GradeAppeal.id.desc()).limit(50)).all()
     return {"items": [_appeal_read(db, row, window_days=settings.appeal_window_days,
                                    teacher_view=False) for row in rows]}
 
 
 @router.get("/candidates")
 def list_my_appeal_candidates(
-    kind: Literal["submission", "exam_answer", "lab_submission", "practice_submission"] | None = Query(default=None),
+    kind: AppealTargetKind | None = Query(default=None),
     q: str | None = Query(default=None, max_length=120),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles("student")),

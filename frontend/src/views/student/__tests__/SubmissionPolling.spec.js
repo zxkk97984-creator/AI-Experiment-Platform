@@ -204,6 +204,16 @@ it.each([
   expect(wrapper.find('.appeal-trigger').exists()).toBe(false)
 })
 
+it('重新打开 AI 已定分的提交仍可查异议历史，不必再提交一次', async () => {
+  judgeAPI.getResult.mockResolvedValue({ data: {
+    id: 1, status: 'graded', processing_terminal: true, score_finalized: true,
+    grading_source: 'ai', score: 72,
+  } })
+  await open()
+  expect(wrapper.findAll('button').some(btn => btn.text() === '查看本次异议记录')).toBe(true)
+  expect(appealsAPI.create).not.toHaveBeenCalled()
+})
+
 it('S17：诊断文本过滤宿主机路径与内部协议标记，AI 已定分提交可发起异议', async () => {
   appealsAPI.create.mockResolvedValue({ data: { id: 77 } })
   judgeAPI.getResult.mockResolvedValue({ data: {
