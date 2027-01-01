@@ -22,6 +22,7 @@ import {
   resultRevision, reviewDimensions, reviewHistoryRows, statusText, modeText,
 } from '../../components/ai-grading/aiReview.js'
 import { aggregateNormalizedGroups, validTestCounts } from '../../utils/testGroupNormalize.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { parseApiError } from '../../components/submission/experimentReview.js'
 import { readString, rememberFocusHint, safeReturnTo } from '../../components/submission/queryState.js'
 
@@ -57,6 +58,52 @@ const successNotice = ref('')
 const remainingCount = ref(null)
 const queueItems = ref([])
 const queueError = ref(false)
+
+const detailGuard = createLatestRequestGuard()
+const queueGuard = createLatestRequestGuard()
+const remainingGuard = createLatestRequestGuard()
+const submitGuard = createLatestRequestGuard()
+let disposed = false
+
+function normalizeId(value) {
+  return value == null || value === '' ? '' : String(value)
+}
+
+function currentTeacherDraftScope() {
+  return auth.user?.id ?? auth.user?.username ?? 'anon'
+}
+
+function clearStoredDraftFor(targetId, teacherKey = currentTeacherDraftScope()) {
+  if (!targetId) return
+  try {
+    if (typeof localStorage !== 'undefined' && typeof localStorage.removeItem === 'function') {
+      localStorage.removeItem(`ai_grade_draft_v1_${teacherKey}_${targetId}`)
+    }
+  } catch { /* storage is optional */ }
+}
+
+function resolvedDetailId() {
+  const routeId = normalizeId(gradeId.value)
+  const loadedId = normalizeId(detail.value?.id)
+  if (!routeId || !loadedId || routeId !== loadedId) return ''
+  return loadedId
+}
+
+function queueIndexFor(targetId) {
+  const id = normalizeId(targetId)
+  if (!id) return -1
+  return queueItems.value.findIndex((item) => String(item.id) === id)
+}
+
+function prevItemFor(targetId) {
+  const index = queueIndexFor(targetId)
+  return index > 0 ? queueItems.value[index - 1] : null
+}
+
+function nextItemFor(targetId) {
+  const index = queueIndexFor(targetId)
+  return index >= 0 ? queueItems.value[index + 1] || null : null
+}
 
 const CONTEXT_KEYS = ['kind', 'status', 'course_id', 'offering_id', 'entry_id', 'question_id', 'student', 'page']
 
@@ -147,9 +194,9 @@ const summaryLine = computed(() => {
   if (d.evidence_snapshot_changed) parts.push('提交已更新，此处仅展示原评分证据')
   return parts.join(' · ')
 })
-const currentIndex = computed(() => queueItems.value.findIndex((item) => String(item.id) === String(gradeId.value)))
-const prevItem = computed(() => (currentIndex.value > 0 ? queueItems.value[currentIndex.value - 1] : null))
-const nextItem = computed(() => (currentIndex.value >= 0 ? queueItems.value[currentIndex.value + 1] || null : null))
+const currentIndex = computed(() => queueIndexFor(gradeId.value))
+const prevItem = computed(() => prevItemFor(gradeId.value))
+const nextItem = computed(() => nextItemFor(gradeId.value))
 const positionText = computed(() => (currentIndex.value >= 0 ? `${currentIndex.value + 1} / ${queueItems.value.length}` : ''))
 function parseReturnContext() {
   if (validatedReturnTo.value) {
@@ -210,16 +257,27 @@ function focusLine(line) {
   codeViewerRef.value?.focusLine?.(number)
 }
 
-async function fetchDetail({ silent = false } = {}) {
+async function fetchDetail({ silent = false, expectedId = gradeId.value } = {}) {
+  const requestedId = normalizeId(expectedId)
+  const token = detailGuard.begin()
   if (!silent) loading.value = true
   error.value = ''
   forbidden.value = false
   notFound.value = false
   try {
-    const res = await aiGradingAPI.getGrade(gradeId.value)
-    detail.value = res.data
-    return res.data
+    const res = await aiGradingAPI.getGrade(requestedId)
+    if (disposed || !detailGuard.isLatest(token) || normalizeId(gradeId.value) !== requestedId) return null
+    const loaded = res.data
+    if (loaded?.id != null && normalizeId(loaded.id) !== requestedId) {
+      if (silent) return null
+      detail.value = null
+      error.value = '返回的评分详情与当前记录编号不一致，请刷新重试。'
+      return null
+    }
+    detail.value = loaded
+    return loaded
   } catch (e) {
+    if (disposed || !detailGuard.isLatest(token) || normalizeId(gradeId.value) !== requestedId) return null
     const parsed = parseApiError(e)
     if (silent) throw e
     if (parsed.status === 403 || parsed.code === 'FORBIDDEN') forbidden.value = true
@@ -227,11 +285,13 @@ async function fetchDetail({ silent = false } = {}) {
     else error.value = parsed.message || '加载失败'
     return null
   } finally {
-    if (!silent) loading.value = false
+    if (!silent && !disposed && detailGuard.isLatest(token)) loading.value = false
   }
 }
 
 async function loadQueue() {
+  const token = queueGuard.begin()
+  const requestedId = normalizeId(gradeId.value)
   queueItems.value = []
   queueError.value = false
   if (typeof aiGradingAPI.listGrades !== 'function') return
@@ -243,12 +303,14 @@ async function loadQueue() {
   else if (status !== 'all' && status !== '') params.status = status
   try {
     const res = await aiGradingAPI.listGrades(params)
+    if (disposed || !queueGuard.isLatest(token) || normalizeId(gradeId.value) !== requestedId) return
     const rows = Array.isArray(res.data?.items) ? res.data.items : []
     queueItems.value = rows.map((item) => ({
       id: item.id, studentName: item.student_name, taskTitle: item.task_title || item.question_title || item.entry_title,
       status: item.status,
     }))
   } catch {
+    if (disposed || !queueGuard.isLatest(token) || normalizeId(gradeId.value) !== requestedId) return
     queueError.value = true
     queueItems.value = []
   }
@@ -266,39 +328,56 @@ function queueScope(search) {
   return params
 }
 
-async function refreshRemaining() {
+async function refreshRemaining(expectedId = gradeId.value) {
   if (typeof aiGradingAPI.listGrades !== 'function') return null
+  const token = remainingGuard.begin()
+  const requestedId = normalizeId(expectedId)
   try {
     const res = await aiGradingAPI.listGrades({ ...queueScope(parseReturnContext()?.search), page: 1, page_size: 1, status: 'review_required' })
+    if (disposed || !remainingGuard.isLatest(token) || normalizeId(gradeId.value) !== requestedId) return null
     const total = Number(res.data?.total)
     if (Number.isFinite(total)) remainingCount.value = total
     return remainingCount.value
   } catch {
+    if (disposed || !remainingGuard.isLatest(token) || normalizeId(gradeId.value) !== requestedId) return null
     return remainingCount.value
   }
 }
 
-async function confirmNoChange(payload) {
-  if (typeof aiGradingAPI.confirmGrade === 'function') return aiGradingAPI.confirmGrade(gradeId.value, payload)
+async function confirmNoChange(targetId, payload) {
+  if (typeof aiGradingAPI.confirmGrade === 'function') return aiGradingAPI.confirmGrade(targetId, payload)
   // The shared API file is owned by another workstream; use the existing axios
   // client so the new endpoint can be exercised as soon as the backend lands.
-  return client.post(`/ai-grading/grades/${gradeId.value}/confirm`, payload)
+  return client.post(`/ai-grading/grades/${targetId}/confirm`, payload)
+}
+
+function closeConfirmDialog() {
+  confirmOpen.value = false
+  confirmError.value = ''
+  pendingReview.value = null
 }
 
 function onReviewSubmit(submission) {
   if (submitting.value || confirmOpen.value || blockedReason.value) return
+  const targetId = resolvedDetailId()
+  if (!targetId) {
+    panelError.value = '当前评分详情与页面记录不一致，请刷新后再提交。'
+    return
+  }
   confirmError.value = ''
   panelError.value = ''
-  pendingReview.value = submission
+  pendingReview.value = {
+    ...submission,
+    gradeId: targetId,
+    resultRevision: resultRevision(detail.value),
+  }
   confirmOpen.value = true
 }
 
 function onConfirmModelValue(value) {
   if (!value) {
     if (submitting.value) return
-    confirmOpen.value = false
-    confirmError.value = ''
-    pendingReview.value = null
+    closeConfirmDialog()
   }
 }
 
@@ -309,43 +388,63 @@ function onDialogCancel() {
 }
 
 async function submitConfirmedReview() {
-  if (submitting.value || !pendingReview.value) return
+  if (submitting.value || !pendingReview.value || !confirmOpen.value) return
   const pending = pendingReview.value
+  const targetId = resolvedDetailId()
+  if (!targetId || pending.gradeId !== targetId) {
+    closeConfirmDialog()
+    panelError.value = '当前评分记录已变化，已取消旧确认框提交，请核对最新记录后再操作。'
+    return
+  }
+  const submitToken = submitGuard.begin()
+  const teacherKey = currentTeacherDraftScope()
+  const isSameSubmitContext = () => (
+    !disposed
+    && submitGuard.isLatest(submitToken)
+    && normalizeId(gradeId.value) === targetId
+    && normalizeId(detail.value?.id) === targetId
+  )
   submitting.value = true
   confirmError.value = ''
   panelError.value = ''
   try {
     if (pending.kind === 'confirm') {
-      await confirmNoChange(pending.payload)
+      await confirmNoChange(targetId, pending.payload)
     } else {
-      await aiGradingAPI.overrideGrade(gradeId.value, pending.payload)
+      await aiGradingAPI.overrideGrade(targetId, pending.payload)
+    }
+    if (!isSameSubmitContext()) {
+      clearStoredDraftFor(targetId, teacherKey)
+      return
     }
     panelRef.value?.clearDraft()
     panelRef.value?.closeEditor()
-    confirmOpen.value = false
-    pendingReview.value = null
+    closeConfirmDialog()
     accessLost.value = false
-    const remaining = await refreshRemaining()
-    const next = nextItem.value
-    if (next && String(next.id) !== String(gradeId.value)) {
+    const remaining = await refreshRemaining(targetId)
+    if (!isSameSubmitContext()) return
+    const next = nextItemFor(targetId)
+    if (next && String(next.id) !== targetId) {
       try { app.showToast(`复核已生效，剩余待复核 ${remaining ?? '—'} 份，正在进入下一份`, 'success') } catch { /* optional */ }
       router.push(detailRouteFor(next))
       return
     }
     // The reviewed row leaves a pending-only list. At the end of the queue, focus
     // its immediate predecessor on return rather than the first unrelated row.
-    if ((parseReturnContext()?.search.get('status') || 'review_required') === 'review_required' && prevItem.value) {
-      rememberFocusHint(focusHintListPath.value, prevItem.value.id)
+    const prev = prevItemFor(targetId)
+    if ((parseReturnContext()?.search.get('status') || 'review_required') === 'review_required' && prev) {
+      rememberFocusHint(focusHintListPath.value, prev.id)
     }
     successNotice.value = remaining != null
       ? `复核已生效，已记录历史。剩余待复核 ${remaining} 份，本批已处理到最后一份。`
       : '复核已生效，已记录历史。本批已处理到最后一份。'
     try { app.showToast('复核已生效，已记录历史', 'success') } catch { /* optional */ }
     try {
-      await fetchDetail({ silent: true })
-      activeTab.value = 'history'
+      await fetchDetail({ silent: true, expectedId: targetId })
+      if (isSameSubmitContext()) activeTab.value = 'history'
     } catch { /* detail refresh is optional; draft was already cleared on server success */ }
   } catch (e) {
+    if (!isSameSubmitContext()) return
     const parsed = parseApiError(e)
     let message = parsed.message || '生效失败，草稿已保留在当前学生，可核对后重试。'
     if (pending.kind === 'confirm' && [404, 405, 501].includes(parsed.status)) {
@@ -365,11 +464,16 @@ async function submitConfirmedReview() {
     confirmError.value = message
     panelError.value = message
   } finally {
-    submitting.value = false
+    if (!disposed && submitGuard.isLatest(submitToken)) submitting.value = false
   }
 }
 
 function resetForRoute() {
+  detailGuard.invalidate()
+  queueGuard.invalidate()
+  remainingGuard.invalidate()
+  submitGuard.invalidate()
+  submitting.value = false
   detail.value = null
   error.value = ''
   forbidden.value = false
@@ -377,15 +481,26 @@ function resetForRoute() {
   activeTab.value = 'code'
   activeLine.value = null
   showAllEvidence.value = false
-  confirmOpen.value = false
-  confirmError.value = ''
+  closeConfirmDialog()
   panelError.value = ''
-  pendingReview.value = null
   accessLost.value = false
   successNotice.value = ''
   remainingCount.value = null
   queueItems.value = []
 }
+
+watch(
+  [gradeId, () => detail.value?.id, () => resultRevision(detail.value)],
+  ([nextRouteId, nextDetailId, nextRevision]) => {
+    if (!pendingReview.value) return
+    const sameId = normalizeId(nextRouteId) === pendingReview.value.gradeId
+      && normalizeId(nextDetailId) === pendingReview.value.gradeId
+    const sameRevision = submitting.value || nextRevision === pendingReview.value.resultRevision
+    if (!sameId || !sameRevision) {
+      closeConfirmDialog()
+    }
+  },
+)
 
 watch(() => route.params?.id, (next, previous) => {
   if (next == null || String(next) === String(previous)) return
@@ -402,7 +517,13 @@ onMounted(() => {
   fetchDetail()
   loadQueue()
 })
-onBeforeUnmount(() => { /* late responses are harmless for this read-only page */ })
+onBeforeUnmount(() => {
+  disposed = true
+  detailGuard.invalidate()
+  queueGuard.invalidate()
+  remainingGuard.invalidate()
+  submitGuard.invalidate()
+})
 </script>
 
 <template>
@@ -447,7 +568,7 @@ onBeforeUnmount(() => { /* late responses are harmless for this read-only page *
       <template v-else-if="detail">
         <header class="ai-detail-head">
           <div class="ph-title">
-            <p class="eyebrow">评分记录 #{{ gradeId }}<template v-if="submittedLabel"> · 提交时间 {{ submittedLabel }}</template></p>
+            <p class="eyebrow">评分记录 #{{ detail.id ?? gradeId }}<template v-if="submittedLabel"> · 提交时间 {{ submittedLabel }}</template></p>
             <h1>{{ pageTitle }}</h1>
             <div class="grading-context ai-detail-context">
               <span class="ta-badge" :class="state.tone === 'warning' ? 'is-warn' : state.tone === 'danger' ? 'is-danger' : state.tone === 'neutral' ? '' : 'is-green'">{{ state.label }}</span>
@@ -612,7 +733,7 @@ onBeforeUnmount(() => { /* late responses are harmless for this read-only page *
           <div class="ai-right">
             <AiReviewPanel
               ref="panelRef"
-              :key="'ai-panel-' + gradeId"
+              :key="'ai-panel-' + (detail.id ?? gradeId)"
               :detail="detail"
               :teacher-id="auth.user?.id ?? auth.user?.username ?? 'anon'"
               :submitting="submitting"
@@ -652,6 +773,7 @@ onBeforeUnmount(() => { /* late responses are harmless for this read-only page *
         </details>
 
         <AiReviewConfirmDialog
+          :key="'ai-confirm-' + (pendingReview?.gradeId || detail.id || gradeId)"
           :model-value="confirmOpen"
           :summary="pendingReview?.summary || {}"
           :submitting="submitting"

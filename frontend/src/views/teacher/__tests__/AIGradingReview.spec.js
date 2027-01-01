@@ -1,6 +1,7 @@
 /** F06 AI 复核列表 + F07/F08 复核详情（证据、分项、单层生效确认、草稿与失败恢复）测试 */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { reactive, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 const { mockedAuth } = vi.hoisted(() => ({
@@ -14,12 +15,15 @@ vi.mock('../../../api/aiGrading.js', () => ({
 vi.mock('../../../api/courses.js', () => ({ coursesAPI: { list: vi.fn() } }))
 vi.mock('../../../api/appeals.js', () => ({ appealsAPI: { list: vi.fn(), handle: vi.fn() } }))
 
-const routeState = vi.hoisted(() => ({ params: { id: '7' }, query: {}, path: '/teacher/ai-grading/7', meta: { role: 'teacher' } }))
+const routeRef = vi.hoisted(() => ({ current: { params: { id: '7' }, query: {}, path: '/teacher/ai-grading/7', meta: { role: 'teacher' } } }))
 const { routerPush, routerReplace } = vi.hoisted(() => ({ routerPush: vi.fn(), routerReplace: vi.fn(() => Promise.resolve()) }))
 vi.mock('vue-router', () => ({
-  useRoute: () => routeState,
+  useRoute: () => routeRef.current,
   useRouter: () => ({ push: routerPush, replace: routerReplace }),
 }))
+
+let routeState = reactive({ params: { id: '7' }, query: {}, path: '/teacher/ai-grading/7', meta: { role: 'teacher' } })
+routeRef.current = routeState
 
 import { aiGradingAPI } from '../../../api/aiGrading.js'
 import { coursesAPI } from '../../../api/courses.js'
@@ -78,7 +82,8 @@ beforeEach(() => {
   localStorage.clear(); sessionStorage.clear()
   setActivePinia(createPinia())
   Object.assign(mockedAuth, { isAdmin: false, isTeacher: true, user: { id: 1, username: 'teacher', role: 'teacher' } })
-  routeState.params = { id: '7' }; routeState.path = '/teacher/ai-grading/7'; routeState.query = {}
+  routeState = reactive({ params: { id: '7' }, query: {}, path: '/teacher/ai-grading/7', meta: { role: 'teacher' } })
+  routeRef.current = routeState
   coursesAPI.list.mockResolvedValue({ data: { items: [{ id: 3, title: 'Python 与 AI 实验全流程', code: 'PY101' }] } })
   installListGrades()
 })
@@ -806,3 +811,195 @@ function mountDetailWith(fixture) {
   installDetailQueue()
   return mountDetail()
 }
+
+describe('F07/F08 竞态、旧弹窗与异步提交安全', () => {
+  it('慢详情响应晚于新记录返回时不会覆盖当前详情，防止跨学生错改正式成绩', async () => {
+    let resolve102
+    let resolve103
+    const detail102 = {
+      ...DETAIL_FIXTURE,
+      id: 102,
+      result_revision: 1,
+      student_name: '学生102',
+      student_username: '20260102',
+      algorithm_score: 18,
+      final_score_100: 50,
+    }
+    const detail103 = {
+      ...DETAIL_FIXTURE,
+      id: 103,
+      result_revision: 1,
+      student_name: '学生103',
+      student_username: '20260103',
+      algorithm_score: 12,
+      final_score_100: 40,
+    }
+    aiGradingAPI.getGrade.mockImplementation((id) => {
+      if (String(id) === '102') return new Promise((resolve) => { resolve102 = resolve })
+      if (String(id) === '103') return new Promise((resolve) => { resolve103 = resolve })
+      return Promise.resolve({ data: { ...DETAIL_FIXTURE, id: Number(id) } })
+    })
+    aiGradingAPI.overrideGrade.mockResolvedValue({ data: { ok: true, grade_id: 103, result_revision: 2 } })
+    installDetailQueue([{ id: 102, status: 'review_required' }, { id: 103, status: 'review_required' }], 2)
+
+    routeState.params = { id: '102' }
+    routeState.path = '/teacher/ai-grading/102'
+    const wrapper = mountDetail()
+    await nextTick()
+
+    // 教师快速切到 103，103 先返回、102 慢响应后返回
+    routeState.params = { id: '103' }
+    routeState.path = '/teacher/ai-grading/103'
+    await nextTick()
+    resolve103({ data: detail103 })
+    await flushPromises()
+    resolve102({ data: detail102 })
+    await flushPromises()
+
+    expect(wrapper.get('.eyebrow').text()).toContain('评分记录 #103')
+    expect(wrapper.text()).toContain('学生103')
+    expect(wrapper.text()).not.toContain('学生102')
+
+    await wrapper.get('#ov-a').setValue('14')
+    await wrapper.get('#ov-reason').setValue('核对103号学生算法步骤后补分')
+    await wrapper.get('.review-submit').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="dialog"]').text()).toContain('学生103')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await flushPromises()
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledWith('103', {
+      reason: '核对103号学生算法步骤后补分',
+      expected_result_revision: 1,
+      algorithm_score: '14',
+    })
+    wrapper.unmount()
+  })
+
+  it('返回详情 ID 与当前路由不一致时拒绝渲染与提交；切路由立即关闭旧确认弹窗', async () => {
+    routeState.params = { id: '7' }
+    routeState.path = '/teacher/ai-grading/7'
+    aiGradingAPI.getGrade.mockResolvedValueOnce({ data: { ...DETAIL_FIXTURE, id: 99, student_name: '错位学生' } })
+    installDetailQueue()
+    const mismatched = mountDetail()
+    await flushPromises()
+    expect(mismatched.text()).not.toContain('错位学生')
+    expect(mismatched.find('.review-submit').exists()).toBe(false)
+    expect(mismatched.text()).toContain('评分详情加载失败')
+    mismatched.unmount()
+
+    vi.clearAllMocks()
+    routeState = reactive({ params: { id: '7' }, query: {}, path: '/teacher/ai-grading/7', meta: { role: 'teacher' } })
+    routeRef.current = routeState
+    aiGradingAPI.getGrade.mockImplementation((id) => Promise.resolve({
+      data: { ...DETAIL_FIXTURE, id: Number(id), student_name: `学生${id}` },
+    }))
+    installDetailQueue([{ id: 7, status: 'review_required' }, { id: 8, status: 'review_required' }], 2)
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('#ov-a').setValue('15')
+    await wrapper.get('#ov-reason').setValue('准备提交7号记录')
+    await wrapper.get('.review-submit').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+
+    // 确认框未提交前路由切到 8：旧弹窗必须立即关闭且不能提交
+    routeState.params = { id: '8' }
+    routeState.path = '/teacher/ai-grading/8'
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('学生8')
+    expect(aiGradingAPI.overrideGrade).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('异步提交在途期间切换记录：成功返回后不误清新记录草稿、不自动跳走，失败也不污染新记录错误态', async () => {
+    let resolveSubmit7
+    aiGradingAPI.getGrade.mockImplementation((id) => Promise.resolve({
+      data: { ...DETAIL_FIXTURE, id: Number(id), student_name: `学生${id}` },
+    }))
+    aiGradingAPI.overrideGrade.mockImplementationOnce(() => new Promise((resolve) => { resolveSubmit7 = resolve }))
+    installDetailQueue([{ id: 6, status: 'review_required' }, { id: 7, status: 'review_required' }, { id: 8, status: 'review_required' }], 3)
+
+    // 预置 8 号学生的本地草稿，验证 7 号在途提交完成后不会误清 8 号草稿
+    const draft8 = JSON.stringify({
+      version: 1, savedAt: new Date().toISOString(), mode: 'adjust',
+      a: '16', q: '6.54', f: '20.0033', r: '3.33', useFinal: false, final: '44.5533', reason: '8号草稿保留',
+    })
+    localStorage.setItem('ai_grade_draft_v1_1_8', draft8)
+
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('#ov-a').setValue('15')
+    await wrapper.get('#ov-reason').setValue('7号调整理由')
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await nextTick()
+    expect(aiGradingAPI.overrideGrade).toHaveBeenCalledTimes(1)
+
+    // 提交未返回时路由切至 8 号记录
+    routeState.params = { id: '8' }
+    routeState.path = '/teacher/ai-grading/8'
+    await flushPromises()
+    expect(wrapper.text()).toContain('学生8')
+
+    // 7 号提交滞后返回成功
+    resolveSubmit7({ data: { ok: true, grade_id: 7, result_revision: 4 } })
+    await flushPromises()
+    expect(routerPush).not.toHaveBeenCalled()
+    expect(localStorage.getItem('ai_grade_draft_v1_1_7')).toBeNull()
+    expect(localStorage.getItem('ai_grade_draft_v1_1_8')).toContain('8号草稿保留')
+    expect(wrapper.text()).toContain('学生8')
+    expect(wrapper.find('.ai-success-banner').exists()).toBe(false)
+
+    // 再次验证：提交在途期间切换记录后，旧请求失败也不污染新记录权限/错误状态
+    let rejectSubmit8
+    aiGradingAPI.overrideGrade.mockImplementationOnce(() => new Promise((_, reject) => { rejectSubmit8 = reject }))
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await nextTick()
+    routeState.params = { id: '6' }
+    routeState.path = '/teacher/ai-grading/6'
+    await flushPromises()
+    rejectSubmit8({ response: { status: 403, data: { detail: { code: 'FORBIDDEN', message: '无权复核' } } } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('学生6')
+    expect(wrapper.text()).not.toContain('你已无权继续复核该评分')
+    wrapper.unmount()
+  })
+
+  it('提交成功后在刷新剩余数期间离开页面（卸载），响应返回时不得触发自动跳转', async () => {
+    let resolveRemaining
+    aiGradingAPI.getGrade.mockResolvedValue({ data: DETAIL_FIXTURE })
+    aiGradingAPI.overrideGrade.mockResolvedValue({ data: { ok: true, grade_id: 7, result_revision: 4 } })
+    aiGradingAPI.listGrades.mockImplementation((params = {}) => {
+      if (params.page_size === 100) {
+        return Promise.resolve({
+          data: {
+            items: [{ id: 6, status: 'review_required' }, { id: 7, status: 'review_required' }, { id: 8, status: 'review_required' }],
+            total: 3,
+          },
+        })
+      }
+      if (params.page_size === 1) {
+        return new Promise((resolve) => { resolveRemaining = resolve })
+      }
+      return Promise.resolve({ data: { items: [], total: 0 } })
+    })
+
+    const wrapper = mountDetail()
+    await flushPromises()
+    await wrapper.get('#ov-a').setValue('15')
+    await wrapper.get('#ov-reason').setValue('提交后立刻离开页面')
+    await wrapper.get('.review-submit').trigger('click')
+    await wrapper.get('.ac-confirm-submit').trigger('click')
+    await nextTick()
+    await flushPromises()
+
+    // 在 refreshRemaining 挂起时用户返回列表，组件卸载
+    wrapper.unmount()
+    resolveRemaining({ data: { items: [], total: 2 } })
+    await flushPromises()
+    expect(routerPush).not.toHaveBeenCalled()
+  })
+})

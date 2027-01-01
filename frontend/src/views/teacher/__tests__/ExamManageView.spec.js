@@ -510,4 +510,72 @@ describe('考试管理页 ExamManageView（E01）', () => {
     })
     wrapper.unmount()
   })
+
+  it('带 offering_id 进入后切换到无教学班学期：透传 academic_term_id、清除旧 URL/页头并保留全局模式切换', async () => {
+    const multiTerms = [
+      { id: 1, name: '2026 秋季', status: 'active' },
+      { id: 2, name: '2027 春季', status: 'planned' },
+    ]
+    const termScopedOfferings = [
+      { id: 501, course_id: 10001, academic_term_id: 1, status: 'active', term_name: '2026 秋季', class_name: '大数据合班', code: 'DEMO-1' },
+      { id: 502, course_id: 10002, academic_term_id: 1, status: 'active', term_name: '2026 秋季', class_name: '平行班 B', code: 'DEMO-2' },
+    ]
+    academicsAPI.listTerms.mockResolvedValue({ data: { items: multiTerms } })
+    offeringsAPI.list.mockResolvedValue({ data: { items: termScopedOfferings, total: 2, page: 1, page_size: 200 } })
+    offeringsAPI.options.mockResolvedValue({ data: { items: termScopedOfferings } })
+    navigation.route = { path: '/teacher/exams', params: {}, query: { offering_id: '501' } }
+
+    const wrapper = await mountPage()
+    await useTeacherContext().load()
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 10, sort: 'updated_desc', offering_id: 501 })
+
+    examsAPI.list.mockClear()
+    replaceMock.mockClear()
+    useTeacherContext().setTerm(2)
+    await nextTick()
+    await flushPromises()
+
+    expect(examsAPI.list).toHaveBeenCalledTimes(1)
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 10, sort: 'updated_desc', academic_term_id: 2 })
+    expect(replaceMock).toHaveBeenLastCalledWith({ path: '/teacher/exams', query: {} })
+    const crumbs = wrapper.get('.exam-crumbs').text()
+    expect(crumbs).toContain('2027 春季')
+    expect(crumbs).toContain('当前学期暂无教学班')
+    expect(crumbs).not.toContain('当前教学班 #501')
+
+    // 空教学班学期下仍可主动切换到「查看全部教学班」全局模式，并切回当前学期
+    examsAPI.list.mockClear()
+    replaceMock.mockClear()
+    const toggleAll = wrapper.findAll('.exam-crumbs button').find(node => node.text() === '查看全部教学班')
+    expect(toggleAll).toBeTruthy()
+    await toggleAll.trigger('click')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 10, sort: 'updated_desc' })
+    expect(replaceMock).toHaveBeenLastCalledWith({ path: '/teacher/exams', query: { scope: 'all' } })
+
+    examsAPI.list.mockClear()
+    const toggleTerm = wrapper.findAll('.exam-crumbs button').find(node => node.text() === '仅看当前学期')
+    expect(toggleTerm).toBeTruthy()
+    await toggleTerm.trigger('click')
+    await flushPromises()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 10, sort: 'updated_desc', academic_term_id: 2 })
+    wrapper.unmount()
+  })
+
+  it('管理员视图不受教师上下文切到空学期影响，保持全量查询与管理员页头', async () => {
+    const multiTerms = [
+      { id: 1, name: '2026 秋季', status: 'active' },
+      { id: 2, name: '2027 春季', status: 'planned' },
+    ]
+    academicsAPI.listTerms.mockResolvedValue({ data: { items: multiTerms } })
+    await useTeacherContext().load()
+    useTeacherContext().setTerm(2)
+
+    navigation.route = { path: '/admin/exams', params: {}, query: {} }
+    const wrapper = await mountPage()
+    expect(examsAPI.list).toHaveBeenLastCalledWith({ page: 1, page_size: 10, sort: 'updated_desc' })
+    expect(wrapper.get('.exam-crumbs').text()).toContain('管理员视图')
+    wrapper.unmount()
+  })
 })
