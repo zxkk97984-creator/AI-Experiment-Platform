@@ -7,6 +7,8 @@ from datetime import date, datetime
 import os
 import shutil
 
+from alembic import command
+from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from fastapi import HTTPException
@@ -18,6 +20,7 @@ from app.models import User
 from app.models.teaching import CourseOffering
 from app.services.offering_service import require_offering, teacher_offering_ids
 from migration_stage_support import (
+    BACKEND,
     assert_head_metadata,
     assert_historical_integer_types,
     historical_schema,
@@ -383,6 +386,29 @@ def _round_trip_lab_query_indexes(engine, url):
         migrate_url(url, direction, target)
 
 
+def _assert_cost_rollback_preserves_receipt(engine, configured):
+    # This revision creates durable provider receipts. On InnoDB even an
+    # exception cannot undo a prior DROP, so exercise the real DDL order.
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "INSERT INTO ai_usage_ledger (logical_call_id, attempt_no, prompt_tokens) "
+            "VALUES ('historical-receipt', 1, 1247)"
+        )
+    config = Config()
+    config.set_main_option('script_location', str(BACKEND / 'alembic'))
+    config.attributes['database_url'] = configured
+    with pytest.raises(RuntimeError, match='ai_usage_ledger'):
+        command.downgrade(config, '20261229_0002')
+    with engine.connect() as connection:
+        assert connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == '20261229_0003'
+        assert {
+            'ai_bill_reconciliations', 'ai_budget_configs', 'ai_usage_ledger', 'ai_pricing_versions',
+        } <= set(sa.inspect(connection).get_table_names())
+        assert connection.exec_driver_sql(
+            "SELECT prompt_tokens FROM ai_usage_ledger WHERE logical_call_id='historical-receipt'"
+        ).scalar_one() == 1247
+
+
 def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch, historical_mysql_url):
     from migration_stage_support import migrate_url, seed_environment
 
@@ -411,6 +437,8 @@ def test_mysql_historical_upgrade_matches_models_and_preserves_facts(monkeypatch
                 assert any(cols[:1] == [column] for cols in run_indexes.values())
                 assert (column,) in fks
             _assert_old_facts(connection)
+        migrate_url(configured, 'upgrade', '20261229_0003')
+        _assert_cost_rollback_preserves_receipt(engine, configured)
         migrate_url(configured, 'upgrade', 'head')
         with engine.connect() as connection:
             _assert_old_facts(connection)

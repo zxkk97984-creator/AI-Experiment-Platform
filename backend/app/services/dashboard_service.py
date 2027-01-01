@@ -263,7 +263,9 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             Exam.offering_id.in_(allowed_offerings) if allowed_offerings else False,
             exam_visible_condition(user.id),
             Exam.review_released_at.is_(None),
-            or_(and_(ExamSubmission.id.is_(None), or_(Exam.end_at > now, Exam.start_at > now)),
+            # Like the exam list/entry point, an absent end time never closes admission.
+            # Existing attempts instead follow their own deadline (per-student exams).
+            or_(and_(ExamSubmission.id.is_(None), or_(Exam.end_at.is_(None), Exam.end_at > now)),
                 and_(ExamSubmission.status == "started", ExamSubmission.expires_at > now)),
         )
     ).all() if not read_only_scope else []

@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -100,11 +101,25 @@ def expected_queues(settings) -> dict:
     }
 
 
+def _instance_filter(db, column, instance_id: str):
+    """Match deployment IDs exactly, including on case-insensitive MySQL tables."""
+    match = column == instance_id
+    if db.get_bind().dialect.name in {"mysql", "mariadb"}:
+        from sqlalchemy import cast, literal
+        from sqlalchemy.dialects.mysql import BINARY
+
+        # Retain the indexed predicate, then exclude collation-equivalent IDs
+        # before sorting or limiting the backup evidence.
+        match = match & (cast(column, BINARY) == cast(literal(instance_id), BINARY))
+    return match
+
+
 def audit_replicas(db, settings, *, expected_version: str) -> dict:
     """Inspect worker heartbeats for queue/version mismatches and residual replicas."""
     from sqlalchemy import select
 
     from app.models import OpsWorkerHeartbeat
+    from app.services.instance_identity import get_instance_identity
     from app.services.worker_heartbeat import WORKER_ROLES, classify_worker_health, role_enabled
 
     queues = expected_queues(settings)
@@ -119,16 +134,19 @@ def audit_replicas(db, settings, *, expected_version: str) -> dict:
                         "practice": {queues["practice_judge_queue_name"], queues["practice_ai_queue_name"]},
                         "account": {"account-batches"},
                         "environment_builder": {queues["env_build_queue_name"]}}
-    rows = db.scalars(select(OpsWorkerHeartbeat)).all()
+    instance_id = get_instance_identity(settings).instance_id
+    rows = db.scalars(select(OpsWorkerHeartbeat).where(
+        _instance_filter(db, OpsWorkerHeartbeat.instance_id, instance_id)
+    )).all()
     now = datetime.now(timezone.utc)
     replicas = []
     issues = []
     for row in rows:
         info = classify_worker_health(row, now=now, settings=settings)
-        role_queues = set(row.queues or [])
+        role_queues = set(row.queues) if isinstance(row.queues, list) else set()
         expected_q = expected_by_role.get(row.role, set())
-        queue_mismatch = bool(role_queues - expected_q)
-        version_mismatch = bool(expected_version and row.app_version and row.app_version != expected_version)
+        queue_mismatch = not expected_q or role_queues != expected_q
+        version_mismatch = not (expected_version or "").strip() or row.app_version != expected_version
         stale_residual = info["state"] == "offline" and row.stopped_at is None
         entry = {
             "role": row.role, "instance_id": row.instance_id, "boot_id": row.boot_id,
@@ -139,7 +157,12 @@ def audit_replicas(db, settings, *, expected_version: str) -> dict:
         }
         replicas.append(entry)
         if info["alive"] and queue_mismatch:
-            issues.append(f"角色 {row.role} 消费了非预期队列: {sorted(role_queues - expected_q)}")
+            if not expected_q:
+                issues.append(f"发现未识别的在线角色 {row.role}")
+            if role_queues - expected_q:
+                issues.append(f"角色 {row.role} 消费了非预期队列: {sorted(role_queues - expected_q)}")
+            if expected_q - role_queues:
+                issues.append(f"角色 {row.role} 缺少预期队列: {sorted(expected_q - role_queues)}")
         if info["alive"] and version_mismatch:
             issues.append(f"角色 {row.role} 运行版本 {row.app_version} 与目标 {expected_version} 不一致")
         if stale_residual:
@@ -147,17 +170,20 @@ def audit_replicas(db, settings, *, expected_version: str) -> dict:
     for role in WORKER_ROLES:
         if role_enabled(role, settings) and not any(r["role"] == role and r["state"] in ("idle", "busy") for r in replicas):
             issues.append(f"预期启用的角色 {role} 没有在线副本")
-    return {"checked": True, "replicas": replicas, "issues": issues,
+    return {"checked": True, "instance_id": instance_id, "replicas": replicas, "issues": issues,
             "expected_roles": [r for r in WORKER_ROLES if role_enabled(r, settings)]}
 
 
-def _latest_backup(db) -> dict | None:
+def _latest_backup(db, instance_id: str) -> dict | None:
     try:
         from sqlalchemy import select
 
         from app.models import OpsBackupHeartbeat
 
-        rows = db.scalars(select(OpsBackupHeartbeat).order_by(OpsBackupHeartbeat.reported_at.desc()).limit(50)).all()
+        rows = db.scalars(
+            select(OpsBackupHeartbeat).where(_instance_filter(db, OpsBackupHeartbeat.instance_id, instance_id))
+            .order_by(OpsBackupHeartbeat.reported_at.desc()).limit(50)
+        ).all()
     except Exception:
         return None
     latest = {}
@@ -219,12 +245,12 @@ def generate_release_manifest(*, repo_root: Path = ROOT, db=None, settings=None,
         },
         "backup": None,
         "capacity_report": None,
-        "replicas": {"checked": False, "replicas": [], "issues": []},
+        "replicas": {"checked": False, "replicas": [], "issues": ["replica_audit_not_run:no_database"]},
     }
     if db is not None:
-        manifest["backup"] = _latest_backup(db)
         try:
             manifest["replicas"] = audit_replicas(db, settings, expected_version=version)
+            manifest["backup"] = _latest_backup(db, manifest["replicas"]["instance_id"])
         except Exception as exc:  # noqa: BLE001
             manifest["replicas"] = {"checked": False, "replicas": [], "issues": [f"replica_audit_error:{type(exc).__name__}"]}
     if capacity_report and Path(capacity_report).is_file():
@@ -242,7 +268,7 @@ def generate_release_manifest(*, repo_root: Path = ROOT, db=None, settings=None,
         "single_alembic_head": bool(alembic.get("single_head")),
         "config_digest_present": bool(config_digest),
         "images_pinned": all(pinned.values()),
-        "replica_mismatches": not manifest["replicas"].get("issues"),
+        "replica_mismatches": manifest["replicas"]["checked"] and not manifest["replicas"]["issues"],
     }
     manifest["checks"] = checks
     manifest["ok"] = all(checks.values())
@@ -259,28 +285,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--require-ok", action="store_true")
     args = parser.parse_args(argv)
     try:
-        db = None
-        if args.database_url:
-            if str(BACKEND) not in sys.path:
-                sys.path.insert(0, str(BACKEND))
-            os.environ["DAI_DATABASE_URL"] = args.database_url
-            from sqlalchemy import create_engine
-            from sqlalchemy.orm import Session
+        # An environment URL must run the exact same audit as --database-url.
+        # Do not silently certify an offline report if imports/queries fail.
+        database_url = args.database_url or os.environ.get("DAI_DATABASE_URL")
+        with ExitStack() as stack:
+            db = None
+            if database_url:
+                if str(BACKEND) not in sys.path:
+                    sys.path.insert(0, str(BACKEND))
+                os.environ["DAI_DATABASE_URL"] = database_url
+                from sqlalchemy import create_engine
+                from sqlalchemy.orm import Session
 
-            engine = create_engine(args.database_url)
-            db = Session(engine)
-        elif os.environ.get("DAI_DATABASE_URL"):
-            try:
-                from app.database import SessionLocal
-
-                db = SessionLocal()
-                db.execute(__import__("sqlalchemy").text("SELECT 1"))
-            except Exception:
-                db = None
-        manifest = generate_release_manifest(
-            env_file=args.env_file, db=db, capacity_report=args.capacity_report,
-            target_version=args.target_version,
-        )
+                try:
+                    engine = create_engine(database_url)
+                except Exception as exc:
+                    # Driver errors can include part of an invalid connection string.
+                    raise ValueError(f"database_setup_error:{type(exc).__name__}") from None
+                stack.callback(engine.dispose)
+                db = stack.enter_context(Session(engine))
+            manifest = generate_release_manifest(
+                env_file=args.env_file, db=db, capacity_report=args.capacity_report,
+                target_version=args.target_version,
+            )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
         print(json.dumps({"ok": manifest["ok"], "checks": manifest["checks"],

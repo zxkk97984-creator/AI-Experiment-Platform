@@ -1,5 +1,6 @@
 """Submission bursts wait outside the connection pool, independently per queue."""
 import asyncio
+from contextlib import asynccontextmanager
 
 import httpx
 import pytest
@@ -84,24 +85,40 @@ def test_waiting_submission_rechecks_maintenance_before_authentication(app, monk
         gate = SubmissionGate(1)
         app.state.submission_gates["assignment"] = gate
         app.dependency_overrides[get_db] = lambda: pytest.fail("maintenance must precede DB access")
-        checked = asyncio.Event()
+        entering = asyncio.Event()
+        paused = False
+        checks = []
 
         def block_after_entry(*_):
-            if checked.is_set():
+            checks.append(paused)
+            if paused:
                 return {"state": "quiesced", "message": "暂停写入"}
-            checked.set()
             return None
 
+        real_slot = gate.slot
+
+        @asynccontextmanager
+        async def observed_slot():
+            # set() schedules the test to resume at the next yield, when the
+            # real gate is blocked. The request must actually wait for a permit.
+            entering.set()
+            async with real_slot() as waited:
+                assert waited
+                yield waited
+
+        monkeypatch.setattr(gate, "slot", observed_slot)
         monkeypatch.setattr(maintenance_service, "write_block_for_request", block_after_entry)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
-            async with gate.slot():
+            async with real_slot():
                 pending = asyncio.create_task(client.post(
                     "/api/v1/judge/submissions", json={"question_id": 1, "code": "pass"},
                     headers={"Authorization": "Bearer test"}))
-                await checked.wait()
-                while not gate._waiters:
-                    await asyncio.sleep(0)
+                await entering.wait()
+                assert not pending.done()
+                assert checks == [False]
+                paused = True
             response = await pending
+            assert checks == [False, True]
             assert response.status_code == 503
             assert response.json()["detail"]["code"] == "MAINTENANCE_IN_PROGRESS"
 

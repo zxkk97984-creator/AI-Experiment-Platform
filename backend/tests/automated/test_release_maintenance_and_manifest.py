@@ -26,6 +26,25 @@ from app.models import (  # noqa: E402
 API = "/api/v1"
 
 
+def test_release_evidence_uses_exact_instance_even_on_case_insensitive_mysql(db_session_factory, test_settings):
+    settings = test_settings.model_copy(update={"instance_id": "campus-lab", "ai_enabled": False})
+    with db_session_factory() as db:
+        db.add(OpsWorkerHeartbeat(
+            instance_id="Campus-Lab", role="judge", boot_id="other-boot", state="idle",
+            app_version=settings.app_version, queues=["judge:queue", "judge:exam:queue", "judge:ai:queue"],
+        ))
+        db.add(OpsBackupHeartbeat(
+            instance_id="Campus-Lab", batch_id="other-batch", kind="verify", status="ok",
+            reported_at=datetime.now(timezone.utc),
+        ))
+        db.commit()
+        report = release_manifest.generate_release_manifest(repo_root=ROOT, db=db, settings=settings)
+    assert report["replicas"]["checked"]
+    assert report["replicas"]["replicas"] == []
+    assert report["backup"] == {}
+    assert not report["ok"]
+
+
 def test_release_manifest_collects_versions_queues_backups_and_replicas(
     client, db_session_factory, test_settings,
 ):
