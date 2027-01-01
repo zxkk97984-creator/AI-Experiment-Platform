@@ -28,7 +28,7 @@ from app.schemas.gradebook import MAX_COLUMNS_PER_CATEGORY, ConfigUpdate
 from app.services.account_service import audit
 from app.services.offering_service import offering_read_only, require_offering
 from app.services.time_utils import as_utc, utc_now
-from app.services.gradebook_sources import preload_sources
+from app.services.gradebook_sources import preload_sources, unsettled_exam_ids
 from app.services.submission_status import has_manual_final
 
 HUNDRED = Decimal(100)
@@ -1238,6 +1238,11 @@ def source_score(db, column, offering_id, student_id, *, lock=False, missing_con
                         if missing_confirmed else pending('考试未参加，需要教师确认缺交', 'missing_pending'))
             if submission.status != 'graded' or submission.score is None:
                 return pending('考试尚未评分完成')
+            # Older regrades may have left the parent marked graded.
+            unsettled = (source_rows['unsettled_exam_ids'] if source_rows is not None
+                         else unsettled_exam_ids(db, [submission.id], lock=lock))
+            if submission.id in unsettled:
+                return pending('考试 AI 重评尚未完成或需要教师复核')
             full = _frozen_exam_max_score(submission)
             if not submission.grading_version_map:
                 full = sum((decimal(q.points) for q in fetch('exam_questions', exam.id,
