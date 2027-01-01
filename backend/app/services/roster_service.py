@@ -1,4 +1,4 @@
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.models import (
@@ -35,6 +35,28 @@ def sync_course_enrollment_projection(db: Session, course_id: int, *, only_stude
             if student_id not in active_ids:
                 row.status = 'dropped'
         db.flush()
+
+
+def close_term_enrollment_projections(db: Session, term_id: int) -> None:
+    """End only current course projections whose last open term just closed.
+
+    Keep offering memberships as the historical roster. A student retaking
+    the course in another open term must retain the same projection row.
+    """
+    from app.models import AcademicTerm
+    from app.models.teaching import CourseOffering, OfferingEnrollment
+
+    membership = (select(OfferingEnrollment.id).join(CourseOffering)
+                  .where(CourseOffering.course_id == CourseEnrollment.course_id,
+                         OfferingEnrollment.student_id == CourseEnrollment.student_id,
+                         OfferingEnrollment.status == 'active', CourseOffering.status == 'active')
+                  .correlate(CourseEnrollment))
+    closing = membership.where(CourseOffering.academic_term_id == term_id)
+    remaining = (membership.join(AcademicTerm, AcademicTerm.id == CourseOffering.academic_term_id)
+                 .where(AcademicTerm.id != term_id, AcademicTerm.status != 'closed'))
+    db.execute(update(CourseEnrollment)
+               .where(CourseEnrollment.status == 'enrolled', closing.exists(), ~remaining.exists())
+               .values(status='dropped').execution_options(synchronize_session=False))
 
 
 def sync_course_class_enrollments(db: Session, course: Course) -> None:

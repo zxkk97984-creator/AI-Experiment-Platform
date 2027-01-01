@@ -162,6 +162,27 @@ def test_unique_grade_class_and_transfer_preserve_identity(client, school):
     assert [r['id'] for r in client.get('/api/v1/offerings', headers=school['headers']['a']).json()['items']] == [target]
 
 
+def test_stale_remove_cannot_overwrite_transfer_history(client, school, db_session_factory):
+    from sqlalchemy import select
+    from app.models import AuditEvent, OfferingEnrollment
+
+    student = school['users']['a'].id
+    source, target = school['offerings']
+    url = f'/api/v1/offerings/{source}/students/{student}'
+    moved = client.post(f'{url}/transfer', headers=school['headers']['admin'],
+                        json={'destination_offering_id': target, 'reason': '转入另一班'})
+    assert moved.status_code == 200, moved.text
+    removed = client.request('DELETE', url, headers=school['headers']['owner'],
+                             json={'reason': '旧页面仍显示在班'})
+    assert removed.status_code == 404, removed.text
+    assert removed.json()['detail']['code'] == 'MEMBER_NOT_FOUND'
+    with db_session_factory() as db:
+        memberships = db.execute(select(OfferingEnrollment.offering_id, OfferingEnrollment.status)
+                                 .where(OfferingEnrollment.student_id == student))
+        assert dict(memberships.all()) == {source: 'transferred', target: 'active'}
+        assert not db.scalar(select(AuditEvent.id).where(AuditEvent.action == 'offering.student.remove'))
+
+
 def test_shared_course_submission_aggregation_is_scoped_before_count(client, school, db_session_factory):
     from app.models import Assignment, JudgeQuestion, Submission
     with db_session_factory() as db:
@@ -198,6 +219,37 @@ def _course_projections(factory, course_id):
     with factory() as db:
         rows = db.scalars(select(CourseEnrollment).where(CourseEnrollment.course_id == course_id))
         return {r.student_id: (r.id, r.status, r.origin) for r in rows}
+
+
+@pytest.mark.parametrize('method', ['PATCH', 'DELETE'])
+def test_term_close_refreshes_only_expired_course_projections(client, school, db_session_factory, method):
+    from sqlalchemy import select
+    from app.models import AcademicTerm, CourseOffering, OfferingEnrollment
+    from app.services.offering_service import enroll_student
+
+    course = school['course']
+    a, b = (school['users'][key].id for key in ('a', 'b'))
+    with db_session_factory.begin() as db:
+        term = AcademicTerm(code='next', name='春季', start_date=date.today(),
+                            end_date=date.today() + timedelta(days=120), status='active')
+        db.add(term)
+        db.flush()
+        retake = CourseOffering(course_id=course, academic_term_id=term.id, code='retake',
+                                teacher_id=school['users']['owner'].id, status='active')
+        db.add(retake)
+        db.flush()
+        enroll_student(db, retake, b, origin='manual')
+    before = _course_projections(db_session_factory, course)
+    url = f"/api/v1/academic-terms/{school['term']}"
+    response = client.request(method, url, headers=school['headers']['admin'],
+                              json={'status': 'closed'} if method == 'PATCH' else None)
+    assert response.status_code == 200, response.text
+    assert _course_projections(db_session_factory, course) == {
+        a: (before[a][0], 'dropped', before[a][2]), b: before[b],
+    }
+    with db_session_factory() as db:
+        rows = db.scalars(select(OfferingEnrollment).where(OfferingEnrollment.offering_id.in_(school['offerings'])))
+        assert {row.student_id: row.status for row in rows} == {a: 'active', b: 'active'}
 
 
 def test_student_refresh_reconciles_only_own_course_projection(client, school, db_session_factory):
