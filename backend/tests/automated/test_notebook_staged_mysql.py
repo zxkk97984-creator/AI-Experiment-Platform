@@ -422,3 +422,42 @@ def test_a09_late_check_result_after_new_modification_stays_history_only(
     body = history.json()
     items = body if isinstance(body, list) else body["items"]
     assert any(item["id"] == attempt_id for item in items), body
+
+
+def test_stage_worker_observes_revoke_committed_after_snapshot(mysql_env, mysql_api, staged_mysql):
+    """Read the current prerequisite after locking the record, even with a cached old pass."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.lab import LabStageAttempt
+    from app.services import lab_progression_service as progression
+    from app.services.lab_stage_check_service import complete_work, load_work
+
+    record_id = _ensure_record(mysql_api, mysql_env, staged_mysql)["id"]
+    assessment_id = staged_mysql.case.assessment_id
+    with mysql_env.factory.begin() as db:
+        student_record = db.get(ExperimentRecord, record_id)
+        ctx = progression.load_context(db, student_record)
+        first = progression.ensure_progress_row(db, student_record, ctx, "stage-1", status="passed")
+        first.status, first.input_digest = "passed", ctx.digests["stage-1"]
+        attempt = LabStageAttempt(record_id=record_id, assessment_id=assessment_id, stage_id="stage-2",
+                                  source="auto", status="running", input_digest=ctx.digests["stage-2"])
+        db.add(attempt)
+        db.flush()
+        run = LabRun(kind="stage_check", owner_id=staged_mysql.case.student.id, record_id=record_id,
+                     assessment_id=assessment_id, status="running", lease_token="worker-test-token",
+                     lease_until=datetime.now(timezone.utc) + timedelta(minutes=2), request_key=f"check:{uuid4()}",
+                     snapshot={"attempt_id": attempt.id, "stage_id": "stage-2", "input_digest": attempt.input_digest})
+        db.add(run)
+    with mysql_env.factory() as db:
+        work = load_work(db, run.id)
+        cached = progression.progress_rows(db, record_id)["stage-1"]
+        assert cached.status == "passed"
+        with mysql_env.factory.begin() as teacher:
+            progression.progress_rows(teacher, record_id)["stage-1"].status = "failed"
+        result = complete_work(db, work, {"checks": [{"id": "check-2", "passed": True}],
+                                          "stage_status": "passed"}, settings=mysql_env.settings)
+        assert result == {"stage_status": "superseded", "reason": "stage_locked"}
+    with mysql_env.factory() as db:
+        assert db.get(LabStageAttempt, attempt.id).status == "superseded"
+        downstream = progression.progress_rows(db, record_id).get("stage-2")
+        assert not downstream or downstream.status != "passed"

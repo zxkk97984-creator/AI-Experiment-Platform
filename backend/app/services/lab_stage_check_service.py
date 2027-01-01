@@ -237,6 +237,8 @@ def enqueue_for_execution(db: Session, record: ExperimentRecord,
     trigger = ctx.trigger_by_stage.get(stage_id)
     if trigger != execution.cell_id:
         return None
+    if not at_admission and execution.status != "succeeded":
+        return None
     existing_attempt = _attempt_for_execution(db, execution.id)
     if existing_attempt is not None:
         existing_run = _run_for_execution(db, record.id, execution.id)
@@ -287,6 +289,19 @@ def enqueue_for_execution(db: Session, record: ExperimentRecord,
                                request_key=_run_request_key(execution.id))
         db.commit()
         return run
+    if not at_admission:
+        states = progression.computed_states(db, record, ctx)
+        stage_state = states.get(stage_id)
+        if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
+            # 前置必做关未通过：只留历史 superseded 尝试，不创建检查任务也不改变进度（§6.5）。
+            attempt = _make_attempt("superseded", result={
+                "checks": [], "summary": {},
+                "stage_status": "superseded",
+                "unavailable_reason": "stage locked",
+            })
+            attempt.finished_at = _utcnow()
+            db.commit()
+            return None
     if not evidence:
         # 无结构化证据：记录一次不可用尝试供教师/学生看到「检查证据不足」，不阻塞扫描。
         attempt = _make_attempt("error", result={
@@ -467,7 +482,7 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
     if stage_id not in ctx.stage_by_id:
         raise api_error(404, "STAGE_NOT_FOUND", "关卡不存在")
     states = progression.computed_states(db, record, ctx)
-    if states[stage_id].status == "locked":
+    if not states[stage_id].unlocked or states[stage_id].status == "locked":
         raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
     client_request_id = str(getattr(payload, "client_request_id", "") or "")
     existing = db.scalar(select(LabStageAttempt).where(
@@ -613,8 +628,8 @@ def teacher_decision(db: Session, record: ExperimentRecord, user,
         return {"id": existing.id, "attempt_id": existing.id,
                 "stage_id": existing.stage_id, "status": existing.status,
                 "decision": existing.decision, "created": False}
-    states = progression.computed_states(db, record, ctx)
-    if states[stage_id].status == "locked":
+    states = progression.computed_states(db, record, ctx, current=True)
+    if not states[stage_id].unlocked or states[stage_id].status == "locked":
         raise api_error(403, "STAGE_LOCKED", "关卡尚未解锁，不能放行")
     progression.check_request_versions(db, record, payload)
     digest = str(getattr(payload, "input_digest", "") or "")
@@ -692,6 +707,7 @@ def load_work(db: Session, run_id: int) -> dict | None:
         "assessment_id": ctx.assessment.id,
         "stage_id": stage_id,
         "attempt_id": attempt.id,
+        "execution_id": execution.id if execution is not None else (int(snapshot.get("execution_id") or 0) or None),
         "input_digest": snapshot.get("input_digest") or ctx.digests.get(stage_id),
         "kernel_generation": snapshot.get("kernel_generation"),
         "evidence": evidence,
@@ -748,18 +764,20 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
                          error_message="检查记录已丢失，请重新运行本关")
         db.commit()
         return {"stage_status": "error"}
+    # 0) 触发执行终态复核（§3.3 第 5 步）：失败/超时/取消执行不产生过关检查，不污染进度。
+    execution_id = int((run.snapshot or {}).get("execution_id") or work.get("execution_id") or 0)
+    if execution_id:
+        trigger_exec = db.get(KernelExecution, execution_id, populate_existing=True)
+        if trigger_exec is None or trigger_exec.status != "succeeded":
+            _mark_superseded(db, attempt, reason="execution not succeeded")
+            _finish_or_raise(
+                "cancelled",
+                error_code="TRIGGER_EXECUTION_NOT_SUCCEEDED",
+                error_message="触发执行未成功完成，已跳过自动检查",
+            )
+            db.commit()
+            return {"stage_status": "superseded", "reason": "execution_not_succeeded"}
     stage_id = work["stage_id"]
-    try:
-        ctx = progression.load_context(db, record)
-    except Exception:
-        ctx = None
-    if ctx is None or stage_id not in ctx.stage_by_id:
-        _mark_superseded(db, attempt, reason="configuration changed")
-        _finish_or_raise("succeeded",
-                         result={"stage_id": stage_id, "attempt_id": attempt.id,
-                                 "stage_status": "superseded"})
-        db.commit()
-        return {"stage_status": "superseded"}
     # 1) 当前授权复核（A22：教师换任/退课/归档后完成回调不得写通过）
     try:
         user = db.get(__import__("app.models", fromlist=["User"]).User, record.student_id)
@@ -775,6 +793,28 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
                          error_message="授课或选课关系已变化，本次检查结果未计入进度")
         db.commit()
         return {"stage_status": "superseded", "reason": "authorization"}
+    # 按全局锁顺序（授权 → ExperimentRecord → LabRecord）读最新提交态，防止并发撤销/保存穿透。
+    from app.models.lab import LabRecord
+
+    record = db.scalar(
+        select(ExperimentRecord).where(ExperimentRecord.id == record.id)
+        .with_for_update().execution_options(populate_existing=True)
+    ) or record
+    binding = db.scalar(
+        select(LabRecord).where(LabRecord.record_id == record.id)
+        .with_for_update().execution_options(populate_existing=True)
+    )
+    try:
+        ctx = progression.load_context(db, record)
+    except Exception:
+        ctx = None
+    if ctx is None or stage_id not in ctx.stage_by_id:
+        _mark_superseded(db, attempt, reason="configuration changed")
+        _finish_or_raise("succeeded",
+                         result={"stage_id": stage_id, "attempt_id": attempt.id,
+                                 "stage_status": "superseded"})
+        db.commit()
+        return {"stage_status": "superseded"}
     # 2) 输入摘要与内核代次（旧结果晚到只写历史）
     current_digest = ctx.digests.get(stage_id) or ""
     attempt_digest = attempt.input_digest
@@ -786,10 +826,7 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
                                  "stage_status": "superseded"})
         db.commit()
         return {"stage_status": "superseded", "reason": "input_digest"}
-    from app.models.lab import LabRecord
-
     evidence_generation = (work.get("evidence") or {}).get("kernel_generation")
-    binding = db.get(LabRecord, record.id)
     record_generation = int(getattr(binding, "kernel_generation", 0) or 0)
     if (binding is not None and isinstance(evidence_generation, int)
             and not isinstance(evidence_generation, bool)
@@ -806,6 +843,16 @@ def complete_work(db: Session, work: dict, judgement: dict, *,
                                  "stage_status": "superseded"})
         db.commit()
         return {"stage_status": "superseded", "reason": "kernel_generation"}
+    # 2.5) 前置状态复核（§6.5）：前置必做关未通过或已被撤销时，不得把下游写为通过/更新进度。
+    states = progression.computed_states(db, record, ctx, current=True)
+    stage_state = states.get(stage_id)
+    if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
+        _mark_superseded(db, attempt, reason="stage locked", judgement=judgement)
+        _finish_or_raise("succeeded",
+                         result={"stage_id": stage_id, "attempt_id": attempt.id,
+                                 "stage_status": "superseded"})
+        db.commit()
+        return {"stage_status": "superseded", "reason": "stage_locked"}
     # 3) 写入进度（同一事务，以 finish_run CAS 为提交栅栏）
     outcome = progression.apply_stage_attempt(
         db, record, ctx, stage_id, attempt, judgement,
@@ -928,6 +975,21 @@ def complete_unavailable(db: Session, run_id: int, token: str, *,
     snapshot = run.snapshot or {}
     attempt = db.get(LabStageAttempt, int(snapshot.get("attempt_id") or 0))
     record = db.get(ExperimentRecord, run.record_id)
+    execution_id = int(snapshot.get("execution_id") or 0)
+    if execution_id:
+        trigger_exec = db.get(KernelExecution, execution_id, populate_existing=True)
+        if trigger_exec is None or trigger_exec.status != "succeeded":
+            if attempt is not None:
+                _mark_superseded(db, attempt, reason="execution not succeeded")
+            if not finish_run(
+                db, run.id, token, "cancelled",
+                error_code="TRIGGER_EXECUTION_NOT_SUCCEEDED",
+                error_message="触发执行未成功完成，已跳过自动检查",
+            ):
+                db.rollback()
+                return
+            db.commit()
+            return
     if attempt is not None:
         attempt.status = "error"
         attempt.finished_at = _utcnow()
@@ -938,11 +1000,16 @@ def complete_unavailable(db: Session, run_id: int, token: str, *,
             try:
                 ctx = progression.load_context(db, record)
                 if ctx is not None:
-                    progression.apply_stage_attempt(
-                        db, record, ctx, snapshot.get("stage_id") or attempt.stage_id,
-                        attempt, {"checks": [], "summary": {},
-                                  "stage_status": lab_cell_checks.CHECK_UNAVAILABLE},
-                        input_digest=attempt.input_digest)
+                    stage_id = snapshot.get("stage_id") or attempt.stage_id
+                    stage_state = progression.computed_states(db, record, ctx).get(stage_id)
+                    if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
+                        _mark_superseded(db, attempt, reason="stage locked")
+                    else:
+                        progression.apply_stage_attempt(
+                            db, record, ctx, stage_id,
+                            attempt, {"checks": [], "summary": {},
+                                      "stage_status": lab_cell_checks.CHECK_UNAVAILABLE},
+                            input_digest=attempt.input_digest)
             except Exception:
                 db.rollback()
                 return

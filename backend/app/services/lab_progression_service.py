@@ -301,9 +301,13 @@ def load_context(db: Session, record: ExperimentRecord,
 # ── 进度行读取与状态推导 ───────────────────────────────────────────────────
 
 
-def progress_rows(db: Session, record_id: int) -> dict[str, LabStageProgress]:
-    rows = db.scalars(select(LabStageProgress).where(
-        LabStageProgress.record_id == record_id)).all()
+def progress_rows(db: Session, record_id: int, *, current=False) -> dict[str, LabStageProgress]:
+    query = select(LabStageProgress).where(LabStageProgress.record_id == record_id)
+    if current:
+        # Loading work may have opened an older InnoDB snapshot. Re-read
+        # prerequisites under the record lock before publishing the result.
+        query = query.order_by(LabStageProgress.id).with_for_update().execution_options(populate_existing=True)
+    rows = db.scalars(query).all()
     return {row.stage_id: row for row in rows}
 
 
@@ -411,12 +415,12 @@ def _current_feedback(db: Session, record_id: int) -> dict[str, LabStageFeedback
 
 
 def computed_states(db: Session, record: ExperimentRecord,
-                    ctx: ProgressionContext | None = None) -> dict[str, StageState]:
+                    ctx: ProgressionContext | None = None, *, current=False) -> dict[str, StageState]:
     """按「必做顺序解锁 + 内容摘要」推导每关的当前有效状态。"""
     ctx = ctx or load_context(db, record)
     if ctx is None:
         return {}
-    rows = progress_rows(db, record.id)
+    rows = progress_rows(db, record.id, current=current)
     latest_attempts: dict[int, LabStageAttempt] = {}
     latest_ids = {row.latest_attempt_id for row in rows.values() if row.latest_attempt_id}
     if latest_ids:
@@ -433,6 +437,9 @@ def computed_states(db: Session, record: ExperimentRecord,
         # 内容摘要变化 → 通过依据失效（§3.4）；读取时再兜底一次，避免遗漏写路径。
         if (row is not None and status in STAGE_EFFECTIVE_PASSED
                 and row.input_digest and row.input_digest != ctx.digests.get(stage.id)):
+            status = "stale"
+        # 前置必做关未通过时，下游不得呈现为有效通过（兜底保护）。
+        if not unlocked and status in STAGE_EFFECTIVE_PASSED:
             status = "stale"
         if status in ("locked", "available", "in_progress", "failed"):
             if not unlocked:
@@ -546,7 +553,7 @@ def active_stage_check(db: Session, record_id: int) -> LabRun | None:
         if not exec_id:
             return row
         execution = db.get(KernelExecution, int(exec_id))
-        if execution is None or execution.status in ("queued", "running", "succeeded"):
+        if execution is not None and execution.status in ("queued", "running", "recovering", "succeeded"):
             return row
     return None
 
@@ -877,7 +884,7 @@ def assert_cell_executable(db: Session, record: ExperimentRecord,
                         "该单元格未归属任何关卡，请教师修复关卡映射")
     states = computed_states(db, record, ctx)
     stage_state = states.get(stage_id)
-    if stage_state is None or stage_state.status == "locked":
+    if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
         raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
     operation = active_operation(db, record.id)
     if operation is not None:
@@ -1216,7 +1223,9 @@ def apply_stage_attempt(db: Session, record: ExperimentRecord,
     else:
         # 证据不足：不改变通过状态，但记录尝试与最新结果供重试/教师查看。
         if row.status == "locked":
-            row.status = "available"
+            stage_state = computed_states(db, record, ctx).get(stage_id)
+            if stage_state is not None and stage_state.unlocked:
+                row.status = "available"
         bump_progression_revision(db, record)
     db.flush()
     return {"attempt": attempt, "stage_status": stage_status,

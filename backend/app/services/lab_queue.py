@@ -106,20 +106,55 @@ def claim_run(db, settings, scan: ClaimScanState | None = None):
         return None
 
 
-def _stage_check_ready(db, run) -> bool:
-    """分关检查任务的准入：触发执行必须先进入终态（证据与终态同事务落库）。
+def _stage_check_state(db, run) -> str:
+    """判定预入队 stage_check 的触发执行状态：ready / wait / discard。
 
-    ``execute_cell`` 在受理执行的同时挂一条 queued 的 stage_check 任务，
-    因此 claim 侧必须等触发执行结束；Docker/Kernel worker 与 lab worker 分开
-    部署时也不会抢跑到证据写入之前。
+    ``execute_cell`` 在受理执行的同时挂一条 queued 的 stage_check 任务：
+    - 触发执行仍在排队/运行/恢复 → ``wait``（不认领、不占资源）；
+    - 触发执行 ``succeeded``（证据与终态同事务落库）→ ``ready``；
+    - 触发执行 ``failed``/``timeout``/``cancelled`` 或记录缺失 → ``discard``
+      （按规格 §3.3 第 5 步，不产生过关检查，原子取消预入队任务并不污染进度）。
     """
-    from app.models.kernel_exec import TERMINAL_EXECUTION_STATUSES, KernelExecution
+    from app.models.kernel_exec import KernelExecution
 
     execution_id = int((run.snapshot or {}).get("execution_id") or 0)
     if not execution_id:
-        return True
-    execution = db.get(KernelExecution, execution_id)
-    return execution is not None and execution.status in TERMINAL_EXECUTION_STATUSES
+        return "ready"
+    execution = db.get(KernelExecution, execution_id, with_for_update={"read": True}, populate_existing=True)
+    if execution is None:
+        return "discard"
+    if execution.status == "succeeded":
+        return "ready"
+    if execution.status in ("failed", "timeout", "cancelled"):
+        return "discard"
+    return "wait"
+
+
+def _supersede_pending_stage_attempt(db, run, now, *, reason: str) -> None:
+    from app.models.lab import LabStageAttempt
+
+    attempt_id = int((run.snapshot or {}).get("attempt_id") or 0)
+    if not attempt_id:
+        return
+    attempt = db.get(LabStageAttempt, attempt_id, with_for_update=True, populate_existing=True)
+    if attempt is not None and attempt.status in ("pending", "running"):
+        attempt.status = "superseded"
+        attempt.finished_at = now
+        attempt.result = {
+            "checks": [],
+            "summary": {},
+            "stage_status": "superseded",
+            "unavailable_reason": reason,
+        }
+
+
+def _discard_stage_check_run(db, run, now) -> None:
+    run.status = "cancelled"
+    run.finished_at = now
+    run.active_student_id = None
+    run.error_code = "TRIGGER_EXECUTION_NOT_SUCCEEDED"
+    run.error_message = "触发执行未成功完成，已跳过自动检查"
+    _supersede_pending_stage_attempt(db, run, now, reason="trigger execution did not succeed")
 
 
 def _claim_run(db, settings, scan):
@@ -157,9 +192,15 @@ def _claim_run(db, settings, scan):
         scan.after = (run.created_at, run.id)
         if scan.after >= scan.high_water:
             scan.reset()
-        if run.kind == "stage_check" and not _stage_check_ready(db, run):
-            # 触发执行仍在排队/运行：下一轮再认领，不消耗尝试次数也不占用资源。
-            continue
+        if run.kind == "stage_check":
+            check_state = _stage_check_state(db, run)
+            if check_state == "wait":
+                # 触发执行仍在排队/运行/恢复：下一轮再认领，不消耗尝试次数也不占用资源。
+                continue
+            if check_state == "discard":
+                # 触发执行失败/超时/取消（或缺失）：原子取消预入队检查并标 superseded。
+                _discard_stage_check_run(db, run, now)
+                continue
         if not matches_worker(run.kind, run.snapshot, settings):
             if settings.lab_worker_mode == 'general' and is_benchmark(run.kind, run.snapshot) and not run.snapshot.get('benchmark_node_id'):
                 run.status, run.error_code = 'needs_review', 'LAB_BENCHMARK_NODE_REQUIRED'
@@ -170,6 +211,8 @@ def _claim_run(db, settings, scan):
             run.status = "cancelled"
             run.finished_at = now
             run.active_student_id = None
+            if run.kind == "stage_check":
+                _supersede_pending_stage_attempt(db, run, now, reason="cancelled")
             continue
         token = str(uuid.uuid4())
         resources = run.resources or {}
