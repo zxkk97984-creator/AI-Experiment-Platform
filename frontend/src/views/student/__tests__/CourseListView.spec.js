@@ -122,6 +122,35 @@ describe('我的课程 CourseListView（参考图 02）', () => {
     wrapper.unmount()
   })
 
+  it('首课已打开但尚未完成：仅访问过的教学班进入进行中，完成率仍为零', async () => {
+    const course = coursesData().items[0]
+    course.last_activity_at = '2026-12-30T09:00:00Z' // Course-level metadata is shared by both offerings.
+    course.course_offerings.push({ id: 12, class_name: 'Python B班' })
+    coursesMock.list.mockResolvedValue({ data: { items: [course], total: 1 } })
+    mockChaptersPerCourse()
+    progressMock.getCourse.mockImplementation((_id, offering) => Promise.resolve({ data: {
+      total: 2, completed: 0, percent: 0, next_lesson_id: 101,
+      // Even unvisited published lessons use in_progress in the API projection.
+      items: [{ lesson_id: 101, status: 'in_progress', last_accessed_at: offering === 12 ? '2026-12-31T09:00:00Z' : null }],
+    } }))
+    const wrapper = mountView()
+    await flushPromises()
+    const rows = wrapper.findAll('.course-row')
+    const untouched = rows.find(row => row.text().includes('Python A班'))
+    const started = rows.find(row => row.text().includes('Python B班'))
+    expect(untouched.get('.status-text').text()).toBe('已加入')
+    expect(untouched.get('.continue-btn').text()).toBe('开始学习')
+    expect(started.get('.status-text').text()).toBe('进行中')
+    expect(started.get('.continue-btn').text()).toBe('继续学习')
+    expect(started.get('.progress-text').text()).toContain('0 / 2 课时 · 0%')
+    await wrapper.findAll('.tab-btn').find(t => t.text() === '进行中').trigger('click')
+    expect(wrapper.findAll('.course-row')).toHaveLength(1)
+    expect(wrapper.get('.course-row').text()).toContain('Python B班')
+    await wrapper.get('.continue-btn').trigger('click')
+    expect(routerState.push).toHaveBeenCalledWith({ path: '/student/courses/1/lessons/101', query: { offering_id: '12' } })
+    wrapper.unmount()
+  })
+
   it.each(['章节未返回下一课', '章节请求失败'])('%s 时仍可通过服务端下一课 ID 继续', async scenario => {
     coursesMock.list.mockResolvedValue({ data: coursesData() })
     if (scenario === '章节请求失败') coursesMock.getChapters.mockRejectedValue(new Error('offline'))

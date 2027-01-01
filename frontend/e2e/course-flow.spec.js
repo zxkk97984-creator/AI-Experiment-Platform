@@ -25,8 +25,20 @@ test.describe('课程学习主流程', () => {
 
     // 切换到「章节内容」标签后打开第一课并实际读取课时内容
     await page.locator('.course-tab', { hasText: '章节内容' }).click()
+    const recordedStart = page.waitForResponse(r => r.request().method() === 'POST' && /\/lessons\/\d+\/progress\/start(?:\?|$)/.test(r.url()))
     await page.getByRole('region', { name: '章节与课时' }).getByRole('row', { name: /第一课/ }).getByRole('button').click()
     await expect(page).toHaveURL(/\/student\/courses\/\d+\/lessons\/\d+/)
     await expect(page.getByText('测试课时')).toBeVisible()
+    expect((await recordedStart).ok()).toBe(true)
+    const lessonUrl = page.url()
+
+    // Merely reading isn't completion, but the student must be able to resume
+    // the first lesson from 进行中 without marking it complete first.
+    await page.goto('/student/courses')
+    await expect(courseCard.locator('.status-text')).toHaveText('进行中')
+    await expect(courseCard.locator('.progress-text')).toHaveText(/\b0\s*\/\s*\d+\s*课时\s*·\s*0%/)
+    await page.getByRole('tab', { name: '进行中', exact: true }).click()
+    await courseCard.getByRole('button', { name: '继续学习', exact: true }).click()
+    await expect(page).toHaveURL(lessonUrl)
   })
 })
