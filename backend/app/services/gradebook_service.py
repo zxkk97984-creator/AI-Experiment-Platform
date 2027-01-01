@@ -1717,27 +1717,31 @@ def _is_empty_never_published_gradebook_draft(db, book, offering_id) -> bool:
     if book.published_snapshot_id is not None:
         return False
     if db.scalar(select(GradebookSnapshot.id).where(
-            GradebookSnapshot.gradebook_id == book.id).limit(1)) is not None:
+            GradebookSnapshot.gradebook_id == book.id).limit(1).with_for_update(read=True)) is not None:
         return False
     if db.scalar(select(OfferingEnrollment.id).where(
             OfferingEnrollment.offering_id == offering_id,
-            OfferingEnrollment.status == 'active').limit(1)) is not None:
+            OfferingEnrollment.status == 'active').limit(1).with_for_update(read=True)) is not None:
         return False
     if db.scalar(select(GradebookEntry.id)
                  .join(GradebookColumn, GradebookColumn.id == GradebookEntry.column_id)
-                 .where(GradebookColumn.gradebook_id == book.id).limit(1)) is not None:
+                 .where(GradebookColumn.gradebook_id == book.id).limit(1).with_for_update(read=True)) is not None:
         return False
     if db.scalar(select(GradebookAdjustment.id).where(
-            GradebookAdjustment.gradebook_id == book.id).limit(1)) is not None:
+            GradebookAdjustment.gradebook_id == book.id).limit(1).with_for_update(read=True)) is not None:
         return False
     return True
 
 
 def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_id=None) -> list[dict]:
     """Gradebooks whose current draft revision has never been published (or has newer edits)."""
+    # Authentication may already have opened a REPEATABLE READ snapshot.
+    # Refresh the book under the closure lock. Lock only gradebooks here:
+    # teaching writes acquire the offering *before* the term, never in reverse.
     query = (select(Gradebook, CourseOffering)
              .join(CourseOffering, CourseOffering.id == Gradebook.offering_id)
-             .order_by(Gradebook.id))
+             .order_by(Gradebook.id)
+             .with_for_update(of=Gradebook).execution_options(populate_existing=True))
     if term_id is not None:
         query = query.where(CourseOffering.academic_term_id == term_id)
     if class_id is not None:
@@ -1746,7 +1750,8 @@ def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_i
         query = query.where(Gradebook.offering_id == offering_id)
     items = []
     for book, offering in db.execute(query).all():
-        snapshot = db.get(GradebookSnapshot, book.published_snapshot_id) if book.published_snapshot_id else None
+        snapshot = db.get(GradebookSnapshot, book.published_snapshot_id, with_for_update={'read': True},
+                          populate_existing=True) if book.published_snapshot_id else None
         published_revision = (snapshot.payload or {}).get('book_revision') if snapshot else None
         is_published_current = snapshot is not None and published_revision == book.revision
         if not is_published_current and snapshot is not None:
@@ -1754,7 +1759,7 @@ def unpublished_gradebook_changes(db, *, term_id=None, class_id=None, offering_i
                 select(GradebookSnapshot)
                 .where(GradebookSnapshot.gradebook_id == book.id)
                 .order_by(GradebookSnapshot.revision.desc())
-                .limit(1)
+                .limit(1).with_for_update(read=True).execution_options(populate_existing=True)
             )
             if (
                 latest_snapshot is not None

@@ -172,6 +172,37 @@ def test_mysql_concurrent_exam_overrides_keep_parent_and_grade_consistent(mysql_
         assert sorted(db.scalars(select(ExamAnswer.score).where(ExamAnswer.submission_id == parent_id))) == [16, 18]
 
 
+@pytest.mark.parametrize('closure', ['term', 'offering'])
+def test_closure_sees_unpublished_edit_after_authentication(mysql_factory, case, closure):
+    from app.api.academics import close_term
+
+    with mysql_factory.begin() as db:
+        preview = grades.calculate(db, grades.book_for(db, case.offering))
+        grades.publish(db, case.offering, db.get(User, case.teacher), RevisionAction(
+            expected_revision=2, expected_preview_hash=preview['preview_hash'], reason='发布初次核对成绩'))
+
+    with mysql_factory() as db:
+        admin = db.get(User, case.admin)
+        cached = grades.book_for(db, case.offering)
+        assert cached.revision == 3
+        with mysql_factory.begin() as other:
+            grades.update_entries(other, case.offering, other.get(User, case.teacher), EntriesUpdate(
+                expected_revision=3,
+                entries=[{'student_id': case.one, 'column_key': 'manual', 'state': 'scored', 'score': '91'}]))
+        with pytest.raises(HTTPException) as exc:
+            if closure == 'term':
+                close_term(case.term, db=db, _=admin)
+            else:
+                update_offering(case.offering, OfferingUpdate(status='archived', reason='归档教学班'),
+                                db=db, user=admin)
+        assert exc.value.detail['code'] == 'UNPUBLISHED_GRADEBOOKS'
+        assert exc.value.detail['fields']['items'][0]['revision'] == 4
+        db.rollback()
+    with mysql_factory() as db:
+        assert db.get(AcademicTerm, case.term).status == 'active'
+        assert db.get(CourseOffering, case.offering).status == 'active'
+
+
 def test_mysql_publish_detects_transfer_committed_after_preview(mysql_factory, case):
     def move(db):
         transfer(case.offering, case.two, Transfer(destination_offering_id=case.destination, reason='Explicit test transfer'),
