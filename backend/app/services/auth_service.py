@@ -160,6 +160,26 @@ def issue_token_pair(user: User, redis_client, settings: Settings) -> TokenRespo
     )
 
 
+def _consume_refresh(redis_client, key: str):
+    """Only an explicit unknown-command reply proves GETDEL never ran."""
+    try:
+        return redis_client.getdel(key)
+    except redis_lib.exceptions.ResponseError as exc:
+        message = str(exc).lower()
+        if not message.startswith("unknown command") or "getdel" not in message:
+            raise api_error(503, "SERVICE_UNAVAILABLE", "认证服务暂不可用，请稍后重试")
+    except redis_lib.exceptions.RedisError:
+        raise api_error(503, "SERVICE_UNAVAILABLE", "认证服务暂不可用，请稍后重试")
+
+    # Redis < 6.2: MULTI/EXEC keeps consumption atomic across concurrent refreshes.
+    try:
+        with redis_client.pipeline(transaction=True) as transaction:
+            value, _ = transaction.get(key).delete(key).execute()
+            return value
+    except redis_lib.exceptions.RedisError:
+        raise api_error(503, "SERVICE_UNAVAILABLE", "认证服务暂不可用，请稍后重试")
+
+
 def refresh_token_pair(db: Session, refresh_token: str, redis_client, settings: Settings) -> TokenResponse:
     try:
         payload = decode_token(refresh_token, settings.secret_key, settings.algorithm)
@@ -171,7 +191,7 @@ def refresh_token_pair(db: Session, refresh_token: str, redis_client, settings: 
     # 原子化消费 Refresh Token：GETDEL 同时读取并删除，防止并发重复使用。
     # 故障时结果未知（可能已删除也可能没删）——**不重放**，统一 503 让用户重新登录；
     # 不承诺网络故障时旧 refresh token 仍可用（安全优先于可用性）。
-    user_id = _redis_call(redis_client, "getdel", refresh_key)
+    user_id = _consume_refresh(redis_client, refresh_key)
     if not user_id:
         raise api_error(401, "REFRESH_TOKEN_REVOKED", "刷新 Token 已失效")
     # user_id 是 bytes，需要解码
