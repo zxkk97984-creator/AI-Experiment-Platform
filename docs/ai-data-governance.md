@@ -64,5 +64,6 @@
 - `DAI_AI_ALLOWED_MODULES` 显式列出允许模块；未登记模块在客户端层 fail-closed 并记录 `ai.policy_blocked` 审计事件，关闭/拦截时实际外呼为零。
 - 调用台账 `ai_usage_ledger` 以（逻辑调用编号, 实际尝试号）唯一记录每次网络尝试、Token、延迟、结果分类（成功/输出无效/证据校验失败/业务未采用/超时/限流/错误）与计价版本；写入失败进入有界可恢复缓冲补录。
 - `ai_pricing_versions` 使用定点金额并保留已使用版本原值，变价新增版本；`ai_budget_configs` 提供周期预算与 80%/100% 提醒（`ai_budget` 告警规则）；`ai_bill_reconciliations` 保存供应方账单、平台估算、缺失用量、调整依据与核对记录。
+- 数据库回滚：停止写入后再操作。版本 `20261229_0003` 的上述四张表只要有一条记录（包括未知费用、0 元预算或人工核对记录），降级就会在删除任何一张表前停止。请采用前向修复，或从与旧版本匹配且验证过的备份恢复；不要通过清空台账强行回滚。
 - 管理端页面：`/admin/monitoring?tab=ai`（监控中心 AI 页签）与 `/admin/ai-governance`（AI 治理与成本，支持计价/预算/账单核对与积压质量查看）。
 - 验收脚本：`scripts/verify_ai_grading_degradation.py --plan` / `--observation <obs.json>` 对同一批样本的关闭、部分启用、正常、未知费用、重试、人工最终分、计价变更、恢复与账单对账结果进行核验；`--observation` 字段见脚本内 `evaluate_observation`。
