@@ -101,6 +101,19 @@ def expected_queues(settings) -> dict:
     }
 
 
+def _instance_filter(db, column, instance_id: str):
+    """Match deployment IDs exactly, including on case-insensitive MySQL tables."""
+    match = column == instance_id
+    if db.get_bind().dialect.name in {"mysql", "mariadb"}:
+        from sqlalchemy import cast, literal
+        from sqlalchemy.dialects.mysql import BINARY
+
+        # Retain the indexed predicate, then exclude collation-equivalent IDs
+        # before sorting or limiting the backup evidence.
+        match = match & (cast(column, BINARY) == cast(literal(instance_id), BINARY))
+    return match
+
+
 def audit_replicas(db, settings, *, expected_version: str) -> dict:
     """Inspect worker heartbeats for queue/version mismatches and residual replicas."""
     from sqlalchemy import select
@@ -122,16 +135,18 @@ def audit_replicas(db, settings, *, expected_version: str) -> dict:
                         "account": {"account-batches"},
                         "environment_builder": {queues["env_build_queue_name"]}}
     instance_id = get_instance_identity(settings).instance_id
-    rows = db.scalars(select(OpsWorkerHeartbeat).where(OpsWorkerHeartbeat.instance_id == instance_id)).all()
+    rows = db.scalars(select(OpsWorkerHeartbeat).where(
+        _instance_filter(db, OpsWorkerHeartbeat.instance_id, instance_id)
+    )).all()
     now = datetime.now(timezone.utc)
     replicas = []
     issues = []
     for row in rows:
         info = classify_worker_health(row, now=now, settings=settings)
-        role_queues = set(row.queues or [])
+        role_queues = set(row.queues) if isinstance(row.queues, list) else set()
         expected_q = expected_by_role.get(row.role, set())
-        queue_mismatch = bool(role_queues - expected_q)
-        version_mismatch = bool(expected_version and row.app_version and row.app_version != expected_version)
+        queue_mismatch = not expected_q or role_queues != expected_q
+        version_mismatch = not (expected_version or "").strip() or row.app_version != expected_version
         stale_residual = info["state"] == "offline" and row.stopped_at is None
         entry = {
             "role": row.role, "instance_id": row.instance_id, "boot_id": row.boot_id,
@@ -142,7 +157,12 @@ def audit_replicas(db, settings, *, expected_version: str) -> dict:
         }
         replicas.append(entry)
         if info["alive"] and queue_mismatch:
-            issues.append(f"角色 {row.role} 消费了非预期队列: {sorted(role_queues - expected_q)}")
+            if not expected_q:
+                issues.append(f"发现未识别的在线角色 {row.role}")
+            if role_queues - expected_q:
+                issues.append(f"角色 {row.role} 消费了非预期队列: {sorted(role_queues - expected_q)}")
+            if expected_q - role_queues:
+                issues.append(f"角色 {row.role} 缺少预期队列: {sorted(expected_q - role_queues)}")
         if info["alive"] and version_mismatch:
             issues.append(f"角色 {row.role} 运行版本 {row.app_version} 与目标 {expected_version} 不一致")
         if stale_residual:
@@ -161,7 +181,7 @@ def _latest_backup(db, instance_id: str) -> dict | None:
         from app.models import OpsBackupHeartbeat
 
         rows = db.scalars(
-            select(OpsBackupHeartbeat).where(OpsBackupHeartbeat.instance_id == instance_id)
+            select(OpsBackupHeartbeat).where(_instance_filter(db, OpsBackupHeartbeat.instance_id, instance_id))
             .order_by(OpsBackupHeartbeat.reported_at.desc()).limit(50)
         ).all()
     except Exception:

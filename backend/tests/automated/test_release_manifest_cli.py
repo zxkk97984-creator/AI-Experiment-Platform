@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, update
 from sqlalchemy.orm import Session
 
 from app.models import OpsBackupHeartbeat, OpsWorkerHeartbeat
@@ -96,3 +96,24 @@ def test_other_deployment_cannot_supply_our_release_evidence(tmp_path):
     assert not manifest["replicas"]["replicas"]
     assert any("judge" in issue for issue in manifest["replicas"]["issues"])
     assert not manifest["backup"]
+
+
+@pytest.mark.parametrize(("change", "flag"), [
+    ({"queues": []}, "queue_mismatch"),
+    ({"queues": ["judge:queue", "judge:ai:queue"]}, "queue_mismatch"),
+    ({"app_version": ""}, "version_mismatch"),
+])
+def test_online_worker_must_report_its_version_and_all_assigned_queues(tmp_path, change, flag):
+    url = create_heartbeats(tmp_path, "current-campus")
+    engine = create_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.execute(update(OpsWorkerHeartbeat).where(OpsWorkerHeartbeat.role == "judge").values(**change))
+    finally:
+        engine.dispose()
+    code, manifest = run_manifest(tmp_path, database=url)
+    assert code == 1 and not manifest["ok"]
+    assert manifest["replicas"]["checked"]
+    judge = next(row for row in manifest["replicas"]["replicas"] if row["role"] == "judge")
+    assert judge[flag]
+    assert any("judge" in message for message in manifest["replicas"]["issues"])

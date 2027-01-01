@@ -293,5 +293,5 @@ requirements / 锁文件中的版本和单次审计结果不能证明最终镜�
 
 - 生产入口必须使用 HTTPS；`scripts/verify_gateway_boundary.py --base-url https://...` 会校验证书、HSTS（外部终止层）、安全头、版本头与内部端点越权。
 - 维护接口需要 `maintenance:switch` 运维权限；数据库为唯一事实源，Redis 仅通知缓存。控制面不可用时保留最后已知停写状态。
-- 发布清单的 `--require-ok` 需要目标实例的实际 Worker 心跳。设置 `DAI_INSTANCE_ID` 并通过环境变量 `DAI_DATABASE_URL` 提供只读连接，或显式指定 `--database-url`。没有数据库时仍可生成离线草稿，但 `ok` 为 `false`，不通过门禁；其他实例的心跳或备份不能代替本实例的证据。
+- 发布清单的 `--require-ok` 需要目标实例的实际 Worker 心跳。设置 `DAI_INSTANCE_ID` 并通过环境变量 `DAI_DATABASE_URL` 提供只读连接，或显式指定 `--database-url`。实例标识区分大小写。每个启用的角色都需要在线副本，在线副本须报告目标版本和完整的预期队列。没有数据库时仍可生成离线草稿，但 `ok` 为 `false`。其他实例的心跳或备份不能代替本实例的证据。
 - 发布证据按 `docs/production-evidence-checklist.md` 与 `docs/production-readiness-runlog.md` 归档；仓库内脚本/CI 结果不能替代现场签字。
