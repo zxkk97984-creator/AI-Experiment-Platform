@@ -129,7 +129,20 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     bind = op.get_bind()
-    for name in ("ai_bill_reconciliations", "ai_budget_configs", "ai_usage_ledger",
-                 "ai_pricing_versions"):
-        if _has_table(bind, name):
+    existing = set(sa.inspect(bind).get_table_names())
+    drop_order = ("ai_bill_reconciliations", "ai_budget_configs", "ai_usage_ledger",
+                  "ai_pricing_versions")
+    # The previous schema cannot represent any of these records, including
+    # unknown charges and zero-value budgets. Check every table before the
+    # first DROP: on MySQL a later failure cannot roll back committed DDL.
+    for name in drop_order:
+        if name in existing and bind.scalar(
+            sa.select(1).select_from(sa.table(name)).limit(1)
+        ) is not None:
+            raise RuntimeError(
+                f"Cannot downgrade {revision}: {name} contains AI accounting records. "
+                "Use a forward migration or restore a verified pre-upgrade backup."
+            )
+    for name in drop_order:
+        if name in existing:
             op.drop_table(name)

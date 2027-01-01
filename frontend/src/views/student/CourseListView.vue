@@ -113,7 +113,7 @@ function rowStatusMeta(row) {
   if (access === 'enrollable') return { label: '可加入', tone: 'info' }
   if (access === 'pending_assignment') return { label: '待安排教学班', tone: 'muted' }
   if (row.done) return { label: '已完成', tone: 'primary' }
-  if (row.progress?.completed > 0) return { label: '进行中', tone: 'primary' }
+  if (row.started) return { label: '进行中', tone: 'primary' }
   return { label: '已加入', tone: 'muted' }
 }
 
@@ -164,7 +164,7 @@ const filteredRows = computed(() => {
   }
 
   if (activeScope.value !== 'enrollable') {
-    if (activeTab.value === 'active') list = list.filter((r) => r.progress?.completed > 0 && !r.done)
+    if (activeTab.value === 'active') list = list.filter((r) => r.started && !r.done)
     if (activeTab.value === 'done') list = list.filter((r) => r.done)
   }
 
@@ -326,8 +326,11 @@ async function loadRows(token) {
       // 下一课可能在章节列表的下一页；章节请求失败也不应吞掉已知的课时 ID。
       const nextTitle = nextId == null ? null : (lessons.find(lesson => lesson.id === nextId)?.title || null)
       const done = Boolean(progress && progress.total > 0 && progress.completed === progress.total && nextId == null)
+      // Every published lesson is projected as in_progress until completed.
+      // Only a real visit in this offering (not course-wide activity) proves it was started.
+      const started = progress?.completed > 0 || Boolean(progress?.items?.some(item => item?.last_accessed_at))
       const lastAccessedAt = latestAccessedFromProgress(progress, course)
-      return { course, enrolled: true, offering, progress, nextId, nextTitle, done, lastAccessedAt }
+      return { course, enrolled: true, offering, progress, nextId, nextTitle, done, started, lastAccessedAt }
     })
   }))
   if (!coursesGuard.isLatest(token)) return
@@ -353,7 +356,7 @@ function nextText(row) {
 
 function primaryActionLabel(row) {
   if (row.nextId == null) return '查看课程'
-  if (row.progress?.completed > 0) return '继续学习'
+  if (row.started) return '继续学习'
   return '开始学习'
 }
 

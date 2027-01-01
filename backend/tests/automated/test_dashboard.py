@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from conftest import auth_header, create_user, grant_teaching_fixture, login, seed_basic_environment
 
 # 冻结在模块导入时刻，供种子数据相对偏移；HTTP 端点内部 now 与它仅差毫秒级
@@ -139,6 +140,38 @@ def _build_graph(db_session_factory):
 
 
 # ── 学生首页 ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("start_offset", [None, timedelta(days=-1)], ids=["unscheduled", "already-open"])
+def test_open_ended_exam_stays_on_student_dashboard(client, db_session_factory, start_offset):
+    """The dashboard and the active exam list agree before the student's first entry."""
+    from app.models import Exam
+
+    graph = _build_graph(db_session_factory)
+    exam_id = graph["exam"].id
+    with db_session_factory() as db:
+        exam = db.get(Exam, exam_id)
+        exam.start_at = NOW + start_offset if start_offset is not None else None
+        exam.end_at = None
+        db.add(Exam(title="已关闭考场", status="published", course_id=exam.course_id,
+                    offering_id=exam.offering_id, start_at=NOW - timedelta(days=2),
+                    end_at=NOW - timedelta(days=1)))
+        db.commit()
+
+    token, _ = login(client, "dash-student")
+    headers = auth_header(token)
+    active = client.get("/api/v1/exams", params={"phase": "active"}, headers=headers)
+    assert active.status_code == 200
+    assert [item["id"] for item in active.json()["items"]] == [exam_id]
+
+    dashboard = client.get("/api/v1/dashboard/student", headers=headers)
+    assert dashboard.status_code == 200
+    data = dashboard.json()
+    assert data["summary"]["upcoming_exam_count"] == data["courses"][0]["upcoming_exam_count"] == 1
+    exams = [item for item in data["priority_items"] if item["kind"] == "exam"]
+    assert [(item["id"], item["time_at"], item["in_progress"]) for item in exams] == [(exam_id, None, False)]
+    # An available exam with no calendar date belongs in priorities, not the dated schedule.
+    assert not any(item["kind"] == "exam" for item in data["schedule_items"])
 
 
 def test_student_dashboard_real_data(client, db_session_factory):
