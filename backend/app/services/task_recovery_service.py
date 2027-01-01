@@ -18,10 +18,11 @@ from sqlalchemy.orm import Session
 
 from app.errors import api_error
 from app.models import (
-    AdminBatch, AuditEvent, CodeGrade, EnvironmentBuildJob, ExamAnswer, ExamSubmission,
-    KernelExecution, LabRun, OpsTaskExecution, OpsTaskRecoveryAudit, PracticeSubmission,
-    Submission, User,
+    AdminBatch, AdminBatchItem, AuditEvent, CodeGrade, EnvironmentBuildJob, EnvironmentDraft,
+    EnvironmentVersion, ExamAnswer, ExamSubmission, KernelExecution, LabResourceLease, LabRun,
+    OpsTaskExecution, OpsTaskRecoveryAudit, PracticeSubmission, Submission, User,
 )
+from app.models.credential_delivery import CredentialDelivery
 from app.services.time_utils import as_utc, utc_now
 
 logger = logging.getLogger("dai.task_recovery")
@@ -54,6 +55,14 @@ ALLOWED_ACTIONS = {
     "healthy": [],
 }
 _AI_UNKNOWN_MARKERS = ("timeout", "timed out", "超时", "unknown", "未知", "连接中断", "connection")
+_STRING_ID_TASK_TYPES = frozenset({"account_batch"})
+# Submission.status 合法终态展示值：涵盖 data_v1(graded)、legacy/shadow pytest
+# (accepted/wrong_answer/time_limit_exceeded/runtime_error)、历史状态与人工复核。
+_SUBMISSION_TERMINAL_DISPLAY_STATUSES = frozenset({
+    "graded", "accepted", "wrong_answer", "time_limit_exceeded",
+    "runtime_error", "passed", "failed", "partial", "review_required",
+})
+_MANUAL_TRIAGE_ERROR_CODES = frozenset({"MANUAL_REVIEW", "MANUAL_FREEZE"})
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -88,6 +97,134 @@ def _model_for(task_type: str):
     if task_type == "environment_build":
         return EnvironmentBuildJob
     raise api_error(422, "TASK_TYPE_INVALID", f"不支持的任务类型: {task_type}")
+
+
+def _normalize_task_id(task_type: str, task_id: int | str) -> int | str:
+    """Validate and coerce task_id according to the backing table's primary key type."""
+    _model_for(task_type)
+    if isinstance(task_id, bool) or task_id is None:
+        raise api_error(422, "TASK_ID_INVALID", "任务 ID 无效")
+    if task_type in _STRING_ID_TASK_TYPES:
+        value = str(task_id).strip()
+        if not value or len(value) > 36:
+            raise api_error(422, "TASK_ID_INVALID", "账号批处理任务 ID 无效")
+        return value
+    if isinstance(task_id, int):
+        if not 1 <= task_id <= 2**63 - 1:
+            raise api_error(422, "TASK_ID_INVALID", "任务 ID 必须为正整数")
+        return task_id
+    if isinstance(task_id, str):
+        raw = task_id.strip()
+        if len(raw) <= 19 and raw.isascii() and raw.isdecimal():
+            parsed = int(raw)
+            if 1 <= parsed <= 2**63 - 1:
+                return parsed
+    raise api_error(422, "TASK_ID_INVALID", "该任务类型要求正整数任务 ID")
+
+
+def _public_task_id(task_type: str, raw_id) -> int | str:
+    if task_type in _STRING_ID_TASK_TYPES:
+        return str(raw_id)
+    return int(raw_id)
+
+
+def _lab_run_resource_leases(db: Session, run_id: int) -> list[LabResourceLease]:
+    key = f"run:{run_id}"
+    return list(db.scalars(
+        select(LabResourceLease).where(
+            (LabResourceLease.key == key)
+            | ((LabResourceLease.key.like("benchmark:%")) & LabResourceLease.key.endswith(f":{key}"))
+        )
+    ).all())
+
+
+def _lab_worker_recovery_details(obj: LabRun, leases: list[LabResourceLease]) -> dict | None:
+    """Running/recovering runs or any run holding a resource lease require lab-worker Docker recovery."""
+    if obj.status not in ("running", "recovering") and not leases:
+        return None
+    benchmark_node = (obj.snapshot or {}).get("benchmark_node_id")
+    worker_target = (
+        f"benchmark lab-worker（节点 {benchmark_node}）" if benchmark_node else "general lab-worker"
+    )
+    lease_keys = [lease.key for lease in leases]
+    lease_desc = f"资源租约 {', '.join(lease_keys)}" if lease_keys else "容器租约状态待核验"
+    if not obj.lease_token:
+        guidance = (
+            f"API 无 Docker 容器权限，不能假定容器已停或剥离 {lease_desc}。"
+            f"该任务缺少 lease_token（{worker_target} 的 recover_runs 不会自动认领空令牌记录），"
+            "请先在执行节点确认对应容器已彻底停止，再由具备宿主机权限的运维流程释放租约并人工复核。"
+        )
+        steps = [
+            f"在 {worker_target} 对应执行节点检查 Docker 容器列表，确认 run:{obj.id} 关联容器已停止",
+            "容器未确认停止前严禁手工删除 lab_resource_leases 记录，避免资源超卖或独占 GPU 冲突",
+            "确认无残留容器后，再按宿主机运维流程回收租约并标记人工复核",
+        ]
+    else:
+        guidance = (
+            f"API 无 Docker 容器权限，不能假定容器已停或剥离 {lease_desc}；"
+            f"已保留原状态与 lease_token 交由 {worker_target} 的 recover_runs 确认停止容器并回收租约。"
+            "请检查对应 worker 心跳与执行节点 Docker 服务，等待 worker 自动回收完成。"
+        )
+        steps = [
+            f"检查 {worker_target} 在线心跳与运行日志，确认其可正常执行 recover_runs",
+            "检查执行节点 Docker daemon 状态及对应容器是否可正常停止",
+            "待 worker 停止容器并释放 LabResourceLease 后刷新任务恢复列表核对终态",
+        ]
+    return {
+        "code": "LAB_WORKER_RECOVERY_REQUIRED",
+        "worker_target": worker_target,
+        "has_resource_lease": bool(leases),
+        "resource_lease_keys": lease_keys,
+        "guidance": guidance,
+        "recommended_steps": steps,
+    }
+
+
+def _kernel_worker_recovery_details(obj: KernelExecution) -> dict | None:
+    if obj.status not in ("running", "recovering"):
+        return None
+    node = obj.node_id or "默认执行节点"
+    guidance = (
+        f"API 无内核容器权限，且内核执行禁止未确认停止即重放学生代码；"
+        f"已保留原状态与 lease_token 交由 kernel-worker（{node}）的 recover_executions 中断残留执行并安全终止。"
+        "请检查对应 kernel-worker 心跳与执行节点 Docker 服务，等待自动回收完成。"
+    )
+    steps = [
+        f"检查 kernel-worker（{node}）在线心跳与宿主机 Docker daemon 状态",
+        "等待 recover_executions 确认中断或重建关联内核容器后再放行同记录后续单元格",
+        "回收完成后由学生在页面核对变量状态并手动决定是否重跑",
+    ]
+    return {
+        "code": "KERNEL_WORKER_RECOVERY_REQUIRED",
+        "worker_target": f"kernel-worker（{node}）",
+        "has_resource_lease": False,
+        "resource_lease_keys": [],
+        "guidance": guidance,
+        "recommended_steps": steps,
+    }
+
+
+def _env_build_superseded(db: Session, obj: EnvironmentBuildJob) -> bool:
+    version = db.get(EnvironmentVersion, obj.environment_version_id)
+    if version is None or version.status in ("available", "inactive"):
+        return True
+    newer = db.scalar(
+        select(EnvironmentBuildJob.id).where(
+            EnvironmentBuildJob.environment_version_id == obj.environment_version_id,
+            (EnvironmentBuildJob.attempt_number > obj.attempt_number)
+            | (EnvironmentBuildJob.id > obj.id),
+        ).limit(1)
+    )
+    return newer is not None
+
+
+def _is_student_import_forbidden(obj: Submission) -> bool:
+    diag = (obj.result_details or {}).get("diagnostic")
+    return (
+        obj.status == "runtime_error"
+        and obj.score is not None
+        and isinstance(diag, dict) and diag.get("code") == "IMPORT_NOT_ALLOWED"
+    )
 
 
 def _code_grade_type(grade: CodeGrade) -> str:
@@ -165,6 +302,7 @@ def _snapshot(task_type: str, obj) -> dict:
     if task_type == "lab_run":
         return {"status": obj.status, "attempts": obj.attempts,
                 "error_code": obj.error_code, "has_lease": bool(obj.lease_token),
+                "active_student_id": obj.active_student_id,
                 "lease_until": _iso(obj.lease_until), "started_at": _iso(obj.started_at),
                 "finished_at": _iso(obj.finished_at)}
     if task_type == "kernel_exec":
@@ -184,7 +322,7 @@ def _snapshot(task_type: str, obj) -> dict:
 
 
 def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = None,
-                  settings=None) -> dict:
+                  settings=None, lab_leases=None, cleared_batches=None) -> dict:
     """Classify one task object into a recovery category with allowed actions."""
     if settings is None:
         from app.config import get_settings
@@ -196,6 +334,7 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
     reason = ""
     allowed = []
     last_activity = None
+    worker_recovery: dict | None = None
 
     if task_type == "judge_assignment":
         last_activity = obj.heartbeat_at or obj.started_at or obj.queued_at or obj.created_at
@@ -207,9 +346,10 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
             category, reason = "interrupted", f"运行中任务已 {age} 秒无心跳（阈值 {stale_running} 秒）"
         elif obj.grading_status in ("pending", "queued") and age > 120:
             category, reason = "unclaimed", f"已入库 {age} 秒仍未被认领"
-        elif obj.grading_status == "completed" and obj.score is not None and obj.status != "graded":
+        elif (obj.grading_status == "completed" and obj.score is not None
+              and obj.status not in _SUBMISSION_TERMINAL_DISPLAY_STATUSES):
             category, reason = "result_written_receipt_missing", "判题结果已写入但展示状态/回执未同步"
-        elif obj.grading_status == "system_error":
+        elif obj.grading_status == "system_error" and not _is_student_import_forbidden(obj):
             category, reason = "interrupted", "任务处于终态系统错误，结果未知，需人工决定重试或复核"
     elif task_type == "judge_exam":
         last_activity = obj.heartbeat_at or obj.started_at or obj.queued_at or obj.created_at
@@ -251,18 +391,39 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
                 category, reason = "result_written_receipt_missing", "AI 已完成正式评分但提交成绩未同步"
     elif task_type == "lab_run":
         last_activity = obj.finished_at or obj.started_at or obj.created_at
-        if obj.status in ("running", "recovering"):
-            lease_until = as_utc(obj.lease_until)
+        leases = (_lab_run_resource_leases(db, obj.id) if lab_leases is None
+                  else lab_leases.get(f"run:{obj.id}", []))
+        lease_until = as_utc(obj.lease_until)
+        if obj.status == "running":
             if lease_until is not None and lease_until <= current:
-                category, reason = "interrupted", "实验运行租约已过期，执行中断"
-        elif obj.status == "queued" and (_age_seconds(obj.created_at, current) or 0) > 60:
-            category, reason = "unclaimed", "实验任务排队超过 60 秒未被认领"
+                category = "interrupted"
+                worker_recovery = _lab_worker_recovery_details(obj, leases)
+                reason = worker_recovery["guidance"] if worker_recovery else "实验运行租约已过期，执行中断"
+        elif obj.status == "recovering":
+            if lease_until is None or lease_until <= current:
+                category = "interrupted"
+                worker_recovery = _lab_worker_recovery_details(obj, leases)
+                reason = worker_recovery["guidance"] if worker_recovery else "实验任务处于回收中状态"
+        elif obj.status == "queued":
+            if leases:
+                category = "interrupted"
+                worker_recovery = _lab_worker_recovery_details(obj, leases)
+                reason = worker_recovery["guidance"] if worker_recovery else "排队中的实验任务仍关联资源租约"
+            elif (_age_seconds(obj.created_at, current) or 0) > 60:
+                category, reason = "unclaimed", "实验任务排队超过 60 秒未被认领"
     elif task_type == "kernel_exec":
         last_activity = obj.finished_at or obj.started_at or obj.created_at
+        lease_until = as_utc(obj.lease_until)
         if obj.status == "running":
-            lease_until = as_utc(obj.lease_until)
             if lease_until is not None and lease_until <= current:
-                category, reason = "interrupted", "内核执行租约已过期，执行中断"
+                category = "interrupted"
+                worker_recovery = _kernel_worker_recovery_details(obj)
+                reason = worker_recovery["guidance"] if worker_recovery else "内核执行租约已过期，执行中断"
+        elif obj.status == "recovering":
+            if lease_until is None or lease_until <= current:
+                category = "interrupted"
+                worker_recovery = _kernel_worker_recovery_details(obj)
+                reason = worker_recovery["guidance"] if worker_recovery else "内核执行处于回收中状态"
         elif obj.status == "queued" and (_age_seconds(obj.created_at, current) or 0) > 60:
             category, reason = "unclaimed", "内核执行排队超过 60 秒未被认领"
     elif task_type == "account_batch":
@@ -272,7 +433,7 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
             category, reason = "interrupted", "账号批处理租约已过期"
         elif obj.status == "queued" and (_age_seconds(obj.created_at, current) or 0) > 60:
             category, reason = "unclaimed", "账号批处理排队超过 60 秒未被认领"
-        elif obj.status == "failed":
+        elif obj.status == "failed" and obj.error_code not in _MANUAL_TRIAGE_ERROR_CODES:
             category, reason = "interrupted", "账号批处理失败，可人工核对后重试"
     elif task_type == "environment_build":
         last_activity = obj.finished_at or obj.heartbeat_at or obj.started_at or obj.created_at
@@ -281,17 +442,40 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
             category, reason = "interrupted", "镜像构建租约已过期"
         elif obj.status == "queued" and (_age_seconds(obj.created_at, current) or 0) > 60:
             category, reason = "unclaimed", "镜像构建排队超过 60 秒未被认领"
-        elif obj.status == "failed":
-            category, reason = "interrupted", "镜像构建失败，可重试或复核构建日志"
+        elif (obj.status in ("failed", "timed_out")
+              and obj.error_code not in _MANUAL_TRIAGE_ERROR_CODES
+              and not _env_build_superseded(db, obj)):
+            category, reason = "interrupted", "镜像构建失败或超时，可重试或复核构建日志"
 
     allowed = list(ALLOWED_ACTIONS.get(category, []))
+    if worker_recovery is not None:
+        allowed = []
     if category == "interrupted" and task_type == "judge_assignment" and int(obj.attempt_count or 0) >= 3:
         allowed = [a for a in allowed if a != "requeue"]
     if category == "interrupted" and task_type == "judge_exam" and int(obj.attempt_count or 0) >= 3:
         allowed = [a for a in allowed if a != "requeue"]
+    if task_type == "account_batch" and "requeue" in allowed:
+        # prepare() cannot reuse a delivery whose ciphertext finish() cleared.
+        cleared = (obj.id in cleared_batches if cleared_batches is not None else
+                   db.scalar(select(CredentialDelivery.id).where(
+                       CredentialDelivery.batch_id == obj.id,
+                       CredentialDelivery.ciphertext.is_(None)).limit(1).with_for_update(read=True)) is not None)
+        if cleared or int(obj.attempts or 0) >= 3:
+            allowed.remove("requeue")
+            reason = ("临时凭据已清理，请重新发起批次" if cleared else "账号批次已达到重试上限，请人工核对")
+    state = _snapshot(task_type, obj)
+    if worker_recovery is not None:
+        state.update({
+            "worker_recovery_required": True,
+            "worker_target": worker_recovery["worker_target"],
+            "has_resource_lease": worker_recovery["has_resource_lease"],
+            "resource_lease_keys": worker_recovery["resource_lease_keys"],
+            "recovery_guidance": worker_recovery["guidance"],
+            "recommended_steps": worker_recovery["recommended_steps"],
+        })
     return {
         "task_type": task_type,
-        "task_id": int(obj.id),
+        "task_id": _public_task_id(task_type, obj.id),
         "category": category,
         "category_label": CATEGORY_LABELS.get(category, category),
         "reason": reason,
@@ -300,13 +484,14 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
         "state_version": _state_version(task_type, obj),
         "last_activity_at": _iso(last_activity),
         "last_activity_age_seconds": _age_seconds(last_activity, current),
-        "state": _snapshot(task_type, obj),
+        "state": state,
     }
 
 
-def _load_task(db: Session, task_type: str, task_id: int, *, for_update: bool = False):
+def _load_task(db: Session, task_type: str, task_id: int | str, *, for_update: bool = False):
     model = _model_for(task_type)
-    query = select(model).where(model.id == task_id)
+    normalized_id = _normalize_task_id(task_type, task_id)
+    query = select(model).where(model.id == normalized_id)
     if for_update:
         query = query.with_for_update()
     obj = db.scalar(query.execution_options(populate_existing=True))
@@ -341,9 +526,26 @@ def list_recovery_tasks(
         if kind in ("ai_grade_formal", "ai_grade_practice"):
             query = query.where(CodeGrade.practice_submission_id.is_(None) if kind == "ai_grade_formal"
                                 else CodeGrade.practice_submission_id.is_not(None))
-        rows = db.scalars(query.order_by(model.id.desc()).limit(500)).all()
+        if kind == "account_batch":
+            # AdminBatch.id 为随机 UUIDv4，按 created_at 降序才能稳定覆盖最新批次。
+            query = query.order_by(AdminBatch.created_at.desc(), AdminBatch.id.desc())
+        else:
+            query = query.order_by(model.id.desc())
+        rows = db.scalars(query.limit(500)).all()
+        lab_leases, cleared_batches = {}, set()
+        if kind == "lab_run" and rows:
+            # Both general and benchmark workers use a run:<id> suffix.
+            for lease in db.scalars(select(LabResourceLease).where(
+                    LabResourceLease.key.like("run:%") | LabResourceLease.key.like("benchmark:%:run:%"))):
+                key = f"run:{lease.key.rsplit(':', 1)[-1]}"
+                lab_leases.setdefault(key, []).append(lease)
+        if kind == "account_batch" and rows:
+            cleared_batches = set(db.scalars(select(CredentialDelivery.batch_id).where(
+                CredentialDelivery.batch_id.in_([row.id for row in rows]),
+                CredentialDelivery.ciphertext.is_(None)).distinct()))
         for obj in rows:
-            info = classify_task(db, kind, obj, now=now, settings=settings)
+            info = classify_task(db, kind, obj, now=now, settings=settings,
+                                 lab_leases=lab_leases, cleared_batches=cleared_batches)
             if info["category"] == "healthy":
                 continue
             counts[info["category"]] = counts.get(info["category"], 0) + 1
@@ -364,7 +566,15 @@ def list_recovery_tasks(
     }
 
 
-def preview_recovery(db: Session, *, task_type: str, task_id: int, action: str,
+def _worker_recovery_block(db: Session, task_type: str, obj) -> dict | None:
+    if task_type == "lab_run":
+        return _lab_worker_recovery_details(obj, _lab_run_resource_leases(db, obj.id))
+    if task_type == "kernel_exec":
+        return _kernel_worker_recovery_details(obj)
+    return None
+
+
+def preview_recovery(db: Session, *, task_type: str, task_id: int | str, action: str,
                      settings=None, now: datetime | None = None) -> dict:
     if action not in ACTION_LABELS:
         raise api_error(422, "TASK_ACTION_INVALID", f"不支持的处理动作: {action}")
@@ -374,6 +584,21 @@ def preview_recovery(db: Session, *, task_type: str, task_id: int, action: str,
         return {"task": info, "action": action, "action_label": ACTION_LABELS[action],
                 "allowed": False, "blocking_reason": "任务当前状态正常，无需恢复",
                 "planned_changes": {}}
+    worker_block = _worker_recovery_block(db, task_type, obj)
+    if worker_block is not None:
+        return {
+            "task": info,
+            "action": action,
+            "action_label": ACTION_LABELS[action],
+            "allowed": False,
+            "blocking_reason": worker_block["guidance"],
+            "planned_changes": {},
+            "worker_recovery_required": True,
+            "worker_target": worker_block["worker_target"],
+            "has_resource_lease": worker_block["has_resource_lease"],
+            "resource_lease_keys": worker_block["resource_lease_keys"],
+            "recommended_steps": worker_block["recommended_steps"],
+        }
     if info["category"] == "manual_finalized" and action != "preserve":
         raise api_error(409, "MANUAL_FINAL_CONFLICT", "人工最终分受保护，拒绝覆盖或重试请求")
     if action not in info["allowed_actions"]:
@@ -434,7 +659,7 @@ def execute_recovery(
     db: Session,
     *,
     task_type: str,
-    task_id: int,
+    task_id: int | str,
     action: str,
     actor: User,
     reason: str,
@@ -464,11 +689,13 @@ def execute_recovery(
         raise api_error(422, "IDEMPOTENCY_KEY_REQUIRED", "恢复操作必须提供 1-80 字符的幂等标识")
     if action not in ACTION_LABELS:
         raise api_error(422, "TASK_ACTION_INVALID", f"不支持的处理动作: {action}")
+    normalized_id = _normalize_task_id(task_type, task_id)
+    task_id_str = str(normalized_id)
 
     existing = db.scalar(
         select(OpsTaskRecoveryAudit).where(
             OpsTaskRecoveryAudit.task_type == task_type,
-            OpsTaskRecoveryAudit.task_id == str(task_id),
+            OpsTaskRecoveryAudit.task_id == task_id_str,
             OpsTaskRecoveryAudit.idempotency_key == idempotency_key,
         )
     )
@@ -476,7 +703,15 @@ def execute_recovery(
         return {"idempotent_replay": True, "audit": _audit_public(existing)}
 
     current_time = as_utc(now) or utc_now()
-    obj = _load_task(db, task_type, task_id, for_update=True)
+    if task_type == "lab_run" and action in ("freeze", "to_review"):
+        # 与 lab_queue.request_cancel / finish_run 保持同一父→子加锁顺序，
+        # 先锁评测记录再锁 LabRun，避免 InnoDB 上与正式提交/批量重评倒锁。
+        pre_run = db.get(LabRun, normalized_id)
+        if pre_run is not None and pre_run.submission_id:
+            from app.services.lab_grading import lock_evaluation_records
+
+            lock_evaluation_records(db, pre_run)
+    obj = _load_task(db, task_type, normalized_id, for_update=True)
     info = classify_task(db, task_type, obj, now=current_time, settings=settings)
     if expected_state and expected_state != info["state_version"]:
         raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化，请刷新后重新预览")
@@ -484,6 +719,20 @@ def execute_recovery(
         raise api_error(409, "MANUAL_FINAL_CONFLICT", "人工最终分受保护，拒绝覆盖或重试请求")
     if info["category"] == "healthy" and action != "preserve":
         raise api_error(409, "TASK_NOT_RECOVERABLE", "任务状态正常，无需恢复")
+    worker_block = _worker_recovery_block(db, task_type, obj)
+    if worker_block is not None:
+        raise api_error(
+            409,
+            worker_block["code"],
+            worker_block["guidance"],
+            fields={
+                "worker_recovery_required": True,
+                "worker_target": worker_block["worker_target"],
+                "has_resource_lease": worker_block["has_resource_lease"],
+                "resource_lease_keys": worker_block["resource_lease_keys"],
+                "recommended_steps": worker_block["recommended_steps"],
+            },
+        )
     if action not in info["allowed_actions"]:
         raise api_error(409, "TASK_ACTION_NOT_ALLOWED",
                         f"当前分类 {info['category_label']} 不允许动作 {ACTION_LABELS[action]}")
@@ -507,8 +756,9 @@ def execute_recovery(
     else:  # pragma: no cover - guarded above
         raise api_error(422, "TASK_ACTION_INVALID", "不支持的处理动作")
 
+    regrade_batch_id = extra_detail.pop("_refresh_regrade_batch_id", None)
     audit = OpsTaskRecoveryAudit(
-        task_type=task_type, task_id=str(task_id), category=info["category"],
+        task_type=task_type, task_id=task_id_str, category=info["category"],
         action=action, actor_id=actor.id if actor else None, reason=reason[:500],
         idempotency_key=idempotency_key, before_state=before, after_state=after,
         result=outcome, error=None,
@@ -516,7 +766,7 @@ def execute_recovery(
     db.add(audit)
     db.add(AuditEvent(
         actor_id=actor.id if actor else None, action="ops.task_recovery.execute",
-        target_type="ops_task", target_id=f"{task_type}:{task_id}",
+        target_type="ops_task", target_id=f"{task_type}:{task_id_str}",
         reason=reason[:500],
         changes={"category": info["category"], "action": action,
                  "idempotency_key": idempotency_key,
@@ -529,7 +779,7 @@ def execute_recovery(
         existing = db.scalar(
             select(OpsTaskRecoveryAudit).where(
                 OpsTaskRecoveryAudit.task_type == task_type,
-                OpsTaskRecoveryAudit.task_id == str(task_id),
+                OpsTaskRecoveryAudit.task_id == task_id_str,
                 OpsTaskRecoveryAudit.idempotency_key == idempotency_key,
             )
         )
@@ -537,6 +787,13 @@ def execute_recovery(
             return {"idempotent_replay": True, "audit": _audit_public(existing)}
         raise
     db.refresh(audit)
+
+    if regrade_batch_id is not None:
+        from app.services.lab_grading import refresh_regrade_batch
+
+        refresh_regrade_batch(db, regrade_batch_id)
+        db.commit()
+        extra_detail["regrade_batch_refreshed"] = regrade_batch_id
 
     wake_result = None
     if wake_action is not None:
@@ -553,6 +810,88 @@ def execute_recovery(
     }
 
 
+def _settle_queued_lab_run_terminal(
+    db: Session,
+    obj: LabRun,
+    now: datetime,
+    *,
+    error_code: str,
+    label: str,
+    extra: dict,
+) -> dict:
+    """Safely terminate a queued LabRun (no container/lease), clearing mutex & settling ancillary state."""
+    leases = _lab_run_resource_leases(db, obj.id)
+    worker_block = _lab_worker_recovery_details(obj, leases)
+    if worker_block is not None:
+        raise api_error(409, worker_block["code"], worker_block["guidance"], fields={
+            "worker_recovery_required": True,
+            "worker_target": worker_block["worker_target"],
+            "has_resource_lease": worker_block["has_resource_lease"],
+            "resource_lease_keys": worker_block["resource_lease_keys"],
+            "recommended_steps": worker_block["recommended_steps"],
+        })
+    had_active_student = obj.active_student_id is not None
+    result = db.execute(
+        update(LabRun).execution_options(synchronize_session=False)
+        .where(LabRun.id == obj.id, LabRun.status == "queued")
+        .values(
+            status="needs_review",
+            active_student_id=None,
+            error_code=error_code,
+            error_message=label,
+            lease_token=None,
+            lease_until=None,
+            finished_at=now,
+        )
+    )
+    if result.rowcount != 1:
+        raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
+    from app.services.appeal_service import fail_lab_regrade_appeals
+    from app.services.lab_queue import refund_ungraded_attempt
+
+    settled_appeals = fail_lab_regrade_appeals(db, obj.id, label)
+    if obj.submission_id:
+        refund_ungraded_attempt(db, obj)
+    batch_id = (obj.snapshot or {}).get("batch_id")
+    if batch_id:
+        extra["_refresh_regrade_batch_id"] = batch_id
+    extra["active_student_cleared"] = had_active_student
+    if settled_appeals:
+        extra["settled_appeal_ids"] = settled_appeals
+    db.refresh(obj)
+    return _snapshot("lab_run", obj)
+
+
+def _clear_account_batch_credentials(db: Session, batch_id: str) -> None:
+    """Match account_batch_service.finish() hygiene when terminating an account batch."""
+    db.execute(
+        update(AdminBatchItem).execution_options(synchronize_session=False)
+        .where(AdminBatchItem.batch_id == batch_id)
+        .values(prepared_hash=None)
+    )
+    db.execute(
+        update(CredentialDelivery).execution_options(synchronize_session=False)
+        .where(CredentialDelivery.batch_id == batch_id, CredentialDelivery.state == "prepared")
+        .values(ciphertext=None, state="cleared")
+    )
+
+
+def _sync_env_build_failed(db: Session, obj: EnvironmentBuildJob) -> None:
+    """Keep EnvironmentVersion & V2 EnvironmentDraft consistent when a build job is frozen/reviewed."""
+    version = db.get(EnvironmentVersion, obj.environment_version_id)
+    if version is None:
+        return
+    if version.status not in ("available", "inactive"):
+        version.status = "failed"
+    draft = db.get(EnvironmentDraft, version.profile_id)
+    if draft is not None and (
+        draft.active_build_job_id == obj.id
+        or (draft.candidate_version_id == version.id and draft.state == "building")
+    ):
+        draft.active_build_job_id = None
+        draft.state = "failed"
+
+
 def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, extra: dict):
     """Reset stale running ownership or re-send a wakeup; attempts unchanged."""
     if task_type == "judge_assignment":
@@ -566,7 +905,7 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
                 update(Submission).execution_options(synchronize_session=False)
                 .where(Submission.id == obj.id, Submission.grading_status == "running",
                        Submission.claim_token.is_not_distinct_from(obj.claim_token))
-                .values(grading_status="queued", claim_token=None, queued_at=now,
+                .values(grading_status="queued", status="queued", claim_token=None, queued_at=now,
                         started_at=None, heartbeat_at=None)
             )
             if result.rowcount != 1:
@@ -575,7 +914,16 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
             result = db.execute(
                 update(Submission).execution_options(synchronize_session=False)
                 .where(Submission.id == obj.id, Submission.grading_status == "pending")
-                .values(grading_status="queued", queued_at=now, last_error=None)
+                .values(grading_status="queued", status="queued", queued_at=now, last_error=None)
+            )
+            if result.rowcount != 1:
+                raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
+        elif obj.grading_status == "system_error":
+            result = db.execute(
+                update(Submission).execution_options(synchronize_session=False)
+                .where(Submission.id == obj.id, Submission.grading_status == "system_error")
+                .values(grading_status="queued", status="queued", queued_at=now,
+                        claim_token=None, heartbeat_at=None, last_error=None)
             )
             if result.rowcount != 1:
                 raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
@@ -614,7 +962,8 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
             result = db.execute(
                 update(ExamAnswer).execution_options(synchronize_session=False)
                 .where(ExamAnswer.id == obj.id, ExamAnswer.grading_status == "system_error")
-                .values(grading_status="queued", queued_at=now, claim_token=None, last_error=None)
+                .values(grading_status="queued", queued_at=now, claim_token=None,
+                        last_error=None, system_error=None)
             )
             if result.rowcount != 1:
                 raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
@@ -663,16 +1012,10 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
         return wake, _snapshot(task_type, obj)
 
     if task_type == "lab_run":
-        if obj.status in ("running", "recovering"):
-            result = db.execute(
-                update(LabRun).execution_options(synchronize_session=False)
-                .where(LabRun.id == obj.id, LabRun.status.in_(("running", "recovering")),
-                       LabRun.lease_token.is_not_distinct_from(obj.lease_token))
-                .values(status="queued", lease_token=None, lease_until=None)
-            )
-            if result.rowcount != 1:
-                raise api_error(409, "TASK_STATE_CHANGED", "任务所有权已变化，未执行重置")
-        elif obj.status not in ("queued",):
+        worker_block = _worker_recovery_block(db, task_type, obj)
+        if worker_block is not None:
+            raise api_error(409, worker_block["code"], worker_block["guidance"])
+        if obj.status != "queued":
             raise api_error(409, "TASK_ACTION_NOT_ALLOWED", "当前状态无法重新入队")
         db.refresh(obj)
 
@@ -682,16 +1025,10 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
         return wake, _snapshot(task_type, obj)
 
     if task_type == "kernel_exec":
-        if obj.status == "running":
-            result = db.execute(
-                update(KernelExecution).execution_options(synchronize_session=False)
-                .where(KernelExecution.id == obj.id, KernelExecution.status == "running",
-                       KernelExecution.lease_token.is_not_distinct_from(obj.lease_token))
-                .values(status="queued", lease_token=None, lease_until=None)
-            )
-            if result.rowcount != 1:
-                raise api_error(409, "TASK_STATE_CHANGED", "任务所有权已变化，未执行重置")
-        elif obj.status != "queued":
+        worker_block = _worker_recovery_block(db, task_type, obj)
+        if worker_block is not None:
+            raise api_error(409, worker_block["code"], worker_block["guidance"])
+        if obj.status != "queued":
             raise api_error(409, "TASK_ACTION_NOT_ALLOWED", "当前状态无法重新入队")
         db.refresh(obj)
 
@@ -701,11 +1038,22 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
         return wake, _snapshot(task_type, obj)
 
     if task_type == "account_batch":
-        if obj.status in ("preparing", "applying", "failed"):
+        if obj.status in ("preparing", "applying"):
             result = db.execute(
                 update(AdminBatch).execution_options(synchronize_session=False)
-                .where(AdminBatch.id == obj.id, AdminBatch.status == obj.status)
-                .values(status="queued", lease_token=None, lease_until=None)
+                .where(AdminBatch.id == obj.id, AdminBatch.status == obj.status,
+                       AdminBatch.lease_token.is_not_distinct_from(obj.lease_token))
+                .values(status="queued", lease_token=None, lease_until=None,
+                        error_code=None, finished_at=None)
+            )
+            if result.rowcount != 1:
+                raise api_error(409, "TASK_STATE_CHANGED", "任务所有权已变化，未执行重置")
+        elif obj.status == "failed":
+            result = db.execute(
+                update(AdminBatch).execution_options(synchronize_session=False)
+                .where(AdminBatch.id == obj.id, AdminBatch.status == "failed")
+                .values(status="queued", lease_token=None, lease_until=None,
+                        error_code=None, finished_at=None)
             )
             if result.rowcount != 1:
                 raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
@@ -719,11 +1067,30 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
         return wake, _snapshot(task_type, obj)
 
     if task_type == "environment_build":
-        if obj.status in ("building", "failed"):
+        if obj.status in ("building", "failed", "timed_out"):
+            conditions = [
+                EnvironmentBuildJob.id == obj.id,
+                EnvironmentBuildJob.status == obj.status,
+            ]
+            if obj.status == "building":
+                conditions.append(
+                    EnvironmentBuildJob.lease_token.is_not_distinct_from(obj.lease_token)
+                )
+            values = {
+                "status": "queued",
+                "lease_token": None,
+                "lease_until": None,
+                "worker_id": None,
+                "error_code": None,
+                "error_message": None,
+                "finished_at": None,
+            }
+            if obj.build_mode == "v2":
+                values["phase"] = "queued"
             result = db.execute(
                 update(EnvironmentBuildJob).execution_options(synchronize_session=False)
-                .where(EnvironmentBuildJob.id == obj.id, EnvironmentBuildJob.status == obj.status)
-                .values(status="queued", lease_token=None, lease_until=None, worker_id=None)
+                .where(*conditions)
+                .values(**values)
             )
             if result.rowcount != 1:
                 raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
@@ -733,6 +1100,9 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
                     .where(EnvironmentBuildJob.id == obj.id)
                     .values(attempt_number=EnvironmentBuildJob.attempt_number + 1)
                 )
+            version = db.get(EnvironmentVersion, obj.environment_version_id)
+            if version is not None and version.status not in ("available", "inactive"):
+                version.status = "queued"
         elif obj.status != "queued":
             raise api_error(409, "TASK_ACTION_NOT_ALLOWED", "当前状态无法重新入队")
         db.refresh(obj)
@@ -752,12 +1122,17 @@ def _perform_rebuild_receipt(db: Session, task_type: str, obj, now: datetime, ex
     if task_type == "judge_assignment":
         result = db.execute(
             update(Submission).execution_options(synchronize_session=False)
-            .where(Submission.id == obj.id, Submission.grading_status == "completed",
-                   Submission.score.is_not(None))
+            .where(
+                Submission.id == obj.id,
+                Submission.grading_status == "completed",
+                Submission.score.is_not(None),
+                (Submission.status.is_(None))
+                | (Submission.status.notin_(tuple(_SUBMISSION_TERMINAL_DISPLAY_STATUSES))),
+            )
             .values(status="graded")
         )
         if result.rowcount != 1:
-            raise api_error(409, "TASK_NOT_RECOVERABLE", "提交结果不完整，无法仅重建回执")
+            raise api_error(409, "TASK_NOT_RECOVERABLE", "提交结果不完整或已同步，无需重建回执")
         extra["receipt_rebuilt"] = True
         db.refresh(obj)
         return _snapshot(task_type, obj)
@@ -826,10 +1201,15 @@ def _perform_to_review(db: Session, task_type: str, obj, now: datetime, reason: 
         after["parent_finalize_outcome"] = finalize.outcome.value
         return after
     if task_type in ("ai_grade_formal", "ai_grade_practice"):
+        conditions = [
+            CodeGrade.id == obj.id,
+            CodeGrade.status.in_(("running", "pending", "queued", "failed")),
+        ]
+        if obj.status == "running":
+            conditions.append(CodeGrade.claim_token.is_not_distinct_from(obj.claim_token))
         result = db.execute(
             update(CodeGrade).execution_options(synchronize_session=False)
-            .where(CodeGrade.id == obj.id,
-                   CodeGrade.status.in_(("running", "pending", "queued", "failed")))
+            .where(*conditions)
             .values(status="review_required", needs_teacher_review=True, review_reason=label,
                     claim_token=None, finished_at=now)
         )
@@ -838,20 +1218,16 @@ def _perform_to_review(db: Session, task_type: str, obj, now: datetime, reason: 
         db.refresh(obj)
         return _snapshot(task_type, obj)
     if task_type == "lab_run":
-        result = db.execute(
-            update(LabRun).execution_options(synchronize_session=False)
-            .where(LabRun.id == obj.id, LabRun.status.in_(("running", "recovering", "queued")))
-            .values(status="needs_review", error_code="MANUAL_REVIEW",
-                    error_message=label, lease_token=None, lease_until=None, finished_at=now)
+        return _settle_queued_lab_run_terminal(
+            db, obj, now, error_code="MANUAL_REVIEW", label=label, extra=extra,
         )
-        if result.rowcount != 1:
-            raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
-        db.refresh(obj)
-        return _snapshot(task_type, obj)
     if task_type == "kernel_exec":
+        worker_block = _worker_recovery_block(db, task_type, obj)
+        if worker_block is not None:
+            raise api_error(409, worker_block["code"], worker_block["guidance"])
         result = db.execute(
             update(KernelExecution).execution_options(synchronize_session=False)
-            .where(KernelExecution.id == obj.id, KernelExecution.status.in_(("running", "queued")))
+            .where(KernelExecution.id == obj.id, KernelExecution.status == "queued")
             .values(status="failed", error_code="MANUAL_REVIEW", error_message=label,
                     lease_token=None, lease_until=None, finished_at=now)
         )
@@ -860,25 +1236,41 @@ def _perform_to_review(db: Session, task_type: str, obj, now: datetime, reason: 
         db.refresh(obj)
         return _snapshot(task_type, obj)
     if task_type == "account_batch":
+        conditions = [
+            AdminBatch.id == obj.id,
+            AdminBatch.status.in_(("queued", "preparing", "applying", "failed")),
+        ]
+        if obj.status in ("preparing", "applying"):
+            conditions.append(AdminBatch.lease_token.is_not_distinct_from(obj.lease_token))
         result = db.execute(
             update(AdminBatch).execution_options(synchronize_session=False)
-            .where(AdminBatch.id == obj.id)
+            .where(*conditions)
             .values(status="failed", error_code="MANUAL_REVIEW", reason=label,
-                    lease_token=None, lease_until=None, finished_at=now)
+                    password_ciphertext=None, lease_token=None, lease_until=None, finished_at=now)
         )
         if result.rowcount != 1:
             raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
+        _clear_account_batch_credentials(db, obj.id)
         db.refresh(obj)
         return _snapshot(task_type, obj)
     if task_type == "environment_build":
+        conditions = [
+            EnvironmentBuildJob.id == obj.id,
+            EnvironmentBuildJob.status.in_(("queued", "building", "failed", "timed_out")),
+        ]
+        if obj.status == "building":
+            conditions.append(
+                EnvironmentBuildJob.lease_token.is_not_distinct_from(obj.lease_token)
+            )
         result = db.execute(
             update(EnvironmentBuildJob).execution_options(synchronize_session=False)
-            .where(EnvironmentBuildJob.id == obj.id, EnvironmentBuildJob.status.in_(("queued", "building", "failed")))
-            .values(status="failed", error_code="MANUAL_REVIEW", error_message=label,
-                    lease_token=None, lease_until=None, finished_at=now)
+            .where(*conditions)
+            .values(status="failed", phase="done", error_code="MANUAL_REVIEW",
+                    error_message=label, lease_token=None, lease_until=None, finished_at=now)
         )
         if result.rowcount != 1:
             raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
+        _sync_env_build_failed(db, obj)
         db.refresh(obj)
         return _snapshot(task_type, obj)
     raise api_error(422, "TASK_TYPE_INVALID", "不支持的任务类型")
@@ -920,10 +1312,15 @@ def _perform_freeze(db: Session, task_type: str, obj, now: datetime, reason: str
         after["parent_finalize_outcome"] = finalize.outcome.value
         return after
     if task_type in ("ai_grade_formal", "ai_grade_practice"):
+        conditions = [
+            CodeGrade.id == obj.id,
+            CodeGrade.status.in_(("running", "pending", "queued", "failed")),
+        ]
+        if obj.status == "running":
+            conditions.append(CodeGrade.claim_token.is_not_distinct_from(obj.claim_token))
         result = db.execute(
             update(CodeGrade).execution_options(synchronize_session=False)
-            .where(CodeGrade.id == obj.id,
-                   CodeGrade.status.in_(("running", "pending", "queued", "failed")))
+            .where(*conditions)
             .values(status="review_required", needs_teacher_review=True, review_reason=label,
                     claim_token=None, finished_at=now)
         )
@@ -933,21 +1330,17 @@ def _perform_freeze(db: Session, task_type: str, obj, now: datetime, reason: str
         db.refresh(obj)
         return _snapshot(task_type, obj)
     if task_type == "lab_run":
-        result = db.execute(
-            update(LabRun).execution_options(synchronize_session=False)
-            .where(LabRun.id == obj.id, LabRun.status.in_(("running", "recovering", "queued")))
-            .values(status="needs_review", error_code="FROZEN_MANUAL_REVIEW",
-                    error_message=label, lease_token=None, lease_until=None, finished_at=now)
-        )
-        if result.rowcount != 1:
-            raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
         extra["frozen"] = True
-        db.refresh(obj)
-        return _snapshot(task_type, obj)
+        return _settle_queued_lab_run_terminal(
+            db, obj, now, error_code="FROZEN_MANUAL_REVIEW", label=label, extra=extra,
+        )
     if task_type == "kernel_exec":
+        worker_block = _worker_recovery_block(db, task_type, obj)
+        if worker_block is not None:
+            raise api_error(409, worker_block["code"], worker_block["guidance"])
         result = db.execute(
             update(KernelExecution).execution_options(synchronize_session=False)
-            .where(KernelExecution.id == obj.id, KernelExecution.status.in_(("running", "queued")))
+            .where(KernelExecution.id == obj.id, KernelExecution.status == "queued")
             .values(status="failed", error_code="FROZEN_MANUAL_REVIEW",
                     error_message=label, lease_token=None, lease_until=None, finished_at=now)
         )
@@ -956,34 +1349,58 @@ def _perform_freeze(db: Session, task_type: str, obj, now: datetime, reason: str
         extra["frozen"] = True
         db.refresh(obj)
         return _snapshot(task_type, obj)
-    if task_type in ("account_batch", "environment_build"):
-        model = AdminBatch if task_type == "account_batch" else EnvironmentBuildJob
-        values = {"status": "failed", "error_code": "MANUAL_FREEZE",
-                  "lease_token": None, "lease_until": None, "finished_at": now}
-        if task_type == "account_batch":
-            values["reason"] = label
-        else:
-            values["error_message"] = label
+    if task_type == "account_batch":
+        conditions = [
+            AdminBatch.id == obj.id,
+            AdminBatch.status.in_(("queued", "preparing", "applying", "failed")),
+        ]
+        if obj.status in ("preparing", "applying"):
+            conditions.append(AdminBatch.lease_token.is_not_distinct_from(obj.lease_token))
         result = db.execute(
-            update(model).execution_options(synchronize_session=False)
-            .where(model.id == obj.id)
-            .values(**values)
+            update(AdminBatch).execution_options(synchronize_session=False)
+            .where(*conditions)
+            .values(status="failed", error_code="MANUAL_FREEZE", reason=label,
+                    password_ciphertext=None, lease_token=None, lease_until=None, finished_at=now)
         )
         if result.rowcount != 1:
             raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
+        _clear_account_batch_credentials(db, obj.id)
+        extra["frozen"] = True
+        db.refresh(obj)
+        return _snapshot(task_type, obj)
+    if task_type == "environment_build":
+        conditions = [
+            EnvironmentBuildJob.id == obj.id,
+            EnvironmentBuildJob.status.in_(("queued", "building", "failed", "timed_out")),
+        ]
+        if obj.status == "building":
+            conditions.append(
+                EnvironmentBuildJob.lease_token.is_not_distinct_from(obj.lease_token)
+            )
+        result = db.execute(
+            update(EnvironmentBuildJob).execution_options(synchronize_session=False)
+            .where(*conditions)
+            .values(status="failed", phase="done", error_code="MANUAL_FREEZE",
+                    error_message=label, lease_token=None, lease_until=None, finished_at=now)
+        )
+        if result.rowcount != 1:
+            raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化")
+        _sync_env_build_failed(db, obj)
         extra["frozen"] = True
         db.refresh(obj)
         return _snapshot(task_type, obj)
     raise api_error(422, "TASK_TYPE_INVALID", "不支持的任务类型")
 
 
-def list_audits(db: Session, *, task_type: str | None = None, task_id: int | None = None,
+def list_audits(db: Session, *, task_type: str | None = None, task_id: int | str | None = None,
                 limit: int = 100) -> list[dict]:
     query = select(OpsTaskRecoveryAudit).order_by(OpsTaskRecoveryAudit.id.desc()).limit(limit)
     if task_type:
         query = query.where(OpsTaskRecoveryAudit.task_type == task_type)
     if task_id is not None:
-        query = query.where(OpsTaskRecoveryAudit.task_id == str(task_id))
+        raw_id = str(task_id).strip()
+        if raw_id:
+            query = query.where(OpsTaskRecoveryAudit.task_id == raw_id)
     return [_audit_public(row) for row in db.scalars(query).all()]
 
 

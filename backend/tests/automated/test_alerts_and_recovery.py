@@ -890,3 +890,52 @@ def test_worker_heartbeat_config_keys_and_instance_filter(db_session_factory, te
         db.commit()
         latest = worker_heartbeat.latest_worker_heartbeats(db, test_settings)
         assert {r["boot_id"] for r in latest["judge"]["replicas"]} == {"this-1"}
+
+
+def test_task_recovery_uuid_batch_and_normal_submission_regression(
+    client, db_session_factory, test_settings,
+):
+    from uuid import uuid4
+    from app.models import AdminBatch
+
+    admin_token, _ = _setup(client, db_session_factory, "rec_uuid")
+    headers = auth_header(admin_token)
+    now = utc_now()
+    old = (now - timedelta(hours=1)).replace(tzinfo=None)
+    batch_id = str(uuid4())
+    accepted_sub_id = make_submission(db_session_factory)
+    with db_session_factory() as db:
+        admin = db.query(User).filter_by(username="rec_uuid_admin").one()
+        db.add(AdminBatch(
+            id=batch_id, actor_id=admin.id, kind="students", status="applying",
+            scope={}, summary={}, preview_digest="digest-1", policy_version=1,
+            expires_at=(now + timedelta(hours=6)).replace(tzinfo=None),
+            lease_token="tok-ab", lease_until=old, attempts=1,
+        ))
+        sub = db.get(Submission, accepted_sub_id)
+        sub.grading_status = "completed"
+        sub.status = "accepted"
+        sub.score = 100.0
+        sub.finished_at = old
+        db.commit()
+
+    listed = client.get(f"{API}/admin/task-recovery/tasks", headers=headers)
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["items"]
+    assert any(i["task_type"] == "account_batch" and i["task_id"] == batch_id for i in items)
+    assert not any(i["task_type"] == "judge_assignment" and i["task_id"] == accepted_sub_id for i in items)
+
+    preview = client.post(f"{API}/admin/task-recovery/preview", headers=headers, json={
+        "task_type": "account_batch", "task_id": batch_id, "action": "requeue",
+    })
+    assert preview.status_code == 200 and preview.json()["allowed"] is True
+    executed = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+        "task_type": "account_batch", "task_id": batch_id, "action": "requeue",
+        "reason": "租约过期重排", "idempotency_key": "rec-uuid-1",
+    })
+    assert executed.status_code == 200 and executed.json()["audit"]["task_id"] == batch_id
+    audits = client.get(
+        f"{API}/admin/task-recovery/audits?task_type=account_batch&task_id={batch_id}",
+        headers=headers,
+    )
+    assert audits.status_code == 200 and len(audits.json()["items"]) == 1
