@@ -315,6 +315,50 @@ def test_budget_alert_and_bill_reconciliation(client, db_session_factory, test_s
         engine.dispose()
 
 
+def test_governance_separates_currencies_in_budgets_alerts_and_bills(client, db_session_factory, test_settings):
+    create_user(db_session_factory, "multi_cost", "admin")
+    headers = auth_header(login(client, "multi_cost")[0])
+    path = f"{API}/ai-grading/governance/reconciliations"
+    now = utc_now().replace(hour=12, minute=0, second=0, microsecond=0)
+    with db_session_factory.begin() as db:
+        for currency, cost in (("USD", 2), ("CNY", 5)):
+            price = AiPricingVersion(provider="p", model="m", version=currency, currency=currency,
+                                     effective_from=(now - timedelta(hours=1)).replace(tzinfo=None))
+            db.add(price)
+            db.flush()
+            db.add(AiUsageLedger(logical_call_id=f"multi-{currency}", outcome="success", module="assignment",
+                                 provider="p", model="m", pricing_version_id=price.id, estimated_cost=cost,
+                                 created_at=now.replace(tzinfo=None)))
+            db.add(AiBudgetConfig(scope="global", period="daily", amount=4, currency=currency))
+    with db_session_factory() as db:
+        budgets = accounting.budget_status(db, test_settings, now=now)
+        assert {b["currency"]: (b["used"], b["requests"]) for b in budgets} == {"USD": (2, 1), "CNY": (5, 1)}
+        findings = accounting.budget_findings(db, settings=test_settings, now=now)
+        assert len({f["scope_id"] for f in findings}) == 2
+        assert {f["details"]["currency"]: f["triggered"] for f in findings} == {"CNY": True, "USD": False}
+        summary = accounting.ai_overview(db, settings=test_settings, now=now)["summary"]
+        assert summary["estimated_cost"] is None and summary["currency"] is None
+        assert summary["cost_by_currency"] == {"CNY": 5, "USD": 2}
+    payload = {"period_start": (now - timedelta(hours=1)).isoformat(),
+               "period_end": (now + timedelta(hours=1)).isoformat(), "provider_usage": {"amount": 2}}
+    rejected = client.post(path, headers=headers, json=payload)
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"]["code"] == "RECONCILE_CURRENCY_REQUIRED"
+    matched = client.post(path, headers=headers, json={**payload, "currency": "USD"})
+    assert matched.status_code == 201, matched.text
+    assert matched.json()["platform_estimated"] == 2 and matched.json()["status"] == "matched"
+    saved = client.get(path, headers=headers).json()["items"]
+    assert len(saved) == 1 and saved[0]["currency"] == "USD" and saved[0]["difference"] == 0
+    for invalid in ({"adjustment": "NaN"}, {"adjustment": "1000000000000"},
+                    {"provider_usage": {"amount": "Infinity"}}):
+        assert client.post(path, headers=headers, json={**payload, "currency": "USD", **invalid}).status_code == 422
+    assert len(client.get(path, headers=headers).json()["items"]) == 1
+    for invalid in ({"amount": "100000000000000"}, {"amount": 20, "alert_ratios": 1}):
+        assert client.put(f"{API}/ai-grading/governance/budgets", headers=headers, json=invalid).status_code == 422
+    price = {"provider": "p", "model": "m", "version": "v3", "prompt_price": "10000000000"}
+    assert client.post(f"{API}/ai-grading/governance/pricing", headers=headers, json=price).status_code == 422
+
+
 def test_reconciliation_pending_on_difference_and_missing_usage(client, db_session_factory, test_settings):
     engine = _engine_for(test_settings)
     try:
