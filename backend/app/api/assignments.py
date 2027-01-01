@@ -786,6 +786,13 @@ def delete_assignment(
         raise api_error(409, "ASSIGNMENT_NOT_DRAFT", "仅草稿作业可删除")
     if _assignment_has_submissions(db, assignment_id):
         raise api_error(409, "ASSIGNMENT_HAS_SUBMISSIONS", "该作业已有学生提交记录，不可删除")
+    if assignment.offering_id is not None:
+        from app.services.gradebook_service import bound_column
+
+        # Disabled columns still own the source and its manual entries.
+        if bound_column(db, assignment.offering_id, 'assignment', assignment_id, current=True):
+            raise api_error(409, "ASSIGNMENT_IN_USE",
+                            "成绩簿仍引用该作业，请先从成绩簿配置中移除对应分项。已停用的分项需先重新启用。")
     # 教学班副本可能属于其他教师，和历史提交一样只检查是否存在。
     if db.scalar(
         select(1).where(Assignment.__table__.c.source_task_id == assignment_id)

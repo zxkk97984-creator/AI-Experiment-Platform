@@ -526,11 +526,13 @@ def _handle_import_diagnostic(db, submission, diag, fail_job) -> Submission | No
         "code": diag.code, "module": diag.module, "message": diag.message,
     }
     if diag.code == "IMPORT_NOT_ALLOWED":
-        # 学生错误：不跑 Docker、不计基础设施重试、明确扣分
-        fail_job(db, job_type="assignment", object_id=submission.id,
-                 error=f"学生代码使用了不允许的导入: {diag.module}", retryable=False,
-                 values={"status": "runtime_error", "score": 0, "result_details": details,
-                         "stdout": "", "stderr": diag.message})
+        from app.services.judge_queue import complete_job
+
+        # 已判定的学生错误计入提交次数和成绩簿，平台错误才进入系统重试。
+        complete_job(db, job_type="assignment", object_id=submission.id,
+                     score=0, result_details=details,
+                     values={"status": "runtime_error", "last_error": None,
+                             "stdout": "", "stderr": diag.message})
         return submission
     # IMPORT_NOT_INSTALLED / ENVIRONMENT_DRIFT：平台配置问题，不扣分，按系统错误策略可重试
     fail_job(db, job_type="assignment", object_id=submission.id,

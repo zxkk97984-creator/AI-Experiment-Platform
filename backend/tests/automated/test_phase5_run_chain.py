@@ -285,12 +285,12 @@ def test_historical_submission_resubmit_uses_snapshot_digest(db_session_factory,
         assert submission.status == "graded"
         mock_complete.assert_called()
 
-def test_import_not_allowed_is_student_error_not_retryable(db_session_factory, test_settings):
+def test_import_not_allowed_is_student_error_not_retryable(client, db_session_factory, test_settings):
     """IMPORT_NOT_ALLOWED：学生错误终态、不跑 Docker、不计基础设施重试、明确诊断"""
+    student = create_user(db_session_factory, "import-limit", "student")
     with db_session_factory() as db:
         _seed_version_available(db, test_settings)
         teacher = _make_teacher(db)
-        student = _make_student(db)
         course = Course(title="C1", status="published", teacher_id=teacher.id)
         db.add(course)
         db.commit()
@@ -320,6 +320,9 @@ def test_import_not_allowed_is_student_error_not_retryable(db_session_factory, t
         db.commit()
         db.refresh(submission)
 
+        question.max_attempts = 1
+        grant_teaching_fixture(db, course, student_ids=[student.id])
+        db.commit()
         docker_called = []
         def fake_run(*args, **kwargs):
             docker_called.append(args)
@@ -335,14 +338,24 @@ def test_import_not_allowed_is_student_error_not_retryable(db_session_factory, t
         assert docker_called == [], "IMPORT_NOT_ALLOWED 不应进入 Docker"
         db.refresh(submission)
         assert submission.status == "runtime_error", "学生代码违反教学策略按学生错误处理"
+        assert submission.grading_status == "completed"
+        assert submission.last_error is None and submission.claim_token is None
         assert submission.score == 0
         diag = (submission.result_details or {}).get("diagnostic", {})
         assert diag.get("code") == "IMPORT_NOT_ALLOWED"
         assert diag.get("module") == "numpy"
         assert "未在本作业允许范围内" in diag.get("message", "")
-        assert mock_fail.call_count == 1
-        fail_kwargs = mock_fail.call_args.kwargs
-        assert fail_kwargs.get("retryable") is False, "学生错误不消耗基础设施重试"
+        mock_fail.assert_not_called()
+        assignment_id, question_id = assignment.id, question.id
+
+    headers = auth_header(login(client, student.username)[0])
+    progress = client.get(f"/api/v1/assignments/{assignment_id}/my-progress", headers=headers)
+    assert progress.status_code == 200, progress.text
+    item = progress.json()["items"][0]
+    assert item["attempts_used"] == 1 and not item["can_submit"]
+    extra = client.post("/api/v1/judge/submissions", headers=headers,
+                        json={"question_id": question_id, "code": "def add(a,b): return a+b"})
+    assert extra.status_code == 400 and extra.json()["detail"]["code"] == "MAX_ATTEMPTS_REACHED"
 
 
 def test_import_not_installed_is_system_error_no_score(db_session_factory, test_settings):
