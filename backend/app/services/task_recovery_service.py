@@ -19,8 +19,9 @@ from sqlalchemy.orm import Session
 from app.errors import api_error
 from app.models import (
     AdminBatch, AdminBatchItem, AuditEvent, CodeGrade, EnvironmentBuildJob, EnvironmentDraft,
-    EnvironmentVersion, ExamAnswer, ExamSubmission, KernelExecution, LabResourceLease, LabRun,
-    OpsTaskExecution, OpsTaskRecoveryAudit, PracticeSubmission, Submission, User,
+    EnvironmentProfile, EnvironmentVersion, ExamAnswer, ExamSubmission, KernelExecution,
+    LabResourceLease, LabRun, OpsTaskExecution, OpsTaskRecoveryAudit, PracticeSubmission,
+    Submission, User,
 )
 from app.models.credential_delivery import CredentialDelivery
 from app.services.time_utils import as_utc, utc_now
@@ -128,14 +129,15 @@ def _public_task_id(task_type: str, raw_id) -> int | str:
     return int(raw_id)
 
 
-def _lab_run_resource_leases(db: Session, run_id: int) -> list[LabResourceLease]:
+def _lab_run_resource_leases(db: Session, run_id: int, *, current=False) -> list[LabResourceLease]:
     key = f"run:{run_id}"
-    return list(db.scalars(
-        select(LabResourceLease).where(
-            (LabResourceLease.key == key)
-            | ((LabResourceLease.key.like("benchmark:%")) & LabResourceLease.key.endswith(f":{key}"))
-        )
-    ).all())
+    query = select(LabResourceLease).where(
+        (LabResourceLease.key == key)
+        | ((LabResourceLease.key.like("benchmark:%")) & LabResourceLease.key.endswith(f":{key}"))
+    )
+    if current:
+        query = query.with_for_update(read=True).execution_options(populate_existing=True)
+    return list(db.scalars(query))
 
 
 def _lab_worker_recovery_details(obj: LabRun, leases: list[LabResourceLease]) -> dict | None:
@@ -204,18 +206,138 @@ def _kernel_worker_recovery_details(obj: KernelExecution) -> dict | None:
     }
 
 
-def _env_build_superseded(db: Session, obj: EnvironmentBuildJob) -> bool:
+def _env_draft_matches_version(draft: EnvironmentDraft, version: EnvironmentVersion) -> bool:
+    if (
+        draft.candidate_version_id != version.id
+        or draft.python_version != version.python_version
+        or draft.minimum_memory_mb != version.minimum_memory_mb
+    ):
+        return False
+    from app.services.environment_spec import canonical_requested_spec
+
+    try:
+        return canonical_requested_spec(draft.requested_spec) == canonical_requested_spec(
+            version.requested_spec
+        )
+    except ValueError:
+        return False
+
+
+def _load_env_build_context(
+    db: Session,
+    obj: EnvironmentBuildJob,
+    *,
+    lock: bool = False,
+) -> tuple[EnvironmentVersion | None, EnvironmentProfile | None, EnvironmentDraft | None, bool]:
+    """Load version/profile/draft/newer-job state for an EnvironmentBuildJob.
+
+    When lock=True (execute_recovery, with obj already locked FOR UPDATE),
+    locks Profile -> Version -> Draft in the same acyclic order as editor and
+    worker writers so InnoDB RR snapshots cannot hide concurrent archives,
+    draft edits/abandons, or newer retry attempts.
+    """
+    if lock:
+        # Lock any newer job rows in ascending id order BEFORE Profile so every
+        # Job lock strictly precedes Profile -> Version -> Draft, matching
+        # environment_editor_service.retry_draft_build (Job -> Profile -> Draft)
+        # and environment_builder_worker (Job -> Version -> Draft).
+        newer_by_id = db.scalar(
+            select(EnvironmentBuildJob.id)
+            .where(
+                EnvironmentBuildJob.environment_version_id == obj.environment_version_id,
+                EnvironmentBuildJob.id > obj.id,
+            )
+            .order_by(EnvironmentBuildJob.id)
+            .limit(1)
+            .with_for_update(read=True)
+        )
+        profile_id = db.scalar(
+            select(EnvironmentVersion.profile_id).where(
+                EnvironmentVersion.id == obj.environment_version_id
+            )
+        )
+        profile = (
+            db.scalar(
+                select(EnvironmentProfile)
+                .where(EnvironmentProfile.id == profile_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if profile_id is not None
+            else None
+        )
+        version = db.scalar(
+            select(EnvironmentVersion)
+            .where(EnvironmentVersion.id == obj.environment_version_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        draft = (
+            db.scalar(
+                select(EnvironmentDraft)
+                .where(EnvironmentDraft.profile_id == version.profile_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if version is not None
+            else None
+        )
+        has_newer = newer_by_id is not None or (
+            db.scalar(
+                select(EnvironmentBuildJob.id)
+                .where(
+                    EnvironmentBuildJob.environment_version_id == obj.environment_version_id,
+                    EnvironmentBuildJob.attempt_number > obj.attempt_number,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        return version, profile, draft, has_newer
     version = db.get(EnvironmentVersion, obj.environment_version_id)
-    if version is None or version.status in ("available", "inactive"):
-        return True
-    newer = db.scalar(
-        select(EnvironmentBuildJob.id).where(
+    profile = db.get(EnvironmentProfile, version.profile_id) if version is not None else None
+    draft = db.get(EnvironmentDraft, version.profile_id) if version is not None else None
+    newer_stmt = (
+        select(EnvironmentBuildJob.id)
+        .where(
             EnvironmentBuildJob.environment_version_id == obj.environment_version_id,
             (EnvironmentBuildJob.attempt_number > obj.attempt_number)
             | (EnvironmentBuildJob.id > obj.id),
-        ).limit(1)
+        )
+        .limit(1)
     )
-    return newer is not None
+    has_newer = db.scalar(newer_stmt) is not None
+    return version, profile, draft, has_newer
+
+
+def _env_build_state_info(
+    db: Session,
+    obj: EnvironmentBuildJob,
+    *,
+    ctx: tuple[EnvironmentVersion | None, EnvironmentProfile | None, EnvironmentDraft | None, bool] | None = None,
+) -> tuple[bool, str | None]:
+    """Validate whether an EnvironmentBuildJob is still an active, un-superseded target."""
+    version, profile, draft, has_newer = ctx if ctx is not None else _load_env_build_context(db, obj)
+    if version is None or version.status in ("available", "inactive"):
+        return False, "关联环境版本已可用或已停用，构建任务已失效"
+    if profile is None or profile.status != "active":
+        return False, "所属环境已归档，构建任务已失效"
+    if has_newer:
+        return False, "该环境版本已有更新的构建尝试，旧任务已失效"
+    if obj.build_mode == "v2":
+        if draft is None:
+            return False, "关联环境草稿已弃用，构建任务已失效"
+        if not _env_draft_matches_version(draft, version):
+            return False, "环境草稿已修改或切换至其他候选版本，旧构建任务已失效"
+        if obj.status in ("queued", "building"):
+            if draft.state != "building" or draft.active_build_job_id != obj.id:
+                return False, "环境草稿当前未绑定该在途构建任务，旧构建任务已失效"
+        else:
+            if draft.state not in ("failed", "building"):
+                return False, "环境草稿已离开失败候选状态，旧构建任务已失效"
+            if draft.active_build_job_id is not None and draft.active_build_job_id != obj.id:
+                return False, "环境草稿已有其他活动构建任务，旧构建任务已失效"
+    return True, None
 
 
 def _is_student_import_forbidden(obj: Submission) -> bool:
@@ -238,7 +360,7 @@ def _submission_manual_final(sub: Submission) -> bool:
 
 
 def _exam_answer_manual_final(answer: ExamAnswer) -> bool:
-    return answer.manual_score_at is not None
+    return answer.manual_score_at is not None or answer.manual_score_reason is not None
 
 
 def _manual_final_state(db: Session, task_type: str, obj) -> bool:
@@ -322,7 +444,8 @@ def _snapshot(task_type: str, obj) -> dict:
 
 
 def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = None,
-                  settings=None, lab_leases=None, cleared_batches=None) -> dict:
+                  settings=None, lab_leases=None, cleared_batches=None,
+                  env_build_ctx=None) -> dict:
     """Classify one task object into a recovery category with allowed actions."""
     if settings is None:
         from app.config import get_settings
@@ -335,6 +458,7 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
     allowed = []
     last_activity = None
     worker_recovery: dict | None = None
+    env_build_check: tuple[bool, str | None] | None = None
 
     if task_type == "judge_assignment":
         last_activity = obj.heartbeat_at or obj.started_at or obj.queued_at or obj.created_at
@@ -443,9 +567,10 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
         elif obj.status == "queued" and (_age_seconds(obj.created_at, current) or 0) > 60:
             category, reason = "unclaimed", "镜像构建排队超过 60 秒未被认领"
         elif (obj.status in ("failed", "timed_out")
-              and obj.error_code not in _MANUAL_TRIAGE_ERROR_CODES
-              and not _env_build_superseded(db, obj)):
-            category, reason = "interrupted", "镜像构建失败或超时，可重试或复核构建日志"
+              and obj.error_code not in _MANUAL_TRIAGE_ERROR_CODES):
+            env_build_check = _env_build_state_info(db, obj, ctx=env_build_ctx)
+            if env_build_check[0]:
+                category, reason = "interrupted", "镜像构建失败或超时，可重试或复核构建日志"
 
     allowed = list(ALLOWED_ACTIONS.get(category, []))
     if worker_recovery is not None:
@@ -454,6 +579,9 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
         allowed = [a for a in allowed if a != "requeue"]
     if category == "interrupted" and task_type == "judge_exam" and int(obj.attempt_count or 0) >= 3:
         allowed = [a for a in allowed if a != "requeue"]
+    if isinstance(obj, CodeGrade) and "requeue" in allowed and (obj.attempt_count or 0) >= 3:
+        allowed.remove("requeue")
+        reason = "AI 评分已达到重试上限，请转人工复核"
     if task_type == "account_batch" and "requeue" in allowed:
         # prepare() cannot reuse a delivery whose ciphertext finish() cleared.
         cleared = (obj.id in cleared_batches if cleared_batches is not None else
@@ -463,6 +591,17 @@ def classify_task(db: Session, task_type: str, obj, *, now: datetime | None = No
         if cleared or int(obj.attempts or 0) >= 3:
             allowed.remove("requeue")
             reason = ("临时凭据已清理，请重新发起批次" if cleared else "账号批次已达到重试上限，请人工核对")
+    if task_type == "environment_build" and "requeue" in allowed:
+        env_valid, env_invalid_reason = (
+            env_build_check if env_build_check is not None
+            else _env_build_state_info(db, obj, ctx=env_build_ctx)
+        )
+        if not env_valid:
+            allowed.remove("requeue")
+            reason = f"{env_invalid_reason}，仅支持冻结或转人工复核"
+        elif obj.build_mode == "v2" and obj.status in ("failed", "timed_out"):
+            allowed.remove("requeue")
+            reason = "V2 镜像构建已进入失败/超时终态，请通过环境编辑器重试构建（创建新尝试并同步草稿状态），此处仅支持转复核或冻结"
     state = _snapshot(task_type, obj)
     if worker_recovery is not None:
         state.update({
@@ -566,9 +705,9 @@ def list_recovery_tasks(
     }
 
 
-def _worker_recovery_block(db: Session, task_type: str, obj) -> dict | None:
+def _worker_recovery_block(db: Session, task_type: str, obj, *, current=False) -> dict | None:
     if task_type == "lab_run":
-        return _lab_worker_recovery_details(obj, _lab_run_resource_leases(db, obj.id))
+        return _lab_worker_recovery_details(obj, _lab_run_resource_leases(db, obj.id, current=current))
     if task_type == "kernel_exec":
         return _kernel_worker_recovery_details(obj)
     return None
@@ -602,8 +741,17 @@ def preview_recovery(db: Session, *, task_type: str, task_id: int | str, action:
     if info["category"] == "manual_finalized" and action != "preserve":
         raise api_error(409, "MANUAL_FINAL_CONFLICT", "人工最终分受保护，拒绝覆盖或重试请求")
     if action not in info["allowed_actions"]:
-        raise api_error(409, "TASK_ACTION_NOT_ALLOWED",
-                        f"当前分类 {info['category_label']} 不允许动作 {ACTION_LABELS[action]}")
+        msg = f"当前分类 {info['category_label']} 不允许动作 {ACTION_LABELS[action]}"
+        if task_type == "environment_build" and info.get("reason"):
+            msg = f"{msg}：{info['reason']}"
+        raise api_error(409, "TASK_ACTION_NOT_ALLOWED", msg)
+    if isinstance(obj, CodeGrade) and action == "requeue":
+        from app.services.ai_grading_source import validate_retry_source
+        from app.services.grading_mutation import grade_target
+
+        kind, target_id = grade_target(obj)
+        model = {"submission": Submission, "exam_answer": ExamAnswer, "practice_submission": PracticeSubmission}[kind]
+        validate_retry_source(db, obj, db.get(model, target_id), kind)
     return {
         "task": info,
         "action": action,
@@ -711,15 +859,39 @@ def execute_recovery(
             from app.services.lab_grading import lock_evaluation_records
 
             lock_evaluation_records(db, pre_run)
+    # Use the same parent -> answer -> grade lock order as a teacher override.
+    ai_target = exam_parent = None
+    if task_type in ("ai_grade_formal", "ai_grade_practice") and action != "preserve":
+        from app.services.grading_mutation import grade_target, lock_grade_for_write
+
+        reference = _load_task(db, task_type, normalized_id)
+        expected_target = grade_target(reference)
+        ai_target = lock_grade_for_write(db, actor, reference)
+    elif task_type == "judge_exam":
+        from app.services.grading_mutation import lock_exam_parent
+
+        exam_parent = lock_exam_parent(db, _load_task(db, task_type, normalized_id))
     obj = _load_task(db, task_type, normalized_id, for_update=True)
-    info = classify_task(db, task_type, obj, now=current_time, settings=settings)
+    if ai_target is not None and grade_target(obj) != expected_target:
+        raise api_error(409, "TASK_STATE_CHANGED", "评分目标已变化，请刷新后重新预览")
+    if exam_parent is not None and exam_parent.id != obj.submission_id:
+        raise api_error(409, "TASK_STATE_CHANGED", "答卷归属已变化，请刷新后重新预览")
+    env_build_ctx = (
+        _load_env_build_context(db, obj, lock=True)
+        if task_type == "environment_build"
+        else None
+    )
+    info = classify_task(
+        db, task_type, obj, now=current_time, settings=settings,
+        env_build_ctx=env_build_ctx,
+    )
     if expected_state and expected_state != info["state_version"]:
         raise api_error(409, "TASK_STATE_CHANGED", "任务状态已变化，请刷新后重新预览")
     if info["category"] == "manual_finalized" and action != "preserve":
         raise api_error(409, "MANUAL_FINAL_CONFLICT", "人工最终分受保护，拒绝覆盖或重试请求")
     if info["category"] == "healthy" and action != "preserve":
         raise api_error(409, "TASK_NOT_RECOVERABLE", "任务状态正常，无需恢复")
-    worker_block = _worker_recovery_block(db, task_type, obj)
+    worker_block = _worker_recovery_block(db, task_type, obj, current=True)
     if worker_block is not None:
         raise api_error(
             409,
@@ -734,9 +906,21 @@ def execute_recovery(
             },
         )
     if action not in info["allowed_actions"]:
-        raise api_error(409, "TASK_ACTION_NOT_ALLOWED",
-                        f"当前分类 {info['category_label']} 不允许动作 {ACTION_LABELS[action]}")
+        msg = f"当前分类 {info['category_label']} 不允许动作 {ACTION_LABELS[action]}"
+        if task_type == "environment_build" and info.get("reason"):
+            msg = f"{msg}：{info['reason']}"
+        raise api_error(409, "TASK_ACTION_NOT_ALLOWED", msg)
 
+    finalize_submission_id = None
+    if ai_target is not None and action == "requeue":
+        from app.services.ai_grading_source import validate_retry_source
+        validate_retry_source(db, obj, ai_target, expected_target[0])
+    if (isinstance(ai_target, ExamAnswer) and obj.mode == "active"
+            and action in ("requeue", "freeze", "to_review")):
+        from app.services.exam_grading import reopen_for_ai_regrade
+        reopen_for_ai_regrade(db, ai_target)
+        if action != "requeue":
+            finalize_submission_id = ai_target.submission_id
     before = _snapshot(task_type, obj)
     wake_action = None
     extra_detail: dict = {}
@@ -756,6 +940,9 @@ def execute_recovery(
     else:  # pragma: no cover - guarded above
         raise api_error(422, "TASK_ACTION_INVALID", "不支持的处理动作")
 
+    if ai_target is not None and action in ("freeze", "to_review"):
+        from app.services.appeal_service import fail_regrading_appeals
+        fail_regrading_appeals(db, obj.id, obj.review_reason or "转人工复核")
     regrade_batch_id = extra_detail.pop("_refresh_regrade_batch_id", None)
     audit = OpsTaskRecoveryAudit(
         task_type=task_type, task_id=task_id_str, category=info["category"],
@@ -786,6 +973,10 @@ def execute_recovery(
         if existing is not None:
             return {"idempotent_replay": True, "audit": _audit_public(existing)}
         raise
+    if finalize_submission_id is not None:
+        # Finalization owns its transaction, just as in the grading worker.
+        from app.services.exam_grading import finalize_if_ready
+        finalize_if_ready(finalize_submission_id, db)
     db.refresh(audit)
 
     if regrade_batch_id is not None:
@@ -820,7 +1011,7 @@ def _settle_queued_lab_run_terminal(
     extra: dict,
 ) -> dict:
     """Safely terminate a queued LabRun (no container/lease), clearing mutex & settling ancillary state."""
-    leases = _lab_run_resource_leases(db, obj.id)
+    leases = _lab_run_resource_leases(db, obj.id, current=True)
     worker_block = _lab_worker_recovery_details(obj, leases)
     if worker_block is not None:
         raise api_error(409, worker_block["code"], worker_block["guidance"], fields={
@@ -881,12 +1072,25 @@ def _sync_env_build_failed(db: Session, obj: EnvironmentBuildJob) -> None:
     version = db.get(EnvironmentVersion, obj.environment_version_id)
     if version is None:
         return
-    if version.status not in ("available", "inactive"):
+    other_active = db.scalar(
+        select(EnvironmentBuildJob.id)
+        .where(
+            EnvironmentBuildJob.environment_version_id == version.id,
+            EnvironmentBuildJob.id != obj.id,
+            EnvironmentBuildJob.status.in_(("queued", "building")),
+        )
+        .limit(1)
+    )
+    if version.status not in ("available", "inactive") and other_active is None:
         version.status = "failed"
     draft = db.get(EnvironmentDraft, version.profile_id)
     if draft is not None and (
         draft.active_build_job_id == obj.id
-        or (draft.candidate_version_id == version.id and draft.state == "building")
+        or (
+            draft.active_build_job_id is None
+            and draft.candidate_version_id == version.id
+            and draft.state == "building"
+        )
     ):
         draft.active_build_job_id = None
         draft.state = "failed"
@@ -1067,6 +1271,12 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
         return wake, _snapshot(task_type, obj)
 
     if task_type == "environment_build":
+        if obj.build_mode == "v2" and obj.status in ("failed", "timed_out"):
+            raise api_error(
+                409,
+                "TASK_ACTION_NOT_ALLOWED",
+                "V2 镜像构建已进入失败/超时终态，请通过环境编辑器重试构建（创建新尝试并同步草稿状态）",
+            )
         if obj.status in ("building", "failed", "timed_out"):
             conditions = [
                 EnvironmentBuildJob.id == obj.id,
@@ -1083,6 +1293,9 @@ def _perform_requeue(db: Session, task_type: str, obj, now: datetime, settings, 
                 "worker_id": None,
                 "error_code": None,
                 "error_message": None,
+                "error_detail": None,
+                "started_at": None,
+                "heartbeat_at": None,
                 "finished_at": None,
             }
             if obj.build_mode == "v2":

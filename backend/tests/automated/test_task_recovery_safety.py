@@ -739,3 +739,249 @@ def test_environment_build_and_exam_retry_state_consistency(
         assert ans.grading_status == "queued"
         assert ans.system_error is None
         assert ans.last_error is None
+
+
+def test_v2_environment_build_terminal_requeue_guidance_and_invalidated_states(
+    client, db_session_factory, test_settings,
+):
+    admin, headers = _login_admin(client, db_session_factory, "tr_env_v2_admin")
+    old = (utc_now() - timedelta(hours=1)).replace(tzinfo=None)
+    base_spec = {"schema_version": 1, "python_packages": [], "system_packages": []}
+    edited_spec = {
+        "schema_version": 1,
+        "python_packages": [{"name": "numpy", "version": "1.26.4", "import_names": ["numpy"]}],
+        "system_packages": [],
+    }
+
+    with db_session_factory() as db:
+        # 1) 当前有效失败的 V2 候选版本：不可原地 requeue，必须引导去环境编辑器重试
+        p_cur = EnvironmentProfile(slug="tr-v2-cur", display_name="V2当前失败", status="active")
+        # 2) 已归档环境（含终态失败与过期 building 两种任务）
+        p_arch = EnvironmentProfile(slug="tr-v2-arch", display_name="V2已归档", status="inactive")
+        # 3) 草稿已弃用（无 EnvironmentDraft）的失败 V2 任务
+        p_aban = EnvironmentProfile(slug="tr-v2-aban", display_name="V2已弃用", status="active")
+        # 4) 草稿已编辑（清空 candidate / 规格漂移）的失败 V2 任务
+        p_edit = EnvironmentProfile(slug="tr-v2-edit", display_name="V2已编辑", status="active")
+        # 5) 仍在途的有效 V2 候选（租约过期可安全恢复，不破坏 draft.active_build_job_id）
+        p_cand = EnvironmentProfile(slug="tr-v2-cand", display_name="V2有效候选", status="active")
+        # 6) 草稿已切到更新构建任务的孤儿过期 building 任务（禁止 requeue，冻结不得误伤新草稿）
+        p_orph = EnvironmentProfile(slug="tr-v2-orph", display_name="V2孤儿在途", status="active")
+        # 7) 既有有效的 legacy 失败构建（非归档应保留 requeue）与已归档 legacy 失败构建（应拦截）
+        p_leg = EnvironmentProfile(slug="tr-leg-ok", display_name="Legacy有效", status="active")
+        p_leg_arch = EnvironmentProfile(slug="tr-leg-arch", display_name="Legacy已归档", status="inactive")
+        db.add_all([p_cur, p_arch, p_aban, p_edit, p_cand, p_orph, p_leg, p_leg_arch])
+        db.flush()
+
+        def _ver(profile_id, num, status, mode="v2", spec=None, sha="1"):
+            v = EnvironmentVersion(
+                profile_id=profile_id, version_number=num, status=status, build_mode=mode,
+                base_image_ref="python:3.12-slim", python_version="3.12",
+                minimum_memory_mb=256, requested_spec=spec or base_spec,
+                manifest_sha256=sha * 64,
+            )
+            db.add(v)
+            db.flush()
+            return v
+
+        v_cur = _ver(p_cur.id, 1, "failed", "v2", sha="a")
+        v_arch_fail = _ver(p_arch.id, 1, "failed", "v2", sha="b")
+        v_arch_bld = _ver(p_arch.id, 2, "building", "v2", sha="c")
+        v_aban = _ver(p_aban.id, 1, "failed", "v2", sha="d")
+        v_edit = _ver(p_edit.id, 1, "failed", "v2", sha="e")
+        v_cand = _ver(p_cand.id, 1, "building", "v2", sha="f")
+        v_orph_old = _ver(p_orph.id, 1, "building", "v2", sha="2")
+        v_orph_new = _ver(p_orph.id, 2, "building", "v2", sha="3")
+        v_leg = _ver(p_leg.id, 1, "failed", "legacy", sha="4")
+        v_leg_arch = _ver(p_leg_arch.id, 1, "failed", "legacy", sha="5")
+
+        j_cur = EnvironmentBuildJob(
+            environment_version_id=v_cur.id, status="failed", build_mode="v2",
+            phase="done", attempt_number=1, error_code="BUILD_FAILED",
+            error_detail={"phase": "building"}, finished_at=old, created_by_id=admin.id,
+        )
+        j_arch_fail = EnvironmentBuildJob(
+            environment_version_id=v_arch_fail.id, status="failed", build_mode="v2",
+            phase="done", attempt_number=1, error_code="BUILD_FAILED",
+            finished_at=old, created_by_id=admin.id,
+        )
+        j_arch_bld = EnvironmentBuildJob(
+            environment_version_id=v_arch_bld.id, status="building", build_mode="v2",
+            phase="building", attempt_number=1, worker_id="w1", lease_token="tok-arch",
+            lease_until=old, started_at=old, created_by_id=admin.id,
+        )
+        j_aban = EnvironmentBuildJob(
+            environment_version_id=v_aban.id, status="timed_out", build_mode="v2",
+            phase="done", attempt_number=1, error_code="BUILD_TIMEOUT",
+            finished_at=old, created_by_id=admin.id,
+        )
+        j_edit = EnvironmentBuildJob(
+            environment_version_id=v_edit.id, status="failed", build_mode="v2",
+            phase="done", attempt_number=1, error_code="BUILD_FAILED",
+            finished_at=old, created_by_id=admin.id,
+        )
+        j_cand = EnvironmentBuildJob(
+            environment_version_id=v_cand.id, status="building", build_mode="v2",
+            phase="building", attempt_number=1, worker_id="w1", lease_token="tok-cand",
+            lease_until=old, started_at=old, created_by_id=admin.id,
+        )
+        j_orph_old = EnvironmentBuildJob(
+            environment_version_id=v_orph_old.id, status="building", build_mode="v2",
+            phase="building", attempt_number=1, worker_id="w1", lease_token="tok-orph",
+            lease_until=old, started_at=old, created_by_id=admin.id,
+        )
+        j_orph_new = EnvironmentBuildJob(
+            environment_version_id=v_orph_new.id, status="building", build_mode="v2",
+            phase="building", attempt_number=1, worker_id="w2", lease_token="tok-new",
+            lease_until=(utc_now() + timedelta(minutes=10)).replace(tzinfo=None),
+            started_at=utc_now().replace(tzinfo=None), created_by_id=admin.id,
+        )
+        j_leg = EnvironmentBuildJob(
+            environment_version_id=v_leg.id, status="failed", build_mode="legacy",
+            phase="done", attempt_number=1, error_code="BUILD_FAILED",
+            finished_at=old, created_by_id=admin.id,
+        )
+        j_leg_arch = EnvironmentBuildJob(
+            environment_version_id=v_leg_arch.id, status="failed", build_mode="legacy",
+            phase="done", attempt_number=1, error_code="BUILD_FAILED",
+            finished_at=old, created_by_id=admin.id,
+        )
+        db.add_all([
+            j_cur, j_arch_fail, j_arch_bld, j_aban, j_edit,
+            j_cand, j_orph_old, j_orph_new, j_leg, j_leg_arch,
+        ])
+        db.flush()
+
+        db.add_all([
+            EnvironmentDraft(
+                profile_id=p_cur.id, candidate_version_id=v_cur.id,
+                active_build_job_id=None, state="failed", requested_spec=base_spec,
+            ),
+            EnvironmentDraft(
+                profile_id=p_arch.id, candidate_version_id=v_arch_bld.id,
+                active_build_job_id=j_arch_bld.id, state="building", requested_spec=base_spec,
+            ),
+            EnvironmentDraft(
+                profile_id=p_edit.id, candidate_version_id=None,
+                active_build_job_id=None, state="editing", requested_spec=edited_spec,
+            ),
+            EnvironmentDraft(
+                profile_id=p_cand.id, candidate_version_id=v_cand.id,
+                active_build_job_id=j_cand.id, state="building", requested_spec=base_spec,
+            ),
+            EnvironmentDraft(
+                profile_id=p_orph.id, candidate_version_id=v_orph_new.id,
+                active_build_job_id=j_orph_new.id, state="building", requested_spec=base_spec,
+            ),
+        ])
+        db.commit()
+
+        ids = {
+            "cur": j_cur.id, "cur_ver": v_cur.id, "cur_prof": p_cur.id,
+            "arch_fail": j_arch_fail.id, "arch_bld": j_arch_bld.id,
+            "aban": j_aban.id, "edit": j_edit.id,
+            "cand": j_cand.id, "cand_ver": v_cand.id, "cand_prof": p_cand.id,
+            "orph_old": j_orph_old.id, "orph_new": j_orph_new.id, "orph_prof": p_orph.id,
+            "leg": j_leg.id, "leg_ver": v_leg.id, "leg_arch": j_leg_arch.id,
+        }
+
+    listed = client.get(f"{API}/admin/task-recovery/tasks?task_type=environment_build", headers=headers)
+    assert listed.status_code == 200, listed.text
+    by_id = {item["task_id"]: item for item in listed.json()["items"]}
+
+    # 已失效的终态失败任务（归档/弃用/已编辑/归档 legacy）不得出现在恢复列表
+    for stale_key in ("arch_fail", "aban", "edit", "leg_arch"):
+        assert ids[stale_key] not in by_id
+        res = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+            "task_type": "environment_build",
+            "task_id": ids[stale_key],
+            "action": "requeue",
+            "reason": "尝试复活已失效构建",
+            "idempotency_key": f"env-stale-{stale_key}",
+        })
+        assert res.status_code == 409, res.text
+
+    # 当前失败 V2 候选：展示在列表中用于转复核/冻结，禁止原地 requeue 并明确引导至环境编辑器
+    cur_item = by_id[ids["cur"]]
+    assert cur_item["category"] == "interrupted"
+    assert "requeue" not in cur_item["allowed_actions"]
+    assert set(cur_item["allowed_actions"]) == {"to_review", "freeze"}
+    assert "环境编辑器" in cur_item["reason"]
+
+    cur_prev = client.post(f"{API}/admin/task-recovery/preview", headers=headers, json={
+        "task_type": "environment_build", "task_id": ids["cur"], "action": "requeue",
+    })
+    assert cur_prev.status_code == 409, cur_prev.text
+    assert "环境编辑器" in cur_prev.json()["detail"]["message"]
+
+    cur_exec = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+        "task_type": "environment_build",
+        "task_id": ids["cur"],
+        "action": "requeue",
+        "reason": "尝试原地重排终态 V2 构建",
+        "idempotency_key": "env-v2-term-requeue",
+    })
+    assert cur_exec.status_code == 409, cur_exec.text
+    assert "环境编辑器" in cur_exec.json()["detail"]["message"]
+    with db_session_factory() as db:
+        assert db.get(EnvironmentBuildJob, ids["cur"]).status == "failed"
+        assert db.get(EnvironmentVersion, ids["cur_ver"]).status == "failed"
+        draft = db.get(EnvironmentDraft, ids["cur_prof"])
+        assert draft.state == "failed" and draft.active_build_job_id is None
+
+    # 失效的在途 building（已归档 / 草稿已切到新任务）：禁止 requeue，允许冻结且不得误伤新草稿
+    for orphan_key in ("arch_bld", "orph_old"):
+        assert orphan_key and ids[orphan_key] in by_id
+        assert "requeue" not in by_id[ids[orphan_key]]["allowed_actions"]
+        blk = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+            "task_type": "environment_build",
+            "task_id": ids[orphan_key],
+            "action": "requeue",
+            "reason": "尝试重排已失效在途构建",
+            "idempotency_key": f"env-orph-req-{orphan_key}",
+        })
+        assert blk.status_code == 409, blk.text
+
+    frz_orph = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+        "task_type": "environment_build",
+        "task_id": ids["orph_old"],
+        "action": "freeze",
+        "reason": "清理旧孤儿在途任务",
+        "idempotency_key": "env-orph-freeze",
+    })
+    assert frz_orph.status_code == 200, frz_orph.text
+    with db_session_factory() as db:
+        assert db.get(EnvironmentBuildJob, ids["orph_old"]).error_code == "MANUAL_FREEZE"
+        # 新草稿仍正常指向新的在途构建任务
+        draft = db.get(EnvironmentDraft, ids["orph_prof"])
+        assert draft.state == "building" and draft.active_build_job_id == ids["orph_new"]
+
+    # 有效的在途 V2 候选（租约过期且草稿仍绑定该 job）：保留 requeue 且维持草稿绑定
+    assert "requeue" in by_id[ids["cand"]]["allowed_actions"]
+    cand_req = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+        "task_type": "environment_build",
+        "task_id": ids["cand"],
+        "action": "requeue",
+        "reason": "恢复租约过期的有效 V2 候选构建",
+        "idempotency_key": "env-v2-cand-requeue",
+    })
+    assert cand_req.status_code == 200, cand_req.text
+    with db_session_factory() as db:
+        job = db.get(EnvironmentBuildJob, ids["cand"])
+        assert job.status == "queued" and job.phase == "queued" and job.attempt_number == 2
+        assert db.get(EnvironmentVersion, ids["cand_ver"]).status == "queued"
+        draft = db.get(EnvironmentDraft, ids["cand_prof"])
+        assert draft.state == "building" and draft.active_build_job_id == ids["cand"]
+
+    # 有效的 legacy 失败构建（活跃环境、无更新尝试）：保留既有 requeue
+    assert "requeue" in by_id[ids["leg"]]["allowed_actions"]
+    leg_req = client.post(f"{API}/admin/task-recovery/execute", headers=headers, json={
+        "task_type": "environment_build",
+        "task_id": ids["leg"],
+        "action": "requeue",
+        "reason": "恢复有效的 legacy 失败构建",
+        "idempotency_key": "env-leg-requeue",
+    })
+    assert leg_req.status_code == 200, leg_req.text
+    with db_session_factory() as db:
+        assert db.get(EnvironmentBuildJob, ids["leg"]).status == "queued"
+        assert db.get(EnvironmentVersion, ids["leg_ver"]).status == "queued"
