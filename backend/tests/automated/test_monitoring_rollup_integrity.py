@@ -4,7 +4,8 @@ from datetime import datetime, timedelta, timezone
 from threading import Event
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, select
+from sqlalchemy.exc import OperationalError
 
 from app.models import OpsMetricBatch, OpsMetricBucket
 from app.services import monitoring_service as metrics, op_metrics
@@ -66,12 +67,12 @@ def test_mysql_two_committed_batches_at_different_minutes_preserve_hour(
     if not test_settings.database_url.startswith("mysql"):
         pytest.skip("exercises concurrent InnoDB rollups on independent connections")
 
-    # Prime two independent minute rows and their common hour. Writer A will hold
-    # the hour lock with its update uncommitted as writer B reaches that same row.
+    # Prime two independent minute rows and their common hour. Hold A's actual
+    # hour write uncommitted while B establishes a stale repeatable-read snapshot.
     record(1, 200, 20)
     record(2, 200, 20)
     assert "merged" in metrics.flush_metrics_to_db(db_session_factory, test_settings)
-    a_ready, b_at_hour = Event(), Event()
+    a_ready, b_snapshot_ready = Event(), Event()
 
     def factory_a():
         db = db_session_factory()
@@ -79,29 +80,42 @@ def test_mysql_two_committed_batches_at_different_minutes_preserve_hour(
         @event.listens_for(db, "before_commit", once=True)
         def hold_hour(_session):
             a_ready.set()
-            if not b_at_hour.wait(10):
-                raise AssertionError("writer B never attempted to merge the shared hour")
+            if not b_snapshot_ready.wait(10):
+                raise AssertionError("writer B never established its snapshot")
 
         return db
 
-    def factory_b():
-        db = db_session_factory()
-
-        @event.listens_for(db.connection(), "before_cursor_execute")
-        def mark_hour(_conn, _cursor, query, params, _context, _many):
-            if ("ops_metric_buckets" in query and isinstance(params, dict)
-                    and "hour" in params.values()):
-                b_at_hour.set()
-
-        return db
+    def writer_b():
+        with db_session_factory() as db:
+            try:
+                db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                hour_id, requests = db.execute(select(
+                    OpsMetricBucket.id, OpsMetricBucket.requests,
+                ).filter_by(granularity="hour", version=VERSION)).one()
+                assert requests == 2, "B must not see A's uncommitted update"
+                # Prove A holds the actual InnoDB row lock on a separate connection.
+                # NOWAIT is intentional: waiting for B to reach a specific write
+                # after its receipt INSERT can deadlock the test barrier itself.
+                with pytest.raises(OperationalError) as blocked:
+                    db.execute(select(OpsMetricBucket.id).where(
+                        OpsMetricBucket.id == hour_id,
+                    ).with_for_update(nowait=True))
+                assert blocked.value.orig.args[0] == 3572
+            finally:
+                # Release A even on a failed probe so the original assertion is
+                # reported by B's future rather than hidden by a barrier timeout.
+                b_snapshot_ready.set()
+            # Keep the same transaction and snapshot. A can now commit freely;
+            # a stale minute recomputation would still drop A's increment.
+            return metrics.flush_metrics_to_db(lambda: db, test_settings)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         record(1, 500, 222)
         a = pool.submit(metrics.flush_metrics_to_db, factory_a, test_settings)
         assert a_ready.wait(10), "writer A never reached its commit"
         record(2, 400, 333)
-        b = pool.submit(metrics.flush_metrics_to_db, factory_b, test_settings)
-        for result in (a.result(timeout=20), b.result(timeout=20)):
+        b = pool.submit(writer_b)
+        for result in (b.result(timeout=20), a.result(timeout=20)):
             assert "merged" in result, result
 
     with db_session_factory() as db:
