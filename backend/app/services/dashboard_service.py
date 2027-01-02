@@ -11,7 +11,7 @@ from app.services.submission_status import manual_final_condition, manual_review
 from app.models import (
     AcademicTerm, Assignment, Chapter, CodeGrade, Course, CourseTeachingClass, Exam, ExamAnswer,
     ExamQuestion, ExamSubmission, ExperimentModule, ExperimentRecord,
-    ExperimentSubmission, JudgeQuestion, Lesson, Submission, TeachingClass,
+    ExperimentSubmission, JudgeQuestion, Lesson, LessonProgress, Submission, TeachingClass,
     TeachingClassStudent, User, LabSubmission, LabGradeRevision, LabRun,
 )
 from app.services.announcement_service import (
@@ -284,6 +284,17 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
         )
 
     if enrolled_ids:
+        # Include the selected historical/closed offerings so a closed term can
+        # render its own read-only course cards without leaking open-term ones.
+        offering_map = course_offering_summaries(db, enrolled_ids, user, student_current_only=False)
+        allowed_set = set(allowed_offerings)
+        offering_map = {
+            course_id: [item for item in items if item.get("id") in allowed_set]
+            for course_id, items in offering_map.items()
+        }
+        resumable_offerings = {
+            item["id"] for items in offering_map.values() for item in items if not item["read_only"]
+        }
         # ── 进行中实验：课程课时记录（需课程可达）与模块记录 ──
         delivery = OfferingExperiment
         records = db.execute(
@@ -296,9 +307,9 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             .join(delivery, and_(delivery.offering_id == CourseOffering.id, or_(
                 and_(delivery.entry_kind == 'lesson', delivery.entry_id == Lesson.id),
                 and_(delivery.entry_kind == 'module', delivery.entry_id == ExperimentModule.id))))
-            .where(ExperimentRecord.student_id == user.id, CourseOffering.id.in_(allowed_offerings),
+            .where(ExperimentRecord.student_id == user.id, CourseOffering.id.in_(resumable_offerings),
                    delivery.status == 'published', or_(delivery.opens_at.is_(None), delivery.opens_at <= now))
-            .order_by(ExperimentRecord.updated_at.desc())
+            .order_by(ExperimentRecord.updated_at.desc(), ExperimentRecord.id.desc())
         ).all()
         for record, lesson, module, course_id, course_title, deadline in records:
             if deadline and _hours_until(now, deadline) <= 0:
@@ -317,6 +328,32 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
                     kind="lesson_experiment" if record.lesson_id else "module_experiment",
                     title=lesson or module, subtitle=course_title, updated_at=record.updated_at, route=route,
                 )
+
+        # Reading a regular lesson writes LessonProgress, not an ExperimentRecord.
+        # Only compare resumable visits. Notebook page opens alone do not establish
+        # delivery availability; the verified experiment record above takes precedence on ties.
+        if resumable_offerings:
+            reading = db.execute(
+                select(Lesson.id, Lesson.title, Course.id, Course.title,
+                       LessonProgress.offering_id, LessonProgress.last_accessed_at)
+                .select_from(LessonProgress)
+                .join(Lesson, Lesson.id == LessonProgress.lesson_id)
+                .join(Chapter, Chapter.id == Lesson.chapter_id)
+                .join(Course, Course.id == Chapter.course_id)
+                .join(CourseOffering, and_(CourseOffering.id == LessonProgress.offering_id,
+                                           CourseOffering.course_id == Course.id))
+                .where(LessonProgress.student_id == user.id, LessonProgress.offering_id.in_(resumable_offerings),
+                       LessonProgress.status == "in_progress", Lesson.status == "published",
+                       Lesson.content_type != "notebook")
+                .order_by(LessonProgress.last_accessed_at.desc(), LessonProgress.id.desc()).limit(1)
+            ).first()
+            if reading is not None:
+                lesson_id, title, course_id, course_title, offering_id, accessed_at = reading
+                if continue_learning is None or _desc_sort_key(accessed_at) < _desc_sort_key(continue_learning.updated_at):
+                    continue_learning = ContinueLearning(
+                        kind="lesson", title=title, subtitle=course_title, updated_at=accessed_at,
+                        route=f"/student/courses/{course_id}/lessons/{lesson_id}?offering_id={offering_id}",
+                    )
 
         pending_by_course = Counter(task.course_id for task, _ in pending_rows)
         exams_by_course = Counter(task.course_id for task, _, _ in exam_rows)
@@ -339,14 +376,6 @@ def build_student_dashboard(db: Session, user: User, now: datetime | None = None
             select(Course).options(selectinload(Course.academic_term))
             .where(Course.id.in_(enrolled_ids)).order_by(Course.title)
         ).scalars().all()
-        # Include the selected historical/closed offerings so a closed term can
-        # render its own read-only course cards without leaking open-term ones.
-        offering_map = course_offering_summaries(db, enrolled_ids, user, student_current_only=False)
-        allowed_set = set(allowed_offerings)
-        offering_map = {
-            course_id: [item for item in items if item.get("id") in allowed_set]
-            for course_id, items in offering_map.items()
-        }
         for course in course_rows:
             courses.append(
                 CourseSnapshot(
