@@ -481,7 +481,7 @@ def retry_stage_check(db: Session, record: ExperimentRecord, user,
         raise api_error(409, "LAB_NOT_ENABLED", "此实验未启用分关学习")
     if stage_id not in ctx.stage_by_id:
         raise api_error(404, "STAGE_NOT_FOUND", "关卡不存在")
-    states = progression.computed_states(db, record, ctx)
+    states = progression.computed_states(db, record, ctx, current=True)
     if not states[stage_id].unlocked or states[stage_id].status == "locked":
         raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
     client_request_id = str(getattr(payload, "client_request_id", "") or "")
@@ -998,10 +998,26 @@ def complete_unavailable(db: Session, run_id: int, token: str, *,
                           "unavailable_reason": reason}
         if record is not None:
             try:
+                from app.models.lab import LabRecord
+
+                record = db.scalar(
+                    select(ExperimentRecord).where(ExperimentRecord.id == record.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=(record not in db.dirty))
+                ) or record
+                binding_dirty = any(
+                    isinstance(obj, LabRecord) and obj.record_id == record.id
+                    for obj in db.dirty
+                )
+                db.scalar(
+                    select(LabRecord).where(LabRecord.record_id == record.id)
+                    .with_for_update()
+                    .execution_options(populate_existing=not binding_dirty)
+                )
                 ctx = progression.load_context(db, record)
                 if ctx is not None:
                     stage_id = snapshot.get("stage_id") or attempt.stage_id
-                    stage_state = progression.computed_states(db, record, ctx).get(stage_id)
+                    stage_state = progression.computed_states(db, record, ctx, current=True).get(stage_id)
                     if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
                         _mark_superseded(db, attempt, reason="stage locked")
                     else:

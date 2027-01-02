@@ -1167,7 +1167,7 @@ def save_cells(
         if current_sources.get(cell_id) != source
     }
     if ctx is not None and changed_cells:
-        states = progression.computed_states(db, record, ctx)
+        states = progression.computed_states(db, record, ctx, current=True)
         for cell_id in changed_cells:
             stage_id = ctx.stage_for_cell.get(cell_id)
             if stage_id is None:
@@ -1177,7 +1177,8 @@ def save_cells(
                     raise api_error(422, "STAGE_CONFIGURATION_INVALID",
                                     "该单元格未归属任何关卡，请教师修复关卡映射")
                 continue
-            if states[stage_id].status == "locked":
+            stage_state = states.get(stage_id)
+            if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
                 raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
 
     merged = dict(current_sources)

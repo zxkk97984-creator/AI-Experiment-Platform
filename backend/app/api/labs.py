@@ -295,8 +295,9 @@ def cell_check(ident: int, cell_id: str, payload: LabCellCheckRequest, db: Sessi
         if stage_id is None:
             raise api_error(422, 'STAGE_CONFIGURATION_INVALID',
                             '该单元格未归属任何关卡，请教师修复关卡映射后再试')
-        states = progression.computed_states(db, record, ctx)
-        if states[stage_id].status == 'locked':
+        states = progression.computed_states(db, record, ctx, current=True)
+        stage_state = states.get(stage_id)
+        if stage_state is None or not stage_state.unlocked or stage_state.status == 'locked':
             raise api_error(403, 'STAGE_LOCKED', '请先完成前置关卡，本关尚未解锁')
         if payload.all_cells:
             # 批量重放会执行锁定关卡内容：分关实验统一拒绝旧批量入口。

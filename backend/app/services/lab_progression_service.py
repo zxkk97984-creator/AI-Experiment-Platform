@@ -301,23 +301,55 @@ def load_context(db: Session, record: ExperimentRecord,
 # ── 进度行读取与状态推导 ───────────────────────────────────────────────────
 
 
+def _expire_clean_progress(db: Session, record_id: int,
+                           stage_id: str | None = None) -> None:
+    """只失效干净缓存行，避免加锁当前读覆盖 Session(autoflush=False) 内尚未 flush 的修改。"""
+    from sqlalchemy import inspect as sa_inspect
+
+    dirty = set(db.dirty)
+    for obj in list(db.identity_map.values()):
+        if not isinstance(obj, LabStageProgress) or obj in dirty:
+            continue
+        state = sa_inspect(obj)
+        if state.expired or "record_id" in state.unloaded:
+            continue
+        if obj.record_id != record_id:
+            continue
+        if stage_id is not None and ("stage_id" in state.unloaded or obj.stage_id != stage_id):
+            continue
+        db.expire(obj)
+
+
 def progress_rows(db: Session, record_id: int, *, current=False) -> dict[str, LabStageProgress]:
     query = select(LabStageProgress).where(LabStageProgress.record_id == record_id)
     if current:
         # Loading work may have opened an older InnoDB snapshot. Re-read
-        # prerequisites under the record lock before publishing the result.
-        query = query.order_by(LabStageProgress.id).with_for_update().execution_options(populate_existing=True)
+        # prerequisites under the record lock before publishing the result,
+        # without clobbering any unflushed dirty rows in this session.
+        _expire_clean_progress(db, record_id)
+        query = query.order_by(LabStageProgress.id).with_for_update()
     rows = db.scalars(query).all()
-    return {row.stage_id: row for row in rows}
+    by_stage = {row.stage_id: row for row in rows}
+    for obj in db.new:
+        if isinstance(obj, LabStageProgress) and obj.record_id == record_id and obj.stage_id:
+            by_stage.setdefault(obj.stage_id, obj)
+    return by_stage
 
 
 def ensure_progress_row(db: Session, record: ExperimentRecord,
                         ctx: ProgressionContext, stage_id: str,
                         *, status: str = "locked") -> LabStageProgress:
     """按 ``(record_id, stage_id)`` 幂等取得进度行（并发安全）。"""
+    for obj in db.new:
+        if (isinstance(obj, LabStageProgress)
+                and obj.record_id == record.id
+                and obj.stage_id == stage_id):
+            return obj
+    _expire_clean_progress(db, record.id, stage_id)
     row = db.scalar(select(LabStageProgress).where(
         LabStageProgress.record_id == record.id,
-        LabStageProgress.stage_id == stage_id))
+        LabStageProgress.stage_id == stage_id,
+    ).with_for_update())
     if row is not None:
         return row
     row = LabStageProgress(
@@ -333,9 +365,11 @@ def ensure_progress_row(db: Session, record: ExperimentRecord,
             db.flush()
         return row
     except IntegrityError:
+        _expire_clean_progress(db, record.id, stage_id)
         existing = db.scalar(select(LabStageProgress).where(
             LabStageProgress.record_id == record.id,
-            LabStageProgress.stage_id == stage_id))
+            LabStageProgress.stage_id == stage_id,
+        ).with_for_update())
         if existing is None:  # pragma: no cover - 约束竞争失败后仍不存在属异常
             raise
         return existing
@@ -882,7 +916,7 @@ def assert_cell_executable(db: Session, record: ExperimentRecord,
     if stage_id is None:
         raise api_error(422, "STAGE_CONFIGURATION_INVALID",
                         "该单元格未归属任何关卡，请教师修复关卡映射")
-    states = computed_states(db, record, ctx)
+    states = computed_states(db, record, ctx, current=True)
     stage_state = states.get(stage_id)
     if stage_state is None or not stage_state.unlocked or stage_state.status == "locked":
         raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，本关尚未解锁")
@@ -1087,7 +1121,7 @@ def _unlock_following_stages(db: Session, record: ExperimentRecord,
                              ctx: ProgressionContext,
                              states: dict[str, StageState] | None = None) -> list[str]:
     """按最新通过结果把可开始的关卡从 locked 提升为 available（返回被提升的关卡）。"""
-    states = states or computed_states(db, record, ctx)
+    states = states or computed_states(db, record, ctx, current=True)
     reopened: list[str] = []
     for index, stage in enumerate(ctx.progression.stages):
         stage_state = states.get(stage.id)
@@ -1186,7 +1220,7 @@ def apply_stage_attempt(db: Session, record: ExperimentRecord,
         row.status = "teacher_confirmed" if keep_confirmed else "passed"
         row.stale_reason = None
         db.flush()
-        states = computed_states(db, record, ctx)
+        states = computed_states(db, record, ctx, current=True)
         # 本关刚变成 passed：解锁后续关卡
         for index, later in enumerate(ctx.progression.stages):
             if later.id == stage_id:
@@ -1223,7 +1257,7 @@ def apply_stage_attempt(db: Session, record: ExperimentRecord,
     else:
         # 证据不足：不改变通过状态，但记录尝试与最新结果供重试/教师查看。
         if row.status == "locked":
-            stage_state = computed_states(db, record, ctx).get(stage_id)
+            stage_state = computed_states(db, record, ctx, current=True).get(stage_id)
             if stage_state is not None and stage_state.unlocked:
                 row.status = "available"
         bump_progression_revision(db, record)
