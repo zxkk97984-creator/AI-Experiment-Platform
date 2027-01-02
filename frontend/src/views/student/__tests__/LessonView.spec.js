@@ -1,6 +1,7 @@
 // 学生课时页：本地视频播放器、外链按钮、错误态与重试
 import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 // 每个测试结束后卸载组件，避免残留 watcher 监听共享路由状态
@@ -298,6 +299,71 @@ describe('LessonView 本地视频播放', () => {
     await sideLinks[1].trigger('click')
     expect(dismiss).toHaveBeenCalled()
     expect(routerState.push).toHaveBeenCalledWith('/student/courses/7/lessons/702')
+  })
+
+  function lessonRow(id = 701) {
+    return { id, chapter_id: 70, title: `第 ${id} 课`, content_type: 'markdown', content: '正文' }
+  }
+
+  function mountWithDirectory() {
+    coursesMock.get.mockResolvedValue({ data: course })
+    coursesMock.getChapters.mockResolvedValue({
+      data: [{ id: 70, title: '第一章', order_index: 0, lessons: [lessonRow(), lessonRow(702)] }],
+    })
+    return mount(LessonView, {
+      global: { stubs: { AppLayout: { template: '<div><aside><slot name="sidebar" /></aside><main><slot /></main></div>' } } },
+    })
+  }
+
+  function deferred() {
+    let resolve
+    const promise = new Promise(r => { resolve = r })
+    return { promise, resolve }
+  }
+
+  it.each([
+    ['完成', 'in_progress', 'completed', false],
+    ['撤回', 'completed', 'in_progress', true],
+  ])('全课快照迟到，不能抹掉已确认的%s；仍要导入其他课时标记', async (_, initial, final, wasDone) => {
+    const slow = deferred()
+    progressMock.getCourse.mockReturnValueOnce(slow.promise)
+    progressMock.start.mockResolvedValueOnce({ data: { status: initial } })
+    const wrapper = mountWithDirectory()
+    await flushPromises()
+    await wrapper.get('.nav-complete').trigger('click')
+    await flushPromises()
+    expect(final === 'completed' ? progressMock.complete : progressMock.revert).toHaveBeenCalledWith(701, undefined)
+    const items = [{ lesson_id: 702, status: 'completed' }]
+    if (wasDone) items.push({ lesson_id: 701, status: 'completed' })
+    slow.resolve({ data: { items } })
+    await flushPromises()
+    const links = wrapper.findAll('aside .toc-lesson-link')
+    expect(links[0].classes().includes('is-completed')).toBe(final === 'completed')
+    expect(links[1].classes()).toContain('is-completed')
+  })
+
+  it('同课切换教学班立即清除旧班标记，切回后不接受中途班级的迟到响应', async () => {
+    routeState.query = reactive({ offering_id: '42' })
+    const mid = deferred()
+    progressMock.getCourse
+      .mockResolvedValueOnce({ data: { items: [{ lesson_id: 702, status: 'completed' }] } })
+      .mockReturnValueOnce(mid.promise)
+      .mockResolvedValueOnce({ data: { items: [{ lesson_id: 702, status: 'completed' }] } })
+    const wrapper = mountWithDirectory()
+    await flushPromises()
+    const marked = () => wrapper.findAll('aside .is-completed').map(node => node.text())
+    expect(marked()).toHaveLength(1)
+    routeState.query.offering_id = '43'
+    await flushPromises()
+    expect.soft(marked()).toEqual([])
+    routeState.query.offering_id = '42'
+    await flushPromises()
+    mid.resolve({ data: { items: [{ lesson_id: 701, status: 'completed' }] } })
+    await flushPromises()
+    const links = wrapper.findAll('aside .toc-lesson-link')
+    expect(links[0].classes()).not.toContain('is-completed')
+    expect(links[1].classes()).toContain('is-completed')
+    expect(progressMock.getCourse.mock.calls.map(([, offering]) => offering)).toEqual(['42', '43', '42'])
   })
 
   it('非 403/404 请求失败展示加载课时失败并支持重试，而非误报课时不存在', async () => {

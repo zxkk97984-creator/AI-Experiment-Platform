@@ -41,10 +41,11 @@ const expandedChapters = reactive({})
 
 const lessonRequest = createLatestRequestGuard()
 const progressRequest = createLatestRequestGuard()
-const tocProgressRequest = createLatestRequestGuard()
 const videoRequest = createLatestRequestGuard()
 let loadedCourseId = null
-let loadedProgressScope = null
+let tocScope = null
+let tocLoaded = false
+let pendingTocUpdates = null
 
 // 本地视频播放：签名 URL / 加载中 / 错误态
 const videoPlaybackUrl = ref('')
@@ -133,6 +134,8 @@ function isLessonCompleted(id) {
 }
 
 function setLessonCompletedLocal(id, completed) {
+  // 全课快照可能比这次写入更早发出；合并时保留已获服务端确认的课时状态。
+  pendingTocUpdates?.set(Number(id), completed)
   const next = new Set(completedLessonIds.value)
   if (completed) next.add(Number(id))
   else {
@@ -189,21 +192,26 @@ function retryVideo() {
 
 // ── 进度同步（打开仅记录 in_progress，绝不自动完成） ────────────────
 async function loadCourseProgressSnapshot(cid, offering) {
-  if (typeof progressAPI.getCourse !== 'function') return
-  const scopeKey = `${cid}:${offering || ''}`
-  if (loadedProgressScope === scopeKey) return
-  const token = tocProgressRequest.begin()
+  if (typeof progressAPI.getCourse !== 'function' || tocLoaded || pendingTocUpdates) return
+  const updates = new Map()
+  pendingTocUpdates = updates
   try {
     const res = await progressAPI.getCourse(cid, offering)
-    if (!tocProgressRequest.isLatest(token)) return
+    if (pendingTocUpdates !== updates) return
     const next = new Set()
     for (const item of res?.data?.items || []) {
       if (item?.status === 'completed') next.add(Number(item.lesson_id))
     }
+    for (const [id, completed] of updates) {
+      if (completed) next.add(id)
+      else next.delete(id)
+    }
     completedLessonIds.value = next
-    loadedProgressScope = scopeKey
+    tocLoaded = true
   } catch {
     // 目录完成标记为辅助信息，失败不阻断课时阅读
+  } finally {
+    if (pendingTocUpdates === updates) pendingTocUpdates = null
   }
 }
 
@@ -218,7 +226,7 @@ async function recordStart() {
     if (!progressRequest.isLatest(token)) return
     const status = res?.data?.status || ''
     lessonStatus.value = status
-    if (status === 'completed') setLessonCompletedLocal(targetId, true)
+    if (status === 'completed' || status === 'in_progress') setLessonCompletedLocal(targetId, status === 'completed')
   } catch {
     if (progressRequest.isLatest(token)) progressStartFailed.value = true
   } finally {
@@ -260,6 +268,15 @@ async function findOrFetchLesson(id) {
 
 async function fetchData(id, cid) {
   const token = lessonRequest.begin()
+  const offering = offeringId.value
+  const scope = `${cid}:${offering || ''}`
+  if (scope !== tocScope) {
+    // 同一课程在不同教学班有独立进度；切换后不能再沿用旧标记或接受旧请求。
+    tocScope = scope
+    tocLoaded = false
+    pendingTocUpdates = null
+    completedLessonIds.value = new Set()
+  }
   progressRequest.invalidate()
   videoRequest.invalidate()
   loading.value = true
@@ -281,10 +298,8 @@ async function fetchData(id, cid) {
       chapters.value = chapterItems
       course.value = cRes.data
       loadedCourseId = cid
-      loadedProgressScope = null
-      completedLessonIds.value = new Set()
     }
-    loadCourseProgressSnapshot(cid, offeringId.value)
+    loadCourseProgressSnapshot(cid, offering)
     const found = await findOrFetchLesson(id)
     if (!lessonRequest.isLatest(token) || !found) return
     lesson.value = found
@@ -435,7 +450,7 @@ watch(() => lesson.value?.content, () => {
 onBeforeUnmount(() => {
   lessonRequest.invalidate()
   progressRequest.invalidate()
-  tocProgressRequest.invalidate()
+  pendingTocUpdates = null
   videoRequest.invalidate()
   tocDisposed = true
   for (const timerId of tocTimerIds) clearTimeout(timerId)
