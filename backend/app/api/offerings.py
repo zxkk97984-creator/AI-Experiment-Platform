@@ -480,7 +480,8 @@ def remove_student(offering_id: int, student_id: int, payload: Reason,
     row = scope.require_offering(db, offering_id, user, write=True)
     scope.require_no_started_student_exams(db, offering_id, student_id)
     member = db.scalar(select(OfferingEnrollment).where(OfferingEnrollment.offering_id == offering_id,
-        OfferingEnrollment.student_id == student_id).with_for_update().execution_options(populate_existing=True))
+        OfferingEnrollment.student_id == student_id, OfferingEnrollment.status == 'active')
+        .with_for_update().execution_options(populate_existing=True))
     if not member:
         raise api_error(404, 'MEMBER_NOT_FOUND', '学生不在该课程教学班中')
     member.status, member.active_scope_key = 'removed', None

@@ -11,17 +11,57 @@ const selectedId = ref(null)
 const packageQuery = ref('')
 const expanded = ref(true)
 
+const EFFECTIVE_SCOPE_LABELS = {
+  teacher_selectable: '新建任务可选当前版本',
+  bound_history: '仅已绑定历史任务使用',
+}
+
+function packageImportNames(pkg) {
+  const raw = Array.isArray(pkg?.import_names)
+    ? pkg.import_names
+    : (pkg?.import_name ? [pkg.import_name] : [])
+  const seen = new Set()
+  const names = []
+  for (const item of raw) {
+    const name = typeof item === 'string' ? item.trim() : ''
+    if (name && !seen.has(name)) {
+      seen.add(name)
+      names.push(name)
+    }
+  }
+  return names
+}
+
+function packageKey(pkg) {
+  return pkg?.pip_name || packageImportNames(pkg)[0] || pkg?.locked_version || ''
+}
+
+function packageLabel(pkg) {
+  const pipName = pkg?.pip_name || ''
+  const imports = packageImportNames(pkg)
+  if (!pipName) return imports.join(', ')
+  const extraImports = imports.filter(name => name.toLocaleLowerCase() !== pipName.toLocaleLowerCase())
+  return extraImports.length ? `${pipName} (import: ${extraImports.join(', ')})` : pipName
+}
+
+function effectiveScopeLabel(option) {
+  if (option?.scope) return EFFECTIVE_SCOPE_LABELS[option.scope] || option.scope
+  if (option?.effective_scope) return EFFECTIVE_SCOPE_LABELS[option.effective_scope] || option.effective_scope
+  return '新建任务可选当前版本'
+}
+
 const selected = computed(() => options.value.find(option => option.environment_version_id === selectedId.value) || options.value[0] || null)
 const selectedPackages = computed(() => (selected.value?.packages || []).filter(pkg => {
   const q = packageQuery.value.trim().toLocaleLowerCase()
   if (!q) return true
-  return `${pkg.import_name || ''} ${pkg.pip_name || ''} ${pkg.locked_version || ''}`.toLocaleLowerCase().includes(q)
+  const imports = packageImportNames(pkg).join(' ')
+  return `${imports} ${pkg.pip_name || ''} ${pkg.locked_version || ''}`.toLocaleLowerCase().includes(q)
 }))
 function pythonLabel(option) {
   return option.python_version || option.runtime_version || '未提供'
 }
 function statusLabel(option) {
-  if (option.available === false || option.installed === false || option.status === 'unavailable') return '未预装'
+  if (option.available === false || option.installed === false || option.availability === 'not_installed' || option.status === 'unavailable') return '未预装'
   return '可用'
 }
 function statusAvailable(option) { return statusLabel(option) === '可用' }
@@ -96,8 +136,8 @@ onMounted(load)
               <input v-model="packageQuery" class="ta-input" type="search" placeholder="输入 import 名称、包名或版本" />
             </label>
             <div class="package-list">
-              <span v-for="pkg in selectedPackages" :key="pkg.import_name || pkg.pip_name" class="ta-badge">
-                {{ pkg.import_name || pkg.pip_name }} <template v-if="pkg.locked_version"> {{ pkg.locked_version }}</template>
+              <span v-for="pkg in selectedPackages" :key="packageKey(pkg)" class="ta-badge">
+                {{ packageLabel(pkg) }} <template v-if="pkg.locked_version"> {{ pkg.locked_version }}</template>
               </span>
               <p v-if="!selectedPackages.length" class="ta-help">没有匹配的预装包。</p>
             </div>
@@ -108,7 +148,7 @@ onMounted(load)
           <dl class="capability-list">
             <div><dt>Python</dt><dd>{{ pythonLabel(selected) }}</dd></div>
             <div><dt>最低内存</dt><dd>{{ memoryLabel(selected) }}</dd></div>
-            <div><dt>生效范围</dt><dd>{{ selected.scope || selected.effective_scope || '新建任务可选当前版本' }}</dd></div>
+            <div><dt>生效范围</dt><dd>{{ effectiveScopeLabel(selected) }}</dd></div>
             <div><dt>状态</dt><dd>{{ statusLabel(selected) }}<template v-if="!statusAvailable(selected)"> · 当前不可选，已有绑定记录保持原版本</template></dd></div>
           </dl>
         </section>

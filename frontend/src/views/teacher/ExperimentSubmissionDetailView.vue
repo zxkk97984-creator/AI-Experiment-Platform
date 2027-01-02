@@ -21,9 +21,10 @@ import ReviewConflictDialog from '../../components/submission/ReviewConflictDial
 import LabReviewPanel from '../../components/labs/LabReviewPanel.vue'
 import StageClassProgressPanel from '../../components/labs/StageClassProgressPanel.vue'
 import { formatDateTime } from '../../utils/format.js'
+import { createLatestRequestGuard } from '../../utils/latestRequest.js'
 import { sanitizeHtml } from '../../utils/sanitize.js'
 import {
-  fetchExperimentReviewHistory, newOperationId, normalizeReviewHistory, parseApiError, parseReviewConflict, reviewSnapshot,
+  buildExperimentDraftKey, fetchExperimentReviewHistory, newOperationId, normalizeReviewHistory, parseApiError, parseReviewConflict, removeExperimentDraft, reviewSnapshot,
 } from '../../components/submission/experimentReview.js'
 import {
   positiveInt, readString, rolePrefix, safeReturnTo,
@@ -76,6 +77,7 @@ const queueError = ref(false)
 
 const conflict = reactive({
   open: false,
+  submissionId: null,
   baseline: {},
   current: null,
   currentRevision: null,
@@ -88,6 +90,62 @@ const conflict = reactive({
 const draftForDialog = ref({ scoreText: '未填写', feedback: '' })
 let pendingPublish = null
 let reconfirmOperation = null
+
+const detailGuard = createLatestRequestGuard()
+const historyGuard = createLatestRequestGuard()
+const queueGuard = createLatestRequestGuard()
+const saveGuard = createLatestRequestGuard()
+const conflictGuard = createLatestRequestGuard()
+let disposed = false
+
+function normalizeId(value) {
+  return value == null || value === '' ? '' : String(value)
+}
+
+function resolvedSubmissionId() {
+  const routeId = normalizeId(id.value)
+  const loadedId = normalizeId(submission.value?.id)
+  if (!routeId || !loadedId || routeId !== loadedId) return ''
+  return loadedId
+}
+
+function clearStoredDraftFor(targetId, { teacher = teacherId.value, source = returnSource.value } = {}) {
+  if (!targetId) return
+  removeExperimentDraft(buildExperimentDraftKey({ teacherId: teacher, submissionId: targetId, source }))
+}
+
+function queueIndexFor(targetId) {
+  const key = normalizeId(targetId)
+  if (!key) return -1
+  return queueItems.value.findIndex((item) => String(item.id) === key)
+}
+
+function prevItemFor(targetId) {
+  const index = queueIndexFor(targetId)
+  return index > 0 ? queueItems.value[index - 1] : null
+}
+
+function nextItemFor(targetId) {
+  const index = queueIndexFor(targetId)
+  return index >= 0 ? queueItems.value[index + 1] || null : null
+}
+
+function resetConflictState() {
+  conflictGuard.invalidate()
+  conflict.open = false
+  conflict.submissionId = null
+  conflict.baseline = {}
+  conflict.current = null
+  conflict.currentRevision = null
+  conflict.loadingCurrent = false
+  conflict.permissionLost = false
+  conflict.loadError = ''
+  conflict.submitting = false
+  conflict.submitError = ''
+  draftForDialog.value = { scoreText: '未填写', feedback: '' }
+  pendingPublish = null
+  reconfirmOperation = null
+}
 
 function normalizeSnapshotOutputs(raw) {
   if (!raw) return null
@@ -261,9 +319,9 @@ const headingContext = computed(() => {
   }
 })
 
-const currentIndex = computed(() => queueItems.value.findIndex((item) => String(item.id) === String(submission.value?.id)))
-const prevItem = computed(() => (currentIndex.value > 0 ? queueItems.value[currentIndex.value - 1] : null))
-const nextItem = computed(() => (currentIndex.value >= 0 ? queueItems.value[currentIndex.value + 1] || null : null))
+const currentIndex = computed(() => queueIndexFor(submission.value?.id))
+const prevItem = computed(() => prevItemFor(submission.value?.id))
+const nextItem = computed(() => nextItemFor(submission.value?.id))
 const positionText = computed(() => (currentIndex.value >= 0 ? `${currentIndex.value + 1} / ${queueItems.value.length}` : ''))
 
 const backLabel = computed(() => (returnSource.value === 'unified' ? '返回提交与评分' : '返回批改队列'))
@@ -283,14 +341,24 @@ function mergeSavedResponse(saved, payload, baseline) {
   return next
 }
 
-async function loadDetail({ silent = false, keepPanel = false } = {}) {
+async function loadDetail({ silent = false, keepPanel = false, expectedId = id.value } = {}) {
+  const requestedId = normalizeId(expectedId)
+  const token = detailGuard.begin()
   if (!silent) loading.value = true
   loadError.value = false
   forbidden.value = false
   notFound.value = false
   try {
-    const res = await experimentsAPI.getSubmission(id.value)
+    const res = await experimentsAPI.getSubmission(expectedId)
+    if (disposed || !detailGuard.isLatest(token) || normalizeId(id.value) !== requestedId) return null
     const data = res.data
+    if (data?.id != null && normalizeId(data.id) !== requestedId) {
+      if (silent) return null
+      submission.value = null
+      effectiveSubmission.value = null
+      loadError.value = true
+      return null
+    }
     submission.value = data
     effectiveSubmission.value = { ...data }
     labEnabled.value = Boolean(data?.lab_enabled)
@@ -298,6 +366,7 @@ async function loadDetail({ silent = false, keepPanel = false } = {}) {
     if (!keepPanel) serverError.value = ''
     return data
   } catch (error) {
+    if (disposed || !detailGuard.isLatest(token) || normalizeId(id.value) !== requestedId) return null
     const parsed = parseApiError(error)
     if (silent) throw error
     if (parsed.status === 403 || ['FORBIDDEN', 'OFFERING_NOT_FOUND'].includes(parsed.code)) forbidden.value = true
@@ -305,24 +374,27 @@ async function loadDetail({ silent = false, keepPanel = false } = {}) {
     else loadError.value = true
     return null
   } finally {
-    if (!silent) loading.value = false
+    if (!silent && !disposed && detailGuard.isLatest(token)) loading.value = false
   }
 }
 
-async function loadHistory({ force = false } = {}) {
-  if (historyLoading.value) return
-  if (historyLoaded.value && !force) return
+async function loadHistory({ force = false, expectedId = id.value } = {}) {
+  if (!force && (historyLoading.value || historyLoaded.value)) return
+  const requestedId = normalizeId(expectedId)
+  const token = historyGuard.begin()
   historyLoading.value = true
   historyError.value = ''
   try {
-    const res = await fetchExperimentReviewHistory(id.value)
+    const res = await fetchExperimentReviewHistory(expectedId)
+    if (disposed || !historyGuard.isLatest(token) || normalizeId(id.value) !== requestedId) return
     history.value = normalizeReviewHistory(res?.data)
     historyLoaded.value = true
   } catch {
+    if (disposed || !historyGuard.isLatest(token) || normalizeId(id.value) !== requestedId) return
     history.value = []
     historyError.value = '评分历史暂时无法读取；不影响查看本次提交与评分。'
   } finally {
-    historyLoading.value = false
+    if (!disposed && historyGuard.isLatest(token)) historyLoading.value = false
   }
 }
 
@@ -338,6 +410,8 @@ function queueParamsFromReturn() {
 }
 
 async function loadQueue() {
+  const token = queueGuard.begin()
+  const expectedReturn = returnTo.value
   queueError.value = false
   queueItems.value = []
   const target = queueParamsFromReturn()
@@ -352,6 +426,7 @@ async function loadQueue() {
       if (!params.kind) params.kind = 'experiment'
       if (!params.status) params.status = 'pending'
       const res = await submissionsAPI.unified(params)
+      if (disposed || !queueGuard.isLatest(token) || returnTo.value !== expectedReturn) return
       const rows = Array.isArray(res.data?.items) ? res.data.items : []
       queueItems.value = rows.filter((row) => row.kind === 'experiment').map((row) => ({
         id: row.id, title: row.entry_title, studentName: row.student_name, score: row.score,
@@ -367,6 +442,7 @@ async function loadQueue() {
       if (params.review_status === 'all') delete params.review_status
       else if (!params.review_status) params.review_status = 'pending'
       const res = await experimentsAPI.listSubmissions(params)
+      if (disposed || !queueGuard.isLatest(token) || returnTo.value !== expectedReturn) return
       const rows = Array.isArray(res.data?.items) ? res.data.items : []
       queueItems.value = rows.map((row) => ({
         id: row.id, title: row.entry_name, studentName: row.student_name, score: row.score,
@@ -375,6 +451,7 @@ async function loadQueue() {
       queueItems.value = []
     }
   } catch {
+    if (disposed || !queueGuard.isLatest(token) || returnTo.value !== expectedReturn) return
     queueError.value = true
     queueItems.value = []
   }
@@ -394,9 +471,11 @@ function goBack() {
   router.push(returnTo.value)
 }
 
-async function reloadAfterSave() {
+async function reloadAfterSave(expectedId = id.value) {
+  const targetId = normalizeId(expectedId)
   try {
-    const data = await loadDetail({ silent: true, keepPanel: true })
+    const data = await loadDetail({ silent: true, keepPanel: true, expectedId })
+    if (disposed || normalizeId(id.value) !== targetId) return
     if (data) {
       submission.value = data
       effectiveSubmission.value = { ...data }
@@ -405,33 +484,55 @@ async function reloadAfterSave() {
   } catch {
     // The save already succeeded; keep the server response as the visible baseline.
   }
-  await loadHistory({ force: true })
+  if (disposed || normalizeId(id.value) !== targetId) return
+  await loadHistory({ force: true, expectedId })
 }
 
-async function performSave(payload, intent) {
+async function performSave(payload, intent, { targetId: explicitTargetId } = {}) {
+  const currentId = resolvedSubmissionId()
+  const targetId = explicitTargetId != null ? normalizeId(explicitTargetId) : currentId
+  if (!targetId || !currentId || targetId !== currentId) {
+    serverError.value = '当前提交记录与页面编号不一致，已取消保存，请刷新后再试。'
+    return { ok: false, conflict: false, stale: true, message: serverError.value }
+  }
+  const apiTargetId = submission.value.id
+  const saveToken = saveGuard.begin()
+  const teacherKey = teacherId.value
+  const sourceKey = returnSource.value
+  const isSameSaveContext = () => (
+    !disposed
+    && saveGuard.isLatest(saveToken)
+    && normalizeId(id.value) === targetId
+    && normalizeId(submission.value?.id) === targetId
+  )
   saving.value = true
   serverError.value = ''
   try {
-    const res = await experimentsAPI.updateReview(submission.value.id, payload)
+    const res = await experimentsAPI.updateReview(apiTargetId, payload)
+    // 服务端确认成功后若页面已切换或卸载，只清理原记录本地草稿，不触碰当前页状态或触发自动跳转。
+    if (!isSameSaveContext()) {
+      clearStoredDraftFor(targetId, { teacher: teacherKey, source: sourceKey })
+      return { ok: true, navigated: false, stale: true }
+    }
     const baseline = effectiveSubmission.value || submission.value
     const saved = mergeSavedResponse(res?.data, payload, baseline)
     effectiveSubmission.value = saved
     submission.value = { ...submission.value, ...saved }
     panelRef.value?.markPublished(saved)
-    pendingPublish = null
-    reconfirmOperation = null
-    conflict.open = false
-    conflict.submitting = false
+    resetConflictState()
     accessLost.value = false
     finishedBatch.value = false
-    await loadHistory({ force: true })
-    if (intent === 'next' && nextItem.value) {
+    await loadHistory({ force: true, expectedId: apiTargetId })
+    if (!isSameSaveContext()) return { ok: true, navigated: false, stale: true }
+    const next = nextItemFor(targetId)
+    if (intent === 'next' && next && String(next.id) !== targetId) {
       showToast('评分已发布，正在进入下一份', 'success')
-      router.push(detailRouteFor(nextItem.value.id))
+      router.push(detailRouteFor(next.id))
       return { ok: true, navigated: true }
     }
-    await reloadAfterSave()
-    if (intent === 'next' && !nextItem.value) {
+    await reloadAfterSave(apiTargetId)
+    if (!isSameSaveContext()) return { ok: true, navigated: false, stale: true }
+    if (intent === 'next' && !nextItemFor(targetId)) {
       finishedBatch.value = true
       showToast('评分已发布，本批已处理到最后一份', 'success')
     } else {
@@ -439,10 +540,11 @@ async function performSave(payload, intent) {
     }
     return { ok: true, navigated: false }
   } catch (error) {
+    if (!isSameSaveContext()) return { ok: false, conflict: false, stale: true }
     const parsed = parseApiError(error)
     const isConflict = parsed.status === 409 && (parsed.code === 'REVIEW_CONFLICT' || parsed.fields?.current || parsed.fields?.current_revision != null)
     if (isConflict) {
-      await openConflict(error)
+      await openConflict(error, apiTargetId)
       return { ok: false, conflict: true, error: parsed }
     }
     let message = parsed.message || '评分保存失败，草稿已保留，请稍后重试。'
@@ -457,12 +559,16 @@ async function performSave(payload, intent) {
     serverError.value = message
     return { ok: false, conflict: false, message }
   } finally {
-    saving.value = false
+    if (!disposed && saveGuard.isLatest(saveToken)) saving.value = false
   }
 }
 
-async function openConflict(error) {
+async function openConflict(error, expectedTargetId = submission.value?.id) {
+  const targetId = normalizeId(expectedTargetId)
+  if (!targetId || targetId !== resolvedSubmissionId()) return
+  const token = conflictGuard.begin()
   const parsed = parseReviewConflict(error)
+  conflict.submissionId = targetId
   conflict.baseline = reviewSnapshot(effectiveSubmission.value || submission.value)
   conflict.current = parsed.current
   conflict.currentRevision = parsed.currentRevision
@@ -478,10 +584,16 @@ async function openConflict(error) {
   // With an older backend / omitted payload, refresh the safe read-only detail.
   conflict.loadingCurrent = true
   try {
-    const res = await experimentsAPI.getSubmission(id.value)
+    const res = await experimentsAPI.getSubmission(expectedTargetId)
+    if (disposed || !conflictGuard.isLatest(token) || resolvedSubmissionId() !== targetId) return
+    if (res.data?.id != null && normalizeId(res.data.id) !== targetId) {
+      conflict.loadError = '返回的最新评分与当前提交不一致，请刷新详情后重试。'
+      return
+    }
     conflict.current = res.data
     if (Number.isInteger(res.data?.review_revision)) conflict.currentRevision = res.data.review_revision
   } catch (readError) {
+    if (disposed || !conflictGuard.isLatest(token) || resolvedSubmissionId() !== targetId) return
     const parsedRead = parseApiError(readError)
     if ([403, 404].includes(parsedRead.status) || ['FORBIDDEN', 'SUBMISSION_NOT_FOUND', 'RECORD_NOT_FOUND', 'OFFERING_NOT_FOUND'].includes(parsedRead.code)) {
       conflict.permissionLost = true
@@ -490,18 +602,28 @@ async function openConflict(error) {
       conflict.loadError = '无法读取当前生效版本，请检查网络后重试。'
     }
   } finally {
-    conflict.loadingCurrent = false
+    if (!disposed && conflictGuard.isLatest(token)) conflict.loadingCurrent = false
   }
 }
 
 async function onPublish({ payload, intent }) {
   if (saving.value) return
-  pendingPublish = { payload, intent }
-  await performSave(payload, intent)
+  const targetId = resolvedSubmissionId()
+  if (!targetId) {
+    serverError.value = '当前提交记录与页面编号不一致，已取消保存，请刷新后再试。'
+    return
+  }
+  pendingPublish = { submissionId: targetId, payload, intent }
+  await performSave(payload, intent, { targetId })
 }
 
 function adoptConflictCurrent() {
   if (!conflict.current || conflict.loadingCurrent || conflict.permissionLost || saving.value) return
+  const targetId = resolvedSubmissionId()
+  if (!targetId || conflict.submissionId !== targetId || (conflict.current?.id != null && normalizeId(conflict.current.id) !== targetId)) {
+    resetConflictState()
+    return
+  }
   const current = conflict.current
   const currentRevision = Number.isInteger(conflict.currentRevision)
     ? conflict.currentRevision
@@ -510,11 +632,7 @@ function adoptConflictCurrent() {
   panelRef.value?.adoptCurrent(current)
   effectiveSubmission.value = merged
   submission.value = { ...(submission.value || {}), ...current, review_revision: currentRevision }
-  conflict.open = false
-  conflict.submitting = false
-  conflict.submitError = ''
-  pendingPublish = null
-  reconfirmOperation = null
+  resetConflictState()
   serverError.value = ''
   accessLost.value = false
   showToast('已采用当前生效版本，可在此基础修改', 'info')
@@ -522,6 +640,12 @@ function adoptConflictCurrent() {
 
 async function reconfirmConflict(options = {}) {
   if (!pendingPublish || conflict.submitting || saving.value) return
+  const targetId = resolvedSubmissionId()
+  if (!targetId || pendingPublish.submissionId !== targetId || conflict.submissionId !== targetId) {
+    resetConflictState()
+    serverError.value = '当前提交记录已变化，已取消旧冲突弹窗提交，请核对最新记录后再操作。'
+    return
+  }
   const revision = Number.isInteger(conflict.currentRevision) ? conflict.currentRevision : conflict.current?.review_revision
   if (!Number.isInteger(revision)) {
     conflict.submitError = '当前版本缺少修订号，请刷新详情后再试；本页草稿已保留。'
@@ -546,8 +670,8 @@ async function reconfirmConflict(options = {}) {
     reconfirmOperation = { signature, id: newOperationId() }
   }
   const payload = { ...basePayload, operation_id: reconfirmOperation.id }
-  const result = await performSave(payload, pendingPublish.intent)
-  if (!result.ok) {
+  const result = await performSave(payload, pendingPublish.intent, { targetId })
+  if (!result.ok && !result.stale && !disposed && resolvedSubmissionId() === targetId && conflict.submissionId === targetId) {
     conflict.submitting = false
     if (result.conflict) conflict.submitError = '评分在此期间又被其他页面更新，请重新核对当前生效版本后再次明确确认。'
     else conflict.submitError = result.message || '重新提交失败，本页草稿已保留。'
@@ -559,25 +683,28 @@ function onDialogModelValue(value) {
   if (conflict.submitting || saving.value) return
   conflict.open = false
   conflict.submitError = ''
-  if (pendingPublish) {
+  if (pendingPublish && pendingPublish.submissionId === resolvedSubmissionId()) {
     serverError.value = '这份提交已在其他页面更新：本页草稿已保留，请先核对当前生效版本后再决定是否重新提交。'
   }
 }
 
 function onLabReviewed() {
-  reloadAfterSave()
+  reloadAfterSave(submission.value?.id ?? id.value)
 }
 
 function resetForRoute() {
-  conflict.open = false
-  pendingPublish = null
-  reconfirmOperation = null
+  detailGuard.invalidate()
+  historyGuard.invalidate()
+  saveGuard.invalidate()
+  saving.value = false
+  resetConflictState()
   serverError.value = ''
   accessLost.value = false
   finishedBatch.value = false
   showEmptyCells.value = false
   activeTab.value = 'submission'
   history.value = []
+  historyLoading.value = false
   historyLoaded.value = false
   historyError.value = ''
   labEnabled.value = false
@@ -585,6 +712,15 @@ function resetForRoute() {
   submission.value = null
   effectiveSubmission.value = null
 }
+
+watch(
+  [id, () => submission.value?.id],
+  () => {
+    if (conflict.open && conflict.submissionId !== resolvedSubmissionId()) {
+      resetConflictState()
+    }
+  },
+)
 
 watch(() => route.params?.id, (next, previous) => {
   if (next == null || String(next) === String(previous)) return
@@ -602,7 +738,14 @@ onMounted(() => {
   loadDetail()
   loadQueue()
 })
-onBeforeUnmount(() => { /* route navigation aborts late state naturally */ })
+onBeforeUnmount(() => {
+  disposed = true
+  detailGuard.invalidate()
+  historyGuard.invalidate()
+  queueGuard.invalidate()
+  saveGuard.invalidate()
+  conflictGuard.invalidate()
+})
 </script>
 
 <template>
@@ -801,6 +944,7 @@ onBeforeUnmount(() => { /* route navigation aborts late state naturally */ })
         </div>
 
         <ReviewConflictDialog
+          :key="'conflict-' + (conflict.submissionId || submission.id || id)"
           :model-value="conflict.open"
           :baseline="conflict.baseline"
           :current="conflict.current"

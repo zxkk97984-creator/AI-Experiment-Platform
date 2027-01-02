@@ -59,6 +59,38 @@ def mysql_factory():
         engine.dispose()
 
 
+def test_recovery_cannot_freeze_a_lease_added_after_preview(mysql_factory, test_settings):
+    from datetime import timedelta
+    from app.models import LabResourceLease, LabRun
+    from app.services.task_recovery_service import execute_recovery, preview_recovery
+    from app.services.time_utils import utc_now
+
+    old = utc_now() - timedelta(hours=1)
+    with mysql_factory.begin() as db:
+        admin = User(username='recovery-admin', role='admin', real_name='测试管理员',
+                     status='active', password_hash='non-login-fixture')
+        db.add(admin)
+        db.flush()
+        run = LabRun(owner_id=admin.id, kind='train', status='queued', created_at=old)
+        db.add(run)
+    args = dict(task_type='lab_run', task_id=run.id, action='freeze', settings=test_settings)
+    with mysql_factory() as db:
+        actor = db.get(User, admin.id)
+        preview = preview_recovery(db, **args)
+        assert preview['allowed']
+        with mysql_factory.begin() as other:
+            other.add(LabResourceLease(key=f'run:{run.id}', token='other-owner', kind='job',
+                                       cpus=1, memory_mb=1024, expires_at=old))
+        with pytest.raises(HTTPException) as caught:
+            execute_recovery(db, **args, actor=actor, reason='核实资源租约',
+                             expected_state=preview['task']['state_version'], idempotency_key='lease-after-preview')
+        assert caught.value.status_code == 409
+        assert caught.value.detail['fields']['worker_recovery_required'] is True
+    with mysql_factory() as db:
+        assert db.get(LabRun, run.id).status == 'queued'
+        assert db.get(LabResourceLease, f'run:{run.id}').token == 'other-owner'
+
+
 @pytest.fixture()
 def case(mysql_factory, test_settings):
     source = make_case(mysql_factory, test_settings)

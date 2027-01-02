@@ -145,6 +145,15 @@ describe('AiGovernanceCostView', () => {
     expect(pendingRow.find('[data-label="状态"]').text()).not.toContain('pending')
   })
 
+  it('不同币种的费用分列显示，不按首行币种合计', async () => {
+    api.aiOverview.mockResolvedValueOnce({ data: {
+      ...overviewPayload, summary: { cost_by_currency: { CNY: 5, USD: 2 }, estimated_cost: null, currency: null },
+    } })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.text()).toContain('5.0000 CNY / 2.0000 USD')
+  })
+
   it('时间范围与模块筛选触发 aiOverview 重新加载', async () => {
     const wrapper = mountView()
     await flushPromises()
@@ -238,6 +247,7 @@ describe('AiGovernanceCostView', () => {
     await fieldControl(reconcileForm, '区间开始').setValue('2026-12-01T00:00')
     await fieldControl(reconcileForm, '区间结束').setValue('2026-12-31T23:59')
     await fieldControl(reconcileForm, '供应方').setValue('deepseek')
+    await fieldControl(reconcileForm, '账单币种').setValue('usd')
     await fieldControl(reconcileForm, '模型').setValue('deepseek-v4')
     await fieldControl(reconcileForm, '账单金额').setValue('0.9')
     await fieldControl(reconcileForm, '调整金额').setValue('0.1')
@@ -250,6 +260,7 @@ describe('AiGovernanceCostView', () => {
         provider: 'deepseek',
         model: 'deepseek-v4',
         provider_usage: { amount: 0.9, tokens: 0 },
+        currency: 'USD',
         adjustment: 0.1,
         adjustment_reason: '供应商优惠',
         period_start: expect.stringMatching(/^2026-11-30T16:00|^2026-12-01T/),

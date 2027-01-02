@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -30,7 +30,7 @@ def list_tasks(
 
 class PreviewIn(BaseModel):
     task_type: str
-    task_id: int
+    task_id: StrictInt | str
     action: str
 
 
@@ -49,7 +49,7 @@ def preview(
 
 class ExecuteIn(BaseModel):
     task_type: str
-    task_id: int
+    task_id: StrictInt | str
     action: str
     reason: str = Field(min_length=2, max_length=500)
     idempotency_key: str = Field(min_length=1, max_length=80)
@@ -73,7 +73,7 @@ def execute(
 @router.get("/audits")
 def list_audits(
     task_type: str | None = Query(default=None),
-    task_id: int | None = Query(default=None),
+    task_id: str | None = Query(default=None, max_length=80),
     limit: int = Query(default=100, ge=1, le=300),
     db: Session = Depends(get_db),
     _: User = Depends(require_ops_permission("monitoring:view")),

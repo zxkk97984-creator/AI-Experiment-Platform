@@ -568,6 +568,11 @@ EXAM_MANUAL_REVIEW = "exam_manual_review"
 EXAM_AI_REVIEW = "exam_ai_review"
 
 
+def _exam_answer_not_manual_final():
+    """历史人工终评可能只写 manual_score_reason，需与 AI 复核和重评口径一致。"""
+    return and_(ExamAnswer.manual_score_at.is_(None), ExamAnswer.manual_score_reason.is_(None))
+
+
 def _exam_has_active_ai_review_exists():
     return exists(
         select(1)
@@ -576,7 +581,7 @@ def _exam_has_active_ai_review_exists():
         .where(
             ExamAnswer.submission_id == ExamSubmission.id,
             *_official_ai_review_condition(),
-            ExamAnswer.manual_score_at.is_(None),
+            _exam_answer_not_manual_final(),
         )
     )
 
@@ -688,7 +693,7 @@ def _teacher_pending_ai_rows(db: Session, owned_ids: list[int], offering_ids: li
         .join(User, User.id == ExamSubmission.student_id)
         .where(
             *_official_ai_review_condition(),
-            ExamAnswer.manual_score_at.is_(None),
+            _exam_answer_not_manual_final(),
             ExamSubmission.status == "review_required",
             Course.id.in_(owned_ids),
             Exam.offering_id.in_(offering_ids) if offering_ids else False,
@@ -734,7 +739,7 @@ def _teacher_pending_counts(db: Session, owned_ids: list[int], offering_ids: lis
         .join(Course, Course.id == Exam.course_id)
         .where(
             *_official_ai_review_condition(),
-            ExamAnswer.manual_score_at.is_(None),
+            _exam_answer_not_manual_final(),
             ExamSubmission.status == "review_required",
             Course.id.in_(owned_ids),
             Exam.offering_id.in_(offering_ids) if offering_ids else False,

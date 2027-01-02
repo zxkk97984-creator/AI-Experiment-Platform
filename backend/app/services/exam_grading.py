@@ -61,6 +61,32 @@ def _round_total(submission: ExamSubmission, total) -> float:
     return float(Decimal(str(total or 0)).quantize(Decimal(1).scaleb(exponent), rounding=ROUND_HALF_UP))
 
 
+def reopen_for_ai_regrade(db: Session, answer: ExamAnswer) -> None:
+    """Called for an active regrade with the parent and answer already locked."""
+    from app.services.grading_mutation import lock_exam_parent
+
+    parent = lock_exam_parent(db, answer)
+    if parent is None or parent.status != "graded":
+        return
+    parent.status, parent.score, parent.graded_at = "grading", None, None
+    # ExamGrade is the live total. Published gradebook snapshots are independent.
+    grade = db.scalar(select(ExamGrade).where(
+        ExamGrade.exam_id == parent.exam_id, ExamGrade.student_id == parent.student_id,
+    ).with_for_update())
+    if grade is not None:
+        db.delete(grade)
+
+
+def unresolved_exam_ai():
+    """Pending model work always blocks. A manual final supersedes old review flags."""
+    return and_(
+        CodeGrade.mode == "active",
+        or_(CodeGrade.status.in_(NON_FINAL_STATUSES),
+            and_(ExamAnswer.manual_score_at.is_(None), ExamAnswer.manual_score_reason.is_(None),
+                 or_(CodeGrade.status != "completed", CodeGrade.needs_teacher_review.is_(True)))),
+    )
+
+
 def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
     """原子化汇总父级考试提交。
 
@@ -135,8 +161,7 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
         .join(ExamAnswer, CodeGrade.exam_answer_id == ExamAnswer.id)
         .where(
             ExamAnswer.submission_id == submission_id,
-            CodeGrade.mode == "active",
-            CodeGrade.status == "review_required",
+            unresolved_exam_ai(),
         )
         .limit(1)
     )
@@ -201,7 +226,7 @@ def finalize_if_ready(submission_id: int, db: Session) -> FinalizeResult:
     result = db.execute(
         update(ExamSubmission).execution_options(synchronize_session=False)
         .where(ExamSubmission.id == submission_id, ExamSubmission.status == "grading")
-        .values(status="graded", score=total, graded_at=now)
+        .values(status="graded", score=total, graded_at=now, review_reason=None, review_required_at=None)
     )
     if result.rowcount == 0:
         if not external_transaction:
@@ -307,8 +332,7 @@ def promote_review_required_if_complete(submission_id: int, db: Session) -> bool
         .join(ExamAnswer, CodeGrade.exam_answer_id == ExamAnswer.id)
         .where(
             ExamAnswer.submission_id == submission_id,
-            CodeGrade.mode == "active",
-            CodeGrade.status.in_([*NON_FINAL_STATUSES, "review_required"]),
+            unresolved_exam_ai(),
         )
         .limit(1)
     )

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick, reactive } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 
 vi.mock('../../../api/experiments.js', () => ({
@@ -50,8 +51,8 @@ function makeDetail(overrides = {}) {
 function queueItems(ids = [20, 21, 22]) {
   return ids.map((id) => ({ id, kind: 'experiment', entry_title: `实验 ${id}`, student_name: `学生 ${id}`, status: 'pending_grading' }))
 }
-function setupRoute({ query = {}, path = '/teacher/submissions/21', id = '21' } = {}) {
-  routerState.route = { params: { id: String(id) }, query, meta: { role: 'teacher' }, path }
+function setupRoute({ query = {}, path = '/teacher/submissions/21', id = '21', meta = { role: 'teacher' } } = {}) {
+  routerState.route = reactive({ params: { id: String(id) }, query, meta, path })
 }
 function mountPage(extraStubs = {}) {
   const pinia = createPinia()
@@ -500,5 +501,219 @@ describe('F03/F04 普通实验评分工作台', () => {
     const taskPanel = wrapper.get('[aria-label="原始实验任务要求"]')
     expect(taskPanel.text()).toContain('原始实验或模板已被删除，无法跳转查看。')
     expect(taskPanel.find('.sm-source-exp-link').exists()).toBe(false)
+  })
+})
+
+describe('F03/F04 异步竞态、冲突弹窗与跨学生防错改', () => {
+  it('慢详情响应晚返回不覆盖当前提交，返回 ID 与路由不符时拒绝渲染与提交', async () => {
+    let resolve21
+    let resolve22
+    const detail21 = makeDetail({ id: 21, student_name: '学生21', student_username: '20260021', review_revision: 3 })
+    const detail22 = makeDetail({ id: 22, student_name: '学生22', student_username: '20260022', review_revision: 3 })
+    experimentsAPI.getSubmission.mockImplementation((submissionId) => {
+      if (String(submissionId) === '21') return new Promise((resolve) => { resolve21 = resolve })
+      if (String(submissionId) === '22') return new Promise((resolve) => { resolve22 = resolve })
+      return Promise.resolve({ data: makeDetail({ id: Number(submissionId) }) })
+    })
+    experimentsAPI.updateReview.mockResolvedValue({ data: makeDetail({ id: 22, score: 95, feedback: '22号评语', review_revision: 4 }) })
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([21, 22]) } })
+
+    const wrapper = mountPage()
+    await nextTick()
+
+    routerState.route.params = { id: '22' }
+    routerState.route.path = '/teacher/submissions/22'
+    await nextTick()
+    resolve22({ data: detail22 })
+    await flushPromises()
+    resolve21({ data: detail21 })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('学生22')
+    expect(wrapper.text()).not.toContain('学生21')
+
+    await wrapper.get('#review-score').setValue('95')
+    await wrapper.get('#review-feedback').setValue('22号评语')
+    await wrapper.get('.save-button').trigger('click')
+    await flushPromises()
+    expect(experimentsAPI.updateReview).toHaveBeenCalledTimes(1)
+    expect(experimentsAPI.updateReview).toHaveBeenCalledWith(22, expect.objectContaining({ score: 95, feedback: '22号评语' }))
+    wrapper.unmount()
+
+    vi.clearAllMocks()
+    setupRoute({ id: '21', path: '/teacher/submissions/21' })
+    experimentsAPI.getSubmission.mockResolvedValueOnce({ data: makeDetail({ id: 99, student_name: '错位学生' }) })
+    const mismatched = mountPage()
+    await flushPromises()
+    expect(mismatched.text()).not.toContain('错位学生')
+    expect(mismatched.find('.save-button').exists()).toBe(false)
+    expect(mismatched.text()).toContain('提交详情暂时无法加载')
+    mismatched.unmount()
+  })
+
+  it('在途发布期间离开页面（卸载）：返回后清理原草稿且绝不触发自动跳转', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([20, 21, 22]) } })
+    let resolveSave
+    experimentsAPI.updateReview.mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve }))
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('#review-score').setValue('85')
+    await wrapper.get('#review-feedback').setValue('21号草稿')
+    expect(localStorage.getItem('dai.teacher.experimentReviewDraft.v1:1:21:unified')).toContain('21号草稿')
+    await wrapper.get('.save-button').trigger('click')
+    await nextTick()
+
+    // 在 updateReview 未返回前离开页面（模拟 App.vue 路由切换导致组件卸载）
+    wrapper.unmount()
+    resolveSave({ data: makeDetail({ id: 21, score: 85, feedback: '21号草稿', review_revision: 4 }) })
+    await flushPromises()
+    expect(routerState.push).not.toHaveBeenCalled()
+    expect(localStorage.getItem('dai.teacher.experimentReviewDraft.v1:1:21:unified')).toBeNull()
+
+    // 也在 updateReview 成功后、loadHistory 挂起期间离开页面，验证同样不触发自动跳转
+    vi.clearAllMocks()
+    localStorage.clear()
+    setupRoute({ id: '21', path: '/teacher/submissions/21' })
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([20, 21, 22]) } })
+    experimentsAPI.getSubmission.mockResolvedValue({ data: makeDetail({ id: 21 }) })
+    experimentsAPI.updateReview.mockResolvedValueOnce({ data: makeDetail({ id: 21, score: 88, feedback: '待跳转', review_revision: 4 }) })
+    let resolveHistory
+    experimentsAPI.getReviewHistory.mockImplementationOnce(() => new Promise((resolve) => { resolveHistory = resolve }))
+
+    const second = mountPage()
+    await flushPromises()
+    await second.get('#review-score').setValue('88')
+    await second.get('#review-feedback').setValue('待跳转')
+    await second.get('.save-button').trigger('click')
+    await nextTick()
+    await flushPromises()
+    second.unmount()
+    resolveHistory({ data: [] })
+    await flushPromises()
+    expect(routerState.push).not.toHaveBeenCalled()
+  })
+
+  it('在途发布期间切至其他提交：旧成功不覆写新页草稿与数据，旧 409 冲突不弹出在新页上', async () => {
+    submissionsAPI.unified.mockResolvedValue({ data: { items: queueItems([20, 21, 22]) } })
+    experimentsAPI.getSubmission.mockImplementation((submissionId) => Promise.resolve({
+      data: makeDetail({ id: Number(submissionId), student_name: `学生${submissionId}`, review_revision: 3 }),
+    }))
+    let resolveSave21
+    experimentsAPI.updateReview.mockImplementationOnce(() => new Promise((resolve) => { resolveSave21 = resolve }))
+
+    // 预置 22 号学生的本机草稿
+    localStorage.setItem('dai.teacher.experimentReviewDraft.v1:1:22:unified', JSON.stringify({
+      version: 1, savedAt: new Date().toISOString(), teacherId: 1, submissionId: 22, source: 'unified',
+      scoreInput: '76', feedback: '22号未发布草稿', reason: '',
+    }))
+
+    const wrapper = mountPage()
+    await flushPromises()
+    await wrapper.get('#review-score').setValue('90')
+    await wrapper.get('#review-feedback').setValue('21号评语')
+    await wrapper.get('.save-button').trigger('click')
+    await nextTick()
+
+    routerState.route.params = { id: '22' }
+    routerState.route.path = '/teacher/submissions/22'
+    await flushPromises()
+    expect(wrapper.text()).toContain('学生22')
+    expect(wrapper.get('#review-feedback').element.value).toBe('22号未发布草稿')
+
+    // 21 号提交滞后成功：不能覆盖 22 号数据/草稿、不能触发跳转
+    resolveSave21({ data: makeDetail({ id: 21, student_name: '学生21', score: 90, feedback: '21号评语', review_revision: 4 }) })
+    await flushPromises()
+    expect(routerState.push).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('学生22')
+    expect(wrapper.text()).not.toContain('学生21')
+    expect(wrapper.get('#review-feedback').element.value).toBe('22号未发布草稿')
+    expect(localStorage.getItem('dai.teacher.experimentReviewDraft.v1:1:21:unified')).toBeNull()
+    expect(localStorage.getItem('dai.teacher.experimentReviewDraft.v1:1:22:unified')).toContain('22号未发布草稿')
+
+    // 再次验证：22 号提交在途时切到 20 号，22 号返回 409 不得把冲突弹窗弹在 20 号页面上
+    let rejectConflict22
+    experimentsAPI.updateReview.mockImplementationOnce(() => new Promise((_, reject) => { rejectConflict22 = reject }))
+    await wrapper.get('.save-button').trigger('click')
+    await nextTick()
+
+    routerState.route.params = { id: '20' }
+    routerState.route.path = '/teacher/submissions/20'
+    await flushPromises()
+    expect(wrapper.text()).toContain('学生20')
+
+    rejectConflict22({
+      response: { status: 409, data: { detail: { code: 'REVIEW_CONFLICT', fields: {
+        expected_revision: 3, current_revision: 4,
+        current: makeDetail({ id: 22, student_name: '学生22', score: 88.3, feedback: '22号他人评语', review_revision: 4 }),
+      } } } },
+    })
+    await flushPromises()
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('学生20')
+    expect(wrapper.text()).not.toContain('22号他人评语')
+    wrapper.unmount()
+  })
+
+  it('慢评分历史与慢队列响应晚返回不污染当前记录历史页签或下一份目标', async () => {
+    let resolveHistory21
+    let resolveHistory22
+    experimentsAPI.getSubmission.mockImplementation((submissionId) => Promise.resolve({
+      data: makeDetail({ id: Number(submissionId), student_name: `学生${submissionId}` }),
+    }))
+    experimentsAPI.getReviewHistory.mockImplementation((submissionId) => {
+      if (String(submissionId) === '21') return new Promise((resolve) => { resolveHistory21 = resolve })
+      if (String(submissionId) === '22') return new Promise((resolve) => { resolveHistory22 = resolve })
+      return Promise.resolve({ data: [] })
+    })
+
+    let resolveQueueOld
+    let resolveQueueNew
+    submissionsAPI.unified.mockImplementation((params = {}) => {
+      if (params.course_id === 1) return new Promise((resolve) => { resolveQueueOld = resolve })
+      if (params.course_id === 2) return new Promise((resolve) => { resolveQueueNew = resolve })
+      return Promise.resolve({ data: { items: [] } })
+    })
+
+    setupRoute({ id: '21', path: '/teacher/submissions/21', query: { return_to: '/teacher/submissions/unified?course_id=1' } })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    // 触发 21 号历史加载（挂起），同时变更 return_to 触发新队列请求
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '历史记录').trigger('click')
+    await nextTick()
+    routerState.route.query = { return_to: '/teacher/submissions/unified?course_id=2' }
+    await nextTick()
+
+    // 新队列先返回，旧队列后返回：下一份必须是新队列的 32，而不是旧队列的 29
+    resolveQueueNew({ data: { items: queueItems([21, 32]) } })
+    await flushPromises()
+    resolveQueueOld({ data: { items: queueItems([21, 29]) } })
+    await flushPromises()
+
+    const nextButton = wrapper.findAll('button').find((button) => button.text() === '下一份')
+    await nextButton.trigger('click')
+    expect(routerState.push).toHaveBeenLastCalledWith({
+      path: '/teacher/submissions/32',
+      query: { return_to: '/teacher/submissions/unified?course_id=2' },
+    })
+
+    // 切换到 22 号并打开历史：21 号慢历史不得阻塞 22 号历史加载，也不得写入 22 号历史列表
+    routerState.route.params = { id: '22' }
+    routerState.route.path = '/teacher/submissions/22'
+    await flushPromises()
+    await wrapper.findAll('[role="tab"]').find((tab) => tab.text() === '历史记录').trigger('click')
+    await nextTick()
+    expect(experimentsAPI.getReviewHistory).toHaveBeenCalledWith(22)
+
+    resolveHistory22({ data: [{ id: 202, revision: 2, action: 'first_score', score_before: null, score_after: 92, feedback_before: '', feedback_after: '22号历史', reason: '22号原因', actor_name: '王老师', created_at: '2026-12-16T10:00:00Z' }] })
+    await flushPromises()
+    resolveHistory21({ data: [{ id: 201, revision: 1, action: 'first_score', score_before: null, score_after: 60, feedback_before: '', feedback_after: '21号历史', reason: '21号原因', actor_name: '李老师', created_at: '2026-12-15T10:00:00Z' }] })
+    await flushPromises()
+
+    const historyText = wrapper.get('[aria-label="评分历史"]').text()
+    expect(historyText).toContain('22号历史')
+    expect(historyText).not.toContain('21号历史')
+    wrapper.unmount()
   })
 })

@@ -2,7 +2,10 @@
 from datetime import timedelta
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
+from redis.exceptions import ResponseError, TimeoutError as RedisTimeoutError
 
 from conftest import auth_header, create_user, login
 from app.security import create_token
@@ -230,7 +233,8 @@ def test_logout_does_not_revoke_another_users_refresh_cookie(
 # 并发 refresh —— 真并发 Barrier
 # ═══════════════════════════════════════════════════════════════
 
-def test_concurrent_refresh_only_one_succeeds(client, db_session_factory):
+@pytest.mark.parametrize("legacy_redis", [False, True])
+def test_concurrent_refresh_only_one_succeeds(client, db_session_factory, redis_client, monkeypatch, legacy_redis):
     """真并发 refresh：两个线程同时用同一旧 token 刷新，只有第一个成功（GETDEL 原子性）"""
     create_user(db_session_factory, "cr_t", "teacher")
     login_r = client.post(f"{API}/auth/login",
@@ -241,6 +245,8 @@ def test_concurrent_refresh_only_one_succeeds(client, db_session_factory):
         if "dai_refresh_token=" in c:
             old_refresh = c.split("dai_refresh_token=")[1].split(";")[0]
     assert old_refresh, "应能提取 refresh token"
+    if legacy_redis:
+        monkeypatch.setattr(redis_client, "getdel", Mock(side_effect=ResponseError("unknown command `GETDEL`")))
 
     results = []
     errors = []
@@ -270,6 +276,22 @@ def test_concurrent_refresh_only_one_succeeds(client, db_session_factory):
     fail_count = sum(1 for s in results if s == 401)
     assert success_count == 1, f"应有恰好 1 个成功: results={results}"
     assert fail_count == 1, f"应有恰好 1 个 401: results={results}"
+
+
+@pytest.mark.parametrize("failure", [RedisTimeoutError(), ResponseError("NOPERM GETDEL")])
+def test_refresh_never_retries_uncertain_or_denied_consumption(
+    client, db_session_factory, redis_client, monkeypatch, failure,
+):
+    create_user(db_session_factory, "refresh_fault", "student")
+    login(client, "refresh_fault")
+    consume = Mock(side_effect=failure)
+    transaction = Mock()
+    monkeypatch.setattr(redis_client, "getdel", consume)
+    monkeypatch.setattr(redis_client, "pipeline", transaction)
+    response = client.post(f"{API}/auth/refresh", json={})
+    assert response.status_code == 503
+    consume.assert_called_once()
+    transaction.assert_not_called()
 
 
 # ═══════════════════════════════════════════════════════════════

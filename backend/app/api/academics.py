@@ -16,7 +16,7 @@ from app.schemas import (
     TeachingClassCreate, TeachingClassStudentBatch, TeachingClassSummary,
     TeachingClassUpdate, UserRead,
 )
-from app.services.roster_service import sync_courses_for_class
+from app.services.roster_service import close_term_enrollment_projections, sync_courses_for_class
 from app.services.offering_service import require_no_started_exams
 from app.services.teaching_query_policy import lock_current_actor
 
@@ -68,6 +68,14 @@ def create_term(payload: AcademicTermCreate, db: Session = Depends(get_db), _: U
     return term
 
 
+def _prepare_term_closure(db: Session, term_id: int) -> None:
+    from app.services.gradebook_service import require_no_unpublished_gradebooks
+
+    require_no_started_exams(db, term_id=term_id)
+    require_no_unpublished_gradebooks(db, term_id=term_id)
+    close_term_enrollment_projections(db, term_id)
+
+
 @router.patch("/academic-terms/{term_id}", response_model=AcademicTermRead)
 def update_term(term_id: int, payload: AcademicTermUpdate, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
     _ = lock_current_actor(db, _)
@@ -83,9 +91,7 @@ def update_term(term_id: int, payload: AcademicTermUpdate, db: Session = Depends
     if end < start:
         raise api_error(422, "INVALID_TERM_DATES", "学期结束日期不能早于开始日期")
     if updates.get('status') == 'closed':
-        require_no_started_exams(db, term_id=term_id)
-        from app.services.gradebook_service import require_no_unpublished_gradebooks
-        require_no_unpublished_gradebooks(db, term_id=term_id)
+        _prepare_term_closure(db, term_id)
     audit(db, _.id, 'term.update', 'academic_term', term_id, changes=updates)
     for key, value in updates.items():
         setattr(term, key, value)
@@ -105,9 +111,7 @@ def close_term(term_id: int, db: Session = Depends(get_db), _: User = Depends(re
                      .with_for_update().execution_options(populate_existing=True))
     if not term:
         raise api_error(404, "ACADEMIC_TERM_NOT_FOUND", "学期不存在")
-    require_no_started_exams(db, term_id=term_id)
-    from app.services.gradebook_service import require_no_unpublished_gradebooks
-    require_no_unpublished_gradebooks(db, term_id=term_id)
+    _prepare_term_closure(db, term_id)
     audit(db, _.id, "term.close", "academic_term", term_id)
     term.status = "closed"
     db.commit(); db.refresh(term)

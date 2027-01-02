@@ -50,7 +50,7 @@ def recovery_read(recovery: LabRecovery) -> dict:
 
 def plan_recovery(ctx: ProgressionContext, states: dict,
                   target_stage_id: str | None = None) -> tuple[str | None, list[dict]]:
-    """恢复计划：从首个未就绪格到目标关边界（只包含可见代码格）。"""
+    """恢复计划：从首个未就绪格到目标关边界（只包含已解锁范围内的可见代码格）。"""
     target: str | None = target_stage_id
     if target is not None and target not in ctx.stage_by_id:
         raise api_error(404, "STAGE_NOT_FOUND", "恢复目标关卡不存在")
@@ -63,12 +63,20 @@ def plan_recovery(ctx: ProgressionContext, states: dict,
                 target = stage.id
                 break
     if target is None:
-        # 全部必做关已通过（例如仅因内核回收需要恢复运行环境）：恢复到最后一关边界。
+        # 全部必做与选做关已通过（例如仅因内核回收需要恢复运行环境）：恢复到最后一关边界。
         target = ctx.stage_order[-1] if ctx.stage_order else None
     if target is None:
         return None, []
-    boundary = ctx.index_of(target)
-    wanted_stages = set(ctx.stage_order[:boundary + 1])
+    target_state = states.get(target)
+    if target_state is None or not target_state.unlocked or target_state.status == "locked":
+        raise api_error(403, "STAGE_LOCKED", "请先完成前置关卡，目标关卡尚未解锁")
+    target_stage = ctx.stage_by_id[target]
+    if target_stage.required:
+        boundary = ctx.index_of(target)
+        wanted_stages = set(ctx.stage_order[:boundary + 1])
+    else:
+        # 选做关仅依赖全部必做关，不重跑其他无关选做关（规格 §3.1 / §7.3）。
+        wanted_stages = {s.id for s in ctx.progression.stages if s.required} | {target}
     plan: list[dict] = []
     for cell in ctx.cells:
         stage_id = ctx.stage_for_cell.get(cell["id"])
@@ -186,7 +194,7 @@ def create_recovery(db: Session, record: ExperimentRecord, user,
         raise api_error(409, "NOTEBOOK_OPERATION_ACTIVE",
                         "有执行、检查或恢复任务正在进行，请稍后重试")
     progression.check_request_versions(db, record, payload)
-    states = progression.computed_states(db, record, ctx)
+    states = progression.computed_states(db, record, ctx, current=True)
     target_stage_id = getattr(payload, "target_stage_id", None)
     target, plan = plan_recovery(ctx, states, target_stage_id)
     if not plan:
@@ -303,6 +311,15 @@ def advance_recovery(db: Session, recovery: LabRecovery,
                                           or "前置代码恢复失败，请检查出错单元格后重试"),
                            execution=execution)
         return True
+    if recovery.cancel_requested:
+        from app.services import kernel_queue
+
+        recovery.status = "cancelled"
+        recovery.finished_at = _utcnow()
+        recovery.active_record_id = None
+        _set_lab_record_recovery(db, record.id, None, "restore_required")
+        kernel_queue.cancel_record_executions(db, record.id)
+        return True
     step_index = int((recovery.cursor or {}).get("step_index") or 0)
     next_index = step_index + 1
     plan = recovery.plan or []
@@ -313,6 +330,18 @@ def advance_recovery(db: Session, recovery: LabRecovery,
         _finish_failed(db, record, recovery, error_code="STAGE_CONFIGURATION_INVALID",
                        error_message="分关配置已变化，请刷新后重新发起恢复")
         return True
+    next_stage_id = plan[next_index].get("stage_id")
+    if next_stage_id and next_stage_id in ctx.stage_by_id:
+        states = progression.computed_states(db, record, ctx, current=True)
+        next_state = states.get(next_stage_id)
+        if next_state is None or not next_state.unlocked or next_state.status == "locked":
+            _finish_failed(
+                db, record, recovery,
+                error_code="STAGE_LOCKED",
+                error_message="前置关卡状态已变化，目标关卡尚未解锁，恢复已停止",
+                execution=execution,
+            )
+            return True
     _enqueue_step(db, record, ctx, recovery, next_index, settings)
     return True
 

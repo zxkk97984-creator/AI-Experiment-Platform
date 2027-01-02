@@ -1726,7 +1726,9 @@ def _set_manual_answer_score(exam: Exam, submission: ExamSubmission, answer: Exa
             return _exam_grade_detail_payload(exam, submission, db)
 
     from app.services.exam_grading import refresh_exam_totals
-    refresh_exam_totals(submission.id, db)
+    if not refresh_exam_totals(submission.id, db) and submission.status == "graded":
+        db.rollback()
+        raise api_error(409, "SUBMISSION_NOT_SETTLEABLE", "答卷仍有未完成的评分，请处理后再调整分数")
 
     db.commit()
     db.refresh(submission)

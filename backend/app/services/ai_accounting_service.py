@@ -12,7 +12,7 @@ import logging
 import threading
 from collections import deque
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
@@ -541,6 +541,32 @@ def latest_active_budgets(db: Session) -> list[AiBudgetConfig]:
     return list(seen.values())
 
 
+def _currency(value) -> str:
+    name = str(value or "").strip().upper() or "CNY"
+    if len(name) > 8:
+        raise api_error(422, "CURRENCY_INVALID", "币种不能超过 8 个字符")
+    return name
+
+
+def _fits_amount(value: Decimal, scale: int) -> bool:
+    """Check against the stored DECIMAL(18, scale), including rounding overflow."""
+    if not value.is_finite() or value.copy_abs() >= 10 ** (18 - scale):
+        return False
+    try:
+        rounded = value.quantize(Decimal(1).scaleb(-scale), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+    return rounded.copy_abs() < 10 ** (18 - scale)
+
+
+def _ledger_currency(currency: str):
+    # Keep unpriced attempts visible for reconciliation. They have no known
+    # currency or cost, so they can never make a bill match by omission.
+    return (AiUsageLedger.pricing_version_id.is_(None)
+            | AiUsageLedger.pricing_version_id.in_(
+                select(AiPricingVersion.id).where(func.upper(AiPricingVersion.currency) == currency)))
+
+
 def budget_status(db: Session, settings, *, now: datetime | None = None) -> list[dict]:
     current = as_utc(now) or utc_now()
     items = []
@@ -549,6 +575,7 @@ def budget_status(db: Session, settings, *, now: datetime | None = None) -> list
         conditions = [
             AiUsageLedger.created_at >= _naive(start),
             AiUsageLedger.created_at < _naive(end),
+            _ledger_currency(_currency(budget.currency)),
         ]
         scope_cond = _scope_condition(budget.scope)
         if scope_cond is not None:
@@ -584,6 +611,8 @@ def budget_findings(db: Session, *, settings, now: datetime | None = None) -> li
         ratios = sorted(float(r) for r in (item.get("alert_ratios") or [0.8, 1.0]))
         threshold = ratios[0] if ratios else 0.8
         scope_id = f"{item['scope']}:{item['period']}"
+        if _currency(item["currency"]) != "CNY":
+            scope_id += f":{_currency(item['currency'])}"
         ratio = item.get("ratio")
         if ratio is None:
             continue
@@ -690,6 +719,7 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
         quality[mod]["teacher_overrides"] = quality[mod].get("teacher_overrides", 0) + int(count or 0)
 
     items = []
+    costs_by_currency = {}
     totals = {"attempts": 0, "logical_calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
               "estimated_cost": 0.0, "billed_unknown": 0, "usage_missing": 0, "priced_missing": 0,
               "failed": 0, "success": 0, "evidence_failed": 0, "not_adopted": 0}
@@ -709,13 +739,14 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
             "module": mod or "",
             "purpose": purpose or "",
             "model": model or "",
+            "pricing_version_id": pricing_id,
             "pricing_version": pricing.version if pricing else None,
-            "currency": pricing.currency if pricing else "CNY",
+            "currency": _currency(pricing.currency) if pricing else None,
             "attempts": attempts,
             "logical_calls": int(logical_calls or 0),
             "prompt_tokens": int(prompt_tokens or 0),
             "completion_tokens": int(completion_tokens or 0),
-            "estimated_cost": round(float(estimated_cost or 0), 6),
+            "estimated_cost": round(float(estimated_cost or 0), 6) if pricing else None,
             "billed_unknown": int(billed_unknown or 0),
             "usage_missing": int(usage_missing or 0),
             "priced_missing": priced_missing,
@@ -735,7 +766,9 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
         totals["logical_calls"] += int(logical_calls or 0)
         totals["prompt_tokens"] += int(prompt_tokens or 0)
         totals["completion_tokens"] += int(completion_tokens or 0)
-        totals["estimated_cost"] += float(estimated_cost or 0)
+        if pricing:
+            currency = item["currency"]
+            costs_by_currency[currency] = costs_by_currency.get(currency, Decimal(0)) + Decimal(str(estimated_cost or 0))
         totals["billed_unknown"] += int(billed_unknown or 0)
         totals["usage_missing"] += int(usage_missing or 0)
         totals["priced_missing"] += priced_missing
@@ -744,7 +777,12 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
         totals["evidence_failed"] += int(evidence_failed or 0)
         totals["not_adopted"] += int(not_adopted or 0)
     items.sort(key=lambda x: (x["module"], x["purpose"], x["model"]))
-    totals["estimated_cost"] = round(totals["estimated_cost"], 6)
+    totals["cost_by_currency"] = {unit: round(float(cost), 6) for unit, cost in sorted(costs_by_currency.items())}
+    if len(costs_by_currency) > 1:
+        totals["currency"] = totals["estimated_cost"] = None
+    else:
+        totals["currency"] = next(iter(costs_by_currency), "CNY")
+        totals["estimated_cost"] = totals["cost_by_currency"].get(totals["currency"], 0.0)
     totals["failure_rate"] = round(totals["failed"] / totals["attempts"], 4) if totals["attempts"] else None
     total_eligible = sum(int(q.get("eligible_results") or 0) for q in quality.values())
     total_review = sum(int(q.get("review_required") or 0) for q in quality.values())
@@ -754,7 +792,6 @@ def ai_overview(db: Session, *, settings, hours: int = 24, module: str | None = 
     totals["review_required_rate"] = round(total_review / total_eligible, 4) if total_eligible else None
     totals["teacher_overrides"] = total_overrides
     totals["teacher_override_rate"] = round(total_overrides / total_eligible, 4) if total_eligible else None
-    totals["currency"] = items[0]["currency"] if items else "CNY"
 
     backlog = []
     try:
@@ -823,6 +860,7 @@ def _reconciliation_public(row: AiBillReconciliation, settings=None) -> dict:
         "period_end": as_utc(row.period_end).isoformat() if row.period_end else None,
         "provider": row.provider, "model": row.model,
         "provider_usage": usage,
+        "currency": usage.get("currency"),
         "platform_estimated": platform,
         "missing_usage_count": int(row.missing_usage_count or 0),
         "pending_items": row.pending_items or [],
@@ -844,16 +882,16 @@ def create_pricing_version(db: Session, *, actor: User | None, payload: dict) ->
     version = str(payload.get("version") or "").strip()
     if not provider or not model or not version:
         raise api_error(422, "PRICING_FIELDS_REQUIRED", "供应方、模型与版本必填")
-    if provider not in ("*",) and len(provider) > 60:
-        raise api_error(422, "PRICING_FIELDS_INVALID", "供应方名称过长")
-    currency = str(payload.get("currency") or "CNY").strip()[:8] or "CNY"
+    if len(provider) > 60 or len(model) > 100 or len(version) > 40:
+        raise api_error(422, "PRICING_FIELDS_INVALID", "供应方、模型或版本名称过长")
+    currency = _currency(payload.get("currency"))
     unit = str(payload.get("unit") or "per_1k_tokens")
     if unit not in ("per_1k_tokens", "per_1m_tokens"):
         raise api_error(422, "PRICING_UNIT_INVALID", "计价单位必须是 per_1k_tokens 或 per_1m_tokens")
     try:
         prompt_price = Decimal(str(payload.get("prompt_price", 0)))
         completion_price = Decimal(str(payload.get("completion_price", 0)))
-        if not prompt_price.is_finite() or not completion_price.is_finite():
+        if not _fits_amount(prompt_price, 8) or not _fits_amount(completion_price, 8):
             raise ValueError("non-finite")
     except Exception:
         raise api_error(422, "PRICING_VALUE_INVALID", "单价必须是数字")
@@ -925,13 +963,13 @@ def list_budgets(db: Session, *, settings=None, now: datetime | None = None) -> 
 
 def upsert_budget_config(db: Session, *, actor: User | None, payload: dict) -> dict:
     scope = str(payload.get("scope") or "global").strip()[:80] or "global"
-    currency = str(payload.get("currency") or "CNY").strip()[:8] or "CNY"
+    currency = _currency(payload.get("currency"))
     period = str(payload.get("period") or "monthly")
     if period not in ("daily", "monthly"):
         raise api_error(422, "BUDGET_PERIOD_INVALID", "预算周期必须是 daily 或 monthly")
     try:
         amount = Decimal(str(payload.get("amount")))
-        if not amount.is_finite():
+        if not _fits_amount(amount, 4):
             raise ValueError("non-finite")
     except Exception:
         raise api_error(422, "BUDGET_AMOUNT_INVALID", "预算金额必须是数字")
@@ -941,6 +979,8 @@ def upsert_budget_config(db: Session, *, actor: User | None, payload: dict) -> d
     if _resolve_timezone(tz_name) is None:
         raise api_error(422, "BUDGET_TIMEZONE_INVALID", "时区无效")
     ratios = payload.get("alert_ratios") or [0.8, 1.0]
+    if not isinstance(ratios, list):
+        raise api_error(422, "BUDGET_RATIOS_INVALID", "提醒比例必须是数组")
     cleaned = []
     for value in ratios:
         try:
@@ -1008,8 +1048,16 @@ def reconcile_bill(db: Session, *, actor: User | None, payload: dict) -> dict:
         raise api_error(422, "RECONCILE_USAGE_INVALID", "供应方账单记录必须是对象")
     try:
         adjustment = Decimal(str(payload.get("adjustment") or 0))
-    except Exception:
-        raise api_error(422, "RECONCILE_ADJUSTMENT_INVALID", "调整金额必须是数字")
+        if not _fits_amount(adjustment, 6):
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        raise api_error(422, "RECONCILE_ADJUSTMENT_INVALID", "调整金额无效或超出范围")
+    if provider_usage.get("amount") is not None:
+        try:
+            if not _fits_amount(Decimal(str(provider_usage["amount"])), 6):
+                raise ValueError
+        except (InvalidOperation, ValueError):
+            raise api_error(422, "RECONCILE_USAGE_INVALID", "供应方账单金额无效或超出范围")
     conditions = [
         AiUsageLedger.created_at >= _naive(start),
         AiUsageLedger.created_at < _naive(end),
@@ -1018,6 +1066,19 @@ def reconcile_bill(db: Session, *, actor: User | None, payload: dict) -> dict:
         conditions.append(AiUsageLedger.provider == provider)
     if model:
         conditions.append(AiUsageLedger.model == model)
+    currency = str(payload.get("currency") or provider_usage.get("currency") or "").strip()
+    if not currency:
+        currencies = db.scalars(
+            select(func.upper(AiPricingVersion.currency)).join(
+                AiUsageLedger, AiUsageLedger.pricing_version_id == AiPricingVersion.id
+            ).where(*conditions).distinct().limit(2)
+        ).all()
+        if len(currencies) > 1:
+            raise api_error(422, "RECONCILE_CURRENCY_REQUIRED", "该区间包含多个币种，请指定账单币种分别核对")
+        currency = currencies[0] if currencies else "CNY"
+    currency = _currency(currency)
+    conditions.append(_ledger_currency(currency))
+    provider_usage = {**provider_usage, "currency": currency}
     estimated = float(db.scalar(
         select(func.coalesce(func.sum(AiUsageLedger.estimated_cost), 0)).where(*conditions)
     ) or 0)

@@ -11,7 +11,7 @@ from app.services.lab_stage_check_service import StageCheckScanState, scan_runti
 from kernel_test_support import drain_execution, kernel_runtime
 from lab_test_support import headers, record
 from test_lab_stage_api import (
-    FakeKernelManager, drain_stage_checks, get_progression, run_cell,
+    FakeKernelManager, drain_stage_checks, finish_stage, get_progression, run_cell,
     staged_case,
 )
 
@@ -86,6 +86,11 @@ def test_older_kernel_generation_cannot_invalidate_newer_runtime(
 def test_recovery_wakes_only_after_binding_each_step(
         client, db_session_factory, test_settings, staged_case, monkeypatch):
     rid = record(client, staged_case, test_settings)["id"]
+    # 合法前提：先通过 stage-1 解锁 stage-2，再模拟内核状态丢失以构造 2 步恢复（c1 -> c2）。
+    finish_stage(client, staged_case, db_session_factory, test_settings, rid, "stage-1")
+    with db_session_factory() as db:
+        db.get(LabRecord, rid).runtime_state = "restore_required"
+        db.commit()
     seen = []
 
     def published(_settings, execution_id):

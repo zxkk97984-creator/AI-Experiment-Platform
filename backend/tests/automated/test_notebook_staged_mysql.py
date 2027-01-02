@@ -422,3 +422,153 @@ def test_a09_late_check_result_after_new_modification_stays_history_only(
     body = history.json()
     items = body if isinstance(body, list) else body["items"]
     assert any(item["id"] == attempt_id for item in items), body
+
+
+def test_stage_worker_observes_revoke_committed_after_snapshot(mysql_env, mysql_api, staged_mysql):
+    """Read the current prerequisite after locking the record, even with a cached old pass."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.lab import LabStageAttempt
+    from app.services import lab_progression_service as progression
+    from app.services.lab_stage_check_service import complete_work, load_work
+
+    record_id = _ensure_record(mysql_api, mysql_env, staged_mysql)["id"]
+    assessment_id = staged_mysql.case.assessment_id
+    with mysql_env.factory.begin() as db:
+        student_record = db.get(ExperimentRecord, record_id)
+        ctx = progression.load_context(db, student_record)
+        first = progression.ensure_progress_row(db, student_record, ctx, "stage-1", status="passed")
+        first.status, first.input_digest = "passed", ctx.digests["stage-1"]
+        attempt = LabStageAttempt(record_id=record_id, assessment_id=assessment_id, stage_id="stage-2",
+                                  source="auto", status="running", input_digest=ctx.digests["stage-2"])
+        db.add(attempt)
+        db.flush()
+        run = LabRun(kind="stage_check", owner_id=staged_mysql.case.student.id, record_id=record_id,
+                     assessment_id=assessment_id, status="running", lease_token="worker-test-token",
+                     lease_until=datetime.now(timezone.utc) + timedelta(minutes=2), request_key=f"check:{uuid4()}",
+                     snapshot={"attempt_id": attempt.id, "stage_id": "stage-2", "input_digest": attempt.input_digest})
+        db.add(run)
+    with mysql_env.factory() as db:
+        work = load_work(db, run.id)
+        cached = progression.progress_rows(db, record_id)["stage-1"]
+        assert cached.status == "passed"
+        with mysql_env.factory.begin() as teacher:
+            progression.progress_rows(teacher, record_id)["stage-1"].status = "failed"
+        result = complete_work(db, work, {"checks": [{"id": "check-2", "passed": True}],
+                                          "stage_status": "passed"}, settings=mysql_env.settings)
+        assert result == {"stage_status": "superseded", "reason": "stage_locked"}
+    with mysql_env.factory() as db:
+        assert db.get(LabStageAttempt, attempt.id).status == "superseded"
+        downstream = progression.progress_rows(db, record_id).get("stage-2")
+        assert not downstream or downstream.status != "passed"
+
+
+def test_complete_work_observes_concurrently_inserted_progress_row_in_rr_snapshot(
+        mysql_env, mysql_api, staged_mysql):
+    """RR snapshot opened before stage-1 progress exists must not fail with 1062 in ensure_progress_row."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.models.lab import LabStageAttempt
+    from app.schemas.lab_stage_requests import StageDecisionRequest
+    from app.services import lab_progression_service as progression
+    from app.services.lab_stage_check_service import complete_work, load_work, teacher_decision
+
+    record_id = _ensure_record(mysql_api, mysql_env, staged_mysql)["id"]
+    assessment_id = staged_mysql.case.assessment_id
+    with mysql_env.factory.begin() as db:
+        student_record = db.get(ExperimentRecord, record_id)
+        ctx = progression.load_context(db, student_record)
+        attempt = LabStageAttempt(
+            record_id=record_id, assessment_id=assessment_id, stage_id="stage-1",
+            source="auto", status="running", input_digest=ctx.digests["stage-1"],
+        )
+        db.add(attempt)
+        db.flush()
+        run = LabRun(
+            kind="stage_check", owner_id=staged_mysql.case.student.id, record_id=record_id,
+            assessment_id=assessment_id, status="running", lease_token="worker-insert-token",
+            lease_until=datetime.now(timezone.utc) + timedelta(minutes=2),
+            request_key=f"check-insert:{uuid4()}",
+            snapshot={"attempt_id": attempt.id, "stage_id": "stage-1",
+                      "input_digest": attempt.input_digest},
+        )
+        db.add(run)
+        db.flush()
+        run_id, attempt_id = run.id, attempt.id
+
+    with mysql_env.factory() as db:
+        # Open RR ReadView while lab_stage_progress has 0 rows for this record.
+        work = load_work(db, run_id)
+        assert progression.progress_rows(db, record_id) == {}
+        with mysql_env.factory() as teacher_db:
+            exp = teacher_db.get(ExperimentRecord, record_id)
+            binding = teacher_db.get(LabRecord, record_id)
+            teacher_decision(
+                teacher_db, exp, staged_mysql.case.teacher, "stage-1",
+                StageDecisionRequest(
+                    client_request_id=uuid4(),
+                    action="confirm",
+                    reason="并发教师确认插入首条进度行",
+                    expected_record_revision=exp.record_revision,
+                    expected_progression_revision=binding.progression_revision,
+                ),
+            )
+        outcome = complete_work(
+            db, work, {"checks": [{"id": "check-1", "passed": True}], "stage_status": "passed"},
+            settings=mysql_env.settings,
+        )
+        assert outcome["stage_status"] == "passed"
+        assert outcome["progress_status"] == "teacher_confirmed"
+
+    with mysql_env.factory() as db:
+        assert db.get(LabStageAttempt, attempt_id).status == "passed"
+        assert db.get(LabRun, run_id).status == "succeeded"
+        assert progression.progress_rows(db, record_id)["stage-1"].status == "teacher_confirmed"
+
+
+def test_stage_check_state_observes_concurrently_committed_execution_in_rr_snapshot(
+        mysql_env, mysql_api, staged_mysql):
+    """_stage_check_state FOR SHARE must see a KernelExecution committed after the session ReadView."""
+    from app.models.kernel_exec import KernelExecution
+    from app.models.lab import LabStageAttempt
+    from app.services import lab_progression_service as progression
+    from app.services.lab_queue import claim_run
+
+    record_id = _ensure_record(mysql_api, mysql_env, staged_mysql)["id"]
+    assessment_id = staged_mysql.case.assessment_id
+    with mysql_env.factory() as db:
+        # Establish an older RR ReadView before the trigger execution & LabRun commit.
+        assert db.get(ExperimentRecord, record_id) is not None
+        with mysql_env.factory.begin() as producer:
+            exp = producer.get(ExperimentRecord, record_id)
+            ctx = progression.load_context(producer, exp)
+            execution = KernelExecution(
+                record_id=record_id, cell_id="code", stage_id="stage-1",
+                code="n_rows = 150", status="queued",
+            )
+            producer.add(execution)
+            producer.flush()
+            attempt = LabStageAttempt(
+                record_id=record_id, assessment_id=assessment_id, stage_id="stage-1",
+                execution_id=execution.id, source="auto", status="pending",
+                input_digest=ctx.digests["stage-1"], result={},
+            )
+            producer.add(attempt)
+            producer.flush()
+            run = LabRun(
+                kind="stage_check", owner_id=staged_mysql.case.student.id, record_id=record_id,
+                assessment_id=assessment_id, status="queued",
+                request_key=f"stage_check:{execution.id}",
+                snapshot={"stage_id": "stage-1", "attempt_id": attempt.id,
+                          "execution_id": execution.id},
+            )
+            producer.add(run)
+            producer.flush()
+            run_id, attempt_id = run.id, attempt.id
+
+        claimed = claim_run(db, mysql_env.settings)
+        assert claimed is None
+
+    with mysql_env.factory() as db:
+        assert db.get(LabRun, run_id).status == "queued"
+        assert db.get(LabStageAttempt, attempt_id).status == "pending"

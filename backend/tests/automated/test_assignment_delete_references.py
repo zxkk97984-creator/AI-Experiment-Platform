@@ -11,6 +11,32 @@ from test_school_offerings import school
 __all__ = ["school"]
 
 
+@pytest.mark.parametrize("disabled", [False, True])
+def test_withdrawn_assignment_preserves_gradebook_reference(client, school, db_session_factory, disabled):
+    from app.services.gradebook_service import bound_column
+
+    with db_session_factory() as db:
+        source_id, _, _ = _source(db, school, "assignment")
+    task_id = _copy(client, school, "assignment", source_id)
+    offering = school["offerings"][0]
+    headers = school["headers"]["owner"]
+    url = f"/api/v1/assignments/{task_id}"
+    published = client.post(f"{url}/publish", headers=headers,
+                            json={"gradebook_binding": {"enabled": True, "category_key": "regular"}})
+    assert published.status_code == 200, published.text
+    if disabled:
+        binding = f"/api/v1/gradebooks/offerings/{offering}/binding/assignment/{task_id}"
+        response = client.put(binding, headers=headers, json={"enabled": False})
+        assert response.status_code == 200, response.text
+    assert client.post(f"{url}/unpublish", headers=headers).status_code == 200
+    removed = client.delete(url, headers=headers)
+    assert removed.status_code == 409, removed.text
+    assert removed.json()["detail"]["code"] == "ASSIGNMENT_IN_USE"
+    with db_session_factory() as db:
+        assert db.get(Assignment, task_id).status == "draft"
+        assert bound_column(db, offering, "assignment", task_id).inactive is disabled
+
+
 def test_template_delete_waits_for_last_copy(client, school, db_session_factory):
     with db_session_factory() as db:
         source_id, question_id, version_id = _source(db, school, "assignment", "active")

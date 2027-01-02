@@ -90,20 +90,41 @@ const scopeAll = ref(initialQuery.scope === 'all')
 if (!isAdmin.value && defaultOfferingId && typeof teacherContext.setOffering === 'function') {
   try { teacherContext.setOffering(defaultOfferingId) } catch { /* context is optional */ }
 }
+const contextReady = computed(() => Boolean(teacherContext.state?.ready))
 const contextOfferingId = computed(() => {
   const value = teacherContext.state?.offeringId
   return Number.isSafeInteger(value) && value > 0 ? value : null
+})
+const contextTermId = computed(() => {
+  const value = teacherContext.state?.termId
+  return Number.isSafeInteger(value) && value > 0 ? value : null
+})
+const effectiveOfferingId = computed(() => {
+  if (isAdmin.value) return defaultOfferingId
+  if (contextOfferingId.value) return contextOfferingId.value
+  if (!contextReady.value && !contextTermId.value) return defaultOfferingId
+  return null
 })
 const scopeOfferingId = computed(() => {
   if (isAdmin.value || scopeAll.value) return null
   return contextOfferingId.value
 })
+const scopeTermId = computed(() => {
+  if (isAdmin.value || scopeAll.value || scopeOfferingId.value) return null
+  return contextTermId.value
+})
 const currentOffering = computed(() => teacherContext.currentOffering?.value || null)
+const currentTerm = computed(() => teacherContext.currentTerm?.value || null)
 const contextTitle = computed(() => {
   const offering = currentOffering.value
   if (offering) return offering.title || offering.course_title || '当前教学班'
-  if (contextOfferingId.value) return `当前教学班 #${contextOfferingId.value}`
-  if (defaultOfferingId) return `当前教学班 #${defaultOfferingId}`
+  if (effectiveOfferingId.value) return `当前教学班 #${effectiveOfferingId.value}`
+  return ''
+})
+const scopeTermLabel = computed(() => {
+  if (isAdmin.value || contextTitle.value) return ''
+  if (currentTerm.value?.name) return currentTerm.value.name
+  if (contextTermId.value) return `学期 #${contextTermId.value}`
   return ''
 })
 const contextLabel = computed(() => {
@@ -147,7 +168,7 @@ function examListReturnQuery() {
 
 function linkQuery(extra = {}) {
   const query = {}
-  const offeringId = isAdmin.value ? defaultOfferingId : (contextOfferingId.value || defaultOfferingId)
+  const offeringId = effectiveOfferingId.value
   if (offeringId) query.offering_id = String(offeringId)
   if (route.query?.from) query.from = route.query.from
   if (route.query?.scope === 'all') query.scope = 'all'
@@ -173,9 +194,9 @@ function buildUrlQuery() {
   const base = { ...(route.query || {}) }
   for (const key of ['tab', 'kind', 'exam_kind', 'status', 'phase', 'sort', 'q', 'page', 'size', 'page_size', 'offering_id', 'scope', 'create']) delete base[key]
   const query = { ...base }
-  const activeOfferingId = isAdmin.value ? defaultOfferingId : (contextOfferingId.value || defaultOfferingId)
+  const activeOfferingId = effectiveOfferingId.value
   if (activeOfferingId) query.offering_id = String(activeOfferingId)
-  if (scopeAll.value && activeOfferingId) query.scope = 'all'
+  if (scopeAll.value && (activeOfferingId || (!isAdmin.value && contextTermId.value))) query.scope = 'all'
   if (tab.value !== 'all') query.tab = tab.value
   if (kind.value !== 'all') query.kind = kind.value
   if (sort.value !== 'updated_desc') query.sort = sort.value
@@ -205,6 +226,7 @@ function fetchParams() {
   if (kind.value !== 'all') params.exam_kind = kind.value
   if (search.applied.value) params.q = search.applied.value
   if (scopeOfferingId.value) params.offering_id = scopeOfferingId.value
+  else if (scopeTermId.value) params.academic_term_id = scopeTermId.value
   return params
 }
 
@@ -373,10 +395,10 @@ async function handleSave(payload) {
 
 // 新会话直接打开 /teacher/exams?page=2：teacherContext 稍后才会自动选中第一个教学班。
 // 这次“自动补全上下文”只追加 offering_id，不能把深链里的 page/filter 重置回第一页。
-let awaitingAutoOffering = !isAdmin.value && !scopeAll.value && !contextOfferingId.value
-watch(scopeOfferingId, (value, previous) => {
-  if (value === previous) return
-  const autoAddedOffering = awaitingAutoOffering && previous == null && value != null
+let awaitingAutoOffering = !isAdmin.value && !scopeAll.value && !contextOfferingId.value && !contextTermId.value
+watch([scopeOfferingId, scopeTermId], ([nextOffering, nextTerm], [prevOffering, prevTerm]) => {
+  if (nextOffering === prevOffering && nextTerm === prevTerm) return
+  const autoAddedOffering = awaitingAutoOffering && prevOffering == null && prevTerm == null && (nextOffering != null || nextTerm != null)
   awaitingAutoOffering = false
   if (!autoAddedOffering) page.value = 1
   syncUrl()
@@ -416,6 +438,13 @@ onBeforeUnmount(() => {
               <template v-if="contextLabel"><span class="exam-crumb-sep">/</span><span>{{ contextLabel }}</span></template>
               <span class="exam-crumb-sep">/</span>
               <button type="button" class="ta-link" @click="toggleScope">{{ scopeAll ? '仅看当前班' : '查看全部教学班' }}</button>
+            </template>
+            <template v-else-if="scopeTermLabel">
+              <span>{{ scopeTermLabel }}</span>
+              <span class="exam-crumb-sep">/</span>
+              <span class="ta-muted">{{ scopeAll ? '全部教学班' : '当前学期暂无教学班' }}</span>
+              <span class="exam-crumb-sep">/</span>
+              <button type="button" class="ta-link" @click="toggleScope">{{ scopeAll ? '仅看当前学期' : '查看全部教学班' }}</button>
             </template>
             <template v-else>
               <span>全部教学班</span>

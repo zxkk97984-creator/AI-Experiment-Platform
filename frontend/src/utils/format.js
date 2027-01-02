@@ -61,6 +61,15 @@ export function formatBytes(bytes) {
   return `${val.toFixed(i > 0 ? 1 : 0)} ${units[i]}`
 }
 
+export function formatAiCosts(summary) {
+  const amounts = Object.entries(summary?.cost_by_currency || {})
+  if (amounts.length) {
+    return amounts.map(([currency, amount]) => `${Number(amount).toFixed(4)} ${currency}`).join(' / ')
+  }
+  if (summary?.estimated_cost == null) return '待核对'
+  return `${Number(summary.estimated_cost).toFixed(4)} ${summary.currency || ''}`.trim()
+}
+
 export function timeAgo(isoStr) {
   if (!isoStr) return '—'
   const diff = Date.now() - parseApiDateTime(isoStr).getTime()

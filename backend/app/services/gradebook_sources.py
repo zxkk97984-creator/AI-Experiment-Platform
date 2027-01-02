@@ -4,7 +4,7 @@ from collections import defaultdict
 from sqlalchemy import or_, select
 from sqlalchemy.orm import load_only
 
-from app.models import (CodeGrade, Exam, ExamQuestion, ExamSubmission, ExperimentRecord,
+from app.models import (CodeGrade, Exam, ExamAnswer, ExamQuestion, ExamSubmission, ExperimentRecord,
                         ExperimentSubmission, JudgeQuestion, LabGradeRevision, LabRecord,
                         LabRun, LabSubmission, Submission)
 
@@ -37,6 +37,19 @@ def _plain_audiences(db, columns, targets, offering_id, student_ids, makeup):
             custom = set(db.scalars(select(key).where(key.in_(ids)).distinct()))
             audiences.update(((kind, ident), roster) for ident in ids - custom)
     return audiences
+
+
+def unsettled_exam_ids(db, submission_ids, *, lock):
+    from app.services.exam_grading import unresolved_exam_ai
+
+    if not submission_ids:
+        return set()
+    query = (select(ExamAnswer.submission_id)
+             .join(CodeGrade, CodeGrade.exam_answer_id == ExamAnswer.id)
+             .where(ExamAnswer.submission_id.in_(submission_ids), unresolved_exam_ai()))
+    if lock:
+        query = query.with_for_update(read=True)
+    return set(db.scalars(query))
 
 
 def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=False):
@@ -89,6 +102,8 @@ def preload_sources(db, columns, targets, offering_id, student_ids, *, lock=Fals
                  & ExamSubmission.student_id.in_(student_ids),
                  'id exam_id student_id status score updated_at graded_at grading_version_map') if kinds['exam'] and student_ids else []
     group('exams', exams, lambda row: (row.exam_id, row.student_id))
+    cache['unsettled_exam_ids'] = unsettled_exam_ids(
+        db, [row.id for row in exams if row.status == 'graded'], lock=lock)
 
     experiments = [targets[col.id] for col in columns
                    if col.source_kind == 'experiment' and targets.get(col.id) is not None]

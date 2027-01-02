@@ -11,7 +11,7 @@ import {
   requestIdOf,
 } from '../../api/adminMonitoring.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
-import { formatDateTime } from '../../utils/format.js'
+import { formatAiCosts, formatDateTime } from '../../utils/format.js'
 
 const route = useRoute()
 const router = useRouter()
@@ -1241,7 +1241,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="mon-stat">
               <span class="ws-muted">估算费用</span>
-              <strong class="ws-mono">{{ aiData.summary?.estimated_cost ?? '—' }} {{ aiData.summary?.currency || '' }}</strong>
+              <strong class="ws-mono">{{ formatAiCosts(aiData.summary) }}</strong>
               <small>未知费用 {{ aiData.summary?.billed_unknown ?? 0 }} 笔</small>
             </div>
             <div class="mon-stat">
@@ -1262,7 +1262,7 @@ onBeforeUnmount(() => {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="row in aiData.items || []" :key="`${row.module}-${row.purpose}-${row.model}`">
+                  <tr v-for="row in aiData.items || []" :key="`${row.module}-${row.purpose}-${row.model}-${row.pricing_version_id ?? row.pricing_version}-${row.currency}`">
                     <td data-label="模块">{{ row.module }}</td>
                     <td data-label="用途">{{ row.purpose }}</td>
                     <td data-label="模型" class="ws-mono">{{ row.model }}</td>

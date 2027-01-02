@@ -8,7 +8,7 @@ import { adminMonitoringAPI } from '../../api/adminMonitoring.js'
 import client from '../../api/client.js'
 import { opsErrorMessage, requestIdOf } from '../../api/adminMonitoring.js'
 import { createLatestRequestGuard } from '../../utils/latestRequest.js'
-import { formatDateTime } from '../../utils/format.js'
+import { formatAiCosts, formatDateTime } from '../../utils/format.js'
 
 const router = useRouter()
 const guard = createLatestRequestGuard()
@@ -31,7 +31,7 @@ const budgetForm = reactive({
   amount: 100, alert_ratios: '0.8,1.0',
 })
 const reconcileForm = reactive({
-  period_start: '', period_end: '', provider: '', model: '',
+  period_start: '', period_end: '', provider: '', model: '', currency: '',
   provider_amount: '0', provider_tokens: '0', adjustment: '0', adjustment_reason: '',
 })
 
@@ -49,7 +49,7 @@ function reconciliationStatusLabel(value) {
 function stamp(value) { return value ? formatDateTime(value, { seconds: true }) : '—' }
 function number(value) { return value == null ? '—' : new Intl.NumberFormat('zh-CN').format(Number(value) || 0) }
 function percent(value) { return value == null ? '无样本' : `${(Number(value) * 100).toFixed(1)}%` }
-function money(value, currency = '') { return value == null ? '待核对' : `${Number(value).toFixed(4)} ${currency}` }
+function money(value, currency) { return value == null || !currency ? '待核对' : `${Number(value).toFixed(4)} ${currency}` }
 
 async function load() {
   const token = guard.begin()
@@ -175,6 +175,7 @@ function createReconciliation() {
     period_start: start.toISOString(),
     period_end: end.toISOString(),
     provider: reconcileForm.provider, model: reconcileForm.model,
+    currency: reconcileForm.currency.trim().toUpperCase() || undefined,
     provider_usage: {
       amount: Number(reconcileForm.provider_amount) || 0,
       tokens: Number(reconcileForm.provider_tokens) || 0,
@@ -257,7 +258,7 @@ onMounted(load)
           </div>
           <div class="aig-stat">
             <span class="ws-muted">估算费用</span>
-            <strong class="ws-mono">{{ money(summary.estimated_cost, summary.currency) }}</strong>
+            <strong class="ws-mono">{{ formatAiCosts(summary) }}</strong>
             <small>未知费用 {{ summary.billed_unknown ?? 0 }} 笔 · 计量缺失 {{ summary.usage_missing ?? 0 }} 笔</small>
           </div>
           <div class="aig-stat">
@@ -280,7 +281,7 @@ onMounted(load)
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="row in modules" :key="`${row.module}-${row.purpose}-${row.model}-${row.pricing_version || ''}`">
+                <tr v-for="row in modules" :key="`${row.module}-${row.purpose}-${row.model}-${row.pricing_version_id ?? row.pricing_version}-${row.currency}`">
                   <td data-label="模块">{{ row.module }}</td>
                   <td data-label="用途">{{ row.purpose }}</td>
                   <td data-label="模型" class="ws-mono">{{ row.model }}</td>
@@ -348,7 +349,7 @@ onMounted(load)
                 <tr><th scope="col">范围</th><th scope="col">周期</th><th scope="col">币种</th><th scope="col">金额</th><th scope="col">当前用量</th><th scope="col">使用率</th><th scope="col">提醒比例</th><th scope="col">生效</th></tr>
               </thead>
               <tbody>
-                <tr v-for="budget in budgets" :key="`${budget.scope}-${budget.version}-${budget.period}`">
+                <tr v-for="budget in budgets" :key="budget.id">
                   <td data-label="范围" class="ws-mono">{{ budget.scope }}</td>
                   <td data-label="周期">{{ budget.period }}</td>
                   <td data-label="币种">{{ budget.currency }}</td>
@@ -416,6 +417,7 @@ onMounted(load)
             <label class="aig-field"><span>区间结束</span><input v-model="reconcileForm.period_end" class="ws-input" type="datetime-local" required></label>
             <label class="aig-field"><span>供应方</span><input v-model="reconcileForm.provider" class="ws-input"></label>
             <label class="aig-field"><span>模型</span><input v-model="reconcileForm.model" class="ws-input"></label>
+            <label class="aig-field"><span>账单币种</span><input v-model="reconcileForm.currency" class="ws-input" maxlength="8" placeholder="单一币种自动识别"></label>
             <label class="aig-field"><span>账单金额</span><input v-model="reconcileForm.provider_amount" class="ws-input" type="number" step="0.0001"></label>
             <label class="aig-field"><span>账单 Token</span><input v-model="reconcileForm.provider_tokens" class="ws-input" type="number" step="1"></label>
             <label class="aig-field"><span>调整金额</span><input v-model="reconcileForm.adjustment" class="ws-input" type="number" step="0.0001"></label>
@@ -432,10 +434,10 @@ onMounted(load)
                   <td data-label="区间">{{ stamp(row.period_start) }} ~ {{ stamp(row.period_end) }}</td>
                   <td data-label="供应方">{{ row.provider || '—' }}</td>
                   <td data-label="模型" class="ws-mono">{{ row.model || '—' }}</td>
-                  <td data-label="账单金额" class="is-numeric">{{ money(row.provider_usage?.amount, row.currency || 'CNY') }}</td>
-                  <td data-label="平台估算" class="is-numeric">{{ money(row.platform_estimated, row.currency || 'CNY') }}</td>
-                  <td data-label="调整金额" class="is-numeric">{{ money(row.adjustment, row.currency || 'CNY') }}</td>
-                  <td data-label="差异" class="is-numeric">{{ money(row.difference, row.currency || 'CNY') }}</td>
+                  <td data-label="账单金额" class="is-numeric">{{ money(row.provider_usage?.amount, row.currency || '币种未记录') }}</td>
+                  <td data-label="平台估算" class="is-numeric">{{ money(row.platform_estimated, row.currency || '币种未记录') }}</td>
+                  <td data-label="调整金额" class="is-numeric">{{ money(row.adjustment, row.currency || '币种未记录') }}</td>
+                  <td data-label="差异" class="is-numeric">{{ money(row.difference, row.currency || '币种未记录') }}</td>
                   <td data-label="缺失用量" class="is-numeric">{{ row.missing_usage_count }}</td>
                   <td data-label="状态">{{ reconciliationStatusLabel(row.status) }}</td>
                   <td data-label="调整依据">{{ row.adjustment_reason || '—' }}</td>
