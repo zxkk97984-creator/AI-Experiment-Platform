@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -45,7 +47,36 @@ def _db_migration_head(database_url: str) -> str | None:
         return None
 
 
-def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None) -> dict:
+def _wait_for_cell(client, headers, record_id, cell_id, execution_id, timeout, execution_wait):
+    """Only the matching terminal receipt, not admission, proves execution."""
+    evidence = {"execution_id": execution_id, "record_id": record_id, "cell_id": cell_id}
+    deadline = time.monotonic() + execution_wait
+    while (remaining := deadline - time.monotonic()) > 0:
+        response = client.get(f"/api/v1/experiments/records/{record_id}/executions/{execution_id}",
+                              headers=headers, timeout=min(remaining, timeout))
+        if response.status_code != 200:
+            return False, f"poll HTTP {response.status_code}", evidence
+        data = response.json()
+        if (data.get("id"), data.get("record_id"), data.get("cell_id")) != (execution_id, record_id, cell_id):
+            return False, "execution receipt does not match the requested record/cell/ticket", evidence
+        status = data.get("status")
+        evidence["status"] = status
+        if status == "succeeded":
+            outputs = data.get("outputs")
+            if (data.get("state_lost") or data.get("timed_out") or data.get("error_code")
+                    or not isinstance(outputs, list)
+                    or any(not isinstance(o, dict) or o.get("msg_type") == "error" for o in outputs)):
+                return False, "worker reported a kernel or output error", evidence
+            return True, "succeeded", evidence
+        if status not in ("queued", "running", "recovering"):
+            return False, f"unexpected or unsuccessful execution status: {status}", evidence
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    return False, "execution deadline expired", evidence
+
+
+def run_clean_deployment(config: dict, *, timeout: float = 20.0, execution_wait: float = 180, transport=None) -> dict:
+    if not math.isfinite(execution_wait) or execution_wait <= 0:
+        raise ValueError("execution_wait must be a positive finite number of seconds")
     base_url = config["base_url"].rstrip("/")
     expected = config.get("expected") or {}
     report: dict[str, Any] = {"ok": False, "checks": [], "errors": [], "evidence": {}}
@@ -71,6 +102,11 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
             "version": headers.get("x-api-version"), "instance_id": headers.get("x-instance-id"),
         }
 
+        # Do not send role credentials or submit work to an unready or
+        # unexpected instance just because its HTTP endpoints are reachable.
+        if report["errors"]:
+            return report
+
         # Admin
         admin = config.get("admin") or {}
         admin_token = _login(client, admin.get("username", ""), admin.get("password", ""))
@@ -87,6 +123,9 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
             logs = client.get("/api/v1/admin/logs?limit=5", headers=ah)
             check("admin_logs", logs.status_code == 200, f"HTTP {logs.status_code}")
 
+        if report["errors"]:
+            return report
+
         # Teacher
         teacher = config.get("teacher") or {}
         teacher_token = _login(client, teacher.get("username", ""), teacher.get("password", ""))
@@ -101,6 +140,9 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
             snapshots = client.get(f"/api/v1/gradebooks/offerings/{offering_id}/snapshots", headers=th)
             check("teacher_gradebook_snapshots", snapshots.status_code == 200, f"HTTP {snapshots.status_code}")
 
+        if report["errors"]:
+            return report
+
         # Student
         student = config.get("student") or {}
         student_token = _login(client, student.get("username", ""), student.get("password", ""))
@@ -110,35 +152,52 @@ def run_clean_deployment(config: dict, *, timeout: float = 20.0, transport=None)
             sh = _auth(student_token)
             record = client.get(f"/api/v1/experiments/records/{student['record_id']}", headers=sh)
             check("student_record_visible", record.status_code == 200, f"HTTP {record.status_code}")
-            revision = record.json().get("record_revision", 1) if record.is_success else 1
+            record_data = record.json() if record.status_code == 200 else {}
+            revision = record_data.get("record_revision")
+            record_id = student["record_id"]
             cell_id = student.get("cell_id") or "c1"
             code = student.get("code") or "print('clean-deployment-ok')"
-            execute = client.post(
-                f"/api/v1/experiments/records/{student['record_id']}/cells/{cell_id}/execute",
-                headers=sh, json={"code": code},
-            )
-            check("student_cell_run", execute.status_code in (200, 201, 202), f"HTTP {execute.status_code}")
-            if execute.is_success:
-                payload = execute.json()
-                failed_outputs = [o for o in payload.get("outputs", []) if o.get("msg_type") == "error"]
-                check("student_cell_output_ok", not payload.get("diagnostic") and not failed_outputs,
-                      str(payload.get("diagnostic") or failed_outputs)[:120])
-            request_id = str(uuid.uuid4())
-            submit = client.post(
-                f"/api/v1/experiments/records/{student['record_id']}/submit", headers=sh,
-                json={"client_request_id": request_id, "expected_record_revision": revision},
-            )
-            check("student_formal_submit", submit.status_code in (200, 201), f"HTTP {submit.status_code}")
-            if submit.is_success:
-                submission_id = submit.json().get("id")
-                poll = client.get(f"/api/v1/labs/submissions/{submission_id}", headers=sh)
-                check("student_submission_receipt", poll.status_code == 200, f"HTTP {poll.status_code}")
-                if poll.is_success:
-                    report["evidence"]["submission"] = {
-                        "id": submission_id, "status": poll.json().get("status"),
-                        "run_status": (poll.json().get("run") or {}).get("status"),
-                        "request_id": request_id,
-                    }
+            verified = False
+            if record.status_code == 200 and record_data.get("id") == record_id and type(revision) is int and revision > 0:
+                execute = client.post(
+                    f"/api/v1/experiments/records/{record_id}/cells/{cell_id}/execute", headers=sh,
+                    json={"code": code, "expected_record_revision": revision, "client_request_id": str(uuid.uuid4())},
+                )
+                accepted = execute.json() if execute.status_code == 202 else {}
+                execution_id = accepted.get("execution_id")
+                ticket_ok = (type(execution_id) is int and execution_id > 0 and accepted.get("cell_id") == cell_id)
+                check("student_cell_run", ticket_ok, f"expected matching execution ticket; HTTP {execute.status_code}")
+                if ticket_ok:
+                    verified, detail, evidence = _wait_for_cell(
+                        client, sh, record_id, cell_id, execution_id, timeout, execution_wait)
+                    report["evidence"]["cell_execution"] = evidence
+                    check("student_cell_output_ok", verified, detail)
+                    # Staged cells can persist the editor input while accepting the
+                    # job. Use its revision, never silently pick up later edits.
+                    if accepted.get("record_revision") is not None:
+                        revision = accepted["record_revision"]
+                        valid_revision = type(revision) is int and revision > 0
+                        check("accepted_record_revision", valid_revision)
+                        verified = verified and valid_revision
+            else:
+                check("student_cell_run", False, "missing matching record and revision")
+            if verified:
+                request_id = str(uuid.uuid4())
+                submit = client.post(
+                    f"/api/v1/experiments/records/{record_id}/submit", headers=sh,
+                    json={"client_request_id": request_id, "expected_record_revision": revision},
+                )
+                check("student_formal_submit", submit.status_code in (200, 201), f"HTTP {submit.status_code}")
+                if submit.is_success:
+                    submission_id = submit.json().get("id")
+                    poll = client.get(f"/api/v1/labs/submissions/{submission_id}", headers=sh)
+                    check("student_submission_receipt", poll.status_code == 200, f"HTTP {poll.status_code}")
+                    if poll.is_success:
+                        report["evidence"]["submission"] = {
+                            "id": submission_id, "status": poll.json().get("status"),
+                            "run_status": (poll.json().get("run") or {}).get("status"),
+                            "request_id": request_id,
+                        }
             teacher_visible = client.get(f"/api/v1/offerings/{offering_id}/experiments", headers=_auth(teacher_token)) if teacher_token and offering_id else None
             check("teacher_sees_student_submission_context",
                   bool(teacher_visible and teacher_visible.is_success))
@@ -187,6 +246,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--execution-wait", type=float, default=180,
+                        help="Maximum seconds to wait for the cell worker (default: 180)")
     args = parser.parse_args(argv)
     try:
         config = json.loads(args.config.read_text(encoding="utf-8")) if args.config else {}
@@ -200,8 +261,8 @@ def main(argv: list[str] | None = None) -> int:
             report["deployment_manifest"] = {"ok": manifest_report["ok"], "errors": manifest_report["errors"]}
             if not manifest_report["ok"]:
                 report["errors"].extend(manifest_report["errors"])
-        if config.get("base_url") and config.get("admin") and config.get("teacher") and config.get("student"):
-            deploy_report = run_clean_deployment(config, timeout=args.timeout)
+        if not report["errors"] and all(config.get(key) for key in ("base_url", "admin", "teacher", "student")):
+            deploy_report = run_clean_deployment(config, timeout=args.timeout, execution_wait=args.execution_wait)
             report["deployment"] = deploy_report
             report["checks"].extend(deploy_report["checks"])
             report["errors"].extend(deploy_report["errors"])

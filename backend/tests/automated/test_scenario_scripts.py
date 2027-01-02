@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 import httpx
+import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = ROOT / "scripts"
@@ -132,7 +133,8 @@ def test_grading_interruption_recovery_evaluation():
             "alert_recovery_delivered", "student_teacher_task_consistent"} <= failed
 
 
-def test_clean_deployment_runner_detects_drift():
+@pytest.fixture
+def clean_case():
     config = {
         "base_url": "http://clean",
         "expected": {"version": "1.0.0", "instance_id": "inst-clean"},
@@ -142,18 +144,23 @@ def test_clean_deployment_runner_detects_drift():
                     "record_id": 4, "cell_id": "c1"},
     }
 
+    state = {"accepted": {"execution_id": 7, "cell_id": "c1", "status": "queued", "record_revision": 3},
+             "result": {"id": 7, "record_id": 4, "cell_id": "c1", "status": "succeeded", "outputs": []},
+             "polls": 0, "submit_bodies": [], "logins": [], "ready": 200, "monitor_version": "1.0.0"}
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         headers = {"X-API-Version": "1.0.0", "X-Instance-Id": "inst-clean"}
         if path == "/api/v1/health/live":
             return httpx.Response(200, headers=headers, json={"status": "ok"})
         if path == "/api/v1/health/ready":
-            return httpx.Response(200, headers=headers, json={"status": "ready"})
+            return httpx.Response(state["ready"], headers=headers, json={"status": "ready" if state["ready"] == 200 else "not_ready"})
         if path == "/api/v1/auth/login":
             body = json.loads(request.content)
+            state["logins"].append(body["username"])
             return httpx.Response(200, json={"access_token": f"tok-{body['username']}", "expires_in": 1800})
         if path == "/api/v1/admin/monitoring/overview":
-            return httpx.Response(200, json={"identity": {"app_version": "1.0.0"}})
+            return httpx.Response(200, json={"identity": {"app_version": state["monitor_version"]}})
         if path == "/api/v1/admin/logs":
             return httpx.Response(200, json={"items": []})
         if path == "/api/v1/offerings/1":
@@ -165,13 +172,25 @@ def test_clean_deployment_runner_detects_drift():
         if path == "/api/v1/experiments/records/4":
             return httpx.Response(200, json={"id": 4, "record_revision": 1, "cells": [{"id": "c1"}]})
         if path.endswith("/execute"):
-            return httpx.Response(200, json={"outputs": [{"msg_type": "stream", "text": "ok"}]})
+            return httpx.Response(202, json=state["accepted"])
+        if path == "/api/v1/experiments/records/4/executions/7":
+            state["polls"] += 1
+            result = state["result"]
+            if callable(result):
+                result = result(state["polls"])
+            return httpx.Response(200, json=result)
         if path.endswith("/submit"):
+            state["submit_bodies"].append(json.loads(request.content))
             return httpx.Response(201, json={"id": 99})
         if path == "/api/v1/labs/submissions/99":
             return httpx.Response(200, json={"id": 99, "status": "submitted", "run": {"status": "running"}})
         return httpx.Response(404)
 
+    return config, state, handler
+
+
+def test_clean_deployment_runner_detects_drift(clean_case):
+    config, state, handler = clean_case
     report = clean_deploy.run_clean_deployment(config, transport=httpx.MockTransport(handler))
     assert report["ok"] is True, report["errors"]
     assert report["evidence"]["submission"]["id"] == 99
@@ -182,7 +201,7 @@ def test_clean_deployment_runner_detects_drift():
     bad = clean_deploy.run_clean_deployment(drifted, transport=httpx.MockTransport(handler))
     assert bad["ok"] is False
     failed = {c["name"] for c in bad["checks"] if not c["ok"]}
-    assert {"observed_version_matches", "observed_instance_matches", "monitoring_identity_version"} <= failed
+    assert {"observed_version_matches", "observed_instance_matches"} <= failed
     # 数据集摘要必须与期望值一致
     wrong_digest = json.loads(json.dumps(config))
     wrong_digest["expected"]["dataset_digest"] = "0" * 64
@@ -190,3 +209,74 @@ def test_clean_deployment_runner_detects_drift():
     assert digest_bad["ok"] is False
     assert any(c["name"] == "dataset_digest_matches_expected" and not c["ok"]
                for c in digest_bad["checks"])
+
+
+@pytest.mark.parametrize("result", [
+    {"status": "failed"}, {"status": "timeout"}, {"status": "cancelled"},
+    {"status": "succeeded", "outputs": [{"msg_type": "error", "content": {"ename": "ValueError"}}]},
+    {"status": "succeeded", "state_lost": True}, {"status": "succeeded", "timed_out": True},
+    {"status": "unexpected"}, {"id": 8}, {"cell_id": "different"}, {"record_id": 9},
+])
+def test_clean_deployment_does_not_submit_unverified_execution(clean_case, result):
+    config, state, handler = clean_case
+    state["result"].update(result)
+    report = clean_deploy.run_clean_deployment(config, transport=httpx.MockTransport(handler))
+    assert not report["ok"]
+    assert state["polls"] == 1
+    assert not state["submit_bodies"]
+
+
+def test_clean_deployment_follows_queue_before_submitting_accepted_revision(clean_case, monkeypatch):
+    config, state, handler = clean_case
+    terminal = state["result"]
+    state["result"] = lambda i: dict(terminal, status=["queued", "recovering", "running", "succeeded"][i - 1])
+    monkeypatch.setattr(clean_deploy.time, "sleep", lambda _: None)
+    report = clean_deploy.run_clean_deployment(config, transport=httpx.MockTransport(handler))
+    assert report["ok"], report["errors"]
+    assert state["polls"] == 4
+    assert [b["expected_record_revision"] for b in state["submit_bodies"]] == [3]
+    assert report["evidence"]["cell_execution"]["execution_id"] == 7
+
+
+def test_clean_deployment_missing_ticket_is_not_success(clean_case):
+    config, state, handler = clean_case
+    state["accepted"].pop("execution_id")
+    report = clean_deploy.run_clean_deployment(config, transport=httpx.MockTransport(handler))
+    assert not report["ok"]
+    assert not state["polls"] and not state["submit_bodies"]
+
+
+def test_clean_deployment_pending_execution_has_a_deadline(clean_case):
+    config, state, handler = clean_case
+    state["result"]["status"] = "queued"
+    report = clean_deploy.run_clean_deployment(
+        config, execution_wait=0.02, transport=httpx.MockTransport(handler))
+    assert not report["ok"]
+    assert not state["submit_bodies"]
+    assert any("deadline" in e.lower() for e in report["errors"])
+
+
+@pytest.mark.parametrize("failure", ["wrong_target", "not_ready", "monitoring_drift"])
+def test_clean_deployment_does_not_write_after_preflight_failure(clean_case, failure):
+    config, state, handler = clean_case
+    if failure == "wrong_target":
+        config["expected"]["instance_id"] = "different"
+    elif failure == "not_ready":
+        state["ready"] = 503
+    else:
+        state["monitor_version"] = "unexpected"
+    report = clean_deploy.run_clean_deployment(config, transport=httpx.MockTransport(handler))
+    assert not report["ok"]
+    assert state["logins"] == (["admin"] if failure == "monitoring_drift" else [])
+    assert state["polls"] == 0 and not state["submit_bodies"]
+
+
+def test_invalid_manifest_prevents_runtime_writes(tmp_path, clean_case, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(clean_case[0]), encoding="utf-8")
+    manifest = tmp_path / "manifest.yml"
+    manifest.write_text("{}", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(clean_deploy, "run_clean_deployment", lambda *a, **kw: calls.append(kw))
+    assert clean_deploy.main(["--config", str(config), "--deployment-manifest", str(manifest)]) == 1
+    assert not calls
