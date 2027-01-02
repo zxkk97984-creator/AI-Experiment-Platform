@@ -44,7 +44,7 @@ from app.services.test_group_generator import (
 logger = logging.getLogger("dai.ai_grading")
 from app.services.ai_grading_queue import enqueue_ai_grade
 from app.services.score_merger import merge_scores
-from app.services.ai_grading_source import source_revision, accept_legacy_publication
+from app.services.ai_grading_source import source_revision, validate_retry_source
 from app.services.grading_evidence import evidence_version, tests_from_groups, valid_test_counts
 from app.services.grading_mutation import lock_grade_for_write, lock_result_for_write, lock_exam_parent
 
@@ -98,26 +98,7 @@ def _lock_retry_target_and_validate_source(db: Session, cg: CodeGrade):
         raise api_error(409, "GRADING_VERSION_REQUIRED", "没有可验证的评分版本基线，请转人工处理")
     cg = db.scalar(select(CodeGrade).where(CodeGrade.id == cg.id).with_for_update()
                    .execution_options(populate_existing=True))
-    version = db.get(JudgeGradingVersion, version_id)
-    source = ((cg.deterministic_details or {}).get("source")
-              if isinstance(cg.deterministic_details, dict) else None) or {}
-    if not isinstance(source, dict):
-        source = {}
-    expected_revision = source_revision(cg.deterministic_details)
-    expected_version = source.get("grading_version_id")
-    if (version is None or version.id != expected_version
-            or version.status not in ("active", "retired")
-            or version.rubric_id != cg.rubric_id
-            or version.grading_mode_snapshot not in ("active", "shadow")
-            or (version.payload or {}).get("schema_version") != 2
-            or (version.payload or {}).get("execution_model") != "isolated_case_v2"
-            or not isinstance(expected_revision, int)
-            or isinstance(expected_revision, bool)
-            or expected_revision < 0
-            or getattr(version, {"submission": "judge_question_id", "exam_answer": "exam_question_id", "practice_submission": "practice_problem_id"}[target_kind]) != (target.problem_id if target_kind == "practice_submission" else target.question_id)):
-        raise api_error(409, "STALE_GRADING_SOURCE", "评分记录与当前可信版本/结果修订号不匹配，请人工复核")
-    if (target.result_revision or 0) != expected_revision and not accept_legacy_publication(db, cg, target, version, target_kind):
-        raise api_error(409, "STALE_GRADING_SOURCE", "评分记录与当前可信版本/结果修订号不匹配，请人工复核")
+    version = validate_retry_source(db, cg, target, target_kind)
     return target_kind, target_id, target, version
 
 
@@ -1448,7 +1429,9 @@ def _finalize_active_review(db: Session, cg: CodeGrade, target) -> None:
         target.score = round_score(cg.scaled_score, points=points)
         target.grading_status = "completed"
         db.flush()
-        refresh_exam_totals(target.submission_id, db)
+        if not refresh_exam_totals(target.submission_id, db) and parent is not None and parent.status == "graded":
+            db.rollback()
+            raise api_error(409, "SUBMISSION_NOT_SETTLEABLE", "答卷仍有未完成的评分，请处理后再调整分数")
     elif cg.practice_submission_id:
         # 自主练习：管理员复核与 CodeGrade 同一事务落到练习提交上
         target.score = cg.final_score_100

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from sqlalchemy import select
 
 from app.models import (
+    AuditEvent,
     CodeGrade,
     Course,
     Exam,
@@ -16,6 +17,7 @@ from app.models import (
     ExamQuestion,
     ExamSubmission,
     GradeAppeal,
+    GradeOverride,
     JudgeGradingVersion,
     QuestionRubric,
 )
@@ -523,7 +525,7 @@ def test_manual_answer_score_rejects_graded_submission_when_totals_cannot_refres
 
 
 def test_manual_score_reason_only_hides_exam_grade_from_ai_review_queue(client, db_session_factory):
-    """仅设置 manual_score_reason 的手工终评同样受保护，且从 AI 待复核队列隐藏。"""
+    """仅设置 manual_score_reason 的手工终评同样受保护，且从 AI 待复核队列与教师工作台 AI 计数隐藏。"""
     teacher = create_user(db_session_factory, "emr_t", "teacher")
     student = create_user(db_session_factory, "emr_s", "student")
     with db_session_factory() as db:
@@ -544,3 +546,284 @@ def test_manual_score_reason_only_hides_exam_grade_from_ai_review_queue(client, 
         headers=t_headers,
     ).json()["items"]
     assert items == []
+
+    counts_resp = client.get(f"{API}/dashboard/teacher/counts", headers=t_headers)
+    assert counts_resp.status_code == 200, counts_resp.text
+    counts_breakdown = {item["key"]: item["count"] for item in counts_resp.json()["pending_breakdown"]}
+    assert counts_breakdown["exam_ai_review"] == 0
+    assert counts_breakdown["exam_manual_review"] == 1
+
+    dash_resp = client.get(f"{API}/dashboard/teacher", headers=t_headers)
+    assert dash_resp.status_code == 200, dash_resp.text
+    dash = dash_resp.json()
+    dash_breakdown = {item["key"]: item["count"] for item in dash["pending_breakdown"]}
+    assert dash_breakdown["exam_ai_review"] == 0
+    assert dash_breakdown["exam_manual_review"] == 1
+    assert not any(
+        item["kind"] == "ai_review" and item["task_type"] == "exam"
+        for item in dash["work_items"]
+    )
+    assert any(
+        item["kind"] == "exam_manual_review" and item["id"] == ctx["exam_id"] and item["count"] == 1
+        for item in dash["work_items"]
+    )
+
+
+def _seed_two_active_code_exam_world(db, teacher, student, *, submission_status: str, tag: str):
+    """建两道 active 编程题（Q1 20 分 + Q2 30 分）的考试及绑定教学班。"""
+    seed_basic_environment(db)
+    now = datetime.now(timezone.utc)
+    course = Course(title=f"C-{tag}", status="published", teacher_id=teacher.id)
+    db.add(course)
+    db.flush()
+    exam = Exam(
+        course_id=course.id,
+        title=f"E-{tag}",
+        status="published",
+        duration_minutes=60,
+        start_at=now - timedelta(hours=2),
+        end_at=now - timedelta(hours=1),
+        show_score_after_grading=True,
+        score_published_at=now - timedelta(minutes=30),
+        created_by_id=teacher.id,
+    )
+    db.add(exam)
+    db.flush()
+    q1 = ExamQuestion(
+        exam_id=exam.id,
+        question_type="code",
+        prompt="实现 f1",
+        correct_answer={},
+        points=20.0,
+        order_index=0,
+        grading_mode="active",
+        test_groups=[{"id": "F1", "dimension": "F", "max_score": 60, "tests": "x"}],
+    )
+    q2 = ExamQuestion(
+        exam_id=exam.id,
+        question_type="code",
+        prompt="实现 f2",
+        correct_answer={},
+        points=30.0,
+        order_index=1,
+        grading_mode="active",
+        test_groups=[{"id": "F1", "dimension": "F", "max_score": 60, "tests": "x"}],
+    )
+    db.add_all([q1, q2])
+    db.flush()
+    r1 = QuestionRubric(
+        exam_question_id=q1.id, version=1, status="locked",
+        source_hash="a" * 64, source_snapshot={}, rubric_json=_REAL_RUBRIC,
+        model_name="fake", locked_at=now - timedelta(hours=3),
+    )
+    r2 = QuestionRubric(
+        exam_question_id=q2.id, version=1, status="locked",
+        source_hash="b" * 64, source_snapshot={}, rubric_json=_REAL_RUBRIC,
+        model_name="fake", locked_at=now - timedelta(hours=3),
+    )
+    db.add_all([r1, r2])
+    db.flush()
+    v1 = JudgeGradingVersion(
+        exam_question_id=q1.id, version=1, status="active",
+        execution_mode="data_v1", grading_mode_snapshot="active", entry_function="f1",
+        payload={"schema_version": 2, "execution_model": "isolated_case_v2",
+                 "entry_function": "f1", "groups": [], "binary_cases": []},
+        score_cap_rules=[],
+        context_snapshot={"prompt": q1.prompt, "title": q1.prompt, "description": q1.prompt,
+                          "function_name": "f1", "teacher_constraints": {},
+                          "rubric_snapshot": r1.rubric_json, "rubric_version": r1.version},
+        rubric_id=r1.id, source_kind="manual", source_digest="a" * 64, spec_digest="b" * 64,
+    )
+    v2 = JudgeGradingVersion(
+        exam_question_id=q2.id, version=1, status="active",
+        execution_mode="data_v1", grading_mode_snapshot="active", entry_function="f2",
+        payload={"schema_version": 2, "execution_model": "isolated_case_v2",
+                 "entry_function": "f2", "groups": [], "binary_cases": []},
+        score_cap_rules=[],
+        context_snapshot={"prompt": q2.prompt, "title": q2.prompt, "description": q2.prompt,
+                          "function_name": "f2", "teacher_constraints": {},
+                          "rubric_snapshot": r2.rubric_json, "rubric_version": r2.version},
+        rubric_id=r2.id, source_kind="manual", source_digest="c" * 64, spec_digest="d" * 64,
+    )
+    db.add_all([v1, v2])
+    db.flush()
+    grant_teaching_fixture(db, course, [student.id])
+
+    graded = submission_status == "graded"
+    sub = ExamSubmission(
+        exam_id=exam.id,
+        student_id=student.id,
+        status=submission_status,
+        score=35.0 if graded else None,
+        started_at=now - timedelta(hours=2),
+        submitted_at=now - timedelta(hours=1, minutes=30),
+        graded_at=now - timedelta(minutes=30) if graded else None,
+        review_reason=None if graded else "AI 评分终止需人工复核",
+        review_required_at=None if graded else now - timedelta(minutes=30),
+        grading_version_map={
+            str(q1.id): {"version_id": v1.id, "points": 20.0},
+            str(q2.id): {"version_id": v2.id, "points": 30.0},
+        },
+    )
+    db.add(sub)
+    db.flush()
+    a1 = ExamAnswer(
+        submission_id=sub.id, question_id=q1.id, code_answer="def f1(x): return x",
+        grading_status="completed", score=14.0 if graded else None,
+        grading_version_id=v1.id, result_revision=1,
+        result_details={"groups": [], "grading_version_id": v1.id, "f_score": 60, "r_score": 10},
+    )
+    a2 = ExamAnswer(
+        submission_id=sub.id, question_id=q2.id, code_answer="def f2(x): return x + 1",
+        grading_status="completed", score=21.0 if graded else None,
+        grading_version_id=v2.id, result_revision=1,
+        result_details={"groups": [], "grading_version_id": v2.id, "f_score": 60, "r_score": 10},
+    )
+    db.add_all([a1, a2])
+    db.flush()
+    cg1 = CodeGrade(
+        exam_answer_id=a1.id, rubric_id=r1.id, mode="active",
+        status="review_required", needs_teacher_review=True, review_reason="Q1 AI 待复核",
+        functional_score=60.0, robustness_score=10.0,
+        final_score_100=70.0 if graded else None, scaled_score=14.0 if graded else None,
+        result_revision=1,
+        deterministic_details={"groups": [], "grading_version_id": v1.id,
+                               "source": {"result_revision": 0, "accepted_result_revision": 1,
+                                          "grading_version_id": v1.id}},
+    )
+    cg2 = CodeGrade(
+        exam_answer_id=a2.id, rubric_id=r2.id, mode="active",
+        status="completed" if graded else "review_required",
+        needs_teacher_review=not graded,
+        review_reason=None if graded else "Q2 AI 待复核",
+        functional_score=60.0, robustness_score=10.0,
+        algorithm_score=0.0 if graded else None, quality_score=0.0 if graded else None,
+        final_score_100=70.0 if graded else None, scaled_score=21.0 if graded else None,
+        finished_at=now - timedelta(minutes=30) if graded else None,
+        result_revision=1,
+        deterministic_details={"groups": [], "grading_version_id": v2.id,
+                               "source": {"result_revision": 0, "accepted_result_revision": 1,
+                                          "grading_version_id": v2.id}},
+    )
+    db.add_all([cg1, cg2])
+    if graded:
+        db.add(ExamGrade(exam_id=exam.id, student_id=student.id, score=35.0))
+    db.commit()
+    return {"exam_id": exam.id, "sub_id": sub.id, "a1_id": a1.id, "a2_id": a2.id,
+            "cg1_id": cg1.id, "cg2_id": cg2.id}
+
+
+def test_ai_override_and_confirm_reject_graded_submission_when_totals_cannot_refresh(
+    client, db_session_factory,
+):
+    """与人工改分对称：graded 退化答卷存在未决 active CodeGrade 时，override/申诉 adjust/confirm 必须回滚返 409。"""
+    teacher = create_user(db_session_factory, "aor_t", "teacher")
+    student = create_user(db_session_factory, "aor_s", "student")
+    with db_session_factory() as db:
+        ctx = _seed_two_active_code_exam_world(db, teacher, student, submission_status="graded", tag="aor")
+    t_headers = auth_header(login(client, "aor_t")[0])
+    s_headers = auth_header(login(client, "aor_s")[0])
+
+    # 1. 直接 override Q2 必须拒绝并完整回滚
+    ov = client.post(
+        f"{API}/ai-grading/grades/{ctx['cg2_id']}/override",
+        headers=t_headers,
+        json={"final_score_100": 100, "reason": "尝试覆盖 Q2", "expected_result_revision": 1},
+    )
+    assert ov.status_code == 409, ov.text
+    assert ov.json()["detail"]["code"] == "SUBMISSION_NOT_SETTLEABLE"
+    with db_session_factory() as db:
+        assert db.get(ExamAnswer, ctx["a2_id"]).score == 21.0
+        cg2 = db.get(CodeGrade, ctx["cg2_id"])
+        assert cg2.final_score_100 == 70.0 and cg2.result_revision == 1
+        assert db.scalar(select(GradeOverride.id).where(GradeOverride.code_grade_id == ctx["cg2_id"])) is None
+        assert db.get(ExamSubmission, ctx["sub_id"]).score == 35.0
+        assert db.scalar(select(ExamGrade.score).where(
+            ExamGrade.exam_id == ctx["exam_id"], ExamGrade.student_id == student.id
+        )) == 35.0
+
+    # 2. 通过成绩申诉 adjust Q2 同样走 _finalize_active_review，必须拒绝并回滚异议状态
+    created = client.post(
+        f"{API}/appeals",
+        headers=s_headers,
+        json={"target_kind": "exam_answer", "target_id": ctx["a2_id"], "reason": REASON},
+    )
+    assert created.status_code == 201, created.text
+    appeal_id = created.json()["id"]
+    adj = client.post(
+        f"{API}/appeals/{appeal_id}/handle",
+        headers=t_headers,
+        json={"action": "adjust", "comment": "尝试申诉改分", "score": 27.0, "expected_result_revision": 1},
+    )
+    assert adj.status_code == 409, adj.text
+    assert adj.json()["detail"]["code"] == "SUBMISSION_NOT_SETTLEABLE"
+    with db_session_factory() as db:
+        ap = db.get(GradeAppeal, appeal_id)
+        assert ap.status == "pending" and ap.score_after is None
+        assert db.get(ExamAnswer, ctx["a2_id"]).score == 21.0
+        assert db.scalar(select(GradeOverride.id).where(GradeOverride.code_grade_id == ctx["cg2_id"])) is None
+        assert db.get(ExamSubmission, ctx["sub_id"]).score == 35.0
+
+    # 3. confirm Q2（待复核但同卷 Q1 仍未决）也必须拒绝并回滚
+    with db_session_factory() as db:
+        cg2 = db.get(CodeGrade, ctx["cg2_id"])
+        cg2.status = "review_required"
+        cg2.needs_teacher_review = True
+        db.commit()
+    conf = client.post(
+        f"{API}/ai-grading/grades/{ctx['cg2_id']}/confirm",
+        headers=t_headers,
+        json={"reason": "尝试核对确认 Q2", "expected_result_revision": 1},
+    )
+    assert conf.status_code == 409, conf.text
+    assert conf.json()["detail"]["code"] == "SUBMISSION_NOT_SETTLEABLE"
+    with db_session_factory() as db:
+        cg2 = db.get(CodeGrade, ctx["cg2_id"])
+        assert cg2.status == "review_required" and cg2.needs_teacher_review is True
+        assert cg2.result_revision == 1
+        assert db.scalar(select(AuditEvent.id).where(
+            AuditEvent.action == "ai_grade.review_confirmed",
+            AuditEvent.target_id == str(ctx["cg2_id"]),
+        )) is None
+        assert db.get(ExamSubmission, ctx["sub_id"]).score == 35.0
+
+
+def test_ai_override_allows_partial_review_on_review_required_submission(
+    client, db_session_factory,
+):
+    """review_required 答卷逐题部分覆盖不被误拦：首题提交后保持 review_required，末题完成后收口 graded。"""
+    teacher = create_user(db_session_factory, "apr_t", "teacher")
+    student = create_user(db_session_factory, "apr_s", "student")
+    with db_session_factory() as db:
+        ctx = _seed_two_active_code_exam_world(db, teacher, student, submission_status="review_required", tag="apr")
+    t_headers = auth_header(login(client, "apr_t")[0])
+
+    first = client.post(
+        f"{API}/ai-grading/grades/{ctx['cg1_id']}/override",
+        headers=t_headers,
+        json={"final_score_100": 80, "reason": "先评定 Q1", "expected_result_revision": 1},
+    )
+    assert first.status_code == 200, first.text
+    with db_session_factory() as db:
+        assert db.get(ExamAnswer, ctx["a1_id"]).score == 16.0
+        cg1 = db.get(CodeGrade, ctx["cg1_id"])
+        assert cg1.status == "completed" and cg1.needs_teacher_review is False
+        sub = db.get(ExamSubmission, ctx["sub_id"])
+        assert sub.status == "review_required" and sub.score is None
+        assert db.scalar(select(ExamGrade.id).where(
+            ExamGrade.exam_id == ctx["exam_id"], ExamGrade.student_id == student.id
+        )) is None
+
+    second = client.post(
+        f"{API}/ai-grading/grades/{ctx['cg2_id']}/override",
+        headers=t_headers,
+        json={"final_score_100": 90, "reason": "再评定 Q2 收口", "expected_result_revision": 1},
+    )
+    assert second.status_code == 200, second.text
+    with db_session_factory() as db:
+        assert db.get(ExamAnswer, ctx["a2_id"]).score == 27.0
+        sub = db.get(ExamSubmission, ctx["sub_id"])
+        assert sub.status == "graded" and sub.score == 43.0
+        assert db.scalar(select(ExamGrade.score).where(
+            ExamGrade.exam_id == ctx["exam_id"], ExamGrade.student_id == student.id
+        )) == 43.0

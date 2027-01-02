@@ -4,7 +4,8 @@ import math
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from app.models import GradeOverride, ManualScoreAudit
+from app.errors import api_error
+from app.models import GradeOverride, JudgeGradingVersion, ManualScoreAudit
 from app.schemas.ai_grading import AIGradeResponse
 
 
@@ -13,6 +14,34 @@ def source_revision(details):
     if not isinstance(source, dict):
         return None
     return source.get("accepted_result_revision") if "accepted_result_revision" in source else source.get("result_revision")
+
+
+def validate_retry_source(db, cg, target, target_kind):
+    """Use the same grading version and revision checks for teacher and operator retries."""
+    if target is None or target.grading_version_id is None:
+        raise api_error(409, "GRADING_VERSION_REQUIRED", "没有可验证的评分版本基线，请转人工处理")
+    version_id = target.grading_version_id
+    version = db.get(JudgeGradingVersion, version_id)
+    source = ((cg.deterministic_details or {}).get("source")
+              if isinstance(cg.deterministic_details, dict) else None) or {}
+    if not isinstance(source, dict):
+        source = {}
+    expected_revision = source_revision(cg.deterministic_details)
+    expected_version = source.get("grading_version_id")
+    if (version is None or version.id != expected_version
+            or version.status not in ("active", "retired")
+            or version.rubric_id != cg.rubric_id
+            or version.grading_mode_snapshot not in ("active", "shadow")
+            or (version.payload or {}).get("schema_version") != 2
+            or (version.payload or {}).get("execution_model") != "isolated_case_v2"
+            or not isinstance(expected_revision, int)
+            or isinstance(expected_revision, bool)
+            or expected_revision < 0
+            or getattr(version, {"submission": "judge_question_id", "exam_answer": "exam_question_id", "practice_submission": "practice_problem_id"}[target_kind]) != (target.problem_id if target_kind == "practice_submission" else target.question_id)):
+        raise api_error(409, "STALE_GRADING_SOURCE", "评分记录与当前可信版本/结果修订号不匹配，请人工复核")
+    if (target.result_revision or 0) != expected_revision and not accept_legacy_publication(db, cg, target, version, target_kind):
+        raise api_error(409, "STALE_GRADING_SOURCE", "评分记录与当前可信版本/结果修订号不匹配，请人工复核")
+    return version
 
 
 def accept_legacy_publication(db, grade, target, version, target_kind):
