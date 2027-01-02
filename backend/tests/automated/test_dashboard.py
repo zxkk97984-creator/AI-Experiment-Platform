@@ -731,3 +731,92 @@ def test_assignment_feedback_legacy_review_time_falls_back_to_judge_completion()
     for review in (None, {"required": True, "at": NOW.isoformat()}, {"score": 88}, {"score": 88, "at": "unknown"}):
         sub = Submission(finished_at=NOW - timedelta(days=1), result_details={"manual_review": review})
         assert _assignment_feedback_time(sub) == sub.finished_at
+
+
+def test_student_resumes_recent_unfinished_reading_in_its_offering(client, db_session_factory):
+    from app.models import Chapter, ExperimentRecord, Lesson, TeachingClass
+    from app.models.teaching import CourseOffering
+
+    graph = _build_graph(db_session_factory)
+    course, student = graph['course_b'], graph['student']
+    with db_session_factory() as db:
+        offering = grant_teaching_fixture(db, course, [student.id])
+        chapter = Chapter(course_id=course.id, title='Reading chapter')
+        db.add(chapter)
+        db.flush()
+        lesson = Lesson(chapter_id=chapter.id, title='Reading lesson', status='published')
+        db.add(lesson)
+        notebook = db.get(ExperimentRecord, graph['record'].id)
+        notebook.updated_at = NOW - timedelta(days=2)
+        db.commit()
+        lesson_id, offering_id = lesson.id, offering.id
+        notebook_offering_id = notebook.offering_id
+
+    token, _ = login(client, 'dash-student')
+    headers = auth_header(token)
+    progress_url = f'/api/v1/lessons/{lesson_id}/progress'
+    assert client.post(f'{progress_url}/start', params={'offering_id': offering_id}, headers=headers).status_code == 200
+
+    def resume(**scope):
+        response = client.get('/api/v1/dashboard/student', params=scope, headers=headers)
+        assert response.status_code == 200
+        return response.json()['continue_learning']
+
+    previous = resume(offering_id=notebook_offering_id)
+    assert previous['kind'] == 'lesson_experiment'
+    expected = f'/student/courses/{course.id}/lessons/{lesson_id}?offering_id={offering_id}'
+    for scope in ({}, {'offering_id': offering_id}):
+        card = resume(**scope)
+        assert (card['title'], card['route']) == ('Reading lesson', expected)
+        assert card['updated_at']
+
+    # A genuinely more recent notebook remains the resume destination.
+    with db_session_factory() as db:
+        db.get(ExperimentRecord, graph['record'].id).updated_at = NOW + timedelta(hours=1)
+        db.commit()
+    assert resume()['route'] == previous['route']
+    # An archived class is read-only even when the same student also has an open class.
+    with db_session_factory() as db:
+        klass_id = db.get(CourseOffering, notebook_offering_id).teaching_class_id
+        db.get(TeachingClass, klass_id).status = 'archived'
+        db.commit()
+    assert resume()['route'] == expected
+    assert resume(offering_id=notebook_offering_id) is None
+    # Completing an ordinary lesson must not override the existing next-step UI.
+    assert client.post(f'{progress_url}/complete', params={'offering_id': offering_id}, headers=headers).status_code == 200
+    assert resume(offering_id=offering_id)['kind'] == 'course'
+
+
+def test_student_resume_filters_unreachable_lessons_before_choosing_latest(client, db_session_factory):
+    from app.models import Chapter, Course, Lesson, LessonProgress
+
+    teacher = create_user(db_session_factory, 'reading-teacher', 'teacher')
+    student = create_user(db_session_factory, 'reading-student', 'student')
+    peer = create_user(db_session_factory, 'reading-peer', 'student')
+    with db_session_factory() as db:
+        course = Course(title='Reading course', status='published', teacher_id=teacher.id)
+        db.add(course)
+        offering = grant_teaching_fixture(db, course, [student.id, peer.id])
+        chapter = Chapter(course_id=course.id, title='Reading chapter')
+        db.add(chapter)
+        db.flush()
+        # A Notebook's detail page also records a visit before redirecting. Only its
+        # experiment record can prove that the notebook is actually available.
+        for i, (title, status, kind, who) in enumerate([
+            ('Available article', 'published', 'markdown', student),
+            ('Withdrawn article', 'draft', 'markdown', student),
+            ('Undelivered notebook', 'published', 'notebook', student),
+            ('Someone else’s recent video', 'published', 'video', peer),
+        ]):
+            lesson = Lesson(chapter_id=chapter.id, title=title, status=status, content_type=kind)
+            db.add(lesson)
+            db.flush()
+            db.add(LessonProgress(offering_id=offering.id, scope_key=f'offering:{offering.id}',
+                                  lesson_id=lesson.id, student_id=who.id, status='in_progress',
+                                  last_accessed_at=NOW - timedelta(days=5-i)))
+        db.commit()
+
+    token, _ = login(client, student.username)
+    response = client.get('/api/v1/dashboard/student', headers=auth_header(token))
+    assert response.status_code == 200
+    assert response.json()['continue_learning']['title'] == 'Available article'
