@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import case, func, select
+from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -173,76 +174,23 @@ def _merge_bucket(
     db: Session, *, instance_id: str, window_start: datetime, granularity: str,
     version: str, endpoint_group: str, values: dict,
 ) -> OpsMetricBucket:
-    conditions = (
-        OpsMetricBucket.instance_id == instance_id,
-        OpsMetricBucket.window_start == window_start,
-        OpsMetricBucket.granularity == granularity,
-        OpsMetricBucket.version == version,
-        OpsMetricBucket.endpoint_group == endpoint_group,
-    )
-    row = db.scalar(select(OpsMetricBucket).where(*conditions).with_for_update())
+    keys = dict(instance_id=instance_id, window_start=window_start, granularity=granularity,
+                version=version, endpoint_group=endpoint_group)
+    query = select(OpsMetricBucket).filter_by(**keys).with_for_update()
+    if db.get_bind().dialect.name == "mysql":
+        # Lock-or-create by the full unique key. First selecting a missing key
+        # FOR UPDATE would let concurrent creators acquire conflicting gap locks.
+        table = OpsMetricBucket.__table__
+        stmt = mysql_insert(table).values(**keys, **_empty_bucket_values())
+        db.execute(stmt.on_duplicate_key_update(id=table.c.id))
+    row = db.scalar(query)
     if row is None:
-        row = OpsMetricBucket(
-            instance_id=instance_id, window_start=window_start, granularity=granularity,
-            version=version, endpoint_group=endpoint_group, **_empty_bucket_values(),
-        )
+        # SQLite already has the writer lock from inserting the batch receipt.
+        row = OpsMetricBucket(**keys, **_empty_bucket_values())
         db.add(row)
-        try:
-            with db.begin_nested():
-                db.flush()
-        except IntegrityError:
-            row = db.scalar(select(OpsMetricBucket).where(*conditions))
-            if row is None:
-                raise
     _add_bucket_values(row, values)
     db.flush()
     return row
-
-
-def _recompute_hour(
-    db: Session, *, instance_id: str, hour_start: datetime, version: str, endpoint_group: str,
-) -> None:
-    hour_end = hour_start + timedelta(hours=1)
-    minutes = db.scalars(
-        select(OpsMetricBucket).where(
-            OpsMetricBucket.instance_id == instance_id,
-            OpsMetricBucket.granularity == "minute",
-            OpsMetricBucket.version == version,
-            OpsMetricBucket.endpoint_group == endpoint_group,
-            OpsMetricBucket.window_start >= hour_start,
-            OpsMetricBucket.window_start < hour_end,
-        )
-    ).all()
-    conditions = (
-        OpsMetricBucket.instance_id == instance_id,
-        OpsMetricBucket.window_start == hour_start,
-        OpsMetricBucket.granularity == "hour",
-        OpsMetricBucket.version == version,
-        OpsMetricBucket.endpoint_group == endpoint_group,
-    )
-    hour_row = db.scalar(select(OpsMetricBucket).where(*conditions).with_for_update())
-    if not minutes:
-        if hour_row is not None:
-            db.delete(hour_row)
-        return
-    if hour_row is None:
-        hour_row = OpsMetricBucket(
-            instance_id=instance_id, window_start=hour_start, granularity="hour",
-            version=version, endpoint_group=endpoint_group, **_empty_bucket_values(),
-        )
-        db.add(hour_row)
-    else:
-        for key, value in _empty_bucket_values().items():
-            setattr(hour_row, key, value)
-    for minute in minutes:
-        _add_bucket_values(hour_row, {
-            "requests": minute.requests, "client_errors": minute.client_errors,
-            "server_errors": minute.server_errors,
-            "business_failed_requests": minute.business_failed_requests,
-            "item_count": minute.item_count, "failed_item_count": minute.failed_item_count,
-            "latency_ms_sum": minute.latency_ms_sum,
-        }, minute.histogram)
-    db.flush()
 
 
 def flush_metrics_to_db(session_factory=None, settings=None, *, now: datetime | None = None) -> dict:
@@ -275,34 +223,26 @@ def flush_metrics_to_db(session_factory=None, settings=None, *, now: datetime | 
             except IntegrityError:
                 db.rollback()
                 return {"duplicate": True, "batch_seq": batch_seq}
-            affected_hours: set[tuple[datetime, str, str]] = set()
-            combined: dict[tuple[datetime, str, str], dict] = {}
+            deltas: dict[tuple[str, datetime, str, str], dict] = {}
             for item in payload["rows"] + payload["business"]:
                 window = _parse_iso(item.get("window_start"))
                 if window is None:
                     continue
-                minute = window.replace(second=0, microsecond=0)
-                key = (minute, str(item.get("version") or "unknown")[:64],
-                       op_metrics.normalize_endpoint_group(item.get("endpoint_group")))
-                entry = combined.setdefault(key, _empty_bucket_values())
-                for field in ("requests", "client_errors", "server_errors",
-                              "business_failed_requests", "item_count",
-                              "failed_item_count", "latency_ms_sum"):
-                    entry[field] += int(item.get(field) or 0)
-                if item.get("histogram"):
-                    op_metrics.merge_histograms(entry["histogram"], item.get("histogram"))
-            for (minute, version, group), values in combined.items():
+                minute = _naive_utc(window.replace(second=0, microsecond=0))
+                version = str(item.get("version") or "unknown")[:64]
+                group = op_metrics.normalize_endpoint_group(item.get("endpoint_group"))
+                # Both histories receive the same accepted batch once. Rebuilding
+                # hours from minute rows loses concurrent or already-pruned data.
+                for granularity, start in (("minute", minute), ("hour", minute.replace(minute=0))):
+                    key = (granularity, start, version, group)
+                    if key not in deltas:
+                        deltas[key] = _empty_bucket_values()
+                    _accumulate_values(deltas[key], item)
+            # All writers acquire overlapping bucket locks in the same order.
+            for (granularity, start, version, group), values in sorted(deltas.items()):
                 _merge_bucket(
-                    db, instance_id=identity.instance_id,
-                    window_start=_naive_utc(minute), granularity="minute",
-                    version=version, endpoint_group=group, values=values,
-                )
-                hour_start = _naive_utc(minute.replace(minute=0, second=0, microsecond=0))
-                affected_hours.add((hour_start, version, group))
-            for hour_start, version, group in sorted(affected_hours):
-                _recompute_hour(
-                    db, instance_id=identity.instance_id, hour_start=hour_start,
-                    version=version, endpoint_group=group,
+                    db, instance_id=identity.instance_id, window_start=start,
+                    granularity=granularity, version=version, endpoint_group=group, values=values,
                 )
             batch.state = "merged"
             batch.merged_at = ts
